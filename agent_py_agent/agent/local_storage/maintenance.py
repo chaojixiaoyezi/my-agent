@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 # LLM: FTS只属可重建投影；持久影子任务分批推进，换表、完成键和事件同事务提交。
-# LLM: C只消费当次scope；事件按seq前缀有界删除，封存段独立过期，旧逐行恢复账只做迁移清理。
 # 模块用途: 提供索引维护、C完整重建和有界事件/封存段维护，不决定owner权限。
 
 """implements LocalStore maintenance, statistics, reset, FTS rebuild, and integrity checks.
@@ -21,7 +20,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -87,7 +86,7 @@ class LocalStoreMaintenanceMixin:
                                 allow_convert: bool = False) -> dict:
         if type(max_pages) is not int or max_pages <= 0:
             raise ValueError("incremental vacuum page budget must be positive")
-        connection = self._coordinator_read_connection if self.coordinator_io else self._connection
+        connection = self._connection
         try:
             with connection() as conn:
                 before = _local_store_vacuum_state(conn)
@@ -103,7 +102,7 @@ class LocalStoreMaintenanceMixin:
                 return {**result, "deferred_reason": "below_threshold"}
             if mode == 0:
                 reason = _local_store_conversion_deferral(
-                    self.db_path, before, coordinator=self.coordinator_io, allow_convert=allow_convert)
+                    self.db_path, before, allow_convert=allow_convert)
                 if reason is not None:
                     return {**result, "deferred_reason": reason}
                 with self._connection() as conn:
@@ -115,12 +114,9 @@ class LocalStoreMaintenanceMixin:
                 mode_name = "converted"
             elif due:
                 statement = f"PRAGMA incremental_vacuum({int(max_pages)})"
-                if self.coordinator_io:
-                    self._coordinator_transaction(lambda conn: execute_runtime_statement(conn, statement).fetchall())
-                else:
-                    with self._connection() as conn:
-                        execute_runtime_statement(conn, statement).fetchall()
-                        conn.commit()
+                with self._connection() as conn:
+                    execute_runtime_statement(conn, statement).fetchall()
+                    conn.commit()
 
             # LLM: checkpoint不在BEGIN内；C仍消费原末门，完整回填和物理缩小后才报释放量。
             # 函数用途: 返回SQLite自身的checkpoint状态，不把PASSIVE未回填完冒充成功。
@@ -139,10 +135,7 @@ class LocalStoreMaintenanceMixin:
                             conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                     return rows
 
-            if self.coordinator_io:
-                checkpoint_rows = self._local_write(checkpoint)
-            else:
-                checkpoint_rows = checkpoint()
+            checkpoint_rows = checkpoint()
             with connection() as conn:
                 _mode, after_free, after_pages, _page_size = _local_store_vacuum_state(conn)
             busy, frames, copied = checkpoint_rows[0]
@@ -195,10 +188,9 @@ class LocalStoreMaintenanceMixin:
         # S2-1：age_before 是按龄上限（now − 保留天数）；None 时只按条数保留，与原行为一致。
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
                    None if age_before is None else float(age_before))
-        gate = None if self.coordinator_io else commit_gate
+        gate = commit_gate
         # 同类step串行，但不反向持JSONL锁等待SQLite；旧append/显式维护仍用原锁。
-        step_lock = (self._coordinator_events_lock() if self.coordinator_io else
-                     locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
+        step_lock = (locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
         with step_lock:
             selected, deleted, targets = _event_step_transaction(
                 self, lambda conn: _event_step_prepare(conn, options), commit_gate=gate,
@@ -227,8 +219,7 @@ class LocalStoreMaintenanceMixin:
             selected = _select_prunable_event_ids(conn, *options)
         if dry_run:
             return _event_prune_result(len(selected), set(), 0, dry_run=bool(dry_run))
-        step_lock = (self._coordinator_events_lock() if self.coordinator_io else
-                     locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
+        step_lock = (locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
         with step_lock:
             selected_count, deleted, targets = _event_step_transaction(
                 self, lambda conn: _prepare_event_prune(conn, options))
@@ -330,12 +321,7 @@ class LocalStoreMaintenanceMixin:
                 self._validate_fts_rebuild(conn, snapshot)
                 return _fts_apply(self, conn, snapshot)
 
-            publishing = snapshot.mode == 'map' and snapshot.finished
-            if publishing and self.coordinator_io:
-                with self._coordinator_events_lock():
-                    result = _fts_transaction(self, operation)
-            else:
-                result = _fts_transaction(self, operation)
+            result = _fts_transaction(self, operation)
             self._fts_needs_rebuild = result['status'] != 'complete'
             return result
 
@@ -497,9 +483,7 @@ def _local_store_checkpoint_pending(db_path, state):
 
 # LLM: WAL可能承载尚未回填的增长，转换资源限额必须取逻辑库和主文件中的较大值。
 # 函数用途: 只读判定旧NONE库是否允许整库转换，C及资源不足不构造新的维护写者。
-def _local_store_conversion_deferral(db_path, state, *, coordinator, allow_convert):
-    if coordinator:
-        return "coordinator_conversion_refused"
+def _local_store_conversion_deferral(db_path, state, *, allow_convert):
     size = max(os.stat(db_path).st_size, state[2] * state[3])
     if not allow_convert or size > LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES:
         return "offline_vacuum_required"
@@ -617,7 +601,7 @@ def _local_events_advance(
     if budget.exhausted(size=scanned_bytes):
         vacuum = {"performed": False, "deferred_reason": "budget_exhausted"}
     else:
-        vacuum = store.incremental_vacuum_step(allow_convert=not request.coordinator)
+        vacuum = store.incremental_vacuum_step(allow_convert=True)
     with store._connection() as conn:
         after = _local_events_snapshot(conn, store.db_path, age_before)
     return deleted_db, deleted_jsonl, scanned_bytes, vacuum, after, segments_pending
@@ -699,7 +683,6 @@ def local_events_deletion_veto(policy, policy_error) -> str | None:
     return None
 
 
-# LLM: Q-15：普通（非协调者）路径在每次破坏性提交前只复读一个小策略 JSON 并调用 local_events_deletion_veto；
 #   按龄删除时若策略已关闭或收紧保留天数，同样以 retention_refused 停止。协调者路径原有提交校验不变。
 # 函数用途: 在破坏性提交前复核本 owner 当前保留策略，被否决时抛出 LocalEventsDeletionVetoed。
 def _check_local_events_policy_before_commit(
@@ -722,7 +705,6 @@ def _check_local_events_policy_before_commit(
             raise LocalEventsDeletionVetoed("retention_refused")
 
 
-# LLM: 只包装一次破坏性写入操作，不扫描目录、不缓存策略快照，仅普通（非协调者）路径使用。
 # 函数用途: 构造本地事件普通维护路径的提交前策略写门。
 def build_local_events_policy_gate(policy_path: Path, *, now: float, age_before: float | None):
     # 函数用途: 在提交前复读策略 JSON，允许时执行操作，否决时抛 LocalEventsDeletionVetoed。
@@ -737,7 +719,6 @@ def build_local_events_policy_gate(policy_path: Path, *, now: float, age_before:
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
 def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
-    from ..common.global_write_commit import global_write_commit_scope
     from ..local_storage import LocalStore
     from ..user_space.storage_lanes import (
         STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
@@ -782,31 +763,6 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
     name = db_path.relative_to(request.home.owner_home_dir).as_posix()
     cycle_pending = bool(cursor.get("cycle_pending", False))
     cursor.update(after=name, phase="events", cycle_pending=cycle_pending)
-    source_failure = []
-
-    # LLM: 仍调用原request.commit，不制造授权；区分原门自身异常与operation原异常，拒绝后不再消费来源。
-    # 函数用途: 让上层保留原提交门错误的同一对象，不将撤权或未知执行改成普通维护失败。
-    def commit(operation):
-        if source_failure:
-            raise source_failure[0]
-        operation_failure = []
-
-        # LLM: 只运输原操作并记录失败对象，不新增业务写入或重试。
-        # 函数用途: 辨认异常是否确实来自本次数据库/文件操作内部。
-        def run():
-            try:
-                return operation()
-            except BaseException as exc:
-                operation_failure.append(exc)
-                raise
-
-        try:
-            return request.commit(run)
-        except BaseException as exc:
-            if not operation_failure or exc is not operation_failure[0]:
-                source_failure.append(exc)
-            raise
-
     try:
         snapshot = _local_events_precheck(db_path, age_before)
         event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
@@ -817,7 +773,7 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
         vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
         if vacuum_work and snapshot[2][0] == 0:
             reason = _local_store_conversion_deferral(
-                db_path, snapshot[2], coordinator=request.coordinator, allow_convert=not request.coordinator)
+                db_path, snapshot[2], allow_convert=True)
             if reason is not None:
                 vacuum_work = False
                 vacuum["deferred_reason"] = reason
@@ -826,27 +782,19 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
             if budget.remaining_ms() <= 0 and not event_work:
                 receipt["backlog"] = snapshot[0] if snapshot else 0
                 return {**receipt, "cursor": prior, "deferred_reason": "budget_exhausted"}
-            scope = global_write_commit_scope(commit) if request.coordinator else nullcontext()
-            with scope:
-                # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
-                token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
-                try:
-                    store = LocalStore(db_path, **({"coordinator_io": True} if request.coordinator else {}))
-                finally:
-                    _FTS_BATCH_LIMITS.reset(token)
-                policy_gate = (
-                    None
-                    if request.coordinator
-                    else build_local_events_policy_gate(
-                        Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
-                    )
-                )
-                deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
-                    store, request, snapshot, budget, receipt,
-                    segments_due=segment_work, age_before=age_before, commit_gate=policy_gate,
-                )
-                if source_failure:
-                    raise source_failure[0]
+            # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
+            token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
+            try:
+                store = LocalStore(db_path)
+            finally:
+                _FTS_BATCH_LIMITS.reset(token)
+            policy_gate = build_local_events_policy_gate(
+                Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
+            )
+            deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
+                store, request, snapshot, budget, receipt,
+                segments_due=segment_work, age_before=age_before, commit_gate=policy_gate,
+            )
             receipt.update(deleted_items=deleted, bytes=scanned,
                            freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
             cycle_pending = cycle_pending or event_work or vacuum_work or bool(
@@ -867,8 +815,6 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
             "deferred_reason": veto.reason,
         }
     except (sqlite3.Error, OSError) as exc:
-        if source_failure and exc is source_failure[0]:
-            raise
         if isinstance(exc, sqlite3.OperationalError) and sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
             raise
         reason = "busy" if sqlite_error_details(exc).get("category") in {"busy", "locked"} else "local_store_maintenance"
@@ -942,8 +888,6 @@ def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: 
 # LLM: 同一维护事务端口，不另开写者；SQL提交后才进行独立的段级文件操作。普通路径可选带提交前策略写门。
 # 函数用途: 提交一个可恢复事件维护步骤。
 def _event_step_transaction(store, operation, *, commit_gate=None):
-    if store.coordinator_io:
-        return store._coordinator_transaction(operation)
     with store._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         result = operation(conn) if commit_gate is None else commit_gate(lambda: operation(conn))
@@ -996,7 +940,7 @@ def _event_jsonl_step(store, targets, max_bytes, *, age_before=None, commit_gate
         pending = conn.execute("SELECT 1 FROM metadata WHERE key=?", (_EVENTS_PRUNE_PENDING_KEY,)).fetchone()
     result = _expire_event_segments(store, max_bytes, age_before=age_before, commit_gate=commit_gate)
     if job is not None:
-        write = store._local_write if store.coordinator_io else (commit_gate or (lambda operation: operation()))
+        write = (commit_gate or (lambda operation: operation()))
         # 只删除游标中通过原 basename 校验的那个临时文件，绝不按模式批量清理。
         _drop_event_step_temp(store, job, write)
     if job is not None or pending is not None:
@@ -1022,7 +966,7 @@ def _expire_event_segments(store, max_bytes, *, age_before: float | None = None,
     }
     paths = [path for path in iter_event_jsonl_paths(store.events_path) if path != store.events_path]
     segment_dir = event_segments_dir(store.events_path)
-    write = store._local_write if store.coordinator_io else (commit_gate or (lambda operation: operation()))
+    write = (commit_gate or (lambda operation: operation()))
     unresolved: list[str] = []
     with store._connection() as conn:
         identity = read_events_db_identity(conn)
@@ -1396,8 +1340,6 @@ def _fts_check_cancel(cancellation):
 @contextmanager
 def _fts_rebuild_lock(store):
     options = {'blocking': False}
-    if store.coordinator_io:
-        options['birth_commit'] = store._local_write
     with ExitStack() as stack:
         try:
             stack.enter_context(locked_json_path(
@@ -1410,8 +1352,6 @@ def _fts_rebuild_lock(store):
 # LLM: C全部新写复用原端口，普通路径保持SQLite在前、事件锁由原叶取得的锁序。
 # 函数用途: 执行零等待、失败不补新写的短事务。
 def _fts_transaction(store, operation):
-    if store.coordinator_io:
-        return store._coordinator_transaction(operation, secure_delete=True)
     with store._connection() as conn:
         conn.execute('PRAGMA busy_timeout=0')
         conn.execute('PRAGMA secure_delete=ON')
@@ -2152,8 +2092,7 @@ def _fts_publish(store, conn, snapshot):
     conn.execute('ALTER TABLE maintenance_fts_shadow RENAME TO records_fts')
     for statement in _fts_retired_sql().values():
         conn.execute(statement)
-    store._record_event(conn, 'fts_rebuilt', '', {'count': job['copied']},
-        **({'append_records': store._append_coordinator_event_records} if store.coordinator_io else {}))
+    store._record_event(conn, 'fts_rebuilt', '', {'count': job['copied']})
     store._record_fts_schema_version(conn)
     store._record_fts_rebuild_complete(conn)
     conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?, 'true')", (FTS_ROWID_ALIGNED_KEY,))

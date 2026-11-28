@@ -186,7 +186,7 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
 def _return_inbox_after_receipt(path: Path, payload: dict) -> None:
     """活动或已消费的入站回执无需继续占用 pending 容量。"""
     if (path.parent.name != "input_receipts" or path.suffix != ".json"
-            or payload.get("schema_version") not in {"gateway_input_receipt.v2", "gateway_input_receipt.v3"}
+            or payload.get("schema_version") != "gateway_input_receipt.v2"
             or payload.get("state") not in {"active_pending", "consumed"}
             or payload.get("request_id") != path.stem):
         return
@@ -911,7 +911,7 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle):
         and fact.get("root") == str(paths.root)
         and fact.get("started_at") == state.get("started_at")
         and fact.get("status") == state.get("status") == "stopped"
-        and type(state.get("worker_count")) is int and state["worker_count"] == 0
+        and ("worker_count" not in state or type(state["worker_count"]) is int and state["worker_count"] == 0)
         and type(state.get("exit_code")) is int and state["exit_code"] == 0
         and fact.get("termination_kind") == state.get("termination_kind")
         and fact.get("termination_kind") in NORMAL_STOP_KINDS

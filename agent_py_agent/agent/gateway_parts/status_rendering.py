@@ -718,13 +718,9 @@ def gateway_log_diagnostics(
             exception_counts[key] = exception_counts.get(key, 0) + 1
         if line.startswith("[gateway-loop-error]"):
             loop_error_count += 1
-    from .native_diagnostic_projection import native_diagnostic_record
-
-    native_rows = [record for line in raw.decode("utf-8", "replace").splitlines()
-                   if (record := native_diagnostic_record(line)) is not None]
     signature_total = sum(exception_counts.values()) + loop_error_count
     lifecycle_bytes = max(0, size - lifecycle_start)
-    if signature_total or traceback_count or native_rows:
+    if signature_total or traceback_count:
         status = "noise_observed"
     elif lifecycle_bytes == 0:
         status = "no_new_log_bytes"
@@ -744,9 +740,6 @@ def gateway_log_diagnostics(
         "traceback_count": traceback_count,
         "gateway_loop_error_count": loop_error_count,
         "exception_counts": dict(sorted(exception_counts.items())),
-        "native_diagnostics": native_rows[-8:],
-        "native_diagnostic_count": len(native_rows),
-        "native_diagnostics_omitted": max(0, len(native_rows) - 8),
         "raw_log_included": False,
     }
 

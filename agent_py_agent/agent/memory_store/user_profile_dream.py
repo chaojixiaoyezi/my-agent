@@ -19,7 +19,6 @@ from ..capability.persona_repository import (
     PersonaRepository,
     PersonaSecurityError,
     _is_empty_persona_template_content,
-    _persona_birth_commit,
     persona_entry_id,
     versions_ledger_tail,
 )
@@ -793,7 +792,7 @@ def run_user_profile_dream_if_due(
             token_threshold=eff_token_thr,
         )
     user_path = repo.path_for("user")
-    read_lock_opts = {} if not repo.coordinator_io else {"birth_commit": _persona_birth_commit}
+    read_lock_opts = {}
     with locked_json_path(user_path, **read_lock_opts):
         if user_path.is_symlink() or (user_path.exists() and not user_path.is_file()):
             raise PersonaSecurityError("persona target must be a regular file")
@@ -867,7 +866,6 @@ def run_user_profile_dream_if_due(
     dream_run_id = f"dream-{ts_tag}-{uuid.uuid4().hex[:8]}"
     versions_tail = versions_ledger_tail(
         repo.versions_path,
-        **({"coordinator_io": True} if repo.coordinator_io else {}),
     )
 
     # Fail-closed Stage A: persist relocated items into long_term BEFORE touching USER.md or backup/ledger.

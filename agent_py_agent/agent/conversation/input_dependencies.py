@@ -1,5 +1,5 @@
 # LLM: 原输入读口与只读迁移共用纯记录校验，协议状态/owner/期限判据不分叉。
-# LLM: Count0原Agent资源与冷C显式输入服务共用唯一算法；owner资源工厂组装原quota/child loader/既存RuntimeDB，C每次RMW仍核原producer，不从refs或callback授信。
+# LLM: 会话与插件显式 owner 资源共用同一算法；引用与回调不授予写权。
 # 模块用途: 原输入行/refs/Wake/deadline共用于无Agent的C和既有W；空期限精确退休，保部分提交回放。
 # LLM: 必要输入沿 SessionTaskStore 原目录持久化；它不是执行租约，不复制任务状态或调度队列，Wake 是唯一恢复出口。
 # 模块用途: 登记准确任务的外部输入依赖，归档后让出执行，回调或到期通过原唤醒一次恢复。
@@ -393,7 +393,7 @@ def validate_input_dependency_record(row, owner, input_id, *, task_id=''):
 
 
 # LLM: 本对象只封装原输入领域的真实资源/算法，commit由原producer逐次末核；不提供Agent接口、不签claim或新scope。
-# 类用途: 让Count0与冷C共用同一输入行/refs/Wake/deadline事务，不初始化业务Agent。
+# 类用途: 让会话与插件共用输入行、引用、唤醒与期限事务。
 class InputDependencyAccess:
     # LLM: owner/store/子任务reader/upsert及同一个repo都由原组合根提供；repo只用于精确deadline/CAS收口，构造无I/O或新增权限。
     # 函数用途: 保存原输入依赖所需的最小领域资源。
@@ -416,7 +416,7 @@ class InputDependencyAccess:
         self.runtime_db = runtime_db
         self.owner_home = Path(owner_home) if owner_home is not None else None
 
-    # LLM: 有commit必须每次消费原门；默认Count0直接调用，不从对象字段推断许可。
+    # LLM: 每次变更都经过调用方提供的提交门，不从对象字段推断许可。
     # 函数用途: 在本次真实提交入口中完成一个原同步RMW。
     def perform(self, operation):
         return operation() if self.commit is None else self.commit(operation)
@@ -553,7 +553,7 @@ class InputDependencyAccess:
             return None
         return ('ready', cred_row, projection)
 
-    # LLM: 只读准确task refs，Count0/W共用；到期只resolve原输入，无新线程或范围，整拍最后重排deadline。
+    # LLM: 只读当前 task 的准确引用；到期只resolve原输入，无新线程或范围，整拍最后重排deadline。
     # 函数用途: 对账一项任务已登记的必要输入，并补原恢复投影。
     def reconcile(self, task_id, *, now=None, schedule=True, admission=None):
         if not task_id:
@@ -852,7 +852,7 @@ def _mirrored_tool_delivery_refs(inputs, thread_id, delivery_key, *, wake, actor
     return tuple(ref for ref in refs if isinstance(ref, str) and ref.startswith('host-delivery:send_message:'))
 
 
-# LLM: 旧入口仅取原Agent依赖，不物化新对象；Count0原callback/初始化/缺repo语义保持。
+# LLM: 使用已有 Agent 的配额、子任务读取器与 RuntimeDB。
 # 函数用途: 让原调用方复用唯一输入事务实现。
 def input_dependency_access(agent):
     manager = getattr(agent,'subagents',None)

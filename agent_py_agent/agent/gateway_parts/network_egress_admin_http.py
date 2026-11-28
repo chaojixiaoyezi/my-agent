@@ -5,26 +5,16 @@ from __future__ import annotations
 import re
 import ssl
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from ..auth.middleware import _handler_peer_ip, _is_loopback_peer
 from ..auth.models import Role
-from ..common.global_write_guard import GlobalWriteInWorkerError, require_global_writer
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.schemas import REQUEST_MAX_BYTES, strict_json
 from ..user_space.admin_password import verify_admin_password
 from ..user_space.owner_access import is_complete_local_admin_owner
-from ..user_space.owner_resolver import OwnerIdentity, owner_identity_from_config
 from . import network_egress_admin as service
-from .control_plane import GatewayControlPlane
-from .multiprocess_coordinator import (
-    CoordinatorUnavailable,
-    pin_coordinator_commit,
-    retire_coordinator_commit,
-    serving_coordinator,
-)
 
 # 仅在具名管理员的本机或直接 TLS 连接上接受已有管理员密码作为本次调用的证明。
 _ADMIN_PASSWORD_HEADER = "X-My-Agent-Admin-Password"
@@ -42,49 +32,13 @@ def _single_header(headers, name):
     return values[0].strip() if values else ""
 
 
-def _active_control_lease(control):
-    lease = serving_coordinator(control.paths.root)
-    controller = control.controller()
-    if (lease is None or lease.control_plane is not control or controller is None or not controller.active()):
-        raise service.NetworkEgressAdminError(503, "COORDINATOR_CONTEXT_REQUIRED", "请连接当前在役 Gateway 协调器。")
-    return lease
-
-
 def _authority_root(server):
-    control = getattr(server, "control_plane", None)
-    if control is not None:
-        if (type(control) is not GatewayControlPlane or control.paths is not server.paths
-                or owner_identity_from_config(control.config) != OwnerIdentity.local_main()
-                or not isinstance(control.home_root, Path)):
-            raise _deny()
-        _active_control_lease(control)
-        return control.home_root, control
     agent = getattr(server, "agent", None)
     home = getattr(agent, "home_paths", None)
     root = getattr(home, "root", None)
     if not isinstance(root, Path) or not is_complete_local_admin_owner(home):
         raise _deny()
-    return root, None
-
-
-@contextmanager
-def _commit_scope(control):
-    if control is None:
-        yield
-        return
-    lease = _active_control_lease(control)
-    try:
-        with lease._lifecycle_gate:
-            if _active_control_lease(control) is not lease:
-                raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
-            pin = pin_coordinator_commit(lease, ("network_egress_admin",))
-    except CoordinatorUnavailable as exc:
-        raise service.NetworkEgressAdminError(503, "COORDINATOR_CONTEXT_REQUIRED",
-                                            "请连接当前在役 Gateway 协调器。") from exc
-    try:
-        yield
-    finally:
-        retire_coordinator_commit(lease, pin)
+    return root
 
 
 def _authorize(handler, server):
@@ -93,11 +47,7 @@ def _authorize(handler, server):
         raise _deny()
     headers = handler.headers
     peer = _handler_peer_ip(handler)
-    try:
-        require_global_writer("network_egress_admin")
-    except GlobalWriteInWorkerError as exc:
-        raise _deny() from exc
-    root, control = _authority_root(server)
+    root = _authority_root(server)
     if not _is_loopback_peer(peer) and not isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
         raise _deny()
     # 同源比较只采信实际 Host，不采信客户端转发头。
@@ -126,7 +76,7 @@ def _authorize(handler, server):
         raise _deny() from exc
     if not check.ok:
         raise _deny()
-    return root, control
+    return root
 
 
 def _query(handler, allowed):
@@ -172,9 +122,9 @@ def _dispatch(handler, server, action, *, mutating=False):
     from .http_service import HTTPReadDeadlineExpired, cooperative_http_read
 
     try:
-        root, control = _authorize(handler, server)
+        root = _authorize(handler, server)
         if mutating:
-            result = action(root, handler, control)
+            result = action(root, handler)
         else:
             try:
                 with cooperative_http_read(handler):
@@ -210,7 +160,7 @@ def _get(root, handler):
     return {"policy": service.get_owner_network(root, params.get("owner_id"))}
 
 
-def _update(root, handler, control):
+def _update(root, handler):
     from .io import gateway_request_remaining_seconds
 
     _query(handler, set())
@@ -219,8 +169,7 @@ def _update(root, handler, control):
         raise _deny()
     remaining = gateway_request_remaining_seconds()
     deadline = None if remaining is None else time.monotonic() + remaining
-    with _commit_scope(control):
-        return service.update_owner_network(root, data, actor_owner_id="local/main", deadline_s=deadline)
+    return service.update_owner_network(root, data, actor_owner_id="local/main", deadline_s=deadline)
 
 
 def _audit(root, handler):

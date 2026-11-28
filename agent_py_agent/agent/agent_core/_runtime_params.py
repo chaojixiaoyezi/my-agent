@@ -158,8 +158,6 @@ class ToolLoopExecuteParams:
     active_turn_user_inputs: list[dict[str, object]] = field(default_factory=list)
     # Gateway-only typed callback serializes reservation/submission with exact-turn close.
     active_turn_transition_callback: object = None
-    # 原Gateway宿主仅在实际invocation绑定；不序列化、不从task_attributes/模型恢复，不授新权限。
-    pending_turn_input_source: object = field(default=None, repr=False, compare=False)
     # LLM: 前台事实与渠道actor只从本次宿主RunParams经RuntimeLoopParams复制；不序列化、不从模型或
     #   task_attributes恢复，不授新权限，工具账本每次调用仍经owner_access重新核验。
     # 字段用途: 让工具执行时的前台管理员核验与审批诊断身份读到本次宿主签发的原值。

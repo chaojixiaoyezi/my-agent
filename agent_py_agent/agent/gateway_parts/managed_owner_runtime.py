@@ -1,7 +1,7 @@
 # LLM: 已登记普通账号只由本工厂冷读启用账号、规范home与有限宿主运行白名单装配；不克隆管理员凭据、完全访问、MCP/扩展或路径覆盖。
-#   原普通池对已登记账号的拒绝保持不变；本池独立准入，模型由owner自己的选择在每片解析，W仍沿原冻结bootstrap/home/分区。
+#   原普通池对已登记账号的拒绝保持不变；本池独立准入，模型由owner自己的选择在每片解析。
 #   池按精确代次键缓存，租用在池锁内原子登记，容量经原普通池公开pin共享；构造与关闭都在池锁外，旧代次待最后租用释放后关闭。
-# 模块用途: 为Count0/CountN受管派单与业务控制提供独立准入、有界租用的受限owner执行宿主。
+# 模块用途: 为受管派单与业务控制提供独立准入、有界租用的受限owner执行宿主。
 from __future__ import annotations
 
 import copy
@@ -84,9 +84,9 @@ def managed_config_digest(config) -> str:
     return hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-# LLM: 独立准入：先签发原代次再构造全新受限Agent；构造后核owner/规范home/规范会话库及W原bootstrap，再复核代次，失败即关闭。
+# LLM: 独立准入：先签发原代次再构造全新受限Agent；构造后核owner/规范home/规范会话库，再复核代次，失败即关闭。
 # 函数用途: 为一个已启用的受管普通用户构造受限owner执行Agent。
-def prepare_managed_owner_runtime(home_root, owner, *, host_options, worker_bootstrap=None):
+def prepare_managed_owner_runtime(home_root, owner, *, host_options):
     from ..common.managed_owner_generation import (
         issue_managed_owner_generation,
         require_agent_managed_owner_generation,
@@ -101,14 +101,9 @@ def prepare_managed_owner_runtime(home_root, owner, *, host_options, worker_boot
     config = managed_owner_config(home_root, owner, host_options)
     generation = issue_managed_owner_generation(store.root, uid, config_digest=managed_config_digest(config))
     home = store.owner_home(uid)
-    if worker_bootstrap is None:
-        root, roots, options = home.home_dir, [home.home_dir], {}
-    else:
-        roots = list(worker_bootstrap.launch.workspace_roots)
-        root, options = roots[0], {"worker_bootstrap": worker_bootstrap}
-    agent = SimpleAgent(config, root, workspace_roots=roots, defer_mcp_connect=True, **options)
+    agent = SimpleAgent(config, home.home_dir, workspace_roots=[home.home_dir], defer_mcp_connect=True)
     try:
-        _require_managed_agent(agent, home, owner, worker_bootstrap)
+        _require_managed_agent(agent, home)
         agent._managed_owner_generation = generation
         require_agent_managed_owner_generation(agent, "managed_runtime_prepare")
     except BaseException:
@@ -117,9 +112,9 @@ def prepare_managed_owner_runtime(home_root, owner, *, host_options, worker_boot
     return agent
 
 
-# LLM: 实际Agent必须落在同一受管owner规范home及唯一规范会话库；W另核原冻结home/分区与工作根。
+# LLM: 实际Agent必须落在同一受管owner规范home及唯一规范会话库。
 # 函数用途: 拒绝归属或存储漂移的受管Agent。
-def _require_managed_agent(agent, home, owner, worker_bootstrap):
+def _require_managed_agent(agent, home):
     from ..user_space.managed_dispatch_recovery import canonical_conversation_root
 
     paths = agent.home_paths
@@ -127,12 +122,6 @@ def _require_managed_agent(agent, home, owner, worker_bootstrap):
             or Path(paths.owner_home_dir).resolve() != Path(home.home_dir).resolve()
             or Path(agent.conversation_store.storage.root).resolve() != canonical_conversation_root(home).resolve()):
         raise HostAPIError("HOST_NOT_READY", 503)
-    if worker_bootstrap is not None:
-        from .multiprocess_agent_contract import require_agent_home
-        from .multiprocess_worker_agent import require_worker_workspace
-
-        require_agent_home(worker_bootstrap, owner, paths)
-        require_worker_workspace(worker_bootstrap, agent.root, agent.workspace_roots)
 
 
 # LLM: 共享容量凭证只在原普通池的实例预算内占一个名额；不含工具、MCP或凭据，最后释放时原池关闭为空操作。
@@ -156,15 +145,12 @@ class _Entry:
 # LLM: 有界进程内受管池：精确代次键、池锁内原子租用、与原普通池共享容量；构造/等待/关闭均在池锁外，旧代次不被复用。
 # 类用途: 为受管普通用户提供独立准入的受限Agent租用。
 class ManagedOwnerPool:
-    # LLM: shared_pool为原普通池，只经其公开pin占用名额；W时home根必须是原冻结根。
-    # 函数用途: 绑定账号根、宿主运行白名单来源、共享容量与原W bootstrap。
-    def __init__(self, home_root, *, host_options, shared_pool=None, worker_bootstrap=None, max_agents=None):
-        if worker_bootstrap is not None and Path(home_root) != worker_bootstrap.launch.owner_root:
-            raise HostAPIError("HOST_NOT_READY", 503)
+    # LLM: shared_pool为原普通池，只经其公开pin占用名额。
+    # 函数用途: 绑定账号根、宿主运行白名单来源与共享容量。
+    def __init__(self, home_root, *, host_options, shared_pool=None, max_agents=None):
         self._root = Path(home_root)
         self._host_options = host_options
         self._shared = shared_pool
-        self._bootstrap = worker_bootstrap
         if max_agents is None:
             max_agents = (host_options.get("owner_agent_pool_max_agents") if isinstance(host_options, Mapping)
                           else getattr(host_options, "owner_agent_pool_max_agents", None))
@@ -223,7 +209,7 @@ class ManagedOwnerPool:
         with self.acquire_pinned(owner, force_reload=force_reload) as agent:
             return agent
 
-    # LLM: RC3：后台拍热分支专用，与 _acquire 同口径核 W 身份与当前代次（同时退役旧代次）；缓存无当前代即返回 None，
+    # LLM: RC3：后台拍热分支专用，与 _acquire 同口径核当前受管账号代次（同时退役旧代次）；缓存无当前代即返回 None，
     #   不腾位、不构造、不等在途构造 Future；命中照旧续 LRU 并立即归还本次临时租用。
     # 函数用途: 只取已缓存的当前代次受管Agent，冷或在建时返回 None。
     def get_cached_only(self, owner, *, hard: bool = True, touch: bool = True):
@@ -317,7 +303,6 @@ class ManagedOwnerPool:
         uid = managed_local_user_id(self._root, owner)
         if uid is None:
             raise HostAPIError("TARGET_DENIED", 403)
-        self._require_worker_owner(owner)
         digest = managed_config_digest(managed_owner_config(self._root, owner, self._host_options))
         while True:
             try:
@@ -345,11 +330,6 @@ class ManagedOwnerPool:
                             creator = True
             self._close(ready)
             if agent is not None:
-                try:
-                    self._require_worker_owner(owner, agent)
-                except BaseException:
-                    self._release(agent)
-                    raise
                 return agent
             if not build:
                 return None
@@ -370,8 +350,7 @@ class ManagedOwnerPool:
         slot = ExitStack()
         try:
             self._reserve_shared(slot)
-            agent = prepare_managed_owner_runtime(self._root, owner, host_options=self._host_options,
-                                                  worker_bootstrap=self._bootstrap)
+            agent = prepare_managed_owner_runtime(self._root, owner, host_options=self._host_options)
         except BaseException as error:
             slot.close()
             with self._lock:
@@ -473,27 +452,9 @@ class ManagedOwnerPool:
             finally:
                 entry.slot.close()
 
-    # LLM: W构造前核原冻结分区与构造身份，命中后核实际home及工作根；Count0无bootstrap时无额外I/O。
-    # 函数用途: 阻止跨分区或已漂移的受管实例进入W执行。
-    def _require_worker_owner(self, owner, agent=None):
-        if self._bootstrap is None:
-            return
-        from .multiprocess_agent_contract import (
-            AgentConstruction,
-            require_agent_constructor,
-            require_agent_home,
-        )
-        from .multiprocess_worker_agent import require_worker_workspace
-
-        frozen = self._bootstrap
-        require_agent_constructor(frozen, owner, AgentConstruction(frozen.launch.owner_root, owner))
-        if agent is not None:
-            require_agent_home(frozen, owner, agent.home_paths)
-            require_worker_workspace(frozen, agent.root, agent.workspace_roots)
-
 
 # LLM: 每个基础Gateway Agent一个受管池，容量与其原普通池共享；无原普通池的被动组合只受本池上限约束。
-# 函数用途: 取得或创建Count0/业务控制使用的受管池。
+# 函数用途: 取得或创建受管业务执行池。
 def managed_owner_pool_for_agent(base_agent) -> ManagedOwnerPool:
     pool = getattr(base_agent, "_managed_owner_pool", None)
     if pool is not None:

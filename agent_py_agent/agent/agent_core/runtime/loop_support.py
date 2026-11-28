@@ -150,7 +150,6 @@ def _runtime_loop_params(
         turn_trigger=params.turn_trigger,
         runtime_rejected_actions=params.runtime_rejected_actions,
         active_turn_transition_callback=params.active_turn_transition_callback,
-        pending_turn_input_source=None if delegated else params.pending_turn_input_source,
         delegated_read_only=delegated,
         host_foreground_interactive=params.host_foreground_interactive is True,
         host_channel_actor=params.host_channel_actor,
@@ -274,7 +273,7 @@ def _package_recommendations(request: ToolSectionsRequest) -> str:
 # LLM: 两个前台边界共用窄异常表；native 与取消必须同对象透传，不修文件、不记录未确认访问。
 # 函数用途: 长期记忆读取失败只降级本轮，告警不含正文并对 finding 去重。
 def _optional_memory_read(read, routed_context):
-    from ...memory_store.jsonl import _NATIVE_MEMORY_ERRORS
+    from ...memory_store._jsonl_indexing import _NATIVE_MEMORY_ERRORS
 
     try:
         return read()
@@ -1907,7 +1906,6 @@ def _tool_loop_execute_params(agent, seed: RuntimeToolLoopSeed) -> ToolLoopExecu
         active_turn_user_inputs=active_turn_user_inputs,
         active_turn_transition_callback=params.active_turn_transition_callback,
         consume_pending_turn_input=not delegated,
-        pending_turn_input_source=None if delegated else params.pending_turn_input_source,
         delegated_read_only=delegated,
         host_foreground_interactive=params.host_foreground_interactive is True,
         host_channel_actor=params.host_channel_actor,

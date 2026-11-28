@@ -131,22 +131,7 @@ def owner_extraction_status(host: object, *, memory_enabled: bool | None = None)
     return curator_extraction_status(host, memory_enabled=memory_enabled)
 
 
-# LLM: path必须来自已认证owner原runtime resolver；只读唯一JSONL叶子，limit与公开record字段复用原合同，不构造Agent/Memory或执行搜索/学习。
-# 函数用途: 为C recent返回正式长期记忆末尾记录，保原版本物化、容错和安全错误类别。
-def read_gateway_client_memory_from_path(path, *, limit: int = 5,
-                                         status: dict[str, object] | None = None) -> GatewayClientMemoryResult:
-    from ..memory_store.jsonl import read_memory_records_from_path
-
-    try:
-        records = tuple(memory_record_payload(record)
-                        for record in read_memory_records_from_path(path)[-_bounded_limit(limit):])
-    except Exception as exc:  # noqa: BLE001 仅公开原错误类型，不泄露路径或异常正文
-        return GatewayClientMemoryResult("recent", False, error_code=type(exc).__name__)
-    return GatewayClientMemoryResult("recent", True, records=records, status=status)
-
-
-# LLM: Count0保持原owner Agent解析及失败投影；之后复用同一Store叶子，不能把C或假宿主塞进Agent解析器。
-#   S5-7：冷owner改读原canonical只读库，不为读取构造Agent；base/已驻留/受管账号仍走原解析与原错误。
+# LLM: 冷owner改读原canonical只读库，不为读取构造Agent；base/已驻留/受管账号仍走原解析与原错误。
 # 函数用途: 为原业务Agent路径读取一页历史，保持原owner裁决与错误合同。
 def read_gateway_client_history(
     base_agent: object,
@@ -170,8 +155,8 @@ def read_gateway_client_history(
 
 
 # LLM: Store必须来自已认证owner的原库；只用原绑定解析/有界页/配对/媒体投影，不创建线程或索引，不把坏账当空。
-#   前后游标保持原同次快照，显示事件不进入模型上下文；C调用方另守原lease来源。
-# 函数用途: 从已选定的会话库返回原一页显示与预览，让C与Count0使用完全同一分页实现。
+#   前后游标保持原同次快照，显示事件不进入模型上下文。
+# 函数用途: 从已选定的会话库返回原一页显示与预览。
 def read_gateway_client_history_from_store(
     store: object,
     *,
@@ -303,7 +288,6 @@ __all__ = [
     "GatewayClientHistoryResult",
     "GatewayClientMemoryResult",
     "execute_gateway_client_memory",
-    "read_gateway_client_memory_from_path",
     "read_gateway_client_history",
     "read_gateway_client_history_from_store",
 ]

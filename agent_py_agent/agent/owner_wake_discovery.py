@@ -1,4 +1,3 @@
-# LLM: 策展时间判断复用consumer纯判据；C调用显式可信配置，mtime仍仅候选而非消费许可。
 # LLM: owner恢复仍保pending/旧lease与真实输入/日终；待确认候选不单独成为新策展工作，修改须联测owner/curator/确认合同。
 # 模块用途: 从原owner结构事实恢复后台活跃登记；内部状态类型不再转导给CLI，不替候选授执行或发布权。
 # LLM: 本地普通用户与provider共享发现分页及快照，local/main仍由原base tick；不跟随本地链接或创建目录。
@@ -2570,6 +2569,16 @@ def existing_conversation_store_roots(owner_home: str | Path) -> tuple[Path, ...
     return tuple(unique[key] for key in sorted(unique))
 
 
+def _source_recovery_blocked(owner_home: Path | None, payload: dict) -> bool:
+    if owner_home is None:
+        return False
+    database = runtime_db_path(owner_home)
+    if not database.is_file():
+        return False
+    task_id = str(payload.get("root_task_id") or payload.get("task_id") or "")
+    return RuntimeRepository(str(database), read_only=True).main_agent_recovery_block_for_task(task_id) is not None
+
+
 # LLM: 只读且逐任务过滤，旧无owner调用仍按存在性发布候选；阻塞来源不消费，不阻断健康任务。
 # 函数用途: 有界检查待唤醒来源，未完游标在下一拍续读。
 def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=None) -> bool:
@@ -2604,9 +2613,7 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
                                 "side_effects": "not_started", "next_action": "核对或修复该记录；健康唤醒继续发现"}},
                         )
                     continue
-                from .gateway_parts.multiprocess_background_sources import source_recovery_block
-
-                if source_recovery_block(owner_home, "wake", payload) is None:
+                if not _source_recovery_blocked(owner_home, payload):
                     return True
         except (OSError, ValueError):
             continue
@@ -2634,11 +2641,9 @@ def _has_enabled_progress_policy(
             continue
         if _policy_due(path, now, deadline_out=upcoming):
             if owner_home is not None:
-                from .gateway_parts.multiprocess_background_sources import source_recovery_block
-
                 try:
                     payload = json.loads(path.read_text(encoding="utf-8"))
-                    if source_recovery_block(owner_home, "policy", payload) is not None:
+                    if _source_recovery_blocked(owner_home, payload):
                         continue
                 except (OSError, ValueError):
                     continue

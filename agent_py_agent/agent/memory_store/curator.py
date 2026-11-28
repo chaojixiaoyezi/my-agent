@@ -29,11 +29,6 @@ from ..backends.errors import ModelNotConfiguredError
 from ..backends.provider_headers import provider_session_scope
 from ..common.json_io import read_json_object_report
 from ..common.log_redaction import redact_sensitive_text
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_transaction,
-)
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.learning_source import projection_is_learnable
 from .candidate_models import (
@@ -351,7 +346,6 @@ class _CuratorLifecycleMixin:
 
     # LLM: 到期运行只依据配置、租约和真实输入/日终；待确认候选不单独触发空run，普通维护遇前台延后，pre_compact仍守原屏障。
     # 函数用途: 按原pending、输入和时间事实调度到期批次，不以候选来源资格替代当前工作或用户确认。
-    # LLM: 正MP只消费当前实际Agent/原claim准入，Count0纯内存早返；仅空短核而不持T等待模型，原分组/F4候选与用户确认合同不变。
     # 函数用途: 在原请求仍开放时调度策展；轮次采集只做一次，租约内复核后复用。
     def _effective_config(self) -> MemoryCuratorConfig:
         base = self.config
@@ -398,10 +392,10 @@ class _CuratorLifecycleMixin:
     # 函数用途: 按 live 配置与 owner 策略执行一次无模型维护节拍。
     def run_maintenance_if_due(self, *, now: datetime | None = None) -> dict[str, object]:
         from ..backends.request_scope import foreground_model_active
-        from ..gateway_parts.request_entry_admission import require_request_execution
+        from ..common.managed_owner_generation import require_managed_owner_generation
         from ..user_space.owner_policy import effective_memory_enabled
 
-        require_request_execution(component=self, component_attribute="memory_curator")
+        require_managed_owner_generation("request_admission")
         live_cfg = self._effective_config()
         if not live_cfg.enabled:
             return {
@@ -529,8 +523,8 @@ class _CuratorLifecycleMixin:
 
         uncertain_errors = (
             *_UNCERTAIN_PROMOTION_ERRORS,
-            RequestExecutionContextUnavailable,
-            RequestExecutionOutcomeUncertainError,
+
+
             BoundedCallExitUnconfirmedError,
             CuratorLeaseLostError,
         )
@@ -587,135 +581,134 @@ class _CuratorLifecycleMixin:
                     pins.append(lref)
             return tuple(dict.fromkeys(pins)), True
 
-        with gateway_short_transaction("memory_curator_maintenance"):
-            if callable(maintain_fn):
-                try:
-                    raw_report = maintain_fn(
-                        now=current,
-                        archive_days=live_cfg.lesson_archive_days,
-                        batch_count=live_cfg.retention_scan_slice_entries,
-                        batch_bytes=live_cfg.retention_scan_slice_bytes,
-                        batch_ms=live_cfg.retention_scan_slice_ms,
-                        pin_loader=_load_hot_pins,
-                    )
-                except uncertain_errors:
-                    raise
-                except deterministic_errors as exc:
-                    partial = True
-                    step_errors["lessons"] = _maintenance_error_code(exc)
-                else:
-                    lessons_maintained = True
-                    if isinstance(raw_report, dict):
-                        lesson_report = raw_report
-                        cov = raw_report.get("coverage")
-                        cov_partial = cov == "partial" or (
-                            isinstance(cov, dict)
-                            and cov.get("status") not in (None, "complete")
-                        )
-                        if (
-                            cov_partial
-                            or raw_report.get("status") == "partial"
-                            or raw_report.get("pins_complete") is False
-                            or bool(raw_report.get("incomplete"))
-                        ):
-                            partial = True
-            rebuild_fn = getattr(long_term, "rebuild_read_index", None)
-            if callable(rebuild_fn):
-                slice_entries = max(
-                    1,
-                    min(
-                        1000,
-                        int(getattr(live_cfg, "retention_scan_slice_entries", 1000) or 1000),
-                    ),
+        if callable(maintain_fn):
+            try:
+                raw_report = maintain_fn(
+                    now=current,
+                    archive_days=live_cfg.lesson_archive_days,
+                    batch_count=live_cfg.retention_scan_slice_entries,
+                    batch_bytes=live_cfg.retention_scan_slice_bytes,
+                    batch_ms=live_cfg.retention_scan_slice_ms,
+                    pin_loader=_load_hot_pins,
                 )
-                try:
-                    coverage = rebuild_fn(batch_size=slice_entries)
-                except (*uncertain_errors, *_NATIVE_MEMORY_ERRORS):
-                    raise
-                except Exception as exc:
-                    partial = True
-                    step_errors["read_index"] = _maintenance_error_code(exc)
-                    if owner_home is not None and not isinstance(exc, sqlite3.OperationalError):
-                        note_memory_read_index_blocked(owner_home, interval)
-                else:
-                    if owner_home is not None:
-                        clear_memory_read_index_blocked(owner_home)
-                    if isinstance(coverage, dict) and coverage.get("status") not in {
-                        "complete",
-                        "unmigrated",
-                    }:
+            except uncertain_errors:
+                raise
+            except deterministic_errors as exc:
+                partial = True
+                step_errors["lessons"] = _maintenance_error_code(exc)
+            else:
+                lessons_maintained = True
+                if isinstance(raw_report, dict):
+                    lesson_report = raw_report
+                    cov = raw_report.get("coverage")
+                    cov_partial = cov == "partial" or (
+                        isinstance(cov, dict)
+                        and cov.get("status") not in (None, "complete")
+                    )
+                    if (
+                        cov_partial
+                        or raw_report.get("status") == "partial"
+                        or raw_report.get("pins_complete") is False
+                        or bool(raw_report.get("incomplete"))
+                    ):
                         partial = True
-            flush_fn = getattr(long_term, "flush_access_events", None)
-            if callable(flush_fn):
-                try:
-                    flush_fn()
-                except uncertain_errors:
-                    raise
-                except deterministic_errors as exc:
+        rebuild_fn = getattr(long_term, "rebuild_read_index", None)
+        if callable(rebuild_fn):
+            slice_entries = max(
+                1,
+                min(
+                    1000,
+                    int(getattr(live_cfg, "retention_scan_slice_entries", 1000) or 1000),
+                ),
+            )
+            try:
+                coverage = rebuild_fn(batch_size=slice_entries)
+            except (*uncertain_errors, *_NATIVE_MEMORY_ERRORS):
+                raise
+            except Exception as exc:
+                partial = True
+                step_errors["read_index"] = _maintenance_error_code(exc)
+                if owner_home is not None and not isinstance(exc, sqlite3.OperationalError):
+                    note_memory_read_index_blocked(owner_home, interval)
+            else:
+                if owner_home is not None:
+                    clear_memory_read_index_blocked(owner_home)
+                if isinstance(coverage, dict) and coverage.get("status") not in {
+                    "complete",
+                    "unmigrated",
+                }:
                     partial = True
-                    step_errors["access_flush"] = _maintenance_error_code(exc)
-                else:
-                    access_flushed = True
-            if _terminal_compaction_due(self):
-                try:
-                    self.candidate_service.compact_terminal_candidates(now=current)
-                except uncertain_errors:
-                    raise
-                except deterministic_errors as exc:
-                    partial = True
-                    step_errors["candidate_compaction"] = _maintenance_error_code(exc)
-                else:
-                    self._terminal_compaction_at = time.monotonic()
-                    candidates_compacted = True
-            # Daily 经历检索投影对账：每轮最多核对一页投影行、补建几个日期分片；读不出的分片不删，失败只记本步错误。
-            maintain_daily_index = getattr(getattr(self, "daily_index", None), "maintain", None)
-            if callable(maintain_daily_index):
-                try:
-                    daily_index_report = maintain_daily_index()
-                except uncertain_errors:
-                    raise
-                except (*deterministic_errors, sqlite3.Error) as exc:
-                    partial = True
-                    step_errors["daily_index"] = _maintenance_error_code(exc)
-                else:
-                    daily_index_maintained = True
+        flush_fn = getattr(long_term, "flush_access_events", None)
+        if callable(flush_fn):
+            try:
+                flush_fn()
+            except uncertain_errors:
+                raise
+            except deterministic_errors as exc:
+                partial = True
+                step_errors["access_flush"] = _maintenance_error_code(exc)
+            else:
+                access_flushed = True
+        if _terminal_compaction_due(self):
+            try:
+                self.candidate_service.compact_terminal_candidates(now=current)
+            except uncertain_errors:
+                raise
+            except deterministic_errors as exc:
+                partial = True
+                step_errors["candidate_compaction"] = _maintenance_error_code(exc)
+            else:
+                self._terminal_compaction_at = time.monotonic()
+                candidates_compacted = True
+        # Daily 经历检索投影对账：每轮最多核对一页投影行、补建几个日期分片；读不出的分片不删，失败只记本步错误。
+        maintain_daily_index = getattr(getattr(self, "daily_index", None), "maintain", None)
+        if callable(maintain_daily_index):
+            try:
+                daily_index_report = maintain_daily_index()
+            except uncertain_errors:
+                raise
+            except (*deterministic_errors, sqlite3.Error) as exc:
+                partial = True
+                step_errors["daily_index"] = _maintenance_error_code(exc)
+            else:
+                daily_index_maintained = True
 
-            dream_home = owner_home or getattr(self.persona, "owner_home", None)
-            if dream_home is not None:
-                from ..capability.persona_repository import (
-                    PersonaRepository,
-                    PersonaRepositoryError,
+        dream_home = owner_home or getattr(self.persona, "owner_home", None)
+        if dream_home is not None:
+            from ..capability.persona_repository import (
+                PersonaRepository,
+                PersonaRepositoryError,
+            )
+            from .user_profile_dream import run_user_profile_dream_if_due
+
+            live_agent_cfg = None
+            if callable(self.config_provider):
+                try:
+                    live_agent_cfg = self.config_provider()
+                except Exception:
+                    live_agent_cfg = None
+            dream_persona = self.persona if isinstance(self.persona, PersonaRepository) else None
+            try:
+                dream_report = run_user_profile_dream_if_due(
+                    owner_home=Path(dream_home),
+                    persona_repository=dream_persona,
+                    long_term_store=long_term,
+                    conversation_store=self.conversation_store,
+                    backend=self.backend,
+                    config=live_agent_cfg if live_agent_cfg is not None else live_cfg,
+                    entry_threshold=live_cfg.user_profile_dream_entry_threshold,
+                    token_threshold=live_cfg.user_profile_dream_token_threshold,
+                    cooldown_seconds=live_cfg.interval_seconds,
+                    now=current,
                 )
-                from .user_profile_dream import run_user_profile_dream_if_due
-
-                live_agent_cfg = None
-                if callable(self.config_provider):
-                    try:
-                        live_agent_cfg = self.config_provider()
-                    except Exception:
-                        live_agent_cfg = None
-                dream_persona = self.persona if isinstance(self.persona, PersonaRepository) else None
-                try:
-                    dream_report = run_user_profile_dream_if_due(
-                        owner_home=Path(dream_home),
-                        persona_repository=dream_persona,
-                        long_term_store=long_term,
-                        conversation_store=self.conversation_store,
-                        backend=self.backend,
-                        config=live_agent_cfg if live_agent_cfg is not None else live_cfg,
-                        entry_threshold=live_cfg.user_profile_dream_entry_threshold,
-                        token_threshold=live_cfg.user_profile_dream_token_threshold,
-                        cooldown_seconds=live_cfg.interval_seconds,
-                        now=current,
-                    )
-                except uncertain_errors:
-                    raise
-                except (*deterministic_errors, PersonaRepositoryError, RuntimeError) as exc:
-                    partial = True
-                    step_errors["user_profile_dream"] = _maintenance_error_code(exc)
-                else:
-                    if dream_report.get("status") == "consolidated":
-                        dream_consolidated = True
+            except uncertain_errors:
+                raise
+            except (*deterministic_errors, PersonaRepositoryError, RuntimeError) as exc:
+                partial = True
+                step_errors["user_profile_dream"] = _maintenance_error_code(exc)
+            else:
+                if dream_report.get("status") == "consolidated":
+                    dream_consolidated = True
 
         if not partial and not step_errors:
             self._maintenance_at = time.monotonic()
@@ -831,9 +824,9 @@ class _CuratorLifecycleMixin:
 
     def run_if_due(self, *, now: datetime | None = None) -> CuratorRunResult:
 
-        from ..gateway_parts.request_entry_admission import require_request_execution
+        from ..common.managed_owner_generation import require_managed_owner_generation
 
-        require_request_execution(component=self, component_attribute="memory_curator")
+        require_managed_owner_generation("request_admission")
         live_cfg = self._effective_config()
         if not live_cfg.enabled:
             return self._result(status="disabled", reason="interval")
@@ -854,9 +847,8 @@ class _CuratorLifecycleMixin:
         # 普通失败不改归档文件，只记维护欠账并节流；健康策展继续，未知执行仍原样上抛。
         if _terminal_compaction_due(self):
             try:
-                with gateway_short_transaction("compact_terminal_candidates"):
-                    self.candidate_service.compact_terminal_candidates(now=current)
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+                self.candidate_service.compact_terminal_candidates(now=current)
+            except BoundedCallExitUnconfirmedError:
                 raise
             except Exception as exc:
                 from .promotion import _UNCERTAIN_PROMOTION_ERRORS
@@ -881,8 +873,8 @@ class _CuratorLifecycleMixin:
                 exc,
                 (
                     *_UNCERTAIN_PROMOTION_ERRORS,
-                    RequestExecutionContextUnavailable,
-                    RequestExecutionOutcomeUncertainError,
+
+
                     BoundedCallExitUnconfirmedError,
                     CuratorLeaseLostError,
                 ),
@@ -1005,7 +997,7 @@ class _CuratorLifecycleMixin:
                 from .curator_promotion_receipts import promotion_counts
                 return CuratorRunResult(run_id=context.run_id, status="succeeded", reason="interval",
                     provider="", model="", warnings=tuple(dict.fromkeys((*read_warnings, *warnings))), promotion_results=receipts, **promotion_counts(receipts))
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+            except BoundedCallExitUnconfirmedError:
                 raise
             except Exception as exc:
                 return self._commit_failure(context, exc)
@@ -1049,7 +1041,7 @@ class _CuratorLifecycleMixin:
         context: _RunContext,
         exc: BaseException,
     ) -> CuratorRunResult:
-        if isinstance(exc, (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError)):
+        if isinstance(exc, BoundedCallExitUnconfirmedError):
             raise exc
         committed_cursor = context.route.get("committed_cursor")
         if committed_cursor is not None:
@@ -1058,72 +1050,71 @@ class _CuratorLifecycleMixin:
                 per_thread_cursors=dict(committed_cursor["per_thread_cursors"]),
                 last_processed_audit_event_id=committed_cursor["last_audit_event_id"],
             ))
-        with gateway_short_transaction("_commit_failure"):
-            failure_code = _failure_code(exc)
-            finished_at = utc_now_iso()
-            state_code, breaker_warnings = _replay_breaker(self.run_log, context, failure_code)
-            provider = str(context.route.get("provider", self.provider_name))
-            model = str(context.route.get("model", self.model_name))
-            try:
-                self.run_log.append(
-                    _failed_run_record(
-                        context,
-                        provider=provider,
-                        model=model,
-                        finished_at=finished_at,
-                        failure_code=failure_code,
-                        failure_diagnostic=_failure_diagnostic(exc),
-                        # 缩批/重试的形状来自本线程最后一次 extract_with_retries;失败时它是唯一能
-                        # 说明"空批失败还是大批量超时"的证据,所以必须在失败审计里落盘。
-                        # 路由警告（默认模型来源、档案退回原因）也进失败记录，总数给失败诊断留一个位置。
-                        attempt_warnings=(*breaker_warnings, *context.route.get("warnings", ()), *context.route.get("failure_warnings", ()),
-                                          *_attempt_shape_warnings(last_model_attempts()))[: RUN_WARNINGS_MAX_COUNT - 1],
-                    ),
-                    **({"relevant_thread_ids": tuple(context.route["batch_thread_ids"])}
-                       if context.route.get("batch_thread_ids") else {}),
-                )
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                raise
-            except Exception:
-                failure_code = state_code = "CURATOR_RUN_AUDIT_FAILED"
-            try:
-                live_cfg = _context_config(self, context)
-                range_work = context.route.get("date_range")
-                previous = context.route.get("date_replay")
-                detach = (range_work is not None and previous is None and committed_cursor is None
-                          and state_code == CURATOR_REPLAY_BREAKER_OPEN
-                          and len(context.state_before.pending_local_dates) < live_cfg.batch_message_limit)
-                work = range_work if detach else previous or context.route.get("finalize_work")
-                date_fields = {}
-                if work is not None and committed_cursor is None:
-                    count = int(work["failure_count"]) + 1
-                    retry_seconds = curator_failure_retry_seconds(
-                        state_code, max(30, min(300, live_cfg.interval_seconds)), consecutive_failures=count,
-                    )
-                    retry_at = (_parse_time(finished_at) + timedelta(seconds=retry_seconds)).isoformat()
-                    date_fields = {"date_work": {**work, "failure_type": state_code, "failed_at": finished_at,
-                                                  "failure_count": count, "retry_at": retry_at},
-                                   "previous_date_work": None if detach else work, "detach_range": detach}
-                self.state_store.commit_failure(
-                    lease_id=context.lease_id, failure_code=state_code, now=finished_at, **date_fields,
-                )
-                from ..settings.curator_profile import record_auxiliary_profile_failure
-                profile_to_cool = str(context.route.get("group_key") or getattr(live_cfg, "model_profile", "") or "").strip()
-                if profile_to_cool:
-                    record_auxiliary_profile_failure(profile_to_cool, failure_code)
-            except CuratorStateCorruptError as exc:
-                # 失败落账阶段发现 state 损坏: 同样隔离留证, 不推进任何事实。
-                return self._corrupt_failure(context.reason, exc)
-            except CuratorLeaseLostError:
-                pass
-            return CuratorRunResult(
-                run_id=context.run_id,
-                status="failed",
-                reason=context.reason,
-                provider=provider,
-                model=model,
-                failure_code=failure_code,
+        failure_code = _failure_code(exc)
+        finished_at = utc_now_iso()
+        state_code, breaker_warnings = _replay_breaker(self.run_log, context, failure_code)
+        provider = str(context.route.get("provider", self.provider_name))
+        model = str(context.route.get("model", self.model_name))
+        try:
+            self.run_log.append(
+                _failed_run_record(
+                    context,
+                    provider=provider,
+                    model=model,
+                    finished_at=finished_at,
+                    failure_code=failure_code,
+                    failure_diagnostic=_failure_diagnostic(exc),
+                    # 缩批/重试的形状来自本线程最后一次 extract_with_retries;失败时它是唯一能
+                    # 说明"空批失败还是大批量超时"的证据,所以必须在失败审计里落盘。
+                    # 路由警告（默认模型来源、档案退回原因）也进失败记录，总数给失败诊断留一个位置。
+                    attempt_warnings=(*breaker_warnings, *context.route.get("warnings", ()), *context.route.get("failure_warnings", ()),
+                                      *_attempt_shape_warnings(last_model_attempts()))[: RUN_WARNINGS_MAX_COUNT - 1],
+                ),
+                **({"relevant_thread_ids": tuple(context.route["batch_thread_ids"])}
+                   if context.route.get("batch_thread_ids") else {}),
             )
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception:
+            failure_code = state_code = "CURATOR_RUN_AUDIT_FAILED"
+        try:
+            live_cfg = _context_config(self, context)
+            range_work = context.route.get("date_range")
+            previous = context.route.get("date_replay")
+            detach = (range_work is not None and previous is None and committed_cursor is None
+                      and state_code == CURATOR_REPLAY_BREAKER_OPEN
+                      and len(context.state_before.pending_local_dates) < live_cfg.batch_message_limit)
+            work = range_work if detach else previous or context.route.get("finalize_work")
+            date_fields = {}
+            if work is not None and committed_cursor is None:
+                count = int(work["failure_count"]) + 1
+                retry_seconds = curator_failure_retry_seconds(
+                    state_code, max(30, min(300, live_cfg.interval_seconds)), consecutive_failures=count,
+                )
+                retry_at = (_parse_time(finished_at) + timedelta(seconds=retry_seconds)).isoformat()
+                date_fields = {"date_work": {**work, "failure_type": state_code, "failed_at": finished_at,
+                                              "failure_count": count, "retry_at": retry_at},
+                               "previous_date_work": None if detach else work, "detach_range": detach}
+            self.state_store.commit_failure(
+                lease_id=context.lease_id, failure_code=state_code, now=finished_at, **date_fields,
+            )
+            from ..settings.curator_profile import record_auxiliary_profile_failure
+            profile_to_cool = str(context.route.get("group_key") or getattr(live_cfg, "model_profile", "") or "").strip()
+            if profile_to_cool:
+                record_auxiliary_profile_failure(profile_to_cool, failure_code)
+        except CuratorStateCorruptError as exc:
+            # 失败落账阶段发现 state 损坏: 同样隔离留证, 不推进任何事实。
+            return self._corrupt_failure(context.reason, exc)
+        except CuratorLeaseLostError:
+            pass
+        return CuratorRunResult(
+            run_id=context.run_id,
+            status="failed",
+            reason=context.reason,
+            provider=provider,
+            model=model,
+            failure_code=failure_code,
+        )
 
     # LLM: 损坏 state 的失败路径与普通失败分离: 独立错误码 CURATOR_STATE_CORRUPT(不伪装
     # CURATOR_SCHEMA_INVALID), 原子 quarantine 原文件留不可变副本, run_log 落幂等审计。
@@ -1133,81 +1124,80 @@ class _CuratorLifecycleMixin:
     # LLM: 仅文件短操作持原T/P3/P5再业务锁；未结typed原样越过best-effort，不写失败账或补默认模型，main F4确认/分组/原pending保持。
     # 函数用途: 在当前原执行权可核实的短窗口内更新既有策展文件，不把未知当普通失败。
     def _corrupt_failure(self, reason: str, exc: CuratorStateCorruptError) -> CuratorRunResult:
-        with gateway_short_transaction("_corrupt_failure"):
-            failure_code = "CURATOR_STATE_CORRUPT"
-            finished_at = utc_now_iso()
-            # 隔离失败退避: 同 error_class 在冷却窗口内复用上次失败审计(不新增行),
-            # 期满才再试——防 quarantine 长期失败时 run_log 无限刷屏。
-            if not self.state_store.quarantine_backoff_eligible(exc.error_class, now=finished_at):
-                return self._quarantine_backoff_reuse(reason, exc, finished_at)
-            quarantine: dict[str, object] | None = None
+        failure_code = "CURATOR_STATE_CORRUPT"
+        finished_at = utc_now_iso()
+        # 隔离失败退避: 同 error_class 在冷却窗口内复用上次失败审计(不新增行),
+        # 期满才再试——防 quarantine 长期失败时 run_log 无限刷屏。
+        if not self.state_store.quarantine_backoff_eligible(exc.error_class, now=finished_at):
+            return self._quarantine_backoff_reuse(reason, exc, finished_at)
+        quarantine: dict[str, object] | None = None
+        try:
+            quarantine = self.state_store.quarantine_corrupt(
+                error_class=exc.error_class,
+                now=finished_at,
+            )
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception:
+            failure_code = "CURATOR_STATE_QUARANTINE_FAILED"
+        if failure_code == "CURATOR_STATE_QUARANTINE_FAILED":
+            # 隔离写失败: 每次尝试都是独立失败事件。哨兵可能已由本次尝试半写成功,
+            # 不能用哨兵时间/派生 run_id(会与后续成功隔离的幂等记录碰撞); 用当前时刻
+            # + 一次性 run_id, 失败可观测且每次可见, 不伪造幂等。
+            run_id = "memory-curator-corrupt-" + uuid.uuid4().hex
+            record_time = finished_at
+            quarantine = {}
             try:
-                quarantine = self.state_store.quarantine_corrupt(
-                    error_class=exc.error_class,
-                    now=finished_at,
+                # 记录退避事实(含本次一次性 run_id): 冷却窗口内复用本审计, 不新增行。
+                self.state_store.record_quarantine_backoff(
+                    exc.error_class, now=finished_at, run_id=run_id
                 )
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+            except BoundedCallExitUnconfirmedError:
                 raise
-            except Exception:
-                failure_code = "CURATOR_STATE_QUARANTINE_FAILED"
-            if failure_code == "CURATOR_STATE_QUARANTINE_FAILED":
-                # 隔离写失败: 每次尝试都是独立失败事件。哨兵可能已由本次尝试半写成功,
-                # 不能用哨兵时间/派生 run_id(会与后续成功隔离的幂等记录碰撞); 用当前时刻
-                # + 一次性 run_id, 失败可观测且每次可见, 不伪造幂等。
-                run_id = "memory-curator-corrupt-" + uuid.uuid4().hex
-                record_time = finished_at
-                quarantine = {}
+            except Exception:  # noqa: BLE001 退避留痕失败不掩盖隔离失败本身
+                pass
+        else:
+            if quarantine is None:
                 try:
-                    # 记录退避事实(含本次一次性 run_id): 冷却窗口内复用本审计, 不新增行。
-                    self.state_store.record_quarantine_backoff(
-                        exc.error_class, now=finished_at, run_id=run_id
-                    )
-                except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+                    quarantine = self.state_store.corrupt_evidence() or {}
+                except BoundedCallExitUnconfirmedError:
                     raise
-                except Exception:  # noqa: BLE001 退避留痕失败不掩盖隔离失败本身
-                    pass
-            else:
-                if quarantine is None:
-                    try:
-                        quarantine = self.state_store.corrupt_evidence() or {}
-                    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                        raise
-                    except Exception:
-                        quarantine = {}
-                run_id = _corrupt_run_id(quarantine)
-                # 审计时间戳用隔离时间(首次)或哨兵时间(重复 run): record_id 稳定, 幂等合并不刷屏。
-                record_time = str(quarantine.get("quarantined_at") or finished_at)
-            warnings = [
-                f"state_quarantined:{path}"
-                for path in [str(quarantine.get("quarantine_path") or "")]
-                if path
-            ]
-            record = CuratorRunRecord(
-                run_id=run_id,
-                lease_id="",
-                status="failed",
-                reason=reason,
-                provider=self.provider_name,
-                model=self.model_name,
-                started_at=record_time,
-                finished_at=record_time,
-                failure_code=failure_code,
-                warnings=tuple(warnings),
-            )
-            try:
-                self.run_log.append(record)
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                raise
-            except Exception:
-                failure_code = "CURATOR_RUN_AUDIT_FAILED"
-            return CuratorRunResult(
-                run_id=run_id,
-                status="failed",
-                reason=reason,
-                provider=self.provider_name,
-                model=self.model_name,
-                failure_code=failure_code,
-            )
+                except Exception:
+                    quarantine = {}
+            run_id = _corrupt_run_id(quarantine)
+            # 审计时间戳用隔离时间(首次)或哨兵时间(重复 run): record_id 稳定, 幂等合并不刷屏。
+            record_time = str(quarantine.get("quarantined_at") or finished_at)
+        warnings = [
+            f"state_quarantined:{path}"
+            for path in [str(quarantine.get("quarantine_path") or "")]
+            if path
+        ]
+        record = CuratorRunRecord(
+            run_id=run_id,
+            lease_id="",
+            status="failed",
+            reason=reason,
+            provider=self.provider_name,
+            model=self.model_name,
+            started_at=record_time,
+            finished_at=record_time,
+            failure_code=failure_code,
+            warnings=tuple(warnings),
+        )
+        try:
+            self.run_log.append(record)
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception:
+            failure_code = "CURATOR_RUN_AUDIT_FAILED"
+        return CuratorRunResult(
+            run_id=run_id,
+            status="failed",
+            reason=reason,
+            provider=self.provider_name,
+            model=self.model_name,
+            failure_code=failure_code,
+        )
 
     # LLM: 退避窗口内不重复尝试隔离, 复用上一次失败审计: 同 run_id/时间 → append
     # 幂等合并不新增行(record_id 稳定), 失败仍可观测(上次审计在), 不伪造自愈。
@@ -1220,24 +1210,23 @@ class _CuratorLifecycleMixin:
         exc: CuratorStateCorruptError,
         finished_at: str,
     ) -> CuratorRunResult:
-        with gateway_short_transaction("_quarantine_backoff_reuse"):
-            marker = self.state_store.quarantine_backoff_evidence()
-            record = _quarantine_failure_record(marker, reason, self.provider_name, self.model_name, finished_at)
-            failure_code = "CURATOR_STATE_QUARANTINE_FAILED"
-            try:
-                self.run_log.append(record)  # 幂等: 同 record_id 合并不新增行
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                raise
-            except Exception:
-                failure_code = "CURATOR_RUN_AUDIT_FAILED"
-            return CuratorRunResult(
-                run_id=record.run_id,
-                status="failed",
-                reason=reason,
-                provider=self.provider_name,
-                model=self.model_name,
-                failure_code=failure_code,
-            )
+        marker = self.state_store.quarantine_backoff_evidence()
+        record = _quarantine_failure_record(marker, reason, self.provider_name, self.model_name, finished_at)
+        failure_code = "CURATOR_STATE_QUARANTINE_FAILED"
+        try:
+            self.run_log.append(record)  # 幂等: 同 record_id 合并不新增行
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception:
+            failure_code = "CURATOR_RUN_AUDIT_FAILED"
+        return CuratorRunResult(
+            run_id=record.run_id,
+            status="failed",
+            reason=reason,
+            provider=self.provider_name,
+            model=self.model_name,
+            failure_code=failure_code,
+        )
 
     # LLM: 领取租约前的恢复错误不能安全改写状态或虚构运行 ID；持久待办请求保留给运维修复与重试。
     # 函数用途: 返回未取得 lease 时的稳定失败结果。
@@ -1352,7 +1341,7 @@ class _CuratorExecutionMixin:
             preflight_warnings = (*preflight_warnings, *decision_warnings)
         try:
             attempt, validated = self._extract_for_route(context, batch)
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:
             # 熔断重放已缩到下限仍解析失败：只隔离这一条队首输入并提交跳过游标，其余输入与日终收尾继续。
@@ -1399,21 +1388,20 @@ class _CuratorExecutionMixin:
     # LLM: 仅文件短操作持原T/P3/P5再业务锁；未结typed原样越过best-effort，不写失败账或补默认模型，main F4确认/分组/原pending保持。
     # 函数用途: 在当前原执行权可核实的短窗口内更新既有策展文件，不把未知当普通失败。
     def _preflight_migration(self) -> tuple[str, ...]:
-        with gateway_short_transaction("_preflight_migration"):
-            if self.migration_service is None:
-                return ()
-            try:
-                report = self.migration_service.apply()
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                raise
-            except Exception as exc:
-                return (f"memory_migration_failed:{_failure_code(exc)}",)
-            if report.applied:
-                return (
-                    f"memory_migration_applied:candidates={report.migrated_candidates},"
-                    f"daily={report.migrated_daily_events}",
-                )
+        if self.migration_service is None:
             return ()
+        try:
+            report = self.migration_service.apply()
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception as exc:
+            return (f"memory_migration_failed:{_failure_code(exc)}",)
+        if report.applied:
+            return (
+                f"memory_migration_applied:candidates={report.migrated_candidates},"
+                f"daily={report.migrated_daily_events}",
+            )
+        return ()
 
     # LLM: Formal memory 走固定子预算;due 检查省略它,实际 run 包含它而不动游标契约。
     #   名单随消息来源包传入：名单会话读取前跳过（游标不动），None 表示不可读的 fail-closed。
@@ -1512,7 +1500,7 @@ class _CuratorExecutionMixin:
             formal = source.read(
                 max_items=32, max_chars=_formal_char_budget(live_cfg), query=query, pinned_ids=pinned_ids, **scoped,
             )
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:
             return FormalMemoryWindow(errors=({"code": _failure_code(exc), "detail": str(exc)[:200]},))
@@ -1595,7 +1583,7 @@ class _CuratorExecutionMixin:
                     rejected_target_bindings=prepared.rejected_target_bindings,
                 )
             )
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except CuratorCommitRecoveryError:
             raise
@@ -1619,7 +1607,7 @@ class _CuratorExecutionMixin:
             return ()
         try:
             report = index.index(events)
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:
             _LOGGER.warning("DAILY_EVENT_INDEX_SKIPPED type=%s", type(exc).__name__)
@@ -1789,20 +1777,19 @@ class _CuratorExclusionMixin:
     # LLM: 仅文件短操作持原T/P3/P5再业务锁；未结typed原样越过best-effort，不写失败账或补默认模型，main F4确认/分组/原pending保持。
     # 函数用途: 在当前原执行权可核实的短窗口内更新既有策展文件，不把未知当普通失败。
     def _sync_learning_exclusions(self, excluded_ids: frozenset[str]) -> tuple[str, ...]:
-        with gateway_short_transaction("_sync_learning_exclusions"):
-            try:
-                report = sync_learning_exclusion_marks(
-                    conversation_store=self.conversation_store,
-                    candidate_service=self.candidate_service,
-                    excluded_conversation_ids=excluded_ids,
-                )
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                raise
-            except Exception:
-                return ("learning_exclusion_sync_failed",)
-            marked = int(report.get("marked") or 0)
-            diagnostics = tuple(item["code"] for item in report.get("errors", ()))
-            return (*((f"learning_exclusion_marked:{marked}",) if marked else ()), *diagnostics)
+        try:
+            report = sync_learning_exclusion_marks(
+                conversation_store=self.conversation_store,
+                candidate_service=self.candidate_service,
+                excluded_conversation_ids=excluded_ids,
+            )
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except Exception:
+            return ("learning_exclusion_sync_failed",)
+        marked = int(report.get("marked") or 0)
+        diagnostics = tuple(item["code"] for item in report.get("errors", ()))
+        return (*((f"learning_exclusion_marked:{marked}",) if marked else ()), *diagnostics)
 
 
 # LLM: 仅用 MemoryCandidate 正式字段做结构性否决；临时范围只认 scope/valid_until，HOT与精确目标门与Promotion一致。
@@ -1946,7 +1933,7 @@ class _CuratorPromotionMixin:
                     self._candidate_scan_cursor = cursor
                 eligible = eligible[:limit]
             return [str(getattr(row, "candidate_id", "") or "") for row in eligible]
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError, CuratorLeaseLostError):
+        except (BoundedCallExitUnconfirmedError, CuratorLeaseLostError):
             raise
         except Exception as exc:
             from .promotion import _UNCERTAIN_PROMOTION_ERRORS
@@ -1998,7 +1985,7 @@ class _CuratorPromotionMixin:
         # 当前生效的自动晋升策略随这一段调用显式传给晋升服务（conservative_v2 才允许同主题自动替换）。
         with promotion_batch(long_term=getattr(self.formal_memory_source, "long_term", None),
                              candidates=self.candidate_service,
-                             coordinator_io=bool(getattr(self.candidate_service, "coordinator_io", False))), \
+                             ), \
                 automatic_promotion_policy(live_cfg.auto_promotion_policy):
             if batch_callback is not None:
                 promoted = self._promote_eligible_batches(candidate_ids, batch_callback, warnings, receipts)
@@ -2010,7 +1997,7 @@ class _CuratorPromotionMixin:
                         continue
                     try:
                         result = self.promotion_callback(candidate_id)
-                    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+                    except BoundedCallExitUnconfirmedError:
                         raise
                     except Exception:
                         warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
@@ -2029,7 +2016,7 @@ class _CuratorPromotionMixin:
                 continue
             try:
                 chunk.append(self.candidate_service.get(candidate_id))
-            except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+            except BoundedCallExitUnconfirmedError:
                 raise
             except Exception:
                 warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
@@ -2048,7 +2035,7 @@ class _CuratorPromotionMixin:
             results = tuple(batch_callback(chunk))
             if len(results) != len(chunk):
                 raise ValueError("promotion batch result count mismatch")
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except Exception:
             warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
@@ -2109,7 +2096,6 @@ class _CuratorRunMixin:
     #   成功且还有组没处理才接着跑下一组，最多 CURATOR_MODEL_GROUP_MAX_COUNT 组；任何一组没成功就停在那组，
     #   已提交的组不会重复落账，那组游标不动、按原规则安全重放。没有路由时只跑一次，与改动前一致。
     # 函数用途: 显式或自动执行 Curator（可能连续处理几组会话）并返回汇总后的无正文运行摘要。
-    # LLM: 正MP只消费当前实际Agent/原claim准入，Count0纯内存早返；仅空短核而不持T等待模型，原分组/F4候选与用户确认合同不变。
     # 函数用途: 在原请求仍开放时开始策展，保留既有到期调度、按组提取和用户正式确认。
     def run(
         self,
@@ -2122,9 +2108,9 @@ class _CuratorRunMixin:
         date_replay=None,
     ) -> CuratorRunResult:
 
-        from ..gateway_parts.request_entry_admission import require_request_execution
+        from ..common.managed_owner_generation import require_managed_owner_generation
 
-        require_request_execution(component=self, component_attribute="memory_curator")
+        require_managed_owner_generation("request_admission")
         results: list[CuratorRunResult] = []
         remaining = 1
         while remaining and len(results) < CURATOR_MODEL_GROUP_MAX_COUNT:
@@ -2166,7 +2152,7 @@ class _CuratorRunMixin:
                 finalize_hour=live_cfg.daily_finalize_hour if scheduled and reason == "daily_finalize" else None,
                 finalize_window=live_cfg.interval_seconds,
             ))
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except CuratorStateCorruptError as exc:
             # 崩溃恢复阶段也读 state: 损坏同样隔离留证, 不进无落账的 unleased 路径。
@@ -2223,7 +2209,7 @@ class _CuratorRunMixin:
                 result = self._execute(context, **options)
             release_curator_lease(self.state_store, context.lease_id)
             return result, int(context.route.get("remaining", 0) or 0)
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except CuratorCommitRecoveryError as exc:
             # 回滚未知时保留事务标识；常规失败写入会清租约且改写前镜像。
@@ -2261,7 +2247,7 @@ class _CuratorRunMixin:
             return transient
         try:
             return self._extract_with(route.get("backend", self.backend), context, batch)
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:
             code = _failure_code(exc)
@@ -2437,7 +2423,7 @@ class MemoryCuratorService(
         # 2. 权威审计链: 成功记录按时间升序, 恢复点 = 最后一条 cursor_after
         try:
             succeeded = [r for r in self.run_log.list() if r.status == "succeeded"]
-        except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+        except BoundedCallExitUnconfirmedError:
             raise
         except (RuntimeError, ValueError, OSError):
             return {"status": "refused", "reason": "cursor_audit_chain_invalid", "evidence": _recover_evidence_summary(evidence)}

@@ -2,7 +2,6 @@
 # Goal 状态页只读共享 goal_clock，不持有独立计时或用量状态。
 # 整任务停止在任务锁内关闭主执行权和冻结资源；实际回收在锁外，不追随恢复轮。
 # 插话的宿主owner在原控制解析点冻结进guidance，恢复不依据新绑定或sender重新选择归属。
-# LLM: 正count普通input同key追加与原queue共持input T至末append；Count0/无ordinary ID不增加input读取，queued不能迟到active追加。
 # 模块用途: 按认证身份分派会话、目录、分叉、用户管理及资产投递控制，保持任务、历史、权限和中断边界。
 from __future__ import annotations
 
@@ -245,47 +244,6 @@ def _active_turn_request_id(active: _GatewayRequestRecord | None) -> str:
     return _record_id(active)
 
 
-# LLM: 原进程角色收窄所有带message_id的steer同key写者，预算只读conversation唯一叶；Count0/缺message_id不读input或增加IO，不签执行权。
-# 函数用途: 为正count同消息控制捕获唯一IO期限，无消息ID保持原路径。
-def _ordinary_input_control_deadline(paths, scope):
-    if not _steer_channel_message_id(scope):
-        return None
-    from .multiprocess_coordinator import coordinator_role_present
-    from .multiprocess_mode import current_worker_partition
-    if current_worker_partition() is None and not coordinator_role_present(paths.root, context=paths):
-        return None
-    from ..conversation.input_resource_retry import input_resource_deadline
-    return input_resource_deadline()
-
-
-# LLM: 仅比当前普通消息完整prepared/原摘要与typed owner/peer/key/goal；失败不重选target、不补写canonical，也不以None视为缺席许可。
-# 函数用途: 确认迟到control对应的正是原input receipt中的同一条消息。
-def _ordinary_input_matches(receipt, scope, payload):
-    from . import input_delivery_service as inputs
-    from .input_guidance_payload import input_scope
-    inputs._validate_prepared_request(receipt)
-    original = input_scope(receipt)
-    return (receipt.request_id == scope.metadata.get('gateway_input_request_id')
-            and receipt.client_message_id == _steer_channel_message_id(scope)
-            and receipt.client_input_digest == scope.metadata.get('client_input_digest')
-            and receipt.guidance_dedupe_key == active_turn_guidance_dedupe_key(scope)
-            and original.resolved_owner == scope.resolved_owner
-            and (original.user_id, original.channel, original.conversation_id)
-                == (scope.user_id, scope.channel, scope.conversation_id)
-            and str(receipt.prepared_request.get('goal') or '').strip() == payload['message'].strip())
-
-
-# LLM: 结果只报告原去向与未追加事实，accepted仅原queued；busy/不明不伪造guidance或执行成功，不改任何账。
-# 函数用途: 让两个原caller直接返回queued/未确认，避免把结果当GuidanceEntry继续处理。
-def _ordinary_input_control_result(scope, turn_id, *, queued=False, error_code='', input_request_id=''):
-    return ConversationControlResult('steer', queued,
-        '该消息已完整排入下一轮，未追加到当前回合。' if queued else '本次补充去向尚未确认，未重新追加；请沿同一消息ID对账。',
-        request_id=turn_id, delivery_status='accepted' if queued else 'unknown',
-        guidance_dedupe_key=active_turn_guidance_dedupe_key(scope), error_code=error_code,
-        details={'input_request_id': input_request_id or str(scope.metadata.get('gateway_input_request_id') or ''),
-                 'input_state': 'queued' if queued else 'unconfirmed', 'active_appended': False})
-
-
 # LLM: 未提交控制只预留版本；Stop仅供同T内取消JSON成功后的原写者发布；sequencer只try-lock，不持T等待Actor worker。
 # 函数用途: 分开可被拒绝的停止意图与已持久化的停止事实。
 def _control_command_decision(paths, scope, kind, turn_id, *, agent=None):
@@ -307,59 +265,6 @@ def _control_command_decision(paths, scope, kind, turn_id, *, agent=None):
 
 def _control_decision_current(token):
     return token is None or token[0].check_still_current(token[1], token[2].expected_seq)
-
-
-def _append_ordinary_input_guidance(store, paths, scope, payload, turn_id, deadline):
-    from ..common.json_io import check_io_deadline
-    from ..runtime_errors import DataCorruptionError
-    from . import input_delivery_service as inputs
-    from .http_handlers import http_input_identity
-    from .io import try_gateway_turn_transition
-
-    request_id, _identity = http_input_identity(user_id=scope.user_id, channel=scope.channel,
-        conversation_id=scope.conversation_id, message_id=_steer_channel_message_id(scope))
-    ordinary_id = str(scope.metadata.get('gateway_input_request_id') or '')
-    if not request_id or ordinary_id and ordinary_id != request_id:
-        return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_IDENTITY_CONFLICT', input_request_id=request_id)
-    decision = _control_command_decision(paths, scope, "steer", turn_id)
-    try:
-        check_io_deadline(deadline)
-        with try_gateway_turn_transition(paths, request_id) as acquired:
-            if not acquired:
-                return _ordinary_input_control_result(scope, turn_id, error_code='BlockingIOError', input_request_id=request_id)
-            if not _control_decision_current(decision):
-                return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_IDENTITY_UNCONFIRMED', input_request_id=request_id)
-            check_io_deadline(deadline)
-            report = read_json_file_report(inputs.gateway_input_receipt_path(paths, request_id),
-                context='gateway.control.input_disposition.read', blocking=False, deadline=deadline)
-            inputs._raise_for_input_read_report(report, 'ordinary input disposition is unreadable')
-            if not report.payload and not inputs.gateway_input_receipt_path(paths, request_id).exists():
-                # 已消费旧回执可能只剩封存件（SCALE-FU-01）：同T内按原回落读口取回，不能把缺席当无receipt写guidance。
-                report = inputs._read_input_receipt_report(paths, inputs.gateway_input_receipt_path(paths, request_id),
-                                                           blocking=False)
-                inputs._raise_for_input_read_report(report, 'ordinary input disposition is unreadable')
-                check_io_deadline(deadline)
-            if not report.payload:
-                if inputs.gateway_input_receipt_path(paths, request_id).exists() or ordinary_id:
-                    return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_IDENTITY_UNCONFIRMED', input_request_id=request_id)
-                # LLM: 无ordinary receipt的原显式steer仍只写原guidance；同input T覆盖末提交，不创建receipt/owner或借缺席签执行权。
-                # 函数用途: 阻止同key显式writer绕过普通queue的互斥门。
-                return store.guidance.append_once(payload, dedupe_key=active_turn_guidance_dedupe_key(scope),
-                                                   blocking=False, deadline=deadline)
-            receipt = inputs.GatewayInputReceipt.from_dict(report.payload)
-            if not _ordinary_input_matches(receipt, scope, payload):
-                return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_IDENTITY_CONFLICT', input_request_id=request_id)
-            check_io_deadline(deadline)
-            if receipt.state == 'queued':
-                return _ordinary_input_control_result(scope, turn_id, queued=True, input_request_id=request_id)
-            if receipt.state != 'pending' or receipt.target_turn_id or receipt.transport is not None:
-                return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_DISPOSITION_UNCONFIRMED', input_request_id=request_id)
-            return store.guidance.append_once(payload, dedupe_key=receipt.guidance_dedupe_key,
-                                               blocking=False, deadline=deadline)
-    except (BlockingIOError, TimeoutError) as error:
-        return _ordinary_input_control_result(scope, turn_id, error_code=type(error).__name__, input_request_id=request_id)
-    except (DataCorruptionError, ValueError):
-        return _ordinary_input_control_result(scope, turn_id, error_code='INPUT_IDENTITY_UNCONFIRMED', input_request_id=request_id)
 
 
 # LLM: 插话持久操作经 guidance 领域组件； Receipt lookup resolves the same owner/thread store as control routing and validates all
@@ -758,7 +663,6 @@ def execute_client_turn_stop(handler_context: object, body: dict) -> Conversatio
         gateway_control_operation_status_payload,
     )
     from .http_handlers import _gateway_control_scope, _http_conversation_id, _request_channel
-    from .model_metadata_transaction import coordinator_model_server
 
     handler, server = handler_context
     if not isinstance(body, dict):
@@ -788,21 +692,11 @@ def execute_client_turn_stop(handler_context: object, body: dict) -> Conversatio
                      "target_thread_id": target.strip(), "expected_turn_id": turn.strip(),
                      **({"expected_execution": execution} if execution is not None else {})},
     }
-    receipt = None
-    if coordinator_model_server(server):
-        from .coordinator_control_transport import execute_coordinator_control
-
-        receipt = execute_coordinator_control(handler, server, normalized)
-    if receipt is None:
-        if server.agent is None:
-            from .multiprocess_global_write import GlobalWriteError
-
-            raise GlobalWriteError("control_business_not_ready", "control_transport")
-        user_id, channel = _request_channel(handler)
-        scope = _gateway_control_scope(handler, normalized, user_id=user_id, channel=channel, turn_stop=True)
-        receipt = execute_gateway_control_operation(
-            server.agent, server.paths, ConversationControlCommand("stop"), scope, command_text="/stop",
-        )
+    user_id, channel = _request_channel(handler)
+    scope = _gateway_control_scope(handler, normalized, user_id=user_id, channel=channel, turn_stop=True)
+    receipt = execute_gateway_control_operation(
+        server.agent, server.paths, ConversationControlCommand("stop"), scope, command_text="/stop",
+    )
     payload = gateway_control_operation_status_payload(receipt)
     return ConversationControlResult(
         "stop", payload["ok"], payload["message"], request_id=payload.get("request_id", ""),
@@ -2592,7 +2486,6 @@ def _steer_active_request(
     request_id = _record_id(active)
     target_type = "task" if active.target_kind == "task" else "request"
     turn_id = _active_turn_request_id(active)
-    deadline = _ordinary_input_control_deadline(paths, scope)
     decision = _control_command_decision(paths, scope, "steer", turn_id, agent=base_agent)
     try:
         with gateway_turn_transition(paths, turn_id):
@@ -2666,7 +2559,7 @@ def _steer_active_request(
                             command,
                             scope,
                             thread_id,
-                            turn_id, input_commit=(paths, deadline) if deadline is not None else None,
+                            turn_id,
                             source_request=fresh_payload, prepared_request=prepared_request,
                         )
                         if isinstance(entry, ConversationControlResult):
@@ -2680,7 +2573,6 @@ def _steer_active_request(
                             return _execution_changed_result("steer", turn_id)
                         entry = _append_control_guidance(
                             store, target_type, request_id, command, scope, thread_id, turn_id,
-                            input_commit=(paths, deadline) if deadline is not None else None,
                             source_request=fresh_payload, prepared_request=prepared_request,
                         )
                         if isinstance(entry, ConversationControlResult):
@@ -2767,7 +2659,6 @@ def _load_open_exact_turn(
     return payload
 
 
-# LLM: 共用纯payload builder保持原scope规范owner/actor/完整正文；普通input显式带同deadline与paths走原T互斥，其他调用保持原append语义。
 # 函数用途: 把补充正文、准确目标及原宿主归属写入同一guidance，供后续收口恢复使用。
 def _append_control_guidance(
     store: object,
@@ -2778,7 +2669,6 @@ def _append_control_guidance(
     thread_id: str,
     turn_id: str,
     *,
-    input_commit: tuple[GatewayPaths, float] | None = None,
     source_request: dict | None = None,
     prepared_request: dict | None = None,
 ):
@@ -2808,9 +2698,6 @@ def _append_control_guidance(
                 "execution_attempt_id": attempt_id,
                 "lease_epoch": lease_epoch,
             }
-    if input_commit is not None:
-        paths, deadline = input_commit
-        return _append_ordinary_input_guidance(store, paths, scope, payload, turn_id, deadline)
     if channel_message_id:
         return store.guidance.append_once(
             payload,
@@ -3945,6 +3832,27 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
     return result, coverage
 
 
+def authenticated_control_store(config, home_root, owner):
+    """按已认证的 owner 打开规范会话库，外部 owner 不继承宿主的私有目录覆盖。"""
+    from dataclasses import replace
+
+    from ..user_space.home_layout import home_paths
+    from ..user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
+    from .owner_conversation_store import owner_conversation_store_from_config
+
+    base = home_paths(home_root)
+    home = home_paths_with_owner(base, resolve_owner_home(home_root, owner))
+    if owner != owner_identity_from_config(config):
+        fields = resolve_runtime_paths_for_agent(config, base.owner_home_dir, base).paths
+        config = replace(config, **{key: "" for key in fields if hasattr(config, key)})
+    return owner_conversation_store_from_config(config, home, initialize=False)
+
+
 def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids):
     import math
 
@@ -3953,7 +3861,6 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     from ..user_space.home_layout import home_paths
     from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
     from .execution_target import _background_target
-    from .multiprocess_control_target import authenticated_control_store
     from .status_projection import (
         context_usage_from_thread,
         public_model_metrics,

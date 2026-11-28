@@ -113,13 +113,6 @@ class GatewayAskRunContext:
 def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
     """只读取当前准入请求，按宿主冻结的 owner 和会话归属确认用户回合。"""
     from .io import read_json_file_report
-    from .multiprocess_admission import (
-        _read_reservation,
-        admitted_user_input_locators,
-        reservation_file,
-        verify_claimable_reservation,
-    )
-    from .multiprocess_executor_active_index import current_index
     from .paths import gateway_paths
     from .request_owner_binding import frozen_request_owner
 
@@ -128,16 +121,13 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
         return False
     paths = gateway_paths(agent)
 
-    def matches(path, *, reservation=None):
+    def matches(path):
         report = read_json_file_report(path, context="gateway.s11.admitted_request")
         row = report.payload
         if (report.load_error or not row or row.get("id") != path.stem or row.get("kind", "ask") != "ask"
                 or row.get("cancel_requested") or row.get("request_identity_error")):
             return False
-        if reservation is None:
-            if row.get("status") != "processing" or row.get("turn_phase") != "open":
-                return False
-        elif not verify_claimable_reservation(row, reservation).get("ok"):
+        if row.get("status") != "processing" or row.get("turn_phase") != "open":
             return False
         try:
             if frozen_request_owner(row) != identity:
@@ -175,29 +165,7 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
                 return True
     except OSError:
         pass
-    try:
-        with os.scandir(admitted_user_input_locators(paths)) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                    continue
-                request_id = Path(entry.name).stem
-                reservation = _read_reservation(reservation_file(paths, request_id))
-                if isinstance(reservation, dict) and (
-                    matches(paths.inbox / entry.name, reservation=reservation)
-                    or matches(paths.processing / entry.name)
-                ):
-                    return True
-    except OSError:
-        pass
-    # 协调进程还可从现有活跃预约索引发现已盖章、尚未移动到 processing 的请求。
-    index = current_index(paths)
-    if index is None:
-        return False
-    try:
-        return any(matches(paths.inbox / (row["request_id"] + ".json"), reservation=row)
-                   for row in index.active_p3())
-    except (OSError, ValueError):
-        return False
+    return False
 
 
 # LLM: 这里只表示准确请求、目标或活动任务选出的合格工作区，不证明当前回合已执行任务；生命周期仍在首个可升级工具调用时激活。
@@ -668,8 +636,6 @@ def register_waiting_history_repair(store, thread_id, *, required_revision=None)
 def waiting_history_preparation_proof(paths, pending_payload, *, agent):
     """沿冻结 owner 只读定位原库并核实耐久覆盖，缺投影时重登记维护。"""
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-    from .control_plane import GatewayControlPlane
-    from .multiprocess_control_target import authenticated_control_store
     from .owner_conversation_store import owner_conversation_store
     from .paths import gateway_paths
     from .request_owner_binding import frozen_request_owner
@@ -696,16 +662,10 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
         owner = frozen_request_owner(pending_payload)
         if agent is None or owner is None:
             return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_OWNER_UNAVAILABLE")
-        if type(agent) is GatewayControlPlane:
-            if agent.paths.root != paths.root:
-                return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
-            home = resolve_owner_home(agent.home_root, owner)
-            store = authenticated_control_store(agent.config, agent.home_root, owner)
-        else:
-            if gateway_paths(agent).root != paths.root:
-                return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
-            home = resolve_owner_home(agent.home_paths.root, owner)
-            store = owner_conversation_store(agent, home_paths_with_owner(agent.home_paths, home), initialize=False)
+        if gateway_paths(agent).root != paths.root:
+            return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH")
+        home = resolve_owner_home(agent.home_paths.root, owner)
+        store = owner_conversation_store(agent, home_paths_with_owner(agent.home_paths, home), initialize=False)
         wait["owner_id"] = home.owner_id
         root = Path(store.storage.root)
         namespace = _waiting_history_namespace(root)

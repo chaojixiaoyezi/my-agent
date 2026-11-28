@@ -83,7 +83,6 @@ def parse_admin_channel_identity_key(value: object) -> tuple[str, str]:
     return normalize_admin_channel_identity(channel, user_id)
 
 
-# LLM: Count0保留一次原安全读取和原校验，不为普通查询额外计算或读取版本；C显式快照复用同一解析器。
 # 函数用途: 列出全部已绑定的管理员 IM 身份。
 def list_admin_channel_identities(home_root: str | Path) -> list[AdminChannelIdentity]:
     return _validated_identities(_read_identity_payload(home_root))
@@ -162,9 +161,7 @@ def bind_admin_channel_identity(
     *,
     now: float | None = None,
 ) -> AdminChannelIdentity:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("identity_bindings")
     identity = AdminChannelIdentity(*normalize_admin_channel_identity(channel, user_id), time.time() if now is None else float(now))
     path = admin_channel_identities_path(home_root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,9 +176,7 @@ def bind_admin_channel_identity(
 # LLM: 解除管理员绑定只由原C/默认入口执行；拒门先于锁和写，既有身份解析与删除回执不变。
 # 函数用途: 阻止W从解绑入口改全局身份表，普通模式仍返回原是否删除事实。
 def remove_admin_channel_identity(home_root: str | Path, channel: object, user_id: object) -> bool:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("identity_bindings")
     key = AdminChannelIdentity(*normalize_admin_channel_identity(channel, user_id)).key
     path = admin_channel_identities_path(home_root)
     if not path.exists():
@@ -200,9 +195,7 @@ def remove_admin_channel_identity(home_root: str | Path, channel: object, user_i
 # LLM: 原整表私有原子写的最后入口同守进程拒门；不可从调用私有leaf绕过公开绑定入口。
 # 函数用途: 保护管理员身份表落盘，不更改排序、schema或原错误转换。
 def _write_identities(home_root: str | Path, identities: list[AdminChannelIdentity]) -> None:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("identity_bindings")
     rows = [
         {"channel": item.channel, "user_id": item.user_id, "bound_at": item.bound_at}
         for item in sorted(identities, key=lambda item: item.key)

@@ -15,11 +15,7 @@ from ..backends.errors import (
     is_provider_environment_fault,
     is_provider_transient_error,
 )
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted, register_interruptible
 from ..settings.thread_model_selection import is_model_configuration_unavailable
 from .background_execution import (
@@ -282,8 +278,7 @@ def run_with_heartbeat(
                 if is_interrupted():
                     raise InterruptedError("后台工作片已被中断")
                 return _run_once_with_bound_turn_check(dependencies, kwargs)
-        except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+        except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             unsettled = True
             raise
         except InterruptedError:
@@ -437,25 +432,21 @@ class _SliceEnd:
 
 # LLM: 结算顺序保持：先写 claim 结果（唯一持久结算），普通失败再计入策略失败账，非异常结束（完成/取消/让出）才回调尝试观察者；
 #   异常结束的尝试由调用方（唤醒车道的记账）拿异常自己记。claim 是 (claim_id, claim_scope_id)。副作用：写 claim 账、策略失败账。
-# LLM: 有actual BG输入句柄才沿原finish updater完整CAS及固定输入收口；Count0直接原finish，部分失败不伪称后继完成。
 # 函数用途: 一片后台工作结束时写认领结果、结原输入并按旧顺序记策略与通知。
 def _finish_slice(
     dependencies: BackgroundClaimDependencies, kwargs: dict, claim: tuple[str, str], end: _SliceEnd,
 ) -> None:
     claim_id, claim_scope_id = claim
-    from ..gateway_parts.multiprocess_background_input import finish_background_claim_inputs
-
-    request = {
-            "thread_id": kwargs["thread_id"],
-            "claim_scope_id": claim_scope_id,
-            "claim_id": claim_id,
-            "task_id": kwargs.get("task_id", ""),
-            "status": end.status,
-            "error": end.error,
-            "runtime_facts": dependencies.runtime_facts(),
-            "now": now(),
-        }
-    finish_background_claim_inputs(dependencies.claims, request)
+    dependencies.claims.finish({
+        "thread_id": kwargs["thread_id"],
+        "claim_scope_id": claim_scope_id,
+        "claim_id": claim_id,
+        "task_id": kwargs.get("task_id", ""),
+        "status": end.status,
+        "error": end.error,
+        "runtime_facts": dependencies.runtime_facts(),
+        "now": now(),
+    })
     if dependencies.after_slice is not None:
         dependencies.after_slice(str(kwargs["thread_id"]))
     if end.status == "failed" and end.error is not None and _counts_as_policy_failure(end.error):

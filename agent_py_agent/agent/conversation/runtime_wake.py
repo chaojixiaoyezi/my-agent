@@ -1,4 +1,4 @@
-# LLM: Count0与MP owner W共用原RuntimeDB单行消费；只发布既有文件Wake，不执行模型，来源认领/complete由调用方原CAS负责。
+# LLM: 按 RuntimeDB 单行消费；只发布既有文件Wake，不执行模型，来源认领/complete由调用方原CAS负责。
 # 模块用途: 把原任务期限或定时字条转换成规范会话唤醒，不新建队列。
 from __future__ import annotations
 

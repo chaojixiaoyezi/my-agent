@@ -1,5 +1,3 @@
-# LLM: 两遍流式与原四索引/key/锁内tail保持唯一；正C只运输原producer同步提交门，W/受限host不能改共享投影或sidecar。
-# 模块用途: 按key保留最后原字节，长扫描在门外，canonical与sidecar沿同一原C末门推进，Count0原顺序不变。
 """global_index 只追加索引的**内部按 key 压缩**（纯投影，可重建）。
 
 ## 背景
@@ -61,31 +59,16 @@ except ImportError:  # pragma: no cover - 仅 Windows
 
 
 # LLM: 只拒真实W或受限host，不把C角色、路径或callback当管理员许可；公开共享写入口必须在锁/tmp/文件I/O前调用。
-# 函数用途: 保持默认Count0原调用，并阻止受限执行器直接改全局索引。
-def _require_coordinator_writer():
-    from ..common.global_write_guard import require_global_writer
-    from ..gateway_parts.multiprocess_global_write import GlobalWriteError
-    from ..gateway_parts.multiprocess_mode import current_worker_partition
-
-    if current_worker_partition() is not None:
-        raise GlobalWriteError("coordinator_required", "global_index_compact")
-    require_global_writer("global_index_compact")
 
 
 # LLM: 只认原异常类型，不解析error_code或文本；聚合维护不能把真实未结/缺源/拒写吞成io_error或让后续自动重放。
 # 函数用途: 原样重抛共享写拒绝和四类执行合同错误，普通单文件失败仍沿原隔离行为。
 def _raise_index_contract_error(error):
     from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-    from ..common.global_write_guard import GlobalWriteInWorkerError
-    from ..common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-        RequestExecutionOutcomeUncertainError,
-    )
-    from ..common.tool_write_context import ToolWriteContextUnavailable
-    from ..gateway_parts.multiprocess_global_write import GlobalWriteError
+    from ..common.owner_write_errors import ToolWriteContextUnavailable
 
-    if isinstance(error, (GlobalWriteError, GlobalWriteInWorkerError, RequestExecutionContextUnavailable,
-                          RequestExecutionOutcomeUncertainError, ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)):
+    if isinstance(error, (
+                          ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)):
         raise error
 
 
@@ -202,7 +185,6 @@ def load_compact_state(path: str | Path) -> None:
 # LLM: sidecar是原派生冷却事实；先拒W/受限host，缓存锁内取成对快照，C提交门与普通OSError尽力语义保持。
 # 函数用途: 将当前压缩大小和时间原子保存到原sidecar，不为写失败补新账。
 def save_compact_state(path: str | Path) -> None:
-    _require_coordinator_writer()
     from ..common.json_io import write_text_file_atomic_unlocked
 
     target = Path(path)
@@ -387,9 +369,7 @@ def _copy_tail(target: Path, tmp: Path, prefix_len: int) -> None:
 
 
 # LLM: 原两遍/LF/锁内inode与tail算法不变；长扫描在原C门外，callback仅运输唯一提交leaf而不授写权，拒绝只清本次staging并同对象上抛。
-# 函数用途: 压缩一份原索引，沿真实C同步末门提交canonical和sidecar，默认Count0保持原顺序。
 def compact_index_file(path: str | Path, *, now: float | None = None, commit_transition=None, retire_stale_keys=False) -> IndexCompactResult:
-    _require_coordinator_writer()
     from ..common.json_io import locked_json_path
 
     target = Path(path)
@@ -455,7 +435,6 @@ def compact_index_file(path: str | Path, *, now: float | None = None, commit_tra
 
 
 # LLM: 原锁内inode/tail/rename及C末门不改；缓存成对更新到sidecar保存期间不允许被其它路径淘汰。
-# 函数用途: 完成一次短提交，保留main原Count0写入顺序和派生冷却语义。
 def _commit_compacted_file(target, tmp, source, now, *, validate_sources=None, retire_after=None):
     prefix_len, stat0 = source
     options = {} if validate_sources is None else {'validate_sources': validate_sources}
@@ -473,7 +452,6 @@ def _commit_compacted_file(target, tmp, source, now, *, validate_sources=None, r
 # LLM: 共享入口先拒受限执行器；原should_compact只负责大小/增长/冷却，不能成为写许可，真实typed不改成IO失败。
 # 函数用途: 对原到期索引透传同一次C提交门，普通OSError仍返回原结构化结果。
 def compact_index_if_due(path: str | Path, *, now: float | None = None, commit_transition=None) -> IndexCompactResult:
-    _require_coordinator_writer()
     reason = should_compact(path, now=now)
     if reason != "due":
         return IndexCompactResult(Path(path), False, reason)
@@ -487,7 +465,6 @@ def compact_index_if_due(path: str | Path, *, now: float | None = None, commit_t
 # LLM: 原四索引顺序/逐文件IO隔离保持；共享拒门在聚合catch前，五类实际合同及受限host拒绝原样上抛，不能当派生IO失败洗掉责任。
 # 函数用途: 按原阈值和冷却处理四份共享索引，透传真实C同步提交来源。
 def compact_global_indexes_if_due(home: object, *, now: float | None = None, commit_transition=None) -> list[IndexCompactResult]:
-    _require_coordinator_writer()
     results: list[IndexCompactResult] = []
     for attr in (
         "global_index_owners_jsonl",
@@ -655,7 +632,6 @@ def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=
     from ..io.sqlite_pool import open_budgeted_sqlite
     from .home_indexes import key_fields_for_index_file
 
-    _require_coordinator_writer()
     target = Path(target)
     state = dict(cursor)
     receipt = dict(cursor=state, complete=False, items=0, bytes=0)

@@ -2,10 +2,6 @@
 # LLM: 原审批清理债务的真实异常链保同outer交原Future；普通无债错误保持原终态路径，查链不替代canonical核收。
 
 # LLM: 单Gateway的请求、后台和维护车道编排；Agent仅用于类型注解，不得因管理模块传递导入而加载core，执行权仍归原队列/会话层。
-#   C派发复用原持久gate/claim和同代execution，原线程池/Count0公平及恢复分页保持；线程返回不释放P3。
-#   C孤儿业务只走原独立来源请求，这里的旧owner扫车道不直接物化远端Agent；标志只收窄不授执行。
-#   C冷组合只运行同源metadata producer与请求盖章，心跳末写核原lease；Count0业务公平、三旧控制线程顺序不变。
-#   C输入段仅接原queued/cursor元数据源，绑定输入延期不构造foreign Agent；Count0旧receipt/guidance链保持。
 #   单owner规划阶段跨拍复用SQLite物理连接；离开规划即解除Context，不跨提交和后台模型车道。
 # 模块用途: 连接请求处理、公平调度、维护和心跳；冷owner预检委托记忆公开读口，不解析内部state。
 
@@ -77,15 +73,10 @@ from ..agent.gateway_parts.loop_health import (
     format_segment_stages,
     loop_health,
 )
-from ..agent.gateway_parts.multiprocess_curator_accounting import (
-    CURATOR_DAILY_QUOTA_DEFAULT_COUNT,
-    configured_curator_daily_quota,
-)
 from ..agent.gateway_parts.queue_service import GatewayClaim
 from ..agent.gateway_parts.recovery import repair_gateway_terminal_projections
 from ..agent.gateway_parts.request_worker import (
     AdmissionLimits,
-    _process_claimed_gateway_request_path,
     admission,
     dispatch_pending_requests,
     terminalize_unhandled_claimed_gateway_request,
@@ -231,9 +222,6 @@ def _gateway_agent_from_context(context: GatewayRunContext) -> SimpleAgent:
 #   打印 + gateway 事件），Exception 按原语义吞掉返回，BaseException 原样上抛。2026-09-28 生产事故：磁盘写满时 print 抛
 #   OSError 逃出 tick 的 except 块，while 外没有兜底，派发线程静默退出，pending 堆了一下午没人处理。改动须同步
 #   test_gateway_dispatcher_resilience.py。
-# LLM: cold C只接原control/Root/P3元数据泵，保原pending盖章和规范终态释放；不造Agent或运行owner恢复/输入对账，healthy及Count0主体保持。
-#   首tick前准备无信号私有诊断；主线程后续同根安装幂等，不会撤掉首tick已挂的C看门狗。
-# 函数用途: Count0及healthy C沿原派发池，cold C仅推进元数据；起停/错误记账保持，不构造虚拟业务Agent。
 def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_event: threading.Event) -> None:
     """请求处理循环:单派发者扫描 pending,按两层限流(每用户小坑+全局大坑)认领,
     交给按需扩张的执行线程池跑(池上限=全局大坑)。取代原「N 个 worker 线程各自扫描」
@@ -245,22 +233,6 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
     loop_health.mark_started()
     stage = "gateway_request_pool.initialize"
     try:
-        from ..agent.gateway_parts.multiprocess_background_discovery import (
-            coordinator_background_required,
-        )
-
-        if coordinator_background_required(getattr(context, "control_plane", None), paths,
-                getattr(context, "coordinator_worker_count", 0)):
-            _require_coordinator_loop_source(context)
-            if getattr(context, "agent", None) is None:
-                from .gateway_coordinator_request_pump import CoordinatorMetadataRequestPump
-
-                dispatcher = CoordinatorMetadataRequestPump(context, paths)
-                stage = "gateway_control_admission.run"
-                _run_request_dispatch(dispatcher, stop_event)
-                dispatcher.shutdown()
-                _record_request_loop_exit(context, "gateway_control_admission.shutdown", None)
-                return
         dispatcher = _RequestDispatcher(context, paths)
         bind_blockers = getattr(stop_event, "bind_foreground_blockers", None)
         if callable(bind_blockers):
@@ -724,14 +696,13 @@ class _GatewayHistoryWaitSweep:
 class _CandidateIndexRepairs:
     """在已有历史车道公平跑一片。只有索引末写消费本代 owner 的原提交门。"""
 
-    def __init__(self, home, config, control, *, sources=None):
-        self.home, self.config, self.control, self.sources = home, config, control, sources
+    def __init__(self, home, config, control):
+        self.home, self.config, self.control = home, config, control
         self.backoff = LoopErrorBackoff()
         self.retry_at = 0.0
 
     def step(self, stop_event=None):
         from ..agent.user_space.owner_maintenance import advance_requested_candidate_index
-        from ..agent.user_space.owner_resolver import owner_identity_from_owner_id
 
         remaining = self.retry_at - time.monotonic()
         if remaining > 0:
@@ -740,8 +711,6 @@ class _CandidateIndexRepairs:
         def commit(owner_id, operation):
             if stop_event is not None and stop_event.is_set():
                 raise BackgroundCommitRefused(owner_id, _CANDIDATE_REPAIR_SITE.context)
-            if self.sources is not None:
-                return self.sources.commit(owner_identity_from_owner_id(owner_id), operation)
             return commit_transition_gate(operation, owner=owner_id, watermark=_CANDIDATE_REPAIR_SITE.context)
 
         def report_corruption(error):
@@ -762,8 +731,6 @@ class _CandidateIndexRepairs:
             return advance_requested_candidate_index(self.home, self.config, commit, on_corrupt=report_corruption)
 
         try:
-            if self.sources is not None:
-                self.sources.require_original()
             if stop_event is not None and stop_event.is_set():
                 raise BackgroundCommitRefused('local/main', _CANDIDATE_REPAIR_SITE.context)
             pending = _commit_gateway_background(
@@ -781,12 +748,6 @@ class _CandidateIndexRepairs:
 
 
 def _dispatcher_candidate_home(dispatcher):
-    # 正数 worker 的唯一写者是持本代 sources 的协调车道。
-    from ..agent.gateway_parts.multiprocess_mode import current_worker_partition
-
-    if (getattr(getattr(dispatcher, 'context', None), 'control_plane', None) is not None
-            or current_worker_partition() is not None):
-        return None
     home = getattr(getattr(dispatcher, 'bootstrap_agent', None), 'home_paths', None)
     return home if getattr(home, 'root', None) is not None else None
 
@@ -796,24 +757,13 @@ class _GatewayViewMaintenance:
 
     # LLM: S4-5c：owner 轮转的空载退避状态只在本线程读写；读视图维护与锁清扫仍按 0.5 s 节拍，不受影响。
     # 函数用途: 绑定 Gateway 上下文与目录，建空的轮转与空载证明状态。
-    def __init__(self, context, paths, *, candidate_sources=None):
+    def __init__(self, context, paths):
         self.paths = paths
         self.agent = getattr(context, "agent", None)
         self.home = getattr(self.agent, "home_paths", None)
         self.config = getattr(self.agent, "config", None)
         self.control = getattr(context, "background_shutdown", None)
         self.ready = getattr(context, "cold_start_ready_event", None)
-        self._control_plane = getattr(context, "control_plane", None)
-        self.coordinated = self._control_plane is not None
-        self._candidate_repairs = None
-        if candidate_sources is not None:
-            from ..agent.user_space.home_layout import home_paths
-
-            self._candidate_repairs = _CandidateIndexRepairs(
-                home_paths(self._control_plane.home_root), self._control_plane.config,
-                self.control, sources=candidate_sources,
-            )
-        self._history_wait = _GatewayHistoryWaitSweep()
         self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
         self._turn = 0
         self._active = deque()
@@ -836,10 +786,9 @@ class _GatewayViewMaintenance:
 
         return register_list_publish_failure_waker(self._owner_wake.set)
 
-    # LLM: S4-5c：读视图维护与协调模式分支不变；只有 owner 轮转受 _owner_next 门控。被唤醒时清空证明与退避立即跑一步。
     # 函数用途: 按 0.5 s 节拍推进读视图维护，并在到期时推进一步 owner 轮转。
     def tick(self, stop_event):
-        if stop_event.is_set() or (not self.coordinated and self.ready is not None and not self.ready.is_set()):
+        if stop_event.is_set() or (self.ready is not None and not self.ready.is_set()):
             return
         now = time.monotonic()
         if now < self._next_tick:
@@ -857,22 +806,6 @@ class _GatewayViewMaintenance:
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.refresh", "gateway", exc)
         if stop_event.is_set():
-            return
-        if self.coordinated:
-            try:
-                _commit_gateway_background(
-                    self.control, self._maintain_history,
-                    owner="local/main", watermark=_HISTORY_REPAIR_SITE.context,
-                )
-            except BackgroundCommitRefused:
-                pass
-            except Exception as exc:
-                _print_gateway_loop_error(_HISTORY_REPAIR_SITE.context, "gateway", exc)
-            if self._candidate_repairs is not None:
-                try:
-                    self._candidate_repairs.step(stop_event)
-                except BackgroundCommitRefused:
-                    return
             return
         if self.home is None:
             return
@@ -905,10 +838,6 @@ class _GatewayViewMaintenance:
             return 0.0
         self._settled_ticks = 0
         return self._owner_idle.next_wait(LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS))
-
-    def _maintain_history(self):
-        _maintain_gateway_history_repairs()
-        self._history_wait.step(self.paths, self._control_plane if self.agent is None else self.agent)
 
     # LLM: S4-5c：返回本步是否证明无事可做；没有可维护对象（基础库缺失、活跃表或磁盘页为空）也算无事。顺带记下活跃快照
     #   长度与磁盘发现一整轮的 owner 数（游标绕回时），供整轮证明计算轮长。
@@ -944,14 +873,14 @@ class _GatewayViewMaintenance:
     # LLM: S4-5c：会话库根不是本 owner 下的真实目录时原本就不维护，算无事；解析、准入或刷新抛错算有活（不是空载）。
     # 函数用途: 解析一个 owner 的会话库并推进其读视图片，返回本步是否证明无事。
     def _refresh_owner(self, identity, stop_event) -> bool:
+        from ..agent.common.managed_owner_generation import require_managed_owner_generation
         from ..agent.gateway_parts.owner_conversation_store import (
             owner_conversation_store_from_config,
         )
-        from ..agent.gateway_parts.request_entry_admission import require_request_execution
 
         try:
             owner = resolve_owner_home_location(self.home.root, identity)
-            require_request_execution(home=owner)
+            require_managed_owner_generation("request_admission")
             # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
@@ -1002,21 +931,19 @@ class _GatewayViewMaintenance:
 
 # 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
 def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecarSweeper,
-                             views: _GatewayViewMaintenance | None) -> None:
+                             views: _GatewayViewMaintenance) -> None:
     def tick():
-        if views is not None:
-            views.tick(stop_event)
+        views.tick(stop_event)
         if not stop_event.is_set():
             sweeper.tick()
 
     unregister = None
     try:
         # S4-5c：本进程定位投影发布失败时唤醒 owner 轮转；登记失败只降级为封顶复查。
-        if views is not None:
-            try:
-                unregister = views.register_wakers()
-            except Exception as exc:
-                _print_gateway_loop_error("gateway_read_views.wakers", "gateway", exc)
+        try:
+            unregister = views.register_wakers()
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_read_views.wakers", "gateway", exc)
         _run_loop_with_backoff(stop_event, tick, _LOCK_SIDECAR_CLEANUP_SITE)
     finally:
         if unregister is not None:
@@ -1032,8 +959,7 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
     except Exception as exc:
         _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
         return None
-    # 协调模式只在原 coordinator 后台循环刷新同一 Gateway 根。
-    views = _GatewayViewMaintenance(context, paths) if getattr(context, "control_plane", None) is None else None
+    views = _GatewayViewMaintenance(context, paths)
     thread = threading.Thread(
         target=_run_lock_sidecar_sweeper,
         name="gateway-lock-sidecar-sweep",
@@ -1297,8 +1223,6 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
     return lanes
 
 
-# LLM: 复用原执行池/分页恢复/公平扫描；C的实际gate、claim、线程和P6观察只来自本代组合根，Count0不创建MP来源。
-# 类用途: 把原队列交给同一基础Agent执行，并独立修复历史投影；不持文件门等待线程。
 def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
     """按可用 CPU 和原准入额度派生短业务片容量，空席由多个 owner 轮转借用。"""
     process_cpu_count = getattr(os, "process_cpu_count", None)
@@ -1320,10 +1244,8 @@ class _RequestDispatcher:
     不再给每个执行线程重复构造 backend、工具表、记忆和 capability cache。
     stale lease 恢复扫描随派发节流跑(原 worker-0 职责收进派发者)。"""
 
-    # LLM: 原C正count组合根在pool ctor前供P6 initializer，真实worker进入业务前保Thread；默认0的None不新建观察/权威。
     # LLM: 原submit Future在本实例局部保留，退休未结不能随业务线程返回丢弃；不是第二队列或审批表。
-    # LLM: 单进程准入绑定原bootstrap Agent的实时池预检，不冻结池快照、不创建业务实例；C仍沿原持久准入门。
-    # 函数用途: 构造原池并保存原Future完成核收责任及本代线程观察。
+    # 以实时 owner 池预检派发，保留原 Future 直到完成核收。
     def __init__(self, context: GatewayRunContext, paths: GatewayPaths) -> None:
         self.context = context
         self.paths = paths
@@ -1333,70 +1255,46 @@ class _RequestDispatcher:
         # The request file and lease are authoritative.  If a provider/tool
         # call wedges during process shutdown, the next Gateway reclaims that
         # exact request; the old attempt cannot be allowed to hold Python open.
-        self._drain_runtime = getattr(context, 'drain_runtime', None)
-        self._drain_group = (self._drain_runtime.prepare_pool('foreground', 'gateway/request-pool')
-                             if self._drain_runtime is not None else None)
-        self._continuations = None
-        self._ready_executor = None
         idle_timeout = gateway_worker_idle_timeout(self.bootstrap_agent.config)
-        if (self._drain_runtime is None and getattr(context, "control_plane", None) is None
-                and not int(getattr(context, "coordinator_worker_count", 0) or 0)):
-            from ..agent.agent_core.tool_loop.tool_wait_input import (
-                ToolWaitGroup,
-                watch_request_watermark,
-            )
-            from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
-            from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
+        from ..agent.agent_core.tool_loop.tool_wait_input import (
+            ToolWaitGroup,
+            watch_request_watermark,
+        )
+        from ..agent.gateway_parts.request_continuation import GatewayRequestContinuations
+        from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
 
-            def subscribe_parked(claim, parked, wake):
-                with ExitStack() as subscriptions:
-                    subscriptions.callback(subscribe_request_wake(paths, claim.request_id, wake, kinds=("cancel",)))
-                    subscriptions.callback(watch_request_watermark(claim.path, wake))
-                    if isinstance(parked, ToolWaitGroup):
-                        subscriptions.callback(subscribe_request_wake(
-                            paths, claim.request_id, parked.hint_input, kinds=("input",),
-                        ))
-                    return subscriptions.pop_all().close
+        def subscribe_parked(claim, parked, wake):
+            with ExitStack() as subscriptions:
+                subscriptions.callback(subscribe_request_wake(paths, claim.request_id, wake, kinds=("cancel",)))
+                subscriptions.callback(watch_request_watermark(claim.path, wake))
+                if isinstance(parked, ToolWaitGroup):
+                    subscriptions.callback(subscribe_request_wake(
+                        paths, claim.request_id, parked.hint_input, kinds=("input",),
+                    ))
+                return subscriptions.pop_all().close
 
-            running, owner_running = _runnable_gateway_worker_limits(self.limits)
-            # S5-5：原写死 4，改为 max(4, 派生值)；仍不超过执行位上限。
-            ready_running = min(running, derived_at_least("gateway_ready_workers", GATEWAY_READY_WORKERS_FLOOR_COUNT))
-            # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
-            self._executor = DurableDaemonThreadPoolExecutor(
-                max_workers=running, thread_name_prefix="gw-exec",
-                idle_timeout_seconds=idle_timeout, resident_core=True,
-            )
-            # 探针检查原领取、启动模型并确认物理退出，不占业务执行位。
-            self._ready_executor = DurableDaemonThreadPoolExecutor(
-                max_workers=ready_running, thread_name_prefix="gw-ready",
-                idle_timeout_seconds=idle_timeout, resident_core=True,
-            )
-            self._continuations = GatewayRequestContinuations(
-                self._executor, max_running=running, max_owner_running=owner_running,
-                ready_executor=self._ready_executor, max_ready_running=ready_running,
-                subscribe_parked=subscribe_parked,
-            )
-        else:
-            self._executor = DurableDaemonThreadPoolExecutor(
-                max_workers=self.limits.global_inflight, thread_name_prefix="gw-exec",
-                initializer=self._drain_group.remember_current_thread if self._drain_group is not None else None,
-                idle_timeout_seconds=idle_timeout, resident_core=True,
-            )
-            if self._drain_group is not None:
-                self._drain_group.bind_executor(self._executor)
+        running, owner_running = _runnable_gateway_worker_limits(self.limits)
+        # S5-5：原写死 4，改为 max(4, 派生值)；仍不超过执行位上限。
+        ready_running = min(running, derived_at_least("gateway_ready_workers", GATEWAY_READY_WORKERS_FLOOR_COUNT))
+        # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
+        self._executor = DurableDaemonThreadPoolExecutor(
+            max_workers=running, thread_name_prefix="gw-exec",
+            idle_timeout_seconds=idle_timeout, resident_core=True,
+        )
+        # 探针检查原领取、启动模型并确认物理退出，不占业务执行位。
+        self._ready_executor = DurableDaemonThreadPoolExecutor(
+            max_workers=ready_running, thread_name_prefix="gw-ready",
+            idle_timeout_seconds=idle_timeout, resident_core=True,
+        )
+        self._continuations = GatewayRequestContinuations(
+            self._executor, max_running=running, max_owner_running=owner_running,
+            ready_executor=self._ready_executor, max_ready_running=ready_running,
+            subscribe_parked=subscribe_parked,
+        )
         self._request_futures = {}
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
-        # LLM: 内部多进程模式（count>0）由 C 的持久准入门接管派发准入（预留+盖章）；默认单进程
-        #   不 import 该模块、不读状态、不建目录，进程内两层限流与线程返回释放一字不变。
-        self._admission_gate = None
-        if int(getattr(context, "coordinator_worker_count", 0) or 0) > 0:
-            from ..agent.gateway_parts.multiprocess_admission import coordinator_admission_gate
-
-            self._admission_gate = coordinator_admission_gate(self.bootstrap_agent, self.paths, context)
-            if self._drain_runtime is not None:
-                self._drain_runtime.retain_admission(self._admission_gate)
         self._history_wait = _GatewayHistoryWaitSweep()
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
@@ -1436,7 +1334,6 @@ class _RequestDispatcher:
             claimed = self._commit_background_segment(
                 lambda: dispatch_pending_requests(
                     self.paths, self.limits, self._submit, scan_gate=scan_gate,
-                    admission_gate=getattr(self, "_admission_gate", None),
                 ), watermark="redispatch",
             )
         except BackgroundCommitRefused:
@@ -1452,7 +1349,6 @@ class _RequestDispatcher:
         return claimed
 
 
-    # LLM: 原P6已停止出生则不再认领；Count0/原组件缺Root只读内存默认None，安全重启仍按原结构化等待，原T/P3/恢复与终态投影不变。
     # 恢复、终态投影、输入回执调和及孤儿锁清扫进入前调用note_dispatch_tick_progress刷新单调进展。改动须同步 test_gateway_safe_restart.py。
     # 函数用途: 派发一轮待处理请求并执行节流的恢复/投影/调和扫描，返回本轮派发数量。
     def tick(self) -> int:
@@ -1462,14 +1358,8 @@ class _RequestDispatcher:
         self.tick_failed = False
         self._redispatched = 0
         self._tick_inbox_stamp = self._current_inbox_stamp()
-        runtime = getattr(self, '_drain_runtime', None)
-        if runtime is not None and runtime._closing:
-            return 0
         dispatched = 0
         try:
-            # mc4-1704：派发前先回收"已有规范终态但仍 occupied"的预留，崩溃/重启遗留名额不堵新请求。
-            if self._admission_gate is not None:
-                self._admission_gate.release_settled()
             hold_reason = RESTART_DRAIN_HOLD_REASON if restart_draining() else ""
             dispatched = dispatch_pending_requests(
                 self.paths,
@@ -1477,7 +1367,6 @@ class _RequestDispatcher:
                 self._submit,
                 scan_gate=self._scan_gate,
                 hold_reason=hold_reason,
-                admission_gate=self._admission_gate,
             )
             loop_health.note_dispatch_scan()
             if not hold_reason:
@@ -1562,7 +1451,7 @@ class _RequestDispatcher:
         return LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS) if seen == 0 else delay
 
     # LLM: S4-5：本片未耗尽预算即扫到了目录尾（扫描游标跨片续读，到尾说明本轮每条都已看过一次，可退的已退），声明空载——
-    #   新债只随回执变老（按天计）产生，空载封顶 30 秒不影响退役时效。退役栅栏暂不可得（MP 排空、交接中）时同样空载：
+    #   新债只随回执变老（按天计）产生，空载封顶 30 秒不影响退役时效。退役栅栏暂不可得时同样空载：
     #   此时本就不许退役，栅栏恢复后最多晚一个封顶。本车道兼做池内空闲连接回收与连接预算日志，封顶不超过池空闲期限的
     #   一半，回收最多晚半个期限。预算耗尽（含代次来源清点）时本轮未扫完，按轮询节奏续扫并保留空载档位（一轮要多片的
     #   目录才退得下来）；段失败或拿不到结果按有活处理。
@@ -1632,7 +1521,6 @@ class _RequestDispatcher:
         return _RecoveryContext(
             time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
             max(1, int(config.gateway_processing_timeout_seconds or 1)), False, self.bootstrap_agent, None,
-            admission_gate=getattr(self, "_admission_gate", None),
         )
 
     # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
@@ -1642,7 +1530,7 @@ class _RequestDispatcher:
 
     # LLM: S4-5：本片没有任何待核回执（一条没看、无错、无忙、未让路），且恢复投影证明回执域已追平、目录自最近一次完整
     #   发现扫描后没有变化时声明空载。本进程写回执会经写前登记唤醒本车道；其它进程的写入由空载封顶兜底发现。
-    #   协调（MP）路径、拿不到摘要、证明读取失败都按有活处理，回到 0.75 秒节奏。
+    #   拿不到摘要或证明读取失败时按有活处理，回到 0.75 秒节奏。
     # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完，回执域追平时进入空载退避。
     def _reconcile_lane_step(self) -> float:
         observed: list[object] = [None]
@@ -1674,7 +1562,6 @@ class _RequestDispatcher:
 
     # LLM: S4-5d：本片由 reconcile_ready_slice 的 on_settled 证明“无脏、无陈旧提示、发现已覆盖当前目录戳、审计未到期”且段没
     #   失败时声明空载，下一笔到期取审计时刻（30 s 审计从不推迟）。写入来源：本进程确认失败/搬运未登记经脏行钩子、派发侧
-    #   目录戳变化与陈旧提示经 _note_ready_stale 唤醒本车道；其它进程写入的脏行由空载封顶兜底。协调（MP）路径不声明空载。
     # 函数用途: 就绪索引车道的一步：补偿一片就绪索引，证明本域无事时进入空载退避。
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
@@ -1698,9 +1585,7 @@ class _RequestDispatcher:
                     incomplete = reconcile_ready_slice(
                         self.paths.inbox, stale_names=stale_names, on_change=mark_published,
                         on_ready=lambda: notify_dispatch_ready(self.paths),
-                        discovered_future=lambda path, payload: record_discovered_ready_retry(
-                            self.paths, path, payload, admission_gate=self._admission_gate,
-                        ),
+                        discovered_future=lambda path, payload: record_discovered_ready_retry(self.paths, path, payload),
                         on_settled=settled.append,
                     )
                 except Exception as exc:
@@ -1711,12 +1596,7 @@ class _RequestDispatcher:
 
         delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
         cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
-        context = getattr(self, "context", None)
-        coordinated = (getattr(self, "_admission_gate", None) is not None
-                       or getattr(context, "control_plane", None) is not None
-                       or getattr(context, "drain_runtime", None) is not None
-                       or int(getattr(context, "coordinator_worker_count", 0) or 0) > 0)
-        if not delay and settled and not incomplete and not stale_names and not coordinated:
+        if not delay and settled and not incomplete and not stale_names:
             return LaneIdle(cadence, max(0.0, settled[-1] - time.time()))
         return max(cadence, delay)
 
@@ -1825,48 +1705,25 @@ class _RequestDispatcher:
 
         return evaluate_closing_deadlines(self.paths, self.bootstrap_agent, now=time.time())
 
-    # LLM: 正MP只传本dispatcher原P3门；实际P2长观察由恢复链在T外核，旧域/Runtime未知不由TTL授恢复权。
-    # 函数用途: 用本代真实准入源扫描恢复旧processing；Count0仍不创建gate或新执行账。
     def _recover_once(self) -> None:
-        if self._admission_gate is None:
-            recover_gateway_processing_requests(
-                self.paths,
-                startup=False,
-                max_attempts=self.bootstrap_agent.config.gateway_request_max_attempts,
-                timeout_seconds=self.bootstrap_agent.config.gateway_processing_timeout_seconds,
-                agent=self.bootstrap_agent,
-            )
-            return
-        from ..agent.gateway_parts.recovery import _non_negative_int, _RecoveryContext
-
-        config = self.bootstrap_agent.config
-        params = _RecoveryContext(
-            time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
-            max(1, int(config.gateway_processing_timeout_seconds or 1)), False, self.bootstrap_agent, None,
-            admission_gate=self._admission_gate,
+        recover_gateway_processing_requests(
+            self.paths,
+            startup=False,
+            max_attempts=self.bootstrap_agent.config.gateway_request_max_attempts,
+            timeout_seconds=self.bootstrap_agent.config.gateway_processing_timeout_seconds,
+            agent=self.bootstrap_agent,
         )
-        recover_gateway_processing_requests(self.paths, params=params)
 
 
-    # LLM: 终态post只能复用本dispatcher的原gate重新核Runtime/owner政策；Count0无来源查询，原分页/追平合同不变。
-    #   S5-1c：满页判断改用修复函数回填的领取页条数，"满页"即"还有待核积压"，只需确认的行不再让车道提前退避。
-    # 函数用途: 用本代准入来源补原终态欠账，启动完整核对后沿原扫描游标低频重核。
+    # 满页表示仍有待核积压，启动完整核对后沿原游标继续扫描。
     def _project_terminals_once(self) -> None:
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
-        recovery_context = None
-        if self._admission_gate is not None:
-            from ..agent.gateway_parts.recovery import _RecoveryContext
-
-            recovery_context = _RecoveryContext(
-                time.time(), 1, 1, False, self.bootstrap_agent, None,
-                admission_gate=self._admission_gate,
-            )
         limit, self._projection_page_full = 16, True
         page: dict = {}
         try:
             projected, errors = repair_gateway_terminal_projections(
                 self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
-                recovery_context=recovery_context, page_report=page,
+                page_report=page,
             )
         except Exception as exc:
             # S1-6（V2-W8a）：终态投影段的异常同样挂上脱敏诊断字段后原样上抛。
@@ -1922,22 +1779,7 @@ class _RequestDispatcher:
 
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
-    #   正C只把当前context/Root/gate交queued消费者，bound明确延期；Count0仍原完整对账，不读新角色或库。
-    # 函数用途: 输入调和段沿本代实际来源执行，失败或未支持状态参与原独立退避；Count0 返回对账摘要（车道据此判断空载）。
     def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> dict | None:
-        gate, context = getattr(self, '_admission_gate', None), getattr(self, 'context', None)
-        if (gate is not None or getattr(context, 'control_plane', None) is not None
-                or getattr(context, 'drain_runtime', None) is not None
-                or int(getattr(context, 'coordinator_worker_count', 0) or 0) > 0):
-            from ..agent.gateway_parts.multiprocess_input_reconcile import (
-                reconcile_coordinator_queued_inputs,
-                require_coordinator_input_progress,
-            )
-
-            require_coordinator_input_progress(
-                reconcile_coordinator_queued_inputs(context, self.paths, gate)
-            )
-            return
         summary = reconcile_gateway_input_receipts(
             self.paths,
             self.bootstrap_agent,
@@ -2000,37 +1842,14 @@ class _RequestDispatcher:
         except Exception as budget_exc:
             loop_health.note_print_failure("gateway_connection_budget", budget_exc)
 
-    # LLM: 已认领原claim提交失败保持原处理责任；P6保未知出生缺口，不把空_threads当不存在，Count0不增观察。
     # LLM: 保存真实submit返回的原Future与原claim；不重新提交错误或复制执行source。
     # 函数用途: 提交原请求并保留准确完成对象，提交失败仍沿原资源责任。
     def _submit(self, claim: GatewayClaim, user_key: str, conversation_key: str) -> None:
-        try:
-            if self._continuations is None:
-                future = self._executor.submit(self._execute, claim, user_key, conversation_key)
-            else:
-                future = self._continuations.submit(
-                    claim, lambda: self._execute_steps(claim, user_key, conversation_key), owner_key=user_key,
-                )
-            with self._future_gate:
-                self._request_futures[future] = (claim, user_key, conversation_key)
-        except BaseException as error:
-            if self._drain_group is not None:
-                self._drain_group.retain_fault(error)
-            raise
-
-
-    def _execute(self, claim: GatewayClaim, user_key: str, conversation_key: str) -> None:
-        from ..agent.observability.concurrency_metrics import gateway_worker_busy
-
-        gateway_worker_busy(1)
-        try:
-            with self._request_execution_scope(claim, user_key, conversation_key) as resolve_agent:
-                _process_claimed_gateway_request_path(
-                    resolve_agent(), self.paths, claim.path, f"gw-exec-{threading.get_ident()}", claim=claim,
-                )
-        finally:
-            gateway_worker_busy(-1)
-
+        future = self._continuations.submit(
+            claim, lambda: self._execute_steps(claim, user_key, conversation_key), owner_key=user_key,
+        )
+        with self._future_gate:
+            self._request_futures[future] = (claim, user_key, conversation_key)
     def _execute_steps(self, claim: GatewayClaim, user_key: str, conversation_key: str):
         from ..agent.gateway_parts.request_worker import _process_claimed_gateway_request_path_steps
 
@@ -2052,39 +1871,30 @@ class _RequestDispatcher:
             return agent
 
         try:
-            scope = nullcontext()
-            if self._admission_gate is not None:
-                from ..agent.gateway_parts.multiprocess_coordinator_execution import (
-                    coordinator_execution_scope,
+            yield resolve_agent
+        except Exception as exc:
+            from ..agent.conversation.agent_tool_approval import (
+                find_approval_retirement_error,
+            )
+
+            if find_approval_retirement_error(exc) is not None:
+                raise
+            _print_gateway_loop_error("gateway_request_execute", processing_path.stem, exc)
+            try:
+                terminalize_unhandled_claimed_gateway_request(
+                    self.paths,
+                    processing_path,
+                    exc,
+                    agent=agent,
+                    expected_execution_attempt_id=claim.execution_attempt_id,
+                    expected_lease_epoch=claim.lease_epoch,
                 )
-
-                scope = coordinator_execution_scope(self._admission_gate, claim, self.bootstrap_agent)
-            with scope:
-                try:
-                    yield resolve_agent
-                except Exception as exc:
-                    from ..agent.conversation.agent_tool_approval import (
-                        find_approval_retirement_error,
-                    )
-
-                    if find_approval_retirement_error(exc) is not None:
-                        raise
-                    _print_gateway_loop_error("gateway_request_execute", processing_path.stem, exc)
-                    try:
-                        terminalize_unhandled_claimed_gateway_request(
-                            self.paths,
-                            processing_path,
-                            exc,
-                            agent=agent,
-                            expected_execution_attempt_id=claim.execution_attempt_id,
-                            expected_lease_epoch=claim.lease_epoch,
-                        )
-                    except Exception as terminalize_exc:
-                        _print_gateway_loop_error(
-                            "gateway_request_terminalize",
-                            processing_path.stem,
-                            terminalize_exc,
-                        )
+            except Exception as terminalize_exc:
+                _print_gateway_loop_error(
+                    "gateway_request_terminalize",
+                    processing_path.stem,
+                    terminalize_exc,
+                )
         finally:
             admission.release(user_key, conversation_key=conversation_key)
 
@@ -2107,12 +1917,9 @@ class _RequestDispatcher:
         ]
 
     def shutdown(self, *, cancel_active: bool = False) -> None:
-        if self._continuations is not None:
-            # 原 Gateway join 持有总停机预算。尚有物理模型调用时保留本循环为存活证据，
-            # 且继续接受对原请求的关停片，不能提前关 executor 造成执行义务丢失。
-            self._continuations.drain(cancel_active=cancel_active).result()
-        if self._ready_executor is not None:
-            self._ready_executor.shutdown(wait=False)
+        # 保留执行池处理原请求的关停续片，直到在途物理执行返回。
+        self._continuations.drain(cancel_active=cancel_active).result()
+        self._ready_executor.shutdown(wait=False)
         self._executor.shutdown(wait=False)
         self._collect_request_futures()
         with self._future_gate:
@@ -2152,24 +1959,6 @@ def _attach_shared_owner_registry(agent: SimpleAgent, context: GatewayRunContext
         agent._active_owner_registry = shared_active_owner_registry(getattr(context, "agent", None))
     except Exception as exc:
         _print_gateway_loop_error("gateway_request_worker.owner_registry", "owner-registry", exc)
-
-
-# LLM: C信号仅拒旧inline回落；control/Root/lease/runtime仍须同原对象、PID/FD和冻结代次，缺失/复制/关闭不得从DTO重建许可。
-# 函数用途: 验证当前冷C循环确属本次真实组合根，不发模型、建线程或写业务文件。
-def _require_coordinator_loop_source(context):
-    from ..agent.gateway_parts.control_plane import GatewayControlPlane
-    from ..agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
-
-    control, runtime = getattr(context, "control_plane", None), getattr(context, "drain_runtime", None)
-    if (type(control) is not GatewayControlPlane or type(runtime) is not GatewayDrainRuntime
-            or control.paths is not context.paths or runtime.control is not control
-            or type(context.coordinator_worker_count) is not int
-            or context.coordinator_worker_count != control.worker_count):
-        raise ValueError("gateway_original_coordinator_loop_required")
-    runtime.require_original()
-    controller = control.controller()
-    if runtime._closing or controller is None or not controller.active():
-        raise ValueError("gateway_original_coordinator_loop_closed")
 
 
 class _OwnerWakeHints:
@@ -2437,17 +2226,7 @@ def _run_hinted_controller(controller, stop_event, site):
     _run_loop_with_backoff(_HintedStopWait(stop_event, event, hints.backstop, hints._closed_event), tick, fast_replace(site, interval=hints.backstop))
 
 
-# LLM: Count0原supervisor/三设施线程保序；C只接真实metadata来源，不物化远端owner Agent或执行旧inline维护，坏源不回退。
-# 函数用途: 依本次真实组合根选择既有业务循环或C来源发现循环。
 def _gateway_background_main_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
-    from ..agent.gateway_parts.multiprocess_background_discovery import (
-        coordinator_background_required,
-    )
-
-    if coordinator_background_required(getattr(context, "control_plane", None), getattr(context, "paths", None),
-            getattr(context, "coordinator_worker_count", 0)):
-        _run_coordinator_background_sources(context, stop_event)
-        return
     try:
         supervisor = _BackgroundMainSupervisor(context)
         poll_interval = supervisor.poll_interval
@@ -2479,26 +2258,6 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
             supervisor,
             (reconcile_thread, maintenance_thread, scheduler_due_thread),
         )
-
-
-
-# LLM: 只复用原C发现producer的真实control/Root/lease；普通tick退避保原LoopErrorBackoff，退出不重放、释放P3或启动业务Agent。
-# 函数用途: 在同一原后台线程推进metadata来源发现，不启动三条旧业务控制线程。
-def _run_coordinator_background_sources(context, stop_event):
-    from ..agent.gateway_parts.multiprocess_background_discovery import (
-        CoordinatorBackgroundRequests,
-    )
-
-    _require_coordinator_loop_source(context)
-    sources = CoordinatorBackgroundRequests(context.control_plane, drain_runtime=context.drain_runtime)
-    views = _GatewayViewMaintenance(context, context.paths, candidate_sources=sources)
-    backoff = LoopErrorBackoff()
-    site = _LoopSite("background-main", "gateway_background_main.sources", "background-main", _background_main_poll_interval())
-    while not stop_event.is_set():
-        wait_seconds = _supervisor_tick_survives(sources, backoff, site)
-        views.tick(stop_event)
-        if wait_seconds > 0:
-            stop_event.wait(wait_seconds)
 
 
 # LLM: 后台主循环节奏与派发循环同一套：有活立刻下一拍，空闲等 poll_interval，连续出错按 LoopErrorBackoff 退避并限流打印。
@@ -2660,9 +2419,6 @@ _MEMORY_CURATOR_WORKER_COUNT = 2
 _BASE_SCHEDULER_KEY = "base"
 # 调度器存活心跳节流(秒):>5 分钟没更新即疑死,配合 systemd 快速定位。
 _HEARTBEAT_INTERVAL_SECONDS = 60
-# 策展每日全局配额(默认 5000 次/天,config curator_daily_quota 覆盖):LLM 提取烧钱,
-# 归档类晚一天无害,超限顺延;紧急车道(pending reason)不受此限。
-_CURATOR_DAILY_QUOTA_COUNT = CURATOR_DAILY_QUOTA_DEFAULT_COUNT
 # 算实际消耗的 run 结果状态:只有真正执行了一次 curator 事务才记账;not_due(interval
 # 未到/无新消息)、busy(他人持 lease)、disabled 都没碰 LLM,不算消耗。
 _CURATOR_CONSUMED_STATUSES = frozenset({"succeeded", "failed"})
@@ -3828,10 +3584,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             pool,
         )
 
-    # LLM: 与协调准入共用非负整数读取；0不限额且不改变原owner、停机、会计和future生命周期。
-    # 函数用途: 读取当前Curator每日额度，缺配置沿唯一默认，不在查询时扣额度。
     def _curator_daily_quota(self) -> int:
-        return configured_curator_daily_quota(getattr(self._base_agent, "config", None))
+        default = AgentConfig.curator_daily_quota
+        limit = getattr(getattr(self._base_agent, "config", None), "curator_daily_quota", default)
+        return limit if type(limit) is int and limit >= 0 else default
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 只读检查Curator当日剩余额度，实际消费另行记账。
@@ -4763,11 +4519,9 @@ class _GatewayOwnerMaintenanceController:
                 or report.apply_outcome != "applied" or getattr(report.retention, "legal_hold", None) is not False
                 or time.monotonic() >= deadline):
             return
-        from ..agent.gateway_parts.multiprocess_mode import current_worker_partition
-
         home = self._base_home
         root = getattr(home, "root", None)
-        if (current_worker_partition() is not None or not isinstance(root, Path) or not root.is_absolute()
+        if (not isinstance(root, Path) or not root.is_absolute()
                 or home.owner_home_dir != root / "owners" / "local" / "main"):
             return
 
@@ -4814,10 +4568,10 @@ class _GatewayOwnerMaintenanceController:
     def _run_scoped_owner(self, identity, current, reports) -> None:
         key = (identity.provider, identity.owner_kind, identity.owner_id)
         try:
-            from ..agent.gateway_parts.request_entry_admission import require_request_execution
+            from ..agent.common.managed_owner_generation import require_managed_owner_generation
 
             location = resolve_owner_home_location(self._base_home.root, identity)
-            require_request_execution(home=location)
+            require_managed_owner_generation("request_admission")
             try:
                 due = owner_maintenance_due(location.owner_home_dir, now=current)
             except Exception:
@@ -5031,13 +4785,6 @@ class _GatewaySchedulerDueController:
         return announced
 
 
-# LLM: 原C组合根标志仅禁止这里直接运行业务，不替代P3/P5或租约；普通Count0无新I/O。
-# 函数用途: 判断原controller是否应让既有后台来源进入独立请求主链。
-def _coordinator_request_context(context: GatewayRunContext) -> bool:
-    return (int(getattr(context, "coordinator_worker_count", 0) or 0) > 0
-            or getattr(context, "control_plane", None) is not None)
-
-
 # LLM: 独立于对话回合的死 runner 孤儿收敛器；复用共享 owner 登记表与独立 scoped-agent 池，巡检节流与完成水位变化联动须与 test_gateway_orphan_reconciler.py 保持一致。
 # 类用途: 在网关后台周期性扫描并回收失联的子代理与任务运行态，不阻塞主模型执行。
 class _GatewayOrphanReconciler:
@@ -5049,10 +4796,7 @@ class _GatewayOrphanReconciler:
     concurrent state changes.
     """
 
-    # LLM: 正C仅在此关闭直接扫业务，来源发现由原请求生产者负责；Count0保main真实owner池。
-    # 函数用途: 记录原组合根结构边界，不创建任何后台执行许可。
     def __init__(self, context: GatewayRunContext) -> None:
-        self._coordinator_requests = _coordinator_request_context(context)
         self._base_agent = _gateway_agent_from_context(context)
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         self._owner_pool: object | None = None
@@ -5092,7 +4836,7 @@ class _GatewayOrphanReconciler:
         self._owner_executor = DurableDaemonThreadPoolExecutor(
             max_workers=self._owner_worker_limit,
             thread_name_prefix="orphan-owner",
-            idle_timeout_seconds=None if self._coordinator_requests else _OWNER_WORKER_IDLE_SECONDS,
+            idle_timeout_seconds=_OWNER_WORKER_IDLE_SECONDS,
             resident_core=True,
         )
         poll_interval = min(1.0, max(0.1, self.interval / 10.0))
@@ -5105,11 +4849,7 @@ class _GatewayOrphanReconciler:
         finally:
             self._shutdown_executors()
 
-    # LLM: 正C不直接物化owner或恢复任务，避免绕过独立request/P3/P5；Count0原完整body继续执行。
-    # 函数用途: 只在原单进程车道推进监督，正C业务交给原来源运输。
     def _async_tick(self, *, now: float | None = None) -> None:
-        if self._coordinator_requests:
-            return None
         current = time.monotonic() if now is None else float(now)
         self._collect_finished_sweeps()
         self._submit_base_sweep(current)
@@ -5262,11 +5002,7 @@ class _GatewayOrphanReconciler:
 
     # LLM: 同步入口复用后台扫描的租用规则；身份发现和回收各自沿原有结构化账本。
     # 函数用途: 执行一轮同步遗留工作检查，供命令和测试调用。
-    # LLM: 正C不直接物化owner或恢复任务，避免绕过独立request/P3/P5；Count0原完整body继续执行。
-    # 函数用途: 只在原单进程车道推进监督，正C业务交给原来源运输。
     def tick(self) -> list[dict[str, object]]:
-        if self._coordinator_requests:
-            return []
         self._seed_owner_registry()
         reports = [self._sweep(self._base_agent, "base")]
         owners = self._registry.hard_snapshot()
@@ -5507,10 +5243,6 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
         stop_event.wait(max(1, GATEWAY_HEARTBEAT_INTERVAL_SECONDS))
 
 
-# 仅去重本进程观察日志，按根、代次与分区隔离；不提供工作进程存活或执行权限。
-_WORKER_PARTITION_EXIT_LOGGED: set[tuple[str, str, int]] = set()
-
-
 # 心跳优先运输本次运行上下文的出生身份和启动锚点。兼容调用只能继承同出生身份的已发布锚点。
 def _write_gateway_heartbeat(
     paths: GatewayPaths,
@@ -5520,16 +5252,8 @@ def _write_gateway_heartbeat(
     pid: int,
     context: GatewayRunContext | None = None,
 ) -> None:
-    from ..agent.common.global_write_guard import require_global_writer
-    from ..agent.gateway_parts.multiprocess_coordinator import (
-        CoordinatorUnavailable,
-        coordinator_for_root,
-    )
-
-    require_global_writer("gateway_heartbeat")
-    lease = coordinator_for_root(paths.root, context=paths)
-    if agent is None and lease is None:
-        raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
+    if agent is None:
+        raise RuntimeError("Gateway 心跳缺少已初始化的 agent")
     counts = gateway_request_counts(paths, include_archives=False)
     snapshot = loop_health.snapshot()
     health = evaluate_dispatcher_stall(snapshot, pending_count=counts.get("pending", 0))
@@ -5539,29 +5263,6 @@ def _write_gateway_heartbeat(
     background = evaluate_background_main_stall(snapshot)
     if loop_health.note_background_main_stall(bool(background["background_main_stalled"]) and status == "running"):
         _record_background_main_stall(paths, agent, background, snapshot.get("background_main_thread_ident"))
-    exited = []
-    try:
-        from .gateway_worker_runtime import _CURRENT_WORKERS, observe_exited_worker_partitions
-
-        exited = list(observe_exited_worker_partitions(paths))
-    except Exception as exc:
-        exited = []
-        _note_loop_tick_error(_LoopSite("heartbeat", "gateway.worker_exit_observation", "heartbeat"),
-                              exc, LoopErrorBackoff())
-    for index in exited:
-        try:
-            workers = _CURRENT_WORKERS.get(str(paths.root))
-            key = (str(paths.root), workers.control.c_run_id, index)
-            if key not in _WORKER_PARTITION_EXIT_LOGGED:
-                process = workers._created_origins[index][1]
-                payload = {"worker": index, "pid": process.pid, "returncode": process.returncode}
-                _WORKER_PARTITION_EXIT_LOGGED.add(key)
-                print(hot_json.dumps({"event": "gateway_worker_partition_exited", **payload}), file=sys.stderr)
-                if agent is not None:
-                    log_gateway_event(agent, "gateway_worker_partition_exited", payload)
-        except Exception as exc:
-            _note_loop_tick_error(_LoopSite("heartbeat", "gateway.worker_exit_log", "heartbeat"),
-                                  exc, LoopErrorBackoff())
     from ..agent.gateway_parts.daemon_metadata import build_process_identity
     from ..agent.gateway_parts.io import gateway_lock_writers_drained
 
@@ -5572,23 +5273,21 @@ def _write_gateway_heartbeat(
         identity = build_process_identity(pid)
         started_at = _heartbeat_generation_started_at(paths, pid, identity)
     _commit_gateway_heartbeat(
-        paths, lease,
+        paths,
         {
             "status": status,
             "process_identity": identity,
             "request_lease_mode": "process" if gateway_lock_writers_drained(paths) else "bridge",
-            **({"c_run_id": lease.c_run_id} if lease is not None else {}),
             "pid": pid,
             "started_at": started_at,
             "updated_at": time.time(),
             "gateway_workspace": str(paths.root),
-            "subagent_workspace": str(agent.subagents.workspace) if agent is not None else "",
+            "subagent_workspace": str(agent.subagents.workspace),
             "task_continuation": "owner_scoped_event_driven",
             "request_counts": counts,
             "queue_ages": gateway_queue_ages(paths),
             # 两层限流在飞快照(全局 total + 每用户计数):压测/排障看"谁占着坑"。
             "inflight": admission.snapshot(),
-            "worker_partitions_exited": exited,
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。
             **health,
         },
@@ -5640,28 +5339,10 @@ def _record_background_main_stall(paths, agent, health, thread_ident):
         _print_gateway_loop_error("gateway.background_main.stall_event", "heartbeat", exc)
 
 
-# LLM: payload计算在原末写门外；Count0无C时沿原writer，已进入C后原lease丢失/替换一律拒写，不借TTL/心跳文件授信。
-# 函数用途: 在原C生命周期短门内写现有心跳文件，默认单进程保原写入路径。
-def _commit_gateway_heartbeat(paths, lease, payload):
-    from ..agent.gateway_parts.multiprocess_coordinator import (
-        CoordinatorUnavailable,
-        coordinator_for_root,
-        coordinator_role_present,
-    )
-
-    if lease is None:
-        if coordinator_role_present(paths.root, context=paths):
-            raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
-        if payload["status"] in {"stopped", "failed", "interrupted", "http_server_error"}:
-            _commit_terminal_standalone_heartbeat(paths, payload)
-        else:
-            write_json_file(paths.heartbeat, payload)
-        return
-    with lease._lifecycle_gate:
-        if (getattr(paths, "_coordinator_role_lease", None) is not lease
-                or lease.control_plane is None or lease.control_plane.paths is not paths
-                or coordinator_for_root(paths.root, context=paths) is not lease):
-            raise CoordinatorUnavailable("COORDINATOR_CONTEXT_REQUIRED")
+def _commit_gateway_heartbeat(paths: GatewayPaths, payload: dict) -> None:
+    if payload["status"] in {"stopped", "failed", "interrupted", "http_server_error"}:
+        _commit_terminal_standalone_heartbeat(paths, payload)
+    else:
         write_json_file(paths.heartbeat, payload)
 
 

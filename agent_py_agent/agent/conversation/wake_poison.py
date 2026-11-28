@@ -508,14 +508,9 @@ def _error_reason_code(error: Exception) -> str:
 def _is_uncounted(error: Exception) -> bool:
     from ..backends.bounded_call import BoundedCallExitUnconfirmedError
     from ..backends.errors import is_provider_environment_fault
-    from ..common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-        RequestExecutionOutcomeUncertainError,
-    )
-    from ..common.tool_write_context import ToolWriteContextUnavailable
+    from ..common.owner_write_errors import ToolWriteContextUnavailable
 
-    if isinstance(error, (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                          RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+    if isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
         return True
     return is_provider_environment_fault(error) or _is_transient(error)
 

@@ -22,7 +22,6 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..common.global_write_commit import execute_global_write
 from ..common.json_io import (
     locked_json_path,
     read_jsonl_objects_report,
@@ -53,7 +52,7 @@ def _memory_record_from_obj(obj: dict) -> MemoryRecord | None:
     except (TypeError, ValueError):
         return None
 
-from ._jsonl_indexing import _NATIVE_MEMORY_ERRORS, JsonlMemoryIndexMixin
+from ._jsonl_indexing import JsonlMemoryIndexMixin
 from .generation_manifest import MemoryPolicyV2
 from .operations import (
     append_memory_operation_events,
@@ -286,7 +285,6 @@ class MemorySubjectConflict(ValueError):
             "list and replace the stable entry_id"
         )
 # LLM: 唯一真实JSONL依赖DTO只聚合原七个引用/配置和IO bool；不签权、不持source/callback、不管理生命周期。
-# 类用途: 让原constructor和C显式factory共用同一初始化输入，避免增加第九个展开参数。
 @dataclass(frozen=True)
 class JsonlMemoryDependencies:
     local_store: LocalStore | None = None
@@ -296,7 +294,6 @@ class JsonlMemoryDependencies:
     semantic_status: dict[str, str] | None = None
     quota_enforcer: OwnerQuotaEnforcer | None = None
     vector_identity: dict[str, object] | None = None
-    coordinator_io: bool = False
 
 
 
@@ -364,17 +361,12 @@ class _JsonlMemoryIdentityMixin:
         semantic_status = dependencies.semantic_status
         quota_enforcer = dependencies.quota_enforcer
         vector_identity = dependencies.vector_identity
-        coordinator_io = dependencies.coordinator_io
-        self.coordinator_io = coordinator_io
         self.path = Path(path)
         self.local_store = local_store
         self.ops_path = Path(ops_path) if ops_path is not None else None
         self.candidate_service = candidate_service
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
-        if self.coordinator_io:
-            _coordinator_memory_write(lambda: ensure_private_dir(self.path.parent))
-        else:
-            ensure_private_dir(self.path.parent)
+        ensure_private_dir(self.path.parent)
         self._embedder = embedder  # 配了 → 记忆召回加一路语义向量(检索拓宽 #1);None → 纯关键词
         self._semantic_status = dict(semantic_status or {"state": "configured" if embedder is not None else "disabled"})
         self._semantic_errors: dict[str, str] = {}
@@ -407,7 +399,7 @@ class _JsonlMemoryIdentityMixin:
     # LLM: 只取原formal锁；调用方先quota→policy准入，锁内禁止反取上层锁。
     # 函数用途: 共用普通及协调写入的正式记忆锁。
     def _locked_memory(self):
-        return locked_json_path(self.path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_memory_write}))
+        return locked_json_path(self.path)
 
     # LLM: add 仍走 add_record/apply_batch 唯一权威提交链；attributes 只承载结构化来源等元数据。
     # 函数用途: 便捷新增一条长期记忆，并返回实际写入或已存在的稳定记录。
@@ -617,10 +609,8 @@ class _JsonlMemoryMutationMixin:
                     entry_ids=final_removed_ids,
                     content_hashes=removed_content_hashes,
                     admission=cleanup_admission,
-                    **({} if not self.coordinator_io else {"coordinator_io": True}),
                 )
-            append_memory_operation_events(self.ops_path, persisted, admission=cleanup_admission,
-                **({} if not self.coordinator_io else {"coordinator_io": True}))
+            append_memory_operation_events(self.ops_path, persisted, admission=cleanup_admission)
             self._after_commit_indexes(persisted, _admission=cleanup_admission)
             # 已删除取全部历史版本；replace仅取被覆盖版本，新正文缓存不在清理范围内。
             if not final_removed_ids:
@@ -759,17 +749,12 @@ class _JsonlMemoryMutationMixin:
         replacement = committed[0]
         history = [prior, replacement] if prior is not None else committed
         record, = _compact_memory_events(history, snapshot)
-        commit = _coordinator_memory_write if self.coordinator_io else None
-
         def write(path, raw):
-            if commit is None:
-                write_private_text_file_atomic_unlocked(path, raw, preserve_bytes=True)
-            else:
-                commit(lambda: write_private_text_file_atomic_unlocked(path, raw, replace_once=True, preserve_bytes=True))
+            write_private_text_file_atomic_unlocked(path, raw, preserve_bytes=True)
 
         max_chars = self.memory_policy().active_library_max_chars
         pinned_ids = managed_locked_memory_ids(self.path)
-        opts = {"write": write, "admission": admission, "commit": commit}
+        opts = {"write": write, "admission": admission}
         fixed_size = False
         if segment is not None:
             payload = _memory_events_text([record]).encode("utf-8")
@@ -881,7 +866,6 @@ class _JsonlMemoryMutationMixin:
 
 # LLM: 检索与治理分离；Search只消费本库冷热权威的已验证候选，有界partial不代表完整，投影不授予正文权。
 # 类用途: 提供关键词/语义融合与 scope 内确定性召回。
-# LLM: C只在实际embedding前复用原scope纯当前校验；实际native先同对象穿出，不重搜/重嵌，原排序保持。
 # 类用途: 复用原JSONL与派生融合检索，显式访问flush归HTTP调用方。
 class _JsonlMemorySearchMixin:
     # LLM: 向量空间身份/维度由真实store.search复核；命中先按所给权威快照的ID/正文过滤，索引不授予事实权。
@@ -899,8 +883,6 @@ class _JsonlMemorySearchMixin:
             ok, reason = store.identity_status()
             if not ok:
                 raise VectorIdentityError(reason)
-            if self.coordinator_io:
-                _coordinator_memory_write(lambda: None)
             with embedding_input_type("query"):
                 query_vector = self._embedder.embed([query])[0]
             hits = store.search(query_vector, top_k=top_k)
@@ -908,8 +890,6 @@ class _JsonlMemorySearchMixin:
             self._record_semantic_health("identity", exc)
             return [], str(getattr(exc, "reason", "") or "vector_identity_mismatch")
         except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
             self._record_semantic_health("search", exc)
             return [], "embedding_failed"
         self._record_semantic_health("identity")
@@ -1315,7 +1295,7 @@ class _JsonlMemorySearchMixin:
         revision = _search_authority_revision(self.path)
         embedder = None if lexical_only or not str(query or "").strip() else self._embedder
         latency_safe = latency_safe or (
-            not self.coordinator_io and bool(getattr(self.quota_enforcer, "max_bytes", 0))
+            bool(getattr(self.quota_enforcer, "max_bytes", 0))
         )
         options = {"scopes": scopes} if scopes is not None else {}
         if embedder is not None:
@@ -1468,8 +1448,6 @@ class _JsonlMemorySearchMixin:
             if reported:
                 self._record_semantic_health("cache_write", reported)
         except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
             self._record_semantic_health("cache_write", exc)
 
     # LLM: 锁内复核判据必须是最新 active 状态；只返回当前仍有效的缓存键集合。
@@ -1516,8 +1494,6 @@ class _JsonlMemorySearchMixin:
                     _purge_text_vector_orphans(self, admission=admission)
             self._record_semantic_health("cache_purge")
         except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
             self._record_semantic_health("cache_purge", exc)
 
     # LLM: 指纹与正文哈希的组合只有一个实现，读/写/清理三处共用，避免键口径再次分叉。
@@ -1629,7 +1605,6 @@ def _search_authority_revision(path):
 
 # LLM: 生命周期治理与检索投影分离:Lifecycle 只做访问信号、总量闸与健康快照,不直接召回。
 # 类用途: 提供访问记录、flush、condense、过期视图与运行快照。
-# LLM: C专用snapshot flush仅追加同source固定末写；不改变普通维护或Count0的原flush策略。
 # 类用途: 管理原记忆访问与维护生命周期，明确区分C成功访问的显式落盘。
 # LLM: C共用当前转层/访问算法；generation屏障先行的partial保留，不新建恢复表或改变user_explicit不遗忘语义。
 # 类用途: 管理原长期记忆访问元数据与配额治理。
@@ -1706,7 +1681,7 @@ class _JsonlMemoryLifecycleMixin:
         owner = self.path.parents[2] if len(self.path.parents) >= 3 else self.path.parent
         with _quota_admission(self.quota_enforcer, _admission) as admission, _managed_policy_scope(owner):
             with self._locked_memory():
-                return MemoryReadIndex(self.path, coordinator_io=self.coordinator_io).rebuild_step(
+                return MemoryReadIndex(self.path).rebuild_step(
                     batch_size=batch_size, admission=admission)
 
     # LLM: 兼容仅需记录的维护调用方；破坏性跨阶段操作使用带source_opened的快照，不以空列表推断缺库。
@@ -1753,8 +1728,6 @@ class _JsonlMemoryLifecycleMixin:
         locations = MemoryReadIndex(self.path).access_locations(snapshot, root)
         if locations is None:
             return None
-        if commit is None and self.coordinator_io:
-            commit = _coordinator_memory_write
 
         def write(path, raw):
             if commit is None:
@@ -1785,36 +1758,6 @@ class _JsonlMemoryLifecycleMixin:
                     _write_compacted_memory(self, current_events, current_events, pending, admission)
                     count = len(pending)
                 _consume_pending_snapshot(self, snapshot)
-        return count
-
-    # LLM: 只给当前owner实际HTTP长scope使用；原formal锁在Root外持有，锁出生/固定一次replace各消费同source末门，失败保完整snapshot。
-    #   只在成功search后显式调用，不在finally补写；原默认flush/apply_batch不变，C3-J另负责其它写链。
-    # LLM: 遵循quota→policy→formal锁序并在同次source末门写压实结果，不枚举删除账、不保留单独touch；失败保snapshot，成功只清旧值。
-    # 函数用途: 在协调来源下折叠访问信号。
-    def flush_access_events_from_source(self) -> int:
-        from ..common.global_write_commit import execute_global_write
-
-        snapshot = self._access_snapshot()
-        if not snapshot:
-            return 0
-
-        # LLM: 仅将原lock FD出生或固定formal writer交给当前活source，不持有新callback、不接受外部path。
-        # 函数用途: 要求本次C末门存在，缺源不得按Count0回退。
-        def commit(operation):
-            return execute_global_write(operation, require_scope=True)
-
-        resolved = self.path.absolute()
-        owner_home = resolved.parents[2] if len(resolved.parents) >= 3 else resolved.parent.parent
-        with _quota_admission(self.quota_enforcer, None) as admission, _managed_policy_scope(owner_home):
-            with locked_json_path(self.path, birth_commit=commit):
-                count = self._flush_indexed_access(snapshot, admission, commit=commit)
-                if count is None:
-                    current_events = _strict_memory_events(self.path, require_source=True, include_tombstones=False)
-                    active_ids = {record.entry_id for record in _materialize_memory_events(current_events)}
-                    pending = {key: stamp for key, stamp in snapshot.items() if key in active_ids}
-                    _write_compacted_memory(self, current_events, current_events, pending, admission, commit=commit)
-                    count = len(pending)
-        _consume_pending_snapshot(self, snapshot)
         return count
 
     # LLM: 原参数仅保留调用形状，条数/比例不再决定遗忘；只按字符预算同代转冷，返回搬迁条目而非删除事件。
@@ -1944,9 +1887,7 @@ def _stored_vectors_for(memory: object, docs: list[tuple[str, str]]) -> dict[str
     try:
         store = memory._vector_store()
         stored = store.stored_vectors(doc_id for doc_id, _text in docs) if store is not None else {}
-    except Exception as exc:
-        if getattr(memory, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-            raise
+    except Exception:
         return {}
     texts = dict(docs)
     return {doc_id: vector for doc_id, (vector, text) in stored.items() if text == texts.get(doc_id)}
@@ -1971,8 +1912,6 @@ def _text_cache_vectors_for(memory: object, docs: list[tuple[str, str]]) -> dict
         memory._record_semantic_health("cache_read", cache.last_read_error)
         return {doc_id: found[key] for doc_id, key in keys.items() if isinstance(found.get(key), list)}
     except Exception as exc:
-        if getattr(memory, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-            raise
         memory._record_semantic_health("cache_read", exc)
         return {}
 
@@ -2028,7 +1967,7 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
         if self._vector_store_cache is None:
             from ..retrieval.vector_store import VectorStore
 
-            self._vector_store_cache = VectorStore(self._vector_store_path(), identity=self._vector_identity, **({} if not self.coordinator_io else {"coordinator_io": True}))
+            self._vector_store_cache = VectorStore(self._vector_store_path(), identity=self._vector_identity)
         return self._vector_store_cache
 
     # LLM: 向量库固定在正式记忆 JSONL 同目录的 memory_vectors.json；状态预览和语义通道必须指向同一文件。
@@ -2048,7 +1987,7 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
         if self._text_vector_cache_obj is None:
             from ..retrieval.text_vector_cache import TextVectorCache
 
-            self._text_vector_cache_obj = TextVectorCache(self.path.parent / "memory_text_vectors.json", **({} if not self.coordinator_io else {"coordinator_io": True}))
+            self._text_vector_cache_obj = TextVectorCache(self.path.parent / "memory_text_vectors.json")
         return self._text_vector_cache_obj
 
     def _embedding_space(self):
@@ -2092,8 +2031,6 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
             for offset in range(0, len(records), 32):
                 batch = records[offset:offset + 32]
                 texts = [index_text(record.content, record.attributes) for record in batch]
-                if self.coordinator_io:
-                    _coordinator_memory_write(lambda: None)
                 with embedding_input_type("db"):
                     vectors = embedder.embed(texts)
                 if len(vectors) != len(batch):
@@ -2101,8 +2038,6 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
                 if self._write_current_vectors(store, list(zip(batch, vectors, texts, strict=True)), space=space):
                     self._record_semantic_health("index")
         except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
             self._record_semantic_health("index", exc)
 
     def _current_projection_records(self, ids):
@@ -2232,15 +2167,9 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
                     dropped = len(cache)
                     cache.discard(**options)
         except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
             from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-            from ..common.request_execution_ports import (
-                RequestExecutionContextUnavailable,
-                RequestExecutionOutcomeUncertainError,
-            )
-            from ..common.tool_write_context import ToolWriteContextUnavailable
-            if isinstance(exc, (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
+            from ..common.owner_write_errors import ToolWriteContextUnavailable
+            if isinstance(exc, (
                                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)):
                 raise
             return 0, f"{type(exc).__name__}: {exc}"
@@ -2259,14 +2188,8 @@ class _JsonlMemoryRecallMixin(_JsonlMemorySearchMixin, _JsonlMemoryLifecycleMixi
         try:
             from ..retrieval.text_vector_cache import TextVectorCache
 
-            if self.coordinator_io:
-                if self._text_vector_cache_obj is None:
-                    self._text_vector_cache_obj = TextVectorCache(self.path.parent / "memory_text_vectors.json", coordinator_io=True)
-                return self._text_vector_cache_obj
             return TextVectorCache(self.path.parent / "memory_text_vectors.json")
-        except Exception as exc:
-            if self.coordinator_io and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                raise
+        except Exception:
             return None
 
     # LLM: 文件读取先 materialize 版本事件并过滤删除/过期，供正常召回使用。
@@ -3072,10 +2995,6 @@ def _select_diverse_memory_records(
     return selected
 
 
-# LLM: 只消费当次真实scope；准确目录/FD出生及已批准付费前纯当前校验复用此门，不储存callback。
-# 函数用途: 为C原JSONL固定本地叶逐次核对来源，网络/扫描/锁等待不入Root。
-def _coordinator_memory_write(operation):
-    return execute_global_write(operation, require_scope=True)
 
 
 # LLM: 仅原writer已成功后比较删除本次旧快照；新时间戳和任何失败保留原pending，不建第二账。
@@ -3232,8 +3151,6 @@ def _write_compacted_memory(memory, history, events, pending, admission, *, comm
         admission.check(changes, **options)
     if redact_contents:
         memory._redact_local_tool_ledgers(redact_contents)
-    if commit is None and memory.coordinator_io:
-        commit = _coordinator_memory_write
 
     # LLM: 仅编码后的固定叶进原末门，不把扫描、锁等待或上层准入搬进来源校验。
     # 函数用途: 复用普通或C私有原子writer。
@@ -3335,7 +3252,7 @@ def _vector_backfill_job(memory, query, records, cached):
 # LLM: 全进程最多4个工作，每owner最多1个；C无跨线程来源不偷传source，保未补齐事实。
 # 函数用途: 将缺失查询/文档向量排入后台，前台不等待网络。
 def _queue_vector_backfill(memory, query, records, cached):
-    if memory._embedder is None or memory.coordinator_io:
+    if (memory._embedder is None):
         return False
     job = _vector_backfill_job(memory, query, records, cached)
     if not job[-1] and _query_vector(memory, query):
@@ -3374,9 +3291,7 @@ def _backfill_identity_current(job):
     from ..retrieval.text_vector_cache import embedder_fingerprint
 
     memory, owner, embedder, fingerprint, identity, dimension, _query, _records = job
-    return (not memory.coordinator_io and memory._memory_path_key() == owner and memory._embedder is embedder
-            and embedder_fingerprint(embedder) == fingerprint and memory._vector_identity == identity
-            and getattr(embedder, "dim", None) == dimension)
+    return (memory._memory_path_key() == owner and memory._embedder is embedder and embedder_fingerprint(embedder) == fingerprint and memory._vector_identity == identity and getattr(embedder, "dim", None) == dimension)
 
 
 # LLM: 网络不占quota/policy/formal锁；发布同formal锁复核owner/model/dim及entry/version/hash/active。

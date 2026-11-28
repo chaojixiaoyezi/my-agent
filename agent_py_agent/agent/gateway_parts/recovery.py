@@ -4,7 +4,6 @@
 # (TURN_RESUME_LIMIT_EXCEEDED). Terminal commit releases exact request-affine claims; failed
 # cleanup stays retryable without re-execution. Check heartbeat/terminal/owner tests on changes.
 # 中断展示事件直接使用 paths/stream_writer，不通过请求执行器反向导入，也不改变终态写账顺序。
-# LLM: 多进程恢复核同期P2/P3/原owner RuntimePolicy；当前主线分页、精确CAS、媒体、终态和Count0合同保留。
 # 模块用途: 恢复 Gateway 中断的请求，分清服务重启和真正卡死，并保证同一回合只有一个终态和执行者。
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ import json
 import math
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -51,6 +50,7 @@ from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
 from .request_ready_index import move_pending_request
+from .standalone_sources import ReverseMigrationUnsupported, require_standalone_request
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
@@ -77,8 +77,7 @@ TURN_RESUME_LIMIT_ERROR_CODE = "TURN_RESUME_LIMIT_EXCEEDED"
 MAX_UNPLANNED_RESUME_COUNT = 3
 
 
-# LLM: context只保存原预算/时间和宿主注入的实际P3门，不从JSON构造gate；None只有Count0可走原路，正MP保责任。
-# 类用途: 固定一轮恢复扫描输入，dispatcher可附同本代真实准入来源。
+# 扫描只使用这一轮冻结的时间、预算及租约观察。
 @dataclass(frozen=True)
 class _RecoveryContext:
     now: float
@@ -89,8 +88,6 @@ class _RecoveryContext:
     lease_stale_seconds: int | None
     # 安全重启排空后的接班启动：旧进程已确认退出，续跑不需要防崩溃循环的等待延迟。
     planned_restart: bool = False
-    # 仅实际dispatcher注入原P3门；None在正MP只保留责任，不能创建影子gate。
-    admission_gate: object | None = None
     process_lease_observations: dict | None = None
 
 
@@ -194,7 +191,6 @@ def recover_gateway_processing_requests(
     ).summary
 
 
-# LLM: 原故障边界可只读核canonical已提交事实，但仍返回原错误/欠账，不据此续跑或释放原P3。
 # 函数用途: 扫描原processing并报告实际动作与补交故障，计数不代替终态权威。
 def recover_gateway_processing_requests_report(
     paths: GatewayPaths,
@@ -294,6 +290,7 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
         # 真损坏的记录留给全量恢复扫描按原合同收口，定向收尾不走无 attempt 围栏的失败收口。
         return not request_path.exists()
     payload = report.payload or {}
+    require_standalone_request(payload)
     if payload.get("execution_attempt_id") != entry.attempt_id:
         return True
     if _deferred_closeout_moot(paths, request_path, payload):
@@ -328,7 +325,20 @@ def _ensure_recovery_dirs(paths: GatewayPaths) -> None:
         folder.mkdir(parents=True, exist_ok=True)
 
 
-# LLM: 启动识别pending运输半态但不重做业务/累计续跑；全部动作仍沿原MP来源和T/terminal/指纹围栏，未知状态不放行。
+def _recover_and_release_actor(paths, request_path, payload, context, operation, *, operation_scope=nullcontext):
+    from .request_worker import _release_claimed_gateway_actor
+
+    with operation_scope():
+        outcome = operation(paths, request_path, payload, context)
+        if outcome in ("archived", "failed", "requeued"):
+            _release_claimed_gateway_actor(
+                paths, paths.processing / request_path.name, payload,
+                str(payload.get("execution_attempt_id") or ""), terminal=outcome != "requeued",
+            )
+        return outcome
+
+
+# 识别已落盘的运输半态时，仍需核对请求指纹与终态。
 # 函数用途: 区分服务重启续接和真正卡死，避免一个健康长任务因部署多次就被错误终止。
 def _recover_one_processing_request(
     paths: GatewayPaths,
@@ -336,26 +346,19 @@ def _recover_one_processing_request(
     context: _RecoveryContext,
     payload_report,
 ) -> str:
-    from .multiprocess_processing_recovery import (
-        processing_recovery_required,
-        recover_stale_processing,
-    )
-
     if payload_report.load_error is not None:
         # 锁忙（另一方正持有这份记录）或读的同时已被归档都不是损坏：本轮不动，下一轮按当时状态再判。
         if payload_report.lock_busy or not request_path.exists():
             return ""
-        if processing_recovery_required(context):
-            raise DataCorruptionError("processing recovery source is unreadable; original responsibility retained")
         return _fail_unreadable_processing(paths, request_path, payload_report.load_error, context)
     payload = payload_report.payload or {"id": request_path.stem, "kind": "unknown", "created_at": 0}
+    require_standalone_request(payload)
     request_id = request_path.stem
     declared_id = str(payload.get("id") or "").strip()
     if declared_id != request_id:
         raise DataCorruptionError(
             f"gateway processing filename and payload id conflict: {request_id}"
         )
-    # 原metadata含MP专属版本；剥标签必须被原完整指纹发现，不以普通owner字段猜模式或查新P3。
     validated_gateway_request_fingerprint(payload, request_id)
     # 终态未知必须上报原恢复错误，不能落到 stale/pending 分支重新排队。
     if (
@@ -368,7 +371,7 @@ def _recover_one_processing_request(
         with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
             if not acquired:
                 return ""
-            action = recover_stale_processing(
+            action = _recover_and_release_actor(
                 paths, request_path, payload, context, _settle_committed_terminal,
                 operation_scope=gateway_terminal_cleanup_scope,
             )
@@ -384,7 +387,7 @@ def _recover_one_processing_request(
             with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
                 if not acquired:
                     return ""
-                return recover_stale_processing(
+                return _recover_and_release_actor(
                     paths, request_path, payload, context, _recover_terminal_closeout,
                     operation_scope=gateway_terminal_cleanup_scope,
                 )
@@ -394,17 +397,16 @@ def _recover_one_processing_request(
         if "model_wait_closeout" in payload:
             # 等待检查点只可在原领取期间发布；异常 pending 不得通过运输校验重新进入执行队列。
             return ""
-        return recover_stale_processing(paths, request_path, payload, context, _finish_interrupted_queue_move)
-    return recover_stale_processing(paths, request_path, payload, context, _settle_stale_processing)
+        return _recover_and_release_actor(paths, request_path, payload, context, _finish_interrupted_queue_move)
+    return _recover_and_release_actor(paths, request_path, payload, context, _settle_stale_processing)
 
 
 # 恢复只消费已发生效果的准确原回执，锁内重新核当前执行代次、内容指纹和答复摘要。
 def _recover_terminal_closeout(paths, path, payload, context):
-    from .multiprocess_processing_recovery import processing_metadata_scope
     from .request_worker import _finish_claimed_gateway_request_impl
     from .terminal_closeout_intent import clear_committed_terminal_closeout, read_terminal_closeout
 
-    with processing_metadata_scope(paths, path.stem):
+    with gateway_turn_transition(paths, path.stem):
         report = read_json_file_report(path, context="gateway.recovery.terminal_closeout.claim")
         current = report.payload
         if (report.load_error is not None or current.get("status") != "processing"
@@ -412,6 +414,7 @@ def _recover_terminal_closeout(paths, path, payload, context):
                 or current.get("execution_attempt_id") != payload.get("execution_attempt_id")
                 or current.get("lease_epoch") != payload.get("lease_epoch")):
             return ""
+        require_standalone_request(current)
         intent = read_terminal_closeout(paths, current, include_owner_epoch=True)
         if intent is None:
             return ""
@@ -426,13 +429,12 @@ def _recover_terminal_closeout(paths, path, payload, context):
             )
         binding = _terminal_closeout_owner_epoch(current, context.agent, owner_epoch)
 
-    from ..common.request_execution_ports import current_request_execution_source
     from ..user_space.owner_epoch import request_epoch_scope
     from .request_worker import _resolve_request_agent
 
     with ExitStack() as stack:
         agent = context.agent
-        if agent is not None and current_request_execution_source("release") is None:
+        if agent is not None:
             agent = _resolve_request_agent(agent, current, stack)
         if binding is not None:
             stack.enter_context(request_epoch_scope(*binding))
@@ -444,12 +446,10 @@ def _recover_terminal_closeout(paths, path, payload, context):
     return "archived" if clear_committed_terminal_closeout(paths, current, intent_path) else ""
 
 
-# LLM: 只完成已落盘pending的运输，不重算恢复预算、不变执行/owner身份；原MP来源仍由外层核准，T内全文CAS且不覆盖inbox/terminal。
+# 持回合锁核对完整记录，再移动已落盘的 pending，保留执行和 owner 身份。
 # 函数用途: 收回认领rename后或重排rename前退出留下的pending-in-processing文件。
 def _finish_interrupted_queue_move(paths, request_path, payload, context):
-    from .multiprocess_processing_recovery import processing_metadata_scope
-
-    with processing_metadata_scope(paths, request_path.stem):
+    with gateway_turn_transition(paths, request_path.stem):
         report = read_json_file_report(request_path, context="gateway.recovery.pending_transport.recheck")
         if report.load_error is not None:
             raise DataCorruptionError("interrupted queue move source is unreadable")
@@ -742,28 +742,20 @@ def _reconcile_capability_closeout(workspace, proof, *, close=None, publish=None
     return False
 
 
-# LLM: 冷C只取已认证source原workspace及同claim证明，Count0只用已有同owner Agent；pending沿共享转换，不补建manager。
-#   S5-1c：Count0投影车道拿的是宿主bootstrap Agent，证明属于作用域owner时改借owner池里已常驻的原owner实例
-#   （_capability_closeout_owner_agent），找不到就原样返回，由投影marker停放后重试；不构造owner、不跨用户回落。
+# 只取原 owner 已常驻的工作区；冷 owner 未能收口时保留欠账等待下次投影。
 # 函数用途: 在合法恢复短窗中补精确孩子清理，不重跑模型或更换终答。
 def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=None):
     import copy
 
-    from .multiprocess_processing_recovery import current_processing_recovery
-
-    source = current_processing_recovery()
-    proof = _validated_capability_closeout(payload, owner_id=source.home.owner_id if source is not None else None, paths=paths)
+    proof = _validated_capability_closeout(payload, paths=paths)
     if proof is None or proof["acknowledged"]:
         return payload
     proof = copy.deepcopy(proof)
     try:
-        if source is not None:
-            workspace = source.existing_child_workspace(proof)
-        else:
-            owner_agent = _capability_closeout_owner_agent(agent, payload, proof["owner_id"])
-            if owner_agent is None:
-                return payload
-            workspace = owner_agent.subagents.workspace
+        owner_agent = _capability_closeout_owner_agent(agent, payload, proof["owner_id"])
+        if owner_agent is None:
+            return payload
+        workspace = owner_agent.subagents.workspace
     except OSError:
         return payload
     proof["acknowledged"] = _reconcile_capability_closeout(workspace, proof, publish=publish)
@@ -771,9 +763,8 @@ def _recover_parent_capability_closeout(payload, agent, *, publish=None, paths=N
 
 
 # LLM: S5-1c：宿主Agent本身就是证明owner时直接用；否则按请求冻结owner（host_request_owner.v1，经与会话库同一个resolver）
-#   只peek owner池里已常驻的实例——不构造、不touch、不登记活跃owner（Count0恢复取会话库时已按原路径解析过它）。
+#   只取 owner 池里已常驻的实例，不新建或登记活跃 owner。
 #   实例home的owner必须与证明owner完全一致；解析失败、冷owner或不一致都返回None，欠账原样保留，绝不回落到别的用户。
-# 函数用途: 为Count0能力收口找到证明所属owner的既有Agent。
 def _capability_closeout_owner_agent(agent, payload, owner_id):
     if agent is None:
         return None
@@ -799,7 +790,8 @@ def _terminal_closeout_owner_epoch(payload, agent, owner_epoch):
     from ..runtime_db.repository import RuntimeRepository
     from ..runtime_db.schema import runtime_db_path
     from ..user_space.owner_epoch import require_current
-    from .multiprocess_processing_recovery import current_processing_recovery
+    from ..user_space.owner_resolver import resolve_owner_home
+    from .request_worker import _resolve_request_owner_identity
 
     if agent is None and owner_epoch is not None:
         raise BlockingIOError("gateway terminal owner-epoch validation awaits the original owner")
@@ -810,14 +802,7 @@ def _terminal_closeout_owner_epoch(payload, agent, owner_epoch):
         raise DataCorruptionError(
             "GATEWAY_TERMINAL_OWNER_EPOCH_UNAVAILABLE: original terminal intent has no owner epoch; "
             "canonical write not_started; verify original owner generation")
-    source = current_processing_recovery()
-    if source is not None:
-        home = source.home
-    else:
-        from ..user_space.owner_resolver import resolve_owner_home
-        from .request_worker import _resolve_request_owner_identity
-
-        home = resolve_owner_home(agent.home_paths.root, _resolve_request_owner_identity(agent, payload))
+    home = resolve_owner_home(agent.home_paths.root, _resolve_request_owner_identity(agent, payload))
     db_path = runtime_db_path(home.home_dir)
     if not db_path.is_file():
         raise FileNotFoundError("original owner epoch database is unavailable")
@@ -827,11 +812,6 @@ def _terminal_closeout_owner_epoch(payload, agent, owner_epoch):
 
 
 def _terminal_recovery_owner_id(payload, agent):
-    from .multiprocess_processing_recovery import current_processing_recovery
-
-    source = current_processing_recovery()
-    if source is not None:
-        return source.home.owner_id
     if agent is None:
         return None
     from ..user_space.owner_resolver import resolve_owner_home
@@ -849,7 +829,7 @@ def _capability_closeout_pending(payload):
 # LLM: 插话持久操作经 guidance 领域组件； A canonical archive always wins over a leftover hot record. Legacy sealed processing rows
 # are committed without re-running the provider. Exact request-affine claim cleanup precedes
 # the same canonical commit, so a cleanup I/O failure remains a commit retry, not a model retry.
-# LLM: 原issued源内只锁内封存，跨输入T的结算交同issuer后段，缺来源不改执行归属。
+# 归档后退出回合锁，再结算可能涉及其他输入的回执。
 #   S5-1c：能力收口按证明owner路由（见 _recover_parent_capability_closeout），收尾marker带 closeout_retry 以便未确认时停放。
 # 函数用途: 补交已封口的答复和执行权释放，不重跑模型；随后修复用户可见投影。
 def _recover_committed_terminal_processing(
@@ -860,14 +840,9 @@ def _recover_committed_terminal_processing(
     payload: dict,
     agent: SimpleAgent | None,
 ) -> str:
-    from .multiprocess_processing_recovery import (
-        current_processing_recovery,
-        processing_metadata_scope,
-    )
-
     conversation_store, settlement_ok = None, True
     retained = None
-    with processing_metadata_scope(paths, request_id):
+    with gateway_turn_transition(paths, request_id):
         canonical = paths.terminal / f"{request_id}.json"
         # 终态未知向原恢复故障上报，不把旧 processing 当作新的终态来源。
         canonical_committed = gateway_terminal_exists(paths, canonical.name)
@@ -881,6 +856,7 @@ def _recover_committed_terminal_processing(
                     f"canonical gateway terminal archive is unreadable: {request_id}"
                 )
             terminal_payload = report.payload
+            require_standalone_request(terminal_payload)
         else:
             terminal_payload = dict(payload)
             from .terminal_closeout_intent import read_terminal_closeout
@@ -962,15 +938,6 @@ def _recover_committed_terminal_processing(
             request_id,
             terminal_payload,
         )
-
-        source = current_processing_recovery()
-        if source is not None:
-            source.defer_terminal_projection(request_id, conversation_store, settlement_ok)
-            # 原输入结算须在当前T外；先记pending，后段同issuer负责幂等补交。
-            marker = _terminal_projection_marker_path(paths, request_id)
-            previous = read_json_file_report(marker).payload
-            write_json_file_atomic(marker, {**previous, "settlement_pending": True})
-            return "archived"
 
     from .input_delivery_service import settle_gateway_inputs_for_turn
 
@@ -1125,7 +1092,7 @@ def _capability_closeout_parked_until(marker: dict, now: float | None = None) ->
 
 # LLM: A marker may skip expensive conversation/history reconciliation only while all three exact
 # files still match the versions observed after the successful projection transaction.
-# LLM: 未结输入标记不构成追平，旧无字段仍沿Count0原合同；快照不授owner写权。
+# 未结输入标记不构成追平，快照不授予 owner 写权。
 #   S5-1c：严格口径不变（能力收口未确认就不算追平），封存/失败观察照旧只认它；停放口径另见 _terminal_projection_parked_until。
 # 函数用途: 检查原终态展示与结算欠账，变化后回原幂等修复。
 def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> bool:
@@ -1367,7 +1334,7 @@ def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: Recove
         return index.acknowledge("terminal", canonical.stem, version, stamp)
 
 
-# LLM: 只从pending部分索引按调用方持久keyset位置领取有界页，原终态/typed gate/owner/结算链完全保留。
+# 只从待核索引按调用方持久游标领取有界页，逐条核验原终态及结算。
 #   full_scan只开始有界再审计，不同步全目录枚举；并发提交以写前版本CAS留到下一拍，坏行不会挡住后页。
 #   S5-1c：返回值不变（重结算条数, 错误）；page_report（可选）回填本拍领取的待核页条数 selected，含只需确认的行，
 #   车道据此判断“还有积压”。停放中的能力收口行按停放口径直接确认；游标未变化不重写。
@@ -1378,7 +1345,6 @@ def repair_gateway_terminal_projections(
     agent: SimpleAgent | None,
     limit: int = 16,
     full_scan: bool = False,
-    recovery_context: _RecoveryContext | None = None,
     page_report: dict | None = None,
 ) -> tuple[int, list[dict]]:
     projected = 0
@@ -1434,11 +1400,9 @@ def repair_gateway_terminal_projections(
                 raise _TerminalAuthorityCorruption(
                     f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
                 )
-            from .multiprocess_processing_recovery import recover_stale_processing
-
-            context = recovery_context or _RecoveryContext(time.time(), 1, 1, False, agent, None)
+            context = _RecoveryContext(time.time(), 1, 1, False, agent, None)
             with segment_stage("settle"):
-                recover_stale_processing(
+                _recover_and_release_actor(
                     paths, canonical, report.payload, context, _settle_committed_terminal,
                     operation_scope=gateway_terminal_cleanup_scope,
                 )
@@ -1456,6 +1420,7 @@ def repair_gateway_terminal_projections(
                     effect_outcome="not_started",
                     next_action="核对原终态文件、同代请求与能力证明。纠正原文件后由维护复查，勿再次执行原请求。",
                 )
+            if isinstance(exc, (_TerminalAuthorityCorruption, ReverseMigrationUnsupported)):
                 try:
                     with locked_json_path(canonical, blocking=False):
                         if projection_file_stamp(canonical) == observed_stamp:
@@ -1566,6 +1531,7 @@ def _fresh_matching_stale_payload(
         or str(snapshot.get("id") or "").strip() != request_path.stem
     ):
         return None
+    require_standalone_request(fresh)
     expected_attempt = str(snapshot.get("execution_attempt_id") or "").strip()
     if expected_attempt and str(fresh.get("execution_attempt_id") or "").strip() != expected_attempt:
         return None
@@ -1657,11 +1623,7 @@ def _commit_stale_processing_failure(context: dict, failure_context: dict, respo
     paths = context["paths"]
     request_path = context["request_path"]
     request_id = request_path.stem
-    conversation_store = _recovery_conversation_store(
-        context.get("agent"),
-        context["payload"],
-        terminal_response=response,
-    )
+    conversation_store = _recovery_conversation_store(context.get("agent"), context["payload"])
     try:
         terminalize_gateway_request_file(
             paths,
@@ -1688,13 +1650,7 @@ def _commit_stale_processing_failure(context: dict, failure_context: dict, respo
     except OSError as exc:
         _report_gateway_side_effect_error("archive_gateway_failed_request", request_path.stem, exc)
         return ""
-    from .multiprocess_processing_recovery import current_processing_recovery
-
-    source = current_processing_recovery()
-    if source is not None:
-        source.defer_failure_projection(failure_context, response)
-    else:
-        _publish_gateway_failure_response(paths, failure_context, response)
+    _publish_gateway_failure_response(paths, failure_context, response)
     return "failed"
 
 
@@ -1712,10 +1668,8 @@ def _requeue_cause(context: _RecoveryContext) -> str:
 # forward (_active_turn_recovery_marker). This does not start/restart the Gateway itself.
 # 函数用途: 精确重排原回合；服务重启沿用原任务，卡死单独计数，保留启动退避及旧副作用保护。
 def _requeue_stale_processing(paths, request_path, payload, context) -> str:
-    from .multiprocess_processing_recovery import processing_metadata_scope
-
     try:
-        with processing_metadata_scope(paths, request_path.stem):
+        with gateway_turn_transition(paths, request_path.stem):
             return _requeue_stale_processing_locked(paths, request_path, payload, context)
     except OSError as exc:
         _report_gateway_side_effect_error("requeue_gateway_request", request_path.stem, exc)
@@ -1752,16 +1706,7 @@ def requeue_provider_transient_processing(
     request_id: str,
     resume: ProviderTransientResume,
 ) -> bool:
-    from .multiprocess_execution import current_worker_execution
-    from .request_binding import GatewayActiveTurnTransition
-
     try:
-        # 多进程沿当前 worker/coordinator 的原 P5 发布门，P3 保持占用。
-        if current_worker_execution() is not None:
-            transition = GatewayActiveTurnTransition(processing_path, request_id, resume.expected_execution_attempt_id)
-            return transition("requeue", lambda: _provider_transient_requeue_locked(
-                paths, processing_path, request_id, resume,
-            ))
         with gateway_turn_transition(paths, request_id):
             return _provider_transient_requeue_locked(paths, processing_path, request_id, resume)
     except OSError as exc:
@@ -1784,6 +1729,7 @@ def _provider_transient_requeue_locked(
     if report.load_error is not None or not isinstance(report.payload, dict):
         return False
     fresh = report.payload
+    require_standalone_request(fresh)
     if (processing_path != paths.processing / f"{request_id}.json"
             or not _provider_retry_owns_processing(fresh, request_id, resume)
             or fresh.get("cancel_requested")
@@ -1891,7 +1837,7 @@ def _valid_provider_retry_time(value) -> float:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
 
-# LLM: 重排请求的字段构造保持纯函数：status/priority/退避/恢复标记与正MP运输来源一次写全，lease 字段全部清掉；
+# 重排时一次更新状态、优先级、退避和恢复标记，再清除原租约字段。
 #   不读文件、不写盘，便于单测与审阅。
 # 函数用途: 生成重排后要写回 inbox 的请求 payload。
 def _provider_transient_requeued_payload(
@@ -1973,16 +1919,6 @@ def _provider_transient_requeued_payload(
         requeued["active_turn_recovery"].update(
             provider_logical_call_id=identity[0], provider_episode_generation=identity[1],
         )
-    if isinstance(fresh.get("route"), dict) and dead_attempt_id:
-        requeued["queue_transport_source"] = {
-            "schema_version": "gateway_queue_transport_source.v1",
-            "window": "requeue",
-            "request_id": request_id,
-            "execution_attempt_id": dead_attempt_id,
-            "lease_owner": str(fresh.get("lease_owner") or "").strip(),
-            "lease_epoch": int(fresh.get("lease_epoch") or 0),
-            "route": dict(fresh["route"]),
-        }
     for key in (
         "execution_attempt_id",
         "lease_owner",
@@ -2197,7 +2133,6 @@ def _build_gateway_failure_response(context: dict) -> dict:
 # LLM: This projection runs only after the terminal archive contains the full response. A crash
 # before or during projection can therefore be repaired from that archive without rerunning a model.
 # 流终态经 stream_writer 直接投影，不加载请求执行器；显示失败不改变已归档终态。
-# LLM: 冷C没有业务LocalStore，末段只跳过其可选索引；原context来源、终态/投影顺序和真实Agent同对象路由必须保留。
 # 函数用途: 在终态归档成功后写 response、history 和流事件，仅向实际业务宿主写原索引。
 def _publish_gateway_failure_response(
     paths: GatewayPaths,
@@ -2229,10 +2164,8 @@ def _publish_gateway_failure_response(
             )
     except Exception:  # noqa: BLE001 - 终态事件是增强, 失败不影响 recovery 本身
         pass
-    from .control_plane import GatewayControlPlane
-
     agent = context.get("agent")
-    if agent and type(agent) is not GatewayControlPlane:
+    if agent:
         log_gateway_payload(
             agent,
             {**response, "prompt": payload.get("prompt", "")},
@@ -2543,7 +2476,6 @@ def _provider_recovery_pin_execution(payload: dict) -> dict | None:
 
 # LLM: 插话持久操作经 guidance 领域组件； Sole terminal transition seals the response before exact claim/guidance cleanup. Failed
 # cleanup leaves a sealed hot record for startup commit repair, never another model invocation.
-# LLM: 有原恢复source时复用同期T短门并推迟跨T输入投影；Count0保main原顺序，退出后不借旧source写入。
 # 函数用途: 原终态只提交一次，实际输入欠账留原marker重试，不重放业务。
 def terminalize_gateway_request_file(
     paths: GatewayPaths,
@@ -2570,11 +2502,6 @@ def terminalize_gateway_request_file(
         raise DataCorruptionError(
             "gateway terminal transition path conflicts with exact request id"
         )
-    from .multiprocess_processing_recovery import (
-        current_processing_recovery,
-        processing_metadata_scope,
-    )
-
     expected = {
         "expected_execution_attempt_id": expected_execution_attempt_id,
         "expected_lease_epoch": expected_lease_epoch,
@@ -2583,23 +2510,15 @@ def terminalize_gateway_request_file(
         "expected_turn_phase": expected_turn_phase,
         "expected_cancel_requested": expected_cancel_requested,
     }
-    with processing_metadata_scope(paths, turn_id):
+    with gateway_turn_transition(paths, turn_id):
         archived, settlement_ok = _terminalize_gateway_request_locked(
             paths, path, target_dir, turn_id, conversation_store, terminal_response, expected,
         )
-        source = current_processing_recovery()
-        if source is not None:
-            source.defer_terminal_projection(turn_id, conversation_store, settlement_ok)
-            marker = _terminal_projection_marker_path(paths, turn_id)
-            previous = read_json_file_report(marker).payload
-            write_json_file_atomic(marker, {**previous, "settlement_pending": True})
-            return archived
     _complete_gateway_terminal_projection(paths, turn_id, conversation_store, settlement_ok)
     return archived
 
 
-# LLM: 调用方确持原T及可选issued短门，保持main原热封存→guidance→claim→canonical顺序和精确CAS。
-# 函数用途: 执行原终态锁内事务，返回原归档与实际结算观察，不启动模型或释放P3。
+# 持回合锁按执行代次 CAS，先封存热记录、结算 guidance、释放 claim，再提交规范终态。
 def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conversation_store, terminal_response, expected):
     canonical_path = paths.terminal / f"{turn_id}.json"
     terminal_payload, settlement = {}, []
@@ -2615,6 +2534,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         else None
     )
     if request_report is not None:
+        require_standalone_request(request_report.payload)
         _require_expected_gateway_execution_attempt(
             request_report.payload,
             turn_id,
@@ -2739,15 +2659,11 @@ def _apply_limit_settlement(response: dict, summary: dict) -> bool:
 
 # LLM: terminalize 在回合锁内、热记录封存之后调用的插话收口（分流见 _settle_turn_guidance）。mutable（有新答复且热记录还在）时把结算失败、坏账数和上限计数写进答复，调用方据返回值重新封存；
 #   不可改时只结算、吞掉异常（终态归档才是完成权威，收口失败留给入口对账重试）。
-# LLM: 可选观察只携带本次原操作的结构化成功，不授许可；typed源未知上抛，原changed返回合同保留。
 # 函数用途: 结算原插话并保留原改答复语义，供恢复记录实际结算欠账。
 def _settle_terminal_guidance(conversation_store: object, turn_id: str, response: dict | None, mutable: bool, *, settlement_observation: list | None = None) -> bool:
     try:
         summary = _settle_turn_guidance(conversation_store, turn_id, response)
     except Exception as exc:
-        from ..common.request_execution_ports import raise_if_transport_uncertain
-
-        raise_if_transport_uncertain(exc)
         if settlement_observation is not None:
             settlement_observation.append(False)
         if not mutable:
@@ -2966,18 +2882,8 @@ def _terminal_gateway_request_payload(
     return project_gateway_terminal_display(payload)
 
 
-# LLM: 真实恢复只消费同期issued source的冷Store与原Runtime绑定；Count0继续原owner resolver，不补当前身份。
 # 函数用途: 从原冻结owner取得会话账，未知保留欠账，不跨用户回落。
-def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, terminal_response: dict | None = None) -> object | None:
-    from .multiprocess_processing_recovery import current_processing_recovery
-
-    source = current_processing_recovery()
-    if source is not None:
-        source.require_writer("processing_recovery.conversation_store")
-        store = source.conversation_store
-        if terminal_response is not None:
-            terminal_response["owner_id"] = source.home.owner_id
-        return store
+def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict) -> object | None:
     if agent is None:
         return None
     try:
@@ -2988,7 +2894,7 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, *, te
         return None
 
 
-# LLM: 仅当前原执行者明确返回可重排后调用；原T/P5与精确lease CAS保护原processing→pending，非终态不释放P3或改request ID。
+# 只有当前执行者能让出本请求；回合锁及精确租约 CAS 保护 processing 到 pending 的移动。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
 _HISTORY_PREPARATION_EPISODE_SCHEMA = "gateway_history_preparation_episode.v1"
 _HISTORY_PREPARATION_RETRY_LIMIT = 16
@@ -3099,6 +3005,7 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
                     or (paths.processing / pending_path.name).exists()
                     or gateway_terminal_exists(paths, pending_path.name)):
                 return False
+            require_standalone_request(current)
             episode = current["history_preparation_episode"]
             if (episode.get("schema_version") != _HISTORY_PREPARATION_EPISODE_SCHEMA
                     or episode.get("request_id") != request_id or episode.get("episode_id") != episode_id
@@ -3184,7 +3091,7 @@ def requeue_current_processing_request(paths, claim, transition, *, not_before_a
 
 
 
-# LLM: 原T已持有，transition已实读P5；再次核完整lease且不覆盖任何pending/terminal，异常不自动重放或制造释放回执。
+# 回合锁内再次核对完整租约，防止覆盖 pending 或已归档的请求。
 # 函数用途: 在精确执行代次仍一致时更新原运输状态并移动回pending。
 def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_priority=False, deferred_reason="", conversation_store=None, preserve_pin_identity=False, history_retry_limit=0, lane_deferred=False, history_preparation=None):
     report = read_json_file_report(claim.path, context="gateway.recovery.current_requeue.read")
@@ -3193,6 +3100,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             or fresh.get("status") != "processing" or fresh.get("execution_attempt_id") != claim.execution_attempt_id
             or fresh.get("lease_epoch") != claim.lease_epoch or fresh.get("lease_owner") != claim.lease_owner):
         raise DataCorruptionError("current processing requeue lease changed")
+    require_standalone_request(fresh)
     outcome = fresh.get("execution_outcome")
     if isinstance(outcome, dict) and outcome.get("status") == "unknown":
         return False
@@ -3308,8 +3216,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
 
 
 
-# LLM: 调用方确持原T；保持原attempt/epoch/heartbeat CAS及guidance→写入运输来源→rename顺序；source属原指纹，缺省也不得补值，不以TTL取得停止权。
-# 函数用途: 在原短门内重排同一个已核准停止的请求并固化运输半态来源，不创建新执行或释放P3。
+# 回合锁内核对 attempt、epoch 与心跳，先释放旧 guidance，再写请求并归队。
 def _requeue_stale_processing_locked(paths, request_path, payload, context):
     request_id = request_path.stem
     fresh = _fresh_matching_stale_payload(request_path, payload, context)
@@ -3342,22 +3249,6 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
             ),
         }
     )
-    if isinstance(fresh.get("route"), dict) and dead_attempt_id:
-        requeued["queue_transport_source"] = {
-            "schema_version": "gateway_queue_transport_source.v1",
-            "window": "requeue",
-            "request_id": request_id,
-            "execution_attempt_id": dead_attempt_id,
-            "lease_owner": str(fresh.get("lease_owner") or "").strip(),
-            "lease_epoch": int(fresh.get("lease_epoch") or 0),
-            "route": dict(fresh["route"]),
-        }
-        from .multiprocess_processing_recovery import stopped_requeue_evidence
-
-        # 先保原签发窗口的完整停止证据；退役可搬走P1/P3，不能同时擦掉本请求的收尾来源。
-        stopped = stopped_requeue_evidence(fresh)
-        if stopped is not None:
-            requeued["queue_transport_source"]["stopped_execution"] = stopped
     for key in (
         "execution_attempt_id",
         "lease_owner",
@@ -3376,8 +3267,6 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
 
 
 
-# LLM: 同一原terminal动作适配原恢复pipeline，不授P5、不重新预算/模型/任务；Count0仍调用旧顺序。
-# 函数用途: 在已签发恢复来源中补交原canonical的热收尾和待投影记录。
 def _settle_committed_terminal(paths, path, payload, context):
     return _recover_committed_terminal_processing(
         paths, path, path.stem, payload=payload, agent=context.agent,
@@ -3385,7 +3274,7 @@ def _settle_committed_terminal(paths, path, payload, context):
 
 
 
-# LLM: 必须在终态原T退出后调用，InputReceipt可自行取目标T与入口T；marker另在原source短门内写，结算错误仍保原欠账。
+# 退出原回合锁后结算输入回执，收尾失败由投影标记保留。
 # 函数用途: 结算原非空输入回执并保存投影欠账，不重放模型或改canonical答复。
 def _complete_gateway_terminal_projection(paths, turn_id, conversation_store, settlement_ok):
     from .input_delivery_service import settle_gateway_inputs_for_turn
@@ -3395,29 +3284,17 @@ def _complete_gateway_terminal_projection(paths, turn_id, conversation_store, se
             paths, target_turn_id=turn_id, conversation_store=conversation_store,
         )
         settlement_ok = settlement_ok and not summary.get("errors")
-    except Exception as exc:
-        from ..common.request_execution_ports import raise_if_transport_uncertain
-
-        raise_if_transport_uncertain(exc)
+    except Exception:
         settlement_ok = False
     # 原投影marker只保存补交欠账提示，不创建第二完成/执行权威。后续展示写入不得清掉它。
-    from .multiprocess_processing_recovery import current_processing_recovery
-
-    source = current_processing_recovery()
-    if source is None:
-        marker = _terminal_projection_marker_path(paths, turn_id)
-        previous = read_json_file_report(marker).payload
-        write_json_file_atomic(marker, {**previous, "settlement_pending": not settlement_ok})
-    else:
-        with source.short_scope("processing_recovery.projection_marker"):
-            marker = _terminal_projection_marker_path(paths, turn_id)
-            previous = read_json_file_report(marker).payload
-            write_json_file_atomic(marker, {**previous, "settlement_pending": not settlement_ok})
+    marker = _terminal_projection_marker_path(paths, turn_id)
+    previous = read_json_file_report(marker).payload
+    write_json_file_atomic(marker, {**previous, "settlement_pending": not settlement_ok})
     return settlement_ok
 
 
 
-# LLM: 原current source短门已实际持T/controller/lease；只读原canonical响应后重建展示，不缓存结算许可或改变响应权威。
+# 只读规范答复重建展示，投影不改变终态权威。
 #   S5-1c：本段之前原owner已试过能力收口，marker带 closeout_retry，未确认时按次数停放而不是每拍重结算。
 # 函数用途: 在真实metadata区间补齐chunk/response/history和幂等投影marker。
 def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
@@ -3434,7 +3311,6 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
 
 
 
-# LLM: 调用方持原T；只复用main原guidance结算和首次热封存规则，canonical不改写；typed未知不能伪作普通收尾错误。
 # 函数用途: 返回原结算实际结果供投影记欠账，失败不重做模型或更换owner。
 def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
                                *, retained=False):
@@ -3456,9 +3332,6 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
                     terminal_response,
                 )
         except Exception as exc:
-            from ..common.request_execution_ports import raise_if_transport_uncertain
-
-            raise_if_transport_uncertain(exc)
             settlement_ok = False
             if immutable_response:
                 _report_gateway_side_effect_error(
@@ -3479,12 +3352,12 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
     return terminal_payload, settlement_ok
 
 
-# LLM: 只读原canonical完成事实并核同ID/完整指纹/响应身份，投影或错误文案不能证明已提交；观察不修账、不授P3释放。
+# 核对原终态的请求指纹及答复身份，展示投影不能证明提交。
 # 函数用途: 原终态已提交但后段补交失败时，保留故障和欠账并准确计数，避免假称没有完成任何提交。
 def _recovery_failure_observation(paths, request_path, payload, error):
     report = runtime_error_report(error, context="gateway.recovery.request")
     report["path"] = str(request_path)
-    if isinstance(error, _TerminalAuthorityCorruption):
+    if isinstance(error, (ReverseMigrationUnsupported, _TerminalAuthorityCorruption)):
         return "", report
     try:
         canonical_path = paths.terminal / request_path.name

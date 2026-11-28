@@ -9,11 +9,7 @@ import time
 from types import SimpleNamespace
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.control_commands import ConversationControlCommand, ConversationControlResult
 from ..conversation.verbose import initial_verbose_settings
 from ..retrieval.embedding_usage import EMBEDDING_USAGE
@@ -33,7 +29,6 @@ from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
 from .control_service import _scope_request_payload, resolve_gateway_scope_owner
 from .model_control_cards import _ModelCardDeliveryFailed
-from .multiprocess_global_write import GlobalWriteError
 from .owner_conversation_store import owner_conversation_store
 
 _READ_MODEL_OPERATIONS = frozenset({
@@ -41,7 +36,6 @@ _READ_MODEL_OPERATIONS = frozenset({
 })
 
 
-# LLM: 冷C只消费原G1模型领域source，实际typed先同对象上抛，其它操作仍waiting；Count0原调用保持。
 # LLM: 列表永不回传密钥；只从可信 owner/channel binding 取得会话，冷菜单可创建线程但不进入 owner pool。
 # owner/线程解析与文字 /model 共用 _scoped_model_host，两处不能各自推导身份。
 # 函数用途: 为已认证用户管理共享于本人各会话的模型目录，选择仅保存当前会话，不被完整 Agent 初始化拖慢。
@@ -56,7 +50,7 @@ def handle_client_models(handler, server) -> None:
 
     if require_trusted_source(handler):
         return
-    if server is None or server.agent is None and getattr(server, "control_plane", None) is None:
+    if server is None or server.agent is None:
         handler._send_json(503, {"ok": False, "message": "Gateway 尚未就绪。"})
         return
     body: object = {}
@@ -71,17 +65,6 @@ def handle_client_models(handler, server) -> None:
                 raise ModelProfileError("缺少会话编号。")
             user_id, channel = _request_channel(handler)
             scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
-            from .model_metadata_transaction import coordinator_model_server
-            if coordinator_model_server(server):
-                from .model_metadata_transaction import (
-                    execute_coordinator_model_metadata,
-                    model_metadata_supported,
-                )
-                if not model_metadata_supported(handler, body):
-                    handler._send_json(503, {"ok": False, "status": "waiting", "error_code": "COORDINATOR_BUSINESS_NOT_READY", "terminal": False})
-                    return
-                handler._send_json(200, execute_coordinator_model_metadata(handler, server, body))
-                return
             config_host, thread = _scoped_model_host(server.agent, scope)
             operation = str(body.get("operation") or "")
             # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
@@ -94,8 +77,7 @@ def handle_client_models(handler, server) -> None:
                                                 blocking=operation not in {"list", "select"})
             if operation == "list":
                 result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
-    except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
         handler._send_json(503, {
             "ok": False, "error_code": exc.error_code, "error_type": type(exc).__name__, "error_stage": "execution",
             "effect_outcome": "unknown", "retryable": False, "message": "模型设置宿主未能确认本次操作结果。",
@@ -145,13 +127,9 @@ def _model_execution_snapshot(base_agent, scope, config_host, thread_id: str) ->
     return thread_model_execution_status(loaded or config_host, thread_id)
 
 
-# LLM: metadata_source仅原HTTP设置producer传入；线程取得沿原完整锁链非阻塞，竞争不等待业务执行。
 # LLM: 菜单与文字 /model 共用认证 scope 解析 owner/线程，并向新冷 host 绑定原 HostChannelActor；不物化完整 Agent 或改共享身份。
 # 函数用途: 构造只带 home/config/会话库的轻量宿主和当前会话线程，供模型配置读写使用；可能新建“会话设置”线程。
-def _scoped_model_host(base_agent, scope, *, metadata_source=None) -> tuple[SimpleNamespace, object]:
-    if metadata_source is not None:
-        from .model_metadata_transaction import scoped_model_host
-        return scoped_model_host(metadata_source, scope)
+def _scoped_model_host(base_agent, scope) -> tuple[SimpleNamespace, object]:
     owner = resolve_gateway_scope_owner(base_agent, scope)
     base_home = base_agent.home_paths
     scoped_home = home_paths_with_owner(base_home, resolve_owner_home(base_home.root, owner))
@@ -170,29 +148,24 @@ def _scoped_model_host(base_agent, scope, *, metadata_source=None) -> tuple[Simp
     return bind_group_control_host(base_agent, config_host, scope, thread.thread_id), thread
 
 
-# LLM: 原文字算法同时消费Count0与实际C同领域来源；C目录写逐段末核，Delivery在门外，actual typed不能变普通失败。
 # LLM: 目标只认当前列表里的编号或精确配置编号；select 只改本会话，set_default 只改未来默认，都经原写入口。
 # 列表不含密钥；群卡先核原群actor再把topic仅投影到运输basechat，签名thread仍保持原会话，私人表单走原控制。
 # 函数用途: 执行/model查看及配置选择；群卡不向内部topic键或跨群地址外发，select/default沿原写入口。
-def execute_model_text_control(base_agent, command: ConversationControlCommand, scope, *, metadata_source=None) -> ConversationControlResult:
+def execute_model_text_control(base_agent, command: ConversationControlCommand, scope) -> ConversationControlResult:
     try:
-        host, thread = _scoped_model_host(base_agent, scope, **({} if metadata_source is None else {"metadata_source": metadata_source}))
+        host, thread = _scoped_model_host(base_agent, scope)
         if command.kind == "effort" and command.operation == "set":
             from .session_setting_control import save_effort
-            return save_effort(host, thread, command, source=metadata_source)
+            return save_effort(host, thread, command)
         if command.operation == "vector":
             return _vector_text_control(host, command.value)
-        listing = _model_operation(host, "list", {}, thread.thread_id, metadata_source, scope)
+        listing = scoped_model_operation(host, "list", {}, thread.thread_id, scope, blocking=False)
         if command.operation == "view":
-            if metadata_source is None:
-                listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread.thread_id)
-            else:
-                from .model_metadata_transaction import model_execution_snapshot
-                listing["model_execution"] = model_execution_snapshot(metadata_source, host, scope, thread.thread_id)
-        if command.operation == "view" and _send_text_model_card(base_agent, host, scope, thread, listing, metadata_source):
+            listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread.thread_id)
+        if command.operation == "view" and _send_text_model_card(base_agent, host, scope, thread, listing):
             return ConversationControlResult("model", True, "请在模型卡选择本会话或新会话默认；新增、编辑将发送到本人私聊。")
         if command.operation == "view":
-            return ConversationControlResult("model", True, render_model_choices(listing) + _admin_hint(base_agent if metadata_source is None else host, listing, scope))
+            return ConversationControlResult("model", True, render_model_choices(listing) + _admin_hint(base_agent, listing, scope))
         row = _choice_by_reference(listing, command.value)
         if row is None:
             return ConversationControlResult(
@@ -200,9 +173,9 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             )
         from .session_setting_control import model_selection_payload
 
-        saved = _model_operation(host, command.operation, model_selection_payload(scope, command, row), thread.thread_id, metadata_source, scope)
-    except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+        saved = scoped_model_operation(host, command.operation, model_selection_payload(scope, command, row),
+                                       thread.thread_id, scope, blocking=False)
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except _ModelCardDeliveryFailed as exc:
         from .model_control_dispatch import _model_delivery_failure
@@ -230,11 +203,10 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
     )
 
 
-def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking,
-                           execute=execute_model_profile_operation):
+def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking):
     """在原通道短锁内确认列表或选模仍针对同一个认证绑定。"""
     if operation not in {"list", "select"}:
-        return execute(host, operation, payload, thread_id=thread_id, blocking=blocking)
+        return execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
     threads = host.conversation_store.threads
     selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
                 "channel_user_id": scope.user_id}
@@ -244,30 +216,18 @@ def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocki
             raise ModelSelectionConflict("channel_binding", thread_id, None)
         if resolved.thread_id != thread_id:
             raise ModelSelectionConflict("thread_id", thread_id, resolved.thread_id)
-        result = execute(host, operation, payload, thread_id=thread_id, blocking=blocking)
+        result = execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
         return {**result, "selection_binding": selector}
 
 
-def _model_operation(host, operation, payload, thread_id, source, scope):
-    if source is None:
-        return scoped_model_operation(host, operation, payload, thread_id, scope, blocking=False)
-    from .model_metadata_transaction import model_operation
-    return model_operation(source, host, operation, payload, thread_id)
-
-
-# LLM: Count0原能力/发送hook不变；C仅显式原registry依赖，group仍核原HostActor且topic只投影运输目标；网络在所有短门外。
 # 函数用途: 在原菜单查看路径发送第一张选择卡，不能借菜单开放监控或其它配置域。
-def _send_text_model_card(base, host, scope, thread, listing, source):
-    if scope.channel != 'feishu' or source is None and getattr(base, 'delivery_service', None) is None:
+def _send_text_model_card(base, host, scope, thread, listing):
+    if scope.channel != 'feishu' or getattr(base, 'delivery_service', None) is None:
         return False
-    if source is None:
-        from ..capability.runtime_config_reload import capability_config_for_agent
-        capability = capability_config_for_agent(base)
-        owner = resolve_gateway_scope_owner(base, scope)
-    else:
-        from .model_metadata_transaction import model_card_capability
-        capability = model_card_capability(source)
-        owner = source.owner
+    from ..capability.runtime_config_reload import capability_config_for_agent
+
+    capability = capability_config_for_agent(base)
+    owner = resolve_gateway_scope_owner(base, scope)
     if capability is not None and not getattr(capability, "im_model_cards_enabled", True):
         return False
     from ..conversation.channels import binding_delivery_target
@@ -275,12 +235,9 @@ def _send_text_model_card(base, host, scope, thread, listing, source):
     if host.home_paths.owner_kind == 'group':
         group_operation_actor(host, thread.thread_id)
     target = binding_delivery_target(scope.channel, scope.user_id, scope.conversation_id, group=host.home_paths.owner_kind == 'group')
-    if source is None:
-        from .model_control_cards import send_model_control_card
-        send_model_control_card(base, host, owner, actor_id=scope.user_id, thread_id=thread.thread_id, target=target, listing=listing)
-    else:
-        from .model_metadata_transaction import send_model_selection
-        send_model_selection(source, host, thread.thread_id, target, listing)
+    from .model_control_cards import send_model_control_card
+
+    send_model_control_card(base, host, owner, actor_id=scope.user_id, thread_id=thread.thread_id, target=target, listing=listing)
     return True
 
 

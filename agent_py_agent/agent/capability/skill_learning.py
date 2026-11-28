@@ -25,12 +25,7 @@ from ..backends.provider_headers import provider_session_scope
 from ..backends.request_scope import foreground_model_active
 from ..common.log_redaction import redact_sensitive_value
 from ..common.nofollow_fs import read_text_beneath
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_transaction,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..memory_store.curator_backend import CuratorModelStillRunningError, call_backend_with_timeout
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from .skill_learning_host_feedback import builtin_machine_verifier
@@ -591,9 +586,9 @@ class SkillLearningService:
     #   maintenance_only只由真实registry来源内部选择，完成原维护即返回，不消费后来FIFO或调用模型；默认False保原预算/人工proposals。
     # 函数用途: 在后台处理最早的一条学习请求。
     def run_pending(self, *, expected_request_path: Path | None = None, maintenance_only: bool = False) -> SkillLearningRunResult:
-        from ..gateway_parts.request_entry_admission import require_request_execution
+        from ..common.managed_owner_generation import require_managed_owner_generation
 
-        require_request_execution(component=self, component_attribute="skill_learning")
+        require_managed_owner_generation("request_admission")
         enabled, live_settings = self._live_state()
         if not enabled:
             return SkillLearningRunResult(STATUS_IDLE)
@@ -636,21 +631,20 @@ class SkillLearningService:
                             current = False
                         if not current:
                             protection = {**protection, "protection_complete": False}
-                    with gateway_short_transaction("skill_learning_maintenance"):
-                        maintain_learning(
-                            self.store,
-                            mode=live_settings.maintenance_mode,
-                            cool_seconds=live_settings.cool_seconds,
-                            archive_seconds=live_settings.archive_seconds,
-                            keep_versions=live_settings.keep_versions,
-                            max_skills=live_settings.max_skills,
-                            evict_seconds=live_settings.evict_seconds,
-                            batch_count=live_settings.retention_scan_slice_entries,
-                            batch_bytes=live_settings.retention_scan_slice_bytes,
-                            batch_ms=live_settings.retention_scan_slice_ms,
-                            config_provider=getattr(self.runtime, "config_provider", None),
-                            **protection,
-                        )
+                    maintain_learning(
+                        self.store,
+                        mode=live_settings.maintenance_mode,
+                        cool_seconds=live_settings.cool_seconds,
+                        archive_seconds=live_settings.archive_seconds,
+                        keep_versions=live_settings.keep_versions,
+                        max_skills=live_settings.max_skills,
+                        evict_seconds=live_settings.evict_seconds,
+                        batch_count=live_settings.retention_scan_slice_entries,
+                        batch_bytes=live_settings.retention_scan_slice_bytes,
+                        batch_ms=live_settings.retention_scan_slice_ms,
+                        config_provider=getattr(self.runtime, "config_provider", None),
+                        **protection,
+                    )
                     _prune_learning_proposals_isolated(
                         self.store,
                         lesson_provider,
@@ -683,9 +677,8 @@ class SkillLearningService:
             return SkillLearningRunResult(STATUS_BUSY)
         request = self.store.read_request(path)
         if request is None:
-            with gateway_short_transaction("skill_learning_drop_corrupt"):
-                self.store.discard_request(path)
-                return self._finish(path, {}, SkillLearningEvent(EVENT_DROPPED, CODE_REQUEST_CORRUPT))
+            self.store.discard_request(path)
+            return self._finish(path, {}, SkillLearningEvent(EVENT_DROPPED, CODE_REQUEST_CORRUPT))
         if (request['stage'] not in (0, 'draft_pending', 'draft', 'merge_ready', 'merge_inflight', 'merge_done')
                 or not isinstance(request['attempt_id'], str) or not request['attempt_id']
                 or learning_source_version(request) != request['source_version']):
@@ -698,21 +691,13 @@ class SkillLearningService:
             from .asset_evolution import AssetEvolutionService
             from .asset_promotion import bind_promotion_host
 
-            # LLM: 演进回放在短写门外，每次真实持久化重新核当前来源；不占模型预算。
-            # 函数用途: 提交一项确定性演进写入。
-            def evolution_commit(operation):
-                with gateway_short_transaction('asset_evolution_commit'):
-                    return operation()
-
             try:
                 with bind_promotion_host(getattr(self.runtime, "task_completion_host", None)):
                     result = AssetEvolutionService(
                         self.store.skills_root.parent,
                         maintenance_mode=live_settings.maintenance_mode,
-                        commit=evolution_commit,
                     ).process(request['asset_evolution_run_id'])
-            except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-                    ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
+            except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
                     OwnerQuotaExceeded, OwnerQuotaUnavailable, SkillLearningStoreError):
                 raise
             except CuratorModelStillRunningError:
@@ -735,9 +720,8 @@ class SkillLearningService:
 
                 if not self._learning_model_ready():
                     return SkillLearningRunResult(STATUS_BUSY, request_key=request['request_key'])
-                with gateway_short_transaction("skill_learning_reserve_call"):
-                    blocked = admit_learning_attempt(self.store, path, request, root=self.runtime.deployment_root,
-                        global_limit=live_settings.global_daily_limit, owner_limit=live_settings.daily_limit)
+                blocked = admit_learning_attempt(self.store, path, request, root=self.runtime.deployment_root,
+                    global_limit=live_settings.global_daily_limit, owner_limit=live_settings.daily_limit)
                 if blocked:
                     return SkillLearningRunResult(blocked, request_key=request['request_key'])
                 response = self._call_model_guarded(material, run_path=path, run_request=request)
@@ -755,8 +739,7 @@ class SkillLearningService:
             if exc.code != CODE_REQUEST_CORRUPT:
                 raise
             return self._finish(path, request, _request_event(EVENT_DROPPED, exc.code, request))
-        except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-                ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
+        except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
                 OwnerQuotaExceeded, OwnerQuotaUnavailable):
             raise
         except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
@@ -781,11 +764,10 @@ class SkillLearningService:
                 and not (profile and auxiliary_profile_cooldown_remaining(profile) > 0))
 
     def _save_continuation(self, path, request, changes):
-        with gateway_short_transaction("skill_learning_checkpoint"):
-            self._validate_lesson_source(request)
-            if not self.store.rewrite_request(path, {**request, **changes}, expected=request):
-                raise _RetryRunAbort(SkillLearningRunResult(STATUS_BUSY, request_key=request['request_key']))
-            request.update(changes)
+        self._validate_lesson_source(request)
+        if not self.store.rewrite_request(path, {**request, **changes}, expected=request):
+            raise _RetryRunAbort(SkillLearningRunResult(STATUS_BUSY, request_key=request['request_key']))
+        request.update(changes)
 
     # LLM: 先看 live_cfg，再看 guard_config；第一个带档案字段或配置路径的对象说了算，和记忆整理同用
     #   effective_auxiliary_model_profile（已保存的用户 YAML 优先）。它给出空串就是关闭，不再去问下一个对象。
@@ -822,8 +804,6 @@ class SkillLearningService:
                 clear_auxiliary_profile_cooldown(aux_profile)
             return response
         except (
-            RequestExecutionOutcomeUncertainError,
-            RequestExecutionContextUnavailable,
             ToolWriteContextUnavailable,
             BoundedCallExitUnconfirmedError,
         ):
@@ -971,9 +951,8 @@ class SkillLearningService:
             # LLM: 回调仅本次同步使用，Verify结束后重进原来源门，不缓存授权或callable用于恢复。
             # 函数用途: 在准备完成后执行准确来源的短写入。
             def commit(operation):
-                with gateway_short_transaction("skill_learning_propose"):
-                    self._validate_lesson_source(request)
-                    return operation()
+                self._validate_lesson_source(request)
+                return operation()
 
             with bind_promotion_host(getattr(self.runtime, "task_completion_host", None)):
                 event = propose_or_promote_skill(
@@ -1154,15 +1133,14 @@ class SkillLearningService:
         )
         token = _HOST_DELIVERY_KEYS_CTX.set(delivery_keys) if delivery_keys else None
         try:
-            with gateway_short_transaction("skill_learning_observe_ineffective"):
-                obs = observe_learning(
-                    self.store,
-                    target_name,
-                    sha256=record.sha256,
-                    task_id=task_id_arg,
-                    outcome="ineffective",
-                    source=source,
-                )
+            obs = observe_learning(
+                self.store,
+                target_name,
+                sha256=record.sha256,
+                task_id=task_id_arg,
+                outcome="ineffective",
+                source=source,
+            )
         except SkillLearningGateError as exc:
             return replace(
                 _request_event(EVENT_REJECTED, exc.code, request),
@@ -1199,30 +1177,28 @@ class SkillLearningService:
     # LLM: 模型或确定性演进失败沿原attempts有界重试；错误码保留载体，短T保护重写与终账，撤权不消费源。
     # 函数用途: 对失败请求持久化进度或可追溯终态，让后续FIFO继续。
     def _retry_or_drop(self, path: Path, request: dict[str, object], exc: Exception, *, code: str = '') -> SkillLearningRunResult:
-        with gateway_short_transaction("skill_learning_retry_or_drop"):
-            code = code or (CODE_MODEL_TIMEOUT if isinstance(exc, TimeoutError) else CODE_MODEL_FAILED)
-            attempts = int(request.get("attempts") or 0) + 1
-            if attempts < MAX_REQUEST_ATTEMPT_COUNT:
-                updated = {**request, "attempts": attempts}
-                if request.get("stage") == "draft_pending":
-                    # 已明确失败的首稿调用才开始新尝试。中断恢复和合并续跑保持原身份。
-                    if request.get("completion_ref"):
-                        updated.setdefault("source_attempt_id", request['attempt_id'])
-                    updated.update(stage=0, attempt_id=uuid.uuid4().hex)
-                self.store.rewrite_request(path, updated)
-                return SkillLearningRunResult(STATUS_RETRY, code, request_key=str(request.get("request_key") or ""))
-            failed = replace(_request_event(EVENT_FAILED, code, request), reason=type(exc).__name__)
-            return self._finish(path, request, failed)
+        code = code or (CODE_MODEL_TIMEOUT if isinstance(exc, TimeoutError) else CODE_MODEL_FAILED)
+        attempts = int(request.get("attempts") or 0) + 1
+        if attempts < MAX_REQUEST_ATTEMPT_COUNT:
+            updated = {**request, "attempts": attempts}
+            if request.get("stage") == "draft_pending":
+                # 已明确失败的首稿调用才开始新尝试。中断恢复和合并续跑保持原身份。
+                if request.get("completion_ref"):
+                    updated.setdefault("source_attempt_id", request['attempt_id'])
+                updated.update(stage=0, attempt_id=uuid.uuid4().hex)
+            self.store.rewrite_request(path, updated)
+            return SkillLearningRunResult(STATUS_RETRY, code, request_key=str(request.get("request_key") or ""))
+        failed = replace(_request_event(EVENT_FAILED, code, request), reason=type(exc).__name__)
+        return self._finish(path, request, failed)
 
     # LLM: 原短T内先账本再删源，原proposals幂等与正式发布确认不变；未知不假称结束。
     # 函数用途: 记账并结束一条请求。
     def _finish(self, path: Path, request: dict[str, object], event: SkillLearningEvent) -> SkillLearningRunResult:
-        with gateway_short_transaction("skill_learning_finish"):
-            self.store.append_event(event)
-            self.store.discard_request(path)
-            return SkillLearningRunResult(event.event, event.code, event.skill_name,
-                                          str(request.get("request_key") or event.request_key),
-                                          effect_outcome=event.effect_outcome)
+        self.store.append_event(event)
+        self.store.discard_request(path)
+        return SkillLearningRunResult(event.event, event.code, event.skill_name,
+                                      str(request.get("request_key") or event.request_key),
+                                      effect_outcome=event.effect_outcome)
 
 
 # LLM: 此类仅标记宿主快照失败，不作为模型输入或可持久化授权；与成功但空目录区分。
@@ -1236,8 +1212,7 @@ class _UnavailableSkillEntries(tuple):
 def _snapshot_entries(provider: Callable[[], object]) -> tuple[object, ...]:
     try:
         snapshot = provider()
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception:  # noqa: BLE001 - 快照不可用不能阻断学习，重名检查退回到磁盘与登记表。
         return _UnavailableSkillEntries()
@@ -1566,8 +1541,7 @@ def _adopt_committed_lessons_isolated(store: SkillLearningStore, proposal_servic
     if not committed:
         return
 
-    with gateway_short_transaction("skill_learning_adopt_lessons"):
-        adopt_committed_lessons(store, _AdoptCommittedLessonsIsolatedCommittedProposalProxy(proposal_service, committed))
+    adopt_committed_lessons(store, _AdoptCommittedLessonsIsolatedCommittedProposalProxy(proposal_service, committed))
 
 
 # LLM: 维护末尾有界清理 S3 陈旧提案与 S1 孤儿提案；单条损坏只记告警，绝不回滚或阻断主维护与 FIFO。
@@ -1584,8 +1558,7 @@ def _prune_learning_proposals_isolated(
     bounded = min(PROPOSAL_PRUNE_BATCH_COUNT, max(1, int(batch_count)))
     if (store.directory / "proposals").is_dir():
         try:
-            with gateway_short_transaction("skill_learning_prune_proposals"):
-                prune_learning_proposals(store, stale_seconds=DEFAULT_STALE_PROPOSAL_SECONDS, batch_count=bounded)
+            prune_learning_proposals(store, stale_seconds=DEFAULT_STALE_PROPOSAL_SECONDS, batch_count=bounded)
         except Exception:  # noqa: BLE001 - 提案清理异常不得中断技能维护与请求队列。
             _LOGGER.warning("Failed to prune stale S3 proposals", exc_info=True)
     if callable(lesson_provider):
@@ -1597,8 +1570,7 @@ def _prune_learning_proposals_isolated(
             directory = getattr(svc, "directory", None)
             if not isinstance(directory, Path) or directory.is_dir():
                 try:
-                    with gateway_short_transaction("skill_learning_prune_s1_orphans"):
-                        svc.prune_orphaned(batch_count=bounded)
+                    svc.prune_orphaned(batch_count=bounded)
                 except SkillProposalError as exc:
                     _LOGGER.warning("SkillProposalError during prune_orphaned: %s", exc.code)
 

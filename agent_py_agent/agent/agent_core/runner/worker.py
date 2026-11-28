@@ -1,7 +1,6 @@
 
 from __future__ import annotations
 
-# LLM: 子代理复用原attempt/权限/心跳；正MP原timeout Thread ACK也须原stop/join，未知不ordinary结果，原roots/可恢复片/Count0保留。
 # 模块用途: 启动和收口子代理工作片，线程内绑定可信排队 owner，并把新结果交回直属父级。
 import inspect
 import logging
@@ -17,7 +16,6 @@ from typing import TYPE_CHECKING
 
 from ...backends.provider_headers import provider_agent_owner_scope
 from ...common.managed_owner_generation import current_managed_owner_generation
-from ...common.runner_thread_origin import _capture_runner_thread, _finish_original_runner_thread
 from ...runtime_db.operations import RuntimeConflictError
 from ...settings import AgentConfig
 from ...settings.services.runtime_config_task import apply_task_runtime_config_overlay
@@ -29,7 +27,7 @@ from ..subagent.params import SubagentRunParams
 from .activity_diagnostics import observe_runner_activity
 from .session_pool import (
     RunnerSessionPoolLease,
-    _raise_transport_unknown,
+    _raise_unsettled_worker_error,
     runner_session_lease,
 )
 from .slice_closeout import settle_resumable_worker_slice
@@ -56,7 +54,7 @@ class RunnerAdmissionContext:
     owner_key: str = ""
 
 
-# LLM: expected_attempt_id固定原宿主接纳；request_transport只来自当前独立child来源，不能序列化/构造scope补权；Count0默认None。
+# LLM: expected_attempt_id 固定原宿主接纳的执行轮。
 # 类用途: 为一个 worker 保存不可变启动参数，等待期间不重新选取执行轮。
 @dataclass(frozen=True)
 class RunSubagentWorkerParams:
@@ -72,7 +70,6 @@ class RunSubagentWorkerParams:
     local_store: object | None = None
     backend_override: object | None = None
     expected_attempt_id: str | None = None
-    request_transport: object | None = None
     # 只在父执行线程构造时捕获进程内已签发的受管原代次对象；序列化或重建的副本不是授权。
     managed_owner_generation: object | None = field(
         default_factory=current_managed_owner_generation, repr=False, compare=False)
@@ -249,22 +246,11 @@ def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResul
         subagent_runner_inflight(-1)
 
 
-def _worker_transport_scope(transport, worker):
-    if transport is None:
-        return nullcontext()
-    from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
-
-    return child_worker_scope(transport, worker)
-
-
-# 函数用途: 已获准入（或无需准入）后建 worker 并运行子代理工作片，收尾独立MCP客户端。
 def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
     from ...common.managed_owner_generation import bind_managed_owner_generation
     from ...core import SimpleAgent
 
-    generation = params.managed_owner_generation or getattr(
-        getattr(getattr(getattr(params.request_transport, "scope", None), "execution", None), "agent", None),
-        "_managed_owner_generation", None)
+    generation = params.managed_owner_generation
     with bind_managed_owner_generation(generation):
         if (refusal := _managed_generation_refusal(params)) is not None:
             return refusal
@@ -274,21 +260,16 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
             worker._managed_owner_generation = generation
 
         try:
-            if params.request_transport is not None:
-                params = replace(params, request_transport=replace(params.request_transport, worker_agent=worker))
-            with _worker_transport_scope(params.request_transport, worker):
-                return _run_bound_subagent_worker(worker, params)
+            return _run_bound_subagent_worker(worker, params)
         finally:
-            _close_worker_mcp_clients(worker, params)
+            _close_worker_mcp_clients(worker)
 
 
-# LLM: 独立门面一律调用 close，包含尚未启动的声明租约和派生权限视图；父原 tools 身份仍跳过。
+# LLM: 独立门面一律调用 close，包含尚未启动的声明租约和派生权限视图。
 # 函数用途: 在worker被替换或退出时释放其MCP客户端，不掩盖业务返回或异常。
-def _close_worker_mcp_clients(worker, params: RunSubagentWorkerParams) -> None:
+def _close_worker_mcp_clients(worker) -> None:
     tools = getattr(worker, "tools", None)
-    scope = getattr(params.request_transport, "scope", None)
-    parent = getattr(getattr(scope, "execution", None), "agent", None)
-    if tools is None or tools is getattr(parent, "tools", None):
+    if tools is None:
         return
     try:
         tools.close_mcp_clients()
@@ -296,7 +277,7 @@ def _close_worker_mcp_clients(worker, params: RunSubagentWorkerParams) -> None:
         _LOGGER.warning("WORKER_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
 
 
-# LLM: builder已核原dispatch与canonical child，原激活/配置/租约/结果/可恢复片收口顺序保main；只有原请求短门授写，模型等待不持T。
+# LLM: builder已核原dispatch与canonical child，工作片沿原任务的授权、租约和收口规则运行。
 # 函数用途: 执行当前准确归属的子代理工作片，未结沿原异常出口保留责任。
 def _run_bound_subagent_worker(worker, params):
     attempt_id = ""
@@ -331,7 +312,6 @@ def _run_bound_subagent_worker(worker, params):
                 activity_observer=partial(observe_runner_activity, worker, params.run_id),
                 attempt_id=attempt_id,
                 launch_id=launch_id,
-                request_transport=params.request_transport,
             )
         ):
             if params.dry_run:
@@ -352,7 +332,7 @@ def _run_bound_subagent_worker(worker, params):
     except InterruptedError:
         raise
     except Exception as exc:
-        _raise_transport_unknown(exc)
+        _raise_unsettled_worker_error(exc)
         if params.dry_run:
             raise
         # 首次租约发布失败也要沿原结果门释放已领取的执行权，不能留下活进程持有的空运行轮。
@@ -485,14 +465,14 @@ def _resume_direct_parent_after_session(worker: object, child_run_id: str) -> No
 
 
 # LLM: Native workers resolve owner/dispatch/model/overlay before their sole Agent construction; legacy factories retain their own bootstrap contract.
-# 函数用途: 先取得授权的最终配置再构造真实worker，只有最终同用户门面可借用父连接。
+# 函数用途: 按任务的授权和有效配置构造子代理。
 def _build_worker_agent(simple_agent_cls, params: RunSubagentWorkerParams):
     pending = []
     try:
         return _build_worker_agent_in_scope(simple_agent_cls, params, pending)
     finally:
         for worker in pending if params.worker_agent_type is not None else ():
-            _close_worker_mcp_clients(worker, params)
+            _close_worker_mcp_clients(worker)
 
 
 # LLM: Track unreturned workers through generation attachment; the caller closes successful returns, while default legacy assembly stays unchanged.
@@ -501,7 +481,7 @@ def _build_worker_agent_in_scope(simple_agent_cls, params, pending):
     context = _worker_configuration_context(simple_agent_cls, params)
     native_context = context is not None
     if context is None:
-        context = _construct_transported_worker(simple_agent_cls, params, params.config)
+        context = _construct_worker(simple_agent_cls, params, params.config)
         pending.append(context)
         _attach_worker_runtime(context, params)
     # 3.txt B.4：dispatch/resume 执行阶段过统一授权查询门。系统驱动（调度器）
@@ -525,25 +505,12 @@ def _build_worker_agent_in_scope(simple_agent_cls, params, pending):
     if native_context or effective_config is not params.config:
         if not native_context:
             pending.pop()
-            _close_worker_mcp_clients(context, params)
-        worker = _construct_transported_worker(simple_agent_cls, params, effective_config)
+            _close_worker_mcp_clients(context)
+        worker = _construct_worker(simple_agent_cls, params, effective_config)
         pending.append(worker)
         _attach_worker_runtime(worker, params)
     else:
         worker = context
-    if params.request_transport is not None:
-        from ...gateway_parts.multiprocess_child_execution_binding import (
-            capture_original_child_dispatch,
-        )
-
-        capture_original_child_dispatch(params.request_transport, worker, task)
-    parent = getattr(getattr(getattr(params.request_transport, "scope", None), "execution", None), "agent", None)
-    if parent is not None and parent is not worker:
-        parent_tools, worker_tools = getattr(parent, "tools", None), getattr(worker, "tools", None)
-        share = getattr(worker_tools, "share_same_owner_mcp_state_from", None)
-        if (callable(share) and callable(getattr(parent_tools, "share_same_owner_mcp_state_from", None))
-                and worker_tools.operation_owner_id == parent_tools.operation_owner_id):
-            share(parent_tools)
     if params.worker_agent_type is not None and (generation := current_managed_owner_generation()) is not None:
         worker._managed_owner_generation = generation
     pending.clear()
@@ -554,40 +521,22 @@ def _build_worker_agent_in_scope(simple_agent_cls, params, pending):
 # 函数用途: 为真实worker预先准备派工授权与选模所需的最小同源资源。
 def _worker_configuration_context(simple_agent_cls, params):
     from ...core import SimpleAgent
-    from ...gateway_parts.multiprocess_worker_agent import (
-        require_worker_construction,
-        require_worker_workspace,
-    )
     from ...settings.secret_ref import freeze_managed_secret_environment
 
     if not isinstance(simple_agent_cls, type) or not issubclass(simple_agent_cls, SimpleAgent):
         return None
     config = freeze_managed_secret_environment(params.config)
-    transport = params.request_transport
-    original = transport.scope.execution.agent if transport is not None else None
-    frozen = getattr(original, "_worker_bootstrap", None)
-    require_worker_construction(frozen, config)
-    if frozen is not None:
-        from ...gateway_parts.multiprocess_agent_contract import require_agent_home
-        from ...user_space.owner_resolver import owner_identity_from_config
-
-        require_worker_workspace(frozen, params.root, original.workspace_roots)
-        require_agent_home(frozen, owner_identity_from_config(config), original.home_paths)
-    if original is not None:
-        return SimpleNamespace(config=config, home_paths=original.home_paths, subagents=original.subagents,
-                               conversation_store=original.conversation_store)
-    return _untransported_worker_configuration_context(config, params)
+    return _worker_owner_context(config, params)
 
 
 # LLM: Use the composition root's exact home/workspace/path resolvers and canonical manager, not a second task loader or model selector.
-# 函数用途: 无父运输时只装配配置读取所需的owner目录、会话库和规范任务管理器。
-def _untransported_worker_configuration_context(config, params):
+# 函数用途: 只装配配置读取所需的 owner 目录、会话库和规范任务管理器。
+def _worker_owner_context(config, params):
     from ...conversation import ConversationStore
     from ...core import (
         _effective_workspace_scope,
         _normalized_workspace_roots,
         _resolve_home_paths,
-        configure_canonical_background_contracts,
     )
     from ...subagents.manager import SubAgentManager
     from ...user_space.owner_policy import resolve_effective_owner_policy
@@ -605,7 +554,6 @@ def _untransported_worker_configuration_context(config, params):
     apply_runtime_paths_to_config(config, resolution)
     context.conversation_store = ConversationStore(resolution.paths["conversation_workspace"])
     home = context.home_paths
-    configure_canonical_background_contracts()
     context.subagents = SubAgentManager(
         resolution.paths["subagent_workspace"], local_store=params.local_store,
         conversation_store=context.conversation_store, workspace_root=workspace, workspace_roots=roots,
@@ -619,11 +567,10 @@ def _untransported_worker_configuration_context(config, params):
 
 # LLM: Inspect optional keyword support before calling; never retry after a constructor raises an internal TypeError.
 # 函数用途: 给真实Agent延迟MCP，旧构造器不接收新选项时保持兼容且不重复执行失败的构造。
-def _construct_transported_worker(simple_agent_cls, params, config, *, defer_mcp_connect: bool = True):
+def _construct_worker(simple_agent_cls, params, config, *, defer_mcp_connect: bool = True):
     from ...tooling.registry import ToolRegistry
 
     options = {}
-    original = None
     try:
         parameters = inspect.signature(simple_agent_cls).parameters
     except (TypeError, ValueError):
@@ -632,15 +579,9 @@ def _construct_transported_worker(simple_agent_cls, params, config, *, defer_mcp
     if ((optional is not None and optional.kind is not inspect.Parameter.POSITIONAL_ONLY)
             or any(value.kind is inspect.Parameter.VAR_KEYWORD for value in parameters.values())):
         options["defer_mcp_connect"] = defer_mcp_connect
-    if params.request_transport is not None:
-        original = params.request_transport.scope.execution.agent
-        options["workspace_roots"] = original.workspace_roots
-        frozen = getattr(original, "_worker_bootstrap", None)
-        if frozen is not None:
-            options["worker_bootstrap"] = frozen
     worker = simple_agent_cls(config, params.root, **options)
     tools = getattr(worker, "tools", None)
-    if defer_mcp_connect and isinstance(tools, ToolRegistry) and tools is not getattr(original, "tools", None):
+    if defer_mcp_connect and isinstance(tools, ToolRegistry):
         tools.defer_declared_mcp_start()
     return worker
 
@@ -655,36 +596,34 @@ def _attach_worker_runtime(worker, params: RunSubagentWorkerParams) -> None:
     _attach_worker_local_store(worker, params.local_store)
 
 
-# LLM: 先持 CG 再进入 C 的原短事务，按原 attempt 窄更新；不以锁外 load/save 覆盖停止或换代后的任务。
+# LLM: 在任务创建锁内按原 attempt 窄更新；不以锁外 load/save 覆盖停止或换代后的任务。
 # 函数用途: 记录本轮实际配置来源，迟到 worker 不能改写新轮元数据。
 def _record_effective_config_overlay(worker, run_id: str, task, *, attempt_id: str) -> None:
-    from ...common.request_execution_ports import gateway_short_transaction
 
     with worker.subagents.creation_guard():
-        with gateway_short_transaction("child_config_overlay_commit"):
-            identity = getattr(task, "runtime_identity", None)
-            overlay_ref = str(getattr(identity, "config_overlay_ref", "") or "").strip()
-            if not overlay_ref:
-                return
-            overlay = {
-                "schema_version": "runtime_config_overlay.v1",
-                "overlay_ref": overlay_ref,
-                "scope": str(getattr(identity, "config_scope", "") or "run"),
-                "config_sources": getattr(worker.config, "config_sources", {}),
-                "config_layers": list(getattr(worker.config, "config_layers", []) or []),
-                "warnings": list(getattr(worker.config, "config_warnings", []) or []),
-            }
+        identity = getattr(task, "runtime_identity", None)
+        overlay_ref = str(getattr(identity, "config_overlay_ref", "") or "").strip()
+        if not overlay_ref:
+            return
+        overlay = {
+            "schema_version": "runtime_config_overlay.v1",
+            "overlay_ref": overlay_ref,
+            "scope": str(getattr(identity, "config_scope", "") or "run"),
+            "config_sources": getattr(worker.config, "config_sources", {}),
+            "config_layers": list(getattr(worker.config, "config_layers", []) or []),
+            "warnings": list(getattr(worker.config, "config_warnings", []) or []),
+        }
 
-            # LLM: 同一 canonical mutation 再核准确执行轮；异常不写入，不重建整个旧任务快照。
-            # 函数用途: 只保存本次负责的配置诊断字段。
-            def record(current):
-                if current.runner_active_attempt_id != attempt_id or current.status != "RUNNING":
-                    raise RuntimeConflictError("配置元数据的原执行轮已失效")
-                current.attributes = {**(current.attributes or {}), "runtime_config_overlay": overlay}
+        # LLM: 同一 canonical mutation 再核准确执行轮；异常不写入，不重建整个旧任务快照。
+        # 函数用途: 只保存本次负责的配置诊断字段。
+        def record(current):
+            if current.runner_active_attempt_id != attempt_id or current.status != "RUNNING":
+                raise RuntimeConflictError("配置元数据的原执行轮已失效")
+            current.attributes = {**(current.attributes or {}), "runtime_config_overlay": overlay}
 
-            if runner_attempt_cancelled(worker.subagents, run_id, attempt_id):
-                raise RuntimeConflictError("配置元数据的原执行权已关闭")
-            worker.subagents.mutate(run_id, record)
+        if runner_attempt_cancelled(worker.subagents, run_id, attempt_id):
+            raise RuntimeConflictError("配置元数据的原执行权已关闭")
+        worker.subagents.mutate(run_id, record)
 
 
 def _attach_worker_local_store(worker, local_store: object | None) -> None:
@@ -722,7 +661,6 @@ def _run_subagent_worker_interruptibly(
         )
 
 
-# LLM: 显式timeout线程绑定原attempt/owner/child source；正MP的start ACK也进门外stop/join，unknown同原出处上抛，Count0原序保持。
 # 函数用途: 为有时间预算的子代理启动准确身份的执行线程，到期按原合同收口。
 def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *, attempt_id: str):
     from ...concurrency.interrupt import (
@@ -737,13 +675,11 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
     payload: dict[str, object] = {}
     timeout_requested = threading.Event()
 
-    # LLM: 新线程不隐式继承ContextVar；原transport显式重入，ACK失败的原abort事件先于业务，不把迟到出生变新模型调用。
+    # LLM: 新线程显式绑定原执行轮的取消与 owner 上下文。
     # 函数用途: 执行可中断的子代理调用，把真实结果或异常交回原超时收口。
     def _target() -> None:
         try:
-            if params.request_transport is not None and timeout_requested.is_set():
-                raise InterruptedError("原worker启动确认失败，停止未进入的业务")
-            with _worker_transport_scope(params.request_transport, worker), register_interruptible(interrupt_name), provider_agent_owner_scope(worker):
+            with register_interruptible(interrupt_name), provider_agent_owner_scope(worker):
                 if runner_attempt_cancelled(worker.subagents, params.run_id, attempt_id):
                     raise InterruptedError("原子代理执行轮已停止")
                 # Close the registration race: a very short timeout may fire
@@ -766,67 +702,38 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
             payload["error"] = exc
 
     thread = threading.Thread(target=_target, daemon=True)
-    origin = (_capture_runner_thread(thread, "child_runner_worker_stop", params.run_id, attempt_id)
-              if params.request_transport is not None else None)
-    if origin is None:
-        thread.start()
-    primary = None
-
-    # LLM: 只停止原设施，event同时关闭ACK失败后尚未进入的目标；不修改canonical、claim或新线程。
-    # 函数用途: 在门外请求原timeout worker退出，并覆盖中断注册前的窗口。
-    def stop_original_worker():
-        timeout_requested.set()
-        interrupt_by_name(interrupt_name)
-
+    thread.start()
     try:
-        if origin is not None:
-            thread.start()
-        try:
-            task = worker.subagents.load(params.run_id)
-        except (AttributeError, OSError, TypeError, ValueError):
-            task = None
-        if _uses_inactivity_timeout(task):
-            _join_until_inactive(
-                worker,
-                params.run_id,
-                thread,
-                idle_timeout_seconds=params.timeout_seconds,
-            )
-        else:
-            thread.join(params.timeout_seconds)
-        if thread.is_alive():
-            return _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name)
-        if "error" in payload:
-            raise payload["error"]  # type: ignore[misc]
-        return payload["result"]  # type: ignore[return-value]
-
-    except BaseException as exc:
-        primary = exc
-        raise
-    finally:
-        if origin is not None:
-            _finish_original_runner_thread(origin, stop_original_worker, primary)
+        task = worker.subagents.load(params.run_id)
+    except (AttributeError, OSError, TypeError, ValueError):
+        task = None
+    if _uses_inactivity_timeout(task):
+        _join_until_inactive(
+            worker,
+            params.run_id,
+            thread,
+            idle_timeout_seconds=params.timeout_seconds,
+        )
+    else:
+        thread.join(params.timeout_seconds)
+    if thread.is_alive():
+        return _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name)
+    if "error" in payload:
+        raise payload["error"]  # type: ignore[misc]
+    return payload["result"]  # type: ignore[return-value]
 
 
-# LLM: 原TIMEOUT先持久fence再中断，未确认原线程退出不能让独立child运输封口；join只在T/业务锁外，Count0仍即时返回，不声称任意线程可强制终止。
 #   Q-05：即时返回前先把仍在跑的执行线程记到 runner 准入协调信息上，准入名额据此保留到线程真正退出。
-# 函数用途: 保存原超时事实并让运输等原实际执行线程退出，避免提前释放P3。
+# 函数用途: 保存原超时事实，执行线程退出后再归还准入名额。
 def _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name):
     from ...concurrency.interrupt import interrupt_by_name
 
-    if params.request_transport is None:
-        if params.admission is not None:
-            params.admission.unexited_thread = thread
-        result = _record_original_timeout(worker, params, attempt_id)
-        timeout_requested.set()
-        interrupt_by_name(interrupt_name)
-        return result
-    try:
-        return _record_original_timeout(worker, params, attempt_id)
-    finally:
-        timeout_requested.set()
-        interrupt_by_name(interrupt_name)
-        thread.join()
+    if params.admission is not None:
+        params.admission.unexited_thread = thread
+    result = _record_original_timeout(worker, params, attempt_id)
+    timeout_requested.set()
+    interrupt_by_name(interrupt_name)
+    return result
 
 
 # LLM: 原runner_result/abandon顺序与字段保持main，短写由原末门核；不能把物理未结伪造成未进入或重放许可。

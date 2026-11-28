@@ -216,7 +216,7 @@ class _ApprovalRequestObservation:
 _APPROVAL_REQUEST_OBSERVATION = ContextVar("original_approval_request_observation", default=None)
 
 
-# LLM: 仅原_handle_gateway_request包body/catch；观察不等于执行源，末写仍原T和实际C/W来源，finally令所有副本共同失活。
+# LLM: 仅原_handle_gateway_request包body/catch；观察不授予执行权，finally 令所有上下文副本同时失活。
 # 函数用途: 给同请求原审批错误保留只读出处，不在Params已恢复后重挂旧对象。
 @contextmanager
 def approval_retirement_request_observation(agent, path, request, fingerprint, *, receiver=False):
@@ -1100,10 +1100,10 @@ def retire_pending_agent_tool_approvals(agent, *, thread_id: str, root_task_id: 
     return summary
 
 
-# LLM: 同一原scope/完整请求/claim/attempt决定只能在原permission锁内提交；可选C门在锁外，record_guard只在原锁内末核版本/授权。
+# LLM: 同一原scope/完整请求/claim/attempt决定只能在原permission锁内提交；record_guard只在原锁内末核版本/授权。
 # 函数用途: 将用户决定写回原审批行；异步私卡等待方也复用同一个锁内实现。
 def resolve_agent_tool_approval(agent, *, run_id, request_value, decision_value,
-                                interaction_actor=None, commit_transition=None, blocking=True, record_guard=None):
+                                interaction_actor=None, blocking=True, record_guard=None):
     scope = tool_approval_scope(agent, run_id)
     request, decision = _approval_request(request_value), _approval_decision(decision_value)
     selected = validate_opaque_id(run_id, kind="run_id")
@@ -1113,11 +1113,9 @@ def resolve_agent_tool_approval(agent, *, run_id, request_value, decision_value,
 
     # LLM: public仅拥有原permission锁；调用方已持锁时必须用同一inner，不能递归取非重入文件锁。
     # 函数用途: 在原锁内完成唯一审批CAS与审计。
-    def decide():
-        with locked_json_path(_transition_path(path), **({} if blocking else {"blocking": False})):
-            return _resolve_agent_tool_approval_locked(agent, path, scope, request, decision,
-                interaction_actor=interaction_actor, blocking=blocking, record_guard=record_guard)
-    return decide() if commit_transition is None else commit_transition(decide)
+    with locked_json_path(_transition_path(path), **({} if blocking else {"blocking": False})):
+        return _resolve_agent_tool_approval_locked(agent, path, scope, request, decision,
+            interaction_actor=interaction_actor, blocking=blocking, record_guard=record_guard)
 
 
 # LLM: 必须已持原permission transition，外层执行门/op锁先取；仅原真实scope现场校验；可选record_guard不替代原首决检查。
@@ -1170,7 +1168,7 @@ def _approval_path(agent: object, scope: ToolApprovalScope, permission_id: str) 
 
 
 # LLM: Store仅定位原账，不证明scope活动或批准权限；C取消必须仍核原MAC、记录和同生命周期提交。
-# 函数用途: 从真实owner Store计算唯一审批记录路径，避免冷C构造假Agent。
+# 函数用途: 从原 owner Store 计算唯一审批记录路径。
 def approval_path_for_store(store: object, scope: ToolApprovalScope, permission_id: str) -> Path:
     return _approval_path_at_root(_approval_root_for_store(store, scope.root_task_id), scope, permission_id)
 

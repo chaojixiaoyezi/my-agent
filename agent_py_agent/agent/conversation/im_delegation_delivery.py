@@ -45,8 +45,8 @@ def delegated_delivery_task(agent, thread_id, *, task_id=""):
     return task
 
 
-# LLM: 当前runner必须对应原current attempt与精确root TaskLink；先核原claim/BG是否存在，缺params不能将原后台降普通，不接受模型attrs自报策略。
-# 函数用途: 先核孩子/原claim/BG运输，再区分typed普通本地域；会话域缺attrs仍查canonical，禁止后台替主会话发话。
+# LLM: 当前runner必须对应原current attempt与精确root TaskLink；先核原claim是否存在，缺params不能将原后台降普通，不接受模型attrs自报策略。
+# 函数用途: 先核孩子/原claim，再区分typed普通本地域；会话域缺attrs仍查canonical，禁止后台替主会话发话。
 def current_delegated_delivery_task(agent):
     child_id = current_subagent_run_id(agent)
     if child_id:
@@ -65,14 +65,12 @@ def current_delegated_delivery_task(agent):
             raise DataCorruptionError("当前委派孩子执行轮不一致")
         return task
     params = getattr(agent, "_current_run_params", None)
-    from ..gateway_parts.multiprocess_background_execution import current_background_request
     from .claim_execution_binding import current_claim_execution
     from .tool_approval_scope import tool_approval_scope, tool_approval_scope_is_current
 
     claim = current_claim_execution()
-    background = current_background_request()
     if params is None:
-        if claim is not None or background is not None:
+        if claim is not None:
             raise DataCorruptionError("当前后台执行缺少原运行参数")
         return None
     if claim is not None:
@@ -107,8 +105,6 @@ def current_delegated_delivery_task(agent):
     else:
         from ..agent_core.runtime.loop_models import RunParams
 
-        if background is not None:
-            raise DataCorruptionError("当前后台运输缺少原claim")
         # 仅原typed本地非会话域可以没有Conversation TaskLink；这不是读取失败的fallback。
         if (isinstance(params, RunParams) and params.context_scope in {"default", "isolated"}
                 and isinstance(params.task_attributes or {}, dict)

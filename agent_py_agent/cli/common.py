@@ -133,18 +133,26 @@ def make_lightweight_cli_agent_context(args, *, factory=None):
 
 
 
-# LLM: 仅公开Gateway运行入口调用；原YAML/显式工作区解析一次后冻结，外来private Namespace不能覆盖部署数量。
-# 函数用途: 给原协调入口运输同源配置与派生数量；不启动Agent、读业务账或授予执行身份。
-def frozen_gateway_arguments(args):
-    from ..agent.settings.gateway_topology import validate_gateway_worker_process_count
+def cold_gateway_paths(args):
+    """按 CLI 的配置选择 Gateway 目录，不构造 Agent 或创建目录。"""
+    from ..agent.gateway_parts.paths import gateway_paths_from_root
+    from .workspace_resolution import runtime_paths_for_config
 
+    config = getattr(args, "_gateway_frozen_config", None)
+    if config is None:
+        config = apply_runtime_config_environment(load_config(args.config))
+    return gateway_paths_from_root(runtime_paths_for_config(config)["gateway_workspace"])
+
+
+# LLM: 公开 Gateway 入口一次解析 YAML 与显式工作区。
+# 函数用途: 冻结本次启动配置，不构造业务 Agent。
+def frozen_gateway_arguments(args):
     public = copy.copy(args)
     if hasattr(public, "_gateway_frozen_config"):
         delattr(public, "_gateway_frozen_config")
     config, roots = agent_configuration(public)
     frozen = copy.copy(args)
     frozen._gateway_frozen_config = config
-    frozen._gateway_worker_count = validate_gateway_worker_process_count(config.gateway_worker_process_count)
     frozen.workspace_root = [str(root) for root in roots]
     return frozen
 

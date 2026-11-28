@@ -2,7 +2,6 @@
 #   status/last_success_at 是旧汇总口径（有任何错误就 policy_unavailable）；「到底执行了没有」看 apply_outcome，
 #   被隔离的路径级错误看 isolated_error_count，最近一次真正执行看 last_applied_at。改动联测 test_owner_maintenance
 #   与 test_gateway_owner_maintenance。
-# 模块用途: 保留Count0原维护；后台按原claim逐写私有状态及有界LocalStore事件裁剪，W不压shared索引。
 from __future__ import annotations
 
 import hashlib
@@ -23,11 +22,7 @@ from ..common.json_io import (
     write_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..memory_store.candidate_index_repair import (
     register_waker as register_candidate_repair_waker,  # noqa: F401
@@ -76,7 +71,7 @@ def owner_lock_sidecar_dirs(home: MyAgentHomePaths) -> tuple[Path, ...]:
 
 # LLM: 从可信owner根逐段nofollow固定已登记目录FD；通用清扫器全程dirfd并排除逻辑锁，原transition逐文件核权。
 # 函数用途: 回收owner陈旧孤儿伴生锁，防目录祖先替换越界，保留活锁、数据锁及逻辑锁。
-def reclaim_owner_orphan_lock_files(home: MyAgentHomePaths, *, commit_transition=None) -> int:
+def reclaim_owner_orphan_lock_files(home: MyAgentHomePaths) -> int:
     from ..gateway_parts.io import cleanup_orphan_lock_files
 
     removed = 0
@@ -86,7 +81,7 @@ def reclaim_owner_orphan_lock_files(home: MyAgentHomePaths, *, commit_transition
             descriptor = open_directory_beneath(home.owner_home_dir, relative.parts, require_dir_fd=True)
             try:
                 removed += cleanup_orphan_lock_files(directory, data_sidecars_only=True,
-                    commit_transition=commit_transition, directory_fd=descriptor)
+                    directory_fd=descriptor)
             finally:
                 os.close(descriptor)
         except (OSError, NoFollowPathError):
@@ -94,20 +89,16 @@ def reclaim_owner_orphan_lock_files(home: MyAgentHomePaths, *, commit_transition
     return removed
 
 
-# LLM: 本地主聊天只透传Agent配置；真实home、runner身份与request门保持，受限C/W不旁路维护。
 # 函数用途: 到期才轻量触发CLI维护，子代理、受限环境或缺少准入时安静跳过。
 def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) -> OwnerMaintenanceResult | None:
-    from ..gateway_parts.request_entry_admission import (
-        request_execution_required,
-        require_request_execution,
-    )
+    from ..common.managed_owner_generation import require_agent_managed_owner_generation
     from ..runtime_context import current_subagent_run_id
 
     home = getattr(agent, "home_paths", None)
-    if not isinstance(home, MyAgentHomePaths) or current_subagent_run_id(agent) or request_execution_required():
+    if not isinstance(home, MyAgentHomePaths) or current_subagent_run_id(agent):
         return None
     try:
-        require_request_execution(agent=agent, home=home)
+        require_agent_managed_owner_generation(agent, "request_admission")
     except Exception:
         return None
     if not owner_maintenance_due(home.owner_home_dir, now=now):
@@ -158,17 +149,16 @@ def _owner_pressure_for_root(root: Path) -> dict | None:
         return None
 
 
-# LLM: 普通与协调者入口共用相同owner根，不缓存压力或创设删除许可。
 # 函数用途: 将当前所有者根交给原只读压力探测，不扫描目录或改变保留期。
 def _owner_pressure(home) -> dict | None:
     return _owner_pressure_for_root(home.owner_home_dir)
 
 
 # 正式LocalStore默认启用FTS；结构维护沿同一owner根和写门，不复活已退役的上层性能开关。
-def _advance_local_fts_projection(home, previous, current, *, commit=None):
+def _advance_local_fts_projection(home, previous, current):
     from ..local_storage.fts_upgrade import advance_upgrade
 
-    return advance_upgrade(home.owner_home_dir, previous, current, commit=commit)
+    return advance_upgrade(home.owner_home_dir, previous, current)
 
 
 def _read_fts_maintenance_state(path):
@@ -292,10 +282,8 @@ def invoke_owner_maintenance(callback, home, *, now, config=None):
     return _call_retention_callback(callback, home, now=now, config=config)
 
 
-# LLM: 最早核原请求/owner；可选config只透传，Count0/正W权限及callback逐写T→业务锁顺序不变。
 #   维护状态只加键：apply_outcome / isolated_error_count / last_applied_at（旧文件缺这个键时按 0 起算）；
 #   status 与 last_success_at 含义不变。写 maintenance.json 与审计属于副作用，都在 locked_json_path 内完成。
-# LLM: 单进程保留执行后回收已登记孤儿伴生锁，逻辑锁和原request门不变；C/W仍用transition路径。
 # LLM: LocalStore事件与派生记录只在原保留允许删除时推进，legal_hold/refused不新增删除；结果加到原effects。
 # 函数用途: owner到期执行保留及辅助维护，写原结构化状态；未到期返回not_due。
 def run_owner_retention_if_due(
@@ -303,29 +291,15 @@ def run_owner_retention_if_due(
     *,
     now: float | None = None,
     include_global_indexes: bool = True,
-    commit_transition=None,
-    expected_policy_fingerprint=None,
-    expected_state_fingerprint=None,
     quota_max_ms: float | None = None,
     quota_max_entries: int | None = None,
     workflow_service=None,
     config: object = None,
 ) -> OwnerMaintenanceResult:
-    from ..gateway_parts.multiprocess_mode import current_worker_partition
-    from ..gateway_parts.request_entry_admission import require_request_execution
+    from ..common.managed_owner_generation import require_managed_owner_generation
 
-    require_request_execution(home=home)
-    include_global_indexes = include_global_indexes and current_worker_partition() is None
+    require_managed_owner_generation("request_admission")
     current = float(now if now is not None else time.time())
-    if commit_transition is not None:
-        if include_global_indexes:
-            raise ValueError("maintenance_transition_requires_private_indexes")
-        from .owner_maintenance_transition import run_with_transition
-
-        return run_with_transition(home, current, commit_transition,
-            expected_policy_fingerprint=expected_policy_fingerprint,
-            expected_state_fingerprint=expected_state_fingerprint,
-            quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries, config=config)
     if not owner_maintenance_due(home.owner_home_dir, now=current):
         return OwnerMaintenanceResult(False, 'not_due')
     state_path = _maintenance_state_path(home.owner_home_dir)
@@ -438,8 +412,7 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
             return {'executed': True, **result}
         return {'executed': True, **result, 'reference_discovery': discovery,
                 'partial': discovery['partial']}
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         # 异常可能发生在正文提交之后；不回显异常正文/filename，也不把缺收据当作未执行。
@@ -459,7 +432,7 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
                     '不要清空账本、改用新操作身份或原样手动重派回收。'}
 
 
-def _prune_local_store_derived_records(home: Path, *, now: datetime, commit_transition=None, cursor=None) -> dict[str, Any]:
+def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
     from ..local_storage.records import owner_protected_ref_ids
 
     paths, errors = _local_store_database_paths(Path(home))
@@ -476,7 +449,7 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, commit_tran
                 "error_type": type(exc).__name__, "error_message": redact_diagnostic_text(str(exc))[:1024],
                 "next_action": "保留当前库续点，先续完引用证明或修复对应来源，再继续本轮维护。",
                 "partial": True}
-    results = [_prune_derived_store(path, now=now, protected_refs=protected_refs, commit_transition=commit_transition) for path in selected]
+    results = [_prune_derived_store(path, now=now, protected_refs=protected_refs) for path in selected]
     result = results[0] if len(results) == 1 else {
         "executed": any(item["executed"] for item in results),
         "stores": [{"database": str(path.relative_to(home)), **item} for path, item in zip(selected, results, strict=True)],
@@ -487,25 +460,20 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, commit_tran
     return result
 
 
-# LLM: 原Store负责TTL/引用/FTS事务；coordinator_io只选择逐末叶commit，不把长扫描包进T或缓存回调。
 # 函数用途: 对一个已存在库执行带owner引用保护的派生TTL，普通故障保留可能部分写入事实。
-def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None, commit_transition=None) -> dict[str, Any]:
+def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -> dict[str, Any]:
     try:
-        from contextlib import nullcontext
 
-        from ..common.global_write_commit import global_write_commit_scope
         from ..local_storage import LocalStore
 
-        with global_write_commit_scope(commit_transition) if commit_transition is not None else nullcontext():
-            store = LocalStore(db_path, **({"coordinator_io": True} if commit_transition is not None else {}))
-            with store._connection() as conn:
-                large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
-                resumable = conn.execute("SELECT 1 FROM metadata WHERE key='derived_scan_cursor'").fetchone() is not None
-            result = store.prune_derived_records(now=now, protected_refs=protected_refs,
-                **({"max_scan": 256, "max_delete": 256} if large or resumable else {}))
+        store = LocalStore(db_path)
+        with store._connection() as conn:
+            large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
+            resumable = conn.execute("SELECT 1 FROM metadata WHERE key='derived_scan_cursor'").fetchone() is not None
+        result = store.prune_derived_records(now=now, protected_refs=protected_refs,
+            **({"max_scan": 256, "max_delete": 256} if large or resumable else {}))
         return {"executed": True, **result}
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True}
@@ -559,25 +527,6 @@ def _local_store_candidate_exists(
                 return events_daily_has_segments(segment_dir)
         return path.is_file() or (path.name == "local.db" and event_path.is_file())
     return path.is_file()
-
-
-# LLM: 冷owner不建runtime库；原cleanup在transition中执行，四类执行未知原抛，其余故障分列不遮住retention。
-# 函数用途: 多进程维护沿原claim写门回收runtime安全欠账，不受保留到期或hold约束。
-def _cleanup_owner_runtime(home: MyAgentHomePaths, *, now: float, commit_transition) -> dict[str, Any]:
-    try:
-        from ..runtime_db.repository import RuntimeRepository
-        from ..runtime_db.schema import runtime_db_path
-
-        path = runtime_db_path(home.owner_home_dir)
-        if not _real_owner_directory(home, path.parent) or path.is_symlink() or not path.is_file():
-            return {"executed": False, "reason": "no_runtime_db"}
-        result = commit_transition(lambda: RuntimeRepository(path, existing_only=True).cleanup_stale_runtime(now=now))
-        return {"executed": True, **result}
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
-        raise
-    except Exception as exc:
-        return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True}
 
 
 # LLM: caller已持原maintenance锁；仍写原唯一schema/状态口径，不把局部成功变成新许可或第二账。
@@ -667,12 +616,11 @@ def _outcome_fields(retention: OwnerRetentionPlan, previous: dict[str, Any], cur
     }
 
 
-# LLM: 原callback只包构造目录与最后cache写，active集合长读门外，四类实际未知原对象上抛；Count0 None原调用不变。
 #   回收只读 active 记忆算出保留集合，不加载嵌入模型、不联网；失败只记 0，绝不影响保留策略结果。
 #   路径必须用 canonical 字段（owner_memory_long_term_jsonl），此前手拼 `memory/memory.jsonl` 在生产布局下
 #   文件根本不存在，于是每天写一个假的 `text_vector_cache_reclaimed: 0`——看起来像"跑过、没有孤儿"。
 # 函数用途: 在 owner 维护里回收正文哈希缓存中不属于任何 active 记忆的键。
-def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths, *, commit_transition=None) -> tuple[int, str]:
+def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths) -> tuple[int, str]:
     """返回 (回收数, 错误码)。错误码为空表示这次真的跑过；非空表示"0 不是因为没孤儿"。"""
     try:
         from ..memory_store.jsonl import JsonlMemory
@@ -683,21 +631,16 @@ def _reclaim_text_vector_cache_orphans(home: MyAgentHomePaths, *, commit_transit
             return 0, "memory_file_missing"
         quota = owner_quota_enforcer_from_policy(home.owner_home_dir)
 
-        def build():
-            return JsonlMemory(memory_path, quota_enforcer=quota)
-
-        memory = build() if commit_transition is None else commit_transition(build)
+        memory = JsonlMemory(memory_path, quota_enforcer=quota)
         # 普通维护已持状态锁，必须让竞争中的 quota→JSON 持有人先走。
         return memory.reclaim_text_cache_orphans(
-            commit_transition=commit_transition, quota_blocking=False,
+            quota_blocking=False,
         )
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
         # 建缓存/读记忆失败也返回 0，但与"确实没有孤儿"必须分得开——否则又是一条假的结构化事实。
         return 0, f"{type(exc).__name__}: {exc}"
-# LLM: 四类实际未知不能降级为空成功；Count0原派生整理故障仍保原回执。
 #   压缩是派生数据的整理，失败绝不能影响 retention 结果；这里只回传计数与坏行数。
 #   "试了但失败"（io_error / identity_changed）必须与"没到期"分开记：
 #   只记 compacted=True 的话，maintenance.json 分不出"没到期"和"压失败了"，
@@ -710,8 +653,7 @@ def _compact_global_indexes(
         from .home_index_compact import compact_global_indexes_if_due
 
         results = compact_global_indexes_if_due(home, now=now)
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception:
         return [], []
@@ -733,16 +675,13 @@ def _compact_global_indexes(
 #   收紧动作本身不做 IO 之外的判断；memory_archive 不存在时返回全零（还没建归档属正常）。
 #   导入或整体失败只记 error 字符串，维护状态照写，绝不让归档收紧拖垮 retention 主流程。
 # 函数用途: 收紧本 owner memory_archive 目录树的权限，返回可直接写进维护状态的结构化事实。
-def _tighten_archive_permissions(home: MyAgentHomePaths, *, commit_transition=None) -> dict[str, Any]:
+def _tighten_archive_permissions(home: MyAgentHomePaths) -> dict[str, Any]:
     try:
         from ..memory_archive.storage import tighten_memory_archive_permissions
 
         archive = Path(home.owner_home_dir) / "memory_archive"
-        if commit_transition is None:
-            return tighten_memory_archive_permissions(archive)
-        return tighten_memory_archive_permissions(archive, commit_transition=commit_transition)
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        return tighten_memory_archive_permissions(archive)
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
@@ -873,7 +812,7 @@ def _maintenance_state_path(owner_home: Path) -> Path:
 #   保持本模块加载面不变）；无库、库坏或迁移失败都返回结构化回执（error_type），
 #   绝不让迁移拖垮 retention 主流程。
 # 函数用途: 在 owner 维护里对当前 owner 的 runtime.db 执行一次历史悬挂补收口迁移。
-def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float, commit_transition=None) -> dict[str, Any]:
+def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float) -> dict[str, Any]:
     try:
         from ..runtime_db.repository import RuntimeRepository
         from ..runtime_db.run_closeout_backfill import apply_run_closeout_backfill
@@ -882,12 +821,8 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float, commit_transition
         db_path = runtime_db_path(Path(home.owner_home_dir))
         if not db_path.exists():
             return {"executed": False, "reason": "no_runtime_db"}
-        if commit_transition is None:
-            return apply_run_closeout_backfill(RuntimeRepository(db_path), now=now)
-        repo = commit_transition(lambda: RuntimeRepository(db_path))
-        return apply_run_closeout_backfill(repo, now=now, commit_transition=commit_transition)
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        return apply_run_closeout_backfill(RuntimeRepository(db_path), now=now)
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:  # noqa: BLE001 迁移失败不反噬保留主流程
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__}
@@ -899,7 +834,7 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float, commit_transition
 #   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
 #   Home当前没有owner_local_store_dir字段，真实默认库由runtime_paths放在workspace/runtime/workspaces/*/local_store。
 # 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
-def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_transition=None, cursor=None) -> dict[str, Any]:
+def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None) -> dict[str, Any]:
     try:
         from ..local_storage.maintenance import (
             build_local_events_policy_gate,
@@ -927,11 +862,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
                         "error_type": discovery_errors[0]["error_type"], "discovery_errors": discovery_errors}
             return {"executed": False, "reason": "no_local_store"}
         selected, position = _maintenance_store_page(databases, home.owner_home_dir, cursor)
-        policy_gate = (
-            None
-            if commit_transition is not None
-            else build_local_events_policy_gate(policy_path, now=now, age_before=age_before)
-        )
+        policy_gate = build_local_events_policy_gate(policy_path, now=now, age_before=age_before)
         segment_cursors = (
             dict(cursor.get("segment_cursors"))
             if isinstance(cursor, dict) and isinstance(cursor.get("segment_cursors"), dict)
@@ -945,7 +876,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
         for index, path in enumerate(selected):
             ref = str(path.relative_to(home.owner_home_dir))
             item = _maintain_event_store(
-                path.parent, now=now, commit_transition=commit_transition, db_path=path,
+                path.parent, now=now, db_path=path,
                 age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref),
             )
             if item.get("vetoed") is True:
@@ -1011,18 +942,16 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, commit_t
         if discovery_errors:
             summary = {**summary, "ok": False, "counts_complete": False, "discovery_errors": discovery_errors}
         return summary
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__}
 
 
-# LLM: 普通模式沿原Store并可选带提交前策略写门；C只临时运输当次commit，不把完整maintain包进T，不把回调留在Store或启动线程。
 #   普通异常可能发生在SQL提交后，不能将未完成冒充零副作用，也不根据缺失阶段结果推算删除数。
 # 函数用途: 对原库精确文件名推进一批维护，兼容目录旧调用，不误建legacy库的local.db。
 def _maintain_event_store(
-    directory: Path, *, now: float, commit_transition=None, db_path: Path | None = None,
+    directory: Path, *, now: float, db_path: Path | None = None,
     age_before: float | None = None, policy_gate=None, segment_cursor: dict | None = None,
 ) -> dict[str, Any]:
     from ..local_storage.event_segment_proofs import (
@@ -1031,10 +960,7 @@ def _maintain_event_store(
     )
 
     try:
-        from contextlib import nullcontext
-        from functools import partial
 
-        from ..common.global_write_commit import execute_global_write, global_write_commit_scope
         from ..local_storage import LocalStore
         from ..local_storage.events import event_segments_dir
         from ..local_storage.maintenance import (
@@ -1046,49 +972,46 @@ def _maintain_event_store(
         target_db = db_path or directory / "local.db"
         event_path = directory / "events.jsonl"
         segment_dir = event_segments_dir(event_path)
-        coordinator = commit_transition is not None
         if target_db.is_symlink() or event_path.is_symlink() or segment_dir.is_symlink():
             return {"executed": False, "reason": "unsafe_event_store_path", "counts_complete": False}
-        with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
-            if not target_db.exists() and not event_path.exists():
-                # 只有封存段的旧工作区没有 SQL 事实，不能用 LocalStore 构造一份空库。
-                write = partial(execute_global_write, require_scope=True) if coordinator else policy_gate
-                progress = expire_legacy_event_segments_without_db(
-                    segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES,
-                    write=write, cursor=segment_cursor,
-                )
-                return {
-                    "executed": True, "ok": progress["ok"], "selected": 0, "deleted_db": 0,
-                    "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"],
-                    "segment_cursor": progress["cursor"], **progress,
-                }
+        if not target_db.exists() and not event_path.exists():
+            # 只有封存段的旧工作区没有 SQL 事实，不能用 LocalStore 构造一份空库。
+            progress = expire_legacy_event_segments_without_db(
+                segment_dir, age_before=age_before, max_bytes=STORAGE_LANE_SLICE_BYTES,
+                write=policy_gate, cursor=segment_cursor,
+            )
+            return {
+                "executed": True, "ok": progress["ok"], "selected": 0, "deleted_db": 0,
+                "deleted_jsonl": progress["removed_segments"], "partial": not progress["complete"],
+                "segment_cursor": progress["cursor"], **progress,
+            }
 
-            store = LocalStore(target_db, **({"coordinator_io": True} if coordinator else {}))
-            steps = []
-            commit_gate = None if coordinator else policy_gate
+        store = LocalStore(target_db)
+        steps = []
+        commit_gate = policy_gate
 
-            # LLM: 保留原维护钩子，按量及按龄都消耗同一个有界底层步骤。
-            # 函数用途: 把当次严格策略的按龄截止值与提交前策略写门传给事件裁剪步骤。
-            def bounded(*, before=None, dry_run=False, keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
-                        max_delete=STEADY_STATE_EVENTS_MAX_DELETE):
-                if dry_run:
-                    return preview(before=before, dry_run=True, keep_last=keep_last, max_delete=max_delete)
-                report = store.prune_events_step(
-                    before=before, keep_last=keep_last, max_delete=max_delete,
-                    max_bytes=STORAGE_LANE_SLICE_BYTES, age_before=age_before,
-                    commit_gate=commit_gate,
-                )
-                steps.append(report)
-                return report
+        # LLM: 保留原维护钩子，按量及按龄都消耗同一个有界底层步骤。
+        # 函数用途: 把当次严格策略的按龄截止值与提交前策略写门传给事件裁剪步骤。
+        def bounded(*, before=None, dry_run=False, keep_last=STEADY_STATE_EVENTS_KEEP_LAST,
+                    max_delete=STEADY_STATE_EVENTS_MAX_DELETE):
+            if dry_run:
+                return preview(before=before, dry_run=True, keep_last=keep_last, max_delete=max_delete)
+            report = store.prune_events_step(
+                before=before, keep_last=keep_last, max_delete=max_delete,
+                max_bytes=STORAGE_LANE_SLICE_BYTES, age_before=age_before,
+                commit_gate=commit_gate,
+            )
+            steps.append(report)
+            return report
 
-            preview = store.prune_events_steady_state
-            store.prune_events_steady_state = bounded
-            result = store.maintain_events(max_batches=1, before=now)
-            if steps:
-                result.update(steps[-1])
-                # 删满上限说明可能还有积压，交由原分页 pending 机制续作。
-                if int(steps[-1].get("selected") or 0) >= STEADY_STATE_EVENTS_MAX_DELETE:
-                    result["partial"] = True
+        preview = store.prune_events_steady_state
+        store.prune_events_steady_state = bounded
+        result = store.maintain_events(max_batches=1, before=now)
+        if steps:
+            result.update(steps[-1])
+            # 删满上限说明可能还有积压，交由原分页 pending 机制续作。
+            if int(steps[-1].get("selected") or 0) >= STEADY_STATE_EVENTS_MAX_DELETE:
+                result["partial"] = True
         return {"executed": True, **result}
     except LocalEventsDeletionVetoed as veto:
         return {
@@ -1099,8 +1022,7 @@ def _maintain_event_store(
             **({"segment_cursor": veto.cursor} if isinstance(veto.cursor, dict) and veto.cursor else {}),
             **(veto.progress or {}),
         }
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__,
@@ -1232,8 +1154,7 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
                 pending.discard(key)
             else:
                 partial = True
-        except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-                ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
             raise
         except Exception as exc:
             code = getattr(exc, 'code', '')
@@ -1314,7 +1235,7 @@ def _reuse_completed_quota_observation(home, previous):
 # LLM: 配额对账只读元数据并在原配额锁内写配额账，不删除任何owner内容，因此不随保留策略不安全而停摆；
 #   沿原quota锁非阻塞获取，避免maintenance→quota与既有quota→JSON锁序死锁。C/W必须经原transition提交，非C/W需已持原state锁。
 # 函数用途: 在保留或回执适配被延期时仍推进一片配额对账，返回不含目录表的简短回执。
-def _deferred_quota_reconciliation(home, *, coordinator, commit_transition, state_locked, max_entries, max_ms,
+def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
                                    include_cursor=False, previous=None):
     from .owner_quota import (
         OwnerQuotaLockContention,
@@ -1322,9 +1243,7 @@ def _deferred_quota_reconciliation(home, *, coordinator, commit_transition, stat
         reconcile_owner_quota_slice,
     )
 
-    if coordinator and commit_transition is None:
-        return {'complete': False, 'deferred_reason': 'coordinator_adapter_protocol_required'}
-    if not coordinator and not state_locked:
+    if not state_locked:
         return {'complete': False, 'deferred_reason': 'retention_not_safe'}
 
     # 函数用途: 执行一片非阻塞配额对账。
@@ -1333,7 +1252,7 @@ def _deferred_quota_reconciliation(home, *, coordinator, commit_transition, stat
         return completed if completed is not None else reconcile_owner_quota_slice(
             home.owner_home_dir, max_entries=max_entries, max_ms=max_ms, blocking=False)
     try:
-        report = commit_transition(operation) if coordinator else operation()
+        report = operation()
     except OwnerQuotaLockContention:
         return {'complete': False, 'deferred_reason': 'quota_busy'}
     except OwnerQuotaUnavailable:
@@ -1397,9 +1316,9 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
     """只推进已有候选账的索引。协调者仅在候选服务原有短写叶消费末门。"""
     import sqlite3
     import stat
-    from contextlib import nullcontext
+    from functools import partial
 
-    from ..common.global_write_commit import global_write_commit_scope
+    from ..common.global_write_commit import execute_global_write, global_write_commit_scope
     from ..contracts.diagnostics import redact_diagnostic_text
     from ..memory_store.candidates import CandidateStoreCorruptError
     from ..memory_store.owner_resources import build_owner_candidates, build_owner_memory_quota
@@ -1419,11 +1338,15 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
             return None
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise NoFollowPathError("候选清单必须是单链接的普通文件")
-        coordinator = commit_transition is not None
-        quota = build_owner_memory_quota(home, resolve_effective_owner_policy(home), coordinator_io=coordinator)
-        with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
-            service = build_owner_candidates(home, quota, coordinator_io=coordinator)
+        quota = build_owner_memory_quota(home, resolve_effective_owner_policy(home))
+        if commit_transition is None:
+            service = build_owner_candidates(home, quota)
             ready = service.advance_read_index(budget=RetentionScanBudget.default(config))
+        else:
+            with global_write_commit_scope(commit_transition):
+                service = execute_global_write(lambda: build_owner_candidates(home, quota), require_scope=True)
+                ready = service.advance_read_index(budget=RetentionScanBudget.default(config),
+                                                   commit=partial(execute_global_write, require_scope=True))
     except (BlockingIOError, OwnerQuotaLockContention):
         return {"pending": True}
     except (CandidateStoreCorruptError, OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable, sqlite3.Error) as exc:
@@ -1442,8 +1365,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
 
 # LLM: 在日周期内仅推进配额对账或剩余storage_maintenance适配器并刷新宿主目录行，不重跑apply_owner_retention与七项日维护步骤。
 # 函数用途: 执行日周期内的轻量续扫片并原子更新maintenance.json。
-def _run_quota_continuation_slice(state_path, home, previous, current, *, coordinator=False,
-                                  commit_transition=None, runtime_cleanup=None,
+def _run_quota_continuation_slice(state_path, home, previous, current, *,
                                   quota_max_ms=None, quota_max_entries=None, config=None, include_global_indexes=False):
     from types import SimpleNamespace
 
@@ -1463,11 +1385,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             and set(storage.get('unbound_kinds') or ()) <= {'global_indexes'}
             and set(storage.get('pending_kinds') or ()) <= {'cache_tmp_trash'})
     )
-    # 原延期标记保真，但已接线协调者的领域欠账仍须经同一commit继续，不能只核配额后清掉partial。
-    coordinator_lanes = storage.get('coordinator_lanes')
-    lanes_allowed = (coordinator and commit_transition is not None) or not coordinator
-    if (lanes_allowed and isinstance(coordinator_lanes, dict)
-            and (coordinator_lanes.get('pending_kinds') or coordinator_lanes.get('errors'))):
+    # 旧维护回执的投影欠账也由本地续作继承。
+    lanes = storage.get('preservation_lanes', storage.get('coordinator_lanes'))
+    if isinstance(lanes, dict) and (lanes.get('pending_kinds') or lanes.get('errors')):
         quota_only = False
     idle = storage.get('background_agent_idle')
     candidate_index = storage.get('candidate_read_index')
@@ -1487,22 +1407,20 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             applied=previous.get('apply_outcome') == 'applied',
         )
         storage = run_owner_storage_maintenance_slice(
-            home, previous, retention_stub, now=current, coordinator=coordinator,
+            home, previous, retention_stub, now=current,
             quota_max_ms=raw_ms, quota_max_entries=raw_entries,
-            state_locked=not coordinator, commit_transition=commit_transition, config=config,
+            state_locked=True, config=config,
             include_global_indexes=include_global_indexes)
         continuation = bool(storage.get('continuation_pending', storage.get('partial', False)))
         storage = {**storage, 'maintenance_epoch': expected[1] + 1}
     else:
         quota_max_entries, quota_max_ms = _quota_maintenance_budget(home, raw_entries, raw_ms)
         report = _deferred_quota_reconciliation(
-            home, coordinator=coordinator, commit_transition=commit_transition,
-            state_locked=not coordinator, max_entries=quota_max_entries, max_ms=quota_max_ms,
+            home,
+            state_locked=True, max_entries=quota_max_entries, max_ms=quota_max_ms,
             include_cursor=not storage.get('deferred_reason'),
             previous=storage.get('quota_reconciliation') or storage.get('cursors', {}).get('cache_tmp_trash'))
-        continuation = (report['complete'] is False
-                        and report.get('deferred_reason') not in (
-                            'coordinator_adapter_protocol_required', 'retention_not_safe'))
+        continuation = report['complete'] is False and report.get('deferred_reason') != 'retention_not_safe'
         if storage.get('deferred_reason'):
             storage.update(maintenance_epoch=expected[1] + 1, continuation_pending=continuation,
                            quota_reconciliation=report)
@@ -1531,9 +1449,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
     for key, allowed, operation in (
         ('derived_records_pruned', lambda: applied, lambda cursor: _prune_local_store_derived_records(
             home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
-            commit_transition=commit_transition, cursor=cursor)),
+            cursor=cursor)),
         ('local_store_events_maintenance', lambda: applied or _own_store_deletion_safe(own_store, home),
-         lambda cursor: _maintain_local_store_events(home, now=current, commit_transition=commit_transition,
+         lambda cursor: _maintain_local_store_events(home, now=current,
                                                      cursor=cursor)),
     ):
         before = previous.get(key, {})
@@ -1548,8 +1466,6 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
         payload = {**previous, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1,
                    'schema_version': 'owner-maintenance.v1', 'maintenance_partial': continuation,
                    'storage_maintenance': storage, **auxiliary}
-        if runtime_cleanup is not None:
-            payload['runtime_cleanup'] = runtime_cleanup
         write_json_file_atomic_unlocked(state_path, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
@@ -1566,10 +1482,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             reasons=_refusal_reasons(outcome, previous.get('load_errors')),
             target=str(state_path.parent.parent))
 
-    return commit_transition(finish) if coordinator else finish()
+    return finish()
 
 
-# LLM: 原维护入口与唯一状态承接真实领域回执；C/W尚无逐写适配协议时只报告延期，不旁路原transition。
 #   默认只发布副本，依赖原件存在性的读口切换未闭合前禁止删除；未知kind保持partial但不制造忙循环。
 #   延期路径仍推进一片配额对账（C/W经原transition，普通维护经已持state锁），已开启有限配额或显式传入配额额度时，
 #   一轮未走完保留待续；配额关闭的owner不因对账未完把维护标成每拍待续。
@@ -1586,9 +1501,9 @@ def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0,
     return shutdown_owner_capacity_maintenance(root, timeout=timeout, host=host, fence=True)
 
 
-def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coordinator=False,
+def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
-                                        commit_transition=None, config=None, include_global_indexes=False):
+                                        config=None, include_global_indexes=False):
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -1616,7 +1531,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     )
 
     def advance_creation_root_retirement(state):
-        if retention.legal_hold or not (state_locked or (coordinator and commit_transition is not None)):
+        if retention.legal_hold or not state_locked:
             return
         state.pop('capacity_maintenance_deferred', None)
         from ..conversation.agent_activity import maintain_registered_creation_roots
@@ -1642,19 +1557,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 state.pop('capacity_source_cursor', None)
             unresolved = state.get('creation_root_retirement', {}).get('registration_unavailable')
             if source or unresolved:
-                if coordinator:
-                    prior_step = previous.get('storage_maintenance', {}).get('capacity_maintenance_step', 0)
-                    state['capacity_maintenance_step'] = prior_step
-
-                    def mark_progress():
-                        # 只有领域库存页、规范运行或原 SQL 游标确实提交，才算本拍前进。
-                        state['capacity_maintenance_step'] = prior_step + 1
-
-                    completed = maintain_owner_capacity(
-                        home, commit_transition=commit_transition, source=source, on_progress=mark_progress,
-                    )
-                else:
-                    completed = maintain_owner_capacity(home)
+                completed = maintain_owner_capacity(home)
                 if completed is False:
                     state.update(capacity_maintenance_deferred=True, continuation_pending=True)
                 else:
@@ -1673,7 +1576,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             return maintain_registered_creation_roots(home, after_project, now=now,
                                                       deadline=time.monotonic() + 0.040, limit=24)
 
-        state['creation_root_retirement'] = commit_transition(step) if coordinator else step()
+        state['creation_root_retirement'] = step()
         # 先完成本拍的已提交读取，再唤醒同一库存库的维护写者。
         advance_capacity()
 
@@ -1683,7 +1586,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         state.pop('background_agent_idle', None)
         previous_idle = previous.get('storage_maintenance', {}).get('background_agent_idle', {})
         prior = previous_idle if isinstance(previous_idle, dict) else {}
-        result = maintain_background_idle_page(home, config, prior, now=now, commit_transition=commit_transition)
+        result = maintain_background_idle_page(home, config, prior, now=now)
         if result is not None:
             state['background_agent_idle'] = result
             if result['pending']:
@@ -1696,17 +1599,14 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     lane_ms = max(0.0, (scan_limits.deadline - time.monotonic()) * 1000)
     registry = storage_kind_registry()
     projection_kinds = set(LANE_PROJECTION_BINDINGS)
-    from ..gateway_parts.multiprocess_mode import current_worker_partition
-
-    partition = current_worker_partition()
-    global_allowed = (coordinator or include_global_indexes) and partition is None
+    global_allowed = include_global_indexes
 
     def advance_candidate_read_index(state):
-        if partition is not None or (coordinator and commit_transition is None) or (not coordinator and not state_locked):
+        if not state_locked:
             return
         state.pop('candidate_read_index', None)
         # 必要索引可在保全期间修复。候选账的清理义务由索引专用发表原样继承。
-        report = _advance_candidate_read_index(home, commit_transition if coordinator else None, config=config)
+        report = _advance_candidate_read_index(home, None, config=config)
         if report is not None:
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']
@@ -1739,7 +1639,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
 
     # LLM: 仅解析冻结入口并透传原写门；未合入时保留，领域异常由原调度器处理。
     # 函数用途: 将领域通道接到原调度器，未合入的入口只做保留核验。
-    def lane_adapter(kind, *, coordinator=False, commit=None):
+    def lane_adapter(kind):
         # LLM: 通道持有游标副本；仅通过严格回执校验的游标可返回原发布者。
         # 函数用途: 在原预算内调用通道，严格校验回执后才向调度器提交游标。
         def step(cursor, budget):
@@ -1773,8 +1673,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 return preservation_receipt(kind, home, cursor, budget)
             request = StorageLaneRequest(kind=kind.kind, home=home, now=float(now), cursor=cursor,
                 budget=bounded, legal_hold=bool(retention.legal_hold),
-                coordinator=coordinator or (kind.kind == 'global_indexes' and global_allowed),
-                pressure=pressure, commit=commit, config=config)
+                include_global_indexes=kind.kind == 'global_indexes' and global_allowed,
+                pressure=pressure, commit=None, config=config)
             pacing = {}
             if kind.kind == 'runtime_history':
                 from ..runtime_db.history_retention import maintain_runtime_history_lane
@@ -1817,36 +1717,33 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     def deletion_allowed(name):
         return retention_safe or (own_store_safe and name in LANE_OWN_STORE_PROOF_KINDS)
 
-    if coordinator or not retention_safe:
+    if not retention_safe:
         state = run_storage_maintenance_slice(original, {})
         reconciliation = _deferred_quota_reconciliation(
-            home, coordinator=coordinator, commit_transition=commit_transition,
+            home,
             state_locked=state_locked, max_entries=quota_max_entries, max_ms=quota_max_ms,
             previous=original.get('quota_reconciliation') if original.get('continuation_pending') else None)
         state.update(continuation_pending=reconciliation['complete'] is False and reconciliation.get(
-                         'deferred_reason') not in ('coordinator_adapter_protocol_required', 'retention_not_safe'),
+                         'deferred_reason') != 'retention_not_safe',
                      deletion_enabled=False, quota_reconciliation=reconciliation,
-                     deferred_reason='coordinator_adapter_protocol_required' if coordinator else 'retention_not_safe')
+                     deferred_reason='retention_not_safe')
         from ..observability import health_metrics
 
         health_metrics.MAINTENANCE_OWNER_DEFERRED.add(state['deferred_reason'])
-        if (coordinator and commit_transition is not None) or (not coordinator and state_locked):
-            lane_adapters = {kind.kind: lane_adapter(kind, coordinator=coordinator, commit=commit_transition)
+        if state_locked:
+            lane_adapters = {kind.kind: lane_adapter(kind)
                              for kind in registry if kind.kind in LANE_BINDINGS
                              and (deletion_allowed(kind.kind) or kind.kind in projection_kinds)
                              and (kind.kind != 'global_indexes' or global_allowed)}
             # 同资格续片只恢复原待续集合（空集合也有意义）；删除证明首次完成才纳入尚未合格的领域。
             #   本轮到最长时长时改开新一轮（见 _storage_lane_pass_anchor）。
             expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
-            if (original.get('continuation_pending') and isinstance(original.get('coordinator_lanes'), dict)
-                    and not expired):
+            previous_lanes = original.get('preservation_lanes', original.get('coordinator_lanes'))
+            if original.get('continuation_pending') and isinstance(previous_lanes, dict) and not expired:
                 pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
                 candidates = projection_check_candidates() & lane_adapters.keys()
                 projection_check_only.update((candidates - pending) | (set(carried_checks) & pending))
                 pending.update(candidates)
-                if retention_safe and original.get('retention_deletion_safe') is not True:
-                    pending.update(lane_adapters)
-                    projection_check_only.clear()
                 state['pending_kinds'] = sorted(pending)
             else:
                 state.pop('pending_kinds', None)
@@ -1858,7 +1755,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
                 max_seconds=len(LANE_BINDINGS) * _OWNER_LANE_SLICE_MS / 1000, order=order)
             for key in ('cursors', 'pending_kinds', 'next_kind', 'completed', 'errors', 'items', 'bytes', 'unbound_kinds'):
                 state[key] = lane_state[key]
-            state['coordinator_lanes'] = {'ran': sorted(lane_reports), 'pending_kinds': lane_state['pending_kinds'],
+            state.pop('coordinator_lanes', None)
+            state['preservation_lanes'] = {'ran': sorted(lane_reports), 'pending_kinds': lane_state['pending_kinds'],
                 'errors': lane_state['errors'], 'fallback_kinds': sorted(set(lane_fallbacks))}
             state['continuation_pending'] = (state['continuation_pending'] or bool(lane_state['pending_kinds'])
                                              or bool(lane_state['errors']))
@@ -2081,7 +1979,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     state['lane_fallback_kinds'] = sorted(set(lane_fallbacks))
     state['lane_reports'] = lane_reports
     state['pressure'] = pressure
-    state['coordinator_deferred'] = ['global_indexes']
+    state.pop('coordinator_deferred', None)
     # 无上限owner仍发布观察用量；一旦启动扫描，欠账须续到完成，不能遗留目录流至次日。
     state['continuation_pending'] = bool(state['errors']) or any(
         (key != 'global_indexes' or global_allowed)

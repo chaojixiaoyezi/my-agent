@@ -22,8 +22,8 @@ from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.process_identity import process_birth
 from ..gateway_parts.daemon_metadata import process_host_id
-from ..gateway_parts.multiprocess_executor_identity import process_birth
 
 try:
     import fcntl

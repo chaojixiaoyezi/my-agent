@@ -1,5 +1,5 @@
 # LLM: 同一原ro事务读取规范执行责任行，不以SQLite/WAL文件hash作业务CAS，不恢复或结算任何状态。
-# 模块用途: 迁移时区分实际未结执行与可保留的历史任务、未来输入和工作区预留。
+# 模块用途: 停机时区分实际未结执行与可保留的历史任务、未来输入和工作区预留。
 from __future__ import annotations
 
 import hashlib
@@ -18,7 +18,6 @@ from ..runtime_db.operations import (
 )
 from ..runtime_db.repository import _QUIESCENT_ATTEMPT_STATUSES, RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
-from .standalone_migration_errors import StandaloneMigrationRejected
 
 _COLUMNS = {
     "tasks": "task_id,owner_id,thread_id,conversation_task_id",
@@ -35,6 +34,14 @@ _COLUMNS = {
 }
 
 
+class StopInventoryBlocked(RuntimeError):
+    """携带未结责任及原记录位置，避免把缺失的停机证据当作已排空。"""
+
+    def __init__(self, reason: str, action: str, ref: str = ""):
+        self.reason, self.action, self.ref = reason, action, ref
+        super().__init__(reason)
+
+
 # LLM: 序列只包含规范行结构；不返回goal/outcome/prompt，不按文件页序、WAL或mtime推断业务。
 # 函数用途: 生成可首末比较的内容摘要。
 def responsibility_digest(value) -> str:
@@ -45,7 +52,7 @@ def responsibility_digest(value) -> str:
 # LLM: 所有拒绝都保留原账，不自动清锁、recover或把unknown变终态。
 # 函数用途: 为准确owner/ref提供恢复动作。
 def _reject(reason, ref):
-    raise StandaloneMigrationRejected(reason, "保持数量0，用原恢复入口收口该执行责任，再正常停止后迁移。", ref)
+    raise StopInventoryBlocked(reason, "用原恢复入口收口该执行责任，再正常停止。", ref)
 
 
 # LLM: canonical根先nofollow打开并保原FD，原existing/ro连接不初始化或迁移；同一BEGIN事务读全行且锁忙即拒。
@@ -87,7 +94,7 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
     return {"digest": responsibility_digest(rows), "tasks": tasks, "executions": executions}
 
 
-# LLM: WAL不可忽略或immutable读取；后继不创建缺失设施，只有真实Count0停止writer先沿原ro API准备，设施不是业务证据。
+# LLM: WAL不可忽略或immutable读取；后继不创建缺失设施，只有真实停止writer先沿原ro API准备，设施不是业务证据。
 # 函数用途: 在SQLite连接前核准确辅助叶类型，缺sidecar时给正常0桥接动作，不跟链接或恢复journal。
 def _sqlite_facilities(root, name, descriptor, prepare):
     found = {}

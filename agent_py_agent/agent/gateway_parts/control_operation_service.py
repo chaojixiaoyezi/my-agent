@@ -1,4 +1,3 @@
-# LLM: 原builder/codec唯一；cold/ready固定HTTP源只try原op T并准备原回执，既存全状态只读；v5/claimed/活封印及默认本地执行不变。
 # 模块用途: 原私卡action仅扩同一回执v5，旧slash和v1-v4字节不变；保存唯一控制回执并处理安全重试，目录、目标或命令变化不能借用原消息编号执行。
 # LLM: 模型菜单的条件与正文同属原收据输入；无新条件的历史输入摘要保持字节兼容。
 # 模块用途: 管理控制命令原身份、内容摘要和唯一副作用收据。
@@ -73,7 +72,6 @@ _CONTROL_INPUT_DIGEST_VERSIONS = {
 }
 _CONTROL_OPERATION_STATES = {
     "prepared",
-    "claimed",
     "executing",
     "completed",
     "terminal_unknown",
@@ -89,12 +87,9 @@ _STOP_IN_PROGRESS_STATES = frozenset({"executing", "stop_convergence_pending"})
 # stop 回执里同 ID 重试与后台车道可以继续推进的状态。
 _STOP_CONTINUABLE_STATES = frozenset({"executing", "stop_convergence_pending", "physical_exit_unconfirmed"})
 _CONTROL_OPERATION_ID = re.compile(r"^gwctl-msg-[0-9a-f]{32}$")
-_CONTROL_GENERATION_FILENAME = re.compile(r"[0-9a-f]{64}\.json")
 # 各根只保留一个续扫句柄，上限防止长期开启的维护进程累计句柄。
 _CONTROL_RETENTION_MAX_CURSORS = 32
 _CONTROL_RETENTION_SCANS = OrderedDict()
-# 各根一份代次引用续扫视图，与回执续扫句柄共用上限与锁。
-_CONTROL_REFERENCE_VIEWS = OrderedDict()
 # S4-5g：各根一份退役整轮证明（目录戳、整轮所见最早的未到龄终态回执时刻），与续扫句柄共用上限与锁。
 _CONTROL_RETENTION_PROOFS = OrderedDict()
 # S4-5g：各根跨片累计的本轮证据（起始目录戳、最早未到龄终态时刻、是否有阻断条目），随续扫句柄一起续用。
@@ -144,7 +139,7 @@ class _ControlOperationInput:
 # turn or manual-Compact target when present; command-specific stores remain effect authority and
 # ``terminal_unknown`` never claims that an effect failed.
 # 显式 workspace 与命令一起冻结并签入 v3 摘要，不能由重试或当前 HTTP 请求替换。
-# 类用途: 保存原控制身份、精确目标和分派阶段；私卡action不是执行许可，完整回执校验先于执行。
+# 类用途: 保存原控制身份、精确目标和执行阶段；私卡action不是执行许可，完整回执校验先于执行。
 @dataclass(frozen=True)
 class GatewayControlOperationReceipt:
     operation_id: str
@@ -173,7 +168,6 @@ class GatewayControlOperationReceipt:
     conversation_thread_id: str = ""
     workspace: object = None
     expected_execution: object = None
-    dispatch: object = None
     private_approval: object = None
     model_payload: object = None
     secret_command_sha256: str = ""
@@ -185,7 +179,7 @@ class GatewayControlOperationReceipt:
     stop_manifest: object = None
 
     # LLM: 只持久化脱敏正文及可选原命令哈希，绝不保存密码明文；旧无密码回执字节不变。
-    # 函数用途: 保存规范控制回执及可选私卡action/分派事实，不序列化AGENTS、Memory封印、RunParams或writer。
+    # 函数用途: 保存规范控制回执及可选私卡动作，不序列化AGENTS、Memory封印、RunParams或writer。
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_version": _CONTROL_OPERATION_SCHEMA,
@@ -224,8 +218,6 @@ class GatewayControlOperationReceipt:
             payload["workspace"] = self.workspace
         if self.expected_execution is not None:
             payload["expected_execution"] = self.expected_execution
-        if self.dispatch is not None:
-            payload["dispatch"] = self.dispatch
         if self.private_approval is not None:
             payload["private_approval"] = self.private_approval
         if self.model_payload is not None:
@@ -237,11 +229,13 @@ class GatewayControlOperationReceipt:
         return payload
 
     # LLM: 读回时用脱敏正文与原命令哈希重算摘要，拒绝字段篡改；无哈希的旧账仍沿原校验。
-    # 函数用途: 恢复完整控制输入与可选原私卡动作、分派绑定及claimed执行者，拒绝缺来源的认领。
+    # 旧分派回执携带外部执行事实，保留原件，避免本机重复执行。
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GatewayControlOperationReceipt:
         if str(data.get("schema_version") or "").strip() != _CONTROL_OPERATION_SCHEMA:
             raise DataCorruptionError("gateway control operation schema is invalid")
+        if data.get("dispatch") is not None:
+            raise DataCorruptionError("dispatched control receipt cannot be resumed by this gateway")
         state = str(data.get("state") or "").strip()
         if state not in _CONTROL_OPERATION_STATES:
             raise DataCorruptionError("gateway control operation state is invalid")
@@ -298,7 +292,6 @@ class GatewayControlOperationReceipt:
             updated_at=_control_operation_timestamp(data.get("updated_at")),
             workspace=data.get("workspace"),
             expected_execution=data.get("expected_execution"),
-            dispatch=data.get("dispatch"),
             private_approval=data.get("private_approval"),
             model_payload=data.get("model_payload"),
             secret_command_sha256=data.get("secret_command_sha256", ""),
@@ -345,168 +338,24 @@ def try_gateway_control_operation_transition(paths: GatewayPaths, operation_id: 
     return try_gateway_turn_transition(paths, f"control-operation:{normalized}")
 
 
-# LLM: 视图身份只取原来源权威：代次目录身份/大小/时间戳、当前登记规范摘要与本进程服务代；任一变化使完整引用证明失效。
-# 函数用途: 读取当前引用来源身份及登记，登记不可读时抛原WorkerRegistryError。
-def _control_reference_identity(root, lease):
-    from .multiprocess_bootstrap_publish import read_worker_registry
-    from .multiprocess_generation_metadata import require_generation_source
-    from .multiprocess_records import serialize_record
-
-    registry = read_worker_registry(root)
-    serving = ""
-    if registry is not None and lease is not None and registry["c_run_id"] == lease.c_run_id:
-        # 当前登记即本进程服务代：只认原lease/PID/出生一致的原C，其未封口v2才是正常服务记录。
-        require_generation_source(root, registry, lease)
-        serving = registry["c_run_id"]
-    try:
-        descriptor = open_directory_beneath(root, ("workers", "generations"), require_dir_fd=True)
-    except FileNotFoundError:
-        stamp = None
-    else:
-        try:
-            info = os.fstat(descriptor)
-        finally:
-            os.close(descriptor)
-        stamp = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-    digest = None if registry is None else hashlib.sha256(serialize_record(registry)).hexdigest()
-    return (stamp, digest, serving), registry
-
-
-# LLM: 代次引用跨片续扫：同一来源身份下保存目录续点、未处理名和已收集引用，全部页覆盖后才发布完整视图；
-#   身份变化即丢弃重扫；坏记录或非本服务代的未封口v2使引用不明，全部回执保留。
-# 函数用途: 返回(完整引用集或None, 来源身份, 本片消耗条目, 是否预算耗尽)。
-def _control_generation_refs(root, lease, *, deadline, max_entries):
-    from ..user_space.directory_paging import directory_page
-    from .multiprocess_generation_metadata import (
-        _GENERATION_METADATA_MAX_BYTES,
-        generation_metadata_parts,
-        read_generation_metadata,
-    )
-    from .multiprocess_records import deserialize_record
-
-    try:
-        identity, registry = _control_reference_identity(root, lease)
-    except ValueError:
-        return None, None, 0, False
-    with _CONTROL_RETENTION_SCAN_LOCK:
-        view = _CONTROL_REFERENCE_VIEWS.pop(root, None)
-    if view is None or view["identity"] != identity:
-        view = dict(identity=identity, cursor={}, pending=[], refs=set(), complete=identity[0] is None,
-                    registry_checked=registry is None or bool(identity[2]))
-    used, directory = 0, ("workers", "generations")
-    try:
-        if not view["registry_checked"]:
-            if used >= max_entries or time.monotonic() >= deadline:
-                return None, identity, used, True
-            # 当前登记的无路由回执也可能出现在原 drain 快照；非本服务代须已封口且闭包登记一致。
-            used += 1
-            try:
-                metadata = read_generation_metadata(root, registry["c_run_id"])
-            except OSError:
-                return None, identity, used, False
-            except ValueError:
-                metadata = None
-            closure = metadata[0].get("closure") if metadata is not None else None
-            if closure is None or closure["registry"] != registry:
-                view["refs"] = None
-            view["registry_checked"] = True
-        while view["refs"] is not None and (view["pending"] or not view["complete"]):
-            if used >= max_entries or time.monotonic() >= deadline:
-                return None, identity, used, True
-            if not view["pending"]:
-                view["pending"], view["cursor"], view["complete"] = directory_page(
-                    root, directory, view["cursor"], max_entries - used, require_dir_fd=True)
-                continue
-            name = view["pending"][-1]
-            used += 1
-            if not _CONTROL_GENERATION_FILENAME.fullmatch(name):
-                view["pending"].pop()
-                continue
-            try:
-                value = deserialize_record(read_bytes_beneath(
-                    root, (*directory, name), max_bytes=_GENERATION_METADATA_MAX_BYTES, require_dir_fd=True))
-                closure = value.get("closure")
-                if (value["schema_version"] not in {"multiprocess_c_generation.v1", "multiprocess_c_generation.v2"}
-                        or generation_metadata_parts(value["c_run_id"])[-1] != name
-                        or (value["schema_version"] == "multiprocess_c_generation.v2" and closure is None
-                            and value["c_run_id"] != identity[2])):
-                    view["refs"] = None
-                elif closure is not None:
-                    view["refs"].update(source.removeprefix("control_operations/") for source in closure["source_files"]
-                                        if source.startswith("control_operations/"))
-            except OSError:
-                # Retain the failed entry and any proven references for the next budgeted pass.
-                return None, identity, used, False
-            except (ValueError, TypeError, KeyError):
-                view["refs"] = None
-            view["pending"].pop()
-        return (None if view["refs"] is None else frozenset(view["refs"])), identity, used, False
-    finally:
-        with _CONTROL_RETENTION_SCAN_LOCK:
-            _CONTROL_REFERENCE_VIEWS[root] = view
-            while len(_CONTROL_REFERENCE_VIEWS) > _CONTROL_RETENTION_MAX_CURSORS:
-                _CONTROL_REFERENCE_VIEWS.popitem(last=False)
-
-
-# LLM: 多进程登记/代次记录只有dir_fd原读者；无该能力的宿主不能按原规范核验，存在即全部保留，不放宽多进程读取。
-# 函数用途: 无dir_fd宿主仅在没有多进程引用来源时返回空引用集，否则None。
-def _portable_generation_refs(root):
-    for parts in (("workers", "registry.json"), ("workers", "generations")):
-        try:
-            nofollow_fs._portable_path(root, parts, create=False).lstat()
-        except FileNotFoundError:
-            continue
-        return None
-    return frozenset()
-
-
-# LLM: 只认本进程已有生命周期权威：服务期原C lease（drain准入/登记发布/封存共用其原门）、Count0原生命周期锁，
-#   或无人持有时本片非阻塞取得的coordinator.lock；最终删除前在同一权威内复核引用来源身份。
-# 类用途: 保存本片退役权威与完整引用视图身份，不签发业务或多进程执行权。
+@dataclass(frozen=True)
 class _ControlRetentionFence:
-    # 函数用途: 记录根、目录能力分支与所用权威。
-    def __init__(self, root, *, native, lease=None, lifecycle=None):
-        self.root, self.native, self.lease, self.lifecycle = root, native, lease, lifecycle
-        self.identity = None
+    native: bool
+    lifecycle: object | None = None
 
-    # 函数用途: 复核完整引用视图仍对应当前来源身份；无dir_fd宿主复核多进程来源仍不存在。
-    def _references_current(self):
-        try:
-            if not self.native:
-                return _portable_generation_refs(self.root) is not None
-            return _control_reference_identity(self.root, self.lease)[0] == self.identity
-        except (OSError, ValueError, TypeError, KeyError):
-            return False
-
-    # 函数用途: 在原权威内放行一次最终删除；服务期C用非阻塞原生命周期门，Count0复核原锁仍由本进程持有。
-    @contextmanager
-    def final(self):
-        from .multiprocess_coordinator import coordinator_serving_window
-
-        if self.lease is not None:
-            with coordinator_serving_window(self.lease) as serving:
-                yield serving and self._references_current()
-            return
+    def held(self):
         if self.lifecycle is not None:
             try:
                 self.lifecycle.require_held()
             except (RuntimeError, OSError):
-                yield False
-                return
-        yield self._references_current()
+                return False
+        return True
 
 
-# LLM: 进程内原C lease存在但未绑代（启动/接手取证）、closing或已drain准入时不退役；Count0原锁身份失效同样保留。
-# 函数用途: 产出本片退役权威，None表示本片不得删除任何回执。
 @contextmanager
 def _control_retention_fence(root, *, native):
-    from .multiprocess_coordinator import coordinator_role_present, serving_coordinator
     from .standalone_lifecycle import _HELD
 
-    if coordinator_role_present(root):
-        lease = serving_coordinator(root)
-        yield None if lease is None else _ControlRetentionFence(root, native=native, lease=lease)
-        return
     target = Path(os.path.abspath(root)) / "coordinator.lock"
     lifecycle = next((held for held in tuple(_HELD) if held.path == target), None)
     if lifecycle is not None:
@@ -515,11 +364,11 @@ def _control_retention_fence(root, *, native):
         except (RuntimeError, OSError):
             yield None
             return
-        yield _ControlRetentionFence(root, native=native, lifecycle=lifecycle)
+        yield _ControlRetentionFence(native, lifecycle)
         return
-    # 复用原 C 生命周期的 coordinator.lock：无人持有时本片独占，避免与启动或 drain 取证交错。
+    # 服务未启动时也要取得同一生命周期锁，避免和启动交错。
     with try_locked_file_transition(root / "coordinator", category=LockLevel.CG) as stable:
-        yield _ControlRetentionFence(root, native=native) if stable else None
+        yield _ControlRetentionFence(native) if stable else None
 
 
 def _control_retention_raw(root, name):
@@ -532,10 +381,10 @@ def _control_receipt_stat(directory, name):
     return os.lstat(directory / name)
 
 
-# LLM: S4-5g：只有「终态且未到保留期」这一种保留返回该回执的 updated_at，供整轮证明取最早到期；非终态、被引用、
+# LLM: S4-5g：只有「终态且未到保留期」这一种保留返回该回执的 updated_at，供整轮证明取最早到期；非终态、
 #   读不出、锁被拒、超预算、已删除一律返回 None，整轮证明因此失效（宁可多扫，不可漏退）。
 # 函数用途: 核验并按原事务退役一条超龄终态回执，返回仅因未到龄而保留时的更新时刻。
-def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, refs, deadline, result, fence):
+def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, deadline, result, fence):
     name = entry.name
     operation_id = name.removesuffix('.json')
     result["examined"] += 1
@@ -550,7 +399,7 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
         receipt = GatewayControlOperationReceipt.from_dict(load_strict_json(raw))
         if receipt.operation_id != operation_id:
             return
-        if (receipt.command_kind == "stop" and receipt.stop_manifest is not None and receipt.dispatch is None
+        if (receipt.command_kind == "stop" and receipt.stop_manifest is not None
                 and _stop_needs_drive(receipt)):
             from .stop_convergence import restore_stop_obligation
 
@@ -561,9 +410,6 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             return
         if receipt.updated_at >= cutoff:
             return float(receipt.updated_at)
-        if refs is None or name in refs:
-            result["kept_referenced"] += 1
-            return
         if time.monotonic() >= deadline:
             return
         path = gateway_control_operation_path(paths, operation_id)
@@ -581,14 +427,12 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
                         or not os.path.samestat(directory_info, parent)
                         or time.monotonic() >= deadline):
                     return
-                # drain准入、登记发布、封存或新引用发布后，原权威内复核失败即保留原件。
-                with fence.final() as allowed:
-                    if not allowed:
-                        return
-                    if fence.native:
-                        os.unlink(name, dir_fd=directory)
-                    else:
-                        unlink_file_beneath(paths.root, ("control_operations", name))
+                if not fence.held():
+                    return
+                if fence.native:
+                    os.unlink(name, dir_fd=directory)
+                else:
+                    unlink_file_beneath(paths.root, ("control_operations", name))
                 result["removed"] += 1
     except (OSError, ValueError, DataCorruptionError, TypeError, KeyError):
         return
@@ -603,7 +447,7 @@ def _control_directory_stamp(info):
 # LLM: S4-5g：整轮证明=一轮从头扫到尾、每条回执都是「终态且仅因未到龄保留」、且整轮起止目录戳相同；任何阻断条目、
 #   中途目录变化或续扫中断都不发证明。证明只让后续片跳过（不删除任何东西），到最早到期时刻或目录一变即失效。
 # 函数用途: 续读一片回执并累计本轮证据，干净扫完整轮时登记该根的退役证明。
-def _scan_control_receipts(paths, directory, *, cutoff, refs, max_entries, deadline, result, fence):
+def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, result, fence):
     key = paths.root
     info = os.fstat(directory) if fence.native else directory.lstat()
     identity = info.st_dev, info.st_ino
@@ -627,7 +471,7 @@ def _scan_control_receipts(paths, directory, *, cutoff, refs, max_entries, deadl
                 _publish_control_retention_proof(key, directory, tally, fence)
                 return
             if entry.name.endswith(".json") and _CONTROL_OPERATION_ID.fullmatch(entry.name[:-5]):
-                young = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff, refs=refs,
+                young = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff,
                                                 deadline=deadline, result=result, fence=fence)
                 if young is None:
                     tally["blocked"] = True
@@ -689,7 +533,7 @@ def _control_retention_proven(paths, *, cutoff):
 
 
 # LLM: S4-5g：整轮证明成立时直接返回空结果（budget_exhausted=False），车道据此进入空载退避；证明不成立走原整片逻辑，
-#   退役条件、栅栏、引用核验与续扫游标全部不变。
+#   退役条件、生命周期锁与续扫游标全部不变。
 # 函数用途: 按原操作事务退役一片超龄终态回执，目录未变且无回执到龄时免扫。
 def prune_terminal_control_operations(
     paths: GatewayPaths, *, now: float, retention_days: int, max_entries: int = 128, max_ms: int = 25,
@@ -716,18 +560,10 @@ def prune_terminal_control_operations(
         with _control_retention_fence(paths.root, native=native) as fence:
             if fence is None:
                 return result
-            if native:
-                refs, fence.identity, used, exhausted = _control_generation_refs(
-                    paths.root, fence.lease, max_entries=max_entries, deadline=deadline)
-            else:
-                refs, used, exhausted = _portable_generation_refs(paths.root), 0, False
-            if exhausted or used >= max_entries:
-                result["budget_exhausted"] = True
-                return result
-            _scan_control_receipts(paths, directory, cutoff=now - retention_days * 86400, refs=refs,
-                                   max_entries=max_entries - used, deadline=deadline, result=result, fence=fence)
+            _scan_control_receipts(paths, directory, cutoff=now - retention_days * 86400,
+                                   max_entries=max_entries, deadline=deadline, result=result, fence=fence)
     except (OSError, ValueError, TypeError, KeyError):
-        pass  # 原代次来源无法核验时结束本片，保留未消费回执。
+        pass  # 无法核验回执时结束本片，保留原件。
     finally:
         if native:
             os.close(directory)
@@ -763,7 +599,6 @@ def gateway_control_operation_identity(
 # 密码明文仅随内存command交执行；持久化脱敏正文，以原命令SHA256绑定摘要，使不同密码不能重放旧成功。
 # 事件中心（B6 观察计数）由调用方放进 scope.event_hub 带进来；它是只读展示依赖，不落盘、不参与身份判定。
 # 函数用途: 幂等执行一条控制命令，并把崩溃边界保存为 completed 或 terminal_unknown。
-# LLM: 可选model_transaction仅来自当前真实HTTP模型producer；沿原receipt身份/状态机，原Count0和其它kind参数缺省时完全走原调用。
 def execute_gateway_control_operation(
     agent: object,
     paths: GatewayPaths,
@@ -771,13 +606,8 @@ def execute_gateway_control_operation(
     scope: GatewayControlScope,
     *,
     command_text: str,
-    model_transaction=None,
 ) -> GatewayControlOperationReceipt:
-    if model_transaction is not None:
-        from .model_metadata_transaction import require_model_control_source
-        require_model_control_source(model_transaction, command, scope, command_text)
-    else:
-        scope = bind_gateway_control_scope_owner(agent, scope)
+    scope = bind_gateway_control_scope_owner(agent, scope)
     raw_command_text = command_text
     command_text = persisted_control_command_text(command, raw_command_text)
     secret_command_sha256 = (hashlib.sha256(raw_command_text.encode("utf-8")).hexdigest()
@@ -795,7 +625,6 @@ def execute_gateway_control_operation(
                 operation_input=operation_input,
                 command=command,
                 scope=scope,
-                **({} if model_transaction is None else {"model_transaction": model_transaction}),
             )
         observed = read_gateway_control_operation(paths, operation_id)
         if observed is not None:
@@ -804,7 +633,7 @@ def execute_gateway_control_operation(
                     "gateway control message id was reused with different input"
                 )
             return observed
-    # 只有首个进程刚取得 C、尚未写 prepared 时会看不到回执；该极短窗口才允许等待并复用同一状态机。
+    # 只有首次操作取得锁、尚未写 prepared 时会看不到回执；该极短窗口才允许等待并复用同一状态机。
     with gateway_control_operation_transition(paths, operation_id):
         return _execute_gateway_control_operation_locked(
             agent,
@@ -813,12 +642,10 @@ def execute_gateway_control_operation(
             operation_input=operation_input,
             command=command,
             scope=scope,
-                **({} if model_transaction is None else {"model_transaction": model_transaction}),
         )
 
 
-# LLM: 原op锁首次执行者冻结同一控制及可选密码哈希；local/model来源与原分派生命周期不变。
-# 函数用途: 在原操作锁内准备同一控制；远端只分派，本机沿唯一副作用入口执行并记原回执。
+# 操作锁覆盖首次受理和执行标记；重复请求沿已持久化的原回执恢复。
 def _execute_gateway_control_operation_locked(
     agent: object,
     paths: GatewayPaths,
@@ -827,7 +654,6 @@ def _execute_gateway_control_operation_locked(
     operation_input: _ControlOperationInput,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
-    model_transaction=None,
 ) -> GatewayControlOperationReceipt:
     receipt = _load_or_prepare_control_operation_locked(
         agent, paths,
@@ -835,40 +661,15 @@ def _execute_gateway_control_operation_locked(
         operation_input=operation_input,
         command=command,
         scope=scope,
-        **({} if model_transaction is None else {"model_transaction": model_transaction}),
     )
-    if model_transaction is not None:
-        return _execute_local_control_operation_locked(agent, paths, receipt, command, scope, model_transaction=model_transaction)
-    from .multiprocess_control_forward import prepare_remote_control
-    from .multiprocess_local_control import local_control_operation_scope
-
-    forwarded = prepare_remote_control(agent, paths, receipt)
-    if forwarded is not None:
-        return forwarded
-    with local_control_operation_scope(agent, paths, receipt) as source:
-        return _execute_local_control_operation_locked(agent, paths, receipt, command, scope,
-            **({} if source is None else {'owner_management_source': source}))
-
-
-# LLM: 原op锁与同一C生命周期内执行；当次HTTP/model/local来源不落盘，每个回执状态沿固定写叶，重放不重复业务。
-# 函数用途: 保留本机控制的唯一副作用与终态路径，以原来源完成准备、执行和末态写入。
-def _execute_local_control_operation_locked(agent, paths, receipt, command, scope, *, model_transaction=None, owner_management_source=None):
-    operation_id = receipt.operation_id
-    if model_transaction is None and receipt.command_kind == "stop" and receipt.state in _STOP_CONTINUABLE_STATES:
+    if receipt.command_kind == "stop" and receipt.state in _STOP_CONTINUABLE_STATES:
         # S1-4：同 ID 的 stop 重试只推进首次受理时冻结的目标，不再把 executing 永久写成 terminal_unknown。
-        return _continue_stop_operation_locked(agent, paths, receipt,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
+        return _continue_stop_operation_locked(agent, paths, receipt)
     if receipt.state in {"completed", "terminal_unknown"}:
-        return _reconcile_control_operation_locked(agent, paths, receipt,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
-    if model_transaction is None and command.kind == "stop":
-        return _execute_first_stop_locked(agent, paths, receipt, command, scope,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
-    if model_transaction is None:
-        receipt = _with_control_conversation_thread(agent, receipt, scope)
-    elif receipt.state != "executing":
-        from .model_metadata_transaction import model_control_thread_id
-        receipt = replace(receipt, conversation_thread_id=model_control_thread_id(model_transaction, _receipt_scope(receipt, scope.event_hub)))
+        return _reconcile_control_operation_locked(agent, paths, receipt)
+    if command.kind == "stop":
+        return _execute_first_stop_locked(agent, paths, receipt, command, scope)
+    receipt = _with_control_conversation_thread(agent, receipt, scope)
     if receipt.state == "executing":
         uncertain = replace(
             receipt,
@@ -882,17 +683,12 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
         _write_control_operation_json(
             gateway_control_operation_path(paths, operation_id),
             uncertain.to_dict(),
-            model_transaction=model_transaction,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}),
         )
-        return _reconcile_control_operation_locked(agent, paths, uncertain,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
+        return _reconcile_control_operation_locked(agent, paths, uncertain)
     executing = replace(receipt, state="executing", updated_at=time.time())
     _write_control_operation_json(
         gateway_control_operation_path(paths, operation_id),
         executing.to_dict(),
-        model_transaction=model_transaction,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}),
     )
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     if command.kind == "agents":
@@ -902,18 +698,11 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
         from .memory_candidate_control import bind_memory_effect_scope
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
-        if model_transaction is None:
-            result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
-        else:
-            from .model_profile_service import execute_model_text_control
-            result = execute_model_text_control(None, command, effect_scope, metadata_source=model_transaction)
+        result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
     except GatewayLockDeadlineExpired:
         # 已提交 executing；原 status 对账将它结为 unknown，无需再次执行命令。
         raise
     except Exception as exc:  # noqa: BLE001 - any partial command effect must remain unknown.
-        if model_transaction is not None:
-            from .model_metadata_transaction import raise_model_transport_error
-            raise_model_transport_error(exc)
         error = runtime_error_report(exc, context="gateway.control_operation.execute")
         if isinstance(exc, QueuedStopCleanupPending):
             error.update(error_code=exc.error_code, effect_outcome="committed")
@@ -921,14 +710,8 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
         _write_control_operation_json(
             gateway_control_operation_path(paths, operation_id),
             uncertain.to_dict(),
-            model_transaction=model_transaction,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}),
         )
-        return _reconcile_control_operation_locked(agent, paths, uncertain,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
-    if model_transaction is not None:
-        from .model_metadata_transaction import model_control_thread_id
-        executing = replace(executing, conversation_thread_id=model_control_thread_id(model_transaction, effect_scope))
+        return _reconcile_control_operation_locked(agent, paths, uncertain)
     completed = replace(
         executing,
         state="completed",
@@ -939,32 +722,17 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
     _write_control_operation_json(
         gateway_control_operation_path(paths, operation_id),
         completed.to_dict(),
-        model_transaction=model_transaction,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}),
     )
     command_completed(agent, completed)
     return completed
 
 
-# LLM: Count0默认原写口；管理/model/local仅透传实际source给固定receipt叶，同op/owner/raw CAS/readback后登记原增量，不扫描收编。
-# 函数用途: 使模型prepare/executing/完成写与原C关闭互斥，网络不在这里执行。
-def _write_control_operation_json(path, payload, *, model_transaction=None, owner_management_source=None):
-    if owner_management_source is not None:
-        from .multiprocess_local_control import _LocalControlWriteSource
-        if (type(owner_management_source) is not _LocalControlWriteSource or model_transaction is not None
-                or path != gateway_control_operation_path(owner_management_source.paths, owner_management_source.receipt.operation_id)):
-            raise ValueError("control receipt source binding is invalid")
-        owner_management_source.commit_control_receipt(payload)
-    elif model_transaction is None:
-        from .durable_commit import control_receipt_durability
-        from .io import gateway_durability_write_scope
+def _write_control_operation_json(path, payload):
+    from .durable_commit import control_receipt_durability
+    from .io import gateway_durability_write_scope
 
-        with gateway_durability_write_scope(path, control_receipt_durability(payload)):
-            write_json_file_atomic(path, payload)
-    else:
-        from .multiprocess_local_control import _write_original_control_receipt
-
-        model_transaction.perform(lambda: _write_original_control_receipt(model_transaction, path, payload))
+    with gateway_durability_write_scope(path, control_receipt_durability(payload)):
+        write_json_file_atomic(path, payload)
     if payload.get("state") == "executing":
         bind_gateway_http_effect_reference(GatewayHTTPEffectReference(
             "control", payload["operation_id"], "gateway_control_status_reconcile"))
@@ -976,16 +744,15 @@ _STOP_RESPONSE_MARGIN_SECONDS = 1.0
 _STOP_LANE_STEP_SECONDS = 10.0
 
 
-def _stop_receipt_write(paths, receipt, owner_management_source):
-    _write_control_operation_json(gateway_control_operation_path(paths, receipt.operation_id), receipt.to_dict(),
-        **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
+def _stop_receipt_write(paths, receipt):
+    _write_control_operation_json(gateway_control_operation_path(paths, receipt.operation_id), receipt.to_dict())
 
 
 # LLM: 首次受理：先只读冻结候选目标，随 executing 一起落盘并登记停止义务，之后才执行停止副作用，全程装着冻结过滤器。
 #   锁期限到原样上抛（回执保持 executing，由车道或同 ID 重试按冻结清单重跑）；其他异常同样保留 executing 交给车道，
 #   不再永久写成 terminal_unknown；排队取消已提交但车道清理待确认，沿原 unknown 合同。
 # 函数用途: 执行一次 stop 的首次受理，并在 HTTP 期限内等待收敛。
-def _execute_first_stop_locked(agent, paths, receipt, command, scope, *, owner_management_source=None):
+def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     from .stop_convergence import (
         STOP_FIRST_CONVERGENCE_WAIT_SECONDS,
         acted_lists,
@@ -1004,10 +771,10 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope, *, owner_m
     manifest = receipt.stop_manifest or freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence)
     if fence:
         if (manifest.get("stop_attempts") or manifest.get("stop_requests")) and receipt.stop_manifest is None:
-            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest), owner_management_source)
+            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
         manifest = publish_stop_manifest(agent, paths, effect_scope, manifest, receipt.operation_id, deadline=wait_until)
     executing = replace(execution_receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
-    _stop_receipt_write(paths, executing, owner_management_source)
+    _stop_receipt_write(paths, executing)
     note_stop_obligation(paths, executing.operation_id)
     with stop_targets_scope(manifest) as targets:
         try:
@@ -1018,7 +785,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope, *, owner_m
             error = runtime_error_report(exc, context="gateway.control_operation.execute")
             error.update(error_code=exc.error_code, effect_outcome="committed")
             uncertain = replace(executing, state="terminal_unknown", error=error, updated_at=time.time())
-            _stop_receipt_write(paths, uncertain, owner_management_source)
+            _stop_receipt_write(paths, uncertain)
             settle_stop_obligation(paths, executing.operation_id)
             return uncertain
         except Exception as exc:  # noqa: BLE001 - 部分停止效果由车道按冻结清单重跑收敛
@@ -1031,7 +798,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope, *, owner_m
                                               **({"acted_partial": True} if targets.partial else {})})
     return _converge_stop_locked(agent, paths, acted, result.to_dict(),
                                  wait_seconds=max(0.0, wait_until - time.monotonic()),
-                                 first=True, owner_management_source=owner_management_source)
+                                 first=True)
 
 
 def _first_stop_wait_seconds(limit: float) -> float:
@@ -1045,7 +812,7 @@ def _first_stop_wait_seconds(limit: float) -> float:
 #   已停目标按耐久证据计入；期限已过则不再重跑，证据之外的部分如实留作未知。acted 已知时只补发进程内中断名。
 #   physical_exit_unconfirmed 只复核证明，全部成立才升级；旧回执没有清单时只核验已知的精确回合并收为未确认。
 # 函数用途: 推进一条进行中的 stop 回执，返回推进后的回执。
-def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_source=None):
+def _continue_stop_operation_locked(agent, paths, receipt):
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
         acted_lists,
@@ -1064,7 +831,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
         if receipt.state != "executing":
             return receipt
         unconfirmed = _legacy_stop_unconfirmed(paths, receipt)
-        _stop_receipt_write(paths, unconfirmed, owner_management_source)
+        _stop_receipt_write(paths, unconfirmed)
         count_stop_outcome("legacy_physical_exit_unconfirmed")
         return unconfirmed
     scope = _receipt_scope(receipt)
@@ -1080,7 +847,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
         manifest = advanced
         receipt = replace(receipt, stop_manifest=manifest)
         if receipt.state != "physical_exit_unconfirmed":
-            _stop_receipt_write(paths, receipt, owner_management_source)
+            _stop_receipt_write(paths, receipt)
     if receipt.state == "physical_exit_unconfirmed":
         settle_marked_queued_stops(agent, paths, scope, manifest)
         convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
@@ -1089,10 +856,9 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
                 # 库栅栏可能已提交而子代证据过期；同次写入新的清单和准确的未决事项。
                 result = _stop_convergence_result(manifest, receipt.result, convergence, receipt.state)
                 receipt = replace(receipt, result=result, updated_at=time.time())
-                _stop_receipt_write(paths, receipt, owner_management_source)
+                _stop_receipt_write(paths, receipt)
             return receipt
-        return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0, first=False,
-                                     owner_management_source=owner_management_source)
+        return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0, first=False)
     first = receipt.state == "executing"
     result = dict(receipt.result)
     if manifest["acted"] is None:
@@ -1120,8 +886,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
         receipt = replace(receipt, stop_manifest=manifest)
     else:
         redeliver_stop_interrupts(paths, manifest)
-    return _converge_stop_locked(agent, paths, receipt, result, wait_seconds=0.0, first=first,
-                                 owner_management_source=owner_management_source)
+    return _converge_stop_locked(agent, paths, receipt, result, wait_seconds=0.0, first=first)
 
 
 def _stop_deadline_origin(manifest) -> float:
@@ -1157,7 +922,7 @@ def _redriven_stop_result(receipt, outcome, acted):
 #   回执没有实质变化时不重写；离开 executing 的那一次写入才发命令完成事件，非进行中状态即结清停止义务。
 #   这段等待只为省调用方一次 GET：本 HTTP 车道有其它请求排队时立即让出 worker，回执按进行中交后台车道收敛。
 # 函数用途: 按退出证明把 stop 回执收为 completed、stop_convergence_pending 或 physical_exit_unconfirmed。
-def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, owner_management_source=None):
+def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first):
     from .http_lanes import http_lane_queued_requests
     from .stop_convergence import (
         STOP_CONVERGENCE_POLL_SECONDS,
@@ -1188,7 +953,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     if not first and (updated.state, updated.result, updated.stop_manifest) == (
             receipt.state, receipt.result, receipt.stop_manifest):
         return receipt
-    _stop_receipt_write(paths, updated, owner_management_source)
+    _stop_receipt_write(paths, updated)
     if not _stop_needs_drive(updated):
         settle_stop_obligation(paths, receipt.operation_id)
     count_stop_outcome(f"{'first' if first else 'continued'}_{state}")
@@ -1338,7 +1103,7 @@ def _legacy_stop_unconfirmed(paths, receipt):
 
 
 # LLM: 后台收敛车道：只取已到期的有界一页停止义务；回执锁正忙或未收敛就按退避推迟，回执已不再进行中（或不归本账
-#   负责：没有清单、已分派、非 stop）就结清义务。锁等待共用一个步内期限，车道线程不会无界阻塞。
+#   负责：没有清单、非 stop）就结清义务。锁等待共用一个步内期限，车道线程不会无界阻塞。
 #   推进抛错（含读不出的回执：EMFILE 等瞬时错误同样表现为读失败，不能一次就判坏）按连续失败计数，每段连续失败只报
 #   首次；收敛期限过后连续失败到上限即放弃该义务并报一次。回执仍进行中时 GET 与回执保留扫描会补登记，本进程放弃过的
 #   义务除外（不会"放弃→补登记"无界循环）。
@@ -1379,29 +1144,25 @@ def drain_stop_obligations(agent, paths) -> float | None:
 
 
 def _advance_stop_obligation(agent, paths, operation_id) -> bool:
-    from .multiprocess_local_control import local_control_operation_scope
-
     try:
         observed = read_gateway_control_operation(paths, operation_id)
     except ValueError:
         return True
-    if (observed is None or observed.command_kind != "stop" or observed.dispatch is not None
+    if (observed is None or observed.command_kind != "stop"
             or observed.stop_manifest is None or not _stop_needs_drive(observed)):
         return True
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if not acquired:
             return False
-        with local_control_operation_scope(agent, paths, observed) as source:
-            receipt = read_gateway_control_operation(paths, operation_id)
-            if receipt is None or receipt.stop_manifest is None or not _stop_needs_drive(receipt):
-                return True
-            updated = _continue_stop_operation_locked(agent, paths, receipt,
-                **({} if source is None else {"owner_management_source": source}))
-            if updated.state == "physical_exit_unconfirmed" and updated.stop_manifest.get("pending_database_fence"):
-                # 超过收敛期限的持续写锁也沿原车道的有界失败退避，保留回执供准确重试。
-                code = updated.stop_manifest["fence_errors"]["database_publish"]
-                raise TimeoutError(f"database fence remains pending: {code}")
-            return not _stop_needs_drive(updated)
+        receipt = read_gateway_control_operation(paths, operation_id)
+        if receipt is None or receipt.stop_manifest is None or not _stop_needs_drive(receipt):
+            return True
+        updated = _continue_stop_operation_locked(agent, paths, receipt)
+        if updated.state == "physical_exit_unconfirmed" and updated.stop_manifest.get("pending_database_fence"):
+            # 超过收敛期限的持续写锁也沿原车道的有界失败退避，保留回执供准确重试。
+            code = updated.stop_manifest["fence_errors"]["database_publish"]
+            raise TimeoutError(f"database fence remains pending: {code}")
+        return not _stop_needs_drive(updated)
 
 
 # LLM: v2（tref2）：命令事件要用权威会话线程（与工具事件同源）。新执行的回执在写盘前按冻结的渠道
@@ -1413,12 +1174,6 @@ def _with_control_conversation_thread(
 ) -> GatewayControlOperationReceipt:
     if receipt.conversation_thread_id:
         return receipt
-    if isinstance(receipt.dispatch, dict) and "execution" in receipt.dispatch:
-        from .execution_target import GatewayExecutionTarget
-
-        target = GatewayExecutionTarget.from_dict(receipt.dispatch["execution"])
-        if target is not None:
-            return replace(receipt, conversation_thread_id=target.thread_id)
     thread_id = _control_operation_thread_id(agent, scope)
     return replace(receipt, conversation_thread_id=thread_id) if thread_id else receipt
 
@@ -1461,7 +1216,6 @@ def _control_operation_agent(agent: object, scope: GatewayControlScope):
         return None
 
 
-# LLM: 查询不重放控制副作用；正count原local来源仅包住现有回执对账写，Count0仍原链，源失效返回原观察。
 # 函数用途: 查询并对账一条控制操作，不重新执行停止、压缩或持续任务。
 def reconcile_gateway_control_operation(
     agent: object,
@@ -1471,29 +1225,14 @@ def reconcile_gateway_control_operation(
     observed = read_gateway_control_operation(paths, operation_id)
     if observed is None:
         return None
-    from .multiprocess_control_forward import read_remote_control_status
-    from .multiprocess_local_control import (
-        LocalControlCoordinatorUnavailable,
-        local_control_operation_scope,
-    )
-
-    forwarded = read_remote_control_status(paths, observed, agent=agent)
-    if forwarded is not None:
-        return forwarded
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if not acquired:
             return observed
-        try:
-            with local_control_operation_scope(agent, paths, observed) as source:
-                return _reconcile_local_control_operation_locked(agent, paths, operation_id,
-                    **({} if source is None else {'owner_management_source': source}))
-        except LocalControlCoordinatorUnavailable:
-            return observed
+        return _reconcile_local_control_operation_locked(agent, paths, operation_id)
 
 
-# LLM: 原op锁私卡先读原permission实际callee；变化才将expected/actual updated送固定本机对账叶，Count0原写，GET不重投输入或业务。
 # 函数用途: 结算本机旧executing及插话回执；每次原状态更新保持完整来源和原件检查。
-def _reconcile_local_control_operation_locked(agent, paths, operation_id, *, owner_management_source=None):
+def _reconcile_local_control_operation_locked(agent, paths, operation_id):
     receipt = read_gateway_control_operation(paths, operation_id)
     if receipt is None:
         return None
@@ -1501,20 +1240,14 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id, *, own
         from .private_approval_control import reconcile_private_approval_locked
         updated = reconcile_private_approval_locked(paths, receipt, agent=agent)
         if updated != receipt:
-            if owner_management_source is None:
-                _write_control_operation_json(gateway_control_operation_path(paths, operation_id), updated.to_dict())
-            else:
-                from .multiprocess_local_control import (
-                    _commit_original_private_approval_reconciliation,
-                )
-                _commit_original_private_approval_reconciliation(owner_management_source, receipt, updated)
+            _write_control_operation_json(gateway_control_operation_path(paths, operation_id), updated.to_dict())
         return updated
     if receipt.command_kind == "stop":
         # S1-4：stop 的 GET 只读。没有冻结清单的旧 executing 回执只投影为 physical_exit_unconfirmed，不写回；
         #   带清单的进行中回执由后台收敛车道或同 ID 重试推进。
         if receipt.state == "executing" and receipt.stop_manifest is None:
             return _legacy_stop_unconfirmed(paths, receipt)
-        if (receipt.stop_manifest is not None and receipt.dispatch is None
+        if (receipt.stop_manifest is not None
                 and _stop_needs_drive(receipt)):
             from .stop_convergence import restore_stop_obligation, stop_runner_freeze_expired
 
@@ -1533,15 +1266,13 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id, *, own
             },
             updated_at=time.time(),
         )
-        _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict(),
-            **({} if owner_management_source is None else {'owner_management_source': owner_management_source}))
-    return _reconcile_control_operation_locked(agent, paths, receipt,
-        **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
+        _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
+    return _reconcile_control_operation_locked(agent, paths, receipt)
 
 
 # LLM: Reads distinguish an absent row from an empty/corrupt row and validate the filename anchor.
 # 函数用途: 读取并校验一条控制操作回执，不存在时返回 None。
-# LLM: C模型状态显式read_only=True只读原原子发布JSON，不创建.lock/修账；默认False保Count0原gateway reader，schema/ID校验仍共用。
+# read_only 读取原子发布的快照；两种读法复用同一身份与内容校验。
 def read_gateway_control_operation(
     paths: GatewayPaths,
     operation_id: str,
@@ -1593,7 +1324,7 @@ def gateway_control_operation_status_payload(
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):
             payload["delivery_status"] = "accepted"
-    elif receipt.state in {"prepared", "claimed", "executing"}:
+    elif receipt.state in {"prepared", "executing"}:
         payload.update(
             {
                 "kind": receipt.command_kind,
@@ -1634,13 +1365,11 @@ def gateway_control_operation_status_payload(
     return payload
 
 
-# LLM: 原op锁内唯一callee非None结果与expected receipt送固定本机对账叶；三投递态保持，Count0原直接写，不创建guidance或发新权。
 # 函数用途: 用已有插话回执刷新投递结果，其他命令保持原终态，不重做控制副作用。
 def _reconcile_control_operation_locked(
     agent: object,
     paths: GatewayPaths,
     receipt: GatewayControlOperationReceipt,
-    *, owner_management_source=None,
 ) -> GatewayControlOperationReceipt:
     if receipt.command_kind != "steer":
         return receipt
@@ -1658,9 +1387,6 @@ def _reconcile_control_operation_locked(
     )
     if result is None:
         return receipt
-    if owner_management_source is not None:
-        from .multiprocess_local_control import _commit_original_steer_reconciliation
-        return _commit_original_steer_reconciliation(owner_management_source, receipt, result)
     updated = replace(
         receipt,
         state="completed",
@@ -1706,7 +1432,6 @@ def _load_or_prepare_control_operation_locked(
     operation_input: _ControlOperationInput,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
-    model_transaction=None,
 ) -> GatewayControlOperationReceipt:
     existing = read_gateway_control_operation(paths, operation_id)
     if existing is not None:
@@ -1730,22 +1455,7 @@ def _load_or_prepare_control_operation_locked(
     receipt = _new_control_operation_receipt(scope, command.kind, operation_input.command_text,
         operation_id, digest, secret_command_sha256=operation_input.secret_command_sha256)
     _validate_control_operation_receipt(receipt)
-    if model_transaction is not None:
-        _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict(), model_transaction=model_transaction)
-        return receipt
-    from .multiprocess_control_forward import prepare_remote_control
-    from .multiprocess_local_control import local_control_operation_scope
-
-    # 目标和路由随首次prepared一起写入，重试不得补选未来任务。
-    forwarded = prepare_remote_control(agent, paths, receipt, fresh=True)
-    if forwarded is not None:
-        return forwarded
-    with local_control_operation_scope(agent, paths, receipt) as source:
-        if source is None:
-            _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
-        else:
-            _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict(),
-                                          owner_management_source=source)
+    _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
     return receipt
 
 
@@ -1793,59 +1503,13 @@ def freeze_turn_stop_scope(store, scope):
     return replace(scope, metadata={**scope.metadata, "target_thread_ids": resolve_turn_stop_targets(store, scope)})
 
 
-# LLM: 只有本次真实cold/ready HTTP固定producer可调用；op T在Root外只try，既存同ID全状态只读，不进本地reconcile/effect或重新挑目标。
-# 函数用途: 复用原identity、builder和codec为C准备一次远端控制，忙时保原事实。
-def prepare_coordinator_control_operation(source):
-    from .coordinator_control_transport import _CoordinatorControlTransport
-    from .multiprocess_control_forward import read_control_operation_raw
-    from .multiprocess_global_write import GlobalWriteError
-
-    if type(source) is not _CoordinatorControlTransport:
-        raise GlobalWriteError('control_http_source_required', 'control_transport')
-    source.require_current()
-    bind_gateway_http_effect_reference(GatewayHTTPEffectReference('control', source.operation_id))
-    with try_gateway_control_operation_transition(source.paths, source.operation_id) as acquired:
-        raw = read_control_operation_raw(source.paths, source.operation_id, deadline=source.deadline)
-        existing = _coordinator_control_receipt(source, raw)
-        if existing is not None:
-            return existing
-        if not acquired:
-            raise GlobalWriteError('control_operation_busy', 'control_transport')
-        receipt = source.prepare_receipt()
-        _validate_control_operation_receipt(receipt)
-        committed = source.publish(receipt, raw)
-        bind_gateway_http_effect_reference(GatewayHTTPEffectReference(
-            "control", committed.operation_id, "gateway_control_dispatch"))
-        return committed
-
-
-# LLM: 原完整raw只由固定原路径读取；不可读/非法/身份不符必须拒绝，不能默认{}修复或丢未知字段后回写。
-# 函数用途: 沿原严格codec读取固定HTTP运输看到的既存回执，同ID输入冲突仍报原冲突。
-def _coordinator_control_receipt(source, raw):
-    source.require_current()
-    if raw is None:
-        return None
-    try:
-        payload = json.loads(raw)
-    except (ValueError, UnicodeError) as error:
-        raise DataCorruptionError('gateway control operation receipt is unreadable') from error
-    receipt = GatewayControlOperationReceipt.from_dict(payload)
-    if receipt.operation_id != source.operation_id:
-        raise DataCorruptionError('gateway control operation id does not match its path')
-    if not control_input_matches_receipt(receipt, source.scope, source.command_text, source.input_digest):
-        raise GatewayControlOperationConflict('gateway control message id was reused with different input')
-    return receipt
-
-
 # LLM: 从已校验回执恢复首次身份、目录和目标，供执行及只读对账；当前 HTTP 输入不能重定向旧操作。
 #   event_hub 是只读展示依赖、不落盘，恢复时从本次调用传进来（缺省 None→展示“暂无记录”）。
-# 函数用途: 投影原控制作用域或已验证分派目标，保留v4空目标存在性，不从JSON恢复封印。
+# 函数用途: 投影原控制作用域及冻结的目标，保留v4空目标存在性，不从JSON恢复封印。
 def _receipt_scope(
-    receipt: GatewayControlOperationReceipt, event_hub: object | None = None, *, dispatched_execution: bool = False
+    receipt: GatewayControlOperationReceipt, event_hub: object | None = None
 ) -> GatewayControlScope:
     execution = receipt.expected_execution
-    if dispatched_execution and isinstance(receipt.dispatch, dict) and "execution" in receipt.dispatch:
-        execution = receipt.dispatch["execution"]
     return GatewayControlScope(
         user_id=receipt.user_id,
         channel=receipt.channel,
@@ -1872,7 +1536,7 @@ def _receipt_scope(
 # LLM: Every read recomputes the secret-bound versioned id/digest used at prepare time and enforces state/result
 # invariants. Rows written before exact Compact targets existed may use legacy digest v1 only when
 # the target remains empty；v3 之前不能携带未签名的 workspace，字段扩展不能削弱旧账防篡改。
-# 函数用途: 核对原身份摘要与分派/认领完整性；私卡v5完整签入点击输入，不恢复执行身份。
+# 函数用途: 核对原身份摘要与回执完整性；私卡v5完整签入点击输入，不恢复执行身份。
 def _validate_control_operation_receipt(receipt: GatewayControlOperationReceipt) -> int:
     if not all(
         (
@@ -1950,14 +1614,8 @@ def _validate_control_operation_receipt(receipt: GatewayControlOperationReceipt)
         parsed = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
         if parsed is None or parsed.kind != receipt.command_kind:
             raise DataCorruptionError("gateway control operation command kind is invalid")
-    if receipt.state in {"prepared", "claimed", "executing"} and (receipt.result or receipt.error):
+    if receipt.state in {"prepared", "executing"} and (receipt.result or receipt.error):
         raise DataCorruptionError("unfinished gateway control operation has terminal fields")
-    if receipt.dispatch is not None:
-        from .multiprocess_control_forward import validate_control_dispatch
-
-        validate_control_dispatch(receipt)
-    elif receipt.state == "claimed":
-        raise DataCorruptionError("claimed gateway control operation lacks dispatch")
     if receipt.state == "completed":
         if not receipt.result or receipt.error:
             raise DataCorruptionError("completed gateway control operation is invalid")

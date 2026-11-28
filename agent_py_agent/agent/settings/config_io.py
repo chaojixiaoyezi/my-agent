@@ -1,5 +1,5 @@
-# LLM: 配置解析及原子写回唯一实现；纯文本编辑供事务预检，写叶检查全局拒门并 fsync；调用方负责锁/CAS与授权。
-# 模块用途: 读取简化YAML及原子保存配置，不负责认证、参数授权或多进程来源签发。
+# LLM: 配置解析及原子写回唯一实现；纯文本编辑供事务预检，写入时 fsync；调用方负责锁/CAS与授权。
+# 模块用途: 读取简化YAML及原子保存配置。
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ _CONFIG_PARSE_DIAGNOSTIC_LIMIT = 32
 # CPython 3.11 tracks AST-constructor recursion depth in process-global state.
 # Concurrent ``ast.literal_eval`` calls can therefore raise the documented
 # ``AST constructor recursion depth mismatch`` SystemError.  my-agent still
-# supports Python 3.11 on deployed hosts, and scoped Gateway workers may load
+# supports Python 3.11 on deployed hosts, and Gateway threads may load
 # the same configuration in parallel, so serialize only this tiny parse step.
 # Python 3.13 fixed the upstream parser race; keeping the lock is harmless on
 # newer interpreters and avoids version-dependent request failures.
@@ -323,8 +323,6 @@ def _is_top_level_key_line(raw: str, key: str) -> bool:
 #   600 的配置写回后仍是 600。不用固定的 "<name>.tmp"：并发写会互相覆盖，同名目录或残留文件也会让写回失败。
 #   set_simple_yaml_value 与参数中心的 set_simple_yaml_raw / unset_simple_yaml_value 共用这一个写回点。
 # 函数用途: 原子写回配置文件并保留原权限，避免写一半把文件弄残。副作用：改写配置文件。
-# LLM: 原子配置写前拒绝受限W/native执行器；默认C/Count0仍守原临时文件、权限复制和replace。
-# 函数用途: 在唯一配置落盘点检查进程写资格，不改变参数校验或配置正文。
 def _write_config_lines(path: Path, lines: list[str]) -> None:
     write_config_bytes_atomic_unlocked(path, ("\n".join(lines) + "\n").encode("utf-8"))
 
@@ -332,9 +330,6 @@ def _write_config_lines(path: Path, lines: list[str]) -> None:
 # LLM: 调用方持原路径锁；临时 FD 0600 出生，flush/fsync 后替换，保留既有权限；异常由事务决定是否恢复。
 # 函数用途: 原子写入完整原字节配置，兼供精确回滚使用。
 def write_config_bytes_atomic_unlocked(path: Path, content: bytes) -> None:
-    from ..common.global_write_guard import require_global_writer
-
-    require_global_writer("global_config")
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(name)
     try:

@@ -5,11 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.channels import DeliveryContext, DeliveryReceipt, ReplyEnvelope
 
 
@@ -39,7 +35,7 @@ def deliver_control_card(service, context: DeliveryContext, card: dict, *, summa
         return ControlCardDeliveryReceipt(False, error_code="CHANNEL_CONTROL_UNSUPPORTED")
     try:
         receipt = attempt.adapter.send_control_card(context.target, card, idempotency_key=context.idempotency_key)
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception:  # noqa: BLE001 - 传输故障不能被当作批准或转发到别的平台
         return ControlCardDeliveryReceipt(False, error_code="CHANNEL_CONTROL_IO_FAILED", effect_outcome="unknown")

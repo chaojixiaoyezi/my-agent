@@ -16,11 +16,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 from ..backends.bounded_call import BoundedCallStillRunningError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency import daemon_executor, lease_scheduler
 from ..concurrency.interrupt import (
     interrupt_by_name,
@@ -474,8 +470,7 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         if request.recover_same_task_only:
             # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
             if error is None or not (
-                isinstance(error, (BoundedCallStillRunningError, RequestExecutionContextUnavailable,
-                                   RequestExecutionOutcomeUncertainError, ToolWriteContextUnavailable))
+                isinstance(error, (BoundedCallStillRunningError, ToolWriteContextUnavailable))
                 or request_resource_exit_unconfirmed(error)
             ):
                 request.store.claims.mark_lane_exited(request.thread_id, claim_id)

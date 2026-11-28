@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from ..settings.model_profiles import (
     _model_selection_projection,
     model_profiles_path,
@@ -15,7 +13,7 @@ def status_model_summary(server, *, trusted: bool = False) -> dict:
     """复用模型菜单的 available 判定；匿名请求只能看到配置是否可用。"""
     summary = {"model_configured": False, "default_model": ""}
     try:
-        host = _configuration_host(server)
+        host = getattr(server, "agent", None)
         if host is None:
             return {**summary, "model_summary_error": "MODEL_SUMMARY_SOURCE_UNAVAILABLE"}
         data = read_model_profiles(model_profiles_path(host.home_paths))
@@ -32,21 +30,3 @@ def status_model_summary(server, *, trusted: bool = False) -> dict:
     except Exception:  # noqa: BLE001 状态读取失败不能泄露凭据、路径或让公开入口返回500
         return {**summary, "model_configured": False, "default_model": "",
                 "model_summary_error": "MODEL_SUMMARY_READ_FAILED"}
-
-
-def _configuration_host(server):
-    """只消费监听器原有依赖；C-only 用已注入配置和规范根解析同一 owner。"""
-    control = getattr(server, "control_plane", None)
-    if control is None:
-        return getattr(server, "agent", None)
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-
-    config = control.config
-    home = home_paths(control.home_root)
-    owner = resolve_owner_home(home.root, owner_identity_from_config(config))
-    return SimpleNamespace(config=config, home_paths=home_paths_with_owner(home, owner))

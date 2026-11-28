@@ -7,8 +7,6 @@ data:
   agent_config.cell.yaml: |
     # Cell 必须开启认证。
     auth_enabled: true
-    # 单个 Cell 的 owner 状态由单进程写入。
-    gateway_worker_process_count: 0
     # HTTP 与飞书身份解析到独立 owner。
     gateway_per_user_owner_scoping: true
     # 仅在 Pod 网络内绑定，入口受 NetworkPolicy 保护。

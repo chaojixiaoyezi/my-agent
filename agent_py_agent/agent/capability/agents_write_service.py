@@ -234,9 +234,6 @@ class AgentsWriteService:
 def _raise_agents_runtime_error(error):
     from ..backends.bounded_call import BoundedCallExitUnconfirmedError
     from ..common.global_write_commit import GlobalWriteCommitUnavailable
-    from ..common.global_write_guard import GlobalWriteInWorkerError
-    from ..common.request_execution_ports import raise_if_transport_uncertain
 
-    raise_if_transport_uncertain(error)
-    if isinstance(error, (BoundedCallExitUnconfirmedError, GlobalWriteCommitUnavailable, GlobalWriteInWorkerError)):
+    if isinstance(error, (BoundedCallExitUnconfirmedError, GlobalWriteCommitUnavailable)):
         raise error

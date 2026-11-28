@@ -255,8 +255,7 @@ class GatewayPluginRequests:
                     close()
         from .gateway_assets import execute_registered_asset
         agent = getattr(self.resources.server, "agent", None)
-        base = agent if agent is not None else getattr(self.resources.server, "control_plane", None)
-        config = getattr(base, "config", None)
+        config = getattr(agent, "config", None)
         host_credential_env_names = managed_secret_environment_names(config)
         host_path_protection = host_sandbox_paths(
             self.resources.root, context.owner_home.home_dir, config=config

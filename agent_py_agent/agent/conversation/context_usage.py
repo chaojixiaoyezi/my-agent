@@ -6,8 +6,6 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ..common.request_execution_ports import raise_if_transport_uncertain
-
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA = "model_visible_context_usage.v1"
 _TOKEN_FIELDS = (
@@ -99,7 +97,6 @@ def capture_context_usage_binding(agent: object, params: object) -> ContextUsage
             return None
         return ContextUsageBinding(store, thread_id, generation, revision)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
         _LOGGER.warning("context usage binding could not be captured", exc_info=False)
         return None
 
@@ -205,7 +202,6 @@ def save_context_usage_snapshot(store: object, thread: object, usage: object) ->
         updated = updater(thread.thread_id, {**public, "model_selection_revision": revision}, expected_compact_generation=generation)
         return (updated.compact_generation == generation and updated.model_selection_revision == revision
                 and context_usage_from_thread(updated) == public)
-    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         _LOGGER.warning("context usage telemetry could not be saved", exc_info=False)
         return False

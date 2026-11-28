@@ -106,8 +106,6 @@ class RunParams:
     # Gateway injects one exact-turn transition callback. Runtime invokes it at
     # reservation and provider-submission edges; generic/local runs leave it empty.
     active_turn_transition_callback: object = None
-    # 原Gateway宿主仅在实际invocation绑定；不序列化、不从task_attributes/模型恢复，不授新权限。
-    pending_turn_input_source: object = field(default=None, repr=False, compare=False)
     # Gateway/direct 宿主回调发布本消息实际选择的 task/run/attempt；不是 prompt 或持久任务属性，
     # 沿 dataclasses.replace 续轮保留，发布失败必须在模型/工具开始前收口；callable 接口仍确认原 Store 的任务晋升。
     conversation_task_binding_callback: object = None
@@ -214,8 +212,6 @@ class RuntimeLoopParams:
     turn_trigger: object | None = None
     runtime_rejected_actions: list[dict[str, str]] = field(default_factory=list)
     active_turn_transition_callback: object = None
-    # 原Gateway宿主仅在实际invocation绑定；不序列化、不从task_attributes/模型恢复，不授新权限。
-    pending_turn_input_source: object = field(default=None, repr=False, compare=False)
     # LLM: 同RunParams的宿主前台事实与渠道actor，只由_runtime_loop_params复制；不序列化、不从模型或
     #   task_attributes恢复，不授新权限。
     # 字段用途: 把本次宿主签发的前台事实与发起人原样交给工具循环参数。

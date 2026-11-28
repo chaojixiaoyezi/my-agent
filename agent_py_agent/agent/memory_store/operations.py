@@ -12,7 +12,6 @@ import hashlib
 import time
 from pathlib import Path
 
-from ..common.global_write_commit import execute_global_write
 from ..common.json_io import append_private_jsonl_capped
 from ..common.text_norm import fold_key
 
@@ -34,13 +33,11 @@ def memory_content_hash(value: object) -> str:
 
 
 # LLM: active mutation 审计只允许 ID/hash/来源，不得复制记忆正文。
-# LLM: C只透传IO策略，原每record事件/时间/身份/4096裁剪不合并；锁/读/编码门外，末replace_once入原scope。
 # 函数用途: 逐原记录追加无正文审计，C失败保实际已完成事件前缀。
 def append_memory_operation_events(
     path: str | Path | None,
     records: list[object],
     *,
-    coordinator_io: bool = False,
     admission=None,
 ) -> None:
     """Record content-free active-memory mutations for diagnostics."""
@@ -70,7 +67,6 @@ def append_memory_operation_events(
                 "observed_at": time.time(),
             },
             max_records=_MAX_OPERATION_EVENTS,
-            **({} if not coordinator_io else {"coordinator_io": True}),
             **({} if admission is None else {"admission": admission}),
         )
 
@@ -83,7 +79,6 @@ def append_memory_purge_event(
     *,
     entry_ids: set[str],
     content_hashes: set[str],
-    coordinator_io: bool = False,
     admission=None,
 ) -> None:
     if path is None:
@@ -99,7 +94,6 @@ def append_memory_purge_event(
             "observed_at": time.time(),
         },
         max_records=_MAX_OPERATION_EVENTS,
-        **({} if not coordinator_io else {"coordinator_io": True}),
         **({} if admission is None else {"admission": admission}),
     )
 
@@ -112,7 +106,7 @@ __all__ = [
 ]
 
 
-def _append_operation_record(path, record, *, max_records, coordinator_io=False, admission=None):
+def _append_operation_record(path, record, *, max_records, admission=None):
     # 配额锁由原写者持有，路径锁内计算计划并预留全部分段路径。C 只验证末写。
     def admit(changes):
         from ..user_space.owner_quota import OwnerQuotaChange
@@ -120,11 +114,4 @@ def _append_operation_record(path, record, *, max_records, coordinator_io=False,
         return admission.check(OwnerQuotaChange(target, size) for target, size in changes.items())
 
     append_private_jsonl_capped(path, record, max_records=max_records, segmented=True,
-                               admit=admit if admission is not None else None,
-                               write_commit=_coordinator_operation_write if coordinator_io else None)
-
-
-# LLM: 只消费当前原global scope，目录/FD出生与已准备raw叶逐次核，不持scan/锁等待/付费业务。
-# 函数用途: 为C原ops文件的固定本地写调用真实末门。
-def _coordinator_operation_write(operation):
-    return execute_global_write(operation, require_scope=True)
+                               admit=admit if admission is not None else None)

@@ -12,8 +12,7 @@ from ..agent.gateway_parts.paths import gateway_paths
 from .common import make_agent, make_lightweight_cli_agent_context
 
 
-# LLM: status仅用轻上下文，分别展示配置和state拓扑，未知保持unknown，不改变原存活/就绪判据或构造业务Agent。
-# 函数用途: 查看Gateway运行事实与配置目标，避免把改YAML说成运行拓扑已切换。
+# 状态读取使用轻量上下文，只展示已观测的 Gateway 事实。
 def cmd_gateway_status(args) -> int:
     return run_gateway_status(args, context_factory=make_lightweight_cli_agent_context,
                               agent_factory=make_agent, paths_for=gateway_paths)
@@ -39,13 +38,6 @@ def run_gateway_status(args, *, context_factory, agent_factory, paths_for) -> in
     status = "stopped" if stopped else snapshot.phase
     print(f"gateway status={status} pid={observed_pid} state={state_status}")
     print(f"  workspace={paths.root}")
-    configured = getattr(agent.config, "gateway_worker_process_count", None)
-    current_state = snapshot.state if pid is not None else {}
-    observed = current_state.get("worker_count", 0 if current_state and "c_run_id" not in current_state else None)
-    print("  拓扑=" + json.dumps({
-        "configured_worker_process_count": configured if type(configured) is int and configured >= 0 else None,
-        "observed_state_worker_count": observed if type(observed) is int and observed >= 0 else None,
-    }, ensure_ascii=False))
     if snapshot.state_error:
         print("  state_load_error=" + json.dumps(snapshot.state_error, ensure_ascii=False, sort_keys=True))
     http_port = getattr(agent.config, "gateway_port", 0)

@@ -56,7 +56,7 @@ RUNTIME_GUARD_SOURCE_TEXT = (
 # 宿主容量键保持显式字面量以供静态门禁解析；测试核对配置元数据，新增字段不得自动扩大权限集合。
 _HOST_CAPACITY_KEYS = frozenset({
     "gateway_http_listen_backlog", "gateway_http_max_request_workers", "gateway_http_max_outstanding_requests",
-    "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds", "gateway_http_birth_gate_timeout_seconds",
+    "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds",
     "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes", "retention_scan_slice_ms",
     "memory_reference_pin_chunk_bytes",
     "gateway_receipt_monthly_partitions",
@@ -87,7 +87,7 @@ DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     "subagent_workspace", "subagent_role_template_dirs", "self_learning_global_daily_limit", "user_id", "auth_enabled",
     "admin_user_id", "skill_guard_max_files", "skill_guard_max_size_kb", "model_speed_profile_path",
     "gateway_worker_idle_retire_seconds",
-    "gateway_worker_process_count", "gateway_workspace", "gateway_stop_timeout", "gateway_request_timeout",
+    "gateway_workspace", "gateway_stop_timeout", "gateway_request_timeout",
     "gateway_global_inflight_limit", "gateway_owner_inflight_limit", "enable_gateway_memory_diagnostics",
     "gateway_processing_timeout_seconds", "gateway_request_max_attempts",
     "background_idle_owner_max_backoff_seconds", "background_owner_workers",
@@ -652,10 +652,6 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         lambda config: effective_capacity_value(config, "gateway_event_fallback_poll_seconds")
         if effective_capacity_value(config, "gateway_event_hub_ring_events") > 0 else 0,
         "只在事件中心开启时生效；auto 取 2 秒，无画像取 0（各循环原间隔）；SSE 的授权复核与心跳等待另封顶 2 秒",
-    ),
-    "gateway_worker_process_count": (
-        lambda config: 0,
-        "多进程拓扑已退役：大于 0 时启动先执行一次迁移，然后按单进程运行",
     ),
     "gateway_http_control_lane_workers": (
         lambda config: effective_capacity_value(config, "gateway_http_control_lane_workers"),

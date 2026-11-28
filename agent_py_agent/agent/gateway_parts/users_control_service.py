@@ -151,9 +151,6 @@ def manage_local_users(home, action, params, *, gateway_root=None):
         raise PermissionError("administrator required")
     if action not in _USER_ACTIONS:
         raise ValueError("invalid user action")
-    if action not in {"get_user", "list_users"}:
-        from ..common.global_write_guard import require_global_writer
-        require_global_writer("owner_admin_controls")
     store = LocalUserStore(home.root)
     if action == "list_users":
         users = []

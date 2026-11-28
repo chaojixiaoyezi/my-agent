@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import serialize_private_json_no_newline
 from ..gateway_parts.daemon_metadata import build_process_identity, process_identity_is_live
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -681,10 +680,7 @@ class ClaimStore:
     # LLM: Finish by exact claim ID, or by host-published exact task at Gateway terminal commit.
     # Task-only cleanup requires recovery affinity and running state; it cannot close a later task.
     # 函数用途: 原子释放租约并保留真实终态；重启后的失败收尾不依赖线程仍能读取。
-    # LLM: 可选expected_raw只在原updater内核整份类型化JSON及running同claim/scope/thread，None不代表成功；默认参数保原Count0。
-    # 函数用途: 在原唯一finish CAS中可选try锁和总deadline，拒绝先观察后覆盖新claim。
-    def finish(self, request: dict, *, expected_raw=None, blocking=True, deadline=None,
-               expected_owner_epoch: int | None = None) -> dict[str, Any] | None:
+    def finish(self, request: dict, *, expected_owner_epoch: int | None = None) -> dict[str, Any] | None:
         from ..concurrency.lock_order import LockLevel, path_category
         from ..user_space.owner_epoch import check_store_terminal_epoch
 
@@ -724,11 +720,6 @@ class ClaimStore:
         def updater(data: dict[str, Any]) -> dict[str, Any]:
             nonlocal finished
             check_store_terminal_epoch(self.storage, expected_owner_epoch)
-            if expected_raw is not None:
-                if (serialize_private_json_no_newline(data) != expected_raw or data.get('status') != 'running'
-                        or data.get('thread_id') != thread_id or data.get('claim_scope_id') != claim_scope_id
-                        or data.get('claim_id') != claim_id):
-                    return data
             if claim_id and data.get("claim_id") != claim_id:
                 return data
             if expected_task_id and (
@@ -765,9 +756,8 @@ class ClaimStore:
                 payload["last_error"] = error
             return payload
 
-        options = {} if blocking and deadline is None else {'blocking': blocking, 'deadline': deadline}
         with path_category(claim_path, LockLevel.TASK_STORE):
-            updated = update_json_file_atomic(claim_path, updater, **options)
+            updated = update_json_file_atomic(claim_path, updater)
         if finished:
             _notify_claim_release(claim_path)
         return updated if finished else None

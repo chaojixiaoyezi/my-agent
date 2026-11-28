@@ -10,9 +10,6 @@ from pathlib import Path
 # LLM: 此叶子只发布共享role-template派生索引，原load_role_template_store等读取不加门；不据路径猜权限。
 # 函数用途: 建目录写共享索引之前拒绝受限写者，默认写法与返回数量不变。
 def _write_index(index_jsonl: Path, records: list[dict[str, object]]) -> int:
-    from ..common.global_write_guard import require_global_writer
-
-    require_global_writer("shared_declarative_index")
     index_jsonl.parent.mkdir(parents=True, exist_ok=True)
     index_jsonl.write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),

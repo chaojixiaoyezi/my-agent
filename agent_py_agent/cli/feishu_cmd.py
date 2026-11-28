@@ -25,10 +25,6 @@ from agent_py_agent.agent.adapter.feishu_app_registration import (
     FeishuRegistrationError,
     register_feishu_app_by_scan,
 )
-from agent_py_agent.agent.common.global_write_guard import (
-    GlobalWriteInWorkerError,
-    require_global_writer,
-)
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.config_io import validate_config_scalar_text
 from agent_py_agent.agent.settings.parameter_changes import (
@@ -76,7 +72,6 @@ def _secret_export_target(config_path: Path, path: str, *, references=()) -> Pat
 # LLM: 原地导出使用从出生起0600的同目录临时文件；不跟随叶链接，失败清临时文件且不打印凭据。
 # 函数用途: 原子保存显式导出的 systemd 环境文件，不能在 chmod 之前暴露明文。
 def _write_secret_env(path: str, app_id: str, app_secret: str) -> None:
-    require_global_writer("global_config")
     for value in (app_id, app_secret):
         validate_config_scalar_text(value)
         if '"' in value or "\\" in value:
@@ -114,11 +109,6 @@ def _restart_services() -> bool:
 # LLM: 取得凭据后只调用统一候选事务；失败不输出候选值，不导出密钥或重启；成功值取正式回读回执。
 # 函数用途: 原子提交飞书凭据与连接模式，再按用户显式选项导出或重启服务。
 def cmd_feishu_connect(args) -> int:
-    try:
-        require_global_writer("global_config")
-    except GlobalWriteInWorkerError as error:
-        print(f"❌ [{error.error_code}] 当前执行权限不允许修改宿主配置。")
-        return 1
     # 1) 取得凭据:扫码 or 直接给
     if args.scan:
         try:
@@ -155,13 +145,9 @@ def cmd_feishu_connect(args) -> int:
         except (OSError, ValueError):
             print("❌ [CONFIG_PATH_INVALID] 密钥导出路径无效，没有写入配置。")
             return 1
-    try:
-        with cli_deployment_write_scope():
-            report = set_feishu_connection(app_id, app_secret, paths=WritePaths(
-                cfg, expected_revision=getattr(args, "expected_revision", None)), origin=ChangeOrigin("cli", "feishu connect"))
-    except GlobalWriteInWorkerError as error:
-        print(f"❌ [{error.error_code}] 当前执行权限不允许修改宿主配置。")
-        return 1
+    with cli_deployment_write_scope():
+        report = set_feishu_connection(app_id, app_secret, paths=WritePaths(
+            cfg, expected_revision=getattr(args, "expected_revision", None)), origin=ChangeOrigin("cli", "feishu connect"))
     if not report["ok"]:
         print(f"❌ [{report['code']}] {report['error']}")
         return 1

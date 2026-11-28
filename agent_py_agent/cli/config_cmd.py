@@ -17,7 +17,6 @@ import json
 import sys
 from pathlib import Path
 
-from agent_py_agent.agent.common.global_write_guard import GlobalWriteInWorkerError
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.config_io import format_config_parse_diagnostic
 from agent_py_agent.agent.settings.parameter_changes import (
@@ -61,13 +60,8 @@ def cmd_config_set(args) -> int:
     # 配置事实已统一去引号并脱敏；只用用户覆盖，不把随包默认值误报成写前旧值。
     previous = read_config_fact(key, user_path=path, default_path=packaged_config_path(), config=config)["user_value"]
     before = previous if previous is not None else "(新增)"
-    try:
-        with cli_deployment_write_scope():
-            report = set_parameter(key, args.value, paths=WritePaths(user_path=path), origin=ChangeOrigin("cli"))
-    except GlobalWriteInWorkerError as exc:
-        print(json.dumps({"ok": False, "code": exc.error_code,
-                          "error": "当前受限进程没有写入全局配置的权限。", "executed": False}, ensure_ascii=False))
-        return 1
+    with cli_deployment_write_scope():
+        report = set_parameter(key, args.value, paths=WritePaths(user_path=path), origin=ChangeOrigin("cli"))
     if not report.get("ok"):
         print(f"❌ {report.get('code', 'CONFIG_WRITE_FAILED')}: {report.get('error') or '配置写入失败，原因未知。'}")
         return 1

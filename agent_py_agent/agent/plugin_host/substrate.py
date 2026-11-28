@@ -91,7 +91,7 @@ class GatewaySubstrateDomain:
         from ..settings.config import AgentConfig
         from ..user_space.home_layout import home_paths
         server = self.resources.server
-        agent = getattr(server, 'agent', None) or getattr(server, 'control_plane', None)
+        agent = getattr(server, 'agent', None)
         config = getattr(agent, 'config', None) or AgentConfig()
         home = home_paths(self.resources.root)
         store = self.resources.store_for(context)

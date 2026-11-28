@@ -64,7 +64,7 @@ def add_admin_identity_subcommands(sub: argparse._SubParsersAction) -> None:
 
 def cmd_admin_password_set(args, *, prompt: PasswordPrompt = getpass.getpass) -> int:
     """提示在锁外；正式服务在写入前重新核旧口令和提示开始时的记录版本。"""
-    home_root = _password_command_home(args)
+    home_root = _local_admin_home(args)
     if home_root is None:
         return 2
     try:
@@ -111,7 +111,7 @@ def cmd_admin_password_status(args) -> int:
 
 def cmd_admin_password_clear(args, *, prompt: PasswordPrompt = getpass.getpass) -> int:
     """正常清除同样验证原口令；损坏记录不降级为缺失，也没有恢复旁路。"""
-    home_root = _password_command_home(args)
+    home_root = _local_admin_home(args)
     if home_root is None:
         return 2
     try:
@@ -126,14 +126,6 @@ def cmd_admin_password_clear(args, *, prompt: PasswordPrompt = getpass.getpass) 
     print("管理员密码已清除。" if removed else "本来就没有设置管理员密码。")
     print("已绑定的 IM 身份保持不变；需要解除时运行 my-agent admin identities list / remove。")
     return 0
-
-
-def _password_command_home(args) -> Path | None:
-    from ..agent.common.global_write_guard import require_global_writer
-
-    # 先于配置读取、提示和认证节流副作用拒绝受限进程，不借本地CLI绕过原写门。
-    require_global_writer("admin_credential")
-    return _local_admin_home(args)
 
 
 def _prompt_old_password(home_root: Path, prompt: PasswordPrompt, revision: str) -> str | None:

@@ -1,4 +1,3 @@
-# LLM: Gateway回调捕获原实际C/W execution与lifetime，原T/JSON顺序和ACK关闭规则不变；短scope只包同步文件操作，不持门等待模型/线程；联测owner/取消/复制退出。
 # LLM: Gateway 绑定与一次观察只使用宿主确认的 thread/task/run/attempt；T/JSON 锁及 claim 释放顺序不变，建议不授予执行权。
 # 模块用途: 将精确请求接到原执行车道、运行身份和观察标记，保留原原子更新与停止裁决，不复制生命周期。
 from __future__ import annotations
@@ -36,9 +35,6 @@ from .io import (
     try_locked_file_transition,
     update_json_file_atomic,
 )
-from .multiprocess_coordinator_execution import current_coordinator_execution
-from .multiprocess_execution import _EXECUTION as _WORKER_EXECUTION
-from .multiprocess_execution import check_worker_transition
 from .owner_retention import gateway_terminal_exists
 from .paths import (
     gateway_paths_from_root,
@@ -405,29 +401,16 @@ class GatewayTaskBindingWriter:
         return updated
 
 
-_get_worker_execution = _WORKER_EXECUTION.get
-
-
-def _capture_turn_execution():
-    """Capture the worker or coordinator context without doing an import per turn."""
-    return _get_worker_execution() or current_coordinator_execution()
-
-
-# LLM: This callback is the Gateway adaptation of 会话运行时's active_turn mutex. It validates the
-# immutable execution attempt under T before runtime may reserve input or cross the provider edge.
-# 类用途: 将补充消息认领和模型提交与同一精确 Gateway 回合的结束、停止串行化。
 @fast_frozen
 @dataclass(frozen=True, slots=True)
 class GatewayActiveTurnTransition:
     request_path: Path
     request_id: str
     execution_attempt_id: str
-    _worker_execution: object = field(default_factory=_capture_turn_execution, init=False, repr=False, compare=False)
 
     # LLM: Caller supplies only an in-memory mailbox operation. This method owns T, re-reads the
     # exact hot request, and applies phase-specific admission: reserve/submit require open, while
     # provider ACK/explicit rejection cleanup may finish the same attempt after stop marked closing.
-    # worker绑定在创建回调时捕获；沿原T锁复核实际Agent及冻结路由，C最终同步操作与撤权/隔离共门。
     # 函数用途: 按补充消息阶段校验精确执行代次，并与停止、终态收口串行。
     def __call__(self, phase: str, operation, *, blocking: bool = True):
         with self.scope(phase, blocking=blocking):
@@ -465,19 +448,7 @@ class GatewayActiveTurnTransition:
             except DataCorruptionError as exc:
                 # 终态未知沿原中断路径拒绝 provider 准入，不能重新提交模型。
                 raise InterruptedError("Gateway active turn closed before provider admission") from exc
-            check_worker_transition(self._worker_execution, payload)
-            from ..user_space.owner_resolver import OwnerIdentity
-            from .multiprocess_admission import _runtime_commit_scope
-            from .multiprocess_coordinator_execution import CoordinatorExecution
-            from .multiprocess_dispatch import WorkerDispatchError
-
-            if type(self._worker_execution) is CoordinatorExecution:
-                with _runtime_commit_scope(self._worker_execution.gate, OwnerIdentity.local_main()) as rejection:
-                    if rejection is not None:
-                        raise WorkerDispatchError(rejection["reason"], "coordinator")
-                    yield payload
-            else:
-                yield payload
+            yield payload
 
 
 # LLM: 观察标记属于原请求事实，仅准确 attempt/车道下可写；它不是模型选择、恢复权限或执行快照。

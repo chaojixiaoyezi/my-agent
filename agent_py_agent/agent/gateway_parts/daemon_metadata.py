@@ -1,4 +1,4 @@
-# LLM: 保原PID身份字段与Count0 observer，只在MP选择同源kernel出生；异来源/不可见只保持未知，不从TTL或PID猜死。
+# LLM: 保原PID身份字段与单进程观测，并识别已记录的精确内核出生值；异来源/不可见只保持未知，不从TTL或PID猜死。
 # 模块用途: 为原Gateway租约和旧执行恢复提供同源进程身份观察，不改变停止或权限。
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ class _DarwinProcBSDInfo(ctypes.Structure):
                 ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
 
 
-# LLM: ESRCH 必须与不可观察分开；不调用 MP process_birth，避免改变 Count0 producer。
+# ESRCH 与不可观察分开，缺少权限不能证明进程已经退出。
 # 函数用途: 原生读取 Darwin 出生代次，已消失抛 ProcessLookupError，其余失败返回未知。
 def _darwin_proc_birth_token(pid: int) -> str | None:
     try:
@@ -250,30 +250,24 @@ def _macos_platform_uuid() -> str:
     return str(uuid.UUID(bytes=buffer.raw[:16])).upper()
 
 
-# LLM: 原字段的结构只选择同源OS观测，不解析自然文案/猜新身份，旧PS在MP保持未知；检查Count0与原kernel跨模式回归。
+# LLM: 原字段的结构只选择同源OS观测，不解析自然文案/猜新身份。
 # 函数用途: 让进程出生值按原producer来源核验，不以格式或不可见事实授恢复权。
 def _darwin_kernel_birth_format(value: object) -> bool:
     import re
 
     return type(value) is str and re.fullmatch(r"[1-9][0-9]*:[0-9]{6}", value) is not None
 
-# LLM: 原字段的结构只选择同源OS观测，不解析自然文案/猜新身份，旧PS在MP保持未知；检查Count0与原kernel跨模式回归。
+# LLM: 原字段的结构只选择同源OS观测，不解析自然文案/猜新身份。
 # 函数用途: 让进程出生值按原producer来源核验，不以格式或不可见事实授恢复权。
 def _process_start_observation(pid: int, recorded_start: object = None) -> int | str | None:
-    from ..common.executor_registration import managed_request_execution_required
-    from .multiprocess_executor_identity import process_birth
-
-    managed = managed_request_execution_required()
-    if sys.platform == "darwin":
-        if _darwin_kernel_birth_format(recorded_start) or (recorded_start is None and managed):
-            return process_birth(pid)
-        if managed:
+    if sys.platform == "darwin" and _darwin_kernel_birth_format(recorded_start):
+        try:
+            return _darwin_proc_birth_token(pid)
+        except ProcessLookupError:
             return None
-    elif managed:
-        return process_birth(pid)
     return _get_process_start_time(pid)
 
-# LLM: host_id/pid/start_time仍为原唯一身份；正MP只读原kernel，Count0原observer不变，不造新字段/账本或补权限。
+# LLM: host_id/pid/start_time仍为原唯一身份；新记录沿用单进程观测，不造新字段/账本或补权限。
 # 函数用途: 用原同源出生观测生产进程身份，不启动外部探针。
 def build_process_identity(pid: int | None = None) -> dict[str, object]:
     process_id = os.getpid() if pid is None else int(pid)
@@ -294,7 +288,7 @@ def complete_process_identity(value: object) -> dict[str, object] | None:
     return {"host_id": host_id, "pid": pid, "start_time": start}
 
 
-# LLM: 仅同源精确观察判死；身份验证禁止 TTL 命中，EPERM/异来源/不可见保持未知，Count0 注入入口保留。
+# LLM: 仅同源精确观察判死；身份验证禁止 TTL 命中，EPERM/异来源/不可见保持未知。
 # 函数用途: 只读核验原进程身份，不发停止信号、启动进程或补执行许可。
 def process_identity_is_live(identity: object) -> bool | None:
     if not isinstance(identity, dict):

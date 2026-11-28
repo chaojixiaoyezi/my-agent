@@ -31,7 +31,6 @@ from ..backends.provider_headers import provider_runtime_scope, provider_transpo
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.response_completion import has_reasoning_content
 from ..common.cancellation import raise_if_cancelled
-from ..common.request_execution_ports import raise_if_transport_uncertain
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.model_call_ledger import (
     ModelCallActivityParams,
@@ -788,8 +787,7 @@ def settle_standalone_model_usage(request: object, *, source: str = "conversatio
             live_archive_state={}, task_attributes={"conversation_thread_id": thread_id})
         # 已结束的独立压缩没有工具执行权；没有原始响应就不伪造最近缓存与速度。
         publish_model_metrics(agent, params, pending=False, tool_count=0, usage_only=usage_only)
-    except Exception as error:
-        raise_if_transport_uncertain(error)
+    except Exception:
         logging.getLogger(__name__).warning("独立模型调用用量保存失败；调用结果不受影响", exc_info=False)
 
 

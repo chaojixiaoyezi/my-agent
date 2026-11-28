@@ -117,14 +117,9 @@ def reconcile_task_run_closeout(repo, store, *, task_run_id: str, apply: bool = 
             return assess()
     except Exception as exc:  # noqa: BLE001 不将读取失败当作不存在
         from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-        from ..common.request_execution_ports import (
-            RequestExecutionContextUnavailable,
-            RequestExecutionOutcomeUncertainError,
-        )
-        from ..common.tool_write_context import ToolWriteContextUnavailable
+        from ..common.owner_write_errors import ToolWriteContextUnavailable
 
-        if isinstance(exc, (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-                            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)):
+        if isinstance(exc, (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)):
             raise
         return {**result, "decision": "unknown", "reason_code": "proof_read_failed",
                 "error_type": type(exc).__name__, "effect_outcome": "unknown" if apply else "not_started",

@@ -174,7 +174,7 @@ def preservation_receipt(kind: StorageKind, home, cursor: dict, budget: dict) ->
     from ..common.nofollow_fs import open_directory_beneath
 
     if kind.scope == 'host':
-        return {'cursor': {**cursor, 'complete': False, 'mode': 'coordinator_deferred'},
+        return {'cursor': {**cursor, 'complete': False, 'mode': 'host_maintenance_required'},
                 'complete': False, 'items': 0, 'bytes': 0}
     field = _PRESERVATION_ANCHORS[kind.kind]
     root, target = Path(home.owner_home_dir), Path(getattr(home, field))

@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.logical_reference_ids import RUN_REQUEST_ID_PREFIX
-from ..common.request_execution_ports import raise_if_transport_uncertain
 from ..conversation.task_state import conversation_task_completed
 from ..memory_archive import (
     archive_run_turn,
@@ -227,14 +226,12 @@ class FinalizationService:
             before = revision(thread_id) if thread_id and callable(revision) else None
             event_id = self.settle_model_usage(params)
         except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as error:
-            raise_if_transport_uncertain(error)
             logging.getLogger(__name__).warning("MODEL_USAGE_CHECKPOINT_FAILED error_type=%s", type(error).__name__)
             return ""
         if event_id and before is not None:
             try:
                 after = revision(thread_id)
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as error:
-                raise_if_transport_uncertain(error)
                 logging.getLogger(__name__).warning("MODEL_USAGE_CHECKPOINT_FAILED error_type=%s", type(error).__name__)
                 return event_id
             from ..conversation.model_metrics import refresh_usage_baseline_revision

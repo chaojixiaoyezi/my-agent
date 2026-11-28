@@ -31,20 +31,11 @@ from ..capability.persona_repository import (
     persona_entry_id,
 )
 from ..common.cache_freshness import cache_entry_trustworthy
-from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
-from ..common.global_write_guard import GlobalWriteInWorkerError
+from ..common.global_write_commit import GlobalWriteCommitUnavailable
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
     write_json_file_atomic_unlocked,
-)
-from ..common.owner_write_errors import (
-    LocalControlCoordinatorUnavailable,
-    OwnerManagementIngressUnavailable,
-)
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
 )
 from ..common.tool_index_stream import (
     InvalidToolIndexObject,
@@ -227,11 +218,7 @@ class LocalStoreToolEvidenceVerifier:
         if operation_id and callable(reader):
             try:
                 record = reader(run_id=run_id, operation_id=operation_id)
-            except Exception as exc:
-                if getattr(self.ledger_store, "coordinator_io", False) and isinstance(
-                        exc, (GlobalWriteCommitUnavailable, GlobalWriteInWorkerError,
-                                                 LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable)):
-                    raise
+            except Exception:
                 record = None
         if record is not None:
             return _verified_runtime_gate_record(self.owner_id, ref, record)
@@ -1047,15 +1034,13 @@ def _promotion_target(candidate: MemoryCandidate) -> str:
     return effective_promotion_target(candidate.promotion_target, candidate.origin, candidate.candidate_type)
 
 
-# LLM: C只把同原policy锁FD出生交活scope，锁等待和原名单读取仍Root外，默认未接线/Count0不变。
 # 函数用途: 持有原policy锁覆盖候选/formal同步提交，不创建第二名单状态。
 @contextmanager
 def _learning_exclusion_scope(service: MemoryPromotionService) -> Iterator[None]:
     if service.exclusion_store is None:
         yield
         return
-    options = {} if not service.coordinator_io else {"birth_commit": _coordinator_policy_birth}
-    with locked_json_path(service.persona.owner_home / "memory_policy.json", **options):
+    with locked_json_path(service.persona.owner_home / "memory_policy.json"):
         yield
 
 
@@ -1093,7 +1078,7 @@ def _learning_exclusion_block(
 
 
 # LLM: 提交失败已落状态迁移的载体；只把冲突/门槛/版本/热点/墓碑失败转稳定码，未知异常照常外抛。
-# LLM: C的原OwnerManagementIngressUnavailable也是ValueError，须先同对象穿出；HOT缺失target_entry_id仍保持KeyError。
+
 # 函数用途: 提交目标并把失败转 _PromotionBlocked 或 _PromotionConflict 供主流程返回。
 def _commit_target_blocked(
     service: MemoryPromotionService,
@@ -1123,8 +1108,6 @@ def _commit_target_blocked(
             raise _PromotionBlocked(candidate.status, "LESSON_HEAT_UNAVAILABLE") from None
         raise
     except ValueError as exc:
-        if service.coordinator_io and isinstance(exc, OwnerManagementIngressUnavailable):
-            raise
         if target not in {"lesson", "hot"}:
             raise
         msg = str(exc)
@@ -1503,18 +1486,16 @@ def _promotion_precheck_code(candidate: MemoryCandidate, automatic: bool) -> str
 # 类用途: 唯一执行候选审核及long_term、Persona、lesson与HOT归档，保原安全门和仓库。
 class MemoryPromotionService(_PromotionCommitMixin):
     # LLM: 保留唯一权威依赖和默认拒绝核验器；通知选项仅控制提交后的非权威提醒，不放宽任何晋升门。
-    # LLM: coordinator_io仅原policy锁出生/实际native透传策略，不保存source，不改review/promote/condense/费用或锁序。
+
     # 函数用途: 用真实领域对象装配原晋升服务，C每次末写仍靠当次原scope。
     def __init__(
         self,
         *,
         dependencies: MemoryPromotionDependencies,
         policy: MemoryPromotionPolicy | None = None,
-        coordinator_io: bool = False,
         rule_notices_enabled: bool = True,
         rule_notices_max_chars: int = 1200,
     ) -> None:
-        self.coordinator_io = coordinator_io
         self.rule_notices_enabled = rule_notices_enabled
         self.rule_notices_max_chars = rule_notices_max_chars
         thresholds = policy or MemoryPromotionPolicy()
@@ -1573,7 +1554,7 @@ class MemoryPromotionService(_PromotionCommitMixin):
     ) -> MemoryPromotionResult:
         token = _AUTOMATIC_PROMOTION.set((id(self), candidate_id) if automatic else None)
         try:
-            with promotion_batch(long_term=self.long_term, candidates=self.candidates, coordinator_io=self.coordinator_io):
+            with promotion_batch(long_term=self.long_term, candidates=self.candidates):
                 try:
                     return self._promote_snapshot(candidate_id, reviewer=reviewer, automatic=automatic, confirmed=confirmed,
                                                   expected_candidate=expected_candidate)
@@ -1593,7 +1574,7 @@ class MemoryPromotionService(_PromotionCommitMixin):
     # LLM: 各条仍走原完整审核/CAS；空批也偿还持久治理欠账，condense不持有policy/candidate或配额锁。
     # 函数用途: 成批自动晋升只读筛出的候选，整批只做一次总量治理。
     def promote_ready(self, *, limit: int = 32) -> tuple[MemoryPromotionResult, ...]:
-        with promotion_batch(long_term=self.long_term, candidates=self.candidates, coordinator_io=self.coordinator_io):
+        with promotion_batch(long_term=self.long_term, candidates=self.candidates):
             size = min(PROMOTION_BATCH_MAX_COUNT, limit) if limit > 0 else PROMOTION_BATCH_MAX_COUNT
             rows = self.candidates.readonly_rows(statuses={"pending_review", "approved"}, limit=size)
             return self.promote_batch(rows, reviewer="memory-promotion-service", automatic=True)
@@ -1607,7 +1588,7 @@ class MemoryPromotionService(_PromotionCommitMixin):
             raise ValueError("candidate reviewer is required")
         from ._jsonl_indexing import RemovalCleanupError, vector_index_batch
 
-        with promotion_batch(long_term=self.long_term, candidates=self.candidates, coordinator_io=self.coordinator_io):
+        with promotion_batch(long_term=self.long_term, candidates=self.candidates):
             prepared, results = _prepare_promotion_batch(self, rows, reviewer, automatic)
             prepared = list(prepared)
             outcomes, deferred, conflicts = {}, {}, []
@@ -1617,7 +1598,7 @@ class MemoryPromotionService(_PromotionCommitMixin):
                     token = _AUTOMATIC_PROMOTION.set((id(self), candidate.candidate_id) if automatic else None)
                     try:
                         if _promotion_target(candidate) == "long_term":
-                            _register_condense_debt(self.long_term, self.candidates, self.coordinator_io)
+                            _register_condense_debt(self.long_term, self.candidates)
                         outcome, committed = _commit_admitted_or_supersede(
                             self, candidate, (reviewer, confirmed), complete=False)
                         outcomes[candidate.candidate_id] = outcome
@@ -2380,7 +2361,7 @@ def _commit_promotion_result(service, candidate, reviewer, confirmed):
     candidate_id = candidate.candidate_id
     try:
         if _promotion_target(candidate) == "long_term":
-            _register_condense_debt(service.long_term, service.candidates, service.coordinator_io)
+            _register_condense_debt(service.long_term, service.candidates)
         outcome, promoted = service._commit_with_conflict_handling(
             candidate, reviewer, confirmed
         )
@@ -2443,10 +2424,6 @@ def _defer_promotion_failure(service, candidate, reason):
                                  project_binding_status=_deferred_project_binding_status(reason))
 
 
-# LLM: 只准确policy锁FD出生，原scope每次核当前来源；不保存callback或扩大权限。
-# 函数用途: 为C名单锁出生调用原同步末门，等待仍门外。
-def _coordinator_policy_birth(operation):
-    return execute_global_write(operation, require_scope=True)
 
 
 # LLM: 上下文只聚合本批现有仓库和欠账代次，不授运行权、不缓存quota或来源；退出未知时必须保留全部标记。
@@ -2456,7 +2433,6 @@ class _CondenseDebt:
     memory: object
     marker: Path
     generation: str
-    coordinator_io: bool
 
 
 # LLM: 未知标记属于共享批次而非某层try；捕获内层异常不能恢复外层的治理资格。
@@ -2470,20 +2446,20 @@ class _PromotionBatchState:
 _PROMOTION_BATCH: ContextVar[_PromotionBatchState | None] = ContextVar("memory_promotion_batch", default=None)
 _PER_ITEM_BARRIER_CODES = frozenset({"MEMORY_TOMBSTONED_CONTENT", "MEMORY_TOMBSTONED_ID"})
 _UNCERTAIN_PROMOTION_ERRORS = (
-    RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-    GlobalWriteCommitUnavailable, GlobalWriteInWorkerError, LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable,
+    BoundedCallExitUnconfirmedError,
+    GlobalWriteCommitUnavailable,
 )
 
 
 # LLM: 显式上下文跨lambda保留原批次，嵌套不提前收尾；未知/取消不condense，普通失败仍保留原异常与耐久欠账。
 # 函数用途: 嵌套共享不可逆未知状态；最外层在全部业务锁退出后才每库治理一次。
 @contextmanager
-def promotion_batch(*, long_term=None, candidates=None, coordinator_io: bool = False):
+def promotion_batch(*, long_term=None, candidates=None):
     active = _PROMOTION_BATCH.get()
     batch = active if active is not None else _PromotionBatchState()
     token = _PROMOTION_BATCH.set(batch) if active is None else None
     try:
-        _resume_condense_debt(long_term, candidates, coordinator_io)
+        _resume_condense_debt(long_term, candidates)
         yield
     except _UNCERTAIN_PROMOTION_ERRORS:
         batch.uncertain = True
@@ -2530,16 +2506,13 @@ def _read_condense_marker(path: Path, formal: str) -> dict:
 
 # LLM: 标记写入沿原native末门，不持候选/政策/配额锁；每代正式写前落盘，未确认写入会阻断正式提交。
 # 函数用途: 写入或完成同一份治理标记，不发出任何模型或网络请求。
-def _write_condense_marker(path: Path, payload: dict, coordinator_io: bool) -> None:
-    if coordinator_io:
-        execute_global_write(lambda: write_json_file_atomic_unlocked(path, payload, sort_keys=True), require_scope=True)
-    else:
-        write_json_file_atomic_unlocked(path, payload, sort_keys=True)
+def _write_condense_marker(path: Path, payload: dict) -> None:
+    write_json_file_atomic_unlocked(path, payload, sort_keys=True)
 
 
 # LLM: 本批同一原memory根只登记一次；新代先落耐久标记，旧批完成时不能清掉并发新代的欠账。
 # 函数用途: 在第一条正式写入前登记批次condense责任，批准仍由原候选事务先行持久化。
-def _register_condense_debt(memory, candidates, coordinator_io: bool) -> None:
+def _register_condense_debt(memory, candidates) -> None:
     batch = _PROMOTION_BATCH.get()
     if batch is None:
         raise RuntimeError("promotion batch context is missing")
@@ -2549,17 +2522,16 @@ def _register_condense_debt(memory, candidates, coordinator_io: bool) -> None:
         _check_condense_formal(debts[str(path)], memory)
         return
     generation = uuid.uuid4().hex
-    options = {"birth_commit": _coordinator_policy_birth} if coordinator_io else {}
-    with locked_json_path(path, **options):
+    with locked_json_path(path):
         current = _read_condense_marker(path, formal)
         _write_condense_marker(path, {"schema": "memory.pending_condense.v1", "formal": formal,
-                                     "pending": True, "generation": generation, "through": current.get("through")}, coordinator_io)
-    debts[str(path)] = _CondenseDebt(memory, path, generation, coordinator_io)
+                                     "pending": True, "generation": generation, "through": current.get("through")})
+    debts[str(path)] = _CondenseDebt(memory, path, generation)
 
 
 # LLM: 空批也检查当前owner唯一欠账；只恢复已声明的原仓库，缺正式依赖的测试替身不猜仓库或构造新服务。
 # 函数用途: pending或正式版本晚于上次治理起点都要补跑，避免并发空批提前清账后丢掉迟到提交。
-def _resume_condense_debt(memory, candidates, coordinator_io: bool) -> None:
+def _resume_condense_debt(memory, candidates) -> None:
     if memory is None or candidates is None:
         return
     path, formal = _condense_scope(memory, candidates)
@@ -2570,7 +2542,7 @@ def _resume_condense_debt(memory, candidates, coordinator_io: bool) -> None:
         return
     current = _read_condense_marker(path, formal)
     if current and (current.get("pending") or current.get("through") != _condense_file_version(memory)):
-        _register_condense_debt(memory, candidates, coordinator_io)
+        _register_condense_debt(memory, candidates)
 
 
 # LLM: 只确认condense开始前的原正式版本，绝不把收尾时的更晚提交宣称已覆盖；治理自身改写可多补一轮，不能少治理。
@@ -2580,12 +2552,11 @@ def _finish_condense_debts(debts: dict) -> None:
         try:
             through = _condense_file_version(debt.memory)
             debt.memory.condense()
-            options = {"birth_commit": _coordinator_policy_birth} if debt.coordinator_io else {}
-            with locked_json_path(debt.marker, **options):
+            with locked_json_path(debt.marker):
                 formal = str(debt.memory.path.resolve().relative_to(debt.marker.parent.parent))
                 current = _read_condense_marker(debt.marker, formal)
                 if current.get("generation") == debt.generation and current.get("pending"):
-                    _write_condense_marker(debt.marker, {**current, "pending": False, "through": through}, debt.coordinator_io)
+                    _write_condense_marker(debt.marker, {**current, "pending": False, "through": through})
         except _UNCERTAIN_PROMOTION_ERRORS:
             raise
         except Exception:

@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from functools import partial
 
 from ..concurrency import DurableDaemonThreadPoolExecutor
-from ..gateway_parts.multiprocess_http_transport import original_http_birth
 from .action_specs import action_spec
 from .authorization import authorize_call, revalidate_call
 from .composition import HostComposition, dispatch_call, domain_ready, stream_events
@@ -205,23 +204,16 @@ class StreamPool:
     def __init__(self):
         self._lock = threading.RLock()
         self._sessions = set()
-        self._executor = self._runtime = self._group = None
+        self._executor = None
         self._closed = False
 
-    # LLM: 使用原C设施门并向同Runtime登记executor；不是新的协调者或业务权限。
     # 函数用途: 显式创建固定容量的流设施。
-    def start(self, runtime):
+    def start(self):
         with self._lock:
             if self._executor is not None or self._closed:
                 raise RuntimeError("流池不能重复启动")
-            self._runtime = runtime
-            self._group = runtime.prepare_pool("control", "plugin-host/streams") if runtime is not None else None
-            initializer = self._group.remember_current_thread if self._group is not None else None
-            with original_http_birth(runtime):
-                self._executor = DurableDaemonThreadPoolExecutor(
-                    max_workers=STREAM_MAX_COUNT * 2, thread_name_prefix="plugin-host-stream", initializer=initializer)
-                if self._group is not None:
-                    self._group.bind_executor(self._executor)
+            self._executor = DurableDaemonThreadPoolExecutor(
+                max_workers=STREAM_MAX_COUNT * 2, thread_name_prefix="plugin-host-stream")
 
     # LLM: 转移原fd而非dup，普通HTTP只能关旧socket；同步worker失败先拒绝移交，异步失败由回调关新socket。
     # 函数用途: 在限额和原设施门内将流交给独立worker。
@@ -230,11 +222,10 @@ class StreamPool:
             session = self._reserve(authorized, ports)
             submitted = 0
             try:
-                with original_http_birth(self._runtime):
-                    for work in (session.write, session.produce):
-                        future = self._executor.submit(work)
-                        submitted += 1
-                        future.add_done_callback(partial(self._finished, session))
+                for work in (session.write, session.produce):
+                    future = self._executor.submit(work)
+                    submitted += 1
+                    future.add_done_callback(partial(self._finished, session))
                 if session.stop.is_set():
                     raise HostAPIError("HOST_NOT_READY", 503)
                 handler.close_connection = True
@@ -242,13 +233,11 @@ class StreamPool:
                 session.socket = socket.socket(fileno=handler.connection.detach())
                 session.socket.settimeout(SOCKET_TIMEOUT_SECONDS)
                 session.ready.set()
-            except BaseException as error:
+            except BaseException:
                 session.close()
                 session.remaining -= 2 - submitted
                 if session.remaining == 0:
                     self._sessions.discard(session)
-                if self._group is not None:
-                    self._group.retain_fault(error)
                 raise
 
     # LLM: 按安装而非token或目标计流；旧代次未退出的流仍占用同安装额度。
@@ -264,20 +253,18 @@ class StreamPool:
         self._sessions.add(session)
         return session
 
-    # LLM: 初始化失败/取消可能没进入worker的finally，回调必须关连接；原异常进入Runtime，不提前释放存活生产者。
+    # LLM: 初始化失败/取消可能没进入worker的finally，回调必须关连接，不提前释放存活生产者。
     # 函数用途: 在两个worker都结束后释放订阅名额。
     def _finished(self, session, future):
         with self._lock:
             error = None if future.cancelled() else future.exception()
             if future.cancelled() or error is not None:
                 session.close()
-            if error is not None and self._group is not None:
-                self._group.retain_fault(error)
             session.remaining -= 1
             if session.remaining == 0:
                 self._sessions.discard(session)
 
-    # LLM: 先关准入和socket再关pool，不join可能阻塞的业务迭代器；原Runtime继续观察线程寿命。
+    # LLM: 先关准入和socket再关pool，不join可能阻塞的业务迭代器。
     # 函数用途: 停止本服务流运输。
     def close(self):
         with self._lock:
@@ -300,8 +287,8 @@ class HostTransport:
 
     # LLM: start由原Gateway认证及设施检查通过后调用，不能从请求体启动。
     # 函数用途: 登记专用线程池的原服务寿命。
-    def start(self, runtime=None):
-        self.streams.start(runtime)
+    def start(self):
+        self.streams.start()
 
     # LLM: 必须在原监听停止时撤销issuer和分页引用；不改变底层任务。
     # 函数用途: 关闭宿主接口准入和所有订阅。

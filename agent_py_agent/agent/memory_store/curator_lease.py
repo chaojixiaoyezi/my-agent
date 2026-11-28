@@ -13,42 +13,33 @@ from datetime import timedelta
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import locked_json_path
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_transaction,
-)
 from . import curator_state
 
 
 # LLM: 调用方只提供已持有租约的 ID；锁内再核对，不因进程相同或 run 相似接受错误身份。
 # 函数用途: 在 state 锁内延长当前 Curator 租约的期限并留下心跳时间，不改计数和游标。
-# LLM: 每次先原T/P3/P5短核再state锁；仅本lease精确ID，失效原typed不得写或清租约，Count0不增加I/O。
 # 函数用途: 在原执行仍有效时续租或收尾同一租约，撤权后保留原责任。
 def renew_curator_lease(store, lease_id: str, seconds: int) -> None:
-    with gateway_short_transaction("renew_curator_lease"):
-        with locked_json_path(store.path):
-            state = store._load_unlocked()
-            curator_state._require_lease(state, lease_id)
-            now = curator_state.datetime.now(curator_state.timezone.utc)
-            expires = max(curator_state.datetime.fromisoformat(str(state.active_lease["expires_at"])),
-                          now + timedelta(seconds=max(30, seconds)))
-            lease = {**state.active_lease, "heartbeat_at": now.isoformat(),
-                     "phase": state.active_lease.get("phase") or "executing", "expires_at": expires.isoformat()}
-            store._write_unlocked(replace(state, active_lease=lease))
+    with locked_json_path(store.path):
+        state = store._load_unlocked()
+        curator_state._require_lease(state, lease_id)
+        now = curator_state.datetime.now(curator_state.timezone.utc)
+        expires = max(curator_state.datetime.fromisoformat(str(state.active_lease["expires_at"])),
+                      now + timedelta(seconds=max(30, seconds)))
+        lease = {**state.active_lease, "heartbeat_at": now.isoformat(),
+                 "phase": state.active_lease.get("phase") or "executing", "expires_at": expires.isoformat()}
+        store._write_unlocked(replace(state, active_lease=lease))
 
 
 # LLM: 捕获进程级中断说明主体已退出；保留原崩溃恢复短期租约，但不能仍宣称正在执行。
 # 函数用途: 取消执行保护，保留原期限和事务恢复身份供既有恢复入口使用。
-# LLM: 每次先原T/P3/P5短核再state锁；仅本lease精确ID，失效原typed不得写或清租约，Count0不增加I/O。
 # 函数用途: 在原执行仍有效时续租或收尾同一租约，撤权后保留原责任。
 def retire_curator_lease(store, lease_id: str) -> None:
-    with gateway_short_transaction("retire_curator_lease"):
-        with locked_json_path(store.path):
-            state = store._load_unlocked()
-            if str(state.active_lease.get("lease_id") or "") != lease_id:
-                return
-            store._write_unlocked(replace(state, active_lease={**state.active_lease, "phase": "interrupted"}))
+    with locked_json_path(store.path):
+        state = store._load_unlocked()
+        if str(state.active_lease.get("lease_id") or "") != lease_id:
+            return
+        store._write_unlocked(replace(state, active_lease={**state.active_lease, "phase": "interrupted"}))
 
 
 # LLM: 原端口/运输和物理退出未结必须原样越过退役；心跳停止事实仍读原异常字典，不能用普通异常清理洗掉责任。
@@ -57,7 +48,7 @@ def retire_curator_lease(store, lease_id: str) -> None:
 def curator_lease_interruption_guard(store, lease_id: str):
     try:
         yield
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
+    except BoundedCallExitUnconfirmedError:
         raise
     except BaseException as exc:
         if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
@@ -71,15 +62,13 @@ def curator_lease_interruption_guard(store, lease_id: str):
 
 # LLM: 释放不重放 success commit，否则会重复累计消息/候选；已经失去 ID 时不动新租约。
 # 函数用途: 晋升尾段结束后只清空本运行的租约，保留已提交游标、计数与新触发代次。
-# LLM: 每次先原T/P3/P5短核再state锁；仅本lease精确ID，失效原typed不得写或清租约，Count0不增加I/O。
 # 函数用途: 在原执行仍有效时续租或收尾同一租约，撤权后保留原责任。
 def release_curator_lease(store, lease_id: str) -> None:
-    with gateway_short_transaction("release_curator_lease"):
-        with locked_json_path(store.path):
-            state = store._load_unlocked()
-            if str(state.active_lease.get("lease_id") or "") != lease_id:
-                return
-            store._write_unlocked(replace(state, active_lease={}))
+    with locked_json_path(store.path):
+        state = store._load_unlocked()
+        if str(state.active_lease.get("lease_id") or "") != lease_id:
+            return
+        store._write_unlocked(replace(state, active_lease={}))
 
 
 # LLM: 出生前固定原心跳/Thread/Context/租约/PID；原对象内留一次错误出处，不建表、不序列化或运行Context，复制观察无效。

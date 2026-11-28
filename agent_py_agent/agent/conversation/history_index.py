@@ -44,13 +44,9 @@ def ensure_thread_history_indexed(
         if errors:
             raise OSError("conversation transcript could not be indexed reliably")
         value = json.dumps(watermark, sort_keys=True)
-        if local.coordinator_io:
-            # 整笔 DML/commit 消费当次 _local_write 写门，不把读取连接带到门外写入。
-            local._coordinator_transaction(lambda conn: _write_local_state(conn, key, value))
-        else:
-            with local._connection() as conn:
-                _write_local_state(conn, key, value)
-                conn.commit()
+        with local._connection() as conn:
+            _write_local_state(conn, key, value)
+            conn.commit()
     indexed.add(thread_id)
 
 

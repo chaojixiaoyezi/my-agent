@@ -9,7 +9,6 @@ import os
 import re
 
 from ..attempt.egress_broker import egress_status
-from ..common.global_write_guard import GlobalWriteInWorkerError, require_global_writer
 from ..common.nofollow_fs import open_directory_beneath
 from ..contracts.gates.network_safety import (
     NetworkEgressInvalid,
@@ -289,11 +288,10 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None):
                                             "new_sha256", "network_enabled", "policy_mode")
             })
             return True
-        except (EgressAuditUnavailable, OSError, ValueError, GlobalWriteInWorkerError):
+        except (EgressAuditUnavailable, OSError, ValueError):
             return False
 
     try:
-        require_global_writer("owner_network_permissions")
         after, changed, recovered = cas_update_owner_network_permissions(
             root, owner_id, expected_sha256=expected, enabled=enabled, egress=egress,
             actor_owner_id=actor_owner_id, append_audit=append_audit, verify_owner=verify_owner, deadline_s=deadline_s,
@@ -310,8 +308,6 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None):
             next_action = "权限已生效。请用完全相同的请求补审计，或检查该 owner 的当前权限和审计记录。"
         raise NetworkEgressAdminError(503, exc.code, next_action, effect=exc.effect_outcome, digest=exc.digest,
             retry=exc.effect_outcome == "committed" or exc.code == "OWNER_PERMISSIONS_BUSY") from exc
-    except GlobalWriteInWorkerError as exc:
-        raise NetworkEgressAdminError(503, exc.error_code, "请通过当前 Gateway 协调器提交更新。") from exc
     except OSError as exc:
         raise NetworkEgressAdminError(503, "OWNER_PERMISSIONS_UNAVAILABLE", "请核对 owner 目录与权限文件。") from exc
 

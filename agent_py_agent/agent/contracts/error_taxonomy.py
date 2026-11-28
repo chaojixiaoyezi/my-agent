@@ -622,7 +622,7 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
     "GATEWAY_REVERSE_MIGRATION_UNSUPPORTED": ErrorContract(
         code="GATEWAY_REVERSE_MIGRATION_UNSUPPORTED", category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="已存在多进程代次，不支持直接改为单进程启动；保持原拓扑并核对原完整关闭与支持的迁移路径，不删除角色记录或自动改回数量0。",
+        recovery_hint="旧网关执行责任尚未确认结清，本次启动已拒绝。请管理员核对原进程退出状态和请求最终回执，保留原始证据，确认排空后再隔离旧状态。",
     ),
     "GATEWAY_STANDALONE_MIGRATION_REJECTED": ErrorContract(
         code="GATEWAY_STANDALONE_MIGRATION_REJECTED", category="state", retryable=False,

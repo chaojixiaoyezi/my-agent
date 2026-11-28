@@ -1,4 +1,4 @@
-# LLM: 监护沿原配置/home及Gateway身份读门管理进程；Count0强停支持POSIX/Windows，不扩大代际权限或把监护者存活当业务ready。
+# LLM: 监护沿原配置/home及Gateway身份读门管理进程；强停支持POSIX/Windows，不扩大代际权限或把监护者存活当业务ready。
 # 模块用途: 消费CLI显式装配的同Agent/路径，管理原Gateway健康与重启；不反向依赖CLI或改变责任/安全接班。
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 
+from ..common.nofollow_fs import read_bytes_beneath
 from ..common.runtime_manifest import strip_free_threaded_tracemalloc
+from ..common.strict_json import load_strict_json
 from .daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     RunningPidReport,
@@ -29,10 +31,12 @@ from .daemon_control import (
     write_targeted_gateway_stop_request,
 )
 from .daemon_metadata import _flocked_sidecar, build_process_identity, process_identity_is_live
+from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 from .io import read_json_file_report, write_json_file_atomic
 from .paths import GatewayPaths, gateway_paths
 from .process_control import is_pid_alive, terminate_pid, wait_for_pid_exit
 from .restart_service import restart_completed_path, restart_request_path, restart_state_path
+from .standalone_sources import has_retired_gateway_role
 from .status_rendering import _iso_timestamp, gateway_snapshot_readiness
 
 # 计划重启等待旧实例交接的宽限秒数。
@@ -80,7 +84,7 @@ def _deliver_supervisor_admin_alert(supervisor, fault: dict) -> bool:
 def _supervisor_fault_generation(supervisor, previous: dict) -> str:
     report = read_json_file_report(supervisor._paths.state, context="supervisor.fault.generation")
     state = report.payload or {}
-    value = state.get("c_run_id") or state.get("process_identity")
+    value = state.get("process_identity")
     if not value and state.get("pid"):
         value = {"pid": state["pid"], "started_at": state.get("started_at")}
     return json.dumps(value, sort_keys=True) if value else str(previous.get("fault_generation") or f"supervisor-{os.getpid()}")
@@ -147,8 +151,6 @@ def _observe_supervisor_failure(supervisor, reason: str = "") -> None:
             fields.update(last_failure_reason=reason, last_failure_at=now)
             if not fields.get("first_failure_reason"):
                 fields.update(first_failure_reason=reason, first_failure_at=now)
-        from .supervisor_generation import SpawnedGateway
-
         child = getattr(supervisor, "_gateway_child", None)
         if (type(child) is SpawnedGateway and child is getattr(supervisor, "_gateway_child_origin", None)
                 and type(child.process) is subprocess.Popen and child.parent_pid == os.getpid()):
@@ -171,7 +173,7 @@ def _recent_handover_timestamp(value: object, now: float, grace: float) -> bool:
         return False
 
 
-# LLM: 原四个事实源不变；排空phase须180秒内新鲜记录或原Count0身份实证存活，不以残留阶段永久暂停监护。
+# LLM: 原四个事实源不变；排空phase须180秒内新鲜记录或原进程身份实证存活，不以残留阶段永久暂停监护。
 # 函数用途: 只在仍可信的排空、原子交接或接班启动窗口避让，不授ready/死亡/迁移。
 def _planned_restart_handover_active(supervisor: GatewaySupervisor, now: float | None = None) -> bool:
     now = time.time() if now is None else now
@@ -201,7 +203,7 @@ def _planned_restart_handover_active(supervisor: GatewaySupervisor, now: float |
             and _recent_handover_timestamp(drained_at, now, PLANNED_RESTART_HANDOVER_GRACE_SECONDS))
 
 
-# LLM: 时间优先取原drain/state字段，缺字段才用原state mtime；ISO沿共享解析，过期/未知仅原Count0身份True可继续避让。
+# LLM: 时间优先取原drain/state字段，缺字段才用原state mtime；ISO沿共享解析，过期/未知仅原进程身份True可继续避让。
 # 函数用途: 给磁盘残留排空阶段加时限，不让崩溃时的phase永久阻止自动恢复。
 def _restart_drain_handover_active(supervisor, state: dict, drain: dict, now: float) -> bool:
     stamp = drain.get("updated_at") or drain.get("started_at") or state.get("updated_at")
@@ -219,15 +221,14 @@ def _restart_drain_handover_active(supervisor, state: dict, drain: dict, now: fl
             or _standalone_state_identity_status(supervisor)[0] is True)
 
 
-# LLM: 原Count0无C标记且state.pid与完整出生同绑才观察；坏/缺state非stopped保留None，仅死亡实证或stopped退化为False。
+# LLM: 单进程身份无旧拓扑标记且state.pid与完整出生同绑才观察；坏/缺state非stopped保留None，仅死亡实证或stopped退化为False。
 # 函数用途: PID先移除后仍分清存活、死亡及身份未知，缺字段或布尔数值不能取得信号资格。
 def _standalone_state_identity_status(supervisor: GatewaySupervisor) -> tuple[bool | None, int | None, dict[str, object] | None]:
     report = read_json_file_report(supervisor._paths.state, context="gateway.supervisor.residual_identity.read")
     state = report.payload
     if report.load_error is not None or not isinstance(state, dict):
         return None, None, None
-    count = state.get("worker_count", 0)
-    if type(count) is int and count == 0 and "c_run_id" not in state:
+    if not has_retired_gateway_role(state):
         pid = state.get("pid")
         identity = state.get("process_identity")
         if (type(pid) is int and pid > 0 and isinstance(identity, dict)
@@ -322,7 +323,46 @@ def record_health_load_error(
         f"error={load_error.get('message', '')}"
     )
 
-# LLM: 原PID记录有活进程或读取未知时不是空槽；正N旧代还须完整P6关闭，拒绝冷监护绕过；仍只沿原公开配置启动。
+
+def _configuration_bytes(supervisor):
+    path = Path(supervisor.config_path).expanduser().absolute()
+    content = read_bytes_beneath(path.parent, (path.name,), max_bytes=4 * 1024 * 1024, require_dir_fd=True)
+    if content is None:
+        raise ValueError('supervisor_config_unconfirmed')
+    return content
+
+
+# 沿真实子进程的 HOME 和配置入口复核规范 Gateway 根，首末读取不同即拒绝启动。
+# 函数用途: 防止缓存Agent配置与公开子CLI将读取的真实配置分叉。
+def _require_start_configuration(supervisor):
+    from ..settings import load_config
+    from ..settings.services.runtime_config_env import apply_runtime_config_environment
+    from ..user_space.home_layout import home_paths
+    from ..user_space.home_root import configured_home_root
+    from ..user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from ..user_space.runtime_paths import runtime_paths_for_agent
+
+    raw = _configuration_bytes(supervisor)
+    path = Path(supervisor.config_path).expanduser().resolve()
+    home = Path(supervisor._agent.home_paths.root).resolve()
+    environment = {**os.environ, 'MY_AGENT_HOME': str(home), 'MY_AGENT_CONFIG': str(path)}
+    config = apply_runtime_config_environment(load_config(path), env=environment)
+    base = home_paths(configured_home_root(config, env=environment))
+    if base.root.resolve() != home:
+        raise ValueError('supervisor_current_configuration_home_changed')
+    # 复用 CLI 的纯路径解析，不修改监护者或其他子进程的环境。
+    owner = resolve_owner_home(base.root, owner_identity_from_config(config))
+    scoped = home_paths_with_owner(base, owner)
+    gateway = runtime_paths_for_agent(config, owner.home_dir, scoped)['gateway_workspace']
+    if gateway.resolve() != supervisor._paths.root.resolve() or _configuration_bytes(supervisor) != raw:
+        raise ValueError('supervisor_current_configuration_source_changed')
+
+
+# LLM: 原PID记录有活进程或读取未知时不是空槽；仍只沿原公开配置启动。
 # 函数用途: 确认可启动后创建原Gateway子进程，并有界等其真实角色就绪。
 def start_gateway(supervisor) -> int | None:
     supervisor._resolve_agent_and_paths()
@@ -334,12 +374,10 @@ def start_gateway(supervisor) -> int | None:
         supervisor._log_error("Gateway已有进程或身份无法确认；请先用原Gateway状态/停止入口核验，不重复启动。")
         return None
     try:
-        from .supervisor_generation import require_startable_generation
-
-        require_startable_generation(supervisor)
+        _require_start_configuration(supervisor)
     except (OSError, ValueError) as error:
-        _observe_supervisor_failure(supervisor, "gateway_generation_not_closed")
-        supervisor._log_error(f"Gateway旧代关闭未确认：{type(error).__name__}")
+        _observe_supervisor_failure(supervisor, "gateway_start_identity_unconfirmed")
+        supervisor._log_error(f"Gateway启动配置或目录未确认：{type(error).__name__}；请核对所选配置及 HOME。")
         return None
     cmd = [sys.executable, "-m", "agent_py_agent", "--config", supervisor.config_path, "gateway", "run"]
     creationflags, start_new_session = _gateway_process_flags()
@@ -349,8 +387,6 @@ def start_gateway(supervisor) -> int | None:
         supervisor._log_error(f"Gateway子进程启动失败：{type(exc).__name__}")
         _observe_supervisor_failure(supervisor, "gateway_spawn_failed")
         return None
-    from .supervisor_generation import retain_spawned_gateway
-
     retain_spawned_gateway(supervisor, process)
     return _wait_for_gateway_start(supervisor, process)
 
@@ -397,8 +433,6 @@ def _wait_for_gateway_start(supervisor, process) -> int | None:
         if supervisor._is_gateway_healthy(quiet_unconfirmed=True):
             report = get_running_pid_report(supervisor._paths.pid, cleanup_stale=False)
             if report.pid == process.pid:
-                from .supervisor_generation import complete_gateway_start
-
                 return complete_gateway_start(supervisor, process, report.pid)
         time.sleep(min(0.5, 0.05 * (2 ** min(attempt, 4))))
         attempt += 1
@@ -408,12 +442,22 @@ def _wait_for_gateway_start(supervisor, process) -> int | None:
     return None
 
 
-# LLM: 原角色/出生门保持；PID先移除时仅Count0原state补充三值等待，末核后才TERM/KILL，未知拒止，不授P6关闭。
+# LLM: 原角色/出生门保持；PID先移除时由原状态补充三值等待，末核后才TERM/KILL，未知拒止。
 # 函数用途: 关停准确旧Gateway，包括先清PID但尚未退出的单进程，保留TERM成功短路与原强停门。
 def stop_gateway(supervisor, timeout: float = 20.0, *, expected_identity: dict | None = None) -> bool:
     supervisor._resolve_agent_and_paths()
     report = get_running_pid_report(supervisor._paths.pid, cleanup_stale=False)
     if report.load_error is not None:
+        return False
+    try:
+        raw = read_bytes_beneath(supervisor._paths.root, (supervisor._paths.state.name,), max_bytes=GATEWAY_STATE_MAX_BYTES)
+        if raw is not None:
+            state = load_strict_json(raw)
+            if not isinstance(state, dict) or has_retired_gateway_role(state):
+                supervisor._log_error("Gateway 状态不属于单进程实例；请核实原进程，保留现场。")
+                return False
+    except (OSError, ValueError, TypeError) as error:
+        supervisor._log_error(f"Gateway 状态文件不可确认：{type(error).__name__}；请核实原目录与文件权限。")
         return False
     if report.pid is None:
         if expected_identity is not None:
@@ -456,23 +500,17 @@ def stop_gateway(supervisor, timeout: float = 20.0, *, expected_identity: dict |
     return _force_stop_gateway(supervisor, report.pid, identity)
 
 
-# LLM: 当前process_control/io无强停原语；POSIX用SIGKILL，缺失时用Windows TerminateProcess对应的SIGTERM；调用者仍须核原代及Count0。
+# LLM: 当前process_control/io无强停原语；POSIX用SIGKILL，缺失时用Windows TerminateProcess对应的SIGTERM；调用者仍须核原代。
 # 函数用途: 跨平台强制终止已核验的原Gateway，发送失败不吞作成功。
 def kill_pid(pid: int) -> None:
     os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
-# LLM: TERM失败后重核完整旧身份；Count0使用跨平台强停，正N仍走原完整关闭门，物理退出不等于业务排空。
-# 函数用途: 仅Count0同代目标升级强停，确认退出后再清旧代文件。
+# LLM: TERM失败后重核完整旧身份；使用跨平台强停，物理退出不等于业务排空。
+# 函数用途: 仅同代目标升级强停，确认退出后再清旧代文件。
 def _force_stop_gateway(supervisor, pid: int, identity: dict) -> bool:
     if process_identity_is_live(identity) is not True:
         supervisor._log_error("原Gateway身份变化或不可核验，拒绝向该PID发送KILL。")
-        return False
-    try:
-        count = int(getattr(getattr(supervisor._agent, "config", None), "gateway_worker_process_count", 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if count != 0:
         return False
     supervisor._log_warn(f"原Gateway(pid={pid})在SIGTERM后未退出，已核验同代身份并升级强制终止。")
     try:
@@ -563,11 +601,76 @@ def _capture_unresponsive_gateway_diagnostics(supervisor, pid: int, identity: di
     return None
 
 
-# LLM: 只对本S真实保留的原child使用Popen poll/reap；外部C原OS等待不变，绝不由PID重建进程对象。
+@dataclass(frozen=True)
+class SpawnedGateway:
+    process: object
+    identity: dict
+    parent_pid: int
+
+
+# 保留原 Popen 和出生身份。启动超时后仍由创建它的监护者回收。
+# 函数用途: 保存本监护者创建的直接子进程，避免依赖subprocess全局隐式清理。
+def retain_spawned_gateway(supervisor, process):
+    if type(process) is not subprocess.Popen:
+        return
+    child = SpawnedGateway(process, {}, os.getpid())
+    supervisor._gateway_child = supervisor._gateway_child_origin = child
+    identity = build_process_identity(process.pid)
+    child = SpawnedGateway(process, identity, os.getpid())
+    supervisor._gateway_child = supervisor._gateway_child_origin = child
+
+
+# LLM: ready还须原Popen启动前已捕获birth与Gateway原PID记录一致；未知不补出生或把原Popen.pid直接当ready。
+# 函数用途: 在健康回执返回前再次绑定准确原child。
+def require_ready_child(supervisor, process, identity):
+    if type(process) is not subprocess.Popen:
+        return
+    child = getattr(supervisor, '_gateway_child', None)
+    if (child is not getattr(supervisor, '_gateway_child_origin', None) or type(child) is not SpawnedGateway
+            or child.process is not process or child.identity != identity or process.poll() is not None):
+        raise ValueError('supervisor_original_child_unconfirmed')
+
+
+# LLM: 只poll监护者保留的原始子进程；真实poll可reap自身child，但只有冻结birth相符且原身份已死才作target退出事实。
+# 函数用途: 有界等本监护者启动的Gateway，外部进程返回None继续原OS等待，不从PID构造或回收别代进程。
+def wait_spawned_gateway_exit(supervisor, pid, identity, timeout):
+    child = getattr(supervisor, '_gateway_child', None)
+    if child is None:
+        return None
+    if (child is not getattr(supervisor, '_gateway_child_origin', None) or type(child) is not SpawnedGateway
+            or type(child.process) is not subprocess.Popen or child.parent_pid != os.getpid()
+            or child.process.pid != pid or child.identity != identity):
+        return None
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        code = child.process.poll()
+        if type(code) is int and process_identity_is_live(identity) is False:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+# LLM: 只从原PID记录绑定立即捕获的child；读取或出生未知返回未就绪，仍保原对象，不造ready回执。
+# 函数用途: 在原等待预算中完成准确Gateway启动确认，避免等待循环内嵌身份处理。
+def complete_gateway_start(supervisor, process, pid):
+    record = read_pid_record_report(supervisor._paths.pid)
+    value = record.payload or {}
+    identity = {key: value.get(key) for key in ('host_id', 'pid', 'start_time')}
+    try:
+        if record.load_error:
+            raise ValueError('supervisor_original_child_unconfirmed')
+        require_ready_child(supervisor, process, identity)
+    except ValueError:
+        supervisor._log_error("Gateway原child出生未确认，保留句柄及记录。")
+        return None
+    supervisor._log_info(f"Gateway已就绪：pid={pid}")
+    return pid
+
+
+# LLM: 只对本监护者真实保留的子进程使用Popen poll/reap；外部进程原OS等待不变，绝不由PID重建进程对象。
 # 函数用途: 让准确原Gateway退出等待不被已退出但未回收的child僵尸卡住。
 def _wait_gateway_exit(supervisor, pid, identity, timeout):
-    from .supervisor_generation import wait_spawned_gateway_exit
-
     result = wait_spawned_gateway_exit(supervisor, pid, identity, timeout)
     return wait_for_pid_exit(pid, timeout) if result is None else result
 
@@ -585,7 +688,7 @@ def _write_supervisor_stop_request(supervisor, pid: int, expected_identity: dict
     )
 
 
-# LLM: 计划交接先暂停干预，快预算耗尽改有界慢探针；原C/P4/config和P6双读关闭门不变，未知不启动。
+# LLM: 计划交接先暂停干预，快预算耗尽改有界慢探针，进程退出无法核实时不启动。
 # 函数用途: 避开原安全重启交接，在原精确停止和整代关闭之后执行受节流的恢复。
 # LLM: 在原恢复链外围记录触顶/慢探针失败；通知异常不改变返回结果与原维护锁避让。
 # 函数用途: 执行原精确恢复，并记录首次预算耗尽、慢探针失败或成功恢复。
@@ -601,7 +704,7 @@ def restart_gateway(supervisor) -> bool:
     return result
 
 
-# LLM: 原精确代次停止、整代关闭及接班检查保持，不依赖告警送达结果。
+# LLM: 先停止并确认原进程退出，再启动接班者，不依赖告警送达结果。
 # 函数用途: 执行一次受预算约束的原 Gateway 恢复尝试。
 def _restart_gateway_attempt(supervisor) -> bool:
     supervisor._resolve_agent_and_paths()
@@ -613,47 +716,17 @@ def _restart_gateway_attempt(supervisor) -> bool:
         return False
     if not _restart_budget_allows(supervisor, now):
         return False
-    from .supervisor_generation import (
-        capture_generation,
-        require_closed_observation,
-        require_successor,
-    )
-
-    supervisor._resolve_agent_and_paths()
-    try:
-        observed = capture_generation(supervisor)
-    except (OSError, ValueError) as error:
-        supervisor._log_error(f"旧代恢复身份未确认：{type(error).__name__}")
-        return False
     supervisor._restart_count += 1
     _observe_supervisor_failure(supervisor, "gateway_restart_attempt")
     supervisor._last_restart_at = time.time()
     supervisor._log_warn(
         f"Gateway unhealthy. Restarting (attempt {supervisor._restart_count}/{supervisor.max_restart_attempts})..."
     )
-    expected = None
-    if observed is not None:
-        from .multiprocess_records import deserialize_record
-
-        original = deserialize_record(observed.registry)['process_identity']
-        expected = {key: original[key] for key in ('host_id', 'pid', 'start_time')}
-    if not supervisor._stop_gateway(timeout=10.0, **({'expected_identity': expected} if expected is not None else {})):
+    if not supervisor._stop_gateway(timeout=10.0):
         supervisor._log_error("原Gateway未确认停止，拒绝启动第二个进程。")
-        return False
-    try:
-        if observed is not None:
-            require_closed_observation(supervisor, observed)
-    except (OSError, ValueError) as error:
-        supervisor._log_error(f"旧代完整关闭未确认，拒绝新启动：{type(error).__name__}")
         return False
     gateway_pid = supervisor._start_gateway()
     if gateway_pid:
-        try:
-            if observed is not None:
-                require_successor(supervisor, observed, gateway_pid)
-        except (OSError, ValueError) as error:
-            supervisor._log_error(f"新代身份未确认：{type(error).__name__}")
-            return False
         supervisor._gateway_pid = gateway_pid
         return True
     supervisor._log_error("Failed to restart gateway")
@@ -920,7 +993,7 @@ class GatewaySupervisor:
         self._last_health_load_errors: list[dict] = []
 
     # LLM: 实际Agent只由CLI组合根一次构造并显式传入；这里只投影同对象规范路径，不解析YAML/环境或构造替代Agent。
-    # 函数用途: 延迟取得已绑定Agent的GatewayPaths，保留原Count0/正N健康与关闭读门。
+    # 函数用途: 延迟取得已绑定Agent的GatewayPaths，保留原进程健康与关闭读门。
     def _resolve_agent_and_paths(self):
         if self._paths is None:
             self._paths = gateway_paths(self._agent)
@@ -979,7 +1052,7 @@ class GatewaySupervisor:
         self._resolve_agent_and_paths()
         return read_gateway_heartbeat_report(self._paths.heartbeat)
 
-    # LLM: 健康仍核原C和正N全W；启动期仅静音预期unconfirmed，坏记录读错误保留原告警；不清PID。
+    # LLM: 健康核原进程的出生与就绪；启动期仅静音预期unconfirmed，坏记录读错误保留原告警；不清PID。
     # 函数用途: 只读组合原身份和ready事实，拒绝新鲜但属于监护者或旧代的心跳。
     def _is_gateway_healthy(self, *, quiet_unconfirmed: bool = False) -> bool:
         self._resolve_agent_and_paths()
@@ -1007,7 +1080,7 @@ class GatewaySupervisor:
             self._record_health_load_error(state_report.load_error)
             return False
         state, heartbeat = state_report.payload or {}, heartbeat_report.payload or {}
-        if state.get("pid") != pid or state.get("process_identity") != identity:
+        if has_retired_gateway_role(state) or state.get("pid") != pid or state.get("process_identity") != identity:
             return self._health_unconfirmed("gateway_state_identity_unconfirmed", quiet=quiet_unconfirmed)
         started = state.get("started_at")
         if (type(started) not in (int, float) or started <= 0 or started > time.time()
@@ -1023,12 +1096,6 @@ class GatewaySupervisor:
         if not (gateway_snapshot_readiness(record, state, heartbeat, pid_observation=observation).ready
                 and gateway_snapshot_readiness(record, {}, heartbeat, pid_observation=observation).ready):
             return self._health_unconfirmed("gateway_not_ready", quiet=quiet_unconfirmed)
-        try:
-            from .supervisor_generation import require_healthy_workers
-
-            require_healthy_workers(self, state, time.time())
-        except (OSError, ValueError):
-            return self._health_unconfirmed("gateway_worker_generation_unconfirmed", quiet=quiet_unconfirmed)
         return True
 
     # LLM: 静音仍留本轮结构化原因但不刷日志；默认保运行期WARN，不写状态/清PID或授启动权。

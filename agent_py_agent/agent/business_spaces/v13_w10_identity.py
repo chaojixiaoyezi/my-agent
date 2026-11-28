@@ -480,13 +480,11 @@ def set_user_roles(call):
 # LLM: 不复制账号状态机；调用原生启停、revision与资源收口门，DELETE只映射disabled。
 # 函数用途: 管理员启用或停用一个普通账号。
 def set_user_status(call):
-    from ..common.global_write_guard import require_global_writer
     from ..conversation.business_access import BusinessError
     from ..gateway_parts.business_api_v13 import v13_require_admin
     from ..user_space.local_user_lifecycle import LocalUserLifecycle
     from ..user_space.owner_resolver import OwnerIdentity
     v13_require_admin(call)
-    require_global_writer('local_users')
     if len(call.params.get('reason', '')) > 256:
         raise HostAPIError('INVALID_SCHEMA', 400)
 
@@ -495,7 +493,6 @@ def set_user_status(call):
     def revalidate():
         call.context.check(call.action, {'owner_id': call.owner_id})
         v13_require_admin(call)
-        require_global_writer('local_users')
 
     lifecycle = LocalUserLifecycle(LocalUserStore(root(call)), revalidate=revalidate)
     method = lifecycle.disable if call.params['status'] == 'disabled' else lifecycle.enable

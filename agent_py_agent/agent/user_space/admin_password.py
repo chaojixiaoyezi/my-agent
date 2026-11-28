@@ -90,8 +90,6 @@ def set_admin_password(
     expected_revision: str | None = None, now: float | None = None,
 ) -> dict[str, object]:
     """缺失时初始化；已有记录须验证旧口令。同一路径锁覆盖复核、派生和私有原子写。"""
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('admin_credential')
 
     secret = validate_admin_password(password)
     with locked_json_path(admin_password_path(home_root)):
@@ -116,8 +114,6 @@ def clear_admin_password(
     expected_revision: str | None = None, now: float | None = None,
 ) -> bool:
     """在原路径锁内核对旧口令及可选版本，只删除口令，不删除IM绑定或节流账。"""
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('admin_credential')
 
     with locked_json_path(admin_password_path(home_root)):
         existed = _authorize_password_change(home_root, old_password, expected_revision, now)

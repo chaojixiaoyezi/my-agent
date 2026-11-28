@@ -66,7 +66,6 @@ def _terminal(paths, request_id, before):
 
 def _retire_ref(paths, path, before):
     from .input_delivery_service import read_gateway_input_receipt
-    from .input_transport import transport_gateway_request_id
 
     parts = path.relative_to(paths.root).parts
     raw = read_bytes_beneath(paths.root, parts, max_bytes=1048576, require_dir_fd=True)
@@ -89,10 +88,9 @@ def _retire_ref(paths, path, before):
                 or receipt.target_turn_id != turn_id or receipt.client_message_id != ref.get('client_message_id')
                 or receipt.updated_at >= before):
             return 0
-        target = transport_gateway_request_id(receipt.transport) if receipt.transport else turn_id
-        if target != request_id and not stack.enter_context(try_gateway_turn_transition(paths, target)):
+        if turn_id != request_id and not stack.enter_context(try_gateway_turn_transition(paths, turn_id)):
             return 0
-        if not _terminal(paths, target, before):
+        if not _terminal(paths, turn_id, before):
             return 0
         descriptor = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         stack.callback(os.close, descriptor)
@@ -108,7 +106,7 @@ def _retire_ref(paths, path, before):
             # 年轻锁或读者在退出窗口借走原锁时，保留定位前像，下一片仍有明确终态来源可重试。
             write_bytes_atomic_beneath(paths.root, parts, raw)
             return 0
-        retire_gateway_turn_transition(paths, target)
+        retire_gateway_turn_transition(paths, turn_id)
         return len(raw)
 
 
@@ -179,7 +177,7 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
 
 
 def maintain_input_turn_refs_lane(request):
-    """普通及Count>0维护共用同一分片消费者，每个候选沿原同步写门提交。"""
+    """维护车道按分片退役已结引用，每个候选沿原同步写门提交。"""
     from ..user_space.owner_maintenance import _real_owner_directory
     from ..user_space.runtime_paths import runtime_paths_for_agent
     from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS

@@ -45,10 +45,9 @@ from ..tooling.process_session_store import process_session_store_root
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from .command_stream_protocol import command_approval_path
 from .control_operation_service import GatewayControlOperationReceipt
-from .multiprocess_drain_sources import _generation_source_entry_kind
 from .owner_resources import resolve_owner_resource_configuration
-from .standalone_migration_errors import StandaloneMigrationRejected
 from .standalone_runtime_inventory import (
+    StopInventoryBlocked,
     _same_database,
     _sqlite_facilities,
     responsibility_digest,
@@ -102,9 +101,9 @@ def _directory(root, parts):
 
 
 # LLM: 固定原因与原ref用于行动，不回显载荷、命令、密钥或prompt。
-# 函数用途: 让原Count0恢复器先收口准确未结责任。
+# 函数用途: 让原恢复器先收口准确未结责任。
 def _reject(reason, ref):
-    raise StandaloneMigrationRejected(reason, "保持数量0，通过原任务或进程会话入口恢复/停止该来源，再正常停止。", ref)
+    raise StopInventoryBlocked(reason, "通过原任务或进程会话入口恢复/停止该来源，再正常停止。", ref)
 
 
 # LLM: 所有owner来自原目录/OwnerIdentity resolver；只排除确切受管runtime设施，不忽略任意隐藏目录。
@@ -438,6 +437,42 @@ def _legacy_completed_control(row, name):
             and ("error" not in row or isinstance(row["error"], dict)))
 
 
+def _request_facility_kind(paths, parts, name):
+    """只认可 processing 与 control_operations 的原作者可生成的正式文件、锁、分片和暂存名。"""
+    from .control_operation_service import gateway_control_operation_path
+    from .paths import claimed_request_chunk_path
+
+    processing = parts == ("requests", "processing")
+
+    def canonical(leaf):
+        if not leaf.endswith(".json") or not leaf[:-5] or "/" in leaf or "\\" in leaf:
+            return False
+        if processing:
+            return (paths.processing / leaf).name == leaf
+        try:
+            return gateway_control_operation_path(paths, leaf[:-5]).name == leaf
+        except ValueError:
+            return False
+
+    def chunk(leaf):
+        suffix = ".chunks.jsonl"
+        if not processing or not leaf.endswith(suffix) or not leaf[:-len(suffix)] or "/" in leaf or "\\" in leaf:
+            return False
+        request_id = leaf[:-len(suffix)]
+        return claimed_request_chunk_path(paths.processing / (request_id + ".json"), request_id).name == leaf
+
+    if canonical(name):
+        return "source"
+    if processing and name in {".commands", ".approvals"}:
+        return "directory"
+    if chunk(name) or (name.endswith(".lock") and (canonical(name[:-5]) or chunk(name[:-5]))):
+        return "file"
+    staging = re.fullmatch(r"\.(.+\.json)\.[0-9a-f]{32}\.tmp", name)
+    if staging and canonical(staging[1]):
+        return "file"
+    raise ValueError("gateway_stop_source_name_invalid")
+
+
 # LLM: 原processing/control来源按原codec/locator解释；兼容只作只读分类，不移动到archive或授重放权。
 # 函数用途: 保留完整责任摘要并返回版本/可清理锁报告，未知或在途形态仍阻塞；cleanup仅供正常stop。
 def _gateway_sources(paths, namespaces, files, *, cleanup=False, owners=()):
@@ -447,7 +482,7 @@ def _gateway_sources(paths, namespaces, files, *, cleanup=False, owners=()):
     for parts in (("requests", "processing"), ("control_operations",)):
         namespaces["gateway/" + "/".join(parts)] = _directory(paths.root, parts)
         for name in namespaces["gateway/" + "/".join(parts)][1]:
-            kind = _generation_source_entry_kind(paths.root, parts, name)
+            kind = _request_facility_kind(paths, parts, name)
             if kind == "directory":
                 facility = (_approval_decisions if name == ".approvals" else _host_command_approvals)
                 facility(paths.root, (*parts, name), namespaces, files, cleanup=cleanup, report=report, owners=owners)
@@ -478,7 +513,7 @@ def _gateway_sources(paths, namespaces, files, *, cleanup=False, owners=()):
                 report["legacy_completed"].append({"ref": ref, "classification": "legacy_completed",
                     "schema_version": row.get("schema_version") or "unversioned"})
                 continue
-            if receipt.dispatch is not None or receipt.operation_id + ".json" != name or receipt.state != "completed":
+            if receipt.operation_id + ".json" != name or receipt.state != "completed":
                 _reject("control_operation_unsettled", ref)
     return report
 
@@ -658,7 +693,7 @@ def _conversation_sources(home, owner, root, runtime, namespaces, files):
             _conversation_record(kind, row, name, owner, runtime, (links, threads))
 
 
-# LLM: 仅真实持锁Count0正常stop writer调用，先建立原SQLite读取设施；不把这一准备采样当责任证据，迁移后继不调用。
+# LLM: 仅真实持锁正常stop writer调用，先建立原SQLite读取设施；不把这一准备采样当责任证据，迁移后继不调用。
 # 函数用途: 让原ro/existing连接可在最终双读前准备自己的WAL/SHM，错误仍由停止来源记录为blocker。
 def prepare_standalone_read_facilities(home):
     for owner in _owners(home, {}):
@@ -666,7 +701,7 @@ def prepare_standalone_read_facilities(home):
 
 
 # LLM: 首末采样比较整个返回值；只在原正常stop持锁上下文先清老孤儿，随后重采，迁移/预检不删除。
-# 函数用途: 汇总Count0原来源及版本说明；不写DB/redo/日志，不建立新业务账或移动历史文件。
+# 函数用途: 汇总单进程原来源及版本说明；不写DB/redo/日志，不建立新业务账或移动历史文件。
 def standalone_inventory(home: Path, config, paths, *, check_launcher=True):
     namespaces, files, databases = {}, {}, {}
     owners = _owners(home, namespaces)

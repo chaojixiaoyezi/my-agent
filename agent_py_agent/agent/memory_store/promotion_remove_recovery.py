@@ -137,7 +137,6 @@ def recover_committed_update(service, candidate, reviewer):
     from .jsonl import _strict_memory_events
     from .promotion import (
         MemoryPromotionResult,
-        _coordinator_policy_birth,
         _learning_exclusion_block,
         _learning_exclusion_scope,
         _publish_project_binding,
@@ -155,9 +154,8 @@ def recover_committed_update(service, candidate, reviewer):
     except ValueError:
         return None
     enforcer = service.long_term.quota_enforcer or service.persona.quota_enforcer
-    options = {"birth_commit": _coordinator_policy_birth} if service.coordinator_io else {}
     with enforcer.admission() as admission, _learning_exclusion_scope(service), service.candidates.locked_snapshot(candidate):
-        with locked_json_path(service.long_term.path, **options):
+        with locked_json_path(service.long_term.path):
             events = _strict_memory_events(service.long_term.path, require_source=True)
             latest = next((row for row in reversed(events) if row.entry_id == candidate.target_entry_id and row.action != "touch"), None)
             if not _same_committed_update(latest, candidate):

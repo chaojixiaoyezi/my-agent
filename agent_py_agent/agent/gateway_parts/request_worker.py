@@ -4,7 +4,6 @@
 # 原runner Thread只凭native异常/Context原锚点观察同claim未知，无Call id；失活后只保留既存诊断，不新增终态或释放。
 #   owner 解析另认已用管理员密码绑定的 IM 私聊，判据只有结构化渠道身份与绑定表的精确匹配。
 #   SQLite复用仅在已解析owner的请求范围内启用，结束时回收，不改变独立事务和终态提交。
-#   正count派发只消费原宿主owner和原P3准入/claim来源，后台pending仅重排同claim且保P3；Count0原公平链保持。
 #   Call/心跳停止未知只在活原claim记录既有unknown；退出后保留原P3，不从marker/晚到异常签发新来源或终态。
 #   普通owner解析原子取得租用；仅业务前瞬时容量不足沿同T/P5及claim CAS回队，业务后异常不重放。
 # 模块用途: 接收 Gateway 请求、写入队列并驱动后台 worker 可靠处理。
@@ -99,6 +98,7 @@ from .request_ready_index import (
     select_ready_requests,
 )
 from .response_renderer import read_gateway_terminal_response_file
+from .standalone_sources import ReverseMigrationUnsupported, require_standalone_request
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
@@ -217,33 +217,21 @@ def _observe_stale_owner_epoch(binding, path, request_id, attempt_id, error):
 def _archive_epoch_fenced(paths, path, folder, request_id, response, store, binding, attempt_id, lease_epoch):
     """复用原终态锁内writer及锁外投影；不嵌套原来的非重入 T 锁。"""
     from ..user_space.owner_epoch import require_current
-    from .multiprocess_processing_recovery import (
-        current_processing_recovery,
-        processing_metadata_scope,
-    )
     from .queue_service import GatewayArchiveDisposition, GatewayArchiveResult
     from .recovery import (
         _complete_gateway_terminal_projection,
-        _terminal_projection_marker_path,
         _terminalize_gateway_request_locked,
     )
 
     expected = dict(expected_execution_attempt_id=attempt_id, expected_lease_epoch=lease_epoch,
         expected_lease_heartbeat_at=None, expected_request_status="", expected_turn_phase="",
         expected_cancel_requested=None)
-    with processing_metadata_scope(paths, request_id):
+    with gateway_turn_transition(paths, request_id):
         # 原scope在这里已经持T；开关在末提交点再读，不能缓存首次finish预检的值。
         if getattr(binding[2], "owner_epoch_fence_enabled", False):
             require_current(binding[0], binding[1])
         archived, settled = _terminalize_gateway_request_locked(paths, path, folder, request_id, store, response, expected)
-        source = current_processing_recovery()
-        if source is not None:
-            source.defer_terminal_projection(request_id, store, settled)
-            marker = _terminal_projection_marker_path(paths, request_id)
-            previous = read_json_file_report(marker).payload
-            write_json_file_atomic(marker, {**previous, "settlement_pending": True})
-    if source is None:
-        _complete_gateway_terminal_projection(paths, request_id, store, settled)
+    _complete_gateway_terminal_projection(paths, request_id, store, settled)
     return GatewayArchiveResult(GatewayArchiveDisposition.COMMITTED, terminal_path=archived)
 
 
@@ -703,22 +691,21 @@ def dispatch_pending_requests(
     submit: Callable[[GatewayClaim, str, str], None],
     scan_gate: GatewayInboxScanGate | None = None,
     hold_reason: str = "",
-    admission_gate: object = None,
 ) -> int:
     """两层限流的派发扫描:按 (recovery, created_at) 顺序认领在限内的请求并交给 submit;
     超限的留在 pending(排队),被限流数入探针。返回本轮认领数。
 
     公平性:单用户小坑满后扫描继续走到后面用户的请求——先到先服务但不许独吞;
     坑释放后下一轮扫描按同一顺序补位,任何用户至多再等一个空位周期,不会饿死。
-    内部多进程模式由 admission_gate 接管准入(持久预留+盖章);默认 None 时进程内两层限流一字不变。"""
+    """
     if hold_reason:
         ensure_gateway_folders(paths)
-        requests, _, _ = _ready_dispatch_page(paths, scan_gate, admission_gate=admission_gate)
+        requests, _, _ = _ready_dispatch_page(paths, scan_gate)
         for request in requests:
             if request.busy:
                 continue
             with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-                _record_admission_wait(request, reason=hold_reason, paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+                _record_admission_wait(request, reason=hold_reason)
         return 0
     if scan_gate is not None and not scan_gate.should_scan(paths.inbox):
         # S4-5e：空闲拍不再每 0.2 s 补建 6 个目录（9 次系统调用）。待派发目录缺失时 should_scan 取不到样本必扫，同拍补建；
@@ -734,9 +721,9 @@ def dispatch_pending_requests(
     claimed = 0
     blocked = 0
     requests, deferred_present, durable_pins = _ready_dispatch_page(
-        paths, scan_gate, include_pins=admission_gate is None, admission_gate=admission_gate,
+        paths, scan_gate, include_pins=True,
     )
-    pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins) if admission_gate is None else {}
+    pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins)
     fairness = scan_gate._fairness if scan_gate is not None else GatewayLaneFairness()
     now = time.time()
     promoted = _promoted_recovery_names(requests, pins, now)
@@ -755,10 +742,13 @@ def dispatch_pending_requests(
             continue
         try:
             with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-                outcome = _dispatch_pending_request(paths, request, (limits, submit, admission_gate))
+                outcome = _dispatch_pending_request(paths, request, (limits, submit))
+        except ReverseMigrationUnsupported as error:
+            _report_unsupported_request(request.path, error)
+            outcome = "unsupported"
         except GatewayLockDeadlineExpired:
             outcome = "busy"  # 本候选首锁在截止内未取得且未开工：只延后本条，继续扫描其余 owner
-        if outcome in {"claimed", "dispatched"}:
+        if outcome == "claimed":
             fairness.served(rank, owner)
         claimed += 1 if outcome == "claimed" else 0
         blocked += 1 if outcome == "blocked" else 0
@@ -776,19 +766,14 @@ def dispatch_pending_requests(
 #   首把锁有争用时按截止延后（返回 busy），不阻塞派发线程。
 # 函数用途: 派发一条待处理请求，返回 claimed/blocked/deferred/busy/expired/raced 之一。
 def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayRequest, lane: tuple) -> str:
-    from .multiprocess_unroutable_closeout import resume_unroutable_closeout
     from .queued_steer_expiry import resume_expired_steer
 
-    admission_gate = lane[2]
-    # 已封存退休答复先偿还补交责任；不能被steer专用校验或恢复退避截走。
-    resumed = resume_unroutable_closeout(paths, request.path, admission_gate=admission_gate)
-    if resumed is None:
-        resumed = resume_expired_steer(paths, request.path, admission_gate=admission_gate)
+    resumed = resume_expired_steer(paths, request.path)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
     if _request_deferred_until_later(request):
         # 恢复退避也是合法排队:同样发结构化等待信号(原因码区分),客户端不按超时误判。
-        _record_admission_wait(request, reason="retry_backoff", paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+        _record_admission_wait(request, reason="retry_backoff")
         return "deferred"
     return _admit_and_submit(paths, request, lane)
 
@@ -913,19 +898,13 @@ def _recovery_promotable(request: _PendingGatewayRequest, pins: dict[str, Conver
 
 
 
-# LLM: 按原持久gate分流；Count0在claim前增加配置的活跃用户容量，C/W仍不借内存slot或submit失败清P3。
-#   Count0准入一经记账即归本函数：claim异常(含BaseException)、未认领与submit失败都在同一finally恰好释放一次；
-#   submit正常返回后责任移交原executor，由其执行收尾释放。
-# 函数用途: 让原派发算法消费对应的唯一准入门；过期插话在占坑前封存，不新增执行身份。
+# 提交成功后转交执行器归还名额，认领或提交失败则由当前调用者释放。
 def _admit_and_submit(
     paths: GatewayPaths,
     request: _PendingGatewayRequest,
-    lane: tuple[AdmissionLimits, Callable[[GatewayClaim, str, str], None], object],
+    lane: tuple[AdmissionLimits, Callable[[GatewayClaim, str, str], None]],
 ) -> str:
-    gate = lane[2] if len(lane) > 2 else None
-    if gate is not None:
-        return _admit_and_submit_durable(paths, request, lane)
-    limits, submit = lane[0], lane[1]
+    limits, submit = lane
     user_key = request_user_key(request.payload)
     conversation_key = request_conversation_key(request.payload)
     from .queued_steer_expiry import (
@@ -941,7 +920,7 @@ def _admit_and_submit(
         overflow_workers = 0
         new_work = _deferrable_new_request(request.payload, execution_identity)
         if new_work:
-            # 只给可延后的新请求计入本进程实占的一次性线程，原停机、续片与 MP 持久准入口保持原责任。
+            # 只给可延后的新请求计入本进程实占的一次性线程，停机和续片沿原责任收口。
             overflow_workers = sum(pool.overflow_active() for pool in (MODEL_CALL_POOL, TOOL_WAIT_POOL))
         blocked_reason = admission.try_acquire_report(
             user_key,
@@ -1023,16 +1002,6 @@ def _memory_gated_request(payload: dict, execution_identity: dict) -> bool:
     return not payload.get("cancel_requested") and _deferrable_new_request(payload, execution_identity)
 
 
-# LLM: S5-9 的 MP 持久准入口：没有进程内 GatewayAdmission，只在持久记账之前对受内存闸约束的请求问一次；
-#   未武装或不受约束时返回空串。恢复期额度在这里消耗，随后持久准入若因别的原因排队，本周期少放一条（偏保守）。
-# 函数用途: 返回新工作此刻的内存闸原因码（空串 = 放行）。
-def _new_work_memory_hold(payload: dict) -> str:
-    gate = memory_gate_for_new_work()
-    if gate is None or not _memory_gated_request(payload, gateway_conversation_execution_identity(payload)):
-        return ""
-    return gate()
-
-
 def _admission_record_identity(payload: dict) -> tuple:
     metadata = payload.get("metadata")
     target = metadata.get("expected_turn_id") if isinstance(metadata, dict) else None
@@ -1064,16 +1033,14 @@ def _steer_targets_turn(payload: dict) -> bool:
 # 只按节流窗口决定是否再写一次,不按累计等待时长停止:停止续期等价于"前台报失败、后台照常执行",
 # 那是隐式语义。权威收口由取消/终态/真实失活负责。
 # 函数用途: 在被准入限流的排队请求上记录一次结构化"合法等待"信号(只做节流,不做累计上限)。
-def _record_admission_wait(request: _PendingGatewayRequest, *, reason: str, error_code: str = "", paths: GatewayPaths | None = None, admission_gate=None) -> None:
+def _record_admission_wait(request: _PendingGatewayRequest, *, reason: str) -> None:
     fields = {
         "admission_wait_at": time.time(),
         "admission_wait_reason": str(reason or ""),
     }
-    if paths is not None:
-        fields["admission_wait_error_code"] = str(error_code or "")
     if isinstance(request.payload, dict) and request.payload and not _current_admission_wait_fields(request.payload, request.path, fields):
         return
-    _write_admission_wait_field(request.path, fields, expected_payload=request.payload, paths=paths, admission_gate=admission_gate)
+    _write_admission_wait_field(request.path, fields, expected_payload=request.payload)
 
 
 
@@ -1112,11 +1079,12 @@ def _admission_wait_since(payload: dict, request_path: Path) -> float:
 
 # LLM: 排队路径统一持原T后再进JSON；C仍在原T内经过controller与lease。processing容量回队已持原T。
 # 函数用途: 锁内复读当前排队记录再写等待，失败仅放弃信号，不产生执行许可。
-def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *, expected_payload: dict | None = None, paths: GatewayPaths | None = None, admission_gate=None) -> bool:
+def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *, expected_payload: dict | None = None) -> bool:
     identity_keys = ("id", "request_id", "kind", "user_id", REQUEST_OWNER_KEY, "owner_id", "metadata", "route", "execution_attempt_id", "lease", "cancel_requested")
     # LLM: 原JSON锁内再次核完整归属和claim未动；只增等候投影，不能借旧扫描覆盖新身份或复活取消。
     # 函数用途: 从当前同一排队记录计算节流后等待事实。
     def apply(current: dict) -> dict:
+        require_standalone_request(current)
         if not current or current.get("cancel_requested") or current.get("execution_attempt_id"):
             raise ValueError("queue request is unreadable or cancelled")
         if expected_payload is not None and any(current.get(key) != expected_payload.get(key) for key in identity_keys):
@@ -1125,31 +1093,14 @@ def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *
         return {**current, **_current_admission_wait_fields(current, request_path, signal)}
 
     try:
-        if paths is None:
-            if request_path.parent.name == "pending" and request_path.parent.parent.name == "requests":
-                local_paths = gateway_paths_from_root(request_path.parent.parent.parent)
-                with gateway_turn_transition(local_paths, request_path.stem):
-                    update_json_file_atomic(request_path, apply, require_existing=True)
-            else:
+        if request_path.parent.name == "pending" and request_path.parent.parent.name == "requests":
+            paths = gateway_paths_from_root(request_path.parent.parent.parent)
+            with gateway_turn_transition(paths, request_path.stem):
                 update_json_file_atomic(request_path, apply, require_existing=True)
-            return True
-        if request_path.parent != paths.inbox:
-            return False
-        with gateway_turn_transition(paths, request_path.stem):
-            # 终态未知沿原投影失败路径退出，不能给旧请求刷新排队信号。
-            if (gateway_terminal_exists(paths, request_path.name)
-                    or any((folder / request_path.name).exists() for folder in (paths.processing, paths.done, paths.failed))):
-                return False
-            from .multiprocess_admission import _runtime_commit_scope
-
-            if admission_gate is None or admission_gate.paths is not paths:
-                return False
-            with _runtime_commit_scope(admission_gate) as rejection:
-                if rejection is not None:
-                    return False
-                update_json_file_atomic(request_path, apply, require_existing=True)
+        else:
+            update_json_file_atomic(request_path, apply, require_existing=True)
         return True
-    except (OSError, ValueError, DataCorruptionError):
+    except (OSError, ValueError, DataCorruptionError, ReverseMigrationUnsupported):
         return False
 
 
@@ -1209,6 +1160,9 @@ def _process_gateway_requests(
             continue
         try:
             claimed = _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload)
+        except ReverseMigrationUnsupported as error:
+            _report_unsupported_request(request.path, error)
+            continue
         except GatewayLockDeadlineExpired:
             deferred_present = True
             continue
@@ -1219,23 +1173,21 @@ def _process_gateway_requests(
     return processed
 
 
-def record_discovered_ready_retry(paths: GatewayPaths, path: Path, payload: dict, *, admission_gate=None) -> None:
+def record_discovered_ready_retry(paths: GatewayPaths, path: Path, payload: dict) -> None:
     """给发现的旧退避请求登记原准入等待事实。"""
     with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
-        _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff",
-                               paths=paths if admission_gate is not None else None, admission_gate=admission_gate)
+        _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff")
 
 
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
-                         include_pins: bool = False, admission_gate=None,
-                         worker: int | None = None) -> tuple[list[_PendingGatewayRequest], bool, tuple[ReadyConversationPin, ...]]:
+                         include_pins: bool = False) -> tuple[list[_PendingGatewayRequest], bool, tuple[ReadyConversationPin, ...]]:
     from sqlite3 import Error as SQLiteError
 
     background = scan_gate is not None and scan_gate.ready_reconcile_in_background
     notify_stale = scan_gate.note_ready_stale if background else None
     incomplete = False
     if not background:
-        discovered = partial(record_discovered_ready_retry, paths, admission_gate=admission_gate) if worker is None else None
+        discovered = partial(record_discovered_ready_retry, paths)
         try:
             incomplete = reconcile_ready_slice(paths.inbox, discovered_future=discovered)
         except (OSError, ValueError, SQLiteError) as exc:
@@ -1244,14 +1196,14 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     try:
         after = scan_gate._ready_cursor if scan_gate else None
         now = time.time()
-        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
+        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins)
         if page.stale_names:
             if background:
                 if notify_stale is not None:
                     notify_stale(page.stale_names)
             else:
                 incomplete = reconcile_ready_slice(paths.inbox, stale_names=page.stale_names) or incomplete
-                page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins, worker=worker)
+                page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins)
     except (OSError, ValueError, SQLiteError) as exc:
         if notify_stale is not None:
             notify_stale(())
@@ -1260,11 +1212,24 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     if scan_gate is not None:
         scan_gate._ready_cursor = page.cursor
         scan_gate._next_due = page.next_due
-    requests = [_PendingGatewayRequest(path, payload) for path, payload in page.candidates
-                if _lock_sidecar_is_safe(path)]
-    if worker is None:
-        requests.sort(key=_pending_request_entry_sort_key)
+    requests = []
+    for path, payload in page.candidates:
+        if not _lock_sidecar_is_safe(path):
+            continue
+        try:
+            require_standalone_request(payload)
+        except ReverseMigrationUnsupported as error:
+            _report_unsupported_request(path, error)
+            continue
+        requests.append(_PendingGatewayRequest(path, payload))
+    requests.sort(key=_pending_request_entry_sort_key)
     return requests, incomplete or page.more, page.pins
+
+
+def _report_unsupported_request(path, error):
+    from .logging import _report_gateway_side_effect_error
+
+    _report_gateway_side_effect_error("request_admission", path.stem, error)
 
 
 def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:
@@ -1470,46 +1435,6 @@ class OwnerScopeUnavailableError(RuntimeError):
     error_code = "OWNER_SCOPE_UNAVAILABLE"
 
 
-# LLM: 把同一次已读权威队列记录传给拒绝门，避免门内重读或另推队列根。
-# 类用途: 保存一次路由拒绝所需的调用上下文。
-@fast_frozen
-@dataclass(frozen=True, slots=True, weakref_slot=True)
-class _WorkerRouteCheck:
-    agent: object
-    paths: GatewayPaths
-    path: Path
-    payload: dict
-
-
-
-# LLM: C/W上下文均由原执行组合根提供，默认单进程为空；拒绝后不得解析新owner或降级main。
-# 函数用途: 在创建owner Agent前核验冻结归属，单进程保持原有解析。
-def _frozen_worker_owner(agent, request_payload: dict):
-    from ..user_space.owner_resolver import OwnerIdentity
-    from .multiprocess_mode import current_worker_partition
-    from .multiprocess_route import validate_worker_route
-
-    partition = getattr(agent, "_gateway_worker_partition", None) or current_worker_partition()
-    if partition is None:
-        from .multiprocess_coordinator_execution import (
-            check_coordinator_transition,
-            current_coordinator_execution,
-        )
-        from .multiprocess_dispatch import WorkerDispatchError
-
-        try:
-            return check_coordinator_transition(current_coordinator_execution(), request_payload)
-        except WorkerDispatchError as error:
-            raise OwnerRouteMismatchError(error.reason) from error
-    result = validate_worker_route(request_payload, partition)
-    if not result["ok"]:
-        raise OwnerRouteMismatchError(result["reason"])
-    return OwnerIdentity(*result["owner"])
-
-
-
-# LLM: C/W retain frozen execution/routing; a worker-supplied ExitStack acquires a pooled lease atomically without changing direct lookup callers.
-# 函数用途: 为请求取得唯一owner实例；执行入口传入租用栈，使解析到业务收尾全程受保护。
 def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack | None = None, *, managed_paths=None):
     """按请求 owner 取作用域 agent(多用户飞书 per-用户隔离)。
 
@@ -1517,16 +1442,7 @@ def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack 
     owner 作用域的 agent 上,home/记忆/数据/成本/审计天然隔离；远程身份缺失或 owner agent
     建立失败必须 fail-closed，绝不回退到共享 main agent 串户。
     """
-    from .multiprocess_execution import check_worker_transition, current_worker_execution
-
-    execution = current_worker_execution()
-    if execution is not None:
-        check_worker_transition(execution, request_payload)
-        pool = getattr(agent, "_owner_pool", None)
-        if lease_stack is not None and pool is not None and execution.agent is not agent:
-            return lease_stack.enter_context(pool.pin(execution.agent))
-        return execution.agent
-    owner = _frozen_worker_owner(agent, request_payload) or _resolve_request_owner_identity(agent, request_payload)
+    owner = _resolve_request_owner_identity(agent, request_payload)
     if managed_paths is not None and lease_stack is not None:
         from ..common.managed_owner_generation import bind_managed_owner_generation
         from ..plugin_host.errors import HostAPIError
@@ -1762,7 +1678,7 @@ def admin_private_full_access_from_config(config, home_root, request_payload: di
     return resolve_owner_scope_and_access(local_main, config)[1] == "full-access"
 
 
-# LLM: 只在首次受理时调用（Count0 的 _prepare_http_gateway_input、C 的 prepare_input 指纹之前）；重放沿已保存的冻结请求，
+# LLM: 只在首次受理时调用（_prepare_http_gateway_input）；重放沿已保存的冻结请求，
 #   不再读绑定。只把明确 p2p 的 basename 升为 full，群聊、未知会话类型和其它取值都不动。
 # 函数用途: 判断这条待冻结的请求是否应把 host_path_display 从 basename 升为 full（S12）。
 def admin_private_host_paths(config, home_root, payload: dict, *, binding_snapshot=None) -> bool:
@@ -1864,7 +1780,6 @@ def _process_gateway_request_path(
         gateway_worker_busy(-1)
 
 
-# LLM: 原C/W冻结路由在取消/owner物化之前核；原子租用覆盖业务及落账，仅业务开始前的容量异常回队，退出不释放P3。
 # LLM: 同词法pending槽涵盖handler后收尾；已有cause保持，finish或读回失败不签接收，原Future继续持同outer债务。
 # 函数用途: 处理准确claim并固定owner租用；业务前容量不足回队，其余异常保留原终态与清理责任。
 def _process_claimed_gateway_request_path(
@@ -1895,6 +1810,7 @@ def _process_claimed_gateway_request_path_steps(
         _finish_claimed_gateway_request(paths, processing_path, request_id, response)
         return True
     request_payload = request_report.payload
+    require_standalone_request(request_payload)
     request_id = str(request_payload.get("id") or processing_path.stem)
     request_payload.setdefault("id", request_id)
     expected_attempt_id = (
@@ -1929,15 +1845,8 @@ def _process_claimed_gateway_request_path_steps(
             expected_lease_epoch=expected_lease_epoch,
         )
         return True
-    if _reject_worker_route(_WorkerRouteCheck(agent, paths, processing_path, request_payload)):
-        return True
-    from .multiprocess_execution import check_worker_transition, current_worker_execution
-    from .request_transactions import request_transaction_ports_scope
-
-    check_worker_transition(current_worker_execution(), request_payload)
     if bool(request_payload.get("cancel_requested")):
-        with (register_interruptible(conversation_request_interrupt_name(request_id)),
-              request_transaction_ports_scope(agent)):
+        with register_interruptible(conversation_request_interrupt_name(request_id)):
             response = _handle_gateway_request(
                 agent,
                 processing_path,
@@ -2133,7 +2042,7 @@ def _requeue_lane_deferred(context, paths, deferred):
     return requeued
 
 
-# LLM: Only pre-business acquisition calls this; original T/P5 gate plus JSON lease/fingerprint CAS retain identity and reject pending/terminal collisions.
+# LLM: Only pre-business acquisition calls this; original turn lock plus JSON lease/fingerprint CAS retain identity and reject pending/terminal collisions.
 # 函数用途: 将尚未开始业务的同一claim回到inbox，成功退出原transition后释放内存actor，不生成终态或释放持久P3。
 def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_payload: dict) -> bool:
     from .io import gateway_request_fingerprint
@@ -2220,7 +2129,6 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
         GatewayHistoryRecoveryProofUnavailable,
     )
     from .request_execution import GatewayProjectionReadDeferred
-    from .request_transactions import request_transaction_ports_scope
 
     request_agent, processing_path = context.agent, context.processing_path
     request_payload, request_id = context.request_payload, context.request_id
@@ -2235,105 +2143,91 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
     from .io import gateway_request_fingerprint
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
-          request_transaction_ports_scope(request_agent),
           (nullcontext() if park else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
         try:
-            try:
-                history_failure = _parked_history_failure(context)
-                if history_failure is not None:
-                    response = _history_preparation_failure_response(context, history_failure)
-                elif park:
-                    response = yield from _process_claimed_gateway_request_steps(context)
-                else:
-                    response = _process_claimed_gateway_request(context)
-            except (GatewayHistoryPreparationPending, ConversationLaneDeferred, GatewayProjectionReadDeferred) as pending:
-                if retirement_observation.pending_error is not None:
-                    _raise_with_pending_approval_retirement(pending, retirement_observation)
-                try:
-                    if type(pending) is ConversationLaneDeferred:
-                        return _requeue_lane_deferred(context, paths, pending)
-                    if type(pending) is GatewayProjectionReadDeferred:
-                        return _requeue_projection_read(context, paths, pending)
-                    if pending.progress.get("status") != "failed":
-                        return _requeue_history_preparation(context, paths, pending)
-                    response = _history_preparation_failure_response(
-                        context, pending.progress.get("error_code") or "GATEWAY_HISTORY_REPAIR_FAILED",
-                    )
-                except GatewayHistoryRecoveryProofUnavailable as error:
-                    from .request_execution import (
-                        _build_gateway_response_base,
-                        _GatewayResponseBaseContext,
-                    )
-
-                    now = time.time()
-                    response = _build_gateway_response_base(_GatewayResponseBaseContext(
-                        request_payload, processing_path, request_id, request_payload["kind"], now))
-                    response.update(ok=False, status="failed", error_code=error.error_code,
-                                    error=f"{type(error).__name__}: {error}",
-                                    user_error="旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。",
-                                    effect_outcome="unknown", ended_at=now, updated_at=now)
-                except InterruptedError:
-                    # stop 可在准备完成与回队间到达；只有仍是原代次的明确取消才走既有取消收尾。
-                    fresh = read_json_file_report(processing_path, context='gateway.history_preparation.cancel').payload
-                    if (fresh.get('cancel_requested') is not True
-                            or any(fresh.get(key) != request_payload.get(key)
-                                   for key in ('id', 'execution_attempt_id', 'lease_epoch', 'lease_owner'))):
-                        raise
-                    from .request_execution import (
-                        _apply_cancelled_gateway_response,
-                        _build_gateway_response_base,
-                        _GatewayResponseBaseContext,
-                    )
-                    now = time.time()
-                    response = _build_gateway_response_base(_GatewayResponseBaseContext(
-                        request_payload, processing_path, request_id, request_payload["kind"], now))
-                    _apply_cancelled_gateway_response(response)
-                    response.update(ended_at=now, updated_at=now)
-                    # 不重入handler。唯一终态提交仍核原attempt/epoch，检查后换代也不能收掉新执行。
-            except Exception as error:
-                _raise_with_pending_approval_retirement(error, retirement_observation)
-            try:
-                if retirement_observation.pending_error is not None:
-                    raise retirement_observation.pending_error
-            except ApprovalRetirementUnconfirmedError:
-                _finish_claimed_gateway_request(
-                    paths,
-                    processing_path,
-                    request_id,
-                    response,
-                    conversation_store=request_agent.conversation_store,
-                    execution_agent=request_agent,
-                    expected_execution_attempt_id=expected_attempt_id,
-                    expected_lease_epoch=expected_lease_epoch,
-                )
-                accept_approval_retirement_terminal(retirement_observation, response, request_agent.conversation_store)
-                # finish与严格读回全部成功才可核收；新的outer仍携原native，交同一Future，不重放旧业务。
-                raise
+            history_failure = _parked_history_failure(context)
+            if history_failure is not None:
+                response = _history_preparation_failure_response(context, history_failure)
+            elif park:
+                response = yield from _process_claimed_gateway_request_steps(context)
             else:
-                _finish_claimed_gateway_request(
-                    paths,
-                    processing_path,
-                    request_id,
-                    response,
-                    conversation_store=request_agent.conversation_store,
-                    execution_agent=request_agent,
-                    expected_execution_attempt_id=expected_attempt_id,
-                    expected_lease_epoch=expected_lease_epoch,
+                response = _process_claimed_gateway_request(context)
+        except (GatewayHistoryPreparationPending, ConversationLaneDeferred, GatewayProjectionReadDeferred) as pending:
+            if retirement_observation.pending_error is not None:
+                _raise_with_pending_approval_retirement(pending, retirement_observation)
+            try:
+                if type(pending) is ConversationLaneDeferred:
+                    return _requeue_lane_deferred(context, paths, pending)
+                if type(pending) is GatewayProjectionReadDeferred:
+                    return _requeue_projection_read(context, paths, pending)
+                if pending.progress.get("status") != "failed":
+                    return _requeue_history_preparation(context, paths, pending)
+                response = _history_preparation_failure_response(
+                    context, pending.progress.get("error_code") or "GATEWAY_HISTORY_REPAIR_FAILED",
                 )
+            except GatewayHistoryRecoveryProofUnavailable as error:
+                from .request_execution import (
+                    _build_gateway_response_base,
+                    _GatewayResponseBaseContext,
+                )
+
+                now = time.time()
+                response = _build_gateway_response_base(_GatewayResponseBaseContext(
+                    request_payload, processing_path, request_id, request_payload["kind"], now))
+                response.update(ok=False, status="failed", error_code=error.error_code,
+                                error=f"{type(error).__name__}: {error}",
+                                user_error="旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。",
+                                effect_outcome="unknown", ended_at=now, updated_at=now)
+            except InterruptedError:
+                # stop 可在准备完成与回队间到达；只有仍是原代次的明确取消才走既有取消收尾。
+                fresh = read_json_file_report(processing_path, context='gateway.history_preparation.cancel').payload
+                if (fresh.get('cancel_requested') is not True
+                        or any(fresh.get(key) != request_payload.get(key)
+                               for key in ('id', 'execution_attempt_id', 'lease_epoch', 'lease_owner'))):
+                    raise
+                from .request_execution import (
+                    _apply_cancelled_gateway_response,
+                    _build_gateway_response_base,
+                    _GatewayResponseBaseContext,
+                )
+                now = time.time()
+                response = _build_gateway_response_base(_GatewayResponseBaseContext(
+                    request_payload, processing_path, request_id, request_payload["kind"], now))
+                _apply_cancelled_gateway_response(response)
+                response.update(ended_at=now, updated_at=now)
+                # 不重入handler。唯一终态提交仍核原attempt/epoch，检查后换代也不能收掉新执行。
         except Exception as error:
-            from .request_errors import gateway_request_execution_unknown
-
-            expected = (request_id, expected_attempt_id, expected_lease_epoch)
-            if gateway_request_execution_unknown(error, request_payload, expected):
-                try:
-                    _record_execution_outcome_uncertain(paths, processing_path, error, expected)
-                except Exception as observation_error:
-                    from .logging import _report_gateway_side_effect_error
-
-                    _report_gateway_side_effect_error("observe_execution_unknown", request_id, observation_error)
+            _raise_with_pending_approval_retirement(error, retirement_observation)
+        try:
+            if retirement_observation.pending_error is not None:
+                raise retirement_observation.pending_error
+        except ApprovalRetirementUnconfirmedError:
+            _finish_claimed_gateway_request(
+                paths,
+                processing_path,
+                request_id,
+                response,
+                conversation_store=request_agent.conversation_store,
+                execution_agent=request_agent,
+                expected_execution_attempt_id=expected_attempt_id,
+                expected_lease_epoch=expected_lease_epoch,
+            )
+            accept_approval_retirement_terminal(retirement_observation, response, request_agent.conversation_store)
+            # finish与严格读回全部成功才可核收；新的outer仍携原native，交同一Future，不重放旧业务。
             raise
+        else:
+            _finish_claimed_gateway_request(
+                paths,
+                processing_path,
+                request_id,
+                response,
+                conversation_store=request_agent.conversation_store,
+                execution_agent=request_agent,
+                expected_execution_attempt_id=expected_attempt_id,
+                expected_lease_epoch=expected_lease_epoch,
+            )
     return True
 
 
@@ -2355,24 +2249,6 @@ def _raise_with_pending_approval_retirement(error, observation):
     except ApprovalRetirementUnconfirmedError:
         # 让Python在原native活except里记录context；显式from会覆盖outer已经有的cause。
         raise error  # noqa: B904 - 保留同outer既有cause和自然context。
-
-
-# LLM: 在取消/owner 解析之前调用；失败仅经现有规范终态归档写网关文件，不传 conversation_store。
-# 函数用途: 把错配请求终结为结构化失败，杜绝取消分支绕过路由门。
-def _reject_worker_route(check: _WorkerRouteCheck) -> bool:
-    request = check.payload
-    try:
-        _frozen_worker_owner(check.agent, request)
-    except OwnerRouteMismatchError as exc:
-        response = gateway_owner_scope_error_response(check.path, request, exc, request_id=check.path.stem)
-        _finish_claimed_gateway_request(
-            check.paths, check.path, check.path.stem, response,
-            expected_execution_attempt_id=str(request.get("execution_attempt_id") or ""),
-            expected_lease_epoch=_request_lease_epoch(request),
-        )
-        return True
-    return False
-
 
 
 def _process_claimed_gateway_request(context: _ClaimedGatewayRequestContext) -> dict:
@@ -2531,18 +2407,11 @@ def _settle_missing_provider_guidance(
     if isinstance(outcome, dict) and outcome.get("status") == "unknown":
         return
 
-    from ..common.request_execution_ports import (
-        current_request_execution_source,
-        gateway_short_transaction,
-    )
     from .logging import _report_gateway_side_effect_error
-    from .multiprocess_processing_recovery import processing_metadata_scope
     from .recovery import _settle_turn_guidance
 
-    source = current_request_execution_source("release")
     try:
-        with (gateway_short_transaction("release"),
-              processing_metadata_scope(paths, request_id) if source is None else nullcontext()):
+        with gateway_turn_transition(paths, request_id):
             if not (path.exists() or (paths.inbox / path.name).exists() or gateway_terminal_exists(paths, path.name)):
                 _settle_turn_guidance(store, request_id, response)
     except Exception as error:  # noqa: BLE001 原答复的归档仍须尝试，单独保留插话结算异常。
@@ -2579,10 +2448,6 @@ def _close_claimed_parent_capabilities(
     import copy
     from contextlib import nullcontext
 
-    from ..common.request_execution_ports import (
-        current_request_execution_source,
-        gateway_short_transaction,
-    )
     from ..conversation.agent_activity import (
         close_parent_capability_requests,
         parent_capability_request_boundary,
@@ -2601,7 +2466,6 @@ def _close_claimed_parent_capabilities(
     def attempt(*, freeze_only: bool):
         from ..common.runtime_gate_registry import SubagentCreationGuardBusy
 
-        source = current_request_execution_source("release")
         preliminary = read_json_file_report(processing_path, blocking=False)
         if preliminary.lock_busy:
             raise SubagentCreationGuardBusy(str(processing_path))
@@ -2635,9 +2499,9 @@ def _close_claimed_parent_capabilities(
                 return root_guard(bound_root, blocking=False)
             return manager.creation_guard(blocking=False)
 
-        # Count0 在取得 turn 锁之前先固定业务根，受管 source 在原 release 内做非阻塞尝试。
-        with (creation_guard() if source is None else nullcontext()), gateway_short_transaction("release"):
-            with (try_gateway_turn_transition(paths, request_id) if source is None else nullcontext(True)) as acquired:
+        # 取得 turn 锁之前先固定业务根，避免创建与收口互等。
+        with creation_guard():
+            with try_gateway_turn_transition(paths, request_id) as acquired:
                 if not acquired:
                     raise SubagentCreationGuardBusy(str(processing_path))
                 report = read_json_file_report(processing_path, blocking=False)
@@ -2799,15 +2663,8 @@ def _finish_claimed_gateway_request_impl(
             "gateway terminal response identity conflicts with the claimed request"
         )
     epoch_binding = _finish_epoch_binding(processing_path, request_id, expected_execution_attempt_id)
-    if response.get("kind") == "background" or isinstance(response.get("provider_transient_resume"), dict):
+    if isinstance(response.get("provider_transient_resume"), dict):
         if not _terminal_owner_epoch_current(paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding):
-            return
-    if response.get("kind") == "background":
-        payload = read_json_file_report(processing_path).payload
-        from .multiprocess_background_execution import requeue_pending_background_request
-
-        if requeue_pending_background_request(response, execution_agent):
-            _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id)
             return
     if isinstance(response.get("provider_transient_resume"), dict):
         payload = read_json_file_report(processing_path).payload
@@ -3004,7 +2861,7 @@ def _publish_claimed_gateway_terminal(
         _report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
 
 
-# LLM: 普通异常沿main终态；精确typed/Call/心跳/runner出处保processing/P3，退出后仅既存观察或保守未结，不授重放。
+# LLM: 普通异常沿main终态；精确typed/Call/心跳/runner出处保processing，退出后仅既存观察或保守未结，不授重放。
 # LLM: 原native及真实outer链未结不得普通FAILED/finish；查链仅保原Future债务，持久UNKNOWN仍须实际producer另核。
 # 函数用途: 只结清普通初始化失败，实际未结由原Future和准确canonical事实承担。
 def terminalize_unhandled_claimed_gateway_request(
@@ -3020,7 +2877,7 @@ def terminalize_unhandled_claimed_gateway_request(
 
     The dispatcher has already removed the request from the inbox.  Every exit
     ordinary path creates one terminal response and moves the claim out of
-    ``processing``; exact typed unknown retains the original claim and P3.
+    ``processing``; exact typed unknown retains the original claim.
     Otherwise a Python/runtime initialization error becomes a
     false hour-long running task.
     """
@@ -3045,13 +2902,13 @@ def terminalize_unhandled_claimed_gateway_request(
         request_id = processing_path.stem
     else:
         request = report.payload
-        request_id = str(request.get("id") or processing_path.stem)
-        from .request_errors import gateway_request_execution_unknown
-
-        expected = (processing_path.stem, expected_execution_attempt_id, expected_lease_epoch)
-        if gateway_request_execution_unknown(error, request, expected):
-            _record_execution_outcome_uncertain(paths, processing_path, error, expected)
+        try:
+            require_standalone_request(request)
+        except ReverseMigrationUnsupported as unsupported:
+            _report_unsupported_request(processing_path, unsupported)
             return
+        request_id = str(request.get("id") or processing_path.stem)
+        expected = (processing_path.stem, expected_execution_attempt_id, expected_lease_epoch)
         from .request_errors import (
             recorded_bounded_request_unknown,
             recorded_heartbeat_request_unknown,
@@ -3090,76 +2947,27 @@ def terminalize_unhandled_claimed_gateway_request(
     )
 
 
-# LLM: 原T内再核typed/原Call、心跳或common唯一runner出处与活execution/claim；保持status/route/P3/lease，资源entered=null，不伪造False或重放许可。
-# LLM: 原审批观察只在原handler词法catch活时写同claim未知，Count0仅原T，C/W还保原source末门；纯退休不覆盖物理未知。
-# 函数用途: 保存原canonical未结观察供Future只读核收，不签终态、重放或释放许可。
-def _record_execution_outcome_uncertain(paths, path, error, expected, *, execution_agent=None):
+def _record_approval_retirement_unknown(paths, path, error, *, agent):
     from ..conversation.agent_tool_approval import (
         approval_retirement_diagnostic,
-        approval_retirement_obligation,
         approval_retirement_request_matches,
     )
     from .io import gateway_request_fingerprint
-    from .request_errors import gateway_request_execution_unknown, request_resource_exit_unconfirmed
+    from .request_errors import request_resource_exit_unconfirmed
 
-    # LLM: JSON最新态再匹配原claim，common与真实资源分别保未进入/退出未知；runner只读common原锚点，来源或生命周期失效不写。
-    # 函数用途: 为仍未结的这一轮附加结构化观察。
     def observe(current):
-        actual = gateway_request_execution_unknown(error, current, expected)
-        retirement = approval_retirement_request_matches(error, path, current,
-            gateway_request_fingerprint(current, path.stem), agent=execution_agent)
-        # 原同对象若也带物理退出未知，必须优先保原观察，不能用纯退休覆盖设施责任。
-        if not actual and (not retirement or request_resource_exit_unconfirmed(error)):
+        if (request_resource_exit_unconfirmed(error) or not approval_retirement_request_matches(
+                error, path, current, gateway_request_fingerprint(current, path.stem), agent=agent)):
             return current
-        from .request_errors import request_execution_outcome_uncertain
-
         observation = {"schema_version": "gateway_execution_outcome.v1", "status": "unknown",
                        "request_id": current["id"], "execution_attempt_id": current["execution_attempt_id"],
-                       "lease_epoch": current["lease_epoch"], "lease_owner": current["lease_owner"]}
-        if not actual:
-            observation.update(error_code=error.error_code, phase="approval_retirement", operation_entered=None)
-        elif request_execution_outcome_uncertain(error, current, expected):
-            observation.update(error_code=error.error_code, phase=error.phase, operation_entered=False)
-        else:
-            from .request_errors import heartbeat_request_execution_outcome_uncertain
-
-            if heartbeat_request_execution_outcome_uncertain(error, current, expected):
-                from ..memory_store.curator_lease import lease_heartbeat_error_origin
-
-                observation.update(error_code="TASK_RESOURCE_STOP_UNCONFIRMED", phase="curator_lease_heartbeat_stop",
-                                   operation_entered=None, lease_id=lease_heartbeat_error_origin(error)[1])
-            else:
-                from .request_errors import runner_request_execution_outcome_uncertain
-
-                if runner_request_execution_outcome_uncertain(error, current, expected):
-                    from ..common.runner_thread_origin import runner_thread_error_origin
-
-                    origin = runner_thread_error_origin(error)
-                    observation.update(error_code="TASK_RESOURCE_STOP_UNCONFIRMED", phase=origin[1], operation_entered=None,
-                                       runner_run_id=origin[2], runner_attempt_id=origin[3])
-                else:
-                    observation.update(error_code=error.error_code, phase="bounded_call_exit", operation_entered=None,
-                                       call_id=error.call_id, reason=error.reason)
-        diagnostic = approval_retirement_diagnostic(error)
-        previous = current.get("execution_outcome")
-        if retirement or (diagnostic is not None and type(previous) is dict
-                and previous.get("schema_version") == "gateway_execution_outcome.v1"
-                and previous.get("approval_retirement") == diagnostic):
-            # 外层仍可原位重记同设施unknown；保同native退休引用，不覆盖物理phase或另签来源。
-            observation["approval_retirement"] = diagnostic
+                       "lease_epoch": current["lease_epoch"], "lease_owner": current["lease_owner"],
+                       "error_code": error.error_code, "phase": "approval_retirement", "operation_entered": None,
+                       "approval_retirement": approval_retirement_diagnostic(error)}
         return {**current, "execution_outcome": observation}
 
-    if approval_retirement_obligation(error) is not None:
-        from ..common.request_execution_ports import gateway_short_operation
-        from .multiprocess_execution import current_worker_execution
-
-        if current_worker_execution() is not None:
-            # 实际C/W仍沿原source的T/P3/P5/生命周期末门，不把只读观察当写许可。
-            gateway_short_operation("approval_retirement_unknown", lambda: update_json_file_atomic(path, observe, require_existing=True))
-            return
     with gateway_turn_transition(paths, path.stem):
         update_json_file_atomic(path, observe, require_existing=True)
-
 
 
 # LLM: Terminalization may need the owner-scoped ConversationStore, but owner resolution failure
@@ -3172,143 +2980,6 @@ def _conversation_store_for_request(agent: SimpleAgent | None, payload: dict) ->
         return _resolve_request_agent(agent, payload).conversation_store
     except Exception:
         return None
-
-
-# LLM: 继承现有 owner 拒绝链，沿用规范失败归档，不建立另一个恢复状态机。
-# 类用途: 标识进程 worker 路由错配，不能按共享主用户继续执行。
-class OwnerRouteMismatchError(OwnerScopeUnavailableError):
-    error_code = "OWNER_ROUTE_MISMATCH"
-
-
-
-# LLM: 原gate始终核身份/输入/租约；满owner时仅收紧该次总量下界，原限制裁决前无新P3，最终只翻译容量原因。
-# 函数用途: 在多进程原准入之前为新owner背压，旧owner及旧路由仍由原gate裁决。
-def _durable_admission_decision(paths, request, gate, ownership, limits):
-    capacity = getattr(limits, "owner_inflight", 0)
-    if capacity <= 0:
-        return gate.admit(request.path, ownership, limits, snapshot=request.payload)
-    from .io import locked_file_transition
-    from .multiprocess_route import owner_digest
-
-    with locked_file_transition(paths.root / "admission" / "owner_capacity.transition"):
-        occupied = gate.occupied_snapshot()
-        if (not request.payload.get("route") and not occupied["unreadable"]
-                and occupied["total"] < limits.global_inflight
-                and not occupied["per_owner"].get(owner_digest(ownership[0]), 0)
-                and len(occupied["per_owner"]) >= capacity):
-            narrowed = AdmissionLimits(limits.user_inflight, min(limits.global_inflight, capacity), capacity)
-            decision = gate.admit(request.path, ownership, narrowed, snapshot=request.payload)
-            if decision.get("status") == "blocked" and decision.get("reason") == "global_inflight":
-                return {**decision, "reason": "owner_capacity"}
-            return decision
-        return gate.admit(request.path, ownership, limits, snapshot=request.payload)
-
-
-# LLM: C 只准入盖章；W 路由保留 pending 给冻结分区认领，只有 C 路由进入本地 claim/submit。
-#   预留只由规范终态释放：claim 失败/回退、submit 失败都不动预留（A3 屏障点），
-#   进程内字典计数在 count>0 时完全不参与（C 本地与各 worker 共用一个持久全局上限）。
-#   可选 pending 收口在 owner 路由前执行；已处理则立即返回，未知/繁忙沿原等待记录，不再进入准入或 submit。
-# 函数用途: 为请求完成持久派发，返回 dispatched/claimed/blocked/expired/raced，不抢 worker 的任务。
-def _admit_and_submit_durable(
-    paths: GatewayPaths,
-    request: _PendingGatewayRequest,
-    lane: tuple[AdmissionLimits, Callable[[GatewayClaim, str, str], None], object],
-) -> str:
-    from .multiprocess_admission import session_scope_for_request
-
-    limits, submit, gate = lane
-    close_pending = getattr(gate, "try_close_unroutable_pending", None)
-    if close_pending is not None:
-        closeout = close_pending(request.path, snapshot=request.payload)
-        if closeout is not None:
-            if str(closeout.get("status") or "") == "blocked":
-                _record_admission_wait(request, reason=str(closeout.get("reason") or "admission_blocked"),
-                    error_code=str(closeout.get("error_code") or ""), paths=paths, admission_gate=gate)
-                return "blocked"
-            return "expired" if str(closeout.get("status") or "") == "expired" else "raced"
-    user_key = request_user_key(request.payload)
-    conversation_key = request_conversation_key(request.payload)
-    try:
-        owner = _durable_request_owner(gate, request.payload)
-    except OwnerRouteMismatchError as error:
-        _record_admission_wait(request, reason=str(error), error_code=error.error_code, paths=paths, admission_gate=gate)
-        return "blocked"
-    except OwnerScopeUnavailableError:
-        _record_admission_wait(request, reason="owner_scope_unavailable", paths=paths, admission_gate=gate)
-        return "blocked"
-    # S5-9：内存余量不足时新请求留在 pending（结构化等待），不进持久准入；续跑、恢复、插话与收口照旧。
-    held = _new_work_memory_hold(request.payload)
-    if held:
-        _record_admission_wait(request, reason=held, paths=paths, admission_gate=gate)
-        return "blocked"
-    # mc4-1706：锁外扫描到的请求正文作为快照交给准入，锁内会用同一投影核对归属输入未漂移。
-    decision = _durable_admission_decision(
-        paths, request, gate,
-        (owner, session_scope_for_request(request.payload)),
-        limits,
-    )
-    status = str(decision.get("status") or "")
-    if status == "expired":
-        return "expired"
-    if status == "blocked":
-        _record_admission_wait(request, reason=str(decision.get("reason") or "admission_blocked"), error_code=str(decision.get("error_code") or ""), paths=paths, admission_gate=gate)
-        return "blocked"
-    if status != "admitted":
-        return "raced"
-    if decision["request"]["route"]["worker"] != "C":
-        return "dispatched"
-    from .multiprocess_coordinator_claim import freeze_coordinator_claim
-    from .multiprocess_dispatch import WorkerDispatchError
-
-    try:
-        claim = claim_request(paths, request.path, coordinator_snapshot=freeze_coordinator_claim(gate, decision))
-    except WorkerDispatchError as error:
-        _record_admission_wait(request, reason=error.reason, error_code=error.error_code, paths=paths, admission_gate=gate)
-        return "blocked"
-    if claim is None:
-        return "raced"
-    submit(claim, user_key, conversation_key)
-    gate.observe("claim_moved", {"request_id": request.path.stem})
-    return "claimed"
-
-
-
-# LLM: C只恢复main原冻结宿主owner，不按当前热配置重派；background须同owner canonical ref，typed源换代仅保原运输结清，不能消费新源。
-# 函数用途: 为C准入恢复唯一owner，禁止把后台源声明或热配置当已盖章权限。
-def _durable_request_owner(gate, payload):
-    from ..user_space.owner_resolver import OwnerIdentity
-    from .multiprocess_route import validate_published_route
-    from .request_owner_binding import frozen_request_owner
-
-    if "route" in payload:
-        checked = validate_published_route(payload, gate.count, gate.c_run_id)
-        if not checked["ok"]:
-            raise OwnerRouteMismatchError(checked["reason"])
-        return OwnerIdentity(*checked["owner"])
-    try:
-        owner = frozen_request_owner(payload)
-        if owner is None:
-            raise OwnerRouteMismatchError("request_owner_required")
-        if payload.get("kind") == "background":
-            from .control_plane import GatewayControlPlane
-            from .multiprocess_background_request import (
-                BackgroundSourceChanged,
-                read_source,
-                source_owner,
-                validate_source_ref,
-            )
-
-            ref = validate_source_ref(payload.get("metadata", {}).get("background_source"))
-            if source_owner(ref["owner"]) != owner:
-                raise OwnerRouteMismatchError("background_source_owner_mismatch")
-            root = gate.agent.home_root if type(gate.agent) is GatewayControlPlane else gate.agent.home_paths.root
-            try:
-                read_source(root, ref)
-            except BackgroundSourceChanged:
-                pass  # 原运输仍走同一claim/终态，业务入口会再次核此ref，不消费新源。
-        return owner
-    except (OSError, ValueError, TypeError, AttributeError, DataCorruptionError) as error:
-        raise OwnerRouteMismatchError("request_owner_unavailable") from error
 
 
 # LLM: 只在原T→JSON锁内按当前正文计算等待计数；原因/码变化立即刷新，同对才节流。

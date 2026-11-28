@@ -14,12 +14,7 @@ from pathlib import Path
 
 from ...backends.bounded_call import BoundedCallExitUnconfirmedError
 from ...common.audit_activation import AUDIT_ATTR
-from ...common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_transaction,
-)
-from ...common.tool_write_context import ToolWriteContextUnavailable
+from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
 from ...conversation.agent_thread import (
     AgentThreadTurnInput,
@@ -149,17 +144,16 @@ def _probe_subagent_channel(lifecycle, options: SubagentRunParams, active_attemp
 # LLM: 原child prompt属于已受理attempt；只在原短事务门内写文件，撤权后不得落盘迟到提示。
 # 函数用途: 模型执行前保存本次原提示，保持原路径和缺省无文件行为。
 def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> None:
-    with gateway_short_transaction("child_prompt_persist"):
-        task = agent.subagents.load(run_id)
-        prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
-        if not prompt_file:
-            return
-        path = Path(prompt_file)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(prompt, encoding="utf-8")
+    task = agent.subagents.load(run_id)
+    prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
+    if not prompt_file:
+        return
+    path = Path(prompt_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(prompt, encoding="utf-8")
 
 
-# LLM: 同一attempt绑定原child线程；四类实际运输/来源异常同对象上抛，不按code/文本升级，普通Count0错误仍走原生命周期。
+# LLM: 同一执行轮绑定原线程；后端退出与写入来源未确认时保留原异常。
 # LLM: 原审批退休异常在准备/执行两个catch保同对象，不能生成普通runner_result或重排。
 # 函数用途: 在原子代理上下文执行模型轮，未结交原父请求Future，正常/普通失败沿原链。
 def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
@@ -171,8 +165,7 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
         thread = ensure_subagent_thread(agent.subagents, task_for_attrs)
         if thread is None:
             raise RuntimeError("subagent ConversationStore is unavailable")
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
         from ...conversation.agent_tool_approval import find_approval_retirement_error
@@ -224,8 +217,7 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
             task=task_for_attrs,
             attempt_id=bundle.active_attempt_id,
         )
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
         from ...conversation.agent_tool_approval import find_approval_retirement_error

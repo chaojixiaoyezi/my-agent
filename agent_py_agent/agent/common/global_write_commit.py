@@ -6,8 +6,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .global_write_guard import require_global_writer
-
 
 # LLM: 错误仅说明原同步来源不再可消费，不重试、不授新来源，不回显路径/正文。
 # 类用途: 拒绝已经退出或搬到另一个执行者的全局写上下文。
@@ -15,7 +13,7 @@ class GlobalWriteCommitUnavailable(RuntimeError):
     error_code = 'GLOBAL_WRITE_REJECTED'
 
 
-# LLM: 原callback是实际C组合根的最终门；active只限制运输寿命，不证明权限，必须原callback每次核真实事实。
+# LLM: 原callback是调用方绑定的最终检查；active只限制运输寿命，不证明权限，必须原callback每次核真实事实。
 # 类用途: 记住当前同步调用的原提交器和创建执行者，退出后所有copy_context副本同时失效。
 class _CommitScope:
     # LLM: 构造只读PID/thread和保存callback，canonical window只在原callback内绑定；无账本/锁/I/O，不从报文恢复。
@@ -25,7 +23,7 @@ class _CommitScope:
         self.active, self.origin = True, self
         self.window = None
 
-    # LLM: 同对象/原PID/thread与尚活区间全部必须匹配；即使原C仍存在也不替旧scope换新来源。
+    # LLM: 同对象/原PID/thread与尚活区间全部必须匹配；已退出的scope不能切换来源。
     # 函数用途: 拒绝复制、fork、跨线程或终态上下文的后续写入。
     def require_original(self):
         if (self.origin is not self or not self.active or self.pid != os.getpid()
@@ -54,7 +52,7 @@ class _CommitWindow:
 _WINDOW: ContextVar[_CommitWindow | None] = ContextVar('original_global_write_window', default=None)
 
 
-# LLM: 仅受信C组合根绑定实际最后提交函数；嵌套不同源独立运输，finally使当前区间及其所有副本失效，不把pin当许可。
+# LLM: 调用方绑定实际最后提交函数；嵌套不同源独立运输，finally使当前区间及其所有副本失效，不把pin当许可。
 # 函数用途: 在一次原控制调用中把真正短写门传到原配置叶子。
 @contextmanager
 def global_write_commit_scope(commit: Callable):
@@ -69,22 +67,13 @@ def global_write_commit_scope(commit: Callable):
         _SCOPE.reset(token)
 
 
-# LLM: 默认无source保持原调用；实际工具claim仅运输到叶子线程才构造短scope。已安装scope须由原callback核C/请求，嵌套仅同原活窗口不重拿T。
-# LLM: require_scope仅给显式C本地IO拒绝无源回落，不创建第二scope；默认False保原工具/Count0分派。
-# 函数用途: 在真正配置或C本地末写前消费原同步门，显式C缺源即拒绝，长handler不持门。
+# 显式要求上下文的维护操作在来源缺失时拒绝，嵌套提交复用当前回调。
 def execute_global_write(operation: Callable, *, require_scope: bool = False):
-    require_global_writer('global_config')
     scope = _SCOPE.get()
     if scope is None:
         if require_scope:
             raise GlobalWriteCommitUnavailable('original_global_write_scope_required')
-        from .tool_write_context import original_tool_write_commit
-
-        commit = original_tool_write_commit()
-        if commit is None:
-            return operation()
-        with global_write_commit_scope(commit):
-            return execute_global_write(operation)
+        return operation()
     if type(scope) is not _CommitScope:
         raise GlobalWriteCommitUnavailable('original_global_write_scope_unavailable')
     scope.require_original()
@@ -96,7 +85,7 @@ def execute_global_write(operation: Callable, *, require_scope: bool = False):
         return operation()
 
     # LLM: 只有原commit最后门调用此callback才能设窗口；窗口退出立即还原，不能缓存到异步/后续请求使用。
-    # 函数用途: 在原C已核实且持短门时执行一次同步RMW及其合法嵌套。
+    # 函数用途: 在原提交回调内执行一次同步读改写及其嵌套操作。
     def committed():
         scope.require_original()
         if scope.window is not None:

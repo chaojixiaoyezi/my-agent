@@ -23,8 +23,6 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
-from ..common.global_write_guard import GlobalWriteInWorkerError
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
@@ -36,10 +34,6 @@ from ..common.nofollow_fs import (
     inspect_file_snapshot_beneath,
     read_bytes_snapshot_beneath,
     read_text_beneath,
-)
-from ..common.owner_write_errors import (
-    LocalControlCoordinatorUnavailable,
-    OwnerManagementIngressUnavailable,
 )
 from .candidate_models import MemoryCandidate, normalize_lesson_asset_refs, utc_now_iso
 from .jsonl import MemorySubjectConflict
@@ -157,27 +151,21 @@ class HotRuleRecord:
 # LLM: Repository 只接受 approved Candidate；模型和 subagent 都不能直接写 lesson 文件。lesson 正文与带正文摘录的 INDEX.md
 #   都走私有原子写（0600，目录 0700），已有 0644 的旧文件下次写入即收紧；改动同步 test_memory_file_permissions。
 # 类用途: 管理 lesson 文件及其确定性 routing/INDEX.md。
-# LLM: C只保存IO策略，正文与routing仍同原权威文件；原审查/证据/幂等和partial不可绕过。
 # 类用途: 管理原正式lesson和派生routing，C写口不新建业务入口。
 class LessonRepository:
     # LLM: 构造器绑定唯一 lesson 正文目录与派生 routing index，不扫描 long-term lesson。
     # 函数用途: 初始化正式 lesson 仓库和索引落点。
     # LLM: 默认原ensure顺序；C两准确目录出生消费原scope，无source/callback字段；heat 侧车懒加载对账。
     # 函数用途: 绑定原lesson/routing路径并按原顺序准备目录。
-    def __init__(self, lessons_dir: str | Path, routing_index_path: str | Path, *, coordinator_io: bool = False) -> None:
-        self.coordinator_io = coordinator_io
+    def __init__(self, lessons_dir: str | Path, routing_index_path: str | Path) -> None:
         self.lessons_dir = Path(lessons_dir)
         self.routing_index_path = Path(routing_index_path)
         self.heat_path = self.routing_index_path.parent / "lesson_heat.json"
         self._pending_hits_lock = threading.Lock()
         self._pending_hits: dict[str, tuple[int, float]] = {}
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
-        if self.coordinator_io:
-            _coordinator_lesson_write(lambda: ensure_private_dir(self.lessons_dir))
-            _coordinator_lesson_write(lambda: ensure_private_dir(self.routing_index_path.parent))
-        else:
-            ensure_private_dir(self.lessons_dir)
-            ensure_private_dir(self.routing_index_path.parent)
+        ensure_private_dir(self.lessons_dir)
+        ensure_private_dir(self.routing_index_path.parent)
 
     def _hits_lock(self) -> threading.Lock:
         lock = getattr(self, "_pending_hits_lock", None)
@@ -218,9 +206,8 @@ class LessonRepository:
                 else:
                     depths.pop(key, None)
             return
-        _ensure_dir_if_missing(self.routing_index_path.parent, coordinator_io=self.coordinator_io)
-        options = {} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write}
-        with locked_json_path(self.routing_index_path, **options):
+        _ensure_dir_if_missing(self.routing_index_path.parent)
+        with locked_json_path(self.routing_index_path):
             depths[key] = 1
             try:
                 yield
@@ -269,11 +256,10 @@ class LessonRepository:
             asset_refs=tuple(normalize_lesson_asset_refs(candidate.asset_refs)),
         )
         with self.lifecycle_lock():
-            _ensure_dir_if_missing(self.lessons_dir, coordinator_io=self.coordinator_io)
-            path_options = {} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write}
+            _ensure_dir_if_missing(self.lessons_dir)
             reused_existing: LessonRecord | None = None
             if path.exists():
-                with locked_json_path(path, **path_options):
+                with locked_json_path(path):
                     changed = False
                     record = _read_lesson(path)
                     if record.candidate_id != candidate.candidate_id:
@@ -294,7 +280,7 @@ class LessonRepository:
                     changed = False
                 else:
                     rendered_text = _render_lesson(record)
-                    with locked_json_path(path, **path_options):
+                    with locked_json_path(path):
                         changed = not path.exists()
                         if not changed:
                             record = _read_lesson(path)
@@ -304,7 +290,6 @@ class LessonRepository:
                             _write_lesson_text(
                                 path,
                                 rendered_text,
-                                **({} if not self.coordinator_io else {"coordinator_io": True}),
                             )
             _rebuild_committed_lesson_routing(self, record, changed)
         return record, changed
@@ -598,7 +583,6 @@ class LessonRepository:
                 )
 
             target_path = self.lessons_dir / Path(target.path).name
-            path_options = {} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write}
             wrote_successor = False
             wrote_target = False
             updated_target: LessonRecord | None = None
@@ -633,7 +617,7 @@ class LessonRepository:
                     superseded_at="",
                 )
                 successor_text = _render_lesson(candidate_successor)
-                with locked_json_path(successor_path, **path_options):
+                with locked_json_path(successor_path):
                     if successor_path.exists():
                         successor_record = _read_lesson(successor_path)
                         if (
@@ -645,12 +629,11 @@ class LessonRepository:
                         _write_lesson_text(
                             successor_path,
                             successor_text,
-                            **({} if not self.coordinator_io else {"coordinator_io": True}),
                         )
                         successor_record = candidate_successor
                         wrote_successor = True
                 # 先在锁外校验与渲染旧教训新头，再进目标锁更新，保留原正文。
-                with locked_json_path(target_path, **path_options):
+                with locked_json_path(target_path):
                     current_target = _read_lesson(target_path)
                     if current_target.status == "active":
                         if current_target.revision != expected_revision:
@@ -670,7 +653,6 @@ class LessonRepository:
                         _write_lesson_text(
                             target_path,
                             target_text,
-                            **({} if not self.coordinator_io else {"coordinator_io": True}),
                         )
                         wrote_target = True
                     elif (
@@ -708,16 +690,6 @@ class LessonRepository:
             try:
                 _retire_hot_rules_for_lesson(hot, target_lesson_id=target.lesson_id)
             except Exception as exc:
-                if bool(getattr(hot, "coordinator_io", False)) and isinstance(
-                    exc,
-                    (
-                        GlobalWriteCommitUnavailable,
-                        GlobalWriteInWorkerError,
-                        LocalControlCoordinatorUnavailable,
-                        OwnerManagementIngressUnavailable,
-                    ),
-                ):
-                    raise
                 raise LessonRoutingPendingError(successor_record, formal_changed) from exc
             hints = [successor_record] + ([updated_target] if updated_target is not None else [])
             _rebuild_committed_lesson_routing(self, successor_record, formal_changed, hint_records=hints)
@@ -764,7 +736,7 @@ class LessonRepository:
     # 函数用途: 按热度序重新生成 200 行/25KB 内可重建导航投影。
     def rebuild_routing_index(self) -> Path:
         with self.lifecycle_lock():
-            _ensure_dir_if_missing(self.routing_index_path.parent, coordinator_io=self.coordinator_io)
+            _ensure_dir_if_missing(self.routing_index_path.parent)
             return self._rebuild_routing_and_heat_locked()
 
     # LLM: 有界维护接口——合并命中信号、按需对账并按 15 天静默窗口永久非破坏性归档到 archive/YYYY-MM/。
@@ -792,7 +764,7 @@ class LessonRepository:
         limit_ms = int(batch_ms) if int(batch_ms) > 0 else RETENTION_SCAN_SLICE_MS
 
         with self.lifecycle_lock():
-            _ensure_dir_if_missing(self.routing_index_path.parent, coordinator_io=self.coordinator_io)
+            _ensure_dir_if_missing(self.routing_index_path.parent)
             kind, state_or_err = self._read_heat_state()
             if kind == "symlink":
                 raise NoFollowPathError(f"LESSON_HEAT_SYMLINK_REJECTED: {state_or_err}")
@@ -892,7 +864,6 @@ class LessonRepository:
                             rows,
                             now_iso=now_iso,
                             now_epoch=now_epoch,
-                            coordinator_io=self.coordinator_io,
                         )
                         phase = "archive_move"
                         after_name = ""
@@ -962,7 +933,6 @@ class LessonRepository:
                                 bucket_name=bucket_name,
                                 now_epoch=now_epoch,
                                 cutoff_seconds=cutoff_seconds,
-                                coordinator_io=self.coordinator_io,
                             )
                             bytes_read += move_bytes
                             if moved:
@@ -1068,7 +1038,6 @@ class LessonRepository:
                 _write_lesson_text(
                     self._heat_path(),
                     heat_text,
-                    **({} if not self.coordinator_io else {"coordinator_io": True}),
                 )
                 drained_hits = {}
                 if active_exhausted and unmatched_hits:
@@ -1083,7 +1052,6 @@ class LessonRepository:
                         _write_lesson_text(
                             self.routing_index_path,
                             routing_text,
-                            **({} if not self.coordinator_io else {"coordinator_io": True}),
                         )
 
                 overall_status = "complete"
@@ -1207,12 +1175,10 @@ class LessonRepository:
         _write_lesson_text(
             self._heat_path(),
             heat_text,
-            **({} if not self.coordinator_io else {"coordinator_io": True}),
         )
         _write_lesson_text(
             self.routing_index_path,
             routing_text,
-            **({} if not self.coordinator_io else {"coordinator_io": True}),
         )
         return self.routing_index_path
 
@@ -1274,8 +1240,7 @@ class LessonRepository:
         default_hot = self.lessons_dir.parent / "memory-hot.md"
         if default_hot.exists():
             try:
-                hot_options = {} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write}
-                with locked_json_path(default_hot, **hot_options):
+                with locked_json_path(default_hot):
                     for row in _read_hot_records(default_hot):
                         _add_normalized_pin_tokens(pins, (row.lesson_id, row.lesson_ref))
             except Exception as exc:  # noqa: BLE001 - unreadable HOT refuses archival safely
@@ -1287,21 +1252,15 @@ class LessonRepository:
 # LLM: HOT 只能引用 LessonRepository 中已存在的 active lesson，不能从一次候选直接抄入。HOT 文件装规则正文，晋升与降级重写都走
 #   私有原子写（0600，目录 0700），已有 0644 的旧文件下次写入即收紧；改动同步 test_memory_file_permissions。
 # 类用途: 管理 memory-hot.md 中的少量短规则。
-# LLM: C只保存IO策略，原HOT预算/排序/首次写与第二demote都保持，各固定末写单独末核。
 # 类用途: 管理原HOT文件，不跳过原降级治理。
 class HotRuleRepository:
     # LLM: 构造器只绑定正式 HOT 文件；legacy 自由文本由 migration 处理而非运行时兼容。
     # 函数用途: 初始化当前 owner 的高频短规则仓库。
-    # LLM: 默认原目录初始化；C只将准确目录出生交当前scope，不缓存来源。
     # 函数用途: 绑定原HOT路径和可选本地IO策略。
-    def __init__(self, path: str | Path, *, coordinator_io: bool = False) -> None:
-        self.coordinator_io = coordinator_io
+    def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
-        if self.coordinator_io:
-            _coordinator_lesson_write(lambda: ensure_private_dir(self.path.parent))
-        else:
-            ensure_private_dir(self.path.parent)
+        ensure_private_dir(self.path.parent)
 
     # LLM: 旧接口只返回记录，写入门槛与真实副作用事实全部委托同一实现。
     # 函数用途: 兼容调用者把短规则绑定到正式lesson。
@@ -1337,7 +1296,7 @@ class HotRuleRepository:
             evidence_groups=tuple(sorted(_evidence_groups(candidate))),
             promoted_at=utc_now_iso(),
         )
-        with locked_json_path(self.path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write})):
+        with locked_json_path(self.path):
             existing = _read_hot_records(self.path)
             prior = next((item for item in existing if item.hot_id == hot_id), None)
             if prior is not None and (prior.candidate_id != candidate.candidate_id or prior.rule != record.rule):
@@ -1368,9 +1327,8 @@ class HotRuleRepository:
                         f"has status={target_record.status!r}; effect_outcome=not_started; side=not_started; "
                         "next=promote HOT against the active successor lesson"
                     )
-            _write_lesson_text(self.path, _render_hot([*existing, record]), **({} if not self.coordinator_io else {"coordinator_io": True}))
-            demoted = _demote_hot_excess_unlocked(self.path, heat_rows=heat_rows, reserved_hot_id=record.hot_id,
-                                                  **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_lesson_text(self.path, _render_hot([*existing, record]))
+            demoted = _demote_hot_excess_unlocked(self.path, heat_rows=heat_rows, reserved_hot_id=record.hot_id)
         if demoted:
             logger.warning(
                 "HOT budget exceeded: demoted %d cold rule(s) back to lessons: %s",
@@ -1389,9 +1347,8 @@ class HotRuleRepository:
     # LLM: C锁等待/读/预算/排序仍Root外，原降级条件不变，仅准确FD与末写入门。
     # 函数用途: 按原预算移出冷HOT记录，lesson本体保持。
     def demote_cold_rules(self, *, heat_rows: Mapping[str, Mapping[str, object]] | None = None) -> list[HotRuleRecord]:
-        with locked_json_path(self.path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_lesson_write})):
-            return _demote_hot_excess_unlocked(self.path, heat_rows=heat_rows,
-                                               **({} if not self.coordinator_io else {"coordinator_io": True}))
+        with locked_json_path(self.path):
+            return _demote_hot_excess_unlocked(self.path, heat_rows=heat_rows)
 
 
 # LLM: lesson 候选必须是 approved 且落点为 lesson，拒绝将长期事实换个文件名写入。
@@ -1738,7 +1695,6 @@ def hot_records_within_budget(
 def _demote_hot_excess_unlocked(
     path: Path,
     *,
-    coordinator_io: bool = False,
     heat_rows: Mapping[str, Mapping[str, object]] | None = None,
     reserved_hot_id: str = "",
 ) -> list[HotRuleRecord]:
@@ -1760,7 +1716,7 @@ def _demote_hot_excess_unlocked(
         demoted.append(record)
     if demoted:
         kept = [record for record in existing if record not in demoted]
-        _write_lesson_text(path, _render_hot(kept), **({} if not coordinator_io else {"coordinator_io": True}))
+        _write_lesson_text(path, _render_hot(kept))
     return demoted
 
 
@@ -1790,41 +1746,20 @@ def _rebuild_committed_lesson_routing(repository, record, changed, *, hint_recor
         else:
             repository.rebuild_routing_index()
     except Exception as exc:
-        if getattr(repository, "coordinator_io", False) and isinstance(
-            exc,
-            (
-                GlobalWriteCommitUnavailable,
-                GlobalWriteInWorkerError,
-                LocalControlCoordinatorUnavailable,
-                OwnerManagementIngressUnavailable,
-            ),
-        ):
-            raise
         raise LessonRoutingPendingError(record, changed) from exc
 
 
-# LLM: 调用方已持原目标锁且已完成验证/渲染，默认原writer调用形状；C只提交准确path的现成raw，不传任意业务callback。
 # 函数用途: 将lesson、heat、routing或HOT原正文做一次原子末写，失败保持原partial。
-def _write_lesson_text(path, raw, *, coordinator_io=False):
-    if coordinator_io:
-        return _coordinator_lesson_write(lambda: write_private_text_file_atomic_unlocked(
-            path, raw, replace_once=True))
+def _write_lesson_text(path, raw):
     return write_private_text_file_atomic_unlocked(path, raw)
 
 
-# LLM: 每次固定本地写都消费当前原global scope，不储存source/授权或把预算、扫描、锁等待放Root。
-# 函数用途: 为C原lesson/HOT资源的准确出生与raw末写调用原同步门。
-def _coordinator_lesson_write(operation):
-    return execute_global_write(operation, require_scope=True)
 
 
-def _ensure_dir_if_missing(directory: Path, *, coordinator_io: bool) -> None:
+def _ensure_dir_if_missing(directory: Path) -> None:
     if directory.exists():
         return
-    if coordinator_io:
-        _coordinator_lesson_write(lambda: ensure_private_dir(directory))
-    else:
-        ensure_private_dir(directory)
+    ensure_private_dir(directory)
 
 
 def _reject_symlink_dir(directory: Path) -> None:
@@ -2304,7 +2239,6 @@ def _reconcile_duplicate_active_subjects(
     *,
     now_iso: str,
     now_epoch: float,
-    coordinator_io: bool,
 ) -> None:
     grouped: dict[tuple[str, str, str], list[str]] = {}
     for lid, row in rows.items():
@@ -2316,7 +2250,6 @@ def _reconcile_duplicate_active_subjects(
             str(row.get("scope_key") or ""),
         )
         grouped.setdefault(key, []).append(lid)
-    path_options = {} if not coordinator_io else {"birth_commit": _coordinator_lesson_write}
     for _key, group_ids in grouped.items():
         if len(group_ids) <= 1:
             continue
@@ -2348,7 +2281,7 @@ def _reconcile_duplicate_active_subjects(
         )
         winner = loaded[0][0]
         for loser, loser_path in loaded[1:]:
-            with locked_json_path(loser_path, **path_options):
+            with locked_json_path(loser_path):
                 try:
                     raw_loser = read_text_beneath(lessons_dir, (loser_path.name,))
                     if raw_loser is None:
@@ -2369,7 +2302,6 @@ def _reconcile_duplicate_active_subjects(
                 _write_lesson_text(
                     loser_path,
                     rendered,
-                    **({} if not coordinator_io else {"coordinator_io": True}),
                 )
             rows[loser.lesson_id] = _build_heat_row(
                 demoted,
@@ -2387,12 +2319,11 @@ def _archive_lesson_file(
     bucket_name: str,
     now_epoch: float,
     cutoff_seconds: float,
-    coordinator_io: bool,
 ) -> tuple[bool, int]:
     src_path = lessons_dir / filename
     if not _is_canonical_lesson_filename(filename) or src_path.is_symlink() or not src_path.exists():
         return False, 0
-    path_options = {} if not coordinator_io else {"birth_commit": _coordinator_lesson_write}
+    path_options = {}
     archive_root = lessons_dir / "archive"
     bucket_dir = archive_root / bucket_name
     if archive_root.is_symlink() or bucket_dir.is_symlink():
@@ -2415,8 +2346,8 @@ def _archive_lesson_file(
             sup_at = _parse_iso_epoch(record.superseded_at)
             if sup_at > 0.0 and (now_epoch - sup_at) < cutoff_seconds:
                 return False, bytes_loaded
-        _ensure_dir_if_missing(archive_root, coordinator_io=coordinator_io)
-        _ensure_dir_if_missing(bucket_dir, coordinator_io=coordinator_io)
+        _ensure_dir_if_missing(archive_root)
+        _ensure_dir_if_missing(bucket_dir)
         dest_path = bucket_dir / filename
         if dest_path.exists() and not dest_path.is_symlink():
             try:
@@ -2437,10 +2368,7 @@ def _archive_lesson_file(
                 finally:
                     os.close(dfd)
 
-        if coordinator_io:
-            _coordinator_lesson_write(_move_op)
-        else:
-            _move_op()
+        _move_op()
     return True, bytes_loaded
 
 
@@ -2512,9 +2440,7 @@ def _add_normalized_pin_tokens(pins: set[str], tokens: Iterable[str]) -> None:
 def _retire_hot_rules_for_lesson(hot: HotRuleRepository, *, target_lesson_id: str) -> list[HotRuleRecord]:
     if not hot.path.exists():
         return []
-    hot_cio = bool(getattr(hot, "coordinator_io", False))
-    options = {} if not hot_cio else {"birth_commit": _coordinator_lesson_write}
-    with locked_json_path(hot.path, **options):
+    with locked_json_path(hot.path):
         existing = _read_hot_records(hot.path)
         removed = [row for row in existing if row.lesson_id == target_lesson_id]
         if not removed:
@@ -2524,6 +2450,5 @@ def _retire_hot_rules_for_lesson(hot: HotRuleRepository, *, target_lesson_id: st
         _write_lesson_text(
             hot.path,
             rendered,
-            **({} if not hot_cio else {"coordinator_io": True}),
         )
         return removed

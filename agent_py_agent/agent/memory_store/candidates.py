@@ -1,4 +1,3 @@
-# LLM: C显式IO保持原身份/状态/字节；大文件摘要仅按五元stat复用的有界内存投影，小文件仍逐次强摘要，业务锁与CAS不变。
 # 模块用途: 管理唯一候选源及可失效的解析/摘要缓存，避免后台热查询重复读取多MiB账本。
 from __future__ import annotations
 
@@ -20,11 +19,11 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ..common.global_write_commit import execute_global_write
 from ..common.json_io import (
     locked_json_path,
     read_jsonl_objects_report,
@@ -402,27 +401,20 @@ class CandidateStateChangedError(RuntimeError):
 
 
 # LLM: Service 只接收结构化 observation/review；不解析聊天正文或相似文本。
-# LLM: C只给原目录/锁FD/raw末写接当前scope；所有状态机/merge/CAS/配额原算法保持，同步锁不缩短。
 # LLM: 写前失效、成功后仅发表字节探针，读验证后才发表模型缓存；readonly_rows仅内部借用，公开返回深复制隔离。
 # 类用途: 管理owner唯一候选源及同代只读索引，不创建第二事实源或保存活来源。
 class CandidateService:
     # LLM: 构造器只绑定 owner 规范路径和可选 quota；创建目录不读取或迁移旧候选源。
-    # LLM: coordinator_io只存策略，目录出生消费原scope；quota与唯一候选身份不变，不存source/callback。
     # 函数用途: 绑定唯一候选仓库，C按当前原门准备原父目录。
     def __init__(
         self,
         path: str | Path,
         *,
         quota_enforcer: OwnerQuotaEnforcer | None = None,
-        coordinator_io: bool = False,
     ) -> None:
         self.path = Path(path)
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
-        self.coordinator_io = coordinator_io
-        if self.coordinator_io:
-            _coordinator_candidate_write(lambda: ensure_private_dir(self.path.parent))
-        else:
-            ensure_private_dir(self.path.parent)
+        ensure_private_dir(self.path.parent)
         self.quota_enforcer = quota_enforcer
 
     # LLM: 重放同一 observation key 只更新时间和 refs，不增加 occurrence_count。
@@ -432,7 +424,6 @@ class CandidateService:
 
     # LLM: 批观察全部验证后才在同一锁内替换账本；调用方不得用逐条调用冒充批次原子性。
     # 函数用途: 原子写入一批候选，任一条非法时整个批次不改变 candidates.jsonl。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def observe_many(
         self,
@@ -445,12 +436,11 @@ class CandidateService:
                     candidates,
                     observations,
                 )
-                _write_candidates_unlocked(self.path, candidates, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+                _write_candidates_unlocked(self.path, candidates, admission=admission)
                 return committed
 
     # LLM: 结构已校验；好观察先原子合并，坏观察只可新建阻塞行而绝不修改同ID旧行，全批只落盘一次。
     # 函数用途: 保留首次缺证据候选的可修复回执，同时禁止借证据与坏操作污染。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def observe_evidence_batch(self, observations: list, failures: list[str]) -> list:
         from .evidence_admission import assemble_evidence_batch
@@ -458,7 +448,7 @@ class CandidateService:
         with _quota_admission(self.quota_enforcer) as admission, self._locked_candidates():
             rows = _hydrate_observation_targets(self.path, self._load_unlocked(), observations)
             rows, results = assemble_evidence_batch(rows, observations, failures)
-            _write_candidates_unlocked(self.path, rows, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_candidates_unlocked(self.path, rows, admission=admission)
             return results
 
     # LLM: 冷热均先严格验证/借用、过滤排序切片，再且仅深复制实际结果；覆盖加载仍由原方法提供。
@@ -538,7 +528,7 @@ class CandidateService:
         if candidate_projection_stamp(self.path) != source:
             raise CandidateIndexUnavailableError.changed()
 
-    def advance_read_index(self, *, budget: RetentionScanBudget | None = None) -> bool:
+    def advance_read_index(self, *, budget: RetentionScanBudget | None = None, commit=None) -> bool:
         """维护入口只补一片旧排序树。争用时立即返回，继续下一次维护拍。"""
         import sqlite3
 
@@ -550,7 +540,7 @@ class CandidateService:
             manifest = read_manifest(self.path)
             if candidate_projection_stamp(self.path) != source:
                 return False
-            options = {"birth_commit": _coordinator_candidate_write} if self.coordinator_io else {}
+            options = {"birth_commit": commit} if commit is not None else {}
             build_lock = legacy_projection_path(self.path)
             if manifest is None:
                 if source is None or source[1] == 0:
@@ -561,7 +551,7 @@ class CandidateService:
                     return False
                 # 同一代昂贵正文的准备单飞，并且不占用候选读写/配额锁。
                 with locked_json_path(build_lock, blocking=False, **options):
-                    return advance_legacy_index(self.path, source, budget=budget, commit_projection=self._commit_legacy_projection)
+                    return advance_legacy_index(self.path, source, budget=budget, commit_projection=partial(self._commit_legacy_projection, commit=commit))
             rows = CandidateRows(self.path, manifest)
             start = page_index_progress(rows)
             if start == len(rows) and not legacy_index_leaves_present(self.path):
@@ -571,14 +561,14 @@ class CandidateService:
             if budget.exhausted():
                 return False
             if start == len(rows):
-                return self._commit_v2_projection(source, rows)
+                return self._commit_v2_projection(source, rows, commit=commit)
             with locked_json_path(build_lock, blocking=False, **options):
                 if candidate_projection_stamp(self.path) != source:
                     return False
                 prepare_index_window(rows, start, budget)
                 if rows.page_build_end == start:
                     return False
-                return self._commit_v2_projection(source, rows)
+                return self._commit_v2_projection(source, rows, commit=commit)
         except (BlockingIOError, CandidateIndexUnavailableError, OwnerQuotaLockContention):
             return False
         except sqlite3.Error as error:
@@ -605,30 +595,36 @@ class CandidateService:
                 raise
             raise CandidateStoreCorruptError("candidate index source is damaged") from error
 
-    def _commit_v2_projection(self, source, rows):
-        with _quota_admission(self.quota_enforcer, blocking=False) as admission, self._locked_candidates(blocking=False):
+    def _commit_v2_projection(self, source, rows, *, commit):
+        with (
+            _quota_admission(self.quota_enforcer, blocking=False, birth_commit=commit) as admission,
+            self._locked_candidates(blocking=False, birth_commit=commit),
+        ):
             if candidate_projection_stamp(self.path) != source:
                 return False
-            publish = _coordinator_candidate_write if self.coordinator_io else lambda operation: operation()
+            publish = commit or (lambda operation: operation())
             if not retire_legacy_index(self.path, admission=admission, publish=publish):
                 return False
             if not hasattr(rows, "page_build_end"):
                 return True
             _write_incremental_candidates(
-                self.path, rows, admission=admission, coordinator_io=self.coordinator_io,
-                cold_changes=None, cold_redaction=None, projection_only=True,
+                self.path, rows, admission=admission,
+                cold_changes=None, cold_redaction=None, projection_only=True, commit=commit,
             )
             return rows.page_build_end == len(rows)
 
-    def _commit_legacy_projection(self, source, changes, operation):
-        with _quota_admission(self.quota_enforcer, blocking=False) as admission, self._locked_candidates(blocking=False):
+    def _commit_legacy_projection(self, source, changes, operation, *, commit):
+        with (
+            _quota_admission(self.quota_enforcer, blocking=False, birth_commit=commit) as admission,
+            self._locked_candidates(blocking=False, birth_commit=commit),
+        ):
             if candidate_projection_stamp(self.path) != source or read_manifest(self.path) is not None:
                 raise CandidateIndexUnavailableError.changed()
             admission.check(changes)
-            if self.coordinator_io:
-                _coordinator_candidate_write(operation)
-            else:
+            if commit is None:
                 operation()
+            else:
+                commit(operation)
 
     def review_candidate_summaries(self, project):
         """仅显式人工审核完整核验。换代导致旧叶退休时不得误报数据损坏。"""
@@ -701,7 +697,7 @@ class CandidateService:
                     if not rows:
                         return ()
                     # 原JSONL迁移沿唯一写口，失败不发表新头；不另建权威或截断旧数据。
-                    _write_candidates_unlocked(self.path, rows, admission=admission, coordinator_io=self.coordinator_io)
+                    _write_candidates_unlocked(self.path, rows, admission=admission)
                     rows = self._load_unlocked()
                 if ready(rows):
                     return read_anchors(rows, scopes)
@@ -717,7 +713,7 @@ class CandidateService:
                 rows.anchor_build_positions = range(start, rows.anchor_build_end)
                 for position in rows.anchor_build_positions:
                     rows[position]
-                _write_candidates_unlocked(self.path, rows, admission=admission, coordinator_io=self.coordinator_io)
+                _write_candidates_unlocked(self.path, rows, admission=admission)
 
     def filter_observation_conflicts(self, observations, *, rejected_bindings=()):
         """在原候选锁内按索引预演观察，不复制全部历史或提前写入。"""
@@ -741,11 +737,10 @@ class CandidateService:
 
     # LLM: 调用方已持quota→policy；候选锁覆盖快照核对和正式写入，期间不能合并/审核该候选。
     # 函数用途: 为最终提交锁定已验证的完整候选快照。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     @contextmanager
     def locked_snapshot(self, expected: MemoryCandidate) -> Iterator[MemoryCandidate]:
-        with candidate_commit_lock(self.path, **({} if not self.coordinator_io else {"coordinator_io": True})):
+        with candidate_commit_lock(self.path):
             current = _load_one_candidate_unlocked(self, expected.candidate_id)
             if current != expected:
                 raise CandidateStateChangedError(current.status if current is not None else "missing")
@@ -753,7 +748,6 @@ class CandidateService:
 
     # LLM: 只补尚未指定的长期落点；调用方已用统一目标政策判断，完整快照CAS先于任何字段写入。
     # 函数用途: 同状态下持久化默认目标，不放开通用状态机或改写终态候选。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def fill_long_term_target(self, expected: MemoryCandidate, reviewer: str) -> MemoryCandidate:
         actor = str(reviewer or "").strip()
@@ -772,7 +766,7 @@ class CandidateService:
             rows[index] = replace(current, promotion_target="long_term", updated_at=now,
                 status_history=[*current.status_history,
                     _status_event(current.status, actor=actor, note="default_long_term_target", at=now)])
-            _write_candidates_unlocked(self.path, rows, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_candidates_unlocked(self.path, rows, admission=admission)
             return rows[index]
 
     # LLM: 只供 conservative_v2 自动同主题替换：完整快照CAS，仅已批准的 add 可改为带目标与版本的 replace 并清空冲突；
@@ -801,12 +795,11 @@ class CandidateService:
             if bindings.conflicts(bound):
                 return None
             rows[index] = replace(bound, target_evidence_bindings=binding_history(bound))
-            _write_candidates_unlocked(self.path, rows, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_candidates_unlocked(self.path, rows, admission=admission)
             return rows[index]
 
     # LLM: 字符串保持旧审核入口；快照锁内CAS，仅放行已批准用户长期候选补默认目标，其它同状态仍幂等。
     # 函数用途: 推进候选状态并可补充替换目标、冲突和晋升落点。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def transition(
         self,
@@ -839,7 +832,7 @@ class CandidateService:
                 if updated is current:
                     return current
                 candidates[index] = updated
-                _write_candidates_unlocked(self.path, candidates, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+                _write_candidates_unlocked(self.path, candidates, admission=admission)
                 return updated
 
     # LLM: 批次最多32条，逐项完整快照CAS；合法转换共用单条状态实现，一次准入/一次耐久替换后才返回成功。
@@ -870,8 +863,7 @@ class CandidateService:
                 except (KeyError, CandidateStateChangedError, CandidateTransitionError) as exc:
                     results.append(exc)
             if changed:
-                _write_candidates_unlocked(self.path, rows, admission=admission,
-                    **({} if not self.coordinator_io else {"coordinator_io": True}))
+                _write_candidates_unlocked(self.path, rows, admission=admission)
             return tuple(results)
 
     # LLM: quota先于candidate；逐项CAS与单条_promoted_rows共用终态及硬删除规则，不新建批次状态账。
@@ -883,7 +875,7 @@ class CandidateService:
         if not expected_candidates:
             return ()
         with _quota_admission(self.quota_enforcer) as admission, candidate_redaction_lock(
-                self.path, **({} if not self.coordinator_io else {"coordinator_io": True})):
+                self.path):
             rows, results, hashes = self._load_unlocked(), [], set()
             indices = CandidateIdPositions(rows) if isinstance(rows, CandidateRows) else {row.candidate_id: i for i, row in enumerate(rows)}
             changed = False
@@ -910,8 +902,7 @@ class CandidateService:
             if changed or hashes:
                 cold = {"cold_redaction": {"hashes": hashes, "excluded": set(), "reviewer": reviewer,
                                            "now": utc_now_iso()}} if hashes else {}
-                _write_candidates_unlocked(self.path, rows, admission=admission, **cold,
-                    **({} if not self.coordinator_io else {"coordinator_io": True}))
+                _write_candidates_unlocked(self.path, rows, admission=admission, **cold)
             return tuple(results)
 
     # LLM: 仅合并候选批准与默认落点，不授予正式发布权限；snapshot CAS及原状态机/配额/锁仍由transition执行。
@@ -935,8 +926,7 @@ class CandidateService:
             if expected.status in TERMINAL_CANDIDATE_STATUSES:
                 return expected
             rows[index] = _deferred_candidate(expected, reason)
-            _write_candidates_unlocked(self.path, rows, admission=admission,
-                **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_candidates_unlocked(self.path, rows, admission=admission)
             return rows[index]
 
     # LLM: 正式落点提交成功后才能标 promoted；失败时保留 approved 供安全重试。
@@ -955,13 +945,12 @@ class CandidateService:
 
     # LLM: 晋升复用原锁；remove显式携带hash清理意图，终态幂等重试也必须清冷孤儿，不依赖热行变化。
     # 函数用途: 提交不会留下“已晋升但未脱敏”中间状态的候选终态。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def mark_promoted_admitted(self, candidate_id, admission, review: tuple[str, str, str]):
         ref = str(review[1] or "").strip()
         if not ref:
             raise ValueError("promotion_ref is required")
-        with candidate_redaction_lock(self.path, **({} if not self.coordinator_io else {"coordinator_io": True})):
+        with candidate_redaction_lock(self.path):
             candidates = self._load_unlocked()
             index = _candidate_index(candidates, candidate_id)
             current = candidates[index]
@@ -971,8 +960,7 @@ class CandidateService:
             rows = _promoted_rows(candidates, index, review)
             cold = {"cold_redaction": {"hashes": {current.content_hash}, "excluded": set(),
                 "reviewer": review[0], "now": utc_now_iso()}} if current.proposed_action == "remove" else {}
-            _write_candidates_unlocked(self.path, rows, admission=admission, **cold,
-                **({} if not self.coordinator_io else {"coordinator_io": True}))
+            _write_candidates_unlocked(self.path, rows, admission=admission, **cold)
             return rows[index]
 
     # LLM: Hard delete 清正文但保留 hash/id/status 审计，不得改写 ConversationStore 原话。
@@ -992,7 +980,6 @@ class CandidateService:
 
     # LLM: 晋升硬删除传入外层准入，普通入口自行准入；同一候选写入协议不再 policy→quota 重入。
     # 函数用途: 按已有准入或普通配额通道清除候选正文，保留身份与审计。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def redact_content_admitted(self, admission: OwnerQuotaAdmission | None, options: dict) -> int:
         if admission is None:
@@ -1003,10 +990,10 @@ class CandidateService:
         if not hashes:
             return 0
         now = utc_now_iso()
-        with candidate_redaction_lock(self.path, **({} if not self.coordinator_io else {"coordinator_io": True})):
+        with candidate_redaction_lock(self.path):
             header = read_manifest(self.path)
             if header is not None:
-                _finish_candidate_cleanup(self.path, header, coordinator_io=self.coordinator_io, admissions=(admission,))
+                _finish_candidate_cleanup(self.path, header, admissions=(admission,))
             candidates = self._load_unlocked()
             replacements = [
                 _redacted_candidate(item, hashes=hashes, excluded=excluded,
@@ -1017,14 +1004,12 @@ class CandidateService:
             if changed or _cold_archive_names(self.path):
                 rows = [new if new is not None else old for old, new in zip(candidates, replacements, strict=True)]
                 _write_candidates_unlocked(self.path, rows, admission=admission,
-                    cold_redaction={"hashes": hashes, "excluded": excluded, "reviewer": options.get("reviewer"), "now": now},
-                    **({} if not self.coordinator_io else {"coordinator_io": True}))
+                    cold_redaction={"hashes": hashes, "excluded": excluded, "reviewer": options.get("reviewer"), "now": now})
             return changed
 
     # LLM: 排除标记只按精确 candidate_id 写结构化原因码，不改状态、不写状态历史、不看正文；
     #   幂等：同值重复标记不产生写入，状态机与人工审核路径都不受影响。
     # 函数用途: 给一批候选写排除自动晋升的持久原因码，返回实际变化条数。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def mark_promotion_excluded(
         self,
@@ -1040,7 +1025,7 @@ class CandidateService:
             candidates = self._load_unlocked()
             changed = _mark_excluded_candidates(candidates, ids, code, utc_now_iso())
             if changed:
-                _write_candidates_unlocked(self.path, candidates, admission=admission, **({} if not self.coordinator_io else {"coordinator_io": True}))
+                _write_candidates_unlocked(self.path, candidates, admission=admission)
             return changed
 
     # LLM: 未终态按最后观察计龄，审核更新时间不冒充新证据；此入口只规划不删除。
@@ -1065,7 +1050,6 @@ class CandidateService:
     # LLM: 精确ID且仅合法未晋升状态；同锁CAS后删除并仅归档其余陈旧未晋升终态，传递调用方now而非重取墙钟。
     #   无快照调用保留原状态检查；版本绑定仍脱敏保留，全跳过或账本未变时不重写。
     # 函数用途: 按本次保留运行时间清理未晋升候选，保留已晋升行，并准确报告锁前变化。
-    # LLM: C复用同一原锁/序列化/准入，仅出生与raw末写消费原scope；状态/身份/事务顺序不变。
     # 函数用途: 沿原候选业务取得真实锁并保完整失败事实，不以活来源替换领域裁决。
     def delete_terminal(
         self,
@@ -1136,10 +1120,9 @@ class CandidateService:
                 candidates = borrowed if borrowed is not None else self._load_unlocked()
         return _candidate_stats_from_rows(candidates)
 
-    # LLM: 只返回原同path锁，C透传准确FD出生，不缓存活来源或缩短锁内业务；默认调用形状不加False。
     # 函数用途: 给候选原读写算法取得相同双层锁，等待与全文件读取都门外。
-    def _locked_candidates(self, *, blocking=True):
-        options = {} if not self.coordinator_io else {"birth_commit": _coordinator_candidate_write}
+    def _locked_candidates(self, *, blocking=True, birth_commit=None):
+        options = {"birth_commit": birth_commit} if birth_commit is not None else {}
         if not blocking:
             options['blocking'] = False
         return locked_json_path(self.path, **options)
@@ -1488,26 +1471,27 @@ class _QuotaAdmissionContext:
 
 # LLM: 上下文管理只包 owner quota admission，不吞掉任何配额异常。
 # 函数用途: 获取候选整文件 mutation 的 quota admission。
-def _quota_admission(enforcer: OwnerQuotaEnforcer | None, *, blocking=True):
+def _quota_admission(enforcer: OwnerQuotaEnforcer | None, *, blocking=True, birth_commit=None):
     if enforcer is not None:
-        return enforcer.admission(**({} if blocking else {'blocking': False}))
+        options = {} if blocking else {"blocking": False}
+        if birth_commit is not None:
+            options["birth_commit"] = birth_commit
+        return enforcer.admission(**options)
     return _QuotaAdmissionContext()
 
 
 # LLM: 写入用完整当前态原子 replace；不能 append 第二条相同 candidate_id。候选装记忆正文，走私有原子写（0600，目录 0700），
 #   已有 0644 的旧文件下次写入即收紧；改动同步 test_memory_file_permissions。
-# LLM: serialize/admission.check仍持原领域锁在Root外；C只把准备好的raw replace_once交原scope，默认字节/调用形状不变。
 # 函数用途: 在owned副本归一化后原子写入，只发表字节探针，下一次读取仍须校验实际磁盘模型。
 def _write_candidates_unlocked(
     path: Path,
     candidates: list[MemoryCandidate],
     *,
     admission: Any,
-    coordinator_io: bool = False,
     cold_changes: dict[str, str] | None = None,
     cold_redaction: dict | None = None,
 ) -> None:
-    _write_incremental_candidates(path, candidates, admission=admission, coordinator_io=coordinator_io,
+    _write_incremental_candidates(path, candidates, admission=admission,
                                   cold_changes=cold_changes, cold_redaction=cold_redaction)
 
 
@@ -2054,10 +2038,6 @@ def _is_binding_tombstone(item: MemoryCandidate) -> bool:
             item.source_run_ids, item.learning_source, item.learning_source_coverage)))
 
 
-# LLM: 本函数不持source，仅消费原global scope；原candidate锁已由调用方持有，不能包merge/scan/embedding。
-# 函数用途: 在C的当前真实末门执行一次准确目录/FD出生或已准备raw写。
-def _coordinator_candidate_write(operation):
-    return execute_global_write(operation, require_scope=True)
 
 
 _COLD_MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])\.jsonl")
@@ -2252,7 +2232,7 @@ def _cold_redaction_plan(path: Path, options: dict, staged: dict[str, str] | Non
 
 # LLM: 私有no-follow原子写/fsync后以64KiB块完整SHA256读回；兼容Python3.10，验证失败不继续提交热行。
 # 函数用途: 沿原quota和coordinator末门写冷归档，读回核对字节后才能替换热记录。
-def _write_cold_changes(path: Path, changes: dict[str, str], *, coordinator_io: bool) -> None:
+def _write_cold_changes(path: Path, changes: dict[str, str]) -> None:
     for name, text in sorted(changes.items()):
         if not _COLD_MONTH.fullmatch(name):
             raise CandidateStoreCorruptError("candidate cold archive filename is invalid")
@@ -2260,10 +2240,7 @@ def _write_cold_changes(path: Path, changes: dict[str, str], *, coordinator_io: 
         # 函数用途: 在原scope中执行当前月份的私有原子替换。
         def operation():
             write_text_atomic_beneath(path.parent, ("candidates_archive", name), text)
-        if coordinator_io:
-            _coordinator_candidate_write(operation)
-        else:
-            operation()
+        operation()
         descriptor = open_readonly_file_beneath(path.parent, ("candidates_archive", name))
         digest = hashlib.sha256()
         with os.fdopen(descriptor, "rb") as stream:
@@ -2326,8 +2303,7 @@ def _compact_terminal_candidates(service, before, maximum, now):
         if not selected:
             return 0
         rows, archives = _prepare_cold_compaction(service.path, rows, selected)
-        _write_candidates_unlocked(service.path, rows, admission=admission, cold_changes=archives,
-            **({} if not service.coordinator_io else {"coordinator_io": True}))
+        _write_candidates_unlocked(service.path, rows, admission=admission, cold_changes=archives)
         return len(selected)
 
 
@@ -2342,8 +2318,7 @@ def _commit_retention_rows(service, candidates, ids, admission, now=None):
     options = {"candidate_ids": ids, "hashes": set(), "excluded": set(), "reviewer": "retention", "now": current.isoformat()}
     archives.update(_cold_redaction_plan(service.path, options, archives))
     if retained != candidates or archives:
-        _write_candidates_unlocked(service.path, retained, admission=admission, cold_changes=archives, cold_redaction=options,
-            **({} if not service.coordinator_io else {"coordinator_io": True}))
+        _write_candidates_unlocked(service.path, retained, admission=admission, cold_changes=archives, cold_redaction=options)
     return deleted
 
 
@@ -2383,7 +2358,7 @@ def _candidate_cleanup_missing(path, parts):
     return False
 
 
-def _finish_candidate_cleanup(path, manifest, *, coordinator_io, admissions=()):
+def _finish_candidate_cleanup(path, manifest, *, admissions=(), commit=None):
     """完成已发表当前态的旧正文删除义务；失败保留头中义务供原锁下重试。"""
     from ..common.nofollow_fs import unlink_file_beneath
     cleanup = manifest.get('cleanup', ())
@@ -2418,22 +2393,28 @@ def _finish_candidate_cleanup(path, manifest, *, coordinator_io, admissions=()):
     for name in cleanup:
         # 规划内被覆盖但从未发表的中间节点也在幂等义务中；不存在时没有写效果，
         # 无需重复G1核验。已存在或缺失不能证明的节点仍逐叶进入原末门。
-        if coordinator_io and _candidate_cleanup_missing(path, (path.name + '.records', name)):
+        if commit is not None and _candidate_cleanup_missing(path, (path.name + '.records', name)):
             continue
         def operation(name=name):
             return unlink_file_beneath(path.parent, (path.name + '.records', name))
         try:
-            _coordinator_candidate_write(operation) if coordinator_io else operation()
+            if commit is None:
+                operation()
+            else:
+                commit(operation)
         except FileNotFoundError:
             pass
     if cleanup_parts is not None:
         def operation():
             return unlink_file_beneath(path.parent, cleanup_parts)
-        _coordinator_candidate_write(operation) if coordinator_io else operation()
+        if commit is None:
+            operation()
+        else:
+            commit(operation)
 
 
 def _write_incremental_candidates(
-    path, candidates, *, admission, coordinator_io, cold_changes, cold_redaction, projection_only=False,
+    path, candidates, *, admission, cold_changes, cold_redaction, projection_only=False, commit=None,
 ):
     from ..common.nofollow_fs import write_bytes_atomic_beneath
     from ..conversation.store_io import _touch_node
@@ -2451,7 +2432,7 @@ def _write_incremental_candidates(
         cleanup = previous["cleanup"]
     else:
         if previous is not None:
-            _finish_candidate_cleanup(path, previous, coordinator_io=coordinator_io, admissions=(admission,))
+            _finish_candidate_cleanup(path, previous, admissions=(admission,))
         if isinstance(candidates, CandidateRows):
             rows = candidates
             redacted = [row for _, row, _ in rows.changed() if row.content_redacted_at and not row._raw_json_line]
@@ -2486,7 +2467,7 @@ def _write_incremental_candidates(
     created = []
     shards_prepared = False
     try:
-        _write_cold_changes(path, archives, coordinator_io=coordinator_io)
+        _write_cold_changes(path, archives)
         for name, raw in writes.items():
             def operation(name=name, raw=raw):
                 from ..common.nofollow_fs import read_bytes_beneath
@@ -2507,22 +2488,25 @@ def _write_incremental_candidates(
                     return False
                 write_bytes_atomic_beneath(path.parent, parts, raw)
                 return True
-            born = _coordinator_candidate_write(operation) if coordinator_io else operation()
+            born = operation() if commit is None else commit(operation)
             if born:
                 created.append(name)
         def publish():
-            write_private_text_file_atomic_unlocked(path, text, **({'replace_once': True} if coordinator_io else {}))
-        _coordinator_candidate_write(publish) if coordinator_io else publish()
+            write_private_text_file_atomic_unlocked(path, text, **({"replace_once": True} if commit else {}))
+        if commit is None:
+            publish()
+        else:
+            commit(publish)
         _publish_written_candidates(path, text, [])
         if not projection_only:
-            _finish_candidate_cleanup(path, {'cleanup': cleanup}, coordinator_io=coordinator_io, admissions=(admission,))
+            _finish_candidate_cleanup(path, {'cleanup': cleanup}, admissions=(admission,))
         # 头的cleanup只包含已幂等完成的相对名字；保留它无需第二次权威写入。
     except BaseException:
         _drop_candidate_load_cache(path)
         # 原头身份未变才证明本次没有发表；已发表或结果未知时保留新根及恢复义务。
         if _candidate_load_stamp(path) == original_stamp:
             try:
-                _finish_candidate_cleanup(path, {'cleanup': created}, coordinator_io=coordinator_io, admissions=(admission,))
+                _finish_candidate_cleanup(path, {'cleanup': created}, admissions=(admission,), commit=commit)
             except BaseException:
                 pass  # 保留最初失败；未发表的孤立节点不具有当前态权威。
         raise

@@ -1328,7 +1328,6 @@ def _require_gateway_conversation_ready(
 # 函数用途: 构造精确运行参数，已发布的恢复身份优先，未发布时沿已经校验的活动任务或 Goal 绑定。
 # LLM: 附件先按已解析owner校验，与引用合并到同次typed输入；attrs仅执行投影，跨owner/损坏不退化文本。
 # 函数用途: 构造当前请求执行参数，并验证显式输入附件的归属与资源上限。
-# LLM: 前台source仅捕获原实际C/W invocation/Agent/claim，Count0 None零IO；媒体/actor/refs/原所有参数保持，不由运输投影创建执行身份。
 # 函数用途: 在原Gateway参数构造处接同一请求安全点，保留原执行选项和全部宿主事实。
 # LLM: 原worker复验receipt后构造；深拷贝分离执行权威与attrs，exact读取根不继承shared例外。
 # 函数用途: 冻结Bot原工具交集及目录写边界，不从模型attrs反推授权。
@@ -1406,7 +1405,6 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     from ..conversation.host_message_context import context_for_input
 
     host_input = context_for_input(context.agent, actor, references, request.get('input_media') or ()) if actor is not None else None
-    from .multiprocess_active_input import pending_turn_input_source
 
     plugin_policy = (request.get("metadata") or {}).get("plugin_execution_policy")
     has_plugin_policy = isinstance(plugin_policy, dict) and plugin_policy.get("schema") == "plugin_execution_policy.v1"
@@ -1443,8 +1441,6 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     return params_type(
         **({"bot_execution_policy": bot_policy} if bot_policy is not None else {}),
         stages=context.stages,
-        pending_turn_input_source=None if delegated_read_only else pending_turn_input_source(
-            context.agent, request, conversation.thread_id),
         delegated_read_only=delegated_read_only,
         inject=injections,
         allowed_tools=allowed_tools,
@@ -1816,12 +1812,6 @@ def _execute_gateway_request_body(context: dict, on_chunk) -> None:
 def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
     response = context["response"]
     kind = str(response.get("kind") or "").strip()
-    if kind == "background":
-        from .multiprocess_background_execution import execute_background_request
-
-        result = execute_background_request(context)
-        response.update(ok=True, status="done", background_result=result)
-        return
     ask_request = context["request"]
     if kind == "steer_closeout_replay":
         from .input_delivery_service import validate_steer_closeout_replay
@@ -2215,7 +2205,7 @@ def _handle_gateway_request_steps(
             if resume_marker is None and not uncertain and not history_preparation_pending:
                 with _measure_gateway_stage(stage_timings, "guidance_close_ms"):
                     _settle_pending_gateway_guidance(
-                        agent, context["request_id"], failure, request_kind=context["kind"]
+                        agent, context["request_id"], failure
                     )
             _record_gateway_stage(stage_timings, "execution_ms", execution_started_mono)
             stage_timings["total_ms"] = round((time.monotonic() - started_mono) * 1000, 1)
@@ -2241,10 +2231,9 @@ def _observe_gateway_execution_failure(agent, context, response, error):
         approval_retirement_obligation,
         find_approval_retirement_error,
     )
-    from .request_errors import gateway_request_execution_unknown, request_resource_exit_unconfirmed
+    from .request_errors import request_resource_exit_unconfirmed
 
     request, path = context["request"], context["request_path"]
-    expected = (context["request_id"], request.get("execution_attempt_id"), request.get("lease_epoch"))
     retirement = approval_retirement_obligation(error) is not None
     debt = find_approval_retirement_error(error)
     # 真实physical/common未知优先；只有原ask未启动且原run已实际结算的纯清理才正常收口。
@@ -2257,14 +2246,13 @@ def _observe_gateway_execution_failure(agent, context, response, error):
             if error.obligation.decision.decision == "cancelled":
                 response.update(status="cancelled", error_code="CANCELLED")
             return False
-    if gateway_request_execution_unknown(error, request, expected) or retirement:
+    if retirement:
         from .logging import _report_gateway_side_effect_error
         from .paths import gateway_paths_from_root
-        from .request_worker import _record_execution_outcome_uncertain
+        from .request_worker import _record_approval_retirement_unknown
 
         try:
-            _record_execution_outcome_uncertain(gateway_paths_from_root(path.parent.parent.parent), path, error,
-                expected, **({"execution_agent": agent} if retirement else {}))
+            _record_approval_retirement_unknown(gateway_paths_from_root(path.parent.parent.parent), path, error, agent=agent)
         except Exception as observation_error:
             _report_gateway_side_effect_error("observe_execution_unknown", context["request_id"], observation_error)
         return True
@@ -2501,15 +2489,8 @@ def _provider_retry_not_before(failure: Exception | None) -> float:
 # 只决定会话消息这次释放计不计次（与后台片收尾同一判据，见 store_guidance_recovery.failure_counts_toward_release_limit）。
 # 函数用途: 仅ask在终态前封原live输入窗口，所有请求仍按原规则拒绝挂起guidance；typed新收口不吞。
 def _settle_pending_gateway_guidance(
-    agent: SimpleAgent, request_id: str, failure: Exception | None = None, *, request_kind: str = "ask"
+    agent: SimpleAgent, request_id: str, failure: Exception | None = None
 ) -> None:
-    # LLM: 新live输入收口在旧best-effort catch之外；actual typed/忙预算未结必须到原_process出口，不能被finally静默成failed/canonical。
-    # 函数用途: 先关闭原活动运输窗口并固定未追加输入去向，Count0原None不新增IO。
-    from .multiprocess_active_input import finish_pending_turn_inputs
-
-    # canonical kind与原body分派同源；后台已由自身事务收口，不能在端口退出后借前台来源。
-    if request_kind in {"ask", "steer_closeout_replay"}:
-        finish_pending_turn_inputs(agent, request_id)
     store = getattr(agent, "conversation_store", None)
     if store is None or not str(request_id or "").strip():
         return

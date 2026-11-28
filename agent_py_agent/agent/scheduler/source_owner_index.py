@@ -72,9 +72,6 @@ class SchedulerSourceOwnerIndex:
         return bool(row and row[0] == 'complete')
 
     def mark_source_discovery_complete(self, *, expected_epoch=None):
-        from ..common.global_write_guard import require_global_writer
-
-        require_global_writer('scheduler_source_discovery')
         with closing(self._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             epoch = conn.execute("SELECT value FROM scheduler_due_meta WHERE key='event_source_epoch_v1'").fetchone()

@@ -1,5 +1,5 @@
-# LLM: Count0只持同一canonical生命周期文件锁，原scope固定实际handle/FD；不登记C/W或签迁移许可，有限停机观察仍unknown。
-# 模块用途: 防止单进程与多进程同时占用同一Gateway，并在原state事务中保留有限停机事实。
+# LLM: 同一Gateway独占原生命周期文件锁，原scope固定实际handle/FD，有限停机观察仍unknown。
+# 模块用途: 防止两个服务同时占用同一Gateway，并在原state事务中保留有限停机事实。
 from __future__ import annotations
 
 import json
@@ -29,7 +29,7 @@ class StandaloneLifecycleUnavailable(RuntimeError):
     error_code = "GATEWAY_LIFECYCLE_UNAVAILABLE"
 
 
-# LLM: 对象只能由standalone_lifecycle_guard出生；每次使用须与scope固定的原handle/FD相同，不授予MP或业务执行权。
+# LLM: 对象只能由standalone_lifecycle_guard出生；每次使用须与scope固定的原handle/FD相同。
 # 类用途: 保存这次单进程服务实际持有的文件锁。
 class StandaloneLifecycle:
     # LLM: 只保存已成功取锁的真实句柄，不从JSON或PID文件恢复持锁能力。
@@ -96,13 +96,12 @@ def standalone_lifecycle_guard(root: Path):
             handle.close()
 
 
-# LLM: 仅在正常停止及原cleanup之后调用；原JSON事务内CAS完整前像及本代身份，有限观察永不签complete或旧MP闭封。
+# LLM: 仅在正常停止及原cleanup之后调用；原JSON事务内CAS完整前像及本代身份，有限观察永不签complete。
 # 函数用途: 在现有state内保留真实启动身份和已观察循环结果，明确未接线责任库存仍未知。
 def record_standalone_stop_observation(lifecycle, context, cleanup: dict) -> dict:
     lifecycle.require_held()
-    if (context.control_plane is not None
-            or type(context.coordinator_worker_count) is not int or context.coordinator_worker_count != 0):
-        raise ValueError("单进程停机观察不能用于多进程代次。")
+    if context.paths.root != lifecycle.path.parent:
+        raise ValueError("停机观察必须绑定实际持锁的 Gateway 目录。")
     identity = dict(context.process_identity)
     if not identity or identity.get("pid") != os.getpid():
         raise ValueError("缺少本次服务的真实启动身份。")
@@ -126,7 +125,6 @@ def record_standalone_stop_observation(lifecycle, context, cleanup: dict) -> dic
             "schema": "gateway_standalone_shutdown_observation.v1",
             "process_identity": identity,
             "process_started_at": context.process_started_at,
-            "worker_count": 0,
             "gateway_loops_joined": cleanup.get("drain_complete") is True,
             "complete": False,
             "unobserved_responsibilities": [

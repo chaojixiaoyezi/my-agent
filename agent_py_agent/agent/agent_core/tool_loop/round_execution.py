@@ -38,15 +38,7 @@ def _must_propagate_tool_exceptions() -> tuple[type[BaseException], ...]:
     except ImportError:
         pass
     try:
-        from ...common.request_execution_ports import (
-            RequestExecutionContextUnavailable,
-            RequestExecutionOutcomeUncertainError,
-        )
-        exceptions.extend([RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError])
-    except ImportError:
-        pass
-    try:
-        from ...common.tool_write_context import ToolWriteContextUnavailable
+        from ...common.owner_write_errors import ToolWriteContextUnavailable
         exceptions.append(ToolWriteContextUnavailable)
     except ImportError:
         pass

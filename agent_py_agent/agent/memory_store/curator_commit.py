@@ -28,12 +28,6 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_transaction,
-    gateway_transaction_writer,
-)
 from ..user_space.directory_paging import directory_page
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange, OwnerQuotaLockContention
 from .candidate_ledger import (
@@ -215,96 +209,92 @@ class CuratorBatchCommitter:
     # LLM: 原T/P3/P5覆盖完整文件短事务，再取既有quota/规范锁；网络和join均在门外，main候选/F4确认与state最后提交顺序不变。
     # 函数用途: 在同一原权限窗口内提交或恢复唯一候选、Daily、审计和state批次。
     def commit(self, request: CuratorBatchCommit) -> CuratorBatchCommitResult:
-        with gateway_short_transaction("commit"):
-            _validate_batch_identity(request)
-            paths = self._target_paths(request)
-            with self._admissions() as admissions, _locked_paths(paths):
-                changes, daily_events, candidates = self._build_changes(request)
-                _check_admissions(admissions, changes)
-                transaction = self._prepare_transaction(request, changes)
+        _validate_batch_identity(request)
+        paths = self._target_paths(request)
+        with self._admissions() as admissions, _locked_paths(paths):
+            changes, daily_events, candidates = self._build_changes(request)
+            _check_admissions(admissions, changes)
+            transaction = self._prepare_transaction(request, changes)
+            try:
+                self._apply_changes(changes)
+            except CuratorStateCorruptError:
+                # state 仓库损坏不是 commit 失败: 原样冒泡, 由上层隔离留证,
+                # 不伪装成 CURATOR_COMMIT_FAILED(回滚写 state 同样会失败)。
+                raise
+            except BoundedCallExitUnconfirmedError:
+                raise
+            except Exception as exc:
                 try:
-                    self._apply_changes(changes)
-                except CuratorStateCorruptError:
-                    # state 仓库损坏不是 commit 失败: 原样冒泡, 由上层隔离留证,
-                    # 不伪装成 CURATOR_COMMIT_FAILED(回滚写 state 同样会失败)。
+                    self._restore_transaction(transaction, paths_locked=True)
+                except BoundedCallExitUnconfirmedError:
                     raise
-                except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                    raise
-                except Exception as exc:
-                    try:
-                        self._restore_transaction(transaction, paths_locked=True)
-                    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError):
-                        raise
-                    except Exception as rollback_exc:
-                        raise CuratorCommitRecoveryError(
-                            "curator batch rollback failed"
-                        ) from rollback_exc
-                    _cleanup_transaction(_transaction_directory(transaction))
-                    raise CuratorBatchCommitError("curator batch commit failed") from exc
-                header = read_manifest(self.candidates.path)
-                if header is not None:
-                    _finish_candidate_cleanup(self.candidates.path, header, coordinator_io=self.candidates.coordinator_io,
-                                              admissions=tuple(handle.admission for handle in admissions))
-                _cleanup_committed_best_effort(_transaction_directory(transaction))
-            return CuratorBatchCommitResult(tuple(daily_events), tuple(candidates))
+                except Exception as rollback_exc:
+                    raise CuratorCommitRecoveryError(
+                        "curator batch rollback failed"
+                    ) from rollback_exc
+                _cleanup_transaction(_transaction_directory(transaction))
+                raise CuratorBatchCommitError("curator batch commit failed") from exc
+            header = read_manifest(self.candidates.path)
+            if header is not None:
+                _finish_candidate_cleanup(self.candidates.path, header,
+                                          admissions=tuple(handle.admission for handle in admissions))
+            _cleanup_committed_best_effort(_transaction_directory(transaction))
+        return CuratorBatchCommitResult(tuple(daily_events), tuple(candidates))
 
     # LLM: 独立恢复也必须同锁复核、恢复、清理和审计；不领取租约，默认等待规范锁。
     # 函数用途: 保留独立恢复接口，返回本次真正恢复的事务数。
     # LLM: 原T/P3/P5覆盖完整文件短事务，再取既有quota/规范锁；网络和join均在门外，main候选/F4确认与state最后提交顺序不变。
     # 函数用途: 在同一原权限窗口内提交或恢复唯一候选、Daily、审计和state批次。
     def recover_incomplete(self, *, now: datetime | None = None) -> int:
-        with gateway_short_transaction("recover_incomplete"):
-            current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-            ensure_private_dir(self.transactions_dir)
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ensure_private_dir(self.transactions_dir)
+        try:
+            with locked_json_path(self.state.path, blocking=False):
+                required = _required_recovery_names(self.state._load_unlocked())
+        except BlockingIOError:
+            return 0
+        count = 0
+        for name in required:
+            directory = self.transactions_dir / name
+            plan = _recovery_plan(self, directory, current, blocking=False)
             try:
-                with locked_json_path(self.state.path, blocking=False):
-                    required = _required_recovery_names(self.state._load_unlocked())
-            except BlockingIOError:
-                return 0
-            count = 0
-            for name in required:
-                directory = self.transactions_dir / name
-                plan = _recovery_plan(self, directory, current, blocking=False)
-                try:
-                    with _recovery_section(self, plan) as admissions:
-                        count += _recover_directory(self, directory, plan, admissions)
-                except _CuratorRecoveryBusy:
-                    continue
+                with _recovery_section(self, plan) as admissions:
+                    count += _recover_directory(self, directory, plan, admissions)
+            except _CuratorRecoveryBusy:
+                continue
         self.reconcile_transaction_backlog(now=current)
         return count
 
     def reconcile_transaction_backlog(self, *, now: datetime | None = None) -> None:
         """维护页独立推进；前台领取只检查当前 state 指向的事务。"""
-        with gateway_short_transaction("reconcile_transaction_backlog"):
-            ensure_private_dir(self.transactions_dir)
-            cursor_path = self.state.path.parent / "transaction_recovery.json"
-            with ExitStack() as locks:
-                try:
-                    locks.enter_context(locked_json_path(cursor_path, blocking=False))
-                except BlockingIOError:
-                    return
-                _reconcile_orphan_transactions(self, cursor_path, now or datetime.now(timezone.utc))
+        ensure_private_dir(self.transactions_dir)
+        cursor_path = self.state.path.parent / "transaction_recovery.json"
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(locked_json_path(cursor_path, blocking=False))
+            except BlockingIOError:
+                return
+            _reconcile_orphan_transactions(self, cursor_path, now or datetime.now(timezone.utc))
 
     def recover_and_acquire(self, request: CuratorLeaseRequest):
         """只恢复当前 owner state 指向的事务，取得新租约前原锁下复核指针。"""
-        with gateway_short_transaction("recover_and_acquire"):
-            ensure_private_dir(self.transactions_dir)
-            current = (request.now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-            try:
-                with locked_json_path(self.state.path, blocking=False):
-                    initial = _required_recovery_names(self.state._load_unlocked())
-                directories = [self.transactions_dir / name for name in initial] or [None]
-                for index, directory in enumerate(directories):
-                    plan = _recovery_plan(self, directory, current, blocking=False)
-                    with _recovery_section(self, plan) as admissions:
-                        if _required_recovery_names(self.state._load_unlocked()) != initial:
-                            raise _CuratorRecoveryBusy("curator recovery state changed; retry acquisition")
-                        if directory is not None:
-                            _recover_directory(self, directory, plan, admissions)
-                        if index == len(directories) - 1:
-                            return self.state._acquire_unlocked(request)
-            except (BlockingIOError, _CuratorRecoveryBusy):
-                return None
+        ensure_private_dir(self.transactions_dir)
+        current = (request.now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        try:
+            with locked_json_path(self.state.path, blocking=False):
+                initial = _required_recovery_names(self.state._load_unlocked())
+            directories = [self.transactions_dir / name for name in initial] or [None]
+            for index, directory in enumerate(directories):
+                plan = _recovery_plan(self, directory, current, blocking=False)
+                with _recovery_section(self, plan) as admissions:
+                    if _required_recovery_names(self.state._load_unlocked()) != initial:
+                        raise _CuratorRecoveryBusy("curator recovery state changed; retry acquisition")
+                    if directory is not None:
+                        _recover_directory(self, directory, plan, admissions)
+                    if index == len(directories) - 1:
+                        return self.state._acquire_unlocked(request)
+        except (BlockingIOError, _CuratorRecoveryBusy):
+            return None
 
     # LLM: Target locks cover every daily shard plus the three owner ledgers, with state sorted
     # among them but still written last by _apply_changes.
@@ -383,52 +373,50 @@ class CuratorBatchCommitter:
         request: CuratorBatchCommit,
         changes: dict[Path, str],
     ) -> dict[str, object]:
-        with gateway_transaction_writer("_prepare_transaction"):
-            directory = self.transactions_dir / _safe_run_name(request.run_record.run_id)
-            if directory.exists():
-                raise CuratorCommitRecoveryError("curator transaction already exists")
-            # 目录缺失时按 0700 新建（pdp 2026-10-03：私有写只动自己建的东西；已存在的目录一律不动）。
-            directory.mkdir(parents=True, exist_ok=False, mode=0o700)
-            targets: list[dict[str, object]] = []
-            for index, path in enumerate(changes):
-                _assert_target(path, self.memory_root)
-                existed = path.exists()
-                before = path.read_text(encoding="utf-8") if existed else ""
-                backup = directory / f"before-{index:03d}.txt"
-                with locked_json_path(backup):
-                    write_private_text_file_atomic_unlocked(backup, before)
-                targets.append(
-                    {
-                        "path": str(path.resolve(strict=False)),
-                        "backup": backup.name,
-                        "existed": existed,
-                        "before_sha256": _sha256(before),
-                        "after_sha256": _sha256(changes[path]),
-                    }
-                )
-            record = request.run_record
-            manifest: dict[str, object] = {
-                "schema_version": CURATOR_TRANSACTION_SCHEMA_VERSION,
-                "run_id": record.run_id,
-                "lease_id": record.lease_id,
-                "reason": record.reason,
-                "provider": record.provider,
-                "model": record.model,
-                "started_at": record.started_at,
-                "prepared_at": utc_now_iso(),
-                "targets": targets,
-                "manifest_path": str((directory / "manifest.json").resolve(strict=False)),
-            }
-            _write_transaction_manifest(directory / "manifest.json", manifest)
-            return manifest
+        directory = self.transactions_dir / _safe_run_name(request.run_record.run_id)
+        if directory.exists():
+            raise CuratorCommitRecoveryError("curator transaction already exists")
+        # 目录缺失时按 0700 新建（pdp 2026-10-03：私有写只动自己建的东西；已存在的目录一律不动）。
+        directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+        targets: list[dict[str, object]] = []
+        for index, path in enumerate(changes):
+            _assert_target(path, self.memory_root)
+            existed = path.exists()
+            before = path.read_text(encoding="utf-8") if existed else ""
+            backup = directory / f"before-{index:03d}.txt"
+            with locked_json_path(backup):
+                write_private_text_file_atomic_unlocked(backup, before)
+            targets.append(
+                {
+                    "path": str(path.resolve(strict=False)),
+                    "backup": backup.name,
+                    "existed": existed,
+                    "before_sha256": _sha256(before),
+                    "after_sha256": _sha256(changes[path]),
+                }
+            )
+        record = request.run_record
+        manifest: dict[str, object] = {
+            "schema_version": CURATOR_TRANSACTION_SCHEMA_VERSION,
+            "run_id": record.run_id,
+            "lease_id": record.lease_id,
+            "reason": record.reason,
+            "provider": record.provider,
+            "model": record.model,
+            "started_at": record.started_at,
+            "prepared_at": utc_now_iso(),
+            "targets": targets,
+            "manifest_path": str((directory / "manifest.json").resolve(strict=False)),
+        }
+        _write_transaction_manifest(directory / "manifest.json", manifest)
+        return manifest
 
     # LLM: State is deliberately moved to the final replace; its last_committed_run_id is the
     # sole durable decision used by restart recovery.
     # 函数用途: 按 Daily、Candidate、run audit、state 最后提交的顺序替换文件。
     def _apply_changes(self, changes: dict[Path, str]) -> None:
         if self.candidates.path in changes:
-            with gateway_transaction_writer("_apply_changes"):
-                prepare_candidate_node_shards(candidate_records_directory(self.candidates.path), changes)
+            prepare_candidate_node_shards(candidate_records_directory(self.candidates.path), changes)
         ordered = [path for path in changes if path != self.state.path]
         ordered.sort(key=lambda item: (item == self.candidates.path, str(item.resolve(strict=False))))
         ordered.append(self.state.path)
@@ -442,14 +430,13 @@ class CuratorBatchCommitter:
     # LLM: 已持原业务锁，只核同一原短门当前线程窗口，不倒取T、不从复制context重签权限；未知先拒写并保恢复材料。
     # 函数用途: 在原窗口内写事务材料或规范目标，丢失当前窗口时原样拒绝。
     def _write_target(self, path: Path, content: str) -> None:
-        with gateway_transaction_writer("_write_target"):
+        if path == self.candidates.path:
+            _drop_candidate_load_cache(path)
+        try:
+            write_private_text_file_atomic_unlocked(path, content)
+        finally:
             if path == self.candidates.path:
                 _drop_candidate_load_cache(path)
-            try:
-                write_private_text_file_atomic_unlocked(path, content)
-            finally:
-                if path == self.candidates.path:
-                    _drop_candidate_load_cache(path)
 
     # LLM: Restore verifies every backup/hash and never follows a manifest target outside the
     # owner memory root. 恢复写回同样走私有原子写（0600），不把旧文件的 0644 带回来。
@@ -462,40 +449,39 @@ class CuratorBatchCommitter:
         *,
         paths_locked: bool,
     ) -> None:
-        with gateway_transaction_writer("_restore_transaction"):
-            if not paths_locked:
-                raise CuratorCommitRecoveryError("curator rollback requires all target locks")
-            manifest_path = Path(str(manifest["manifest_path"]))
-            directory = manifest_path.parent
-            for item in manifest["targets"]:
-                path = Path(str(item["path"]))
-                if path == self.candidates.path:
-                    _drop_candidate_load_cache(path)
-                _assert_target(path, self.memory_root)
-                backup = directory / str(item["backup"])
-                if not backup.is_file():
-                    raise CuratorCommitRecoveryError("curator transaction backup is missing")
-                before = backup.read_text(encoding="utf-8")
-                if _sha256(before) != str(item["before_sha256"]):
-                    raise CuratorCommitRecoveryError("curator transaction backup hash mismatch")
-                current_exists = path.exists()
-                current = path.read_text(encoding="utf-8") if current_exists else ""
-                before_matches = current_exists == bool(item["existed"]) and _sha256(
-                    current
-                ) == str(item["before_sha256"])
-                before_matches = before_matches or (current_exists and _lease_metadata_only_change(
-                    path, self.state.path, before, current))
-                if before_matches:
-                    continue
-                after_matches = current_exists and _sha256(current) == str(item["after_sha256"])
-                if not after_matches:
-                    raise CuratorCommitRecoveryError(
-                        "curator transaction target changed outside the prepared batch"
-                    )
-                if bool(item["existed"]):
-                    write_private_text_file_atomic_unlocked(path, before)
-                else:
-                    path.unlink(missing_ok=True)
+        if not paths_locked:
+            raise CuratorCommitRecoveryError("curator rollback requires all target locks")
+        manifest_path = Path(str(manifest["manifest_path"]))
+        directory = manifest_path.parent
+        for item in manifest["targets"]:
+            path = Path(str(item["path"]))
+            if path == self.candidates.path:
+                _drop_candidate_load_cache(path)
+            _assert_target(path, self.memory_root)
+            backup = directory / str(item["backup"])
+            if not backup.is_file():
+                raise CuratorCommitRecoveryError("curator transaction backup is missing")
+            before = backup.read_text(encoding="utf-8")
+            if _sha256(before) != str(item["before_sha256"]):
+                raise CuratorCommitRecoveryError("curator transaction backup hash mismatch")
+            current_exists = path.exists()
+            current = path.read_text(encoding="utf-8") if current_exists else ""
+            before_matches = current_exists == bool(item["existed"]) and _sha256(
+                current
+            ) == str(item["before_sha256"])
+            before_matches = before_matches or (current_exists and _lease_metadata_only_change(
+                path, self.state.path, before, current))
+            if before_matches:
+                continue
+            after_matches = current_exists and _sha256(current) == str(item["after_sha256"])
+            if not after_matches:
+                raise CuratorCommitRecoveryError(
+                    "curator transaction target changed outside the prepared batch"
+                )
+            if bool(item["existed"]):
+                write_private_text_file_atomic_unlocked(path, before)
+            else:
+                path.unlink(missing_ok=True)
 
     # LLM: 所有恢复写入也先取 owner quota admission，再按规范路径取目标锁，不能倒置。
     # 函数用途: 获取去重后的 owner quota 临界区，接管入口可在竞争时立即退出。
@@ -848,7 +834,7 @@ def _recover_directory(committer: CuratorBatchCommitter, directory: Path, plan: 
     if state.last_committed_run_id == run_id:
         header = read_manifest(committer.candidates.path)
         if header is not None:
-            _finish_candidate_cleanup(committer.candidates.path, header, coordinator_io=committer.candidates.coordinator_io,
+            _finish_candidate_cleanup(committer.candidates.path, header,
                                       admissions=admissions)
         _cleanup_transaction(directory)
         return 0

@@ -62,7 +62,7 @@ class GatewayBusinessDomain:
 
     def _base(self):
         server = self.resources.server
-        return server.agent if server.agent is not None else getattr(server, 'control_plane', None)
+        return server.agent
 
     # LLM: 目录只报告真实接线；执行动作在受限异步适配存在前不可用，冷/热Gateway均相同。
     # 函数用途: 保留读取/控制接线，明确关闭插件异步执行。

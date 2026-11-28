@@ -107,7 +107,7 @@ def reset_local_index(memory, *, require_source=False, rebuild_memory=True):
                 memory.path.stat()
         except (OSError, ValueError, TypeError) as exc:
             raise AuthorityPreflightError('MEMORY_AUTHORITY_UNREADABLE') from exc
-        MemoryReadIndex(memory.path, coordinator_io=memory.coordinator_io).invalidate()
+        MemoryReadIndex(memory.path).invalidate()
     return memory.index_all(require_source=require_source) if rebuild_memory else 0
 
 
@@ -177,8 +177,6 @@ def publish_tier_generation(memory, records, *, admission=None, commit=None, red
     from . import jsonl
     from .generation_manifest import MemoryGenerationStore
 
-    if commit is None and memory.coordinator_io:
-        commit = jsonl._coordinator_memory_write
 
     # LLM: 仅固定单文件落盘操作进入原末门，编码、配额和目录扫描保持门外。
     # 函数用途: 为同代文件复用唯一私有原子写入口及测试故障注入点。
@@ -211,8 +209,6 @@ def finish_tier_generation(memory, root, *, admission=None, collect=True, formal
     from ._jsonl_indexing import RemovalCleanupError
     from .generation_manifest import GENERATION_SCHEMA, MemoryGenerationStore
 
-    if commit is None and memory.coordinator_io:
-        commit = jsonl._coordinator_memory_write
     store = MemoryGenerationStore(memory.path)
     try:
         if store.manifest() != root:
@@ -230,7 +226,8 @@ def finish_tier_generation(memory, root, *, admission=None, collect=True, formal
             else:
                 commit(lambda: jsonl.write_private_text_file_atomic_unlocked(memory.path, marker, replace_once=True))
     except Exception as exc:
-        if isinstance(exc, jsonl._NATIVE_MEMORY_ERRORS):
+        from ._jsonl_indexing import _NATIVE_MEMORY_ERRORS
+        if isinstance(exc, _NATIVE_MEMORY_ERRORS):
             raise
         raise RemovalCleanupError("MEMORY_GENERATION_COMMITTED_CLEANUP_PENDING",
                                   formal_memory_changed=formal_memory_changed) from exc
@@ -308,7 +305,7 @@ def purge_tier_copies(memory, *, admission=None, entry_ids=None):
             root = store.manifest()
         else:
             finish_tier_generation(memory, root, admission=admission)
-        index = MemoryReadIndex(memory.path, coordinator_io=memory.coordinator_io)
+        index = MemoryReadIndex(memory.path)
         hashes = {digest for entry_id in entry_ids or () if (record := blocked.get(entry_id)) is not None
                   for digest in record.removed_content_hashes}
         if not entry_ids or not index.purge_entries(entry_ids, hashes, admission=admission):
@@ -342,8 +339,4 @@ def purge_tier_copies(memory, *, admission=None, entry_ids=None):
             if getattr(admission, "enabled", False):
                 size = len(text.encode("utf-8"))
                 admission.check([OwnerQuotaChange(path, size)], staging_bytes=size)
-            if memory.coordinator_io:
-                jsonl._coordinator_memory_write(lambda target=path, value=text:
-                    jsonl.write_private_text_file_atomic_unlocked(target, value, replace_once=True, preserve_bytes=True))
-            else:
-                jsonl.write_private_text_file_atomic_unlocked(path, text, preserve_bytes=True)
+            jsonl.write_private_text_file_atomic_unlocked(path, text, preserve_bytes=True)

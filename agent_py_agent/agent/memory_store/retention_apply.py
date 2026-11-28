@@ -28,11 +28,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.usage_index import UsageIndex
@@ -144,7 +140,7 @@ def execute_retention_plan(
                 pin_snapshot=pin_snapshot,
                 config=config,
             ), commit_transition)
-        except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
+        except (
                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, RetentionPolicyChangedError):
             raise
         except ReferencePinScanPending as exc:

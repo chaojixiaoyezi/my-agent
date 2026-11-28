@@ -1,7 +1,8 @@
-# LLM: P1a 出生身份只读内核；未知绝不退回 PID，不调用 ps，不改变 daemon_metadata 旧合同。
-# 模块用途: 为等待垫片读取可跨 exec 保持的进程身份，未知由 P0 校验拒绝。
+"""从操作系统读取进程实例身份和终止状态，供工具、工作流与后台宿主核验。"""
 import ctypes
+import errno
 import sys
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -61,3 +62,53 @@ def _darwin_birth(pid: int):
         return f"{info.start_sec}:{info.start_usec:06d}"
     except (OSError, AttributeError, OverflowError):
         return None
+
+
+def store_birth(birth):
+    if birth is None:
+        return ''
+    if sys.platform == 'darwin':
+        return 'host:' + time.strftime('%a %b %e %H:%M:%S %Y', time.localtime(int(birth.split(':', 1)[0])))
+    if sys.platform == 'linux':
+        return 'proc:' + str(birth)
+    return ''
+
+
+def kernel_terminated(pid):
+    if sys.platform == 'darwin':
+        info, error = _darwin_info(pid)
+        return error == errno.ESRCH or info is not None and info.prefix[1] == 5
+    if sys.platform == 'linux':
+        try:
+            return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] in {'Z', 'X'}
+        except FileNotFoundError:
+            return True
+        except (OSError, IndexError):
+            return False
+    return False
+
+
+def _darwin_info(pid):
+    try:
+        query = _darwin_proc_pidinfo()
+        info = _ProcBSDInfo()
+        ctypes.set_errno(0)
+        size = query(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+        return (info, 0) if size == ctypes.sizeof(info) else (None, ctypes.get_errno() or errno.EIO)
+    except (OSError, AttributeError, OverflowError):
+        return None, errno.EIO
+
+
+def _darwin_members(kind, identifier):
+    try:
+        query = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_listpids
+        query.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        query.restype = ctypes.c_int
+        buffer = (ctypes.c_int * 8192)()
+        ctypes.set_errno(0)
+        size = query(kind, identifier, buffer, ctypes.sizeof(buffer))
+        if size < 0 or ctypes.get_errno() or size >= ctypes.sizeof(buffer) or size % ctypes.sizeof(ctypes.c_int):
+            return [], False
+        return [p for p in buffer[:size // ctypes.sizeof(ctypes.c_int)] if p > 0], True
+    except (OSError, AttributeError, OverflowError):
+        return [], False

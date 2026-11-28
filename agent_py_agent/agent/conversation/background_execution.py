@@ -1,5 +1,4 @@
-# LLM: 原control关闭发布后捕获正式身份，沿宿主完成回调交接而不修改业务结果；原BG binder在同T内发布claim运输定位，Count0仍原publisher；后台单片不拥有wake/Goal/租约，Compact/历史/CAS/取消沿原合同。
-# 模块用途: 执行后台模型与Compact；仅组合已认领原RunParams短门，actual未结不释放输入或伪报失败。
+# 模块用途: 执行后台模型与Compact；执行尚未确认结束时保留输入与持久责任。
 from __future__ import annotations
 
 import logging
@@ -13,11 +12,7 @@ from weakref import ref
 
 from ..agent_core.runtime.loop_models import RunParams
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted
 from ..turn_end import result_turn_end_reason, should_continue_task
 from .agent_activity import BackgroundMainActivitySink
@@ -113,7 +108,6 @@ class BackgroundCapacityDeferred(RuntimeError):
     pass
 
 
-# LLM: 先原callback再本地身份，确切BG producer在原T内发布同claim定位；不按task猜run，不从投影恢复执行权。
 # 类用途: 接收后台实际执行身份，让 Compact 使用 core 已绑定的 run/attempt，同时保留原任务确认回调。
 class _BackgroundRunControl(LocalRunControl):
     # LLM: 每次 agent.run 创建独立句柄，只保存本调用的发布投影；不跨片持久化或变更任务状态。
@@ -123,7 +117,6 @@ class _BackgroundRunControl(LocalRunControl):
         self._previous = previous
         self._workspace_ref = workspace_ref
 
-    # LLM: 原回调和本地身份先核；只有确切BG binding在原T内发布同claim运输定位，普通路径保原publisher与零新增I/O。
     # 函数用途: 在模型前发布 RuntimeDB 已决定的身份，供后台控制准确定位 Compact 后的新尝试。
     def bind_runtime_authority(self, binding: dict[str, str]) -> bool:
         self.check_admission()
@@ -131,12 +124,7 @@ class _BackgroundRunControl(LocalRunControl):
         if callable(publish) and publish(binding) is not True:
             return False
         accepted = super().bind_runtime_authority(binding)
-        from ..gateway_parts.multiprocess_background_execution import BackgroundRuntimeBinding
-
-        if type(self._previous) is BackgroundRuntimeBinding:
-            self._previous.publish_claim_runtime_authority(binding, workspace_ref=self._workspace_ref)
-        else:
-            publish_claim_runtime_authority(binding, workspace_ref=self._workspace_ref)
+        publish_claim_runtime_authority(binding, workspace_ref=self._workspace_ref)
         return accepted
 
     # LLM: 任务晋升仍交原宿主确认；无原回调时只确认本调用尚未关闭，不新增持久任务或权限。
@@ -150,7 +138,6 @@ class _BackgroundRunControl(LocalRunControl):
 
 
 # LLM: 只回填 core 已发布的身份；异常退出沿原账释放该 attempt 的提交前预留，submitted 未知仍保留，正常 Compact 保持原恢复路径。
-# LLM: bind_background_run_params只组合原live来源；无scope同对象，control保resolved原回调；actual未结不释放预留。
 # 函数用途: 原样返回任意业务结果，并在关闭发布门后捕获本次control身份；未发布不回退输入身份。
 def _run_background_model_attempt(agent: object, prompt: str, params: RunParams) -> tuple[object, RunParams]:
     from ..agent_core.model.call_runtime import (
@@ -159,10 +146,9 @@ def _run_background_model_attempt(agent: object, prompt: str, params: RunParams)
     )
     from ..agent_core.runtime.run_params import run_params_with_request_id
     from ..backends.errors import ProviderTimeoutError
-    from ..gateway_parts.multiprocess_background_execution import bind_background_run_params
 
     params, profile = _apply_session_task_profile(agent, params)
-    resolved = bind_background_run_params(agent, run_params_with_request_id(params))
+    resolved = run_params_with_request_id(params)
     control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback,
                                     workspace_ref=resolved.workspace_ref)
     try:
@@ -170,8 +156,7 @@ def _run_background_model_attempt(agent: object, prompt: str, params: RunParams)
 
         with provider_request_budget(profile.remaining_seconds()) if profile is not None else nullcontext():
             result = agent.run(prompt, params=replace(resolved, conversation_task_binding_callback=control))
-    except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-            RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
         _release_failed_attempt_inputs(agent, resolved.request_id, control.runtime_authority())
@@ -278,8 +263,7 @@ def _release_failed_attempt_inputs(agent: object, turn_id: str, binding: dict[st
         summary = agent.conversation_store.guidance.recovery.release_reserved(turn_id, dead_attempt_id=attempt_id)
         if summary.get("errors"):
             raise RuntimeError("guidance reservation recovery incomplete")
-    except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-            RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
         logging.getLogger(__name__).warning(
@@ -325,8 +309,7 @@ def invoke_background_turn(
         if attached_publication_sink(request) is activity_sink:
             activity_sink.abandon_publication()
             object.__delattr__(request, "_background_publication_sink")
-        if isinstance(exc, (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                            RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         if isinstance(exc, (BackgroundCompactSliceYield, BackgroundCapacityDeferred)):
             activity_sink.finish()

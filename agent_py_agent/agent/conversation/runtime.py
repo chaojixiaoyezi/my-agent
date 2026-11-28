@@ -28,11 +28,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     is_provider_usage_limit_error,
 )
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted
 from ..runtime_errors import compact_error_message, fallback_error_code
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
@@ -1381,8 +1377,7 @@ class BackgroundMainAgentRuntime:
                 (proactive_delivery_available, transcript_delivery_available),
                 completed_run_callback=retain_completed_run,
             )
-        except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+        except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             raise
         except (BackgroundCompactSliceYield, BackgroundCapacityDeferred, BackgroundCompactPreflightDeferred):
             raise
@@ -1454,8 +1449,7 @@ def _settle_unconsumed_background_turn_input(agent: object, request: BackgroundR
             turn_id, reject_reserved=True, release_task_body=not _session_task_turn_was_cancelled(agent, request),
             failure=failure,
         )
-    except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-            RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception:  # best-effort: 收尾失败不能覆盖正在向上抛出的原执行异常。
         pass
@@ -1606,8 +1600,7 @@ def _close_out_session_task_turn(
                 raise InterruptedError("委派任务已取消")
             if current.status not in {"done", "failed"} or delegated_result_report_pending(agent, request.thread_id, task_id=request.task_id):
                 raise BackgroundCapacityDeferred('delegated_result_report_pending')
-    except (InterruptedError, BackgroundCapacityDeferred, RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-            RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+    except (InterruptedError, BackgroundCapacityDeferred, BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception:  # noqa: BLE001 - 普通附加回报仍沿旧边界；委派失败保留原wake重试。
         if delegated is not None:
@@ -4734,7 +4727,7 @@ class _BackgroundSchedulerTickMixin:
         except Exception:
             _HEARTBEAT_LOGGER.warning("wake lease reclaim scan failed", exc_info=True)
 
-    # LLM: Count0沿原索引认领/lease/退避，单行与MP W共用整行claim CAS；旧消费者不能删/退避新重排字条，正常行为和其它准备保持。
+    # LLM: 沿索引认领单行，在同一 claim CAS 内核对租约；旧消费者不能删除或延迟新排入的字条。
     # 函数用途: 消费当前owner到期字条，发布原会话Wake或结算准确输入期限。
     def _consume_due_wake_queue(self, *, now: float) -> None:
         """热层: 到期字条 → 核档案 → 唤醒/结算。
@@ -5162,8 +5155,7 @@ class _BackgroundSchedulerWakeMixin:
             if execution.terminal:
                 return None
             report = execution.report
-        except (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                RequestExecutionContextUnavailable, ToolWriteContextUnavailable):
+        except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             raise
         except Exception as exc:
             _note_wake_error(self, signal, exc)

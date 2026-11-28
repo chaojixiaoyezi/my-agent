@@ -190,11 +190,8 @@ def _root_home_path_fields(home: Path) -> dict[str, Path]:
 
 # LLM: 共享Home同时涉及原共享种子/索引与local/main；只能由原默认/C初始化，W需消费worker_home既有资源。
 # LLM: 规范子目录显式rooted no-follow创建0700，种子FD排他0600；不chmod已有目录，不改变用户选择根或W权限。
-# 函数用途: 在解析/建目录前拒绝受限写者，随后安全创建缺失受管目录与种子，Count0原迁移顺序保持。
 def ensure_my_agent_home(root: str | Path | None = None) -> MyAgentHomePaths:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("shared_home_initialization")
     paths = home_paths(root)
     ensure_private_dir(paths.root)
     for directory in _HOME_DIRECTORIES(paths):
@@ -297,9 +294,7 @@ def _HOME_DIRECTORIES(paths: MyAgentHomePaths) -> tuple[Path, ...]:
 # LLM: 本叶子只属于Home共享初始化；拒门先于I/O，原规范根内FD排他创建0600，已有普通内容不覆盖；不借owner种子绕共享拒门。
 # 函数用途: 只写本次确实新建的Home文本种子，拒绝链接/特殊叶；FD关闭后返回，不改已有权限。
 def _write_seed_file(path: Path, content: str, *, canonical_root: Path | None = None) -> None:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("shared_home_initialization")
     root = canonical_root if canonical_root is not None else path.parent
     try:
         descriptor = create_private_file_beneath(root, path.relative_to(root).parts)
@@ -329,9 +324,7 @@ def _upgrade_one_stub(path: Path, stub: str, template: str) -> None:
 # LLM: 原Home种子受同一拒门，守住O_EXCL/0600/并发先创建不覆盖；不能扩大到owner私有种子。
 # 函数用途: 先拒受限写者，再按原独占创建合同写缺失JSON。
 def _write_seed_json(path: Path, payload: Mapping[str, object]) -> None:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("shared_home_initialization")
     if path.exists():
         return
     content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"

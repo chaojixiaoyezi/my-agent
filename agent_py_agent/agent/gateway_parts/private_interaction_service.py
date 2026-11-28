@@ -1,5 +1,3 @@
-# LLM: Count0原锁/admin callbacks保持懒调用；C显式同源config只读wrapper共用唯一前缀，typed来源故障不是无效用户卡。
-# 模块用途: 为原Agent与冷C校验同一卡片，保G1先于读body；只有授权后表单typed错误返回可改正分类。
 # LLM: 原503仅附有界安全异常元数据；不读异常正文/args/请求字段，不改响应、写门或部分提交事实。
 # LLM: 跨 owner 卡片入口必须先核对宿主凭据、SDK actor、签名和个人解锁，再初始化引用 owner；引用不是批准。
 # 模块用途: 接受原 IM 适配器验证后的私人卡回调，将精确决定交给原工具审批记录。
@@ -19,7 +17,6 @@ from ..session_lock.store import SessionLockStore
 from ..user_space.interaction_refs import verify_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity
 from ..user_space.task_credential_forms import CredentialFormValidationError
-from .multiprocess_global_write import GlobalWriteError
 from .request_worker import _resolve_request_agent_for_owner, admin_channel_identity_for_request
 
 _PLUGIN_INPUT_RECORD_GUARD = threading.local()
@@ -47,7 +44,6 @@ def check_plugin_input_record(row):
 
 # LLM: 只读取原个人密码库的结构化状态，不能从卡片颜色、按钮或模型正文判已解锁；告警出站不经此门。
 # 函数用途: 检查私人控制是否已首设密码并处于解锁期，不创建聊天、刷新活跃或自动解锁。
-# LLM: 原Agent入口保持原Store初始化；冷C显式只读同库，不能取消个人密码门。
 # 函数用途: 返回原私人控制的首设或闲置锁原因。
 def private_interaction_lock_error(base_agent, actor_id: str) -> str:
     return private_interaction_lock_error_from_config(base_agent.home_paths.root,base_agent.config,actor_id)
@@ -90,10 +86,10 @@ def resolve_private_interaction(base_agent, body: dict, *, channel: str, actor_i
             ToolApprovalScope,
             tool_approval_scope_is_current,
         )
-        from .private_approval_control import execute_count0_private_approval
+        from .private_approval_control import execute_private_approval
         expected = ToolApprovalScope(**payload['scope'], agent_name='', active=False)
         if not tool_approval_scope_is_current(agent, expected):
-            return execute_count0_private_approval(agent, approval_paths, payload, body, channel=channel, actor_id=actor_id)
+            return execute_private_approval(agent, approval_paths, payload, body, channel=channel, actor_id=actor_id)
     return resolve_im_tool_approval(agent, payload, reference=reference, message_id=str(body["message_id"]),
         chat_id=str(body["chat_id"]), decision=str(body["decision"]))
 
@@ -114,14 +110,11 @@ def handle_private_interaction(handler, server) -> None:
         if not channel or not actor_id:
             raise ValueError("缺少已验证发送者")
         body = handler._read_json()
-        control = getattr(server, 'control_plane', None)
-        if control is not None and control.worker_count > 0:
-            from .private_interaction_transaction import execute_coordinator_private_interaction
-            result = execute_coordinator_private_interaction(handler,server,body,channel=channel,actor_id=actor_id)
-        else:
-            if server.agent is None:
-                raise ValueError("服务不可用")
-            result = resolve_private_interaction(server.agent,body,channel=channel,actor_id=actor_id,approval_paths=server.paths)
+        if server.agent is None:
+            raise ValueError("服务不可用")
+        result = resolve_private_interaction(
+            server.agent, body, channel=channel, actor_id=actor_id, approval_paths=server.paths,
+        )
     except CredentialFormValidationError as error:
         reason = getattr(error, "reason", "")
         response = {
@@ -135,7 +128,7 @@ def handle_private_interaction(handler, server) -> None:
             response["error_reason"] = reason
         handler._send_json(400, response)
         return
-    except (OSError, RuntimeError, sqlite3.Error, GlobalWriteError) as error:
+    except (OSError, RuntimeError, sqlite3.Error) as error:
         _report_private_interaction_failure(error)
         handler._send_json(503, {"ok": False, "error_code": "IM_INTERACTION_HOST_UNAVAILABLE",
                                  "error_stage": "execution", "message": "宿主暂时无法处理卡片，请稍后重试。"})
@@ -144,11 +137,10 @@ def handle_private_interaction(handler, server) -> None:
         handler._send_json(403, {"ok": False, "error_code": "IM_INTERACTION_INVALID",
                                  "error_stage": "interaction", "message": "这张确认卡已失效，或不属于当前私人会话。"})
         return
-    handler._send_json(503 if result.get("error_code")=="COORDINATOR_BUSINESS_NOT_READY" else 200, result)
+    handler._send_json(200, result)
 
 
 # LLM: 新read_only模式不建目录/迁移，仍用原has_password/last_activity/status判据；坏库保持错误不当成已解锁。
-# 函数用途: 在冷C只读原个人锁，Count0默认仍原初始化。
 def private_interaction_lock_error_from_config(home_root, config, actor_id, *, read_only=False):
     if not config.feishu_session_lock_enabled:
         return ''
@@ -160,8 +152,6 @@ def private_interaction_lock_error_from_config(home_root, config, actor_id, *, r
     return 'IM_PASSWORD_SETUP_REQUIRED' if status.requires_password_setup else 'IM_UNLOCK_REQUIRED' if status.locked else ''
 
 
-# LLM: 原MAC/SDK actor/群submitter/chat/个人锁/admin顺序保持；callbacks只由两个原host资源wrapper提供，不从JSON签权。
-# 函数用途: 为原Agent和真实C解析同一原卡身份，返回原锁提示或验签结果。
 def validated_private_interaction(home_root, body, *, channel, actor_id, lock_error, admin_identity):
     allowed = {"reference", "decision", "message_id", "chat_id", "fields", "submitter"}
     if not set(body) <= allowed or not {"reference", "decision", "message_id", "chat_id"} <= set(body):
@@ -188,8 +178,7 @@ def validated_private_interaction(home_root, body, *, channel, actor_id, lock_er
     return payload, None
 
 
-# LLM: 显式config来自原C组合根，回调只沿原只读锁及唯一admin读口；与Count0共用同一验签/字段/执行逻辑，不物化Agent。
-# 函数用途: 在冷C的每次末核读取当前个人锁及管理员绑定事实。
+# 在写入审批决定前以本次宿主的配置再次核对私人锁和管理员绑定。
 def validated_private_interaction_from_config(home_root, config, body, *, channel, actor_id):
     from .request_worker import _admin_channel_identity_from_config
     return validated_private_interaction(home_root,body,channel=channel,actor_id=actor_id,

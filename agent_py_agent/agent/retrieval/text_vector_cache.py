@@ -1,4 +1,3 @@
-# LLM: C只接原缓存文件IO策略；keep/合并/编码/锁等待门外，原实例items与错误诊断不作耐久成功凭据。
 # LLM: 缓存是可重建派生数据；读取可降级但清理和写回须完整读成功，跨实例撤回按文件指纹刷新。
 # 模块用途: 缓存正文哈希向量，并在删除失败时保留可追踪的清理错误。
 """正文哈希向量缓存(派生索引,独立文件,绝不写入权威向量库)。
@@ -43,13 +42,6 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 from weakref import WeakValueDictionary
-
-from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
-from ..common.global_write_guard import GlobalWriteInWorkerError
-from ..common.owner_write_errors import (
-    LocalControlCoordinatorUnavailable,
-    OwnerManagementIngressUnavailable,
-)
 
 
 @runtime_checkable
@@ -109,8 +101,7 @@ class TextVectorCache:
     # 函数用途: 建立派生缓存，不把启动快照永久当成磁盘现状。
     # LLM: 仅增默认False策略，原宽松读取与指纹保持；不保存source或增加后台flush。
     # 函数用途: 绑定原缓存对象与本地IO策略，读取不授权后续写。
-    def __init__(self, path: str | Path, *, coordinator_io: bool = False) -> None:
-        self.coordinator_io = coordinator_io
+    def __init__(self, path: str | Path) -> None:
         self._path = Path(path).expanduser()
         self._lock = threading.RLock()
         self._read_stamp = None
@@ -169,8 +160,6 @@ class TextVectorCache:
     #   `keep` 判据在**拿到跨进程文件锁之后**才算：ik 在实例锁内算完、落盘之前，别的进程/实例
     #   仍可能删掉事实（P5c）。放进文件锁内才真正把"复核 → 写入"这一段关上。
     # 函数用途: 在跨进程锁内按增量写入/删除，并在锁内复核待写键仍然有效。
-    # LLM: C保原keep/增量合并/no-change与错误诊断；准确FD/目录出生和raw写进门，真实native先同对象穿出不返回成功。
-    # 函数用途: 在原锁内合并本次缓存增量，拒绝不冒充耐久写入。
     def _flush(
         self,
         *,
@@ -185,7 +174,7 @@ class TextVectorCache:
         try:
             from ..common.json_io import locked_json_path
 
-            with locked_json_path(self._path, **({} if not self.coordinator_io else {"birth_commit": _coordinator_cache_write})):
+            with locked_json_path(self._path):
                 if keep is not None:
                     valid = keep()
                     added = {key: vector for key, vector in added.items() if key in valid}
@@ -204,11 +193,8 @@ class TextVectorCache:
                     return
                 if admit is not None:
                     admit(self._path, len(json.dumps(on_disk, ensure_ascii=False).encode()), append=False)
-                if self.coordinator_io:
-                    _coordinator_cache_write(lambda: self._path.parent.mkdir(parents=True, exist_ok=True))
-                else:
-                    self._path.parent.mkdir(parents=True, exist_ok=True)
-                if not _write_atomic_unlocked(self._path, on_disk, **({} if not self.coordinator_io else {"coordinator_io": True})):
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                if not _write_atomic_unlocked(self._path, on_disk):
                     # 拿到了锁但 rename 失败（如磁盘满）：必须留下错误（W1），否则健康状态看不出来。
                     self.last_write_error = OSError("cache write failed")
                     self._items = _TextSnapshot(on_disk)
@@ -218,10 +204,6 @@ class TextVectorCache:
             # 拿不到跨进程锁时**不写盘**：此时磁盘内容不可信，写回会复活别的实例已删的键（X1b）。
             # 保留错误，下次读取重新验证磁盘代次。
             self.last_write_error = exc
-            if self.coordinator_io and isinstance(exc, (GlobalWriteCommitUnavailable, GlobalWriteInWorkerError,
-                        LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable)):
-                raise
-
 
     def __len__(self) -> int:
         return len(self._items)
@@ -334,8 +316,6 @@ class TextVectorCache:
 
     # LLM: 回收在文件锁内按磁盘现状重算；原子写返回False必须记入last_write_error，删除恢复不能误报完整。
     # 函数用途: 丢弃磁盘与内存中不满足keep判据的键，并暴露真实落盘故障。
-    # LLM: C回收判据与读/删/编码在Root外；保原items/错误事实，实际来源拒绝不吞成回收0成功。
-    # 函数用途: 从原磁盘快照回收失效键，保持跨实例删除。
     def retain_matching(self, keep_key: Callable[[str], bool], *, admit=None, commit=None) -> int:
         with self._lock:
             transition_error = False
@@ -353,26 +333,24 @@ class TextVectorCache:
 
                 self.last_write_error = None
                 self._read_stamp = None
-                birth = transition if commit is not None else (_coordinator_cache_write if self.coordinator_io else None)
+                birth = transition if commit is not None else None
                 with locked_json_path(self._path, **({"birth_commit": birth} if birth else {})):
                     on_disk = self._load_for_write()
                     dropped = frozenset(key for key in on_disk if not keep_key(key))
                     for key in dropped:
                         on_disk.pop(key, None)
                     if dropped:
-                        options = {} if not self.coordinator_io else {"coordinator_io": True}
                         if admit is not None:
                             admit(self._path, len(json.dumps(on_disk, ensure_ascii=False).encode()), append=False)
                         if commit is None:
-                            _persist_reclaimed(self._path, on_disk, **options)
+                            _persist_reclaimed(self._path, on_disk)
                         else:
-                            transition(lambda: _persist_reclaimed(self._path, on_disk, **options))
+                            transition(lambda: _persist_reclaimed(self._path, on_disk))
                     self._items = _TextSnapshot(on_disk)
                     return len(dropped)
             except Exception as exc:
                 self.last_write_error = exc
-                if transition_error or (self.coordinator_io and isinstance(exc, (GlobalWriteCommitUnavailable,
-                        GlobalWriteInWorkerError, LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable))):
+                if transition_error:
                     raise
                 return 0
 
@@ -380,10 +358,9 @@ class TextVectorCache:
         from ..common.json_io import locked_json_path
         from .vector_store import _discard_vector_projection
 
-        birth = commit or (_coordinator_cache_write if self.coordinator_io else None)
-        options = {"birth_commit": birth} if birth else {}
+        options = {"birth_commit": commit} if commit is not None else {}
         with self._lock, locked_json_path(self._path, **options):
-            _discard_vector_projection(self._path, admit=admit, coordinator_io=self.coordinator_io, commit=commit)
+            _discard_vector_projection(self._path, admit=admit, commit=commit)
             self._items, self._read_stamp = {}, None
             self.last_write_error = self.last_read_error = None
 
@@ -405,18 +382,11 @@ def _content_hash_of(key: str) -> str:
 # LLM: 正文哈希能反推记忆是否存在、向量可近似还原语义，按记忆本体同一规则落盘：替换前临时文件就是 0600、目录 0700
 #   （json_io.write_private_text_file_atomic_unlocked）。调用方负责持锁；失败返回 False，由调用方记 last_write_error。
 # 函数用途: 不加锁地原子写出整份正文哈希缓存，成功返回 True。
-# LLM: C先编码后固定raw末写；普通OSError仍原False，scope四类不是磁盘IO降级，默认原调用保持。
-# 函数用途: 持原锁将完整缓存落盘，不把来源拒绝当普通写失败。
-def _write_atomic_unlocked(path: Path, payload: dict[str, list[float]], *, coordinator_io: bool = False) -> bool:
+def _write_atomic_unlocked(path: Path, payload: dict[str, list[float]]) -> bool:
     from ..common.json_io import write_private_text_file_atomic_unlocked
 
     try:
-        if coordinator_io:
-            raw = json.dumps(payload, ensure_ascii=False)
-            _coordinator_cache_write(lambda: write_private_text_file_atomic_unlocked(
-                path, raw, replace_once=True))
-        else:
-            write_private_text_file_atomic_unlocked(path, json.dumps(payload, ensure_ascii=False))
+        write_private_text_file_atomic_unlocked(path, json.dumps(payload, ensure_ascii=False))
         return True
     except OSError:
         return False
@@ -458,18 +428,7 @@ def index_text(content: str, attributes: object) -> str:
 
 # LLM: 调用方已持缓存文件锁；复用原子写入并把False转换成错误，不隐藏删除清理欠账。
 # 函数用途: 保存回收后的缓存，失败交回retain_matching记录。
-# LLM: 原mkdir及raw写各固定末门，普通False仍原OSError；调用方原catch保普通清理诊断。
-# 函数用途: 保存原回收缓存，C撤权不换新来源补写。
-def _persist_reclaimed(path, on_disk, *, coordinator_io=False) -> None:
-    if coordinator_io:
-        _coordinator_cache_write(lambda: path.parent.mkdir(parents=True, exist_ok=True))
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    if not _write_atomic_unlocked(path, on_disk, **({} if not coordinator_io else {"coordinator_io": True})):
+def _persist_reclaimed(path, on_disk) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not _write_atomic_unlocked(path, on_disk):
         raise OSError("cache reclaim write failed")
-
-
-# LLM: 原缓存仅派生事实；当次scope每次重核后执行准确目录/FD出生或准备完的raw叶，绝不包keep/scan/embedding。
-# 函数用途: 把C缓存本地副作用交给真实原同步末门，缺源拒绝而不换实例补写。
-def _coordinator_cache_write(operation):
-    return execute_global_write(operation, require_scope=True)

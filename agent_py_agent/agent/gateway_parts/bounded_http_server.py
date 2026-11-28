@@ -1,5 +1,5 @@
 # LLM: This module is the only transport-level concurrency implementation for
-# Gateway HTTP requests. 原C设施先于pool/socket核源，finish_request区间才有原work且退出失效；原资源观察不授业务权；Keep it globally bounded and independent from
+# Gateway HTTP requests. Keep it globally bounded and independent from
 # authenticated owner/task/run policy; handlers own identity-scoped admission.
 # 模块用途: 为单 Gateway 提供可复用、有容量上限的 HTTP 工作线程，避免多 TUI 轮询拖垮进程。
 """Bounded, reusable HTTP request workers for the single local Gateway.
@@ -19,9 +19,7 @@ import sys
 import sysconfig
 import threading
 import time
-from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -44,12 +42,6 @@ from .http_lanes import (
     http_enqueued_at,
     lane_queue_ms,
     record_lane_dequeue,
-)
-from .multiprocess_http_transport import (
-    HTTPBirthGateBusy,
-    http_request_work_scope,
-    original_http_birth,
-    require_http_worker_source,
 )
 
 
@@ -94,7 +86,6 @@ _PRE_HANDLER_REJECTIONS = {
     "HTTP_READINESS_UNAVAILABLE": "HTTP 预读队列已停止接收连接，本次请求未进入处理器。请稍后重试。",
     "HTTP_REQUEST_CAPACITY": "HTTP 处理及排队额度已满，本次请求未进入处理器。请稍后重试。",
     "HTTP_QUEUE_EXPIRED": "HTTP 请求超过处理器前排队时限，本次请求未进入处理器。请稍后重试。",
-    "HTTP_BIRTH_GATE_BUSY": "HTTP 工位的原准入门繁忙，本次请求未进入处理器。请稍后重试。",
     "HTTP_WORKER_UNAVAILABLE": "HTTP 工位未受理且执行票已撤销，本次请求未进入处理器。请稍后重试。",
 }
 _BUSY_RESPONSES = {
@@ -112,15 +103,13 @@ _BUSY_RESPONSES["HTTP_RESUME_UNAVAILABLE"] = _busy_response_bytes(
 
 
 # LLM: 仅原正式handler读取已有唯一宿主指针；容量配置不是认证或HTTP工作来源，独立server/子类不借其它宿主配置。
-# 函数用途: 在不改监听装配链的情况下取得本次Gateway的原Agent或冷控制面配置，不创建Agent或写状态。
+# 函数用途: 在不改监听装配链的情况下取得本次Gateway的宿主 Agent 配置，不创建Agent或写状态。
 def _gateway_http_config(handler):
     from .http_service import GatewayHTTPHandler, _server_instance
 
     if handler is not GatewayHTTPHandler or _server_instance is None:
         return None
-    control = getattr(_server_instance, "control_plane", None)
-    host = control if control is not None else getattr(_server_instance, "agent", None)
-    return getattr(host, "config", None)
+    return getattr(getattr(_server_instance, "agent", None), "config", None)
 
 
 # LLM: This is the sole HTTP concurrency owner for the single Gateway. Keep the
@@ -135,30 +124,21 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
     max_outstanding_requests = capacity_floor("gateway_http_max_outstanding_requests")
     request_socket_timeout = getattr(AgentConfig, "gateway_http_socket_timeout_seconds", 5.0)
     request_queue_timeout = getattr(AgentConfig, "gateway_http_queue_timeout_seconds", 2.0)
-    http_birth_gate_timeout_seconds = getattr(AgentConfig, "gateway_http_birth_gate_timeout_seconds", 1.0)
     _lanes = None
 
     # LLM: Construction must establish admission before serve_forever can
     # accept work. The daemon executor preserves the previous restart behavior:
     # an abandoned client must not keep the Gateway process alive.
-    # LLM: 原C runtime/group与观察者在pool/socket前核，保存同一executor/runtime原引用供work末核；Count0不建work且不增加IO，W/host拒绝。
-    # 函数用途: 先核同次设施来源，再从原宿主配置冻结容量和分阶段超时，最后构造有界监听器和工作池。
     def __init__(
         self,
         server_address: tuple[str, int],
         request_handler_class: type[BaseHTTPRequestHandler],
         bind_and_activate: bool = True,
         *,
-        request_worker_initializer: Callable[[], None] | None = None,
-        request_worker_failure: Callable[[BaseException], None] | None = None,
-        drain_runtime: Any = None,
-        drain_resource: Any = None,
         config: Any = None,
         control_lane_workers: int = 0,
         pending_connection_limit: int = 0,
-        readiness_enabled: bool = False,
     ) -> None:
-        require_http_worker_source(drain_runtime, drain_resource, request_worker_initializer, request_worker_failure)
         config = _gateway_http_config(request_handler_class) if config is None else config
         self.request_queue_size = max(1, int(getattr(config, "gateway_http_listen_backlog", self.request_queue_size)))
         self.configured_max_request_workers = int(getattr(config, "gateway_http_max_request_workers", self.max_request_workers))
@@ -170,8 +150,6 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             config, "gateway_http_socket_timeout_seconds", self.request_socket_timeout))
         self.request_queue_timeout = float(getattr(
             config, "gateway_http_queue_timeout_seconds", self.request_queue_timeout))
-        self.http_birth_gate_timeout_seconds = float(getattr(
-            config, "gateway_http_birth_gate_timeout_seconds", self.http_birth_gate_timeout_seconds))
         workers = max(1, int(self.max_request_workers))
         capacity = max(workers, int(self.max_outstanding_requests))
         self._request_slots = threading.BoundedSemaphore(capacity)
@@ -180,43 +158,30 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         self._reject_lock = threading.Lock()
         self._reject_drains: dict[socket.socket, tuple[float, int]] = {}
         worker_idle_timeout = gateway_worker_idle_timeout(config)
-        with original_http_birth(drain_runtime):
-            self._request_executor = DurableDaemonThreadPoolExecutor(
-                max_workers=workers,
-                thread_name_prefix="gateway-http",
-                initializer=request_worker_initializer,
-                account_worker_start=drain_runtime is None,
-                idle_timeout_seconds=worker_idle_timeout,
-                resident_core=True,
-            )
-            if drain_runtime is not None:
-                self._request_executor_origin = self._request_executor
-            self._request_worker_failure = request_worker_failure
-            self._request_drain_runtime = self._request_drain_runtime_origin = drain_runtime
-            self._closing = threading.Event()
-            self._deferred = _DeferredHTTPResponses(self)
-            super().__init__(
-                server_address,
-                request_handler_class,
-                bind_and_activate=bind_and_activate,
-            )
-        # 协调器预读可分片，但处理器仍须使用原排空组登记的唯一 worker 池。
-        independent_workers = max(0, int(control_lane_workers)) if drain_runtime is None else 0
-        if readiness_enabled or independent_workers:
+        self._request_executor = DurableDaemonThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="gateway-http",
+            account_worker_start=True,
+            idle_timeout_seconds=worker_idle_timeout,
+            resident_core=True,
+        )
+        self._closing = threading.Event()
+        self._deferred = _DeferredHTTPResponses(self)
+        super().__init__(server_address, request_handler_class, bind_and_activate=bind_and_activate)
+        independent_workers = max(0, int(control_lane_workers))
+        if independent_workers:
             try:
-                with original_http_birth(drain_runtime):
-                    self._lanes = HTTPLaneRouter(
-                        self, control_workers=independent_workers,
-                        pending_limit=int(pending_connection_limit) if int(pending_connection_limit) > 0 else capacity,
-                        header_timeout_seconds=self.request_socket_timeout,
-                        queue_timeout_seconds=self.request_queue_timeout,
-                        control_capacity=capacity, max_workers=workers, drain_runtime=drain_runtime,
-                        worker_idle_timeout=worker_idle_timeout,
-                    )
+                self._lanes = HTTPLaneRouter(
+                    self, control_workers=independent_workers,
+                    pending_limit=int(pending_connection_limit) if int(pending_connection_limit) > 0 else capacity,
+                    header_timeout_seconds=self.request_socket_timeout,
+                    queue_timeout_seconds=self.request_queue_timeout,
+                    control_capacity=capacity, max_workers=workers, worker_idle_timeout=worker_idle_timeout,
+                )
             except BaseException:
                 self.server_close()
                 raise
-        elif drain_runtime is None:
+        else:
             # 无选择器时沿用相同的最近空闲优先队列，避免小流量轮流把大池全部保温。
             self._request_executor._work_queue = CancellableWorkQueue()
 
@@ -242,15 +207,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             "free_threaded_build": bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         }
 
-    def _lane_birth(self):
-        runtime = self._request_drain_runtime
-        if runtime is not self._request_drain_runtime_origin:
-            raise ValueError("http_original_runtime_required")
-        return (original_http_birth(runtime, timeout_seconds=self.http_birth_gate_timeout_seconds)
-                if runtime is not None else nullcontext())
-
     # LLM: 在途数包含运行和排队；从提交时计排队时限，socket 超时只约束传输，不中止已接收的持久任务。
-    # LLM: 懒submit可能创建Thread，须同原runtime的controller→lease→runtime有界末门；超时未submit只回503，不保未知出生；submit异常仍保原group责任。
     # LLM: S5-5：普通池席位已满的拒绝计入 general:rejected（TLS 与无选择器路径；明文分片路径在车道路由里计）。
     # 函数用途: 接收有界连接，提交失败不丢原Thread责任或把中断误当繁忙重试。
     def process_request(
@@ -271,36 +228,19 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             return
         try:
             request.settimeout(self.request_socket_timeout)
-            if self._request_drain_runtime is not self._request_drain_runtime_origin:
-                raise ValueError("http_original_runtime_required")
-            with original_http_birth(self._request_drain_runtime,
-                                     timeout_seconds=self.http_birth_gate_timeout_seconds):
-                future = self._request_executor.submit(
-                    self._process_request_worker,
-                    request,
-                    client_address,
-                    time.monotonic(),
-                )
-        except HTTPBirthGateBusy:
-            self._release_request_slot()
-            self._reject_overloaded_request(request, reason="HTTP_BIRTH_GATE_BUSY")
-            return
-        except (RuntimeError, OSError) as error:
-            if self._request_worker_failure is not None:
-                self._request_worker_failure(error)
+            future = self._request_executor.submit(
+                self._process_request_worker, request, client_address, time.monotonic(),
+            )
+        except (RuntimeError, OSError):
             self._release_request_slot()
             self._reject_overloaded_request(request)
             return
         except BaseException as error:
+            self._release_request_slot()
             try:
-                if self._request_worker_failure is not None:
-                    self._request_worker_failure(error)
+                self.shutdown_request(request)
             finally:
-                self._release_request_slot()
-                try:
-                    self.shutdown_request(request)
-                finally:
-                    raise error
+                raise error
         future.add_done_callback(
             lambda completed, selected=request: self._request_finished(
                 completed,
@@ -308,9 +248,8 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             )
         )
 
-    # LLM: 排队过期不进入handler；C只在原finish_request区间安装原pool工作寿命，异常/退出即失效，不持Root门跨handler，Count0原分支不建来源。
     # LLM: S5-5：出队（开工或过期）记入 general 车道的等待窗口，与明文分片路径同一口径。
-    # 函数用途: 处理原连接并限定本次C元数据来源寿命；保原异常策略与所有分支关闭socket。
+    # 函数用途: 处理未过期的连接；没有移交给等待队列时，退出即关闭 socket。
     def _process_request_worker(
         self,
         request: socket.socket,
@@ -341,11 +280,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         success = False
         handed_off = False
         try:
-            if self._request_drain_runtime is None and self._request_drain_runtime_origin is None:
-                self.finish_request(request, client_address)
-            else:
-                with http_request_work_scope(self, request):
-                    self.finish_request(request, client_address)
+            self.finish_request(request, client_address)
             success = True
         except (TimeoutError, ConnectionError):
             pass
@@ -389,7 +324,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             owner_id, scope_key, watch, time.monotonic() + seconds, hub=hub)
         try:
             reserved = self._deferred.reserve(response)
-        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError) as error:
+        except (RuntimeError, OSError, ValueError) as error:
             handler._send_json(503, {"ok": False, "error_code": "GATEWAY_HTTP_PARK_UNAVAILABLE",
                 "message": f"HTTP 等候调度器无法启动（{type(error).__name__}），请用 wait=0 重读。",
                 "effect": "not_started"})
@@ -408,9 +343,8 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._reject_deferred_http(response)
             return
         try:
-            with self._lane_birth():
-                future = self._request_executor.submit(self._run_deferred_http, response)
-        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError):
+            future = self._request_executor.submit(self._run_deferred_http, response)
+        except (RuntimeError, OSError, ValueError):
             self._request_slots.release()
             self._reject_deferred_http(response)
             return

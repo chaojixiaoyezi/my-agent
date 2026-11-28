@@ -22,11 +22,7 @@ from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
     read_bytes_beneath,
 )
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    raise_if_transport_uncertain,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import register_interrupt_callback
 from ..contracts.gates.network_safety import NetworkEgressPolicy
 from ..llm_scale.admission import ExecutionAuthorityLost, require_execution_authority
@@ -1075,8 +1071,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
         result.reported_error_code = "DELIVERY_EXECUTION_AUTHORITY_LOST"
         result.effect_outcome = "not_started"
     except ToolCancelled as exc:
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         result = structured_tool_error(
             request.tool_name,
@@ -1085,8 +1080,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
             error_code="CANCELLED",
         )
     except Exception as exc:
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         stage = ToolFailureStage.EXECUTION.value if handler_started else ToolFailureStage.RUNTIME_GATE.value
         safe_summary = redact_sensitive_text(
@@ -1139,8 +1133,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
             handler_executed=handler_started,
         )
     except Exception as exc:
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
             raise
         stage = ToolFailureStage.EXECUTION.value if handler_started else ToolFailureStage.RUNTIME_GATE.value
         safe_summary = redact_sensitive_text(

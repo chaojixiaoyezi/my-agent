@@ -1,4 +1,4 @@
-# LLM: 已有卡可沿原source分段外发，模型host不承载Delivery或权限；每次原卡写前核完整MAC载荷投影，不让私有行漂移目标；原卡非网络逻辑由C真实producer先取T；可选非阻塞模式不替代权限。模型控制复用原 owner 目录、线程选择、签名和 Delivery；记录仅保存控制身份，不保存密钥或另建任务。
+# LLM: 每次原卡写前核对完整 MAC 载荷投影；可选非阻塞模式不替代权限。模型控制复用原 owner 目录、线程选择、签名和 Delivery；记录仅保存控制身份，不保存密钥或另建任务。
 # 模块用途: 为飞书提供原会话模型选择卡及私人连接/输入模态表单，声明沿原校验和模型管理入口保存，不探测供应商。
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ def model_control_host(base, owner):
 
 
 # LLM: 仅投影原模型配置需要的三个资源；owner/config/Store由原宿主先裁决，不创建Agent或执行来源。
-# 函数用途: 为原Agent与冷C组装相同模型设置宿主，冷C传已有只读打开的Store。
+# 函数用途: 用已解析的 owner 与会话存储组装模型设置宿主。
 def model_control_host_from_resources(config, home, store):
     return SimpleNamespace(home_paths=home, config=config, conversation_store=store)
 
@@ -174,74 +174,49 @@ def model_configuration_card(reference, scope_label, public=None):
                          {'tag':'action','actions':[_button('取消',reference,'cancel')]}]}
 
 
-# LLM: Count0保原八参数/虚调用缝，由唯一发送leaf完成原签名与门外Delivery；失败不登记active，C另显式提供原依赖。
-# 函数用途: 创建并投递模型选择或私人表单，保存真实卡身份；群selection仅为取消单独签当前成员范围。
 def send_model_control_card(base, host, owner, *, actor_id, thread_id, target, listing=None, form_origin=None):
-    context = DeliveryContext(channel='feishu', target=target, thread_id=thread_id, mode='reply', idempotency_key=str(uuid4()))
-    return _send_model_control_card(base,host,owner,actor_id,context,listing,form_origin)
+    """先发出签名卡，取得真实投递回执后才登记为可提交。"""
+    from .model_control_dispatch import ModelFormOrigin
 
-
-# LLM: 失败携原结构化receipt供dispatch区分未发送/未知，不以普通文案抹掉effect；只在原producer短提交内生成原payload/签名与发布active；Delivery显式原依赖门外发送，Count0默认原hook不变。
-# 函数用途: 执行一张原模型卡的准备、运输、active发布三段，不造Agent、outbox或发送成功假事实。
-def _send_model_control_card(base,host,owner,actor_id,context,listing,form_origin,delivery=None):
-    # LLM: 原版本、公开表单和签名公式均沿原实现；C从原父MAC已有key只读签子卡，不能重建丢失密钥。
-    # 函数用途: 在本次原窗口准备不含密钥的卡及其不可变载荷。
-    def prepare():
-        from .model_control_dispatch import ModelFormOrigin
-        origin=form_origin or ModelFormOrigin()
-        profile_id=origin.profile_id
-        thread_id=context.thread_id
-        target=context.target
-        control_id = context.idempotency_key
-        payload = {'kind': 'model_configuration', 'owner': asdict(owner), 'channel': 'feishu', 'actor_id': actor_id,
-                   'thread_id': thread_id, 'control_id': control_id, 'expires_at': time.time() + 1800,
-                   'mode': 'selection' if listing is not None else 'form', 'profile_id': profile_id,
-                   'parent_control_id':origin.parent_control_id,
-                   **_versions(host, thread_id)}
-        if owner.owner_kind=='group' and listing is not None and target==owner.owner_id:
-            payload.update(cancellation_presentation={'kind':'group','chat_id':owner.owner_id},cancellation_submitter_policy='current_group_member')
-        reference = sign_interaction_reference(host.home_paths.owner_home_dir, payload,
-            **({} if delivery is None else {"create_key": False}))
-        public = {}
-        if profile_id:
-            data = read_model_profiles(model_profiles_path(host.home_paths))
-            model = data['profiles'].get(profile_id)
-            if not model or model.get('capability') != 'agentic':
-                raise ValueError('模型不可编辑')
-            provider = data['providers'][model['provider_id']]
-            if provider.get('auth'):
-                raise ValueError('OAuth 模型请使用原终端管理')
-            public = {**model, 'api_base': provider['api_base']}
-        scope_label = _model_scope_label(owner)
-        card = model_selection_card(listing, reference, scope_label) if listing is not None else model_configuration_card(reference, scope_label, public)
-        return payload,reference,card
-    payload,reference,card = prepare() if delivery is None else delivery.perform(prepare)
-    if delivery is not None:
-        delivery.require_current()
-    service = base.delivery_service if delivery is None else delivery.service
-    receipt = service.deliver_control_card(context, card, summary='模型配置控制卡')
+    origin = form_origin or ModelFormOrigin()
+    profile_id = origin.profile_id
+    control_id = str(uuid4())
+    context = DeliveryContext(channel='feishu', target=target, thread_id=thread_id, mode='reply', idempotency_key=control_id)
+    payload = {'kind': 'model_configuration', 'owner': asdict(owner), 'channel': 'feishu', 'actor_id': actor_id,
+               'thread_id': thread_id, 'control_id': control_id, 'expires_at': time.time() + 1800,
+               'mode': 'selection' if listing is not None else 'form', 'profile_id': profile_id,
+               'parent_control_id':origin.parent_control_id,
+               **_versions(host, thread_id)}
+    if owner.owner_kind=='group' and listing is not None and target==owner.owner_id:
+        payload.update(cancellation_presentation={'kind':'group','chat_id':owner.owner_id},cancellation_submitter_policy='current_group_member')
+    reference = sign_interaction_reference(host.home_paths.owner_home_dir, payload)
+    public = {}
+    if profile_id:
+        data = read_model_profiles(model_profiles_path(host.home_paths))
+        model = data['profiles'].get(profile_id)
+        if not model or model.get('capability') != 'agentic':
+            raise ValueError('模型不可编辑')
+        provider = data['providers'][model['provider_id']]
+        if provider.get('auth'):
+            raise ValueError('OAuth 模型请使用原终端管理')
+        public = {**model, 'api_base': provider['api_base']}
+    scope_label = _model_scope_label(owner)
+    card = model_selection_card(listing, reference, scope_label) if listing is not None else model_configuration_card(reference, scope_label, public)
+    receipt = base.delivery_service.deliver_control_card(context, card, summary='模型配置控制卡')
     if not receipt.ok:
         raise _ModelCardDeliveryFailed(receipt)
 
-    # LLM: 原Provider回执之后才发布active，C再次末核；失败保原外发事实，不回滚或自动重投。
-    # 函数用途: 保存同一张卡的实际message/chat身份。
-    def publish():
-        row = {**payload, 'reference': reference, 'message_id': receipt.message_id, 'chat_id': receipt.chat_id, 'status': 'active'}
-        path = _record_path(host.home_paths.owner_home_dir, payload['control_id'])
-        with locked_json_path(path, **({} if delivery is None else {"blocking":False})):
-            _write_model_control_record(path, row, blocking=delivery is None)
-    if delivery is None:
-        publish()
-    else:
-        delivery.perform(publish)
+    row = {**payload, 'reference': reference, 'message_id': receipt.message_id, 'chat_id': receipt.chat_id, 'status': 'active'}
+    path = _record_path(host.home_paths.owner_home_dir, control_id)
+    with locked_json_path(path):
+        _write_model_control_record(path, row)
     return {'ok': True, 'message': '模型卡片已发送。'}
 
-# LLM: 此入口的C commit只包原非网络锁链；add/edit另走同source分段dispatch，Count0虚调用形状与群HostActor门保持。
+
 # LLM: 宿主先验签/真实actor/解锁；非取消恢复原群 actor 并核配置 grant，最终 save 再核；cancel 不需 grant，completed 仅同摘要重放。
 # 函数用途: 将原操作者回调应用到原owner，可选在原卡锁内末核插件票据版本。
 def submit_model_control(base, host, owner, payload, body, *, actor_id="", commit_transition=None, blocking=True):
-    # LLM: 非网络逻辑整体先T再原群/card/catalog/thread锁；None仅保原Agent路径，不证明C权限，add/edit外发不能包在此门内。
-    # 函数用途: 由真实producer同步执行一次原模型决定，保Count0虚调用缝和原部分提交事实。
+    # 插件来源检查只包本地状态提交，不能跨网络投递持锁。
     def operation():
         return _submit_model_control(base, host, owner, payload, body, actor_id, blocking)
     if commit_transition is None:
@@ -251,7 +226,7 @@ def submit_model_control(base, host, owner, payload, body, *, actor_id="", commi
     return commit_transition(operation)
 
 
-# LLM: 只复用原群HostActor/assistant.configure身份短核，不查成员网络或给监控权；C外层必须真实source且只抢原锁。
+# LLM: 复用原群 HostActor 与 assistant.configure 身份检查，不查询成员网络。
 # 函数用途: 让原直接提交与分段表单投递保持同一原发起人检查。
 def _bind_model_submission_actor(base,host,payload,actor_id,blocking=True):
     from ..user_space.group_authorization_context import (
@@ -264,7 +239,7 @@ def _bind_model_submission_actor(base,host,payload,actor_id,blocking=True):
         pass
 
 
-# LLM: 原群actor检查提同一小leaf供分段投递复用；原行在任何cancel/completed重放或配置提交前先核完整MAC投影；调用方若为C已先取得同一活T窗口；本体保原字段/摘要/目录代次/线程CAS，禁止在内层反向取T。
+# LLM: 在取消、重放或配置提交前先核对签名载荷，提交时保留目录和线程版本校验。
 # 函数用途: 在原锁序内末核卡版本并提交；插件票据不能借add/edit先外发新卡。
 def _submit_model_control(base, host, owner, payload, body, actor_id, blocking):
     lock_options = {} if blocking else {"blocking": False}
@@ -309,31 +284,22 @@ def _submit_model_control(base, host, owner, payload, body, actor_id, blocking):
         return result
 
 
-# LLM: C的list/签名/active分别消费同一原T，显式Delivery门外；Count0原send虚调用缝不变。
 # LLM: 选择只认原允许列表稳定 ID；新增编辑表单重新签原 owner/thread，目标私聊固定原 actor。
 # 函数用途: 处理模型选择或向操作者发私人表单。
-def _selection_submit(base, host, owner, row, operation, fields, *, blocking=True, delivery=None):
+def _selection_submit(base, host, owner, row, operation, fields, *, blocking=True):
     lock_options = {} if blocking else {"blocking": False}
     if set(fields) - {'profile_id'}:
         raise ValueError('选择字段无效')
     profile_id = str(fields.get('profile_id') or '')
-    # LLM: 原list也可能懒物化线程；C在原T内调用同一实现，不能把它当门外纯读。
-    # 函数用途: 取得本次原模型选择列表。
-    def read_listing():
-        return execute_model_profile_operation(host, 'list', {}, thread_id=row['thread_id'], **lock_options)
-    listing = read_listing() if delivery is None else delivery.perform(read_listing)
+    listing = execute_model_profile_operation(host, 'list', {}, thread_id=row['thread_id'], **lock_options)
     choices = {item['id']: item for item in listing['profiles'] if item.get('available', True)}
     if operation == 'add' or operation == 'edit':
         if operation == 'edit' and (profile_id not in choices or profile_id == 'default' or choices[profile_id].get('shared')):
             raise ValueError('共享模型不可编辑')
         from .model_control_dispatch import ModelFormOrigin
         origin=ModelFormOrigin(profile_id if operation=='edit' else '',row['control_id'])
-        if delivery is None:
-            return send_model_control_card(base, host, owner, actor_id=row['actor_id'], thread_id=row['thread_id'],
-                                          target=row['actor_id'],form_origin=origin)
-        context=DeliveryContext(channel='feishu',target=row['actor_id'],thread_id=row['thread_id'],
-                                mode='reply',idempotency_key=str(uuid4()))
-        return _send_model_control_card(base,host,owner,row['actor_id'],context,None,origin,delivery)
+        return send_model_control_card(base, host, owner, actor_id=row['actor_id'], thread_id=row['thread_id'],
+                                       target=row['actor_id'], form_origin=origin)
     if operation not in {'select', 'set_default'} or profile_id not in choices:
         raise ValueError('模型选择无效')
     if operation == 'select':
@@ -362,7 +328,6 @@ def _require_current(host, row):
         raise ValueError('模型卡版本已过期')
 
 
-# LLM: C处于原逻辑提交窗口，父/目录锁仅透传同一非阻塞模式，不在内层重取T。
 # LLM: 写前复核原父卡/目录代次和群授权；输入模态复用原validator，显式空清未知，尚有效的旧五字段卡不覆盖原声明。
 # 函数用途: 原子保存原owner的模型连接和显式模态；空key仅保留同endpoint原凭据，不发网络，密钥不进入返回值。
 def _save_model_form(host, row, fields, *, blocking=True):

@@ -19,7 +19,7 @@ def update_task_input_refs(agent, task_id: str, input_id: str, *, remove: bool =
 
 
 # LLM: Store由已认证owner原路径给出；只给原atomic updater透传blocking，refs仍仅查找投影，不授执行。
-# 函数用途: 在同一原TaskStore锁和CAS内维护输入引用，供Count0与C共用。
+# 函数用途: 在同一任务存储锁和 CAS 内维护输入引用。
 def update_task_input_refs_from_store(store, task_id: str, input_id: str, *, remove=False, persist=None, replaces_input_id="", blocking=True):
     path = store.tasks.storage.task_path(task_id)
     # LLM: 同一任务的不同输入并发提交不得互相覆盖；任务身份从原文件复核。

@@ -565,9 +565,6 @@ model_speed_profile_path: ""
 # - 调整这些配置后，重启 gateway 即可生效；任务状态仍保存在 subagent/task 账本里。
 # - 留空时固定落在 owner workspace/runtime/services/gateway；多个不同 cwd 的 TUI 共用这一处。
 # - 显式绝对路径原样使用；显式相对路径以 owner workspace 解析，不以启动 TUI 的 cwd 解析。
-# 多进程拓扑已退役；此键仅保留用于加载旧配置，0 表示单进程。
-# 大于 0 时启动先执行一次单进程迁移（与 my-agent gateway migrate-single-process 相同），再按单进程服务。
-gateway_worker_process_count: 0
 
 # 规模 worker 的 owner 快照锁策略。full（默认）与 delta_compat 都保留 PG advisory 锁；delta 仅使用租约行。
 # 三种模式统一使用代次清单与温缓存变更流，不再每轮全树扫描；须先应用 migration 13，再升级 worker。
@@ -1374,8 +1371,6 @@ sqlite_connections_per_db: auto
 gateway_http_socket_timeout_seconds: 5.0
 # HTTP 请求等待线程名额的超时，单位秒，0.01..300；宿主参数，重启加载。
 gateway_http_queue_timeout_seconds: 2.0
-# HTTP birth gate 等待期限，单位秒，0.01..30；保留原 gate 机制，宿主参数，重启加载。
-gateway_http_birth_gate_timeout_seconds: 1.0
 # Curator 每日调用额度，单位次/日，非负整数，0表示不限；宿主配额不可由模型自改，重启加载。
 curator_daily_quota: 5000
 # 每批次按角色接纳的数量上限，单位个/批次，默认空映射；值严格非负整数，拒绝布尔，0不接纳该角色。

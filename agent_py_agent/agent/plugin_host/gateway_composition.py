@@ -25,7 +25,7 @@ from .owner_context import IngressOwnerResolver
 # LLM: paths是可信构造参数，不读取HTTP正文；无完整路径的传输单测仍保留空组合。
 # 函数用途: 取得同一宿主的明确根目录，不能把启动cwd当owner。
 def gateway_host_root(server, paths):
-    agent = server.agent if server.agent is not None else server.control_plane
+    agent = server.agent
     config = getattr(agent, "config", None)
     configured = getattr(config, "my_agent_home", None)
     if configured:
@@ -60,7 +60,7 @@ class GatewayHostResources:
         from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
         home = context.owner_home
         config = SimpleNamespace()
-        base = self.server.agent if self.server.agent is not None else self.server.control_plane
+        base = self.server.agent
         if home.identity == OwnerIdentity.local_main():
             source = getattr(base, "config", None)
             config = SimpleNamespace(**{name: getattr(source, name, "") for name in

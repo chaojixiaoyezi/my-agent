@@ -492,7 +492,7 @@ def deliver_host_script_intent(
     request_key: str | None = None,
 ) -> dict[str, object]:
     from ..adapter.delivery import GatewayReplyDeliveryStore, deliver_host_envelope
-    from ..gateway_parts.request_entry_admission import require_request_execution
+    from ..common.managed_owner_generation import require_agent_managed_owner_generation
     from ..scheduler.effect_scope import (
         SchedulerEffectRejected,
         run_scheduler_delivery,
@@ -501,7 +501,7 @@ def deliver_host_script_intent(
     from .channel_message_target import resolve_message_target
 
     # 合法本地未托管执行返回 None，不是拒绝；拒绝只以异常表达。
-    require_request_execution(agent=agent)
+    require_agent_managed_owner_generation(agent, "request_admission")
     _raise_if_script_delivery_stopped()
     provider, target, owner_root, target_error = resolve_message_target(agent, context.channel)
     if target_error or owner_root is None or (provider, target) != (context.channel, context.target):

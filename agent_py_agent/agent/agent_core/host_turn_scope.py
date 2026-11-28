@@ -9,16 +9,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 
 _CURRENT_HOST_TURN = ContextVar("original_host_turn", default=None)
 
-UNSETTLED_HOST_ERRORS = (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                        RequestExecutionContextUnavailable, ToolWriteContextUnavailable)
+UNSETTLED_HOST_ERRORS = (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)
 
 
 # LLM: params只取本次core返回值；active/status仅供同栈清理，不是运行授权或可保存的任务状态。

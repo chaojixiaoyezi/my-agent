@@ -1,5 +1,5 @@
 # LLM: schema仍是唯一建表权威；结构摘要涵盖SQL/迁移/FTS，显式同线程批次复用连接但不合并各操作事务。
-# LLM: coordinator_io只选择更严格短IO，实际scope每次借用绑定且不留source；旧默认guard/迁移/连接缓存保持。
+
 # 模块用途: 管理原SQLite结构与连接，C独立零等待并消费当前原提交门。
 from __future__ import annotations
 
@@ -20,8 +20,6 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from ..common.global_write_commit import execute_global_write
-from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
@@ -32,13 +30,11 @@ from ..io.sqlite_scope import (
     scoped_connection,
     sqlite_connection_factory,
 )
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     EVENTS_DB_IDENTITY_KEY,
     read_events_db_identity,
-    rotate_event_jsonl_if_due_unlocked,
-    write_event_segment_manifest_unlocked,
 )
 
 logger = logging.getLogger(__name__)
@@ -433,8 +429,6 @@ class LocalStoreSchemaMixin:
     # LLM: C分支只保存IO策略，实际出生/DDL依当前原scope；默认分支及完整schema guard不变。
     # 函数用途: 首次或变化时按原schema迁移，C的扫描回填另在事务外准备。
     def _init_schema(self) -> None:
-        if self.coordinator_io:
-            return self._init_coordinator_schema()
         ensure_private_dir(self.root)
         _converge_store_root_permissions(self.root)
         ensure_private_dir(self.files_dir)
@@ -571,11 +565,8 @@ class LocalStoreSchemaMixin:
             _write_local_state(conn, _FTS_SCHEMA_VERSION_KEY, _FTS_SCHEMA_VERSION)
 
     # LLM: 新连接才设PRAGMA；缺records表同空库重装，仅实际安装者报警；作用域外仍为标准短连接。
-    # LLM: 默认仍30秒/原缓存工厂；C只用当前scope内独立timeout0短连接，不混入F1连接池。
     # 函数用途: 按实例IO策略打开原库，C出生与WAL均经实际末门。
     def _connect(self) -> sqlite3.Connection:
-        if self.coordinator_io:
-            return self._local_write(self._connect_coordinator)
         # 只修复缺失的存储根；协调器分支及仍存活的正文/事件文件不变。
         if not self.root.is_dir():
             ensure_private_dir(self.root)
@@ -606,7 +597,7 @@ class LocalStoreSchemaMixin:
             _private_sqlite_files(self.db_path)
             return conn
         except BaseException as exc:
-            _retire_coordinator_connection(conn, exc)
+            _retire_local_connection(conn, exc)
             raise
 
     # LLM: 显式批次只复用同store、同线程连接；嵌套不关闭外层，各写API原有commit/rollback边界不变，异常也释放。
@@ -614,9 +605,6 @@ class LocalStoreSchemaMixin:
     # 函数用途: 默认复用原线程批次连接，C不借默认30秒连接。
     @contextmanager
     def connection_batch(self):
-        if self.coordinator_io:
-            yield
-            return
         state = self._connection_local
         if getattr(state, 'connection', None) is not None:
             yield
@@ -633,10 +621,6 @@ class LocalStoreSchemaMixin:
     # 函数用途: 取得原操作连接，C读取与固定写事务使用不同明确入口。
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        if self.coordinator_io:
-            with self._coordinator_read_connection() as conn:
-                yield conn
-            return
         state = getattr(self, '_connection_local', None)
         existing = getattr(state, 'connection', None)
         if existing is not None:
@@ -679,141 +663,10 @@ class LocalStoreSchemaMixin:
         with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
             yield conn
 
-    # 函数用途: 为协调器的非作用域物理连接持有共享代次门，等待发生在原全局写门之外。
-    def _coordinator_shadow_guard(self):
-        return _shadow_aware_connection(self.db_path, lambda: runtime_db_generation_guard(self.db_path))
-
-    # LLM: 只消费原global scope/window；不保存callback，不给普通W/Count0无条件增加global guard。
-    # 函数用途: 将C的固定本地末writer交给当次真实来源，缺源沿原typed拒绝。
-    def _local_write(self, operation):
-        return execute_global_write(operation, require_scope=True)
-
-    # LLM: 原目录及完整schema算法照用；指纹纯计算在门外，回填仍独立事务且失败保原pending。
-    # 函数用途: 为C实例逐固定出生/DDL门初始化原库，不缓存来源或跳过旧库迁移。
-    def _init_coordinator_schema(self):
-        self._local_write(self._prepare_coordinator_directories)
-        self._fts_needs_rebuild = False
-        fingerprint = _local_schema_fingerprint(self.enable_fts)
-        with self._coordinator_shadow_guard():
-            self._local_write(lambda: self._initialize_coordinator_schema(fingerprint))
-        # 与普通构造一致：这里只恢复结构事实，不同步回填历史正文。
-
-    # LLM: 只准备原root/files/events父目录，路径来自同Store；不接任意目录或做扫描。
-    # 函数用途: 在固定初始化末门内执行原三处目录确保。
-    def _prepare_coordinator_directories(self):
-        ensure_private_dir(self.root)
-        _converge_store_root_permissions(self.root)
-        ensure_private_dir(self.files_dir)
-        ensure_private_dir(self.events_path.parent)
-
-    # LLM: 此叶只由原短window调用；完整_ensure_schema及原guard/迁移/stamp不复制，清理不覆盖主异常。
-    # 函数用途: 用独立零等待连接执行原schema事务并回收原FD。
-    def _initialize_coordinator_schema(self, fingerprint):
-        conn = self._connect_coordinator()
-        primary = None
-        try:
-            self._ensure_schema(conn, fingerprint)
-            if not self.enable_fts and _read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY) != 'false':
-                _write_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY, 'false')
-                conn.commit()
-            self._events_db_identity = read_events_db_identity(conn)
-        except BaseException as exc:
-            primary = exc
-            raise
-        finally:
-            _retire_coordinator_connection(conn, primary)
-
-    # LLM: 调用方已在原末window；无F1 factory/cache/batch，只有原WAL/foreign_keys和零等待参数。
-    # 函数用途: 创建C的一条独立短连接，设置失败也关闭本次已打开FD。
-    def _connect_coordinator(self):
-        from ..io.sqlite_pool import open_budgeted_sqlite
-        _private_sqlite_files(self.db_path, create=True)
-        fresh = os.stat(self.db_path).st_size == 0
-        conn = open_budgeted_sqlite(self.db_path, timeout=0.0)
-        primary = None
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=0")
-            # LLM: 只在尚未建表的空文件启用增量回收；现存数据库绝不在连接时转换。
-            if fresh:
-                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError as exc:
-                if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
-                    raise
-            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            _private_sqlite_files(self.db_path)
-            return conn
-        except BaseException as exc:
-            primary = exc
-            _retire_coordinator_connection(conn, primary)
-            raise
-
-    # LLM: 出生由当前源核，读取在门外；退出只回收已打开同一FD，不新连/补账，撤权仍cleanup且保主异常。
-    # 函数用途: 为C门外查询或快照准备取得短读取连接。
-    @contextmanager
-    def _coordinator_read_connection(self):
-        with self._coordinator_shadow_guard():
-            conn = self._connect()
-            primary = None
-            try:
-                yield conn
-            except BaseException as exc:
-                primary = exc
-                raise
-            finally:
-                _retire_coordinator_connection(conn, primary)
-
-    # LLM: operation是固定原SQL算法，所有参数/正文已准备；BEGIN/DML/event/commit/cleanup同末门，不能提交门外DML。
-    # 函数用途: 对C执行完整原单库本地事务，SQLite锁忙零等待并保真实partial。
-    def _coordinator_transaction(self, operation, *, secure_delete=False):
-        # LLM: 仅原短window执行本库固定事务，不运输连接到门外；异常先保存再原FD清理。
-        # 函数用途: 完成一次BEGIN到commit的本地事务及同连接关闭。
-        def commit():
-            conn = self._connect_coordinator()
-            primary = None
-            try:
-                if secure_delete:
-                    conn.execute("PRAGMA secure_delete=ON")
-                conn.execute("BEGIN IMMEDIATE")
-                result = operation(conn)
-                conn.commit()
-                return result
-            except BaseException as exc:
-                primary = exc
-                raise
-            finally:
-                _retire_coordinator_connection(conn, primary)
-        with self._coordinator_shadow_guard():
-            return self._local_write(commit)
-
-    # LLM: 原events锁先在门外取得；仅其FD准确出生入末门，flock/身份重试/close仍门外。
-    # 函数用途: 为原SQL事件追加预先持有相同JSONL双层锁。
-    def _coordinator_events_lock(self):
-        return locked_json_path(self.events_path, birth_commit=self._local_write)
-
-    # LLM: 只接受本Store固定events_path且调用方已持原锁；嵌套复用原canonical window，不重取锁或另选来源。
-    # 函数用途: 在原SQL INSERT之后按同一事件编码追加已持锁JSONL。
-    def _append_coordinator_event_records(self, path, records, *, sort_keys=True):
-        if path != self.events_path:
-            raise ValueError("local_store_event_path_changed")
-
-        def append():
-            # 调用方已持原事件锁，rename 与追加必须同在当次原写门内。
-            sealed = rotate_event_jsonl_if_due_unlocked(self.events_path)
-            if sealed is not None:
-                # S2-1：manifest 同在原写门与原锁内、追加之前写出。
-                write_event_segment_manifest_unlocked(sealed, getattr(self, "_events_db_identity", ""))
-            return append_private_jsonl_records_unlocked(self.events_path, records, sort_keys=sort_keys)
-
-        return self._local_write(append)
-
 
 # LLM: 只清理原已打开连接，不新连接、不新增业务DML；rollback/close全部尝试，有主异常时不覆盖其对象。
 # 函数用途: 正常或撤权退出时精确归还本次短连接，避免清理中断泄漏FD。
-def _retire_coordinator_connection(conn, primary=None):
+def _retire_local_connection(conn, primary=None):
     cleanup_error = None
     try:
         if conn.in_transaction:

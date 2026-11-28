@@ -1,16 +1,15 @@
-# LLM: 原输入回执/完整摘要是唯一归属事实；C queued只传末writer和原reader阻塞选项，默认保Count0，busy/unknown不假进度，同步终态/steer回归。
+# 回执保存首次受理的完整输入。锁忙或消费未确认时保留原记录。
 # 模块用途: 保存并结算原普通消息的去向；处理来源失效时保原欠账，不重签输入或重放业务。
 from __future__ import annotations
 
 """LLM: Own the durable disposition of one authenticated Gateway input.
-实际C的首次owner/绑定版本在这里的完整摘要之前冻结；已有回执直接重放，不能以候选metadata覆盖摘要。
+首次受理的 owner 和绑定版本在计算完整摘要之前冻结；已有回执直接重放，不能以候选metadata覆盖摘要。
 物化与准入须比较原回执的typed owner、owner_id和完整摘要，禁止由变更队列自洽重签归属。
 
 模块用途: 把普通消息在“当前回合、下一轮队列、已消费、终态未知”之间的去向保存为
 唯一回执；按原 guidance 的请求/任务目标对账，不用同名运输请求代替持久任务状态。
 """
 
-import copy
 import hashlib
 import json
 import logging
@@ -26,12 +25,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-from ..common.json_io import check_io_deadline, locked_json_path
-from ..common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-    raise_if_transport_uncertain,
-)
+from ..common.json_io import locked_json_path
 from ..conversation.guidance_pending_index import GuidanceIndexIncomplete
 from ..conversation.observation_index import ObservationIndexIncomplete
 from ..conversation.store_guidance_recovery import (
@@ -63,6 +59,7 @@ from .recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
 )
+from .standalone_sources import require_standalone_request
 from .steer_closeout_replay import (
     SteerReplayQueue,
     notice_steer_closeout,
@@ -87,7 +84,6 @@ _INPUT_RECEIPT_STATES = {
 }
 
 
-# LLM: v3完整运输字段仅定位，不授执行；本记录仍唯一输入去向，v2编码不加字段；mutable快照由各原writer末CAS核。
 # LLM: This record is the sole routing authority. Inbox files and active indexes are repairable
 # projections; the original prepared request remains here so rejected input can queue without a client retry.
 # 类用途: 保存一条普通消息的固定身份、原始排队请求、当前去向和对账错误。
@@ -104,9 +100,7 @@ class GatewayInputReceipt:
     updated_at: float = 0.0
     reconcile_error: dict[str, Any] = field(default_factory=dict)
     migration: dict[str, Any] = field(default_factory=dict)
-    transport: dict[str, Any] | None = None
 
-    # LLM: v2无运输字段保持原编码；v3完整保存同一次冻结运输，不丢定位字段或借投影授执行权。
     # 函数用途: 把普通消息回执转换成原子 JSON 文件内容。
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -121,34 +115,21 @@ class GatewayInputReceipt:
             "target_turn_id": self.target_turn_id,
             "updated_at": self.updated_at,
         }
-        if self.transport is not None:
-            from .input_transport import validated_input_transport
-
-            payload["schema_version"] = "gateway_input_receipt.v3"
-            payload["transport"] = validated_input_transport(self.transport)
         if self.reconcile_error:
             payload["reconcile_error"] = dict(self.reconcile_error)
         if self.migration:
             payload["migration"] = dict(self.migration)
         return payload
 
-    # LLM: 旧v1仅显式修复；v2不得带运输，v3必须完整codec通过，坏运输不能静默降级为未绑定。
     # 函数用途: 校验并恢复普通消息回执，同时明确记录旧版字段含义的迁移决定。
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GatewayInputReceipt:
         schema = str(data.get("schema_version") or "").strip()
         raw_state = str(data.get("state") or "").strip()
-        transport = None
-        if schema == "gateway_input_receipt.v3":
-            from .input_transport import validated_input_transport
-
-            transport = validated_input_transport(data.get("transport"))
-        elif "transport" in data:
+        if schema in {"gateway_input_receipt.v1", _INPUT_RECEIPT_SCHEMA} and "transport" in data:
             raise _receipt_corruption(
-                "gateway input transport requires v3 receipt",
-                "INPUT_RECEIPT_TRANSPORT_REQUIRES_V3",
-                "transport",
-                raw_state,
+                "gateway input receipt contains an unexpected transport field",
+                "INPUT_RECEIPT_TRANSPORT_REQUIRES_V3", "transport", raw_state,
             )
         if schema == "gateway_input_receipt.v1":
             legacy_disposition = str(data.get("disposition") or "pending").strip()
@@ -168,7 +149,7 @@ class GatewayInputReceipt:
             guidance_key = ""
             client_message_id = ""
             target_turn_id = str(data.get("target_turn_id") or "").strip()
-        elif schema in {_INPUT_RECEIPT_SCHEMA, "gateway_input_receipt.v3"}:
+        elif schema == _INPUT_RECEIPT_SCHEMA:
             state = raw_state
             prepared = data.get("prepared_request")
             prepared_request = dict(prepared) if isinstance(prepared, dict) else {}
@@ -229,7 +210,6 @@ class GatewayInputReceipt:
             updated_at=updated_at,
             reconcile_error=dict(raw_error) if isinstance(raw_error, dict) else {},
             migration=migration,
-            transport=copy.deepcopy(transport),
         )
 
 
@@ -239,30 +219,13 @@ def gateway_input_receipt_path(paths: GatewayPaths, request_id: str) -> Path:
     return paths.root / "input_receipts" / f"{str(request_id or '').strip()}.json"
 
 
-# LLM: All state changes for one stable ingress id share the same cross-process lock.
-# LLM: 默认仍原T；恢复同期source只在其真实目标/关联receipt T取得后核controller/lease，不持C门等待T，不改变原receipt权威。
-# 函数用途: 返回普通消息原T短门，恢复仅接同一issued元数据来源。
 def gateway_input_transition(paths: GatewayPaths, request_id: str):
-    from .multiprocess_processing_recovery import (
-        current_processing_recovery,
-        processing_metadata_scope,
-    )
-
-    if current_processing_recovery() is None:
-        return gateway_turn_transition(paths, request_id)
-    return processing_metadata_scope(paths, request_id)
+    return gateway_turn_transition(paths, request_id)
 
 
-
-# LLM: 四类原canonical来源/退出未结及真实GlobalWriteError必须优先于普通坏账分支；只按实际type，不以同码字符串授信，不造claim/entered。
-# 函数用途: 在输入best-effort catch中同对象保留未结责任，Count0普通错误沿原分流。
-def _raise_input_transport_uncertain(error):
-    from .multiprocess_global_write import GlobalWriteError
-    from .multiprocess_input_reconcile import _UNCERTAIN
-
-    if isinstance(error, (*_UNCERTAIN, GlobalWriteError)):
+def _raise_if_exit_unconfirmed(error: BaseException) -> None:
+    if isinstance(error, BoundedCallExitUnconfirmedError):
         raise error
-    raise_if_transport_uncertain(error)
 
 
 # LLM: 入口读失败分流：锁忙（含取锁身份核对重试耗尽）是暂时竞争，按可重试的锁失败抛出；只有
@@ -299,9 +262,6 @@ def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_o
     return report
 
 
-# LLM: 先读原receipt再裁决首次prepare；实际C的owner/同次绑定版本必须在完整摘要前冻结，重放不能热读绑定或重签metadata。
-#   Count0沿原请求不新增I/O；同id异digest在任何后续副作用前拒绝，原完整prepared摘要不得用候选字段回填绕过。
-#   原8参公共入口保Count0默认资源路径；C通过同文件数据bundle入口明确选择原try资源，不把数据bundle当许可。
 # 函数用途: 在原入口锁内保存首次完整输入；已有回执只复用原身份，旧版缺载荷修复才重新走可信准备。
 def load_or_prepare_gateway_input_locked(
     paths: GatewayPaths,
@@ -318,8 +278,6 @@ def load_or_prepare_gateway_input_locked(
     return load_or_prepare_gateway_input_request_locked(paths, request)
 
 
-# LLM: 只聚合原准备入口的身份与完整载荷，不携写许可；C资源选项留在实际callee，不让数据对象成为来源。
-# 类用途: 将同一次输入的原身份、正文和准备回调一起传入唯一实现，保原Count0公共签名。
 @dataclass(frozen=True)
 class GatewayInputPreparation:
     request_id: str
@@ -330,16 +288,14 @@ class GatewayInputPreparation:
     prepare_request: Callable | None = field(default=None, repr=False, compare=False)
 
 
-# LLM: 此处是原load/repair实现，调用者持原T；C仅追加同一次固定writer与try-reader，数据bundle不授owner/执行权。
-# 函数用途: 用同一套原完整摘要校验准备或读取输入，默认资源选项保Count0原行为。
-def load_or_prepare_gateway_input_request_locked(paths: GatewayPaths, request: GatewayInputPreparation,
-        *, commit_receipt: Callable | None = None, read_blocking: bool = True) -> tuple[GatewayInputReceipt, bool]:
+def load_or_prepare_gateway_input_request_locked(
+    paths: GatewayPaths, request: GatewayInputPreparation,
+) -> tuple[GatewayInputReceipt, bool]:
     request_id, client_input_digest = request.request_id, request.client_input_digest
     client_message_id, guidance_dedupe_key = request.client_message_id, request.guidance_dedupe_key
     prepared_request, prepare_request = request.prepared_request, request.prepare_request
     path = gateway_input_receipt_path(paths, request_id)
-    options = {} if read_blocking else {"blocking": False}
-    report = _read_input_receipt_report(paths, path, **options)
+    report = _read_input_receipt_report(paths, path)
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
         if path.exists():
@@ -359,7 +315,7 @@ def load_or_prepare_gateway_input_request_locked(paths: GatewayPaths, request: G
             updated_at=time.time(),
         )
         return _commit_fresh_gateway_input(
-            paths, receipt, prepared_request, prepare_request, commit_receipt, reserve_first=True,
+            paths, receipt, prepared_request, prepare_request, reserve_first=True,
         ), True
     receipt = GatewayInputReceipt.from_dict(report.payload)
     if (
@@ -375,45 +331,28 @@ def load_or_prepare_gateway_input_request_locked(paths: GatewayPaths, request: G
             guidance_dedupe_key=receipt.guidance_dedupe_key or guidance_dedupe_key,
             updated_at=time.time(),
         )
-        receipt = _commit_fresh_gateway_input(paths, receipt, prepared_request, prepare_request, commit_receipt)
+        receipt = _commit_fresh_gateway_input(paths, receipt, prepared_request, prepare_request)
     _validate_prepared_request(receipt)
     return receipt, False
 
 
-# LLM: 调用者持原T；真正fresh/旧缺载荷修复才进入C末门，callback只能准备宿主快照，完整摘要校验先于唯一receipt写入。
-#   可选writer仅由原HTTP固定元数据source同步使用；None完整保原Count0 writer，不在这里捕获/授予来源。
-# 函数用途: 在同一真实C来源窗口内提交首次完整输入，准备异常不留下半份回执，Count0保持原writer。
-def _commit_fresh_gateway_input(
-    paths, receipt, payload, prepare_request, commit_receipt=None, *, reserve_first=False,
-):
-    from .control_plane import prepare_coordinator_input
+def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, reserve_first=False):
     from .inbox_fairness import reserve_gateway_inbox
 
-    # LLM: 仅由上方原C/Count0同步调用；不另选owner或改摘要，写入前必须核request/client digest的完整一致性。
-    # 函数用途: 用已经冻结的完整输入原子保存唯一回执，写失败沿原异常上抛。
-    def commit(prepared):
-        updated = replace(receipt, prepared_request=dict(prepared),
-                          prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
-        _validate_prepared_request(updated)
-        reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
-        with reservation:
-            if commit_receipt is None:
-                write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
-                                       durability="state")
-                committed = updated
-            else:
-                committed = commit_receipt(updated)
-        bind_gateway_http_effect_reference(
-            GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
-        return committed
-
-    return prepare_coordinator_input(paths, payload, prepare_request=prepare_request, commit=commit)
+    prepared = payload if prepare_request is None else prepare_request(payload)
+    updated = replace(receipt, prepared_request=dict(prepared),
+                      prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
+    _validate_prepared_request(updated)
+    reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
+    with reservation:
+        write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                               durability="state")
+    bind_gateway_http_effect_reference(GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
+    return updated
 
 
 # LLM: Reads never infer delivery from queue filenames. The receipt remains the only projection
 # exposed to HTTP, TUI and adapter reconciliation.
-#   C显式False只控制原JSON取锁等待；原锁忙仍是BlockingIOError，不当不存在或数据损坏，默认True不变。
-# 函数用途: 读取原消息回执；C短门不等普通锁，缺失和损坏沿原分类。
 def read_gateway_input_receipt(
     paths: GatewayPaths,
     request_id: str,
@@ -525,8 +464,6 @@ def queue_gateway_input_locked(
 #   联测前后台交接及 test_steer_closeout_replay，不能因同名运输结束拒绝活动后台任务的消息。
 # 带reconcile_error的unknown仍属失败欠账；逐回执 helper 只更新原计数，不能改变异常隔离或投递状态。
 # 函数用途: 请求结束后按原投递目标结算消息，保留仍属持久任务的插话与读取错误。
-# LLM: 普通坏账按原计数隔离，但同一typed运输未知须上抛给原请求/P3，不写成已完成输入结算。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 def settle_gateway_inputs_for_turn(
     paths: GatewayPaths,
     *,
@@ -546,13 +483,13 @@ def settle_gateway_inputs_for_turn(
             target=("request", target_turn_id),
         )
     except Exception as exc:
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         summary["errors"] += 1
     for request_id in _turn_input_request_ids(paths, target_turn_id, summary):
         try:
             _settle_bound_input_receipt(paths, conversation_store, request_id, summary)
         except Exception as exc:
-            _raise_input_transport_uncertain(exc)
+            _raise_if_exit_unconfirmed(exc)
             # A corrupt ingress receipt must remain observable as unknown, but it
             # cannot stop the request's canonical terminal response from being
             # archived and published.
@@ -568,7 +505,6 @@ def settle_gateway_inputs_for_turn(
 #   判据只看回执级标记和 scope 结构化字段，不读正文。逐条包异常：一条插话处理不了不能让整段收口失败。
 # 函数用途: 给本轮被收口拒收、又没有入口回执的插话定结局：排备用下一轮，或提示用户重发。
 # LLM: 读取和逐条结算的普通异常仍隔离；typed来源未知不能变空回执/普通错误，也不能借机排新输入。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 def _settle_steer_closeout(
     paths: GatewayPaths,
     conversation_store: object,
@@ -580,14 +516,14 @@ def _settle_steer_closeout(
     try:
         receipts = _closeout_replay_receipts(conversation_store, turn_id)
     except Exception as exc:
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         summary["errors"] += 1
         return
     for receipt in receipts:
         try:
             _settle_one_steer_closeout(paths, conversation_store, receipt, summary)
         except Exception as exc:
-            _raise_input_transport_uncertain(exc)
+            _raise_if_exit_unconfirmed(exc)
             summary["errors"] += 1
 
 
@@ -637,7 +573,6 @@ def _steer_replay_queue() -> SteerReplayQueue:
 #   所以重放不需要另写正文，只把它转成 Gateway 请求形状。入口只认服务端写的身份：请求号必须落在 id 上，
 #   客户端指纹也必须写进 metadata.client_input_digest（就是 identity() 算出的那个），否则回执校验不通过。
 #   只属于旧回合的派生字段（expected_turn_id、gateway_input_request_id）要去掉：重放请求是新的一轮，不绑旧回合。
-#   宿主owner仅从原guidance冻结字段经同一规范codec恢复，不从sender/路径/新绑定推断；旧Count0缺字段仍沿原显式迁移边界。
 #   gateway_input_transport与expected_turn_id同属旧turn派生定位，重排不携回旧fence/运输字段。
 # 函数用途: 把插话回执的 entry 转成可重放的 Gateway 排队请求。
 def _replay_request_payload(receipt: object, request_id: str, digest: str, *, legacy=False) -> dict[str, Any]:
@@ -741,12 +676,11 @@ def _receipt_thread_id(receipt: object) -> str:
 #   会话存储读不出来时按“这一轮没有可处理的插话”继续，不影响入口对账结果。
 # 函数用途: 读出本轮被收口拒收、还没定结局的插话回执。
 # LLM: 空集合只代表原普通不可读语义，不能吞原typed权限未结；该事件仍交请求出口保责任。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 def _closeout_replay_receipts(conversation_store: object, turn_id: str) -> list[object]:
     try:
         return list(conversation_store.guidance.recovery.closeout_replay_receipts(turn_id))
     except Exception as exc:
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         return []
 
 
@@ -757,11 +691,6 @@ def gateway_input_guidance_binding(
     receipt: GatewayInputReceipt,
     conversation_store: object,
 ) -> tuple[object, str] | None:
-    if receipt.transport is not None:
-        from .input_guidance_payload import original_input_guidance
-
-        row = original_input_guidance(conversation_store, receipt)
-        return (row, receipt.transport['target']['turn_id']) if row is not None else None
     guidance = None
     recovered_turn_id = ""
     if receipt.guidance_dedupe_key:
@@ -781,8 +710,6 @@ def gateway_input_guidance_binding(
 # LLM: One reconciliation reads the authoritative guidance receipt under the ingress lock. It may
 # repair a missing active binding from the precomputed key but never guesses from message text.
 # 函数用途: 对账一条普通消息；明确拒绝才排队，已认领但未确认则保持终态未知。
-# LLM: 状态迁移始终在原输入T；v3冻结运输缺guidance仍pending，不能按旧v2缺席queue；恢复关联owner/actor/thread由原source核，typed拒绝不改unknown回执。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 # LLM: queued且原请求已归档、无热队列时须结算；canonical终态不能单独证明消息被消费，仍以原guidance为准。
 @contextmanager
 def _bound_input_transition(paths, request_id, *, nonblocking=False):
@@ -803,14 +730,9 @@ def reconcile_gateway_input_request(
     request_id: str,
     conversation_store: object,
     target_terminal: bool = False,
-    _commit_scope=None,
     busy_skip: bool = False,
 ) -> str:
-    with _bound_input_transition(
-        paths, request_id, nonblocking=busy_skip or _commit_scope is not None
-    ), ExitStack() as authority:
-        if _commit_scope is not None:
-            authority.enter_context(_commit_scope())
+    with _bound_input_transition(paths, request_id, nonblocking=busy_skip):
         receipt = read_gateway_input_receipt(paths, request_id)
         if receipt is None:
             return ""
@@ -839,20 +761,13 @@ def reconcile_gateway_input_request(
                     # between them is repaired on every successful binding read.
                     _write_active_turn_ref(paths, receipt)
         except Exception as exc:
-            _raise_input_transport_uncertain(exc)
+            _raise_if_exit_unconfirmed(exc)
             if not target_terminal and isinstance(exc, (ObservationIndexIncomplete, GuidanceIndexIncomplete)):
                 # 切片恢复尚未追平只表示本拍未知，保留原回执由下一拍继续，不提前终结活跃插话。
                 return receipt.state
             _write_terminal_unknown(paths, receipt, exc)
             return "terminal_unknown"
         if guidance is None:
-            if receipt.transport is not None:
-                if target_terminal and receipt.transport.get('schema_version') == 'gateway_input_transport.v2':
-                    from .input_target_observation import ended_background_input_slice
-                    if ended_background_input_slice(paths, conversation_store, receipt):
-                        queued, _created = queue_gateway_input_locked(paths, receipt)
-                        return queued.state
-                return receipt.state
             if receipt.state == "pending" and not receipt.target_turn_id:
                 queued, _created = queue_gateway_input_locked(paths, receipt)
                 return queued.state
@@ -910,7 +825,7 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
             and getattr(exc, "sqlite_errorcode", 0) & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
         )):
             return receipt.state
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         _write_terminal_unknown(paths, receipt, exc)
         return "terminal_unknown"
     if consumed:
@@ -1177,7 +1092,6 @@ def reconcile_gateway_input_receipts(
         summary["deferred_busy"] += 1
         return summary
     except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
-        _raise_input_transport_uncertain(exc)
         _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
         return summary
     finally:
@@ -1206,7 +1120,7 @@ def reconcile_gateway_input_receipts(
                 if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
                     with segment_stage("ack"):
                         _ack_reconciled_receipt(paths, agent, path)
-            except RequestExecutionOutcomeUncertainError:
+            except BoundedCallExitUnconfirmedError:
                 raise
             except BlockingIOError:
                 summary["deferred_busy"] += 1
@@ -1218,7 +1132,6 @@ def reconcile_gateway_input_receipts(
             except (ProjectionReadUnavailableError, RuntimeDatabaseDeferred) as exc:
                 _input_reconcile_stage_error(summary, "receipt", exc, effect="unknown", request_id=path.stem)
             except Exception as exc:
-                _raise_input_transport_uncertain(exc)
                 summary["errors"] += 1
                 failure_detail = _receipt_failure_detail(exc)
                 summary["last_error"] = {
@@ -1264,7 +1177,7 @@ def reconcile_gateway_input_receipts(
             except Exception as exc:
                 if pending_error is not None:
                     raise pending_error from (pending_error.__cause__ if getattr(pending_error, "__cause__", None) is not None else exc)
-                _raise_input_transport_uncertain(exc)
+                _raise_if_exit_unconfirmed(exc)
                 _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
     return summary
 
@@ -1537,71 +1450,45 @@ def _reconcile_unsettled_receipt(
 #   释放这些锁后才取入口锁，避免与模型提交及插话入口锁反转。读取损坏由原入口对账写出错误事实。
 # LLM: 目标T由原通用短锁producer取得，恢复post阶段不沿用已持旧T；M/task顺序与入口锁分段原样。
 # 函数用途: 周期对账与请求收尾结算同一原目标，先释放目标T/M再取入口T。
-# LLM: 目标T改由同一原输入/恢复producer取得；同typed未知不补绑定、不得转读失败后继续排队。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 def _reconcile_bound_input(
     paths: GatewayPaths,
     store: object,
     receipt: GatewayInputReceipt,
     *,
-    _commit_scope=None,
     busy_skip: bool = False,
 ) -> str:
     try:
         binding = gateway_input_guidance_binding(receipt, store)
     except Exception as exc:
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         # 下方原对账入口会持入口锁记录读取错误；此处证据不足不得先拒绝消息。
         binding = None
     entry = getattr(binding[0], "entry", None) if binding is not None else None
     target_type = str(getattr(entry, "target_type", "") or "")
     target_id = str(getattr(entry, "target_id", "") or "")
     turn_id = binding[1] if binding is not None else ""
-    if binding is None and receipt.transport is not None:
-        from .input_transport import validated_input_transport
-        target = validated_input_transport(receipt.transport)['target']
-        if target['kind'] == 'task':
-            target_type, target_id, turn_id = 'task', target['task_id'], target['turn_id']
     lifecycle = "unknown"
-    nonblocking = busy_skip or _commit_scope is not None
     if turn_id and target_type in {"request", "task"} and target_id:
         with ExitStack() as locks:
-            locks.enter_context(_bound_input_transition(paths, turn_id, nonblocking=nonblocking))
-            locks.enter_context(store.guidance.ledger.turn_guard(turn_id, blocking=not nonblocking))
+            locks.enter_context(_bound_input_transition(paths, turn_id, nonblocking=busy_skip))
+            locks.enter_context(store.guidance.ledger.turn_guard(turn_id, blocking=not busy_skip))
             if target_type == "task":
-                if not nonblocking:
+                if not busy_skip:
                     locks.enter_context(store.tasks.transition_guard(target_id))
                 else:
                     from .input_target_observation import input_background_task_guard
                     locks.enter_context(input_background_task_guard(store, target_id))
             lifecycle = _input_target_lifecycle(paths, store, target_id, target_type=target_type)
-            if target_type == "task" and receipt.transport is not None:
-                from .input_target_observation import ended_background_input_slice
-                if ended_background_input_slice(paths, store, receipt):
-                    lifecycle = "terminal"
             if lifecycle == "terminal":
-                with ExitStack() as authority:
-                    if _commit_scope is not None:
-                        authority.enter_context(_commit_scope())
-                    keys = None
-                    if receipt.transport is not None:
-                        from .input_guidance_payload import original_input_guidance
-                        original_input_guidance(store, receipt)
-                        keys = frozenset({receipt.guidance_dedupe_key})
-                    store.guidance.recovery.settle_turn_locked(
-                        turn_id, TurnEndSettlement(reject_reserved=True, settle_dead_submissions=False,
-                            target=(target_type, target_id), dedupe_keys=keys),
-                    )
-    if (target_type == 'task' and receipt.transport is not None
-            and receipt.transport.get('schema_version') == 'gateway_input_transport.v2'
-            and lifecycle != 'terminal' and (binding is None or getattr(binding[0], 'status', '') != 'consumed')):
-        return receipt.state
+                store.guidance.recovery.settle_turn_locked(
+                    turn_id, TurnEndSettlement(reject_reserved=True, settle_dead_submissions=False,
+                                               target=(target_type, target_id)),
+                )
     return reconcile_gateway_input_request(
         paths,
         request_id=receipt.request_id,
         conversation_store=store,
         target_terminal=(lifecycle == "terminal"),
-        _commit_scope=_commit_scope,
         busy_skip=busy_skip,
     )
 
@@ -1684,14 +1571,9 @@ def gateway_input_status_payload(receipt: GatewayInputReceipt) -> dict[str, obje
     return payload
 
 
-# LLM: 原by_turn仅查找投影不是权限；C可在transport前显式传target，不改canonical binding/ACK；默认参数完整保Count0，固定末门只试原锁。
-# 函数用途: 保存一条活动回合到普通消息回执的索引引用。
-# LLM: 可选deadline随原reader/writer到锁后末提交，不将预ref当授权；Count0 None保持原字节。
-# 函数用途: 写原turn查找投影，过期或锁忙保原欠账。
-def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt, *, blocking: bool = True,
-                           target_turn_id: str | None = None, deadline: float | None = None) -> None:
-    with turn_ref_birth(paths, blocking=blocking, create=True):
-        turn_id = receipt.target_turn_id if target_turn_id is None else target_turn_id
+def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt) -> None:
+    with turn_ref_birth(paths, create=True):
+        turn_id = receipt.target_turn_id
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         request_digest = hashlib.sha256(receipt.request_id.encode("utf-8")).hexdigest()
         path = paths.root / "input_receipts" / "by_turn" / turn_digest / f"{request_digest}.json"
@@ -1701,41 +1583,12 @@ def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt, *,
             "target_turn_id": turn_id,
             "client_message_id": receipt.client_message_id,
         }
-        check_io_deadline(deadline)
-        options = {} if blocking and deadline is None else {"blocking": blocking, **({} if deadline is None else {"deadline": deadline})}
-        report = read_json_file_report(path, context="gateway.input_turn_ref.read", **options)
+        report = read_json_file_report(path, context="gateway.input_turn_ref.read")
         _raise_for_input_read_report(report, "gateway input turn index is unreadable")
         if report.payload and report.payload != expected:
             raise DataCorruptionError("gateway input turn index conflicts")
         if not report.payload:
-            write_json_file_atomic(path, expected, **options)
-
-
-# LLM: W只读取自身turn哈希目录；引用只定位canonical，不授执行；锁忙/坏结构不能当空，原Count0宽读函数不改。
-# 函数用途: 严格列出一个原回合已发布的input查找引用，不扫描共享receipt域。
-# LLM: 每个本turn ref读前后核同一纯deadline；过期抛资源忙，由原source处理，不能返回空列表。
-# 函数用途: 在原定位目录检查全部ref，普通读延迟后不越过预算。
-def transport_turn_input_references(paths: GatewayPaths, target_turn_id: str, *, deadline: float | None = None) -> tuple[dict, ...]:
-    with turn_ref_birth(paths, blocking=False):
-        turn_digest = hashlib.sha256(target_turn_id.encode('utf-8')).hexdigest()
-        folder = paths.root / 'input_receipts' / 'by_turn' / turn_digest
-        result = []
-        for path in sorted(folder.glob('*.json')):
-            check_io_deadline(deadline)
-            report = read_json_file_report(path, context='gateway.input_turn_ref.read', blocking=False, **({} if deadline is None else {'deadline': deadline}))
-            check_io_deadline(deadline)
-            _raise_for_input_read_report(report, 'gateway input turn index is unreadable')
-            row = report.payload
-            request_id = row.get('request_id')
-            if (set(row) != {'schema_version', 'request_id', 'target_turn_id', 'client_message_id'}
-                    or row.get('schema_version') != 'gateway_input_turn_ref.v1'
-                    or row.get('target_turn_id') != target_turn_id or type(request_id) is not str or not request_id
-                    or '/' in request_id or '\\' in request_id or type(row.get('client_message_id')) is not str
-                    or path.name != hashlib.sha256(request_id.encode('utf-8')).hexdigest() + '.json'):
-                raise DataCorruptionError('gateway input turn reference is invalid')
-            result.append(row)
-        check_io_deadline(deadline)
-        return tuple(result)
+            write_json_file_atomic(path, expected)
 
 
 # LLM: Turn refs只发现本回合输入，不授权执行；逐引用读取错误记入原summary，不能把发现失败当空账。
@@ -1765,18 +1618,12 @@ def _turn_input_request_ids(paths: GatewayPaths, target_turn_id: str, summary: d
 # authority. done/failed/response are projections; an orphan projection is corruption, never proof
 # that a request finished or permission to overwrite an unrelated old result.
 #   顶层owner与owner_id须另比原receipt，不能因原摘要未含顶层身份就接受队列自行换属。
-#   C元数据消费者可传同源末writer；只改变实际原子写边界，None保原路径，不能借参数重prepare或覆盖canonical。
-#   read_blocking只透传原候选JSON reader；C在原短门内显式不等普通文件锁，busy分类不变。
 # 函数用途: 在入口锁内修复唯一inbox；可选不等原候选读锁，不改变原摘要或canonical校验。
 def _materialize_prepared_request_locked(
     paths: GatewayPaths,
     receipt: GatewayInputReceipt,
-    *,
-    write_request: Callable | None = None,
-    read_blocking: bool = True,
 ) -> bool:
     _validate_prepared_request(receipt)
-    read_options = {} if read_blocking else {'blocking': False}
     for folder in (paths.inbox, paths.processing, paths.terminal):
         candidate = folder / f"{receipt.request_id}.json"
         # 终态未知上报原物化失败，不能越过封存终态重新创建 inbox。
@@ -1784,8 +1631,9 @@ def _materialize_prepared_request_locked(
                   if folder == paths.terminal else candidate.is_file())
         if not exists:
             continue
-        report = read_json_file_report(candidate, context="gateway.input_request.read", **read_options)
+        report = read_json_file_report(candidate, context="gateway.input_request.read")
         _raise_for_input_read_report(report, "existing gateway input request is unreadable")
+        require_standalone_request(report.payload)
         if not _prepared_input_matches(receipt, report.payload):
             raise ValueError("gateway client message id was reused with different input")
         return False
@@ -1799,10 +1647,7 @@ def _materialize_prepared_request_locked(
             "gateway terminal projection exists without canonical authority"
         )
     target = paths.inbox / f"{receipt.request_id}.json"
-    if write_request is None:
-        write_json_file_atomic(target, receipt.prepared_request, durability="state")
-    else:
-        write_request(target, receipt.prepared_request)
+    write_json_file_atomic(target, receipt.prepared_request, durability="state")
     if receipt.state != "pending":
         from .inbox_fairness import track_gateway_inbox_requeue
 
@@ -1819,6 +1664,7 @@ def _materialize_prepared_request_locked(
 def _validate_prepared_request(receipt: GatewayInputReceipt) -> None:
     from .request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
 
+    require_standalone_request(receipt.prepared_request)
     metadata = receipt.prepared_request.get("metadata")
     if isinstance(metadata, dict) and metadata.get(REQUEST_OWNER_KEY) is not None:
         try:
@@ -1992,7 +1838,6 @@ def _same_reconcile_error(previous: object, current: dict[str, Any]) -> bool:
 #   本函数只读；修改时联测 test_gateway_input_target_lifecycle 与 test_steer_delivery_recovery。
 # 函数用途: 分别读取原请求或持久任务的生命周期，避免前台结束误拒后台插话。
 # LLM: 普通任务账不可读仍unknown，typed原执行源未知须保持同对象上抛，不能以unknown状态吞掉请求责任。
-# LLM: 输入catch优先保实际canonical来源/退出未结与GlobalWriteError同对象；同码普通异常仍沿本函数原隔离/轮转，不补claim或释放。
 def _input_target_lifecycle(
     paths: GatewayPaths, store: object, target_id: str, *, target_type: str,
 ) -> str:
@@ -2005,7 +1850,7 @@ def _input_target_lifecycle(
     try:
         link = store.tasks.load(target_id)
     except Exception as exc:
-        _raise_input_transport_uncertain(exc)
+        _raise_if_exit_unconfirmed(exc)
         return "unknown"
     return "terminal" if link is not None and conversation_task_link_is_terminal(link.status) else "unknown"
 
@@ -2074,7 +1919,7 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
                 _ack_reconciled_receipt(paths, None, path, consumed_only=True, blocking=False)
             except (OSError, ValueError, UnicodeError, DataCorruptionError) as exc:
                 # 原消费者继续负责坏行隔离及busy/typed错误处理；维护失败绝不清掉它的pending。
-                _raise_input_transport_uncertain(exc)
+                _raise_if_exit_unconfirmed(exc)
                 continue
     return candidates
 
@@ -2110,12 +1955,10 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
 
 
 # LLM: 保存调用方最后扫描的回执位置，崩溃可重复扫描幂等批次；位置不代表业务已结算，不能跳过本批未扫描行。
-#   C仅传本轮原来源的末writer，是否提交仍由各producer的原作用域裁决；None沿原Count0原子写。
 # 函数用途: 在批次退出或原producer安全点，原子保存下一轮回执扫描起点。
-def _commit_reconcile_cursor(paths: GatewayPaths, processed_path: Path, *, write_cursor: Callable | None = None) -> None:
+def _commit_reconcile_cursor(paths: GatewayPaths, processed_path: Path) -> None:
     cursor_path = paths.root / "input_receipts" / "state" / "reconcile_cursor.json"
-    writer = write_json_file_atomic if write_cursor is None else write_cursor
-    writer(
+    write_json_file_atomic(
         cursor_path,
         {
             "schema_version": "gateway_input_reconcile_cursor.v1",

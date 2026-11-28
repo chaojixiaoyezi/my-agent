@@ -11,7 +11,6 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from ..common.global_write_guard import require_global_writer
 from ..common.json_io import locked_json_path
 from ..gateway_parts.remote_push_service import persist_push_json, read_push_json
 from ..plugin_host.errors import HostAPIError
@@ -78,7 +77,6 @@ def _secret_receipt(result):
 # LLM: native 令牌与防重复副作用回执同锁提交；W0 外层事务提供审计和公开幂等回执。
 # 函数用途: 在原 tokens.json 锁和 global writer 门内提交一次令牌变更。
 def _token_transaction(call, mutate):
-    require_global_writer('remote_push_tokens')
 
     # LLM: 原生回执只存摘要和脱敏结果，覆盖 native 成功但外层回执未落盘的恢复窗口。
     # 函数用途: 在实时 owner 授权后执行原生原子事务。
@@ -89,7 +87,6 @@ def _token_transaction(call, mutate):
                                           sort_keys=True, allow_nan=False).encode()).hexdigest()
         with locked_json_path(root / 'tokens.json'):
             call.context.check(call.action, {'owner_id': call.owner_id})
-            require_global_writer('remote_push_tokens')
             config = read_push_json(root, 'tokens.json')
             rows = config.setdefault('tokens', [])
             receipts = config.setdefault('business_receipts', {})

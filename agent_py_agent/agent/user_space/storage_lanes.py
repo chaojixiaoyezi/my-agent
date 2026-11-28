@@ -122,7 +122,7 @@ class StorageLaneRequest:
     cursor: dict
     budget: StorageLaneBudget
     legal_hold: bool
-    coordinator: bool
+    include_global_indexes: bool
     pressure: dict | None
     commit: Callable[[Callable[[], T]], T] | None
     # 只透传原已解析配置；领域通道不能另读配置或重开一份扫描预算。

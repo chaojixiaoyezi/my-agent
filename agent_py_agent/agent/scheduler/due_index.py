@@ -1,5 +1,3 @@
-# LLM: 共享due索引的claim和全局修复只归C；父类拒门覆盖W adapter，原owner sync/alias和Count0算法保持。
-# 模块用途: 投影owner定时任务并供协调者领取到期owner，不给W全局扫描或迁移权限。
 from __future__ import annotations
 
 """Process-wide due-owner projection for owner-local scheduler ledgers.
@@ -181,9 +179,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         self._notify_due_change((provider, owner_kind, owner_id))
         return next_due_at
 
-    # LLM: 到期owner全局领取只归C；守原父类公开门使W adapter及直接父类均拒，sync_owner/alias受控业务保持。
-    #   原领取事务退出后立即close连接，返回已取出的行，不延长SQLite资源寿命。
-    # 函数用途: 在共享领取前拒W，沿原排序和租期领取后释放连接。
+    # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
     def claim_due_owners(
         self,
         *,
@@ -191,9 +187,6 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         limit: int = 8,
         lease_seconds: float = 30.0,
     ) -> list[DueOwner]:
-        from ..common.global_write_guard import require_global_writer
-
-        require_global_writer("scheduler_due_claim")
         current = float(time.time() if now is None else now)
         selected_limit = max(1, min(int(limit or 1), 1024))
         lease_until = current + max(1.0, float(lease_seconds or 1.0))
@@ -237,14 +230,9 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             for row in rows
         ]
 
-    # LLM: 全局旧账扫描/修复只归C；拒门先于扫描和SQLite事务，不影响W原existing-only构造及owner更新。
-    #   迁移事务成功或失败均关闭短连接，原完成标记和错误计数不变。
     # 函数用途: 受控修复旧账到期投影，保留迁移语义并及时释放SQLite连接。
     def repair_legacy_owner_ledgers(self, owners_dir: str | Path) -> dict[str, int | bool]:
         """One-time projection rebuild for jobs created before this index existed."""
-        from ..common.global_write_guard import require_global_writer
-
-        require_global_writer("scheduler_due_repair")
 
         if self._migration_complete(_LEGACY_SCAN_KEY):
             return {"completed": True, "scanned": 0, "indexed": 0, "errors": 0}

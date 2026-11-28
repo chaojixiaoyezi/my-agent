@@ -500,7 +500,6 @@ def _confirm_deployment_policy_commit(*, trusted_host_paths: MyAgentHomePaths, p
 #   文件锁内进入 live_config_write_scope：写入与确认期间挡住并发热刷新，退出时同步发布引用本守卫文件的配置快照。
 # 函数用途: 经同一部署策略写入器应用稀疏变更，拒绝并发覆盖和普通 owner 写入。
 def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_revision: int, changes: dict) -> DeploymentPolicy:
-    from ..common.global_write_guard import require_global_writer
     from ..common.json_io import (
         locked_json_path,
         serialize_private_json_no_newline,
@@ -512,7 +511,6 @@ def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_r
     path = deployment_policy_path(trusted_host_paths)
     if not is_complete_local_admin_owner(trusted_host_paths):
         raise DeploymentPolicyError("deployment_policy_forbidden")
-    require_global_writer("deployment_policy_write")
     if type(expected_revision) is not int or expected_revision < 0:
         raise DeploymentPolicyError("deployment_policy_conflict")
     if type(changes) is not dict or set(changes) & {"schema_version", "revision"}:

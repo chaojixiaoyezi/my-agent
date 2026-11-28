@@ -30,11 +30,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError
 from .request_client import supports_sealed_chunk_replay
@@ -964,9 +960,9 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
     from .io import (
         gateway_lock_writers_drained,
         gateway_terminal_references_drained,
+        gateway_turn_transition,
         retire_gateway_turn_transition,
     )
-    from .multiprocess_processing_recovery import processing_metadata_scope
 
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
             or type(max_ms) not in (int, float) or not math.isfinite(max_ms) or max_ms <= 0
@@ -1021,7 +1017,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     continue
                 result['scanned_entries'] += 1
                 try:
-                    with processing_metadata_scope(paths, Path(entry.name).stem):
+                    with gateway_turn_transition(paths, Path(entry.name).stem):
                         bundle = _receipt_bundle(paths, Path(entry.path), before)
                 except _ReceiptSourceDeferred as deferred:
                     result['deferred_requests'].append({
@@ -1060,7 +1056,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                                              certify_locator=staging_time is not None)
                 result['archived_requests'] = len(bundles)
                 for key, bundle in bundles:
-                    with processing_metadata_scope(paths, key):
+                    with gateway_turn_transition(paths, key):
                         # 发布是门外长IO；重新取得原T后必须重核在途/结算等保护事实。
                         try:
                             current = _receipt_bundle(paths, paths.terminal / f'{key}.json', before)
@@ -1095,8 +1091,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     result['resume_after'] = seeking
                 elif not seeking:
                     result['resume_after'] = next((name for name in reversed(examined) if name not in removed), resume_after)
-        except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-                ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
             iterator.close()
             _RECEIPT_SCANS.pop(identity, None)
             raise

@@ -6,15 +6,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import replace
 
-from ..common.executor_registration import managed_request_execution_required
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    gateway_short_operation,
-)
 from ..common.strict_json import load_strict_json
 from ..local_storage.tool_operations import TOOL_OPERATION_TERMINAL_STATUSES
 from ..tooling.executor import ToolExecutor, ToolExecutorRequest
@@ -35,9 +29,6 @@ _LOGGER = logging.getLogger(__name__)
 # LLM: 只有原 pending 领取者拥有执行及释放回调；审批与资源收尾都在同一执行区间，重送只读原结果。
 #   执行器内产生的未启动拒绝（审批取消/拒绝、前置门失配）必须在 attempt_executor 退出事实落库之前写回执：
 #   否则并发的 query_host_command 会在“执行器已退出、回执未到”的窗口里把它投影成 outcome_unknown（2026-09-25 CI 复现）。
-#   可选claim观察器只收到原store实际execute记录和同request资源范围；可信execution_scope在原binding产生后安装回调短门，默认None保持原路径，不增账/P3或授新权限。
-#   正MP终态重送只读原结果；欠收口仍需现有原cell，不捕获fresh来源。Count0保持原收口顺序和查询次数。
-#   审批时限继续由准确宿主配置显式注入，增加执行端口不能删除主线的 timeout 参数或改回写死默认。
 # 函数用途: 经原审批/工具链执行一次，先释放调用方本次资源再关闭原运行，不换代或重跑 handler。
 def execute_host_command(
     repo: RuntimeRepository, request: HostCommandRequest,
@@ -45,27 +36,19 @@ def execute_host_command(
     *, request_permission: Callable | None = None,
     release_execution: Callable[[], None] | None = None,
     approval_timeout_seconds: int | None = None,
-    on_operation_claim: Callable | None = None,
-    execution_scope: Callable | None = None,
 ) -> dict:
     binding = repo.register_host_command(request)
     try:
         repo.create_attempt(binding.agent_run_id, reuse_pending=True, reject_running=True,
                             expected_pending_attempt_id=binding.attempt_id)
     except RuntimeConflictError:
-        if managed_request_execution_required():
-            result = query_host_command(repo, request)
-            if not result.get("finalization_pending", False):
-                return result
         attempt = repo.get_attempt(binding.attempt_id)
         if exited_attempt_facts(repo, binding.run_id, binding.attempt_id) or (
             attempt is not None and attempt["status"] in {"done", "failed", "cancelled"}
         ):
-            gateway_short_operation("host_command_terminal_commit", lambda: _finalize_execution(repo, binding))
+            _finalize_execution(repo, binding)
         return query_host_command(repo, request)
-    with execution_scope(binding) if execution_scope is not None else nullcontext():
-        return _execute_host_binding(repo, binding, prepare,
-                                     (request_permission, release_execution, on_operation_claim, approval_timeout_seconds))
+    return _execute_host_binding(repo, binding, prepare, (request_permission, release_execution, approval_timeout_seconds))
 
 
 # LLM: 原 binding/source scope 内执行原 pipeline，审批时限沿原宿主参数；来源拒绝精确透传，资源释放与未启动回执顺序不变。
@@ -99,8 +82,6 @@ def _execute_host_binding(repo, binding, prepare, callbacks):
             if unstarted is not None:
                 _settle_unstarted(repo, binding, unstarted[0], state=unstarted[1])
                 unstarted = None
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError):
-        raise
     except Exception as exc:  # noqa: BLE001 原纯退休未结不写普通finalize；其余沿原核账
         from ..conversation.agent_tool_approval import find_approval_retirement_error
 
@@ -111,14 +92,14 @@ def _execute_host_binding(repo, binding, prepare, callbacks):
             unstarted = ("HOST_COMMAND_PREPARATION_FAILED", "rejected")
     if unstarted is not None:
         _settle_unstarted(repo, binding, unstarted[0], state=unstarted[1])
-    gateway_short_operation("host_command_terminal_commit", lambda: _finalize_execution(repo, binding))
+    _finalize_execution(repo, binding)
     return query_host_command(repo, request)
 
 
 # LLM: 同一原ExitStack完整执行，资源callback先退出后才回原executor内CAS；progress仅原entered布尔，不运输身份或writer。
 # 函数用途: 执行准备、唯一工具执行器及审批等待，返回原未启动事实，异常保原资源清理顺序。
 def _execute_host_tool_pipeline(repo, binding, prepare, callbacks, progress):
-    request_permission, release_execution, _on_claim, approval_timeout_seconds = callbacks
+    request_permission, release_execution, approval_timeout_seconds = callbacks
     request = binding.request
     unstarted = None
     with ExitStack() as resources:
@@ -126,7 +107,7 @@ def _execute_host_tool_pipeline(repo, binding, prepare, callbacks, progress):
             resources.callback(release_execution)
         prepared = prepare(binding)
         _validate_execution(binding, prepared)
-        prepared = _prepare_host_executor_request(repo, binding, prepared, _on_claim)
+        prepared = _prepare_host_executor_request(repo, binding, prepared)
         progress["entered_executor"] = True
         execution = ToolExecutor().execute(prepared)
         execution = resolve_host_command_approval(prepared, execution, request_id=request.request_id,
@@ -139,7 +120,7 @@ def _execute_host_tool_pipeline(repo, binding, prepare, callbacks, progress):
 
 # LLM: 只把原输入摘要门/操作Store组装从资源区间提取；同一prepared、原binding和callback不变，不领取操作或结束attempt。
 # 函数用途: 为原唯一执行器补齐可信Store和参数末检，避免生命周期try增加不必要的嵌套。
-def _prepare_host_executor_request(repo, binding, prepared, on_operation_claim):
+def _prepare_host_executor_request(repo, binding, prepared):
     request = binding.request
     original_gate = prepared.pre_handler_gate
 
@@ -153,28 +134,8 @@ def _prepare_host_executor_request(repo, binding, prepared, on_operation_claim):
 
     trusted = dict(prepared.trusted_run_context or {})
     trusted["run_scope"] = {**trusted.get("run_scope", {}), "task_id": binding.task_id}
-    store = (ManagedOperationStore(repo) if on_operation_claim is None
-             else _ClaimObservedStore(repo, on_operation_claim))
-    return replace(prepared, operation_store=store, operation_store_required=True,
+    return replace(prepared, operation_store=ManagedOperationStore(repo), operation_store_required=True,
                        trusted_run_context=trusted, pre_handler_gate=gate, require_model_visibility=False)
-
-
-# LLM: 唯一事实仍由父类原事务生成；观察器只收到本次实际记录及原request资源tuple，重放/未决不通知，不另算资源或生成代次。
-# 类用途: 让可信宿主短提交保存原claim来源，后续核对不能读取当前代次补授权。
-class _ClaimObservedStore(ManagedOperationStore):
-    # LLM: 只保存原repo和宿主callback；构造无I/O，调用方不能传任意替身store覆盖权威。
-    # 函数用途: 绑定本次原宿主命令的领取观察器。
-    def __init__(self, repo, observer):
-        super().__init__(repo)
-        self._observer = observer
-
-    # LLM: 回调位于原durable claim之后、handler之前；异常不删EXECUTING、不补成功，原HCM负责未知收口。
-    # 函数用途: 在原store真正签发execute后把同一记录交给本次可信consumer。
-    def claim_tool_operation(self, request):
-        claim = super().claim_tool_operation(request)
-        if claim.action == "execute":
-            self._observer(claim.record, request.resource_scopes)
-        return claim
 
 
 # LLM: 这里只补原运行收口，绝不重进 handler；纯查询不调用，UNKNOWN 与未决操作沿原退出事实封存。
@@ -237,18 +198,10 @@ def _settle_known_operation(repo: RuntimeRepository, binding: HostCommandBinding
         _close_task_run(repo, binding)
 
 
-# LLM: 无operation的普通拒绝整体消费同callback短门；来源拒绝不得变成前置失败，Count0原直接写次/事务不变。
-# 函数用途: 有原活来源才保存明确未启动回执；缺来源时保留原责任。
+# 仅在原 attempt 仍无工具操作时记录未启动，并按原运行树收口。
 def _settle_unstarted(
     repo: RuntimeRepository, binding: HostCommandBinding, error_code: str, *, state: str = "rejected",
 ) -> None:
-    return gateway_short_operation("host_command_unstarted_commit",
-        lambda: _settle_unstarted_record(repo, binding, error_code, state=state))
-
-
-# LLM: 本leaf仅在原callback内；同事务要求同attempt仍无工具行，不造CANCELLED操作，原TaskRun收口同窗。
-# 函数用途: 在最终来源门内写入原未启动事件并关闭其原运行树。
-def _settle_unstarted_record(repo, binding, error_code, *, state):
     result = repo.settle_agent_run(
         agent_run_id=binding.agent_run_id, attempt_id=binding.attempt_id,
         expected_attempt_status="running", require_no_tool_operations=True, status="failed",

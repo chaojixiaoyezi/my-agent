@@ -1,12 +1,8 @@
-# LLM: auto/queue仅选原活跃路由；认证/C准备/摘要保持；冷通知任一规范库解析损坏即失败，不能用旧库回放掩盖错误。
-# LLM: /ask与/control合法控制共用唯一领域分派，模型元数据/管理/普通远端各守原HTTP来源；正文各取原词法权威，Count0及G1拒绝保持。
 # LLM: HTTP handlers preserve authenticated owner/thread boundaries and raw HTTPMessage header copies before identity checks;
 # process stream identity affects only display cursors, never model requests or authorization.
 # 公开progress只接原已确认模型过程；退休raw draft不能因再次batch净化而恢复公开资格，原chunk/native不改。
-# 原C等待只投影同prepared来源，隔离202须原T耐久确认；main认证/HostActor/media/摘要与F4活封印不变，B2服务缺失严格503。
 # 控制 workspace 沿持久输入保存，共用宿主权限门；HTTP 投影不自行判定目录权限。
-# 首次受理在完整prepared摘要之前冻结owner/IM快照；已有回执重放不热读绑定，C只沿原lease和constructor配置来源。
-# 冷C历史仅复用认证owner的原只读Store与同一分页叶子；读取前后核原HTTP来源，不扩其他client或补业务Agent。
+# 首次受理冻结 owner 和 IM 快照，重放既有回执不再读取当前绑定。
 # 模块用途: 接收Gateway HTTP输入；原控制来源不变，通知快照独立报告绑定可信度与机器原因，不按文案裁决安全。
 from __future__ import annotations
 
@@ -45,12 +41,8 @@ from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
 from ..common.log_redaction import redact_sensitive_value
 from ..common.memory_headroom import memory_admission_status
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..common.runtime_manifest import runtime_manifest_status
-from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..conversation.agent_activity import (
     PROJECTION_REASON_PREFIX,
     PROJECTION_TRANSIENT_WARNING,
@@ -133,7 +125,6 @@ from .io import (
     write_json_file_atomic,
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
-from .multiprocess_global_write import GlobalWriteError
 from .owner_retention import GatewayArchiveCoveragePending
 from .paths import GatewayPaths
 from .progress_reader import read_progress_lines
@@ -164,14 +155,6 @@ class _AskRequestContext:
     user_id: str
     channel: str
     preserve_host_paths: bool = False
-
-
-# LLM: 只限制已由启动门核过的C缺业务Agent状态，不签角色/owner或加载Agent；调用方须先原认证拒门，Count0 None保持原契约。
-# 函数用途: 让尚未接通的C业务入口明确返回等待，避免冒充未初始化崩溃或自动创建业务资源。
-def _coordinator_business_wait(server) -> dict[str, Any]:
-    if getattr(server, "control_plane", None) is not None and getattr(server, "agent", None) is None:
-        return {"error_code": "COORDINATOR_BUSINESS_NOT_READY", "status": "waiting", "terminal": False}
-    return {}
 
 
 # LLM: 原HTTPMessage的重复字段必须交同一middleware裁决，不能先dict折叠而把冲突变成本机管理员；无mw只属合法单机。
@@ -499,9 +482,9 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         access,
     ):
         return
-    if _send_pending_state(handler, server.paths.processing, "processing", access, server=server):
+    if _send_pending_state(handler, server.paths.processing, "processing", access):
         return
-    if _send_pending_state(handler, server.paths.inbox, "queued", access, server=server):
+    if _send_pending_state(handler, server.paths.inbox, "queued", access):
         return
     # 终态可能在两次热队列检查之间提交，再读一次 canonical；独立 response
     # 或 done/failed 投影永远不能把请求提升为完成。热队列都没有时才查封存索引（原件已封存删除的老请求）。
@@ -518,8 +501,6 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
 # LLM: Input delivery status is authorized from the stored authenticated prepared request, not
 # caller-supplied owner fields. It exposes the stable ingress state without creating a model job.
 # 函数用途: 返回一条普通消息是在活动回合等待、已消费、已排队还是终态未知。
-# LLM: 先按原receipt的认证owner ACL，再只读原C等待；GET不补接收、不执行任务或确认权限。
-# 函数用途: 查询原输入回执及当前隔离原因，consumed不再附等待。
 def handle_input_status(handler, server) -> None:
     request_id = handler.path[len("/input-status/") :]
     if server is None:
@@ -547,10 +528,7 @@ def handle_input_status(handler, server) -> None:
     if not _can_read_payload(receipt.prepared_request, user_id, permission):
         handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": request_id}))
         return
-    from .control_plane import server_wait_projection
-
-    wait = server_wait_projection(server, receipt.prepared_request) if receipt.state != "consumed" else {}
-    handler._send_json(202 if wait else 200, {**gateway_http_input_status_payload(receipt), **wait})
+    handler._send_json(200, gateway_http_input_status_payload(receipt))
 
 
 # 规范归档已包含完整答复，显示端直接读取，响应投影由独立维修循环维护。
@@ -914,7 +892,7 @@ def _public_permission_request_event(row: dict, channel: str, *, preserve_host_p
 
 # LLM: 原ACL/坏JSON拒门先于等待投影；原权限DTO不含server，须由handle_result运输同次server；无payload不猜owner，不修队列。
 # 函数用途: 将仍在排队或处理的原请求状态与同源C等待返回已获准客户端。
-def _send_pending_state(handler, folder, status: str, access: _ResultAccessContext, *, server=None) -> bool:
+def _send_pending_state(handler, folder, status: str, access: _ResultAccessContext) -> bool:
     request_path = folder / f"{access.request_id}.json"
     if not request_path.exists():
         return False
@@ -932,9 +910,6 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         return True
     response = {"status": status, "request_id": access.request_id}
     if payload and request_load_error is None:
-        from .control_plane import server_wait_projection
-
-        response.update(server_wait_projection(server, payload))
         for key in ("status_phase", "status_message", "updated_at", "tool_rounds"):
             if key in payload:
                 response[key] = payload[key]
@@ -1158,7 +1133,7 @@ def _require_general_ask_owner(server, user_id: str, channel: str) -> None:
     from ..plugin_host.owner_context import require_unmanaged_pool_owner
     from ..user_space.owner_resolver import OwnerIdentity
 
-    host = getattr(server, "control_plane", None) or getattr(server, "agent", None)
+    host = getattr(server, "agent", None)
     if host is not None:
         root = getattr(host, "home_root", None) or getattr(getattr(host, "home_paths", None), "root", None)
         require_unmanaged_pool_owner(
@@ -1248,9 +1223,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
                 return
             if not command.valid:
                 if server.agent is None:
-                    waiting = _coordinator_business_wait(server)
-                    handler._send_json(503 if waiting else 500,
-                                       waiting or {'error': 'server control service not initialized'})
+                    handler._send_json(500, {"error": "server control service not initialized"})
                     return
                 payload = ConversationControlResult(
                     command.kind,
@@ -1309,35 +1282,18 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     request_id = request_id_factory()
     bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id))
     try:
-        from .control_plane import prepare_coordinator_input
-
         scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
         request_data = _build_ask_request(_AskRequestContext(body, goal, request_id, user_id, channel,
             preserve_host_paths=scope.metadata["host_path_display"] == "full"))
         pending_path = server.paths.inbox / f"{request_id}.json"
 
-        # LLM: 原随机ID入口仍用同一私有writer；C身份/偏好准备与写入须在原lease末门内，不能保存callback延寿。
-        # 函数用途: 原子写入已冻结输入，保持旧JSON格式与队列路径，不产生另一份receipt。
-        def commit(prepared):
-            with reserve_gateway_inbox(server.paths, prepared, source="request"):
-                write_json_file_atomic(pending_path, prepared, sort_keys=False, durability="admission")
-            bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
-            return prepared
-
-        request_data = prepare_coordinator_input(
-            server.paths, request_data,
-            prepare_request=lambda prepared: _prepare_http_gateway_input(server, scope, prepared), commit=commit,
-        )
+        request_data = _prepare_http_gateway_input(server, scope, request_data)
+        with reserve_gateway_inbox(server.paths, request_data, source="request"):
+            write_json_file_atomic(pending_path, request_data, sort_keys=False, durability="admission")
+        bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
         from ..observability.concurrency_metrics import gateway_request_enqueued
 
         gateway_request_enqueued()
-        from .control_plane import server_wait_projection
-
-        wait = server_wait_projection(server, request_data)
-        if wait:
-            from .wait_acceptance import confirm_wait_acceptance
-
-            confirm_wait_acceptance(server.paths, request_id, wait)
     except GatewayInboxRefused as exc:
         _send_inbox_refused(handler, exc)
         return
@@ -1349,23 +1305,18 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     except (DataCorruptionError, ValueError, OSError) as exc:
         handler._send_json(500, {"error": f"failed to write request: {exc}"})
         return
-    if not wait:
-        prompt_queued(server, request_data)
-    if getattr(server, "control_plane", None) is None and getattr(server, "drain_runtime", None) is None:
-        from .conversation_status_view import note_accepted_conversation_status_input
+    from .conversation_status_view import note_accepted_conversation_status_input
 
-        note_accepted_conversation_status_input(server, request_data)
+    prompt_queued(server, request_data)
+    note_accepted_conversation_status_input(server, request_data)
     from .http_input_receipt import gateway_http_workspace_projection
 
     handler._send_json(202, {"request_id": request_id, "status": "queued",
-                             **gateway_http_workspace_projection(request_data), **wait})
+                             **gateway_http_workspace_projection(request_data)})
 
 
 # LLM: 原client digest先核actor/metadata/media；原T内先读receipt，fresh才准备host owner/IM快照，重放不读新role/绑定/偏好。
 #   原完整prepared摘要和活动回合锁序不变，route不得后补字段；既有回执只有原恢复/排队能推进。
-# LLM: 原receipt-first后才读等待；隔离只排原pending/同步原回执与队列，不重排active_pending/terminal_unknown、不热绑owner。
-#   实际C冷/健康均接同HTTP work的固定receipt末门；Count0保持原body，不调用foreign Agent选活动目标。
-# 函数用途: 幂等保存原完整输入，隔离时耐久确认后返回等待，重送复用原身份与处置。
 def _handle_idempotent_ordinary_ask(
     handler,
     server,
@@ -1404,16 +1355,6 @@ def _handle_idempotent_ordinary_ask(
     from .request_owner_binding import frozen_request_owner
 
     guidance_key = active_turn_guidance_dedupe_key(scope)
-    if getattr(server, 'control_plane', None) is not None or getattr(server, 'drain_runtime', None) is not None:
-        from .http_input_receipt import CoordinatorInputRequest, handle_coordinator_input
-
-        try:
-            handle_coordinator_input(handler, server, CoordinatorInputRequest(prepared_request=prepared_request, scope=scope,
-                request_id=request_id, client_input_digest=client_input_digest, client_message_id=client_message_id,
-                guidance_key=guidance_key, allow_active_turn=allow_active_turn))
-        except GatewayInboxRefused as exc:
-            _send_inbox_refused(handler, exc)
-        return
     try:
         with gateway_input_transition(server.paths, request_id):
             receipt, created = load_or_prepare_gateway_input_locked(
@@ -1425,11 +1366,8 @@ def _handle_idempotent_ordinary_ask(
                 prepared_request=prepared_request,
                 prepare_request=lambda prepared: _prepare_http_gateway_input(server, scope, prepared),
             )
-            from .control_plane import server_wait_projection
-
-            wait = server_wait_projection(server, receipt.prepared_request) if receipt.state != "consumed" else {}
             delegated = (receipt.prepared_request.get(IM_DISPATCH_KEY) or {}).get("mode") == "delegated"
-            if created and receipt.state == "pending" and allow_active_turn and not delegated and not wait:
+            if created and receipt.state == "pending" and allow_active_turn and not delegated:
                 active_turn = _route_ask_to_active_turn(
                     server,
                     body=routed_body,
@@ -1511,21 +1449,7 @@ def _handle_idempotent_ordinary_ask(
     except OSError as exc:
         handler._send_json(500, {"error": f"failed to persist input disposition: {exc}"})
         return
-    wait = server_wait_projection(server, receipt.prepared_request) if receipt.state != "consumed" else {}
-    if wait:
-        from .wait_acceptance import confirm_wait_acceptance
-
-        try:
-            receipt = confirm_wait_acceptance(server.paths, request_id, wait, receipt=receipt)
-        except GatewayLockDeadlineExpired:
-            raise
-        except (OSError, DataCorruptionError) as exc:
-            handler._send_json(503, {"error": "input acceptance durability is unconfirmed",
-                                    "error_code": type(exc).__name__, "request_id": request_id, "terminal": False})
-            return
-        if receipt.state == "consumed":
-            wait = {}
-    if receipt.state in {"pending", "active_pending", "terminal_unknown"} and not wait:
+    if receipt.state in {"pending", "active_pending", "terminal_unknown"}:
         try:
             from .request_worker import _resolve_request_agent
 
@@ -1541,17 +1465,15 @@ def _handle_idempotent_ordinary_ask(
             raise
         except Exception:
             pass
-    if created and receipt.state == 'queued' and not wait:
+    if created and receipt.state == 'queued':
         prompt_queued(server, receipt.prepared_request)
     if receipt.state == "queued":
         from .conversation_status_view import note_accepted_conversation_status_input
 
         note_accepted_conversation_status_input(server, receipt.prepared_request)
-    handler._send_json(202, {**gateway_http_input_status_payload(receipt), **wait})
+    handler._send_json(202, gateway_http_input_status_payload(receipt))
 
 
-# LLM: Count0复用原bind/capture但只在首次prepare调用；C只消费原lease控制对象、同owner配置和准确constructor root，不物化Agent。
-# 函数用途: 读取受理时IM偏好并附加原host快照，配置/来源失败不伪装成有效委派。
 def _freeze_http_ask_workspace(agent, prepared):
     if "workspace" not in prepared:
         return prepared
@@ -1578,50 +1500,19 @@ def _freeze_http_ask_workspace(agent, prepared):
 
 
 def _prepare_http_gateway_input(server, scope, payload):
-    from . import multiprocess_coordinator as coordinator
-    from .control_plane import GatewayControlPlane
     from .im_dispatch_policy import IM_DISPATCH_KEY, capture_gateway_input_context
-    from .multiprocess_route import OwnerRouteMismatchError
     from .request_owner_binding import bind_request_owner, frozen_request_owner
     from .request_space import REQUEST_SPACE_KEY
     from .request_worker import admin_private_host_paths
 
     if REQUEST_SPACE_KEY in payload:
         raise ValueError("客户端不能指定宿主受理空间快照")
-    lease = coordinator.coordinator_for_root(server.paths.root, context=server.paths)
-    if lease is None:
-        if coordinator.coordinator_role_present(server.paths.root, context=server.paths):
-            raise OwnerRouteMismatchError("coordinator_input_source_changed")
-        prepared = bind_request_owner(server.agent, payload)
-        prepared = _freeze_http_ask_workspace(server.agent, prepared)
-        # S12：首次受理才核对管理员私聊 + full-access；C 路径在 prepare_input 内用同一次绑定快照做同样的事。
-        if server.agent is not None and admin_private_host_paths(
-                server.agent.config, server.agent.home_paths.root, prepared):
-            prepared = {**prepared, "metadata": {**prepared["metadata"], "host_path_display": "full"}}
-        snapshot, space = capture_gateway_input_context(server.agent, replace(scope, resolved_owner=frozen_request_owner(prepared)))
-    else:
-        from ..owner_scoped_pool import _config_with_owner
-        from ..user_space.home_layout import home_paths
-        from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-        from .im_dispatch_policy import capture_gateway_input_context_for_owner
-
-        control = lease.control_plane
-        owner = frozen_request_owner(payload)
-        if (type(control) is not GatewayControlPlane or owner is None
-                or control.agent_root is None or not Path(control.agent_root).is_absolute()):
-            raise OwnerRouteMismatchError("coordinator_input_source_required")
-        home = home_paths_with_owner(home_paths(control.home_root), resolve_owner_home(control.home_root, owner))
-        from types import SimpleNamespace
-
-        config = _config_with_owner(control.config, owner)
-        prepared = _freeze_http_ask_workspace(
-            SimpleNamespace(home_paths=home, config=config, root=control.agent_root), payload,
-        )
-        snapshot, space = capture_gateway_input_context_for_owner(
-            home_paths=home, config=config,
-            scope=replace(scope, resolved_owner=owner), capability_root=control.agent_root,
-            capability_config_path=control.capability_config_path,
-        )
+    prepared = bind_request_owner(server.agent, payload)
+    prepared = _freeze_http_ask_workspace(server.agent, prepared)
+    if server.agent is not None and admin_private_host_paths(
+            server.agent.config, server.agent.home_paths.root, prepared):
+        prepared = {**prepared, "metadata": {**prepared["metadata"], "host_path_display": "full"}}
+    snapshot, space = capture_gateway_input_context(server.agent, replace(scope, resolved_owner=frozen_request_owner(prepared)))
     if snapshot is not None:
         prepared[IM_DISPATCH_KEY] = snapshot
     if space is not None:
@@ -1711,8 +1602,6 @@ def _route_ask_to_active_turn(
     )
 
 
-# LLM: /control保main认证、global-write-v1缺服务拒绝及command优先prompt；合法控制与/ask共用分派，所有写仍须原HTTP/work/owner/lease来源。
-# 函数用途: 一次读取明确控制并解析原语法，把冷C模型元数据、规则/记忆管理与远端控制交给各自原领域，重送只读同一回执。
 def _authenticated_control_capacity(handler, *, enabled=True):
     """只在原鉴权后为明确的生命周期控制使用短时预留。"""
     if not enabled or getattr(handler, "_auth_middleware", None) is None:
@@ -1749,10 +1638,8 @@ def handle_client_turn_stop(handler, server) -> None:
     except GatewayControlOperationConflict as error:
         handler._send_json(409, {"error": str(error), "error_code": "IDEMPOTENCY_CONFLICT"})
         return
-    except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, DataCorruptionError, OSError) as error:
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, DataCorruptionError, OSError) as error:
         handler._send_json(500, {"ok": False, "error_code": getattr(error, "error_code", type(error).__name__),
-                                 **({"reason": error.reason, "field": error.field} if isinstance(error, GlobalWriteError) else {}),
                                  "message": "停止回执暂时无法确认，请使用同一 message_id 对账。"})
         return
     except ValueError as error:
@@ -1767,11 +1654,12 @@ def handle_client_turn_stop(handler, server) -> None:
 def handle_control(handler, server) -> None:
     if require_trusted_source(handler):
         return
-    # B2原服务未接入；版本头不授任何权，当前只拒绝且不读正文或把信封降成普通控制。
-    if (getattr(handler, "headers", None) or {}).get("X-My-Agent-Control") == "global-write-v1":
-        handler._send_json(503, {"error_code": "GLOBAL_WRITE_SERVICE_UNAVAILABLE"})
+    # 带版本的控制信封不能作为普通会话命令执行。
+    if "X-My-Agent-Control" in (getattr(handler, "headers", None) or {}):
+        handler._send_json(400, {"error_code": "INVALID_ARGUMENTS", "effect_outcome": "not_started",
+                                 "error": "不支持 X-My-Agent-Control 版本头，请按会话控制接口提交命令。"})
         return
-    if server is None or server.agent is None and getattr(server, "control_plane", None) is None:
+    if server is None or server.agent is None:
         handler._send_json(500, {"error": "server control service not initialized"})
         return
     try:
@@ -1811,14 +1699,8 @@ def handle_control(handler, server) -> None:
         _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel)
 
 
-# LLM: 两entry各保认证/一次正文读取和自己的词法权威，本叶只选择已解析合法控制；实际source仍原HTTP path/work/owner/lease/Root，Count0不借C权限。
-# 函数用途: 为/ask和/control共用唯一领域分派，不重读JSON、不改handler/body；cold管理、model元数据和普通远端控制各走原正式入口。
 def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel):
-    from .model_metadata_transaction import coordinator_model_server, model_metadata_supported
-    from .owner_management_control import is_owner_management_control
-
-    coordinator = coordinator_model_server(server)
-    if server.agent is None and not coordinator:
+    if server.agent is None:
         handler._send_json(500, {'error': 'server control service not initialized'})
         return
     if command.kind == "status":
@@ -1834,97 +1716,10 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
             scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
             handler._send_json(200, read_snapshot_conversation_control(server, scope))
             return
-    if coordinator and not _http_conversation_id(body):
-        handler._send_json(400, {'error': 'conversation_id is required'})
-        return
-    model_coordinator = coordinator and (command.kind == 'model' or command.kind == 'effort' and command.operation == 'set')
-    if server.agent is None and coordinator and is_owner_management_control(command.kind):
-        _handle_cold_owner_management_control(handler, server, body)
-        return
-    if coordinator and not model_coordinator and not is_owner_management_control(command.kind):
-        if _handle_coordinator_control_operation(handler, server, body) is not False:
-            return
-    if server.agent is None or model_coordinator:
-        if not model_metadata_supported(handler, body):
-            handler._send_json(503, {'ok': False, 'status': 'waiting', 'error_code': 'COORDINATOR_BUSINESS_NOT_READY', 'terminal': False})
-            return
-    _handle_persistent_control_operation(handler, server, command=command, command_text=command_text,
+    _handle_persistent_control_operation(
+        handler, server, command=command, command_text=command_text,
         scope=_gateway_control_scope(handler, body, user_id=user_id, channel=channel),
-        **({'model_body': body} if model_coordinator else {}))
-
-
-# LLM: 只由共用合法控制分派选择cold原管理域；实际HTTP source、G1/owner、T/CAS和错误投影原样，不构造Agent或代签来源。
-# 函数用途: 调用已实现的C规则/记忆管理并返回原回执，复用/control原错误边界。
-def _handle_cold_owner_management_control(handler, server, body):
-    from .coordinator_owner_management import (
-        MANAGEMENT_SOURCE_ERRORS,
-        execute_coordinator_owner_management,
     )
-    try:
-        observed = execute_coordinator_owner_management(handler, server, body)
-    except MANAGEMENT_SOURCE_ERRORS as error:
-        handler._send_json(503, {'ok': False, 'error_code': getattr(error, 'error_code', 'GLOBAL_WRITE_REJECTED')})
-        return
-    except GatewayControlOperationIdentityRequired as error:
-        handler._send_json(400, {'error': str(error), 'error_code': 'CONTROL_OPERATION_ID_REQUIRED'})
-        return
-    except GatewayControlOperationConflict as error:
-        handler._send_json(409, {'error': str(error), 'error_code': 'IDEMPOTENCY_CONFLICT'})
-        return
-    except DataCorruptionError as error:
-        handler._send_json(503, {'error': str(error), 'error_code': 'CONTROL_OPERATION_RECEIPT_CORRUPT'})
-        return
-    except GatewayLockDeadlineExpired:
-        raise
-    except (ValueError, OSError):
-        handler._send_json(503, {'ok': False, 'error_code': 'COORDINATOR_BUSINESS_NOT_READY'})
-        return
-    if observed is None:
-        handler._send_json(503, {'ok': False, 'status': 'waiting', 'error_code': 'COORDINATOR_BUSINESS_NOT_READY', 'terminal': False})
-    else:
-        payload = gateway_control_operation_status_payload(observed)
-        status = 202 if observed.state != 'completed' or payload.get('delivery_status') == 'unknown' else 200
-        handler._send_json(status, payload)
-    return
-
-
-# LLM: 正Count普通远端POST统一消费原HTTP源；typed错误原映射，ready本机owner返回False续原本机入口，cold本机仍waiting，Count0不调用。
-# 函数用途: 冷或ready C都经同一首次发表门初始化远端owner并发布原回执，业务仍由Worker执行。
-def _handle_coordinator_control_operation(handler, server, body):
-    from .conversation_status_view import note_completed_conversation_status_stop
-    from .coordinator_control_transport import execute_coordinator_control
-    try:
-        receipt = execute_coordinator_control(handler, server, body)
-    except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as error:
-        handler._send_json(503, {'ok': False, 'error_code': error.error_code, 'error_stage': 'execution',
-                                 **({'reason': error.reason, 'field': error.field} if isinstance(error, GlobalWriteError) else {}),
-                                 'message': '控制宿主暂不可用，原已存状态保持。'})
-        return
-    except GatewayControlOperationIdentityRequired as error:
-        handler._send_json(400, {'error': str(error), 'error_code': 'CONTROL_OPERATION_ID_REQUIRED'})
-        return
-    except GatewayControlOperationConflict as error:
-        handler._send_json(409, {'error': str(error), 'error_code': 'IDEMPOTENCY_CONFLICT'})
-        return
-    except DataCorruptionError as error:
-        handler._send_json(503, {'error': str(error), 'error_code': 'CONTROL_OPERATION_RECEIPT_CORRUPT'})
-        return
-    except GatewayLockDeadlineExpired:
-        raise
-    except OSError as error:
-        handler._send_json(503, {'error': 'failed to persist control operation', 'error_code': type(error).__name__})
-        return
-    if receipt is None:
-        if server.agent is not None:
-            return False
-        handler._send_json(503, {'ok': False, 'status': 'waiting',
-            'error_code': 'COORDINATOR_BUSINESS_NOT_READY', 'terminal': False})
-        return
-    note_completed_conversation_status_stop(server.paths, receipt)
-    payload = gateway_control_operation_status_payload(receipt)
-    status = 202 if receipt.state != 'completed' or str(payload.get('delivery_status') or '') == 'unknown' else 200
-    handler._send_json(status, payload)
 
 
 # LLM: HTTP控制先准备原持久操作再执行；AGENTS及记忆候选只在当前认证栈封印实际命令，丢响应不重复副作用。
@@ -1932,7 +1727,6 @@ def _handle_coordinator_control_operation(handler, server, body):
 #   事件中心（B6 观察计数）只有一个来源：本处从 server 取到后放进 scope.event_hub 沿控制链带下去；
 #   绝不从 server.agent 取，也不为了展示新建 hub。
 # 函数用途: 持久、幂等地执行一条 HTTP 控制命令，并返回独立 operation_id 供客户端对账。
-# LLM: model_body只由当前冷C模型handler传入，首次菜单仍沿原receipt/schema/响应，不将它当MAC或泛化控制许可。
 def _handle_persistent_control_operation(
     handler,
     server,
@@ -1940,7 +1734,6 @@ def _handle_persistent_control_operation(
     command: ConversationControlCommand,
     command_text: str,
     scope: GatewayControlScope,
-    model_body=None,
 ) -> None:
     try:
         from .agents_control_service import agents_http_ingress
@@ -1956,20 +1749,9 @@ def _handle_persistent_control_operation(
         factory = {"agents": agents_http_ingress, "memory": memory_http_ingress}.get(command.kind)
         boundary = factory(prepared, command, permission) if factory else nullcontext(prepared)
         with boundary as issued_scope:
-            if model_body is None:
-                receipt = execute_gateway_control_operation(
-                    server.agent, server.paths, command, issued_scope, command_text=command_text,
-                )
-            else:
-                from .model_metadata_transaction import execute_coordinator_model_metadata
-                receipt = execute_coordinator_model_metadata(handler, server, model_body, command=command)
-    except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
-        if model_body is None:
-            raise
-        handler._send_json(503, {"ok": False, "error_code": exc.error_code, "error_stage": "execution",
-                                 "message": "模型设置宿主暂不可用，原已存状态保持。"})
-        return
+            receipt = execute_gateway_control_operation(
+                server.agent, server.paths, command, issued_scope, command_text=command_text,
+            )
     except GatewayControlOperationIdentityRequired as exc:
         handler._send_json(
             400,
@@ -2020,31 +1802,15 @@ def _handle_persistent_control_operation(
 # LLM: Polling authenticates against the receipt owner before read-only reconciliation. A GET can
 # refresh an existing `/btw` receipt but cannot execute any control effect.
 # 函数用途: 返回一条持久控制操作的结果或投递三态，供 TUI、IM 和 Web 断线后继续对账。
-# LLM: 正count普通控制沿actual work/原ACL只读原receipt，不seal或reconcile写；私卡v5已接领域在ready时保原对账，Count0不变。
 def handle_control_status(handler, server) -> None:
     if require_trusted_source(handler):
         return
-    from .conversation_status_view import note_completed_conversation_status_stop
-    from .model_metadata_transaction import coordinator_model_server
-    from .multiprocess_http_transport import capture_http_handler_work, require_http_handler_work
-    coordinator = coordinator_model_server(server)
-    if server is None or server.agent is None and not coordinator:
+    if server is None or server.agent is None:
         handler._send_json(500, {"error": "server control service not initialized"})
         return
     operation_id = handler.path.split("?", 1)[0].removeprefix("/control-status/").strip()
-    work = None
-    if coordinator:
-        try:
-            work = capture_http_handler_work(handler, server)
-        except (GlobalWriteError, ValueError) as exc:
-            code = exc.error_code if isinstance(exc, GlobalWriteError) else GlobalWriteError.error_code
-            handler._send_json(503, {"ok": False, "error_code": code})
-            return
     try:
-        receipt = read_gateway_control_operation(server.paths, operation_id, **({"read_only": True} if coordinator else {}))
-    except GlobalWriteError as exc:
-        handler._send_json(503, {"ok": False, "error_code": exc.error_code})
-        return
+        receipt = read_gateway_control_operation(server.paths, operation_id)
     except (DataCorruptionError, ValueError) as exc:
         handler._send_json(
             503,
@@ -2061,23 +1827,6 @@ def handle_control_status(handler, server) -> None:
         handler._send_json(403, {"error": "forbidden"})
         return
     bind_gateway_http_effect_reference(GatewayHTTPEffectReference("control", receipt.operation_id))
-    private_approval = (receipt.input_digest_version == 5
-                        and getattr(receipt, 'private_approval', None) is not None)
-    if coordinator and (not private_approval or server.agent is None):
-        try:
-            require_http_handler_work(work, handler, server)
-        except GlobalWriteError as exc:
-            handler._send_json(503, {"ok": False, "error_code": exc.error_code})
-            return
-        except ValueError:
-            handler._send_json(503, {"ok": False, "error_code": GlobalWriteError.error_code})
-            return
-        note_completed_conversation_status_stop(server.paths, receipt)
-        handler._send_json(200, gateway_control_operation_status_payload(receipt))
-        return
-    if server.agent is None:
-        handler._send_json(503, {"ok": False, "status": "waiting", "error_code": "COORDINATOR_BUSINESS_NOT_READY", "terminal": False})
-        return
     try:
         receipt = reconcile_gateway_control_operation(
             server.agent,
@@ -2944,13 +2693,11 @@ def _gateway_agent_permission_requests(
 
 
 
-# LLM: 原凭据/scope先行；正count只将search/remember接真实C资源，source首native/完整退出先于安全HTTP投影；recent/unknown/Count0原路径保持，不造readiness或Agent fallback。
 # 函数用途: 从实际C原scope搜索或显式保存当前owner记忆，其它操作保持原只读与业务合同。
 def handle_client_memory(handler, server) -> None:
     if require_trusted_source(handler):
         return
-    if server is None or (server.agent is None and getattr(server, "control_plane", None) is None
-            and getattr(server, "drain_runtime", None) is None):
+    if server is None or server.agent is None:
         handler._send_json(500, {"error": "server client service not initialized"})
         return
     try:
@@ -2968,104 +2715,28 @@ def handle_client_memory(handler, server) -> None:
         if not _http_conversation_id(body):
             handler._send_json(400, {"error": "conversation_id is required"})
             return
-        if (getattr(server, "control_plane", None) is not None
-                or getattr(server, "drain_runtime", None) is not None):
-            operation = str(body.get("operation") or "").strip().lower()
-            if (getattr(getattr(server, "control_plane", None), "worker_count", 0) > 0
-                    and operation in {"search", "remember"}):
-                from .client_service import GatewayClientMemoryResult
-                from .coordinator_client_memory import execute_coordinator_client_memory
-
-                try:
-                    result = execute_coordinator_client_memory(handler, server, body)
-                except GatewayLockDeadlineExpired:
-                    raise
-                except Exception as exc:  # noqa: BLE001 已完整退出原source后才沿原HTTP安全错误投影
-                    result = GatewayClientMemoryResult(operation, False, error_code=type(exc).__name__)
-            else:
-                result = _read_coordinator_client_memory(
-                    server, _gateway_control_scope(handler, body, user_id=user_id, channel=channel),
-                    operation=str(body.get("operation") or ""), limit=_request_limit(body, default=5),
-                    include_status=body.get("include_status") is True,
-                )
-        else:
-            result = execute_gateway_client_memory(
-                server.agent,
-                scope=_gateway_control_scope(
-                    handler,
-                    body,
-                    user_id=user_id,
-                    channel=channel,
-                ),
-                operation=str(body.get("operation") or ""),
-                query=str(body.get("query") or ""),
-                content=str(body.get("content") or ""),
-                kind=str(body.get("kind") or "fact"),
-                limit=_request_limit(body, default=5),
-                include_status=body.get("include_status") is True,
-            )
+        result = execute_gateway_client_memory(
+            server.agent,
+            scope=_gateway_control_scope(
+                handler,
+                body,
+                user_id=user_id,
+                channel=channel,
+            ),
+            operation=str(body.get("operation") or ""),
+            query=str(body.get("query") or ""),
+            content=str(body.get("content") or ""),
+            kind=str(body.get("kind") or "fact"),
+            limit=_request_limit(body, default=5),
+            include_status=body.get("include_status") is True,
+        )
         handler._send_json(200, result.to_dict())
 
 
-# LLM: 只消费本次原HTTP control/runtime/paths/lease，读前后重核；原scope/owner与memory_path resolver唯一，配置不签权，不建foreign Agent/owner/索引。
-# 函数用途: 为C仅读本owner已有正式记忆，search/remember返回结构化未就绪；错误只公开安全类型。
-def _read_coordinator_client_memory(server, scope, *, operation, limit, include_status=False):
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
-    from .client_service import GatewayClientMemoryResult, read_gateway_client_memory_from_path
-    from .control_plane import GatewayControlPlane
-    from .control_service import _scope_request_payload
-    from .multiprocess_http_transport import require_http_transport
-    from .request_worker import _resolve_request_owner_from_config
-
-    normalized = str(operation or "").strip().lower()
-    try:
-        control, runtime, paths = server.control_plane, server.drain_runtime, server.paths
-        if type(control) is not GatewayControlPlane:
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
-        if normalized not in {"recent", "search", "remember"}:
-            result = GatewayClientMemoryResult(normalized, False, error_code="UNSUPPORTED_OPERATION")
-        elif normalized != "recent":
-            result = GatewayClientMemoryResult(normalized, False, error_code="COORDINATOR_BUSINESS_NOT_READY")
-        else:
-            owner = _resolve_request_owner_from_config(control.config, _scope_request_payload(scope), control.home_root)
-            base_home = home_paths(control.home_root)
-            scoped_home = home_paths_with_owner(base_home, resolve_owner_home(control.home_root, owner))
-            path = resolve_runtime_paths_for_agent(control.config, scoped_home.owner_home_dir, scoped_home).paths["memory_path"]
-            status = _coordinator_extraction_status(control.config, scoped_home) if include_status else None
-            result = read_gateway_client_memory_from_path(path, limit=limit, status=status)
-        if server.control_plane is not control or server.drain_runtime is not runtime or server.paths is not paths:
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
-        return result
-    except GatewayLockDeadlineExpired:
-        raise
-    except Exception as exc:  # noqa: BLE001 不输出记忆、路径或异常正文，Count0原错误策略不变
-        return GatewayClientMemoryResult(normalized, False, error_code=type(exc).__name__)
-
-
-# LLM: C 没有 owner Agent：总闸读该 owner 的有效策略，档案按部署配置 + 该 owner 模型目录解析；不建后端、不读记忆正文。
-#   冷却表是本进程的，后台整理若跑在别的进程，这里看不到那边的冷却。
-# 函数用途: 为协调器 recent 回执给出该 owner 的后台记忆提取状态。
-def _coordinator_extraction_status(config, scoped_home):
-    from types import SimpleNamespace
-
-    from ..user_space.owner_policy import resolve_effective_owner_policy
-    from .client_service import owner_extraction_status
-
-    policy = resolve_effective_owner_policy(scoped_home)
-    return owner_extraction_status(SimpleNamespace(home_paths=scoped_home, config=config),
-                                   memory_enabled=bool(policy.memory_enabled))
-
-
-# LLM: 历史先守原认证/scope/游标；C control/runtime任一存在都进原只读leaf，缺失/坏/撤权来源不得回退base或foreign Agent；两者None的Count0原wrapper保持。
-# 函数用途: 为冷/健康C读取同owner/actor原分页，拒绝复制/失活来源且不构造foreign写者，不扩其他client权限。
 def handle_client_history(handler, server) -> None:
     if require_trusted_source(handler):
         return
-    if server is None or (server.agent is None and getattr(server, "control_plane", None) is None):
+    if server is None or server.agent is None:
         handler._send_json(500, {"error": "server client service not initialized"})
         return
     try:
@@ -3092,76 +2763,15 @@ def handle_client_history(handler, server) -> None:
 
         handle_client_history_by_thread(handler, server, body, scope, before=before)
         return
-    if (getattr(server, "control_plane", None) is not None
-            or getattr(server, "drain_runtime", None) is not None):
-        result = _read_coordinator_client_history(
-            server, scope, max_turns=_request_limit(body, default=20), before=before,
-        )
-    else:
-        result = read_gateway_client_history(
-            server.agent, scope=scope, max_turns=_request_limit(body, default=20), before_message_cursor=before,
-        )
-        # 只有显式成功且带线程身份的结果才补充活动投影；精简结果仍按原合同序列化。
-        if getattr(result, "ok", False) and getattr(result, "thread_id", ""):
-            from .client_inflight_projection import client_inflight_projection
+    result = read_gateway_client_history(
+        server.agent, scope=scope, max_turns=_request_limit(body, default=20), before_message_cursor=before,
+    )
+    # 只有显式成功且带线程身份的结果才补充活动投影；精简结果仍按原合同序列化。
+    if getattr(result, "ok", False) and getattr(result, "thread_id", ""):
+        from .client_inflight_projection import client_inflight_projection
 
-            result = replace(result, **client_inflight_projection(server, scope, result.thread_id))
+        result = replace(result, **client_inflight_projection(server, scope, result.thread_id))
     handler._send_json(200, result.to_dict())
-
-
-# LLM: 只消费原HTTP runtime/control/paths/lease，读前后均复核；config和canonical home不授写权，也不借替代C继续返回正文。
-#   foreign只清空原runtime解析器列出的覆盖字段，与原Agent wrapper一致；不猜目录、不建Agent/池/线程/索引。
-# 函数用途: 为冷C按原认证scope打开已有owner历史，任何读取或来源错误仍返回原安全load_errors。
-def _read_coordinator_client_history(server, scope, *, max_turns, before):
-    from dataclasses import replace
-
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
-    from .client_service import (
-        GatewayClientHistoryResult,
-        _safe_load_error,
-        read_gateway_client_history_from_store,
-    )
-    from .control_plane import GatewayControlPlane
-    from .control_service import _scope_request_payload
-    from .multiprocess_http_transport import require_http_transport
-    from .owner_conversation_store import owner_conversation_store_from_config
-    from .request_worker import _resolve_request_owner_from_config
-
-    try:
-        control, runtime, paths = server.control_plane, server.drain_runtime, server.paths
-        if type(control) is not GatewayControlPlane:
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
-        owner = _resolve_request_owner_from_config(control.config, _scope_request_payload(scope), control.home_root)
-        base_home = home_paths(control.home_root)
-        scoped_home = home_paths_with_owner(base_home, resolve_owner_home(control.home_root, owner))
-        config = control.config
-        if owner != owner_identity_from_config(config):
-            fields = resolve_runtime_paths_for_agent(config, base_home.owner_home_dir, base_home).paths
-            config = replace(config, **{name: "" for name in fields if hasattr(config, name)})
-        store = owner_conversation_store_from_config(config, scoped_home, initialize=False)
-        result = read_gateway_client_history_from_store(
-            store, scope=scope, max_turns=max_turns, before_message_cursor=before,
-        )
-        if result.ok and result.thread_id:
-            from .client_inflight_projection import client_inflight_projection
-
-            # 新发现信息与正文共用下面的来源末门；读到一半关闭时整页一并丢弃。
-            result = replace(result, **client_inflight_projection(server, scope, result.thread_id))
-        if (server.control_plane is not control or server.drain_runtime is not runtime or server.paths is not paths):
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
-        return result
-    except GatewayLockDeadlineExpired:
-        raise
-    except Exception as exc:  # noqa: BLE001 历史读取只公开固定错误类别，不泄露路径或异常原文
-        return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
 
 
 # LLM: 前端数量只作为资源上限，非法值不能变成无限查询或改变 owner 路由。

@@ -27,7 +27,6 @@ from ...conversation.auxiliary_model_call import (
 )
 from ...conversation.guidance_reply_obligations import pending, settle
 from ...conversation.user_visible_text import sanitize_user_visible_text
-from ...gateway_parts.request_event_hub import subscribe_request_wake
 from ...io.sqlite_scope import release_idle_scope_connections
 from ..model.call_runtime import model_call_ledger
 from ..model.response_provenance import stamp_response_provenance
@@ -62,7 +61,7 @@ def _stamp(path):
 
 
 def _input_watermark_paths(request):
-    """定位已有邮箱及原运输定位目录，不读取正文或取得消费权。"""
+    """定位已有的请求、任务和线程邮箱，不读取正文或取得消费权。"""
     agent, params = request.agent, request.params
     store = getattr(agent, "conversation_store", None)
     guidance_path = getattr(getattr(store, "storage", None), "guidance_path", None)
@@ -78,12 +77,7 @@ def _input_watermark_paths(request):
         targets = (("request", request_id), ("request", task_id if not child else ""),
                    ("agent_run", run_id), ("task", task_id), ("thread", thread_id))
         paths.extend(guidance_path(kind, target) for kind, target in targets if target)
-    source = getattr(params, "pending_turn_input_source", None)
-    source_paths = getattr(source, "paths", None)
-    if source_paths is not None and request_id and not child:
-        digest = hashlib.sha256(request_id.encode()).hexdigest()
-        paths.append(source_paths.root / "input_receipts" / "by_turn" / digest)
-    return tuple(dict.fromkeys(paths)), source_paths
+    return tuple(dict.fromkeys(paths))
 
 
 @dataclass(slots=True)
@@ -264,14 +258,12 @@ class ToolWaitGroup(ParkedFutureGroup):
 
 
 def _subscribe_input_sources(stack, request, signals, token):
-    paths, transport = _input_watermark_paths(request)
+    paths = _input_watermark_paths(request)
     if paths:
         config = getattr(request.agent, "config", None)
         interval = (getattr(config, "gateway_event_fallback_poll_seconds", 0)
                     if getattr(config, "gateway_event_hub_ring_events", 0) else 0)
         stack.callback(_input_watermarks.subscribe(paths, signals.hint_input, interval or _WATERMARK_INTERVAL))
-    if transport is not None:
-        stack.callback(subscribe_request_wake(transport, request.params.request_id, signals.hint_input, kinds={"input"}))
     register = getattr(token, "register_callback", None)
     if callable(register):
         stack.enter_context(register(signals.set))

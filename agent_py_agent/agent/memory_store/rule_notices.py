@@ -137,11 +137,9 @@ def publish_promoted_rule(service, candidate, reference: str, *, max_chars: int 
 # LLM: 沿原target→source→versions锁序读完整正式快照，再在target锁内发布；不重入flock，C模式复用原生锁出生叶。
 # 函数用途: 只通知USER里仍存在的精确条目，删除通知仅在确已删除时发布，替换清除旧内容ID提醒。
 def _publish_user_rule(service, candidate, memory_id: str, *, max_chars: int):
-    from ..capability.persona_repository import _persona_birth_commit
 
     persona = service.persona
-    options = {"birth_commit": _persona_birth_commit} if persona.coordinator_io else {}
-    with locked_json_path(persona.path_for("user"), **options):
+    with locked_json_path(persona.path_for("user")):
         snapshot = persona._list_entries_locked("user")
         entry_id = memory_id.split("#", 1)[1]
         entry = next((row for row in snapshot["entries"] if row["entry_id"] == entry_id), None)
@@ -167,12 +165,10 @@ def _publish_user_rule(service, candidate, memory_id: str, *, max_chars: int):
 # LLM: HOT稳定ID的正文不可覆盖；在原源锁内核验owner边界、精确正式记录并发布，离开HOT的旧回执不新增提醒。
 # 函数用途: 通知实际HOT规则而非候选副本，版本摘要只依赖该规则，不受其它规则追加影响。
 def _publish_hot_rule(service, candidate, memory_id: str, *, max_chars: int):
-    from .lessons import _coordinator_lesson_write
 
     root = Path(service.persona.owner_home).absolute()
     path = Path(service.hot.path).absolute()
-    options = {"birth_commit": _coordinator_lesson_write} if service.hot.coordinator_io else {}
-    with locked_json_path(path, **options):
+    with locked_json_path(path):
         if read_bytes_beneath(root, path.relative_to(root).parts,
                 max_bytes=2_097_152, require_dir_fd=True) is None:
             return None

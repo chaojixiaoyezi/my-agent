@@ -1,9 +1,6 @@
 """composition root for SimpleAgent runtime, tools, memory, gateway, and subagents."""
 
-# LLM: C-only 可调用唯一 canonical metadata/缺端口拒绝装配，不创建 Agent 或业务许可；原六功能构造与来源消费者须同步检查。
-# W构造最早消费原bootstrap与existing-only资源；原home/secret/F4/调度业务不从来源旧实现整段覆盖，Count0初始化保持。
 # 普通构造必须先用原Home/owner私有初始化，再创建请求工作区；不修复已有权限，也不让W补目录。
-# 孤儿consumer只绑定原Agent供已核canonical ref消费，不在构造中启动任务、模型或授执行权。
 # LLM: core.py 只装配 SimpleAgent 的当前主链；拆出的私有 helper 必须由所属
 # 模块直接导入，不保留无人消费的旧 re-export；来源 resolver/schema 成对绑定，显式派工后端注入也须隔离到线程。
 # LLM: 记忆真实构造叶与嵌入工厂已纯提取；本模块保原字段赋值顺序、startup快照和curator后半段，不能借此接冷HTTP。
@@ -566,8 +563,8 @@ class SimpleAgent(
     def skill_learning(self, value: SkillLearningService | None) -> None:
         self._injected_skill_learning = value
 
-    # LLM: 保持W原bootstrap及owner初始化顺序；会话库显式绑定owner_compact_dir，defer仅透传实例MCP策略，默认eager、不修改配置或子worker策略；home绑定后登记弱活动源。
-    # 函数用途: 按真实owner装配代理及统一冷检查点路径，可为控制面延后普通MCP连接，原工作区与孤儿消费者接线保持。
+    # LLM: 保持 owner 初始化顺序；会话库显式绑定owner_compact_dir，defer仅透传实例MCP策略，默认eager、不修改配置或子worker策略；home绑定后登记弱活动源。
+    # 函数用途: 按真实owner装配代理及统一冷检查点路径，可为控制面延后普通MCP连接。
     def __init__(
         self,
         config: AgentConfig,
@@ -575,7 +572,6 @@ class SimpleAgent(
         workspace_roots: list[str | Path] | None = None,
         *,
         channel_runtime_health_provider: RuntimeHealthProvider | None = None,
-        worker_bootstrap=None,
         defer_mcp_connect: bool = True,
     ):
         """initialize all SimpleAgent collaborators and register orchestration tools.
@@ -590,20 +586,18 @@ class SimpleAgent(
 
         self._skill_learning_service: SkillLearningService | None = None
         self._injected_skill_learning: object = _MISSING_SKILL_LEARNING
-        config = _initialize_agent_construction(self, config, root, worker_bootstrap, workspace_roots)
+        config = _initialize_agent_construction(self, config, root)
         self.capability_config_path = default_capability_config_path(self.root)
         self._capability_config_runtime_snapshot = None
         self._orchestration_run_ids_seen: set[str] = set()
         self.workspace_roots = _normalized_workspace_roots(self.root, workspace_roots)
 
-        self.home_paths = (_resolve_home_paths(config) if worker_bootstrap is None
-                           else _resolve_home_paths(config, worker_bootstrap=worker_bootstrap))
+        self.home_paths = _resolve_home_paths(config)
         from .observability.concurrency_metrics import register_owner_model_activity
 
         # 物理owner已固定，登记只保留弱执行引用，不从全局指标猜测空闲。
         register_owner_model_activity(self)
-        if worker_bootstrap is None:
-            self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
         self.owner_policy = resolve_effective_owner_policy(self.home_paths)
         # LLM: prompt 和工具必须共享同一份结构化工作区事实。所有未获 Full Access 的
         # owner（含本地管理员）都以自己的 owner home 为唯一 workspace；进程启动 cwd
@@ -665,7 +659,7 @@ class SimpleAgent(
                 due_owner_id=str(getattr(config, "my_agent_owner_id", "") or "main"),
                 default_timezone=str(getattr(config, "timezone", "") or ""),
                 quota_enforcer=self.owner_quota,
-                due_index=_build_scheduler_due_index(self.home_paths, worker_bootstrap),
+                due_index=SchedulerDueIndex(self.home_paths.global_index_dir / "scheduler_due.sqlite3"),
                 conversation_store=self.conversation_store,
             )
         try:
@@ -695,10 +689,6 @@ class SimpleAgent(
         with measure_restart_startup("db_open"):
             self.subagents = _build_subagent_manager(self, paths)
         self.memory_curator.state_store.bind_compact_repository(self.subagents.runtime_db)
-        configure_canonical_background_contracts()
-        from .agent_core.orchestration.dispatch.orphan_request import execute_orphan_source
-
-        self._background_orphan_consumer = partial(execute_orphan_source, self)
         # Adapter daemon health belongs to the shared gateway process, while channel binding,
         # conversations and credentials remain owner-scoped.  A scoped agent therefore inherits
         # only this read-only health provider from its composition root; it never shares a registry
@@ -983,18 +973,9 @@ def _build_tool_embedder(agent: object):
 
 # LLM: 最早身份与工作区门先于副作用；按可信启动配置冻结宿主根并显式加载守卫，重建时仍沿该根重新加载，不读另一环境根。
 # 函数用途: 准备Agent构造期配置与宿主运行基础并设置原模型环境；只保存请求root，避免在规范Home/owner私有初始化前创建其父链。
-def _initialize_agent_construction(agent, config: AgentConfig, root, worker_bootstrap, workspace_roots):
-    from .gateway_parts.multiprocess_worker_agent import (
-        require_worker_construction,
-        require_worker_workspace,
-    )
+def _initialize_agent_construction(agent, config: AgentConfig, root):
     from .settings.secret_ref import freeze_managed_secret_environment
-    require_worker_construction(worker_bootstrap, config)
-    if worker_bootstrap is not None:
-        require_worker_workspace(worker_bootstrap, root, workspace_roots)
-    agent._worker_bootstrap = worker_bootstrap
-    if worker_bootstrap is not None:
-        agent._gateway_worker_partition = worker_bootstrap.launch.partition
+
     config = freeze_managed_secret_environment(config)
     host = home_paths(configured_home_root(config))
     frozen_guard = runtime_guard_policy(home_root=host.root)
@@ -1013,28 +994,12 @@ def _initialize_agent_construction(agent, config: AgentConfig, root, worker_boot
     return config
 
 
-# LLM: W只消费冻结绝对根及existing-only共享/owner资源，不走ensure/register；Count0仍复用唯一home解析器及CLI05原解析快照。
-# 函数用途: 取得实际owner家目录，普通入口负责初始化，W缺C物化结果时拒绝且不补写。
-def _resolve_home_paths(config: AgentConfig, *, worker_bootstrap=None):
-    if worker_bootstrap is not None:
-        from .user_space.worker_home import initialize_worker_home
-
-        return initialize_worker_home(worker_bootstrap, config)
+def _resolve_home_paths(config: AgentConfig):
     root = configured_home_root(config)
     paths = ensure_my_agent_home(root)
     owner = ensure_owner_home(paths.root, owner_identity_from_config(config))
     _register_owner_ref_if_possible(paths, owner)
     return home_paths_with_owner(paths, owner)
-
-
-# LLM: W继承原scheduler索引业务，但构造/打开仅已有库，不创建schema或切journal；Count0原唯一schema构造不变。
-# 函数用途: 按真实构造来源取得共享到期索引，避免W初始化共享SQLite资源。
-def _build_scheduler_due_index(paths, worker_bootstrap):
-    if worker_bootstrap is not None:
-        from .gateway_parts.multiprocess_worker_resources import WorkerSchedulerDueIndex
-
-        return WorkerSchedulerDueIndex(worker_bootstrap, paths)
-    return SchedulerDueIndex(paths.global_index_dir / "scheduler_due.sqlite3")
 
 
 # LLM: 兼容转发垫片，委托home_root.configured_home_root作为唯一实现入口。
@@ -1541,27 +1506,3 @@ __all__ = [
     "SimpleAgent",
     "TaskProgressTool",
 ]
-
-
-# LLM: C-only 与实际业务组合根共用原 canonical 规则和缺端口拒绝 producer；纯内存装配不读取来源、不创建 Agent/任务、不签发 P3/P5。
-# 函数用途: 连接业务原元数据合同与平台原短事务拒绝口；实际执行消费者仍须由自己的宿主安装。
-def configure_canonical_background_contracts():
-    from .common.canonical_source_contract import (
-        CanonicalChildSourceContract,
-        bind_canonical_child_source,
-    )
-    from .common.request_execution_ports import bind_request_context_rejection
-    from .gateway_parts.request_transactions import (
-        missing_request_context_rejection,
-        require_original_request_write_source,
-    )
-    from .subagents.canonical_source import (
-        orphan_has_work,
-        orphan_source_identity,
-        validate_orphan_payload,
-    )
-
-    bind_canonical_child_source(CanonicalChildSourceContract(
-        validate_orphan_payload, orphan_source_identity, orphan_has_work))
-    bind_request_context_rejection(
-        missing_request_context_rejection, source_validator=require_original_request_write_source)

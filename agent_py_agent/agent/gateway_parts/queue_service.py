@@ -1,4 +1,3 @@
-# LLM: Gateway原claim的T锁覆盖P3/P5快照末检、rename与fence；缺W来源拒绝旧入口，默认Count0原路径不增I/O；修改联测认领/恢复/取消。
 # LLM: Gateway 队列与租约的结构化状态是唯一调度事实；类型导入不能引入运行时循环依赖。
 # 模块用途: 扫描持久队列、领取与恢复请求，协调租约和文件状态，不从展示文案推断任务状态。
 """Queue iteration and state management for gateway processing.
@@ -41,6 +40,7 @@ from .recovery import (
     terminalize_gateway_request_file,
 )
 from .request_ready_index import move_pending_request
+from .standalone_sources import require_standalone_request
 from .status_rendering import (
     GatewayRunningReport,
     gateway_running,
@@ -70,7 +70,6 @@ class GatewayIndexRebuildReport:
 
 # LLM: A claimed path is insufficient because request ids are reused after recovery. This value
 # carries the immutable execution fence from the T-locked claim into worker and error closeout.
-#   coordinator_snapshot仅保留原准入同对象快照，不授执行或重建claim；原五字段默认格式保持。
 # 类用途: 保存一次 Gateway 认领的文件、执行 ID、租约代次和所有者，防止旧 worker 误收口。
 @dataclass(frozen=True)
 class GatewayClaim:
@@ -79,7 +78,6 @@ class GatewayClaim:
     execution_attempt_id: str
     lease_epoch: int
     lease_owner: str
-    coordinator_snapshot: object = None
 
     @property
     def stem(self) -> str:
@@ -303,19 +301,14 @@ def settle_pending_stop_locked(
     return True
 
 
-# LLM: 原T内先比真实P3/P5全量快照再rename/fence，C末门覆盖实际写入；缺scope不回落原Count0入口，不变更原损坏/回滚/计数语义。
-# 函数用途: 领取原队列请求并返回同一执行围栏；默认queue_worker跳过同步Plugin Host执行请求，inline_direct仅跳过worker分区快照要求。
+# 领取原队列请求并返回同一执行围栏；普通派发不领取由 Plugin Host 同步执行的请求。
 def claim_request(
     paths: GatewayPaths,
     request_path: Path,
     *,
-    worker_snapshot=None,
-    coordinator_snapshot=None,
     claim_mode: str = "queue_worker",
     admission_snapshot: dict | None = None,
 ) -> GatewayClaim | None:
-    from contextlib import ExitStack
-
     from .durable_commit import sync_moved_source
     from .logging import _report_gateway_side_effect_error
 
@@ -324,30 +317,15 @@ def claim_request(
             f"INVALID_CLAIM_MODE: unsupported claim_mode={claim_mode!r}; "
             "effect_outcome=not_started; next_action=pass 'queue_worker' or 'inline_direct'"
         )
-    if claim_mode == "inline_direct" and worker_snapshot is not None:
-        raise ValueError(
-            "CONFLICTING_CLAIM_MODE: claim_mode='inline_direct' cannot be combined with worker_snapshot; "
-            "effect_outcome=not_started; next_action=use claim_mode='queue_worker' when providing worker_snapshot"
-        )
     processing_path = paths.processing / request_path.name
     claim: GatewayClaim | None = None
     # Per-request serialization is enforced by gateway_turn_transition (LockLevel.T:
     # per-request weak path_thread_lock -> OS flock) before any request JSON body lock;
     # unrelated requests never wait on a shared process-global claim lock.
-    with gateway_turn_transition(paths, request_path.stem), ExitStack() as claim_scopes:
+    with gateway_turn_transition(paths, request_path.stem):
         canonical = paths.terminal / request_path.name
         if not request_path.exists() or processing_path.exists():
             return None
-        from .multiprocess_mode import current_worker_partition
-
-        if claim_mode == "queue_worker" and (worker_snapshot is not None or current_worker_partition() is not None):
-            from .multiprocess_queue import require_worker_claim_locked
-
-            require_worker_claim_locked(paths, request_path, worker_snapshot)
-        if coordinator_snapshot is not None:
-            from .multiprocess_coordinator_claim import coordinator_claim_scope
-
-            claim_scopes.enter_context(coordinator_claim_scope(paths, request_path, coordinator_snapshot))
         options = {} if admission_snapshot is None else {"blocking": False}
         report = read_json_file_report(request_path, context="gateway.claim.request.read", **options)
         if admission_snapshot is not None:
@@ -375,11 +353,12 @@ def claim_request(
             )
             claim = GatewayClaim(processing_path, processing_path.stem, "", 0, "")
         else:
-            transport_payload = report.payload
-            if claim_mode == "queue_worker" and _is_inline_plugin_execution_record(transport_payload):
+            pending_payload = report.payload
+            require_standalone_request(pending_payload)
+            if claim_mode == "queue_worker" and _is_inline_plugin_execution_record(pending_payload):
                 return None
             observation = _observe_pending_request_payload(
-                paths, request_path, payload=transport_payload, claim_mode=claim_mode,
+                paths, request_path, payload=pending_payload, claim_mode=claim_mode,
             )
             if observation['status'] == 'duplicate_terminal':
                 from .recovery import (
@@ -397,26 +376,15 @@ def claim_request(
                 return None
             if observation['status'] == 'protected':
                 return None
-            if settle_pending_stop_locked(paths, request_path, transport_payload):
+            if settle_pending_stop_locked(paths, request_path, pending_payload):
                 return None
             from .recovery import history_preparation_waiting
 
-            if history_preparation_waiting(transport_payload):
+            if history_preparation_waiting(pending_payload):
                 return None
             try:
-                transport_payload = _gateway_claim_transport_payload(
-                    report.payload,
-                    processing_path,
-                )
-                if transport_payload is not report.payload:
-                    write_json_file_atomic(request_path, transport_payload, durability="state")
                 move_pending_request(request_path, processing_path)
-                claimed_payload = _gateway_claim_payload(
-                    transport_payload,
-                    processing_path,
-                    paths=paths,
-                    partition=current_worker_partition(),
-                )
+                claimed_payload = _gateway_claim_payload(report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)
             except OSError as exc:
@@ -427,11 +395,9 @@ def claim_request(
                 )
                 try:
                     if processing_path.exists() and not request_path.exists():
-                        move_pending_request(processing_path, request_path, transport_payload)
+                        move_pending_request(processing_path, request_path, report.payload)
                         sync_moved_source(request_path)
                         sync_moved_source(processing_path)
-                    if transport_payload is not report.payload and request_path.exists():
-                        write_json_file_atomic(request_path, report.payload, durability="state")
                 except OSError as rollback_exc:
                     _report_gateway_side_effect_error(
                         "rollback_gateway_request_claim",
@@ -447,7 +413,6 @@ def claim_request(
                 ).strip(),
                 lease_epoch=_gateway_claim_epoch(claimed_payload),
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
-                coordinator_snapshot=coordinator_snapshot,
             )
         if claim is not None:
             release_gateway_inbox(paths, claim.request_id)
@@ -470,31 +435,11 @@ def claim_request(
     return claim
 
 
-# LLM: 在进入正式执行围栏写入前先固化原路由运输来源，供跨代恢复核验旧域责任；Count0无route字段时不改写载荷。
-# 函数用途: 为认领搬运窗口中的请求写入可核验的原始路由运输来源。
-def _gateway_claim_transport_payload(payload: dict, processing_path: Path) -> dict:
-    route = payload.get("route")
-    if not isinstance(route, dict):
-        return payload
-    transported = dict(payload)
-    transported["queue_transport_source"] = {
-        "schema_version": "gateway_queue_transport_source.v1",
-        "window": "claim",
-        "request_id": processing_path.stem,
-        "lease_epoch": _gateway_claim_epoch(payload),
-        "route": dict(route),
-    }
-    return transported
-
-
-# LLM: inbox到processing搬运与不可变执行围栏同属一把T锁事务；正式写入执行围栏时同步清除运输半态标记，联动claim_request与恢复测试。
-# 函数用途: 为刚认领的请求写入唯一执行 ID、递增租约代次并开始首个心跳时间。
-def _gateway_claim_payload(payload: dict, processing_path: Path, *, paths=None, partition=None) -> dict:
+# 此围栏与搬运共用请求锁，保留单进程身份、租约代次与初次心跳。
+def _gateway_claim_payload(payload: dict, processing_path: Path) -> dict:
     from .daemon_metadata import build_process_identity
 
     claimed = dict(payload)
-    claimed.pop("queue_transport_source", None)
-    claimed.pop("lease_process", None)
     identity_error = _gateway_request_identity_error(payload, processing_path)
     now = time.time()
     try:
@@ -532,12 +477,6 @@ def _gateway_claim_payload(payload: dict, processing_path: Path, *, paths=None, 
             "updated_at": now,
         }
     )
-    if paths is not None:
-        from .process_lease import claim_process_lease
-
-        process_lease = claim_process_lease(paths, claimed["lease_process_identity"], partition, claimed.get("route"))
-        if process_lease is not None:
-            claimed["lease_process"] = process_lease
     if "request_id" in claimed:
         claimed["request_id"] = processing_path.stem
     if identity_error is not None:
@@ -689,8 +628,7 @@ def _observe_pending_request_payload(paths, request_path, *, payload=None, block
         owner_matches = frozen_request_owner(report.payload) == frozen_request_owner(payload)
     except DataCorruptionError:
         owner_matches = False
-    route_matches = 'route' not in payload or payload['route'] == report.payload.get('route')
-    if not owner_matches or not route_matches:
+    if not owner_matches:
         return {**result, 'status': 'protected', 'reason': 'immutable_identity_mismatch'}
     if not _same_gateway_request_identity(report.payload, payload, request_id=request_path.stem):
         return {**result, 'status': 'protected', 'reason': 'immutable_identity_mismatch'}

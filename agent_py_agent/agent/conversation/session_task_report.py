@@ -11,11 +11,7 @@ import time
 from dataclasses import dataclass
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from .business_observability import public_result_refs
 from .session_messaging import SESSION_TASK_STATUS_FIELD
 from .session_tasks import (
@@ -187,8 +183,7 @@ def report_task_result(agent: object, task: object) -> bool:
         with _report_guard(store, target_thread_id, task_id, blocking=not delegated):
             return _publish_report(store, guidance, threads, task, sender, lines, dedupe_key,
                                    delegated=delegated, business=business, failure_code=failure_code)
-    except (RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-            BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception:  # noqa: BLE001 - 普通失败由委派caller保原wake重试，非委派仍为附加报告。
         return False

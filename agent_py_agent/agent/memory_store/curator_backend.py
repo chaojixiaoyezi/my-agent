@@ -24,7 +24,6 @@ from ..backends.bounded_call import (
 )
 from ..backends.errors import ProviderConfigurationError
 from ..backends.request_scope import provider_request_budget
-from ..common.request_execution_ports import RequestExecutionOutcomeUncertainError
 from ..common.structured_output import parse_structured_envelope
 from .candidate_models import (
     CANDIDATE_TYPES,
@@ -440,7 +439,7 @@ def extract_with_retries(
         # 已知永久错误保持旧语义；原短门未结与独立退出未知绝不能借同输入重试或缩批重放。
         if isinstance(failure, (
             CuratorModelStillRunningError, InterruptedError, ProviderConfigurationError,
-            BoundedCallExitUnconfirmedError, RequestExecutionOutcomeUncertainError,
+            BoundedCallExitUnconfirmedError,
         )):
             break
         timed_out = is_curator_timeout_error(failure)
@@ -470,7 +469,7 @@ def extract_with_retries(
         )
     assert last_error is not None
     # 原 typed 身份优先于多继承的普通错误形状，不能用阶段包装抹掉原未结责任。
-    if isinstance(last_error, (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError)):
+    if isinstance(last_error, BoundedCallExitUnconfirmedError):
         raise last_error
     if isinstance(last_error, (ValueError, TypeError)):
         # 阶段事实:这个异常来自供应商调用(上面的 try),不是宿主解析;保留原异常链供诊断。
@@ -499,7 +498,6 @@ def _attempt_shape_log_line(shapes: Sequence[CuratorModelAttempt]) -> str:
     )
 
 
-# LLM: 原 ContextVar 传播 F2 owner/会话/预算；仅真实 C/W scope 选择同一期限内确认 worker/清理退出，须在 T 外调用。独立退出未知不映射成超时或未进入；Count0 保留不等待行为。
 # 函数用途: 沿同一后端资源有界提取，实际发送前核原后台运输，保留取消及未退出时禁止叠加的旧语义。
 def call_backend_with_timeout(
     backend: object,
@@ -512,9 +510,6 @@ def call_backend_with_timeout(
     if not callable(generate):
         raise TypeError("memory curator backend lacks generate_structured")
     deadline = time.monotonic() + float(timeout_seconds)
-    from ..gateway_parts.multiprocess_execution import current_worker_execution
-
-    wait_for_exit = current_worker_execution() is not None
     completed_worker: list[threading.Thread] = []
 
     def _run_transport() -> object:
@@ -530,12 +525,11 @@ def call_backend_with_timeout(
                     _run_transport,
                     purpose="model", deadline=deadline,
                     resource_key=_CuratorBackendResource(backend),
-                    wait_for_exit=wait_for_exit,
                 )
             finally:
                 # Count0 仅在原运输已实际返回或抛错后等当前 worker 线程走完几微秒 C 退出收尾，
                 # 消除同实例紧邻重试撞上未释放 _tstate_lock 的假 busy；超时未退出的请求不进此分支。
-                if not wait_for_exit and completed_worker:
+                if completed_worker:
                     completed_worker[0].join(timeout=max(0.0, deadline - time.monotonic()))
     except (BoundedCallBusyError, BoundedCallStillRunningError) as exc:
         raise CuratorModelStillRunningError("记忆模型旧请求或清理尚未退出，当前不能叠加调用") from exc
@@ -543,18 +537,14 @@ def call_backend_with_timeout(
         raise CuratorModelTimeoutError("memory curator model request timed out") from exc
 
 
-# LLM: 只在原 bounded worker 实际发送前复核原后台 T/P5；检查结束即释放短门，不持门等网络。无实际后台 scope 的 Count0 沿原零 I/O 检查，不构造或补执行权。
 # 函数用途: 在原运输仍可提交时调用一次既有结构化后端，所有拒绝与后端异常原样返回。
 def _generate_with_original_transport(generate, prompt, response_schema, *, backend=None):
     from ..backends.request_scope import provider_request_timeout
-    from ..gateway_parts.multiprocess_background_execution import require_background_model_admission
     from ..llm_scale.hot_path import global_llm_admission_slot
 
-    require_background_model_admission()
     # 名额随实际运输释放，外层超时不能提前释放仍在运行的请求；等候也受原预算约束。
     with global_llm_admission_slot(wait_timeout=provider_request_timeout(30)):
         provider_request_timeout(30)
-        require_background_model_admission()
         # 辅助后端已绑定其授权模型档案配置；按同一请求选项换算，不修改共享后端。
         options = {}
         if bool(getattr(backend, "supports_provider_request_options", False)):

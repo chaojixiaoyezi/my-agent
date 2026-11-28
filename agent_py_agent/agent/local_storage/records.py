@@ -270,10 +270,9 @@ class _LocalStoreRecordHelpers:
 
 
 # LLM: 派生正文与SQLite记录共享原schema/连接工厂；删除只清精确canonical正文，错误必须向恢复层传播。
-# LLM: coordinator_io只是策略；不存source/callback，C与默认共用原SQL/identity/返回叶。
+
 # 类用途: 写入或擦除原派生记录，保留正文先写的真实partial。
 class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
-    # LLM: 默认仍原正文→SQL/FTS/event→commit，C只走明确本地事务端口；结果与identity同步回归。
     # LLM: 正文先写的upsert与TTL提交后unlink共持数据库级派生文件锁，避免删掉尚未提交的新正文；锁等待不进入C末门。
     # 函数用途: 新增或更新同一原记录，C每个末写须当前原scope。
     def upsert_record(
@@ -304,7 +303,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         try:
             parts = path.relative_to(self.files_dir).parts
         except ValueError:
-            write_private_text_file_atomic_unlocked(path, body, replace_once=self.coordinator_io)
+            write_private_text_file_atomic_unlocked(path, body)
             return
         # 正文和目录都经受信根逐段打开，分桶替换不能写到外部目录。
         ensure_private_dir(self.files_dir)
@@ -428,7 +427,6 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         )
 
     # LLM: 删除派生记录全程持同一派生记录锁，先清空外置正文，再在一笔 SQLite 事务中删 records/FTS 并写无正文审计。
-    # LLM: C显式分支保持持锁查行→先擦body→完整SQL→unlink→checkpoint，每个实际末叶消费当前原source。
     # 函数用途: 串行移除同一派生记录，防止并发 upsert 正文被旧 unlink 截断并保先擦正文的原契约。
     def delete_record(self, record_id: str) -> bool:
         """Delete one derived record and scrub its externalized content file."""
@@ -436,8 +434,6 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         clean_id = str(record_id or "").strip()
         if not clean_id:
             return False
-        if self.coordinator_io:
-            return self._delete_record_coordinator(clean_id)
         with _derived_mutation_lock(self):
             with self._connection() as conn:
                 row = conn.execute(
@@ -481,7 +477,6 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
 
     # LLM: 调用方已持派生记录锁；无SQL行时只检查规范单组件ID对应的分桶与旧平铺正文，不相信外部路径；擦除失败向上传递以便恢复重试。
-    # LLM: C只把原wipe/unlink放当前末门，默认与原单组件ID检查不变；不接任意路径。
     # 函数用途: 在已持派生锁内擦除原canonical孤立正文，失败保原异常与恢复事实。
     def _delete_orphan_content(self, record_id: str) -> bool:
         if record_id in {".", ".."} or any(char in record_id for char in ("/", "\\", "\x00")):
@@ -493,16 +488,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         if not bodies:
             return False
         for path in bodies:
-            if self.coordinator_io:
-                self._write_coordinator_content(path, "")
-            else:
-                self._write_body_locked(path, "")
+            self._write_body_locked(path, "")
         for path in bodies:
             try:
-                if self.coordinator_io:
-                    self._local_write(lambda path=path: self._unlink_body(path))
-                else:
-                    self._unlink_body(path)
+                self._unlink_body(path)
             except OSError:
                 pass
         return True
@@ -537,88 +526,8 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         )
 
 
-    # LLM: 调用方已持派生命名空间锁，替代原单正文锁；实际原子写仅原路径/文本，C一次replace不等PermissionError。
-    # 函数用途: 在已持派生锁的C固定本地末门写一条原正文或擦除空串，不缓存活来源。
-    def _write_coordinator_content(self, path, content):
-        self._local_write(lambda: self._write_body_unlocked(path, content))
 
-    # LLM: 调用方已持派生命名空间锁，替代upsert原单正文锁；同样一次FD出生、正文、event锁、SQL、读回的原scope相序不变。
-    # 函数用途: 按C零等待IO策略执行同一upsert算法，失败保原body先写partial。
-    def _upsert_record_coordinator(self, params):
-        with self._connection() as conn:
-            prepared = self._prepare_record(params, conn, write_content=False)
-        path = self._resolve_content_path(prepared.stored_path)
 
-        # T8-08：清单写在 files 目录里；目录在初始化后被删时与普通路径一样先按 0700 逐级补建（拒绝链接）再发表清单。
-        if not os.path.lexists(self.files_dir):
-            self._local_write(lambda: ensure_private_dir(self.files_dir))
-        ensure_routing_manifest(self.files_dir, strategy="hash_prefix_2", commit=self._local_write)
-        self._local_write(lambda: self._write_body_unlocked(path, prepared.content))
-        if prepared.legacy_path is not None:
-            self._local_write(self._sync_migrated_bucket)
-
-        # LLM: 仅在已持事件锁的原短window内调用原SQL叶，不含正文读、网络或等待。
-        # 函数用途: 完成原记录/FTS/事件的单库事务内容。
-        def operation(conn):
-            self._upsert_record_row(conn, prepared)
-            if self.fts_available:
-                rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
-                if fts_rowid_aligned(conn):
-                    self._replace_fts_row_at(conn, rowid, prepared.record_id, prepared.title, prepared.content)
-                else:
-                    self._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
-            self._record_upsert_event(conn, prepared, append_records=self._append_coordinator_event_records)
-        with self._coordinator_events_lock():
-            self._coordinator_transaction(operation)
-        if prepared.legacy_path is not None:
-            try:
-                self._local_write(lambda: self._unlink_body(prepared.legacy_path))
-            except OSError:
-                pass
-        return self._prepared_record_result(prepared)
-
-    # LLM: 全程持同一派生记录锁（沿用C非阻塞+birth_commit），保查行/孤立清理/先擦body/SQL删除/commit/unlink/checkpoint相序。
-    # 函数用途: 为C串行删除同一派生记录并保原隐私擦除与失败事实。
-    def _delete_record_coordinator(self, clean_id):
-        clean_id = str(clean_id or "").strip()
-        if not clean_id:
-            return False
-        with _derived_mutation_lock(self):
-            with self._connection() as conn:
-                row = conn.execute(
-                    "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
-                    (clean_id,),
-                ).fetchone()
-            if row is None:
-                return self._delete_orphan_content(clean_id)
-            content_path = self._resolve_content_path(str(row["content_path"] or ""))
-            bodies = self._record_bodies(clean_id, content_path)
-            for path in bodies:
-                self._write_coordinator_content(path, "")
-
-            # LLM: 正文已经擦除；同一原本地事务内删FTS/record并记事件，异常回滚SQL且不伪恢复body。
-            # 函数用途: 完成C删除的原SQL和无正文事件。
-            def operation(conn):
-                if self.fts_available:
-                    found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
-                    self._delete_fts_row(conn, clean_id, found[0] if found else None)
-                conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
-                self._record_event(conn, "record_deleted", clean_id, {
-                    "source_type": str(row["source_type"] or ""),
-                    "source_id": str(row["source_id"] or ""),
-                    "content_hash": str(row["content_hash"] or ""),
-                }, append_records=self._append_coordinator_event_records)
-            with self._coordinator_events_lock():
-                self._coordinator_transaction(operation, secure_delete=True)
-            for path in bodies:
-                try:
-                    self._local_write(lambda path=path: self._unlink_body(path))
-                except OSError:
-                    pass
-        checkpoint = getattr(self, "_truncate_redacted_wal", None)
-        if callable(checkpoint):
-            self._local_write(checkpoint)
-        return True
 
 
 class _LocalStoreRecordLogger:
@@ -824,11 +733,9 @@ class _DerivedFileCleanupState:
     remaining_bytes: int
 
 
-# LLM: 所有upsert、delete与TTL共用同一个真实DB旁锁；C只把锁FD出生交原末门，flock等待仍在门外且零等待。
 # 函数用途: 串行化同库派生记录正文写入、删除与TTL清理，防止并发正文截断或误删。
 def _derived_mutation_lock(store):
-    options = {"blocking": False, "birth_commit": store._local_write} if store.coordinator_io else {}
-    return locked_json_path(store.db_path.with_name(store.db_path.name + ".derived-records"), **options)
+    return locked_json_path(store.db_path.with_name(store.db_path.name + ".derived-records"))
 
 
 # LLM: 保持原body→records/FTS/event→commit算法和C固定事务，只额外与TTL清理互斥，不复制写入权威。
@@ -837,8 +744,6 @@ def _upsert_record_serialized(store, params):
     with ExitStack() as locks:
         with local_store_stage("local_store_derived_lock_acquire_ms"):
             locks.enter_context(_derived_mutation_lock(store))
-        if store.coordinator_io:
-            return store._upsert_record_coordinator(params)
         with store._connection() as conn:
             with local_store_stage("local_store_body_write_ms"):
                 prepared = store._prepare_record(params, conn)
@@ -971,8 +876,6 @@ def _derived_candidates(conn, plan):
 # LLM: C必须使用原固定事务入口；默认BEGIN IMMEDIATE同连接提交，异常由原连接出口回滚，不含文件IO。
 # 函数用途: 执行TTL数据库短事务，不绕过现有提交门。
 def _derived_transaction(store, operation):
-    if store.coordinator_io:
-        return store._coordinator_transaction(operation)
     with store._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         result = operation(conn)
@@ -1054,19 +957,13 @@ def _derived_pending_entries_for_row(store, row, source_ids):
 # LLM: 仅在已确认归属与非链接普通文件后调用；C 走当前末门，普通直接原子覆盖空串，防止 unlink 失败残留明文。
 # 函数用途: 在受管 files 根内将待删正文原子擦空。
 def _scrub_derived_file(store, root, parts):
-    if store.coordinator_io:
-        store._local_write(lambda: write_text_atomic_beneath(root, parts, ""))
-    else:
-        write_text_atomic_beneath(root, parts, "")
+    write_text_atomic_beneath(root, parts, "")
 
 
 # LLM: 仅在正文已擦空且确认归属后脱链；C 走当前末门，普通直接 no-follow 脱链。
 # 函数用途: 在受管 files 根内删除已擦空正文。
 def _unlink_derived_file(store, root, parts):
-    if store.coordinator_io:
-        store._local_write(lambda: unlink_file_beneath(root, parts))
-    else:
-        unlink_file_beneath(root, parts)
+    unlink_file_beneath(root, parts)
 
 
 # LLM: 旧平铺副本按单组件 ID 精确派生位置确认，仍遵守 live_paths、保护组与 no-follow；先擦空再脱链，已缺失即结算。

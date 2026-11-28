@@ -77,27 +77,13 @@ def note_accepted_conversation_status_input(server, payload: dict) -> None:
         _view(server).note_scope_write(key, owner=owner_key, reference=_ACCEPTED_INPUT_REFERENCE_PREFIX + request_id)
 
 
-def note_completed_conversation_status_stop(paths, receipt) -> None:
-    """已鉴权的原控制回执将 Worker 的终态发布折入当前 Gateway 视图。"""
-    if (receipt.command_kind != "stop" or receipt.state != "completed" or receipt.result.get("ok") is not True
-            or receipt.result.get("delivery_status") in ("unknown", "rejected")):
-        return
-    from .control_operation_service import _receipt_scope
-
-    note_conversation_status_stop(paths, _receipt_scope(receipt), reference=receipt.operation_id)
-
-
 def read_snapshot_conversation_control(server, scope) -> dict:
     """认证入口已冻结通道范围；这里重新核对原 owner 规则并只消费其会话视图。"""
     if not (scope.user_id and scope.channel and scope.conversation_id):
         return _unavailable("CONVERSATION_STATUS_SCOPE_REQUIRED", "请使用已认证的当前会话编号重新查询。")
-    host = getattr(server, "control_plane", None)
-    if host is None:
-        agent = server.agent
-        config = getattr(agent, "config", None)
-        home_root = getattr(getattr(agent, "home_paths", None), "root", None)
-    else:
-        config, home_root = host.config, host.home_root
+    agent = server.agent
+    config = getattr(agent, "config", None)
+    home_root = getattr(getattr(agent, "home_paths", None), "root", None)
     if config is None or home_root is None:
         return _unavailable("CONVERSATION_STATUS_HOST_UNAVAILABLE", "宿主状态来源尚未就绪，稍后重新查询。")
     payload = _scope_request_payload(scope)

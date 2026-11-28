@@ -27,11 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from .operations import AGENT_RUN_TERMINAL_STATUSES, ATTEMPT_STATUS_RECOVERED
 from .repository import _QUIESCENT_ATTEMPT_STATUSES, RuntimeRepository
 
@@ -197,8 +193,7 @@ def _write_backfilled_event(repo: RuntimeRepository, row: Any, decision: tuple[s
                 },
             )
         return True
-    except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
-            ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception:  # noqa: BLE001 审计事件失败不反噬已收口的运行
         _LOGGER.warning(

@@ -123,9 +123,9 @@ def _bound_thread(store, home, scope, policy, workspace, *, requested_thread, go
 
 def submit_managed_workspace(handler, server, base, home, scope, params, *, idempotency_key):
     from .control_service import active_turn_guidance_dedupe_key
-    from .http_input_receipt import CoordinatorInputRequest, accept_prepared_queued_http_input
+    from .http_input_receipt import accept_prepared_queued_http_input
     from .inbox_fairness import GatewayInboxRefused
-    from .input_delivery_service import read_gateway_input_receipt
+    from .input_delivery_service import GatewayInputPreparation, read_gateway_input_receipt
     from .input_identity import http_input_identity
     from .managed_owner_runtime import managed_owner_config
     from .owner_conversation_store import owner_conversation_store_from_config
@@ -229,11 +229,11 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
         raise
     accepted_scope = replace(scope, metadata=metadata)
     try:
-        receipt = accept_prepared_queued_http_input(handler, server, CoordinatorInputRequest(
+        receipt = accept_prepared_queued_http_input(server, GatewayInputPreparation(
             prepared_request=previous.prepared_request if previous is not None else payload,
-            scope=accepted_scope, request_id=request_id, client_input_digest=client_input_digest,
-            client_message_id=client_message_id, guidance_key=active_turn_guidance_dedupe_key(accepted_scope),
-            allow_active_turn=False,
+            request_id=request_id, client_input_digest=client_input_digest,
+            client_message_id=client_message_id, guidance_dedupe_key=active_turn_guidance_dedupe_key(accepted_scope),
+            prepare_request=None,
         ))
     except GatewayInboxRefused as error:
         thread_effect = "已保存原会话绑定元数据；" if metadata_changed else ""

@@ -435,9 +435,7 @@ class SkillLearningStore:
         if not refill:
             return self._projected_requests(hot_only=hot_only)
         if self._needs_recovery_or_refill():
-            from ..common.request_execution_ports import gateway_short_transaction
-
-            with gateway_short_transaction("skill_learning_refill_requests"), self.state_lock():
+            with self.state_lock():
                 self._recover_requests_locked()
         return self._request_paths("requests")
 

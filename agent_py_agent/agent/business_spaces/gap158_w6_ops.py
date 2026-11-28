@@ -331,7 +331,7 @@ def _gc_receipt(call, kind, dry_run):
 
     # 原通道 legal_hold 是既有的零删除路径；预演回执必须标 skipped，不能冒充已扫描/释放。
     request = StorageLaneRequest(kind=kind, home=home, now=float(call.clock()), cursor={},
-        budget=budget, legal_hold=dry_run or hold, coordinator=True, pressure=None, commit=commit)
+        budget=budget, legal_hold=dry_run or hold, include_global_indexes=True, pressure=None, commit=commit)
     try:
         raw = validate_lane_receipt(lane(request))
     except _DryRunWrite:

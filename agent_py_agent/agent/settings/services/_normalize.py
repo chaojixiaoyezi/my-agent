@@ -1,4 +1,3 @@
-# LLM: Gateway部署数量使用严格原类型校验，不走int强转或错误回默认。
 # LLM: 各配置域共用默认和校验；人格线程冻结同其它home开关归一为布尔，字符串false不能误开；须同步加载测试。
 #   IM 心跳秒数统一归一为有限数字，后台回执和群引用附件开关不能因字符串 false 而意外开启。
 #   飞书原生图片开关与解码像素预算在此统一校验，实际读取方沿原owner输入入口消费。
@@ -283,8 +282,6 @@ def _normalize_clamped_numeric_fields(out: dict[str, object], defaults: object) 
     return warnings
 
 
-# LLM: 宿主拓扑只接受严格非bool的非负整数；新池共用dataclass范围，其它字段保留原告警与默认合同。
-# 类用途: 校验宿主拓扑并归一队列、连接、实例寿命和媒体预算，不让非法数量悄悄回落单进程。
 class GatewayFieldsService:
     _INT_FIELD_SPECS = (
         ("gateway_stop_timeout", 1, None),
@@ -313,16 +310,9 @@ class GatewayFieldsService:
         ("background_idle_owner_max_backoff_seconds", 0.0, None),
     )
 
-    # LLM: 纯计算，不启动服务；clamp字段先按schema夹取再走原范围链；拓扑仍严格校验，旧池越界合同不变。
-    # 函数用途: 校验宿主拓扑并归一网关容量，收集原类型及范围告警。
     @staticmethod
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
-        from ..gateway_topology import validate_gateway_worker_process_count
-
-        out["gateway_worker_process_count"] = validate_gateway_worker_process_count(
-            out.get("gateway_worker_process_count", defaults.gateway_worker_process_count)
-        )
         warnings = _normalize_clamped_numeric_fields(out, defaults)
         warnings.extend(_apply_int_fields(out, defaults, GatewayFieldsService._INT_FIELD_SPECS))
         warnings.extend(_apply_float_fields(out, defaults, GatewayFieldsService._FLOAT_FIELD_SPECS))

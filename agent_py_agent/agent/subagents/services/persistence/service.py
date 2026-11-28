@@ -1,4 +1,4 @@
-# LLM: 原load与轻摘要共用canonical reader及指纹；正MP沿原请求短事务限制既有写者，正负缓存每次核locator指纹和目标存在性。
+# LLM: 原load与轻摘要共用canonical reader及指纹；正负缓存每次核locator指纹和目标存在性。
 # 模块用途: 维护原子子代理任务读写与派生视图，隔离坏摘要并在保持实时逐文件核验时减少历史巡检解析和复制。
 """Persistence service for SubAgentManager task records.
 
@@ -33,7 +33,6 @@ from ....common.json_io import (
 )
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
-from ....common.request_execution_ports import gateway_short_transaction
 from ....common.value_parsing import sequence_strings
 from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.exceptions import ConcurrencyConflictError
@@ -836,8 +835,6 @@ class SubAgentPersistenceService:
     # only a structured same-run continuation or lifecycle-repair caller may explicitly reopen one.
     # 文件启动凭据只可由窄 mutation 预留/消费，full save 只允许同身份单调回收。
     # 函数用途: 原子保存子代理权威状态及派生投影，并阻止旧线程把终态写回运行态。
-    # LLM: 原T/P3/P5短门先于既有业务锁；Count0零新增IO，保main原CAS/owner/attempt与用户确认，未知不自动写失败或释放。
-    # 函数用途: 在原请求仍有效时完成这次已有写入，不持门等待模型或新建执行身份。
     def save(
         self,
         task: SubAgentTask,
@@ -850,32 +847,29 @@ class SubAgentPersistenceService:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
 
-        with gateway_short_transaction('child_canonical_save'):
-            _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
-            # canonical state 有两类写者:业务状态保存与 runner-session 窄心跳。
-            # 用独立 guard 串行化；不能直接锁 canonical_state.json，因为原子写入
-            # 自己还会取该路径的非可重入锁。
-            with locked_json_path(_canonical_state_guard_path(self.workspace, task)):
-                if _restore_newer_closed_state(
-                    self,
-                    task,
-                    allow_terminal_reactivation=allow_terminal_reactivation,
-                ):
-                    self.run_index.upsert(task)
-                    return
-                _merge_concurrent_capability_and_runner_state(self, task)
-                _persist_task_inside_guard(
-                    self,
-                    task,
-                    preserve_child_links=preserve_child_links,
-                )
+        _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
+        # canonical state 有两类写者:业务状态保存与 runner-session 窄心跳。
+        # 用独立 guard 串行化；不能直接锁 canonical_state.json，因为原子写入
+        # 自己还会取该路径的非可重入锁。
+        with locked_json_path(_canonical_state_guard_path(self.workspace, task)):
+            if _restore_newer_closed_state(
+                self,
+                task,
+                allow_terminal_reactivation=allow_terminal_reactivation,
+            ):
+                self.run_index.upsert(task)
+                return
+            _merge_concurrent_capability_and_runner_state(self, task)
+            _persist_task_inside_guard(
+                self,
+                task,
+                preserve_child_links=preserve_child_links,
+            )
 
     # LLM: Reducers run against the latest canonical task while holding the same cross-process
     # guard used by save and runner-session heartbeats. Keep reducers deterministic and bounded;
     # network/model calls and unrelated filesystem work must remain outside this critical section.
     # 函数用途: 在同一把文件锁内完成“读取最新状态、结构化修改、递增版本、写回”，避免旧快照覆盖。
-    # LLM: 原T/P3/P5短门先于既有业务锁；Count0零新增IO，保main原CAS/owner/attempt与用户确认，未知不自动写失败或释放。
-    # 函数用途: 在原请求仍有效时完成这次已有写入，不持门等待模型或新建执行身份。
     def mutate(
         self,
         run_id: str,
@@ -886,32 +880,29 @@ class SubAgentPersistenceService:
     ) -> SubAgentTask:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
-        with gateway_short_transaction('child_canonical_mutate'):
-            normalized_run_id = validate_opaque_id(run_id, kind="run_id")
-            initial = self.load(normalized_run_id)
-            with locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
-                task = self.load(normalized_run_id)
-                actual_revision = max(0, int(task.state_revision or 0))
-                if expected_revision is not None and actual_revision != int(expected_revision):
-                    raise ConcurrencyConflictError(
-                        task_id=normalized_run_id,
-                        expected_version=int(expected_revision),
-                        actual_version=actual_revision,
-                    )
-                reducer(task)
-                _advance_granted_capability_resume_state(task)
-                _persist_task_inside_guard(
-                    self,
-                    task,
-                    preserve_child_links=preserve_child_links,
+        normalized_run_id = validate_opaque_id(run_id, kind="run_id")
+        initial = self.load(normalized_run_id)
+        with locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
+            task = self.load(normalized_run_id)
+            actual_revision = max(0, int(task.state_revision or 0))
+            if expected_revision is not None and actual_revision != int(expected_revision):
+                raise ConcurrencyConflictError(
+                    task_id=normalized_run_id,
+                    expected_version=int(expected_revision),
+                    actual_version=actual_revision,
                 )
-                return copy.deepcopy(task)
+            reducer(task)
+            _advance_granted_capability_resume_state(task)
+            _persist_task_inside_guard(
+                self,
+                task,
+                preserve_child_links=preserve_child_links,
+            )
+            return copy.deepcopy(task)
 
     # LLM: Narrow runner-session persistence may update only the newest canonical payload and
     # returns False when lifecycle or the exact active attempt fences the old lease.
     # 函数用途: 轻量保存 runner 心跳；终态后拒绝旧会话继续冒充运行中。
-    # LLM: 原T/P3/P5短门先于既有业务锁；Count0零新增IO，保main原CAS/owner/attempt与用户确认，未知不自动写失败或释放。
-    # 函数用途: 在原请求仍有效时完成这次已有写入，不持门等待模型或新建执行身份。
     def save_runner_session(
         self,
         run_id: str,
@@ -924,30 +915,29 @@ class SubAgentPersistenceService:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
 
-        with gateway_short_transaction('child_runner_session'):
-            run_id = validate_opaque_id(run_id, kind="run_id")
-            locator_path = self.workspace / run_id / "task.json"
-            if not locator_path.exists():
-                raise FileNotFoundError(f"子代理记录不存在: {run_id}")
-            initial_task = self.task_from_payload(_read_state_payload(locator_path))
-            with locked_json_path(_canonical_state_guard_path(self.workspace, initial_task)):
-                payload = _read_state_payload(locator_path)
-                if _runner_session_write_is_stale(payload, session):
-                    return False
-                _merge_runner_session_payload(payload, session, now=now)
-                canonical_ref = _canonical_state_ref_from_payload(payload)
-                if not canonical_ref:
-                    raise FileNotFoundError(f"canonical subagent state missing for runner session: {run_id}")
-                self.run_index.mark_pending(run_id, task=initial_task)
-                write_private_json_file_atomic(Path(canonical_ref), payload)
-                # list_runs 的文件指纹来自 locator；只刷新这个轻量文件，
-                # 让列表入口及时看到新 heartbeat，不重建其余派生投影。
-                locator = read_json_object_report(locator_path).payload
-                if locator:
-                    locator["updated_at"] = now
-                    write_private_json_file_atomic(locator_path, locator)
-                self.run_index.upsert(self.task_from_payload(payload))
-            return True
+        run_id = validate_opaque_id(run_id, kind="run_id")
+        locator_path = self.workspace / run_id / "task.json"
+        if not locator_path.exists():
+            raise FileNotFoundError(f"子代理记录不存在: {run_id}")
+        initial_task = self.task_from_payload(_read_state_payload(locator_path))
+        with locked_json_path(_canonical_state_guard_path(self.workspace, initial_task)):
+            payload = _read_state_payload(locator_path)
+            if _runner_session_write_is_stale(payload, session):
+                return False
+            _merge_runner_session_payload(payload, session, now=now)
+            canonical_ref = _canonical_state_ref_from_payload(payload)
+            if not canonical_ref:
+                raise FileNotFoundError(f"canonical subagent state missing for runner session: {run_id}")
+            self.run_index.mark_pending(run_id, task=initial_task)
+            write_private_json_file_atomic(Path(canonical_ref), payload)
+            # list_runs 的文件指纹来自 locator；只刷新这个轻量文件，
+            # 让列表入口及时看到新 heartbeat，不重建其余派生投影。
+            locator = read_json_object_report(locator_path).payload
+            if locator:
+                locator["updated_at"] = now
+                write_private_json_file_atomic(locator_path, locator)
+            self.run_index.upsert(self.task_from_payload(payload))
+        return True
 
 
 # LLM: pending 恢复只读取已钉住的框架定位字段；无 locator 的首存不能退回目录发现或靠缺文件猜已经提交。
@@ -1044,58 +1034,57 @@ def _pending_locator_updates(service, task, *, observe=None):
 
 
 # LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。
-# 函数用途: 给原请求和已签发恢复短门提供保留未知字段的窄写叶。
+# 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
 def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *, selection=None) -> SubAgentTask:
-    with gateway_short_transaction("child_existing_metadata"):
-        run_id = validate_opaque_id(run_id, kind="run_id")
-        locator_path = Path(workspace) / run_id / "task.json"
-        initial = load_subagent_task(workspace, run_id)
-        with locked_json_path(_canonical_state_guard_path(Path(workspace), initial)):
-            payload = _read_state_payload(locator_path)
-            task = task_from_payload(copy.deepcopy(payload))
-            if task.id != run_id:
-                raise ValueError("existing child identity changed")
-            if selection is not None and not existing_subagent_selection_matches(task, selection):
-                raise ValueError("existing child selection identity changed")
-            before = asdict(task)
-            reducer(task)
-            after = asdict(task)
-            allowed = {"capability_requests", "attributes", "status", "failure_type", "blockers",
-                       "current_tool", "current_step", "updated_at", "ended_at"}
-            changed = {key for key in before if before[key] != after[key]}
-            if changed - allowed:
-                raise ValueError("existing child metadata reducer changed unrelated fields")
-            if changed:
-                for key in changed - {"capability_requests"}:
-                    payload[key] = copy.deepcopy(after[key])
-                if "capability_requests" in changed:
-                    old_requests = {item["id"]: item for item in before["capability_requests"]}
-                    new_requests = {item["id"]: item for item in after["capability_requests"]}
-                    if old_requests.keys() != new_requests.keys():
-                        raise ValueError("existing child request identity changed")
-                    for raw in payload["capability_requests"]:
-                        old, new = old_requests[raw["id"]], new_requests[raw["id"]]
-                        raw.update({key: copy.deepcopy(value) for key, value in new.items() if value != old[key]})
-                payload["state_revision"] = max(0, int(payload.get("state_revision") or 0)) + 1
-                canonical = _canonical_state_ref_from_payload(payload)
-                if not canonical or not Path(canonical).is_file():
-                    raise FileNotFoundError("existing child canonical state unavailable")
-                index = SubagentRunIndex(Path(workspace))
-                index.mark_pending(run_id, task=task)
-                write_private_json_file_atomic(Path(canonical), payload)
-            # 即使上次canonical已经发表而locator写失败，重试仍只补原locator、不重复递增版本。
-            for path in dict.fromkeys((locator_path, locator_path.with_name("run.json"),
-                                       Path(task.task_dir) / "task.json", Path(task.task_dir) / "run.json")):
-                report = read_json_object_report(path)
-                if report.load_error is not None or not report.payload:
-                    raise OSError("existing child locator unavailable")
-                locator = report.payload
-                if is_agent_state_locator(locator):
-                    updated = dict(locator, status_mirror=task.status, updated_at=task.updated_at)
-                    if updated != locator:
-                        write_private_json_file_atomic(path, updated)
-            SubagentRunIndex(Path(workspace)).upsert(task_from_payload(payload))
-            return task_from_payload(payload)
+    run_id = validate_opaque_id(run_id, kind="run_id")
+    locator_path = Path(workspace) / run_id / "task.json"
+    initial = load_subagent_task(workspace, run_id)
+    with locked_json_path(_canonical_state_guard_path(Path(workspace), initial)):
+        payload = _read_state_payload(locator_path)
+        task = task_from_payload(copy.deepcopy(payload))
+        if task.id != run_id:
+            raise ValueError("existing child identity changed")
+        if selection is not None and not existing_subagent_selection_matches(task, selection):
+            raise ValueError("existing child selection identity changed")
+        before = asdict(task)
+        reducer(task)
+        after = asdict(task)
+        allowed = {"capability_requests", "attributes", "status", "failure_type", "blockers",
+                   "current_tool", "current_step", "updated_at", "ended_at"}
+        changed = {key for key in before if before[key] != after[key]}
+        if changed - allowed:
+            raise ValueError("existing child metadata reducer changed unrelated fields")
+        if changed:
+            for key in changed - {"capability_requests"}:
+                payload[key] = copy.deepcopy(after[key])
+            if "capability_requests" in changed:
+                old_requests = {item["id"]: item for item in before["capability_requests"]}
+                new_requests = {item["id"]: item for item in after["capability_requests"]}
+                if old_requests.keys() != new_requests.keys():
+                    raise ValueError("existing child request identity changed")
+                for raw in payload["capability_requests"]:
+                    old, new = old_requests[raw["id"]], new_requests[raw["id"]]
+                    raw.update({key: copy.deepcopy(value) for key, value in new.items() if value != old[key]})
+            payload["state_revision"] = max(0, int(payload.get("state_revision") or 0)) + 1
+            canonical = _canonical_state_ref_from_payload(payload)
+            if not canonical or not Path(canonical).is_file():
+                raise FileNotFoundError("existing child canonical state unavailable")
+            index = SubagentRunIndex(Path(workspace))
+            index.mark_pending(run_id, task=task)
+            write_private_json_file_atomic(Path(canonical), payload)
+        # 即使上次canonical已经发表而locator写失败，重试仍只补原locator、不重复递增版本。
+        for path in dict.fromkeys((locator_path, locator_path.with_name("run.json"),
+                                   Path(task.task_dir) / "task.json", Path(task.task_dir) / "run.json")):
+            report = read_json_object_report(path)
+            if report.load_error is not None or not report.payload:
+                raise OSError("existing child locator unavailable")
+            locator = report.payload
+            if is_agent_state_locator(locator):
+                updated = dict(locator, status_mirror=task.status, updated_at=task.updated_at)
+                if updated != locator:
+                    write_private_json_file_atomic(path, updated)
+        SubagentRunIndex(Path(workspace)).upsert(task_from_payload(payload))
+        return task_from_payload(payload)
 
 
 # LLM: 只投影canonical中不随grant/终态变化的原前缀身份；不从时间截止或现在的OPEN集合猜过去，不写盘或签权限。

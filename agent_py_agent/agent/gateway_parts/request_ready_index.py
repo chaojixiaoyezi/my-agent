@@ -91,13 +91,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         pin_thread TEXT NOT NULL DEFAULT '', pin_attempt TEXT NOT NULL DEFAULT '',
         pin_epoch TEXT NOT NULL DEFAULT '0',
         owner TEXT NOT NULL DEFAULT '',
-        worker INTEGER, work_due REAL NOT NULL DEFAULT 0,
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1, history_wait INTEGER)""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
-    db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_priority
-                  ON requests(worker, rank, work_due, queued, name) WHERE dirty=0""")
-    db.execute("""CREATE INDEX IF NOT EXISTS requests_worker_due
-                  ON requests(worker, work_due, rank, queued, name) WHERE dirty=0""")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
                   ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_dirty ON requests(name) WHERE dirty=1")
@@ -204,25 +199,13 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     pin_thread = str(binding.get("thread_id") or "") if claimed else ""
     pin_attempt = str(identity.get("execution_attempt_id") or "")
     pin_epoch = str(identity.get("lease_epoch") or 0)
-    route = payload.get("route")
-    worker = route.get("worker") if isinstance(route, dict) else None
-    if type(worker) is not int or not 0 <= worker < (1 << 63):
-        worker = None
-    raw_due = payload.get("not_before_at", 0)
-    work_due = _number(raw_due) if type(raw_due) in (int, float) else 0.0
-    if not math.isfinite(work_due) or work_due < 0:
-        work_due = 0.0  # W 原校验仍负责拒绝坏时间，并保留原错误码。
-    if history_wait:
-        work_due = math.inf
-    elif terminal or payload.get("cancel_requested") is True:
-        work_due = 0.0
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
     previous = _owner_lane(db, path.name)
     updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
-                    pin_thread=?, pin_attempt=?, pin_epoch=?, worker=?, work_due=?, owner=?, history_wait=?, dirty=0
+                    pin_thread=?, pin_attempt=?, pin_epoch=?, owner=?, history_wait=?, dirty=0
                     WHERE name=? AND revision=?""",
                (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
-                worker, work_due, owner, history_wait, path.name, revision))
+                owner, history_wait, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, previous, (owner, rank))
         adopt_active_request(db, path, payload)
@@ -529,8 +512,7 @@ class ReadySelection:
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: ReadyCursor | None = None,
-                          include_pins: bool = False,
-                          worker: int | None = None) -> ReadySelection:
+                          include_pins: bool = False) -> ReadySelection:
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
     initial = (-math.inf, -1, -math.inf, "")
@@ -543,33 +525,22 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     blocked = set()
     pins = {}
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
-        if worker is None:
-            if bound is not None:
-                rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
-                  WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-                  ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
-            if owner_bound is not None:
-                heads = db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
+        if bound is not None:
+            rows = db.execute("""SELECT name, stamp, due, rank, queued FROM requests
+              WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+              ORDER BY due, rank, queued, name LIMIT ?""", (current, *bound, _PAGE + 1)).fetchall()
+        if owner_bound is not None:
+            heads = db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
+            FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+            WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
+            ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
+            (current, *owner_bound, _PAGE + 1)).fetchall()
+        for rank in (0, 2):
+            priority.extend(db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
                 FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-                WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
-                ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
-                (current, *owner_bound, _PAGE + 1)).fetchall()
-            for rank in (0, 2):
-                priority.extend(db.execute("""SELECT head.name, request.stamp, head.due, head.rank, head.queued
-                    FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-                    WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
-                    (rank, current)))
-            future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
-        else:
-            if bound is not None:
-                rows = db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
-                WHERE dirty=0 AND worker=? AND work_due<=? AND (work_due, rank, queued, name)>(?,?,?,?)
-                ORDER BY work_due, rank, queued, name LIMIT ?""", (worker, current, *bound, _PAGE + 1)).fetchall()
-            priority.extend(db.execute("""SELECT name, stamp, work_due, rank, queued FROM requests
-                WHERE dirty=0 AND worker=? AND rank=0 AND work_due<=?
-                ORDER BY work_due, queued, name LIMIT 1""", (worker, current)))
-            future, = db.execute("""SELECT MIN(work_due) FROM requests
-                                  WHERE dirty=0 AND worker=? AND work_due>?""", (worker, current)).fetchone()
+                WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
+                (rank, current)))
+        future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
         selected_by_name = {row[0]: row for row in priority}
@@ -596,9 +567,6 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         before = projection_file_stamp(path)
         if before != stamp:
             stale.append(name)
-            continue
-        if worker is not None:
-            candidates.append((path, {}))  # W 在原 T/P3 读路径读取并验证自己分区的正文。
             continue
         observed = _observe(inbox, path, before)
         if observed is None:

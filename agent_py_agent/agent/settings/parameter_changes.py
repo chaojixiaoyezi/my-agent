@@ -1,5 +1,5 @@
 # LLM: 参数中心只写登记了 writer 的用户参数；标量及四项 typed 结构统一走路径锁、CAS、正式预检、回读与配置/台账回滚。
-#   set/reset/revert 在验证和 I/O 前消费全局拒门；宿主部署项（含 runtime_guard）不写 owner 局部覆盖，守卫由部署策略专用入口维护。
+#   宿主部署项（含 runtime_guard）不写 owner 局部覆盖，守卫由部署策略专用入口维护。
 #   v6 模型连接和选择不再由普通平铺参数修改；PROFILE_FIELDS 仍沿原模型目录的锁内保存和旁置台账，不扩大字段名单。
 #   模型不能写安全边界，仅已认证 /settings 的限时作用域可修改 USER_SETTINGS_BOUNDARY_KEYS；actor 字符串不授权。
 #   配置台账保留最近500条且统一脱敏，四项结构按 STRUCTURED_PARAMETER_KEYS 校验，其余无 writer 的结构与随包 YAML 拒绝。
@@ -574,12 +574,7 @@ def _failure(error: ParameterChangeError) -> dict[str, object]:
 #   capability 目标文件不存在时新建：运行时读不到配置时按默认实例走，建好文件后重启 Gateway 就能读到，
 #   所以允许从空文件开始，只写被改的键。账本统一记在用户配置（agent_config）旁，不随 capability 文件位置走。
 # 函数用途: 修改一个参数并返回结构化回执。
-# LLM: 必须在任何验证、读取、目录或锁副作用前拒绝受限进程；门通过后原权限和事务正文不变，同步检查全局写边界回归。
-# 函数用途: 先阻止Worker/受限宿主直接修改本入口的治理事实，默认单进程继续原校验与写入。
 def set_parameter(key: object, value: object, *, paths: WritePaths, origin: ChangeOrigin) -> dict[str, object]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('global_config')
-
     try:
         spec = _writable_spec(str(key or ""))
         expected, rendered = _render(spec, value)
@@ -593,9 +588,6 @@ def set_parameter(key: object, value: object, *, paths: WritePaths, origin: Chan
 # LLM: 批次与单值共享同一候选、CAS、回读和台账事务；不能借其中一个可写字段扩张其他字段权限。
 # 函数用途: 原子修改同一配置文件中的多个参数，任一验证或写入失败均保留原事务恢复语义。
 def set_parameters(values: dict, *, paths: WritePaths, origin: ChangeOrigin) -> dict[str, object]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('global_config')
-
     try:
         if not isinstance(values, dict) or not values:
             raise ParameterChangeError('PARAMETER_INVALID', '配置批次不能为空。')
@@ -616,9 +608,6 @@ def set_parameters(values: dict, *, paths: WritePaths, origin: ChangeOrigin) -> 
 # LLM: 仅本地 CLI 的短作用域允许调用；保留 config-set 的五键白名单，连接模式是固定派生项而不是任意部署写权限。
 # 函数用途: 将飞书凭据和长连接模式作为同一批候选原子提交，返回正式回读和脱敏账本回执。
 def set_feishu_connection(app_id: str, app_secret: str, *, paths: WritePaths, origin: ChangeOrigin) -> dict[str, object]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer("global_config")
-
     try:
         app_spec = _writable_spec("feishu_app_id")
         secret_spec = _writable_spec("feishu_app_secret")
@@ -647,12 +636,7 @@ def _restore(path: Path, original: bytes, existed: bool) -> None:
 # LLM: 删除用户配置里的覆盖行，让参数回到随包默认；本来就没有覆盖时拒绝。capability 文件不存在 = 没有覆盖。
 #   副作用：写用户配置（或 capability 运行时文件）与账本。
 # 函数用途: 把一个参数恢复成默认值并返回结构化回执。
-# LLM: 必须在任何验证、读取、目录或锁副作用前拒绝受限进程；门通过后原权限和事务正文不变，同步检查全局写边界回归。
-# 函数用途: 先阻止Worker/受限宿主直接修改本入口的治理事实，默认单进程继续原校验与写入。
 def reset_parameter(key: object, *, paths: WritePaths, origin: ChangeOrigin) -> dict[str, object]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('global_config')
-
     try:
         spec = _writable_spec(str(key or ""))
         return _config_transaction(spec, paths, None, origin, action="reset")
@@ -709,12 +693,7 @@ def parameter_history(*, user_path: Path | None, key: str = "", limit: int = 20)
 #   写入沿用 set 的原文恢复规则：原值为空（原来没有覆盖）时删除覆盖行；capability 文件原本不存在且目标也是默认
 #   时按没有覆盖拒绝。副作用：写用户配置（或 capability 运行时文件）与账本。
 # 函数用途: 把某次修改撤销，恢复到那次修改之前的值。
-# LLM: 必须在任何验证、读取、目录或锁副作用前拒绝受限进程；门通过后原权限和事务正文不变，同步检查全局写边界回归。
-# 函数用途: 先阻止Worker/受限宿主直接修改本入口的治理事实，默认单进程继续原校验与写入。
 def revert_change(change_id: str, *, paths: WritePaths, origin: ChangeOrigin) -> dict[str, object]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('global_config')
-
     try:
         user_path = paths.user_path if paths.user_path is not None else Path()
         entry = _find_change(parameter_history(user_path=user_path, limit=0), change_id)

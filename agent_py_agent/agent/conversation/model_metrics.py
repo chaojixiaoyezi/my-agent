@@ -8,7 +8,6 @@ import math
 import time
 from collections.abc import Mapping
 
-from ..common.request_execution_ports import raise_if_transport_uncertain
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 
 _LOGGER = logging.getLogger(__name__)
@@ -214,7 +213,6 @@ def model_metrics_from_thread(store: object, thread_id: str) -> dict[str, object
         thread, error = loader(thread_id)
         return public_model_metrics(getattr(thread, "model_metrics", None)) if not error else {}
     except (OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
         return {}
 
 
@@ -226,8 +224,7 @@ def _display_thread(store: object, thread_id: str) -> object | None:
         return None
     try:
         thread, error = loader(thread_id)
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
+    except (OSError, RuntimeError, TypeError, ValueError):
         return None
     return None if error else thread
 
@@ -276,8 +273,7 @@ def _previous_totals(agent: object, params: object, thread_id: str, usage_scope_
                 if (event.request_id, event.run_id, str(event.model_calls.get("usage_scope_id") or "")) == key[1:]:
                     continue
                 _add_usage(totals, event.model_calls)
-        except (OSError, RuntimeError, TypeError, ValueError) as error:
-            raise_if_transport_uncertain(error)
+        except (OSError, RuntimeError, TypeError, ValueError):
             totals["totals_known"] = False
     if isinstance(state, dict):
         state["_model_metrics_baseline"] = ((key, revision), dict(totals))
@@ -382,8 +378,7 @@ def _add_usage(totals: dict[str, object], summary: Mapping[str, object]) -> None
 def publish_model_metrics(agent: object, params: object, *, pending: bool, tool_count: int | None = None, response: object = None, call_id: str = "", usage_only: bool = False) -> dict[str, object]:
     try:
         return _publish_metrics(agent, params, pending=pending, tool_count=tool_count, response=response, call_id=call_id, usage_only=usage_only)
-    except Exception as error:
-        raise_if_transport_uncertain(error)
+    except Exception:
         # 显示故障不能让一次本来成功的模型响应或工具执行变成任务失败。
         _LOGGER.warning("模型统计显示更新失败；不影响模型与工具执行", exc_info=False)
         return {}
@@ -440,8 +435,7 @@ def _publish_metrics(agent: object, params: object, *, pending: bool, tool_count
         writer = getattr(sink, "write_model_metrics", None)
         if callable(writer):
             writer(public)
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
+    except (OSError, RuntimeError, TypeError, ValueError):
         _LOGGER.warning("模型统计显示更新失败；不影响模型与工具执行", exc_info=False)
     return public
 

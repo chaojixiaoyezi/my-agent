@@ -1232,7 +1232,7 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
         return {}, False
     if (_native_posix_probe_enabled() and _process_parent_map is _DEFAULT_PROCESS_PARENT_MAP
             and _process_group_map is _DEFAULT_PROCESS_GROUP_MAP):
-        from ..gateway_parts import multiprocess_native_host_observation as native
+        from ..common import process_identity as native
 
         if native.sys.platform == "darwin":
             return _darwin_process_tree_snapshot(root_pid)
@@ -1273,8 +1273,8 @@ def _darwin_zombie_kernel_identity(pid: int, *, allow_exiting: bool = False) -> 
         return None
     import ctypes
 
+    from ..common.darwin_process_types import KinfoProc
     from ..common.heartbeat import _darwin_sysctl
-    from ..gateway_parts.multiprocess_takeover_darwin_types import KinfoProc
 
     try:
         if type(pid) is not int or pid <= 0 or ctypes.c_int(pid).value != pid:
@@ -1328,7 +1328,7 @@ def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
 
 def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
     """仅查选定父/独立组；关系与微秒身份同拍复核，失败不回退全机ps或借TTL授信。"""
-    from ..gateway_parts import multiprocess_native_host_observation as native
+    from ..common import process_identity as native
 
     def info(pid):
         row, error = native._darwin_info(pid)
@@ -1716,7 +1716,7 @@ def _process_is_zombie(pid: int) -> bool:
 # LLM: 此处只回答僵尸状态，不把kernel_terminated的ESRCH当作Z；消失由调用方kill(0)单独确认，未知仍走ps。
 # 函数用途: 用一次Darwin内核状态读取判断僵尸，不回收进程，也不把身份缺失冒充终止。
 def _native_kernel_terminated(pid: int) -> bool | None:
-    from ..gateway_parts import multiprocess_native_host_observation as native
+    from ..common import process_identity as native
 
     if native.sys.platform != "darwin":
         return None
@@ -1745,7 +1745,7 @@ def capture_process_birth_token(pid: int) -> str:
         if kernel_birth:
             return _cached_host_birth_token(pid, kernel_birth, observe_birth=_observed_kernel_birth)
         if sys.platform == "darwin":
-            from ..gateway_parts.multiprocess_native_host_observation import _darwin_info
+            from ..common.process_identity import _darwin_info
 
             # 仅 ESRCH 可转用退出中实例的完整内核身份，其它查询结果仍走原有核验。
             _row, error = _darwin_info(pid)
@@ -1767,7 +1767,7 @@ def observe_owned_posix_root(process: subprocess.Popen) -> bool | None:
             event = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             return False if event is None else True if event.si_pid == process.pid else None
         if sys.platform == "darwin":
-            from ..gateway_parts import multiprocess_native_host_observation as native
+            from ..common import process_identity as native
 
             children, complete = native._darwin_members(6, os.getpid())
             if process.pid not in children or not complete:
@@ -1784,7 +1784,7 @@ def observe_owned_posix_root(process: subprocess.Popen) -> bool | None:
 
 def _owned_group_has_live_members(group: int, deadline: float) -> bool | None:
     if sys.platform == "darwin":
-        from ..gateway_parts import multiprocess_native_host_observation as native
+        from ..common import process_identity as native
 
         members, complete = native._darwin_members(2, group)
         if not complete:
@@ -1872,7 +1872,7 @@ def capture_owned_process_birth(pid: int) -> str:
 # 函数用途: 读取PID当前实例的完整内核微秒出生身份。
 def _observed_kernel_birth(pid: int) -> str | None:
     try:
-        from ..gateway_parts.multiprocess_native_host_observation import process_birth
+        from ..common.process_identity import process_birth
 
         birth = process_birth(int(pid))
     except (ImportError, OSError, TypeError, ValueError, AttributeError):
@@ -1890,7 +1890,7 @@ def _observed_zombie_birth(pid: int, *, allow_exiting: bool = False) -> str | No
 def _native_host_birth_text(kernel_birth: str) -> str:
     """复用 Darwin 的旧 Store 文本投影，保留精确内核身份。"""
     try:
-        from ..gateway_parts.multiprocess_native_host_observation import store_birth
+        from ..common.process_identity import store_birth
 
         text = store_birth(kernel_birth)
     except Exception:

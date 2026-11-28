@@ -204,15 +204,9 @@ def _subagent_workspace_is_empty(manager):
     return empty
 
 
-# LLM: 原opaque运输source在实际安全点drain；短锁忙在事务外同deadline重试，不重发模型，typed/unknown不吞；仅真实消费轮追加，随后仍原reserve/submit/ACK，递归父级不领取根邮箱。
 # 函数用途: 给下一模型轮带入新消息与孩子结果，避免孙代理完成时仍按旧快照收尾。
 def inject_pending_turn_input(agent: object, params: object, *, now: float | None = None, user_input_only: bool = False) -> bool:
     """Inject user steering and structured task events at one model safe point."""
-    pending_source = getattr(params, "pending_turn_input_source", None)
-    if pending_source is not None and getattr(params, "consume_pending_turn_input", True) is not False:
-        from ...conversation.input_resource_retry import run_input_safe_point
-
-        run_input_safe_point(pending_source, agent, 'drain', params)
     guidance_injected = (inject_pending_guidance(agent, params, now=now, user_input_only=True)
         if user_input_only else inject_pending_guidance(agent, params, now=now))
     if user_input_only:
@@ -234,19 +228,12 @@ def inject_pending_turn_input(agent: object, params: object, *, now: float | Non
     return True
 
 
-# LLM: 先probe原运输再原guidance/直属结果，普通忙在门外有界等待；unknown不能被旧best-effort读口吞成False；无source原Count0零新增IO，不消费根或兄弟邮箱。
 # 函数用途: 孩子在模型响应期间结束时，让父级先吸收结果，避免旧响应漏掉交接。
 def has_pending_turn_input(agent: object, params: object, *, user_input_only: bool = False) -> bool:
     """Return whether the active turn has newer user or runtime input."""
-    pending_source = getattr(params, "pending_turn_input_source", None)
-    transport_pending = False
-    if pending_source is not None and getattr(params, "consume_pending_turn_input", True) is not False:
-        from ...conversation.input_resource_retry import run_input_safe_point
-
-        transport_pending = run_input_safe_point(pending_source, agent, 'probe', params)
     if user_input_only:
-        return transport_pending or has_pending_request_guidance(agent, params, user_input_only=True)
-    return transport_pending or has_pending_request_guidance(agent, params) or _has_unseen_direct_child_result(agent, params) or bool(
+        return has_pending_request_guidance(agent, params, user_input_only=True)
+    return has_pending_request_guidance(agent, params) or _has_unseen_direct_child_result(agent, params) or bool(
         _task_events_not_yet_injected(params, _pending_task_events(agent, params))
     )
 

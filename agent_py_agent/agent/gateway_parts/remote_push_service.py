@@ -243,11 +243,11 @@ def consume_push_nonce(root, token_id, nonce, current):
         persist_push_json(path, data)
 
 
-# LLM: 真实Agent或显式原C只提供canonical根，不从body、队列位置、线程或Path.home猜宿主路径。
+# LLM: 仅从监听宿主取推送账本根，不从正文或排队位置推断路径。
 # 函数用途: 取得当前监听器的推送账本位置，缺宿主时拒绝受理。
 def remote_push_root(server):
-    agent, control = getattr(server, "agent", None), getattr(server, "control_plane", None)
-    root = getattr(getattr(agent, "home_paths", None), "root", None) if agent is not None else getattr(control, "home_root", None)
+    agent = getattr(server, "agent", None)
+    root = getattr(getattr(agent, "home_paths", None), "root", None)
     if root is None:
         raise RemotePushError("REMOTE_PUSH_UNAVAILABLE", 503)
     return Path(root) / "remote_push"
@@ -297,19 +297,18 @@ def target_push_store(server, owner):
     from ..user_space.owner_resolver import home_paths_with_owner
     from ..user_space.runtime_paths import runtime_paths_for_agent
 
-    agent, control = getattr(server, "agent", None), getattr(server, "control_plane", None)
+    agent = getattr(server, "agent", None)
     root = remote_push_root(server).parent
     home = resolve_owner_home(root, owner)
-    if agent is not None and home.owner_id == agent.home_paths.owner_id:
+    if home.owner_id == agent.home_paths.owner_id:
         return agent.conversation_store, home
     if not home.home_dir.is_dir():
         raise RemotePushError("REMOTE_PUSH_TARGET_UNAVAILABLE", 403)
-    base = agent if agent is not None else control
-    config = replace(base.config, conversation_workspace="", my_agent_owner_provider=owner.provider,
+    config = replace(agent.config, conversation_workspace="", my_agent_owner_provider=owner.provider,
                      my_agent_owner_kind=owner.owner_kind, my_agent_owner_id=owner.owner_id)
     scoped = home_paths_with_owner(home_paths(root), home)
     scope, _access = resolve_owner_scope_and_access(scoped, config)
-    hint = Path(agent.root if agent is not None else control.agent_root)
+    hint = Path(agent.root)
     package_entry = any((hint / name).is_file() for name in ("__main__.py", "__main__.pyc"))
     workspace = Path(scope).expanduser().resolve(strict=False) if scope else hint.parent if package_entry else hint
     paths = runtime_paths_for_agent(config, workspace, scoped)
@@ -339,44 +338,34 @@ def push_request(body, entry, token_id):
     }
 
 
-# LLM: 只在原T→C末门同步写入，预留的精确thread/request不会因HTTP重试变更；不等模型，不执行控制命令。
+# LLM: 预留的 thread/request 在原输入锁内同步提交，HTTP 重试复用同一身份。
 # 函数用途: 确保目标线程后沿原幂等请求回执只排队一次。
 def enqueue_remote_push(server, body, entry, token_id):
     from ..conversation.models import ConversationThread
     from ..conversation.store_threads import create_thread_atomic
-    from .control_plane import prepare_coordinator_input
     from .io import write_gateway_request_once
 
     request = push_request(body, entry, token_id)
-    # LLM: write_gateway_request_once已持原输入T；C仅核当前生命周期，不扩大Token目标或构造执行Agent。
-    # 函数用途: 在原提交窗口补齐宿主路由事实，并同步发表线程与排队回执。
+
     def transition(commit):
-        # LLM: prepared来自原C校验；更新同一个闭包载荷供原writer消费，不能保存writer在请求外使用。
-        # 函数用途: 原子提交原队列身份，不在回执里伪造已执行的模型run。
-        def publish(prepared):
-            prepared = dict(prepared)
-            request.clear()
-            request.update(prepared)
-            store, home = target_push_store(server, push_owner(body["target_owner"]))
-            identifier = entry["receipt"]["thread_id"]
-            thread, error = store.threads.load_report(identifier)
-            if error:
-                raise RemotePushError("REMOTE_PUSH_UNAVAILABLE", 503)
-            if thread is None:
-                create_thread_atomic(store.threads, ConversationThread(
-                    thread_id=identifier, owner_id=home.owner_id, canonical_user_id=home.owner_id,
-                    owner_home=str(home.home_dir), title=body.get("title", "外部事件"),
-                    learning_source=unknown_projection(), metadata={"input_origin": "remote_push"},
-                ))
-            elif thread.owner_id != home.owner_id or thread.metadata.get("input_origin") != "remote_push":
-                raise RemotePushError("REMOTE_PUSH_THREAD_CONFLICT", 409)
-            if body.get("context_snapshot"):
-                from ..conversation.thread_fork_service import fork_untrusted_context
+        store, home = target_push_store(server, push_owner(body["target_owner"]))
+        identifier = entry["receipt"]["thread_id"]
+        thread, error = store.threads.load_report(identifier)
+        if error:
+            raise RemotePushError("REMOTE_PUSH_UNAVAILABLE", 503)
+        if thread is None:
+            create_thread_atomic(store.threads, ConversationThread(
+                thread_id=identifier, owner_id=home.owner_id, canonical_user_id=home.owner_id,
+                owner_home=str(home.home_dir), title=body.get("title", "外部事件"),
+                learning_source=unknown_projection(), metadata={"input_origin": "remote_push"},
+            ))
+        elif thread.owner_id != home.owner_id or thread.metadata.get("input_origin") != "remote_push":
+            raise RemotePushError("REMOTE_PUSH_THREAD_CONFLICT", 409)
+        if body.get("context_snapshot"):
+            from ..conversation.thread_fork_service import fork_untrusted_context
 
-                fork_untrusted_context(store, identifier, body["context_snapshot"], entry["receipt"]["push_id"])
-            return commit()
-
-        return prepare_coordinator_input(server.paths, request, commit=publish)
+            fork_untrusted_context(store, identifier, body["context_snapshot"], entry["receipt"]["push_id"])
+        return commit()
 
     write_gateway_request_once(server.paths, request, commit_transition=transition)
 

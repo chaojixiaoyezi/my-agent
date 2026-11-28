@@ -2,7 +2,6 @@
 #   显式后台回执开关只管新结构策略的可用性，不能重解释旧 always 通知或把供应商空响应当静默成功。
 #   群引用附件开关沿原通道启动接线，只改变准确父消息资源读取，不授予原发送者身份或跨群文件权限。
 #   host_home_snapshot只承运C构造期已解析home；host_only元数据与来源白名单共同排除用户参数，replace不得丢失该原事实。
-# LLM: gateway_worker_process_count是宿主拓扑配置；严格校验非负整数，参数中心只读，不从请求推导或静默归零。
 # 模块用途: 定义并加载 Agent 配置，统一显式采样、人格、工具反馈、插件管理与用户确认口径。
 from __future__ import annotations
 
@@ -41,7 +40,6 @@ from .defaults import (
     DEFAULT_MODEL_MAX_TOKENS,
 )
 from .deployment_policy import RuntimeGuardPolicy
-from .gateway_topology import validate_gateway_worker_process_count
 from .memory import normalize_agent_memory_config
 from .normalize import (
     _coerce_bool_config,
@@ -330,8 +328,6 @@ class _RuntimeBudgetConfigFields:
 
 # LLM: 用户默认同步随包配置；连接只作 host_only 目录投影，不成为 YAML/owner/task 输入；媒体及群附件授权不变。
 # 类用途: 汇总模型和运行配置；沟通指导可关闭，图片外发有独立开关，有限正时间只提供后续请求默认，不管理阶段时钟。
-# LLM: 宿主旧拓扑输入固定为0，__post_init__与YAML规范化均不再允许用户配置开启多进程。
-# 类用途: 保存同一配置权威的运行参数和内网白名单；部署拓扑不能由模型或用户会话改写。
 @dataclass
 class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetConfigFields):
 
@@ -359,7 +355,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     sqlite_connections_per_db: int = field(default=CAPACITY_AUTO, metadata={"bounds": (24, None), "unit": "条连接", "model_read_only": True})
     gateway_http_socket_timeout_seconds: float = field(default=5.0, metadata={"bounds": (0.1, 300.0), "model_read_only": True})
     gateway_http_queue_timeout_seconds: float = field(default=2.0, metadata={"bounds": (0.01, 300.0), "model_read_only": True})
-    gateway_http_birth_gate_timeout_seconds: float = field(default=1.0, metadata={"bounds": (0.01, 30.0), "model_read_only": True})
     curator_daily_quota: int = field(default=5000, metadata={"bounds": (0, None), "unit": "次/日", "model_read_only": True})
     runner_role_limits: dict[str, int] = field(default_factory=dict, metadata={"range": "dict[str,int]，值≥0，拒绝bool", "unit": "个/批次"})
     gateway_submission_timeout_cap_seconds: float = field(default=30.0, metadata={"bounds": (0.1, 300.0)})
@@ -396,8 +391,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     reasoning_probe_max_output_tokens: int = field(default=40000, metadata={"bounds": (1, None)})
     reasoning_probe_timeout_seconds: float = field(default=180.0, metadata={"bounds": (0.0, None), "exclusive_minimum": True, "range": ">0"})
 
-    # LLM: 构造/replace共用字段范围与联合校验；宿主拓扑严格拒绝非法类型与负数，不改写合法数量。
-    # 函数用途: 校验集中参数、宿主拓扑并清洗私网名单，不读盘或启动服务。
+    # 校验参数范围并清洗私网名单。
     def __post_init__(self) -> None:
         from .services._normalize import validate_central_parameters
 
@@ -406,7 +400,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             raise ValueError("gateway_receipt_monthly_partitions: 必须是布尔值")
         if self.tui_default_verbose_level not in {"off", "on", "full", "stream"}:
             raise ValueError("tui_default_verbose_level 必须是 off/on/full/stream")
-        validate_gateway_worker_process_count(self.gateway_worker_process_count)
         if not isinstance(self.local_cost_persistence, str) or self.local_cost_persistence not in {"daily", "memory"}:
             raise ValueError("local_cost_persistence 必须是 daily 或 memory；请修改配置后重新加载")
         if type(self.max_background_agents) is not int or self.max_background_agents < 0:
@@ -616,8 +609,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     runner_timeout_by_role: dict[str, object] = field(default_factory=dict)
     # 子代理 runner 普通失败后最多自动重跑几次（唯一的家；原 runner_failure_policy 与守卫文件的两个重派上限已并入）；0 = 不自动重跑。
     runner_failure_retry_limit: int = 1
-    # 仅保留旧拓扑输入；S2-W6 启动迁移后按单进程运行，校验器仍接受合法旧值。
-    gateway_worker_process_count: int = 0
     gateway_workspace: str = ""
     gateway_stop_timeout: int = 20
     gateway_request_timeout: int = 300

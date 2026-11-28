@@ -10,22 +10,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.global_write_commit import GlobalWriteCommitUnavailable, execute_global_write
-from ..common.global_write_guard import GlobalWriteInWorkerError
-from ..common.owner_write_errors import (
-    LocalControlCoordinatorUnavailable,
-    OwnerManagementIngressUnavailable,
-)
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.global_write_commit import GlobalWriteCommitUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 
-_NATIVE_MEMORY_ERRORS = (GlobalWriteCommitUnavailable, GlobalWriteInWorkerError,
-    LocalControlCoordinatorUnavailable, OwnerManagementIngressUnavailable,
-    RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
-    ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)
+_NATIVE_MEMORY_ERRORS = (GlobalWriteCommitUnavailable, ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError)
 
 if TYPE_CHECKING:
     from .jsonl import MemoryRecord
@@ -113,8 +101,6 @@ class JsonlMemoryIndexMixin:
             except MemoryReadIndexGenerationConflict:
                 continue
             except Exception as exc:
-                if getattr(self, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                    raise
                 return None, {"status": "unavailable", "reason_code": type(exc).__name__}
         return None, {"status": "stale", "reason_code": "MEMORY_READ_INDEX_GENERATION_CONFLICT"}
 
@@ -140,9 +126,8 @@ class JsonlMemoryIndexMixin:
         if records and not removed:
             try:
                 self.rebuild_read_index(**({} if _admission is None else {"_admission": _admission}))
-            except Exception as exc:
-                if getattr(self, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-                    raise
+            except Exception:
+                pass
                 # 可重建投影失败不撤销已提交事实，下次正常写入继续按水位推进。
 
     def _project_committed_vectors(self, records: list[MemoryRecord]) -> None:
@@ -184,7 +169,7 @@ def _purge_text_vector_orphans(memory, *, admission=None) -> int:
     from ..common.json_io import locked_json_path
     from .jsonl import _quota_admission
 
-    with _quota_admission(memory.quota_enforcer, admission) as admission, locked_json_path(memory.path, **({} if not getattr(memory, "coordinator_io", False) else {"birth_commit": _coordinator_index_write})):
+    with _quota_admission(memory.quota_enforcer, admission) as admission, locked_json_path(memory.path):
         dropped, error = memory.reclaim_text_cache_orphans(**({} if admission is None else {"_admission": admission}))
         if error:
             raise RemovalCleanupError("REMOVE_CLEANUP_PENDING")
@@ -206,13 +191,7 @@ def _purge_removed_indexes(memory, entry_id: str | set[str], *, admission=None) 
             purge_tier_copies(memory, admission=admission, entry_ids=removed_ids)
             store = memory._vector_store()
             if store is None:
-                if getattr(memory, "coordinator_io", False):
-                    store = memory._vector_store_cache
-                    if store is None:
-                        store = VectorStore(memory._vector_store_path(), coordinator_io=True)
-                        memory._vector_store_cache = store
-                else:
-                    store = VectorStore(memory._vector_store_path())
+                store = VectorStore(memory._vector_store_path())
             from .jsonl import _materialize_memory_events, _projection_quota, _strict_memory_events
 
             # 永久正文hash屏障可能同时遮蔽另一个ID；同formal锁内核全库（含过期事实），只清确已无权威引用的向量。
@@ -235,15 +214,9 @@ def _purge_removed_indexes(memory, entry_id: str | set[str], *, admission=None) 
                         memory.local_store.delete_record(memory.local_store.make_record_id("memory", removed_id))
             _purge_text_vector_orphans(memory, admission=admission)
     except Exception as exc:
-        if getattr(memory, "coordinator_io", False) and isinstance(exc, _NATIVE_MEMORY_ERRORS):
-            raise
         raise RemovalCleanupError("REMOVE_CLEANUP_PENDING") from exc
 
 
-# LLM: 只消费当前原global scope，不保存callback，不把扫描/锁等待搬入Root。
-# 函数用途: 为现有C正式锁FD出生复用原同步末门。
-def _coordinator_index_write(operation):
-    return execute_global_write(operation, require_scope=True)
 
 
 # LLM: 仅表示权威降级达到显式预算，不吞坏根、坏hash或nofollow权限错误。

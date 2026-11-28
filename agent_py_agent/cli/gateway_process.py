@@ -284,8 +284,7 @@ def _gateway_start_options_from_args(args, *, workspace_root: str | Path = "") -
     )
 
 
-# LLM: DTO只运输本次原CLI对象；内部control/count由持锁冷组合根注入，字段不授C或业务权，默认0不读新状态。
-# 函数用途: 为本次服务保存原Agent、路径、进程身份和可选协调者引用。
+# 保存本代 Gateway 的进程身份和日志起点。
 def _gateway_run_context_from_args(request: _GatewayRunBuildRequest) -> GatewayRunContext:
     args = request.args
     return GatewayRunContext(
@@ -295,8 +294,6 @@ def _gateway_run_context_from_args(request: _GatewayRunBuildRequest) -> GatewayR
         log_start_offset_bytes=_gateway_log_size(request.paths.log),
         process_identity=build_process_identity(),
         process_started_at=time.time(),
-        coordinator_worker_count=getattr(args, "_gateway_worker_count", 0),
-        control_plane=getattr(args, "_gateway_control_plane", None),
     )
 
 
@@ -312,8 +309,6 @@ def _gateway_log_size(path: Path) -> int:
 
 # LLM: This is the canonical state-file projection for one live Gateway lifecycle. Keep endpoint,
 # config/model identity and log boundary here so CLI, HTTP and model tools read the same facts.
-# LLM: 正count只投影同代实际control配置/lease，None Agent不授ready；Count0数量只从本次context投影，不能用配置目标冒认live事实。
-# 函数用途: 生成当前运行状态投影；权限与就绪仍由原控制器验证。
 def _http_capacity(request: GatewayThreadsRequest) -> dict:
     server = request.http_server
     if server is not None and server.server is not None:
@@ -326,16 +321,10 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
     context = request.context
     paths = context.paths
     agent = context.agent
-    config = context.control_plane.config if getattr(context, "control_plane", None) is not None else agent.config
-    coordinated = {}
-    if getattr(context, "control_plane", None) is not None:
-        from .gateway_coordinated_run import coordinated_state_fields
-
-        coordinated = coordinated_state_fields(context)
+    config = agent.config
     return {
         "status": status,
         "pid": pid,
-        "worker_count": context.coordinator_worker_count,
         "gateway_workspace": str(paths.root),
         "subagent_workspace": str(agent.subagents.workspace) if agent is not None else "",
         "task_continuation": "owner_scoped_event_driven",
@@ -356,19 +345,17 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         # 客户端用它判断自己是否与 Gateway 同一安装；只写 sys.prefix 这一结构化事实，不写版本文案。
         "runtime_prefix": sys.prefix,
         "build_identity": get_build_identity(),
-        **coordinated,
     }
 
 
 
 # LLM: The structured event mirrors the same lifecycle identity as _build_run_state; it may add
 # event-only fields but must not invent a different endpoint, model or log offset.
-# LLM: C事件仅运输同一原lease字段；Count0保持原配置/模型统计，不能从展示载荷取得业务权。
 # 函数用途: 生成 Gateway 运行事件载荷，供审计日志记录本次生命周期的同一组事实。
 def _build_run_payload(request: GatewayThreadsRequest, pid: int, extra: dict | None = None) -> dict:
     context = request.context
     agent = context.agent
-    config = context.control_plane.config if getattr(context, "control_plane", None) is not None else agent.config
+    config = agent.config
     payload = {
         "status": "running",
         "pid": pid,
@@ -390,10 +377,6 @@ def _build_run_payload(request: GatewayThreadsRequest, pid: int, extra: dict | N
         "process_identity": dict(context.process_identity or {}),
         "started_at": float(context.process_started_at or time.time()),
     }
-    if getattr(context, "control_plane", None) is not None:
-        from .gateway_coordinated_run import coordinated_state_fields
-
-        payload.update(coordinated_state_fields(context))
     if extra:
         payload.update(extra)
     return payload
@@ -672,17 +655,12 @@ class _GatewayHostStop(threading.Event):
         return snapshot() if snapshot is not None else []
 
 
-# LLM: 入口先调GIL，Count0保原三循环/端口顺序；实际control才走原C设施producer，不以字符串或None Agent制造就绪。
-# 函数用途: 启动本代请求、后台和心跳循环，协调者的原资源由独立同生命周期入口保留。
+# 在本进程内启动请求、后台和心跳服务。
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
     _record_gil_state("startup")
     _record_runtime_manifest()
     _tune_gateway_gil_switch_interval()
     _configure_owner_capacity_maintenance(request.context, running=True)
-    if getattr(request.context, "control_plane", None) is not None:
-        from .gateway_coordinated_run import start_coordinated_loops
-
-        return start_coordinated_loops(request)
     context = request.context
     paths = context.paths
     agent = context.agent
@@ -800,10 +778,10 @@ def _commit_gateway_state(paths, payload: dict, *, context=None, pid=None, repla
 #   受管 G1 凭据不可用时 server.start() 抛 GatewayLocalCredentialRequired，绑定不会发生。
 # LLM: 内部C显式运输同一control/runtime，设施出生由原HTTP门核；默认不增加参数或另造鉴权。
 # 函数用途: 按配置端口启动 Gateway HTTP 服务，绑定失败时回滚端口预登记。
-def _start_gateway_http(agent, paths, http_port: int, control_plane=None, drain_runtime=None) -> GatewayHTTPServer | None:
+def _start_gateway_http(agent, paths, http_port: int) -> GatewayHTTPServer | None:
     if http_port <= 0:
         return None
-    config = control_plane.config if control_plane is not None else agent.config
+    config = agent.config
     if (
         agent is not None
         and bool(getattr(config, "business_spaces_enabled", False))
@@ -818,12 +796,10 @@ def _start_gateway_http(agent, paths, http_port: int, control_plane=None, drain_
 
             register_business_tools(agent)
 
-    additional = {"control_plane": control_plane, "drain_runtime": drain_runtime} if control_plane is not None else {}
     http_params = GatewayHTTPServerParams(
         auth_middleware=_build_gateway_auth_middleware(config),
         bind_host=getattr(config, "gateway_bind_host", "127.0.0.1"),
         agent=agent,
-        **additional,
     )
     try:
         return start_http_server(http_port, paths, params=http_params)
@@ -928,7 +904,7 @@ def _flush_decision_reach_counts(request: GatewayRunCleanupRequest) -> None:
 #   决策取消、账本结清或计数落盘出错只记异常类型事件，不能中断后续清理。改动须同步 test_gateway_decision_shutdown_cancel.py、
 #   test_gateway_model_call_shutdown_settlement.py 与 Gateway 停止相关回归。
 # 函数用途: Gateway 停止时收尾三条循环、结清在途模型调用、清理 pid/停止请求并写出是否完整排空的状态。
-# LLM: Count0必须同时核原loop、准确后台片finally与物理模型退出；两秒耗尽保incomplete，不关闭TaskLink或独立资源。
+# 同时核对服务循环、后台片 finally 与物理模型退出，超预算仍保留未完成状态。
 # 函数用途: 汇总本次真实服务收尾，后台未退或未结时不能仅凭循环结束签排空。
 def _configure_owner_capacity_maintenance(context, *, running) -> bool:
     home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
@@ -954,10 +930,6 @@ def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
 
 def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, object]:
     """Drain original loops and owned execution slices without cancelling durable tasks."""
-    if getattr(request.context, "control_plane", None) is not None:
-        from .gateway_coordinated_shutdown import cleanup_coordinator_resources
-
-        return cleanup_coordinator_resources(request)
     background = getattr(request.context, "background_shutdown", None)
     if background is not None:
         background.stop()
@@ -1428,8 +1400,7 @@ def _classify_gateway_service_return(
     )
 
 
-# LLM: 终态只保context原身份；仅继承严格同代诊断公告到cleanup末注销，C末写仍核原lease。
-# 函数用途: 写入正式停止或异常返回事实，避免正count终态丢出生事实而无法由冷监护核验原封存。
+# 将停止或异常返回绑定到原进程身份，保留同代诊断事实。
 def _record_gateway_service_termination(
     paths: GatewayPaths,
     agent: object,
@@ -1454,18 +1425,10 @@ def _record_gateway_service_termination(
         payload["error_code"] = "GATEWAY_SERVICE_LOOP_UNEXPECTED_RETURN"
     if context is not None:
         payload.update(_gateway_termination_identity_fields(paths, context))
-    if context is not None and context.control_plane is not None:
-        from .gateway_coordinated_run import publish_coordinated_state
-
-        publish_coordinated_state(context, payload)
-    else:
-        if context is not None:
-            payload.update(worker_count=0)
-        if not _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True):
-            return
+    if not _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True):
+        return
     event = "gateway_run_failed" if failed else "gateway_run_stopped"
-    if agent is not None or context is None or getattr(context, "control_plane", None) is None:
-        log_gateway_event(agent, event, payload)
+    log_gateway_event(agent, event, payload)
 
 
 # LLM: 身份只取捕获的context，不从旧文件补造；诊断公告仅在原state同PID/完整身份时继承，直到实际注销。
@@ -1566,8 +1529,7 @@ def _record_gateway_run_failed(paths, agent, pid: int, exc: Exception, *, contex
 # ---------------------------------------------------------------------------
 
 
-# LLM: 公开安装先按真实YAML校验拓扑，再沿原服务安装器保存同一config argv；不另存worker count。
-# 函数用途: 为用户所选配置安装服务，非法数量在写unit/plist之前拒绝。
+# 将已验证配置的路径交给服务安装器。
 def cmd_gateway_install(args) -> int:
     from .common import frozen_gateway_arguments
 
@@ -1581,7 +1543,6 @@ def cmd_gateway_uninstall(args) -> int:
     return 0 if success else 1
 
 
-# LLM: 启动器仅解析轻上下文和真实YAML数量；已运行拓扑不同先拒绝，同拓扑force才沿原托管自停门，业务Agent留给子进程。
 # 函数用途: 启动后台 Gateway；--force 时先停掉正在运行的实例再启动新进程，并等待就绪。
 def cmd_gateway_start(args) -> int:
     from .common import frozen_gateway_arguments
@@ -1591,14 +1552,6 @@ def cmd_gateway_start(args) -> int:
     paths = gateway_paths(agent)
     paths.root.mkdir(parents=True, exist_ok=True)
     pid = get_running_pid(paths.pid)
-    if pid and is_pid_alive(pid):
-        configured = args._gateway_worker_count
-        observed = read_json_file(paths.state).get("worker_count", 0)
-        if type(observed) is not int or observed != configured:
-            print(json.dumps({"ok": False, "error_code": "GATEWAY_TOPOLOGY_CHANGE_REQUIRED",
-                "configured_worker_process_count": configured,
-                "observed_worker_process_count": observed}, ensure_ascii=False), file=sys.stderr)
-            return 2
     if pid and is_pid_alive(pid) and not args.force:
         record = read_pid_record(paths.pid)
         print(f"gateway 已在运行 pid={pid}")
@@ -1677,8 +1630,7 @@ def _isolate_gateway_package_path() -> None:
 
 # LLM: 先清外来包根再写托管标记及构造Agent；不纠正已经被上层错误导入的包，子进程另以安全环境阻止cwd抢先。
 #   --after-pid 由安全重启的旧进程传入：先等旧进程退出再启动恢复；planned_restart 收尾后交给接班进程或服务管理器。
-# 函数用途: 持原锁启动单进程；正数旧配置先完成可恢复迁移，绝不再选择worker拓扑。
-# LLM: Count0在来源门和业务副作用之前退役已证明死亡的MP设施，未知来源仍按原结构码拒绝。
+# 生命周期锁和旧磁盘来源检查先于恢复及任务执行。
 def cmd_gateway_run(args) -> int:
     from ..agent.common.runtime_manifest import refuse_free_threaded_tracemalloc
 
@@ -1710,64 +1662,26 @@ def _cmd_gateway_run_timed(args) -> int:
     install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
     with measure_restart_startup("epoch_transfer"):
         predecessor_exited = wait_for_predecessor_exit(int(getattr(args, "after_pid", 0) or 0))
-    count = args._gateway_worker_count
     from ..agent.gateway_parts.standalone_lifecycle import (
         StandaloneLifecycleUnavailable,
         standalone_lifecycle_guard,
     )
-    from .gateway_coordinated_run import _cold_gateway_paths, coordinated_refusal
+    from .common import cold_gateway_paths
 
     if not predecessor_exited:
-        return coordinated_refusal("GATEWAY_PREDECESSOR_TIMEOUT")
+        print(json.dumps({"ok": False, "error_code": "GATEWAY_PREDECESSOR_TIMEOUT"}), file=sys.stderr)
+        return 2
     try:
-        paths = _cold_gateway_paths(args)
+        paths = cold_gateway_paths(args)
         with ExitStack() as stack:
             with measure_restart_startup("epoch_transfer"):
                 lifecycle = stack.enter_context(standalone_lifecycle_guard(paths.root))
             # T6-02：托管作用域只在持有生命周期锁期间生效。ExitStack 后进先出，停机回调在锁释放之前跑完；
             #   拒绝启动（前任未退出、生命周期锁不可得）不进入托管作用域，也不跑停机回调。
             stack.enter_context(gateway_hosted_scope())
-            if count > 0:
-                from copy import copy, deepcopy
-
-                from ..agent.gateway_parts.legacy_mp_migration import (
-                    run_single_process_migration,
-                )
-
-                print('[gateway-run] gateway_worker_process_count > 0 is deprecated; '
-                      'migrating legacy facilities before single-process service', file=sys.stderr)
-                run_single_process_migration(paths, dry_run=False)
-                args = copy(args)
-                args._gateway_frozen_config = deepcopy(args._gateway_frozen_config)
-                args._gateway_frozen_config.gateway_worker_process_count = 0
-                args._gateway_worker_count = 0
-                args._gateway_control_plane = None
-            else:
-                journal_path = paths.root / 'single_process_migration.json'
-                if journal_path.exists() or journal_path.is_symlink():
-                    from ..agent.common.nofollow_fs import read_bytes_beneath
-                    from ..agent.common.strict_json import load_strict_json
-                    from ..agent.gateway_parts.standalone_sources import (
-                        StandaloneSourceUnproven,
-                    )
-
-                    try:
-                        journal = load_strict_json(read_bytes_beneath(paths.root, (journal_path.name,)))
-                    except (OSError, ValueError, TypeError) as error:
-                        raise StandaloneSourceUnproven('migration_journal_invalid') from error
-                    if (type(journal) is not dict or journal.get('schema') != 'gateway_single_process_migration.v1'
-                            or journal.get('state') != 'complete'):
-                        raise StandaloneSourceUnproven('migration_incomplete_use_migrate_single_process')
             from ..agent.gateway_parts.io import gateway_lock_retirement_scope
-            from ..agent.gateway_parts.multiprocess_generation_retirement import (
-                retire_dead_multiprocess_generations,
-            )
             from ..agent.gateway_parts.standalone_sources import require_standalone_sources
 
-            retired = retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle)
-            if retired is not None:
-                print("[gateway-run] retired multiprocess generation(s) "
-                      + ", ".join(row["c_run_id"] for row in retired["generations"]), file=sys.stderr)
             require_standalone_sources(paths, lifecycle)
             # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
             stack.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
@@ -1786,7 +1700,8 @@ def _cmd_gateway_run_timed(args) -> int:
                 ):
                     return _run_standalone_gateway(args, lifecycle)
     except StandaloneLifecycleUnavailable as exc:
-        return coordinated_refusal(exc.error_code, reason=str(exc))
+        print(json.dumps({"ok": False, "error_code": exc.error_code, "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
 
 def _heal_runtime_db_before_agent(args) -> None:
@@ -1814,7 +1729,6 @@ def _heal_runtime_db_before_agent(args) -> None:
 
 
 # LLM: 入口先调进程级GIL间隔；正常停止末端同锁记录stop-v1，不自证physicalquiet，旧宿主死亡由后继fresh核。
-# LLM: 原单进程生命周期整体在canonical锁内执行，正常终止后仅发布有限观察；不能据此签全责任quiet或MP迁移。
 # 函数用途: 保持原认证、恢复、循环与收尾顺序，并保存本代真实身份。
 def _run_standalone_gateway(args, lifecycle) -> int:
     _tune_gateway_gil_switch_interval()
@@ -2340,31 +2254,18 @@ def _force_kill_gateway(agent, paths: GatewayPaths, pid: int) -> bool:
     return True
 
 
-# LLM: restart只读真实YAML；运行拓扑不同时force也不先停旧服务。同拓扑仍是"排水 + 冷启动"两段，预算必须端到端可见：--ready-timeout 显式优先；
+# 重启就绪预算优先使用显式 --ready-timeout。
 # 没给就用 --timeout（用户把 --timeout 理解成"整个重启最多等多久"），都没给才落配置默认值。
 # 禁止让 start 段永远只等内置 3 秒——那会把"仍在启动"误报成启动失败。
 # 函数用途: 重启 gateway，并把就绪等待预算透传给 start 段。
 # LLM: 默认走安全重启（gateway_restart_handover.safe_restart_from_cli），Gateway 未运行时才落到启动；
 #   --force 保持原来的先停后起（停止超时强制终止）。改动须同步 test_gateway_commands.py 与 test_gateway_safe_restart.py。
 # 函数用途: 终端重启 Gateway：默认先排空再换进程，--force 立即先停后起。
-# LLM: 管理上下文不构造Agent；原拓扑冻结、交接及实际执行组合根不变，不将unknown重放为新请求。
-# 函数用途: 按原拓扑和交接协议重启Gateway，管理进程不急连MCP。
 def cmd_gateway_restart(args) -> int:
     args._defer_mcp_connect = True
     from .common import frozen_gateway_arguments
 
     args = frozen_gateway_arguments(args)
-    from .gateway_coordinated_run import _cold_gateway_paths
-
-    paths = _cold_gateway_paths(args)
-    pid = get_running_pid(paths.pid)
-    if pid and is_pid_alive(pid):
-        observed = read_json_file(paths.state).get("worker_count", 0)
-        if type(observed) is not int or observed != args._gateway_worker_count:
-            print(json.dumps({"ok": False, "error_code": "GATEWAY_TOPOLOGY_CHANGE_REQUIRED",
-                              "configured_worker_count": args._gateway_worker_count,
-                              "running_worker_count": observed}, ensure_ascii=False), file=sys.stderr)
-            return 2
     if not getattr(args, "force", False):
         agent = make_lightweight_cli_agent_context(args, factory=make_agent)
         safe_code = safe_restart_from_cli(agent, gateway_paths(agent))

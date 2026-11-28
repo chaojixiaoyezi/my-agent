@@ -1,5 +1,4 @@
 # LLM: 原池管理进程内实例；已登记本地账号先经C冷读闸门，不能继承main配置，空闲回收不删资料。
-# W仅运输原bootstrap并在构造/命中前后核分区及实际home，不复制池/配置/执行权；普通主线LRU、Future和凭据来源保持。
 # 原子owner租用在缓存命中/升级/发布的同一池锁内登记pin，显式对象pin仍保留原生命周期锁序。
 # 模块用途: 按用户隔离资源、合并首次构建，并向 Gateway 提供带在途保护的空闲回收入口。
 """按 owner 隔离的 agent 池(多用户飞书 per-用户隔离 + 审计 #2/#13)。
@@ -216,7 +215,6 @@ def build_owner_scoped_agent(
     workspace_roots: Any,
     *,
     channel_runtime_health_provider: RuntimeHealthProvider | None = None,
-    worker_bootstrap=None,
 ) -> Any:
     """按 owner 建一个作用域 SimpleAgent(独立 home/记忆/local_store)。延迟导入防循环。"""
     from .plugin_host.owner_context import require_unmanaged_pool_owner
@@ -224,7 +222,6 @@ def build_owner_scoped_agent(
     require_unmanaged_pool_owner(base_config, owner)
     from .core import SimpleAgent
 
-    worker_options = {} if worker_bootstrap is None else {"worker_bootstrap": worker_bootstrap}
     with _OWNER_CONSTRUCTION_SLOTS:
         agent = SimpleAgent(
             _config_with_owner(base_config, owner),
@@ -232,12 +229,7 @@ def build_owner_scoped_agent(
             workspace_roots=workspace_roots,
             channel_runtime_health_provider=channel_runtime_health_provider,
             defer_mcp_connect=True,
-            **worker_options,
         )
-    if worker_bootstrap is not None:
-        from .gateway_parts.multiprocess_agent_contract import require_agent_home
-
-        require_agent_home(worker_bootstrap, owner, agent.home_paths)
     _maybe_seed_feishu_call_name(base_config, owner, agent)  # 飞书首聊自动称呼,best-effort 永不抛
     # J17：作用域 agent 的模型调用账本在构造时已登记进进程准入表，Gateway 停机时一并关门结清（弱引用，逐出回收后自动消失）。
     return agent
@@ -286,22 +278,17 @@ def _missing_owner_home(agent: Any) -> Path | None:
     return None
 
 
-# LLM: Recovery is limited to a validated cached owner; W shared resources and frozen paths remain read-only prerequisites.
-# 函数用途: 沿唯一owner初始化入口修复已缓存实例的目录，不赋予冷worker创建新用户或共享资源的能力。
+# 只修复已核实 owner 的缓存实例。
+# 函数用途: 沿唯一owner初始化入口修复已缓存实例的目录，冷读不会创建新用户或共享资源。
 def _restore_cached_owner_home(pool, owner: Any, agent: Any) -> None:
     from .user_space.owner_resolver import ensure_owner_home
 
-    pool._require_worker_owner(owner, agent)
-    if pool._worker_bootstrap is not None:
-        from .user_space.worker_home import _require_owner_path, require_worker_shared_home
-
-        require_worker_shared_home(pool._worker_bootstrap, agent.home_paths)
-        _require_owner_path(pool._worker_bootstrap, owner)
+    pool._require_pool_owner(owner)
     ensure_owner_home(agent.home_paths.root, owner)
     agent.conversation_store.storage.ensure_dirs()
 
 
-# LLM: 同owner合流及缓存寿命不变；已登记本地账号冷读闸门，W另核原bootstrap与实际home。
+# LLM: 同owner合流及缓存寿命不变；已登记本地账号冷读闸门。
 # 类用途: 复用用户智能体，减少并发首次访问重复初始化和历史用户常驻。
 class OwnerScopedAgentPool:
     """按 OwnerIdentity get-or-create 作用域 agent;有界 LRU、线程安全、锁外构建。
@@ -322,12 +309,10 @@ class OwnerScopedAgentPool:
         workspace_roots: Any = None,
         max_agents: int | None = None,
         channel_runtime_health_provider: RuntimeHealthProvider | None = None,
-        worker_bootstrap=None,
     ) -> None:
         self._base_config = base_config
         self._root = root
         self._workspace_roots = workspace_roots
-        self._worker_bootstrap = worker_bootstrap
         # 显式入参 > config owner_agent_pool_max_agents > 兜底常量(千并发调参入口)。
         if max_agents is None:
             max_agents = getattr(base_config, "owner_agent_pool_max_agents", _DEFAULT_MAX_AGENT_COUNT)
@@ -346,8 +331,6 @@ class OwnerScopedAgentPool:
             build_owner_scoped_agent,
             channel_runtime_health_provider=channel_runtime_health_provider,
         )
-        if worker_bootstrap is not None:
-            self._builder = partial(self._builder, worker_bootstrap=worker_bootstrap)
         self._hard_agents: OrderedDict[tuple, Any] = OrderedDict()
         self._soft_agents: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
@@ -358,7 +341,7 @@ class OwnerScopedAgentPool:
         self._mcp_closing: dict[int, threading.Event] = {}
         self._building: dict[tuple, Future] = {}
 
-    # LLM: Unleased lookup shares the canonical get path; execution callers use acquire_pinned, retaining W/home and live-budget checks.
+    # LLM: Unleased lookup shares the canonical get path; execution callers use acquire_pinned, retaining owner and live-budget checks.
     # 函数用途: 只取得有界owner实例；业务租用另走原子入口，不能将本方法与稍后pin拼成原子操作。
     def get(self, owner: Any, *, hard: bool = True, touch: bool = True, force_reload: bool = False) -> Any | None:
         return self._get(owner, hard=hard, touch=touch, force_reload=force_reload, pin=False)
@@ -366,17 +349,10 @@ class OwnerScopedAgentPool:
     # LLM: Normal hits pin at the original mutex boundary; recovery releases its temporary lease before reload and cleans up all errors.
     # 函数用途: 原子租用后检查目录；有容量则合流重建，在途满池按续作要求原地修复且不泄漏租用。
     def _get(self, owner: Any, *, hard: bool, touch: bool, force_reload: bool, pin: bool) -> Any | None:
-        self._require_worker_owner(owner)
+        self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         if force_reload:
             with self._mcp_lifecycle_lock:
-                # 显式刷新也不能先丢掉唯一的已验证W实例，再让只读构造面对缺失目录。
-                if self._worker_bootstrap is not None:
-                    current = self.peek(owner)
-                    missing_path = _missing_owner_home(current)
-                    if missing_path is not None:
-                        logger.warning("OWNER_HOME_RECREATED owner=%s path=%s", key, missing_path)
-                        _restore_cached_owner_home(self, owner, current)
                 ready = _pool_reload_owner_locked(self, key, hard=hard)
             self._close_retired_agents(ready)
         hit = self._get_cached(key, hard=hard, pin=pin)
@@ -394,9 +370,6 @@ class OwnerScopedAgentPool:
                         if missing_path is not None:
                             force_reload = True
                             logger.warning("OWNER_HOME_RECREATED owner=%s path=%s", key, missing_path)
-                            # W构造只读消费C资源；先修复已验证的旧owner，随后仍走原合流构造。
-                            if self._worker_bootstrap is not None:
-                                _restore_cached_owner_home(self, owner, current)
                             ready = _pool_reload_owner_locked(self, key, hard=hard)
                         hit = self._get_cached(key, hard=hard, pin=pin)
                         if hit is not None and _missing_owner_home(hit) is not None:
@@ -411,39 +384,17 @@ class OwnerScopedAgentPool:
             with self._lock:
                 if hit is not None and touch:
                     self._last_used[key] = time.monotonic()
-            self._require_worker_owner(owner, hit)
+            self._require_pool_owner(owner)
         except BaseException:
             if pin and hit is not None:
                 self._unpin(hit, touch=False)
             raise
         return hit
 
-    # LLM: 命中前后冷核本地账号；已登记账号拒绝通用构造，W继续核原分区、home及constructor roots。
-    # 函数用途: 阻止跨分区/管理员或已漂移对象进入worker池消费路径。
-    def _require_worker_owner(self, owner, agent=None):
+    def _require_pool_owner(self, owner):
         from .plugin_host.owner_context import require_unmanaged_pool_owner
 
         require_unmanaged_pool_owner(self._base_config, owner)
-        if self._worker_bootstrap is None:
-            return
-        from .gateway_parts.multiprocess_agent_contract import (
-            AgentConstruction,
-            require_agent_constructor,
-            require_agent_home,
-        )
-        from .gateway_parts.multiprocess_worker_agent import (
-            require_worker_config,
-            require_worker_workspace,
-        )
-
-        frozen = self._worker_bootstrap
-        home = require_worker_config(frozen, self._base_config)
-        require_worker_workspace(frozen, self._root, self._workspace_roots)
-        require_agent_constructor(frozen, owner, AgentConstruction(home, owner))
-        if agent is not None:
-            require_agent_home(frozen, owner, agent.home_paths)
-            require_worker_workspace(frozen, agent.root, agent.workspace_roots)
-
 
     # LLM: Builder/Future waits remain lock-external; waiters iteratively reacquire a current pinned cache entry, never recurse across evicted generations.
     # 函数用途: 合流并有界构造实例；旧代在醒来前已淘汰时循环重查，避免竞争累积调用栈。
@@ -620,20 +571,20 @@ class OwnerScopedAgentPool:
     # to use get(); otherwise idle clients can keep cold owners resident forever.
     # 函数用途: 只查看池里已经存在的用户 Agent；空闲状态刷新不会因此加载整套工具和记忆。
     # LLM: 被动查询仍不物化或touch；W必须先核原冻结分区，再核命中对象实际home，缺失仍返回None。
-    # 函数用途: 只查看原池缓存，拒绝旧W代次或归属漂移的实例。
+    # 函数用途: 只查看原池缓存，验证 owner 的本地账户边界。
     def peek(self, owner: Any) -> Any | None:
-        self._require_worker_owner(owner)
+        self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         with self._lock:
             agent = self._hard_agents.get(key) or self._soft_agents.get(key)
-        self._require_worker_owner(owner, agent)
+        self._require_pool_owner(owner)
         return agent
 
     # LLM: RC3：后台拍热分支专用，复用 _get_cached 的硬命中、软升硬与 LRU；缓存缺失或家/会话目录丢失即返回 None，
-    #   不修目录、不构造、不等同 owner 在途构造，自愈与重建留给预热池里的原 get；W 身份前后核验同 _get。
+    #   不修目录、不构造、不等同 owner 在途构造，自愈与重建留给预热池里的原 get。
     # 函数用途: 只取已可用的缓存实例，冷、在建或目录缺失时返回 None。
     def get_cached_only(self, owner: Any, *, hard: bool = True, touch: bool = True) -> Any | None:
-        self._require_worker_owner(owner)
+        self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         hit = self._get_cached(key, hard=hard)
         if hit is None or _missing_owner_home(hit) is not None:
@@ -641,7 +592,7 @@ class OwnerScopedAgentPool:
         if touch:
             with self._lock:
                 self._last_used[key] = time.monotonic()
-        self._require_worker_owner(owner, hit)
+        self._require_pool_owner(owner)
         return hit
 
     # LLM: Include reservations and retired leases; a pinned soft entry cannot be an eviction candidate.

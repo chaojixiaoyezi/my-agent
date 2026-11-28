@@ -1,7 +1,7 @@
-# LLM: Count0冷启动只拒绝已见MP或未知原事实，不消费closure、不补身份、不构造scope；同锁内两次原源读取不能替代迁移证明。
-# 模块用途: 防止把公开YAML数量改为0绕过原多进程接班边界。
+"""启动前只读核对本机历史状态，保留未结责任与不可识别的原始文件。"""
 from __future__ import annotations
 
+import hashlib
 import re
 
 from ..common.nofollow_fs import (
@@ -11,8 +11,6 @@ from ..common.nofollow_fs import (
 )
 from ..common.strict_json import load_strict_json
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
-from .multiprocess_generation_metadata import generation_metadata_parts
-from .multiprocess_records import _identifier, deserialize_record
 from .standalone_lifecycle import StandaloneLifecycleUnavailable
 
 
@@ -23,13 +21,21 @@ class StandaloneSourceUnproven(StandaloneLifecycleUnavailable):
 
 
 # LLM: 即便MP记录声称closed也只拒绝逆迁移，不把该JSON提升为Count0准入凭据。
-# 类用途: 表示现有home有规范MP事实，需要明确的受支持迁移流程。
+# 类用途: 表示现有home有规范MP事实，应保留原始记录并由操作者核实。
 class ReverseMigrationUnsupported(StandaloneSourceUnproven):
     error_code = "GATEWAY_REVERSE_MIGRATION_UNSUPPORTED"
 
 
+def require_standalone_request(payload: dict) -> None:
+    """旧队列的顶层 route 绑定原执行者，不能交给新的单进程重复执行。"""
+    if payload.get("route") is not None:
+        raise ReverseMigrationUnsupported(
+            "请求仍绑定旧版 Gateway 分区。已保留原请求；请先核实原执行结果与取消回执，再决定是否重新提交。"
+        )
+
+
 # LLM: 仅在原生命周期锁内、Agent/凭据/恢复前调用；坏格式/危险路径不转换为空来源。
-# 函数用途: 保留新home和原Count0状态，拒绝MP、混代和不可确认的旧来源。
+# 函数用途: 容许空根和单进程状态，拒绝旧角色和不可确认的来源。
 def require_standalone_sources(paths, lifecycle) -> None:
     lifecycle.require_held()
     try:
@@ -44,7 +50,7 @@ def require_standalone_sources(paths, lifecycle) -> None:
             f"原启动来源超过读取上限（retirement_source_oversized：{exc.observed_bytes} 字节，"
             f"上限 {exc.max_bytes} 字节）。") from exc
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise StandaloneSourceUnproven("原启动来源不可确认。") from exc
+        raise StandaloneSourceUnproven("原启动来源不可确认；请检查 Gateway 状态、历史记录及目录读权限。") from exc
     lifecycle.require_held()
 
 
@@ -57,82 +63,79 @@ def _names(root, parts):
         return []
 
 
-# LLM: 既有Count0没有MP代次字段；原C marker无独立schema，仍核同一identifier/PID/count字段后只拒绝。
-# 函数用途: 校验原state类型与拓扑字段，保留没有MP身份的真实旧单进程投影。
+def has_retired_gateway_role(state):
+    """只识别原磁盘的角色字段，避免把旧角色当作可接手的服务。"""
+    count = state.get("worker_count", 0)
+    return "c_run_id" in state or type(count) is not int or count != 0
+
+
 def _state(raw):
     if raw is None:
         return
     value = load_strict_json(raw)
     if type(value) is not dict:
         raise ValueError("state_not_object")
-    if "c_run_id" in value:
-        _identifier(value["c_run_id"], "c_run_id")
-        if type(value.get("pid")) is not int or value["pid"] <= 0:
-            raise ValueError("state_pid_invalid")
-        if type(value.get("worker_count")) is not int or value["worker_count"] <= 0:
-            raise ValueError("state_count_invalid")
-        raise ReverseMigrationUnsupported("现有多进程代次不能降为单进程。")
-    count = value.get("worker_count", 0)
-    if type(count) is not int or count != 0:
+    if has_retired_gateway_role(value):
+        if (isinstance(value.get("c_run_id"), str) and value["c_run_id"]
+                and type(value.get("worker_count")) is int and value["worker_count"] > 0):
+            raise ReverseMigrationUnsupported("已有旧版多进程 Gateway 状态；请核实旧服务已经退出并保留原始目录。")
         raise ValueError("state_topology_unconfirmed")
     if (type(value.get("pid")) is not int or value["pid"] <= 0
             or value.get("status") not in {"starting", "running", "stopped", "failed", "interrupted", "http_server_error", "killed"}):
         raise ValueError("standalone_state_unconfirmed")
 
 
-# LLM: 规范记录完整走唯一MP codec及路径绑定，合法记录也只产生拒绝；锁文件仅读原nofollow形状，不推断producer结束。
-# 函数用途: 检查worker目录真实叶，允许准确空设施，未知名称或记录拒绝。
-def _worker_sources(root):
+def _old_record(root, parts, max_bytes):
+    row = load_strict_json(read_bytes_beneath(root, parts, max_bytes=max_bytes))
+    if type(row) is not dict:
+        raise ValueError("retired_record_not_object")
+    return row
+
+
+def _check_old_worker_records(root):
+    """旧记录只能使启动遭拒，绝不作为恢复、删除或占有进程的依据。"""
     names = _names(root, ("workers",))
-    observed = []
     for name in names:
         parts = ("workers", name)
-        if name in {"executors", "generations", "takeover_evidence"}:
-            _require_empty_worker_directory(root, parts, name)
-            observed.append((name, ()))
-            continue
-        raw = read_bytes_beneath(root, parts, max_bytes=1024 * 1024)
-        if name == "registry.json.lock":
-            observed.append((name, raw))
-            continue
-        row = deserialize_record(raw)
-        if name == "registry.json" and row["schema_version"] == "multiprocess_worker_registry.v1":
-            raise ReverseMigrationUnsupported("现有worker登记不能降为单进程。")
-        match = re.fullmatch(r"w(0|[1-9][0-9]*)\.json", name)
-        if (match and row["schema_version"] == "multiprocess_worker_heartbeat.v1"
-                and row["worker"] == int(match[1])):
-            raise ReverseMigrationUnsupported("现有worker角色不能降为单进程。")
-        raise ValueError("worker_source_unknown")
-    return names, observed
+        if name in {"executors", "takeover_evidence", "generations"}:
+            children = _names(root, parts)
+            if not children:
+                continue
+            if name == "generations":
+                child = children[0]
+                row = _old_record(root, (*parts, child), 4 * 1024 * 1024)
+                key = row.get("c_run_id")
+                if (row.get("schema_version") in {"multiprocess_c_generation.v1", "multiprocess_c_generation.v2"}
+                        and isinstance(key, str) and child == hashlib.sha256(key.encode()).hexdigest() + ".json"):
+                    raise ReverseMigrationUnsupported("已有旧版 Gateway 代次记录；请核实旧服务已经退出并保留原始目录。")
+            raise StandaloneSourceUnproven("旧版 Gateway 仍有待核实的执行记录。")
+        worker = re.fullmatch(r"w(0|[1-9][0-9]*)\.json", name)
+        if name == "registry.json" or worker:
+            row = _old_record(root, parts, 1024 * 1024)
+            if ((name == "registry.json" and row.get("schema_version") == "multiprocess_worker_registry.v1")
+                    or (worker and row.get("schema_version") == "multiprocess_worker_heartbeat.v1"
+                        and row.get("worker") == int(worker[1]))):
+                raise ReverseMigrationUnsupported("存在旧版 Gateway 角色登记；请核实旧服务已经退出并保留原始目录。")
+        raise StandaloneSourceUnproven("旧版 workers 目录含无法确认的设施；请保留原始目录核查。")
+    return names
 
 
-# LLM: 只拆分原目录分支，不放宽来源门；完整codec、文件名绑定与原异常保持，修改须复测空目录/旧代/未知叶。
-# 函数用途: 核验可为空的worker设施目录，遇到历史或未知责任时按原协议拒绝，不写文件。
-def _require_empty_worker_directory(root, parts, name):
-    children = _names(root, parts)
-    if not children:
-        return
-    if name != "generations":
-        raise StandaloneSourceUnproven("存在未核实的多进程责任来源。")
-    for child in children:
-        row = deserialize_record(read_bytes_beneath(root, (*parts, child), max_bytes=4 * 1024 * 1024))
-        if (row["schema_version"] not in {"multiprocess_c_generation.v1", "multiprocess_c_generation.v2"}
-                or generation_metadata_parts(row["c_run_id"])[-1] != child):
-            raise ValueError("generation_binding_invalid")
-    raise ReverseMigrationUnsupported("现有多进程历史不能降为单进程。")
-
-
-# LLM: 这里只读准确state/worker/P3源，非整home审计；不删marker或读取业务prompt，返回原字节用于首末比较。
-# 函数用途: 捕获单进程启动前的有限原来源快照。
 def _source_snapshot(root):
     raw = read_bytes_beneath(root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
     _state(raw)
-    workers = _worker_sources(root)
-    admission = _names(root, ("admission", "reservations"))
-    for name in admission:
-        row = deserialize_record(read_bytes_beneath(root, ("admission", "reservations", name), max_bytes=16384))
-        if (row["schema_version"] not in {"multiprocess_admission_reservation.v1", "multiprocess_admission_reservation.v2"}
-                or row["request_id"] + ".json" != name):
-            raise ValueError("admission_binding_invalid")
-        raise ReverseMigrationUnsupported("现有多进程准入责任不能降为单进程。")
-    return raw, workers, admission
+    journal = read_bytes_beneath(root, ("single_process_migration.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
+    if journal is not None:
+        record = load_strict_json(journal)
+        if (type(record) is not dict or record.get("schema") != "gateway_single_process_migration.v1"
+                or record.get("state") != "complete"):
+            raise StandaloneSourceUnproven("旧迁移未完成或日志损坏；请保留现场并核实旧服务及请求。")
+    workers = _check_old_worker_records(root)
+    if _names(root, ("responsibility_index",)):
+        raise StandaloneSourceUnproven("旧版 Gateway 责任索引仍有记录；请保留现场并核实未结任务。")
+    for name in _names(root, ("admission", "reservations")):
+        row = _old_record(root, ("admission", "reservations", name), 16384)
+        if (row.get("schema_version") in {"multiprocess_admission_reservation.v1", "multiprocess_admission_reservation.v2"}
+                and isinstance(row.get("request_id"), str) and row["request_id"] + ".json" == name):
+            raise ReverseMigrationUnsupported("旧版 Gateway 仍有准入记录；请保留现场并核实未结请求。")
+        raise StandaloneSourceUnproven("旧版 Gateway 准入目录含无法确认的记录。")
+    return raw, journal, workers

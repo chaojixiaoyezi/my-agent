@@ -15,7 +15,6 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from ..common.global_write_guard import require_global_writer
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.recovery_pending_index import (
@@ -200,7 +199,6 @@ class EgressAuditStore:
 
     def append_policy_update(self, *, owner_id: str, actor_owner_id: str, old_sha256: str, new_sha256: str,
                              network_enabled: bool, policy_mode: str, operation_id: str | None = None) -> None:
-        require_global_writer("egress_policy_update_audit")
         _safe_owner_id(actor_owner_id)
         digests = (new_sha256,) if old_sha256 == "absent" else (old_sha256, new_sha256)
         if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in digests):
@@ -304,7 +302,6 @@ class EgressAuditStore:
 
     def maintenance_step(self, *, owner_id: str, legal_hold: bool = False) -> dict:
         """security_audit 只封存或保留。此维护拍仅回收空闲 SQLite 页，不删除任何行。"""
-        require_global_writer("egress_audit_maintenance")
         _safe_owner_id(owner_id)
         if legal_hold:
             return {"state": "preserved", "reason": "legal_hold"}

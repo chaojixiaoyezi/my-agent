@@ -15,8 +15,6 @@ from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
 from ..runtime_errors import DataCorruptionError
 from .io import read_json_snapshot, validated_gateway_request_fingerprint
-from .multiprocess_executor_ledger import _durable_namespace
-from .multiprocess_generation_metadata import _publish_generation_path, _write_complete_generation
 
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
 _ATTEMPTS_LOCK = Lock()
@@ -86,14 +84,14 @@ def _publish_once(paths, path, record):
             temporary.unlink(missing_ok=True)
         return
     parts = path.relative_to(paths.root).parts
-    _durable_namespace(paths.root, parts[:-1])
+    _sync_intent_namespace(paths.root, parts[:-1])
     directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
     temporary = f".{path.name}.tmp-{secrets.token_hex(16)}"
     try:
         content = json.dumps(record, ensure_ascii=False, sort_keys=True).encode()
         descriptor = _openat_file(directory, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            _write_complete_generation(descriptor, content)
+            _write_complete_intent(descriptor, content)
         finally:
             os.close(descriptor)
         try:
@@ -111,6 +109,25 @@ def _publish_once(paths, path, record):
             os.close(directory)
 
 
+def _sync_intent_namespace(root, parts):
+    for depth in range(len(parts), -1, -1):
+        descriptor = open_directory_beneath(root, parts[:depth], create=depth == len(parts))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _write_complete_intent(descriptor, content):
+    remaining = memoryview(content)
+    while remaining:
+        count = os.write(descriptor, remaining)
+        if count <= 0:
+            raise OSError("terminal closeout intent short write")
+        remaining = remaining[count:]
+    os.fsync(descriptor)
+
+
 @lru_cache(maxsize=1)
 def _linux_rename_noreplace():
     import ctypes
@@ -124,13 +141,22 @@ def _linux_rename_noreplace():
 
 
 def _publish_exclusive(directory, temporary, destination):
-    if not sys.platform.startswith("linux"):
-        _publish_generation_path(directory, temporary, destination)
-        return
     import ctypes
 
-    # Linux RENAME_NOREPLACE，避免 link 发布期间产生 strict snapshot 会拒绝的双链接窗口。
-    if _linux_rename_noreplace()(directory, os.fsencode(temporary), directory, os.fsencode(destination), 1) != 0:
+    if sys.platform == "darwin":
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        flags = 4  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename = _linux_rename_noreplace()
+        flags = 1  # RENAME_NOREPLACE
+    else:
+        os.link(temporary, destination, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        return
+
+    # 原子拒绝覆盖，不让严格快照读取器观察到临时双链接。
+    if rename(directory, os.fsencode(temporary), directory, os.fsencode(destination), flags) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), destination)
 

@@ -55,13 +55,9 @@ def client_inflight_projection(
         return result
     try:
         paths = server.paths
-        control, runtime = getattr(server, "control_plane", None), getattr(server, "drain_runtime", None)
-        _check_source(server, control, runtime, paths)
-        agent = getattr(server, "agent", None)
-        source = control if control is not None else agent
-        config = source.config
-        home_root = (control.home_root if control is not None
-                     else getattr(getattr(agent, "home_paths", None), "root", None))
+        agent = server.agent
+        config = agent.config
+        home_root = getattr(getattr(agent, "home_paths", None), "root", None)
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(scope), home_root)
         # 原控制选择器扫描单层请求文件；先限制该目录的资源，不遍历历史或归档。
         processing_records, inbox_records, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
@@ -115,7 +111,8 @@ def client_inflight_projection(
                         stream_cursor=cursor,
                         progress_path=f"/progress/{quote(request_id, safe='')}?since={cursor}",
                     )
-        _check_source(server, control, runtime, paths)
+        if server.paths is not paths or server.agent is not agent:
+            raise ValueError("http_original_source_changed")
     except Exception:  # noqa: BLE001 附加信息失败不泄露路径、异常或破坏原历史。
         return _idle_projection()
     return result
@@ -124,20 +121,6 @@ def client_inflight_projection(
 def _idle_projection() -> dict[str, object]:
     return {"active_request_id": "", "in_flight_status": "idle", "turn_phase": "",
             "stream_cursor": 0, "progress_path": "", "queued_request_ids": []}
-
-
-def _check_source(server, control, runtime, paths) -> None:
-    """C 原来源在投影首末均须有效；部分/复制/关闭的 runtime 不回退单进程。"""
-    if (server.paths is not paths or getattr(server, "control_plane", None) is not control
-            or getattr(server, "drain_runtime", None) is not runtime):
-        raise ValueError("http_original_control_required")
-    if control is not None or runtime is not None:
-        from .control_plane import GatewayControlPlane
-        from .multiprocess_http_transport import require_http_transport
-
-        if type(control) is not GatewayControlPlane:
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
 
 
 def _live_window_requests(records, scope):
@@ -292,13 +275,9 @@ def client_inflight_index(
     """一次有界读取 processing/inbox，按每个绑定的原 scope 规则给出 running/queued；从不抛出。"""
     try:
         paths = server.paths
-        control, runtime = getattr(server, "control_plane", None), getattr(server, "drain_runtime", None)
-        _check_source(server, control, runtime, paths)
-        agent = getattr(server, "agent", None)
-        source = control if control is not None else agent
-        config = source.config
-        home_root = (control.home_root if control is not None
-                     else getattr(getattr(agent, "home_paths", None), "root", None))
+        agent = server.agent
+        config = agent.config
+        home_root = getattr(getattr(agent, "home_paths", None), "root", None)
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(owner_scope), home_root)
         processing, inbox, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
         processing = [row for row in processing
@@ -338,7 +317,8 @@ def client_inflight_index(
                                "active_run_id": str(authority.get("run_id") or "") if isinstance(authority, dict) else ""}
             elif pending:
                 result[key] = {"status": "queued", "active_request_id": _request_id(pending[0]), "active_run_id": ""}
-        _check_source(server, control, runtime, paths)
+        if server.paths is not paths or server.agent is not agent:
+            raise ValueError("http_original_source_changed")
         return result, coverage
     except Exception:  # noqa: BLE001 附加信息失败不泄露路径、异常或破坏原历史。
         return {}, "unavailable"

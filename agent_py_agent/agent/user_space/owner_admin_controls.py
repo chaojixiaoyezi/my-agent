@@ -123,8 +123,6 @@ def _validate_change(admin_home: object, target_home: object, changes: object) -
 # LLM: 必须在任何验证、读取、目录或锁副作用前拒绝受限进程；门通过后原权限和事务正文不变，同步检查全局写边界回归。
 # 函数用途: 先阻止Worker/受限宿主直接修改本入口的治理事实，默认单进程继续原校验与写入。
 def set_owner_admin_controls(admin_home: object, target_home: object, changes: object, *, actor: str) -> dict:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('owner_admin_controls')
 
     changes = _validate_change(admin_home, target_home, changes)
     path = _policy_path(target_home)

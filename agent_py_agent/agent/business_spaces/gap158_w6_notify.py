@@ -25,7 +25,6 @@ from urllib.request import (
     build_opener,
 )
 
-from ..common.request_execution_ports import RequestExecutionOutcomeUncertainError
 from ..contracts.gates.network_safety import (
     GatewayEndpointConfig,
     NetworkSafetySettings,
@@ -33,10 +32,6 @@ from ..contracts.gates.network_safety import (
 )
 from ..conversation.background_process_owner import canonical_observation_owner_id
 from ..conversation.business_access import BusinessError
-from ..gateway_parts.multiprocess_background_execution import (
-    background_short_operation,
-    require_background_model_admission,
-)
 from ..plugin_host.errors import HostAPIError
 from ..runtime_db.operations import RuntimeConflictError
 from ..runtime_db.repository import RuntimeRepository
@@ -344,13 +339,10 @@ def _attempt(repo, row, channels, config, clock, egress=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('delivery deadline')
-        require_background_model_admission()
         status = _send_webhook(url, body=body, headers=headers, timeout=remaining, pin_ip=resolved[0])
         evidence.update(ok=200 <= status < 300, http_status=status)
         if not evidence['ok']:
             evidence['error_code'] = 'NETWORK_REQUEST_FAILED'
-    except RequestExecutionOutcomeUncertainError:
-        raise
     except (BusinessError, HostAPIError) as error:
         evidence['error_code'] = error.code
         if isinstance(error, BusinessError) and error.details.get('egress_code'):
@@ -361,9 +353,9 @@ def _attempt(repo, row, channels, config, clock, egress=None):
         # 外部传输可抛任意库异常；只记结构化类别，不保存 URL、密钥或远端回显。
         evidence['error_code'] = 'NETWORK_REQUEST_FAILED'
     evidence['latency_ms'] = max(0, int((time.monotonic() - started) * 1000))
-    return background_short_operation('notify_settlement', lambda: repo.settle_outbox_for_claim(
+    return repo.settle_outbox_for_claim(
         claim=row, status='ACKED' if evidence['ok'] else 'FAILED', provider_evidence=evidence,
-        next_retry_at=0 if evidence['ok'] else clock() + max(1.0, _timeout(config))))
+        next_retry_at=0 if evidence['ok'] else clock() + max(1.0, _timeout(config)))
 
 
 def _submit(function, args=()):
@@ -395,9 +387,9 @@ def _read_channels(home, owner_id):
 
 def _recover_expired(repo, owner_id, config, clock):
     """每次消费只回收一片过期领取；副作用不明仍保持至少一次语义。"""
-    return background_short_operation('notify_recovery', lambda: repo.recover_outbox_for_scope(
+    return repo.recover_outbox_for_scope(
         scope='notify', owner_id=owner_id, now=clock(), lease_seconds=max(1.0, 2 * _timeout(config)),
-        limit=min(100, _limit('NOTIFY_DRAIN_BATCH'))))
+        limit=min(100, _limit('NOTIFY_DRAIN_BATCH')))
 
 
 def notification_deadline(home, config=None):
@@ -435,7 +427,7 @@ def resume_notifications(agent, *, now=None):
     deadline = notification_deadline(home, config)
     if deadline is None or deadline > (clock() if now is None else now):
         return None
-    repo = background_short_operation('notify_prepare', lambda: _runtime(home))
+    repo = _runtime(home)
     return _kick(repo, home, owner_id, config, clock, True, _agent_egress(agent))
 
 
@@ -465,7 +457,7 @@ def _drain(repo, home, owner_id, config, clock, automatic_only=False, egress=Non
     for _ in range(min(100, _limit('NOTIFY_DRAIN_BATCH'))):
         if not getattr(config, 'notify_delivery_enabled', False):
             break
-        rows = background_short_operation('notify_claim', claim)
+        rows = claim()
         if not rows:
             break
         results.append(_attempt(repo, rows[0], channels, config, clock, egress))

@@ -30,12 +30,7 @@ from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common import hot_json
 from ..common.cancellation import ToolCancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-    raise_if_transport_uncertain,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable, tool_write_claim_scope
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.daemon_executor import DeferredCall
 from ..concurrency.lease_scheduler import LEASE_TICKS, RenewalRetryBudget, try_submit_renewal
 from ..concurrency.restart_gate import tool_execution_admission
@@ -311,8 +306,7 @@ def _claim_operation(
             _attach_operation_facts(result, request, status="not_started", action="cancelled")
             return apply_tool_execution_facts(result, failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False)
         except RuntimeConflictError as exc:
-            raise_if_transport_uncertain(exc)
-            if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+            if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
                 raise
             # S-D1: 锁冲突是瞬态并发语义——有界短重试（0.5s/1s/2s），
             # 重试耗尽才映射为 BUSY_CONFLICT（高频派工不再整批失败）。
@@ -321,8 +315,7 @@ def _claim_operation(
                 break
             time.sleep(_BUSY_RETRY_DELAYS[attempt])
         except Exception as exc:  # noqa: BLE001 - authoritative store failures fail closed
-            raise_if_transport_uncertain(exc)
-            if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+            if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
                 raise
             authority_missing = isinstance(exc, AuthorityContextMissing)
             result = _operation_error(
@@ -469,8 +462,7 @@ def _reconcile_unknown_operation(
                 claim = replace(claim, record=dispatch.record)
                 attempt = fast_replace(attempt, claim=claim)
     except Exception as exc:  # noqa: BLE001 - reconciliation is read-only and must fail closed
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         _release_unknown_reconciliation(request, attempt)
         return _unknown_claim_result(
@@ -590,8 +582,7 @@ def _settle_reconciled_operation(
             )
         )
     except Exception as exc:  # noqa: BLE001 - unknown remains authoritative on any store race
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         _release_unknown_reconciliation(request, attempt)
         return _unknown_claim_result(
@@ -635,8 +626,7 @@ def _claim_unknown_reconciliation(
     try:
         claimed = claim_reconciliation(claim_request)
     except Exception as exc:  # noqa: BLE001 - claim authority failure leaves UNKNOWN unchanged
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         return _unknown_claim_result(
             request,
@@ -671,8 +661,7 @@ def _release_unknown_reconciliation(
     try:
         release(_reconciliation_claim_request(attempt, request))
     except Exception as exc:  # noqa: BLE001 - UNKNOWN and lease expiry remain the safe fallback
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         logger.warning("tool operation reconciliation release failed", exc_info=True)
 
@@ -732,8 +721,7 @@ def _reopen_unknown_operation(
             )
         )
     except Exception as exc:  # noqa: BLE001 - a competing reconciliation must win atomically
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         return _unknown_claim_result(
             request,
@@ -874,7 +862,7 @@ def _execute_claimed_operation(
     request: ToolOperationExecutionRequest,
     claim: ToolOperationClaim,
 ) -> ToolHandlerOutcome:
-    with tool_write_claim_scope(request, claim), _operation_dispatch_scope(request, claim) as dispatch:
+    with _operation_dispatch_scope(request, claim) as dispatch:
         result = _invoke_with_lease_renewal(request, claim)
         result.settled_at = None  # 只有原操作提交回执能确认写入的结算时刻。
     try:
@@ -917,8 +905,7 @@ def _execute_claimed_operation(
                 )
             )
         except Exception as exc:  # noqa: BLE001 - effect already happened; never invite retry
-            raise_if_transport_uncertain(exc)
-            if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
+            if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
                 raise
             # LLM: 工具返回值只是提供方报告；权威账本没有保存终态时，成功与否都必须降级为 unknown，
             # 否则模型会把“提供方说成功”误当成可恢复、可收口的机器事实。
@@ -947,8 +934,7 @@ def _execute_claimed_operation(
             )
         return result
     except Exception as exc:
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
             raise
         diagnostic = type(exc).__name__
         fallback = ToolHandlerOutcome(
@@ -977,8 +963,7 @@ def _execute_claimed_operation(
                 )
             )
         except Exception as persist_error:  # noqa: BLE001 - 任一已执行事实都不能因结算故障变成可重试。
-            raise_if_transport_uncertain(persist_error)
-            if isinstance(persist_error, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable,
+            if isinstance(persist_error, (BoundedCallExitUnconfirmedError,
                                           ToolWriteContextUnavailable, ToolCancelled, InterruptedError)):
                 raise
             storage_error = persist_error
@@ -1025,8 +1010,7 @@ def _notify_operation_settled(
             )
         )
     except Exception as exc:  # noqa: BLE001 - terminal operation authority is already persisted
-        raise_if_transport_uncertain(exc)
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         logger.warning("tool operation settlement cleanup failed", exc_info=True)
 
@@ -1071,9 +1055,9 @@ def _completion_persistence_unknown_result(
 # LLM: 续租线程只运输同一活context/claim；actual异常槽只回传原对象，不是状态账；handler已有typed优先保原物理身份，否则原join后抛槽，普通故障不改结果。
 # 函数用途: 执行长handler并沿原周期续租；不因线程或来源未知清掉原操作责任。
 _RENEWAL_UNCERTAIN_ERRORS = (
-    RequestExecutionOutcomeUncertainError,
+
     BoundedCallExitUnconfirmedError,
-    RequestExecutionContextUnavailable,
+
     ToolWriteContextUnavailable,
 )
 

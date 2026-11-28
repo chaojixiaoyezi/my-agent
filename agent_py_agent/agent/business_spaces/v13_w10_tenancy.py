@@ -6,7 +6,6 @@ import json
 from datetime import datetime
 from uuid import uuid4
 
-from ..common.global_write_guard import require_global_writer
 from ..conversation.business_access import BusinessError
 from ..plugin_host.errors import HostAPIError
 from ..user_space.local_user_lifecycle import LocalUserLifecycle, LocalUserOperation
@@ -147,13 +146,11 @@ def provision(call):
     from .v13_w10_identity import now, root, write
     _require_admin(call)
     quota = _provision_quota(call.params)
-    require_global_writer('local_users')
 
     # LLM: 原生服务会在每个写入前调用本回调，撤权或受限执行器均不能继续发布。
     # 函数用途: 重查开通操作的实时管理员与全局写资格。
     def revalidate():
         _require_admin(call)
-        require_global_writer('local_users')
 
     # LLM: 候补前态在同一锁内验证和更新；原生幂等可恢复账号已发表但外层回执未提交的重试。
     # 函数用途: 执行一次原生开通并提交候补终态。
@@ -199,12 +196,10 @@ def waitlist_create(call):
     parts = email.split('@')
     if len(parts) != 2 or not all(parts) or any(char.isspace() for char in email):
         raise BusinessError('INVALID_SCHEMA', details={'path': 'params.email'})
-    require_global_writer('waitlist_entries')
 
     # LLM: 生成编号和初始状态在幂等事务内，回放不再创建第二条申请。
     # 函数用途: 提交待审批候补记录。
     def change(records):
-        require_global_writer('waitlist_entries')
         stamp = now(call)
         record = {'entry_id': 'wait_' + uuid4().hex, 'email': email,
             'organization': call.params.get('organization'), 'note': call.params.get('note'),
@@ -233,13 +228,11 @@ def waitlist_list(call):
 def waitlist_update(call):
     from .v13_w10_identity import cas, now, write
     _require_admin(call)
-    require_global_writer('waitlist_entries')
 
     # LLM: 不读取锁外旧快照覆盖记录，拒绝终态或非法转换，幂等重放由存储先处理。
     # 函数用途: 在当前修订上提交审批结果。
     def change(records):
         _require_admin(call)
-        require_global_writer('waitlist_entries')
         record = _entry(records, call.params['entry_id'])
         cas(call, record)
         if record['status'] not in {'pending', 'approved'}:

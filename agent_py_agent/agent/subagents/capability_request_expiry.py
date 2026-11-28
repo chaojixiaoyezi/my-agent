@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 
-from ..common.request_execution_ports import gateway_short_transaction
 from .coordination import subagent_creation_guard
 from .model_capabilities import capability_request_counts_as_open
 from .models import FailureType, TaskStatus, task_has_ended_status
@@ -51,7 +50,7 @@ def _stripped_selection_metadata(task, selection, *, expected_root_id: str | Non
     return selection
 
 
-# LLM: 原请求短门先于creation/canonical锁；旧caller省略request_ids仍即时筛选，不改变公开返回结构。
+# LLM: 在创建锁内筛选符合条件的申请，调用方也可传入已冻结的申请集合。
 # 函数用途: 收口指定父级下的等待行，可只消费事先冻结的申请编号。
 def close_stale_capability_requests(store, *, parent_task_id: str, reason: str,
                                     replaced_by_run_id: str = "", run_ids: tuple[str, ...] | None = None,
@@ -65,7 +64,7 @@ def close_stale_capability_requests(store, *, parent_task_id: str, reason: str,
     if root and (root != parent_task_id or replaced_by_run_id):
         raise ValueError("根级收口范围与原父任务不一致")
     guard = store.root_creation_guard(root) if root else store.creation_guard()
-    with gateway_short_transaction("release"), guard:
+    with guard:
         replacement = store.load(replaced_by_run_id) if replaced_by_run_id else None
         if run_ids is None:
             report = store.list_runs_for_root_report(parent_task_id)
@@ -190,7 +189,7 @@ def _close_waiting_run(store, run_id, parent_task_id, reason, replacement, chang
 # 函数用途: 在恢复窗口按精确孩子和申请集合补交同一个收口动作。
 def close_existing_capability_requests(workspace, parent_task_id, reason, request_ids, *, selection_metadata=None):
     _validate_closeout(parent_task_id, reason)
-    with gateway_short_transaction("release"), subagent_creation_guard(workspace):
+    with subagent_creation_guard(workspace):
         for run_id, selected in request_ids.items():
             expected_root, forwarded = _prepare_closeout_selection(
                 parent_task_id, None if selection_metadata is None else selection_metadata[run_id])

@@ -376,7 +376,7 @@ def handle_request_events(handler, server):
     handed_off = headers_sent = False
     try:
         if pool is not None:
-            if getattr(server, "agent", None) is not None or getattr(server, "control_plane", None) is not None:
+            if getattr(server, "agent", None) is not None:
                 from .business_api import native_business_context
                 _, services = native_business_context(handler, server)
                 home = services.host.home_paths

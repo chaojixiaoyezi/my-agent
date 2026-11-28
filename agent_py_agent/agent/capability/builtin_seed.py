@@ -72,9 +72,6 @@ def _index_record(skill_dir: Path, source: str) -> dict[str, object]:
 # 函数用途: 在已有共享父根内重建私有Skill镜像；新目录0700、copy2源权限及既有权限不变，受管链接与W写入仍拒绝。
 def _mirror_builtin(src: Path, shared_builtin_dir: Path) -> None:
     """全量镜像源码内置 skill 到 shared/builtin(清旧重建)。只动 shared/builtin。"""
-    from ..common.global_write_guard import require_global_writer
-
-    require_global_writer("shared_builtin_skills")
     ensure_private_dir(shared_builtin_dir, canonical_root=shared_builtin_dir.parent)
     if shared_builtin_dir.exists():
         shutil.rmtree(shared_builtin_dir, ignore_errors=True)
@@ -92,8 +89,7 @@ def _count_index_lines(skills_index_jsonl: Path) -> int:
     return sum(1 for line in jsonl_lines(skills_index_jsonl.read_text(encoding="utf-8")) if line.strip())
 
 
-# LLM: 本入口消费调用者已建立的共享父根并写镜像/索引/fingerprint；正式ensure_my_agent_home先按准确Home根初始化，受限actor仍在快路前拒绝。
-# 函数用途: 由原默认/C同步共享Skill派生索引；独立调用者负责可信根初始化，Count0原指纹幂等与字节保持。
+# 调用方先建立共享父目录，镜像与派生索引按同一指纹幂等更新。
 def sync_skill_index(
     shared_builtin_dir: Path,
     shared_skills_dir: Path,
@@ -106,9 +102,6 @@ def sync_skill_index(
     任一改动才重建,fingerprint 写 fingerprint_file(cache,不进 skill 目录)。半成品(中途
     被打断)不写 fingerprint,下次启动自动重建。
     """
-    from ..common.global_write_guard import require_global_writer
-
-    require_global_writer("shared_skill_index")
     src = _BUILTIN_SRC
     fingerprint = _fingerprint([src, shared_skills_dir])
     if fingerprint_file.is_file() and fingerprint_file.read_text(encoding="utf-8").strip() == fingerprint:

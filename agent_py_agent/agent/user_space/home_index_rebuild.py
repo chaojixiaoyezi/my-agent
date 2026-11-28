@@ -282,10 +282,6 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
     from .home_indexes import publish_workspace_refs, workspace_index_statuses
     from .storage_lanes import StorageLaneBudget
 
-    if apply:
-        from .home_index_compact import _require_coordinator_writer
-        _require_coordinator_writer()
-
     result = dict(owner_id=owner_id, items=0, bytes=0, repaired=0, protected=0,
                   unknown=0, errors=[], next_cursor="", partial=True, effect_outcome="not_started")
     parts = Path(owner_id).parts
@@ -455,9 +451,9 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
 
 def maintain_home_indexes_lane(request) -> dict:
     """协调器沿原提交门处理当前 owner；不枚举其它 owner 或启动 Agent。"""
-    if request.kind != 'global_indexes' or request.coordinator is not True:
+    if request.kind != 'global_indexes' or request.include_global_indexes is not True:
         return dict(cursor=request.cursor, complete=False, items=0, bytes=0,
-                    deferred_reason='coordinator_required')
+                    deferred_reason='global_indexes_not_enabled')
     if 'compact' in request.cursor:
         from .home_index_compact import compact_index_page
         phase = int(request.cursor.get('file', 0))

@@ -59,8 +59,6 @@ def resource_operation_allowed(home: object, provider: str, resource_type: str, 
 # LLM: 必须在任何验证、读取、目录或锁副作用前拒绝受限进程；门通过后原权限和事务正文不变，同步检查全局写边界回归。
 # 函数用途: 先阻止Worker/受限宿主直接修改本入口的治理事实，默认单进程继续原校验与写入。
 def set_resource_grant(admin_home: object, target_home: object, value: object, *, revoke: bool = False) -> list[dict]:
-    from ..common.global_write_guard import require_global_writer
-    require_global_writer('owner_resource_grants')
 
     if not is_permission_admin(admin_home):
         raise PermissionError('只有管理员能登记外部资源授权。')

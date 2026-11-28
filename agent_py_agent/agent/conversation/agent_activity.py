@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from ..agent_core.runtime.task_identity import task_path_progress_ledger_id
-from ..common.request_execution_ports import raise_if_transport_uncertain
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..contracts.error_taxonomy import error_contract
 from ..runtime_errors import fallback_error_code, is_structured_error_code
@@ -595,8 +594,7 @@ def _conversation_display_state(
     goals, goal_warnings = _conversation_goal_rows(store, thread_id)
     try:
         metrics = public_model_metrics(getattr(thread, 'model_metrics', None))
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
-        raise_if_transport_uncertain(error)
+    except (OSError, RuntimeError, TypeError, ValueError):
         metrics = {}
     return ConversationAgentActivity(
         compact_count=compact_count,
@@ -629,7 +627,7 @@ def conversation_agent_activity(
     display, compact_warnings, goal_warnings = _conversation_display_state(store, thread_id, thread_snapshot)
     active_links, link_warnings = _active_task_links(store, thread_id)
     workspace_task_id = str(getattr(thread, 'workspace_task_id', '') or '').strip()
-    active_task_ids = [
+    [
         str(getattr(link, "task_id", "") or "").strip() for link in active_links
     ]
     display_links = list(active_links)
@@ -1032,8 +1030,7 @@ def _conversation_display_thread(store: object, thread_id: str) -> tuple[object 
         return None, []
     try:
         thread, load_error = loader(thread_id)
-    except Exception as error:
-        raise_if_transport_uncertain(error)
+    except Exception:
         return None, ["conversation_thread_unavailable"]
     if load_error or (getattr(thread, 'thread_id', thread_id) != thread_id):
         return None, ["conversation_thread_load_error"]
@@ -1577,7 +1574,6 @@ class _ParentCapabilityRequestSnapshot(tuple):
 def parent_capability_request_snapshot(agent: object, parent_task_id: str, *,
                                        request_ids: dict[str, tuple[str, ...]] | None = None,
                                        selection_boundary=None, workspace=None) -> tuple[str, ...]:
-    from ..common.request_execution_ports import gateway_short_transaction
     from ..subagents.capability_request_expiry import select_orphaned_capability_runs
     from ..subagents.model_capabilities import capability_request_counts_as_open
 
@@ -1592,7 +1588,7 @@ def parent_capability_request_snapshot(agent: object, parent_task_id: str, *,
     if not callable(getattr(manager, "creation_guard", None)) or not callable(getattr(manager, "list_runs_for_root_report", None)):
         return ()
     owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", None)
-    with gateway_short_transaction("release"), manager.creation_guard():
+    with manager.creation_guard():
         report = manager.list_runs_for_root_report(parent_task_id)
         if report.load_errors:
             raise OSError("parent capability request snapshot unavailable")
@@ -1608,7 +1604,6 @@ def parent_capability_request_snapshot(agent: object, parent_task_id: str, *,
 # LLM: 只在原release/creation窗口读原canonical库存；首证明前产生边界，失败显式未知，不能事后用当前孩子补造。
 # 函数用途: 为父终态冻结原孩子身份及申请前缀，供live和冷恢复共用。
 def parent_capability_request_boundary(agent, parent_task_id, owner_id, *, committed_only=False):
-    from ..common.request_execution_ports import gateway_short_transaction
     from ..subagents.capability_request_expiry import capability_request_selection_boundary
 
     manager = agent.subagents
@@ -1624,7 +1619,7 @@ def parent_capability_request_boundary(agent, parent_task_id, owner_id, *, commi
         return select_boundary()
     root_guard = getattr(manager, "root_creation_guard", None)
     guard = root_guard(parent_task_id) if callable(root_guard) else manager.creation_guard()
-    with gateway_short_transaction("release"), guard:
+    with guard:
         return select_boundary()
 
 

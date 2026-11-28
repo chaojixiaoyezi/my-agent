@@ -20,9 +20,8 @@ from .schema import LocalStoreSchemaMixin
 from .search import LocalStoreSearchMixin, normalize_scan_slice_ms
 from .tool_operations import LocalStoreToolOperationMixin
 
-
 # LLM: 每个实例保留原文件/schema归属；临时连接限调用线程，搜索、事件及账本仍沿各自领域实现。
-# LLM: coordinator_io默认False保旧算法；True不授写权、不缓存source，schema/记录/重建须消费原scope。
+
 # 类用途: 提供原Store入口和纯IO策略，保持正式数据与投影边界。
 class LocalStore(
     LocalStoreSchemaMixin,
@@ -39,7 +38,7 @@ class LocalStore(
     """Composes the local durable store APIs used by the runtime."""
 
     # LLM: 每个store的批次连接只绑定当前线程，初始化仍建原schema；不增加常驻数据库连接或跨线程共享。
-    # LLM: coordinator_io仅保存更严格IO策略，不保存source/callback；实际borrow绑定原global_write_commit_scope，默认False不进新门。
+
     # 函数用途: 组装原Store与连接槽，C实例每次本地末写都须当前原scope。
     def __init__(
         self,
@@ -48,7 +47,6 @@ class LocalStore(
         files_dir: str | Path | None = None,
         events_path: str | Path | None = None,
         enable_fts: bool = True,
-        coordinator_io: bool = False,
         scan_slice_ms: int = 25,
     ):
         self.db_path = Path(db_path)
@@ -56,7 +54,6 @@ class LocalStore(
         self.files_dir = Path(files_dir) if files_dir is not None else self.root / "files"
         self.events_path = Path(events_path) if events_path is not None else self.root / "events.jsonl"
         self.enable_fts = enable_fts
-        self.coordinator_io = coordinator_io
         self.scan_slice_ms = normalize_scan_slice_ms(scan_slice_ms)
         self._fts_available = False
         self._connection_local = local()

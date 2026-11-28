@@ -20,7 +20,6 @@ from ..observability import health_metrics
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket, complete_request_length
 from .http_routes import match_gateway_http_route
 from .io import gateway_request_deadline_scope
-from .multiprocess_http_transport import HTTPBirthGateBusy
 from .request_event_hub import Gap
 
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
@@ -469,7 +468,7 @@ class HTTPLaneRouter:
 
     def __init__(self, server, *, control_workers: int, pending_limit: int,
                  header_timeout_seconds: float, queue_timeout_seconds: float, control_capacity: int,
-                 max_workers: int, worker_idle_timeout: float, drain_runtime=None):
+                 max_workers: int, worker_idle_timeout: float):
         self.server = server
         self.pending_limit = pending_limit
         self.header_timeout_seconds = header_timeout_seconds
@@ -512,14 +511,7 @@ class HTTPLaneRouter:
                 shard = _ReadinessShard(self)
                 self.shards.append(shard)
                 shard.thread = threading.Thread(target=shard.run, name=f'gateway-http-readiness-{index}', daemon=True)
-                group = (drain_runtime.retain_thread('control', f'http/readiness/{index}', shard.thread)
-                         if drain_runtime is not None else None)
-                try:
-                    shard.thread.start()
-                except BaseException as error:
-                    if group is not None:
-                        group.retain_fault(error)
-                    raise
+                shard.thread.start()
         except BaseException:
             self.close()
             raise
@@ -592,9 +584,8 @@ class HTTPLaneRouter:
         ticket.executor = executor
         try:
             sock.settimeout(self.server.request_socket_timeout)
-            with self.server._lane_birth():
-                ticket.enqueued_at = time.monotonic()
-                ticket.future = executor.submit(self._run_ticket, ticket)
+            ticket.enqueued_at = time.monotonic()
+            ticket.future = executor.submit(self._run_ticket, ticket)
         except BaseException as error:
             # 线程出生可在入队之后失败；先撤销票据，再放行已经取到它的 worker。
             ticket.claim_expired()
@@ -603,14 +594,11 @@ class HTTPLaneRouter:
             finally:
                 ticket._ready.set()
                 self.release_lane(lane, slots)
-                if isinstance(error, (RuntimeError, OSError, HTTPBirthGateBusy)):
-                    reason = "HTTP_BIRTH_GATE_BUSY" if isinstance(error, HTTPBirthGateBusy) else "HTTP_WORKER_UNAVAILABLE"
-                    ticket.reject_once(self.server, reason=reason)
+                if isinstance(error, (RuntimeError, OSError)):
+                    ticket.reject_once(self.server, reason="HTTP_WORKER_UNAVAILABLE")
                 else:
                     ticket.close_once(self.server)
-            if self.server._request_worker_failure is not None and not isinstance(error, HTTPBirthGateBusy):
-                self.server._request_worker_failure(error)
-            if not isinstance(error, (RuntimeError, OSError, HTTPBirthGateBusy)):
+            if not isinstance(error, (RuntimeError, OSError)):
                 raise
             return
         key = shard.track_ticket(ticket)
@@ -824,16 +812,8 @@ class _DeferredHTTPResponses:
             selector.register(wake_r, selectors.EVENT_READ, None)
             with self._lock:
                 self._selector, self._wake_r, self._wake_w = selector, wake_r, wake_w
-            with self.server._lane_birth():
-                thread = threading.Thread(target=self._run, name='gateway-http-parked', daemon=True)
-                runtime = self.server._request_drain_runtime
-                group = runtime.retain_thread('control', 'http/parked', thread) if runtime is not None else None
-                try:
-                    thread.start()
-                except BaseException as error:
-                    if group is not None:
-                        group.retain_fault(error)
-                    raise
+            thread = threading.Thread(target=self._run, name='gateway-http-parked', daemon=True)
+            thread.start()
         except BaseException:
             with self._lock:
                 self._selector = self._wake_r = self._wake_w = None
@@ -847,17 +827,9 @@ class _DeferredHTTPResponses:
     # 函数用途: 启动等待共享提示事件的桥线程。
     def _start_bridge_locked(self):
         try:
-            with self.server._lane_birth():
-                thread = threading.Thread(target=self._run_bridge, name='gateway-http-parked-hub', daemon=True)
-                runtime = self.server._request_drain_runtime
-                group = runtime.retain_thread('control', 'http/parked-hub', thread) if runtime is not None else None
-                try:
-                    thread.start()
-                except BaseException as error:
-                    if group is not None:
-                        group.retain_fault(error)
-                    raise
-        except (HTTPBirthGateBusy, RuntimeError, OSError, ValueError):
+            thread = threading.Thread(target=self._run_bridge, name='gateway-http-parked-hub', daemon=True)
+            thread.start()
+        except (RuntimeError, OSError, ValueError):
             return
         self._bridge = thread
 

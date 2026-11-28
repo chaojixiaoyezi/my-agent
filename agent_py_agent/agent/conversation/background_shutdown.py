@@ -323,7 +323,7 @@ class BackgroundShutdown:
         return out
 
 
-# LLM: 只在真实claim已登记中断名后调用；没有宿主观察的Count0其它调用与MP路径保持原样。
+# LLM: 只在真实 claim 已登记中断名后通知宿主观察者。
 # 函数用途: 把当前领取的原句柄交给这一片已存在的宿主停止观察。
 def observe_background_claim(claim):
     item = _CURRENT.get()

@@ -118,7 +118,7 @@ def bind_business_context(host, *, authorize, subject_id='host', actor=None, bus
     return context
 
 
-# LLM: 只有多进程协调器(无业务Agent)未接完整宿主；接线只是静态事实，调用时仍逐次租用并核准确owner。
+# LLM: 此处只判断是否装配业务 Agent；调用时仍逐次租用并核对 owner。
 # 函数用途: 报告本Gateway组合能否为W2控制提供准确owner完整宿主。
 def complete_host_wired(server):
     return getattr(server, 'agent', None) is not None
@@ -1161,31 +1161,13 @@ def native_business_context(handler, server):
 
     from ..auth.middleware import _handler_peer_ip
     from ..observability.concurrency_metrics import owner_model_activity_provider
-    from ..user_space.home_layout import home_paths
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .control_service import resolve_gateway_scope_owner
     from .http_handlers import _gateway_control_scope, _request_channel
-    base = server.agent if server.agent is not None else getattr(server, 'control_plane', None)
+    base = server.agent
     if base is None:
         raise HostAPIError('HOST_NOT_READY', 503)
-    if server.agent is None:
-        from .control_plane import GatewayControlPlane
-        from .multiprocess_http_transport import require_http_transport
-
-        if type(base) is not GatewayControlPlane:
-            raise HostAPIError('HOST_NOT_READY', 503)
-        require_http_transport(server.drain_runtime, control=base, paths=server.paths)
-        base_home = home_paths(base.home_root)
-    else:
-        base_home = base.home_paths
-
-    def current_owner(scope):
-        if server.agent is None and scope.resolved_owner is None:
-            from .control_service import _scope_request_payload
-            from .request_worker import _resolve_request_owner_from_config
-
-            return _resolve_request_owner_from_config(base.config, _scope_request_payload(scope), base_home.root)
-        return resolve_gateway_scope_owner(base, scope)
+    base_home = base.home_paths
     headers = getattr(handler, 'headers', None)
     if headers is None and getattr(handler, '_auth_middleware', None) is not None:
         raise HostAPIError('CAPABILITY_DENIED', 403)
@@ -1203,7 +1185,7 @@ def native_business_context(handler, server):
             and middleware.credential_kind(headers) in {'local', 'deployment'}):
         require_managed_portal_principal(handler, managed_owner_hint, base_home.root, user_id, channel)
         managed_owner = managed_owner_hint
-    owner = managed_owner or current_owner(scope)
+    owner = managed_owner or resolve_gateway_scope_owner(base, scope)
     if managed_owner is not None:
         scope = replace(scope, resolved_owner=owner, all_user_access=False)
     home = home_paths_with_owner(base_home, resolve_owner_home(base_home.root, owner))
@@ -1273,7 +1255,7 @@ def native_business_context(handler, server):
             if (headers is None or not middleware.check_trusted(headers, _handler_peer_ip(handler))
                     or middleware.extract_identity(headers, _handler_peer_ip(handler)) != (user_id, channel)):
                 return False
-        if current_owner(scope) != owner:
+        if resolve_gateway_scope_owner(base, scope) != owner:
             return False
         if action == 'sessions.submit' or (managed_owner_hint is not None and action in {'sessions.list', 'sessions.space.get'}):
             require_managed_portal_principal(handler, owner, base_home.root, user_id, channel)
@@ -1756,26 +1738,11 @@ def handle_client_business(handler, server):
     try:
         if not _native_source(handler):
             return
-        from .http_handlers import _coordinator_business_wait, _request_channel
-
-        waiting = _coordinator_business_wait(server)
-        if waiting:
-            from .managed_workspace_submit import managed_portal_owner
-
-            request = _native_json(handler)
-            action = request.get('action') if type(request) is dict else None
-            user_id, channel = _request_channel(handler)
-            if (action != 'sessions.submit' and (
-                    action not in ('sessions.list', 'sessions.space.get')
-                    or managed_portal_owner(server.control_plane.home_root, user_id, channel) is None)):
-                handler._send_json(503, waiting)
-                return
         context, services = native_business_context(handler, server)
         from .business_ui_http import enforce_browser_request_token
         enforce_browser_request_token(handler, server, context, services)
-        if not waiting:
-            request = _native_json(handler)
-            action = request.get('action') if type(request) is dict else None
+        request = _native_json(handler)
+        action = request.get('action') if type(request) is dict else None
         if type(action) is str and action in _LIST_METHODS:
             # 公平键取认证后解析出的 owner；工人数取本服务器通用池，用于控制预留。
             owner = str(getattr(context, 'owner_id', '') or '')

@@ -1,4 +1,4 @@
-# LLM: 通知只在原claim内新建真实core轮，MP先组合原BG运输；词法holder仅防重复绑定，不是权限/状态账。
+# LLM: 通知只在原claim内新建真实core轮；词法holder仅防重复绑定，不是权限/状态账。
 # 模块用途: 让首次义务冻结、表达和末次投递共用仍开放的宿主身份，冷重投不重业务。
 from __future__ import annotations
 
@@ -77,11 +77,10 @@ def current_notification_turn(agent, request):
     return current.turn
 
 
-# LLM: 无通知能力/终态任务零新轮；当前claim必须原同对象，MP binder保previous和T，四actual只关闭句柄不假结账。
+# 当前通知须来自宿主领取的同一租约，已终结任务不再创建通知轮。
 # 函数用途: 在原租约里为通知进入一次真实执行，嵌套复用当前轮，退出统一原settle及finish。
 @contextmanager
 def notification_scope(agent, request):
-    from ..gateway_parts.multiprocess_background_execution import bind_background_run_params
     from .required_user_action import notice_enabled
     from .runtime import _run_params
 
@@ -104,8 +103,7 @@ def notification_scope(agent, request):
         raise ValueError('通知缺少原后台领取来源')
     thread = agent.conversation_store.threads.require(request.thread_id)
     params = _run_params(request.thread_id, request, agent, thread=thread)
-    resolved = bind_background_run_params(agent, replace(params,
-        source='background_user_action_notice', allowed_tools=[]))
+    resolved = replace(params, source='background_user_action_notice', allowed_tools=[])
     control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback)
     try:
         with host_turn_scope(agent, '', replace(resolved, conversation_task_binding_callback=control),

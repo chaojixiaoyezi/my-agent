@@ -52,9 +52,9 @@ def render_timeline(result: dict) -> str:
 def cmd_gateway_timeline(args) -> int:
     from ..agent.observability.message_stage_timeline import message_stage_timeline
     from ..agent.user_space.home_layout import home_paths
-    from .gateway_coordinated_run import _cold_gateway_paths
+    from .common import cold_gateway_paths
 
-    root = _cold_gateway_paths(args).root
+    root = cold_gateway_paths(args).root
     request_id = str(getattr(args, "request_id", "") or "").strip() or _latest_request_id(root)
     result = message_stage_timeline(gateway_root=root, owners_dir=home_paths().owners_dir, request_id=request_id)
     if getattr(args, "json", False):

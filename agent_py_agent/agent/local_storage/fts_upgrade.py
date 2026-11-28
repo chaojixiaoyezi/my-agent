@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
-from ..common.global_write_commit import global_write_commit_scope
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..user_space.directory_paging import directory_page
 
@@ -234,9 +233,8 @@ def _retain_pending_store(cursor, relative):
 
 
 @sqlite_connection_scope(enabled=False)
-def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, resume_only=False, cold_only=False):
+def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=False, cold_only=False):
     """一拍一个原job；独立短连接不借用或改动业务缓存连接的等待策略。"""
-    from contextlib import nullcontext
     from copy import deepcopy
 
     from ..user_space.storage_lanes import (
@@ -316,28 +314,10 @@ def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, r
         # 目录/路径单次I/O可以超时，但已到期后不能再开SQLite；续点只保候选，不推断job事实。
         _retain_pending_store(cursor, relative)
         return {**report, 'status': 'budget_exhausted'}
-    source_failure = []
-    original_commit = commit
-    def guarded_commit(operation):
-        failures = []
-        def run():
-            try:
-                return operation()
-            except BaseException as exc:
-                failures.append(exc)
-                raise
-        try:
-            return original_commit(run)
-        except BaseException as exc:
-            if not failures or failures[0] is not exc:
-                source_failure.append(exc)
-            raise
-    if commit is not None:
-        commit = guarded_commit
     try:
         # 只读预检不构造Store、不做schema迁移；已对齐且没有退休责任的库直接移向下一项。
         from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
-        from .schema import _LOCAL_CONNECTION_TIMEOUT, _retire_coordinator_connection
+        from .schema import _LOCAL_CONNECTION_TIMEOUT, _retire_local_connection
 
         def read_connection():
             conn = connect_projection_sqlite(path, read_only=True, timeout=0)
@@ -345,7 +325,7 @@ def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, r
                 conn.row_factory = sqlite3.Row
                 return conn
             except BaseException as exc:
-                _retire_coordinator_connection(conn, exc)
+                _retire_local_connection(conn, exc)
                 raise
         with scoped_connection(path, True, read_connection, admission_wait_seconds=0.0) as conn:
             needed = _local_events_alignment_needed(conn)
@@ -361,58 +341,56 @@ def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, r
         if time.monotonic() >= deadline:
             _retain_pending_store(cursor, relative)
             return {**report, 'status': 'budget_exhausted'}
-        scope = global_write_commit_scope(commit) if commit is not None else nullcontext()
         timeout_token = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
         try:
-            with scope:
-                # 即使schema恢复pending，构造也不能偷偷同步完成重建。
-                token = _FTS_BATCH_LIMITS.set((STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_BYTES, deadline))
-                try:
-                    store = LocalStore(path, coordinator_io=commit is not None)
-                finally:
-                    _FTS_BATCH_LIMITS.reset(token)
-                if not store.fts_available:
-                    cursor.pop('selected', None)
-                    return {**report, 'status': 'unavailable'}
-                try:
-                    remaining_ms = max(0, (deadline - time.monotonic()) * 1000)
-                    if remaining_ms <= 0:
-                        _retain_pending_store(cursor, relative)
-                        return {**report, 'status': 'budget_exhausted'}
+            # 即使schema恢复pending，构造也不能偷偷同步完成重建。
+            token = _FTS_BATCH_LIMITS.set((STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_BYTES, deadline))
+            try:
+                store = LocalStore(path)
+            finally:
+                _FTS_BATCH_LIMITS.reset(token)
+            if not store.fts_available:
+                cursor.pop('selected', None)
+                return {**report, 'status': 'unavailable'}
+            try:
+                remaining_ms = max(0, (deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    _retain_pending_store(cursor, relative)
+                    return {**report, 'status': 'budget_exhausted'}
+                if needed:
+                    result = store.rebuild_fts_step(max_rows=STORAGE_LANE_SLICE_ENTRIES,
+                        max_bytes=STORAGE_LANE_SLICE_BYTES, max_ms=remaining_ms,
+                        start_new=job is None or job['phase'] == 'complete')
+                    report.update(status=result['status'], copied=result['copied'], progressed=result['progressed'])
+                else:
+                    result = store.cleanup_fts_retired_step(max_rows=STORAGE_LANE_SLICE_ENTRIES,
+                        max_bytes=STORAGE_LANE_SLICE_BYTES, max_ms=remaining_ms)
+                    report.update(status='retiring' if result['pending'] else 'current', complete=not result['pending'],
+                                  progressed=bool(result['removed']) or not result['pending'])
+                    if report['complete']:
+                        cursor.pop('selected', None)
+            except _FtsByteBudget as exc:
+                remaining_ms = max(0, (deadline - time.monotonic()) * 1000)
+                if exc.required_bytes <= _FTS_SYNC_SINGLE_MAX_BYTES and remaining_ms > 0:
+                    # 复用同步驱动原单文档准入，但不重置整拍deadline、不循环整库。
                     if needed:
-                        result = store.rebuild_fts_step(max_rows=STORAGE_LANE_SLICE_ENTRIES,
-                            max_bytes=STORAGE_LANE_SLICE_BYTES, max_ms=remaining_ms,
-                            start_new=job is None or job['phase'] == 'complete')
-                        report.update(status=result['status'], copied=result['copied'], progressed=result['progressed'])
+                        result = store.rebuild_fts_step(max_rows=1, max_bytes=exc.required_bytes,
+                            max_ms=remaining_ms, start_new=False)
+                        report.update(status=result['status'], copied=result['copied'], progressed=result['progressed'],
+                                      single_document_bytes=exc.required_bytes)
                     else:
-                        result = store.cleanup_fts_retired_step(max_rows=STORAGE_LANE_SLICE_ENTRIES,
-                            max_bytes=STORAGE_LANE_SLICE_BYTES, max_ms=remaining_ms)
-                        report.update(status='retiring' if result['pending'] else 'current', complete=not result['pending'],
-                                      progressed=bool(result['removed']) or not result['pending'])
-                        if report['complete']:
-                            cursor.pop('selected', None)
-                except _FtsByteBudget as exc:
-                    remaining_ms = max(0, (deadline - time.monotonic()) * 1000)
-                    if exc.required_bytes <= _FTS_SYNC_SINGLE_MAX_BYTES and remaining_ms > 0:
-                        # 复用同步驱动原单文档准入，但不重置整拍deadline、不循环整库。
-                        if needed:
-                            result = store.rebuild_fts_step(max_rows=1, max_bytes=exc.required_bytes,
-                                max_ms=remaining_ms, start_new=False)
-                            report.update(status=result['status'], copied=result['copied'], progressed=result['progressed'],
-                                          single_document_bytes=exc.required_bytes)
-                        else:
-                            result = store.cleanup_fts_retired_step(max_rows=1, max_bytes=exc.required_bytes,
-                                max_ms=remaining_ms)
-                            report.update(status='retiring' if result['pending'] else 'current',
-                                          complete=not result['pending'], progressed=bool(result['removed']) or not result['pending'],
-                                          single_document_bytes=exc.required_bytes)
-                    elif exc.required_bytes <= _FTS_SYNC_SINGLE_MAX_BYTES:
-                        report.update(status='budget_exhausted', required_bytes=exc.required_bytes)
-                    else:
-                        report.update(status='unsupported_document', required_bytes=exc.required_bytes,
-                                      limit_bytes=_FTS_SYNC_SINGLE_MAX_BYTES)
-                except _FtsRebuildDeferred as exc:
-                    report.update(status='deferred', reason=str(exc))
+                        result = store.cleanup_fts_retired_step(max_rows=1, max_bytes=exc.required_bytes,
+                            max_ms=remaining_ms)
+                        report.update(status='retiring' if result['pending'] else 'current',
+                                      complete=not result['pending'], progressed=bool(result['removed']) or not result['pending'],
+                                      single_document_bytes=exc.required_bytes)
+                elif exc.required_bytes <= _FTS_SYNC_SINGLE_MAX_BYTES:
+                    report.update(status='budget_exhausted', required_bytes=exc.required_bytes)
+                else:
+                    report.update(status='unsupported_document', required_bytes=exc.required_bytes,
+                                  limit_bytes=_FTS_SYNC_SINGLE_MAX_BYTES)
+            except _FtsRebuildDeferred as exc:
+                report.update(status='deferred', reason=str(exc))
             if report['status'] in {'partial', 'complete', 'retiring', 'budget_exhausted'}:
                 _retain_pending_store(cursor, relative)
             cursor.pop('selected', None)
@@ -420,14 +398,12 @@ def _advance_upgrade_slice(home, previous, now, *, commit=None, deadline=None, r
         finally:
             _LOCAL_CONNECTION_TIMEOUT.reset(timeout_token)
     except (sqlite3.Error, OSError) as exc:
-        if source_failure and exc is source_failure[0]:
-            raise
         cursor.pop('selected', None)
         return {**report, 'status': 'unknown', 'error_type': type(exc).__name__}
 
 
 @sqlite_connection_scope(enabled=False)
-def advance_upgrade(home, previous, now, *, commit=None):
+def advance_upgrade(home, previous, now):
     """原调度一拍内有限追赶；只续已核owner路径，每个SQLite/业务锁在单片末释放。"""
     due = next_upgrade_at(home, previous, now)
     if due is None or now < due:
@@ -444,7 +420,7 @@ def advance_upgrade(home, previous, now, *, commit=None):
         if time.monotonic() >= deadline or (budget is not None and not budget.reserve()):
             break
         attempts += 1
-        result = _advance_upgrade_slice(home, working, now, commit=commit,
+        result = _advance_upgrade_slice(home, working, now,
                                         deadline=discovery_deadline if step == 0 or cold_followup else deadline,
                                         resume_only=step > 0 and not cold_followup, cold_only=cold_followup)
         if result is None:

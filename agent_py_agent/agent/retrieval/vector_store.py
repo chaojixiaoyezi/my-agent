@@ -1,4 +1,3 @@
-# LLM: C仅存coordinator_io策略；原锁/reload/身份/编码门外，准确FD出生及固定快照raw末写逐次消费原scope。
 # LLM: 向量身份和正式记录删除分别守原合同；损坏库不能被当作空库报告删除成功，保留唯一原子存储。
 # 模块用途: 保存并检索正式向量，为精确删除提供可确认的清理结果。
 """单文件向量投影，保留跨进程锁、快照代次和崩溃残尾处理。
@@ -35,8 +34,6 @@ from agent_py_agent.agent.common.json_io import (
     ensure_private_dir,
     locked_json_path,
 )
-
-from ..common.global_write_commit import execute_global_write
 
 # 快照文件 schema 版本；不是这个版本的 JSON 对象按 P14 之前的旧格式（整份就是 id→条目、没有身份）读入。
 VECTOR_STORE_SCHEMA_VERSION = "my-agent.memory-vectors.v2"
@@ -311,7 +308,7 @@ def _parse_store(raw):
     return header, state, readable, tail
 
 
-def _write_private_snapshot_unlocked(path, payload, *, replace_once=False):
+def _write_private_snapshot_unlocked(path, payload):
     """沿原私有临时文件和原子替换合同写字节，调用方持原路径锁。"""
     ensure_private_dir(path.parent)
     temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -322,10 +319,7 @@ def _write_private_snapshot_unlocked(path, payload, *, replace_once=False):
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        if replace_once:
-            _replace_with_retry(temporary, path, keep_mode=False, replace_once=True)
-        else:
-            _replace_with_retry(temporary, path, keep_mode=False)
+        _replace_with_retry(temporary, path, keep_mode=False)
         _sync_parent_directory(path)
     finally:
         _unlink_tmp_file(temporary)
@@ -389,10 +383,7 @@ class VectorStore:
 
     # LLM: 构造只读文件、不写盘；身份在实例生命周期内固定。
     # 函数用途: 绑定快照路径与当前空间身份，并加载一次现有快照。
-    # LLM: coordinator_io默认False仅纯策略字段，原读取/身份不变，不在构造保存活来源。
-    # 函数用途: 绑定原向量快照和IO策略，启动只读现有文件。
-    def __init__(self, path: str | Path, identity: dict[str, object] | None = None, *, coordinator_io: bool = False) -> None:
-        self.coordinator_io = coordinator_io
+    def __init__(self, path: str | Path, identity: dict[str, object] | None = None) -> None:
         self._path = Path(path).expanduser()
         self._lock = threading.RLock()  # 同实例的读写在进程内串行；跨实例、跨进程的写由 locked_json_path 串行
         self._identity = _normalized_identity(identity)
@@ -402,13 +393,6 @@ class VectorStore:
         self._stamp: tuple[int, int, int] | None = None
         self._tail: tuple[int, int] | None = None  # (快照字节数, 已提交末尾)
         self._reload()
-
-    # LLM: 默认原locked_json_path调用形状；C只交准确FD出生，锁等待与所有向量裁决仍在Root外。
-    # 函数用途: 取得本快照原跨进程锁，不保存或复用请求来源。
-    def _locked_snapshot(self):
-        if self.coordinator_io:
-            return locked_json_path(self._path, birth_commit=_coordinator_vector_write)
-        return locked_json_path(self._path)
 
     @property
     def _items(self):
@@ -555,10 +539,7 @@ class VectorStore:
         raw = _snapshot_bytes(header, packed)
         if admit is not None:
             admit(self._path, len(raw), append=False)
-        if self.coordinator_io:
-            _coordinator_vector_write(lambda: _write_private_snapshot_unlocked(self._path, raw, replace_once=True))
-        else:
-            _write_private_snapshot_unlocked(self._path, raw)
+        _write_private_snapshot_unlocked(self._path, raw)
         self._header, self._packed, self._readable = header, packed, True
         self._stamp = _file_stamp(self._path.stat())
         self._tail = (self._stamp[1], self._stamp[1])
@@ -606,7 +587,7 @@ class VectorStore:
         rows = [row for row in rows if row[0]]
         if not rows:
             return
-        with self._lock, self._locked_snapshot():
+        with self._lock, locked_json_path(self._path):
             self._refresh()
             dim = self._writable_dim(rows)
             added = {id: _item(vector, text, metadata) for id, vector, text, metadata in rows}
@@ -656,20 +637,13 @@ class VectorStore:
 
     def _append_items(self, added, removed, payload: bytes) -> None:
         base_size, end = self._tail
-        expected = self._stamp
-
-        def append():
-            return _append_record_unlocked(self._path, expected, end, payload)
-
-        stamp = _coordinator_vector_write(append) if self.coordinator_io else append()
+        stamp = _append_record_unlocked(self._path, self._stamp, end, payload)
         self._editable_rows().apply(added, removed)
         self._tail, self._stamp = (base_size, end + len(payload)), stamp
 
     # LLM: 重建专用：用完整新快照整体替换旧库，身份取本实例、维度取这批向量，不看旧快照——这正是管理员修复失配的
     #   入口。与增量写共用同一把跨进程锁；维度不一致抛 VECTOR_DIMENSION_MISMATCH，旧库原样保留。
     # 函数用途: 原子替换整个向量库，返回写入条数。
-    # LLM: C只接准确FD出生与原末writer，完整维度/内容准备Root外，原重建身份算法不变。
-    # 函数用途: 替换原向量快照，不另造恢复库或跨请求来源。
     def replace_all(self, rows: list[tuple[str, list[float], str, dict[str, object]]], *, admit=None) -> int:
         rows = [row for row in rows if row[0]]
         dim = _rows_dim(rows) if self._identity is not None else None
@@ -682,7 +656,7 @@ class VectorStore:
             for key, row in packed.rows.items():
                 compacted.copy_row(key, row, packed.values)
             packed = compacted
-        with self._lock, self._locked_snapshot():
+        with self._lock, locked_json_path(self._path):
             self._write_snapshot(packed, self._identity, dim, admit=admit)
         return len(packed.rows)
 
@@ -693,7 +667,7 @@ class VectorStore:
     def remove_many(self, ids: Iterable[str], *, purge: bool = False, admit=None) -> set[str]:
         """批量移除活跃行。隐私清理传 purge=True，立即压实原行及相关墓碑。"""
         wanted = set(ids)
-        with self._lock, self._locked_snapshot():
+        with self._lock, locked_json_path(self._path):
             self._refresh()
             if not self._readable:
                 raise VectorIdentityError("VECTOR_STORE_UNREADABLE")
@@ -713,8 +687,8 @@ class VectorStore:
 
     def discard(self, *, admit=None) -> None:
         """容量不足时回收可重建的投影，避免隐私删除依赖暂存空间。"""
-        with self._lock, self._locked_snapshot():
-            _discard_vector_projection(self._path, admit=admit, coordinator_io=self.coordinator_io)
+        with self._lock, locked_json_path(self._path):
+            _discard_vector_projection(self._path, admit=admit)
             self._reload()
 
     def search(self, query_vector: list[float], *, top_k: int = 5, min_score: float = 0.0) -> list[VectorHit]:
@@ -794,13 +768,7 @@ class VectorStore:
             return list(self._items.keys())
 
 
-# LLM: 只消费当前global scope，缺源沿原GlobalWriteCommitUnavailable，不缓存来源或把向量算法放入末门。
-# 函数用途: 为本地向量快照的准确出生和raw末写调用原同步写门。
-def _coordinator_vector_write(operation):
-    return execute_global_write(operation, require_scope=True)
-
-
-def _discard_vector_projection(path, *, admit=None, coordinator_io=False, commit=None) -> None:
+def _discard_vector_projection(path, *, admit=None, commit=None) -> None:
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -816,7 +784,5 @@ def _discard_vector_projection(path, *, admit=None, coordinator_io=False, commit
 
     if commit is not None:
         commit(discard)
-    elif coordinator_io:
-        _coordinator_vector_write(discard)
     else:
         discard()

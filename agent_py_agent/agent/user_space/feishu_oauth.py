@@ -20,11 +20,7 @@ from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..capability.runtime_config_reload import deployment_capability_config
 from ..common.authenticated_http import open_authenticated_request
 from ..common.json_io import read_json_object_report
-from ..common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from ..common.tool_write_context import ToolWriteContextUnavailable
+from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.im_tool_approval import approval_recipient
 from ..conversation.input_dependencies import (
     create_input_dependency,
@@ -43,8 +39,8 @@ from .task_credentials import _cipher, _credential_mutation, _save_credential_ro
 
 _API = "https://open.feishu.cn/open-apis"
 # 常量用途: 原执行权、有界退出与工具写上下文的未结异常须同对象穿透，不能被本地收口成已知失败。
-_UNSETTLED_EXECUTION_ERRORS = (RequestExecutionOutcomeUncertainError, BoundedCallExitUnconfirmedError,
-                               RequestExecutionContextUnavailable, ToolWriteContextUnavailable)
+_UNSETTLED_EXECUTION_ERRORS = (BoundedCallExitUnconfirmedError,
+                               ToolWriteContextUnavailable)
 
 
 class FeishuOAuthError(RuntimeError, ValueError):
@@ -552,7 +548,6 @@ def cancel_oauth_card(agent,payload,body,*,actor_id):
 
 
 # LLM: 显式原owner/输入服务仅执行原cancel CAS；上游已验真实actor/MAC，不授网络或新工具权。
-# 函数用途: 让冷C与Count0复用同一取消实现，插件票据可在原卡锁内末核版本。
 def cancel_oauth_card_for_owner(home, owner, inputs, payload, body, *, actor_id, audit):
     from ..common.json_io import locked_json_path
     from .interaction_actor_audit import interaction_actor_text

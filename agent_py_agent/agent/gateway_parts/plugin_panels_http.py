@@ -104,7 +104,7 @@ def plugin_display_service(server):
         service = getattr(server, "plugin_display", None)
         if service is None:
             # 面板连接与业务连接同一沙箱开关（配置 plugin_process_sandbox）
-            sandbox = bool(getattr(getattr(server.agent, "config", None), "plugin_process_sandbox", False))
+            sandbox = bool(getattr(_server_plugin_config(server), "plugin_process_sandbox", False))
             # 直接复用取/建逻辑，不能再取 _SERVICE_LOCK（本函数已持有，非可重入锁会死锁）
             pool = _locked_shared_pool(server, sandbox)
             server.plugin_channel_pool = pool
@@ -254,12 +254,5 @@ def _owner_sessions(base, scope):
     return read
 
 
-# LLM: 原server是唯一资源来源，冷C只读真实control.config；不是配置fallback或权限裁决，不创建业务Agent/连接。
-# 函数用途: 让同一插件池在冷C时保留实际沙箱与受管凭据配置，已有Agent行为不变。
 def _server_plugin_config(server):
-    agent = getattr(server, 'agent', None)
-    if agent is not None:
-        return agent.config
-    from .control_plane import GatewayControlPlane
-    control = getattr(server, 'control_plane', None)
-    return control.config if type(control) is GatewayControlPlane else None
+    return getattr(getattr(server, "agent", None), "config", None)

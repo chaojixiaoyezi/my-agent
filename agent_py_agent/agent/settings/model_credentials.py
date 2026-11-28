@@ -155,7 +155,6 @@ def import_legacy_owner_configuration(home_paths, *, agent_values: dict, capabil
                                       environ: Mapping, expected_generation: str | None) -> dict:
     from uuid import NAMESPACE_URL, uuid5
 
-    from ..common.global_write_guard import require_global_writer
     from ..common.json_io import locked_json_path
     from ..common.nofollow_fs import ensure_private_dir
     from ..user_space.home_layout import MyAgentHomePaths
@@ -165,7 +164,6 @@ def import_legacy_owner_configuration(home_paths, *, agent_values: dict, capabil
 
     if not isinstance(home_paths, MyAgentHomePaths) or not is_complete_local_admin_owner(home_paths):
         raise ModelProfileError("旧部署导入仅限完整宿主管理员显式离线执行。", reason="migration_forbidden")
-    require_global_writer("model_catalog_migration")
     if type(agent_values) is not dict or type(capability_values) is not dict or not isinstance(environ, Mapping):
         raise ModelProfileError("导入必须提供明确读取的旧配置映射和环境快照。")
     if expected_generation is not None:

@@ -1,6 +1,5 @@
 # LLM: 真实Agent认证配置与CLI共用原factory，漏middleware不得降为无鉴权；HTTP传输沿唯一结构化分发表，观察复用同一路由模板；启动先确保/绑定持久凭据，秘密不进状态、日志或环境。
-# LLM: 正count只拥有零IO记忆holder；stop先关准入再沿原HTTP关闭，不缓存请求来源、不flush未落盘信号。
-# 模块用途: 提供有界Gateway HTTP监听器及同C领域资源寿命；单向推送独立鉴权，不能进入其它路由。
+# 模块用途: 提供有界Gateway HTTP监听器；单向推送独立鉴权，不能进入其它路由。
 from __future__ import annotations
 
 """HTTP service for gateway using a bounded standard-library HTTP server.
@@ -41,7 +40,6 @@ from ..common.fast_dataclass import fast_frozen
 from ..runtime_errors import runtime_error_report
 from .bounded_http_server import GatewayBoundedHTTPServer
 from .http_handlers import (
-    _coordinator_business_wait,
     handle_admin_summary,
     handle_ask,
     handle_client_history,
@@ -70,7 +68,6 @@ from .io import (
     gateway_request_response_committed,
     update_json_file_atomic,
 )
-from .multiprocess_http_transport import original_http_birth, require_http_transport
 from .local_client_token import LocalClientCredentialError, ensure_local_client_credential
 from .http_routes import GATEWAY_HTTP_ROUTES as GATEWAY_HTTP_ROUTES, match_gateway_http_route
 from ..path_access_policy import agent_home_root_for_owner
@@ -92,7 +89,6 @@ _ROUTE_HANDLER_ACCESSORS = {
 }
 
 
-# LLM: 原C只运输同次control/runtime，不签handler权限；认证沿main唯一factory和G1，无弱化开关，None保Count0。
 # 类用途: 绑定宿主 Agent、原认证服务和监听地址，标准启动必须准备 G1 凭据。
 @fast_frozen
 @dataclass(frozen=True, slots=True)
@@ -102,9 +98,6 @@ class GatewayHTTPServerParams:
     auth_middleware: AuthMiddleware | None = None
     bind_host: str = "127.0.0.1"  # 默认仅本机可达;暴露到网络须配鉴权(见 _guard_network_exposure)
     agent: SimpleAgent | None = None
-    # 原C控制面与排空Runtime由同一启动组合根注入，None保Count0，不从队列或Agent猜C身份。
-    control_plane: Any = None
-    drain_runtime: Any = None
 
 
 # 回环地址:仅本机可达。空串/0.0.0.0/::/LAN IP 一律判非回环(=暴露到网络,须鉴权)。默认仅监听回环地址。
@@ -330,15 +323,6 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     rejected = reject_untrusted(self, middleware) if compatible else require_trusted_source(self)
                 if rejected:
                     return
-        if (route.access_tier == "credential"
-                and (route.template.startswith("/client/") or route.template in {"/control", "/control-status/*"})
-                and route.template not in {"/client/history", "/client/memory", "/client/private-interaction", "/client/business",
-                                           "/client/models", "/client/turn-stop", "/control", "/control-status/*"}
-                and not (route.template == "/control" and self.headers.get("X-My-Agent-Control") == "global-write-v1")):
-            waiting = _coordinator_business_wait(_server_instance)
-            if waiting:
-                self._send_json(503, waiting)
-                return
         handler_accessor = _ROUTE_HANDLER_ACCESSORS[route.handler_name]
         if route.handler_module:
             module = importlib.import_module(route.handler_module, __package__)
@@ -484,9 +468,8 @@ def local_credential_data_root(agent: object) -> Path | None:
     return data_root
 
 
-# LLM: Count0 的车道参数只传给声明支持的旧监听工厂；签名不可读时保留原参数与错误，不重试构造。
 # 函数用途: 按监听工厂签名过滤可选车道参数，不吞掉工厂内部的 TypeError。
-def _count0_listener_options(options: dict[str, Any]) -> dict[str, Any]:
+def _listener_options(options: dict[str, Any]) -> dict[str, Any]:
     try:
         parameters = inspect.signature(GatewayBoundedHTTPServer).parameters
     except (TypeError, ValueError):
@@ -505,14 +488,12 @@ def _count0_listener_options(options: dict[str, Any]) -> dict[str, Any]:
 # exposure checks before bind, preserve the module-global handler context, and stop cleanly without
 # changing request/owner serialization inside Gateway services.
 # 类用途: 启动、记录故障并关闭 Gateway 的唯一 HTTP 监听器。
-# LLM: 原服务拥有设施及零IO领域holder，Count0不新建holder；启动/认证顺序不变，关闭先撤记忆准入。
 # 类用途: 管理同一个Gateway监听器与其原资源引用，不作为owner或业务执行权限。
 class GatewayHTTPServer:
 
-    # LLM: 同次C control/runtime只保存原引用；构造只建零IO宿主API组合根，不bind、不发凭据或改全局指针。
     # LLM: Construction stores dependencies only; it must not bind a socket or mutate the global
     # server pointer before start() passes the network exposure guard.
-    # 函数用途: 保存监听依赖及零IO插件宿主服务；正count只建零IO记忆holder，等待显式start监听。
+    # 函数用途: 保存监听依赖及插件宿主服务，等待显式 start 监听。
     def __init__(
         self,
         port: int,
@@ -534,13 +515,6 @@ class GatewayHTTPServer:
         self.auth_middleware = server_params.auth_middleware
         self.bind_host = server_params.bind_host
         self.agent = server_params.agent
-        self.control_plane = server_params.control_plane
-        self.drain_runtime = server_params.drain_runtime
-        self.coordinator_memory_resources = None
-        if self.control_plane is not None and self.control_plane.worker_count > 0:
-            from .coordinator_memory_resources import CoordinatorMemoryResources
-
-            self.coordinator_memory_resources = CoordinatorMemoryResources(self.control_plane, self.drain_runtime, paths)
         self.server: GatewayBoundedHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -553,7 +527,7 @@ class GatewayHTTPServer:
         self.business_stream_pool = None
         from .request_event_hub import bind_hub, hub_from_config
 
-        self.request_event_hub = hub_from_config(getattr(self.agent if self.agent is not None else self.control_plane, "config", None))
+        self.request_event_hub = hub_from_config(getattr(self.agent, "config", None))
         if self.request_event_hub is not None:
             bind_hub(paths, self.request_event_hub)
         self.plugin_channel_pool = None
@@ -572,11 +546,7 @@ class GatewayHTTPServer:
 
     # LLM: 唯一监听启动点，原认证配置/依赖、暴露及G1检查先于bind/全局指针；漏middleware自动保护，不安全部署拒绝，
     #   拒绝发生在设置全局指针与 bind 之前；停机不删凭据。
-    # LLM: C设施源在认证/凭据/全局副作用前核，原controller/lease末门内保pool/listener出生；等待和关闭门外，原main鉴权/端口保护保持。
-    # LLM: 仅Count0可选车道参数按旧工厂签名适配；正count的排空来源参数必须完整传递，构造只调用一次。
-    # 函数用途: 保留原设施来源后启动HTTP及独立宿主流池，ACK失败仍留原Runtime资源责任。
     def start(self) -> None:
-        require_http_transport(self.drain_runtime, control=self.control_plane, paths=self.paths)
         self._prepare_authentication()
         self._guard_network_exposure()  # fail-closed 必须先于任何全局副作用(拒绝时不污染 _server_instance)
         self._prepare_local_credential()
@@ -584,52 +554,31 @@ class GatewayHTTPServer:
         _server_instance = self
         self.last_error_report = None
 
-        group = (self.drain_runtime.prepare_pool("control", "http/requests")
-                 if self.drain_runtime is not None else None)
-        config = getattr(self.agent if self.agent is not None else self.control_plane, "config", None)
-        with original_http_birth(self.drain_runtime, control=self.control_plane, paths=self.paths):
-            # 协调器只启用就绪分片，保留已登记的原请求执行器与工作来源。
-            options = {
-                "control_lane_workers": int(getattr(config, "gateway_http_control_lane_workers", 0) or 0),
-                "pending_connection_limit": int(getattr(config, "gateway_global_inflight_limit", 0) or 0),
-            } if group is None else {
-                "request_worker_initializer": group.remember_current_thread,
-                "request_worker_failure": group.retain_fault,
-                "drain_runtime": self.drain_runtime, "drain_resource": group,
-                "readiness_enabled": True,
-                "pending_connection_limit": int(getattr(config, "gateway_global_inflight_limit", 0) or 0),
-            }
-            if group is None:
-                options = _count0_listener_options(options)
-            self.server = GatewayBoundedHTTPServer((self.bind_host, self.port), GatewayHTTPHandler, **options)
-            if group is not None:
-                group.bind_executor(self.server._request_executor)
-            self.server.server_version = "MyAgentGateway/1.0"
-            self.server.handler_class = GatewayHTTPHandler
-            if getattr(getattr(self.plugin_host, "streams", None), "_closed", False):
-                from ..plugin_host.gateway_composition import build_gateway_host_composition
-                from ..plugin_host.http_transport import HostTransport
+        config = getattr(self.agent, "config", None)
+        options = _listener_options({
+            "control_lane_workers": int(getattr(config, "gateway_http_control_lane_workers", 0) or 0),
+            "pending_connection_limit": int(getattr(config, "gateway_global_inflight_limit", 0) or 0),
+        })
+        self.server = GatewayBoundedHTTPServer((self.bind_host, self.port), GatewayHTTPHandler, **options)
+        self.server.server_version = "MyAgentGateway/1.0"
+        self.server.handler_class = GatewayHTTPHandler
+        if getattr(getattr(self.plugin_host, "streams", None), "_closed", False):
+            from ..plugin_host.gateway_composition import build_gateway_host_composition
+            from ..plugin_host.http_transport import HostTransport
 
-                self.plugin_host = HostTransport(build_gateway_host_composition(self, self.paths))
-            if group is None and (stream_max := int(getattr(config, "gateway_native_stream_max", 0) or 0)) > 0:
-                from .business_stream_pool import BusinessStreamPool
+            self.plugin_host = HostTransport(build_gateway_host_composition(self, self.paths))
+        if (stream_max := int(getattr(config, "gateway_native_stream_max", 0) or 0)) > 0:
+            from .business_stream_pool import BusinessStreamPool
 
-                self.business_stream_pool = BusinessStreamPool(
-                    max_streams=stream_max,
-                    per_owner_max=max(1, int(getattr(config, "gateway_user_inflight_limit", 1) or 1)),
-                    write_timeout_seconds=float(self.server.request_socket_timeout),
-                )
-                self.business_stream_pool.start()
-            self.plugin_host.start(self.drain_runtime)
-            self._thread = threading.Thread(target=self._serve, daemon=True)
-            listener = (self.drain_runtime.retain_thread("control", "http/listener", self._thread)
-                        if self.drain_runtime is not None else None)
-            try:
-                self._thread.start()
-            except BaseException as error:
-                if listener is not None:
-                    listener.retain_fault(error)
-                raise
+            self.business_stream_pool = BusinessStreamPool(
+                max_streams=stream_max,
+                per_owner_max=max(1, int(getattr(config, "gateway_user_inflight_limit", 1) or 1)),
+                write_timeout_seconds=float(self.server.request_socket_timeout),
+            )
+            self.business_stream_pool.start()
+        self.plugin_host.start()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
         # 插件宿主只读 API 只在本服务运行时可用，地址固定为回环
         from ..plugin_host_api import set_host_api_base
 
@@ -641,33 +590,29 @@ class GatewayHTTPServer:
 
         register_gateway_bound_port(bound_port)
 
-    # LLM: 实际Agent或已核原C控制面的冻结配置沿main唯一build/validate入口；保原Agent缺省config读取，显式mw不能绕unsafe，C-only不降无认证。
     # 函数用途: 在原监听/凭据准备前保护受管认证，避免authTrue但调用者漏传middleware时静默开放。
     def _prepare_authentication(self) -> None:
-        if self.agent is None and self.control_plane is None:
+        if self.agent is None:
             return
-        config = getattr(self.agent if self.agent is not None else self.control_plane, "config", None)
+        config = getattr(self.agent, "config", None)
         validate_gateway_auth_configuration(config, self.auth_middleware)
         if self.auth_middleware is None:
             self.auth_middleware = build_gateway_auth_middleware(config)
 
-    # LLM: 数据根只认真实Agent或原C prepare_local_credential末门；不从队列猜根，C-only仍沿main强G1失败拒绝。
     #   受管服务准备失败即拒绝；仅无 Agent 且无认证的独立单机监听器记录 unavailable。凭据不进入状态或 env。
     # 函数用途: 准备持久本机客户端凭据，保护任务恢复前的启动边界。
     def _prepare_local_credential(self) -> None:
         try:
-            credential = (self.control_plane.prepare_local_credential() if self.control_plane is not None
-                          else prepare_local_client_credential(self.agent))
+            credential = prepare_local_client_credential(self.agent)
         except LocalClientCredentialError as exc:
             self._degrade_or_refuse(exc.reason_code)
             return
         self._apply_local_credential(credential, "ok")
 
-    # LLM: 有Agent、认证或原C时凭据不可用必拒绝，不能因旧false/None Agent降级；不覆盖坏文件或轮换。
     # 函数用途: 保存安全原因码并拒绝受管启动，仅独立无鉴权监听器保留不可用状态。
     def _degrade_or_refuse(self, reason_code: str) -> None:
         self._apply_local_credential("", f"unavailable:{reason_code}")
-        if self.agent is not None or self.auth_middleware is not None or self.control_plane is not None:
+        if self.agent is not None or self.auth_middleware is not None:
             raise GatewayLocalCredentialRequired(reason_code)
 
     # LLM: 凭据值、公开状态与中间件绑定必须同步更新；失败时清空绑定，避免上一轮或坏文件残留可用凭据的错觉。
@@ -711,7 +656,6 @@ class GatewayHTTPServer:
                 ),
             }
 
-    # LLM: 先关同C记忆准入及宿主API来源/流池，再沿原HTTP关闭序；不刷新pending，不声称业务资源已停。
     # LLM: 旧构造或未建流池时视为无资源；已有流池仍摘引用并关闭一次，不妨碍插件通道终态封闭。
     # 函数用途: 停止原服务，使已有HTTP后继写入与插件宿主调用失效。
     def stop(self, timeout: float = 5.0) -> None:
@@ -725,8 +669,6 @@ class GatewayHTTPServer:
             unbind_hub(self.paths, hub)
             hub.close()
 
-        if self.coordinator_memory_resources is not None:
-            self.coordinator_memory_resources.close_admission()
         if getattr(self, "plugin_host", None) is not None:
             self.plugin_host.close()
         pool, self.business_stream_pool = getattr(self, "business_stream_pool", None), None

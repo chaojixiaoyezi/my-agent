@@ -10,7 +10,6 @@ import stat
 import time
 from contextlib import closing
 
-from ..common.global_write_commit import execute_global_write
 from ..common.nofollow_fs import NoFollowPathError
 from ..common.text_norm import fold_key
 from .generation_manifest import MemoryGenerationStore
@@ -35,11 +34,10 @@ class MemoryReadIndexGenerationConflict(ValueError):
 class MemoryReadIndex:
     # LLM: 不触发DDL或扫描；不同basename的通用库不能共用同一个索引。
     # 函数用途: 绑定当前owner与确定的SQLite派生路径。
-    def __init__(self, memory_path, *, coordinator_io=False):
+    def __init__(self, memory_path):
         self.store = MemoryGenerationStore(memory_path)
         name = "memory_read_index.sqlite3" if self.store.path.name == "memory.jsonl" else self.store.path.name + ".read_index.sqlite3"
         self.path = self.store.path.with_name(name)
-        self.coordinator_io = coordinator_io
 
     # LLM: 创建前拒绝符号链接和多链接，初始种子0600；只读mode=ro不能意外创建缺失库。
     # 函数用途: 打开本次短连接，拒绝异常索引路径。
@@ -192,10 +190,7 @@ class MemoryReadIndex:
                     conn.execute("INSERT INTO entries_fts(rowid,id,search_text) SELECT rowid,id,search_text FROM entries WHERE id=?",
                                  (entry_id,))
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES ('watermark',?)", (json.dumps(state),))
-        if self.coordinator_io:
-            execute_global_write(publish, require_scope=True)
-        else:
-            publish()
+        publish()
         return self.coverage(root)
 
     def _admit_sqlite(self, admission, growth):
@@ -253,10 +248,7 @@ class MemoryReadIndex:
                         conn.execute(f"DELETE FROM entries WHERE {column}=?", (value,))
 
         try:
-            if self.coordinator_io:
-                execute_global_write(publish, require_scope=True)
-            else:
-                publish()
+            publish()
         except sqlite3.Error:
             return False
         return True
@@ -599,10 +591,7 @@ class MemoryReadIndex:
                     path.unlink()
                 finally:
                     os.close(descriptor)
-        if self.coordinator_io:
-            execute_global_write(erase, require_scope=True)
-        else:
-            erase()
+        erase()
 
 
 def _mutation_digests(record):

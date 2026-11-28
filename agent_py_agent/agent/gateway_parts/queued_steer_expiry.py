@@ -1,9 +1,8 @@
-# LLM: 只按expected_turn_id与校验过的canonical终态收口；pending不生成执行身份，不新增P3，MP调用者必须确持原T与租约末门。
+# LLM: 只按expected_turn_id与校验过的canonical终态收口；pending不生成执行身份，收口仍需持有该请求原锁。
 # 模块用途: 让已失去目标回合的排队插话直接过期，不误开下一轮。
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
@@ -16,6 +15,7 @@ from .io import (
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths
 from .response_renderer import read_gateway_terminal_envelope_report
+from .standalone_sources import require_standalone_request
 
 
 # LLM: 只读且只处理从未执行的输入；目标必须同冻结owner和原会话，旧恢复责任交回原链，不借任意合法终态过期。
@@ -56,7 +56,7 @@ def queued_steer_expiry_response(paths: GatewayPaths, request: dict, *, blocking
             "error_code": "EXPIRED_TARGET_TURN", "expected_turn_id": target, "ended_at": time.time()}
 
 
-# LLM: 供Count0在准入互斥之外只读预检（L02），占到会话名额后再复核一次；结束目标先于容量拒绝；读取不确定（含锁忙）保留pending，不伪造过期。
+# LLM: 供单进程准入在准入互斥之外只读预检（L02），占到会话名额后再复核一次；结束目标先于容量拒绝；读取不确定（含锁忙）保留pending，不伪造过期。
 # 函数用途: 返回可供原准入报告消费的结构化预检结果。
 def queued_steer_pre_acquire(paths: GatewayPaths, request: dict) -> str:
     try:
@@ -65,7 +65,7 @@ def queued_steer_pre_acquire(paths: GatewayPaths, request: dict) -> str:
         return "target_turn_unavailable"
 
 
-# LLM: 调用方持当前pending的T（MP另持原runtime commit门）；精确重读，不搬到processing、不造attempt或手拼canonical格式。
+# LLM: 调用方持当前pending的T；精确重读，不搬到processing、不造attempt或手拼canonical格式。
 # 复用recovery的payload/commit叶，canonical先写成功再移除pending；提交失败保留原pending以便下次重试。
 # 函数用途: 直接封存一条尚未执行的过期插话，返回唯一终态响应；扫描事实变更时不写。
 def expire_queued_steer_locked(
@@ -108,15 +108,13 @@ def expire_queued_steer_locked(
 
 
 # LLM: 只补从未执行的同名输入与展示；不冒充processing源，不跨目标T，不把None Store当输入空账。
-# 函数用途: 在当前真实C末门内补投影，全部成功之后才退休原inbox。
-def project_expired_steer(paths: GatewayPaths, request_id: str, *, admission_gate: object = None) -> bool:
+# 函数用途: 在原请求锁内补投影，全部成功之后才退休原inbox。
+def project_expired_steer(paths: GatewayPaths, request_id: str) -> bool:
     from . import input_delivery_service as inputs
     from .recovery import _commit_gateway_terminal_request, _project_recovered_terminal_response
     from .request_active_index import forget_finished_active_request
 
-    controller = getattr(admission_gate, "_runtime_takeover", None)
-    lease = getattr(controller, "_lease", None)
-    with _projection_scope(paths, request_id, admission_gate, controller, lease):
+    with gateway_turn_transition(paths, request_id):
         path = paths.inbox / (request_id + ".json")
         current = read_json_file_report(path)
         if current.load_error is not None:
@@ -131,8 +129,6 @@ def project_expired_steer(paths: GatewayPaths, request_id: str, *, admission_gat
         _require_never_started(payload)
         inputs.require_gateway_prepared_identity(paths, payload)
         inputs.require_gateway_prepared_identity(paths, canonical)
-        if admission_gate is not None:
-            _validate_expiry_reservation(admission_gate, payload)
         _commit_gateway_terminal_request(paths, paths.terminal / path.name, paths.failed, request_id, canonical)
         summary = {"errors": 0}
         related = inputs._turn_input_request_ids(paths, request_id, summary)
@@ -196,8 +192,6 @@ def _committed_expiry(paths, request, *, blocking: bool = True):
             or gateway_request_fingerprint(canonical, request_id) != gateway_request_fingerprint(request, request_id)):
         raise DataCorruptionError("queued_steer_terminal_conflict")
     _require_same_scope(request, canonical)
-    if canonical.get("route") != request.get("route"):
-        raise DataCorruptionError("queued_steer_terminal_route_conflict")
     return canonical
 
 
@@ -215,6 +209,7 @@ def _has_execution_responsibility(payload):
 # LLM: 提交时复核和预检同源；只有从未执行的输入可走过期adapter。
 # 函数用途: 禁止排队收口覆盖原执行恢复责任。
 def _require_never_started(payload):
+    require_standalone_request(payload)
     if _has_execution_responsibility(payload):
         raise DataCorruptionError("queued_steer_has_execution_responsibility")
 
@@ -225,6 +220,8 @@ def _require_same_scope(request, other):
     from .request_owner_binding import frozen_request_owner
     from .request_worker import request_conversation_parts
 
+    require_standalone_request(request)
+    require_standalone_request(other)
     owner = frozen_request_owner(request)
     conversation = request_conversation_parts(request)
     if (owner is None or owner != frozen_request_owner(other)
@@ -234,68 +231,9 @@ def _require_same_scope(request, other):
         raise DataCorruptionError("queued_steer_scope_conflict")
 
 
-# LLM: 特殊过期收口仅支持真实C；纯记录兼容合同必须在canonical之前拒绝，不能靠事后投影失败挂账。
-# 函数用途: 取得这次过期提交必须具备的真实controller与lease。
-def _expiry_coordinator_source(gate):
-    from .multiprocess_admission import PersistentAdmission
-    from .multiprocess_takeover_runtime import CoordinatorTakeover
-
-    controller = getattr(gate, "_runtime_takeover", None)
-    lease = getattr(controller, "_lease", None)
-    if type(gate) is not PersistentAdmission or type(controller) is not CoordinatorTakeover or lease is None:
-        raise BlockingIOError("queued_steer_coordinator_source_unavailable")
-    return controller, lease
-
-
-# LLM: 每个同步写叶持实际T→controller→lease；捕获对象只在本调用有效，替换controller/lease或closing均拒绝。
-# 函数用途: 为从未执行的过期输入打开当前C元数据末门，Count0仍用原T。
-@contextmanager
-def _projection_scope(paths, request_id, gate, controller, lease):
-    with gateway_turn_transition(paths, request_id):
-        if gate is None:
-            yield
-            return
-        from .multiprocess_admission import _runtime_commit_scope
-
-        current_controller, current_lease = _expiry_coordinator_source(gate)
-        if gate.paths != paths or current_controller is not controller or current_lease is not lease:
-            raise BlockingIOError("queued_steer_coordinator_source_unavailable")
-        with _runtime_commit_scope(gate) as rejection:
-            if rejection:
-                raise BlockingIOError("queued_steer_coordinator_inactive")
-            yield
-
-
-# LLM: 已提交终态不重占P3；旧代/已released原预留可补展示，但其owner、session与原route仍须完全匹配。
-# 函数用途: 核对过期请求原预留，不为补交造路由或执行身份。
-def _validate_expiry_reservation(gate, payload):
-    from .multiprocess_admission import (
-        _UNREADABLE,
-        _legacy_scope_matches,
-        _read_reservation,
-        reservation_file,
-        session_scope_for_request,
-    )
-    from .multiprocess_route import owner_digest, validate_published_route
-    from .request_owner_binding import frozen_request_owner
-
-    owner = frozen_request_owner(payload)
-    if owner is None:
-        raise DataCorruptionError("queued_steer_owner_unavailable")
-    record = _read_reservation(reservation_file(gate.paths, payload["id"]))
-    route = payload.get("route")
-    if route is None and record is None:
-        return
-    if (record is _UNREADABLE or not isinstance(record, dict) or not isinstance(route, dict)
-            or not validate_published_route(payload, gate.count, route.get("c_run_id")).get("ok")
-            or record.get("route") != route or record.get("owner_sha") != owner_digest(owner)
-            or _legacy_scope_matches(payload, record, session_scope_for_request(payload)) is None):
-        raise DataCorruptionError("queued_steer_reservation_conflict")
-
-
 # LLM: 早于ordinary准入检查；只补已提交canonical，原提交器RuntimeError冲突同样保留inbox及冲突投影，不中断扫描。
 # 函数用途: 在下一次派发扫描中偿还过期请求的崩溃补交责任。
-def resume_expired_steer(paths: GatewayPaths, path: Path, *, admission_gate: object = None) -> str | None:
+def resume_expired_steer(paths: GatewayPaths, path: Path) -> str | None:
     try:
         # 终态未知交原 blocked 分支，不退回 ordinary 准入重新派发。
         if not gateway_terminal_exists(paths, path.name):
@@ -305,9 +243,7 @@ def resume_expired_steer(paths: GatewayPaths, path: Path, *, admission_gate: obj
             return "blocked"
         if _committed_expiry(paths, current.payload) is None:
             return None
-        settled = project_expired_steer(paths, path.stem, admission_gate=admission_gate)
-        if admission_gate is not None:
-            admission_gate.release_if_terminal(path.stem)
+        settled = project_expired_steer(paths, path.stem)
         return "expired" if settled else "blocked"
     except (OSError, ValueError, RuntimeError, DataCorruptionError):
         return "blocked"

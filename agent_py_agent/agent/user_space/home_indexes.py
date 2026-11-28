@@ -561,9 +561,7 @@ def replace_home_index_snapshots(
     agent_refs: tuple[AgentIndexRef, ...],
     expected_source_stamps: dict | None = None,
 ) -> None:
-    from ..common.global_write_guard import require_global_writer
 
-    require_global_writer("global_index")
     snapshots = (
         (
             home.global_index_owners_jsonl,

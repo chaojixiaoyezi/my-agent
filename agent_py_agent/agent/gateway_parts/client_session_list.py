@@ -20,60 +20,19 @@ _COUNT_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], int]] = OrderedD
 _COUNT_LOCK = threading.Lock()
 
 
-# LLM: owner 仅由原 scope resolver 解析；C 首末验证原 transport，Count0 沿原被动 Store wrapper，不回退其他 owner。
-# 函数用途: 返回当前 owner 的只读会话库、公开 owner ID 和读取后的来源复核函数。
 def _owner_store(server, scope):
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
-    from .control_plane import GatewayControlPlane
-    from .control_service import _scope_request_payload, resolve_gateway_scope_owner
-    from .multiprocess_http_transport import require_http_transport
-    from .owner_conversation_store import (
-        owner_conversation_store,
-        owner_conversation_store_from_config,
-    )
-    from .request_worker import _resolve_request_owner_from_config
+    """只按认证 scope 打开本 owner 已有会话库，不创建冷目录。"""
+    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
+    from .control_service import resolve_gateway_scope_owner
+    from .owner_conversation_store import owner_conversation_store
 
-    if getattr(server, "control_plane", None) is not None or getattr(server, "drain_runtime", None) is not None:
-        control, runtime, paths = server.control_plane, server.drain_runtime, server.paths
-        if type(control) is not GatewayControlPlane:
-            raise ValueError("http_original_control_required")
-        require_http_transport(runtime, control=control, paths=paths)
-        owner = (scope.resolved_owner
-                 or _resolve_request_owner_from_config(control.config, _scope_request_payload(scope), control.home_root))
-        base_home = home_paths(control.home_root)
-        scoped_home = home_paths_with_owner(base_home, resolve_owner_home(control.home_root, owner))
-        config = control.config
-        if owner != owner_identity_from_config(config):
-            fields = resolve_runtime_paths_for_agent(config, base_home.owner_home_dir, base_home).paths
-            config = fast_replace(config, **{name: "" for name in fields if hasattr(config, name)})
-        store = owner_conversation_store_from_config(config, scoped_home, initialize=False)
-
-        # LLM: 复核捕获的同一来源，不允许读到一半切换、关闭或替换 C 后继续返回正文。
-        # 函数用途: 在只读结果返回前检查原控制面、runtime 和 paths。
-        def recheck():
-            if (server.control_plane is not control or server.drain_runtime is not runtime or server.paths is not paths):
-                raise ValueError("http_original_control_required")
-            require_http_transport(runtime, control=control, paths=paths)
-
-        return store, scoped_home.owner_id, recheck
     base = server.agent
     owner = resolve_gateway_scope_owner(base, scope)
     result = resolve_owner_home(base.home_paths.root, owner)
     home = home_paths_with_owner(base.home_paths, result)
     store = owner_conversation_store(base, home, initialize=False)
 
-    # LLM: 原单进程没有 coordinator transport；读取仍由已解析 owner Store 负责。
-    # 函数用途: 保持两种执行模式一致的返回形状。
-    def recheck():
-        return None
-
-    return store, home.owner_id, recheck
+    return store, home.owner_id
 
 
 # LLM: 游标绑定当前渠道、用户与访问级别；摘要不是授权，owner 仍须由原请求身份解析。
@@ -277,7 +236,7 @@ def _message_count(path, thread_id, remaining, max_cached):
         return None
 
 
-# LLM: 目录或原 C 来源不可用时丢弃整页，不泄露路径或异常原文，也不借其他 owner 的库补结果。
+# LLM: 目录不可用时丢弃整页，不泄露路径或异常原文，也不借其他 owner 的库补结果。
 # 函数用途: 返回固定的列表不可用回执。
 def _catalog_failure(owner_id, error):
     from .client_service import _safe_load_error
@@ -376,7 +335,7 @@ def list_owner_sessions(
             "load_errors": errors}
 
 
-# LLM: wrapper 共用唯一 owner Store 与 scope；在途入口只消费当页绑定，读完仍须验证 C 原来源。
+# LLM: wrapper 共用唯一 owner Store 与 scope；在途入口只消费当页绑定。
 # 函数用途: 为 HTTP 与后续业务调用返回相同的 owner 会话列表。
 def gateway_client_session_list(
     server, scope, *, limit: int = BUSINESS_LIST_DEFAULT_ROWS, cursor: str | None = None,
@@ -384,7 +343,7 @@ def gateway_client_session_list(
 ) -> dict:
     owner_id = ""
     try:
-        store, owner_id, recheck = _owner_store(server, scope)
+        store, owner_id = _owner_store(server, scope)
         inflight = None
         if include_inflight:
             from .client_inflight_projection import client_inflight_index
@@ -400,7 +359,6 @@ def gateway_client_session_list(
         body = list_owner_sessions(store, owner_id=owner_id, viewer_user_id=scope.user_id,
                                    viewer_channel=scope.channel, all_user_access=bool(scope.all_user_access),
                                    limit=limit, cursor=cursor, inflight=inflight)
-        recheck()
         return body
     except ValueError as exc:
         if str(exc) == "invalid session cursor":
@@ -480,16 +438,13 @@ def _history_from_target(store, server, scope, target_thread_id, *, max_turns, b
     return result
 
 
-# LLM: 与旧 coordinator 历史共用来源首末门和安全错误投影；空/拒绝结果也复核，不初始化 foreign Agent。
 # 函数用途: 为同 owner 的指定线程读取历史并附加原在途字段。
 def read_client_history_by_thread(server, scope, target_thread_id: str, *, max_turns: int, before: int | None):
     from .client_service import GatewayClientHistoryResult, _safe_load_error
 
     try:
-        store, _owner_id, recheck = _owner_store(server, scope)
-        result = _history_from_target(store, server, scope, target_thread_id, max_turns=max_turns, before=before)
-        recheck()
-        return result
+        store, _owner_id = _owner_store(server, scope)
+        return _history_from_target(store, server, scope, target_thread_id, max_turns=max_turns, before=before)
     except Exception as exc:  # noqa: BLE001 历史读取只公开固定错误类别，不泄露路径或异常原文。
         return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
 

@@ -951,23 +951,13 @@ def _harvest_control(state: WatchState) -> dict:
 
 
 # LLM: drain只能替换来源字段；宿主控制事实从原state深拷贝，不能被外部checkpoint删除或伪造。
-# 函数用途: 在本地、请求和inline吸收路径共用宿主checkpoint保留规则。
+# 函数用途: 在后台收割和 inline 吸收路径共用宿主 checkpoint 保留规则。
 def _merge_harvest_checkpoint(state: WatchState, checkpoint: dict) -> dict:
     merged = {key: deepcopy(value) for key, value in checkpoint.items() if key != "_host_harvest"}
     host = (state.source_checkpoint or {}).get("_host_harvest")
     if isinstance(host, dict):
         merged["_host_harvest"] = deepcopy(host)
     return merged
-
-
-# LLM: 仅首次到期冻结可越过旧next_due_at；同deadline已有边界后重试仍服从持久正退避。
-# 函数用途: 给请求发现与准入判断是否需要立即冻结窗口。
-def _harvest_deadline_needs_freeze(opened_at, window, checkpoint, now):
-    if window <= 0 or now < opened_at + window:
-        return False
-    control = (checkpoint or {}).get("_host_harvest", {})
-    boundary = control.get("boundary") if isinstance(control, dict) else None
-    return not isinstance(boundary, dict) or boundary.get("deadline") != opened_at + window
 
 
 # LLM: 原子换代复用普通文件语义；未完成片段不能跨inode拼接，已读字节归零且只记一次缺口。
@@ -1347,8 +1337,6 @@ def _deduplicate_source_records(
     state: WatchState,
     drain: DrainResult,
     transaction: dict[str, Any],
-    *,
-    persist: bool = True,
 ) -> None:
     """Filter adapter overlaps by their durable record keys before the engine."""
 
@@ -1387,9 +1375,7 @@ def _deduplicate_source_records(
     drain.events = accepted_events
     drain.source_record_keys = accepted_keys
     drain.cursor = int(state.cursor) + len(accepted_events)
-    transaction["source_record_keys"] = list(accepted_keys.values())
-    if persist:
-        _stage_harvest_source_record_keys(state, transaction, list(accepted_keys.values()))
+    _stage_harvest_source_record_keys(state, transaction, list(accepted_keys.values()))
 
 
 def judge_headroom(state: WatchState) -> int:

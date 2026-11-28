@@ -13,9 +13,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+from ..common.process_identity import kernel_terminated, process_birth, store_birth
 from ..contracts.diagnostics import DIAGNOSTIC_DETAILS_MAX_BYTES, redact_diagnostic_text
-from ..gateway_parts.multiprocess_executor_identity import process_birth
-from ..gateway_parts.multiprocess_native_host_observation import kernel_terminated, store_birth
 from ..tooling import process_registry as _registry_module
 from ..tooling.process_registry import (
     ProcessRegistry,
@@ -143,7 +142,7 @@ def _agent_process_root(agent: object) -> Path | None:
     return process_session_store_root(workspace or owner, owner)
 
 
-# LLM: Count0保原循环/锁顺序，MP仅共用单会话发表叶；宿主周期tick与前台安全点共用；投影仅提供初步目录内容，发通知前仍核原status/target并持久去重，不缓存通知结论。
+# LLM: 宿主周期检查与前台安全点共用同一实现；投影仅提供初步目录内容，发通知前仍核原status/target并持久去重，不缓存通知结论。
 # 仅任务的自然exited可唤醒；持久unknown不可再转终态，直接跳过；其余轻量刷新后重读原ID与收件身份。
 # 查询仅拷贝候选，末尾有界TTL不影响仍pending的wake读取；通知关闭时仍可做安全历史维护。
 # 函数用途: 不读日志地收割后台命令并通知所属主会话；保留坏记录重试与通知去重，不反复查询历史未知项。

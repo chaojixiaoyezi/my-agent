@@ -251,27 +251,9 @@ def apply_owner_retention(
     home: object,
     *,
     now: datetime | None = None,
-    commit_transition=None,
-    expected_policy_fingerprint=None,
     scan_budget: bool = True,
     config: object = None,
 ) -> MemoryRetentionReport:
-    if commit_transition is not None:
-        from ..common.global_write_commit import execute_global_write, global_write_commit_scope
-        from ..gateway_parts.multiprocess_mode import current_worker_partition
-
-        if current_worker_partition() is not None:
-            candidates = commit_transition(lambda: CandidateService(home.owner_memory_candidates_jsonl))
-            service = MemoryRetentionService(home_paths=home, candidates=candidates, config=config)
-            return service.apply(now=now, commit_transition=commit_transition,
-                expected_policy_fingerprint=expected_policy_fingerprint, scan_budget=scan_budget)
-
-        with global_write_commit_scope(commit_transition):
-            candidates = CandidateService(home.owner_memory_candidates_jsonl, coordinator_io=True)
-            service = MemoryRetentionService(home_paths=home, candidates=candidates, config=config)
-            # 领域提交先建立短窗口，锁出生/raw写才能复用当前门，不能重入同一transition。
-            return service.apply(now=now, commit_transition=execute_global_write,
-                expected_policy_fingerprint=expected_policy_fingerprint, scan_budget=scan_budget)
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
     service = MemoryRetentionService(home_paths=home, candidates=candidates, config=config)
     return service.apply(now=now, scan_budget=scan_budget)
