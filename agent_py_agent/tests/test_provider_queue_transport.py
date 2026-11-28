@@ -317,20 +317,22 @@ def test_zero_matches_old_physical_path_requests_exceptions_events_and_no_lock(m
 
 @pytest.mark.parametrize("limit", [0, 1])
 @pytest.mark.parametrize("bound", ["deadline", "max_response_bytes"])
-def test_cached_http_error_strict_cleanup_respects_zero_switch(monkeypatch, limit, bound):
+@pytest.mark.parametrize("cached", [False, True])
+def test_strict_http_error_consumer_uses_cache_independently_of_admission(monkeypatch, limit, bound, cached):
     options = {bound: time.monotonic() + 2 if bound == "deadline" else 2048}
     req = request(limit, max_retries=1, **options)
     body = io.BytesIO(b"{}")
     exc = urllib.error.HTTPError(req.url, 503, "busy", {}, body)
-    setattr(exc, http._HTTP_ERROR_DETAIL_ATTR, "cached-body")
-    if limit:
-        body.close()  # 开启时缓存来自已经消费/关闭的物理错误响应，不能再读。
+    if cached:
+        body.close()
+        setattr(exc, http._HTTP_ERROR_DETAIL_ATTR, "cached-body")
     reads = []
     monkeypatch.setattr(http, "read_response_body", lambda response, envelope: reads.append(envelope) or b"{}")
     monkeypatch.setattr(http, "_should_retry_http_error", lambda *a: True)
     assert http._request_http_retry(exc, req, 0, 1)
-    assert reads == ([req] if limit == 0 else [])
-    assert body.closed  # 关闭时保留旧严格清理合同，开启时不重复清理已关闭响应。
+    assert reads == ([] if cached else [req])
+    assert body.closed
+    assert http._http_error_detail(exc) == ("cached-body" if cached else "{}")
 
 
 @pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])

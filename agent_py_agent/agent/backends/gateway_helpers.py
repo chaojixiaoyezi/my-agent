@@ -341,6 +341,8 @@ def _is_unlabeled_provider_rejection(exc: urllib.error.HTTPError) -> bool:
         return False
     try:
         payload = _provider_error_payload(_http_error_detail(exc))
+    except InterruptedError:
+        raise
     except Exception:
         return False
     if not isinstance(payload, dict) or not payload:
@@ -436,6 +438,7 @@ def get_json(request: GatewayRequest) -> dict[str, Any]:
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
+        _consume_http_error(exc, request, read_body=True)
         _dump_provider_rejection(exc)
         raise _runtime_http_error(exc) from exc
     except _NETWORK_IO_ERRORS as exc:
@@ -946,6 +949,7 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
+        retry_scheduled = _request_http_retry(exc, request, attempt, last_attempt)
         controlled = provider_attempt_controls_transport_retries()
         if exc.code == 429:
             note_provider_transport_failure_time()
@@ -953,7 +957,6 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
             note_provider_transport_failure_time()
             after = _retry_after_header_seconds(exc)
             finish_provider_transport_failure(minimum_delay=min(after or 0.0, _MAX_RETRY_AFTER_SECONDS))
-        retry_scheduled = _request_http_retry(exc, request, attempt, last_attempt)
         if controlled and (exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500):
             retry_scheduled = False
         retry_wait_seconds = _retry_delay_seconds(exc, attempt, request=request) if retry_scheduled else 0.0
@@ -1036,21 +1039,11 @@ def _request_retry_wait(request: GatewayRequest, seconds: float) -> None:
     remaining_deadline_seconds(request.deadline)
 
 
-# LLM: 零重试错误立即结束；只跳过开启限流时已在名额内消费的缓存，默认关仍走原严格正文清理合同。
-# 函数用途: 清理当前 HTTP 错误响应并决定是否重试，不因错误体缓存改变零开关行为。
+# 先裁决错误正文的停止与收尾，再根据已经缓存的事实判定重试。
 def _request_http_retry(exc: urllib.error.HTTPError, request: GatewayRequest, attempt: int, last_attempt: int) -> bool:
+    _consume_http_error(exc, request, read_body=request.max_retries != 0)
     if request.max_retries == 0:
-        if not isinstance(getattr(exc, "_my_agent_provider_error_detail", None), str):
-            setattr(exc, _HTTP_ERROR_DETAIL_ATTR, "")
-        _GatewayResponseGuard(exc).abort()
         return False
-    admitted_body_cached = _physical_admission_enabled(request) and isinstance(
-        getattr(exc, "_my_agent_provider_error_detail", None), str)
-    if (request.deadline is not None or request.max_response_bytes is not None) and not admitted_body_cached:
-        with _gateway_response_scope(exc) as (response, guard):
-            with _provider_interrupt_callback(guard.interrupt), _request_deadline_scope(request, guard):
-                body = read_response_body(response, request)
-                setattr(exc, _HTTP_ERROR_DETAIL_ATTR, body.decode("utf-8", "replace"))
     retry = _should_retry_http_error(exc, attempt, last_attempt)
     if request.max_retries is not None and attempt < last_attempt:
         retry = retry or _is_unlabeled_provider_rejection(exc)
@@ -1069,7 +1062,7 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
         return response
     except urllib.error.HTTPError as exc:
         try:
-            _read_admitted_http_error(exc, request)
+            _consume_http_error(exc, request, read_body=request.max_retries != 0, require_body=True)
         finally:
             lease.release()
         raise
@@ -1078,25 +1071,35 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
         raise
 
 
-# LLM: 限流开启时错误响应同样是物理请求；原错误体缓存只读一次，严格限制/停止仍通过既有 guard。
-# 函数用途: 在归还名额之前关闭失败响应，保留之后分类所需的错误事实。
-def _read_admitted_http_error(exc: urllib.error.HTTPError, request: GatewayRequest) -> None:
+# 生产消费点共同拥有错误正文的停止、预算与关闭。已有缓存证明正文已经由前一消费点处理。
+def _consume_http_error(
+    exc: urllib.error.HTTPError, request: GatewayRequest, *, read_body: bool, require_body: bool = False,
+) -> None:
+    if isinstance(getattr(exc, _HTTP_ERROR_DETAIL_ATTR, None), str):
+        return
     with _gateway_response_scope(exc) as (response, guard):
         raw = b""
-        if request.max_retries != 0:
+        if read_body:
             try:
                 with _provider_interrupt_callback(guard.cancel), _request_deadline_scope(request, guard):
                     if not _provider_is_interrupted():
                         raw = read_response_body(response, request)
-            except (ProviderTimeoutError, *_NETWORK_IO_ERRORS) as read_error:
-                if not (guard.cancelled or _provider_is_interrupted()):
-                    raise
+            except InterruptedError:
                 guard.abort()
-                raise InterruptedError("模型接口请求已被用户停止") from read_error
+                raise
+            except (ProviderTimeoutError, *_NETWORK_IO_ERRORS) as read_error:
+                if guard.settle_completion() or _provider_is_interrupted():
+                    guard.abort()
+                    raise InterruptedError("模型接口请求已被用户停止") from read_error
+                if require_body or request.deadline is not None or request.max_response_bytes is not None:
+                    raise
+                # 普通响应的诊断正文断流时，仍保留已经取得的 HTTP 状态。
+        else:
+            guard.abort()
         if guard.settle_completion() or _provider_is_interrupted():
             guard.abort()
             raise InterruptedError("模型接口请求已被用户停止") from exc
-        setattr(exc, _HTTP_ERROR_DETAIL_ATTR, raw.decode("utf-8", "replace"))
+        _cache_http_error_detail(exc, raw)
 
 
 
@@ -1613,6 +1616,8 @@ def _dump_provider_rejection(exc: urllib.error.HTTPError) -> None:
         }
         with open(target, "a", encoding="utf-8") as handle:
             handle.write(hot_json.dumps(record, ensure_ascii=False) + "\n")
+    except InterruptedError:
+        raise
     except Exception:
         return
 
@@ -1829,13 +1834,19 @@ def _provider_error_indicates_context_window(detail: str) -> bool:
 
 
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
-    cached = getattr(exc, "_my_agent_provider_error_detail", None)
+    cached = getattr(exc, _HTTP_ERROR_DETAIL_ATTR, None)
     if isinstance(cached, str):
         return cached
     try:
         raw = exc.read()
+    except InterruptedError:
+        raise
     except Exception:
         raw = b""
+    return _cache_http_error_detail(exc, raw)
+
+
+def _cache_http_error_detail(exc: urllib.error.HTTPError, raw: object) -> str:
     if isinstance(raw, bytes):
         detail = raw.decode("utf-8", "replace")
     else:

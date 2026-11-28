@@ -61,6 +61,8 @@ def discover_provider_model_metadata(options: ProviderMetadataOptions) -> Provid
     for path in _metadata_paths(options.api_base, options.model_name):
         try:
             payload = get_json(_metadata_request(options, path, headers))
+        except InterruptedError:
+            raise
         except Exception:  # noqa: BLE001 - discovery must fall back to configured capacity
             continue
         record = _model_record(payload, options.model_name)
