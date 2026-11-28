@@ -84,6 +84,17 @@ class CandidatePage:
     generation: int
 
 
+@dataclass(frozen=True, slots=True)
+class _RunProjection:
+    run: tuple
+    membership: tuple[tuple[str, str, str], ...]
+    current_membership: frozenset[tuple[str, str, str]]
+    skill_digest: str | None
+    lookup: tuple[str, str, int]
+    system_name: tuple[str, str, int, str] | None
+    reusable: tuple[tuple, ...]
+
+
 class _RunIndexConnection(TrackedSQLiteConnection):
     """池中的连接保留 SQLite 自身的检查点策略，归还只结束本次借用的游标。"""
 
@@ -263,15 +274,17 @@ class SubagentRunIndex:
             return [self._membership_revision(db), row[0]]
 
     @staticmethod
-    def _record_skill_reference_projection(db, run_id, attrs, *, active, in_recovery):
-        # The recovery selection includes some ended runs, whose references no longer protect skills.
+    def _skill_reference_digest(attrs, *, active, in_recovery):
+        # 恢复范围可能含已结束的 run，其 Skill 引用不再保护 Skill。
         if active:
             projection = ({key: attrs[key] for key in (
                 "skill_snapshot_refs", "skill_refs", "scheduler_skill_refs", "allowed_skills",
             ) if key in attrs} if isinstance(attrs, dict) else attrs)
-            digest = hashlib.sha256(_identity_key(projection).encode()).hexdigest()
-        else:
-            digest = "closed" if in_recovery else None
+            return hashlib.sha256(_identity_key(projection).encode()).hexdigest()
+        return "closed" if in_recovery else None
+
+    @staticmethod
+    def _write_skill_reference_fingerprint(db, run_id, digest):
         if digest is None:
             changed = db.execute("DELETE FROM skill_reference_fingerprints WHERE run_id=?", (run_id,)).rowcount
         else:
@@ -427,7 +440,7 @@ class SubagentRunIndex:
     # 函数用途: 在规范文件写入前留下精确 run 未结记录及首存没有 locator 时的恢复定位字段。
     def mark_pending(self, run_id: str, *, task=None) -> None:
         run_id = validate_opaque_id(run_id, kind="run_id")
-        recovery, published = None, False
+        recovery_json, published, can_reactivate = None, False, False
         if task is not None:
             if task.id != run_id:
                 raise ValueError("pending canonical identity mismatch")
@@ -446,9 +459,11 @@ class SubagentRunIndex:
             if canonical is None:
                 raise ValueError("pending canonical path unavailable")
             published = canonical.exists() or (self.workspace / run_id / "task.json").exists()
+            recovery_json = _identity_key(recovery)
+            can_reactivate = not task_status_in(task.status, SUBAGENT_ENDED_STATUSES)
         with self.connect(write=True) as db:
             prior = db.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if recovery is not None:
+            if recovery_json is not None:
                 # 旧 committed 或没有恢复凭据的未知 pending 都不可因文件缺失而删除占位。
                 published = published or bool(db.execute(
                     "SELECT 1 FROM runs r WHERE r.run_id=? AND (r.pending=0 OR EXISTS "
@@ -456,11 +471,10 @@ class SubagentRunIndex:
                     "(SELECT 1 FROM pending_commits p WHERE p.run_id=r.run_id))", (run_id,)).fetchone())
                 db.execute("INSERT INTO pending_commits VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
                            "recovery=excluded.recovery,was_published=max(was_published,excluded.was_published)",
-                           (run_id, _identity_key(recovery), int(published)))
+                           (run_id, recovery_json, int(published)))
             db.execute("INSERT INTO runs(run_id,active,audit_epoch,updated,pending) VALUES (?,1,NULL,0,1) "
                        "ON CONFLICT(run_id) DO UPDATE SET pending=1", (run_id,))
-            reactivation = (prior is not None and not prior[0] and task is not None
-                            and not task_status_in(task.status, SUBAGENT_ENDED_STATUSES))
+            reactivation = prior is not None and not prior[0] and can_reactivate
             if reactivation:
                 db.execute("UPDATE runs SET active=1 WHERE run_id=?", (run_id,))
             if prior is None or reactivation:
@@ -472,25 +486,33 @@ class SubagentRunIndex:
     # 函数用途: 规范状态发表后原子更新计数、谱系、系统展示编号及三种精确复用身份。
     def upsert(self, task, *, connection=None) -> None:
         if connection is None:
-            with self.connect(write=True) as db:
-                self.upsert(task, connection=db)
-            return
+            with self.upserting(task):
+                pass
+        else:
+            # 显式连接沿用调用方已建立的事务，以便原子地组合其他 SQL。
+            self._write_projection(connection, self._prepare_projection(task), watch=self._watch_creation_basis())
+
+    def _watch_creation_basis(self) -> bool:
+        return bool(creation_guard_held(self.workspace) or active_creation_root(self.workspace))
+
+    @contextmanager
+    def upserting(self, task):
+        """先从规范快照准备列，再在同一写事务中发表投影和调用方的 SQL。"""
+        projection = self._prepare_projection(task)
+        watch = self._watch_creation_basis()
+        with self.connect(write=True) as db:
+            self._write_projection(db, projection, watch=watch)
+            yield db
+
+    def _prepare_projection(self, task) -> _RunProjection:
         run_id = validate_opaque_id(task.id, kind="run_id")
-        watch_commit = (creation_guard_held(self.workspace) or active_creation_root(self.workspace)) and not connection.run_creation_basis_changed
-        before = self._creation_basis(connection, run_id) if watch_commit else None
         attrs = task.attributes if isinstance(task.attributes, dict) else {}
         try:
             epoch = max(0, int(attrs.get("audit_run_epoch") or 0))
         except (TypeError, ValueError):
             epoch = None
         active = int(not task_status_in(task.status, SUBAGENT_ENDED_STATUSES))
-        previous_active = connection.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        connection.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
-                           "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0",
-                           (run_id, active, epoch, task.updated_at or task.created_at or 0))
-        previous_members = set(connection.execute(
-            "SELECT scope_id,kind,run_id FROM membership WHERE run_id=? AND kind IN ('status','thread','lineage')", (run_id,)))
-        connection.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
+        updated = task.updated_at or task.created_at or 0
         lineage = {run_id, str(task.root_id or "").strip(), str(task.parent_id or "").strip(),
                    str(attrs.get("conversation_task_id") or "").strip()}
         rows = [(key, "lineage", run_id) for key in lineage if key]
@@ -510,45 +532,63 @@ class SubagentRunIndex:
         request = str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()
         if request:
             rows.append((request, "request", run_id))
-        connection.executemany("INSERT INTO membership VALUES (?,?,?)", rows)
-        self._record_skill_reference_projection(
-            connection, run_id, task.attributes, active=active,
+        skill_digest = self._skill_reference_digest(
+            task.attributes, active=active,
             in_recovery=any(kind in {"closeout", "source_lifecycle", "parent_wait"} for _, kind, _ in rows),
         )
-        current_members = {row for row in rows if row[1] in {'status', 'thread', 'lineage'}}
-        if any(row[1] == 'status' and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
-            previous_members = set()
-        if not active:
-            current_members = set()
-        if current_members != previous_members:
-            self._ensure_membership_revision(connection)
-            connection.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
+        current_members = frozenset(row for row in rows if row[1] in {"status", "thread", "lineage"} and active)
+
         parent = text_value(task.parent_id)
         cover_open = int(not task_status_in(task.status, SUBAGENT_RECOVERY_CLOSED_STATUSES))
-        connection.execute("INSERT INTO run_lookup VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
-                           "parent_id=excluded.parent_id,cover_open=excluded.cover_open", (run_id, parent, cover_open))
-        connection.execute("DELETE FROM system_names WHERE run_id=?", (run_id,))
         match = re.fullmatch(r"agent-d(0|[1-9][0-9]*)-.+-([1-9][0-9]*)", text_value(task.agent_name))
-        if match:
-            connection.execute("INSERT INTO system_names VALUES (?,?,?,?)",
-                               (run_id, parent, int(match[1]), match[2]))
-        connection.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
+        system_name = (run_id, parent, int(match[1]), match[2]) if match else None
+        reusable = []
         if task_status_in(task.status, SUBAGENT_REUSABLE_STATUSES):
             identities = {"work": text_value(attrs.get("work_scope_key")),
                           "repair": repair_contract_identity_from_context_packs(task.context_packs),
                           "idempotency": idempotency_contract_identity_from_context_packs(task.context_packs)}
             roots = _write_roots_key(task.allowed_write_roots, exclude=task.task_dir)
-            for kind, identity in identities.items():
-                if identity:
-                    connection.execute("INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?)",
-                                       (kind, _identity_key(identity), parent, text_value(task.root_id),
-                                        text_value(task.role), roots, _display_identity(task.agent_name),
-                                        run_id, task.updated_at or task.created_at or 0))
-        connection.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
+            if any(identities.values()):
+                common = (parent, text_value(task.root_id), text_value(task.role), roots,
+                          _display_identity(task.agent_name), run_id, updated)
+                reusable = [(kind, _identity_key(identity), *common) for kind, identity in identities.items()
+                            if identity]
+        return _RunProjection(
+            run=(run_id, active, epoch, updated), membership=tuple(rows), current_membership=current_members,
+            skill_digest=skill_digest, lookup=(run_id, parent, cover_open), system_name=system_name,
+            reusable=tuple(reusable),
+        )
+
+    def _write_projection(self, db, projection: _RunProjection, *, watch: bool) -> None:
+        run_id, active, _, _ = projection.run
+        before = self._creation_basis(db, run_id) if watch and not db.run_creation_basis_changed else None
+        previous_active = db.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        db.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
+                   "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0",
+                   projection.run)
+        previous_members = set(db.execute(
+            "SELECT scope_id,kind,run_id FROM membership WHERE run_id=? AND kind IN ('status','thread','lineage')", (run_id,)))
+        db.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
+        db.executemany("INSERT INTO membership VALUES (?,?,?)", projection.membership)
+        self._write_skill_reference_fingerprint(db, run_id, projection.skill_digest)
+        if any(row[1] == "status" and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
+            previous_members = set()
+        if projection.current_membership != previous_members:
+            self._ensure_membership_revision(db)
+            db.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
+        db.execute("INSERT INTO run_lookup VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
+                   "parent_id=excluded.parent_id,cover_open=excluded.cover_open", projection.lookup)
+        db.execute("DELETE FROM system_names WHERE run_id=?", (run_id,))
+        if projection.system_name is not None:
+            db.execute("INSERT INTO system_names VALUES (?,?,?,?)", projection.system_name)
+        db.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
+        if projection.reusable:
+            db.executemany("INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?)", projection.reusable)
+        db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
         if previous_active != (active,):
-            self._record_capacity_change(connection, run_id)
-        if before is not None and before != self._creation_basis(connection, run_id):
-            connection.run_creation_basis_changed = True
+            self._record_capacity_change(db, run_id)
+        if before is not None and before != self._creation_basis(db, run_id):
+            db.run_creation_basis_changed = True
 
     @staticmethod
     def _record_capacity_change(db, run_id):
@@ -983,8 +1023,7 @@ class SubagentRunIndex:
                                 raise InventoryCanonicalMismatch("inventory canonical directory changed")
                             if task.id != run_id:
                                 raise InventoryCanonicalMismatch("inventory canonical identity mismatch")
-                            with self.connect(write=True) as db:
-                                self.upsert(task, connection=db)
+                            with self.upserting(task) as db:
                                 db.execute("UPDATE inventory SET done=1,error_type='' WHERE seq=?", (seq,))
                     finally:
                         os.close(directory_fd)
@@ -1027,8 +1066,7 @@ class SubagentRunIndex:
                 raise InventoryCanonicalMismatch("inventory canonical directory changed")
             if task.id != run_id:
                 raise InventoryCanonicalMismatch("inventory canonical identity mismatch")
-            with self.connect(write=True) as db:
-                self.upsert(task, connection=db)
+            with self.upserting(task) as db:
                 db.execute("UPDATE inventory SET done=1,error_type='' WHERE seq=?", (seq,))
 
     # LLM: 恢复库存只按 pending 索引定位，大小恒有界；JSON 中只有宿主先写的定位字段，不是权威业务状态。
