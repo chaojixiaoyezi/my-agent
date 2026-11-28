@@ -8,6 +8,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
@@ -25,7 +26,7 @@ _HELD_CONNECTIONS = {}
 _HELD_LOCK = threading.Lock()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
-_PARKED = {}
+_PARKED = OrderedDict()
 _PARKED_LOCK = threading.Lock()
 # S3-11a：按库的停放代次；恢复退役该库时换新值。借出期间代次变了的连接归还时不再停放。
 #   T4-02：新值取全进程单调序号（只在 _PARKED_LOCK 内取），退役后该库已无活连接登记时删掉表项，退役过的临时库
@@ -34,6 +35,7 @@ _PARKED_EPOCHS = {}
 _PARKED_EPOCH_SEQUENCE = itertools.count(1)
 # S3-11a：物理关闭未确认的停放记录，保留强引用（SH 门与额度照旧占着），下一次退役该库时重试。
 _UNCLOSED_PARKED = []
+_UNCLOSED_RETIREMENT_CURSOR = 0
 # S3-11a：fork 前的停放栈；子进程只保留引用，不借出、不关闭（不调 SQLite C 接口，代次锁 flock 与父进程共享）。
 _INHERITED_PARKED = []
 # 每个库最多停放的空闲受守护连接条数（各开启方合计）。
@@ -43,10 +45,11 @@ SQLITE_PARKED_PER_DB_COUNT = 3
 # LLM: fork 回调里不调 SQLite C 接口、不关任何 FD；继承的停放栈只留引用（S3-11a）。
 # 函数用途: 子进程重置登记锁并换一个空的停放栈。
 def _after_fork():
-    global _HELD_LOCK, _PARKED, _PARKED_LOCK, _UNCLOSED_PARKED
+    global _HELD_LOCK, _PARKED, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     _HELD_LOCK = threading.Lock()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
-    _PARKED, _UNCLOSED_PARKED = {}, []
+    _PARKED, _UNCLOSED_PARKED = OrderedDict(), []
+    _UNCLOSED_RETIREMENT_CURSOR = 0
     _PARKED_LOCK = threading.Lock()
 
 
@@ -825,7 +828,7 @@ def _prune_parked_epoch(path) -> None:
 #   控制回执退役车道据此给空载等待加上限，外部恢复意图不必等满空载封顶。
 # 函数用途: 返回本进程此刻是否有跨线程停放的连接。
 def parked_runtime_connections_present() -> bool:
-    return bool(_PARKED)
+    return bool(_PARKED or _UNCLOSED_PARKED)
 
 
 # LLM: S3-11a：容量或 FD 受压时最先回收的对象（不属于任何线程）。path 为 None 时取全进程最早停放的一条，否则只取该库的。
@@ -847,6 +850,72 @@ def evict_parked_runtime_connection(path=None) -> bool:
 # LLM: S3-11a：由 retire_idle_connections（Gateway 退役段定期调用）驱动：已有恢复意图的库全部退役（外部进程的 EX
 #   不必等到空闲期限），停放超过 SQLITE_POOL_IDLE_TIMEOUT_SECONDS 的逐条关闭。每个停放库只多一次意图 lexists。
 # 函数用途: 清理到期或待恢复库的停放连接；返回确认关闭的条数。
+def unclosed_parked_retirement_candidates(deadline):
+    """从未确认关闭表领取重试，物理关闭仍由现有收尾函数确认。"""
+    global _UNCLOSED_RETIREMENT_CURSOR
+    if not _PARKED_LOCK.acquire(blocking=False):
+        return
+    try:
+        remaining = len(_UNCLOSED_PARKED)
+    finally:
+        _PARKED_LOCK.release()
+    for _ in range(remaining):
+        if time.monotonic() >= deadline or not _PARKED_LOCK.acquire(blocking=False):
+            return
+        try:
+            if not _UNCLOSED_PARKED:
+                return
+            index = _UNCLOSED_RETIREMENT_CURSOR % len(_UNCLOSED_PARKED)
+            _UNCLOSED_RETIREMENT_CURSOR = index + 1
+            retry = _UNCLOSED_PARKED[index]
+            tail = _UNCLOSED_PARKED.pop()
+            if index < len(_UNCLOSED_PARKED):
+                _UNCLOSED_PARKED[index] = tail
+        finally:
+            _PARKED_LOCK.release()
+        yield int(_close_parked_quietly(retry))
+
+
+def parked_retirement_candidates(now, deadline):
+    """轮转停放栈，每次最多领取一条，探测恢复意图时不持停放锁。"""
+    from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+    if not _PARKED_LOCK.acquire(blocking=False):
+        return
+    try:
+        remaining = len(_PARKED)
+    finally:
+        _PARKED_LOCK.release()
+    for _ in range(remaining):
+        if time.monotonic() >= deadline or not _PARKED_LOCK.acquire(blocking=False):
+            return
+        try:
+            if not _PARKED:
+                return
+            key = next(iter(_PARKED))
+            record = _PARKED[key][0]
+            parked_since = record["parked_since"]
+            _PARKED.move_to_end(key)
+        finally:
+            _PARKED_LOCK.release()
+        pending = runtime_db_recovery_pending(key[0])
+        claimed = False
+        if ((pending or now - parked_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+                and time.monotonic() < deadline and _PARKED_LOCK.acquire(blocking=False)):
+            try:
+                stack = _PARKED.get(key)
+                if stack and stack[0] is record and record.get("parked_since") == parked_since:
+                    if pending and _PARKED_EPOCHS.get(key[0], 0) == record["epoch"]:
+                        _PARKED_EPOCHS[key[0]] = next(_PARKED_EPOCH_SEQUENCE)
+                    stack.pop(0)
+                    if not stack:
+                        del _PARKED[key]
+                    claimed = True
+            finally:
+                _PARKED_LOCK.release()
+        yield int(claimed and _close_parked_quietly(record))
+
+
 def sweep_parked_runtime_connections(now) -> int:
     from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 

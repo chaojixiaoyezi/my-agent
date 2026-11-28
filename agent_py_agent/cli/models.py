@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..agent.conversation.background_shutdown import BackgroundShutdown
+    from ..agent.observability.gateway_exec_stall import ExecStallWatch
 from ..agent.gateway_parts.status_rendering import GatewayReadiness as _GatewayReadiness
 
 
@@ -77,6 +78,16 @@ def _new_background_shutdown() -> BackgroundShutdown:
     return BackgroundShutdown()
 
 
+@dataclass(slots=True)
+class GatewayExecDiagnostics:
+    """该代 Gateway 实际执行池装配后才有停滞观察者。"""
+    watch: ExecStallWatch | None = None
+
+    def public_status(self) -> dict:
+        watch = self.watch
+        return watch.public_status() if watch is not None else {}
+
+
 # LLM: This immutable value follows one exact Gateway process generation from setup through
 # cleanup. Identity/start time scope stop markers; the log byte offset scopes diagnostics.
 #   background_shutdown只持原进程内片观察，不成为任务状态/执行许可，cleanup必须核原future和claim。
@@ -91,6 +102,8 @@ class GatewayRunContext:
     process_identity: dict[str, object] = field(default_factory=dict)
     process_started_at: float = 0.0
     background_shutdown: BackgroundShutdown = field(default_factory=_new_background_shutdown)
+
+    exec_diagnostics: GatewayExecDiagnostics = field(default_factory=GatewayExecDiagnostics, compare=False, repr=False)
 
     @property
     def config(self):

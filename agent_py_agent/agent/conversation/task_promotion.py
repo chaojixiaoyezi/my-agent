@@ -861,6 +861,16 @@ def _superseded_workspace_selection_failed(store, task_id) -> bool:
         return True
 
 
+def conversation_task_parent_id(subagent_workspace: Path, task_id: str) -> str:
+    """只读规范运行记录的父身份。原普通会话任务没有对应子代理运行记录。"""
+    from ..subagents.services.persistence.service import load_subagent_task
+
+    try:
+        return load_subagent_task(subagent_workspace, task_id).parent_id
+    except FileNotFoundError:
+        return ""
+
+
 def is_reusable_conversation_workspace(link: object) -> bool:
     task_id = str(getattr(link, "task_id", "") or "").strip().lower()
     status = str(getattr(link, "status", "") or "").strip().lower()

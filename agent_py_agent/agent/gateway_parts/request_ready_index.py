@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .recovery_pending_index import (
@@ -24,6 +24,7 @@ from .recovery_pending_index import (
 )
 from .request_active_index import (
     adopt_active_request,
+    adopt_active_requests,
     register_active_intent,
     resolve_active_intent,
     wake_active_index,
@@ -135,7 +136,16 @@ def _owner_lane(db: sqlite3.Connection, name: str) -> tuple[str, int] | None:
     return db.execute("SELECT owner, rank FROM requests WHERE name=?", (name,)).fetchone()
 
 
-def _refresh_owner_heads(db: sqlite3.Connection, *lanes: tuple[str, int] | None) -> None:
+@dataclass
+class _ReadyBatch:
+    lanes: set = field(default_factory=set)
+    adopted: list = field(default_factory=list)
+
+
+def _refresh_owner_heads(db: sqlite3.Connection, *lanes: tuple[str, int] | None, batch=None) -> None:
+    if batch is not None:
+        batch.lanes.update(lanes)
+        return
     for lane in dict.fromkeys(lanes):
         if lane is None or not lane[0]:
             continue
@@ -149,11 +159,11 @@ def _refresh_owner_heads(db: sqlite3.Connection, *lanes: tuple[str, int] | None)
                        (*lane, *head))
 
 
-def _forget(db: sqlite3.Connection, name: str, revision: str) -> bool:
+def _forget(db: sqlite3.Connection, name: str, revision: str, *, batch=None) -> bool:
     previous = _owner_lane(db, name)
     deleted = db.execute("DELETE FROM requests WHERE name=? AND revision=?", (name, revision))
     if deleted.rowcount:
-        _refresh_owner_heads(db, previous)
+        _refresh_owner_heads(db, previous, batch=batch)
     return bool(deleted.rowcount)
 
 
@@ -166,7 +176,7 @@ def _history_dependency_waiting(payload: dict) -> bool:
 # LLM: S5-1：发布成功（行转为对派发可见）时同事务把请求名并入活动索引的 owner 分片，派发方看得见的待派发
 #   请求一定在某个 owner 分片里；其余就绪字段与 CAS 语义不变。
 # 函数用途: 按原正文计算就绪字段并按代次 CAS 发布一行，返回其到期时刻（CAS 失败返回 None）。
-def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str) -> float | None:
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str, *, terminal: bool, batch=None) -> float | None:
     from .inbox_fairness import gateway_inbox_owner
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
     from .request_worker import (
@@ -184,7 +194,6 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     if not queued and stamp not in {"missing", "invalid"}:
         queued = int(stamp.split(":")[3]) / 1e9
     due = _number(payload.get("not_before_at"))
-    terminal = projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
     history_wait = not terminal and _history_dependency_waiting(payload)
     if stamp == "invalid" or history_wait:
         due = math.inf
@@ -207,10 +216,35 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
                 owner, history_wait, path.name, revision))
     if updated.rowcount:
-        _refresh_owner_heads(db, previous, (owner, rank))
-        adopt_active_request(db, path, payload)
+        _refresh_owner_heads(db, previous, (owner, rank), batch=batch)
+        if batch is None:
+            adopt_active_request(db, path, payload)
+        else:
+            batch.adopted.append((path, payload))
         return due
     return None
+
+
+def _defer_changed_sources(inbox: Path, applied: dict, *, deadline=None) -> set[str]:
+    # 领取方始终独立核原件。外部直接投递者可不经 SQLite，二次锁外核对将变动叶留给下一拍。
+    stale = {name for name, (_revision, observed_stamp, terminal) in applied.items()
+             if projection_file_stamp(inbox / name) != observed_stamp
+             or (terminal is not None
+                 and (projection_file_stamp(inbox.parent / "terminal" / name) != "missing") != terminal)}
+    if stale:
+        with private_projection_connection(_database(inbox), blocking=False, deadline=deadline) as db:
+            lanes = set()
+            for name in stale:
+                revision, observed_stamp, _terminal = applied[name]
+                if observed_stamp == "missing":
+                    db.execute("INSERT OR IGNORE INTO requests(name,revision) VALUES(?,?)", (name, uuid.uuid4().hex))
+                else:
+                    lane = _owner_lane(db, name)
+                    if db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=? AND stamp=?""",
+                                  (name, revision, observed_stamp)).rowcount:
+                        lanes.add(lane)
+            _refresh_owner_heads(db, *lanes)
+    return stale
 
 
 def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
@@ -274,15 +308,20 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
     try:
         published_due = None
+        stamp = projection_file_stamp(path)
+        terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
+                            if payload is not None and stamp != "missing" else None)
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
             if intent is not None:
                 resolve_active_intent(db, path, intent, payload)
-            stamp = projection_file_stamp(path)
             if stamp == "missing":
                 _forget(db, path.name, revision)
             elif payload is not None:
                 db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
-                published_due = _publish(db, path, payload, revision, stamp)
+                published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
+        if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
+            published_due = None
+            _wake_ready_dirty(path.parent)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
         # S4-5d：脏行对派发不可见，只有维护车道能补；立即唤醒（空载退避中也是）。
@@ -382,6 +421,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     db_path = _database(inbox)
     current = _inbox_stamp(inbox)
     now = time.time()
+    current_schema = False
     if db_path.exists():
         settled_at = None
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
@@ -395,8 +435,9 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             if on_settled is not None:
                 on_settled(settled_at)
             return False
-    with private_projection_connection(db_path, blocking=False) as db:
-        _initialize(db)
+    with private_projection_connection(db_path, blocking=False, read_only=current_schema) as db:
+        if not current_schema:
+            _initialize(db)
         sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
         audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
         dirty = db.execute("SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?",
@@ -411,7 +452,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     names = tuple(dict.fromkeys((*stale_names, *(name for name, in dirty + audit_names),
                                 *(name for name in names if name.endswith(".json") and _valid_leaf(name)))))
     if names:
-        with private_projection_connection(db_path, blocking=False) as db:
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             rows = {row[0]: row[1:] for row in db.execute(
                 f"SELECT name, revision, stamp, dirty, history_wait FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
         observations = {}
@@ -423,37 +464,48 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                 continue
             observed = _observe(inbox, path, before)
             if observed is not None:
-                observations[name] = observed
+                terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+                observations[name] = (*observed, terminal)
     else:
         rows, observations = {}, {}
     deferred = []
+    applied = {}
     changed = False
-    ready_published = False
+    ready_names = set()
+    latest = _inbox_stamp(inbox)
+    batch = _ReadyBatch()
     with private_projection_connection(db_path, blocking=False) as db:
-        for name, (observed_stamp, payload) in observations.items():
+        for name, (observed_stamp, payload, terminal) in observations.items():
             path = inbox / name
-            if projection_file_stamp(path) != observed_stamp:
-                continue
             old = rows.get(name)
             if old is None:
                 if observed_stamp == "missing":
                     continue
                 revision = uuid.uuid4().hex
-                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (name, revision))
+                if not db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)",
+                                  (name, revision)).rowcount:
+                    continue
             else:
                 revision = old[0]
-                db.execute("UPDATE requests SET dirty=1 WHERE name=? AND revision=?", (name, revision))
+                # 同一个已登记写者可在两次读取间完成发表而保留 revision，因此比较整行观察。
+                if not db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=?
+                                  AND stamp IS ? AND dirty=? AND history_wait IS ?""", (name, *old)).rowcount:
+                    continue
+            applied[name] = (revision, observed_stamp, terminal)
             if observed_stamp == "missing":
-                changed |= _forget(db, name, revision)
+                changed |= _forget(db, name, revision, batch=batch)
             else:
-                published_due = _publish(db, path, payload, revision, observed_stamp)
+                published_due = _publish(db, path, payload, revision, observed_stamp, batch=batch, terminal=terminal)
                 published = published_due is not None
                 changed |= published
                 if on_ready is not None and published and published_due <= now:
-                    ready_published = True
+                    ready_names.add(name)
                 if published and discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
                     deferred.append((path, payload))
-        latest = _inbox_stamp(inbox)
+        if batch.lanes:
+            _refresh_owner_heads(db, *batch.lanes)
+        if batch.adopted:
+            adopt_active_requests(db, batch.adopted)
         covered = eof and latest == stamp
         if eof and not covered:
             stamp, next_cookie = latest, ""
@@ -471,13 +523,16 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
           WHERE id=1 AND stamp=? AND cookie=? AND complete=?""",
                    (stamp, next_cookie, covered, *sweep))
+    stale = _defer_changed_sources(inbox, applied)
     if changed and on_change is not None:
         on_change()
+    ready_published = bool(ready_names - stale)
     if ready_published:
         on_ready()
     for path, payload in deferred:
-        discovered_future(path, payload)
-    remaining = not covered or dirty_remain or bool(audit_names)
+        if path.name not in stale:
+            discovered_future(path, payload)
+    remaining = not covered or dirty_remain or bool(audit_names) or bool(stale)
     if (on_settled is not None and not remaining and not changed and not ready_published and not deferred
             and not stale_names and not observations):
         on_settled(float(next_audit_at))

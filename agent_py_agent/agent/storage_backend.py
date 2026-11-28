@@ -73,6 +73,30 @@ def _capacity_queue_pool():
                 backend = "postgres" if self._dialect.name == "postgresql" else "sqlite"
                 raise RuntimeDatabaseDeferred(backend + "_pool_capacity") from error
 
+        def retire_idle_candidate(self, expired, closed, deadline):
+            # 返回未到期记录时仍持 QueuePool 队列锁，避免并发填满空位而触发意外关闭。
+            queue = self._pool
+            if not queue.mutex.acquire(blocking=False):
+                return 0
+            try:
+                if time.monotonic() >= deadline:
+                    return 0
+                try:
+                    owner = queue.get(False)
+                except Empty:
+                    return 0
+                connection = owner.dbapi_connection
+                if connection is not None and not expired(connection):
+                    queue.put(owner, False)
+                    return 0
+            finally:
+                queue.mutex.release()
+            try:
+                owner.close()
+            finally:
+                self._dec_overflow()
+            return int(connection is not None and closed(connection))
+
         def retire_idle_records(self, expired, closed):
             retired = 0
             # 原 QueuePool 队列取出即归本轮独占，不能关闭 checked-out record。
@@ -274,6 +298,29 @@ class _SqlAlchemyCapacity:
         with self.lock:
             oldest = min((item.idle_since for item in self.records.values() if item.idle_since is not None), default=None)
         return None if oldest is None else oldest + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+    def retire_idle_candidate(self, now, deadline):
+        from .io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+        engine = self.engine()
+        if self.memory or engine is None:
+            return 0
+
+        def expired(connection):
+            if not self.lock.acquire(blocking=False):
+                return False
+            try:
+                record = self.records.get(id(connection))
+                return (record is not None and not record.closing and record.idle_since is not None
+                        and now - record.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+            finally:
+                self.lock.release()
+
+        def closed(connection):
+            with self.lock:
+                return id(connection) not in self.records
+
+        return engine.pool.retire_idle_candidate(expired, closed, deadline)
 
     def retire_idle(self, now):
         deadline = self.next_idle_deadline()

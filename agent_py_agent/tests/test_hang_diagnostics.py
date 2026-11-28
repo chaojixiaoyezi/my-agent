@@ -93,7 +93,7 @@ def test_production_reinstall_preserves_live_watchdog(tmp_path, diagnostic_calls
 # 函数用途: 验证生产安装后无需信号/内核捕获位也能留下真实线程栈。
 def test_real_child_production_capture_without_signal(tmp_path):
     source = '''
-import gc, os, sys, threading
+import gc, json, os, sys, threading
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts import hang_diagnostics as hd
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -104,10 +104,17 @@ stop = threading.Event()
 worker = threading.Thread(target=stop.wait)
 worker.start()
 try:
-    facts = hd.capture_gateway_hang_facts(paths, os.getpid(), stage="tick_wedged", send_sigusr1=False)
+    facts = hd.capture_gateway_hang_facts(paths, os.getpid(), stage="tick_wedged", send_sigusr1=False,
+                                          automatic=True, stalled_thread_ident=worker.ident)
     assert facts["sigusr1_sent"] is False
     text = (paths.root / hd.GATEWAY_HANG_DUMP_FILENAME).read_text(encoding="utf-8")
-    assert "tick_wedged" in text and text.count("most recent call first") >= 2, text
+    assert "tick_wedged" in text
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        assert text.count("most recent call first") >= 2, text
+    else:
+        record = json.loads(text)
+        assert record["thread_dump_scope"] == "observer_thread" and record["stalled_thread_ident"] == worker.ident
+        assert record["observer_thread_ident"] == threading.get_ident() and record["observer_stack"]
 finally:
     stop.set()
     worker.join(2)

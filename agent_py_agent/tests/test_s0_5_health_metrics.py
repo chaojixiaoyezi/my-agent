@@ -23,13 +23,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.gateway_parts import status_health as status_module
-from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.agent.gateway_parts.http_lanes import _DeferredHTTPResponses
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.observability import health_metrics as hm
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 _WAIT = 30.0
@@ -343,17 +343,18 @@ def test_status_page_carries_health_and_survives_its_failure(monkeypatch, tmp_pa
     server = SimpleNamespace(paths=paths, **vars(_fake_server()))
     sent = []
     handler = SimpleNamespace(_send_json=lambda status, body: sent.append((status, body)))
-    handle_status(handler, server)
+    sample_status_once(handler, server)
     status, body = sent[-1]
     assert status == 200 and set(body["health"]) == {
-        "sampled", "sqlite", "http", "runtime", "maintenance", "closeout", "stop", "caches", "subprocess_admission"}
+        "sampled", "sqlite", "lock_timing", "http", "runtime", "maintenance", "closeout", "stop", "caches", "subprocess_admission"}
+    assert isinstance(body["health"]["lock_timing"]["rows"], list)
     json.dumps(body)
 
     def broken(_server):
         raise RuntimeError("probe failed")
 
     monkeypatch.setattr(status_module, "status_health", broken)
-    handle_status(handler, server)
+    sample_status_once(handler, server)
     status, body = sent[-1]
     assert status == 200 and "health" not in body and body["health_error"]
 

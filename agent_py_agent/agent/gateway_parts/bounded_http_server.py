@@ -57,10 +57,49 @@ class _DeferredHTTPResponse:
     ready: bool = False
     # 本 Gateway 根绑定的事件中心（可为空）：只供停泊 reactor 订阅 owner 唤醒提示，不参与恢复时的认证。
     hub: object = None
+    binding_delivery_view: object = None
 
 
 # 只在原处理器运行期间接受连接移交，退出后不传播请求 Context。
 _deferred_handoff: ContextVar[list | None] = ContextVar('gateway_http_deferred_handoff', default=None)
+_deferred_replay = threading.local()
+
+
+def current_deferred_watch() -> object | None:
+    """观察对象只在本机恢复原连接的处理线程可见，复制请求 Context 也不会携出。"""
+    return getattr(_deferred_replay, 'watch', None)
+
+
+def verified_delivery_binding(watch, publication, expected_version):
+    """只在已重验本次请求且持有原 socket 的发送工位上核验绑定。"""
+    if watch is None or current_deferred_watch() is not watch or publication is None:
+        return None
+    if not publication.supports_hot_reads:
+        return None
+    snapshot = publication.current()
+    return snapshot if snapshot is not None and snapshot.version == expected_version else None
+
+
+def schedule_deferred_binding_delivery(handler, watch, publication, expected_version, deliver):
+    """在原请求重验后预约一次送前核验。只接受本 socket 的独立绑定工位。"""
+    response = getattr(_deferred_replay, "response", None)
+    if (response is None or response.watch is not watch or response.binding_delivery_view is None
+            or getattr(watch, "binding_publication", None) is not publication
+            or getattr(handler, "_binding_commit", None) is not None):
+        return False
+    deadline = response.deadline + handler.server.request_queue_timeout
+
+    def commit():
+        snapshot = None
+        if not handler.server._closing.is_set() and time.monotonic() < deadline:
+            snapshot = publication.delivery_check(expected_version)
+        if handler.server._closing.is_set() or time.monotonic() >= deadline:
+            snapshot = None
+        deliver(snapshot)
+
+    handler.close_connection = True
+    handler._binding_commit = commit
+    return True
 
 
 # 所有预制回包只包含运输层事实，从不推测 owner 或业务身份。
@@ -339,6 +378,19 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         return True
 
     def _resume_deferred_http(self, response):
+        if getattr(response, "binding_delivery_view", None) is not None:
+            try:
+                future = None if self._closing.is_set() else response.binding_delivery_view.submit_owner_read(
+                    response.owner_id, lambda: self._serve_parked_connection(response), blocking=False,
+                )
+            except (RuntimeError, OSError, ValueError):
+                future = None
+            if future is None:
+                self._reject_deferred_http(response)
+                return
+            self._deferred.track_binding_future(future)
+            future.add_done_callback(lambda completed: self._deferred_http_done(response))
+            return
         if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
             self._reject_deferred_http(response)
             return
@@ -361,6 +413,9 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._deferred.finished(response)
 
     def _run_deferred_http(self, response):
+        self._serve_parked_connection(response)
+
+    def _serve_parked_connection(self, response):
         if self._closing.is_set():
             return
         if time.monotonic() >= response.deadline + self.request_queue_timeout:
@@ -373,14 +428,23 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         prefix, response.prefix = response.prefix, bytearray()
         connection = PrefetchedSocket(response.connection, prefix)
         connection.settimeout(self.request_socket_timeout)
-        self._finish_http_request(connection, response.client_address)
+        previous = current_deferred_watch()
+        previous_response = getattr(_deferred_replay, "response", None)
+        _deferred_replay.watch = response.watch
+        _deferred_replay.response = response
+        try:
+            self._finish_http_request(connection, response.client_address)
+        finally:
+            _deferred_replay.watch = previous
+            _deferred_replay.response = previous_response
 
     def _deferred_http_done(self, response):
         try:
             response.prefix.clear()
             self.shutdown_request(response.connection)
         finally:
-            self._request_slots.release()
+            if getattr(response, "binding_delivery_view", None) is None:
+                self._request_slots.release()
             self._deferred.finished(response)
 
     # LLM: A queued request cancelled during shutdown never reaches the worker,

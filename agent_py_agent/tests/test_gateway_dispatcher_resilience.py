@@ -23,13 +23,13 @@ import pytest
 from agent_py_agent.agent.gateway_parts import hang_diagnostics
 from agent_py_agent.agent.gateway_parts import loop_health as health_module
 from agent_py_agent.agent.gateway_parts import request_worker as rw
-from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.loop_health import GatewayLoopHealth, loop_health
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
+from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 
@@ -235,7 +235,7 @@ def test_dispatcher_death_is_visible_in_heartbeat_and_status(tmp_path, monkeypat
         json.dumps({"status": "running", "pid": os.getpid(), "started_at": time.time()}), encoding="utf-8"
     )
     sent: list[tuple[int, dict]] = []
-    handle_status(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), SimpleNamespace(paths=paths))
+    sample_status_once(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), SimpleNamespace(paths=paths))
     assert sent[0][0] == 200 and sent[0][1]["status"] == "running"
     assert sent[0][1]["dispatcher_alive"] is False and sent[0][1]["dispatcher_state"] == "exited"
     assert sent[0][1]["dispatcher_exit_error"]["type"] == "SystemExit"
@@ -617,8 +617,8 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
     replies = []
     handler = SimpleNamespace(_send_json=lambda code, body: replies.append((code, body)))
     server = SimpleNamespace(paths=paths)
-    handle_status(handler, server)
-    handle_status(handler, server)
+    sample_status_once(handler, server)
+    sample_status_once(handler, server)
     assert events == []
     gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
     heartbeat = json.loads(paths.heartbeat.read_text(encoding="utf-8"))

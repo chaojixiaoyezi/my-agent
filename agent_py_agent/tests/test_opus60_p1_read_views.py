@@ -22,8 +22,8 @@ from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.concurrency import lock_order
 from agent_py_agent.agent.gateway_parts import business_api, read_views, status_rendering
 from agent_py_agent.agent.gateway_parts import io as gateway_io
-from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
+from agent_py_agent.tests._gateway_status_sampling import running_status_reader
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 fcntl = pytest.importorskip("fcntl")
@@ -286,22 +286,26 @@ def test_status_counts_served_from_view_without_scanning_on_request_thread(tmp_p
     sent = []
     handler = SimpleNamespace(_send_json=lambda status, body: sent.append((status, body)))
     server = SimpleNamespace(paths=paths)
-    handle_status(handler, server)
-    assert sent[-1][1]["requests"]["pending"] == 1 and sent[-1][1]["read_views"]["requests"]["state"] == "ready"
-    (paths.inbox / "b.json").write_text("{}")
-    def applied():
-        handle_status(handler, server)
-        return sent[-1][1]["requests"].get("pending") == 2 and sent[-1][1]["read_views"]["requests"]["state"] == "ready"
+    with running_status_reader(handler, server) as (refresh, read):
+        def shows_count(count):
+            read()
+            body = sent[-1][1]
+            return body["requests"].get("pending") == count and body["read_views"]["requests"]["state"] == "ready"
 
-    assert _wait_until(applied), "后台应发布新计数"
-    scans = []
-    real_scandir = os.scandir
-    monkeypatch.setattr(os, "scandir", lambda path=".": (scans.append((threading.get_ident(), str(path))), real_scandir(path))[1])
-    with purity:
-        handle_status(handler, server)
-    assert sent[-1][1]["requests"]["pending"] == 2
-    assert not [scan for scan in scans if scan[0] == threading.get_ident() and "requests" in scan[1]]
-    assert purity.events == [], purity.events
+        assert _wait_until(lambda: shows_count(1))
+        (paths.inbox / "b.json").write_text("{}")
+        def applied():
+            refresh()
+            return shows_count(2)
+        assert _wait_until(applied), "后台应发布新计数"
+        scans = []
+        real_scandir = os.scandir
+        monkeypatch.setattr(os, "scandir", lambda path=".": (scans.append((threading.get_ident(), str(path))), real_scandir(path))[1])
+        with purity:
+            read()
+        assert sent[-1][1]["requests"]["pending"] == 2
+        assert not [scan for scan in scans if scan[0] == threading.get_ident() and "requests" in scan[1]]
+        assert purity.events == [], purity.events
 
 
 class _FakeStorage:

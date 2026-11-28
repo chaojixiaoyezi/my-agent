@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,7 @@ def _dispatcher(tmp_path):
     dispatcher._commit_background_segment = lambda operation, watermark: operation()
     dispatcher.paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
     dispatcher.paths.inbox.mkdir(parents=True, exist_ok=True)
-    dispatcher.bootstrap_agent = None
+    dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=10_000))
     dispatcher._admission_gate = None
     dispatcher.context = None
     dispatcher._reconcile_backoff = gateway_loops.LoopErrorBackoff()

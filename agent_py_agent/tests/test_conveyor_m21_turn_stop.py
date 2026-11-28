@@ -20,7 +20,8 @@ from agent_py_agent.agent.conversation.claim_execution_binding import (
     publish_claim_runtime_authority,
 )
 from agent_py_agent.agent.conversation.control_commands import session_task_interrupt_name
-from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.conversation.run_claim import conversation_claim_interrupt_name
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
 from agent_py_agent.agent.gateway_parts.http_lanes import classify_peeked_request, control_sublane
@@ -212,9 +213,10 @@ def test_503_before_admission_retries_the_same_message_once(gateway, monkeypatch
     calls = []
     original = control_service._stop_queued_turns
 
-    def observed(*args):
+    def observed(paths, scope, thread_ids, *, conversation_store=None):
+        assert conversation_store is gateway[0].conversation_store
         calls.append(True)
-        return original(*args)
+        return original(paths, scope, thread_ids, conversation_store=conversation_store)
 
     monkeypatch.setattr(control_service, "_stop_queued_turns", observed)
     body = {"message_id": "retry-stop"}
@@ -278,7 +280,8 @@ def _dispatch(gateway, earlier, *, turn="m21-bound-dispatch"):
     repo = agent.subagents.runtime_db
     run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=task.task_id,
                                    thread_id=earlier.thread_id, run_id=turn, role="main", attempt_status="pending")
-    attempt = repo.create_attempt(run["agent_run_id"], reuse_pending=True)
+    attempt = repo.create_attempt(run["agent_run_id"], reuse_pending=True,
+                                  expected_pending_attempt_id=run["attempt_id"])
     claim = store.claims.acquire({"thread_id": earlier.thread_id, "task_id": task.task_id, "reason": "session_task"})
     binding = ClaimExecutionBinding(store.claims, earlier.thread_id, claim["claim_id"], earlier.thread_id)
     with bind_claim_execution(binding):
@@ -287,10 +290,20 @@ def _dispatch(gateway, earlier, *, turn="m21-bound-dispatch"):
     return turn
 
 
+def _assert_settled_stop(code, body):
+    assert code == 200 and body["ok"], body
+    assert body["control_state"] == "completed", body
+    convergence = body["convergence"]
+    assert convergence["manifest_complete"] and convergence["pending_count"] == 0, body
+    assert convergence["proofs"] == {
+        "cancel_delivered": True, "physical_exit": True,
+        "terminal_committed": True, "capacity_released": True,
+    }, body
+
+
 def test_new_notice_and_session_stop_reach_dispatch_and_owned_process(gateway, tmp_path):
     agent, paths, _ = gateway
     earlier = _thread(gateway)
-    turn = _dispatch(gateway, earlier)
     owner = Path(agent.home_paths.owner_home_dir).resolve()
     request = managed_request(
         tmp_path / "managed", access_scope=ProcessAccessScope(agent.home_paths.owner_id, earlier.thread_id, str(owner)),
@@ -298,46 +311,32 @@ def test_new_notice_and_session_stop_reach_dispatch_and_owned_process(gateway, t
         store_root=process_session_store_root(owner, owner),
     )
     hosted = start_background_process(request, startup_timeout_seconds=8)
-    ready, done, release = threading.Event(), threading.Event(), threading.Event()
-
-    def dispatch_runner():
-        with register_interruptible(session_task_interrupt_name(turn)):
-            ready.set()
-            try:
-                while not release.is_set():
-                    wait_interruptibly(0.05)
-            except InterruptedError:
-                done.set()
-
-    worker = threading.Thread(target=dispatch_runner)
-    worker.start()
     try:
-        assert ready.wait(5)
-        code, created = _control(gateway, "/new", "with-live-background")
-        assert code == 200 and created["ok"]
-        assert _control(gateway, "/new", "with-live-background") == (200, created)
-        store = agent.conversation_store
-        current = store.threads.require(created["details"]["thread_id"])
-        notices = [notice for notice in current.pending_host_notices if notice["code"] == "BACKGROUND_ROOTS_CONTINUE"]
-        assert len(notices) == 1 and notices[0]["details"]["count"] == "2"
-        assert _control(gateway, "/stop", "plain-new-thread")[0] == 200
-        assert not done.is_set() and hosted.process.poll() is None
-        code, report = _control(gateway, "/status", "show-old-background")
-        assert code == 200
-        roots = report["task_status"]["background_roots"]
-        assert {(row["thread_id"], row["kind"]) for row in roots} == {
-            (earlier.thread_id, "dispatch"), (earlier.thread_id, "process"),
-        }
-        started = time.monotonic()
-        code, stopped = _post(gateway, "/client/turn-stop", {"message_id": "all-roots", "scope": "session"})
-        assert code == 200 and stopped["roots_stopped"] == 1 and stopped["processes_stopped"] == 1, stopped
-        assert done.wait(max(0, 10 - (time.monotonic() - started)))
-        hosted.process.wait(timeout=max(0, 10 - (time.monotonic() - started)))
-        assert time.monotonic() - started < 10
-        assert not paths.stop_request.exists()
+        with _InterruptibleRoot(gateway, earlier, turn="m21-bound-dispatch") as root:
+            code, created = _control(gateway, "/new", "with-live-background")
+            assert code == 200 and created["ok"]
+            assert _control(gateway, "/new", "with-live-background") == (200, created)
+            store = agent.conversation_store
+            current = store.threads.require(created["details"]["thread_id"])
+            notices = [notice for notice in current.pending_host_notices if notice["code"] == "BACKGROUND_ROOTS_CONTINUE"]
+            assert len(notices) == 1 and notices[0]["details"]["count"] == "2"
+            assert _control(gateway, "/stop", "plain-new-thread")[0] == 200
+            assert not root.interrupted.is_set() and hosted.process.poll() is None
+            code, report = _control(gateway, "/status", "show-old-background")
+            assert code == 200
+            roots = report["task_status"]["background_roots"]
+            assert {(row["thread_id"], row["kind"]) for row in roots} == {
+                (earlier.thread_id, "dispatch"), (earlier.thread_id, "process"),
+            }
+            started = time.monotonic()
+            code, stopped = _post(gateway, "/client/turn-stop", {"message_id": "all-roots", "scope": "session"})
+            _assert_settled_stop(code, stopped)
+            assert stopped["roots_stopped"] == 1 and stopped["processes_stopped"] == 1, stopped
+            assert root.interrupted.is_set() and root.done.wait(max(0, 10 - (time.monotonic() - started)))
+            hosted.process.wait(timeout=max(0, 10 - (time.monotonic() - started)))
+            assert time.monotonic() - started < 10
+            assert not paths.stop_request.exists()
     finally:
-        release.set()
-        worker.join(5)
         try:
             if hosted.process.poll() is None:
                 stop_process_session(ProcessSessionStore(request.store_root), hosted.record, host_process=hosted.process)
@@ -346,29 +345,72 @@ def test_new_notice_and_session_stop_reach_dispatch_and_owned_process(gateway, t
 
 
 class _InterruptibleRoot:
-    """在后台登记一个可中断执行体，模拟某线程上仍在跑的派发根。"""
+    """替代派活正文，使用原任务、租约和执行轮执行真实领取、停止与收口。"""
 
-    def __init__(self, turn):
+    def __init__(self, gateway, thread, *, turn, hold_closeout=False):
         self.ready, self.done, self.release = threading.Event(), threading.Event(), threading.Event()
-        self.worker = threading.Thread(target=self._run, args=(turn,))
+        self.interrupted = threading.Event()
+        self.closeout = threading.Event()
+        if not hold_closeout:
+            self.closeout.set()
+        self.errors = []
+        self.worker = threading.Thread(target=self._run, args=(gateway, thread, turn))
 
-    def _run(self, turn):
-        with register_interruptible(session_task_interrupt_name(turn)):
+    def _run(self, gateway, thread, turn):
+        try:
+            agent, _, _ = gateway
+            store, repo = agent.conversation_store, agent.subagents.runtime_db
+            _dispatch(gateway, thread, turn=turn)
+            claim, error = store.claims.load_report(thread.thread_id)
+            assert not error and claim["status"] == "running", (claim, error)
+            authority = claim["runtime_authority"]
+            assert authority["invocation_run_id"] == turn
+            task_id, agent_run_id, attempt_id = (authority[key] for key in ("task_id", "agent_run_id", "attempt_id"))
+            assert repo.get_agent_run_exec_lock(agent_run_id)["attempt_id"] == attempt_id
+            binding = ClaimExecutionBinding(store.claims, thread.thread_id, claim["claim_id"], claim["claim_scope_id"])
+            with bind_claim_execution(binding):
+                try:
+                    with (register_interruptible(conversation_claim_interrupt_name(binding.claim_id)),
+                          register_interruptible(session_task_interrupt_name(turn))):
+                        self.ready.set()
+                        while not self.release.is_set():
+                            wait_interruptibly(0.05)
+                except InterruptedError:
+                    self.interrupted.set()
+
+                assert self.closeout.wait(8)
+                settled = repo.settle_agent_run(
+                    agent_run_id=agent_run_id, attempt_id=attempt_id, status="cancelled",
+                    expected_attempt_status="running",
+                )
+                assert settled["settled"], settled
+                assert repo.get_agent_run_exec_lock(agent_run_id) is None
+                status = store.session_tasks.advance(task_id, SessionTaskUpdate(status="cancelled"))
+                assert status.status == "cancelled" and status.conversation_request_id == turn
+                finished = store.claims.finish({
+                    "thread_id": thread.thread_id, "claim_scope_id": thread.thread_id,
+                    "claim_id": binding.claim_id, "expected_task_id": task_id,
+                    "status": "cancelled",
+                })
+                assert finished is not None and finished["status"] == "cancelled"
+        except Exception as exc:
+            self.errors.append(exc)
+        finally:
             self.ready.set()
-            try:
-                while not self.release.is_set():
-                    wait_interruptibly(0.05)
-            except InterruptedError:
-                self.done.set()
+            self.done.set()
 
     def __enter__(self):
         self.worker.start()
         assert self.ready.wait(5)
+        assert not self.errors, self.errors
         return self
 
     def __exit__(self, *_exc):
         self.release.set()
-        self.worker.join(5)
+        self.closeout.set()
+        self.worker.join(8)
+        assert not self.worker.is_alive()
+        assert not self.errors, self.errors
 
 
 def test_deleted_predecessor_ends_lineage_without_disabling_session_stop(gateway):
@@ -380,14 +422,12 @@ def test_deleted_predecessor_ends_lineage_without_disabling_session_stop(gateway
     code, created = _control(gateway, "/new", "lineage-second")
     assert code == 200 and created["ok"], created
     middle = _thread(gateway)
-    middle_turn = _dispatch(gateway, middle, turn="m21-middle-dispatch")
-    with _InterruptibleRoot(middle_turn) as middle_root:
+    with _InterruptibleRoot(gateway, middle, turn="m21-middle-dispatch") as middle_root:
         code, created = _control(gateway, "/new", "lineage-third")
         assert code == 200 and created["ok"], created
         current = _thread(gateway)
         assert len({first.thread_id, middle.thread_id, current.thread_id}) == 3
-        current_turn = _dispatch(gateway, current, turn="m21-current-dispatch")
-        with _InterruptibleRoot(current_turn) as current_root:
+        with _InterruptibleRoot(gateway, current, turn="m21-current-dispatch", hold_closeout=True) as current_root:
             # 通过受支持的 threads.delete 入口删掉最早的空闲前任；后继仍保留指向它的 predecessor_thread_id。
             context = SimpleNamespace(owner_home=SimpleNamespace(
                 owner_id=agent.home_paths.owner_id, home_dir=agent.home_paths.owner_home_dir))
@@ -398,11 +438,19 @@ def test_deleted_predecessor_ends_lineage_without_disabling_session_stop(gateway
 
             code, targeted = _post(gateway, "/client/turn-stop",
                                    {"message_id": "current-only", "thread_id": current.thread_id})
-            # 替身根退出后不释放线程认领，终态与容量证明留给后台车道：首次应答为进行中（202，D-4）。
+            # 故意保留当前根的收尾闸，验证受理前沿仍返回真实的进行中回执。
             assert code == 202 and targeted["ok"], targeted
             assert targeted["control_state"] == "stop_convergence_pending", targeted
             assert targeted["target_thread_ids"] == [current.thread_id] and targeted["roots_stopped"] == 1
-            assert current_root.done.wait(5) and not middle_root.done.is_set()
+            assert current_root.interrupted.wait(5) and not current_root.done.is_set()
+            assert not middle_root.interrupted.is_set()
+            operation_id = targeted["operation_id"]
+            current_root.closeout.set()
+            assert current_root.done.wait(5)
+            code, targeted = _post(gateway, "/client/turn-stop",
+                                   {"message_id": "current-only", "thread_id": current.thread_id})
+            assert targeted["operation_id"] == operation_id
+            _assert_settled_stop(code, targeted)
 
             code, report = _control(gateway, "/status", "lineage-status")
             assert code == 200, report
@@ -412,10 +460,10 @@ def test_deleted_predecessor_ends_lineage_without_disabling_session_stop(gateway
             ]
 
             code, stopped = _post(gateway, "/client/turn-stop", {"message_id": "lineage-all", "scope": "session"})
-            assert code == 200 and stopped["ok"], stopped
+            _assert_settled_stop(code, stopped)
             assert stopped["target_thread_ids"] == sorted([middle.thread_id, current.thread_id])
             assert stopped["roots_stopped"] == 1, stopped
-            assert middle_root.done.wait(5)
+            assert middle_root.interrupted.is_set() and middle_root.done.wait(5)
     assert not paths.stop_request.exists()
 
 

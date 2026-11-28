@@ -110,7 +110,9 @@ def test_status_endpoint_includes_server_error(
         encoding="utf-8",
     )
 
-    data = _read_status(port)
+    from agent_py_agent.tests._gateway_status_sampling import wait_status_wire
+
+    data = wait_status_wire(lambda: _read_status(port), lambda body: "server_error" in body, server.status_publisher)
 
     assert data["server_error"]["context"] == "gateway.http_server.serve"
 
@@ -123,7 +125,9 @@ def test_status_endpoint_reports_bad_state_file(
     server, port = http_server
     mock_paths.state.write_text("{bad json", encoding="utf-8")
 
-    data = _read_status(port)
+    from agent_py_agent.tests._gateway_status_sampling import wait_status_wire
+
+    data = wait_status_wire(lambda: _read_status(port), lambda body: "state_load_error" in body, server.status_publisher)
 
     assert data["state_load_error"]["context"] == "gateway.http_state.read"
 

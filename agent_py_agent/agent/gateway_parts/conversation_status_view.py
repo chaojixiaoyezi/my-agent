@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import partial
 
 from ..command_catalog import COMMAND_INDEX, CommandAccessContext, command_access_error
@@ -15,9 +18,19 @@ from .control_service import (
     _scope_request_payload,
     build_gateway_status_snapshot,
 )
-from .read_views import ReadView, directory_stamp, get_gateway_read_view, register_gateway_read_view
+from .read_views import (
+    READ_VIEW_WRITE_WAIT_SECONDS,
+    ReadView,
+    directory_stamp,
+    get_gateway_read_view,
+    register_gateway_read_view,
+)
 from .request_owner_binding import frozen_request_owner
-from .request_worker import _resolve_request_owner_from_config, private_channel_identity
+from .request_worker import (
+    _admin_channel_identity_enabled_for_config,
+    _resolve_request_owner_from_config,
+    private_channel_identity,
+)
 
 _VIEW_INIT_LOCK = threading.Lock()
 _VIEW_INTERVAL_SECONDS = 2.0
@@ -32,6 +45,8 @@ def is_snapshot_conversation_control(command) -> bool:
 
 
 def _view(server):
+    if (view := getattr(server, "conversation_status_read_view", None)) is not None:
+        return view
     with _VIEW_INIT_LOCK:
         view = getattr(server, "conversation_status_read_view", None)
         if view is None:
@@ -42,13 +57,39 @@ def _view(server):
         return view
 
 
+def admin_binding_read_view(server) -> ReadView:
+    """身份验证独享原有的有界读取车道，不与可能等磁盘的业务页争用工位。"""
+    view = getattr(server, "_admin_binding_refresh_view", None)
+    if view is None:
+        with _VIEW_INIT_LOCK:
+            view = getattr(server, "_admin_binding_refresh_view", None)
+            if view is None:
+                view = server._admin_binding_refresh_view = ReadView(
+                    "admin_binding", refresh_interval_seconds=_VIEW_INTERVAL_SECONDS,
+                )
+    return view
+
+
+def request_admin_binding_refresh(server):
+    """绑定改写或初启只安排一份身份源刷新。"""
+    publication = server.admin_binding_publication
+    view = admin_binding_read_view(server)
+
+    def refresh():
+        binding = publication.refresh()
+        return binding.version if binding is not None else None, "complete" if binding is not None else "unknown"
+
+    return view.request_published("admin_binding", refresh, owner="gateway", stamp=None,
+                                  requested_after=time.monotonic())
+
+
 def _scope_key(scope, owner):
     owner_key = json.dumps((owner.provider, owner.owner_kind, owner.owner_id), ensure_ascii=False)
     return owner_key, json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
 
 
-def note_conversation_status_stop(paths, scope, *, reference: str = "") -> None:
-    """原停止提交只推进已有快照的写序号，不新建视图或访问持久存储。"""
+def note_conversation_status_write(paths, scope, *, reference: str = "") -> None:
+    """原停止或换绑提交只推进已有快照的写序号，不新建视图或访问持久存储。"""
     if scope.resolved_owner is None:
         return
     view = get_gateway_read_view(paths, "conversation_status")
@@ -77,8 +118,52 @@ def note_accepted_conversation_status_input(server, payload: dict) -> None:
         _view(server).note_scope_write(key, owner=owner_key, reference=_ACCEPTED_INPUT_REFERENCE_PREFIX + request_id)
 
 
-def read_snapshot_conversation_control(server, scope) -> dict:
-    """认证入口已冻结通道范围；这里重新核对原 owner 规则并只消费其会话视图。"""
+@dataclass(eq=False)
+class _StatusWatch:
+    key: str
+    entry: object
+    since: float
+    required: int
+    binding_version: str | None = None
+    binding_publication: object | None = None
+    binding_delivery_view: ReadView | None = None
+    _wake: Callable | None = field(default=None, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def start(self, wake):
+        self._wake = wake
+        self.entry.subscribe_published(wake)
+        # 补上交接至订阅前已发表的帧；已断开的连接立即解除登记。
+        if self._closed:
+            self.entry.unsubscribe_published(wake)
+            self._wake = None
+        elif self.changed(self.read_stamp()):
+            wake(None)
+
+    def cancel_pending(self):
+        self._closed = True
+        wake, self._wake = self._wake, None
+        if wake is not None:
+            self.entry.unsubscribe_published(wake)
+
+    @property
+    def source_key(self):
+        return ("conversation_status", self.key, id(self.entry))
+
+    def read_stamp(self):
+        snapshot = self.entry.snapshot
+        return snapshot, self.entry.last_error
+
+    def changed(self, stamp):
+        snapshot, error = stamp
+        return bool(error) or (snapshot is not None and snapshot.built_monotonic >= self.since
+                               and snapshot.applied_seq >= self.required)
+
+
+def read_snapshot_conversation_control(server, scope, *, handler=None, body=None) -> dict | None:
+    """热读只返回该身份已发表快照；冷读可让原连接等待后台首次采集。"""
+    from .bounded_http_server import current_deferred_watch, verified_delivery_binding
+
     if not (scope.user_id and scope.channel and scope.conversation_id):
         return _unavailable("CONVERSATION_STATUS_SCOPE_REQUIRED", "请使用已认证的当前会话编号重新查询。")
     agent = server.agent
@@ -87,47 +172,161 @@ def read_snapshot_conversation_control(server, scope) -> dict:
     if config is None or home_root is None:
         return _unavailable("CONVERSATION_STATUS_HOST_UNAVAILABLE", "宿主状态来源尚未就绪，稍后重新查询。")
     payload = _scope_request_payload(scope)
-    try:
-        owner = _resolve_request_owner_from_config(config, payload, home_root)
-    except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
-        return _unavailable("CONVERSATION_STATUS_SCOPE_UNAVAILABLE", "无法核验当前身份的会话范围，请刷新授权后重新查询。")
-    access = CommandAccessContext(
-        surface="local" if supports_transcript_delivery(scope.channel) else "im",
-        is_admin=owner == OwnerIdentity.local_main(),
-        private_chat=private_channel_identity(payload) is not None,
-    )
-    if error := command_access_error(COMMAND_INDEX["status"], access, ""):
-        return _unavailable(error, "当前身份或入口不能使用此命令。输入 /help 查看可用命令。")
-    owner_key, key = _scope_key(scope, owner)
+    private = private_channel_identity(payload) is not None
+    dynamic = (private and getattr(config, "gateway_per_user_owner_scoping", False)
+               and _admin_channel_identity_enabled_for_config(config))
+    owner = None
+    publication = getattr(server, "admin_binding_publication", None) if dynamic else None
+    if dynamic and publication is None:
+        return _scope_unavailable()
+    binding = publication.current() if publication is not None else None
+    if dynamic:
+        # 此键仅用于认证主体公平排队；每帧另绑定已核实的原 owner 和绑定版本。
+        owner_key = json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
+        key = json.dumps((owner_key, scope.conversation_id), ensure_ascii=False)
+    else:
+        try:
+            owner = _resolve_request_owner_from_config(config, payload, home_root)
+        except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
+            return _scope_unavailable()
+        owner_key, key = _scope_key(scope, owner)
+    previous = current_deferred_watch()
+    if previous is not None and (not isinstance(previous, _StatusWatch) or previous.key != key):
+        return _scope_unavailable()
+    if previous is not None and previous.binding_version is not None and publication is not None:
+        if publication.supports_hot_reads and (binding is None or binding.version != previous.binding_version):
+            if binding is None:
+                request_admin_binding_refresh(server)
+            return _scope_unavailable()
+    now = time.monotonic()
+    view = _view(server)
+    cached = view.peek_published(key) if dynamic else None
+    previous_page = cached.data if cached is not None else {}
+    writer = previous_page.get("writer")
+    needs_binding = dynamic and (binding is None or binding.version != previous_page.get("binding_version"))
+    needs_writer = writer and writer[2] < view.published_sequence(writer[0], writer[1])
+    since = previous.since if previous is not None else now if needs_binding or needs_writer else float("-inf")
+    if publication is not None and binding is None and publication.supports_hot_reads:
+        request_admin_binding_refresh(server)
     paths = server.paths
     view_scope = GatewayControlScope(scope.user_id, scope.channel, scope.conversation_id)
-    view = _view(server)
 
     def build():
-        refs = view.write_references(owner_key, key)[1]
+        observed = None
+        if publication is not None:
+            observed = publication.current() or publication.refresh()
+            if observed is None:
+                return {"result": _scope_unavailable()}, "unknown"
+        try:
+            actual = owner or _resolve_request_owner_from_config(config, payload, home_root, binding_snapshot=observed)
+        except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
+            return {"result": _scope_unavailable()}, "unknown"
+        access = CommandAccessContext(
+            surface="local" if supports_transcript_delivery(scope.channel) else "im",
+            is_admin=actual == OwnerIdentity.local_main(), private_chat=private,
+        )
+        if error := command_access_error(COMMAND_INDEX["status"], access, ""):
+            return {"result": _unavailable(error, "当前身份或入口不能使用此命令。输入 /help 查看可用命令。")}, "unknown"
+        actual_owner, actual_key = _scope_key(scope, actual)
+        seq, refs = view.write_references(actual_owner, actual_key)
+        if observed is not None and not publication.supports_hot_reads:
+            # 已重新核对本票据的 owner，只复用相同版本、写水位与原业务采集期限内的帧。
+            retained = view.peek_published(key)
+            page = retained.data if retained is not None else {}
+            published_writer = page.get("writer")
+            if (published_writer and page.get("binding_version") == observed.version
+                    and tuple(published_writer[:2]) == (actual_owner, actual_key) and published_writer[2] >= seq
+                    and time.monotonic() - page["sampled"] < view.refresh_interval_seconds):
+                return page, retained.coverage
         request_ids = tuple(ref.removeprefix(_ACCEPTED_INPUT_REFERENCE_PREFIX)
                             for ref in refs if ref.startswith(_ACCEPTED_INPUT_REFERENCE_PREFIX))
-        return build_gateway_status_snapshot(
-            paths, view_scope, config, home_root, owner, request_ids[-_STATUS_INPUT_POINT_READ_MAX_ENTRIES:],
+        result, coverage = build_gateway_status_snapshot(
+            paths, view_scope, config, home_root, actual, request_ids[-_STATUS_INPUT_POINT_READ_MAX_ENTRIES:],
         )
+        page = {"result": result, "writer": (actual_owner, actual_key, seq)}
+        if observed is not None:
+            page.update(binding_version=observed.version, sampled=time.monotonic(), captured_at=time.time())
+        return page, coverage
 
-    snapshot, meta = view.read(
-        key, build, first_wait_seconds=_FIRST_STATUS_WAIT_SECONDS,
-        stamp=partial(directory_stamp, paths.inbox, paths.processing), owner=owner_key, reader=key,
-    )
-    required = view.write_references(owner_key, key)[0]
-    if snapshot is None and not required:
-        result = _unavailable(
-            "CONVERSATION_STATUS_SNAPSHOT_PENDING", "当前会话状态尚未发布，稍后重新查询。",
-        )
-    elif snapshot is None or snapshot.applied_seq < required:
-        result = _unavailable(
-            "CONVERSATION_STATUS_WRITE_PENDING", "本会话已有确认提交，状态快照尚待刷新。请重新查询同一会话。",
-        )
+    stamp = partial(directory_stamp, paths.inbox, paths.processing)
+    entry = view.request_published(key, build, owner=owner_key, stamp=stamp, requested_after=since)
+    if (entry is None and previous is None and writer and not needs_writer and not publication.supports_hot_reads
+            and now - previous_page["sampled"] < view.refresh_interval_seconds):
+        # 同时刷新抢不到队列时可选原业务帧。每个 socket 仍须独自核对绑定；真实写水位仍优先。
+        since = cached.built_monotonic
+        entry = view.request_published(key, build, owner=owner_key, stamp=stamp, requested_after=since)
+    if entry is None:
+        required = view.published_sequence(owner_key, key)
+        return _snapshot_pending(write=bool(required or needs_writer), snapshot=None if dynamic else view.peek_published(key))
+    snapshot = entry.snapshot
+    required = max(entry.write_seq, view.published_sequence(owner_key, key))
+    can_deliver = publication is None or publication.supports_hot_reads or previous is not None
+    if snapshot is not None and snapshot.built_monotonic >= since and can_deliver:
+        data = previous_page if snapshot is cached else snapshot.data
+        writer = data.get("writer")
+        writer_required = view.published_sequence(writer[0], writer[1]) if writer else 0
+        required = max(required, writer_required)
+        if snapshot.applied_seq >= required and (not writer or writer[2] >= writer_required):
+            current = (not entry.last_error and snapshot.coverage == "complete"
+                       and now - data.get("sampled", snapshot.published_monotonic) < view.refresh_interval_seconds)
+            state = "ready" if current else "stale"
+            meta = _snapshot_meta(snapshot, state)
+            if "captured_at" in data:
+                meta["captured_at"] = data["captured_at"]
+            result = {**data["result"], "read_view": meta}
+            if dynamic and writer:
+                expected = data["binding_version"]
+                if not publication.supports_hot_reads:
+                    from .bounded_http_server import schedule_deferred_binding_delivery
+
+                    def deliver(binding):
+                        accepted = binding is not None and binding.version == expected
+                        handler._send_json(200, result if accepted else _scope_unavailable())
+
+                    if previous is not None and schedule_deferred_binding_delivery(
+                        handler, previous, publication, expected, deliver,
+                    ):
+                        return None
+                    return _scope_unavailable()
+                valid = (verified_delivery_binding(previous, publication, expected)
+                         if previous is not None else publication.current())
+                if valid is None or valid.version != expected:
+                    return _scope_unavailable()
+            return result
+    defer = getattr(getattr(handler, "server", None), "defer_http_response", None)
+    if entry.last_error and not required:
+        result = _unavailable("CONVERSATION_STATUS_SNAPSHOT_PENDING",
+                              f"会话状态来源暂不可用（{entry.last_error}），请稍后重新查询同一会话。")
+        return {**result, "read_view": _snapshot_meta(None, "unavailable")}
+    if previous is None and callable(defer) and not entry.last_error:
+        # 首次原件探测可能把卷判为不可观察；原票据保留通道，恢复时再决定是否需要它。
+        delivery_view = admin_binding_read_view(server) if publication is not None else None
+        watch = _StatusWatch(key, entry, since, required, binding.version if binding is not None else None,
+                             publication, delivery_view)
+        wait = READ_VIEW_WRITE_WAIT_SECONDS if required else _FIRST_STATUS_WAIT_SECONDS
+        if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait):
+            return None
+    return _snapshot_pending(write=bool(required), snapshot=snapshot)
+
+
+def _scope_unavailable():
+    return _unavailable("CONVERSATION_STATUS_SCOPE_UNAVAILABLE", "无法核验当前身份的会话范围，请刷新授权后重新查询。")
+
+
+def _snapshot_meta(snapshot, state):
+    if snapshot is None:
+        return {"generation": 0, "version": 0, "applied_seq": 0, "captured_at": 0.0, "published_at": 0.0,
+                "coverage": "unknown", "state": state}
+    return {**snapshot.meta(state), "version": snapshot.generation, "captured_at": snapshot.published_at}
+
+
+def _snapshot_pending(*, write, snapshot):
+    if write:
+        result = _unavailable("CONVERSATION_STATUS_WRITE_PENDING",
+                              "本会话已有确认提交，状态快照尚待刷新。请重新查询同一会话。")
     else:
-        result = snapshot.data
-    # 构造器及其异常不把根目录或存储异常原文暴露给轮询者。
-    return {**result, "read_view": {k: v for k, v in meta.items() if k != "error"}}
+        result = _unavailable("CONVERSATION_STATUS_SNAPSHOT_PENDING", "当前会话状态尚未发布，稍后重新查询。")
+    return {**result, "read_view": _snapshot_meta(snapshot, "initializing")}
 
 
 def _unavailable(code: str, message: str) -> dict:

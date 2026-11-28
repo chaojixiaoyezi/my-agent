@@ -196,6 +196,10 @@
       "count": 1,
       "reason": "cold-path: startup error construction preserves cooperative exception MRO"
     },
+    "agent/gateway_parts/loop_threads.py::start_gateway_loop_thread::thread_ctor": {
+      "count": 1,
+      "reason": "cold-path: create each named daemon once when its Gateway controller starts and retain the original handle until shutdown"
+    },
     "agent/gateway_parts/request_event_routes.py::_ResultView.__getattr__::dyn_getattr": {
       "count": 1,
       "reason": "cold-path: one terminal check per drained SSE page (per stream wake, never per progress row or poll); getattr receives compiler-interned handler attribute names, so A3 already holds (C2.2 has no delegation reason form)"
@@ -251,10 +255,6 @@
     "agent/tooling/tool_operation_coordinator.py::_reconcile_unknown_operation::replace_on_fast_frozen": {
       "count": 1,
       "reason": "cold-path: the unknown-outcome reconciliation branch replaces a storage-layer claim"
-    },
-    "cli/gateway_loops.py::_start_gateway_loop_thread::thread_ctor": {
-      "count": 1,
-      "reason": "cold-path: create each named daemon once when its Gateway controller starts and retain the original handle until shutdown"
     }
   },
   "version": 1

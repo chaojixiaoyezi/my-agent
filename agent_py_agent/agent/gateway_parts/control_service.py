@@ -254,9 +254,9 @@ def _control_command_decision(paths, scope, kind, turn_id, *, agent=None):
     from .request_worker import gateway_conversation_scheduler
 
     if kind == "stop_committed":
-        from .conversation_status_view import note_conversation_status_stop
+        from .conversation_status_view import note_conversation_status_write
 
-        note_conversation_status_stop(paths, scope)
+        note_conversation_status_write(paths, scope)
     scheduler = gateway_conversation_scheduler(paths, agent)
     if scheduler is None:
         return None
@@ -438,10 +438,12 @@ def execute_gateway_conversation_control(
 ) -> ConversationControlResult:
     keep = _control_reply_keeps_host_paths(agent, scope)
     result = _dispatch_gateway_conversation_control(agent, paths, command, scope, preserve_host_paths=keep)
-    if command.kind == "stop" and result.ok and command.operation != "interrupt":
-        from .conversation_status_view import note_conversation_status_stop
+    stopped = command.kind == "stop" and command.operation != "interrupt"
+    switched = command.kind == "new" and (result.details or {}).get("binding_confirmed") is True
+    if result.ok and (stopped or switched):
+        from .conversation_status_view import note_conversation_status_write
 
-        note_conversation_status_stop(paths, scope)
+        note_conversation_status_write(paths, scope)
     if keep and result.kind not in {"admin", "approve", "deny"}:
         return fast_replace(result, host_path_display="full")
     return result
@@ -3875,26 +3877,35 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     from ..conversation.channels import redact_host_absolute_paths
     from ..user_space.approval_mode import read_permission_state
     from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
+    from ..user_space.owner_resolver import (
+        OwnerIdentity,
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
     from .execution_target import _background_target
+    from .session_status_roots import collect_status_roots, status_lineage
     from .status_projection import (
         context_usage_from_thread,
         public_model_metrics,
         public_model_timing,
     )
+    from .status_rendering import render_background_roots
 
     scoped = fast_replace(scope, resolved_owner=owner)
     active, thread, claim = None, None, None
     task_status = {}
     background_turn_id = ""
     store_complete = True
+    lineage, lineage_gap = (), "STATUS_ROOTS_STORE_UNAVAILABLE"
+    background_roots = []
     try:
+        home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
         store = authenticated_control_store(config, home_root, owner)
-        thread, error = store.threads.resolve_report(
-            channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
-        )
-        store_complete = error is None
-        if error is not None:
+        lineage, lineage_gap = status_lineage(store.threads, scoped, home)
+        thread = lineage[0] if lineage else None
+        store_complete = bool(lineage) or not lineage_gap
+        if not store_complete:
             _note_status_gap("STATUS_THREAD_UNRESOLVED")
         if thread is not None and store_complete:
             usage = context_usage_from_thread(thread)
@@ -3968,6 +3979,20 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
         return {**base, "ok": False, "request_id": "", "error_code": "CONVERSATION_STATUS_COVERAGE_UNKNOWN",
                 "message": "当前状态证据不完整，请稍后重新查询同一会话。", "effect_outcome": "not_started"}, "unknown"
 
+    if lineage_gap in {"", "STATUS_ROOTS_PREDECESSOR_MISSING", "STATUS_ROOTS_LINEAGE_BUDGET"} and lineage:
+        try:
+            root_config = config if owner == owner_identity_from_config(config) else None
+            background_roots, source_gap = collect_status_roots(
+                store, scoped, home, root_config, lineage, lineage_gap=lineage_gap,
+                max_task_links=_STATUS_VIEW_MAX_TASK_LINKS,
+            )
+            lineage_gap = lineage_gap or source_gap
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            lineage_gap = "STATUS_ROOTS_SOURCE_UNAVAILABLE"
+    task_status["background_roots"] = background_roots
+    task_status["background_roots_coverage"] = "partial" if lineage_gap else "known"
+    if lineage_gap:
+        task_status["background_roots_gap"] = lineage_gap
     try:
         home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
         permission = read_permission_state(home)
@@ -3979,6 +4004,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     message = f"状态：{labels[state]}"
     if task := task_status.get("task"):
         message += f"\n任务：{task}"
+    if background_roots:
+        message += "\n" + "\n".join(render_background_roots(background_roots))
     message += "\n部分详情尚未核验。"
     return {**base, "ok": True, "request_id": _record_id(active) or background_turn_id, "message": message,
             "delivery_status": "accepted", "task_status": task_status}, "partial"

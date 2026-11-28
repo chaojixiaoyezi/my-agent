@@ -285,6 +285,13 @@ def _recent_first(frame) -> list[str]:
     return traceback.format_list(list(reversed(traceback.extract_stack(frame))))
 
 
+def write_exec_stall_record(gateway_root: Path, record: dict) -> None:
+    """只保存各工作线程自行公布的锁等待，自动诊断不遍历其他线程的 Python 帧。"""
+    _enforce_dump_cap(gateway_root)
+    with _open_dump(gateway_root) as handle:
+        _write_record(handle, record)
+
+
 # LLM: 供 SIGUSR1 导出线程与看门狗共用同一专用文件；先执行大小上限，再追加本次转储。
 # 函数用途: 把本进程 Python 全线程栈（可指定卡住线程优先）写进专用转储文件，返回线程数。
 def write_python_thread_dump(gateway_root: Path, *, title: str, stalled_ident: int | None = None) -> int:
@@ -394,9 +401,9 @@ def _caught_sigusr1(status: dict[str, str]) -> int | None:
 
 
 # LLM: 只为正整数PID读/proc；先flush再请求栈。显式禁信号的自身采集直接同步dump到本次私有fd，不借内核位猜自身handler。
-# 函数用途: 保全结构化现场和线程栈；无/proc仍可记录本进程栈，不改变远端安全信号门。
+# 无 GIL 的自动采集只保存观察线程自身的栈和目标线程身份，人工采集沿用原全线程输出。
 def capture_gateway_hang_facts(paths_or_root: object, pid: int, *, stage: str = "before_term", send_sigusr1: bool = True,
-                               stalled_thread_ident: int | None = None) -> dict[str, object]:
+                               stalled_thread_ident: int | None = None, automatic: bool = False) -> dict[str, object]:
     if type(pid) is not int or pid <= 0:
         raise ValueError("hang capture requires a positive integer PID")
     root = Path(paths_or_root if isinstance(paths_or_root, (str, os.PathLike)) else getattr(paths_or_root, "root", paths_or_root))
@@ -407,11 +414,23 @@ def capture_gateway_hang_facts(paths_or_root: object, pid: int, *, stage: str = 
     try:
         _enforce_dump_cap(root)
         with _open_dump(root) as handle:
-            _write_record(handle, facts)
-            if pid == os.getpid() and not send_sigusr1:
-                # 卡住的线程优先、再分块写全部线程（不受 faulthandler 100 线程上限截断）。
-                facts["dumped_threads"] = _write_thread_dump(handle, f"thread dump pid={pid} stage={stage}",
-                                                             stalled_thread_ident)
+            local_dump = pid == os.getpid() and not send_sigusr1
+            if local_dump and automatic and not getattr(sys, "_is_gil_enabled", lambda: True)():
+                # 无 GIL 时，观察线程只读自己的调用链。目标线程身份和内核事实仍留证，两者不混为同一条栈。
+                facts.update(thread_dump_scope="observer_thread", dumped_threads=1,
+                             observer_thread_ident=threading.get_ident(), stalled_thread_ident=stalled_thread_ident)
+                stack = []
+                for frame, line in traceback.walk_stack(sys._getframe()):
+                    module = frame.f_globals.get("__name__", "")
+                    if not module.startswith("agent_py_agent."):
+                        break
+                    stack.append((module, frame.f_code.co_name, line))
+                _write_record(handle, {**facts, "observer_stack": stack})
+            else:
+                _write_record(handle, facts)
+                if local_dump:
+                    facts["dumped_threads"] = _write_thread_dump(handle, f"thread dump pid={pid} stage={stage}",
+                                                                 stalled_thread_ident)
     except (OSError, ValueError) as error:
         return {**facts, "sigusr1_sent": False, "write_error": type(error).__name__}
     facts["sigusr1_sent"] = False

@@ -231,8 +231,14 @@ def resolve_active_intent(db: sqlite3.Connection, path: Path, intent: tuple[str,
 #   成为该 owner 的规范成员；派发方看不见之前，它对任何会话都不算已受理。
 # 函数用途: 把就绪索引刚发布的请求名并入 owner 分片。
 def adopt_active_request(db: sqlite3.Connection, path: Path, payload: dict) -> None:
+    adopt_active_requests(db, ((path, payload),))
+
+
+def adopt_active_requests(db: sqlite3.Connection, requests) -> None:
+    # 整批与就绪发表共用一笔事务，表及代次只需核验一次。
     _active_schema(db)
-    _adopt(db, path.name, active_request_shard(payload))
+    for path, payload in requests:
+        _adopt(db, path.name, active_request_shard(payload))
 
 
 # LLM: 只拦 requests/processing/*.json 的“新建”写（原文件不存在，调用方持该文件的 JSON 锁）；更新沿既有成员资格，

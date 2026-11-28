@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1945,
+  "count": 1946,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11354,6 +11354,14 @@
       "unit": "个",
       "category": "其它",
       "description": "每个库最多停放的空闲受守护连接条数（各开启方合计）。"
+    },
+    {
+      "name": "_UNCLOSED_RETIREMENT_CURSOR",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 0,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "RUN_CLOSEOUT_BACKFILL_GRACE_SECONDS",

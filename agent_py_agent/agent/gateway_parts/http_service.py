@@ -58,6 +58,8 @@ from .http_handlers import (
     handle_session_bind,
     handle_session_channels,
     handle_status,
+    collect_gateway_status,
+    _STATUS_COUNTS_REFRESH_SECONDS,
     handle_stop,
     send_gateway_lock_busy,
 )
@@ -210,6 +212,14 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         except BaseException:
             self.rfile.close()
             raise
+
+    def handle_one_request(self):
+        BaseHTTPRequestHandler.handle_one_request(self)
+        # 此时原请求已完成认证和页面选择，独立工位仍持有未写出的同一 socket。
+        commit = getattr(self, "_binding_commit", None)
+        if commit is not None:
+            self._binding_commit = None
+            commit()
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -517,6 +527,8 @@ class GatewayHTTPServer:
         self.bind_host = server_params.bind_host
         self.agent = server_params.agent
         self.server: GatewayBoundedHTTPServer | None = None
+        self.status_publisher = None
+        self.admin_binding_publication = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self.last_error_report: dict[str, Any] | None = None
@@ -577,7 +589,14 @@ class GatewayHTTPServer:
                 write_timeout_seconds=float(self.server.request_socket_timeout),
             )
             self.business_stream_pool.start()
+        from ..user_space.admin_binding_publication import AdminBindingPublication
+        from .status_publication import GatewayStatusPublisher
+
+        self.status_publisher = GatewayStatusPublisher(lambda: collect_gateway_status(self), _STATUS_COUNTS_REFRESH_SECONDS)
         self.plugin_host.start()
+        home_root = getattr(getattr(self.agent, "home_paths", None), "root", None)
+        if home_root is not None:
+            self.admin_binding_publication = AdminBindingPublication(home_root)
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
         # 插件宿主只读 API 只在本服务运行时可用，地址固定为回环
@@ -590,6 +609,12 @@ class GatewayHTTPServer:
         from ..attempt.sandbox import register_gateway_bound_port
 
         register_gateway_bound_port(bound_port)
+        try:
+            self.status_publisher.start()
+        except Exception:
+            # 若状态采集线程未能启动，原 stop 负责关闭已绑定的监听器和其他宿主资源。
+            self.stop()
+            raise
 
     # 函数用途: 在原监听/凭据准备前保护受管认证，避免authTrue但调用者漏传middleware时静默开放。
     def _prepare_authentication(self) -> None:
@@ -665,6 +690,9 @@ class GatewayHTTPServer:
         from .plugin_panels_http import close_plugin_channel
 
         from .request_event_hub import unbind_hub
+        bindings = getattr(self, "admin_binding_publication", None)
+        if bindings is not None:
+            bindings.close()
         hub = getattr(self, "request_event_hub", None)
         if hub is not None:
             unbind_hub(self.paths, hub)
@@ -681,6 +709,9 @@ class GatewayHTTPServer:
             from ..attempt.sandbox import unregister_gateway_bound_port
 
             unregister_gateway_bound_port(self.server.server_address[1])
+        publisher = getattr(self, "status_publisher", None)
+        if publisher is not None:
+            publisher.stop()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -692,6 +723,8 @@ class GatewayHTTPServer:
         # 没人关的池。close_plugin_channel 在 _SERVICE_LOCK 内先置"已关闭"标记再摘引用，
         # 之后的取池/取服务一律被拒。
         close_plugin_channel(self)
+        if publisher is not None:
+            publisher.join(timeout)
         _server_instance = None
 
 

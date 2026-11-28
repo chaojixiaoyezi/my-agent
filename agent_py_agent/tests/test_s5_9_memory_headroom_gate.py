@@ -235,7 +235,7 @@ def test_sampling_is_shared_and_at_most_once_per_interval(armed):
 
 
 def test_status_page_publishes_requested_effective_and_reason(tmp_path, armed):
-    from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+    from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 
     armed.reader.available = 3 * GIB
     armed.arm(requested=640)
@@ -246,7 +246,7 @@ def test_status_page_publishes_requested_effective_and_reason(tmp_path, armed):
     server = SimpleNamespace(paths=paths, server=SimpleNamespace(_deferred=SimpleNamespace(parked_count=lambda: 0)),
                              business_stream_pool=SimpleNamespace(active_count=0))
     sent = []
-    handle_status(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), server)
+    sample_status_once(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), server)
     status, body = sent[-1]
     gate = body["memory_gate"]
     assert status == 200 and gate["state"] == "held"

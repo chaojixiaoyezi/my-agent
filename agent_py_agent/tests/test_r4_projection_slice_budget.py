@@ -1,0 +1,219 @@
+"""终态恢复只尝试当拍可取得的资源；未做的重结算留到下一拍。"""
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.gateway_parts import recovery
+from agent_py_agent.agent.gateway_parts.io import read_json_file_report, write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+from agent_py_agent.tests.test_takeover_p1_terminal_projection import (
+    _ROWS,
+    _assert_display,
+    _legacy_row,
+)
+
+
+def _projection_lane(tmp_path):
+    dispatcher = object.__new__(_RequestDispatcher)
+    dispatcher.paths = gateway_paths_from_root(tmp_path)
+    dispatcher.paths.terminal.mkdir(parents=True)
+    dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25))
+    dispatcher._terminal_projection_startup = True
+    return dispatcher
+
+
+def test_contended_projection_writer_yields_without_consuming_startup_scan(tmp_path):
+    dispatcher = _projection_lane(tmp_path)
+    index = RecoveryPendingIndex(dispatcher.paths.root)
+    with index.connect():
+        pass
+    entered, returned = threading.Event(), threading.Event()
+    failures = []
+
+    def project():
+        entered.set()
+        try:
+            dispatcher._project_terminals_once()
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            returned.set()
+
+    worker = threading.Thread(target=project)
+    try:
+        with locked_json_path(index.path):
+            worker.start()
+            assert entered.wait(5)
+            assert returned.wait(3), "索引写者仍持锁时终态维护片未交还"
+            assert failures == [] and dispatcher._terminal_projection_startup
+    finally:
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    dispatcher._project_terminals_once()
+    assert not dispatcher._terminal_projection_startup
+
+
+def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path)
+    originals = {}
+    for row in _ROWS[:4]:
+        doc = _legacy_row(row)
+        name = doc['id'] + '.json'
+        canonical, projection = paths.terminal / name, getattr(paths, doc['status']) / name
+        write_json_file_atomic(canonical, doc)
+        write_json_file_atomic(projection, doc)
+        write_json_file_atomic(paths.responses / name, doc['terminal_response'])
+        originals[canonical] = doc, canonical.read_bytes(), projection
+
+    now = [time.monotonic()]
+    original_clock = time
+    class Clock:
+        def monotonic(self):
+            return now[0]
+
+        def __getattr__(self, key):
+            return getattr(original_clock, key)
+
+    settle = recovery._recover_and_release_actor
+
+    def slow(*args, **kwargs):
+        try:
+            return settle(*args, **kwargs)
+        finally:
+            now[0] += 0.030
+
+    monkeypatch.setattr(recovery, 'time', Clock())
+    monkeypatch.setattr(recovery, '_recover_and_release_actor', slow)
+    cursor = paths.root / 'projection_state' / 'terminal_cursor.json'
+    for n, canonical in enumerate(sorted(originals), 1):
+        assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (1, [])
+        progress = read_json_file_report(cursor).payload
+        assert progress['last_name'] == canonical.name
+        assert progress['caught_up'] == (n == len(originals))
+    for canonical, (doc, unchanged, projection) in originals.items():
+        assert canonical.read_bytes() == unchanged
+        _assert_display(json.loads(projection.read_bytes()), doc)
+        assert recovery._terminal_projection_marker_matches(paths, canonical)
+
+
+@contextmanager
+def _hold_canonical_reader(canonical, monkeypatch):
+    reading, release = threading.Event(), threading.Event()
+    read_bytes = Path.read_bytes
+
+    def pause_original_reader(path):
+        if path == canonical and not reading.is_set():
+            reading.set()
+            assert release.wait(20)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", pause_original_reader)
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        original = reader.submit(read_json_file_report, canonical)
+        try:
+            assert reading.wait(10)
+            yield
+        finally:
+            release.set()
+            assert original.result(timeout=5).payload["id"] == canonical.stem
+
+
+@pytest.mark.parametrize("held", ["turn", "canonical"])
+def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn(tmp_path, monkeypatch, held):
+    from agent_py_agent.agent.backends.base import EchoBackend
+    from agent_py_agent.agent.gateway_parts import gateway_paths, io, request_client
+    from agent_py_agent.tests.test_gateway_terminal_projection_scan import (
+        _marker_path,
+        _projection_path,
+        _submit_real_terminal,
+    )
+    from agent_py_agent.tests.test_local_store_gateway_recovery import (
+        _ensure_gateway_dirs,
+        _make_recovery_agent,
+    )
+
+    agent = _make_recovery_agent(tmp_path)
+    paths = gateway_paths(agent)
+    _ensure_gateway_dirs(paths)
+    turn_ids = ("replay-w01", "replay-w02")
+    issued = iter(turn_ids)
+    monkeypatch.setattr(request_client, "new_gateway_request_id", lambda: next(issued))
+    model_calls = []
+    generate = EchoBackend.generate
+
+    def count_generate(self, *args, **kwargs):
+        model_calls.append(self.name)
+        return generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(EchoBackend, "generate", count_generate)
+    originals = {}
+    for turn_id in turn_ids:
+        assert _submit_real_terminal(agent, paths) == turn_id
+        canonical = paths.terminal / f"{turn_id}.json"
+        originals[canonical] = canonical.read_bytes()
+        _marker_path(paths, turn_id).unlink()
+        _projection_path(paths, turn_id).unlink()
+    call_count = len(model_calls)
+    assert call_count >= len(turn_ids)
+
+    entered = threading.Event()
+    holder = threading.get_ident()
+    index = RecoveryPendingIndex(paths.root)
+    canonical = paths.terminal / f"{turn_ids[0]}.json"
+    first_ticket = []
+
+    def observe_attempt():
+        if threading.get_ident() != holder and not entered.is_set():
+            first_ticket.append(dict(index.page("terminal"))[turn_ids[0]])
+            entered.set()
+
+    if held == "turn":
+        turn_path = io._turn_transition_path
+
+        def observed_turn_path(owner_paths, turn_id):
+            if turn_id == turn_ids[0]:
+                observe_attempt()
+            return turn_path(owner_paths, turn_id)
+
+        monkeypatch.setattr(io, "_turn_transition_path", observed_turn_path)
+        holder_scope = io.gateway_turn_transition(paths, turn_ids[0])
+    else:
+        def observed_canonical_read(path, **options):
+            if path == canonical and options.get("context") == "gateway.recovery.terminal.read":
+                observe_attempt()
+            return read_json_file_report(path, **options)
+
+        monkeypatch.setattr(recovery, "read_json_file_report", observed_canonical_read)
+        holder_scope = _hold_canonical_reader(canonical, monkeypatch)
+
+    def tick():
+        return recovery.repair_gateway_terminal_projections(paths, agent=agent, limit=16, slice_ms=25)
+
+    with ThreadPoolExecutor(max_workers=1) as executor, holder_scope:
+        pending = executor.submit(tick)
+        assert entered.wait(10)
+        assert pending.result(timeout=1) == (1, [])
+        if held == "canonical":
+            with io.try_gateway_turn_transition(paths, turn_ids[0]) as acquired:
+                assert acquired
+        assert index.page("terminal") == ((turn_ids[0], first_ticket[0]),)
+        assert not _marker_path(paths, turn_ids[0]).exists()
+        assert recovery._terminal_projection_marker_matches(paths, paths.terminal / "replay-w02.json")
+        cursor = read_json_file_report(paths.root / "projection_state" / "terminal_cursor.json").payload
+        assert cursor["last_name"] == "replay-w02.json" and not cursor["caught_up"]
+
+    assert tick() == (1, [])
+    assert not index.page("terminal")
+    for canonical, original in originals.items():
+        assert recovery._terminal_projection_marker_matches(paths, canonical)
+        assert canonical.read_bytes() == original
+    assert len(model_calls) == call_count

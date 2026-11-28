@@ -1,0 +1,193 @@
+"""真实通知连接在来源被阻塞时释放请求工位，发送前保留原授权与线程绑定。"""
+
+import gc
+import http.client
+import json
+import threading
+import weakref
+from contextlib import ExitStack, closing
+
+import pytest
+
+from agent_py_agent.agent.gateway_parts import http_handlers
+from agent_py_agent.tests.test_takeover_p1_notice_wire import (
+    append,
+    begin,
+    bind,
+    eventually,
+    finish,
+)
+from agent_py_agent.tests.test_takeover_p1_notice_wire import gateway as gateway
+
+
+def test_notice_builds_release_all_original_workers(gateway, monkeypatch):
+    server, agent, _ = gateway
+    thread = bind(agent, 'session-a')
+    reached, release = threading.Event(), threading.Event()
+    source_threads = []
+    read = http_handlers.read_gateway_client_notices
+
+    def hold(*args, **kwargs):
+        source_threads.append(threading.current_thread())
+        reached.set()
+        assert release.wait(8)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(http_handlers, 'read_gateway_client_notices', hold)
+    transport = server.server
+    with ExitStack() as connections:
+        sockets = [begin(server, connections, 'session-a', thread, wait=0) for _ in range(4)]
+        try:
+            assert reached.wait(3)
+            eventually(lambda: transport._deferred.counts() == (4, 0))
+            with closing(http.client.HTTPConnection(*transport.server_address, timeout=2)) as check:
+                check.request('GET', '/status', headers={'X-Gateway-Token': server._local_client_credential})
+                response = check.getresponse()
+                assert response.status == 200 and json.loads(response.read())
+        finally:
+            release.set()
+        for connection in sockets:
+            status, response = finish(connection)
+            assert status == 200 and response['ok'] and response['thread_id'] == thread
+    eventually(lambda: transport._deferred.counts() == (0, 0))
+    assert len(source_threads) == 4
+    assert all(thread.name.startswith('read-view-') for thread in source_threads)
+
+
+@pytest.mark.parametrize('phase', ['source', 'send', 'corrupt'])
+def test_notice_rechecks_binding_after_old_page_is_read(gateway, monkeypatch, phase):
+    server, agent, client = gateway
+    old = agent.conversation_store.threads.get_or_create({
+        'canonical_user_id': 'local-agent', 'channel': 'chat', 'channel_conversation_id': 'session-a',
+        'channel_user_id': 'local-agent', 'owner_id': agent.home_paths.owner_id,
+        'owner_home': str(agent.home_paths.owner_home_dir),
+    }).thread_id
+    old_message = append(agent, old, 'old-private-page')
+    reached, release = threading.Event(), threading.Event()
+    read = http_handlers.read_gateway_client_notices
+
+    def held_after_sample(*args, **kwargs):
+        page = read(*args, **kwargs)
+        if any(row['message_id'] == old_message.message_id for row in page['notices']):
+            reached.set()
+            assert release.wait(8)
+        return page
+
+    if phase == 'source':
+        monkeypatch.setattr(http_handlers, 'read_gateway_client_notices', held_after_sample)
+    else:
+        resume = server.server._resume_deferred_http
+
+        def hold_before_response(response):
+            reached.set()
+            assert release.wait(8)
+            return resume(response)
+
+        monkeypatch.setattr(server.server, '_resume_deferred_http', hold_before_response)
+    with ExitStack() as connections:
+        socket = begin(server, connections, 'session-a', old, wait=0)
+        try:
+            assert reached.wait(3)
+            if phase == 'corrupt':
+                index = agent.conversation_store.storage.bindings_path
+                original = index.read_bytes()
+                index.write_bytes(b'{broken')
+            else:
+                new = agent.conversation_store.threads.succeed(old).thread_id
+                current_message = append(agent, new, 'new-private-page')
+        finally:
+            release.set()
+        code, withheld = finish(socket)
+        if phase == 'source':
+            assert code == 200 and withheld['binding_state'] == 'invalid' and withheld['failure_kind'] == 'permission_denied'
+        else:
+            assert code == 403 and withheld['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
+        assert not withheld['ok'] and not withheld.get('notices') and old_message.message_id not in json.dumps(withheld)
+    if phase == 'corrupt':
+        assert withheld['failure_kind'] == 'binding_invalid' and withheld['cause'] in {'JSONDecodeError', 'DataCorruptionError'}
+        assert withheld['effect'] == 'not_started' and '/client/notices' in withheld['message']
+        index.write_bytes(original)
+        fresh = client.request_background_notices('session-a', after=0, cursor_thread_id=old)
+        assert [row['message_id'] for row in fresh['notices']] == [old_message.message_id]
+        return
+    fresh = client.request_background_notices('session-a', after=0, cursor_thread_id=new)
+    assert fresh['thread_id'] == new and [row['message_id'] for row in fresh['notices']] == [current_message.message_id]
+
+
+def test_private_owner_revoked_after_build_cannot_send_old_page(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.user_space.admin_channel_identity import (
+        bind_admin_channel_identity,
+        remove_admin_channel_identity,
+    )
+    from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
+
+    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, _paths):
+        home = agent.home_paths.root
+        bind_admin_channel_identity(home, 'feishu', 'alice')
+        thread = agent.conversation_store.threads.get_or_create({
+            'canonical_user_id': 'alice', 'channel': 'feishu', 'channel_user_id': 'alice',
+            'channel_conversation_id': 'original',
+        }).thread_id
+        secret = append(agent, thread, 'private-owner-before-unbind')
+        body = {'conversation_id': 'original', 'cursor_thread_id': thread, 'metadata': {'channel_chat_type': 'p2p'}}
+        transport = server.server
+        resume = transport._resume_deferred_http
+        reached, release = threading.Event(), threading.Event()
+
+        def pause(response):
+            reached.set()
+            assert release.wait(6)
+            return resume(response)
+
+        with monkeypatch.context() as pending, ThreadPoolExecutor(1) as reader:
+            pending.setattr(transport, '_resume_deferred_http', pause)
+            request = reader.submit(_post, server, agent, '/client/notices', body, user='alice', conversation='original')
+            try:
+                assert reached.wait(4)
+                assert remove_admin_channel_identity(home, 'feishu', 'alice')
+            finally:
+                release.set()
+            status, result = request.result(6)
+        assert status == 403 and result['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
+        assert secret.message_id not in json.dumps(result) and secret.content not in json.dumps(result)
+
+
+def test_disconnected_source_releases_old_response_before_source_returns(gateway, monkeypatch):
+    server, agent, _ = gateway
+    thread = bind(agent, 'scope')
+    transport = server.server
+    entered, release = threading.Event(), threading.Event()
+    original_read = http_handlers.read_gateway_client_notices
+    handoff = transport._deferred.handoff
+    refs = []
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original_read(*args, **kwargs)
+
+    def observe(response, *, valid):
+        refs.append(weakref.ref(response))
+        return handoff(response, valid=valid)
+
+    monkeypatch.setattr(transport._deferred, 'handoff', observe)
+    monkeypatch.setattr(http_handlers, 'read_gateway_client_notices', hold)
+    with ExitStack() as clients:
+        first = begin(server, clients, 'scope', thread, wait=0)
+        try:
+            assert entered.wait(3)
+            first.close()
+            eventually(lambda: transport._deferred.counts() == (0, 0))
+            # 让 reactor 处理另一张真实票据，清掉循环局部保留的上一轮 selector key。
+            second = begin(server, clients, 'scope', thread, wait=0)
+            eventually(lambda: len(refs) == 2 and transport._deferred.counts() == (1, 0))
+            gc.collect()
+            assert refs[0]() is None
+            second.close()
+            eventually(lambda: transport._deferred.counts() == (0, 0))
+            server.stop()
+            assert not transport._deferred._read_complete
+        finally:
+            release.set()

@@ -286,7 +286,7 @@ def test_shared_receipt_helper_acknowledges_consumed_without_cursor_authority(tm
     assert RecoveryPendingIndex(tmp_path).page("receipt") == (), "不靠cursor确认也必须核实规范consumed并清投影责任"
     for path in page:
         assert inputs.read_gateway_input_receipt(paths, path.stem).state == "consumed"
-        inputs._commit_reconcile_cursor(paths, path, write_cursor=write_json_file_atomic)
+        inputs._commit_reconcile_cursor(paths, path)
     for _ in range(3):
         assert inputs._reconcile_receipt_paths(paths, limit=64) == ()
     changed = page[0]

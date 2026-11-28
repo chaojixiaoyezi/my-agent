@@ -151,14 +151,14 @@ def test_retention_segment_uses_loaded_budgets_and_isolates_failures(monkeypatch
         if failure == "prune":
             raise OSError("simulated prune I/O error")
 
-    def retire():
-        events.append(("retire",))
+    def retire(*, max_entries, max_ms):
+        events.append(("retire", max_entries, max_ms))
         if failure == "retire":
             raise OSError("simulated retire I/O error")
 
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: 10.0, time=lambda: 1000.0))
     monkeypatch.setattr(control_operation_service, "prune_terminal_control_operations", prune)
-    monkeypatch.setattr(sqlite_pool, "retire_idle_connections", retire)
+    monkeypatch.setattr(sqlite_pool, "schedule_idle_retirement", retire)
 
     for _ in range(2):
         if failure is None:
@@ -168,7 +168,7 @@ def test_retention_segment_uses_loaded_budgets_and_isolates_failures(monkeypatch
                 dispatcher._retain_control_operations_once()
 
     # retire 总在 prune 之后跑，即使 prune 抛错；异常交给段守卫而不是被吞掉。
-    assert events == [("prune", 1000.0, 3, 17, 9), ("retire",)] * 2
+    assert events == [("prune", 1000.0, 3, 17, 9), ("retire", 17, 9)] * 2
 
 
 def _maintenance_only_dispatcher(paths, config):
@@ -220,7 +220,7 @@ def test_control_receipt_retention_continues_every_maintenance_pass(monkeypatch,
         return result
 
     monkeypatch.setattr(control_operation_service, "prune_terminal_control_operations", prune)
-    monkeypatch.setattr(sqlite_pool, "retire_idle_connections", lambda: retired.append(True) or 0)
+    monkeypatch.setattr(sqlite_pool, "schedule_idle_retirement", lambda **_budget: retired.append(True) or 0)
     monkeypatch.setattr(loops, "sweep_orphan_lock_name",
                         lambda directory, name, *, current: sidecar_sweeps.append(name) or (False, None))
     # 单调钟停在小时级 sidecar 间隔以内；墙钟远超 7 天保留期。
@@ -248,7 +248,7 @@ def test_failed_retention_slice_defers_only_its_own_segment(monkeypatch, tmp_pat
 
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1000.0))
     monkeypatch.setattr(control_operation_service, "prune_terminal_control_operations", prune)
-    monkeypatch.setattr(sqlite_pool, "retire_idle_connections", lambda: calls.append("retire") or 0)
+    monkeypatch.setattr(sqlite_pool, "schedule_idle_retirement", lambda **_budget: calls.append("retire") or 0)
     monkeypatch.setattr(loops, "_print_gateway_loop_error", lambda *_args: None)
 
     dispatcher._run_maintenance_segments()

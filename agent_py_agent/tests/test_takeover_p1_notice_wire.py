@@ -313,24 +313,30 @@ def test_publish_between_initial_read_and_socket_handoff(gateway, monkeypatch):
         eventually(lambda: transport._deferred.counts() == (0, 0))
 
 
-def test_resume_reclaims_socket_and_slot_when_original_birth_is_revoked(gateway, monkeypatch):
+def test_resume_reclaims_socket_and_slot_when_original_executor_rejects_submit(gateway, monkeypatch):
     server, agent, client = gateway
     thread = bind(agent, 'session-a')
     page = client.request_background_notices('session-a', after=0, cursor_thread_id=thread)
     transport = server.server
 
-    def revoked():
-        raise ValueError('http_original_runtime_required')
+    submit = transport._request_executor.submit
+    attempts = []
+
+    def shutting_down(fn, *args, **kwargs):
+        if fn == transport._run_deferred_http:
+            attempts.append(fn)
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return submit(fn, *args, **kwargs)
 
     with ExitStack() as stack:
         conn = begin(server, stack, 'session-a', thread, stream=page['event_stream_id'])
         eventually(lambda: transport._deferred.counts() == (1, 0))
         with monkeypatch.context() as patch:
-            patch.setattr(transport, '_lane_birth', revoked)
-            append(agent, thread, '原运行时撤权后不得发布')
+            patch.setattr(transport._request_executor, 'submit', shutting_down)
+            append(agent, thread, '恢复执行器已停止时保留原始通知')
             status, result = finish(conn)
-            assert status == 503 and result['error_code'] == 'GATEWAY_HTTP_BUSY'
-            assert 'notices' not in result
+            assert (status, result['error_code'], result['reason_code']) == (503, 'GATEWAY_HTTP_BUSY', 'HTTP_RESUME_UNAVAILABLE')
+            assert attempts == [transport._run_deferred_http] and 'notices' not in result
             eventually(lambda: transport._deferred.counts() == (0, 0))
             eventually(lambda: transport._request_slots._value == transport.max_outstanding_requests)
         page = client.request_background_notices('session-a', after=0, cursor_thread_id=thread)

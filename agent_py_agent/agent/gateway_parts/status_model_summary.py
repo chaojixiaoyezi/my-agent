@@ -7,6 +7,7 @@ from ..settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
+from .status_publication import public_status_payload
 
 
 def status_model_summary(server, *, trusted: bool = False) -> dict:
@@ -25,8 +26,8 @@ def status_model_summary(server, *, trusted: bool = False) -> dict:
         if selected is not None:
             name = str(selected.get("model_name") or "")
             summary["model_configured"] = bool(name and selected.get("available", False))
-            summary["default_model"] = name if trusted else ""
-        return summary
+            summary["default_model"] = name
+        return summary if trusted else public_status_payload(summary)
     except Exception:  # noqa: BLE001 状态读取失败不能泄露凭据、路径或让公开入口返回500
         return {**summary, "model_configured": False, "default_model": "",
                 "model_summary_error": "MODEL_SUMMARY_READ_FAILED"}

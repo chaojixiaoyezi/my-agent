@@ -182,6 +182,7 @@ def _configure(server):
 
 def test_status_http_public_trust_and_no_agent_construction(tmp_path, monkeypatch):
     from agent_py_agent.agent import backends, core
+    from agent_py_agent.tests._gateway_status_sampling import wait_status_wire
 
     server, credential = _server(tmp_path), _TOKEN
     server.start()
@@ -196,11 +197,17 @@ def test_status_http_public_trust_and_no_agent_construction(tmp_path, monkeypatc
         monkeypatch.setattr(core.SimpleAgent, "__init__", forbidden)
         monkeypatch.setattr(backends, "get_backend", forbidden)
         for trusted in (False, True):
-            status, result = _wire(server, "/status", credential=credential if trusted else "")
+            status, result = wait_status_wire(
+                lambda: _wire(server, "/status", credential=credential if trusted else ""),
+                lambda reply: reply[1].get("model_configured") is True, server.status_publisher,
+            )
             assert status == 200 and result["model_configured"] is True
             assert result["default_model"] == ("MiniMax-M2.7" if trusted else "")
         model_profiles_path(host.home_paths).write_text("{synthetic-corrupt-catalog", encoding="utf-8")
-        status, result = _wire(server, "/status", credential=credential)
+        status, result = wait_status_wire(
+            lambda: _wire(server, "/status", credential=credential),
+            lambda reply: reply[1].get("model_summary_error") == "MODEL_SUMMARY_READ_FAILED", server.status_publisher,
+        )
         assert status == 200 and result["model_configured"] is False
         assert result["model_summary_error"] == "MODEL_SUMMARY_READ_FAILED"
         assert "synthetic-corrupt" not in json.dumps(result)

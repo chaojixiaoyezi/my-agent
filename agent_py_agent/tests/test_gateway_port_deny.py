@@ -347,7 +347,9 @@ def test_status_endpoint_reports_gateway_isolation(tmp_path, monkeypatch):
         for port in ports:
             register_gateway_bound_port(port)
         try:
-            hh.handle_status(_Handler(), server)
+            from agent_py_agent.tests._gateway_status_sampling import sample_status_once
+
+            sample_status_once(_Handler(), server)
             assert sent["body"]["gateway_isolation"] == expected
         finally:
             for port in ports:

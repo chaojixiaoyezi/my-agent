@@ -1047,7 +1047,7 @@ def _persist_receipt_quarantine(paths: GatewayPaths, path: Path) -> bool:
     if stamp in {"missing", "invalid"}:
         return False
     try:
-        return RecoveryPendingIndex(paths.root).quarantine("receipt", path.stem, version, stamp)
+        return RecoveryPendingIndex(paths.root, blocking=False).quarantine("receipt", path.stem, version, stamp)
     except (OSError, sqlite3.Error, ValueError) as exc:
         logging.getLogger(__name__).warning(
             "GATEWAY_INPUT_RECEIPT_QUARANTINE_NOT_PERSISTED error_type=%s", type(exc).__name__
@@ -1119,7 +1119,7 @@ def reconcile_gateway_input_receipts(
                 # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
                 if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
                     with segment_stage("ack"):
-                        _ack_reconciled_receipt(paths, agent, path)
+                        _ack_reconciled_receipt(paths, agent, path, blocking=False)
             except BoundedCallExitUnconfirmedError:
                 raise
             except BlockingIOError:
@@ -1162,7 +1162,7 @@ def reconcile_gateway_input_receipts(
         if (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
             try:
                 with segment_stage("quarantine"):
-                    summary["quarantined"] += RecoveryPendingIndex(paths.root).quarantined_count("receipt")
+                    summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False).quarantined_count("receipt")
             except ProjectionReadUnavailableError as exc:
                 _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
@@ -1178,7 +1178,10 @@ def reconcile_gateway_input_receipts(
                 if pending_error is not None:
                     raise pending_error from (pending_error.__cause__ if getattr(pending_error, "__cause__", None) is not None else exc)
                 _raise_if_exit_unconfirmed(exc)
-                _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
+                if isinstance(exc, BlockingIOError):
+                    summary["deferred_busy"] += 1
+                else:
+                    _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
     return summary
 
 
@@ -1218,9 +1221,21 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
         _validate_prepared_request(receipt)
         if receipt.request_id != path.stem:
             raise DataCorruptionError("gateway input projection path identity mismatch")
-        if receipt.state == "consumed" or (not consumed_only and receipt.state == "terminal_unknown" and not receipt.reconcile_error
-                                         and _is_settled_terminal_unknown(paths, agent, receipt)):
+        if receipt.state == "consumed":
             index.acknowledge("receipt", path.stem, version, stamp)
+            return
+        if consumed_only or receipt.state != "terminal_unknown" or receipt.reconcile_error:
+            return
+    # 查 owner、guidance 和终态容器不占回执写锁。只允许同一原件、同一版本的确认。
+    if _is_settled_terminal_unknown(paths, agent, receipt):
+        with locked_json_path(path, blocking=blocking):
+            if projection_file_stamp(path) != stamp:
+                return
+            payload, readable, _raw, _version = _read_json_dict_unlocked_report(path)
+            if not readable or not payload:
+                raise DataCorruptionError("gateway input projection source is unreadable")
+            if GatewayInputReceipt.from_dict(payload) == receipt:
+                index.acknowledge("receipt", path.stem, version, stamp)
 
 
 # 已消费输入回执时间戳缓存的最大条目数。
@@ -1939,7 +1954,7 @@ def _receipt_directory_stamp(directory: Path) -> tuple[int, int, int, int] | Non
 def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int = 128) -> tuple[tuple[str, ...], tuple[Path, ...]]:
     key, stamp = str(directory), _receipt_directory_stamp(directory)
     trustworthy = stamp is not None
-    index = RecoveryPendingIndex(directory.parent)
+    index = RecoveryPendingIndex(directory.parent, blocking=not _receipt_consumer_ack.get())
     index.refresh("receipt", directory)
     page = index.page("receipt", after=after, limit=limit)
     _receipt_page_versions.set((str(directory.parent), page))
@@ -1965,6 +1980,7 @@ def _commit_reconcile_cursor(paths: GatewayPaths, processed_path: Path) -> None:
             "last_name": processed_path.name,
             "updated_at": time.time(),
         },
+        blocking=False,
     )
 
 

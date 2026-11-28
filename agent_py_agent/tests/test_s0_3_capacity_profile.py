@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import capacity_profile as cp
-from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.cli import gateway_process
+from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
 GIB = 1024 ** 3
@@ -201,7 +201,7 @@ def test_status_page_reports_the_profile(fresh_profile, tmp_path):
         folder.mkdir(parents=True)
     paths.state.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started_at": time.time()}))
     sent = []
-    handle_status(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), SimpleNamespace(paths=paths))
+    sample_status_once(SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))), SimpleNamespace(paths=paths))
     body = sent[-1][1]
     assert body["capacity_profile"]["inputs"]["nofile"]["reason"] == "raised"
     assert body["capacity_profile"]["inputs"]["cpu"] == {"value": 18, "source": "physical"}

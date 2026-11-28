@@ -30,6 +30,51 @@ agent_py_agent/
 `-- tests/support/gateway_lock.py  # 持有真实文件锁的并发测试夹具
 ```
 
+## Gateway 状态发布、模型派发与后台维护（2026-11-28）
+
+```text
+agent_py_agent/
+|-- agent/gateway_parts/
+|   |-- status_publication.py  # 后台采集并发布匿名、可信两份状态，记录版本、采样时间和覆盖范围
+|   |-- conversation_status_view.py  # 按身份与当前绑定读取会话状态，受理输入、停止或切换会话后刷新相应范围
+|   |-- session_status_roots.py  # 从可证的线程谱系、任务及进程归属收集状态，标记缺失范围
+|   |-- notice_page_delivery.py  # 在已停泊的连接上生成通知页，交付前复核认证范围与游标
+|   |-- loop_threads.py  # 统一创建 Gateway 冷启动循环与状态发布线程
+|   |-- request_continuation.py  # 独立发表模型等待记录，在送出前再核领取、租约和停止事实
+|   |-- request_ready_index.py  # 批量更新同一轮就绪索引，并在写锁外复核来源版本
+|   `-- hang_diagnostics.py  # 将执行工位等待位置与线程栈写入宿主私有诊断日志
+|-- agent/user_space/
+|   `-- admin_binding_publication.py  # 读取受保护的管理员 IM 绑定，核验私密页放行时的绑定版本
+|-- agent/concurrency/
+|   `-- lock_order.py  # 按锁类别汇总等待与持有耗时，保留争用失败
+|-- agent/io/
+|   `-- sqlite_pool.py  # 记录库级写锁等待与持有时间，分片退役已闲置连接
+|-- agent/observability/
+|   `-- gateway_exec_stall.py  # 按原生线程 CPU 和执行池满载持续时间识别停滞
+|-- cli/
+|   `-- gateway_loops.py  # 调度输入对账、终态投影、回执清理和连接退役的逐片维护
+`-- tests/
+    |-- _gateway_status_sampling.py  # 通过状态发布器等待真实可读版本的测试夹具
+    |-- test_r4_gateway_status_publication.py  # 冷启动、刷新异常、部分覆盖及停止与旧采样交错
+    |-- test_r4_status_public_errors.py  # 公开错误保留机器码和可用性，过滤路径、异常正文与操作人员信息
+    |-- test_r4_session_status_published.py  # 会话热读、管理员解绑定与停泊连接放行时的归属复核
+    |-- test_b9_session_status_roots.py  # 线程关系缺口、来源预算和进程 owner 不匹配时的覆盖边界
+    |-- test_r4_admin_binding_publication.py  # 私聊授权见证、外部撤销、目录替换及无原生见证时的重新核验
+    |-- test_r4_private_status_hot_binding.py  # 已认证私聊的暖状态应答与停泊后外部撤销的真实 HTTP 回归
+    |-- test_r4_status_write_pending.py  # 输入获准后视图锁被占用时返回待刷新，再读取赶上写水位的状态
+    |-- test_r4_notice_page_delivery.py  # 通知等待释放原工作线程、归还连接并拒绝旧绑定
+    |-- test_r4_notice_private_binding.py  # 私聊通知停泊时按原身份计额，发送时重验绑定及撤权
+    |-- test_r4_parked_binding_delivery.py  # 慢身份核验期间普通停泊通知仍能送达，断线和超载后归还额度
+    |-- test_r4_binding_delivery_shutdown.py  # 关闭监听时撤销排队的权限核验，释放原连接与归属额度
+    |-- test_r4_dispatch_prepared_publish.py  # 准备记录、停止、超时与继任代交错，崩溃窗口的恢复判定
+    |-- test_r4_gateway_maintenance_quanta.py  # 输入对账批写、来源替换、竞争与时间片用尽后的续扫
+    |-- test_r4_projection_slice_budget.py  # 终态投影遇写锁争用及慢结算时保留进度
+    |-- test_r4_retirement_maintenance_slice.py  # 慢物理关闭与终态回执清理独立推进，关闭失败保留责任
+    |-- test_r4_native_retirement_slice.py  # 退役只关闭已闲置的物理连接，在用租约与失败事实保留
+    |-- test_r4_sqlite_writer_guard_metrics.py  # 区分等待、拒绝和占用耗时，验证受限的数据库统计标签
+    `-- test_r4_exec_stall_watchdog.py  # 满池低 CPU 的单次告警、重新触发、配置关闭与真实线程 CPU
+```
+
 ## 门户运行时授权与工作区回归
 
 ```text

@@ -10,8 +10,9 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator
+from concurrent.futures import Future
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..observability import health_metrics
+from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .sqlite_connection import TrackedSQLiteConnection
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
@@ -43,7 +45,7 @@ _CAPACITY_CLASS: ContextVar[str] = ContextVar("sqlite_capacity_class", default="
 _CAPACITY_CLASSES = frozenset({"ordinary", "renewal", "control"})
 _EXTERNAL_POOL_LOCK = threading.Lock()
 _EXTERNAL_POOLS = WeakSet()
-_ACTIVE_EXTERNAL_POOLS = set()
+_ACTIVE_EXTERNAL_POOLS = OrderedDict()
 _EXTERNAL_IDLE_CLOCK = None
 _EXTERNAL_IDLE_TICKET = None
 # S3-4：本线程正借出的池写连接层数（BEGIN IMMEDIATE 之后到归还之前），供“事务内不等待”判定。
@@ -147,6 +149,11 @@ class _Registry:
         # S3-7：每个 (库路径, 池种类) 一个跨线程共享的空闲栈（后进先出），只放已缓存、未借出的条目。
         self.idle: dict[tuple, list[_Entry]] = {}
         self.next_retirement = float("-inf")
+        self.retirement_order = OrderedDict()
+        self.retirement_slice_lock = threading.Lock()
+        self.retirement_request_lock = threading.Lock()
+        self.retirement_future = None
+        self.retirement_source = 0
 
     def state(self, path: Path) -> _PathState:
         with self.lock:
@@ -158,6 +165,7 @@ class _Registry:
     def add(self, entry: _Entry) -> None:
         with self.lock:
             self.entries.setdefault(entry.state.path, set()).add(entry)
+            self.retirement_order[entry] = None
 
     def push_idle(self, entry: _Entry) -> None:
         with self.lock:
@@ -191,6 +199,7 @@ class _Registry:
             path = entry.state.path
             group = self.entries[path]
             group.remove(entry)
+            del self.retirement_order[entry]
             if not group:
                 del self.entries[path]
             key = path, entry.cache_kind
@@ -217,6 +226,39 @@ class _Registry:
             self.close(entry)
             retired += 1
         return retired
+
+    def idle_candidates(self, now, deadline):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            remaining = len(self.retirement_order)
+        finally:
+            self.lock.release()
+        for _ in range(remaining):
+            if _now() >= deadline or not self.lock.acquire(blocking=False):
+                return
+            try:
+                if not self.retirement_order:
+                    return
+                entry = next(iter(self.retirement_order))
+                self.retirement_order.move_to_end(entry)
+            finally:
+                self.lock.release()
+            retired = 0
+            if entry.lock.acquire(blocking=False):
+                try:
+                    eligible = (not entry.closed and not entry.leased and
+                                now - entry.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+                    if eligible and _now() < deadline:
+                        entry.closed = True
+                    else:
+                        eligible = False
+                finally:
+                    entry.lock.release()
+                if eligible:
+                    self.close(entry)
+                    retired = 1
+            yield retired
 
     def evict_idle(self, *, lane, path=None):
         """压力下只退一条同车道的空闲实体；在全局登记锁外关闭。"""
@@ -261,7 +303,7 @@ def _after_fork() -> None:
     _CAPACITY = _CapacityLedger()
     _EXTERNAL_POOL_LOCK = threading.Lock()
     _EXTERNAL_POOLS = WeakSet()
-    _ACTIVE_EXTERNAL_POOLS = set()
+    _ACTIVE_EXTERNAL_POOLS = OrderedDict()
     _EXTERNAL_IDLE_CLOCK = None
     _EXTERNAL_IDLE_TICKET = None
     _COLLECTED_RELEASES = queue.SimpleQueue()
@@ -294,17 +336,101 @@ def invalidate(path: Path) -> None:
 
 # LLM: 由 Gateway 退役段定期调用；S3-11a 起也清理跨线程停放栈（到期的、库已有恢复意图的）。只关闲置项，不碰借出中的连接。
 # 函数用途: 回收达到空闲期限的物理连接，返回实际关闭数。
-def retire_idle_connections(*, now: float | None = None, path: Path | None = None) -> int:
-    """回收达到空闲期限的物理连接；指定 path 时只检查进程池中的该库。"""
+def retire_idle_connections(
+    *, now: float | None = None, path: Path | None = None, max_entries: int | None = None, deadline: float | None = None,
+) -> int:
+    """回收空闲连接；Gateway 可给全进程巡检传入每片条数和单调钟截止时间。"""
     cutoff = _now() if now is None else now
     if path is not None:
         return _REGISTRY.retire_idle(cutoff, path=_absolute(path))
+    if max_entries is not None and deadline is not None:
+        return _retire_idle_slice(cutoff, max_entries, deadline)
 
     from ..runtime_db.recovery_guard import sweep_parked_runtime_connections
 
     drain_collected_releases()
     return (_REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
             + sweep_parked_runtime_connections(cutoff))
+
+
+def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
+    """在原存储清退工位提交至多一片；物理关闭可能进入不可抢占的 fsync。"""
+    from ..concurrency.daemon_executor import DeferredCall
+    from ..runtime_db.recovery_guard import parked_runtime_connections_present
+
+    registry = _REGISTRY
+    if not registry.retirement_request_lock.acquire(blocking=False):
+        return True
+    try:
+        previous = registry.retirement_future
+        if previous is not None:
+            if not previous.done():
+                return False  # 已有工位，调用方可沿原回执空载节奏工作
+            registry.retirement_future = None
+            # 失败由原维护段退避。已确认关库或仍有待归还的票据时沿原节拍续片。
+            if not previous.result() and _COLLECTED_RELEASES.empty():
+                return False
+        if (not registry.retirement_order and not _ACTIVE_EXTERNAL_POOLS
+                and not parked_runtime_connections_present() and _COLLECTED_RELEASES.empty()):
+            return False
+        if not _EXTERNAL_POOL_LOCK.acquire(blocking=False):
+            return True
+        try:
+            clock = _storage_retirement_clock_locked()
+        finally:
+            _EXTERNAL_POOL_LOCK.release()
+        future = Future()
+
+        def retire():
+            try:
+                closed = retire_idle_connections(max_entries=max_entries, deadline=_now() + max_ms / 1000)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(closed)
+
+        clock.start(Context().run(DeferredCall, retire), 0)
+        registry.retirement_future = future
+        return True
+    finally:
+        registry.retirement_request_lock.release()
+
+
+def _retire_idle_slice(now, max_entries, deadline):
+    from ..runtime_db.recovery_guard import (
+        parked_retirement_candidates,
+        unclosed_parked_retirement_candidates,
+    )
+
+    registry = _REGISTRY
+    if _now() >= deadline or not registry.retirement_slice_lock.acquire(blocking=False):
+        return 0
+    try:
+        sources = [
+            registry.idle_candidates(now, deadline),
+            parked_retirement_candidates(now, deadline),
+            unclosed_parked_retirement_candidates(deadline),
+            _external_retirement_candidates(now, deadline),
+            _collected_retirement_candidates(deadline),
+        ]
+        active = len(sources)
+        retired = 0
+        while active and max_entries > 0 and _now() < deadline:
+            index = registry.retirement_source
+            registry.retirement_source = (index + 1) % len(sources)
+            source = sources[index]
+            if source is None:
+                continue
+            count = next(source, None)
+            if count is None:
+                sources[index] = None
+                active -= 1
+            else:
+                retired += count
+                max_entries -= 1
+        return retired
+    finally:
+        registry.retirement_slice_lock.release()
 
 
 # LLM: 只在本执行段内生效、退出即还原；类别不授予任何数据库权限，只决定能否动用保留的 FD 余量。
@@ -1030,10 +1156,27 @@ def drain_collected_releases() -> None:
             release = _COLLECTED_RELEASES.get_nowait()
         except queue.Empty:
             return
+        _run_collected_release(release)
+
+
+def _run_collected_release(release):
+    try:
+        release()
+    except Exception:
+        logging.getLogger(__name__).warning("SQLITE_COLLECTED_RELEASE_FAILED", exc_info=True)
+
+
+def _collected_retirement_candidates(deadline):
+    # 仅处理进入本片时已登记的工作，回调新增的义务留给后续片。
+    for _ in range(_COLLECTED_RELEASES.qsize()):
+        if _now() >= deadline:
+            return
         try:
-            release()
-        except Exception:
-            logging.getLogger(__name__).warning("SQLITE_COLLECTED_RELEASE_FAILED", exc_info=True)
+            release = _COLLECTED_RELEASES.get_nowait()
+        except queue.Empty:
+            return
+        _run_collected_release(release)
+        yield 0
 
 
 # LLM: S3-4b：预算连接没有 close 就被回收时（调用方异常路径漏关），由回收兜底归还额度并计数，额度不会永久泄漏；
@@ -1210,9 +1353,9 @@ def retain_connection_pool(pool, *, active: bool) -> None:
     canceled = None
     with _EXTERNAL_POOL_LOCK:
         if active:
-            _ACTIVE_EXTERNAL_POOLS.add(pool)
+            _ACTIVE_EXTERNAL_POOLS.setdefault(pool, None)
         else:
-            _ACTIVE_EXTERNAL_POOLS.discard(pool)
+            _ACTIVE_EXTERNAL_POOLS.pop(pool, None)
             if not _ACTIVE_EXTERNAL_POOLS and _EXTERNAL_IDLE_TICKET is not None:
                 canceled, _EXTERNAL_IDLE_TICKET = _EXTERNAL_IDLE_TICKET[2], None
     if canceled is not None:
@@ -1224,18 +1367,45 @@ def _external_pools():
         return tuple(_EXTERNAL_POOLS)
 
 
+def _external_retirement_candidates(now, deadline):
+    if not _EXTERNAL_POOL_LOCK.acquire(blocking=False):
+        return
+    try:
+        remaining = len(_ACTIVE_EXTERNAL_POOLS)
+    finally:
+        _EXTERNAL_POOL_LOCK.release()
+    for _ in range(remaining):
+        if _now() >= deadline or not _EXTERNAL_POOL_LOCK.acquire(blocking=False):
+            return
+        try:
+            if not _ACTIVE_EXTERNAL_POOLS:
+                return
+            pool = next(iter(_ACTIVE_EXTERNAL_POOLS))
+            _ACTIVE_EXTERNAL_POOLS.move_to_end(pool)
+        finally:
+            _EXTERNAL_POOL_LOCK.release()
+        yield pool.retire_idle_candidate(now, deadline)
+
+
+def _storage_retirement_clock_locked():
+    from ..concurrency.daemon_executor import SharedDeferredCalls
+
+    global _EXTERNAL_IDLE_CLOCK
+    if _EXTERNAL_IDLE_CLOCK is None:
+        _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement", resident=True)
+    return _EXTERNAL_IDLE_CLOCK
+
+
 def schedule_external_pool_retirement(deadline: float) -> None:
     """所有规模池共用一个到期任务，独立 worker 没有 Gateway 时也能回收。"""
-    from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+    from ..concurrency.daemon_executor import DeferredCall
 
-    global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET
+    global _EXTERNAL_IDLE_TICKET
     with _EXTERNAL_POOL_LOCK:
         pending = _EXTERNAL_IDLE_TICKET
         if pending is not None and pending[0] <= deadline:
             return
-        if _EXTERNAL_IDLE_CLOCK is None:
-            _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement", resident=True)
-        clock = _EXTERNAL_IDLE_CLOCK
+        clock = _storage_retirement_clock_locked()
         marker = object()
         call = Context().run(DeferredCall, lambda: _retire_external_pools_due(marker))
         _EXTERNAL_IDLE_TICKET = deadline, marker, call
@@ -1498,12 +1668,26 @@ class PooledSqlite:
 
     @contextmanager
     def _writer_guard(self, state: _PathState):
-        if not state.writer.acquire(blocking=sqlite_checkout_may_wait()):
-            raise BlockingIOError(errno.EWOULDBLOCK, "SQLite pool writer is busy", str(self.path))
+        label = str(self.path)
+        asked = health_metrics.monotonic()
+        token = mark_wait("sqlite.writer", "SQLITE", self.path, context_manager=True)
+        try:
+            acquired = state.writer.acquire(blocking=sqlite_checkout_may_wait())
+        finally:
+            restore_wait(token)
+        if not acquired:
+            health_metrics.SQLITE_WRITER_GUARD_REFUSED.observe(health_metrics.monotonic() - asked, label)
+            raise BlockingIOError(errno.EWOULDBLOCK, "SQLite pool writer is busy", label)
+        granted = health_metrics.monotonic()
         try:
             yield
         finally:
-            state.writer.release()
+            try:
+                ended = health_metrics.monotonic()
+            finally:
+                state.writer.release()
+            health_metrics.SQLITE_WRITER_GUARD_WAIT.observe(granted - asked, label)
+            health_metrics.SQLITE_WRITER_GUARD_HOLD.observe(ended - granted, label)
 
     def _open_guard(self, state: _PathState):
         return nullcontext()

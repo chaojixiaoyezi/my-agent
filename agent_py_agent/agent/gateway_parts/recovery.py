@@ -41,6 +41,7 @@ from .io import (
     read_json_snapshot,
     release_moved_lock_sidecar,
     retire_gateway_turn_transition,
+    try_gateway_turn_transition,
     validated_gateway_request_fingerprint,
     write_json_file_atomic,
 )
@@ -89,6 +90,7 @@ class _RecoveryContext:
     # 安全重启排空后的接班启动：旧进程已确认退出，续跑不需要防崩溃循环的等待延迟。
     planned_restart: bool = False
     process_lease_observations: dict | None = None
+    wait_for_terminal_turn: bool = True
 
 
 @dataclass(frozen=True)
@@ -839,10 +841,15 @@ def _recover_committed_terminal_processing(
     *,
     payload: dict,
     agent: SimpleAgent | None,
+    wait_for_turn: bool = True,
 ) -> str:
     conversation_store, settlement_ok = None, True
     retained = None
-    with gateway_turn_transition(paths, request_id):
+    with ExitStack() as turn:
+        if wait_for_turn:
+            turn.enter_context(gateway_turn_transition(paths, request_id))
+        elif not turn.enter_context(try_gateway_turn_transition(paths, request_id)):
+            return ""  # 未进入原回合，保留这一版投影责任给下一拍。
         canonical = paths.terminal / f"{request_id}.json"
         # 终态未知向原恢复故障上报，不把旧 processing 当作新的终态来源。
         canonical_committed = gateway_terminal_exists(paths, canonical.name)
@@ -850,7 +857,10 @@ def _recover_committed_terminal_processing(
             report = read_json_file_report(
                 canonical,
                 context="gateway.recovery.terminal.read",
+                blocking=wait_for_turn,
             )
+            if not wait_for_turn and report.lock_busy:
+                return ""  # 尚未读取或修改原件，先退出 T 锁，保留原票。
             if report.load_error is not None or not report.payload:
                 raise DataCorruptionError(
                     f"canonical gateway terminal archive is unreadable: {request_id}"
@@ -1209,7 +1219,7 @@ class _TerminalProjectionCursor:
 # 函数用途: 原子写入终态投影游标（轮转位置 + 目录时间戳 + 追平状态 + 上次全量复核时间）。
 def _write_terminal_projection_cursor(
     cursor_path: Path,
-    state: _TerminalProjectionCursor,
+    state: _TerminalProjectionCursor, *, blocking: bool = True,
 ) -> None:
     write_json_file_atomic(
         cursor_path,
@@ -1223,6 +1233,7 @@ def _write_terminal_projection_cursor(
             "full_scan_at": state.full_scan_at,
             "updated_at": time.time(),
         },
+        blocking=blocking,
     )
 
 
@@ -1298,9 +1309,10 @@ def _sorted_terminal_candidates(
     terminal_dir: Path,
     directory_stamp: tuple[int, int] | None,
     *, after: str = "", limit: int = 128, force: bool = False, paths: GatewayPaths | None = None,
+    index: RecoveryPendingIndex | None = None,
 ) -> tuple[tuple[Path, ...], tuple[str, ...]]:
     root = terminal_dir.parents[1] if terminal_dir.parent.name == "requests" else terminal_dir.parent
-    index = RecoveryPendingIndex(root)
+    index = index if index is not None else RecoveryPendingIndex(root)
     audited = index.refresh("terminal", terminal_dir, force=force)
     if paths is not None:
         now = time.time()
@@ -1324,14 +1336,19 @@ def _sorted_terminal_candidates(
 #   S5-1c：确认口径为 _terminal_projection_settled（严格一致，或能力收口停放中）；停放行到期由已知键审计重新唤醒。
 # 函数用途: 只确认领取的确切终态版本，缺失松散文件仅去掉调度引用，不碰封存历史。
 def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: RecoveryPendingIndex, version: int) -> bool:
-    with locked_json_path(canonical):
-        stamp = projection_file_stamp(canonical)
-        if stamp == "missing":
-            index.forget("terminal", canonical.stem, version)
-            return True
-        if stamp == "invalid" or not _terminal_projection_settled(paths, canonical):
-            return False
-        return index.acknowledge("terminal", canonical.stem, version, stamp)
+    try:
+        with locked_json_path(canonical, blocking=index.blocking):
+            stamp = projection_file_stamp(canonical)
+            if stamp == "missing":
+                index.forget("terminal", canonical.stem, version)
+                return True
+            if stamp == "invalid" or not _terminal_projection_settled(paths, canonical):
+                return False
+            return index.acknowledge("terminal", canonical.stem, version, stamp)
+    except BlockingIOError:
+        if index.blocking:
+            raise
+        return False
 
 
 # 只从待核索引按调用方持久游标领取有界页，逐条核验原终态及结算。
@@ -1346,14 +1363,19 @@ def repair_gateway_terminal_projections(
     limit: int = 16,
     full_scan: bool = False,
     page_report: dict | None = None,
+    slice_ms: int | None = None,
 ) -> tuple[int, list[dict]]:
+    deadline = None if slice_ms is None else time.monotonic() + slice_ms / 1000
+    index = RecoveryPendingIndex(paths.root, blocking=deadline is None)
     projected = 0
     errors: list[dict] = []
     cursor_path = paths.root / "projection_state" / "terminal_cursor.json"
     cursor_report = read_json_file_report(
         cursor_path,
-        context="gateway.recovery.terminal_projector.cursor",
+        context="gateway.recovery.terminal_projector.cursor", blocking=index.blocking,
     )
+    if cursor_report.lock_busy and deadline is not None:
+        raise BlockingIOError("terminal projection cursor is busy")
     cursor = cursor_report.payload if cursor_report.load_error is None else None
     cursor = cursor if isinstance(cursor, dict) else {}
     previous = str(cursor.get("last_name") or "")
@@ -1370,12 +1392,16 @@ def repair_gateway_terminal_projections(
     with segment_stage("candidates"):
         selected, _names = _sorted_terminal_candidates(
             paths.terminal, directory_stamp, after=Path(previous).stem if previous else "",
-            limit=max(1, int(limit or 1)), force=full_due, paths=paths,
+            limit=max(1, int(limit or 1)), force=full_due, paths=paths, index=index,
         )
     versions = dict(_terminal_page_versions.get())
-    index = RecoveryPendingIndex(paths.root)
     settlement_pending = False
+    last_name = ""
     for canonical in selected:
+        # 只有重结算跨业务边界；纯确认页按原有界条数非阻塞排空，保留健康积压吞吐。
+        if (projected or errors) and deadline is not None and time.monotonic() >= deadline:
+            break
+        last_name = canonical.name
         version = versions[canonical.stem]
         with segment_stage("read"):
             observed_stamp = projection_file_stamp(canonical)
@@ -1400,12 +1426,14 @@ def repair_gateway_terminal_projections(
                 raise _TerminalAuthorityCorruption(
                     f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
                 )
-            context = _RecoveryContext(time.time(), 1, 1, False, agent, None)
+            context = _RecoveryContext(time.time(), 1, 1, False, agent, None, wait_for_terminal_turn=deadline is None)
             with segment_stage("settle"):
-                _recover_and_release_actor(
+                outcome = _recover_and_release_actor(
                     paths, canonical, report.payload, context, _settle_committed_terminal,
                     operation_scope=gateway_terminal_cleanup_scope,
                 )
+                if outcome == "":
+                    continue
         except Exception as exc:
             failure = runtime_error_report(
                 exc,
@@ -1441,7 +1469,7 @@ def repair_gateway_terminal_projections(
         drained, quarantined = index.terminal_work_state()
         runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
         state = _TerminalProjectionCursor(
-            last_name=selected[-1].name if selected else "",
+            last_name=last_name,
             directory_stamp=directory_stamp,
             full_scan_at=now_epoch if full_due else last_full_scan_at,
             caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
@@ -1450,7 +1478,7 @@ def repair_gateway_terminal_projections(
             quarantined=quarantined,
         )
         if not _terminal_projection_cursor_unchanged(cursor, state):
-            _write_terminal_projection_cursor(cursor_path, state)
+            _write_terminal_projection_cursor(cursor_path, state, blocking=index.blocking)
     if page_report is not None:
         page_report["selected"] = len(selected)
     return projected, errors
@@ -3269,7 +3297,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
 
 def _settle_committed_terminal(paths, path, payload, context):
     return _recover_committed_terminal_processing(
-        paths, path, path.stem, payload=payload, agent=context.agent,
+        paths, path, path.stem, payload=payload, agent=context.agent, wait_for_turn=context.wait_for_terminal_turn,
     )
 
 

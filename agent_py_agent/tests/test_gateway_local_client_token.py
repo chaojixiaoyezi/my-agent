@@ -129,7 +129,7 @@ def test_credential_never_enters_model_environment(tmp_path, monkeypatch, owner_
 
 
 def test_start_hook_uses_canonical_root_and_restart_does_not_delete(tmp_path, monkeypatch, caplog):
-    from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+    from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 
     root = tmp_path / "data-root"
     agent = _agent(root)
@@ -157,7 +157,7 @@ def test_start_hook_uses_canonical_root_and_restart_does_not_delete(tmp_path, mo
         token = load_local_client_credential(root)
         responses = []
         handler = SimpleNamespace(_send_json=lambda status, body: responses.append((status, body)))
-        handle_status(handler, server)
+        sample_status_once(handler, server)
         assert responses[-1][0] == 200
         assert token not in json.dumps(responses)
         assert token not in caplog.text

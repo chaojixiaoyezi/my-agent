@@ -309,7 +309,9 @@ class TestGatewayHTTPIntegration:
     def test_status_endpoint_uses_hot_request_counts(self, http_server, mock_paths: MockGatewayPaths):
         """GET /status only reports hot queue counts for frequent polling."""
 
-        _, port = http_server
+        from agent_py_agent.tests._gateway_status_sampling import wait_status_wire
+
+        server, port = http_server
         mock_paths.inbox.mkdir(parents=True, exist_ok=True)
         mock_paths.processing.mkdir(parents=True, exist_ok=True)
         mock_paths.done.mkdir(parents=True, exist_ok=True)
@@ -321,9 +323,10 @@ class TestGatewayHTTPIntegration:
         (mock_paths.failed / "gw-failed.json").write_text("{}", encoding="utf-8")
         (mock_paths.responses / "gw-response.json").write_text("{}", encoding="utf-8")
 
-        with urllib.request.urlopen(f"http://localhost:{port}/status", timeout=5) as response:
-            data = json.loads(response.read().decode("utf-8"))
-
+        def read():
+            with urllib.request.urlopen(f"http://localhost:{port}/status", timeout=5) as response:
+                return json.load(response)
+        data = wait_status_wire(read, lambda body: body["requests"] == {"pending": 1, "processing": 1}, server.status_publisher)
         assert data["requests"] == {"pending": 1, "processing": 1}
 
     def test_ask_endpoint(self, http_server, mock_paths: MockGatewayPaths):

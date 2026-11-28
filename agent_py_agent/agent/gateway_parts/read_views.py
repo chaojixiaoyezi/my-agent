@@ -10,7 +10,9 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import Future
+from contextvars import Context
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
@@ -75,11 +77,46 @@ class _Scope:
     last_error: str = ""
     attempts: int = 0
     seeded: bool = False
+    requested_after: float = _NEVER
+    _watch_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _wakers: set[Callable] = field(default_factory=set, repr=False, compare=False)
+
+    def subscribe_published(self, wake: Callable) -> None:
+        with self._watch_lock:
+            self._wakers.add(wake)
+
+    def unsubscribe_published(self, wake: Callable) -> None:
+        with self._watch_lock:
+            self._wakers.discard(wake)
+
+    def notify_published(self) -> None:
+        with self._watch_lock:
+            wakers = tuple(self._wakers)
+        for wake in wakers:
+            try:
+                wake(None)
+            except Exception as exc:
+                _LOGGER.warning("read view publication callback failed: %s", type(exc).__name__)
 
 
 # LLM: 一个 ReadView 管一类读取的多个 scope；刷新在单个守护线程里串行执行，同一 scope 同时最多一个后台构建。
 #   build 返回 (data, coverage)；后台构建抛异常时保留旧快照并记 last_error（读元数据带 error，调用方可改为内联构建以暴露真实错误）。
 # 类用途: 管理某一类只读数据的快照发布、刷新调度、读己之写与导出。
+@dataclass(eq=False)
+class _CurrentRead:
+    future: Future
+    build: Callable
+
+    def run(self):
+        if self.future.set_running_or_notify_cancel():
+            try:
+                result = self.build()
+            except Exception as exc:
+                self.future.set_exception(exc)
+            else:
+                self.future.set_result(result)
+
+
 class ReadView:
     def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None) -> None:
         self.name = name
@@ -91,7 +128,7 @@ class ReadView:
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
         self._scopes: OrderedDict[str, _Scope] = OrderedDict()
-        self._queue: OrderedDict[str, deque[_Scope]] = OrderedDict()
+        self._queue: OrderedDict[str, deque[_Scope | _CurrentRead]] = OrderedDict()
         self._owner_bytes: dict[str, int] = {}
         self._total_bytes = 0
         self._wake = threading.Event()
@@ -140,6 +177,62 @@ class ReadView:
             if meta["state"] == "ready":
                 meta["state"] = "stale"
         return snapshot, meta
+
+    def published_sequence(self, owner: str, reader: str) -> int:
+        """写者在确认变更时整项替换元组，读端只取一次已发表的水位。"""
+        return self._writers.get((owner, reader), (0, ()))[0]
+
+    def peek_published(self, scope: str) -> ViewSnapshot | None:
+        entry = self._scopes.get(scope)
+        return entry.snapshot if entry is not None else None
+
+    def request_published(self, scope, build, *, owner, stamp, requested_after=_NEVER) -> _Scope | None:
+        """热读只取当前条目；首读、已确认新写与到期刷新都由原有界构建器处理。"""
+        entry = self._scopes.get(scope)
+        if entry is None:
+            # 此口只供纯内存视图。已启用磁盘导出的读者仍走原 read 接口。
+            if self.export_dir is not None:
+                raise ValueError("published_only_view_requires_memory_store")
+            entry = self._scope(scope, build, stamp, owner=owner, blocking=False)
+            if entry is None:
+                return None
+        snapshot = entry.snapshot
+        required = max(entry.write_seq, self.published_sequence(owner, scope))
+        if snapshot is None or snapshot.applied_seq < required or snapshot.built_monotonic < requested_after:
+            # 已登记的数据仍在后台维护轮中；竞争时让本次 HTTP 立即返回真实未追平的水位。
+            if not self._kick(entry, build=build, requested_after=requested_after, blocking=False):
+                return None
+        elif time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
+            self._kick(entry, build=build, blocking=False)
+        return entry
+
+    def submit_owner_read(self, owner: str, build: Callable, *, blocking: bool = True) -> Future | None:
+        """同一已准入连接的一次读取；不跨请求缓存、导出或保留正文。"""
+        future = Future()
+        job = _CurrentRead(future, build)
+        if not self._lock.acquire(blocking=blocking):
+            return None
+        try:
+            self._ensure_worker_locked()
+            self._queue.setdefault(owner, deque()).append(job)
+        finally:
+            self._lock.release()
+
+        def discard(cancelled):
+            if cancelled.cancelled():
+                with self._lock:
+                    queue = self._queue.get(owner)
+                    if queue:
+                        for entry in queue:
+                            if isinstance(entry, _CurrentRead) and entry.future is cancelled:
+                                queue.remove(entry)
+                                break
+                        if not queue:
+                            del self._queue[owner]
+
+        future.add_done_callback(discard)
+        self._wake.set()
+        return future
 
     def generation(self, scope: str) -> int | None:
         with self._lock:
@@ -224,8 +317,10 @@ class ReadView:
             return entry.snapshot
 
     # 函数用途: 取得或登记一个 scope；构建与 stamp 函数总以最新一次读取提供的为准；首次登记时尝试用导出播种。
-    def _scope(self, scope: str, build: Callable[[], tuple[Any, str]], stamp=None, *, owner='') -> _Scope:
-        with self._lock:
+    def _scope(self, scope: str, build: Callable[[], tuple[Any, str]], stamp=None, *, owner='', blocking=True):
+        if not self._lock.acquire(blocking):
+            return None
+        try:
             entry = self._scopes.get(scope)
             if entry is None:
                 entry = self._scopes[scope] = _Scope(scope, owner, build, stamp)
@@ -236,6 +331,8 @@ class ReadView:
                 self._scopes.move_to_end(scope)
             seed = not entry.seeded and entry.snapshot is None
             entry.seeded = True
+        finally:
+            self._lock.release()
         if seed:
             self._seed_from_export(entry)
         return entry
@@ -250,16 +347,30 @@ class ReadView:
             self._drop_scope_locked(key)
 
     # 函数用途: 把 scope 排进刷新队列（已在构建或已排队则忽略），必要时启动刷新线程。
-    def _kick(self, entry: _Scope) -> None:
-        with self._lock:
-            if self._scopes.get(entry.key) is not entry or entry.building or entry.queued:
-                return
+    def _kick(self, entry: _Scope, *, build=None, requested_after=_NEVER, blocking=True) -> bool:
+        if not self._lock.acquire(blocking=blocking):
+            return False
+        try:
+            if self._scopes.get(entry.key) is not entry:
+                return False
+            if build is not None:
+                entry.build = build
+            entry.requested_after = max(entry.requested_after, requested_after)
+            if entry.building or entry.queued:
+                return True
             entry.queued = True
             self._queue.setdefault(entry.owner, deque()).append(entry)
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name=f"read-view-{self.name}", daemon=True)
-                self._thread.start()
+            self._ensure_worker_locked()
+        finally:
+            self._lock.release()
         self._wake.set()
+        return True
+
+    def _ensure_worker_locked(self):
+        if self._thread is None or not self._thread.is_alive():
+            # 3.14t 默认继承调用者 Context；后台视图不能继承发起请求的截止、授权或运输票据。
+            self._thread = threading.Thread(target=self._run, name=f"read-view-{self.name}", daemon=True)
+            Context().run(self._thread.start)
 
     # LLM: 构建期间又有写入时（写序号前进）自动再排一次，保证读己之写最终收敛，不依赖下一次读取。
     # 函数用途: 刷新线程主循环：逐个 scope 单飞重建并发布。
@@ -279,15 +390,22 @@ class ReadView:
                     entry = waiting.popleft()
                     if waiting:
                         self._queue[owner] = waiting
-                    entry.queued = False
-                    entry.building = True
+                    if isinstance(entry, _Scope):
+                        entry.queued = False
+                        entry.building = True
+                if isinstance(entry, _CurrentRead):
+                    entry.run()
+                    del entry
+                    continue
                 snapshot = None
                 try:
                     snapshot = self._build_and_publish(entry, raise_errors=False, export=True)
                 finally:
                     with self._lock:
                         entry.building = False
-                        again = snapshot is not None and entry.write_seq > snapshot.applied_seq and not entry.queued
+                        again = snapshot is not None and not entry.queued and (
+                            entry.write_seq > snapshot.applied_seq or entry.requested_after > snapshot.built_monotonic
+                        )
                         if again:
                             entry.queued = True
                             self._queue.setdefault(entry.owner, deque()).append(entry)
@@ -310,6 +428,7 @@ class ReadView:
                 entry.last_error = type(exc).__name__
                 entry.attempts += 1
                 self._published.notify_all()
+            entry.notify_published()
             if raise_errors:
                 raise
             _LOGGER.warning("READ_VIEW_BUILD_FAILED view=%s error=%s", self.name, type(exc).__name__)
@@ -318,24 +437,25 @@ class ReadView:
             current = entry.snapshot
             if self._scopes.get(entry.key) is not entry:
                 return current
-            if current is None or started >= current.built_monotonic:
-                if not self._reserve_snapshot_locked(entry, len(encoded)):
-                    entry.last_error = "READ_VIEW_BYTE_LIMIT"
-                    entry.attempts += 1
-                    self._published.notify_all()
-                    return None
-                changed = current is None or current.generation == 0 or current.coverage != coverage or current.encoded != encoded
-                if changed:
-                    self._generation += 1
-                generation = self._generation if changed else current.generation
-                current = entry.snapshot = ViewSnapshot(
-                    encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
-                    built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
-                if export and self.export_dir is not None and changed and current.coverage == "complete":
-                    self._dirty[entry.key] = None
-            entry.last_error = ""
+            replaces = current is None or started >= current.built_monotonic
+            if replaces and not self._reserve_snapshot_locked(entry, len(encoded)):
+                current = None
+                entry.last_error = "READ_VIEW_BYTE_LIMIT"
+            else:
+                if replaces:
+                    changed = current is None or current.generation == 0 or current.coverage != coverage or current.encoded != encoded
+                    if changed:
+                        self._generation += 1
+                    generation = self._generation if changed else current.generation
+                    current = entry.snapshot = ViewSnapshot(
+                        encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
+                        built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
+                    if export and self.export_dir is not None and changed and current.coverage == "complete":
+                        self._dirty[entry.key] = None
+                entry.last_error = ""
             entry.attempts += 1
             self._published.notify_all()
+        entry.notify_published()
         return current
 
     def _reserve_snapshot_locked(self, entry: _Scope, size: int) -> bool:
@@ -488,6 +608,7 @@ class ReadView:
                 published_at=published_at, built_monotonic=_NEVER, published_monotonic=_NEVER,
                 coverage=str(payload.get("coverage") or "complete"), stamp=None)
             self._published.notify_all()
+        entry.notify_published()
 
 
 _GATEWAY_VIEWS: WeakValueDictionary[tuple[str, str], ReadView] = WeakValueDictionary()

@@ -336,6 +336,16 @@ def handle_status(handler, server) -> None:
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
         return
+    middleware = server.auth_middleware
+    trusted = middleware is None or middleware.check_trusted(
+        getattr(handler, "headers", None) or {}, _handler_peer_ip(handler),
+    )
+    packet = server.status_publisher.current
+    handler._send_payload(200, "application/json; charset=utf-8", packet.trusted if trusted else packet.public)
+
+
+def collect_gateway_status(server) -> dict:
+    """收集单代宿主状态，仅从原状态源读取；采集线程保有可见性分流前的完整数据。"""
     state, state_load_error = _read_state_report(server.paths.state)
     paths = server.paths
     view, scope = _status_counts_view(server), str(paths.root)
@@ -397,11 +407,7 @@ def handle_status(handler, server) -> None:
     middleware = getattr(server, "auth_middleware", None)
     from .status_model_summary import status_model_summary
 
-    # 状态页保持公开；这里只检查可信度，不调用会主动发送 403 的认证入口。
-    trusted = middleware is None or middleware.check_trusted(
-        getattr(handler, "headers", None) or {}, _handler_peer_ip(handler),
-    )
-    response.update(status_model_summary(server, trusted=trusted))
+    response.update(status_model_summary(server, trusted=True))
     response["uncredentialed_loopback_by_endpoint"] = middleware.uncredentialed_loopback_snapshot() if middleware else {}
     # G2a 凭据状态：只给 ok / unavailable:<原因码>，不给路径、内容或异常文字。
     response["local_credential"] = getattr(server, "local_credential_status", "unavailable:not_prepared")
@@ -424,7 +430,7 @@ def handle_status(handler, server) -> None:
     # 安全重启排空阶段（turn_wait/tool_drain/cancelled）只做展示投影，状态源在 restart_service。
     if isinstance(state.get("restart_drain"), dict):
         response["restart_drain"] = state["restart_drain"]
-    handler._send_json(200, response)
+    return response
 
 
 # LLM: 兼容原仅需字典的只读入口；诊断完整性由_read_state_report保存，不恢复或重写状态。
@@ -1724,7 +1730,9 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
                 if not _http_conversation_id(body):
                     handler._send_json(400, {"error": "conversation_id is required"})
                     return
-                handler._send_json(200, read_snapshot_conversation_control(server, scope))
+                result = read_snapshot_conversation_control(server, scope, handler=handler, body=body)
+                if result is not None:
+                    handler._send_json(200, result)
                 return
         if read_only:
             # 只读视图仍走原权限与命令服务；没有写操作需要持久回执或重放。
@@ -1890,6 +1898,48 @@ def _read_client_notices_with_wait(
 
 # LLM: Same authenticated notices and ownership projection; wait is optional and bounded, never a completion fact.
 # 函数用途: 返回原用户通知，可选等待提示后重读，不改变原请求与游标。
+def _build_notice_page(agent, paths, scope, read_options, owner, version, *, publication, watch_enabled):
+    from ..user_space.owner_resolver import _owner_id
+    from .idle_notice_page import capture_notice_watch
+    from .notice_page_delivery import NoticePage
+
+    watch = None
+    binding = None
+
+    def capture(store, thread_id, owner):
+        nonlocal binding, watch
+        binding = (store, thread_id)
+        watch = capture_notice_watch(store, thread_id, owner) if watch_enabled else None
+        return watch
+
+    try:
+        if publication is not None and publication.supports_hot_reads:
+            binding_fact = publication.current()
+            if binding_fact is None or binding_fact.version != version:
+                raise PermissionError("notice owner binding changed")
+        page = read_gateway_client_notices(
+            agent, paths=paths, scope=fast_replace(scope, resolved_owner=owner), **read_options,
+            notice_watch=capture,
+        )
+        if binding is not None:
+            store, thread_id = binding
+            thread = _resolve_gateway_notice_thread(store, scope)
+            if getattr(thread, 'thread_id', None) != thread_id:
+                raise PermissionError('notice thread binding changed')
+        owner_id = _owner_id(owner)
+    except Exception as error:
+        page = _empty_gateway_notice_response(
+            read_options['after'], read_options['event_after'], error=f'notice source read failed: {type(error).__name__}',
+            binding_state='invalid', failure_kind=_gateway_notice_failure_kind(error, 'binding_invalid'),
+        )
+        watch, owner_id = None, ""
+    contains_scoped_data = (any(page.get(key) for key in
+                                ("notices", "transcript_events", "agent_permission_requests", "execution_target"))
+                            or page.get("agent_activity") not in (None, ConversationAgentActivity().to_dict()))
+    return NoticePage.freeze(page, owner_id=owner_id, watch=watch, options=read_options,
+                             binding=binding if owner_id and contains_scoped_data else None)
+
+
 def handle_client_notices(handler, server) -> None:
     """S-BG1: 返回当前会话的进行中任务数和后台主代理轮完成通知。
 
@@ -1920,8 +1970,6 @@ def handle_client_notices(handler, server) -> None:
     if not isinstance(event_stream_id, str):
         handler._send_json(400, {"error": "event_stream_id must be a string"})
         return
-    from .idle_notice_page import capture_notice_watch
-
     cursor_thread_id = body.get("cursor_thread_id")
     if "cursor_thread_id" in body and (
         not isinstance(cursor_thread_id, str) or cursor_thread_id != cursor_thread_id.strip()
@@ -1936,56 +1984,124 @@ def handle_client_notices(handler, server) -> None:
         seconds = min(NOTICES_MAX_WAIT_SECONDS, wait) if wait > 0 else 0
     except (TypeError, ValueError, OverflowError):
         seconds = 0
-    defer = getattr(getattr(handler, "server", None), "defer_http_response", None)
-    watch = None
+    from functools import partial
 
-    def capture(store, thread_id, owner_agent):
-        nonlocal watch
-        watch = capture_notice_watch(store, thread_id, owner_agent)
-        return watch
+    from ..user_space.owner_resolver import _owner_id
+    from .bounded_http_server import (
+        current_deferred_watch,
+        schedule_deferred_binding_delivery,
+        verified_delivery_binding,
+    )
+    from .control_service import _scope_request_payload
+    from .conversation_status_view import (
+        _view,
+        admin_binding_read_view,
+        request_admin_binding_refresh,
+    )
+    from .notice_page_delivery import NoticePage, NoticePageDelivery
+    from .request_worker import (
+        _admin_channel_identity_enabled_for_config,
+        _resolve_request_owner_from_config,
+        private_channel_identity,
+    )
 
+    agent = server.agent
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
-    result = read_gateway_client_notices(
-        server.agent,
-        paths=server.paths,
-        scope=scope,
-        after=after,
-        event_after=event_after,
-        event_stream_id=event_stream_id,
-        interactive_approvals=bool(
-            isinstance(body.get("client_capabilities"), dict)
-            and body["client_capabilities"].get("tool_approval") is True
-        ),
+    config, payload = agent.config, _scope_request_payload(scope)
+    dynamic = (getattr(config, "gateway_per_user_owner_scoping", False)
+               and _admin_channel_identity_enabled_for_config(config) and private_channel_identity(payload) is not None)
+    publication = getattr(server, "admin_binding_publication", None) if dynamic else None
+
+    def resolve_binding(snapshot):
+        owner = _resolve_request_owner_from_config(agent.config, payload, agent.home_paths.root, binding_snapshot=snapshot)
+        return owner, _owner_id(owner)
+
+    previous = current_deferred_watch()
+    if dynamic and publication is None:
+        code, result = NoticePageDelivery.binding_denied("身份来源尚未就绪")
+        handler._send_json(code, result)
+        return
+    if isinstance(previous, NoticePageDelivery):
+        code, page = previous.response(scope)
+        if not isinstance(page, NoticePage):
+            handler._send_json(code, page)
+            return
+
+        def deliver(actual):
+            if previous.binding_publication is not publication or (publication is not None and (
+                    server.admin_binding_publication is not publication or actual is None
+                    or actual.version != previous.binding_version
+                    or resolve_binding(actual)[0] != previous.owner_identity)):
+                denied, result = NoticePageDelivery.binding_denied()
+                handler._send_json(denied, result)
+                return
+            if page.binding is not None:
+                store, original_thread = page.binding
+                try:
+                    current = _resolve_gateway_notice_thread(store, scope)
+                    if getattr(current, "thread_id", None) != original_thread:
+                        raise PermissionError("notice thread binding changed")
+                except LookupError as exc:
+                    handler._send_json(403, {"ok": False, "error_code": "NOTICE_WAIT_OWNER_UNAVAILABLE",
+                        "failure_kind": _gateway_notice_failure_kind(exc, "binding_invalid"),
+                        "cause": getattr(exc, "source_error_type", type(exc).__name__),
+                        "message": "发送前无法核实原线程索引或线程标识。请检查会话绑定后用原游标重读 /client/notices。",
+                        "effect": "not_started"})
+                    return
+                except (OSError, ValueError, RuntimeError, DataCorruptionError) as exc:
+                    handler._send_json(403, {"ok": False, "error_code": "NOTICE_WAIT_OWNER_UNAVAILABLE",
+                        "message": f"发送前会话绑定无法核验（{type(exc).__name__}），请保留游标重新连接。", "effect": "not_started"})
+                    return
+            if (page.binding is not None and publication is not None and publication.supports_hot_reads
+                    and verified_delivery_binding(previous, publication, previous.binding_version) is None):
+                denied, result = NoticePageDelivery.binding_denied()
+                handler._send_json(denied, result)
+                return
+            handler._send_payload(code, "application/json; charset=utf-8", page.payload)
+
+        if publication is not None and not publication.supports_hot_reads:
+            if not schedule_deferred_binding_delivery(handler, previous, publication, previous.binding_version, deliver):
+                denied, result = NoticePageDelivery.binding_denied("当前连接未取得私聊通知的最终授权工位")
+                handler._send_json(denied, result)
+        else:
+            actual = verified_delivery_binding(previous, publication, previous.binding_version) if publication else None
+            deliver(actual)
+        return
+    options = dict(
+        after=after, event_after=event_after, event_stream_id=event_stream_id,
+        interactive_approvals=isinstance(body.get("client_capabilities"), dict)
+            and body["client_capabilities"].get("tool_approval") is True,
         display=NoticeDisplayCapabilities.from_payload(body.get("client_capabilities")),
         cursor_thread_id=cursor_thread_id,
-        notice_watch=capture if seconds and callable(defer) else None,
     )
-    if (watch is not None and result.get("ok") and result.get("binding_state") == "confirmed"
-            and result.get("cursor") == after and result.get("event_cursor") == event_after
-            and result.get("event_stream_id") == event_stream_id
-            and not any(result.get(key) for key in ("notices", "transcript_events", "agent_permission_requests",
-                                                    "cursor_reset", "events_truncated"))):
-        from ..user_space.owner_resolver import resolve_owner_home
-
-        try:
-            owner = resolve_gateway_scope_owner(server.agent, scope)
-            owner_id = resolve_owner_home(server.agent.home_paths.root, owner).owner_id
-        except (ValueError, OSError, AttributeError):
-            handler._send_json(403, {"ok": False, "binding_state": "invalid",
-                "failure_kind": "permission_denied", "error_code": "NOTICE_WAIT_OWNER_UNAVAILABLE",
-                "message": "无法确认本次通知等待的用户作用域，请重新连接当前会话。",
-                "effect": "not_started"})
+    transport = getattr(handler, "server", None)
+    defer = getattr(transport, "defer_http_response", None)
+    if callable(defer):
+        agent = server.agent
+        hub = getattr(server, "request_event_hub", None)
+        binding = publication.current() if publication is not None else None
+        if publication is None or binding is not None:
+            owner, owner_key = resolve_binding(binding)
+        else:
+            owner, owner_key = None, hot_json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
+        source_timeout = transport.request_socket_timeout
+        watch = NoticePageDelivery(
+            scope=scope, owner_key=owner_key, owner=owner, publication=publication,
+            binding_version=binding.version if binding is not None else None,
+            resolve_binding=resolve_binding, shared_refresh=partial(request_admin_binding_refresh, server),
+            binding_view=admin_binding_read_view(server) if publication is not None else None, view=_view(server),
+            build=partial(_build_notice_page, agent, server.paths, scope, options, publication=publication,
+                          watch_enabled=bool(seconds)),
+            seconds=seconds, source_timeout=source_timeout, hub=hub,
+        )
+        if defer(handler, body, owner_id=owner_key, scope_key=(scope.conversation_id,), watch=watch,
+                 seconds=seconds or source_timeout, hub=hub):
             return
-        from .request_event_hub import bind_notice_target, hub_for_paths
-
-        # 事件中心只作 owner 级唤醒提示；未绑定（ring=0）时停泊 reactor 按原节拍补查。
-        # S5-4b：停泊前登记本会话存储根的提示目标，进程内写者写后发 ("notice", owner_id)。
-        hub = hub_for_paths(getattr(server, "paths", None))
-        bind_notice_target(watch.source_key[0], hub, owner_id)
-        if defer(handler, {**body, "wait": 0}, owner_id=owner_id,
-                 scope_key=(result["thread_id"], after, event_after, event_stream_id),
-                 watch=watch, seconds=seconds, hub=hub):
-            return
+    if dynamic:
+        code, result = NoticePageDelivery.binding_denied("当前连接无法取得有界的通知发送工位")
+        handler._send_json(code, result)
+        return
+    result = read_gateway_client_notices(server.agent, paths=server.paths, scope=scope, **options)
     handler._send_json(200, result)
 
 
@@ -2346,6 +2462,7 @@ def _resolve_gateway_notice_thread(store: object, scope: GatewayControlScope) ->
     if load_error is not None:
         error = LookupError("thread index unavailable")
         error.failure_kind = _gateway_notice_failure_kind(load_error, "binding_invalid")
+        error.source_error_type = load_error.get("error_type") or load_error.get("error") or type(error).__name__
         raise error
     if thread is not None:
         value = getattr(thread, "thread_id", None)
@@ -3022,6 +3139,7 @@ def handle_stop(handler, server) -> None:
     if payload is None:
         handler._send_json(409, {"error": "gateway process identity unavailable"})
         return
+    server.status_publisher.note_stopping(payload)
     handler._send_json(200, {"status": "stopping"})
 
 

@@ -12,6 +12,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+from ..observability.gateway_exec_stall import mark_wait, restore_wait
+
 
 class LockLevel(IntEnum):
     CONVERSATION = 20
@@ -278,7 +280,7 @@ def lockdep_snapshot() -> dict:
 
 
 @contextmanager
-def ordered_lock(level, lock_obj, *, blocking=True, deadline_s=None):
+def ordered_lock(level, lock_obj, *, blocking=True, deadline_s=None, observed_path=None):
     # 严格模式先检查再等待，避免测试先真的死锁；生产只对成功获取计数。
     try_acquire = not blocking and deadline_s is None
     if _STRICT:
@@ -287,11 +289,16 @@ def ordered_lock(level, lock_obj, *, blocking=True, deadline_s=None):
     acquired_at = None
     acquired = tracked = False
     try:
-        if deadline_s is None:
-            acquired = lock_obj.acquire(blocking=blocking)
-        else:
-            remaining = deadline_s - time.monotonic()
-            acquired = remaining > 0 and lock_obj.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
+        token = mark_wait("json.thread" if observed_path is not None else "ordered.thread", level, observed_path,
+                          context_manager=True)
+        try:
+            if deadline_s is None:
+                acquired = lock_obj.acquire(blocking=blocking)
+            else:
+                remaining = deadline_s - time.monotonic()
+                acquired = remaining > 0 and lock_obj.acquire(timeout=min(remaining, threading.TIMEOUT_MAX))
+        finally:
+            restore_wait(token)
         if acquired:
             acquired_at = time.monotonic_ns() if started_at is not None else None
             note_acquired(level, id(lock_obj), try_acquire=try_acquire)

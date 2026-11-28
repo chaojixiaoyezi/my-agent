@@ -11,6 +11,7 @@ import os
 import threading
 from collections import deque
 
+from ..concurrency.lock_order import _lock_timing_snapshot
 from ..io import sqlite_pool
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..observability import gc_pause_meter, health_metrics
@@ -135,6 +136,7 @@ def _sqlite_summary() -> dict:
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
         # S5-10：按物理库的最近窗口写等待与写持有，写等待 p95 最高的前几个库。
         "write_wait_by_db": _write_by_db(),
+        "writer_guard_by_db": _write_by_db(guard=True),
         "admission": health_metrics.SQLITE_ADMISSION.snapshot(),
         "ledger_hold": health_metrics.SQLITE_LEDGER_HOLD.snapshot(),
         "ledger_hold_cpu": health_metrics.SQLITE_LEDGER_HOLD_CPU.snapshot(),
@@ -145,16 +147,23 @@ def _sqlite_summary() -> dict:
 # LLM: S5-10：读两张窗口直方图各一次（O(库 × 槽 × 桶)，库数有上限），按窗口写等待 p95、再按次数排序取前几个；
 #   库名只给文件名加 8 位摘要（other 为超出跟踪上限的合并行）。hold 只在提交点能廉价界定的写路径上有值，否则为 null。
 # 函数用途: 返回写等待最重的前几个物理库的最近窗口写等待与写持有分布。
-def _write_by_db() -> dict:
-    waits = health_metrics.SQLITE_DB_WRITE_WAIT.snapshot()
-    holds = health_metrics.SQLITE_DB_WRITE_HOLD.snapshot()
-    ranked = sorted(waits.items(), key=lambda item: (-(item[1]["p95_ms"] or 0.0), -item[1]["count"], item[0]))
-    return {
-        "window_seconds": health_metrics.SQLITE_DB_WRITE_WAIT.window_seconds,
-        "tracked": len(waits),
-        "top": {(path if path == health_metrics.OVERFLOW_LABEL else _label(path)): {"wait": wait, "hold": holds.get(path)}
-                for path, wait in ranked[:HEALTH_SQLITE_TOP_COUNT]},
-    }
+def _write_by_db(*, guard: bool = False) -> dict:
+    wait = health_metrics.SQLITE_WRITER_GUARD_WAIT if guard else health_metrics.SQLITE_DB_WRITE_WAIT
+    hold = health_metrics.SQLITE_WRITER_GUARD_HOLD if guard else health_metrics.SQLITE_DB_WRITE_HOLD
+    waits, holds = wait.snapshot(), hold.snapshot()
+    refused = health_metrics.SQLITE_WRITER_GUARD_REFUSED.snapshot() if guard else {}
+    paths = waits.keys() | refused.keys()
+    def rank(path):
+        samples = [rows[path] for rows in (waits, refused) if path in rows]
+        return (-max(row["p95_ms"] or 0.0 for row in samples), -sum(row["count"] for row in samples), path)
+
+    top = {}
+    for path in sorted(paths, key=rank)[:HEALTH_SQLITE_TOP_COUNT]:
+        row = {"wait": waits.get(path), "hold": holds.get(path)}
+        if guard:
+            row["failed_wait"] = refused.get(path)
+        top[path if path == health_metrics.OVERFLOW_LABEL else _label(path)] = row
+    return {"window_seconds": wait.window_seconds, "tracked": len(paths), "top": top}
 
 
 # 函数用途: 返回停泊唤醒来源的计数与占比（变更 / 超时 / 断开 / 虚假）。
@@ -177,6 +186,7 @@ def status_health(server) -> dict:
         "sampled": {"state": meta.get("state"), "published_at": meta.get("published_at"),
                     "refresh_seconds": HEALTH_SAMPLE_REFRESH_SECONDS, **sampled},
         "sqlite": _sqlite_summary(),
+        "lock_timing": _lock_timing_snapshot(),
         "http": {
             "parked": deferred.parked_count() if deferred is not None else None,
             "parked_wakes": _wake_summary(),
@@ -184,7 +194,8 @@ def status_health(server) -> dict:
             # S5-5：各车道工作线程、当前排队数、最近窗口排队等待 p50/p95/max 与累计过期/拒绝数。
             "lanes": http_lane_status(getattr(server, "server", None)),
         },
-        "runtime": {"threads": health_metrics.thread_snapshot(), "gc": _gc_summary()},
+        "runtime": {"threads": health_metrics.thread_snapshot(), "gc": _gc_summary(),
+                    "execution": health_metrics.health_provider_snapshot("execution")},
         "maintenance": {"domains": health_metrics.MAINTENANCE.snapshot(),
                         "owner_deferred": health_metrics.MAINTENANCE_OWNER_DEFERRED.snapshot(),
                         "lane_inflight_ms": lanes.get("maintenance_lane_inflight_ms", {}),

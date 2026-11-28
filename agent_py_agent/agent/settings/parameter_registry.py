@@ -86,7 +86,7 @@ DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     "local_store_events_path", "self_dev_worktree", "protect_running_runtime",
     "subagent_workspace", "subagent_role_template_dirs", "self_learning_global_daily_limit", "user_id", "auth_enabled",
     "admin_user_id", "skill_guard_max_files", "skill_guard_max_size_kb", "model_speed_profile_path",
-    "gateway_worker_idle_retire_seconds",
+    "gateway_worker_idle_retire_seconds", "gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores",
     "gateway_workspace", "gateway_stop_timeout", "gateway_request_timeout",
     "gateway_global_inflight_limit", "gateway_owner_inflight_limit", "enable_gateway_memory_diagnostics",
     "gateway_processing_timeout_seconds", "gateway_request_max_attempts",

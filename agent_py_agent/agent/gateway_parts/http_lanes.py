@@ -7,10 +7,11 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from functools import partial
 from heapq import heapify, heappop, heappush
 from itertools import count
+from weakref import ref
 
 from ..common.capacity_profile import derived_at_least
 from ..common.owner_fair_share import ContentionFairShare
@@ -761,8 +762,12 @@ class _DeferredHTTPResponses:
         self._total = 0
         self._waiting = {}
         self._running = 0
+        self._binding_running = 0
+        self._binding_ready = {}
+        self._binding_futures = set()
         # 跨线程部分：移交收件箱与自唤醒（均在 _lock 下）。
         self._inbox = []
+        self._read_complete = {}
         self._poked = False
         self._hub_dirty = False
         self._selector = None
@@ -813,7 +818,7 @@ class _DeferredHTTPResponses:
             with self._lock:
                 self._selector, self._wake_r, self._wake_w = selector, wake_r, wake_w
             thread = threading.Thread(target=self._run, name='gateway-http-parked', daemon=True)
-            thread.start()
+            Context().run(thread.start)
         except BaseException:
             with self._lock:
                 self._selector = self._wake_r = self._wake_w = None
@@ -828,7 +833,7 @@ class _DeferredHTTPResponses:
     def _start_bridge_locked(self):
         try:
             thread = threading.Thread(target=self._run_bridge, name='gateway-http-parked-hub', daemon=True)
-            thread.start()
+            Context().run(thread.start)
         except (RuntimeError, OSError, ValueError):
             return
         self._bridge = thread
@@ -923,6 +928,16 @@ class _DeferredHTTPResponses:
     # LLM: 只处理被唤醒或已到期的连接：每个来源每批只读一次 stamp，各连接仍比较自己初读前的基线。
     #   S0-5：按来源计数每次唤醒（变化 / 超时 / 断开）；一批里没有任何连接就绪记为 idle（虚假唤醒）。
     # 函数用途: 评估一批停泊连接，把变化或到期的移入就绪队列，本地已关闭的释放。
+    def _source_completed(self, response_ref, _future):
+        response = response_ref()
+        if response is None:
+            return
+        with self._lock:
+            if self._waiting.get(response.connection) is not response:
+                return
+            self._read_complete[response.connection] = response
+        self._poke()
+
     def _probe(self, waiting, now, ready):
         stamps = {}
         woke = False
@@ -943,6 +958,12 @@ class _DeferredHTTPResponses:
                     continue
                 health_metrics.PARKED_WAKES.add("change")
             else:
+                source_deadline = getattr(response.watch, "source_deadline", None)
+                if source_deadline is not None and (deadline := source_deadline(now)) is not None:
+                    response.deadline = deadline
+                    slot = self._slots[response.connection]
+                    heappush(self._deadlines, (deadline, slot.seq, response.connection))
+                    continue
                 health_metrics.PARKED_WAKES.add("timeout")
             woke = True
             self._mark_ready(response, ready)
@@ -988,6 +1009,7 @@ class _DeferredHTTPResponses:
                 batch = self._collect_due(now)
                 if batch:
                     self._probe(tuple(batch.values()), now, ready)
+                self._dispatch_ready(self._binding_ready, now)
                 self._dispatch_ready(ready, now)
         finally:
             self.close()
@@ -1046,18 +1068,51 @@ class _DeferredHTTPResponses:
         slot = _ParkedSlot(response, key, next(self._sequence))
         self._slots[connection] = slot
         heappush(self._deadlines, (response.deadline, slot.seq, connection))
+        self._attach_source(slot, now, subscribe=not getattr(response.watch, "awaiting_owner", False))
+        if getattr(response.watch, "awaiting_owner", False):
+            response.watch.claim_owner = partial(self._claim_source_owner, ref(response))
+        if start := getattr(response.watch, "start", None):
+            start(partial(self._source_completed, ref(response)))
+        self._compact_heaps()
+
+    def _attach_source(self, slot, now, *, subscribe):
+        response, key = slot.response, slot.key
+        connection = response.connection
         source = self._sources.get(key)
         if source is None:
             source = self._sources[key] = _ParkedSource(key)
         source.connections[connection] = response
         hub = getattr(response, 'hub', None)
-        if hub is not None and self._bridge is not None:
+        if subscribe and hub is not None and self._bridge is not None:
             slot.hub_key = self._attach_hub(hub, response.owner_id, key, now)
             source.hub_key = slot.hub_key
         if source.due_seq < 0:
             self._reschedule(source, now)
         self._recheck.add(key)
-        self._compact_heaps()
+
+    def _claim_source_owner(self, response_ref, owner_id):
+        """原连接确认权威 owner 后换算同一名额，此前不订阅业务 owner 的提示。"""
+        response = response_ref()
+        if response is None or (slot := self._slots.get(response.connection)) is None:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if self._closing or self._waiting.get(response.connection) is not response:
+                return False
+            count = self._owners.get(owner_id, 0)
+            if count >= self.owner_capacity or not self._fair.admit(
+                owner_id, count, self._total - 1, len(self._owners), now,
+            ):
+                return False
+            self._release_locked(response.owner_id)
+            self._owners[owner_id] = count + 1
+            self._total += 1
+            response.owner_id = owner_id
+        self._detach_source(slot)
+        slot.key = (owner_id, response.scope_key[0], response.watch.source_key)
+        slot.hub_key = None
+        self._attach_source(slot, now, subscribe=True)
+        return True
 
     # LLM: 每个 owner 只订阅一次 ("notice", owner_id)，所有订阅共用桥线程等待的 Event；失效订阅按间隔重试。
     #   S5-4b：订阅通知写者的提示主题，不订阅请求生命周期的 ("owner", owner_id)：后者每个流式分块都发，却不改通知水位。
@@ -1132,6 +1187,14 @@ class _DeferredHTTPResponses:
             self._selector.unregister(connection)
         except (KeyError, ValueError, OSError):
             pass
+        if cancel := getattr(response.watch, "cancel_pending", None):
+            cancel()
+        with self._lock:
+            self._read_complete.pop(connection, None)
+        self._detach_source(slot)
+
+    def _detach_source(self, slot):
+        connection = slot.response.connection
         source = self._sources.get(slot.key)
         if source is not None:
             source.connections.pop(connection, None)
@@ -1152,6 +1215,12 @@ class _DeferredHTTPResponses:
     def _mark_ready(self, response, ready):
         self._detach(response)
         response.ready = True
+        publication = getattr(response.watch, "binding_publication", None)
+        if publication is not None and not publication.supports_hot_reads:
+            response.binding_delivery_view = response.watch.binding_delivery_view
+            if response.binding_delivery_view is not None:
+                # 两个容量域独立轮转；普通队首满载不能堵住已有独立工位的私页，反之亦然。
+                ready = self._binding_ready
         ready.setdefault(response.owner_id, deque()).append(response)
 
     # LLM: 只有选中本连接的一方能关闭它；注销总在关闭之前。
@@ -1230,7 +1299,8 @@ class _DeferredHTTPResponses:
     # LLM: 截止到期的连接直接入批（超时）；计划补查每轮至多 PARKED_RECHECK_BATCH_MAX_COUNT 个来源，余下的下一轮立即继续。
     # 函数用途: 汇总本轮需要评估的连接（到期、计划补查、提示与登记复核）。
     def _collect_due(self, now):
-        batch = {}
+        with self._lock:
+            batch, self._read_complete = self._read_complete, {}
         deadlines = self._deadlines
         while deadlines and deadlines[0][0] <= now:
             _deadline, seq, connection = heappop(deadlines)
@@ -1260,6 +1330,10 @@ class _DeferredHTTPResponses:
             queue = ready[owner]
             response = queue[0]
             expired = response.deadline + self.server.request_queue_timeout <= now
+            if ready is self._binding_ready:
+                # 只有 reactor 增加在途数，此处满额即可拒绝本票，释放不必等队首工作完成。
+                with self._lock:
+                    expired = expired or self._binding_running >= self.resume_capacity
             if not self._take(response, running=not expired):
                 break
             queue.popleft()
@@ -1274,25 +1348,46 @@ class _DeferredHTTPResponses:
                 self.server._resume_deferred_http(response)
 
     def _take(self, response, *, running):
+        binding = getattr(response, "binding_delivery_view", None) is not None
         with self._lock:
-            if self._closing or response.connection not in self._waiting:
+            if self._closing or self._waiting.get(response.connection) is not response:
                 return False
-            if running and self._running >= self.resume_capacity:
+            if running and not binding and self._running >= self.resume_capacity:
                 return False
             del self._waiting[response.connection]
-            if running:
-                self._running += 1
-            else:
+            if not running:
                 self._release_locked(response.owner_id)
+            elif binding:
+                self._binding_running += 1
+            else:
+                self._running += 1
             return True
 
     # LLM: 恢复容量释放后自唤醒一次，让 reactor 继续派发就绪队列。
     # 函数用途: 记录一次恢复结束并归还名额。
     def finished(self, response):
         with self._lock:
-            self._running -= 1
+            if getattr(response, "binding_delivery_view", None) is None:
+                self._running -= 1
+            else:
+                self._binding_running -= 1
             self._release_locked(response.owner_id)
         self._poke()
+
+    def track_binding_future(self, future):
+        """关停时撤回仍在绑定队列等候的原 socket。运行中票据由自己的收尾归还。"""
+        with self._lock:
+            closing = self._closing
+            if not closing:
+                self._binding_futures.add(future)
+        if closing:
+            future.cancel()
+        else:
+            future.add_done_callback(self._forget_binding_future)
+
+    def _forget_binding_future(self, future):
+        with self._lock:
+            self._binding_futures.discard(future)
 
     # LLM: 先在锁内领取全部停泊连接并归还名额，再唤醒并等待 reactor 与桥线程退出（有界）；selector、自唤醒 FD 与订阅
     #   只在 reactor 不再运行时关闭（本线程即 reactor、从未启动或已退出），否则由 reactor 自己的收尾关闭。
@@ -1302,10 +1397,15 @@ class _DeferredHTTPResponses:
     def close(self):
         with self._lock:
             self._closing = True
+            bindings, self._binding_futures = self._binding_futures, set()
             waiting = tuple(self._waiting.values())
             self._waiting.clear()
+            self._read_complete.clear()
             for response in waiting:
                 self._release_locked(response.owner_id)
+        # cancel() 同步调用归还名额的回调，必须在票据锁外执行。
+        for future in bindings:
+            future.cancel()
         self._bridge_stop = True
         self._hub_wake.set()
         self._poke()
@@ -1315,6 +1415,8 @@ class _DeferredHTTPResponses:
                 thread.join(PARKED_CLOSE_JOIN_SECONDS)
         self._release_reactor_resources()
         for response in waiting:
+            if cancel := getattr(response.watch, "cancel_pending", None):
+                cancel()
             response.prefix.clear()
             self.server.shutdown_request(response.connection)
 
@@ -1338,6 +1440,7 @@ class _DeferredHTTPResponses:
         for owner in owners:
             self._close_subscription(owner)
         self._slots.clear()
+        self._binding_ready.clear()
         self._sources.clear()
         self._deadlines.clear()
         self._schedule.clear()
@@ -1349,4 +1452,4 @@ class _DeferredHTTPResponses:
 
     def counts(self):
         with self._lock:
-            return len(self._waiting), self._running
+            return len(self._waiting), self._running + self._binding_running

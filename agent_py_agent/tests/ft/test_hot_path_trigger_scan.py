@@ -25,6 +25,7 @@ HOT_PREFIXES: tuple[str, ...] = (
     # HTTP poll
     "agent/gateway_parts/http_",
     "agent/gateway_parts/bounded_http_server.py",
+    "agent/gateway_parts/loop_threads.py",
     "agent/gateway_parts/client_",
     "agent/gateway_parts/status_",
     "agent/gateway_parts/request_event_",

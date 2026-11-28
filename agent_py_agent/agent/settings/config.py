@@ -341,6 +341,13 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     gateway_http_listen_backlog: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, 65535), "unit": "个连接", "model_read_only": True})
     gateway_http_max_request_workers: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, 1024), "unit": "个线程", "model_read_only": True})
     gateway_http_max_outstanding_requests: int = field(default=CAPACITY_AUTO, metadata={"bounds": (1, None), "range": "≥gateway_http_max_request_workers", "unit": "次", "model_read_only": True})
+    gateway_exec_stall_seconds: float = field(
+        default=60.0, kw_only=True, metadata={"bounds": (0.0, None), "unit": "秒", "model_read_only": True},
+    )
+    gateway_exec_stall_cpu_cores: float = field(
+        default=0.5, kw_only=True,
+        metadata={"bounds": (0.0, None), "exclusive_minimum": True, "range": ">0", "unit": "核", "model_read_only": True},
+    )
     gateway_worker_idle_retire_seconds: float = field(
         default=30.0, kw_only=True, metadata={"bounds": (0.0, 86400.0)},
     )

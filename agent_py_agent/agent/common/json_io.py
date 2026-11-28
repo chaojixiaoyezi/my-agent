@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from . import cache_freshness, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
@@ -1183,7 +1184,7 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
     handle = path_thread_lock(path)  # 保持包装强引用直到临界区结束。
     level = category_for_path(path, category)
     lock_options = {} if deadline_s is None else {"deadline_s": deadline_s}
-    with ordered_lock(level, handle.lock, blocking=blocking, **lock_options) as acquired:
+    with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path, **lock_options) as acquired:
         if not acquired:
             reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
             raise BlockingIOError(reason)
@@ -1259,7 +1260,11 @@ def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callab
     try:
         if shared:
             options["shared"] = True
-        descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
+        token = mark_wait("json.file", category, path, context_manager=True)
+        try:
+            descriptor = _acquire_verified_lock_descriptor(path, blocking=blocking, **options)
+        finally:
+            restore_wait(token)
         acquired_at = time.monotonic_ns() if started_at is not None else None
         try:
             yield descriptor
@@ -1279,7 +1284,7 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
     handle = path_thread_lock(path)
     requested = []
     level = category_for_path(path, None)
-    with ordered_lock(level, handle.lock, blocking=blocking) as acquired:
+    with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
         if not acquired:
             raise BlockingIOError("共享文件线程锁繁忙")
         with _locked_file_path(path, blocking=blocking, category=level) as descriptor:

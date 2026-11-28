@@ -309,6 +309,13 @@ SQLITE_DB_WRITE_WAIT = WindowedHistogram("sqlite_db_write_wait", window_seconds=
 # SQLite 写持有（S5-10）：同一物理库从拿到写权到提交结束的时长，最近窗口；只在提交点能廉价界定的写路径上记（私有投影库）。
 SQLITE_DB_WRITE_HOLD = WindowedHistogram("sqlite_db_write_hold", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
                                          max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
+# 专门测每库进程内写锁，沿用原窗口和库标签上限。未获锁的尝试不产生持有样本。
+SQLITE_WRITER_GUARD_WAIT = WindowedHistogram("sqlite_writer_guard_wait", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
+                                            max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
+SQLITE_WRITER_GUARD_HOLD = WindowedHistogram("sqlite_writer_guard_hold", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
+                                            max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
+SQLITE_WRITER_GUARD_REFUSED = WindowedHistogram("sqlite_writer_guard_refused", window_seconds=SQLITE_DB_WRITE_WINDOW_SECONDS,
+                                               max_labels=SQLITE_DB_WRITE_WINDOW_DB_MAX_COUNT)
 # SQLite 连接准入（S3-4）：attempt_refused:<原因> 按次计；排队后 waited_admitted / waited_refused；
 #   事务内跳过等待 skipped_in_transaction；事务内仍进入等待 wait_in_transaction（断言，应恒为 0）。
 SQLITE_ADMISSION = ShardedCounter("sqlite_admission")

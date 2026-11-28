@@ -291,7 +291,7 @@ def test_unaccounted_probe_attempt_is_counted(monkeypatch):
 
 
 # LLM: 两项进程内计数的线上出口是 GET /status 的 usage_accounting 段（http_handlers._usage_accounting_diagnostics）；
-#   这里走真实 handle_status（假 handler 只收 JSON），计数来自真实的无 scope 探测与真实的开放世界读法，不直接塞数。
+#   这里走真实 sample_status_once（假 handler 只收 JSON），计数来自真实的无 scope 探测与真实的开放世界读法，不直接塞数。
 # 函数用途: /status 能看到没绑记账范围的探测次数和用量账里读到的未知用途键。
 def test_status_endpoint_projects_usage_accounting_counters(monkeypatch, tmp_path):
     from agent_py_agent.agent.conversation.store_usage import (
@@ -299,7 +299,7 @@ def test_status_endpoint_projects_usage_accounting_counters(monkeypatch, tmp_pat
         _sum_purpose_breakdowns,
         reset_unknown_purpose_key_counts,
     )
-    from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+    from agent_py_agent.tests._gateway_status_sampling import sample_status_once
     from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
     reset_unaccounted_probe_attempt_count()
@@ -316,7 +316,7 @@ def test_status_endpoint_projects_usage_accounting_counters(monkeypatch, tmp_pat
             json.dumps({"status": "running", "pid": os.getpid(), "started_at": time.time()}), encoding="utf-8"
         )
         sent: list[tuple[int, dict]] = []
-        handle_status(
+        sample_status_once(
             SimpleNamespace(_send_json=lambda status, body: sent.append((status, body))),
             SimpleNamespace(paths=paths),
         )
@@ -333,11 +333,11 @@ def test_status_endpoint_projects_usage_accounting_counters(monkeypatch, tmp_pat
 # LLM: Exercise the real status projector with only temporary state paths; the public model-call fields stay numeric.
 # 函数用途: 通过假 HTTP handler 读取临时 Gateway 状态响应。
 def _status_payload_for_test(paths):
-    from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
+    from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 
     sent: list[tuple[int, dict]] = []
     handler = SimpleNamespace(_send_json=lambda status, body: sent.append((status, body)))
-    handle_status(handler, SimpleNamespace(paths=paths))
+    sample_status_once(handler, SimpleNamespace(paths=paths))
     assert sent[0][0] == 200
     return sent[0][1]
 

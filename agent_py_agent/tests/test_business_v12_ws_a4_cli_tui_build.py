@@ -18,7 +18,6 @@ from agent_py_agent import __version__
 from agent_py_agent.agent.common.build_identity import get_build_identity
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-from agent_py_agent.agent.gateway_parts.http_handlers import handle_status
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -50,6 +49,7 @@ from agent_py_agent.cli.workflow_commands import (
     cmd_workflow,
     format_workflow_detail,
 )
+from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_business_v12_f5_tui import dto, minimal
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
@@ -151,7 +151,7 @@ def test_biz007_v1501_build_identity_parity_and_caching(capsys, tmp_path):
     paths.root.mkdir(parents=True, exist_ok=True)
     paths.state.write_text(json.dumps({"status": "running", "pid": os.getpid(), "started_at": 1000}), encoding="utf-8")
     server = SimpleNamespace(paths=paths)
-    handle_status(FakeStatusHandler(), server)
+    sample_status_once(FakeStatusHandler(), server)
     assert sent_status == [200]
     assert "build_identity" in sent_body[0]
     assert sent_body[0]["build_identity"] == identity

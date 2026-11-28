@@ -73,6 +73,7 @@ from ..agent.gateway_parts.loop_health import (
     format_segment_stages,
     loop_health,
 )
+from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
 from ..agent.gateway_parts.queue_service import GatewayClaim
 from ..agent.gateway_parts.recovery import repair_gateway_terminal_projections
 from ..agent.gateway_parts.request_worker import (
@@ -462,6 +463,8 @@ def _run_loop_with_backoff(stop_event: threading.Event, tick: Callable[[], objec
 #   自吞异常）。正常停止只记账本，不打印不发事件。
 # 函数用途: 派发线程退出时记录结构化事实，stage 说明退在构造、运行还是关闭阶段。
 def _record_request_loop_exit(context: GatewayRunContext, stage: str, error: BaseException | None) -> None:
+    if (diagnostics := getattr(context, "exec_diagnostics", None)) is not None:
+        diagnostics.watch = None
     loop_health.mark_exited(error, stage)
     if error is None:
         return
@@ -951,13 +954,6 @@ def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecar
         sweeper.close()
 
 
-def _start_gateway_loop_thread(name: str, target: Callable, args: tuple) -> threading.Thread:
-    """只在控制器启动时创建守护线程；返回原句柄，供所有者停止后等待退出。"""
-    thread = threading.Thread(name=name, target=target, args=args, daemon=True)
-    thread.start()
-    return thread
-
-
 # LLM: 清扫线程与派发线程共用同一停止事件，随网关停止退出；初始化失败只打印，不影响派发。
 # 函数用途: 启动独立的锁 sidecar 增量清扫线程并返回线程对象。
 def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: threading.Event) -> threading.Thread | None:
@@ -967,7 +963,7 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
         _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
         return None
     views = _GatewayViewMaintenance(context, paths)
-    return _start_gateway_loop_thread("gateway-lock-sidecar-sweep", _run_lock_sidecar_sweeper, (stop_event, sweeper, views))
+    return start_gateway_loop_thread("gateway-lock-sidecar-sweep", _run_lock_sidecar_sweeper, (stop_event, sweeper, views))
 
 
 def _maintain_gateway_history_repairs() -> None:
@@ -1024,7 +1020,7 @@ class _DispatcherMaintenanceLanes:
         self.running = True
         try:
             for site, step in lanes:
-                thread = _start_gateway_loop_thread(f"gateway-lane-{site.worker_id}", self._run, (site, step))
+                thread = start_gateway_loop_thread(f"gateway-lane-{site.worker_id}", self._run, (site, step))
                 started.append(thread)
                 if site is _READY_INDEX_SITE:
                     self._ready_thread = thread
@@ -1272,6 +1268,14 @@ class _RequestDispatcher:
                 return subscriptions.pop_all().close
 
         running, owner_running = _runnable_gateway_worker_limits(self.limits)
+        diagnostics = getattr(context, "exec_diagnostics", None)
+        watch = None
+        seconds = getattr(self.bootstrap_agent.config, "gateway_exec_stall_seconds", 0.0)
+        if diagnostics is not None and seconds > 0:
+            from ..agent.observability.gateway_exec_stall import ExecStallWatch
+
+            watch = ExecStallWatch(cap=running, seconds=seconds,
+                                   cpu_cores=self.bootstrap_agent.config.gateway_exec_stall_cpu_cores)
         # S5-5：原写死 4，改为 max(4, 派生值)；仍不超过执行位上限。
         ready_running = min(running, derived_at_least("gateway_ready_workers", GATEWAY_READY_WORKERS_FLOOR_COUNT))
         # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
@@ -1287,8 +1291,13 @@ class _RequestDispatcher:
         self._continuations = GatewayRequestContinuations(
             self._executor, max_running=running, max_owner_running=owner_running,
             ready_executor=self._ready_executor, max_ready_running=ready_running,
-            subscribe_parked=subscribe_parked,
+            subscribe_parked=subscribe_parked, exec_stall_watch=watch,
         )
+        if diagnostics is not None:
+            from ..agent.observability.health_metrics import register_health_provider
+
+            diagnostics.watch = watch
+            register_health_provider("execution", "gw_exec_stall", diagnostics.public_status)
         self._request_futures = {}
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
@@ -1722,7 +1731,13 @@ class _RequestDispatcher:
             projected, errors = repair_gateway_terminal_projections(
                 self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
                 page_report=page,
+                slice_ms=getattr(self.bootstrap_agent.config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
             )
+        except BlockingIOError:
+            # 忙时不覆盖游标、不占用写者；下一拍仍沿原责任处理。
+            self._terminal_projection_startup = startup
+            self._projection_progress = None
+            return
         except Exception as exc:
             # S1-6（V2-W8a）：终态投影段的异常同样挂上脱敏诊断字段后原样上抛。
             backoff = self.__dict__.get("_projection_backoff")
@@ -1778,11 +1793,17 @@ class _RequestDispatcher:
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
     def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> dict | None:
+        config = getattr(self.bootstrap_agent, "config", None)
+        entries = getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
+        max_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        deadline = time.monotonic() + max_ms / 1000
+
+        def yield_input_slice():
+            return (time.monotonic() >= deadline
+                    or yield_to_dispatch and self._inbox_changed_since_tick_start())
+
         summary = reconcile_gateway_input_receipts(
-            self.paths,
-            self.bootstrap_agent,
-            limit=64,
-            should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
+            self.paths, self.bootstrap_agent, limit=min(64, entries), should_yield=yield_input_slice,
         )
         raise_if_input_reconcile_unsettled(summary)
         return summary
@@ -1794,51 +1815,69 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.control_operation_service import (
             prune_terminal_control_operations,
         )
-        from ..agent.io.sqlite_pool import retire_idle_connections
+        from ..agent.io.sqlite_pool import schedule_idle_retirement
 
         config = getattr(self.bootstrap_agent, "config", None)
+        max_entries = getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
+        max_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        result = None
         try:
-            return prune_terminal_control_operations(
+            result = prune_terminal_control_operations(
                 self.paths,
                 now=time.time(),
                 retention_days=getattr(
                     config, "gateway_control_operation_retention_days", AgentConfig.gateway_control_operation_retention_days
                 ),
-                max_entries=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
-                max_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
+                max_entries=max_entries,
+                max_ms=max_ms,
             )
         finally:
-            retire_idle_connections()
-            self._log_connection_budget()
+            # 独立的一片保证回执持续耗尽预算时，仍会轮转连接退休。
+            continuing = schedule_idle_retirement(max_entries=max_entries, max_ms=max_ms)
+            self._log_connection_budget(background=True)
+        if continuing and result is not None:
+            result["budget_exhausted"] = True
+        return result
 
     # LLM: 4.1 清点只读、限频；打印 FD 总数/余量/按类型（含管道、socket、PG socket）、SQLite 在用与闲置合计、按连接数前几的库
     #   和外部池回调结果。清点或打印失败只交 loop_health 记账，不影响退役段结果。
     # 函数用途: 每隔固定时间把进程连接与 FD 预算快照写进 Gateway 日志，供排空与预算核对。
-    def _log_connection_budget(self) -> None:
+    def _log_connection_budget(self, *, background=False) -> None:
         now = time.monotonic()
         if now < self.__dict__.get("_next_connection_budget_log_at", 0.0):
             return
         self._next_connection_budget_log_at = now + _CONNECTION_BUDGET_LOG_INTERVAL_SECONDS
-        try:
-            from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, usable_fd_limit
-            from ..agent.io.sqlite_pool import connection_budget_snapshot
 
-            snapshot = connection_budget_snapshot()
-            # S0-5：FD 相对水位（占可用上限的百分比）随定期清点一起记录，达到告警线时 fd_alarm=true。
-            fds = snapshot["fds"]
-            usable = usable_fd_limit(fds.get("soft_limit"))
-            if fds.get("total") is not None and usable:
-                fds["usage_percent"] = round(fds["total"] * 100.0 / usable, 2)
-                fds["alarm"] = fds["usage_percent"] >= FD_ALARM_PERCENT
-            by_db = snapshot["sqlite"]["by_db"]
-            top = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
-            snapshot["sqlite"]["by_db"] = {
-                hashlib.blake2s(str(database).encode(), digest_size=8).hexdigest(): counts
-                for database, counts in top[:_CONNECTION_BUDGET_LOG_TOP_DB_COUNT]
-            }
-            print("[gateway-connection-budget] " + hot_json.dumps(snapshot, ensure_ascii=False, sort_keys=True), flush=True)
-        except Exception as budget_exc:
-            loop_health.note_print_failure("gateway_connection_budget", budget_exc)
+        def collect():
+            try:
+                from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, usable_fd_limit
+                from ..agent.io.sqlite_pool import connection_budget_snapshot
+
+                snapshot = connection_budget_snapshot()
+                # S0-5：FD 相对水位（占可用上限的百分比）随定期清点一起记录，达到告警线时 fd_alarm=true。
+                fds = snapshot["fds"]
+                usable = usable_fd_limit(fds.get("soft_limit"))
+                if fds.get("total") is not None and usable:
+                    fds["usage_percent"] = round(fds["total"] * 100.0 / usable, 2)
+                    fds["alarm"] = fds["usage_percent"] >= FD_ALARM_PERCENT
+                by_db = snapshot["sqlite"]["by_db"]
+                top = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
+                snapshot["sqlite"]["by_db"] = {
+                    hashlib.blake2s(str(database).encode(), digest_size=8).hexdigest(): counts
+                    for database, counts in top[:_CONNECTION_BUDGET_LOG_TOP_DB_COUNT]
+                }
+                print("[gateway-connection-budget] " + hot_json.dumps(snapshot, ensure_ascii=False, sort_keys=True), flush=True)
+            except Exception as budget_exc:
+                loop_health.note_print_failure("gateway_connection_budget", budget_exc)
+            return {}, "complete"
+
+        if background:
+            # 复用已有健康采样后台工位；归档车道不承担全进程文件描述符和连接清点。
+            from ..agent.gateway_parts.status_health import _sample_view
+
+            _sample_view().read("connection_budget_log", collect, wait_first=False)
+        else:
+            collect()
 
     # LLM: 保存真实submit返回的原Future与原claim；不重新提交错误或复制执行source。
     # 函数用途: 提交原请求并保留准确完成对象，提交失败仍沿原资源责任。
@@ -2308,7 +2347,7 @@ def _start_orphan_reconcile_loop(
         return None
     if reconciler.interval <= 0:
         return None
-    return _start_gateway_loop_thread("gateway-orphan-reconcile", reconciler.run, (stop_event,))
+    return start_gateway_loop_thread("gateway-orphan-reconcile", reconciler.run, (stop_event,))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -2328,7 +2367,7 @@ def _start_owner_maintenance_loop(
     hints = getattr(getattr(context, "agent", None), "_owner_wake_hints", None)
     if hints is not None and controller.interval > 0:
         hints.bind_controller("maintenance", controller)
-    return _start_gateway_loop_thread("gateway-owner-maintenance", controller.run, (stop_event,))
+    return start_gateway_loop_thread("gateway-owner-maintenance", controller.run, (stop_event,))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -2345,7 +2384,7 @@ def _start_scheduler_due_loop(
     hints = getattr(getattr(context, "agent", None), "_owner_wake_hints", None)
     if hints is not None:
         hints.bind_controller("scheduler_due", controller)
-    return _start_gateway_loop_thread("gateway-scheduler-due", controller.run, (stop_event,))
+    return start_gateway_loop_thread("gateway-scheduler-due", controller.run, (stop_event,))
 
 
 # LLM: 返回下一拍前要等的秒数：有活 0、空闲 site.interval、出错 max(interval, 退避)（连续出错翻倍封顶 30 秒，打印限流）。
@@ -5231,6 +5270,15 @@ def _write_gateway_heartbeat(
 ) -> None:
     if agent is None:
         raise RuntimeError("Gateway 心跳缺少已初始化的 agent")
+    diagnostics = getattr(context, "exec_diagnostics", None)
+    watch = diagnostics.watch if diagnostics is not None and status == "running" else None
+    if watch is not None:
+        try:
+            report = watch.sample()
+            if report is not None and diagnostics.watch is watch:
+                hang_diagnostics.write_exec_stall_record(paths.root, report)
+        except Exception as exc:
+            _print_gateway_loop_error("gateway.exec_stall_diagnostic", "heartbeat", exc)
     counts = gateway_request_counts(paths, include_archives=False)
     snapshot = loop_health.snapshot()
     health = evaluate_dispatcher_stall(snapshot, pending_count=counts.get("pending", 0))
@@ -5277,7 +5325,7 @@ def _record_dispatcher_stall(paths, agent, health):
     reason = health["dispatcher_stall_reason"]
     try:
         facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=reason, send_sigusr1=False,
-                                                            stalled_thread_ident=health.get("dispatcher_thread_ident"))
+                                                            stalled_thread_ident=health.get("dispatcher_thread_ident"), automatic=True)
     except Exception as exc:
         facts = {"capture_error": type(exc).__name__}
     payload = {**health, **facts, "pid": os.getpid(), "reason": reason}
@@ -5300,7 +5348,7 @@ def _record_background_main_stall(paths, agent, health, thread_ident):
     reason = health["background_main_stall_reason"]
     try:
         facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=f"background_main_{reason}",
-                                                            send_sigusr1=False, stalled_thread_ident=thread_ident)
+                                                            send_sigusr1=False, stalled_thread_ident=thread_ident, automatic=True)
     except Exception as exc:
         facts = {"capture_error": type(exc).__name__}
     payload = {**health, **facts, "pid": os.getpid(), "reason": reason}

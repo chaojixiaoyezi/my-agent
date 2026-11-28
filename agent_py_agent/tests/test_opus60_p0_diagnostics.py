@@ -6,7 +6,9 @@ gateway.log、后台主循环卡死记录、逐请求时间线。
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -86,7 +88,12 @@ def test_background_main_stall_record(tmp_path, many_threads, monkeypatch):
     log_lines = paths.log.read_text(encoding="utf-8").splitlines()
     assert len(log_lines) == 1 and log_lines[0].startswith("[gateway-background-main-stalled] ")
     assert events == ["gateway_background_main_stalled"]
-    assert "[stalled-thread-first] Thread fake-dispatcher" in _dump_text(tmp_path)
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        assert "[stalled-thread-first] Thread fake-dispatcher" in _dump_text(tmp_path)
+    else:
+        report = json.loads(_dump_text(tmp_path))
+        assert report["thread_dump_scope"] == "observer_thread" and report["stalled_thread_ident"] == many_threads.ident
+        assert "_record_background_main_stall" in {site[1] for site in report["observer_stack"]}
 
 
 def test_request_timeline_records_stage_gaps(caplog):
@@ -148,3 +155,40 @@ def test_request_timeline_is_bounded(monkeypatch):
     for index in range(10):
         request_timeline.stamp(f"bounded-{index}", "admitted", float(index))
     assert len([key for key in request_timeline._TIMELINES if key.startswith("bounded-")]) <= 3
+
+@pytest.mark.parametrize("lane", ["dispatcher", "background_main"])
+def test_gil_free_automatic_stall_captures_only_the_observer(tmp_path, monkeypatch, lane):
+    reads = []
+
+    def forbidden():
+        reads.append(True)
+        raise AssertionError("自动转储进入了其他线程的 Python 帧")
+
+    monkeypatch.setattr(sys, "_is_gil_enabled", lambda: False, raising=False)
+    monkeypatch.setattr(sys, "_current_frames", forbidden)
+    events = []
+    monkeypatch.setattr(gateway_loops, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
+    paths = SimpleNamespace(root=tmp_path, log=tmp_path / "gateway.log")
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait)
+    worker.start()
+    try:
+        if lane == "dispatcher":
+            gateway_loops._record_dispatcher_stall(paths, None, {"dispatcher_stall_reason": "tick_wedged",
+                                                  "dispatcher_thread_ident": worker.ident})
+        else:
+            gateway_loops._record_background_main_stall(paths, None, {"background_main_stall_reason": "tick_wedged"},
+                                                       worker.ident)
+        record = json.loads(_dump_text(tmp_path))
+        assert reads == [] and record["thread_dump_scope"] == "observer_thread" and record["dumped_threads"] == 1
+        assert record["stalled_thread_ident"] == worker.ident != record["observer_thread_ident"] == threading.get_ident()
+        assert {"status", "wchan_top", "pressure"} <= record.keys() and "observer_stack" not in events[0][1]
+        assert any(site[1] == f"_record_{lane}_stall" and site[2] > 0 for site in record["observer_stack"])
+        assert str(tmp_path) not in json.dumps(record)
+        if os.name == "posix":
+            assert (tmp_path / hang_diagnostics.GATEWAY_HANG_DUMP_FILENAME).stat().st_mode & 0o777 == 0o600
+        assert events[0][1]["sigusr1_sent"] is False and events[0][1]["dumped_threads"] == 1
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
