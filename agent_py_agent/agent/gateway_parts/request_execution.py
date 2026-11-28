@@ -616,6 +616,12 @@ def _execute_gateway_conversation_turn_steps(
     *, observer=None, park=True,
 ):
     request = context.request
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
+    confirmed_workspace = _revalidate_gateway_execution_workspace(context, conversation)
+    if confirmed_workspace is not None:
+        _accepted_gateway_workspace_ref(context, confirmed_workspace, None)
+    if delegated_read_only and request.get("system_task"):
+        raise request_context.GatewayDelegatedControlDenied("只读委托不得启动或接管任务。")
     _set_gateway_identifier_redactions(
         context.on_chunk,
         request_history.gateway_identifier_redactions(context, conversation),
@@ -628,7 +634,8 @@ def _execute_gateway_conversation_turn_steps(
     _configure_gateway_approval_session(context, conversation)
     if system_slash_command_name(prompt):
         raise SystemCommandRoutingError("系统命令必须在控制入口处理，不能进入模型执行队列")
-    _register_named_system_task(context, conversation, prompt)
+    if not delegated_read_only:
+        _register_named_system_task(context, conversation, prompt)
     try:
         persisted = request_history.append_gateway_conversation_message(
             context.agent,
@@ -661,12 +668,13 @@ def _execute_gateway_conversation_turn_steps(
         if conversation.compact_source is not None:
             observer.compact_recovery = prepare_gateway_compact_recovery(
                 context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT)
-    reset_goal_progress_fuse(getattr(context.agent, "conversation_store", None), conversation.thread_id)
+    if not delegated_read_only:
+        reset_goal_progress_fuse(getattr(context.agent, "conversation_store", None), conversation.thread_id)
     notices = _publish_gateway_host_notices(context, conversation)
     from .im_task_routing import prepare_im_task_dispatch
 
     with _measure_gateway_stage(context.stages, "im_route_ms"):
-        dispatched = prepare_im_task_dispatch(context, conversation, prompt)
+        dispatched = None if delegated_read_only else prepare_im_task_dispatch(context, conversation, prompt)
     if dispatched is not None:
         context.request["host_im_task_ack"] = {"task_id": dispatched.task_id, "status": dispatched.status}
         final_only = getattr(context.on_chunk, "set_final_only", None)
@@ -904,9 +912,16 @@ def _run_gateway_turn_with_conversation_compact_steps(
 ):
     """Compact the authoritative thread inline and retry the same user turn."""
     def run_model_turn(run_params):
-        if park:
-            return (yield from context.agent.run_steps(prompt, params=run_params))
-        return context.agent.run(prompt, params=run_params)
+        if not getattr(run_params, "delegated_read_only", False):
+            if park:
+                return (yield from context.agent.run_steps(prompt, params=run_params))
+            return context.agent.run(prompt, params=run_params)
+        from ..tooling.delegated_scope import delegated_read_only_scope
+
+        with delegated_read_only_scope(True):
+            if park:
+                return (yield from context.agent.run_steps(prompt, params=run_params))
+            return context.agent.run(prompt, params=run_params)
 
     request = context.request
     current = conversation
@@ -1339,6 +1354,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     request = inputs.request
     context = inputs.context
     conversation = inputs.conversation
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
     attrs = _gateway_run_task_attributes(conversation, request, context.request_id)
     if isinstance(request.get("host_im_task_ack"), dict):
         attrs = {**(attrs or {}), "host_im_task_ack": dict(request["host_im_task_ack"])}
@@ -1407,7 +1423,18 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     delegable_scope = inputs.delegable_scope
     if delegable_scope is None:
         delegable_scope = _gateway_delegable_scope(inputs, attrs, boundary, task_id)
-    workspace_ref = inputs.workspace_ref or _gateway_workspace_ref(inputs, boundary, delegable_scope)
+    from .workspace_scope import GatewayWorkspaceScopeError
+
+    try:
+        confirmed = _revalidate_gateway_execution_workspace(context, conversation)
+        if confirmed is not None:
+            workspace_ref = _accepted_gateway_workspace_ref(context, confirmed, boundary)
+        else:
+            workspace_ref = inputs.workspace_ref or _gateway_workspace_ref(inputs, boundary, delegable_scope)
+    except GatewayWorkspaceScopeError as error:
+        # 此次检查已晚于历史写入，且恢复调用可能已有模型及工具效果。
+        error.effect_outcome = "unknown"
+        raise
     task_binding = request_binding.GatewayTaskBindingWriter(
         context.request_path, context.request_id, context.request,
         str(request.get("execution_attempt_id") or "").strip() or context.request_id,
@@ -1416,7 +1443,9 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     return params_type(
         **({"bot_execution_policy": bot_policy} if bot_policy is not None else {}),
         stages=context.stages,
-        pending_turn_input_source=pending_turn_input_source(context.agent, request, conversation.thread_id),
+        pending_turn_input_source=None if delegated_read_only else pending_turn_input_source(
+            context.agent, request, conversation.thread_id),
+        delegated_read_only=delegated_read_only,
         inject=injections,
         allowed_tools=allowed_tools,
         write_boundary=boundary,
@@ -1424,7 +1453,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
         workspace_ref=workspace_ref,
         delivery_contract=task_binding.staged_delivery_contract(),
         prompt_files=[str(item) for item in request.get("prompt_files", [])],
-        save=bool(request.get("save", True)),
+        save=not delegated_read_only and bool(request.get("save", True)),
         request_id=context.request_id,
         task_id=task_id,
         attempt_id=str(request.get("execution_attempt_id") or "").strip() or context.request_id,
@@ -1509,6 +1538,32 @@ def _gateway_message_references(request, conversation):
 
 # LLM: 会话属性只投影线程、task 与 cwd，认证身份由独立的宿主参数携带，不能放回模型可写属性。
 # 函数用途: 生成本轮业务会话范围，有准确执行权时进入原目录，否则由工作工具懒建。
+def _revalidate_gateway_execution_workspace(context, conversation):
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, GatewayWorkspaceScopeError
+
+    if GATEWAY_WORKSPACE_RECEIPT_KEY not in context.request:
+        return None
+    thread, error = context.agent.conversation_store.threads.load_report(conversation.thread_id)
+    if error or thread is None:
+        raise GatewayWorkspaceScopeError("无法核验受理工作区对应的线程。")
+    return request_context.revalidated_request_workspace(context.agent, context.request, thread=thread)
+
+
+def _accepted_gateway_workspace_ref(context, record, boundary):
+    from ..tooling.registry_workspace import read_workspace_ref
+    from .workspace_scope import GatewayWorkspaceScopeError
+
+    ref = read_workspace_ref(record["workspace_ref"])
+    authority = request_binding.gateway_runtime_authority(context.request, context.request_id)
+    if "workspace_ref" in authority and read_workspace_ref(authority["workspace_ref"]) != ref:
+        raise GatewayWorkspaceScopeError("恢复执行目录与受理工作区不一致。")
+    if boundary and boundary.get("execution_cwd") not in (None, "", record["workspace_path"]):
+        raise GatewayWorkspaceScopeError("执行目录与受理工作区不一致。")
+    if ref is None:
+        raise GatewayWorkspaceScopeError("无法核验受理工作区身份。")
+    return ref
+
+
 def _gateway_workspace_ref(inputs, boundary, delegable_scope):
     from ..tooling.registry_workspace import freeze_workspace_ref, read_workspace_ref
 
@@ -2012,7 +2067,12 @@ def _apply_gateway_request_failure(agent, context, response, error):
     if isinstance(error, GatewayHistoryRepairUnsettledError):
         response["user_error"] = error.user_message
     from .request_space import GatewayMemoryScopeError
+    from .workspace_scope import GatewayWorkspaceScopeError
 
+    if isinstance(error, (GatewayWorkspaceScopeError, request_context.GatewayDelegatedScopeError,
+                          request_context.GatewayDelegatedControlDenied)):
+        response["user_error"] = str(error)
+        response["effect_outcome"] = getattr(error, "effect_outcome", "not_started")
     if isinstance(error, GatewayMemoryScopeError):
         response["user_error"] = str(error)
         response["side_effect_state"] = error.side_effect_state

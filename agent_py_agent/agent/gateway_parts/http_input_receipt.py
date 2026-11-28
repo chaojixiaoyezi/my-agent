@@ -8,6 +8,7 @@ from .control_plane import server_wait_projection
 from .im_dispatch_policy import IM_DISPATCH_KEY
 from .io import GatewayLockDeadlineExpired
 from .multiprocess_input_receipt import CoordinatorInputReceiptSource
+from .workspace_scope import GatewayWorkspaceScopeError
 
 
 # LLM: 仅汇集原HTTP已鉴权/摘要/actor/media输入；不是授权对象，所有写仍经过原actual-work source与最后门。
@@ -22,6 +23,57 @@ class CoordinatorInputRequest:
     client_message_id: str
     guidance_key: str
     allow_active_turn: bool
+
+
+def gateway_http_workspace_projection(prepared: dict) -> dict[str, object]:
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY
+
+    record = prepared.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
+    if not isinstance(record, dict):
+        return {}
+    path = record.get("workspace_path")
+    roots = record.get("workspace_roots")
+    if not isinstance(path, str) or not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
+        return {}
+    return {"workspace_path": path, "workspace_roots": roots}
+
+
+def gateway_http_input_status_payload(receipt: inputs.GatewayInputReceipt) -> dict[str, object]:
+    return {**inputs.gateway_input_status_payload(receipt), **gateway_http_workspace_projection(receipt.prepared_request)}
+
+
+def accept_prepared_queued_http_input(handler, server, request: CoordinatorInputRequest) -> inputs.GatewayInputReceipt:
+    """受信业务调用已冻结 owner/线程/执行来源；只复用原完整回执及队列提交。"""
+    from .request_owner_binding import frozen_request_owner
+
+    prepared = request.prepared_request
+    if request.allow_active_turn or frozen_request_owner(prepared) is None:
+        raise ValueError("prepared business input requires frozen owner and queue-only delivery")
+    preparation = inputs.GatewayInputPreparation(
+        request_id=request.request_id, client_input_digest=request.client_input_digest,
+        client_message_id=request.client_message_id, guidance_dedupe_key=request.guidance_key,
+        prepared_request=prepared, prepare_request=None,
+    )
+    if getattr(server, "control_plane", None) is not None or getattr(server, "drain_runtime", None) is not None:
+        source = CoordinatorInputReceiptSource(handler, server)
+        receipt, created = source.prepare(preparation)
+        if receipt.state == "pending" and not receipt.target_turn_id and receipt.transport is None:
+            receipt = source.queue_unbound(receipt)
+        source.require_original()
+    else:
+        with inputs.gateway_input_transition(server.paths, request.request_id):
+            receipt, created = inputs.load_or_prepare_gateway_input_request_locked(server.paths, preparation)
+            if receipt.state == "pending" and not receipt.target_turn_id and receipt.transport is None:
+                receipt, _ = inputs.queue_gateway_input_locked(server.paths, receipt)
+    if created and receipt.state == "queued":
+        from .event_points import prompt_queued
+
+        prompt_queued(server, receipt.prepared_request)
+    if receipt.state == "queued":
+        from .conversation_status_view import note_accepted_conversation_status_input
+
+        note_accepted_conversation_status_input(server, receipt.prepared_request)
+    return receipt
 
 
 # LLM: 只调用固定C三动作；existing只重放原身份，fresh由真实创建链决定，quarantine/delegated完整排队，未决运输不能再选新目标。
@@ -59,7 +111,7 @@ def _handle_coordinator_input(handler, server, request):
         from .conversation_status_view import note_accepted_conversation_status_input
 
         note_accepted_conversation_status_input(server, receipt.prepared_request)
-    handler._send_json(202, {**inputs.gateway_input_status_payload(receipt), **wait})
+    handler._send_json(202, {**gateway_http_input_status_payload(receipt), **wait})
 
 
 # LLM: 原CoordinatorInputRequest仅聚合已鉴权字段；内层actual typed同对象到本次HTTP最外边界才投影固定503，不写终态/ACK/许可，KeyboardInterrupt/SystemExit不吞。
@@ -81,6 +133,9 @@ def handle_coordinator_input(handler, server, request: CoordinatorInputRequest):
     except DataCorruptionError:
         handler._send_json(503, {'error': 'gateway input receipt is temporarily unavailable',
             'error_code': 'DataCorruptionError', 'request_id': request_id, 'terminal': False})
+    except GatewayWorkspaceScopeError as error:
+        handler._send_json(400, {'ok': False, 'error_code': error.error_code,
+            'request_id': request_id, 'effect_outcome': 'not_started', 'message': str(error)})
     except ValueError:
         handler._send_json(409, {'error': 'gateway input identity conflicts',
             'error_code': 'IDEMPOTENCY_CONFLICT', 'request_id': request_id, 'terminal': False})

@@ -1003,12 +1003,13 @@ def gateway_conversation_context(
         )
     with _measure_context_prep_step(steps, "artifacts"):
         recent_artifacts = request_history.gateway_recent_artifacts(agent, thread.thread_id, inputs.request_id, load_errors)
+    delegated_read_only = gateway_request_delegated_read_only(inputs.request)
     with _measure_context_prep_step(steps, "goal"):
-        thread_goal = _gateway_thread_goal(store, thread.thread_id, load_errors)
+        thread_goal = None if delegated_read_only else _gateway_thread_goal(store, thread.thread_id, load_errors)
     with _measure_context_prep_step(steps, "named_work"):
         named_work = _gateway_named_work(store, thread.thread_id, load_errors)
     with _measure_context_prep_step(steps, "workspace_task"):
-        workspace_task = _gateway_workspace_task(
+        workspace_task = None if delegated_read_only else _gateway_workspace_task(
             store,
             thread,
             thread_goal,
@@ -1132,6 +1133,47 @@ def _gateway_excluded_conversation_ids(agent: object) -> frozenset[str]:
     return frozenset() if unreadable else excluded
 
 
+# 只在宿主准备的普通请求中持久化，纳入原 metadata 请求指纹。
+GATEWAY_DELEGATED_SCOPE_KEY = "host_delegated_scope.v1"
+
+
+class GatewayDelegatedScopeError(ValueError):
+    error_code = "DELEGATED_SCOPE_INVALID"
+
+
+class GatewayDelegatedControlDenied(ValueError):
+    error_code = "DELEGATED_SCOPE_DENIED"
+
+
+def gateway_delegated_read_only(body: dict) -> bool:
+    if "delegated_scope" not in body:
+        return False
+    raw = body["delegated_scope"]
+    if type(raw) is not dict or set(raw) != {"mode"} or raw["mode"] != "read_only":
+        raise GatewayDelegatedScopeError('delegated_scope 仅接受 {"mode":"read_only"}。请修正后重新提交。')
+    return True
+
+
+def gateway_request_delegated_read_only(request: dict) -> bool:
+    metadata = request.get("metadata")
+    if not isinstance(metadata, dict) or GATEWAY_DELEGATED_SCOPE_KEY not in metadata:
+        return False
+    return gateway_delegated_read_only({"delegated_scope": metadata[GATEWAY_DELEGATED_SCOPE_KEY]})
+
+
+def revalidated_request_workspace(agent, request: dict, *, thread=None):
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, revalidate_gateway_workspace_receipt
+
+    if GATEWAY_WORKSPACE_RECEIPT_KEY not in request:
+        return None
+    from .managed_workspace_submit import managed_business_ingress_owner
+
+    return revalidate_gateway_workspace_receipt(
+        agent, request[GATEWAY_WORKSPACE_RECEIPT_KEY], request=request, thread=thread,
+        managed_personal=managed_business_ingress_owner(request) is not None,
+    )
+
+
 # LLM: 与控制入口共用workspace_scope；真实用户request在等待车道前记活动，同request重复加载不增代，后台原文不走此入口。
 # 函数用途: 校验普通请求的执行目录并读取或绑定 canonical 会话线程。
 def _load_gateway_thread(
@@ -1140,19 +1182,26 @@ def _load_gateway_thread(
     spec: dict,
 ) -> tuple[object | None, dict | None]:
     """Load the scoped thread without mixing persistence errors into prompt assembly."""
-    cwd, runtime_workspace_roots = gateway_request_workspace_scope(
-        inputs.agent,
-        inputs.request,
-    )
+    from .workspace_scope import GatewayWorkspaceScopeError, require_gateway_workspace_thread
+
+    receipt = revalidated_request_workspace(inputs.agent, inputs.request)
+    validate = {}
+    if receipt is None:
+        cwd, runtime_workspace_roots = gateway_request_workspace_scope(inputs.agent, inputs.request)
+    else:
+        cwd, runtime_workspace_roots = receipt["workspace_path"], tuple(receipt["workspace_roots"])
+        validate = {"validate": partial(require_gateway_workspace_thread, receipt)}
     explicit_tid = str(spec.get("thread_id") or "").strip()
     if explicit_tid:
         thread, error = store.threads.load_report(explicit_tid)
         if error is not None or thread is None:
             return None, error or {"error_code": "thread_unavailable"}
+        if validate:
+            validate["validate"](thread)
         thread = store.threads.adopt_verbose_default(thread, initial_verbose_settings(
-            getattr(inputs.agent, "config", None), inputs.request, channel=str(spec.get("channel") or "")))
+            getattr(inputs.agent, "config", None), inputs.request, channel=str(spec.get("channel") or "")), **validate)
         if inputs.request_id:
-            thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id)
+            thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
         return thread, None
     try:
         thread = store.threads.get_or_create(
@@ -1173,10 +1222,13 @@ def _load_gateway_thread(
                 "runtime_workspace_roots": runtime_workspace_roots,
                 # 网关前台请求是用户对话入口；线程创建时写入可学来源，已有线程保持原来源不覆盖。
                 "learning_source": user_dialogue_projection(),
-            }
+            },
+            **({"validate_existing": validate["validate"]} if validate else {}),
         )
         if inputs.request_id:
-            thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id)
+            thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
+    except GatewayWorkspaceScopeError:
+        raise
     except Exception as exc:
         return None, runtime_error_report(exc, context="gateway.conversation.thread")
     return thread, None

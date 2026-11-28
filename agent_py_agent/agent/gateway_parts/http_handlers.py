@@ -109,12 +109,12 @@ from .daemon_control import (
 )
 from .event_points import prompt_queued
 from .execution_target import execution_target_payload
+from .http_input_receipt import gateway_http_input_status_payload
 from .http_lanes import lane_queue_ms
 from .inbox_fairness import GatewayInboxRefused, reserve_gateway_inbox
 from .input_delivery_service import (
     bind_gateway_input_active_locked,
     gateway_input_guidance_binding,
-    gateway_input_status_payload,
     gateway_input_transition,
     load_or_prepare_gateway_input_locked,
     queue_gateway_input_locked,
@@ -140,6 +140,7 @@ from .progress_reader import read_progress_lines
 from .read_views import ReadView, directory_stamp, register_gateway_read_view
 from .request_client import GatewayAskExecutionOptions
 from .response_renderer import read_gateway_terminal_envelope_report
+from .workspace_scope import GatewayWorkspaceScopeError
 
 
 # LLM: 结果读取只携认证所得用户与原权限对象，冻结容器不创建授权；修改同步结果ACL测试。
@@ -549,7 +550,7 @@ def handle_input_status(handler, server) -> None:
     from .control_plane import server_wait_projection
 
     wait = server_wait_projection(server, receipt.prepared_request) if receipt.state != "consumed" else {}
-    handler._send_json(202 if wait else 200, {**gateway_input_status_payload(receipt), **wait})
+    handler._send_json(202 if wait else 200, {**gateway_http_input_status_payload(receipt), **wait})
 
 
 # 规范归档已包含完整答复，显示端直接读取，响应投影由独立维修循环维护。
@@ -1105,6 +1106,54 @@ def _payload_load_error(path, exc: BaseException, context: str) -> dict[str, Any
 
 # LLM: 原认证/HostActor/media/receipt-first不变；delivery_intent只选原auto/queue分派，坏值零准备，queue两Count禁活动追加且纳入digest。任务只由原goal/prompt解析，客户端system_task不授信。
 # 函数用途: 接受一次原消息或命令，经宿主准备冻结owner后提交；明确新排队不误投已有回合，未指定仍沿原auto语义。
+def _read_http_delegated_scope(handler, body: dict) -> bool | None:
+    from .request_context import GatewayDelegatedScopeError, gateway_delegated_read_only
+
+    try:
+        return gateway_delegated_read_only(body)
+    except GatewayDelegatedScopeError as error:
+        handler._send_json(400, {"ok": False, "error_code": error.error_code,
+                                 "effect_outcome": "not_started", "message": str(error)})
+        return None
+
+
+def _deny_delegated_http_control(handler) -> None:
+    handler._send_json(403, {"ok": False, "error_code": "DELEGATED_SCOPE_DENIED",
+                             "effect_outcome": "not_started",
+                             "message": "只读委托不能更改会话、任务或控制状态。请使用只读查询。"})
+
+
+def _deny_scoped_mutation(handler, body: dict) -> bool:
+    read_only = _read_http_delegated_scope(handler, body)
+    if read_only:
+        _deny_delegated_http_control(handler)
+    return read_only is not False
+
+
+def _delegated_control_allowed(command) -> bool:
+    return (command.kind in {"status", "help"} or command.kind == "model" and command.operation == "view"
+            or command.kind == "effort" and command.operation in {"view", "help"})
+
+
+def _require_general_ask_owner(server, user_id: str, channel: str) -> None:
+    if channel.casefold() != "local" or user_id.casefold() in {"local-agent", "main"}:
+        return
+    from ..plugin_host.owner_context import require_unmanaged_pool_owner
+    from ..user_space.owner_resolver import OwnerIdentity
+
+    host = getattr(server, "control_plane", None) or getattr(server, "agent", None)
+    if host is not None:
+        root = getattr(host, "home_root", None) or getattr(getattr(host, "home_paths", None), "root", None)
+        require_unmanaged_pool_owner(
+            getattr(host, "config", None), OwnerIdentity.provider_user("local", user_id), home_root=root,
+        )
+
+
+def _send_ask_scope_error(handler, error, request_id: str = "") -> None:
+    handler._send_json(400, {"ok": False, "error_code": error.error_code,
+                             "effect_outcome": "not_started", "request_id": request_id, "message": str(error)})
+
+
 def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if require_trusted_source(handler):
         return  # 不可信来源(远程无 token)拒绝派工:已发 403(回环本机/单机放行,渠道用户经适配器可提交)
@@ -1114,6 +1163,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         handler._send_json(400, {"error": f"invalid JSON: {exc}"})
         return
     body = dict(body)
+    read_only = _read_http_delegated_scope(handler, body)
+    if read_only is None:
+        return
     if "verbose_level" in body and (
         not isinstance(body["verbose_level"], str) or body["verbose_level"] not in {"off", "on", "full", "stream"}
     ):
@@ -1123,15 +1175,25 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if not isinstance(delivery_intent, str) or delivery_intent not in {"auto", "queue"}:
         handler._send_json(400, {"error": "delivery_intent必须是auto或queue。"})
         return
+    user_id, channel = _request_channel(handler)
+    try:
+        _require_general_ask_owner(server, user_id, channel)
+    except HostAPIError as exc:
+        handler._send_json(exc.status, {"ok": False, "error_code": exc.code,
+                                         "effect_outcome": "not_started", "error": exc.to_payload()})
+        return
     body.pop("system_task", None)
     kind = body.get("kind", "ask")
     if kind == "session_lifecycle":
+        if read_only:
+            _deny_delegated_http_control(handler)
+            return
         _handle_session_lifecycle_signal(
             handler,
             server,
             body,
-            user_id=_request_channel(handler)[0],
-            channel=_request_channel(handler)[1],
+            user_id=user_id,
+            channel=channel,
         )
         return
     if kind != "ask":
@@ -1144,8 +1206,10 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
         return
-    user_id, channel = _request_channel(handler)
     task_command = parse_conversation_task_command(goal)
+    if read_only and task_command is not None:
+        _deny_delegated_http_control(handler)
+        return
     if task_command is not None and not task_command.valid:
         handler._send_json(
             200,
@@ -1162,6 +1226,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if task_command is None:
         command = parse_conversation_control(goal, reject_unknown_slash=True)
         if command is not None:
+            if read_only and not _delegated_control_allowed(command):
+                _deny_delegated_http_control(handler)
+                return
             if not command.valid:
                 if server.agent is None:
                     waiting = _coordinator_business_wait(server)
@@ -1196,7 +1263,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
                 channel=channel,
                 request_id=request_id,
                 client_input_digest=client_input_digest,
-                allow_active_turn=delivery_intent != "queue",
+                allow_active_turn=delivery_intent != "queue" and not read_only and "workspace" not in body,
             )
             return
     else:
@@ -1259,6 +1326,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         return
     except GatewayLockDeadlineExpired:
         raise
+    except GatewayWorkspaceScopeError as exc:
+        _send_ask_scope_error(handler, exc, request_id)
+        return
     except (DataCorruptionError, ValueError, OSError) as exc:
         handler._send_json(500, {"error": f"failed to write request: {exc}"})
         return
@@ -1268,7 +1338,10 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         from .conversation_status_view import note_accepted_conversation_status_input
 
         note_accepted_conversation_status_input(server, request_data)
-    handler._send_json(202, {"request_id": request_id, "status": "queued", **wait})
+    from .http_input_receipt import gateway_http_workspace_projection
+
+    handler._send_json(202, {"request_id": request_id, "status": "queued",
+                             **gateway_http_workspace_projection(request_data), **wait})
 
 
 # LLM: 原client digest先核actor/metadata/media；原T内先读receipt，fresh才准备host owner/IM快照，重放不读新role/绑定/偏好。
@@ -1388,9 +1461,13 @@ def _handle_idempotent_ordinary_ask(
     except GatewayInboxRefused as exc:
         _send_inbox_refused(handler, exc)
         return
+    except GatewayWorkspaceScopeError as exc:
+        _send_ask_scope_error(handler, exc, request_id)
+        return
     except HostAPIError as exc:
         # 宿主结构化拒绝（如已登记普通用户不走本入口）同为ValueError子类，须先于幂等冲突按原状态码返回。
-        handler._send_json(exc.status, {"error_code": exc.code, "error": exc.to_payload(), "request_id": request_id})
+        handler._send_json(exc.status, {"error_code": exc.code, "error": exc.to_payload(), "request_id": request_id,
+                                        "effect_outcome": exc.outcome})
         return
     except ValueError as exc:
         handler._send_json(
@@ -1452,11 +1529,36 @@ def _handle_idempotent_ordinary_ask(
         from .conversation_status_view import note_accepted_conversation_status_input
 
         note_accepted_conversation_status_input(server, receipt.prepared_request)
-    handler._send_json(202, {**gateway_input_status_payload(receipt), **wait})
+    handler._send_json(202, {**gateway_http_input_status_payload(receipt), **wait})
 
 
 # LLM: Count0复用原bind/capture但只在首次prepare调用；C只消费原lease控制对象、同owner配置和准确constructor root，不物化Agent。
 # 函数用途: 读取受理时IM偏好并附加原host快照，配置/来源失败不伪装成有效委派。
+def _freeze_http_ask_workspace(agent, prepared):
+    if "workspace" not in prepared:
+        return prepared
+    from types import SimpleNamespace
+
+    from ..owner_scoped_pool import _config_with_owner
+    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
+    from .request_owner_binding import frozen_request_owner
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, prepare_gateway_workspace_receipt
+
+    owner = frozen_request_owner(prepared)
+    host = agent
+    home = getattr(host, "home_paths", None)
+    if home is not None and owner is not None:
+        resolved = resolve_owner_home(home.root, owner)
+        if resolved.owner_id != home.owner_id:
+            host = SimpleNamespace(
+                home_paths=home_paths_with_owner(home, resolved),
+                config=_config_with_owner(agent.config, owner),
+                root=getattr(agent, "root", None),
+            )
+    receipt = prepare_gateway_workspace_receipt(host, prepared)
+    return {**prepared, GATEWAY_WORKSPACE_RECEIPT_KEY: receipt}
+
+
 def _prepare_http_gateway_input(server, scope, payload):
     from . import multiprocess_coordinator as coordinator
     from .control_plane import GatewayControlPlane
@@ -1473,6 +1575,7 @@ def _prepare_http_gateway_input(server, scope, payload):
         if coordinator.coordinator_role_present(server.paths.root, context=server.paths):
             raise OwnerRouteMismatchError("coordinator_input_source_changed")
         prepared = bind_request_owner(server.agent, payload)
+        prepared = _freeze_http_ask_workspace(server.agent, prepared)
         # S12：首次受理才核对管理员私聊 + full-access；C 路径在 prepare_input 内用同一次绑定快照做同样的事。
         if server.agent is not None and admin_private_host_paths(
                 server.agent.config, server.agent.home_paths.root, prepared):
@@ -1490,9 +1593,14 @@ def _prepare_http_gateway_input(server, scope, payload):
                 or control.agent_root is None or not Path(control.agent_root).is_absolute()):
             raise OwnerRouteMismatchError("coordinator_input_source_required")
         home = home_paths_with_owner(home_paths(control.home_root), resolve_owner_home(control.home_root, owner))
-        prepared = payload
+        from types import SimpleNamespace
+
+        config = _config_with_owner(control.config, owner)
+        prepared = _freeze_http_ask_workspace(
+            SimpleNamespace(home_paths=home, config=config, root=control.agent_root), payload,
+        )
         snapshot, space = capture_gateway_input_context_for_owner(
-            home_paths=home, config=_config_with_owner(control.config, owner),
+            home_paths=home, config=config,
             scope=replace(scope, resolved_owner=owner), capability_root=control.agent_root,
             capability_config_path=control.capability_config_path,
         )
@@ -1603,6 +1711,8 @@ def handle_client_turn_stop(handler, server) -> None:
         return
     try:
         body = handler._read_json()
+        if _deny_scoped_mutation(handler, body):
+            return
         with _authenticated_control_capacity(handler):
             result = execute_client_turn_stop((handler, server), body)
     except GatewayLockDeadlineExpired as error:
@@ -1647,6 +1757,9 @@ def handle_control(handler, server) -> None:
     except json.JSONDecodeError as exc:
         handler._send_json(400, {"error": f"invalid JSON: {exc}"})
         return
+    read_only = _read_http_delegated_scope(handler, body)
+    if read_only is None:
+        return
     command_text = str(body.get("command", body.get("prompt", "")) or "")
     command = parse_conversation_control(
         command_text,
@@ -1654,6 +1767,9 @@ def handle_control(handler, server) -> None:
     )
     if command is None:
         handler._send_json(400, {"error": "unsupported conversation control"})
+        return
+    if read_only and not _delegated_control_allowed(command):
+        _deny_delegated_http_control(handler)
         return
     if not command.valid:
         handler._send_json(
@@ -2129,7 +2245,7 @@ def handle_client_agent_view(handler, server) -> None:
 # idempotent mailbox service. It cannot fall back to the base Gateway owner.
 # 函数用途: 将补充消息排进当前用户会话树内的指定子代理。
 def handle_client_agent_guidance(handler, server) -> None:
-    body = _read_agent_control_body(handler, server)
+    body = _read_agent_control_body(handler, server, allow_delegated=False)
     if body is None:
         return
     try:
@@ -2154,7 +2270,9 @@ def handle_client_agent_guidance(handler, server) -> None:
 def handle_client_goal(handler, server) -> None:
     from ..conversation.goal_control import execute_agent_goal_control
 
-    body = _read_agent_control_body(handler, server)
+    body = _read_agent_control_body(
+        handler, server, allow_delegated=lambda item: str(item.get("operation") or "view") == "view",
+    )
     if body is None:
         return
     try:
@@ -2169,7 +2287,7 @@ def handle_client_goal(handler, server) -> None:
 # LLM: 原owner解析之后先精确匹配当前前台pending DTO/run/会话/lease；未匹配才沿原后台服务，错误身份不释放waiter。
 # 函数用途: 将认证私有TUI前台或原主/子后台审批写回各自原始等待调用。
 def handle_client_agent_permission(handler, server) -> None:
-    body = _read_agent_control_body(handler, server)
+    body = _read_agent_control_body(handler, server, allow_delegated=False)
     if body is None:
         return
     if body.get("action") == "renew_consumer":
@@ -2303,7 +2421,7 @@ def _resolve_foreground_tool_permission(server, scope, body):
 # asynchronous so slow projection flushes cannot turn a successful Esc into a false timeout.
 # 函数用途: 快速接收当前用户对子代理的停止请求，终态由同一底层取消服务后台收口。
 def handle_client_agent_stop(handler, server) -> None:
-    body = _read_agent_control_body(handler, server)
+    body = _read_agent_control_body(handler, server, allow_delegated=False)
     if body is None:
         return
     try:
@@ -2325,16 +2443,22 @@ def handle_client_agent_stop(handler, server) -> None:
 # LLM: All agent-control endpoints share identical transport validation;
 # parsing failure or unavailable service ends the request before scope resolution.
 # 函数用途: 读取并校验一条子代理控制 JSON 请求。
-def _read_agent_control_body(handler, server) -> dict[str, object] | None:
+def _read_agent_control_body(handler, server, *, allow_delegated=True) -> dict[str, object] | None:
     if require_trusted_source(handler):
-        return None
-    if server is None or server.agent is None:
-        handler._send_json(500, {"error": "server client service not initialized"})
         return None
     try:
         body = handler._read_json()
     except json.JSONDecodeError as exc:
         handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+        return None
+    read_only = _read_http_delegated_scope(handler, body)
+    if read_only is None:
+        return None
+    if read_only and not (allow_delegated(body) if callable(allow_delegated) else allow_delegated):
+        _deny_delegated_http_control(handler)
+        return None
+    if server is None or server.agent is None:
+        handler._send_json(500, {"error": "server client service not initialized"})
         return None
     if not _http_conversation_id(body):
         handler._send_json(400, {"error": "conversation_id is required"})
@@ -3064,8 +3188,13 @@ def _gateway_control_scope(
 # validating host paths here; the shared worker gate is the one filesystem authority.
 # 函数用途: 将 HTTP 请求整理成和文件队列客户端一致的 Gateway ask 载荷。
 def _build_ask_request(context: _AskRequestContext) -> dict:
+    from .request_context import GATEWAY_DELEGATED_SCOPE_KEY, gateway_delegated_read_only
+
     raw_metadata = context.body.get("metadata")
     metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    metadata.pop(GATEWAY_DELEGATED_SCOPE_KEY, None)
+    if gateway_delegated_read_only(context.body):
+        metadata[GATEWAY_DELEGATED_SCOPE_KEY] = {"mode": "read_only"}
     metadata["user_id"] = context.user_id
     metadata["channel"] = context.channel
     metadata["host_path_display"] = "full" if context.preserve_host_paths else "basename"
@@ -3154,6 +3283,8 @@ def _http_idempotent_request_identity(
         "workspace": body.get("workspace") if isinstance(body.get("workspace"), dict) else {},
         "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(include_chunk_replay=False),
     }
+    if "delegated_scope" in body:
+        canonical_input["delegated_scope"] = body["delegated_scope"]
     # 省略/auto保原digest字节；显式queue绑定同ID语义，重放不能切换为活动插话。
     if body.get("delivery_intent", "auto") != "auto":
         canonical_input["delivery_intent"] = body["delivery_intent"]
@@ -3208,6 +3339,20 @@ def _first_conversation_id(payload: dict) -> str:
 def handle_stop(handler, server) -> None:
     if require_admin_handler(handler):
         return  # 停网关需管理员:已发 403(鉴权未接线时返回 False,回环本机请求放行)
+    headers = getattr(handler, "headers", None) or {}
+    if headers.get("Content-Length") not in (None, "", "0"):
+        try:
+            body = handler._read_json()
+        except (ValueError, TypeError):
+            handler._send_json(400, {"ok": False, "error_code": "INVALID_ARGUMENTS",
+                                     "effect_outcome": "not_started", "message": "停止请求正文无法解析。"})
+            return
+        if not isinstance(body, dict):
+            handler._send_json(400, {"ok": False, "error_code": "INVALID_ARGUMENTS",
+                                     "effect_outcome": "not_started", "message": "停止请求正文须为空或为对象。"})
+            return
+        if _deny_scoped_mutation(handler, body):
+            return
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
         return
@@ -3259,6 +3404,8 @@ def handle_session_bind(handler, server) -> None:
         return
     body = _read_bind_body(handler)
     if body is None:
+        return
+    if _deny_scoped_mutation(handler, body):
         return
     if not body.get("channel"):
         handler._send_json(400, {"error": "channel is required"})
