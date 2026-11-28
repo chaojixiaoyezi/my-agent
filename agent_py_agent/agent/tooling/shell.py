@@ -2053,6 +2053,16 @@ def _build_protected_shell_outcome(
         ),
         effect_source_ref=prepared.operation_ref,
     )
+    if outcome.error_code == "TOOL_TIMEOUT" and outcome.effect_outcome == "unknown":
+        termination = process_facts.get("termination") or {}
+        logger.warning(
+            "shell timeout outcome unknown: method=%s confirmed=%s return_code=%s unresolved_pids=%d pipes_drained=%s",
+            termination.get("method"),
+            termination.get("confirmed"),
+            termination.get("return_code"),
+            len(termination.get("unresolved_pids") or ()),
+            process_facts.get("pipes_drained"),
+        )
     return outcome
 
 
@@ -2181,7 +2191,6 @@ def _shell_failure_effect_outcome(
         termination = facts.get("termination")
         if (
             facts.get("status") == "timed_out"
-            and facts.get("pipes_drained") is True
             and isinstance(termination, dict)
             and termination.get("confirmed") is True
             and termination.get("return_code") is not None
@@ -2427,8 +2436,6 @@ def _run_shell_process_text(
 # 函数用途: 超时后保存当次输出供展开排查，仍保持模型预览限额与未知终止事实，不重跑命令。
 def _shell_timeout_result(exc, command: str, timeout: int, max_output_chars: int) -> tuple[str, dict]:
     facts: dict[str, object] = {"status": "timed_out", "timeout_seconds": timeout}
-    if getattr(exc, "capture", None):
-        facts["capture"] = exc.capture
     code = None
     if isinstance(exc, CommandTimeoutError):
         facts.update(termination=asdict(exc.termination), pipes_drained=exc.pipes_drained)
@@ -2436,9 +2443,10 @@ def _shell_timeout_result(exc, command: str, timeout: int, max_output_chars: int
     result = subprocess.CompletedProcess(
         command, code, _process_output_text(exc.output), _process_output_text(exc.stderr)
     )
-    result.capture = dict(facts.get("capture") or {})
+    result.capture = dict(getattr(exc, "capture", None) or {})
     if not isinstance(exc, CommandTimeoutError) or not exc.pipes_drained:
         result.capture["complete"] = False
+    facts["capture"] = result.capture
     facts["_display"] = _command_display(result)
     output = f"TOOL_TIMEOUT: 命令执行超时 timeout ({timeout}s)\n"
     output += _format_process_result(result, max_output_chars)

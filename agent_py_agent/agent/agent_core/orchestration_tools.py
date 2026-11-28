@@ -457,25 +457,33 @@ def execute_create_subagents_service(
 
         from ..common.log_redaction import redact_sensitive_text
 
-        # 预检只准备内存规格；索引未就绪时尚未创建孩子，不能把该工具操作永久记成未知写入。
-        # 进入物化以后仍可能已有 canonical，保留原 unknown，禁止靠同类异常猜测未写。
-        if isinstance(exc, SubagentRunIndexUnavailable) and not materialization_started:
+        index_preflight = not materialization_started and isinstance(exc, SubagentRunIndexUnavailable)
+        if not index_preflight:
+            logging.getLogger(__name__).error(
+                "create_subagents crashed: %s\n%s",
+                type(exc).__name__,
+                redact_sensitive_text(_tb.format_exc()),
+            )
+
+        # 名额预留与模型建议在物化前执行，只有物化会开始写入本批孩子的正式记录。
+        if not materialization_started:
             reason = redact_sensitive_text(str(exc))
+            if index_preflight:
+                next_step = (
+                    "先用 list_agents 核实运行账本；若仍报索引未就绪，请等待原提交或恢复完成后，"
+                    "再提交同一派工请求；不要更换任务身份或重复派工。"
+                )
+            else:
+                next_step = "请按上述原因检查预检所需的参数或运行状态，确认恢复后再提交同一派工请求。"
             return ToolHandlerOutcome(
                 "create_subagents", False,
-                f"子代理创建预检未通过：{type(exc).__name__}: {reason}。本次尚未创建子代理。"
-                "先用 list_agents 核实运行账本；若仍报索引未就绪，请等待原提交或恢复完成后，"
-                "再提交同一派工请求；不要更换任务身份或重复派工。",
-                error_code=exc.error_code, effect_outcome="not_started",
+                f"子代理创建预检未通过：{type(exc).__name__}: {reason}。本次尚未创建子代理。" + next_step,
+                error_code=getattr(exc, "error_code", "") or "TOOL_EXECUTION_FAILED",
+                effect_outcome="not_started",
                 result_envelope={"error_type": type(exc).__name__, "reason": reason,
                                  "failure_stage": "preflight", "partial_creation_possible": False},
             )
 
-        logging.getLogger(__name__).error(
-            "create_subagents crashed: %s\n%s",
-            type(exc).__name__,
-            redact_sensitive_text(_tb.format_exc()),
-        )
         return ToolHandlerOutcome(
             "create_subagents",
             False,
@@ -751,7 +759,7 @@ def _bound_publication_root(agent) -> str:
 
 def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
     root = _bound_publication_root(agent)
-    if not prepared.task_params or any(
+    if not root or not prepared.task_params or any(
         params.root_id != root or params.parent_id not in {"", root}
         or (params.attributes or {}).get("replacement_for_run_ids")
         for params in prepared.task_params
