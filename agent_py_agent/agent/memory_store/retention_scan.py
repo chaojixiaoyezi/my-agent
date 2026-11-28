@@ -4300,6 +4300,9 @@ def _extraction_generation(material: tuple) -> str:
 
 
 def curator_extraction_enabled(home: object, config: object) -> bool | None:
+    from ..settings.live_switches import refresh_live_config
+
+    refresh_live_config(config)
     state = read_live_extraction_switch(home, config).state
     return None if state == "unknown" else state == "enabled"
 
@@ -4307,7 +4310,10 @@ def curator_extraction_enabled(home: object, config: object) -> bool | None:
 # LLM: 排除名单读不出时不当作排除，交探查结果决定。
 # 函数用途: 读出本轮判断过期会话是否已被后台整理读完所需的材料，同一轮只读一次。
 def _curator_retention_facts(context: _RetentionScanContext) -> tuple:
+    from ..settings.live_switches import refresh_live_config
+
     if context.curator_facts is None:
+        refresh_live_config(context.config)
         home = context.home
         context.curator_facts = (
             read_live_extraction_switch(home, context.config),
@@ -5530,6 +5536,11 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         if snapshot.closed:
             return _RetentionPins(owner, complete=False), False
         snapshot.budget = budget
+        if batch is not None and snapshot.verified_batch is not batch:
+            from ..settings.live_switches import refresh_live_config
+
+            # 计划移交的投影可跨批复用，但搬移前必须观察配置来源的变更。
+            refresh_live_config(config)
         batched = batch is not None and snapshot.value is not None and snapshot.verified_batch is batch
         if batched:
             # 本执行批已在本调用内全量核验并发布：到时间/预算上界即停；否则每动作计一条目只做stat提交扫，

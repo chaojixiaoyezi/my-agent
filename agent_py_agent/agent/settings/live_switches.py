@@ -473,7 +473,7 @@ def _usable_snapshot(source: _FileConfigs, needed: frozenset, *, force: bool = F
         source.refresh_lock.release()
 
 
-# LLM: 绑定来源走时效界内的快照，锁外刷新；未绑定的 MY_AGENT_CONFIG 路径无缓存，锁外直接一致读。主 YAML 失败重抛副本，
+# LLM: 绑定来源走时效界内的快照，锁外刷新；未绑定的 MY_AGENT_CONFIG 路径无缓存，锁外直接一致读。所绑定来源失败重抛副本，
 #   解析诊断有 error 时仍按原语义失败关闭；_LOCK 只用于登记与读取覆盖基线，不做 IO。
 # 函数用途: 读取此配置绑定的提取值和文件代次。保留宿主覆盖，无须遍历其它配置副本。
 def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
@@ -497,8 +497,9 @@ def read_live_curator_config(config: object | None) -> tuple[bool, str, tuple]:
             fresh, signature = _load_file_generation(path, cache_stat_signature(path.stat()))
         else:
             snapshot = _usable_snapshot(source, frozenset())
-            if snapshot.yaml_failure is not None:
-                raise _clone_error(snapshot.yaml_failure)
+            failure = _binding_failure(config, snapshot) if binding is not None else snapshot.yaml_failure
+            if failure is not None:
+                raise _clone_error(failure)
             fresh, signature = snapshot.fresh, snapshot.version[0][1]
         if any(item.severity == "error" for item in fresh.config_parse_diagnostics):
             raise ValueError("curator configuration has parse errors")
@@ -567,6 +568,28 @@ def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[s
                     raise _clone_error(failure)
                 return frozenset()
     return _refresh_slow(config, path, force)
+
+
+def refresh_live_config(config) -> bool:
+    """同步重读真实绑定的来源，只更新此配置对象。"""
+    with _LOCK:
+        binding = getattr(config, "_live_switch_binding", None)
+        if (not isinstance(binding, _ConfigBinding) or binding.config() is not config
+                or binding.raw_path != config.config_path):
+            return False
+        source = binding.source
+    _usable_snapshot(source, frozenset(), force=True)
+    with _LOCK:
+        if config._live_switch_binding is not binding or config.config_path != binding.raw_path:
+            return False
+        # 等锁期间可能已发布更新的代次，只采用当前快照。
+        snapshot = source.snapshot
+        if (_binding_failure(config, snapshot) is not None
+                or any(item.severity == "error" for item in snapshot.fresh.config_parse_diagnostics)):
+            return False
+        changed = set()
+        _apply_binding(config, binding, snapshot, {}, force=True, changed=changed)
+        return bool(changed)
 
 
 # LLM: 纯读、无锁、无 IO；与 _apply_snapshot 判定一致：守卫对象与代次、来源元数据身份都未变，且开关已安定，
@@ -638,27 +661,7 @@ def _apply_snapshot(source: _FileConfigs, *, force: bool, scope=None) -> frozens
         candidate = registered.config()
         if candidate is None:
             continue
-        apply_switches = force or registered.settled_revision != snapshot.generation
-        guard_before = registered.guard_applied.copy()
-        try:
-            if apply_switches:
-                # T4-12（同代次未安定绑定）：先撤下 pending 代次再应用。_apply_switches 先写配置值、后改 applied 基线，
-                #   两步之间热路径的 pending 复核会把刚写入的新值当成“仍被局部覆盖挡住”而判定已对齐；撤下后读者走慢路径、
-                #   在 _LOCK 上等到来源元数据发布，_settle 随后重记。
-                registered.pending_revision = None
-                changed.update(_apply_switches(candidate, registered, snapshot.fresh))
-            guard_changed, aligned = _refresh_guard(candidate, registered, checked_policies, snapshot)
-            changed.update(guard_changed)
-        finally:
-            # 策略加载失败不能丢掉已经采用的 YAML 基线；无变化时发布器不分配新来源对象。
-            if (apply_switches or guard_before != registered.guard_applied
-                    or candidate.config_sources is not registered.published_provenance):
-                _publish_provenance(candidate, registered)
-        # 来源元数据已发布，此后才记代次。
-        if apply_switches:
-            _settle(registered, snapshot)
-        if aligned is not _MISSING:
-            registered.guard_revision, registered.guard_policy = snapshot.generation, aligned
+        _apply_binding(candidate, registered, snapshot, checked_policies, force=force, changed=changed)
     # 完整成功扫描才退役已无活绑定使用的守卫快照；常态只比较大小，不遍历缓存。
     if (snapshot.yaml_failure is None and len(source.policies) > len(checked_policies)
             and source.refresh_lock.acquire(blocking=False)):
@@ -671,6 +674,29 @@ def _apply_snapshot(source: _FileConfigs, *, force: bool, scope=None) -> frozens
     if failure is not None:
         raise _clone_error(failure)
     return frozenset(changed)
+
+
+def _apply_binding(config, binding: _ConfigBinding, snapshot: _LiveSnapshot, checked_policies: dict, *,
+                   force: bool, changed: set[str]) -> None:
+    """持 _LOCK 应用一个绑定，先发布来源元数据，再确认代次。"""
+    apply_switches = force or binding.settled_revision != snapshot.generation
+    guard_before = binding.guard_applied.copy()
+    try:
+        if apply_switches:
+            # 应用过程中，热路径不能将新值误判成局部覆盖并提前放行。
+            binding.pending_revision = None
+            changed.update(_apply_switches(config, binding, snapshot.fresh))
+        guard_changed, aligned = _refresh_guard(config, binding, checked_policies, snapshot)
+        changed.update(guard_changed)
+    finally:
+        # 策略加载失败也要保留已采用的 YAML 基线。
+        if (apply_switches or guard_before != binding.guard_applied
+                or config.config_sources is not binding.published_provenance):
+            _publish_provenance(config, binding)
+    if apply_switches:
+        _settle(binding, snapshot)
+    if aligned is not _MISSING:
+        binding.guard_revision, binding.guard_policy = snapshot.generation, aligned
 
 
 # LLM: 调用方持有 _LOCK；安定判定与原实现一致（全部文件基线都已采用）；未安定时记下仍待采用的键供热路径无锁复核。
