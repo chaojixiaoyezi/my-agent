@@ -134,7 +134,8 @@ def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch,
 
     # LLM: 只替代单条业务步骤；候选选择、SQLite、目录发现及扫描上限仍由产品负责。
     # 函数用途: 观测入口真正送入对账的回执集合。
-    def consume(_paths, _agent, path, summary):
+    def consume(_paths, _agent, path, summary, *, observed, hot_stamp):
+        assert observed[0] is not None and not observed[1]
         visits.append(path.name)
         summary["checked"] += 1
         summary["consumed"] += 1
@@ -422,9 +423,15 @@ def test_canonical_change_uses_one_full_connection_and_initializes_schema_once(t
     with index.connect() as db:
         db.execute("PRAGMA user_version=0")
     migrated = pending.RecoveryPendingIndex(tmp_path)
-    assert migrated.page("receipt") == (("one", 2),)
+    with pytest.raises(pending.ProjectionReadUnavailableError) as rejected:
+        migrated.page("receipt")
+    assert rejected.value.reason == "schema_unavailable"
+    assert rejected.value.effect_outcome == "not_started"
+    with pending.readonly_sqlite_connection(index.path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
     with migrated.connect() as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert migrated.page("receipt") == (("one", 2),)
     index.path.unlink()
     pending.record_canonical_change(path)
     assert pending.RecoveryPendingIndex(tmp_path).page("receipt") == (("one", 1),)
@@ -457,7 +464,9 @@ def test_canonical_change_preserves_deadline_nonblocking_and_future_schema(tmp_p
 
     from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        ProjectionReadUnavailableError,
         RecoveryPendingIndex,
+        readonly_sqlite_connection,
         record_canonical_change,
     )
 
@@ -472,10 +481,22 @@ def test_canonical_change_preserves_deadline_nonblocking_and_future_schema(tmp_p
             future.result(timeout=2)
     with pytest.raises(BlockingIOError, match="budget expired"):
         record_canonical_change(path, deadline=time.monotonic() - 1)
+    with pytest.raises(ProjectionReadUnavailableError) as missing:
+        index.page("receipt")
+    assert missing.value.reason == "projection_file_missing"
+    assert missing.value.effect_outcome == "not_started"
+    assert not index.path.exists()
+    with index.connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
     assert index.page("receipt") == ()
     with index.connect() as db:
         db.execute("PRAGMA user_version=9")
     with pytest.raises(ValueError, match="schema version: 9"):
         record_canonical_change(path)
-    with index.connect() as db:
+    with pytest.raises(ProjectionReadUnavailableError) as unsupported:
+        index.page("receipt")
+    assert unsupported.value.reason == "schema_unavailable"
+    assert unsupported.value.effect_outcome == "not_started"
+    with readonly_sqlite_connection(index.path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
