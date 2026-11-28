@@ -178,16 +178,6 @@ def publication_gate_for(run_id: str) -> PublicationGate:
         return gate
 
 
-def has_publication_provenance(request: object) -> bool:
-    wake = getattr(request, "wake_signal", None)
-    metadata = wake.get("metadata") if isinstance(wake, dict) else None
-    return isinstance(metadata, dict) and (
-        str(metadata.get("input_provider") or "").strip().lower() == "credential"
-        or isinstance(metadata.get("credential_result"), dict)
-        or bool(metadata.get("credential_ref"))
-    )
-
-
 def is_withheld_publication(metadata: object, *, verified: bool = False) -> bool:
     if not isinstance(metadata, dict):
         return False

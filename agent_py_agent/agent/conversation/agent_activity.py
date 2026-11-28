@@ -40,7 +40,6 @@ from .background_publication_gate import (
     WITHHELD_TEXT,
     PublicationGate,
     PublicationWrite,
-    has_publication_provenance,
     publication_gate_for,
 )
 from .background_transcript import BackgroundTranscriptSink
@@ -112,6 +111,8 @@ class BackgroundMainActivitySink:
         self._turn_redaction: object | None = None
         self._turn_holding_lease = None
         self.started_at = time.time()
+        from .background_delivery import has_publication_provenance
+
         if publication_gate is None and has_publication_provenance(lifetime_owner):
             run_id = str(getattr(lifetime_owner, "conversation_turn_id", "") or "")
             publication_gate = publication_gate_for(run_id) if run_id else PublicationGate(run_id)

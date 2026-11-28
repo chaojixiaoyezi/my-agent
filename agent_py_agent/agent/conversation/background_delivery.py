@@ -23,7 +23,6 @@ from .background_publication_gate import (
     PublicationGate,
     PublicationWrite,
     attached_publication_sink,
-    has_publication_provenance,
     is_withheld_publication,
 )
 from .background_receipt_contract import public_receipt_delivery_block
@@ -988,8 +987,11 @@ def audit_owner_report_event(request: BackgroundDeliveryRequest) -> bool:
 # LLM: 冻结载荷的读取必须 fail-closed：只接受本协议 schema、reason/task_id 与唤醒完全一致、
 # 且"有正文或有附件"的载荷（纯附件回复同样合法）。v1 只有正文，v2 才有整封 envelope。
 # 函数用途: 读取一条唤醒上已冻结的 owner 交付载荷，不匹配返回 None。
-def cached_owner_delivery(signal: WakeSignal) -> dict[str, object] | None:
-    raw_metadata = getattr(signal, "metadata", None)
+def cached_owner_delivery(signal: WakeSignal | dict[str, object]) -> dict[str, object] | None:
+    if isinstance(signal, dict):
+        raw_metadata, reason, task_id = signal.get("metadata"), signal.get("reason"), signal.get("root_task_id")
+    else:
+        raw_metadata, reason, task_id = getattr(signal, "metadata", None), signal.reason, signal.root_task_id
     metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
     delivery = metadata.get("owner_delivery")
     if not isinstance(delivery, dict):
@@ -997,8 +999,8 @@ def cached_owner_delivery(signal: WakeSignal) -> dict[str, object] | None:
     if (
         str(delivery.get("schema_version") or "")
         not in {"wake-owner-delivery.v1", "wake-owner-delivery.v2"}
-        or str(delivery.get("reason") or "") != str(signal.reason or "")
-        or str(delivery.get("task_id") or "") != str(signal.root_task_id or "")
+        or str(delivery.get("reason") or "") != str(reason or "")
+        or str(delivery.get("task_id") or "") != str(task_id or "")
     ):
         return None
     has_body = bool(str(delivery.get("content") or "").strip())
@@ -1291,17 +1293,24 @@ def _channel_declares_proactive(channels: object, channel: str) -> bool:
     return str(channel or "").strip().lower() in PROACTIVE_PUSH_CHANNELS
 
 
-def _request_has_credential_provenance(
-    request: BackgroundDeliveryRequest,
-    frozen_retry: FrozenOwnerDelivery | None,
-) -> bool:
-    if has_publication_provenance(request):
+def has_publication_provenance(request: object, *, frozen_retry: FrozenOwnerDelivery | None = None) -> bool:
+    """执行接收器和最终投递共用凭据来源判据，冻结来源沿既有唤醒信封校验。"""
+    wake = getattr(request, "wake_signal", None)
+    metadata = wake.get("metadata") if isinstance(wake, dict) else None
+    if isinstance(metadata, dict) and (
+        str(metadata.get("input_provider") or "").strip().lower() == "credential"
+        or isinstance(metadata.get("credential_result"), dict)
+        or bool(metadata.get("credential_ref"))
+    ):
         return True
-    if frozen_retry is not None and isinstance(frozen_retry.message_metadata, dict):
-        fmeta = frozen_retry.message_metadata
-        if fmeta.get("credential_delivery_scoped") is True:
-            return True
-    return False
+
+    cached = cached_owner_delivery(wake) if isinstance(wake, dict) else None
+    cached_metadata = cached.get("message_metadata") if cached is not None else None
+    retry_metadata = frozen_retry.message_metadata if frozen_retry is not None else None
+    return any(
+        isinstance(meta, dict) and (meta.get("credential_delivery_scoped") is True or is_withheld_publication(meta))
+        for meta in (cached_metadata, retry_metadata)
+    )
 
 
 def _filter_background_credential_artifacts(
@@ -1461,7 +1470,7 @@ def _prepare_credential_safe_background_inputs(
     home = getattr(delivery.agent, "home_paths", None)
     owner_dir = str(getattr(home, "owner_home_dir", "") or "")
     conv_root = getattr(getattr(delivery.store, "storage", None), "root", None)
-    has_cred_provenance = _request_has_credential_provenance(request, frozen_retry)
+    has_cred_provenance = has_publication_provenance(request, frozen_retry=frozen_retry)
     scope: dict[str, Any] = {"owner_key": owner_dir, "conversation_root": conv_root,
                              "thread_id": str(request.thread_id or "")}
     if has_cred_provenance:
