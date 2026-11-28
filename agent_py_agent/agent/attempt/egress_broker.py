@@ -15,6 +15,7 @@ import atexit
 import base64
 import binascii
 import collections
+import errno
 import hashlib
 import hmac
 import importlib.util
@@ -37,6 +38,11 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.cancellation import (
+    bind_cancellation_token,
+    raise_if_cancelled,
+    register_cancellation_callback,
+)
 from ..contracts.gates.network_safety import EgressDecision, NetworkEgressPolicy, egress_decision
 
 _LOGGER = logging.getLogger("agent_py_agent.egress")
@@ -61,7 +67,16 @@ _EGRESS_SPLICE_CHUNK_BYTES = 65536
 _EGRESS_REPLY_TIMEOUT_SECONDS = 2.0
 
 _EGRESS_FORWARDER = Path(importlib.util.find_spec("agent_py_agent.agent.attempt.egress_forwarder").origin)
-_HOP_BY_HOP = frozenset({"proxy-authorization", "proxy-connection", "connection", "keep-alive"})
+# 逐跳头不跨连接，消息分帧头由代理根据解析结果重建。
+_HOP_BY_HOP = frozenset({"proxy-authorization", "proxy-authenticate", "proxy-connection", "connection",
+                         "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"})
+# 区分未指定代理（按请求环境选择）与显式直连。
+FROM_ENVIRONMENT: object = object()
+# 客户端连接中止和可重试的系统错误不改变监听代次。
+_TRANSIENT_ACCEPT_ERRORS = frozenset(
+    number for name in ("ECONNABORTED", "EINTR", "EAGAIN", "EWOULDBLOCK", "ENOBUFS", "EPROTO")
+    if (number := getattr(errno, name, None)) is not None
+)
 _TOKEN_USER = "egress"
 # bind_process 在进程句柄上挂租约强引用所用的属性名（句柄存活即租约存活）。
 _LEASE_ATTRIBUTE = "_my_agent_egress_lease"
@@ -88,6 +103,7 @@ class EgressRoute:
     port: int = 0
     socket_path: str = ""
     token: str = field(default="", repr=False)
+    max_tunnels: int = 0
 
     # 函数用途: 返回带令牌的本机代理 URL（macOS 注入 HTTP(S)_PROXY）。
     def proxy_url(self) -> str:
@@ -169,6 +185,15 @@ class UpstreamProxy:
     host: str
     port: int
     authorization: str = field(default="", repr=False)
+
+
+class EgressConnectError(OSError):
+    """固定地址连接失败。调用方可使用既有的 HTTP 状态与出站原因码。"""
+
+    def __init__(self, status: int, error_code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.error_code = error_code
 
 
 # 类用途: 代理协议层的结构化拒绝（状态码、原因码、说明）。
@@ -491,7 +516,7 @@ class EgressBroker:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.bind(("127.0.0.1", 0))
                 route = EgressRoute("tcp", key, owner_id, policy.mode, port=sock.getsockname()[1],
-                                    token=secrets.token_hex(16))
+                                    token=secrets.token_hex(16), max_tunnels=self._route_max_tunnels)
             else:
                 # 每条路由独占一个 0700 子目录：沙箱只 bind 该子目录，看不到其它 owner/策略的路由 socket。
                 route_dir = self._socket_directory() / hashlib.sha256(key.encode()).hexdigest()[:20]
@@ -502,7 +527,8 @@ class EgressBroker:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.bind(str(path))
                 path.chmod(0o600)
-                route = EgressRoute("uds", key, owner_id, policy.mode, socket_path=str(path))
+                route = EgressRoute("uds", key, owner_id, policy.mode, socket_path=str(path),
+                                    max_tunnels=self._route_max_tunnels)
             sock.listen(socket.SOMAXCONN)
             sock.settimeout(_EGRESS_ACCEPT_POLL_SECONDS)
         except OSError as exc:
@@ -541,10 +567,21 @@ class EgressBroker:
                     if self._retire_if_idle(listener):
                         return
                     continue
-                except OSError:
+                except OSError as exc:
                     if listener.closing or self._closed:
                         return
-                    raise
+                    if exc.errno in _TRANSIENT_ACCEPT_ERRORS:
+                        continue
+                    if exc.errno in (errno.EBADF, errno.ENOTSOCK) or (
+                            exc.errno == errno.EINVAL and listener.sock.fileno() < 0):
+                        raise
+                    # 资源紧张或系统返回未分类的错误时退避，保留已发给进程的路由。
+                    if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                        _LOGGER.warning("egress_accept_retry route=%s errno=%s", listener.route.key, exc.errno)
+                    time.sleep(_EGRESS_ACCEPT_POLL_SECONDS)
+                    if self._retire_if_idle(listener):
+                        return
+                    continue
                 self._dispatch(listener, conn)
         except Exception:  # noqa: BLE001 - 监督：记录后标记死亡，等待重建
             _LOGGER.exception("egress_listener_failed route=%s", listener.route.key)
@@ -555,7 +592,12 @@ class EgressBroker:
     #   在途隧道计数在启动隧道线程前加一（_serve 的 finally 或启动失败时减一），退役判定因此看得到尚未开始服务的隧道。
     # 函数用途: 为新连接分配并发槽并启动隧道线程。
     def _dispatch(self, listener: _Listener, conn: socket.socket) -> None:
-        conn.settimeout(None)
+        try:
+            conn.settimeout(None)
+        except OSError as exc:
+            _shutdown_close(conn)
+            _LOGGER.warning("egress_connection_setup_failed route=%s errno=%s", listener.route.key, exc.errno)
+            return
         if not self._slots.acquire(blocking=False):
             self._busy(conn)
             return
@@ -567,11 +609,12 @@ class EgressBroker:
             listener.tunnels += 1
         try:
             threading.Thread(target=self._serve, args=(listener, conn), daemon=True, name="egress-tunnel").start()
-        except RuntimeError:
+        except (RuntimeError, OSError) as exc:
             with self._lock:
                 listener.tunnels -= 1
             listener.slots.release()
             self._slots.release()
+            _LOGGER.warning("egress_worker_start_failed route=%s error=%s", listener.route.key, type(exc).__name__)
             self._busy(conn)
 
     # 函数用途: 回 503 繁忙并关闭连接。
@@ -582,23 +625,42 @@ class EgressBroker:
                     "出站代理并发隧道已满 [EGRESS_BROKER_BUSY]；请稍后重试或减少并发连接。")
         _linger_close(conn)
 
-    # LLM: 一条隧道的完整处理：读请求 → 校验令牌 → 判定 → 连接固定 IP（可经上游）→ 回 200 或转发原请求 → 双向转发；
-    #   每个分支都落一条审计记录，finally 归还并发槽、在途计数并关闭两端。conn 与 upstream 都在锁内核对关闭标志后才登记：
-    #   close() 之后才到的一端不登记、不计入放行，直接由 finally 关闭（close() 已清点过在途集合，晚到的一端它关不到）。
-    # 函数用途: 处理一个代理连接。
     def _serve(self, listener: _Listener, conn: socket.socket) -> None:
+        try:
+            with self._lock:
+                if self._closed:
+                    return
+                self._active.add(conn)
+            reader = _MessageReader(conn)
+            idle_keepalive = False
+            while self._serve_request(listener, conn, reader, idle_keepalive=idle_keepalive):
+                idle_keepalive = True
+        finally:
+            with self._lock:
+                self._counters["tunnels_total"] += 1
+                self._active.discard(conn)
+                listener.tunnels -= 1
+            _shutdown_close(conn)
+            listener.slots.release()
+            self._slots.release()
+
+    def _serve_request(self, listener: _Listener, conn: socket.socket, reader: _MessageReader,
+                       *, idle_keepalive: bool = False) -> bool:
+        """完成一条消息或隧道，只有响应边界已确认时才允许客户端继续。"""
         started = time.monotonic()
         audit: dict[str, object] = {"event": "egress_tunnel", "route": listener.route.key,
                                     "owner_id": listener.route.owner_id, "mode": listener.policy.mode}
         upstream: socket.socket | None = None
         try:
-            with self._lock:
-                if self._closed:
-                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
-                    return
-                self._active.add(conn)
             conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
-            request = _read_request(conn)
+            try:
+                if not reader.ready():
+                    return False
+            except TimeoutError:
+                if idle_keepalive:
+                    return False
+                raise
+            request = _read_request(reader)
             audit["method"] = request.method
             if listener.route.kind == "tcp" and not _token_matches(request.header("Proxy-Authorization"),
                                                                    listener.route.token):
@@ -614,25 +676,28 @@ class EgressBroker:
                 _send_reply(conn, 403, decision.reason_phrase(), decision.message(),
                             extra=(("X-My-Agent-Egress", decision.code),))
                 _linger_close(conn)
-                return
+                return False
+            framing = None if request.method == "CONNECT" else _request_framing(request)
             upstream = self._connect(decision)
             with self._lock:
                 if self._closed:
                     audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
-                    return
+                    return False
                 self._active.add(upstream)
                 self._counters["allowed_total"] += 1
             audit["decision"] = "allow"
-            if request.method == "CONNECT":
-                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                if request.leftover:
-                    upstream.sendall(request.leftover)
-            else:
-                upstream.sendall(_origin_form_head(request) + request.leftover)
+            if framing is not None:
+                sent, received, keep_client = _forward_http(request, reader, upstream, framing)
+                audit.update(bytes_up=sent, bytes_down=received)
+                return keep_client
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            buffered = reader.take_buffered()
+            if buffered:
+                upstream.sendall(buffered)
             conn.settimeout(None)
             upstream.settimeout(None)
             sent, received = _splice(conn, upstream)
-            audit.update(bytes_up=sent + len(request.leftover), bytes_down=received)
+            audit.update(bytes_up=sent + len(buffered), bytes_down=received)
         except _ProxyError as exc:
             with self._lock:
                 self._counters["errors_total" if exc.status != 403 else "denied_total"] += 1
@@ -644,22 +709,17 @@ class EgressBroker:
         except (OSError, ValueError) as exc:
             with self._lock:
                 self._counters["errors_total"] += 1
-            audit.update(decision=audit.get("decision") or "error", code=audit.get("code") or "EGRESS_TUNNEL_IO_ERROR",
+            audit.update(decision=audit.get("decision") or "error", code="EGRESS_TUNNEL_IO_ERROR",
                          error=type(exc).__name__)
         finally:
-            with self._lock:
-                self._counters["tunnels_total"] += 1
-                self._active.discard(conn)
-                if upstream is not None:
-                    self._active.discard(upstream)
-                listener.tunnels -= 1
             if upstream is not None:
+                with self._lock:
+                    self._active.discard(upstream)
                 _shutdown_close(upstream)
-            _shutdown_close(conn)
-            listener.slots.release()
-            self._slots.release()
-            audit["duration_ms"] = int((time.monotonic() - started) * 1000)
-            _LOGGER.info("egress_tunnel %s", json.dumps(audit, ensure_ascii=False, sort_keys=True, default=str))
+            if "code" in audit or "method" in audit:
+                audit["duration_ms"] = int((time.monotonic() - started) * 1000)
+                _LOGGER.info("egress_tunnel %s", json.dumps(audit, ensure_ascii=False, sort_keys=True, default=str))
+        return False
 
     # 函数用途: 用路由快照策略、宿主私网授权与当前 Gateway 端口事实做一次出站判定。
     def _decide(self, listener: _Listener, host: str, port: int) -> EgressDecision:
@@ -671,17 +731,41 @@ class EgressBroker:
     # LLM: 只连判定给出的固定 IP；串联上游时向上游 CONNECT 固定 IP，不把主机名交给上游再解析。
     # 函数用途: 建立到目标（或经上游代理到目标）的 TCP 连接。
     def _connect(self, decision: EgressDecision) -> socket.socket:
-        target = (decision.pinned_ip, decision.port)
-        upstream = self._upstream
-        if upstream is not None and not urllib.request.proxy_bypass_environment(
-                decision.host, {"no": os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""}):
-            return _upstream_tunnel(upstream, target, self._connect_timeout)
         try:
-            return socket.create_connection(target, timeout=self._connect_timeout)
-        except OSError as exc:
-            raise _ProxyError(502, "EGRESS_UPSTREAM_CONNECT_FAILED",
-                              f"出站代理已放行 {decision.destination}，但连接固定地址 {decision.pinned_ip} 失败"
-                              f"（{type(exc).__name__}）[EGRESS_UPSTREAM_CONNECT_FAILED]；目标服务可能未启动或不可达。") from exc
+            # 路由由租约管理，不能沿用创建监听线程时恰好绑定的工具取消令牌。
+            with bind_cancellation_token(None):
+                return connect_pinned(decision.host, decision.pinned_ip, decision.port,
+                                      timeout=self._connect_timeout, upstream=self._upstream)
+        except EgressConnectError as exc:
+            raise _ProxyError(exc.status, exc.error_code, str(exc)) from exc
+
+
+def connect_pinned(host: str, pinned_ip: str, port: int, *, timeout: float,
+                   upstream: UpstreamProxy | None | object = FROM_ENVIRONMENT,
+                   environ: Mapping[str, str] | None = None) -> socket.socket:
+    """连接本次裁决的地址，只将原始主机名用于 NO_PROXY，成功后由调用方关闭 socket。"""
+    source = os.environ if environ is None else environ
+    try:
+        if upstream is FROM_ENVIRONMENT:
+            upstream = upstream_proxy_from_environment(source)
+        if upstream is not None and not isinstance(upstream, UpstreamProxy):
+            raise ValueError("invalid upstream proxy")
+    except ValueError as exc:
+        raise EgressConnectError(502, "EGRESS_UPSTREAM_PROXY_UNAVAILABLE",
+                                 "宿主上游 HTTP 代理配置无效 [EGRESS_UPSTREAM_PROXY_UNAVAILABLE]；"
+                                 "请核对代理地址和端口。") from exc
+    target = (pinned_ip, port)
+    if upstream is not None and not urllib.request.proxy_bypass_environment(
+            host, {"no": source.get("no_proxy") or source.get("NO_PROXY") or ""}):
+        return _upstream_tunnel(upstream, target, timeout)
+    try:
+        return socket.create_connection(target, timeout=timeout)
+    except OSError as exc:
+        destination = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        raise EgressConnectError(502, "EGRESS_UPSTREAM_CONNECT_FAILED",
+                                 f"出站代理已放行 {destination}，但连接固定地址 {pinned_ip} 失败"
+                                 f"（{type(exc).__name__}）[EGRESS_UPSTREAM_CONNECT_FAILED]；"
+                                 "请核对目标服务是否已启动且可达。") from exc
 
 
 # 函数用途: 判断文本是否含控制字符（0x00-0x1F 与 0x7F；allow_tab 时放行 HTAB）。
@@ -689,37 +773,77 @@ def _has_control_char(text: str, *, allow_tab: bool) -> bool:
     return any((ord(char) < 0x20 and not (allow_tab and char == "\t")) or ord(char) == 0x7F for char in text)
 
 
-# LLM: 请求头有总字节与时限上界；只接受 CONNECT authority 形式与 http 绝对形式，其余返回 400 并说明原因。
-#   按 CRLF 切行后，请求行与头行里不得再有裸 CR/LF 或其它控制字符（头值只容许 HTAB），头名必须是 RFC 9110 token：
-#   目标服务器可能把裸 LF 当行尾，把一个头值拆成新的头（转发后的请求走私）。
-# 函数用途: 读取并解析一个代理请求。
-def _read_request(conn: socket.socket) -> _ProxyRequest:
-    buffer = bytearray()
-    while b"\r\n\r\n" not in buffer:
-        if len(buffer) > _EGRESS_REQUEST_HEADER_MAX_BYTES:
-            raise _ProxyError(400, "EGRESS_REQUEST_TOO_LARGE", "代理请求头过大 [EGRESS_REQUEST_TOO_LARGE]。")
-        chunk = conn.recv(4096)
-        if not chunk:
-            raise _ProxyError(400, "EGRESS_REQUEST_INCOMPLETE", "代理请求不完整 [EGRESS_REQUEST_INCOMPLETE]。")
-        buffer += chunk
-    head, _separator, leftover = bytes(buffer).partition(b"\r\n\r\n")
+class _MessageReader:
+    """仅保留有限预读，下一条消息和 CONNECT 的原始字节由连接所有者取用。"""
+
+    def __init__(self, sock: socket.socket, *, receive: Callable[[int], bytes] | None = None,
+                 buffer: bytearray | None = None):
+        self.sock = sock
+        self._receive = sock.recv if receive is None else receive
+        self.buffer = bytearray() if buffer is None else buffer
+
+    def ready(self) -> bool:
+        if not self.buffer:
+            self.buffer.extend(self._receive(4096))
+        return bool(self.buffer)
+
+    def take_buffered(self) -> bytes:
+        buffered = bytes(self.buffer)
+        self.buffer.clear()
+        return buffered
+
+    def read(self, limit: int) -> bytes:
+        if not self.buffer:
+            return self._receive(limit)
+        data = bytes(self.buffer[:limit])
+        del self.buffer[:limit]
+        return data
+
+    def until(self, delimiter: bytes, limit: int) -> bytes:
+        start = 0
+        while True:
+            end = self.buffer.find(delimiter, start)
+            if end >= 0 and end + len(delimiter) <= limit:
+                data = bytes(self.buffer[:end])
+                del self.buffer[:end + len(delimiter)]
+                return data
+            if len(self.buffer) >= limit:
+                raise _ProxyError(400, "EGRESS_REQUEST_TOO_LARGE",
+                                  "代理消息头或分块元数据过大 [EGRESS_REQUEST_TOO_LARGE]；请缩短后重发。")
+            start = max(0, len(self.buffer) - len(delimiter) + 1)
+            data = self._receive(4096)
+            if not data:
+                raise _ProxyError(400, "EGRESS_REQUEST_INCOMPLETE",
+                                  "代理消息未收完整 [EGRESS_REQUEST_INCOMPLETE]；请检查长度并完整发送。")
+            self.buffer.extend(data)
+
+
+def _parse_headers(lines: list[str]) -> list[tuple[str, str]]:
+    headers = []
+    for line in lines:
+        name, separator, value = line.partition(":")
+        if (not separator or not name or not _HEADER_TOKEN_CHARS.issuperset(name)
+                or _has_control_char(value, allow_tab=True)):
+            raise _ProxyError(400, "EGRESS_REQUEST_INVALID",
+                              "代理消息头不合法 [EGRESS_REQUEST_INVALID]；请使用标准 HTTP 字段。")
+        headers.append((name, value.strip(" \t")))
+    return headers
+
+
+def _read_request(conn: socket.socket | _MessageReader) -> _ProxyRequest:
+    reader = conn if isinstance(conn, _MessageReader) else _MessageReader(conn)
+    head = reader.until(b"\r\n\r\n", _EGRESS_REQUEST_HEADER_MAX_BYTES)
+    lines = head.decode("latin-1").split("\r\n")
     try:
-        lines = head.decode("latin-1").split("\r\n")
         if _has_control_char(lines[0], allow_tab=False):
             raise ValueError("control character in request line")
         method, target, version = lines[0].split(" ")
     except ValueError as exc:
         raise _ProxyError(400, "EGRESS_REQUEST_INVALID", "代理请求行不合法 [EGRESS_REQUEST_INVALID]。") from exc
-    if not method.isalpha() or not method.isupper() or version not in ("HTTP/1.0", "HTTP/1.1"):
+    if not method.isascii() or not method.isalpha() or not method.isupper() or version not in ("HTTP/1.0", "HTTP/1.1"):
         raise _ProxyError(400, "EGRESS_REQUEST_INVALID", "代理请求行不合法 [EGRESS_REQUEST_INVALID]。")
-    headers: list[tuple[str, str]] = []
-    for line in lines[1:]:
-        name, separator, value = line.partition(":")
-        if (not separator or not name or not _HEADER_TOKEN_CHARS.issuperset(name)
-                or _has_control_char(value, allow_tab=True)):
-            raise _ProxyError(400, "EGRESS_REQUEST_INVALID", "代理请求头不合法 [EGRESS_REQUEST_INVALID]。")
-        headers.append((name, value.strip()))
-    request = _ProxyRequest(method, target, version, headers, leftover)
+    leftover = reader.take_buffered() if reader is not conn else b""
+    request = _ProxyRequest(method, target, version, _parse_headers(lines[1:]), leftover)
     if method == "CONNECT":
         request.host, request.port = _authority(target)
     else:
@@ -758,20 +882,266 @@ def _absolute_target(target: str) -> tuple[str, int, str]:
     return parsed.hostname, port, origin
 
 
-# LLM: 改写为 origin 形式并去掉逐跳头，固定 Connection: close，使每个连接只服务一个请求（下一请求可能换目标，必须重新判定）。
-#   RFC 9112 §3.2.2：代理收到绝对形式请求必须忽略客户端 Host 头，改用目标 authority；丢弃全部客户端 Host，只发一个。
-# 函数用途: 生成转发给目标服务器的请求头字节。
-def _origin_form_head(request: _ProxyRequest) -> bytes:
+def _connection_options(headers: list[tuple[str, str]]) -> set[str]:
+    return {item.strip(" \t").lower() for name, value in headers if name.lower() == "connection"
+            for item in value.split(",") if item.strip(" \t")}
+
+
+@dataclass(frozen=True)
+class _MessageFraming:
+    length: int | None = None
+    chunked: bool = False
+
+    def fields(self) -> list[str]:
+        if self.chunked:
+            return ["Transfer-Encoding: chunked"]
+        return [] if self.length is None else [f"Content-Length: {self.length}"]
+
+
+def _invalid_framing(detail: str) -> _ProxyError:
+    return _ProxyError(400, "EGRESS_REQUEST_INVALID",
+                       f"{detail} [EGRESS_REQUEST_INVALID]；请使用一种合法的 HTTP 消息分帧方式。")
+
+
+def _message_framing(headers: list[tuple[str, str]], version: str) -> _MessageFraming:
+    lengths = [value for name, value in headers if name.lower() == "content-length"]
+    encodings = [value for name, value in headers if name.lower() == "transfer-encoding"]
+    if encodings:
+        if lengths or [value.lower() for value in encodings] != ["chunked"] or version != "HTTP/1.1":
+            raise _invalid_framing("Transfer-Encoding 与 Content-Length 冲突，或传输编码不受支持")
+        return _MessageFraming(chunked=True)
+    if lengths:
+        value = lengths[0]
+        if len(lengths) != 1 or len(value) > 19 or not value.isascii() or not value.isdecimal():
+            raise _invalid_framing("Content-Length 重复或无效")
+        return _MessageFraming(length=int(value))
+    return _MessageFraming()
+
+
+def _request_framing(request: _ProxyRequest) -> _MessageFraming:
+    framing = _message_framing(request.headers, request.version)
+    expects = [value.lower() for name, value in request.headers if name.lower() == "expect"]
+    if expects and (expects != ["100-continue"] or request.version != "HTTP/1.1"):
+        raise _invalid_framing("Expect 请求头不受支持")
+    return framing
+
+
+def _end_to_end_fields(headers: list[tuple[str, str]], *, exclude: set[str]) -> list[str]:
+    removed = _HOP_BY_HOP | _connection_options(headers) | exclude
+    return [f"{name}: {value}" for name, value in headers if name.lower() not in removed]
+
+
+def _encode_head(lines: list[str]) -> bytes:
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+
+def _origin_form_head(request: _ProxyRequest, *, framing: _MessageFraming | None = None) -> bytes:
+    # 绝对形式请求的 Host 由已裁决的目标 authority 生成。
     host = f"[{request.host}]" if ":" in request.host else request.host
     lines = [f"{request.method} {request.origin} {request.version}",
              f"Host: {host}" if request.port == 80 else f"Host: {host}:{request.port}"]
-    for name, value in request.headers:
-        lowered = name.lower()
-        if lowered in _HOP_BY_HOP or lowered == "host":
-            continue
-        lines.append(f"{name}: {value}")
+    lines.extend(_end_to_end_fields(request.headers, exclude={"host", "content-length"}))
+    lines.extend((framing if framing is not None else _request_framing(request)).fields())
     lines.append("Connection: close")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+    return _encode_head(lines)
+
+
+def _copy_length(reader: _MessageReader, send: Callable[[bytes], None], length: int) -> int:
+    remaining = length
+    while remaining:
+        data = reader.read(min(_EGRESS_SPLICE_CHUNK_BYTES, remaining))
+        if not data:
+            raise _invalid_framing("消息正文短于声明的长度")
+        send(data)
+        remaining -= len(data)
+    return length
+
+
+def _copy_chunked(reader: _MessageReader, send: Callable[[bytes], None], headers: list[tuple[str, str]]) -> int:
+    sent = 0
+    while True:
+        line = reader.until(b"\r\n", _EGRESS_REQUEST_HEADER_MAX_BYTES)
+        size_text = line.partition(b";")[0]
+        if (not size_text or len(size_text) > 16
+                or any(char not in b"0123456789abcdefABCDEF" for char in size_text)):
+            raise _invalid_framing("分块长度无效")
+        size = int(size_text, 16)
+        if size == 0:
+            break
+        prefix = f"{size:x}\r\n".encode("ascii")
+        send(prefix)
+        sent += len(prefix) + _copy_length(reader, send, size)
+        if reader.until(b"\r\n", 2):
+            raise _invalid_framing("分块正文缺少结束标记")
+        send(b"\r\n")
+        sent += 2
+
+    trailers = []
+    remaining = _EGRESS_REQUEST_HEADER_MAX_BYTES
+    while True:
+        line = reader.until(b"\r\n", remaining)
+        if not line:
+            break
+        remaining -= len(line) + 2
+        trailers.append(line.decode("latin-1"))
+    removed = {"host", "content-length", "expect", "authorization", "cookie", "set-cookie",
+               "content-type", "content-encoding", "content-range"} | _connection_options(headers)
+    ending = _encode_head(["0", *_end_to_end_fields(_parse_headers(trailers), exclude=removed)])
+    send(ending)
+    return sent + len(ending)
+
+
+def _copy_body(reader: _MessageReader, send: Callable[[bytes], None], framing: _MessageFraming,
+               headers: list[tuple[str, str]]) -> int:
+    if framing.chunked:
+        return _copy_chunked(reader, send, headers)
+    return _copy_length(reader, send, framing.length or 0)
+
+
+@dataclass(frozen=True)
+class _ResponseHead:
+    status_line: str
+    version: str
+    status: int
+    headers: list[tuple[str, str]]
+    framing: _MessageFraming
+
+
+def _read_response_head(reader: _MessageReader) -> _ResponseHead:
+    try:
+        raw = reader.until(b"\r\n\r\n", _EGRESS_REQUEST_HEADER_MAX_BYTES)
+        status_line, *fields = raw.decode("latin-1").split("\r\n")
+        version, _, status_text = status_line.partition(" ")
+        code = status_text.split(" ", 1)[0]
+        if (version not in ("HTTP/1.0", "HTTP/1.1") or _has_control_char(status_text, allow_tab=False)
+                or len(code) != 3 or not code.isascii() or not code.isdecimal()):
+            raise _invalid_framing("目标响应状态行无效")
+        status = int(code)
+        if status == 101 or status < 100:
+            raise _invalid_framing("目标响应要求切换协议或状态码无效")
+        headers = _parse_headers(fields)
+        return _ResponseHead(status_line, version, status, headers, _message_framing(headers, version))
+    except (_ProxyError, OSError) as exc:
+        raise _ProxyError(502, "EGRESS_UPSTREAM_CONNECT_FAILED",
+                          "目标未返回有效 HTTP 响应头 [EGRESS_UPSTREAM_CONNECT_FAILED]；请核对目标 HTTP 服务。") from exc
+
+
+def _forward_informational(response: _ResponseHead, client: socket.socket) -> None:
+    fields = _end_to_end_fields(response.headers, exclude={"content-length"})
+    client.sendall(_encode_head([response.status_line, *fields]))
+
+
+class _EarlyResponse(Exception):
+    def __init__(self, response: _ResponseHead):
+        super().__init__(response.status)
+        self.response = response
+
+
+class _HttpUpload:
+    """在等待上传正文或写槽时同时监听源站响应，不为单条连接增加线程。"""
+
+    def __init__(self, selector: selectors.BaseSelector, client: socket.socket, response_reader: _MessageReader):
+        self.selector = selector
+        self.client = client
+        self.response_reader = response_reader
+        self.upstream = response_reader.sock
+        self.bytes_up = 0
+        selector.register(self.upstream, selectors.EVENT_READ)
+
+    def _wait(self, destination: socket.socket, event: int) -> None:
+        while True:
+            events = [] if self.response_reader.buffer else self.selector.select(self.client.gettimeout())
+            upstream_events = next((mask for key, mask in events if key.fileobj is self.upstream), 0)
+            if self.response_reader.buffer or upstream_events & selectors.EVENT_READ:
+                response = _read_response_head(self.response_reader)
+                if response.status >= 200:
+                    raise _EarlyResponse(response)
+                _forward_informational(response, self.client)
+                continue
+            if not events:
+                raise TimeoutError("HTTP upload made no progress")
+            if any(key.fileobj is destination and mask & event for key, mask in events):
+                return
+
+    def receive(self, limit: int) -> bytes:
+        self.selector.register(self.client, selectors.EVENT_READ)
+        try:
+            self._wait(self.client, selectors.EVENT_READ)
+            return self.client.recv(limit)
+        finally:
+            self.selector.unregister(self.client)
+
+    def send(self, data: bytes) -> None:
+        pending = memoryview(data)
+        self.selector.modify(self.upstream, selectors.EVENT_READ | selectors.EVENT_WRITE)
+        try:
+            while pending:
+                self._wait(self.upstream, selectors.EVENT_WRITE)
+                written = self.upstream.send(pending)
+                if not written:
+                    raise OSError("upstream closed while receiving HTTP upload")
+                self.bytes_up += written
+                pending = pending[written:]
+        finally:
+            self.selector.modify(self.upstream, selectors.EVENT_READ)
+
+
+def _forward_http(request: _ProxyRequest, reader: _MessageReader, upstream: socket.socket,
+                  framing: _MessageFraming) -> tuple[int, int, bool]:
+    upstream.sendall(_origin_form_head(request, framing=framing))
+    response_reader = _MessageReader(upstream)
+    early = None
+    sent = 0
+    if framing.chunked or framing.length:
+        with selectors.DefaultSelector() as selector:
+            upload = _HttpUpload(selector, reader.sock, response_reader)
+            upload_reader = _MessageReader(reader.sock, receive=upload.receive, buffer=reader.buffer)
+            try:
+                _copy_body(upload_reader, upload.send, framing, request.headers)
+            except _EarlyResponse as exc:
+                early = exc.response
+            sent = upload.bytes_up
+    received, keep_client = _forward_http_response(request, response_reader, reader.sock, early=early)
+    if early is not None:
+        # 请求正文尚未消费完，结束客户端连接并短暂排空，避免丢掉已发出的最终响应。
+        _linger_close(reader.sock)
+    return sent, received, keep_client
+
+
+def _forward_http_response(request: _ProxyRequest, reader: _MessageReader, client: socket.socket,
+                           *, early: _ResponseHead | None = None) -> tuple[int, bool]:
+    response = early
+    while response is None:
+        head = _read_response_head(reader)
+        if head.status >= 200:
+            response = head
+        else:
+            _forward_informational(head, client)
+    status_line, version, status = response.status_line, response.version, response.status
+    headers, framing = response.headers, response.framing
+    no_body = request.method == "HEAD" or status in (204, 304)
+    close_delimited = not no_body and framing.length is None and not framing.chunked
+    keep_client = (early is None and request.version == "HTTP/1.1" and version == "HTTP/1.1" and not close_delimited
+                   and "close" not in _connection_options(request.headers))
+    lines = [status_line, *_end_to_end_fields(headers, exclude={"content-length"})]
+    if status != 204:
+        lines.extend(framing.fields())
+    if not keep_client:
+        lines.append("Connection: close")
+    head = _encode_head(lines)
+    client.sendall(head)
+    received = len(head)
+    if close_delimited:
+        while data := reader.read(_EGRESS_SPLICE_CHUNK_BYTES):
+            client.sendall(data)
+            received += len(data)
+    elif not no_body:
+        try:
+            received += _copy_body(reader, client.sendall, framing, headers)
+        except _ProxyError as exc:
+            # 最终响应头已发出，不能在正文后附加另一个响应。
+            raise OSError("upstream HTTP body incomplete or invalid") from exc
+    return received, keep_client
 
 
 # 函数用途: 校验 Proxy-Authorization 的 Basic 凭据密码是否等于路由令牌（常量时间比较）。
@@ -792,32 +1162,81 @@ def _token_matches(header: str, token: str) -> bool:
 def _upstream_tunnel(upstream: UpstreamProxy, target: tuple[str, int], timeout: float) -> socket.socket:
     host, port = target
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    deadline = time.monotonic() + timeout
+
+    def remaining_time() -> float:
+        raise_if_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("upstream CONNECT deadline reached")
+        return remaining
+
     try:
-        sock = socket.create_connection((upstream.host, upstream.port), timeout=timeout)
+        sock = socket.create_connection((upstream.host, upstream.port), timeout=remaining_time())
     except OSError as exc:
-        raise _ProxyError(502, "EGRESS_UPSTREAM_PROXY_UNAVAILABLE",
-                          f"宿主上游代理 {upstream.host}:{upstream.port} 无法连接 [EGRESS_UPSTREAM_PROXY_UNAVAILABLE]。") from exc
+        raise_if_cancelled()
+        raise EgressConnectError(502, "EGRESS_UPSTREAM_PROXY_UNAVAILABLE",
+                                 f"宿主上游代理 {upstream.host}:{upstream.port} 无法连接 "
+                                 "[EGRESS_UPSTREAM_PROXY_UNAVAILABLE]。") from exc
+
+    ownership = threading.Lock()
+    handed_off = False
+
+    def abort() -> None:
+        with ownership:
+            if not handed_off:
+                # 唤醒正在读写的线程，关闭描述符由该线程自己执行。
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
     try:
-        auth = f"Proxy-Authorization: {upstream.authorization}\r\n" if upstream.authorization else ""
-        sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n".encode("latin-1"))
-        response = bytearray()
-        while b"\r\n\r\n" not in response:
-            chunk = sock.recv(4096)
-            if not chunk or len(response) > _EGRESS_REQUEST_HEADER_MAX_BYTES:
-                raise OSError("upstream proxy closed")
-            response += chunk
-        status_line = bytes(response).split(b"\r\n", 1)[0].decode("latin-1")
-        if status_line.split(" ")[1:2] != ["200"]:
-            raise _ProxyError(502, "EGRESS_UPSTREAM_PROXY_REFUSED",
-                              f"宿主上游代理拒绝连接 {authority}：{status_line[:120]} [EGRESS_UPSTREAM_PROXY_REFUSED]。")
+        with register_cancellation_callback(abort):
+            auth = f"Proxy-Authorization: {upstream.authorization}\r\n" if upstream.authorization else ""
+            sock.settimeout(remaining_time())
+            sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n".encode("latin-1"))
+            response = bytearray()
+            delimiter = b"\r\n\r\n"
+            while True:
+                remaining = _EGRESS_REQUEST_HEADER_MAX_BYTES - len(response)
+                if not remaining:
+                    raise OSError("upstream proxy response header too large")
+                # CONNECT 响应之后可能已有隧道字节，窥读后只取响应头。
+                sock.settimeout(remaining_time())
+                peeked = sock.recv(min(4096, remaining), socket.MSG_PEEK)
+                if not peeked:
+                    raise OSError("upstream proxy closed")
+                overlap = bytes(response[-3:])
+                end = (overlap + peeked).find(delimiter)
+                take = len(peeked) if end < 0 else end + len(delimiter) - len(overlap)
+                sock.settimeout(remaining_time())
+                response.extend(sock.recv(take))
+                if response.endswith(delimiter):
+                    break
+            remaining_time()
+            status_line = bytes(response).split(b"\r\n", 1)[0].decode("latin-1")
+            if status_line.split(" ")[1:2] != ["200"]:
+                raise EgressConnectError(502, "EGRESS_UPSTREAM_PROXY_REFUSED",
+                                         f"宿主上游代理拒绝连接 {authority}：{status_line[:120]} "
+                                         "[EGRESS_UPSTREAM_PROXY_REFUSED]。")
+        # 已取到回调副本的取消线程也不能再关闭已交付的 socket。
+        with ownership:
+            remaining_time()
+            sock.settimeout(timeout)
+            handed_off = True
         return sock
-    except _ProxyError:
-        _shutdown_close(sock)
+    except EgressConnectError:
+        raise_if_cancelled()
         raise
     except OSError as exc:
-        _shutdown_close(sock)
-        raise _ProxyError(502, "EGRESS_UPSTREAM_PROXY_UNAVAILABLE",
-                          f"宿主上游代理 {upstream.host}:{upstream.port} 隧道失败 [EGRESS_UPSTREAM_PROXY_UNAVAILABLE]。") from exc
+        raise_if_cancelled()
+        raise EgressConnectError(502, "EGRESS_UPSTREAM_PROXY_UNAVAILABLE",
+                                 f"宿主上游代理 {upstream.host}:{upstream.port} 隧道失败 "
+                                 f"（{type(exc).__name__}）[EGRESS_UPSTREAM_PROXY_UNAVAILABLE]。") from exc
+    finally:
+        if not handed_off:
+            _shutdown_close(sock)
 
 
 # LLM: 按方向半关闭；任一端异常即结束整条隧道。返回 (客户端→目标字节, 目标→客户端字节)。
@@ -977,11 +1396,14 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
 
 __all__ = [
     "EgressBroker",
+    "EgressConnectError",
     "EgressRoute",
     "EgressUnavailable",
+    "FROM_ENVIRONMENT",
     "RouteLease",
     "SandboxEgressPlan",
     "UpstreamProxy",
+    "connect_pinned",
     "default_egress_broker",
     "egress_forwarder_runtime",
     "egress_status",
