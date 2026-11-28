@@ -26,7 +26,7 @@ probe只读取本turn原by_turn定位并逐条回读canonical/full fence，不�
 
 原请求来源仍活的最终收口，在原target T/P3中置同fence的closing，再仅对本turn canonical pending、未binding且严格不存在guidance/reserve/submit/consume事实的项耐久排完整prepared。固定finish可重进自身closing；probe/drain/append始终只open。排queue不执行，不释放旧P3/claim；有任何guidance或ACK未知则不重排。新typed叶子位于旧静默异常处理之外，实际runner finally路径保unknown/P3。与C pre-ref/transport发布共用target T，正常新输入要么进入本轮观察，要么在closing后完整queue。
 
-边界：当前只foreground文本，BG定位消费、旧无transport pending显式恢复、以及旧candidate-v3漏ref晚于封口的真实P2/post恢复仍未接。C补hint不等于旧数据恢复完成；append后binding未提交必须保未知原记录，不能宣称已关闭。所有组件测试只使用合成临时数据、真实Python对象/线程和测试自身localhost HTTP/fake provider；真实W/native/Count2与日常服务由root另行统一验收。
+本阶段最初只支持 foreground 文本。后续 BG 定位与消费见下文 v2 的 claim 路径。旧无 transport 的 pending 显式恢复，以及旧 candidate-v3 漏 ref 晚于封口的 P2/post 恢复仍未接入。C 补 hint 后，append 已完成但 binding 未提交的旧记录仍保留未知状态。本阶段组件测试使用临时数据、真实 Python 对象和线程，以及测试自身的 localhost HTTP/fake provider；真实 W/native/Count2 与日常服务由 root 统一验收。
 
 
 ## repair03：预算贯穿末提交与完整guidance锁链（候选）

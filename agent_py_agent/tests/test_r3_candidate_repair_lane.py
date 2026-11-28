@@ -4,6 +4,8 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.conversation.background_shutdown import BackgroundCommitRefused
 from agent_py_agent.agent.memory_store import candidate_index_repair
 from agent_py_agent.agent.user_space import owner_maintenance
@@ -119,9 +121,11 @@ def test_coordinated_repair_rechecks_original_owner_source_at_commit(tmp_path, m
     assert written == [home.owner_id]
 
 
-def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("expire_first_slice", [False, True])
+def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monkeypatch, capsys, expire_first_slice):
     import json
 
+    from agent_py_agent.agent.memory_store import candidates, retention_scan_budget
     from agent_py_agent.agent.memory_store.candidates import CandidateService
     from agent_py_agent.agent.user_space.owner_resolver import (
         OwnerIdentity,
@@ -133,15 +137,28 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
     bad = _source(tmp_path)
     healthy = home_paths_with_owner(bad, ensure_owner_home(bad.root, OwnerIdentity.local_user('repair-peer')))
     raw = json.dumps(candidate(0).to_record()) + '\n'
-    bad.owner_memory_candidates_jsonl.write_text('{"broken":\n')
+    broken = '{"broken":\n'
+    bad.owner_memory_candidates_jsonl.write_text(broken)
     healthy.owner_memory_candidates_jsonl.write_text(raw)
     actual_advance = CandidateService.advance_read_index
-    attempts = []
+    actual_parse = candidates._parse_candidate_line
+    attempts, parsed = [], []
+    now = 0.0
 
     def count(service, **kwargs):
+        nonlocal now
+        # 确定性覆盖已领取、尚未解析就用完时间的切片，下一拍仍须让其他 owner 先行。
+        if expire_first_slice and not attempts:
+            now = kwargs["budget"].deadline
         attempts.append(service.path)
         return actual_advance(service, **kwargs)
 
+    def count_body(line, *args, **kwargs):
+        parsed.append(line)
+        return actual_parse(line, *args, **kwargs)
+
+    monkeypatch.setattr(retention_scan_budget, 'time', SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(candidates, '_parse_candidate_line', count_body)
     monkeypatch.setattr(CandidateService, 'advance_read_index', count)
     monkeypatch.setattr(gateway_loops, '_maintain_gateway_history_repairs', lambda: None)
     dispatcher = _dispatcher(bad)
@@ -149,9 +166,13 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
         candidate_index_repair.publish(home)
     for _ in range(4):
         dispatcher._history_repair_lane_step()
-    assert attempts == [bad.owner_memory_candidates_jsonl, healthy.owner_memory_candidates_jsonl]
+    expected = [bad.owner_memory_candidates_jsonl, healthy.owner_memory_candidates_jsonl]
+    if expire_first_slice:
+        expected.append(bad.owner_memory_candidates_jsonl)
+    assert attempts == expected
+    assert parsed == ([raw, broken] if expire_first_slice else [broken, raw])
     assert CandidateService(healthy.owner_memory_candidates_jsonl).readonly_page().total == 1
-    line = next(line for line in capsys.readouterr().err.splitlines() if line.startswith('[gateway-loop-error] '))
+    line, = [line for line in capsys.readouterr().err.splitlines() if line.startswith('[gateway-loop-error] ')]
     report = json.loads(line.removeprefix('[gateway-loop-error] '))
     assert report['category'] == 'data_corruption' and report['recoverable']
     assert report['error_code'] == 'CANDIDATE_INDEX_MAINTENANCE_FAILED'
@@ -160,8 +181,10 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
 
     bad.owner_memory_candidates_jsonl.write_text(raw)
     candidate_index_repair.publish(bad)
+    parsed.clear()
     dispatcher._history_repair_lane_step()
-    assert attempts.count(bad.owner_memory_candidates_jsonl) == 2
+    assert attempts == [*expected, bad.owner_memory_candidates_jsonl]
+    assert parsed == [raw]
     assert CandidateService(bad.owner_memory_candidates_jsonl).readonly_page().total == 1
 
 
