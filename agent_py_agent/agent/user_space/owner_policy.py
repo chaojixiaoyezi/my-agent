@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import stat
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
@@ -17,7 +18,13 @@ from ..common.json_io import (
     read_json_object_report,
     write_private_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_directory_beneath,
+    read_bytes_beneath,
+    unlink_file_beneath,
+    write_bytes_atomic_beneath,
+)
 from ..common.value_parsing import positive_int
 from ..contracts.gates.network_safety import (
     NetworkEgressInvalid,
@@ -86,6 +93,8 @@ class EffectiveOwnerPolicy:
     active_grants: tuple[dict[str, str], ...] = field(default_factory=tuple)
     # Layer 3 出站策略（permissions.v1 network.egress，按 owner 身份取默认并受父级封顶）；默认 open 即旧行为。
     network_egress: NetworkEgressPolicy = field(default_factory=NetworkEgressPolicy)
+    # 只标记原根策略的原始网络事实。由继承/替换得到的快照仍充当上界。
+    _live_root_network: tuple[bool, NetworkEgressPolicy] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -230,6 +239,7 @@ def resolve_effective_owner_policy(
         load_errors=report.load_errors + parent_quota_errors,
         active_grants=tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active")),
         network_egress=network_egress,
+        _live_root_network=(network_enabled, network_egress) if parent_policy is None else None,
     )
 
 
@@ -280,15 +290,23 @@ def owner_network_scope(agent: object) -> tuple[bool, NetworkEgressPolicy | None
     frozen = frozen if isinstance(frozen, NetworkEgressPolicy) else None
     home = getattr(agent, "home_paths", None)
     if home is not None:
-        if not enabled:
+        live_root = (isinstance(policy, EffectiveOwnerPolicy) and policy._live_root_network == (enabled, frozen)
+                     and policy.owner_id == getattr(home, "owner_id", None)
+                     and policy.owner_home == str(getattr(home, "owner_home_dir", "")))
+        if not enabled and not live_root:
             return False, None
         try:
-            fresh = resolve_effective_owner_policy(home)
+            owner_id = home.owner_id
+            if (not owner_id and not home.owner_provider and not home.owner_kind
+                    and home.owner_home_dir == home.root / "owners" / "local" / "main"):
+                # 原 ensure_my_agent_home 返回未加身份字段的 canonical main 路径。
+                owner_id = "local/main"
+            fresh, error = read_owner_network_authority(home.root, owner_id)
+            if error or fresh is None:
+                return False, None
         except (AttributeError, OSError, TypeError, ValueError):
             return False, None
-        if not fresh.network_enabled:
-            return False, None
-        return True, cap_network_egress(fresh.network_egress, frozen)
+        return True, fresh if live_root else cap_network_egress(fresh, frozen)
     if getattr(policy, "owner_home", "") or getattr(policy, "owner_id", ""):
         return False, None
     return enabled, frozen
@@ -323,6 +341,9 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
     record: dict[str, object] = dict(policy.to_record())
     owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", "")
     record["owner_id"] = owner_id if isinstance(owner_id, str) else ""
+    home_root = getattr(getattr(agent, "home_paths", None), "root", None)
+    if isinstance(home_root, Path) and home_root.is_absolute():
+        record["host_root"] = str(home_root)
     hosts = getattr(getattr(agent, "config", None), "allowed_private_hosts", None) or ()
     record["private_grants"] = list(dict.fromkeys(item for item in hosts if isinstance(item, str) and item))
     return record
@@ -331,20 +352,10 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
 # LLM: lstat 区分真正不存在与坏链接/不可读；原 JSON 报告保留原因字段并明确权限失败码，禁止空 payload 补授权或自动重试。
 # 函数用途: 只读检查原 permissions 文件及 network 布尔合同，不初始化或覆盖坏文件。
 def _read_permissions_report(path: Path) -> JsonObjectReadReport:
-    try:
-        status = path.lstat()
-    except FileNotFoundError:
-        return JsonObjectReadReport({})
-    except OSError:
-        return JsonObjectReadReport({}, _permissions_error(path, "OWNER_PERMISSIONS_UNAVAILABLE"))
-    if not stat.S_ISREG(status.st_mode):
-        return JsonObjectReadReport({}, _permissions_error(path, "OWNER_PERMISSIONS_INVALID"))
-    report = read_json_object_report(path, context="owner_policy.permissions")
-    if report.load_error is not None:
-        invalid = report.load_error.get("error_type") in {"JSONDecodeError", "UnicodeDecodeError", "ValueError"}
-        code = "OWNER_PERMISSIONS_INVALID" if invalid else "OWNER_PERMISSIONS_UNAVAILABLE"
-        return JsonObjectReadReport(report.payload, {**report.load_error, **_permissions_error(path, code)})
-    payload = report.payload
+    return _read_permissions_snapshot_at(path).report
+
+
+def _validate_permissions_document(path, payload):
     network = payload.get("network")
     if (payload.get("schema_version") != "permissions.v1" or not isinstance(network, dict)
             or type(network.get("enabled")) is not bool):
@@ -355,7 +366,7 @@ def _read_permissions_report(path: Path) -> JsonObjectReadReport:
         error = _permissions_error(path, "OWNER_PERMISSIONS_INVALID")
         error["detail"] = f"用户权限策略 network.egress 不合法（{exc}），网络权限已关闭；请修复原策略文件。"
         return JsonObjectReadReport(payload, error)
-    return report
+    return JsonObjectReadReport(payload)
 
 
 # LLM: 诊断只含固定 code/context 与原策略地址，不包含文件正文、模型描述或凭据。
@@ -631,13 +642,15 @@ def _grant_payload(grant) -> dict[str, str]:
     }
 
 
-def _read_owner_policy_bytes(path) -> bytes | None:
+def _read_owner_policy_bytes(path, *, root=None) -> bytes | None:
     """只读原策略叶子；坏链接和损坏内容不能变成一份空授权。"""
     path = Path(path)
+    anchor = path.parent if root is None else Path(root)
+    parts = path.relative_to(anchor).parts
     attempts = 5
     for attempt in range(attempts):
         try:
-            return read_bytes_beneath(path.parent, (path.name,), max_bytes=1_048_576)
+            return read_bytes_beneath(anchor, parts, max_bytes=1_048_576)
         except NoFollowPathError as error:
             # 只重读底层已核验的普通文件原子替换；链接、权限和其它路径错误仍立即失败。
             if not error.transient_open_race or attempt + 1 == attempts:
@@ -649,6 +662,200 @@ def owner_policy_document_sha256(path) -> str:
     """将原文件字节绑定到后续 CAS；缺失必须显式匹配 absent。"""
     raw = _read_owner_policy_bytes(path)
     return 'absent' if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerPermissionsSnapshot:
+    digest: str
+    report: JsonObjectReadReport
+
+
+class OwnerNetworkUpdateError(RuntimeError):
+    def __init__(self, code: str, effect_outcome: str, *, digest: str = "") -> None:
+        super().__init__(code)
+        self.code = code
+        self.effect_outcome = effect_outcome
+        self.digest = digest
+
+
+def _owner_policy_home(home_root: Path, owner_id: str):
+    from .home_layout import home_paths
+    from .owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_owner_id,
+        resolve_owner_home,
+    )
+
+    owner = resolve_owner_home(home_root, owner_identity_from_owner_id(owner_id))
+    if owner.owner_id != owner_id:
+        raise ValueError("owner_id must match the canonical record")
+    directory = open_directory_beneath(owner.root, owner.home_dir.relative_to(owner.root).parts, require_dir_fd=True)
+    os.close(directory)
+    return home_paths_with_owner(home_paths(owner.root), owner)
+
+
+def _read_permissions_snapshot_at(path, *, root=None):
+    try:
+        raw = _read_owner_policy_bytes(path, root=root)
+    except NoFollowPathError as exc:
+        code = "OWNER_PERMISSIONS_UNAVAILABLE" if exc.transient_open_race else "OWNER_PERMISSIONS_INVALID"
+        return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, code)))
+    except OSError:
+        return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, "OWNER_PERMISSIONS_UNAVAILABLE")))
+    except ValueError:
+        return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, "OWNER_PERMISSIONS_INVALID")))
+    if raw is None:
+        return OwnerPermissionsSnapshot("absent", JsonObjectReadReport({}))
+    return _permissions_snapshot_from_bytes(path, raw)
+
+
+def _permissions_snapshot_from_bytes(path, raw):
+    digest = hashlib.sha256(raw).hexdigest()
+    from ..plugin_host.owner_context import reject_constant, unique_object
+
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        return OwnerPermissionsSnapshot(digest, JsonObjectReadReport({}, _permissions_error(path, "OWNER_PERMISSIONS_INVALID")))
+    return OwnerPermissionsSnapshot(digest, _validate_permissions_document(path, payload))
+
+
+def read_owner_network_permissions(home_root: Path, owner_id: str):
+    """原 owner 的有效根网络策略和 CAS 摘要来自同一份字节。"""
+    home = _owner_policy_home(home_root, owner_id)
+    snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root)
+    if snapshot.report.load_error is not None:
+        return snapshot, None
+    return snapshot, _effective_network_egress(snapshot.report.payload, home, None)
+
+
+def read_owner_network_authority(home_root: Path, owner_id: str) -> tuple[NetworkEgressPolicy | None, str]:
+    """仅供可信持有者复核 root 权限。不存在的 owner 从不随读物化。"""
+    try:
+        snapshot, policy = read_owner_network_permissions(home_root, owner_id)
+    except (OSError, TypeError, ValueError):
+        return None, "OWNER_PERMISSIONS_UNAVAILABLE"
+    if snapshot.report.load_error is not None:
+        return None, str(snapshot.report.load_error["error_code"])
+    if not _effective_network_enabled(snapshot.report.payload, None):
+        return None, "NETWORK_DISABLED"
+    return policy, ""
+
+
+def _network_request_digest(enabled, egress):
+    raw = json.dumps([enabled, egress], ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _network_intent_parts(owner_id):
+    key = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()
+    return ("data", "egress-audit", "pending", key[:2], key + ".json")
+
+
+def _publish_network_intent(root, parts, intent, append_audit):
+    if not append_audit(intent):
+        raise OwnerNetworkUpdateError("EGRESS_AUDIT_UNAVAILABLE", "committed", digest=intent["new_sha256"])
+    try:
+        unlink_file_beneath(root, parts)
+    except OSError as exc:
+        # 已记审计，留下的意图仍可用同一个 operation_id 幂等清理。
+        raise OwnerNetworkUpdateError("EGRESS_AUDIT_CLEANUP_UNAVAILABLE", "committed",
+                                      digest=intent["new_sha256"]) from exc
+
+
+def _load_network_intent(root, parts, owner_id, digest):
+    try:
+        raw = read_bytes_beneath(root, parts, max_bytes=1_048_576)
+        if raw is None:
+            return None
+        from ..plugin_host.owner_context import reject_constant, unique_object
+
+        intent = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+        expected = {"operation_id", "owner_id", "actor_owner_id", "old_sha256", "new_sha256",
+                    "request_sha256", "network_enabled", "policy_mode"}
+        if (type(intent) is not dict or set(intent) != expected or intent.get("owner_id") != owner_id
+                or type(intent.get("network_enabled")) is not bool
+                or any(type(value) is not str for key, value in intent.items() if key != "network_enabled")):
+            raise ValueError("invalid network audit intent")
+        return intent
+    except (OSError, ValueError, RecursionError) as exc:
+        raise OwnerNetworkUpdateError("EGRESS_AUDIT_RECOVERY_UNKNOWN", "unknown", digest=digest) from exc
+
+
+def cas_update_owner_network_permissions(home_root: Path, owner_id: str, *, expected_sha256: str,
+                                         enabled: bool, egress: object, actor_owner_id: str,
+                                         append_audit, verify_owner, deadline_s: float | None = None):
+    """在原权限文件锁下串行处理 CAS、审计意图与幂等恢复。"""
+    from .owner_policy_seed_payloads import default_permissions_payload
+
+    if type(enabled) is not bool:
+        raise ValueError("enabled must be a boolean")
+    validate_network_egress(egress)
+    home = _owner_policy_home(home_root, owner_id)
+    path = home.owner_permissions_json
+    parts = _network_intent_parts(owner_id)
+    request_digest = _network_request_digest(enabled, egress)
+    try:
+        with locked_json_path(path, deadline_s=deadline_s):
+            verify_owner()
+            home = _owner_policy_home(home_root, owner_id)
+            before = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root)
+            if not before.digest:
+                raise OwnerNetworkUpdateError(str(before.report.load_error["error_code"]), "not_started")
+            intent = _load_network_intent(home.root, parts, owner_id, before.digest)
+            if intent is not None:
+                matches_retry = (intent["old_sha256"] == expected_sha256 and intent["actor_owner_id"] == actor_owner_id
+                                 and intent["request_sha256"] == request_digest)
+                if before.digest == intent["new_sha256"]:
+                    if not matches_retry and before.digest != expected_sha256:
+                        raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_CONFLICT", "not_started", digest=before.digest)
+                    _publish_network_intent(home.root, parts, intent, append_audit)
+                    if matches_retry:
+                        return before, False, True
+                elif before.digest == intent["old_sha256"]:
+                    unlink_file_beneath(home.root, parts)
+                else:
+                    raise OwnerNetworkUpdateError("EGRESS_AUDIT_RECOVERY_UNKNOWN", "unknown", digest=before.digest)
+            if before.digest != expected_sha256:
+                raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_CONFLICT", "not_started", digest=before.digest)
+            if before.report.load_error is not None:
+                raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_INVALID", "not_started", digest=before.digest)
+            payload = dict(before.report.payload) if before.digest != "absent" else default_permissions_payload()
+            network = {**payload["network"], "enabled": enabled}
+            if egress is None:
+                network.pop("egress", None)
+            else:
+                network["egress"] = egress
+            if before.digest != "absent" and network == payload["network"]:
+                return before, False, False
+            payload["network"] = network
+            encoded = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            if len(encoded) > 1_048_576:
+                raise ValueError("resulting permissions document exceeds the read limit")
+            after = _permissions_snapshot_from_bytes(path, encoded)
+            intent = {"operation_id": uuid4().hex, "owner_id": owner_id, "actor_owner_id": actor_owner_id,
+                      "old_sha256": before.digest, "new_sha256": after.digest, "request_sha256": request_digest,
+                      "network_enabled": enabled,
+                      "policy_mode": _effective_network_egress(payload, home, None).mode}
+            try:
+                write_bytes_atomic_beneath(home.root, parts, json.dumps(intent, sort_keys=True).encode("utf-8"))
+            except OSError as exc:
+                raise OwnerNetworkUpdateError("EGRESS_AUDIT_INTENT_UNAVAILABLE", "not_started",
+                                              digest=before.digest) from exc
+            try:
+                write_bytes_atomic_beneath(home.root, path.relative_to(home.root).parts, encoded)
+            except OSError as exc:
+                observed = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root).digest
+                effect = ("committed" if observed == after.digest else
+                          "not_started" if observed == before.digest else "unknown")
+                # 即使 replace 后同步失败，意图仍可从同一摘要进行审计恢复。
+                raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_WRITE_UNCERTAIN", effect, digest=observed) from exc
+            _publish_network_intent(home.root, parts, intent, append_audit)
+            return after, True, False
+    except BlockingIOError as exc:
+        raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_BUSY", "not_started") from exc
 
 
 def cas_update_owner_policy_disabled_list(path, field, names, visible, *, expected_sha256, schema_version) -> bool:

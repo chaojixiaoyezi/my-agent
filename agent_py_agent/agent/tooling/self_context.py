@@ -6,7 +6,7 @@ from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..conversation.tool_discovery import thread_loaded_tools
 from ..settings.reasoning_effort import run_thread_id
 from ..user_space.approval_mode import read_permission_state
-from ..user_space.owner_policy import resolve_effective_owner_policy
+from ..user_space.owner_policy import owner_network_scope
 from .models import (
     TOOL_DISCOVERY_ENTRY_NAMES,
     ToolInvocationContext,
@@ -159,12 +159,15 @@ def permission_self_context(agent) -> dict[str, object]:
 def network_self_context(agent, boundary: dict[str, object]) -> dict[str, object]:
     home = getattr(agent, 'home_paths', None)
     try:
-        policy = resolve_effective_owner_policy(home)
+        if home is None:
+            raise AttributeError('owner home unbound')
+        owner_enabled, owner_egress = owner_network_scope(agent)
         permissions = boundary.get('effective_permissions') or {}
         child_enabled = boundary.get('network_enabled', permissions.get('network_enabled', True) if isinstance(permissions, dict) else True)
-        frozen_owner_enabled = bool(getattr(getattr(agent, 'owner_policy', None), 'network_enabled', True))
-        enabled = policy.network_enabled and frozen_owner_enabled and child_enabled and boundary.get('network_access_mode') != 'disabled'
+        enabled = bool(owner_enabled and child_enabled and boundary.get('network_access_mode') != 'disabled')
         egress = boundary.get('network_egress')
+        if egress is None and owner_egress is not None:
+            egress = owner_egress.to_record()
         egress_view = ({key: egress.get(key) for key in ('mode', 'allow', 'deny', 'denied_ports')}
                        if isinstance(egress, dict) else {'mode': 'open'})
         return {'enabled': enabled, 'source': 'owner_policy_and_run_boundary',

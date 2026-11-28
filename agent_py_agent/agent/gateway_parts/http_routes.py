@@ -39,6 +39,9 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/progress/*", "_handle_progress", "credential"),
         GatewayHTTPRoute("/sessions/*/channels", "_handle_session_channels", "admin"),
         GatewayHTTPRoute("/admin/summary", "_handle_admin_summary", "admin"),
+        GatewayHTTPRoute("/admin/network-policies", "handle_network_egress_list", "admin", ".network_egress_admin_http"),
+        GatewayHTTPRoute("/admin/network-policies/get", "handle_network_egress_get", "admin", ".network_egress_admin_http"),
+        GatewayHTTPRoute("/admin/network-policies/audit", "handle_network_egress_audit", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/metrics", "_handle_metrics", "public"),
     ),
     "HEAD": _BUSINESS_UI_ROUTES,
@@ -71,6 +74,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/client/agent-permission", "_handle_client_agent_permission", "credential"),
         GatewayHTTPRoute("/client/agent-stop", "_handle_client_agent_stop", "credential"),
         GatewayHTTPRoute("/client/turn-stop", "handle_client_turn_stop", "credential", ".http_handlers"),
+        GatewayHTTPRoute("/admin/network-policies/update", "handle_network_egress_update", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/stop", "_handle_stop", "admin"),
         GatewayHTTPRoute("/sessions/*/bind", "_handle_session_bind", "admin"),
     ),
@@ -88,6 +92,8 @@ def match_gateway_http_route(method: str, path: str) -> GatewayHTTPRoute | None:
         from urllib.parse import urlsplit
         path = urlsplit(path).path
     if method in {"GET", "HEAD"} and clean_path in {"/client/business/ui", "/client/business/ui/app.js"}:
+        path = clean_path
+    if method == "GET" and clean_path in {"/admin/network-policies", "/admin/network-policies/get", "/admin/network-policies/audit"}:
         path = clean_path
     return next((route for route in GATEWAY_HTTP_ROUTES.get(method, ()) if _route_matches(route.template, path)), None)
 
