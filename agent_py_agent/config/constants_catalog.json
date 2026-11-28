@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1944,
+  "count": 1945,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3548,6 +3548,22 @@
       "description": "同一来源运行最多保留条数。"
     },
     {
+      "name": "PROPOSAL_CHANGE_WINDOW",
+      "file": "agent_py_agent/agent/capability/skill_proposal_cache.py",
+      "value": 256,
+      "unit": "",
+      "category": "其它",
+      "description": "原提案扫描单片的正式默认上限，同时限制可丢弃提示的物理长度。"
+    },
+    {
+      "name": "_KEY_BYTES",
+      "file": "agent_py_agent/agent/capability/skill_proposal_cache.py",
+      "value": 12,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_DESCRIPTION_EXCERPT_CHARS",
       "file": "agent_py_agent/agent/capability/skill_proposals.py",
       "value": 160,
@@ -3562,14 +3578,6 @@
       "unit": "个",
       "category": "其它",
       "description": "单次自动裁剪 S1 失效待确认提案的默认最大条数。"
-    },
-    {
-      "name": "_S1_PRUNE_MAX_INSPECT_COUNT",
-      "file": "agent_py_agent/agent/capability/skill_proposals.py",
-      "value": 256,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "单次 S1 裁剪扫描在启用游标断点续扫前的最大检查文件数。"
     },
     {
       "name": "_SCENARIO_EXCERPT_CHARS",

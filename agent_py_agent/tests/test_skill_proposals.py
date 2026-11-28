@@ -686,7 +686,6 @@ def test_native_proposal_publication_advances_warm_index_across_scan_limit(tmp_p
 @pytest.mark.parametrize("changed_field", ("status", "created_at"))
 def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_position, changed_field):
     from agent_py_agent.agent.capability.skill_proposal_index import (
-        ProposalIndexUnavailable,
         directory_generation,
         index_for,
     )
@@ -697,7 +696,8 @@ def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_
         seed_proposals_from_candidates(service, _record_lesson(ctx, f"在提案修订前核验真实版本 {n}", f"run-{n}"))[0]
         for n in (2, 3)
     ]
-    rows, original = service.page(limit=3)
+    rows, _ = service.page(limit=3)
+    original = directory_generation(service.directory)
     assert len(rows) == 3
     projection = index_for(service.directory)
     limit = skill_proposals._S1_PRUNE_MAX_INSPECT_COUNT
@@ -707,7 +707,8 @@ def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_
         earlier = next_proposals[1]
         assert service.reject(earlier.proposal_id, earlier.revision).ok
 
-    # 原位改正文，不变更目录时间；分页须从现读正文发现状态与索引排序键不符。
+    # 外部原位改键不会刷新目录代次，首个校核片应将这个小目录的排序、筛选和游标一起更新。
+    _, old_cursor_generation = service.page(limit=3)
     stale_generation = directory_generation(service.directory)
     edit = {"status": skill_proposals.PROPOSAL_REJECTED} if changed_field == "status" else {
         "created_at": "2099-01-01T00:00:00+00:00",
@@ -715,9 +716,16 @@ def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_
     changed = replace(first, **edit, revision=first.revision + 1)
     _proposal_path(ctx).write_bytes(skill_proposals._encode_record(changed))
     assert directory_generation(service.directory) == stale_generation
-    with pytest.raises(ProposalIndexUnavailable) as observed:
-        service.page(limit=3)
-    assert observed.value.code == "SKILL_PROPOSAL_INDEX_CHANGED"
+    rows, new_cursor_generation = service.page(limit=3)
+    expected = sorted(
+        (service.show(item.proposal_id) for item in (first, *next_proposals)),
+        key=lambda item: (item.created_at, item.proposal_id), reverse=True,
+    )
+    assert rows == tuple(expected) and changed in rows
+    assert new_cursor_generation != old_cursor_generation
+    for status in (skill_proposals.PROPOSAL_PENDING, skill_proposals.PROPOSAL_REJECTED):
+        filtered, _ = service.page(status=status, limit=3)
+        assert filtered == tuple(item for item in expected if item.status == status)
 
     if invalid_position != "same":
         later = next_proposals[0]
@@ -747,7 +755,8 @@ def test_unmapped_invalidation_in_middle_of_native_chain_requires_full_recheck(t
     ctx = _proposal_ctx(tmp_path)
     service = ctx.service
     later, = seed_proposals_from_candidates(service, _record_lesson(ctx, "核对中间未知代次", "run-next"))
-    _, original = service.page(limit=2)
+    service.page(limit=2)
+    original = directory_generation(service.directory)
     projection = index_for(service.directory)
     with projection.lock:
         assert service.reject(ctx.proposal.proposal_id, ctx.proposal.revision).ok
@@ -935,3 +944,49 @@ def test_post_write_verification_keeps_committed_receipt_and_reports_corrupt_rec
     with pytest.raises(SkillProposalError) as refused:
         service.page(limit=2)
     assert refused.value.code == skill_proposals.CODE_CORRUPT
+
+
+@pytest.mark.parametrize("change_after", [12, None], ids=["handle-change", "unknown-change"])
+def test_leaf_change_witness_controls_filtered_projection(tmp_path, monkeypatch, change_after):
+    from agent_py_agent.agent.capability import skill_proposal_index
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+
+    ctx = _proposal_ctx(tmp_path)
+    path = _proposal_path(ctx)
+    first_stat, witness = path.lstat(), 11
+    reads = []
+    original_read = skill_proposals._read_proposal
+    original_identity = skill_proposal_index.file_identity_snapshot
+
+    def identity(leaf):
+        if leaf == path:
+            if isinstance(witness, NoFollowPathError):
+                raise witness
+            return first_stat, witness
+        return original_identity(leaf)
+
+    def read(leaf):
+        reads.append(leaf)
+        return original_read(leaf)
+
+    monkeypatch.setattr(skill_proposal_index, "file_identity_snapshot", identity)
+    monkeypatch.setattr(skill_proposals, "_read_proposal", read)
+    rejected = {"limit": 1, "status": skill_proposals.PROPOSAL_REJECTED}
+    assert ctx.service.page(**rejected)[0] == ()
+    reads.clear()
+    assert ctx.service.page(**rejected)[0] == () and not reads
+
+    # 模拟 Windows 路径 stat 不变。句柄能证实改变或缺乏可靠变更时，均须核对所选原件。
+    item = replace(ctx.proposal, revision=2, status=skill_proposals.PROPOSAL_REJECTED)
+    path.write_bytes(skill_proposals._encode_record(item))
+    witness = change_after
+    assert ctx.service.page(**rejected)[0] == (item,)
+    if witness is None:
+        path.write_bytes(skill_proposals._encode_record(ctx.proposal))
+        assert ctx.service.page(**rejected)[0] == ()
+
+    reads.clear()
+    witness = NoFollowPathError("managed snapshot source changed")
+    with pytest.raises(NoFollowPathError, match="managed snapshot source changed"):
+        ctx.service.page(**rejected)
+    assert not reads

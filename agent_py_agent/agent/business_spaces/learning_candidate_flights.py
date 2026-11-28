@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Event, Lock
 
@@ -18,6 +19,7 @@ from ..memory_store.candidate_page_index import (
 class _Flight:
     finished: Event = field(default_factory=Event)
     result: object = None
+    confirm: Callable[[], None] | None = None
     error_code: str | None = None
     reader_cancelled: bool = False
 
@@ -58,13 +60,20 @@ def page_failure_code(error):
 
 
 def read_candidate_cards(path, query, load, *, stamp_for=candidate_projection_stamp,
-                         changed_error=CandidateIndexUnavailableError.changed):
+                         changed_error=CandidateIndexUnavailableError.changed, capture_changes=False):
     """共享不可变卡片。每个调用独立核验来源和取消，失败不留回执或异常。"""
+    def verify(stamp, confirm):
+        # 未结清写可在目录指纹同一拍改变原件；每个读者均需重验当时发布的叶。
+        if stamp_for(path) != stamp or getattr(confirm, "pending", False) is True:
+            if confirm is None:
+                raise changed_error()
+            confirm()
+
     state = _flights
     while True:
         raise_if_cancelled()
         stamp = stamp_for(path)
-        key = (stamp_for, path, stamp, query)
+        key = (stamp_for, path, stamp, query, capture_changes)
         with state.lock:
             flight = state.active.get(key)
             leader = flight is None
@@ -74,10 +83,15 @@ def read_candidate_cards(path, query, load, *, stamp_for=candidate_projection_st
             result = None
             error_code = None
             reader_cancelled = False
+            confirm = None
+
+            def capture(proof):
+                nonlocal confirm
+                confirm = proof
+
             try:
-                loaded = load()
-                if stamp_for(path) != stamp:
-                    raise changed_error()
+                loaded = load(capture=capture) if capture_changes else load()
+                verify(stamp, confirm)
                 result = loaded
             except ToolCancelled:
                 reader_cancelled = True
@@ -89,6 +103,7 @@ def read_candidate_cards(path, query, load, *, stamp_for=candidate_projection_st
                 if flight is not None:
                     with state.lock:
                         flight.result = result
+                        flight.confirm = confirm if result is not None else None
                         flight.error_code = error_code
                         flight.reader_cancelled = reader_cancelled
                         del state.active[key]
@@ -99,8 +114,7 @@ def read_candidate_cards(path, query, load, *, stamp_for=candidate_projection_st
         while not flight.finished.wait(PARKED_SELECT_RETRY_SECONDS):
             raise_if_cancelled()
         raise_if_cancelled()
-        if stamp_for(path) != stamp:
-            raise changed_error()
+        verify(stamp, flight.confirm)
         raise_if_cancelled()
         if flight.result is not None:
             return flight.result

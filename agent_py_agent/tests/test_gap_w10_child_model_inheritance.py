@@ -297,21 +297,21 @@ def test_detached_scheduler_fixed_binding_keeps_frozen_profile(family, caplog):
     host._current_run_params = None
     config = selected_model_config(host, profile_id=later)
     snapshot = replace(model_selection_snapshot(host.conversation_store.threads.require(tid), config),
-                       selection_source="scheduler_fixed", scheduler_run_id="scheduled-run")
+                       profile_id=later, selection_source="scheduler_fixed", scheduler_run_id="scheduled-run")
     dependencies = replace(prepare_model_dependencies(host, config, inherited=True), selection=snapshot)
     with caplog.at_level(logging.WARNING), model_dependencies_scope(host, dependencies):
         attrs = create_task_attributes({}, host)
         task, thread = child(host, attrs, "scheduler-child")
-    assert attrs["host_model_profile.v1"] == {"profile_id": later}
+    assert attrs["host_model_profile.v1"] == {"profile_id": later, "scheduler_fixed_profile_id": later}
     assert thread.model_profile_id == later
     assert inherited_model_config(host, task).model_name == "later"
     assert not [record for record in caplog.records if "MODEL_INHERITANCE_LABEL_MISMATCH" in record.getMessage()]
 
 
 @pytest.mark.parametrize("mode", ["isolated", "followup"])
-@pytest.mark.parametrize("policy", ["fixed", "inherit"])
+@pytest.mark.parametrize(("policy", "has_candidates"), [("fixed", False), ("fixed", True), ("inherit", True)])
 def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_thread(
-    family, tmp_path, scheduler_fd_balance, mode, policy,
+    family, tmp_path, scheduler_fd_balance, mode, policy, has_candidates,
 ):
     from agent_py_agent.agent.conversation.runtime import _run_params, _run_request
     from agent_py_agent.agent.conversation.store import ConversationStore
@@ -325,7 +325,9 @@ def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_
     from agent_py_agent.tests.test_decision_settings import patch
 
     host, origin_id, origin_profile, owner_default, fixed_profile = family
-    patch(host, {"points.subagent_model.candidate_profile_ids": [owner_default]})
+    candidate_field = "points.subagent_model.candidate_profile_ids"
+    if has_candidates:
+        patch(host, {candidate_field: [owner_default]})
     store = host.conversation_store
     repository = SchedulerRepository(tmp_path / "scheduler", owner_provider="local", owner_kind="user", owner_id="alice")
     host.scheduler_repository = repository
@@ -362,13 +364,26 @@ def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_
                 host._current_run_params = _run_params(signal.thread_id, request, host, thread=execution_thread)
                 assert host._current_run_params.task_attributes["conversation_thread_id"] == signal.thread_id
                 assert host._current_run_params.task_id == run["run_id"]
-                attrs = create_task_attributes({}, host)
+                if policy == "fixed":
+                    with pytest.raises(ModelProfileError) as denied:
+                        create_task_attributes({"model": origin_profile}, host)
+                    assert denied.value.reason == "child_model_scope_denied"
+                fixed_ref = {"scheduler_fixed_profile_id": expected} if policy == "fixed" else {}
+                attrs = create_task_attributes({"attributes": {
+                    "host_model_profile.v1": {"scheduler_fixed_profile_id": origin_profile},
+                }}, host)
+                attrs["conversation_thread_id"] = execution_thread.thread_id
                 task, thread = child(host, attrs, "scheduled-child")
-                assert attrs["host_model_profile.v1"] == {"profile_id": expected}
+                assert attrs["host_model_profile.v1"] == {"profile_id": expected, **fixed_ref}
                 assert thread.model_profile_id == expected
                 assert inherited_model_config(host, task).model_name == ("later" if policy == "fixed" else "parent")
-                explicit_attrs = create_task_attributes({"model": "default"}, host)
-                assert explicit_attrs["host_model_profile.v1"] == {"profile_id": owner_default}
+                if has_candidates:
+                    explicit_attrs = create_task_attributes({"model": owner_default}, host)
+                    assert explicit_attrs["host_model_profile.v1"] == {"profile_id": owner_default, **fixed_ref}
+                else:
+                    with pytest.raises(ModelProfileError) as denied:
+                        create_task_attributes({"model": owner_default}, host)
+                    assert denied.value.reason == "child_model_scope_denied"
                 persisted = ConversationStore(store.storage.root)
                 assert persisted.threads.require(thread.thread_id).model_profile_id == expected
                 persisted_execution = persisted.threads.require(execution_thread.thread_id)
@@ -380,6 +395,38 @@ def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_
             assert service.release(claim, now=1001)
         assert host.config is outer_config and current_model_selection(host) is outer_selection
     assert current_model_selection(host) is None
+
+    if policy == "fixed":
+        host.conversation_store = persisted
+        host.subagents.conversation_store = persisted
+        host._current_subagent_run_id = task.id
+        host._current_run_params = None
+        with pytest.raises(ModelProfileError) as denied:
+            create_task_attributes({"model": origin_profile}, host)
+        assert denied.value.reason == "child_model_scope_denied"
+        assert create_task_attributes({}, host)["host_model_profile.v1"] == {"profile_id": expected, **fixed_ref}
+        if has_candidates:
+            attrs = create_task_attributes({"model": owner_default}, host)
+            attrs["conversation_thread_id"] = thread.thread_id
+            descendant, _ = child(host, attrs, "scheduled-grandchild")
+            assert descendant.attributes["host_model_profile.v1"] == {"profile_id": owner_default, **fixed_ref}
+            host._current_subagent_run_id = descendant.id
+            assert create_task_attributes({}, host)["host_model_profile.v1"] == {"profile_id": owner_default, **fixed_ref}
+            patch(host, {candidate_field: [origin_profile]}, scope="thread", thread_id=thread.thread_id)
+            attrs = create_task_attributes({}, host)
+            assert attrs["host_model_profile.v1"] == {"profile_id": expected, **fixed_ref}
+            assert persisted.threads.require(descendant.agent_thread_id).model_profile_id == owner_default
+            with pytest.raises(ModelProfileError) as denied:
+                create_task_attributes({"model": owner_default}, host)
+            assert denied.value.reason == "child_model_scope_denied"
+            with pytest.raises(ModelProfileError) as denied:
+                create_task_attributes({"model": origin_profile}, host)
+            assert denied.value.reason == "child_model_scope_denied"
+            assert create_task_attributes({"model": expected}, host)["host_model_profile.v1"] == {"profile_id": expected, **fixed_ref}
+            attrs["conversation_thread_id"] = descendant.agent_thread_id
+            grandchild, grandchild_thread = child(host, attrs, "scheduled-great-grandchild")
+            assert grandchild_thread.model_profile_id == expected
+            assert inherited_model_config(host, grandchild).model_name == "later"
 
 
 def test_grandchild_cannot_expand_root_or_owner_model_scope(family):

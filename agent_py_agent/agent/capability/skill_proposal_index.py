@@ -1,6 +1,8 @@
 """S1 遗留提案的可丢弃排序投影。原生 JSON 仍是详情、状态及确认的唯一权威。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -9,11 +11,13 @@ import time
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from threading import Lock
 from weakref import WeakValueDictionary, ref
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.nofollow_fs import file_identity_snapshot
 from ..concurrency.retry import retry_remaining_seconds
 from ..conversation.input_resource_retry import (
     INPUT_RESOURCE_RETRY_INTERVAL_SECONDS,
@@ -23,7 +27,12 @@ from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import sqlite_capacity_limits
 from ..settings.defaults import resident_owner_capacity
 from ..user_space.directory_paging import directory_page
-from .skill_proposal_cache import proposal_projection_pool
+from .skill_proposal_cache import (
+    proposal_changes_stamp,
+    proposal_projection_pool,
+    proposal_writer_active,
+    read_proposal_publication,
+)
 
 _INDEXES: OrderedDict[Path, ProposalIndex] = OrderedDict()
 _ACTIVE: WeakValueDictionary[Path, ProposalIndex] = WeakValueDictionary()
@@ -55,11 +64,125 @@ def directory_generation(directory: Path) -> tuple[int, int, int, int] | None:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+@dataclass(frozen=True, slots=True)
+class _PageWitness:
+    source: tuple
+    journal_position: tuple | None
+    pending_name: str | None
+    version: tuple
+    keys: tuple
+    status: str | None
+    before: tuple | None
+    inclusive: bool
+    limit: int
+    scan_limit: int
+
+    def verify(self, directory, read, records=()):
+        previous, position = self.source, self.journal_position
+        remaining = self.scan_limit
+        pending_name = self.pending_name
+        while True:
+            if proposal_source_stamp(directory) == previous:
+                if not pending_name:
+                    return previous, None
+                if remaining <= 0:
+                    raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+                # 在同一文件系统时间刻度内，未结清的原件仍可实际改变；不以写者存活作为读证据。
+                self._verify_names(directory, read, records, (pending_name,))
+                remaining -= 1
+                if proposal_source_stamp(directory) == previous:
+                    return previous, pending_name
+            if remaining <= 0:
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            current, journal, writing = _publication_at(directory, self.scan_limit)
+            if (current[0] is None or current[0][:2] != self.source[0][:2] or journal is None):
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            lineage, end, names, pending = journal
+            first = end - len(names)
+            if position is None:
+                if previous[1] is not None or first:
+                    raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+                after = 0
+            else:
+                origin, after = position
+                if origin != lineage or not first <= after <= end:
+                    raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            delta = dict.fromkeys(names[after-first:])
+            if pending and writing:
+                delta[names[-1]] = None
+            if not delta and previous[:2] == current[:2] and previous[2] != current[2]:
+                # 同进程正式写可在侧车结清后才通知本地读者；只认两次采样间完整保留的实名变动。
+                with _INDEX_LOCK:
+                    active = _ACTIVE.get(directory)
+                if active is not None:
+                    with active.hint_lock:
+                        last = active.write_serial
+                        count = current[2] - previous[2]
+                        if last == current[2] and 0 < count <= len(active.changes):
+                            delta = dict.fromkeys(item[2] for item in islice(active.changes, len(active.changes) - count, None))
+            if not delta:
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            if pending:
+                delta[names[-1]] = None
+            if len(delta) > remaining:
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            self._verify_names(directory, read, records, delta)
+            remaining -= len(delta)
+            previous, position = current, (lineage, end)
+            pending_name = names[-1] if pending else None
+            if proposal_source_stamp(directory) == current:
+                return current, pending_name
+
+    def _verify_names(self, directory, read, records, names):
+        changed = ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+        visible = {key[0]: key for key in self.keys}
+        bodies = {row.proposal_id: row for row in records}
+        floor = (self.keys[-1][2], self.keys[-1][0]) if self.keys and len(self.keys) == self.limit else None
+        for name in names:
+            raise_if_cancelled()
+            path = directory / name
+            try:
+                leaf = path.lstat()
+            except FileNotFoundError:
+                if path.stem in visible:
+                    raise changed from None
+                continue
+            if not stat.S_ISREG(leaf.st_mode):
+                raise changed
+            row = read(path)
+            key = (row.created_at, row.proposal_id)
+            if row.proposal_id in visible:
+                if (visible[row.proposal_id] != (row.proposal_id, row.status, row.created_at)
+                        or row.proposal_id in bodies and row != bodies[row.proposal_id]):
+                    raise changed
+                continue
+            if self.status is not None and row.status != self.status:
+                continue
+            if self.before is not None and (key > self.before or key == self.before and not self.inclusive):
+                continue
+            if floor is None or key >= floor:
+                raise changed
+
+
+def _publication_at(directory, limit, cached=None):
+    # 跨进程快照只采信与提示文件身份对齐的序列。正在归还的写门只对其点名的叶提供证据。
+    for _ in range(limit):
+        raise_if_cancelled()
+        source = proposal_source_stamp(directory)
+        if source[0] is None or source[1] is None:
+            return source, None, False
+        journal = cached[1] if cached is not None and cached[0] == source[1] else read_proposal_publication(directory, limit)
+        writing = bool(journal and journal[3] and proposal_writer_active(directory))
+        after = proposal_source_stamp(directory)
+        if source[1] == after[1] and source[0] is not None and after[0] is not None and source[0][:2] == after[0][:2]:
+            return after, journal, writing
+    raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+
+
 @dataclass
 class _Sweep:
     cursor: dict = field(default_factory=dict)
     enumerated: bool = False
-    write_serial: int = 0
 
 
 @dataclass
@@ -68,7 +191,15 @@ class _Progress:
     epoch: int = 0
     build: _Sweep = field(default_factory=_Sweep)
     complete: bool = False
-    verified_serial: int = 0
+    key_digest: int = 0
+    status_digests: dict = field(default_factory=dict)
+    snapshot: tuple | None = None
+    publication_cache: tuple | None = None
+    journal_stamp: tuple | None = None
+    journal_position: tuple | None = None
+    verify_through: int = 0
+    local_overflow: int = 0
+    verification_due: bool = False
     verification: _Sweep | None = None
 
 
@@ -86,22 +217,42 @@ def _initialize(db):
     db.proposal_progress = _Progress()
 
 
+def _toggle_key(progress, name, keys):
+    # 只对筛选、排序和成员身份作摘要。同一组原档在物理缓存退役、重建后仍生成相同游标。
+    data = json.dumps((name, *keys), ensure_ascii=True, separators=(",", ":")).encode()
+    value = int.from_bytes(hashlib.sha256(data).digest(), "big")
+    progress.key_digest ^= value
+    status = keys[1]
+    same_status = progress.status_digests.get(status, 0) ^ value
+    if same_status:
+        progress.status_digests[status] = same_status
+    else:
+        progress.status_digests.pop(status, None)
+
+
 def _refresh(db, path, read, epoch):
+    cached = db.execute("SELECT signature,id,status,stamp FROM proposals WHERE name=?", (path.name,)).fetchone()
     try:
-        info = path.lstat()
+        info, changed = file_identity_snapshot(path)
     except FileNotFoundError:
-        db.execute("DELETE FROM proposals WHERE name=?", (path.name,))
+        if cached:
+            db.execute("DELETE FROM proposals WHERE name=?", (path.name,))
+            _toggle_key(db.proposal_progress, path.name, cached[1:])
         return
     if not stat.S_ISREG(info.st_mode):
         raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_SCAN_FAILED")
-    signature = str((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    cached = db.execute("SELECT signature FROM proposals WHERE name=?", (path.name,)).fetchone()
-    if cached and cached[0] == signature:
+    signature = str((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed))
+    if cached and changed is not None and cached[0] == signature:
         db.execute("UPDATE proposals SET seen=? WHERE name=? AND seen!=?", (epoch, path.name, epoch))
         return
     proposal = read(path)
+    keys = (proposal.proposal_id, proposal.status, proposal.created_at)
     db.execute("INSERT OR REPLACE INTO proposals VALUES (?, ?, ?, ?, ?, ?)",
-               (path.name, proposal.proposal_id, proposal.status, proposal.created_at, signature, epoch))
+               (path.name, *keys, signature, epoch))
+    if cached is None or cached[1:] != keys:
+        if cached:
+            _toggle_key(db.proposal_progress, path.name, cached[1:])
+        _toggle_key(db.proposal_progress, path.name, keys)
 
 
 @contextmanager
@@ -110,26 +261,28 @@ def proposal_change(path: Path):
     directory = path.parent
     with _INDEX_LOCK:
         index = _ACTIVE.get(directory)
-    limit = 0 if index is None else index.tracked_limit()
-    if not limit:
-        yield lambda _proposal: None
-        return
     try:
-        before = directory_generation(directory)
+        before = directory_generation(directory) if index is not None else None
     except (OSError, ProposalIndexUnavailable):
         before = None
 
     def publish(_proposal):
+        # 写者进入时可能还没有读者；只有规范发布后存在的投影需要收到该叶。
+        with _INDEX_LOCK:
+            active = _ACTIVE.get(directory)
+        if active is None:
+            return
         try:
             after = directory_generation(directory)
         except (OSError, ProposalIndexUnavailable):
-            return
-        if before is not None and after is not None and before[:2] == after[:2] and before != after:
-            # 只采信同一 owner 文件锁内被写者提交的单叶；断代交由目录切片重验。
-            with index.hint_lock:
-                index.changes.append((before, after, path.name))
-                index.write_serial += 1
-                index.unverified_write = True
+            after = None
+        with active.hint_lock:
+            if not active.changes.maxlen:
+                return
+            active.write_serial += 1
+            active.changes.append((before, after, path.name))
+            active._mark_stale_locked(path.name, after)
+            active.unverified_write = True
 
     yield publish
 
@@ -169,6 +322,7 @@ class ProposalIndex:
         self.warm_progress = None
         self.unverified_write = False
         self.write_serial = 0
+        self.local_overflow = 0
 
     def tracked_limit(self):
         with self.hint_lock:
@@ -179,8 +333,8 @@ class ProposalIndex:
     def warm(self, generation):
         with self.hint_lock:
             progress = self.warm_progress() if self.warm_progress is not None else None
-            return (progress is not None and progress.complete and progress.generation == generation
-                    and self.invalid_generation != generation)
+            return (progress is not None and progress.complete and generation is not None
+                    and progress.generation[:2] == generation[:2] and not progress.verify_through)
 
     def _changes(self, version, start, limit):
         with self.hint_lock:
@@ -227,37 +381,86 @@ class ProposalIndex:
         progress = db.proposal_progress
         with self.hint_lock:
             self.warm_progress = ref(progress)
-            serial = self.write_serial
-            stale, self.stale_names = self.stale_names, {}
-        # 正文已证实排序键失效；即使文件系统时间戳未变，该叶也必须重新解码。
-        if stale:
-            db.executemany("UPDATE proposals SET signature=NULL WHERE name=?", ((name,) for name in stale))
-        changes = self._changes(progress.generation, start, scan_limit)
-        if changes is None:
-            # 目录身份、未通知的代次或已失效行发生变化，按原合同重新有界建表。
-            progress.build, progress.complete, progress.verification = _Sweep(write_serial=serial), False, None
-            progress.epoch += 1
+        source, journal, writing = _publication_at(directory, scan_limit, progress.publication_cache)
+        if source[0] is None or source[0][:2] != start[:2]:
+            raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+        start, stamp = source[:2]
+        progress.snapshot, progress.publication_cache = source, (stamp, journal)
+        local = self._changes(progress.generation, start, scan_limit)
+        position, replay, gap = progress.journal_position, (), False
+        pending_name = journal[2][-1] if journal and journal[3] else None
+        if stamp != progress.journal_stamp:
+            if journal is None:
+                position, gap = None, True
+            else:
+                lineage, end, names, _ = journal
+                first = end - len(names)
+                if progress.generation is None:
+                    position = (lineage, end)
+                elif position is not None and position[0] == lineage and first <= position[1] <= end:
+                    replay = names[position[1] - first:]
+                else:
+                    gap = first != 0 or position is not None
+                    position, replay = (lineage, first), names
+        # 一拍的实名叶和扫目录共用预算。预算为一时交替推进，读者不会因连续写入饿死。
+        direct_limit = max(1, scan_limit - 1)
+        if scan_limit == 1 and progress.verification_due:
+            direct_limit = 0
+        requested = dict.fromkeys(replay[:direct_limit])
+        if pending_name and len(requested) < direct_limit:
+            requested[pending_name] = None
+        with self.hint_lock:
+            stale = dict(islice(self.stale_names.items(), direct_limit))
+        for name in stale:
+            if len(requested) < direct_limit:
+                requested[name] = None
+
+        for name in requested:
+            raise_if_cancelled()
+            db.execute("UPDATE proposals SET signature=NULL WHERE name=?", (name,))
+            _refresh(db, directory / name, read, progress.epoch)
+        # 失效通知只在成功读取规范叶后消费；异常让连接池丢弃整个匿名投影，下一拍从规范源重建。
+        with self.hint_lock:
+            for name, token in stale.items():
+                if name in requested and self.stale_names.get(name) is token:
+                    del self.stale_names[name]
+            pending_local = bool(self.stale_names)
+            overflow = self.local_overflow
+        if replay:
+            processed = 0
+            for name in replay:
+                if name not in requested:
+                    break
+                processed += 1
+            position = (position[0], position[1] + processed)
         else:
-            changes.update(stale)
-            for name in changes:
-                raise_if_cancelled()
-                if not name.startswith(".") and name.endswith(".json"):
-                    _refresh(db, directory / name, read, progress.epoch)
+            processed = 0
+        pending_journal = processed < len(replay)
+        if progress.generation is not None and (
+            gap or overflow != progress.local_overflow or local is None and not (replay or writing)
+        ):
+            # 完成一轮在缺口之后才启动的核验。已有续点照常走到底，后来的写也不把它拨回开头。
+            progress.verify_through = progress.epoch + 1
+        progress.local_overflow = overflow
+        if not pending_journal:
+            progress.journal_stamp = stamp
+        progress.journal_position = position
         progress.generation = start
-        if not progress.complete:
-            progress.complete = self._sweep_slice(db, directory, read, scan_limit, progress.epoch, progress.build)
-            if progress.complete:
-                progress.verified_serial = progress.build.write_serial
-        elif progress.verified_serial != serial:
-            # 写者只证明该叶已提交。同一窗口的旁路写由独立续点校核；后来的写不倒退续点。
-            if progress.verification is None:
-                progress.epoch += 1
-                progress.verification = _Sweep(write_serial=serial)
-            sweep = progress.verification
-            if self._sweep_slice(db, directory, read, scan_limit, progress.epoch, sweep):
-                progress.verified_serial = sweep.write_serial
-                progress.verification = None
-        return progress.complete
+        budget = scan_limit - len(requested)
+        progress.verification_due = bool(requested) and not budget
+        if budget:
+            if not progress.complete:
+                progress.complete = self._sweep_slice(db, directory, read, budget, progress.epoch, progress.build)
+            else:
+                if progress.verification is None:
+                    progress.epoch += 1
+                    progress.verification = _Sweep()
+                if self._sweep_slice(db, directory, read, budget, progress.epoch, progress.verification):
+                    progress.verification = None
+                    if progress.epoch >= progress.verify_through:
+                        progress.verify_through = 0
+        return progress.complete and not (progress.verify_through or pending_journal or pending_local
+                                          or pending_name and pending_name not in requested)
 
     def page(self, directory, *, read, scan_limit, status, before, inclusive, limit):
         if self.pid != os.getpid():
@@ -283,8 +486,8 @@ class ProposalIndex:
                 return (), None
             with self.pool.checkout() as db:
                 complete = self._scan(db, directory, read, scan_limit, start)
-                changed = directory_generation(directory) != start
-                if complete and not changed:
+                if complete:
+                    progress = db.proposal_progress
                     clauses, params = [], []
                     if status is not None:
                         clauses.append("status = ?")
@@ -298,28 +501,46 @@ class ProposalIndex:
                         "SELECT id, status, stamp FROM proposals" + where + " ORDER BY stamp DESC, id DESC LIMIT ?",
                         (*params, limit),
                     ))
+                    digest = progress.key_digest if status is None else progress.status_digests.get(status, 0)
+                    version = (*start[:2], format(digest, "064x"))
+                    journal = progress.publication_cache[1]
+                    pending_name = journal[2][-1] if journal and journal[3] else None
+                    witness = _PageWitness(progress.snapshot, progress.journal_position, pending_name,
+                                           version, rows, status, before, inclusive, limit, scan_limit)
         finally:
             self.lock.release()
-        if changed or directory_generation(directory) != start:
-            raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
         if not complete:
             raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_WARMING")
-        return rows, start
+        witness.verify(directory, read)
+        return rows, witness
+
+    def _mark_stale_locked(self, name, generation):
+        if name not in self.stale_names and len(self.stale_names) >= self.changes.maxlen:
+            self.invalid_generation = generation
+            self.local_overflow += 1
+            self.stale_names.clear()
+        self.stale_names[name] = object()
 
     def stale(self, name, generation):
-        # show 定位的单叶下次重查。若异常叶超过有界保留量，保留整代失效证据。
         with self.hint_lock:
-            if name in self.stale_names or not self.changes.maxlen:
-                return
-            if len(self.stale_names) >= self.changes.maxlen:
-                self.invalid_generation = generation
-                self.stale_names.clear()
-            self.stale_names[name] = None
-            self.write_serial += 1
+            if self.changes.maxlen:
+                self._mark_stale_locked(name, generation)
 
     def invalidate(self, generation):
         with self.hint_lock:
             self.invalid_generation = generation
+
+
+def proposal_source_stamp(directory):
+    # singleflight 的跟随者也须在返回前核对已完成的写，包括目录时间未变、本机提示未落盘的情形。
+    with _INDEX_LOCK:
+        active = _ACTIVE.get(directory)
+    if active is None:
+        serial = 0
+    else:
+        with active.hint_lock:
+            serial = active.write_serial
+    return directory_generation(directory), proposal_changes_stamp(directory), serial
 
 
 def has_warm_projection(directory: Path) -> bool:

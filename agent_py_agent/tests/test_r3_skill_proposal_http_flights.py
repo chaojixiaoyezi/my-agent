@@ -1,14 +1,23 @@
 """验证并发 HTTP 查询只投影一次完整提案卡片，下一请求重新读取权威文件。"""
+import errno
 import json
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 
+import pytest
+
 from agent_py_agent.agent.business_spaces import v13_w11_skills_learning as web
+from agent_py_agent.agent.capability import skill_proposal_cache
 from agent_py_agent.agent.capability import skill_proposals as skills
 from agent_py_agent.agent.capability.skill_snapshot import skill_content_sha256
 from agent_py_agent.tests import test_consolidated_c9_g1 as c9
 from agent_py_agent.tests.test_r2_page_learning_candidates import _observe_follower_wait, _page
+from agent_py_agent.tests.test_r4_skill_proposal_index import (
+    _freeze_directory_tick,
+    _write_in_independent_process,
+)
 
 v13_native = c9.v13_native
 
@@ -114,16 +123,16 @@ def test_warm_readers_receive_same_corrupt_leaf_reason_and_reread_after_repair(v
     path.write_bytes(b"{")
     started, resume = Event(), Event()
     waiting = _observe_follower_wait(monkeypatch)
-    show = skills.SkillProposalService.show
+    read = skills._read_proposal
     reads = []
 
-    def hold(service, proposal_id):
-        reads.append(proposal_id)
+    def hold(leaf):
+        reads.append(leaf)
         started.set()
         assert resume.wait(20)
-        return show(service, proposal_id)
+        return read(leaf)
 
-    monkeypatch.setattr(skills.SkillProposalService, "show", hold)
+    monkeypatch.setattr(skills, "_read_proposal", hold)
     with ThreadPoolExecutor(max_workers=2) as clients:
         first = clients.submit(_page, server, **query)
         try:
@@ -136,6 +145,114 @@ def test_warm_readers_receive_same_corrupt_leaf_reason_and_reread_after_repair(v
             status, response = call.result(timeout=10)
             assert status == 503 and response["error"]["code"] == "HOST_NOT_READY"
             assert {"key": "reason", "value": skills.CODE_CORRUPT} in response["error"]["details"]
-    assert reads == [proposal.proposal_id]
+    assert reads == [path]
     path.write_bytes(original)
     assert _page(server, **query)[0] == 200
+
+
+def test_key_changed_after_selection_returns_precise_http_retry(v13_native, monkeypatch):
+    server, agent = v13_native
+    _, proposal = c9._seed_lesson(agent)
+    service = skills.SkillProposalService(c9._user_paths(agent))
+    path = service.directory / (proposal.proposal_id + ".json")
+    query = {"kind": "skill", "status": "pending", "limit": 1}
+    assert _page(server, **query)[0] == 200
+    show = skills.SkillProposalService.show
+    changed = replace(proposal, revision=proposal.revision + 1, status=skills.PROPOSAL_REJECTED)
+
+    def edit_before_body(current_service, proposal_id):
+        assert proposal_id == proposal.proposal_id
+        path.write_bytes(skills._encode_record(changed))
+        return show(current_service, proposal_id)
+
+    with monkeypatch.context() as edit:
+        edit.setattr(skills.SkillProposalService, "show", edit_before_body)
+        status, response = _page(server, **query)
+    assert status == 503 and response["error"]["code"] == "HOST_NOT_READY"
+    assert {"key": "reason", "value": "SKILL_PROPOSAL_INDEX_CHANGED"} in response["error"]["details"]
+    status, response = _page(server, **query)
+    assert status == 200 and response["data"]["items"] == []
+
+
+@pytest.mark.parametrize("writer", ["other_process", "local_failed_hint"])
+def test_new_http_reader_on_same_directory_tick_sees_committed_reject(v13_native, monkeypatch, writer):
+    server, agent = v13_native
+    _, proposal = c9._seed_lesson(agent)
+    home = c9._user_paths(agent)
+    service = skills.SkillProposalService(home)
+    _freeze_directory_tick(monkeypatch, service.directory)
+    query = {"kind": "skill", "status": "pending", "limit": 1}
+    code, body = _page(server, **query)
+    assert code == 200 and [item["candidate_id"] for item in body["data"]["items"]] == [proposal.proposal_id]
+    selected, release = Event(), Event()
+    project = web._proposal_row
+
+    def hold_old_card(item):
+        card = project(item)
+        assert item == proposal
+        selected.set()
+        assert release.wait(20)
+        return card
+
+    failed_publications = []
+
+    def full_disk(root, parts, data, **kwargs):
+        failed_publications.append((root.joinpath(*parts), service.show(proposal.proposal_id).status))
+        raise OSError(errno.ENOSPC, "advisory write")
+
+    with ThreadPoolExecutor(1) as client:
+        monkeypatch.setattr(web, "_proposal_row", hold_old_card)
+        first = client.submit(_page, server, **query)
+        try:
+            assert selected.wait(10)
+            if writer == "other_process":
+                with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as external:
+                    _, rejected = external.submit(_write_in_independent_process, home, proposal, True).result(15)
+            else:
+                with monkeypatch.context() as failure:
+                    failure.setattr(skill_proposal_cache, "write_bytes_atomic_beneath", full_disk)
+                    rejected = service.reject(proposal.proposal_id, proposal.revision).proposal
+                assert [phase for _, phase in failed_publications] == [skills.PROPOSAL_PENDING, skills.PROPOSAL_REJECTED]
+                hint, = {path for path, _ in failed_publications}
+                assert hint.parent == service.directory.parent
+            assert rejected.status == skills.PROPOSAL_REJECTED
+            status, current = _page(server, **query)
+            assert status == 200 and current["data"]["items"] == []
+        finally:
+            release.set()
+        status, old = first.result(10)
+        assert status == 503 and old["error"]["code"] == "HOST_NOT_READY"
+        assert {"key": "reason", "value": "SKILL_PROPOSAL_INDEX_CHANGED"} in old["error"]["details"]
+
+
+def test_rejected_http_cursor_survives_pending_creation_and_expires_on_matching_insert(v13_native):
+    from agent_py_agent.tests.test_skill_proposals import _numbered_proposal
+
+    server, agent = v13_native
+    _, source = c9._seed_lesson(agent)
+    service = skills.SkillProposalService(c9._user_paths(agent))
+    low, middle, high = (_numbered_proposal(source, n) for n in (1, 2, 3))
+    for row in (low, high):
+        assert service._create_if_absent(row) == row
+        assert service.reject(row.proposal_id, row.revision).ok
+
+    query = {"kind": "skill", "status": "rejected", "limit": 1}
+    code, first = _page(server, **query)
+    assert code == 200 and [row["candidate_id"] for row in first["data"]["items"]] == [high.proposal_id]
+    cursor = first["data"]["next_cursor"]
+    assert cursor
+
+    assert service._create_if_absent(middle) == middle
+    code, second = _page(server, cursor=cursor, **query)
+    assert code == 200, second
+    assert [row["candidate_id"] for row in second["data"]["items"]] == [low.proposal_id]
+    assert second["data"]["next_cursor"] is None
+
+    # 同一条提案进入 rejected 后恰好插入第二页，原游标必须拒绝继续。
+    assert service.reject(middle.proposal_id, middle.revision).ok
+    code, expired = _page(server, cursor=cursor, **query)
+    assert code == 410 and expired["error"]["code"] == "CURSOR_EXPIRED", expired
+    code, first = _page(server, **query)
+    assert code == 200 and first["data"]["next_cursor"] != cursor
+    code, second = _page(server, cursor=first["data"]["next_cursor"], **query)
+    assert code == 200 and [row["candidate_id"] for row in second["data"]["items"]] == [middle.proposal_id]

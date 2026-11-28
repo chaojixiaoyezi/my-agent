@@ -8,6 +8,8 @@
 
 受托请求可以查看权限、记忆、模型和插件。对同一接口的写操作，Gateway 在处理前核验委托范围。工具直接调用或嵌套调用 `restart_gateway` 都需要宿主生命周期权限；只读状态查询可使用 `gateway_status`。已安装插件的工具执行沿用宿主的 `dangerous` 分类；查看插件目录、状态和帮助属于不同的只读动作。
 
+受托调用 `POST /client/models` 可以读取 `list`、`auxiliary_list`、`embedding_list`、`decision_read`、`decision_models`、`auth_status` 与 `auth_parameters`。会话已有绑定时读取本人当前设置，首次查看沿用本人的默认值。受托的 `/model`、`/effort`、`/help` 直接返回文字，已有探测通知保留给本人确认。受管本地账号发起对话仍须使用下述业务入口。
+
 ## 受管本地账号提交工作区会话
 
 对已启用的 `local/<uid>`，门户携带受信任 Gateway 客户端凭据以及本人通道/身份，经 `POST /client/business` 提交 `sessions.submit`。使用原凭据头 `X-Gateway-Token`、本人 `X-User-Id`、`X-Channel: local` 和当前门户会话的 `X-Conversation-Id`。受限账号沿本人的执行工厂使用其原有权限。下面的目录是接口示例，部署者应使用该账号已有个人工作区里的绝对目录。

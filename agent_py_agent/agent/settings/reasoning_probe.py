@@ -31,7 +31,7 @@ from ..backends.reasoning_control import (
 from ..common.json_io import locked_json_path, read_json_object, write_json_file_atomic_unlocked
 from ..conversation.host_notices import clear_host_notices, host_notice, queue_host_notice
 from .defaults import effective_max_output_tokens
-from .model_profiles import model_profiles_path, selected_model_config
+from .model_profiles import ModelProfileError, model_profiles_path, selected_model_config
 from .parameter_changes import (
     ChangeOrigin,
     ProfileFieldChange,
@@ -184,6 +184,19 @@ def current_record(agent: object, target: ProbeTarget) -> dict | None:
         return None
     stale = record.get("status") == "running" and time.time() - float(record.get("started_at") or 0) > _STALE_RUNNING_SECONDS
     return None if stale else record
+
+
+def read_effort_probe_view(agent: object, thread: object | None) -> tuple[object | None, list[str]]:
+    """受托查询只展示所选档案的检测结果，不确认原会话的宿主通知。"""
+    from .thread_model_selection import read_thread_model_profile_id
+
+    profile_id = read_thread_model_profile_id(agent, thread)
+    try:
+        config = selected_model_config(agent, profile_id=profile_id)
+    except ModelProfileError:
+        return None, []
+    target = ProbeTarget(profile_id, config, getattr(thread, "thread_id", ""))
+    return config, _record_lines(agent, target, acknowledge=False)
 
 
 # LLM: /effort 的唯一挂点：set 可能触发自动检测；probe 手动检测；revert 撤销检测写入的档案修改；其余只展示已有记录。
@@ -389,13 +402,14 @@ def _applied_summary(report: dict, kind: str) -> dict:
 
 # LLM: 查看结论时清掉本会话同来源提示；旧 unsupported 不覆盖当前生效的 effort/budget，进行中只显示进度。副作用：改写会话线程记录。
 # 函数用途: 按记录生成 /effort 里展示的检测结果行；没有记录时不显示。
-def _record_lines(agent: object, target: ProbeTarget) -> list[str]:
+def _record_lines(agent: object, target: ProbeTarget, *, acknowledge: bool = True) -> list[str]:
     record = current_record(agent, target)
     if record is None:
         return []
     if record.get("status") == "running":
         return [f"智能程度检测进行中：已完成 {record.get('completed_requests', 0)}/{_TOTAL_REQUESTS} 次请求，完成后再发 /effort 查看。"]
-    clear_host_notices(getattr(agent, "conversation_store", None), target.thread_id, _NOTICE_SOURCE)  # 结论已查看或不再适用
+    if acknowledge:
+        clear_host_notices(getattr(agent, "conversation_store", None), target.thread_id, _NOTICE_SOURCE)  # 结论已查看或不再适用
     if (record.get("verdict") == "unsupported"
             and _resolved(target.config, _declared(target.config)) in {"effort", "budget"}):
         return []

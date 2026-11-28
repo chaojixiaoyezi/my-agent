@@ -88,6 +88,8 @@ from .control_operation_service import (
 from .control_service import (
     GatewayControlScope,
     active_turn_guidance_dedupe_key,
+    bind_gateway_control_scope_owner,
+    execute_gateway_conversation_control,
     request_gateway_memory_curator_lifecycle,
     resolve_gateway_scope_agent,
     resolve_gateway_scope_owner,
@@ -1082,10 +1084,11 @@ def _payload_load_error(path, exc: BaseException, context: str) -> dict[str, Any
 # LLM: 原认证/HostActor/media/receipt-first不变；delivery_intent只选原auto/queue分派，坏值零准备，queue两Count禁活动追加且纳入digest。任务只由原goal/prompt解析，客户端system_task不授信。
 # 函数用途: 接受一次原消息或命令，经宿主准备冻结owner后提交；明确新排队不误投已有回合，未指定仍沿原auto语义。
 def _read_http_delegated_scope(handler, body: dict) -> bool | None:
+    from ..tooling.delegated_scope import is_delegated_read_only
     from .request_context import GatewayDelegatedScopeError, gateway_delegated_read_only
 
     try:
-        return gateway_delegated_read_only(body)
+        return is_delegated_read_only(gateway_delegated_read_only(body))
     except GatewayDelegatedScopeError as error:
         handler._send_json(400, {"ok": False, "error_code": error.error_code,
                                  "effect_outcome": "not_started", "message": str(error)})
@@ -1101,13 +1104,13 @@ def _deny_delegated_http_control(handler) -> None:
 @contextmanager
 def native_control_scope(handler, body: dict, permits_read: Callable[[], bool] | None = None):
     """原生控制先验证请求范围，再将只读约束传入原处理链，退出时还原 worker。"""
-    from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
+    from ..tooling.delegated_scope import delegated_read_only_scope
 
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
         yield False
         return
-    if permits_read is not None and is_delegated_read_only(read_only) and not permits_read():
+    if permits_read is not None and read_only and not permits_read():
         _deny_delegated_http_control(handler)
         yield False
         return
@@ -1158,6 +1161,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
         return
+    if read_only:
+        # 普通消息可能稍后由另一 worker 领取，原只读上界随受理快照传递。
+        body.setdefault("delegated_scope", {"mode": "read_only"})
     if "verbose_level" in body and (
         not isinstance(body["verbose_level"], str) or body["verbose_level"] not in {"off", "on", "full", "stream"}
     ):
@@ -1235,7 +1241,7 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
                 return
             # goal优先于prompt；body.command不得覆盖/ask词法结果，原正文对象与handler路径均保持。
             _dispatch_parsed_conversation_control(handler, server, {**body, 'command': goal},
-                                                  command, goal, user_id, channel)
+                                                  command, goal, user_id, channel, read_only=read_only)
             return
         request_id, client_input_digest = _http_idempotent_request_identity(
             body,
@@ -1696,30 +1702,39 @@ def handle_control(handler, server) -> None:
         return
     # 普通 /ask 虽共用下游分派，却不能获得明确 /control 的宿主配额预留。
     with _authenticated_control_capacity(handler, enabled=command.kind in {"stop", "new", "approve", "deny"}):
-        _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel)
+        _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, read_only=read_only)
 
 
-def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel):
+def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, *, read_only):
+    from ..tooling.delegated_scope import delegated_read_only_scope
+
     if server.agent is None:
         handler._send_json(500, {'error': 'server control service not initialized'})
         return
-    if command.kind == "status":
-        from .conversation_status_view import (
-            is_snapshot_conversation_control,
-            read_snapshot_conversation_control,
-        )
+    scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+    with delegated_read_only_scope(read_only):
+        if command.kind == "status":
+            from .conversation_status_view import (
+                is_snapshot_conversation_control,
+                read_snapshot_conversation_control,
+            )
 
-        if is_snapshot_conversation_control(command):
-            if not _http_conversation_id(body):
-                handler._send_json(400, {"error": "conversation_id is required"})
+            if is_snapshot_conversation_control(command):
+                if not _http_conversation_id(body):
+                    handler._send_json(400, {"error": "conversation_id is required"})
+                    return
+                handler._send_json(200, read_snapshot_conversation_control(server, scope))
                 return
-            scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
-            handler._send_json(200, read_snapshot_conversation_control(server, scope))
+        if read_only:
+            # 只读视图仍走原权限与命令服务；没有写操作需要持久回执或重放。
+            scope = bind_gateway_control_scope_owner(server.agent, scope)
+            scope = fast_replace(scope, event_hub=getattr(server, "plugin_event_hub", None))
+            result = execute_gateway_conversation_control(server.agent, server.paths, command, scope).to_dict()
+            result.update(status="control", disposition="system_command", control_state="completed")
+            result.setdefault("delivery_status", "accepted")
+            handler._send_json(200, result)
             return
-    _handle_persistent_control_operation(
-        handler, server, command=command, command_text=command_text,
-        scope=_gateway_control_scope(handler, body, user_id=user_id, channel=channel),
-    )
+    _handle_persistent_control_operation(handler, server, command=command, command_text=command_text, scope=scope)
 
 
 # LLM: HTTP控制先准备原持久操作再执行；AGENTS及记忆候选只在当前认证栈封印实际命令，丢响应不重复副作用。

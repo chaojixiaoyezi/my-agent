@@ -864,3 +864,78 @@ def test_parent_pin_after_creation_precedes_even_candidate_provider_probe(tmp_pa
     assert {wire["model"] for wire in probes} == {"inherited"}
     advice = calls[0][1].metadata[SUBAGENT_MODEL_ADVICE_KEY]
     assert (advice["status"], advice["reason"]) == ("retained", "settings_changed")
+
+
+@pytest.mark.parametrize("revoke_at", ["before_first_request", "before_commit", "keep_allowed"])
+def test_scheduler_grandchild_rechecks_ancestor_grant_on_first_request(tmp_path, monkeypatch, revoke_at):
+    import time
+
+    from agent_py_agent.agent.agent_core.orchestration.create_policy import create_task_attributes
+    from agent_py_agent.agent.agent_core.subagent import model_selection
+    from agent_py_agent.agent.conversation.decision_policy import decision_owner_ref
+    from agent_py_agent.agent.settings.decision_settings import execute_decision_settings_operation
+    from agent_py_agent.agent.settings.decision_settings_schema import CHILD_MODEL_CANDIDATES_KEY
+    from agent_py_agent.agent.settings.model_profiles import (
+        model_profile_generation,
+        selected_model_config,
+    )
+    from agent_py_agent.agent.settings.model_scope import (
+        ModelSelectionSnapshot,
+        model_dependencies_scope,
+        prepare_model_dependencies,
+    )
+    from agent_py_agent.tests.test_decision_settings import patch
+
+    agent, origin, alternate = _automatic_child(tmp_path, persist_child=False, authorize_alternate=False)
+    fixed = "default"
+    patch(agent, {CHILD_MODEL_CANDIDATES_KEY: [alternate]}, scope="thread", thread_id=origin.thread_id)
+    deps = prepare_model_dependencies(agent, selected_model_config(agent, profile_id=fixed))
+    selection = ModelSelectionSnapshot(origin.thread_id, fixed, fixed, 1, 0, None, time.time(),
+                                       selection_source="scheduler_fixed", scheduler_run_id="scheduled-run")
+    with model_dependencies_scope(agent, replace(deps, selection=selection), thread_id=origin.thread_id, active=True):
+        attrs = {**create_task_attributes({}, agent), "conversation_thread_id": origin.thread_id}
+        parent = agent.subagents.create_run(params=CreateRunParams(goal="检查材料", thought="", plan=[],
+                                                                   allowed_tools=["read_file"], attributes=attrs))
+    with monkeypatch.context() as runner:
+        runner.setattr(agent, "_current_subagent_run_id", parent.id, raising=False)
+        attrs = {**create_task_attributes({}, agent), "conversation_thread_id": origin.thread_id}
+    params = CreateRunParams(goal="读取提供的材料并给出结论", thought="", plan=[], parent_id=parent.id,
+                             root_id=parent.id, depth=1, allowed_tools=["read_file"], attributes=attrs)
+    prepared = agent.subagents.base_service.prepare_run(params=params)
+    revision = execute_decision_settings_operation(agent, "read", {}, thread_id=parent.agent_thread_id)["revision"]
+    advice = PendingSubagentModelAdvice(
+        alternate, "create-operation", decision_owner_ref(agent), parent.agent_thread_id, parent.id, parent.id,
+        revision["owner"], revision["thread"], prepared.task.id, prepared.task.agent_thread_id,
+        source_model_generation=model_profile_generation(agent, alternate, initialize=True),
+    )
+    task = agent.subagents.create_run(params=params, prepared=replace(prepared, model_advice=advice))
+    assert task.attributes["host_model_profile.v1"]["scheduler_fixed_profile_id"] == fixed
+
+    def revoke():
+        patch(agent, {CHILD_MODEL_CANDIDATES_KEY: []}, scope="thread", thread_id=origin.thread_id)
+        assert execute_decision_settings_operation(agent, "read", {}, thread_id=parent.agent_thread_id)["revision"] == revision
+
+    if revoke_at == "before_commit":
+        commit = model_selection._commit_candidate
+
+        def revoke_then_commit(host, request, candidate):
+            revoke()
+            return commit(host, request, candidate)
+
+        monkeypatch.setattr(model_selection, "_commit_candidate", revoke_then_commit)
+    elif revoke_at == "before_first_request":
+        revoke()
+    material = tmp_path / "input.txt"
+    material.write_text("读取该材料。", encoding="utf-8")
+    calls, probes = _install_automatic_provider(monkeypatch, agent, task, material)
+    assert agent.run_subagent(task.id, dry_run=False, probe=False).ok
+    adopted = revoke_at == "keep_allowed"
+    expected_model = "MiniMax-M3" if adopted else "inherited"
+    assert [wire["model"] for wire, _ in calls] == [expected_model, expected_model]
+    assert any(wire["model"] == "MiniMax-M3" for wire in probes) is (revoke_at != "before_first_request")
+    thread = agent.conversation_store.threads.require(task.agent_thread_id)
+    assert thread.model_profile_id == (alternate if adopted else fixed)
+    saved = thread.metadata[SUBAGENT_MODEL_ADVICE_KEY]
+    assert saved["status"] == ("adopted" if adopted else "retained")
+    assert saved["child_run_id"] == task.id and saved["source_thread_id"] == parent.agent_thread_id
+    assert agent.conversation_store.threads.require(parent.agent_thread_id).model_profile_id == fixed

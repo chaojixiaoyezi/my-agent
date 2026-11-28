@@ -12,6 +12,7 @@ from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.control_commands import ConversationControlCommand, ConversationControlResult
 from ..conversation.verbose import initial_verbose_settings
+from ..plugin_host.errors import HostAPIError
 from ..retrieval.embedding_usage import EMBEDDING_USAGE
 from ..settings.embedding_selection import (
     EMBEDDING_OPERATIONS,
@@ -25,6 +26,7 @@ from ..settings.model_profiles import (
     execute_model_profile_operation,
 )
 from ..settings.thread_model_selection import AUXILIARY_MODEL_OPERATIONS
+from ..tooling.delegated_scope import is_delegated_read_only
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
 from .control_service import _scope_request_payload, resolve_gateway_scope_owner
@@ -54,6 +56,7 @@ def handle_client_models(handler, server) -> None:
         handler._send_json(503, {"ok": False, "message": "Gateway 尚未就绪。"})
         return
     body: object = {}
+    read_only = False
     try:
         body = handler._read_json()
         if not isinstance(body, dict):
@@ -65,7 +68,9 @@ def handle_client_models(handler, server) -> None:
                 raise ModelProfileError("缺少会话编号。")
             user_id, channel = _request_channel(handler)
             scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+            read_only = is_delegated_read_only()
             config_host, thread = _scoped_model_host(server.agent, scope)
+            thread_id = thread.thread_id if thread is not None else ""
             operation = str(body.get("operation") or "")
             # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
             if operation in AUXILIARY_MODEL_OPERATIONS:
@@ -73,10 +78,10 @@ def handle_client_models(handler, server) -> None:
             elif operation in EMBEDDING_OPERATIONS:
                 result = execute_embedding_operation(config_host, operation, body)
             else:
-                result = scoped_model_operation(config_host, operation, body, thread.thread_id, scope,
+                result = scoped_model_operation(config_host, operation, body, thread_id, scope,
                                                 blocking=operation not in {"list", "select"})
             if operation == "list":
-                result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
+                result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread_id)
     except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
         handler._send_json(503, {
             "ok": False, "error_code": exc.error_code, "error_type": type(exc).__name__, "error_stage": "execution",
@@ -106,6 +111,10 @@ def handle_client_models(handler, server) -> None:
         handler._send_json(400, {"ok": False, "message": str(exc)})
         return
     except Exception as exc:  # noqa: BLE001 异常摘要不含连接字段、内部路径或异常正文
+        if read_only and isinstance(exc, HostAPIError):
+            handler._send_json(exc.status, {"ok": False, "error_code": exc.code, "effect_outcome": exc.outcome,
+                                           "error": exc.to_payload()})
+            return
         handler._send_json(500, {
             "ok": False, "error_code": "MODEL_METADATA_OPERATION_FAILED", "error_type": type(exc).__name__,
             "effect_outcome": "unknown", "retryable": False, "error_stage": "model_metadata",
@@ -123,26 +132,42 @@ def _model_execution_snapshot(base_agent, scope, config_host, thread_id: str) ->
     from .request_worker import _resolve_loaded_request_agent_for_owner
 
     owner = resolve_gateway_scope_owner(base_agent, scope)
-    loaded = _resolve_loaded_request_agent_for_owner(base_agent, owner)
+    # 注册本地账户的读视图来自本人存储；普通 owner 执行池不能用于探测受管身份。
+    loaded = None if getattr(config_host, "managed_user_id", None) else _resolve_loaded_request_agent_for_owner(base_agent, owner)
     return thread_model_execution_status(loaded or config_host, thread_id)
 
 
 # LLM: 菜单与文字 /model 共用认证 scope 解析 owner/线程，并向新冷 host 绑定原 HostChannelActor；不物化完整 Agent 或改共享身份。
 # 函数用途: 构造只带 home/config/会话库的轻量宿主和当前会话线程，供模型配置读写使用；可能新建“会话设置”线程。
-def _scoped_model_host(base_agent, scope) -> tuple[SimpleNamespace, object]:
+def _scoped_model_host(base_agent, scope) -> tuple[SimpleNamespace, object | None]:
     owner = resolve_gateway_scope_owner(base_agent, scope)
     base_home = base_agent.home_paths
     scoped_home = home_paths_with_owner(base_home, resolve_owner_home(base_home.root, owner))
     config_host = SimpleNamespace(home_paths=scoped_home, config=base_agent.config)
-    store = owner_conversation_store(base_agent, scoped_home)
+    read_only = is_delegated_read_only()
+    if read_only:
+        from ..user_space.local_user_store import LocalUserStore
+        from .managed_owner_runtime import managed_local_user_id
+
+        config_host.managed_user_id = managed_local_user_id(base_home.root, owner)
+        if config_host.managed_user_id is not None:
+            LocalUserStore(base_home.root).require_enabled(config_host.managed_user_id)
+    store = owner_conversation_store(base_agent, scoped_home, initialize=not read_only)
     config_host.conversation_store = store
-    thread = store.threads.get_or_create({
-        **initial_verbose_settings(getattr(base_agent, "config", None), scope.metadata, channel=scope.channel),
-        "canonical_user_id": scope.user_id, "owner_id": scoped_home.owner_id,
-        "owner_home": str(scoped_home.owner_home_dir), "channel": scope.channel,
-        "channel_conversation_id": scope.conversation_id, "channel_user_id": scope.user_id,
-        "title": "会话设置",
-    }, blocking=False, metadata_workspace_unbound=True)
+    if read_only:
+        selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
+                    "channel_user_id": scope.user_id}
+        thread = _read_model_binding(store.threads, selector)
+        if thread is None:
+            return config_host, None
+    else:
+        thread = store.threads.get_or_create({
+            **initial_verbose_settings(getattr(base_agent, "config", None), scope.metadata, channel=scope.channel),
+            "canonical_user_id": scope.user_id, "owner_id": scoped_home.owner_id,
+            "owner_home": str(scoped_home.owner_home_dir), "channel": scope.channel,
+            "channel_conversation_id": scope.conversation_id, "channel_user_id": scope.user_id,
+            "title": "会话设置",
+        }, blocking=False, metadata_workspace_unbound=True)
     from ..user_space.group_authorization_context import bind_group_control_host
 
     return bind_group_control_host(base_agent, config_host, scope, thread.thread_id), thread
@@ -159,10 +184,11 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
             return save_effort(host, thread, command)
         if command.operation == "vector":
             return _vector_text_control(host, command.value)
-        listing = scoped_model_operation(host, "list", {}, thread.thread_id, scope, blocking=False)
+        thread_id = thread.thread_id if thread is not None else ""
+        listing = scoped_model_operation(host, "list", {}, thread_id, scope, blocking=False)
         if command.operation == "view":
-            listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread.thread_id)
-        if command.operation == "view" and _send_text_model_card(base_agent, host, scope, thread, listing):
+            listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread_id)
+        if command.operation == "view" and not is_delegated_read_only() and _send_text_model_card(base_agent, host, scope, thread, listing):
             return ConversationControlResult("model", True, "请在模型卡选择本会话或新会话默认；新增、编辑将发送到本人私聊。")
         if command.operation == "view":
             return ConversationControlResult("model", True, render_model_choices(listing) + _admin_hint(base_agent, listing, scope))
@@ -187,8 +213,14 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
         return ConversationControlResult("model", False, "模型元数据繁忙，请先读回本窗口的模型列表并核对选择版本。",
             error_code="MODEL_METADATA_BUSY", details={"effect_outcome": "unknown"})
     except (ModelProfileError, GroupAuthorizationError) as exc:
+        if is_delegated_read_only() and isinstance(exc, ModelSelectionConflict):
+            return ConversationControlResult("model", False, str(exc), error_code="MODEL_SELECTION_CONDITION_MISMATCH",
+                                             details={"field": exc.field, "effect_outcome": "not_started"})
         return ConversationControlResult("model", False, str(exc))
-    except Exception:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
+    except Exception as exc:  # noqa: BLE001 配置错误不得泄露凭证或内部路径
+        if is_delegated_read_only() and isinstance(exc, HostAPIError):
+            return ConversationControlResult("model", False, exc.message, error_code=exc.code,
+                                             details={"effect_outcome": exc.outcome})
         return ConversationControlResult("model", False, "无法读取或保存模型配置，原配置未被主动清除。")
     if command.operation == "set_default":
         return ConversationControlResult(
@@ -203,13 +235,33 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
     )
 
 
+def _read_model_binding(threads, selector: dict[str, str]):
+    thread, error = threads.resolve_report(**selector)
+    if error is not None:
+        raise ModelSelectionConflict("channel_binding", "可读取的会话绑定", error["error_type"])
+    return thread
+
+
 def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking):
     """在原通道短锁内确认列表或选模仍针对同一个认证绑定。"""
+    selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
+                "channel_user_id": scope.user_id}
+    if is_delegated_read_only():
+        if operation not in _READ_MODEL_OPERATIONS:
+            raise ModelProfileError("受托只读请求不能更改模型设置。")
+        result = execute_model_profile_operation(host, operation, payload, thread_id=thread_id,
+                                                 blocking=False, read_only=True)
+        if operation == "list":
+            resolved = _read_model_binding(host.conversation_store.threads, selector)
+            observed_id = resolved.thread_id if resolved is not None else ""
+            if observed_id != thread_id:
+                raise ModelSelectionConflict("channel_binding", thread_id, observed_id)
+            if resolved is not None:
+                result["selection_binding"] = selector
+        return result
     if operation not in {"list", "select"}:
         return execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
     threads = host.conversation_store.threads
-    selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
-                "channel_user_id": scope.user_id}
     with threads.channel_transition(**selector, blocking=blocking):
         resolved, error = threads.resolve_report(**selector)
         if error is not None or resolved is None:

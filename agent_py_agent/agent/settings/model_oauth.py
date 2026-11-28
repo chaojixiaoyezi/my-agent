@@ -97,7 +97,7 @@ def _invalidate_previous_probe_generation(path, provider_id, binding, auth):
 
 # LLM: 手动写阶段持群能力锁；读取/取消免新增 grant，自动 refresh 不走此手动入口；每服务商一个请求，网络不持文件锁。
 # 函数用途: 执行用户明确选择的认证动作；空闲不会自行登录或调用模型。
-def execute_oauth(agent: object, operation: str, payload: dict) -> dict:
+def execute_oauth(agent: object, operation: str, payload: dict, *, read_only: bool = False) -> dict:
     from .model_profiles import _save_profiles, model_profiles_path
 
     path = model_profiles_path(agent.home_paths)
@@ -108,7 +108,9 @@ def execute_oauth(agent: object, operation: str, payload: dict) -> dict:
         return _logout(path, provider_id, agent=agent)
     guard = (nullcontext() if operation in {"auth_status", "auth_parameters", "auth_cancel"}
              else group_capability_guard(agent, "assistant.configure"))
-    with guard, locked_json_path(path):
+    # 文件以原子替换提交，受托查询直接读已提交版本，避免为读取创建锁文件。
+    metadata_lock = nullcontext() if read_only and operation in {"auth_status", "auth_parameters"} else locked_json_path(path)
+    with guard, metadata_lock:
         data, row = _provider(path, provider_id)
         auth = row["auth"]
         binding = oauth_binding(row)

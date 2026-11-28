@@ -386,18 +386,23 @@ def _select_model(agent, payload, thread_id, *, blocking):
 #   set_initial 只改共享目录里的初始模型；select 可携带 expected_revision 原线程 CAS，save_profile 显式编辑独立连接；add_models 按连接批量新增。
 # LLM: blocking=False只由原C完整逻辑事务在T外层传入；同一目录/群/线程锁和原CAS不改，不授予新的操作或网络权限。
 # 函数用途: 管理模型与决策设置；决策操作不初始化生成选择，网络只在显式认证/目录/连接测试时发生，回执不含令牌。
-def execute_model_profile_operation(agent: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True) -> dict:
+def execute_model_profile_operation(
+    agent: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True, read_only: bool = False,
+) -> dict:
     lock_options = {} if blocking else {"blocking": False}
+    if read_only and operation not in {"list", "decision_read", "decision_models", "auth_status", "auth_parameters"}:
+        raise ModelProfileError("当前模型入口只接受只读查询。")
+    read_options = {"blocking": False} if read_only else {}
     decision_operations = {"decision_read": "read", "decision_patch": "patch", "decision_reset": "reset"}
     if operation in decision_operations:
         from .decision_settings import execute_decision_settings_operation
 
-        result = execute_decision_settings_operation(agent, decision_operations[operation], payload.get("decision", {}), thread_id=thread_id)
+        result = execute_decision_settings_operation(agent, decision_operations[operation], payload.get("decision", {}), thread_id=thread_id, **read_options)
         return _with_point_diagnostics(agent, result) if operation == "decision_read" else result
     if operation == "decision_models":
         from .decision_settings import execute_decision_settings_operation
 
-        execute_decision_settings_operation(agent, "read", payload.get("decision", {}), thread_id=thread_id)
+        execute_decision_settings_operation(agent, "read", payload.get("decision", {}), thread_id=thread_id, **read_options)
         view = _model_selection_projection(agent, read_model_profiles(model_profiles_path(agent.home_paths)), "")
         return {"ok": True, "scope": "owner", "profiles": [row for row in view["profiles"] if row.get("capability") == "decision"],
                 **({"warning": view["warning"]} if view.get("warning") else {})}
@@ -409,9 +414,12 @@ def execute_model_profile_operation(agent: object, operation: str, payload: dict
     if operation == "select":
         return _select_model(agent, payload, thread_id, blocking=blocking)
     if thread_id and operation != "list":
-        from .thread_model_selection import thread_model_profile_id
+        from .thread_model_selection import _require_owner, thread_model_profile_id
 
-        thread_model_profile_id(agent, thread_id, **lock_options)
+        if read_only:
+            _require_owner(agent, agent.conversation_store.threads.require(thread_id))
+        else:
+            thread_model_profile_id(agent, thread_id, **lock_options)
     if operation == "set_shared":
         set_shared_profile(agent, payload.get("profile_id"), payload.get("enabled"))
         operation = "list"
@@ -419,12 +427,12 @@ def execute_model_profile_operation(agent: object, operation: str, payload: dict
         set_initial_profile(agent, payload.get("profile_id"))
         operation = "list"
     if operation == "list":
-        return _model_selection_projection(agent, read_model_profiles(path), thread_id, **lock_options)
+        return _model_selection_projection(agent, read_model_profiles(path), thread_id, read_only=read_only, **lock_options)
     if operation in {"auth_start", "auth_poll", "auth_status", "auth_parameters", "auth_cancel", "auth_logout",
                      "auth_browser_start", "auth_browser_complete"}:
         from .model_oauth import execute_oauth
 
-        return execute_oauth(agent, operation, payload)
+        return execute_oauth(agent, operation, payload, read_only=read_only)
     if operation in {"discover", "probe"}:
         from .model_provider_network import execute_provider_network
 
@@ -454,7 +462,9 @@ def execute_model_profile_operation(agent: object, operation: str, payload: dict
 # LLM: 列表可能沿原线程选择懒物化；C复用原非阻塞模式，不能把展示误当无副作用。
 # LLM: 列表只含私有及显式共享公开字段；选择编号、版本与保存时间取同一原线程快照，不能拼接不同版本。
 # 函数用途: 为菜单和只读自我目录说明会话、默认、共享及来源完整性，不显示其它用户私有模型。
-def _model_selection_projection(agent: object, data: dict, thread_id: str, *, blocking: bool = True) -> dict:
+def _model_selection_projection(
+    agent: object, data: dict, thread_id: str, *, blocking: bool = True, read_only: bool = False,
+) -> dict:
     from ..user_space.approval_mode import is_permission_admin
 
     result = public_model_profiles(data, agent.config)
@@ -479,14 +489,22 @@ def _model_selection_projection(agent: object, data: dict, thread_id: str, *, bl
     result.update(default_selected=data["selected"], selection_scope="thread" if thread_id else "owner_default",
                   thread_id=thread_id)
     if thread_id:
-        from .thread_model_selection import _require_owner, thread_model_profile_id
+        from .thread_model_selection import (
+            _require_owner,
+            read_thread_model_profile_id,
+            thread_model_profile_id,
+        )
 
         thread = agent.conversation_store.threads.require(thread_id)
-        _require_owner(agent, thread)
-        if not thread.model_profile_id:
-            thread_model_profile_id(agent, thread_id, blocking=blocking)
-            thread = agent.conversation_store.threads.require(thread_id)
-        result.update(selected=thread.model_profile_id, selection_revision=thread.model_selection_revision,
+        if read_only:
+            selected = read_thread_model_profile_id(agent, thread, owner_default=data["selected"])
+        else:
+            _require_owner(agent, thread)
+            if not thread.model_profile_id:
+                thread_model_profile_id(agent, thread_id, blocking=blocking)
+                thread = agent.conversation_store.threads.require(thread_id)
+            selected = thread.model_profile_id
+        result.update(selected=selected, selection_revision=thread.model_selection_revision,
                       saved_at=thread.model_selection_selected_at, adoption_status="pending")
     selected_row = next((row for row in result["profiles"] if row["id"] == result["selected"]), {})
     result["selection_available"] = bool(selected_row and selected_row.get("available", True))
@@ -638,9 +656,17 @@ def resolve_child_model_profile(agent: object, model: object) -> str:
     raise ModelProfileError(reason + " 可用配置：" + json.dumps(available, ensure_ascii=False))
 
 
+def _scheduler_fixed_profile(task: object) -> str:
+    ref = (getattr(task, "attributes", None) or {}).get("host_model_profile.v1")
+    fixed_profile = ref.get("scheduler_fixed_profile_id", "") if isinstance(ref, dict) else ""
+    if not isinstance(fixed_profile, str):
+        raise ModelProfileError("子代理原定时模型授权引用损坏。")
+    return fixed_profile
+
+
 # LLM: 递归 runner 的会话链接仍拥有根工作目录，选模先取已登记直接父线程；主轮和预检才使用会话链接，标签仅作诊断。
 # 函数用途: 返回当前父会话的 canonical 编号；脱离会话或调度固定绑定保留原继承路径。
-def _inheritance_parent_thread_id(agent: object, *, require_run_identity: bool = False) -> str:
+def _inheritance_parent(agent: object, *, require_run_identity: bool = False) -> tuple[str, str]:
     from ..conversation.authority import current_conversation_task_attributes
     from ..runtime_context import current_subagent_run_id
     from .model_scope import current_model_selection
@@ -655,25 +681,27 @@ def _inheritance_parent_thread_id(agent: object, *, require_run_identity: bool =
             task = None
         thread_id = getattr(task, "agent_thread_id", "")
         if isinstance(thread_id, str) and thread_id.strip():
-            return thread_id.strip()
+            return thread_id.strip(), _scheduler_fixed_profile(task)
     if run_id and require_run_identity:
         raise ModelProfileError("当前子代理的规范父线程缺失，不能核实跨档授权。请省略 model 继承会话选择。")
     # 调度执行线程不是选模来源；固定策略保留片内配置，继承策略只读原会话。
     selection = current_model_selection(agent)
     if selection is not None:
         if selection.selection_source == "scheduler_fixed":
-            return ""
+            return "", selection.profile_id
         if selection.selection_source == "scheduler_inherit":
-            return selection.selection_thread_id
+            return selection.selection_thread_id, ""
     attrs = current_conversation_task_attributes(agent)
     thread_id = attrs.get("conversation_thread_id")
     if isinstance(thread_id, str) and thread_id.strip():
-        return thread_id.strip()
+        return thread_id.strip(), ""
     # Gateway 预检在生成 RunParams 前已建立同线程的选择快照；只借线程身份，不能借快照中的旧模型编号。
-    return selection.thread_id if selection is not None and selection.selection_source == "thread" else ""
+    return (selection.thread_id if selection is not None and selection.selection_source == "thread" else ""), ""
 
 
-def _child_model_scope(agent: object, data: dict, *, parent_thread_id: str | None = None) -> frozenset[str] | None:
+def _child_model_scope(
+    agent: object, data: dict, *, parent_thread_id: str | None = None, child_task: object = None,
+) -> frozenset[str] | None:
     """只看宿主的直接父级、规范谱系和已校验的决策设置。缺失谱系不授予跨档。"""
     from .decision_settings import _load_thread
     from .decision_settings_schema import CHILD_MODEL_CANDIDATES_KEY
@@ -682,21 +710,21 @@ def _child_model_scope(agent: object, data: dict, *, parent_thread_id: str | Non
     owner_ids = data["decision_settings"]["overrides"].get(CHILD_MODEL_CANDIDATES_KEY)
     allowed = frozenset(owner_ids) if owner_ids else None
     parent_profile = ""
-    pinned = False
+    # 首请求核对已登记任务的原固定档，不能借当下执行者的上下文。
+    fixed_profile = _scheduler_fixed_profile(child_task) if child_task is not None else ""
     if parent_thread_id is None:
-        parent_thread_id = _inheritance_parent_thread_id(agent, require_run_identity=True)
-        selection = current_model_selection(agent)
-        if not parent_thread_id and selection is not None and selection.selection_source == "scheduler_fixed":
-            pinned, parent_profile = True, selection.profile_id
-            parent_thread_id = selection.thread_id
+        parent_thread_id, fixed_profile = _inheritance_parent(agent, require_run_identity=True)
+        if not parent_thread_id and fixed_profile:
+            parent_thread_id = current_model_selection(agent).thread_id
     lineage = []
-    seen = set()
+    child_thread_id = getattr(child_task, "agent_thread_id", "")
+    seen = {child_thread_id} if child_thread_id else set()
     while parent_thread_id:
         if parent_thread_id in seen:
             raise ModelProfileError("子代理的父线程谱系包含循环，无法核实模型授权。请检查父运行绑定。")
         seen.add(parent_thread_id)
         thread = _load_thread(agent, parent_thread_id)
-        if not lineage and not pinned:
+        if not lineage:
             parent_profile = thread.model_profile_id
         lineage.append(thread)
         if thread.metadata.get("thread_kind") != "agent":
@@ -707,9 +735,12 @@ def _child_model_scope(agent: object, data: dict, *, parent_thread_id: str | Non
         thread_ids = thread.decision_settings["overrides"].get(CHILD_MODEL_CANDIDATES_KEY)
         if thread_ids:
             allowed = frozenset(thread_ids) if allowed is None else allowed.intersection(thread_ids)
-        elif thread.model_selection_source == "explicit" and allowed is None:
+        elif not fixed_profile and thread.model_selection_source == "explicit" and allowed is None:
             allowed = frozenset((thread.model_profile_id,))
-    if allowed is None and not pinned:
+    if fixed_profile:
+        # 定时固定档始终可继承。祖先显式选用的普通档案不能成为隐式候选。
+        return (allowed or frozenset()).union((fixed_profile,))
+    if allowed is None:
         return None
     # 原父档始终可继承，白名单只授权另选；子孙不能靠再派工放宽祖先约束。
     return (allowed or frozenset()).union((parent_profile,) if parent_profile else ())
@@ -746,14 +777,17 @@ def inherit_model_profile(attrs: dict, agent: object, *, model: object = None, e
     attrs.pop("host_model_profile.v1", None)
     attrs.pop("host_model_inheritance_diagnostic.v1", None)
     attrs.pop("host_model_selection_source", None)
+    parent_thread_id, fixed_profile = _inheritance_parent(agent)
+    ref = {"scheduler_fixed_profile_id": fixed_profile} if fixed_profile else {}
     if model is not None and model != "":
-        attrs["host_model_profile.v1"] = {"profile_id": resolve_child_model_profile(agent, model)}
+        attrs["host_model_profile.v1"] = {**ref, "profile_id": resolve_child_model_profile(agent, model)}
         attrs["host_model_selection_source"] = "explicit"
         return
     sources = getattr(getattr(agent, "config", None), "config_sources", {})
     source = sources.get("model_name", {}) if isinstance(sources, dict) else {}
     selected = source.get("profile_id") if source.get("source") == "owner_model_profile" else "default"
-    parent_thread_id = _inheritance_parent_thread_id(agent)
+    if fixed_profile and not parent_thread_id:
+        selected = fixed_profile
     if parent_thread_id and getattr(agent, "conversation_store", None) is not None:
         from .thread_model_selection import thread_model_profile_id
 
@@ -761,9 +795,15 @@ def inherit_model_profile(attrs: dict, agent: object, *, model: object = None, e
         if canonical != (selected or "default"):
             attrs["host_model_inheritance_diagnostic.v1"] = [parent_thread_id, canonical, selected or "default"]
         selected = canonical
+        if fixed_profile and canonical != fixed_profile:
+            data = read_model_profiles(model_profiles_path(agent.home_paths))
+            allowed = _child_model_scope(agent, data)
+            if allowed is not None and canonical not in allowed:
+                # 撤销只影响此后创建的任务。原父线程的已选档案保持原来的执行绑定。
+                selected = fixed_profile
     if emit_diagnostic:
         emit_model_inheritance_diagnostic(attrs)
-    attrs["host_model_profile.v1"] = {"profile_id": selected or "default"}
+    attrs["host_model_profile.v1"] = {**ref, "profile_id": selected or "default"}
 
 
 # LLM: 任务先经 owner/dispatch 授权；冻结引用仅按 inherited 来源初始化空 child，不进入手动群配置门、不覆盖已有选择。

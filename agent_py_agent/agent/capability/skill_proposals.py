@@ -42,7 +42,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaUnavailable,
     owner_quota_enforcer_from_policy,
 )
-from . import skill_proposal_index
+from . import skill_proposal_cache, skill_proposal_index
 from .skill_snapshot import skill_content_sha256
 from .skills import parse_skill_file
 
@@ -78,7 +78,7 @@ _ACTIVE_SOURCE_STATUSES = frozenset({"observed", "pending_review", "approved", "
 _PROPOSAL_ID_RE = re.compile(r"[0-9a-f]{24}")
 _SKILL_NAME_RE = re.compile(r"lesson-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_LOCK_NAME = ".proposals"
+_LOCK_NAME = skill_proposal_cache.PROPOSAL_WRITE_LOCK
 _STAGING_PREFIX = ".staging-"
 _DESCRIPTION_PREFIX = "子代理经验："
 # 提案描述摘录字符数。
@@ -88,7 +88,7 @@ _SCENARIO_EXCERPT_CHARS = 240
 # 单次自动裁剪 S1 失效待确认提案的默认最大条数。
 _S1_PRUNE_DEFAULT_BATCH_COUNT = 50
 # 单次 S1 裁剪扫描在启用游标断点续扫前的最大检查文件数。
-_S1_PRUNE_MAX_INSPECT_COUNT = 256
+_S1_PRUNE_MAX_INSPECT_COUNT = skill_proposal_cache.PROPOSAL_CHANGE_WINDOW
 _PRUNE_CURSOR_NAME = ".skill-proposals-prune-cursor.json"
 _PRUNABLE_SOURCE_CODES = frozenset({
     CODE_SOURCE_MISSING,
@@ -241,17 +241,19 @@ class SkillProposalService:
         return sorted(selected, key=lambda item: (item.created_at, item.proposal_id))
 
     def page(self, *, limit: int, status: str | None = None,
-             before: tuple[str, str] | None = None, inclusive: bool = False):
+             before: tuple[str, str] | None = None, inclusive: bool = False, capture=None):
         """按更新时间无关的创建键分页，正文仍逐条读取原档。"""
-        from .skill_proposal_index import ProposalIndexUnavailable, directory_generation, index_for
+        from .skill_proposal_index import ProposalIndexUnavailable, index_for, proposal_source_stamp
 
         if not self.directory.exists():
             return (), None
         projection = index_for(self.directory)
-        keys, version = projection.page(
+        keys, observation = projection.page(
             self.directory, read=_read_proposal, scan_limit=_S1_PRUNE_MAX_INSPECT_COUNT,
             status=status, before=before, inclusive=inclusive, limit=limit,
         )
+        if observation is None:
+            return (), None
         rows = []
         for proposal_id, indexed_status, created_at in keys:
             raise_if_cancelled()
@@ -260,15 +262,30 @@ class SkillProposalService:
             except SkillProposalError as exc:
                 if exc.code != CODE_NOT_FOUND:
                     raise
-                projection.stale(f"{proposal_id}.json", version)
+                projection.stale(f"{proposal_id}.json", observation.source[0])
                 raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED") from exc
             if (item.status, item.created_at) != (indexed_status, created_at):
-                projection.stale(f"{proposal_id}.json", version)
+                projection.stale(f"{proposal_id}.json", observation.source[0])
                 raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
             rows.append(item)
-        if directory_generation(self.directory) != version:
-            raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
-        return tuple(rows), version
+        frozen = tuple(rows)
+
+        verified, pending = observation.verify(self.directory, _read_proposal, frozen)
+        # 合流后同一批稳定的卡片共用已验证的来源，跟随者只需核对指纹。
+        guard = threading.Lock()
+
+        def confirm():
+            nonlocal verified
+            if confirm.pending or proposal_source_stamp(self.directory) != verified:
+                with guard:
+                    if confirm.pending or proposal_source_stamp(self.directory) != verified:
+                        verified, pending = observation.verify(self.directory, _read_proposal, frozen)
+                        confirm.pending = bool(pending)
+
+        confirm.pending = bool(pending)
+        if capture is not None:
+            capture(confirm)
+        return frozen, observation.version
 
     # LLM: 先校验 ID 形状再拼路径，防止路径穿越；只读，不创建目录。
     # 函数用途: 读取一条提案的完整内容供用户确认前查看。
@@ -360,14 +377,17 @@ class SkillProposalService:
         advance = len(to_prune) < limit and (not exhausted or bool(cursor))
         if to_prune:
             # 候选点读可能等待自己的锁。仅在删除时取得提案锁并重读完整提案作 CAS。
-            with self._locked():
+            with self._locked() as admission:
                 for path, expected, source_generation in to_prune:
                     try:
                         if (_read_proposal(path) != expected
                                 or _candidate_file_generation(self.candidates_path) != source_generation):
                             continue
                         with skill_proposal_index.proposal_change(path) as publish:
-                            path.unlink()
+                            with skill_proposal_cache.publishing_proposal(
+                                path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=admission,
+                            ):
+                                path.unlink()
                             publish(None)
                     except (SkillProposalError, OSError):
                         continue
@@ -431,7 +451,10 @@ class SkillProposalService:
         _require_absent(target)
         # 暂存目录的创建与回收也改变父目录代次。只记录这两个短操作，中间扫描不占增量窗口。
         with skill_proposal_index.proposal_change(path) as publish:
-            stage = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.directory))
+            with skill_proposal_cache.publishing_proposal(
+                path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=_PROPOSAL_WRITE.held[2],
+            ):
+                stage = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.directory))
             publish(proposal)
         try:
             _PROPOSAL_WRITE.held[2].check([OwnerQuotaChange(stage/proposal.target.skill_name/'SKILL.md',len(render_skill_markdown(proposal.target.skill_name,proposal.draft).encode()))])
@@ -446,7 +469,10 @@ class SkillProposalService:
                 raise
         finally:
             with skill_proposal_index.proposal_change(path) as publish:
-                shutil.rmtree(stage, ignore_errors=True)
+                with skill_proposal_cache.publishing_proposal(
+                    path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=_PROPOSAL_WRITE.held[2],
+                ):
+                    shutil.rmtree(stage, ignore_errors=True)
                 publish(proposal)
         return SkillProposalOutcome(True, CODE_COMMITTED, committed, {"skill_path": str(target / "SKILL.md")})
 
@@ -458,16 +484,20 @@ class SkillProposalService:
         with self._locked() as admission:
             admission.check([OwnerQuotaChange(path, len(encoded))])
             with skill_proposal_index.proposal_change(path) as publish:
-                with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".proposal-", delete=False) as staging:
-                    stage = Path(staging.name)
-                    try:
-                        staging.write(encoded)
-                        staging.close()
-                        os.link(stage, path)
-                    except FileExistsError:
-                        return None
-                    finally:
-                        stage.unlink(missing_ok=True)
+                with skill_proposal_cache.publishing_proposal(
+                    path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=admission,
+                    reserved=(OwnerQuotaChange(path, len(encoded)),),
+                ):
+                    with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".proposal-", delete=False) as staging:
+                        stage = Path(staging.name)
+                        try:
+                            staging.write(encoded)
+                            staging.close()
+                            os.link(stage, path)
+                        except FileExistsError:
+                            return None
+                        finally:
+                            stage.unlink(missing_ok=True)
                 publish(proposal)
         return proposal
 
@@ -868,10 +898,16 @@ def _read_proposal(path: Path) -> SkillProposal:
 def _write_record(path: Path, proposal: SkillProposal) -> None:
     try:
         held = getattr(_PROPOSAL_WRITE, "held", None)
-        if held is not None and held[:2] == (os.getpid(), path.parent):
-            held[2].check([OwnerQuotaChange(path,len(_encode_record(proposal)))])
+        admission = held[2] if held is not None and held[:2] == (os.getpid(), path.parent) else None
+        reserved = ()
+        if admission is not None:
+            reserved = (OwnerQuotaChange(path, len(_encode_record(proposal))),)
+            admission.check(reserved)
         with skill_proposal_index.proposal_change(path) as publish:
-            write_json_file_atomic_unlocked(path, proposal.to_record())
+            with skill_proposal_cache.publishing_proposal(
+                path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=admission, reserved=reserved,
+            ):
+                write_json_file_atomic_unlocked(path, proposal.to_record())
             publish(proposal)
     except (OSError, TypeError, ValueError) as exc:
         raise SkillProposalError(CODE_RECORD_WRITE_FAILED, f"{type(exc).__name__}: {exc}") from exc

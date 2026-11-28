@@ -121,6 +121,17 @@ def _require_owner(agent: object, thread: object) -> None:
             raise ModelProfileError("当前模型选择不能访问其他用户的会话。")
 
 
+def read_thread_model_profile_id(agent: object, thread, *, owner_default: str | None = None) -> str:
+    """只投影已鉴权线程的选档。空绑定直接读取已存默认，无需迁移线程。"""
+    if thread is not None:
+        _require_owner(agent, thread)
+        if thread.model_profile_id:
+            return thread.model_profile_id
+    if owner_default is None:
+        owner_default = read_model_profiles(model_profiles_path(agent.home_paths))["selected"]
+    return owner_default
+
+
 # LLM: 显式群选择先持原策略锁到canonical thread CAS；C在外层原T门内仅非阻塞抢锁，不新增授权/热改在途运行片。
 # 函数用途: 读取或显式设置模型与覆盖事实；只在实际换模型时清除校准，不增加自动采用或确认流程。
 def thread_model_profile_id(agent: object, thread_id: str, *, select: str | None = None, expected_revision: int | None = None, blocking: bool = True) -> str:

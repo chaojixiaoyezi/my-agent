@@ -417,9 +417,12 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
         return None
     settings = execute_decision_settings_operation(agent, "read", {}, thread_id=advice["source_thread_id"], blocking=False)
     source_id = advice["source_thread_id"]
-    scope = _child_model_scope(agent, read_model_profiles(model_profiles_path(agent.home_paths)), parent_thread_id=source_id)
-    if (scope is not None and generation.profile_id not in scope
-            or not _advice_settings_current(agent, thread, advice, settings)):
+    if not _advice_settings_current(agent, thread, advice, settings):
+        preparation.selection_reason = "settings_changed"
+        return None
+    data = read_model_profiles(model_profiles_path(agent.home_paths))
+    scope = _child_model_scope(agent, data, parent_thread_id=source_id, child_task=task)
+    if scope is not None and generation.profile_id not in scope:
         preparation.selection_reason = "settings_changed"
         return None
     seconds = settings["effective"]["points"]["subagent_model"]["max_request_seconds"]
@@ -572,6 +575,7 @@ def _commit_candidate(agent: object, params: object, candidate: _CandidateReques
             stack.enter_context(locked_json_path(agent.conversation_store.threads.storage.thread_path(source_id), blocking=False))
         except BlockingIOError:
             return "source_thread_busy"
+
         return _commit_locked_candidate(agent, params, candidate)
 
 
@@ -599,15 +603,17 @@ def _commit_locked_candidate(agent: object, params: object, candidate: _Candidat
     _require_owner(agent, source)
     data = read_model_profiles(model_profiles_path(agent.home_paths))
     settings = decision_settings_projection(agent, data, source)
-    scope = _child_model_scope(agent, data, parent_thread_id=source.thread_id)
-    if (scope is not None and candidate.generation.profile_id not in scope
-            or not _advice_settings_current(agent, candidate.thread, candidate.advice, settings)):
+    if not _advice_settings_current(agent, candidate.thread, candidate.advice, settings):
         return "settings_changed"
     with manager.creation_guard():
         _require_current_attempt(manager, params, params.run_id)
         task = manager.load(params.run_id)
         if _child_fingerprint(SubagentModelInput({}, task)) != candidate.task_fingerprint:
             return "task_changed"
+        # 祖先决策设置与该提交共用宿主的模型目录锁，直至采用完成。
+        scope = _child_model_scope(agent, data, parent_thread_id=source.thread_id, child_task=task)
+        if scope is not None and candidate.generation.profile_id not in scope:
+            return "settings_changed"
         config = project_task_runtime_config_overlay(selected_model_config(agent, profile_id=candidate.generation.profile_id),
                                                      task, workspace_root=manager.workspace_root)
         if permission_config(config, agent.home_paths, inherited=True) != candidate.dependencies.config:

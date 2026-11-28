@@ -1139,8 +1139,8 @@ def _candidate_read_failure(reason):
 def candidates_list(call):
     from ..capability.skill_proposal_index import (
         ProposalIndexUnavailable,
-        directory_generation,
         has_warm_projection,
+        proposal_source_stamp,
     )
     from ..capability.skill_proposals import SkillProposalError
     from ..contracts.memory_vocabulary import CANDIDATE_STATUSES
@@ -1204,15 +1204,15 @@ def candidates_list(call):
             inclusive = position is not None and position[2] == 'memory'
             query = (*binding, native_status, limit, boundary, inclusive)
 
-            def load_proposal_cards():
+            def load_proposal_cards(*, capture=None):
                 proposals, generation = service.page(status=native_status, limit=limit + 1,
-                                                     before=boundary, inclusive=inclusive)
+                                                     before=boundary, inclusive=inclusive, capture=capture)
                 return generation, tuple(tuple(_proposal_row(proposal).items()) for proposal in proposals)
 
             if has_warm_projection(service.directory):
                 generations[1], cards = read_candidate_cards(
-                    service.directory, query, load_proposal_cards, stamp_for=directory_generation,
-                    changed_error=lambda: ProposalIndexUnavailable('SKILL_PROPOSAL_INDEX_CHANGED'),
+                    service.directory, query, load_proposal_cards, stamp_for=proposal_source_stamp,
+                    changed_error=lambda: ProposalIndexUnavailable('SKILL_PROPOSAL_INDEX_CHANGED'), capture_changes=True,
                 )
             else:
                 generations[1], cards = load_proposal_cards()

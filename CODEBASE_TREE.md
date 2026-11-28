@@ -81,6 +81,7 @@ agent_py_agent/tests/
 |-- test_issue194_egress_audit.py                # 宿主审计的范围、持久性和热更新
 |-- test_issue194_egress_maintenance.py          # 原宿主维护时机、保全和有界物理回收
 |-- test_gateway_delegated_scope_contract.py     # 受托请求通过真实 Gateway 的行为
+|-- test_r4_rework_delegated_readonly_zero_mutation.py # 受托模型与控制查询的磁盘、通知及飞书副作用对照
 |-- test_gateway_managed_workspace_submit.py     # 受管普通用户经原会话执行路径提交
 |-- test_r2_portal_tools_scope.py            # 效果解析、默认参数与受托工具嵌套
 |-- test_r2_portal_workspace_receipt.py          # 目录身份失效与既有线程复用
@@ -96,13 +97,17 @@ docs/design/
 agent_py_agent/agent/
 |-- subagents/services/persistence/capacity_inventory_page.py # 分片发现旧项目子代理占用，并按原来源提交
 |-- memory_store/candidate_index_repair.py   # 持久登记各用户的候选索引修复需求，由 Gateway 原有恢复车道推进
-|-- capability/skill_proposal_cache.py       # Skill 提案临时数据库的连接租用与空闲回收
+|-- capability/skill_proposal_cache.py       # Skill 提案临时数据库的租用、空闲回收与跨进程变更提示
 |-- memory_store/candidate_page_index.py     # 记忆候选排序键、原生页读取及旧 JSONL 投影迁移
 `-- capability/skill_proposal_index.py       # 老 Skill 提案的临时排序投影、逐片预热与换代
 
 agent_py_agent/tests/
 |-- test_r2_candidate_idle_lockfree.py       # 空账本与就绪索引免锁、迁移预算和旧目录权限
 |-- test_r3_skill_proposal_index_lifecycle.py # 提案分页的并发读取、跨进程隔离与空闲连接归还
+|-- test_r4_skill_proposal_index.py           # 正式跨进程写、原地改键、提示写满与 HTTP 游标的回归
+|-- test_r4_rework_proposal_index_same_tick.py # 同一文件时间刻度内确认、删除和积压时的分页预算
+|-- test_r4_proposal_page_stability.py       # 正文读取与并读返回期间，对无关修改、命中行及前瞻行的区分
+|-- test_r4_rework_scheduler_fixed_child_model_scope.py # 两个用户各自在子任务和孙任务冷加载后的模型授权
 |-- test_r3_proposal_cache_pressure_progress.py # 共享缓存满额时提案分页仍能逐片完成预热
 |-- test_r3_skill_proposal_verification.py   # 受控写入夹入外部增删时，暖页仍可读且核对会追平
 |-- test_r3_skill_proposal_http_flights.py   # 相同提案页并发读取、冷建争用和损坏后的重读

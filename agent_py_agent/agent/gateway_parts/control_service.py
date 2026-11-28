@@ -2007,8 +2007,10 @@ def _execute_effort_control(
     scope: GatewayControlScope,
 ) -> ConversationControlResult:
     from ..backends.reasoning_control import describe_level_choices
-    from ..settings.reasoning_effort import set_thread_reasoning_level
-    from ..settings.reasoning_probe import effort_probe_lines
+    from ..plugin_host.errors import HostAPIError
+    from ..settings.reasoning_probe import effort_probe_lines, read_effort_probe_view
+    from ..settings.thread_model_selection import thread_model_config
+    from ..tooling.delegated_scope import is_delegated_read_only
 
     try:
         if command.operation == "set":
@@ -2020,34 +2022,41 @@ def _execute_effort_control(
             thread_id = str((result.details or {}).get("thread_id") or "")
             extra = effort_probe_lines(owner_agent, thread_id, command) if thread_id else []
             return fast_replace(result, message="\n".join([result.message, *extra])) if extra else result
-        owner_agent = _request_agent_for_scope(base_agent, scope)
-        thread = _settings_thread(owner_agent, scope)
-        if command.operation == "set":
-            level = "" if command.value == "default" else command.value
-            thread = set_thread_reasoning_level(owner_agent.conversation_store, thread.thread_id, level)
-        extra = effort_probe_lines(owner_agent, thread.thread_id, command)
+        if is_delegated_read_only() and command.operation in {"view", "help"}:
+            from .model_profile_service import _scoped_model_host
+
+            owner_agent, thread = _scoped_model_host(base_agent, scope)
+            config, extra = read_effort_probe_view(owner_agent, thread)
+        else:
+            owner_agent = _request_agent_for_scope(base_agent, scope)
+            thread = _settings_thread(owner_agent, scope)
+            extra = effort_probe_lines(owner_agent, thread.thread_id, command)
+            try:
+                config = thread_model_config(owner_agent, thread.thread_id)
+            except Exception:  # 模型尚未配置时仍要能查看当前档位。
+                config = None
         hint = [describe_level_choices()] if command.operation == "view" else []
-        return ConversationControlResult("effort", True, "\n".join([_render_effort(owner_agent, thread, command), *extra, *hint]))
-    except Exception:
+        return ConversationControlResult("effort", True, "\n".join([_render_effort(owner_agent, thread, command, config), *extra, *hint]))
+    except Exception as exc:
+        if is_delegated_read_only() and command.operation in {"view", "help"} and isinstance(exc, HostAPIError):
+            return ConversationControlResult("effort", False, exc.message, error_code=exc.code,
+                                             details={"effect_outcome": exc.outcome})
         return ConversationControlResult("effort", False, "当前会话的智能程度设置暂时不可用，请稍后重试。")
 
 
 # LLM: 只由线程档位、全局默认与当前会话模型的运行配置生成文案（describe_config_reasoning_effect 与发送同一换算）；
 #   模型暂不可解析时仍显示用户档位并说明原因；降档必须写出实际发给服务商的值，不把用户八档原样当作已生效。
 # 函数用途: 渲染 /effort 的中文回执。
-def _render_effort(owner_agent: object, thread: object, command: ConversationControlCommand) -> str:
+def _render_effort(owner_agent: object, thread: object | None, command: ConversationControlCommand, config: object | None) -> str:
     from ..backends.reasoning_control import LEVEL_LABELS, describe_config_reasoning_effect
     from ..settings.reasoning_effort import THREAD_FIELD, configured_reasoning_level
-    from ..settings.thread_model_selection import thread_model_config
 
     own = str(getattr(thread, THREAD_FIELD, "") or "")
     level = own or configured_reasoning_level(getattr(owner_agent, "config", None))
     source = "本会话设置" if own else "全局默认"
     lines = [_EFFORT_USAGE] if command.operation == "help" else []
     lines.append(f"本会话智能程度：{LEVEL_LABELS[level]}（{source}）。")
-    try:
-        config = thread_model_config(owner_agent, thread.thread_id)
-    except Exception:  # noqa: BLE001 - 模型尚未配置时仍要能查看和设置档位。
+    if config is None:
         lines.append("当前会话还没有可用的模型；设置会保存，选择模型后生效。")
         return "\n".join(lines)
     lines.append(f"当前模型 {config.model_name}：{describe_config_reasoning_effect(level, config)}")
