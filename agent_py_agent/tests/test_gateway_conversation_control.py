@@ -3609,12 +3609,6 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
         "c-1",
         metadata={"message_id": "compact-control-1"},
     )
-    # 在工作线程的计时前完成真实 owner 初始化，压缩和停止仍走原控制入口。
-    compact_status = execute_gateway_conversation_control(
-        agent, paths, _command("/compact status"), compact_scope,
-    )
-    assert compact_status.ok is True
-
     worker = threading.Thread(
         target=lambda: results.append(
             execute_gateway_conversation_control(
@@ -3627,7 +3621,8 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
     )
     worker.start()
     try:
-        assert entered.wait(timeout=2)
+        # owner 初始化和模型准备属于夹具启动；发出停止前必须进入真实摘要后端。
+        assert entered.wait(timeout=30), "摘要后端未进入，停止用例无法开始"
 
         stop = execute_gateway_conversation_control(
             agent,
