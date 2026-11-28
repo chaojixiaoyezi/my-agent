@@ -1162,15 +1162,21 @@ def gateway_request_delegated_read_only(request: dict) -> bool:
 
 
 def revalidated_request_workspace(agent, request: dict, *, thread=None):
-    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, revalidate_gateway_workspace_receipt
+    from .managed_workspace_submit import managed_business_ingress_owner
+    from .workspace_scope import (
+        GATEWAY_WORKSPACE_RECEIPT_KEY,
+        GatewayWorkspaceScopeError,
+        revalidate_gateway_workspace_receipt,
+    )
 
+    managed_personal = managed_business_ingress_owner(request) is not None
+    if managed_personal and ("workspace" not in request or GATEWAY_WORKSPACE_RECEIPT_KEY not in request):
+        raise GatewayWorkspaceScopeError("原受管请求缺少工作区声明或受理快照。请核对原回执和已接受的请求记录。")
     if GATEWAY_WORKSPACE_RECEIPT_KEY not in request:
         return None
-    from .managed_workspace_submit import managed_business_ingress_owner
-
     return revalidate_gateway_workspace_receipt(
         agent, request[GATEWAY_WORKSPACE_RECEIPT_KEY], request=request, thread=thread,
-        managed_personal=managed_business_ingress_owner(request) is not None,
+        managed_personal=managed_personal,
     )
 
 
