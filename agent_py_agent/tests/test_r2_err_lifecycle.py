@@ -12,6 +12,7 @@ import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers as gateway
 from agent_py_agent.agent.backends import model_metadata, provider_backoff, request_scope
+from agent_py_agent.agent.backends.errors import ProviderResponseError
 from agent_py_agent.agent.concurrency.interrupt import set_interrupt
 
 
@@ -123,3 +124,57 @@ def test_metadata_only_probes_the_second_endpoint_after_an_ordinary_failure(monk
         result = model_metadata.discover_provider_model_metadata(options)
         assert result.context_window_tokens == 1234
         assert paths == ["/v1/models", "/v1/models/test"]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_stop_precedes_error_body_size_limit_when_buffered_bytes_arrive(monkeypatch, stop):
+    request = gateway.GatewayRequest(
+        "http://127.0.0.1:1", "local-fixture", "/sample", {}, {}, timeout=4, max_response_bytes=2,
+    )
+    backoff = provider_backoff.ProviderBackoff(jitter=lambda: 0.5)
+    monkeypatch.setattr(provider_backoff, "SHARED_PROVIDER_BACKOFF", backoff)
+    body_read = threading.Event()
+    return_body = threading.Event()
+    client, peer = socket.socketpair()
+    with client, peer, http.client.HTTPResponse(client) as response:
+        peer.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 6\r\n\r\nbusy!!")
+        response.begin()
+        client.close()
+        error = urllib.error.HTTPError(request.url, 503, "Busy", response.headers, response)
+        read = response.read1
+        worker_tid = []
+
+        def read_body(size):
+            chunk = read(size)
+            assert len(chunk) > request.max_response_bytes
+            body_read.set()
+            assert return_body.wait(5)
+            return chunk
+
+        def open_error(_req, *, timeout):
+            raise error
+
+        def run():
+            worker_tid.append(threading.get_ident())
+            try:
+                with provider_backoff.provider_retry_scope(slot_release=True):
+                    gateway.post_json(request)
+            finally:
+                set_interrupt(False)
+
+        monkeypatch.setattr(response, "read1", read_body)
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(run)
+            try:
+                assert body_read.wait(5)
+                if stop:
+                    set_interrupt(True, worker_tid[0])
+            finally:
+                return_body.set()
+            with pytest.raises(InterruptedError if stop else ProviderResponseError) as caught:
+                job.result(timeout=5)
+        if not stop:
+            assert caught.value.error_code == "PROVIDER_RESPONSE_TOO_LARGE"
+        assert backoff.open_route_count() == 0
+        assert client.fileno() == -1

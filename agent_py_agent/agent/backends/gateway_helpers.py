@@ -1087,11 +1087,12 @@ def _consume_http_error(
             except InterruptedError:
                 guard.abort()
                 raise
-            except (ProviderTimeoutError, *_NETWORK_IO_ERRORS) as read_error:
+            except (ProviderResponseError, ProviderTimeoutError, *_NETWORK_IO_ERRORS) as read_error:
                 if guard.settle_completion() or _provider_is_interrupted():
                     guard.abort()
                     raise InterruptedError("模型接口请求已被用户停止") from read_error
-                if require_body or request.deadline is not None or request.max_response_bytes is not None:
+                if (require_body or isinstance(read_error, ProviderResponseError)
+                        or request.deadline is not None or request.max_response_bytes is not None):
                     raise
                 # 普通响应的诊断正文断流时，仍保留已经取得的 HTTP 状态。
         else:
