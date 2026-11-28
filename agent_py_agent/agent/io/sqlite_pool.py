@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import queue
@@ -133,6 +134,7 @@ class _Entry:
     # S3-7：打开时的行/文本工厂，归还到共享空闲栈前恢复。
     factories: tuple = (None, str)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    prepare_close: Callable[[sqlite3.Connection], None] | None = None
 
 
 class _Registry:
@@ -173,6 +175,8 @@ class _Registry:
     def close(self, entry: _Entry) -> None:
         # 调用方已独占租期或已标记关闭。保留登记直到物理关闭完成。
         try:
+            if entry.prepare_close is not None:
+                entry.prepare_close(entry.conn)
             entry.conn.close()
         except BaseException:
             with entry.lock:
@@ -247,6 +251,7 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 def _after_fork() -> None:
     global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
     global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET, _COLLECTED_RELEASES
+    global _BUDGETED_OPENED, _POOLED_LEASED, _POOLED_WRITE_DEPTH
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
@@ -257,6 +262,9 @@ def _after_fork() -> None:
     _EXTERNAL_IDLE_CLOCK = None
     _EXTERNAL_IDLE_TICKET = None
     _COLLECTED_RELEASES = queue.SimpleQueue()
+    _BUDGETED_OPENED = threading.local()
+    _POOLED_LEASED = threading.local()
+    _POOLED_WRITE_DEPTH = threading.local()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1052,6 +1060,106 @@ def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, befor
     capacity.opened()
     _remember_budgeted(connection)
     return connection
+
+
+def discard_budgeted_writer(path: Path) -> None:
+    """退休当前路径的投影写连接，已借出的物理连接留给借用者归还。"""
+    registry = _REGISTRY
+    with registry.lock:
+        entries = tuple(registry.entries.get(_absolute(path), ()))
+    for entry in entries:
+        if entry.cache_kind is not checkout_budgeted_writer:
+            continue
+        with entry.lock:
+            if entry.closed:
+                continue
+            if entry.leased:
+                # 无须递增路径代次。未拿到文件锁的竞争者不取消另一个正在打开的连接。
+                entry.generation = -1
+                continue
+            entry.closed = True
+        registry.close(entry)
+
+
+# 独立预算连接交由路径锁保护的写租期后，原打开线程不得再观察其他线程的事务。
+@contextmanager
+def checkout_budgeted_writer(path: Path, identity: tuple, *,
+                             open_connection: Callable[[], sqlite3.Connection],
+                             prepare_close: Callable[[sqlite3.Connection], None] | None = None,
+                             retain_connection: Callable[[sqlite3.Connection], bool] | None = None,
+                             ) -> Iterator[sqlite3.Connection]:
+    """在调用方持有的同路径跨进程锁内，独占借用已验证的预算写连接。"""
+    path = _absolute(path)
+    registry = _REGISTRY
+    state = registry.state(path)
+    entry = registry.pop_idle((path, checkout_budgeted_writer))
+    if entry is not None:
+        with entry.lock:
+            can_close = not entry.closed and not entry.leased
+            reusable = can_close and entry.identity == identity and entry.generation == state.current_generation()
+            if reusable:
+                entry.leased = True
+                entry.leased_since = health_metrics.monotonic()
+            elif can_close:
+                entry.closed = True
+        if not reusable:
+            if can_close:
+                registry.close(entry)
+            entry = None
+
+    if entry is None:
+        # 空闲清扫可能已认领旧连接，但尚未核验代次或关闭。不能抢先打开新库。
+        with registry.lock:
+            remaining = tuple(item for item in registry.entries.get(path, ())
+                              if item.cache_kind is checkout_budgeted_writer)
+        if remaining:
+            if all(item.identity == identity and item.generation >= 0 for item in remaining):
+                raise BlockingIOError(errno.EAGAIN, "previous projection writer retirement is in progress", str(path))
+            from ..runtime_db.recovery_guard import RuntimeDatabaseRecoveryRequired
+
+            error = RuntimeDatabaseRecoveryRequired(
+                "connection_generation_conflict", effect_scope="projection_write", effect_outcome="not_started",
+            )
+            error.next_action = "wait for previous writer retirement and verify the database generation before retrying"
+            raise error
+        generation = state.current_generation()
+        db = open_connection()
+        try:
+            capacity = db._capacity_ticket
+            # 托管租期由实际借用线程记账，此处移除初次打开线程的观察。
+            refs = _BUDGETED_OPENED.refs
+            if refs and refs[-1]() is db:
+                refs.pop()
+            else:
+                refs[:] = [opened for opened in refs if opened() is not db]
+            with state.lock:
+                if generation != state.generation:
+                    raise sqlite3.OperationalError("SQLite writer generation changed during open")
+                entry = _Entry(state, db, identity, generation, capacity=capacity, cache_kind=checkout_budgeted_writer,
+                               factories=(db.row_factory, db.text_factory), prepare_close=prepare_close)
+                registry.add(entry)
+        except BaseException:
+            db.close()
+            raise
+
+    db = entry.conn
+    leased = getattr(_POOLED_LEASED, "connections", None)
+    if leased is None:
+        leased = _POOLED_LEASED.connections = []
+    leased.append(db)
+    keep = False
+    try:
+        yield db
+        if registry is _REGISTRY:
+            if isinstance(db, TrackedSQLiteConnection):
+                db.close_lease_cursors()
+            keep = ((retain_connection is None or retain_connection(db))
+                    and PooledSqlite._reset_for_reuse(entry) and entry.capacity.offer_cache())
+    finally:
+        leased.remove(db)
+        # fork 子进程不接触父进程借出的 SQLite 连接、登记锁或容量账本。
+        if registry is _REGISTRY:
+            PooledSqlite._release(registry, entry, keep=keep)
 
 
 # 函数用途: 记下本线程打开的预算连接；列表过长时先清掉已关闭或已回收的。
