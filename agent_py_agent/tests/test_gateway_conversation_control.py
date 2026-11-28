@@ -3726,9 +3726,7 @@ def test_stop_expected_turn_never_switches_to_newer_live_request(tmp_path) -> No
     assert payload.get("turn_phase", "open") == "open"
 
 
-# LLM: 异常路径也必须清理自己的worker/transport；真实停止事实与耗时在cleanup前固定，不能清理制造通过。
-# 函数用途: 验证原停止回执不会等待慢关闭，并让失败样本也能正常结束测试进程。
-def test_stop_ack_is_bounded_when_provider_transport_close_blocks(tmp_path) -> None:
+def _prepare_slow_transport_stop(tmp_path):
     agent = SimpleAgent(
         AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False),
         tmp_path,
@@ -3738,6 +3736,15 @@ def test_stop_ack_is_bounded_when_provider_transport_close_blocks(tmp_path) -> N
     request_path = paths.processing / "req-slow-close.json"
     write_json_file(request_path, _request("req-slow-close"))
     _bind_live_main_request(agent, request_path)
+    return agent, paths
+
+
+def test_stop_ack_is_bounded_when_provider_transport_close_blocks(tmp_path) -> None:
+    _exercise_slow_transport_stop(*_prepare_slow_transport_stop(tmp_path))
+
+
+# 在放行后的行为期限内启动 worker、执行真实停止并完成慢关闭清理。
+def _exercise_slow_transport_stop(agent, paths) -> None:
     ready = threading.Event()
     release_cleanup = threading.Event()
     cleanup_started = threading.Event()
@@ -5104,8 +5111,8 @@ if case == 'http':
     patch_name = '_http_host_headers'
     error = HTTPError('http://127.0.0.1/owned-test', 403, 'synthetic rejection', {}, None)
 else:
-    entry_arguments = (root,)
-    entry = controls.test_stop_ack_is_bounded_when_provider_transport_close_blocks
+    entry_arguments = controls._prepare_slow_transport_stop(root)
+    entry = controls._exercise_slow_transport_stop
     patch_name = 'execute_gateway_conversation_control'
     error = RuntimeError('synthetic control failure')
 controls._await_stop_fixture_child_start()
