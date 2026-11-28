@@ -298,7 +298,9 @@ def test_c_does_not_skip_repaired_link_using_stale_source_error(home):
 
 
 def test_c_rejects_canonical_link_before_loading_valid_flat_locator(home, monkeypatch):
-    from agent_py_agent.agent.subagents.services.agent_run_state import canonical_state_path_from_payload
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        canonical_state_path_from_payload,
+    )
 
     service = _service(_legacy_source(home))
     index = service.run_index
@@ -328,3 +330,29 @@ def test_c_rejects_canonical_link_before_loading_valid_flat_locator(home, monkey
     assert _rows(index) == []
     with index.committed() as db:
         assert db.execute("SELECT done,error_type FROM inventory").fetchall() == [(1, "NoFollowPathError")]
+
+
+def test_c_rejects_invalid_inventory_complete_bit_without_touching_source(home, monkeypatch):
+    from agent_py_agent.agent.subagents.services.persistence.run_index import (
+        SubagentRunIndexUnavailable,
+    )
+
+    service = _service(_legacy_source(home))
+    index = service.run_index
+    locator = service.workspace / "legacy-run" / "task.json"
+    original = locator.read_bytes()
+    with index.connect(write=True) as db:
+        db.execute("UPDATE meta SET value=2 WHERE key='complete'")
+
+    def reject_operation(*_args, **_kwargs):
+        pytest.fail("库存完成位非法时不得加载正文或获得写入资格")
+
+    monkeypatch.setattr(service, "load", reject_operation)
+    with pytest.raises(SubagentRunIndexUnavailable):
+        service.backfill_run_index(batch_size=1, commit=reject_operation)
+
+    with index.committed() as db:
+        assert db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (2,)
+        assert db.execute("SELECT done,error_type FROM inventory").fetchall() == [(0, "")]
+    assert _rows(index) == []
+    assert locator.read_bytes() == original
