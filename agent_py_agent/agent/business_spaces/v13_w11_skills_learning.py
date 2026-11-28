@@ -30,6 +30,7 @@ from ..gateway_parts.business_api_v13 import (
     v13_resolve_space,
     v13_start_model_job,
 )
+from .learning_candidate_flights import read_candidate_cards
 from .v13_store import v13_store_for
 
 # 预览令牌只用于本进程内绑定本次用户看到的版本，不是持久账本；进程重启后旧令牌自然失效。
@@ -922,7 +923,8 @@ def _memory_status(value):
 def _memory_row(candidate, now):
     content = str(getattr(candidate, 'content', '') or '')
     title = next((line.strip() for line in content.splitlines() if line.strip()), '记忆候选')[:300]
-    created = str(getattr(candidate, 'created_at', '') or getattr(candidate, 'observed_at', '') or now)
+    created = getattr(candidate, 'created_at', '') or getattr(candidate, 'observed_at', '')
+    created = str(created) if created else now
     return {'candidate_id': candidate.candidate_id, 'kind': 'memory', 'title': title,
             'summary': content[:4000], 'status': _memory_status(candidate.status),
             'source_thread_id': None, 'created_at': created}
@@ -1152,11 +1154,21 @@ def candidates_list(call):
             item for item in CANDIDATE_STATUSES if _memory_status(item) == status
         )
         try:
-            page = _memory_service(call).readonly_page(
-                statuses=statuses, limit=limit + 1, before=boundary, project=lambda row: _memory_row(row, now),
-            )
-            generations[0] = page.generation
-            rows.extend(page.rows)
+            service = _memory_service(call)
+            query = (*binding, statuses, limit, boundary)
+
+            def load_cards():
+                page = service.readonly_page(
+                    statuses=statuses, limit=limit + 1, before=boundary,
+                    project=lambda row: tuple(_memory_row(row, None).items()),
+                )
+                return page.generation, page.rows
+
+            generations[0], cards = read_candidate_cards(service.path, query, load_cards)
+            for card in cards:
+                row = dict(card)
+                row['created_at'] = row['created_at'] or now
+                rows.append(row)
         except ToolCancelled:
             raise
         except (OSError, ValueError, RuntimeError) as error:

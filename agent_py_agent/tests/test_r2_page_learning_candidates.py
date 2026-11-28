@@ -258,3 +258,275 @@ def test_cold_skill_index_advances_with_bounded_native_reads(v13_native, monkeyp
     reads = 0
     status, body = _page(server, kind="skill", limit=1, cursor=body["data"]["next_cursor"])
     assert status == 200 and reads == 2, body
+
+
+def _observe_follower_wait(monkeypatch, count=1):
+    from agent_py_agent.agent.business_spaces import learning_candidate_flights as flights
+
+    waiting = threading.Event()
+    original = flights._Flight
+    observed = set()
+    lock = threading.Lock()
+
+    class ObservedEvent(threading.Event):
+        def wait(self, timeout=None):
+            with lock:
+                observed.add(threading.get_ident())
+                if len(observed) >= count:
+                    waiting.set()
+            return super().wait(timeout)
+
+    monkeypatch.setattr(flights, "_Flight", lambda: original(finished=ObservedEvent()))
+    return waiting
+
+
+def test_shared_native_page_performs_one_physical_lookup(v13_native, monkeypatch):
+    from agent_py_agent.agent.memory_store import candidate_ledger
+
+    server, agent = v13_native
+    for i in range(5):
+        c9._seed_lesson(agent, f"真实候选来源 {i}")
+    read = CandidateService.readonly_page
+    read_body = candidate_ledger._read_candidate_row
+
+    for clients in (2, 4, 8):
+        with monkeypatch.context() as patch:
+            waiting = _observe_follower_wait(patch, count=clients - 1)
+            started, proceed = threading.Event(), threading.Event()
+            physical = []
+
+            def hold(self, **kwargs):
+                started.set()
+                assert proceed.wait(10)
+                return read(self, **kwargs)
+
+            def body(*args, **kwargs):
+                physical.append(True)
+                return read_body(*args, **kwargs)
+
+            patch.setattr(CandidateService, "readonly_page", hold)
+            patch.setattr(candidate_ledger, "_read_candidate_row", body)
+            with ThreadPoolExecutor(max_workers=clients) as pool:
+                first = pool.submit(_page, server, kind="memory", limit=4)
+                assert started.wait(5)
+                followers = [pool.submit(_page, server, kind="memory", limit=4) for _ in range(clients - 1)]
+                try:
+                    assert waiting.wait(5)
+                finally:
+                    proceed.set()
+                outcomes = [call.result(timeout=10) for call in (first, *followers)]
+            assert [status for status, _ in outcomes] == [200] * clients
+            expected = outcomes[0][1]["data"]
+            assert all(result["data"] == expected for _, result in outcomes)
+            assert len(physical) == 5, (clients, len(physical))
+
+            status, result = _page(server, kind="memory", limit=4)
+            assert status == 200 and result["data"] == expected
+            assert len(physical) == 10, (clients, len(physical))
+
+
+def test_candidate_flight_leader_abort_does_not_cancel_follower(tmp_path, monkeypatch):
+    from agent_py_agent.agent.business_spaces.learning_candidate_flights import read_candidate_cards
+    from agent_py_agent.agent.common.cancellation import (
+        CancellationToken,
+        ToolCancelled,
+        bind_cancellation_token,
+    )
+
+    path = tmp_path / "authority"
+    path.write_text("first")
+    waiting = _observe_follower_wait(monkeypatch)
+    started, proceed = threading.Event(), threading.Event()
+    token = CancellationToken()
+
+    def aborting_load():
+        started.set()
+        assert proceed.wait(10)
+        token.raise_if_cancelled()
+
+    def lead():
+        with bind_cancellation_token(token):
+            try:
+                read_candidate_cards(path, ("owner", "actor"), aborting_load)
+            except ToolCancelled:
+                return "cancelled"
+        raise AssertionError("leader cancellation was swallowed")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lead)
+        assert started.wait(5)
+        follower = pool.submit(read_candidate_cards, path, ("owner", "actor"), lambda: ("valid", ()))
+        try:
+            assert waiting.wait(5)
+            token.cancel()
+        finally:
+            proceed.set()
+        assert first.result(timeout=10) == "cancelled"
+        assert follower.result(timeout=10) == ("valid", ())
+
+
+def test_candidate_flight_follower_can_exit_while_read_is_running(tmp_path, monkeypatch):
+    from agent_py_agent.agent.business_spaces.learning_candidate_flights import read_candidate_cards
+    from agent_py_agent.agent.common.cancellation import (
+        CancellationToken,
+        ToolCancelled,
+        bind_cancellation_token,
+    )
+
+    path = tmp_path / "authority"
+    path.write_text("first")
+    waiting = _observe_follower_wait(monkeypatch)
+    started, proceed = threading.Event(), threading.Event()
+    token = CancellationToken()
+
+    def slow_load():
+        started.set()
+        assert proceed.wait(10)
+        return "completed", ()
+
+    def follow():
+        with bind_cancellation_token(token):
+            try:
+                read_candidate_cards(path, ("owner", "actor"), lambda: None)
+            except ToolCancelled:
+                return "cancelled"
+        raise AssertionError("follower cancellation was swallowed")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(read_candidate_cards, path, ("owner", "actor"), slow_load)
+        assert started.wait(5)
+        follower = pool.submit(follow)
+        try:
+            assert waiting.wait(5)
+            token.cancel()
+            assert follower.result(timeout=2) == "cancelled"
+            assert not first.done()
+        finally:
+            proceed.set()
+        assert first.result(timeout=10) == ("completed", ())
+
+
+def test_candidate_flight_rechecks_live_generation_and_never_hides_corruption(v13_native, monkeypatch):
+    from pathlib import Path
+
+    from agent_py_agent.agent.memory_store import candidate_ledger
+
+    server, agent = v13_native
+    candidate, _ = c9._seed_lesson(agent)
+    path = Path(c9._user_paths(agent).owner_memory_candidates_jsonl)
+    service = CandidateService(path)
+    read = CandidateService.readonly_page
+    started, proceed = threading.Event(), threading.Event()
+    waiting = _observe_follower_wait(monkeypatch)
+
+    def hold(self, **kwargs):
+        page = read(self, **kwargs)
+        started.set()
+        assert proceed.wait(10)
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CandidateService, "readonly_page", hold)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_page, server, kind="memory")
+            assert started.wait(5)
+            second = pool.submit(_page, server, kind="memory")
+            try:
+                assert waiting.wait(5)
+                service.transition(candidate.candidate_id, "rejected", reviewer="test")
+            finally:
+                proceed.set()
+            outcomes = [call.result(timeout=10) for call in (first, second)]
+    assert [status for status, _ in outcomes] == [503, 503]
+
+    status, body = _page(server, kind="memory")
+    assert status == 200 and body["data"]["items"][0]["status"] == "rejected"
+
+    header = candidate_ledger.read_manifest(path)
+    index = candidate_ledger.CandidateRows(path, header).index
+    entry = index.get(header["root"], "row/" + candidate.candidate_id)
+    row_file = candidate_ledger.candidate_records_directory(path) / entry["record"]["ref"]
+    row_file.write_bytes(b"corrupt")
+    status, body = _page(server, kind="memory")
+    assert status == 503 and body["error"]["code"] == "HOST_NOT_READY", body
+
+
+def test_candidate_flight_never_shares_between_owners_or_actors(tmp_path):
+    from agent_py_agent.agent.business_spaces.learning_candidate_flights import read_candidate_cards
+
+    path = tmp_path / "authority"
+    path.write_text("first")
+    started, proceed = threading.Event(), threading.Event()
+
+    def load_first():
+        started.set()
+        assert proceed.wait(10)
+        return "first", ()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(read_candidate_cards, path, ("owner", "actor"), load_first)
+        try:
+            assert started.wait(5)
+            for other in (("owner", "other"), ("other", "actor")):
+                call = pool.submit(read_candidate_cards, path, other, lambda: ("independent", ()))
+                assert call.result(timeout=5) == ("independent", ())
+        finally:
+            proceed.set()
+        assert first.result(timeout=10) == ("first", ())
+
+
+def test_candidate_flight_fork_hook_discards_parent_lock_and_pending_rows(monkeypatch):
+    from agent_py_agent.agent.business_spaces import learning_candidate_flights as flights
+
+    parent = flights._Flights()
+    parent.active["parent"] = flights._Flight()
+    monkeypatch.setattr(flights, "_flights", parent)
+    with parent.lock:
+        flights._after_fork()
+        child = flights._flights
+        assert child is not parent and child.active == {}
+        assert child.lock.acquire(blocking=False)
+        child.lock.release()
+
+
+def test_candidate_flight_reports_same_generation_store_failure_once(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_store.candidate_page_index import (
+        CandidateIndexUnavailableError,
+    )
+
+    from agent_py_agent.agent.business_spaces.learning_candidate_flights import (
+        CandidatePageReadFailure,
+        read_candidate_cards,
+    )
+
+    path = tmp_path / "authority"
+    path.write_text("first")
+    waiting = _observe_follower_wait(monkeypatch)
+    started, proceed = threading.Event(), threading.Event()
+    reads = []
+
+    def load():
+        reads.append(True)
+        started.set()
+        assert proceed.wait(10)
+        raise CandidateIndexUnavailableError.warming()
+
+    def call(expected):
+        try:
+            read_candidate_cards(path, ("owner", "actor"), load)
+        except expected as exc:
+            assert exc.__cause__ is None
+            return exc.error_code
+        raise AssertionError("missing same-generation store failure")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(call, CandidateIndexUnavailableError)
+        assert started.wait(5)
+        follower = pool.submit(call, CandidatePageReadFailure)
+        try:
+            assert waiting.wait(5)
+        finally:
+            proceed.set()
+        assert first.result(timeout=10) == follower.result(timeout=10) == "CANDIDATE_INDEX_WARMING"
+    assert len(reads) == 1
+    assert read_candidate_cards(path, ("owner", "actor"), lambda: ("later", ())) == ("later", ())
