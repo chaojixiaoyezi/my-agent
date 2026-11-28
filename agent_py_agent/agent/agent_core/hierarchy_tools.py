@@ -215,13 +215,14 @@ def _prepare_child_creation(agent: object, params: dict, *, tool_name: str) -> H
         return _schedule_error(
             "缺少当前 subagent runner 上下文；顶层派工请直接使用 create_subagents。",
             tool_name=tool_name,
+            effect_outcome="not_started",
         )
     child_specs = _hierarchy_child_specs(agent, params, tool_name=tool_name)
     if isinstance(child_specs, ToolHandlerOutcome):
         return child_specs
     bulk_error = _bulk_schedule_error(agent, child_specs)
     if bulk_error:
-        return _schedule_error(bulk_error, tool_name=tool_name)
+        return _schedule_error(bulk_error, tool_name=tool_name, effect_outcome="not_started")
     capacity = checked_creation_capacity(agent)
     if isinstance(capacity, ToolHandlerOutcome):
         return capacity
@@ -253,13 +254,13 @@ def _prepare_child_creation(agent: object, params: dict, *, tool_name: str) -> H
         return subagent_quota_result(len(child_specs), slots, limits)
     target_error = _hierarchy_target_error(agent, child_specs)
     if target_error:
-        return _schedule_error(target_error, tool_name=tool_name)
+        return _schedule_error(target_error, tool_name=tool_name, effect_outcome="not_started")
     if read_scope_error := _child_input_read_scope_error(agent, params, child_specs, tool_name):
         return read_scope_error
     try:
         return _schedule_request(ScheduleRequestBuildParams(agent, parent_run_id, child_specs, params))
     except (IndexError, TypeError, ValueError) as exc:
-        return _schedule_error(_schedule_validation_error_message(exc), tool_name=tool_name)
+        return _schedule_error(_schedule_validation_error_message(exc), tool_name=tool_name, effect_outcome="not_started")
     except PermissionError as exc:
         return ToolHandlerOutcome(
             tool_name,
@@ -416,7 +417,10 @@ def _schedule_error(
     code: str = "TOOL_INVALID_ARGUMENTS",
     *,
     tool_name: str = "create_subagents",
+    effect_outcome: str = "",
 ) -> ToolHandlerOutcome:
+    if effect_outcome:
+        return ToolHandlerOutcome(tool_name, False, message, error_code=code, effect_outcome=effect_outcome)
     return ToolHandlerOutcome(tool_name, False, message, error_code=code)
 
 
@@ -640,6 +644,7 @@ def _hierarchy_child_specs(
         return _schedule_error(
             "子代理创建只接受 children；请移除 child_specs。",
             tool_name=tool_name,
+            effect_outcome="not_started",
         )
     raw_children = params.get("children")
     if raw_children is None:
@@ -693,11 +698,11 @@ def _hierarchy_child_spec(
     tool_name: str,
 ) -> HierarchyChildSpec | ToolHandlerOutcome:
     if not isinstance(raw, dict):
-        return _schedule_error("children 每一项必须是对象。", tool_name=tool_name)
+        return _schedule_error("children 每一项必须是对象。", tool_name=tool_name, effect_outcome="not_started")
     raw = normalize_create_output_params(raw, agent)
     goal = str(raw.get("goal") or "").strip()
     if not goal:
-        return _schedule_error("children 每一项必须包含 goal。", tool_name=tool_name)
+        return _schedule_error("children 每一项必须包含 goal。", tool_name=tool_name, effect_outcome="not_started")
     try:
         attrs = create_task_attributes(raw, agent)
     except (ModelProfileError, SubagentInputMediaError) as exc:
