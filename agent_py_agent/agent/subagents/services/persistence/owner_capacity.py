@@ -1040,8 +1040,7 @@ def _settle_or_classify_run(service, run_id, now):
             return "unsupervised"
         if not task_status_in(task.status, SUBAGENT_ENDED_STATUSES):
             return "supervised" if has_fresh_runner_session(task, now=now) else "unsupervised"
-        with service.run_index.connect(write=True) as local:
-            service.run_index.upsert(task, connection=local)
+        with service.run_index.upserting(task) as local:
             # 本地索引早已是终态时 upsert 不记容量变化；按同一已提交行补记，交给事务出口的正常 settle。
             local.owner_capacity_changes.setdefault(
                 run_id, local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone(),
