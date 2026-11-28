@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -176,7 +176,7 @@ generation._generate_backend_response=provider
 generation._wait_for_generation_result=wait
 payload=Payload();reference=weakref.ref(payload)
 request=SimpleNamespace(agent=SimpleNamespace(),prompt='',payload=payload)
-state=SimpleNamespace(ledger=Ledger(),call_id='synthetic')
+state=SimpleNamespace(ledger=Ledger(),call_id='synthetic',liveness=generation._CallLiveness())
 gc.disable()
 generation._generate_through_wall_guard(request,state)
 del payload,request,state
@@ -218,7 +218,7 @@ def test_consumed_provider_failure_preserves_original_exception_and_traceback(mo
     monkeypatch.setattr(generation, '_effective_model_request_timeout_seconds', lambda *args, **kwargs: 2)
     monkeypatch.setattr(generation, '_generate_backend_response', provider)
     request = SimpleNamespace(agent=SimpleNamespace(backend=None), prompt='')
-    state = SimpleNamespace(ledger=Ledger(), call_id='synthetic')
+    state = SimpleNamespace(ledger=Ledger(), call_id='synthetic', liveness=generation._CallLiveness())
     with pytest.raises(ValueError) as caught:
         generation._generate_through_wall_guard(request, state)
     assert caught.value is error
@@ -276,8 +276,10 @@ def test_tui_first_metadata_thread_is_stream(startup_gateway, first, monkeypatch
     assert thread.verbose_level == 'stream', thread.to_dict()
     assert thread.metadata.get('verbose_level_source') == 'tui_default'
     status = execute_chat_control(execution, parse_conversation_control('/status'))
-    assert status.ok
-    assert 'stream' in status.message, status.message
+    assert status.ok and status.status is not None
+    assert not status.operation_id, status
+    verbose = execute_chat_control(execution, parse_conversation_control('/verbose'))
+    assert verbose.ok and verbose.message == '当前详细过程模式：流式更新。', verbose
     from agent_py_agent.agent.gateway_parts import request_execution
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths
     from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
@@ -324,7 +326,9 @@ def test_control_receipt_freezes_display_capability_and_preserves_legacy_replay(
 
     client = make_gateway_chat_client(_startup_args(startup_gateway))
     execution = ChatControlExecution(client, True, ChatControlState(False, 0, '', 0, 'receipt'), tui_streaming=True)
-    command = parse_conversation_control('/status')
+    status = execute_chat_control(execution, parse_conversation_control('/status'), message_id='snapshot-status')
+    assert status.ok and status.status is not None and not status.operation_id, status
+    command = parse_conversation_control('/verbose')
     first = execute_chat_control(execution, command, message_id='tui-display')
     assert first.ok and first.operation_id
     path = gateway_control_operation_path(startup_gateway.paths, first.operation_id)
@@ -357,11 +361,11 @@ def test_control_receipt_freezes_display_capability_and_preserves_legacy_replay(
     for key, value in (('expected_turn_id', 'different-turn'), ('target_control_message_id', 'different-target'),
                        ('expected_execution', {'thread_id': 'different-thread'})):
         changed_scope = replace(retry_scope, metadata={**retry_scope.metadata, key: value})
-        _, changed_digest = gateway_control_operation_identity(changed_scope, '/status')
-        assert not control_input_matches_receipt(old_receipt, changed_scope, '/status', changed_digest)
+        _, changed_digest = gateway_control_operation_identity(changed_scope, '/verbose')
+        assert not control_input_matches_receipt(old_receipt, changed_scope, '/verbose', changed_digest)
     changed_scope = replace(retry_scope, workspace={'cwd': '/different/workspace', 'roots': []})
-    _, changed_digest = gateway_control_operation_identity(changed_scope, '/status')
-    assert not control_input_matches_receipt(old_receipt, changed_scope, '/status', changed_digest)
+    _, changed_digest = gateway_control_operation_identity(changed_scope, '/verbose')
+    assert not control_input_matches_receipt(old_receipt, changed_scope, '/verbose', changed_digest)
 
 
 
@@ -841,6 +845,12 @@ def _stop_entry(lane, record, scope, entry):
 @pytest.mark.parametrize("lane", [4, 0], indirect=True)
 @pytest.mark.parametrize("sealed", [False, True])
 def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monkeypatch, sealed):
+    import time
+
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+    from agent_py_agent.agent.io import sqlite_pool
+
     enqueue(lane)
     claim, user, key = dispatch(lane)
     if lane.scheduler is not None:
@@ -861,7 +871,24 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
 
     monkeypatch.setattr(recovery, "write_json_file_atomic", write)
     response = {"id": claim.request_id, "status": "done", "ok": True, "output": "original answer"}
-    with _no_resource_growth():
+    projection_path = RecoveryPendingIndex(lane.paths.root).path
+    history_path = GatewayHistoryIndex(lane.paths).path
+
+    def retire_projection(path):
+        held = sqlite_pool.held_connections_by_db()
+        assert held.get(str(path), {}).get("in_use", 0) == 0
+        sqlite_pool.retire_idle_connections(
+            path=path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+        )
+        assert str(path) not in sqlite_pool.held_connections_by_db()
+
+    # 只推进当前夹具投影的空闲退休时钟，原始 FD 数仍完整参与断言。
+    retire_projection(projection_path)
+    retire_projection(history_path)
+    with _no_resource_growth(), ExitStack() as resources:
+        resources.callback(retire_projection, projection_path)
+        # 成功修复还会发布该夹具的历史；在整段结束且租约归还后回收。
+        resources.callback(retire_projection, history_path)
         before_failure_resources = _resource_count()
         if sealed:
             original_write(claim.path, recovery._terminal_gateway_request_payload(
@@ -871,6 +898,7 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
             assert first.load_errors
         else:
             finish(lane, claim, response)
+        retire_projection(projection_path)
         assert _resource_count() == before_failure_resources
         assert failures == [True]
         assert exact in worker._CLAIM_EPOCHS

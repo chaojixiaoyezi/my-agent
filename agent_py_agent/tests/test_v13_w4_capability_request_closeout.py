@@ -406,7 +406,9 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     """原claim/worker/core/control/stream往返；仅外部模型用有界Event后端，非真实供应商验收。"""
     import json
     import threading
+    import time
     from dataclasses import replace
+    from pathlib import Path
     from uuid import uuid4
 
     from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
@@ -417,6 +419,7 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
     from agent_py_agent.agent.gateway_parts.request_execution import claimed_request_chunk_path
+    from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 
@@ -525,6 +528,15 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     workspace = restarted.subagents.workspace
     assert workspace == agent.subagents.workspace
     _retire_idle_run_index(workspace)
+    # 夹具的请求已收口且原线程已加入；沿真实空闲时钟仅退役该入站投影。
+    admission_path = paths.root / "requests" / "inbox-admission.sqlite3"
+    held = sqlite_pool.held_connections_by_db()
+    assert all(counts["in_use"] == 0 for path, counts in held.items()
+               if Path(path).is_relative_to(paths.root))
+    sqlite_pool.retire_idle_connections(
+        path=admission_path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+    )
+    assert str(admission_path) not in sqlite_pool.held_connections_by_db()
     # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)

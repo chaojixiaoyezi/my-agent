@@ -220,7 +220,7 @@ def test_sidecar_type_is_rechecked_on_warm_writer(path, opens, suffix):
     assert _rows(path) == [(1,)]
 
 
-def test_database_error_busy_and_deadline_drop_writer(path, opens):
+def test_database_error_busy_and_borrowed_deadline_drop_writer(path, opens, monkeypatch):
     _append(path, 1)
     with pytest.raises(sqlite3.DatabaseError):
         with projection.private_projection_connection(path) as connection:
@@ -234,8 +234,23 @@ def test_database_error_busy_and_deadline_drop_writer(path, opens):
     with pytest.raises(BlockingIOError, match="budget expired"):
         _append(path, 6, deadline=time.monotonic() - 1)
     _append(path, 7)
+    assert len(opens) == 3
+
+    check_deadline = projection.check_io_deadline
+    expired = threading.Event()
+
+    def expire_after_borrow(deadline):
+        check_deadline(time.monotonic() - 1 if expired.is_set() else deadline)
+
+    monkeypatch.setattr(projection, "check_io_deadline", expire_after_borrow)
+    with pytest.raises(BlockingIOError, match="budget expired"):
+        with projection.private_projection_connection(path, deadline=time.monotonic() + 10) as connection:
+            connection.execute("INSERT INTO facts VALUES (8)")
+            expired.set()
+    expired.clear()
+    _append(path, 9)
     assert len(opens) == 4
-    assert _rows(path) == [(1,), (3,), (5,), (7,)]
+    assert _rows(path) == [(1,), (3,), (5,), (7,), (9,)]
 
 
 def test_warm_borrow_restores_durability_factory_and_timeout(path, opens):

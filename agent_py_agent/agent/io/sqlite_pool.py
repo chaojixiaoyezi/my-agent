@@ -198,13 +198,14 @@ class _Registry:
                 if not stack:
                     del self.idle[key]
 
-    def retire_idle(self, now: float, *, from_checkout: bool = False) -> int:
+    def retire_idle(self, now: float, *, from_checkout: bool = False, path: Path | None = None) -> int:
         with self.lock:
             if from_checkout:
                 if now < self.next_retirement:
                     return 0
                 self.next_retirement = now + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-            entries = [entry for group in self.entries.values() for entry in group]
+            groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
+            entries = [entry for group in groups for entry in group]
         retired = 0
         for entry in entries:
             with entry.lock:
@@ -290,12 +291,15 @@ def invalidate(path: Path) -> None:
 
 # LLM: 由 Gateway 退役段定期调用；S3-11a 起也清理跨线程停放栈（到期的、库已有恢复意图的）。只关闲置项，不碰借出中的连接。
 # 函数用途: 回收达到空闲期限的物理连接，返回实际关闭数。
-def retire_idle_connections(*, now: float | None = None) -> int:
-    """回收达到空闲期限的物理连接，返回实际关闭数。"""
+def retire_idle_connections(*, now: float | None = None, path: Path | None = None) -> int:
+    """回收达到空闲期限的物理连接；指定 path 时只检查进程池中的该库。"""
+    cutoff = _now() if now is None else now
+    if path is not None:
+        return _REGISTRY.retire_idle(cutoff, path=_absolute(path))
+
     from ..runtime_db.recovery_guard import sweep_parked_runtime_connections
 
     drain_collected_releases()
-    cutoff = _now() if now is None else now
     return (_REGISTRY.retire_idle(cutoff) + sum(pool.retire_idle(cutoff) for pool in _external_pools())
             + sweep_parked_runtime_connections(cutoff))
 

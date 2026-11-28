@@ -147,6 +147,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
                     if not _has_projection_wal(old_sidecars):
                         _remember_projection_wal_binding(db, path, identity, old_sidecars, sidecars)
+            except BlockingIOError:
+                # 借用前的争用不能淘汰健康连接；借用者的失败由池在归还时释放。
+                raise
             except BaseException:
                 discard_budgeted_writer(path)
                 raise
@@ -154,8 +157,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
             raise BlockingIOError(errno.EBUSY, "projection is busy", str(path)) from exc
         raise
-    except (OSError, ValueError):
-        if not entered_lock:
+    except (OSError, ValueError) as error:
+        if not entered_lock and not isinstance(error, BlockingIOError):
+            # 父链验证失败仍须收回旧连接。未获得路径锁或已有截止的调用方没有该租约。
             discard_budgeted_writer(path)
         raise
 
