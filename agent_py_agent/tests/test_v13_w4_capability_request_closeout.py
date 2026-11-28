@@ -263,7 +263,10 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
         except BaseException as error:
             errors.append(error)
 
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
     from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
     from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
     from agent_py_agent.tests.test_rework_v14_admission_io_recovery import fd_count
 
@@ -302,9 +305,28 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     assert sqlite_pool.held_connections_by_db().get(str(run_index), {}).get("in_use", 0) == 0
     sqlite_pool.invalidate(run_index)
     assert str(run_index) not in sqlite_pool.held_connections_by_db()
+    # 终态修复已完成，分别沿三个已确认归属的原池生命周期释放空闲句柄。
+    _retire_idle_gateway_fixture_path(RecoveryPendingIndex(hot.paths.root).path)
+    _retire_idle_gateway_fixture_path(GatewayHistoryIndex(hot.paths).path)
+    guidance_path = hot.agent.conversation_store.guidance.ledger.pending_index().path
+    assert sqlite_pool.held_connections_by_db().get(str(guidance_path), {}).get("in_use", 0) == 0
+    assert retire_idle_runtime_connections(guidance_path)
+    assert str(guidance_path) not in sqlite_pool.held_connections_by_db()
     gc.collect()
     assert fd_count() - before <= 0
     assert _fd_snapshot() <= before_fds
+
+
+def _retire_idle_gateway_fixture_path(path):
+    import time
+
+    from agent_py_agent.agent.io import sqlite_pool
+
+    assert sqlite_pool.held_connections_by_db().get(str(path), {}).get("in_use", 0) == 0
+    sqlite_pool.retire_idle_connections(
+        path=path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+    )
+    assert str(path) not in sqlite_pool.held_connections_by_db()
 
 
 def _fd_snapshot():
@@ -406,7 +428,6 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     """原claim/worker/core/control/stream往返；仅外部模型用有界Event后端，非真实供应商验收。"""
     import json
     import threading
-    import time
     from dataclasses import replace
     from pathlib import Path
     from uuid import uuid4
@@ -533,10 +554,7 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     held = sqlite_pool.held_connections_by_db()
     assert all(counts["in_use"] == 0 for path, counts in held.items()
                if Path(path).is_relative_to(paths.root))
-    sqlite_pool.retire_idle_connections(
-        path=admission_path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
-    )
-    assert str(admission_path) not in sqlite_pool.held_connections_by_db()
+    _retire_idle_gateway_fixture_path(admission_path)
     # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)
