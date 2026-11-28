@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from itertools import repeat
 from types import SimpleNamespace
 
 import pytest
@@ -323,16 +324,14 @@ class _OversizedSummaryBackend(_NativeSummaryBackend):
         return ModelResponse(text="过大的摘要" * 20_000, backend=self.name)
 
 
-# LLM: 第一份响应固定为空，后续响应由测试显式脚本提供；第三次请求会耗尽脚本，不能静默重复。
+# 缺省持续返回空正文；显式有限脚本仍会揭示多余的发送。
 # 类用途: 记录实际摘要请求和返回对象，区分持续空答与一次修复成功，不访问网络。
 class _EmptySummaryBackend(_SummaryBackend):
     name = "empty-summary-test"
 
-    # LLM: 只初始化本用例内的响应脚本，默认恰好两份空答；记录沿原 fake 的请求捕获逻辑。
-    # 函数用途: 准备一次空摘要及唯一补发的可观察结果。
-    def __init__(self, texts: tuple[str, ...] = ("", "")) -> None:
+    def __init__(self, texts: tuple[str, ...] | None = None) -> None:
         super().__init__()
-        self._texts = iter(texts)
+        self._texts = iter(texts) if texts is not None else repeat("")
         self.responses: list[ModelResponse] = []
 
     # LLM: 保留父 fake 记录的完整请求，只替换返回正文；响应列表用于证明重试前后的实际结果。
@@ -662,13 +661,39 @@ def test_forced_compact_passes_optional_instructions_as_soft_summary_context(tmp
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
-# 函数用途: 验证完成但空的摘要响应按原机械回退提交。
+def _assert_failed_compact_kept_source(agent, before, source, code):
+    saved = agent.conversation_store.threads.require(before.thread_id)
+    assert saved.compact_failure_code == code
+    assert saved.compact_consecutive_failures == before.compact_consecutive_failures + 1
+    assert saved.summary == before.summary
+    assert saved.compact_generation == before.compact_generation
+    assert saved.compact_checkpoint_id == before.compact_checkpoint_id
+    assert saved.compacted_through_message_id == before.compacted_through_message_id
+    assert saved.compacted_through_byte_offset == before.compacted_through_byte_offset
+    assert saved.compact_source_messages == before.compact_source_messages
+    rows, errors = agent.conversation_store.messages.after_compact_report(saved)
+    assert not errors and rows == source
+
+
+# 空正文不得生成普通检查点。完整无损回退的独立合同由严格恢复用例覆盖。
 def test_completed_empty_compact_response_commits_mechanical_fallback(tmp_path) -> None:
     agent = _agent(tmp_path, context_tokens=20_000)
-    backend = _EmptySummaryBackend()
-    agent.backend = backend
+    agent.backend = _SummaryBackend()
     request = _request("ou_empty_compact")
     context = _context(agent, request, "gw-create", "开始")
+    for role in ("user", "assistant"):
+        assert append_gateway_conversation_message(
+            agent, request, context, request_id=f"gw-prior-{role}", role=role,
+            content="上一代会话的事实。" * 400,
+        )
+    previous = prepare_conversation_context(
+        agent, agent.conversation_store, agent.conversation_store.threads.require(context.thread_id),
+        options=ConversationCompactOptions(force=True),
+    ).thread
+    assert previous.compact_generation == 1 and previous.compact_checkpoint_id
+    assert previous.compacted_through_byte_offset > 0
+    backend = _EmptySummaryBackend()
+    agent.backend = backend
     for role, content in (
         ("user", "继续紫藤项目，保留端口 8080。" + " 详细背景记录。" * 400),
         ("assistant", "已经检查项目，下一步运行测试。" + " 详细过程记录。" * 400),
@@ -684,29 +709,21 @@ def test_completed_empty_compact_response_commits_mechanical_fallback(tmp_path) 
     thread = agent.conversation_store.threads.load(context.thread_id)
     assert thread is not None
 
-    result = prepare_conversation_context(
-        agent,
-        agent.conversation_store,
-        thread,
-        options=ConversationCompactOptions(current_prompt="继续", force=True),
-    )
-
-    # 完成且空正文只原样补发一次；两次仍空后，原机械回退及全部事实仍须满足。
-    assert backend.calls == 2
-    assert [response.text for response in backend.responses] == ["", ""]
-    assert backend.prompts[0] == backend.prompts[1]
-    # on_chunk 绑定每次调用的账本观察者；其余模型输入、工具和请求选项必须全部相同。
-    assert {key: value for key, value in backend.kwargs[0].items() if key != "on_chunk"} == {
-        key: value for key, value in backend.kwargs[1].items() if key != "on_chunk"
-    }
-    assert result.compacted is True
-    assert result.thread.compact_generation == 1
-    assert result.thread.compact_consecutive_failures == 0
-    assert result.thread.summary.startswith(
-        "[conversation-compact-mechanical-fallback]"
-    )
-    assert "紫藤项目" in result.thread.summary
-    assert "8080" in result.thread.summary
+    source, errors = agent.conversation_store.messages.after_compact_report(thread)
+    assert not errors and len(source) == 2
+    with pytest.raises(ConversationCompactError) as raised:
+        prepare_conversation_context(
+            agent, agent.conversation_store, thread,
+            options=ConversationCompactOptions(current_prompt="继续", force=True),
+        )
+    assert raised.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+    facts = raised.value.attempt_facts
+    assert facts["empty_count"] == backend.calls == sum(facts["consumed_by_stage"].values())
+    assert backend.calls > 2 and all(not response.text for response in backend.responses)
+    assert facts["exhausted_cause"] == "segment_empty_no_variant"
+    assert backend.prompts[1].startswith(backend.prompts[0] + "\n\n")
+    assert "上一轮没有输出摘要正文" in backend.prompts[1]
+    _assert_failed_compact_kept_source(agent, thread, source, raised.value.code)
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
@@ -734,10 +751,17 @@ def test_first_empty_compact_response_retries_once_then_commits_model_summary(tm
 
     assert backend.calls == 2
     assert [response.text for response in backend.responses] == ["", recovered]
-    assert backend.prompts[0] == backend.prompts[1]
-    assert {key: value for key, value in backend.kwargs[0].items() if key != "on_chunk"} == {
-        key: value for key, value in backend.kwargs[1].items() if key != "on_chunk"
+    assert backend.prompts[1].startswith(backend.prompts[0] + "\n\n")
+    assert "上一轮没有输出摘要正文" in backend.prompts[1]
+    first, retry = backend.kwargs
+    assert {key: value for key, value in first.items() if key not in {"on_chunk", "request_options"}} == {
+        key:value for key,value in retry.items() if key not in {"on_chunk", "request_options"}
     }
+    first_options, retry_options = first["request_options"], retry["request_options"]
+    assert first_options.first_event_timeout_seconds > 0 and retry_options.first_event_timeout_seconds > 0
+    assert replace(retry_options, first_event_timeout_seconds=first_options.first_event_timeout_seconds) == first_options, (
+        first_options.token_budget, retry_options.token_budget
+    )
     assert result.compacted is True and result.thread.compact_generation == 1
     assert result.thread.compact_consecutive_failures == 0
     assert recovered in result.thread.summary
@@ -765,17 +789,18 @@ def test_transcript_compact_tool_call_is_never_executed(tmp_path, caplog) -> Non
             content=content,
         )
 
-    compacted = gateway_conversation_context(
-        GatewayConversationLoadRequest(agent, request, "gw-force", "继续"),
-        force_compact=True,
-    )
-
-    assert compacted.compact_generation == 1
-    # W12 同面修复仍回工具后，预算层安全清空不合格正文，EMPTY 机械回退完整保留事实。
-    # 原始 TOOL_CALL 诊断须保留；冻结前缀禁止额外分段，任何工具都不得执行。
-    assert "- reason: EMPTY" in compacted.compact_summary
+    thread = agent.conversation_store.threads.require(context.thread_id)
+    source, errors = agent.conversation_store.messages.after_compact_report(thread)
+    assert not errors and len(source) == 2
+    with pytest.raises(ConversationCompactError) as raised:
+        gateway_conversation_context(
+            GatewayConversationLoadRequest(agent, request, "gw-force", "继续"),
+            force_compact=True,
+        )
+    assert raised.value.code == "COMPACT_EMPTY_SUMMARY"
+    _assert_failed_compact_kept_source(agent, thread, source, raised.value.code)
     assert not (tmp_path / "compact-tool-must-not-run.txt").exists()
-    assert backend.calls == 2
+    assert backend.calls == 3
     assert str(backend.prompts[1]).startswith(str(backend.prompts[0]) + "\n\n")
     assert "上一轮你输出了工具调用而不是摘要" in backend.prompts[1]
     assert {key: value for key, value in backend.kwargs[0].items()
@@ -794,12 +819,14 @@ def test_transcript_compact_tool_call_is_never_executed(tmp_path, caplog) -> Non
     ) == original_options
     assert backend.kwargs[0].get("tools")
     assert backend.kwargs[0].get("tool_choice").mode == "auto"
-    assert backend.kwargs[1].get("tool_choice") == backend.kwargs[0].get("tool_choice")
+    assert backend.kwargs[1]["tool_choice"].mode == "none"
+    assert backend.kwargs[2]["tool_choice"].mode == "none"
+    assert backend.kwargs[2]["tools"] == []
     assert backend.kwargs[1].get("tools") == backend.kwargs[0].get("tools")
     diagnostic = [record.compact_response_shape for record in caplog.records
                   if hasattr(record, "compact_response_shape")]
-    assert [item["reason"] for item in diagnostic] == ["TOOL_CALL", "TOOL_CALL", "EMPTY"]
-    assert [item["tool_use_count"] for item in diagnostic] == [1, 1, 0]
+    assert [item["reason"] for item in diagnostic] == ["TOOL_CALL", "TOOL_CALL", "TOOL_CALL", "EMPTY"]
+    assert [item["tool_use_count"] for item in diagnostic] == [1, 1, 1, 0]
     assert diagnostic[0]["purpose"] == "conversation_compact_summary" and diagnostic[0]["thread_id"]
     assert "unsafe" not in caplog.text and "我将调用工具后再总结" not in caplog.text
 
@@ -816,16 +843,19 @@ def test_empty_transcript_summary_logs_typed_shape_without_content(caplog, think
         if thinking else [],
     )
     calls = []
-    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt: calls.append(prompt) or response))
+    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt, **_kwargs: calls.append(prompt) or response))
     row = MessageLogEntry(message_id="m", thread_id="t", role="user", content="PRIVATE-SOURCE")
 
-    summary = _summarize(agent, "", {}, [row])
-
-    expected_calls = 1 if thinking else 2
-    assert len(calls) == expected_calls and summary.startswith("[conversation-compact-mechanical-fallback]")
-    assert all(prompt == calls[0] for prompt in calls)
+    with pytest.raises(ConversationCompactError) as raised:
+        _summarize(agent, "", {}, [row])
+    if thinking:
+        assert raised.value.code == "COMPACT_EMPTY_SUMMARY" and len(calls) == 1
+    else:
+        assert raised.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+        assert raised.value.attempt_facts["empty_count"] == len(calls)
+        assert calls[1].startswith(calls[0] + "\n\n")
     records = [record.compact_response_shape for record in caplog.records if hasattr(record, "compact_response_shape")]
-    assert len(records) == expected_calls
+    assert len(records) == (1 if thinking else len(calls) - 1)
     expected_shape = {
         "reason": "EMPTY", "text_chars": 0, "tool_use_count": 0, "thinking_only": thinking,
         "stop_reason": response.stop_reason, "runtime_status": response.runtime_status,
@@ -843,18 +873,22 @@ def test_empty_transcript_summary_logs_typed_shape_without_content(caplog, think
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
 # 函数用途: 验证压缩诊断对不可信标签作长度约束。
 def test_compact_response_diagnostic_bounds_untrusted_labels(caplog):
+    caplog.set_level("INFO", logger=budget_module.__name__)
     response = ModelResponse(text="", backend="fake", stop_reason="x" * 10000, runtime_reason="PRIVATE BODY\nPRIVATE KEY")
     calls = []
-    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt: calls.append(prompt) or response))
-    _summarize(agent, "", {}, [])
-    records = [record.compact_response_shape for record in caplog.records if hasattr(record, "compact_response_shape")]
-    assert len(calls) == 2 and calls[0] == calls[1]
-    assert len(records) == 2
-    assert records[0]["stop_reason"] == "invalid_label"
-    assert records[0]["runtime_reason"] == "invalid_label"
-    assert all(record["stop_reason"] == "invalid_label" for record in records)
-    assert all(record["runtime_reason"] == "invalid_label" for record in records)
-    assert len(caplog.text) < 2000 and "PRIVATE" not in caplog.text
+    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt, **_kwargs: calls.append(prompt) or response))
+    with pytest.raises(ConversationCompactError) as raised:
+        _summarize(agent, "", {}, [])
+    assert raised.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+    assert raised.value.attempt_facts["empty_count"] == len(calls)
+    records = [record for record in caplog.records if hasattr(record, "compact_response_shape")]
+    assert len(calls) > 2 and calls[1].startswith(calls[0] + "\n\n")
+    assert len(records) == len(calls) - 1
+    assert all(record.compact_response_shape["stop_reason"] == "invalid_label" for record in records)
+    assert all(record.compact_response_shape["runtime_reason"] == "invalid_label" for record in records)
+    diagnostic_text = "\n".join(caplog.handler.format(record) for record in records)
+    assert len(diagnostic_text) < 2000
+    assert "PRIVATE" not in caplog.text and response.stop_reason not in caplog.text
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。

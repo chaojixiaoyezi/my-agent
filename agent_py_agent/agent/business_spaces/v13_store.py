@@ -327,7 +327,7 @@ class V13Store:
             return
         payloads = self._materialized(pending)
         self._write_payloads(payloads, admission)
-        write_bytes_atomic_beneath(self.owner_home, journal, _encode({}))
+        self._write_payloads([(journal, _encode({}))], admission)
 
     # LLM: 幂等键按主体和动作隔离，参数摘要与 CAS 都参与指纹；第一次响应和回执分别复制。
     # 函数用途: 同笔提交记录、可选集合元数据及回执；元数据不另建提交点或永久回执副本。

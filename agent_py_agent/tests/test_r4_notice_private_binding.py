@@ -249,6 +249,7 @@ def test_two_private_admins_share_real_quota_before_reading_second_owner_page(tm
         monkeypatch.setattr(parked, "owner_capacity", 1)
         status, seed = _post_notices(server, agent, "alice", _body("alice", alice))
         assert status == 200 and seed["thread_id"] == alice
+        eventually(lambda: not _owners(parked))
         requests = []
         read = http_handlers.read_gateway_client_notices
 
@@ -256,15 +257,34 @@ def test_two_private_admins_share_real_quota_before_reading_second_owner_page(tm
             requests.append(kw["scope"].user_id)
             return read(*args, **kw)
 
+        before_release, allow_release = threading.Event(), threading.Event()
+        finish = parked.finished
+        bob_actor = json.dumps(("private_identity", "feishu", "bob"))
+
+        def hold_refused_completion(response):
+            try:
+                if response.owner_id == bob_actor:
+                    before_release.set()
+                    assert allow_release.wait(10)
+            finally:
+                finish(response)
+
+        monkeypatch.setattr(parked, "finished", hold_refused_completion)
         monkeypatch.setattr(http_handlers, "read_gateway_client_notices", observe)
         body = _body("alice", alice, wait=12, after=seed["cursor"], event_after=seed["event_cursor"],
                      event_stream_id=seed["event_stream_id"])
         with closing(_begin(server, agent, "alice", body)):
             eventually(lambda: _owners(parked) == {"local/main": 1}
                        and server.request_event_hub.has_subscribers(("notice", "local/main")))
-            code, refusal = _post_notices(server, agent, "bob", _body("bob", bob))
-            assert code == 503 and refusal["error_code"] == "GATEWAY_HTTP_PARK_LIMIT"
-            assert "bob" not in requests and _owners(parked) == {"local/main": 1}
+            try:
+                code, refusal = _post_notices(server, agent, "bob", _body("bob", bob))
+                assert code == 503 and refusal["error_code"] == "GATEWAY_HTTP_PARK_LIMIT"
+                assert before_release.wait(5)
+                assert "bob" not in requests and _owners(parked).get("local/main") == 1
+            finally:
+                allow_release.set()
+            eventually(lambda: _owners(parked) == {"local/main": 1})
+            assert "bob" not in requests
         eventually(lambda: not _owners(parked))
         code, fresh = _post_notices(server, agent, "bob", _body("bob", bob))
         assert code == 200 and fresh["thread_id"] == bob and "bob" in requests

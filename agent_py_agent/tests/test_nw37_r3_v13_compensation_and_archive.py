@@ -37,6 +37,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_quota import (
     owner_quota_enforcer_from_policy,
+    reconcile_owner_quota_slice,
 )
 from agent_py_agent.agent.workflows.models import WorkflowRunRecord
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
@@ -217,6 +218,42 @@ def _arm_materialization_error(
     if fail_journal_read:
         monkeypatch.setattr(v13_store_mod, "read_bytes_beneath", wrapped_read)
     return state
+
+
+def test_v13_recovery_cannot_spend_uncleared_journal(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaExceeded
+
+    policy = tmp_path / "quota.json"
+    policy.write_text('{"max_disk_mb": 2}')
+    store = v13_store_mod.V13Store(tmp_path)
+    calls = 0
+
+    def mutate(rows):
+        nonlocal calls
+        calls += 1
+        rows["asset"] = {"body": "x" * (640 * 1024)}
+        return {"skill": "asset"}
+
+    def write():
+        return store.transaction("skill_operations", mutate, idempotency_key="one", params_digest="one")
+
+    state = _arm_materialization_error(monkeypatch, "skill_operations.json")
+    with pytest.raises(OSError) as first:
+        write()
+    assert first.value.errno == errno.EIO and state["materialize_failed"]
+    folder = tmp_path / "data" / "business_v13"
+    journal = folder / ".transaction.json"
+    committed = journal.read_bytes()
+    policy.write_text('{"max_disk_mb": 1}')
+    # 最终结果不足 1 MiB，但物化时原 journal 仍需占用空间。
+    with pytest.raises(OwnerQuotaExceeded) as rejected:
+        write()
+    projection = rejected.value.projection
+    assert projection.used_bytes < projection.max_bytes == 1024 * 1024 < projection.projected_bytes
+    assert journal.read_bytes() == committed and not (folder / "skill_operations.json").exists()
+    policy.write_text('{"max_disk_mb": 2}')
+    assert write() == {"skill": "asset"} and calls == 1
+    assert journal.read_bytes() == b"{}\n" and (folder / "skill_operations.json").is_file()
 
 
 def test_skills_lifecycle_post_journal_materialization_error_preserves_asset_and_replays(
@@ -679,6 +716,10 @@ def test_spaces_archive_skipped_workflow_run_allowed_while_active_blocked(r3_nat
             business_context={"space_id": paused_space_id},
         )
     )
+
+    # WorkflowRunStore 直接创建了运行文件，先让真实配额账覆盖这些写入再测归档判定。
+    quota = reconcile_owner_quota_slice(owner_home, max_entries=256, max_ms=1000)
+    assert quota["complete"], quota
 
     # 1. skipped 不应再阻止空间归档
     status, skipped_archive = _http_business(

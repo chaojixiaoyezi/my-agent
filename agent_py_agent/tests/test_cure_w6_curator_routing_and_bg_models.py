@@ -373,7 +373,7 @@ def test_background_agent_model_inheritance(tmp_path: Path, monkeypatch) -> None
     host = SimpleNamespace(
         conversation_store=conv_store,
         home_paths=SimpleNamespace(owner_id="owner", owner_home_dir=tmp_path),
-        config=SimpleNamespace(),
+        config=SimpleNamespace(max_background_agents_per_user=4),
     )
     actor = HostChannelActor("owner", source_thread.thread_id, "entry", "local", "local", "user")
 

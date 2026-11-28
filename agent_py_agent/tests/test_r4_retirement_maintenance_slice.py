@@ -11,6 +11,16 @@ from agent_py_agent.cli.gateway_loops import _RequestDispatcher
 from agent_py_agent.tests.test_conveyor_m18_control_operation_retention import _receipt
 
 
+@pytest.fixture(autouse=True)
+def _isolated_sqlite_pool(monkeypatch):
+    # 空闲连接登记与其缓存票据必须属于同一测试，避免继承前一台 Gateway 的缓存占用。
+    registry = sqlite_pool._Registry()
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", registry)
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+    yield
+    registry.retire_idle(float("inf"))
+
+
 def _dispatcher(tmp_path):
     dispatcher = object.__new__(_RequestDispatcher)
     dispatcher.paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -25,8 +35,7 @@ def _pool(path):
         path, check_same_thread=False, cached_statements=0), ensure_schema=lambda _: None)
 
 
-def test_original_receipt_lane_runs_while_one_idle_physical_close_waits(tmp_path, monkeypatch):
-    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+def test_original_receipt_lane_runs_while_one_idle_physical_close_waits(tmp_path):
     dispatcher = _dispatcher(tmp_path)
     pool, active = _pool(tmp_path / "original.sqlite"), _pool(tmp_path / "live.sqlite")
     with pool.checkout() as original:
@@ -73,9 +82,7 @@ def test_original_receipt_lane_runs_while_one_idle_physical_close_waits(tmp_path
     assert calls == ["storage-idle-retirement"]
 
 
-def test_failed_scheduled_close_keeps_physical_and_propagates_to_next_maintenance(tmp_path, monkeypatch):
-    # 单测独占本进程资源登记，避免其它用例留在中央工位的完成回执抢先被本轮消费。
-    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+def test_failed_scheduled_close_keeps_physical_and_propagates_to_next_maintenance(tmp_path):
     dispatcher = _dispatcher(tmp_path)
     pool = _pool(tmp_path / "retry.sqlite")
     with pool.checkout() as connection:

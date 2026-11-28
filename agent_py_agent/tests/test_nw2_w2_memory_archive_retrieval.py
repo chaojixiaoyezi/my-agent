@@ -176,15 +176,20 @@ def test_nw04_pending_read_index_wakes_and_advances_across_slices(
     long_term.add("user", "subsequent formal fact " + "b" * 32)
     monkeypatch.setattr(MemoryReadIndex, "rebuild_step", orig_rebuild_step)
 
-    assert read_index.coverage()["status"] == "missing"
+    changed = read_index.coverage()
+    assert changed["status"] == "partial" and changed["cursor"] == [0, 0]
+    assert changed["indexed_records"] == 0 and changed["total_records"] == 7
     assert _memory_read_index_pending(owner) is True
     assert _has_pending_memory_curator_work(owner) is True
 
     res_rebuilt = curator.run_maintenance_if_due(now=now + timedelta(seconds=4))
     assert res_rebuilt["status"] == "partial"
     assert read_index.coverage()["status"] == "partial"
+    assert read_index.coverage()["indexed_records"] == 2
     assert curator.run_maintenance_if_due(now=now + timedelta(seconds=5))["status"] == "partial"
+    assert read_index.coverage()["indexed_records"] == 4
     assert curator.run_maintenance_if_due(now=now + timedelta(seconds=6))["status"] == "partial"
+    assert read_index.coverage()["indexed_records"] == 6
     res_final = curator.run_maintenance_if_due(now=now + timedelta(seconds=7))
     assert res_final["status"] == "succeeded"
     assert read_index.coverage()["status"] == "complete"
@@ -405,16 +410,17 @@ def test_nw10_text_vector_cache_caches_corrupt_stamp_and_retries_only_on_oserror
     cache_path = tmp_path / "memory_text_vectors.json"
     cache_path.write_text("{corrupt-json", encoding="utf-8")
 
-    cache = TextVectorCache(cache_path)
     load_calls = 0
-    orig_load = cache._load
+    orig_load = TextVectorCache._load
 
-    def _counting_load():
+    def _counting_load(self):
         nonlocal load_calls
         load_calls += 1
-        return orig_load()
+        return orig_load(self)
 
-    cache._load = _counting_load  # type: ignore[method-assign]
+    monkeypatch.setattr(TextVectorCache, "_load", _counting_load)
+    cache = TextVectorCache(cache_path)
+    assert load_calls == 1
 
     # 初次读取学习当前文件指纹；相同指纹下后续多次读取必须 0 次重载。
     assert cache.get(["k1"]) == {}
@@ -447,19 +453,21 @@ def test_nw10_text_vector_cache_caches_corrupt_stamp_and_retries_only_on_oserror
     assert cache.last_read_error is None
 
     # 瞬态 OSError 不缓存失败指纹，错误恢复后下一次 get 立刻重试读盘成功。
-    cache._read_stamp = None
+    cache_path.write_text(healthy_doc + "\n", encoding="utf-8")
     fail_io = True
+    failed_reads = 0
     orig_read_text = Path.read_text
 
     def _flaky_read_text(self: Path, *args, **kwargs):
-        nonlocal fail_io
+        nonlocal failed_reads
         if self == cache_path and fail_io:
+            failed_reads += 1
             raise OSError("simulated transient cache read error")
         return orig_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", _flaky_read_text)
     assert cache.get(["k1"]) == {}
-    assert isinstance(cache.last_read_error, OSError)
+    assert failed_reads == 1 and isinstance(cache.last_read_error, OSError)
     assert cache._read_stamp is None
     fail_io = False
     assert cache.get(["k1", "k2"]) == {"k1": [0.5, 0.5], "k2": [0.25, 0.75]}

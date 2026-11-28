@@ -475,6 +475,8 @@ def test_w9_canary_list_triggers_degrades_on_quota_or_store_unavailable(w4_http,
     # 且经由真实 HTTP /client/business 路由通过严格结果 schema 校验。
     (main_owner.home_dir / "filler.bin").write_bytes(b"z" * (1024 * 1024 + 64))
     main_owner.quota_json.write_text(json.dumps({"max_disk_mb": 1}), encoding="utf-8")
+    quota = owner_quota.reconcile_owner_quota_slice(main_owner.home_dir, max_entries=256, max_ms=1000)
+    assert quota["complete"] and quota["used_bytes"] > 1024 * 1024, quota
 
     degraded = _ok_http(
         server,
@@ -731,6 +733,11 @@ def test_w9_w11_prelock_replay_reads_unmaterialized_journal(w4_http, monkeypatch
 
 
 def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path):
+    from agent_py_agent.agent.conversation.session_tasks import (
+        SESSION_TASK_ACCEPTED,
+        SESSION_TASK_DONE,
+    )
+
     owner_home = tmp_path / "owner-13"
     owner_home.mkdir(parents=True)
     clean_host = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=owner_home), conversation_store=None)
@@ -792,13 +799,13 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
         def list_page(self, *, limit=100, cursor=None):
             if cursor is None:
                 items = [
-                    SimpleNamespace(task_id=f"t-done-{i}", status="completed", metadata={"space_id": "space-nw-13"})
+                    SimpleNamespace(task_id=f"t-done-{i}", status=SESSION_TASK_DONE, metadata={"space_id": "space-nw-13"})
                     for i in range(100)
                 ]
                 return {"items": items, "next_cursor": "page-2"}
             assert cursor == "page-2"
             return {
-                "items": [SimpleNamespace(task_id="t-active-tail", status="running", metadata={"space_id": "space-nw-13"})],
+                "items": [SimpleNamespace(task_id="t-active-tail", status=SESSION_TASK_ACCEPTED, metadata={"space_id": "space-nw-13"})],
                 "next_cursor": None,
             }
 
@@ -806,11 +813,23 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
         home_paths=SimpleNamespace(owner_id="local/main", owner_home_dir=owner_home),
         conversation_store=SimpleNamespace(threads=tstore, session_tasks=_PagedSessionTasks()),
     )
-    active = business_host_ports.build_default_business_active_references(host)("space-nw-13", None)
-    by_kind = {item["kind"]: item["ref"] for item in active}
-    assert by_kind["workflow_run"] == "run-old-active"
-    assert by_kind["agent"] == active_thread.thread_id
-    assert by_kind["task"] == "t-active-tail"
+    def scan(source_host):
+        reader = business_host_ports.build_default_business_active_references(source_host)
+        checked = -1
+        while True:
+            try:
+                return reader("space-nw-13", None)
+            except BusinessError as exc:
+                if exc.code != "HOST_NOT_READY" or exc.details.get("reason") != "OPEN_OBLIGATION_SCAN_PENDING":
+                    raise
+                assert exc.details["checked_entries"] > checked
+                checked = exc.details["checked_entries"]
+
+    # 归档遇到第一条真实义务即拒绝，各来源单独放在前面，要求精确返回其深页记录。
+    assert scan(host) == [{"kind": "task", "ref": "t-active-tail", "reason_code": "ACTIVE_TASK"}]
+    only_threads = SimpleNamespace(home_paths=host.home_paths, conversation_store=SimpleNamespace(threads=tstore))
+    assert scan(only_threads) == [{"kind": "agent", "ref": active_thread.thread_id, "reason_code": "ACTIVE_AGENT"}]
+    assert scan(clean_host) == [{"kind": "workflow_run", "ref": "run-old-active", "reason_code": "ACTIVE_WORKFLOW_RUN"}]
 
     resolver = business_host_ports.build_default_business_space_reference_resolver(host)
     resolved = resolver("agent", "worker-old-agent", None)
@@ -825,8 +844,8 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
         ),
     )
     with pytest.raises(BusinessError) as exc_partial:
-        business_host_ports.build_default_business_active_references(bad_tasks_host)("space-nw-13", None)
-    assert exc_partial.value.code == "HOST_NOT_READY"
+        scan(bad_tasks_host)
+    assert exc_partial.value.code == "HOST_NOT_READY" and exc_partial.value.details["reason"] == "SESSION_TASK_SCAN_INCOMPLETE"
 
     stalled_tasks_host = SimpleNamespace(
         home_paths=SimpleNamespace(owner_home_dir=owner_home),
@@ -836,20 +855,20 @@ def test_active_references_and_resolver_scan_past_caps_and_fail_closed(tmp_path)
         ),
     )
     with pytest.raises(BusinessError) as exc_stalled:
-        business_host_ports.build_default_business_active_references(stalled_tasks_host)("space-nw-13", None)
-    assert exc_stalled.value.code == "HOST_NOT_READY"
+        scan(stalled_tasks_host)
+    assert exc_stalled.value.code == "HOST_NOT_READY" and exc_stalled.value.details["reason"] == "SESSION_TASK_CURSOR_STALLED"
 
     # 损坏 ThreadStore 报告错误时亦须 fail-closed。
     bad_threads_host = SimpleNamespace(
         home_paths=SimpleNamespace(owner_home_dir=owner_home),
         conversation_store=SimpleNamespace(
-            threads=SimpleNamespace(list_report=lambda **_: ([], [{"error": "corrupt"}])),
-            session_tasks=_PagedSessionTasks(),
+            threads=SimpleNamespace(list_report=lambda limit: ([], [{"error": "corrupt"}])),
+            session_tasks=None,
         ),
     )
     with pytest.raises(BusinessError) as exc_thread:
-        business_host_ports.build_default_business_active_references(bad_threads_host)("space-nw-13", None)
-    assert exc_thread.value.code == "HOST_NOT_READY"
+        scan(bad_threads_host)
+    assert exc_thread.value.code == "HOST_NOT_READY" and exc_thread.value.details["reason"] == "THREAD_STORE_UNREADABLE"
 
 
 def test_fs_watch_control_ring_evicts_and_never_bricks(tmp_path, monkeypatch):

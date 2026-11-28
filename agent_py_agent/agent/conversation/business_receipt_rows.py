@@ -189,4 +189,5 @@ class ReceiptRows:
         if pending is not None:
             payloads = self.materialized(pending)
             self.write(payloads, admission, recover_candidates=True)
-            write_bytes_atomic_beneath(self.root, self.journal, encode({}))
+            # 先结算物化，再为日志清空单独核准；未释放的日志字节不能抵扣物化峰值。
+            self.write([(self.journal, encode({}))], admission)

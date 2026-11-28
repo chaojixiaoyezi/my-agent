@@ -390,11 +390,14 @@ class _PlainReport:
     payload: dict
     load_error: dict | None = None
     lock_busy: bool = False
+    durability_pending: bool = False
+    transient: bool = False
 
 
 def test_slotted_report_matches_plain_and_real_consumer(tmp_path):
     assert "__dict__" not in GatewayJsonReadReport.__dict__
-    for values in (({},), ({"status": "done"}, None), ({}, {"code": "busy"}, True)):
+    for values in (({},), ({"status": "done"}, None), ({}, {"code": "busy"}, True),
+                   ({}, None, False, True), ({}, None, False, False, True)):
         assert asdict(GatewayJsonReadReport(*values)) == asdict(_PlainReport(*values))
     path = tmp_path / "root-1.json"
     path.write_text(json.dumps({"schema_version": "gateway_terminal_request.v1", "id": "root-1", "status": "done"}))
