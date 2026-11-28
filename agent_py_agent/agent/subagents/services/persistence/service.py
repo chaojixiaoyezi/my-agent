@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import threading
 import time
@@ -900,6 +901,26 @@ class SubAgentPersistenceService:
             )
             return copy.deepcopy(task)
 
+    def checkpoint_runner_exits(self, refs) -> bool:
+        """只把原执行器持久化的退出时刻按身份补记到原执行会话。"""
+        if self.read_only or (repo := getattr(self.manager, "runtime_db", None)) is None:
+            return False
+        try:
+            records = repo.runner_session_exits(refs)
+        except Exception:  # 原证明读失败不拦住其它停止投递，既有车道会重验。
+            logging.getLogger(__name__).warning("runner exit checkpoint read failed", exc_info=True)
+            return False
+        saved = False
+        for session in records:
+            try:
+                if self.save_runner_session(session["run_id"], session, now=session["ended_at"], verify_exit_identity=True):
+                    saved = True
+            except BlockingIOError:
+                continue  # 冻结物证已在库；停止车道在原节拍再试，不等待子任务写锁。
+            except Exception:
+                logging.getLogger(__name__).warning("runner exit checkpoint pending (run_id=%s)", session["run_id"], exc_info=True)
+        return saved
+
     # LLM: Narrow runner-session persistence may update only the newest canonical payload and
     # returns False when lifecycle or the exact active attempt fences the old lease.
     # 函数用途: 轻量保存 runner 心跳；终态后拒绝旧会话继续冒充运行中。
@@ -909,6 +930,7 @@ class SubAgentPersistenceService:
         session: dict[str, object],
         *,
         now: float,
+        verify_exit_identity: bool = False,
     ) -> bool:
         """Persist runner liveness without rebuilding task projections."""
 
@@ -920,11 +942,32 @@ class SubAgentPersistenceService:
         if not locator_path.exists():
             raise FileNotFoundError(f"子代理记录不存在: {run_id}")
         initial_task = self.task_from_payload(_read_state_payload(locator_path))
-        with locked_json_path(_canonical_state_guard_path(self.workspace, initial_task)):
+        with locked_json_path(_canonical_state_guard_path(self.workspace, initial_task), blocking=not verify_exit_identity):
             payload = _read_state_payload(locator_path)
+            if verify_exit_identity:
+                previous = (payload.get("attributes") or {}).get("runner_session") or {}
+                keys = ("schema_version", "run_id", "attempt_id", "launch_id", "session_id", "worker_pid",
+                        "worker_birth_token", "process_epoch", "started_at", "in_process")
+                started = session.get("started_at")
+                if (session.get("status") not in {"completed", "failed"} or not session.get("attempt_id")
+                        or not session.get("session_id") or session.get("run_id") != run_id
+                        or session.get("schema_version") != "runner_session_pool.v1"
+                        or not (type(now) in (int, float) and math.isfinite(now)
+                                and type(started) in (int, float) and 0 < started <= now)
+                        or any(key not in session or key not in previous or type(session[key]) is not type(previous[key])
+                               or session[key] != previous[key] for key in keys)):
+                    return False
+                if previous.get("status") in {"completed", "failed"} and previous.get("ended_at", 0) > 0:
+                    return (previous["status"], previous["ended_at"]) == (session["status"], now)
             if _runner_session_write_is_stale(payload, session):
                 return False
-            _merge_runner_session_payload(payload, session, now=now)
+            if verify_exit_identity:
+                # 物理退场发生在过去；补记原会话不得把任务最近心跳或业务状态更新时间拨回去。
+                payload["attributes"]["runner_session"] = dict(session)
+                payload["heartbeat_at"] = max(payload.get("heartbeat_at") or 0, now)
+                now = payload["updated_at"] = max(payload.get("updated_at") or 0, now)
+            else:
+                _merge_runner_session_payload(payload, session, now=now)
             canonical_ref = _canonical_state_ref_from_payload(payload)
             if not canonical_ref:
                 raise FileNotFoundError(f"canonical subagent state missing for runner session: {run_id}")

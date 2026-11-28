@@ -169,7 +169,8 @@ def test_get_never_rewrites_a_pending_stop_and_the_lane_converges_it(gateway, mo
     operation_id = body["operation_id"]
     assert code == 202 and body["control_state"] == "stop_convergence_pending", body
     assert body["convergence"]["pending"] == [
-        {"kind": "request", "id": "q-lane", "missing": ["terminal_committed", "capacity_released"]}]
+        {"kind": "request", "id": "q-lane", "missing": ["terminal_committed", "capacity_released"],
+         "reasons": ["original_terminal_unverified", "inbox_record_present"]}]
     assert _obligations(gateway) == [operation_id]
     before = _receipt_path(gateway, operation_id).read_bytes()
 
@@ -189,6 +190,7 @@ def test_get_never_rewrites_a_pending_stop_and_the_lane_converges_it(gateway, mo
 
 def test_deadline_turns_pending_into_unconfirmed_without_restopping(gateway, monkeypatch):
     agent, paths, _ = gateway
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     path = _queued(gateway, _thread(gateway), "q-deadline")
     release = _hold_queued_settlement(monkeypatch)
     code, body = _stop(gateway, "stop-deadline")

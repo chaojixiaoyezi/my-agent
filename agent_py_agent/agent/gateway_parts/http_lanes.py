@@ -23,6 +23,7 @@ from .http_routes import match_gateway_http_route
 from .io import gateway_request_deadline_scope
 from .request_event_hub import Gap
 
+stop_handoff_allowed: ContextVar[bool] = ContextVar('gateway_http_stop_handoff_allowed', default=False)
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
 http_enqueued_at: ContextVar[float | None] = ContextVar('gateway_http_enqueued_at', default=None)
 # 当前请求所在车道的排队计数探针；只在车道 worker 执行原处理器期间有值。
@@ -619,6 +620,7 @@ class HTTPLaneRouter:
         if not ticket.claim_running():
             return
         record_lane_dequeue(ticket.lane, start - ticket.enqueued_at)
+        handoff = stop_handoff_allowed.set(ticket.lane != 'stop')
         token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
         # 本票已出队；探针只数同一执行器里仍在排队的其它票，供处理器内的可选等待让出 worker。
         queue = getattr(ticket.executor, '_work_queue', None)
@@ -630,10 +632,40 @@ class HTTPLaneRouter:
             with gateway_request_deadline_scope(budget, http=True, enqueued_at=ticket.enqueued_at):
                 handed_off = self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
+            stop_handoff_allowed.reset(handoff)
             _lane_backlog.reset(backlog)
             lane_queue_ms.reset(token)
             if not handed_off:
                 ticket.close_once(self.server)
+
+    @property
+    def stop_submission_open(self):
+        return not self._closing.is_set()
+
+    def submit_stop_maintenance(self, operation):
+        """原 stop 池执行至多一页耐久收尾，共用原限额；请求重放仍由原回执授权。"""
+        slots = self._lane_slots['stop']
+        if self._closing.is_set() or not slots.acquire(blocking=False):
+            return None
+        decided = threading.Event()
+        accepted = False
+
+        def advance():
+            decided.wait()
+            if accepted and not self._closing.is_set():
+                return operation()
+            return None
+
+        try:
+            future = self._stop_executor.submit(advance)
+            accepted = True
+        except BaseException:
+            slots.release()
+            raise
+        finally:
+            decided.set()
+        future.add_done_callback(lambda finished: slots.release())
+        return future
 
     def _ticket_finished(self, ticket, slots, shard, key, future):
         try:

@@ -11,6 +11,7 @@ from __future__ import annotations
 子代理命令先把 argparse namespace 收成这里的 options，再调用业务层。
 """
 
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -104,6 +105,8 @@ class GatewayRunContext:
     background_shutdown: BackgroundShutdown = field(default_factory=_new_background_shutdown)
 
     exec_diagnostics: GatewayExecDiagnostics = field(default_factory=GatewayExecDiagnostics, compare=False, repr=False)
+    # 仅运送本代监听器的提交函数。禁用 HTTP 或停止车道时保留独立的原关闭维护车道。
+    stop_lane_binding: Future = field(default_factory=Future, compare=False, repr=False)
 
     @property
     def config(self):

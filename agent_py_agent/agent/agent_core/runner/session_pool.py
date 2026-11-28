@@ -283,6 +283,13 @@ def _record_runner_session(
         task_control_cleanup_pending_for,
     )
 
+    terminal = status in {"completed", "failed"}
+    now = time.time()
+    current = {**session, "status": status, "heartbeat_at": now}
+    if terminal:
+        current["ended_at"] = now
+    if error is not None:
+        current["error"] = error
     try:
         task = lease.manager.load(lease.run_id)
         if status in {"completed", "failed"} and task_control_cleanup_pending_for(task, lease.attempt_id):
@@ -291,14 +298,6 @@ def _record_runner_session(
             )
         if _runner_session_update_is_stale_for_terminal_task(task, status, session=session):
             return False
-        now = time.time()
-        current = dict(session)
-        current["status"] = status
-        current["heartbeat_at"] = now
-        if status in {"completed", "failed"}:
-            current["ended_at"] = now
-        if error is not None:
-            current["error"] = error
         attrs = dict(getattr(task, "attributes", {}) or {})
         sessions = list(attrs.get("runner_session_history") or [])
         previous = attrs.get("runner_session")
@@ -331,6 +330,13 @@ def _record_runner_session(
             status,
             exc_info=True,
         )
+        if terminal:
+            if lease.attempt_id and (repo := getattr(lease.manager, "runtime_db", None)) is not None:
+                try:
+                    repo.remember_runner_session_exit(current)
+                except Exception:
+                    logging.getLogger(__name__).warning("runner exit checkpoint unavailable (run_id=%s)", lease.run_id, exc_info=True)
+            return False
         return True
 
 

@@ -31,6 +31,10 @@ Gateway 只启动一套进程内 HTTP、请求派发和后台维护线程。现�
 
 受管后台进程与 PTY 由各自的注册表核对受理时的原会话。PTY 退出回调把原会话的证明写入每份引用它的停止回执，写入成功后才释放该操作对应的证明。冷启动可从回执继续核验。后来启动的同域进程保持运行。
 
+独立停止车道按原操作跟踪未确认资源，已有业务请求占满执行池时仍可处理。只有同一会话、执行尝试和启动身份的物理退出凭据才可补写 runner 的终态与 `ended_at`。四项退出证明在冻结观察窗内补齐后，原回执幂等晋升为 `completed` 并在 `result.details.convergence.late_proof_at` 记录时间。首个证明期限届满仍缺证的回执标明 `physical_exit_unconfirmed`，延窗届满后继续保留缺证事实。可核实时，原请求或运行根在有界明细 `result.details.convergence.pending[].reasons` 中附原因码。`interrupt_registered` 表示中断登记仍在，`resource_cleanup_running` 表示清理进行中，`resource_cleanup_unconfirmed` 表示清理尚未证实。缺少可核原因时省略该字段，私有清理正文留在原来源。
+
+`GET /status` 返回累计迟到晋升数 `health.stop.stop_late_promotions` 和窗内待证数 `health.stop.stop_unconfirmed_open`，后者尚未取得完整观测时为 `null`。
+
 ## 2026-11-28 定时任务的子代理模型授权（本地源码）
 
 固定模型的定时任务在跟进会话和独立会话中均保留其档案授权。子代理把该引用随原任务保存，冷加载后的孙代理仍按同一上限选档。首次采用候选时重新核对原任务的固定档案与当前候选范围。详见[定时执行策略](docs/design/SCHEDULER_EXECUTION_POLICIES.md)。

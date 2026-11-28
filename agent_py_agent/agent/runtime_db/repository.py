@@ -2949,6 +2949,45 @@ class RuntimeRepository(
                 "SELECT * FROM agent_attempts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
 
+    @staticmethod
+    def _runner_exit_event_id(run_id: str, attempt_id: str, session_id: str) -> str:
+        key = json.dumps([run_id, attempt_id, session_id], separators=(",", ":")).encode()
+        return "runner-session-exit:" + hashlib.sha256(key).hexdigest()
+
+    def remember_runner_session_exit(self, session: dict) -> bool:
+        """原 worker 退场后，canonical 关闭写失败时保管首次真实退出观测。"""
+        run_id, attempt_id, sid = (session[key] for key in ("run_id", "attempt_id", "session_id"))
+        with self._runtime_connection() as conn:
+            cursor = conn.execute(
+                "INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,task_run_id,payload_json,created_at) "
+                "SELECT ?, 'runner_session_exit', a.attempt_id, r.agent_run_id, r.task_run_id, ?, ? FROM agent_attempts a "
+                "JOIN agent_runs r ON r.agent_run_id=a.agent_run_id WHERE a.attempt_id=? AND r.run_id=? "
+                "ON CONFLICT(event_id) DO NOTHING",
+                (self._runner_exit_event_id(run_id, attempt_id, sid), json.dumps(session), session["ended_at"], attempt_id, run_id),
+            )
+            conn.commit()
+            return bool(cursor.rowcount)
+
+    def runner_session_exits(self, refs) -> list[dict]:
+        """只点查该停止清单的原会话；冻结清单已有上限，无历史扫描。"""
+        wanted = {self._runner_exit_event_id(*ref): ref for ref in refs if all(ref)}
+        if not wanted:
+            return []
+        with self._runtime_connection() as conn:
+            rows = conn.execute(
+                "SELECT event_id,attempt_id,event_type,payload_json FROM runtime_events "
+                "WHERE event_id IN (SELECT value FROM json_each(?))", (json.dumps(list(wanted)),),
+            ).fetchall()
+        result = []
+        for event_id, attempt_id, event_type, payload in rows:
+            if event_type != "runner_session_exit":
+                continue
+            session = _json_object(payload)
+            identity = (session.get("run_id"), session.get("attempt_id"), session.get("session_id"))
+            if identity == wanted[event_id] and attempt_id == identity[1]:
+                result.append(session)
+        return result
+
     def runner_attempt_stop_status(self, run_id: str, attempt_id: str):
         """同一读快照核对执行指针、原代状态和已发表的会话停止栅栏。"""
         with self._runtime_connection() as conn:

@@ -15,6 +15,10 @@ agent_py_agent/
 |-- tests/test_gateway_heartbeat_request_unknown.py  # 策展心跳的退出尚未确认时保留原请求和租约
 |-- tests/test_gateway_processing_recovery_source.py  # 恢复本代请求，保留有旧执行来源的原记录
 |-- tests/test_gateway_process_completion_notification.py  # 原线程接收并仅确认一次子进程退出通知
+|-- tests/test_r4_runner_exit_checkpoint.py  # 原会话与执行尝试的退出凭据、幂等回写及继任者隔离
+|-- tests/test_r4_stop_late_proof_promotion.py  # 原证明期限后四证补齐、过窗未确认与只晋升一次
+|-- tests/test_r4_stop_lane_saturation.py  # 主业务与恢复工位被占满时独立停止车道仍可核证
+|-- tests/test_r4_stop_request_contention.py  # 请求锁竞争下确认原操作，保留原停止围栏与后继请求
 |-- tests/test_r4_stop_backend_send.py         # 子代理排队取模型名额后仍受原执行轮的停止围栏约束
 |-- tests/test_r4_hot_abc_compatibility.py    # 热路径直接处理内置类型，并保留自定义映射和序列的既有行为
 |-- tests/test_r4_stop_prepared_recovery.py    # 首次停止写入中断后的义务重建和请求换代隔离

@@ -94,7 +94,9 @@ from .restart_control import execute_restart_control
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
+    StopRequestLockBusy,
     allowed_stop_process_ids,
+    frozen_stop_request_delivery,
     note_cleanup_abandoned,
     note_cleanup_started,
     note_stop_acted_partial,
@@ -107,6 +109,7 @@ from .stop_convergence import (
     stop_root_generation_allowed,
     stop_target_allowed,
     stop_turn_has_frozen_claim,
+    try_frozen_stop_request,
 )
 from .turn_recovery_control import execute_turn_recovery_control
 from .wake_ops_control import execute_wake_ops_control
@@ -818,6 +821,12 @@ def _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, 
     return True
 
 
+def _stop_request_transition(paths, request_id):
+    if frozen_stop_request_delivery():
+        return try_frozen_stop_request(paths, request_id)
+    return gateway_turn_transition(paths, request_id)
+
+
 def _stop_queued_turns(
     paths: GatewayPaths, scope: GatewayControlScope, thread_ids: tuple[str, ...], *, conversation_store=None,
 ) -> int:
@@ -837,7 +846,7 @@ def _stop_queued_turns(
         request_id = _record_id(row)
         if row.path is None or not request_id or row.path.stem != request_id:
             continue
-        with gateway_turn_transition(paths, request_id):
+        with _stop_request_transition(paths, request_id):
             if gateway_terminal_exists(paths, row.path.name):
                 if _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, conversation_store):
                     cancelled += 1
@@ -848,7 +857,10 @@ def _stop_queued_turns(
                 continue
             if claimed:
                 path = paths.processing / path.name
-            report = read_json_file_report(path, context="gateway.control.pending_stop.read")
+            report = read_json_file_report(path, context="gateway.control.pending_stop.read", **(
+                {"blocking": False} if frozen_stop_request_delivery() else {}))
+            if report.lock_busy and frozen_stop_request_delivery():
+                raise StopRequestLockBusy(request_id)
             payload = report.payload
             fresh = _GatewayRequestRecord(path, payload)
             bound_thread = _stop_request_thread_id(payload)
@@ -3052,7 +3064,7 @@ def _stop_live_window_request(
         store = None
     binding, binding_error = {}, ""
     decision = _control_command_decision(paths, scope, "stop", request_id, agent=base_agent)
-    with gateway_turn_transition(paths, request_id):
+    with _stop_request_transition(paths, request_id):
         if not _control_decision_current(decision):
             return _execution_changed_result("stop", request_id)
         with execution_scope_guard(paths, store, scope) as matches:
@@ -3197,7 +3209,7 @@ def _mark_request_stopping(
     root = request_root.parent if request_root.name == "requests" else request_root
     paths = gateway_paths_from_root(root)
     decision = _control_command_decision(paths, scope, "stop", _record_id(active))
-    with gateway_turn_transition(paths, _record_id(active)):
+    with _stop_request_transition(paths, _record_id(active)):
         if not _control_decision_current(decision):
             return False, "当前任务刚刚结束，无需停止。"
         marked, failure, _committed = _mark_request_stopping_locked(active, scope)
@@ -3262,7 +3274,12 @@ def _mark_request_stopping_locked(
                 return False, "排队回合的终态尚未提交，请重新核对原回合与所有者。", {}
             updated_ref[0] = already_marked or updated_ref[0]
         else:
-            committed = update_json_file_atomic(active.path, mark_cancel, require_existing=True)
+            committed = update_json_file_atomic(active.path, mark_cancel, require_existing=True,
+                                                **({"blocking": False} if frozen_stop_request_delivery() else {}))
+    except BlockingIOError as exc:
+        if frozen_stop_request_delivery():
+            raise StopRequestLockBusy(request_id) from exc
+        return False, "停止请求暂时无法保存，请稍后重试。", {}
     except FileNotFoundError:
         return False, "当前任务刚刚结束，无需停止。", {}
     except OSError:
@@ -3319,6 +3336,8 @@ def _stop_active_task(
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         prepared = _prepare_main_task_stop(owner_agent, active, task_id, scope)
+    except StopRequestLockBusy:
+        raise
     except Exception as exc:
         from .logging import _report_gateway_side_effect_error
 
@@ -3547,13 +3566,15 @@ def _fresh_stop_runtime_binding(
     root = request_root.parent if request_root.name == "requests" else request_root
     paths = gateway_paths_from_root(root)
     decision = _control_command_decision(paths, scope, "stop", request_id)
-    with gateway_turn_transition(paths, request_id):
+    with _stop_request_transition(paths, request_id):
         if not _control_decision_current(decision):
             return None
         # 运输记录可能已在同一请求锁下归档，任务锁内再取当前主执行轮。
         if not record.path.exists() and gateway_terminal_exists(paths, f"{request_id}.json"):
             return None
-        report = read_json_file_report(record.path)
+        report = read_json_file_report(record.path, **({"blocking": False} if frozen_stop_request_delivery() else {}))
+        if report.lock_busy and frozen_stop_request_delivery():
+            raise StopRequestLockBusy(request_id)
         if (report.load_error or not _request_matches_scope(report.payload, scope)
                 or _record_id(_GatewayRequestRecord(record.path, report.payload)) != request_id
                 or str(report.payload.get("execution_attempt_id") or "") != str(record.payload.get("execution_attempt_id") or "")):

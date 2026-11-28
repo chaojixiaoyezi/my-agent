@@ -106,6 +106,25 @@ def stop_targets_scope(manifest: dict) -> Iterator[_StopTargets]:
         _ACTIVE_TARGETS.reset(token)
 
 
+class StopRequestLockBusy(BlockingIOError):
+    """原代已冻结，尚未获准在请求锁内提交；由原操作在期限内重验。"""
+
+
+def frozen_stop_request_delivery() -> bool:
+    active = _ACTIVE_TARGETS.get()
+    return active is not None and active.request_generations is not None
+
+
+@contextmanager
+def try_frozen_stop_request(paths, request_id):
+    from .io import try_gateway_turn_transition
+
+    with try_gateway_turn_transition(paths, request_id) as acquired:
+        if not acquired:
+            raise StopRequestLockBusy(request_id)
+        yield
+
+
 # 函数用途: 判断一个停止目标是否在本次停止的冻结候选里；没有冻结清单时一律放行。
 def stop_target_allowed(kind: str, target_id: object) -> bool:
     targets = _ACTIVE_TARGETS.get()
@@ -591,38 +610,50 @@ def recover_stop_request_generations(paths, manifest, origin):
 
 
 def _fence_request_bindings(paths, scope, manifest, stop_id):
+    roots = set()
+    busy = False
+    for request_id in manifest.get("stop_requests", ()):
+        with _fence_observation(manifest, "request_publish"):
+            try:
+                with try_frozen_stop_request(paths, request_id):
+                    _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots)
+            except StopRequestLockBusy:
+                busy = True
+    return roots, busy
+
+
+def _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots):
     from .control_service import _stop_request_owner_matches, _stop_request_thread_id
-    from .io import gateway_turn_transition, update_json_file_atomic
+    from .io import update_json_file_atomic
     from .owner_retention import gateway_terminal_exists
     from .request_binding import gateway_runtime_authority
 
-    roots = set()
-    for request_id in manifest.get("stop_requests", ()):
-        with _fence_observation(manifest, "request_publish"), gateway_turn_transition(paths, request_id):
-            name = f"{request_id}.json"
-            if gateway_terminal_exists(paths, name):
-                continue
-            path = paths.processing / name
-            if not path.exists():
-                path = paths.inbox / name
-            if not path.exists():
-                continue
+    name = f"{request_id}.json"
+    if gateway_terminal_exists(paths, name):
+        return
+    path = paths.processing / name
+    if not path.exists():
+        path = paths.inbox / name
+    if not path.exists():
+        return
 
-            def fence(payload):
-                thread = _stop_request_thread_id(payload)
-                if (payload.get("id") != request_id or not _stop_request_owner_matches(payload, scope)
-                        or (thread and thread not in manifest["thread_ids"])):
-                    return payload
-                if not _request_generation_matches(_manifest_request_generations(manifest), request_id, payload):
-                    _note_fence_failure(manifest, "request_generation", "original_generation_changed")
-                    return payload
-                binding = gateway_runtime_authority(payload, request_id)
-                if binding:
-                    roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
-                return {**payload, "tool_stop_fence": stop_id}
+    def fence(payload):
+        thread = _stop_request_thread_id(payload)
+        if (payload.get("id") != request_id or not _stop_request_owner_matches(payload, scope)
+                or (thread and thread not in manifest["thread_ids"])):
+            return payload
+        if not _request_generation_matches(_manifest_request_generations(manifest), request_id, payload):
+            _note_fence_failure(manifest, "request_generation", "original_generation_changed")
+            return payload
+        binding = gateway_runtime_authority(payload, request_id)
+        if binding:
+            roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+        return {**payload, "tool_stop_fence": stop_id}
 
-            update_json_file_atomic(path, fence, require_existing=True)
-    return roots
+    try:
+        update_json_file_atomic(path, fence, require_existing=True, blocking=False)
+    except BlockingIOError as exc:
+        raise StopRequestLockBusy(request_id) from exc
 
 
 def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=None):
@@ -639,12 +670,15 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
         manifest["complete"] = prior["inventory_complete"]
     if errors:
         manifest["fence_errors"] = errors
+    request_busy = False
     if prior is None:
-        roots = _fence_request_bindings(paths, scope, manifest, stop_id)
+        roots, request_busy = _fence_request_bindings(paths, scope, manifest, stop_id)
         roots.update(map(tuple, manifest.get("stop_attempts", ())))
     else:
         roots = set(map(tuple, prior["roots"]))
     if not roots:
+        if request_busy:
+            raise StopRequestLockBusy(stop_id)
         return refresh_stop_runner_freeze(agent, scope, {**manifest, "frozen_at": time.time()})
 
     started = manifest.get("stop_started_at") or time.time()
@@ -654,6 +688,8 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
         repo = _request_agent_for_scope(agent, scope).subagents.runtime_db
         published = repo.publish_thread_stop(sorted(roots), stop_id, deadline=deadline)
     except Exception as exc:  # 仍投递停止；只有有结构码的锁忙由原车道按原身份重试。
+        if request_busy:
+            raise StopRequestLockBusy(stop_id) from exc
         detail = sqlite_error_details(exc)
         if prior is None:
             manifest = refresh_stop_runner_freeze(agent, scope, manifest)
@@ -665,6 +701,8 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
             manifest.pop("pending_database_fence", None)
         _note_fence_failure(manifest, "database_publish", detail.get("sqlite_errorname") or type(exc).__name__)
         return {**manifest, "stop_started_at": started, "frozen_at": 0}
+    if request_busy:
+        raise StopRequestLockBusy(stop_id)
     manifest.pop("pending_database_fence", None)
     if not published:
         _note_fence_failure(manifest, "database_publish", "target_generation_changed")
@@ -805,6 +843,32 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
                 raise ValueError("停止范围内的子代已执行，原会话退出记录缺失")
             if len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
                 raise ValueError("停止清单的 runner 会话超过冻结上限")
+
+
+def checkpoint_frozen_runner_exits(agent, scope, manifest):
+    """独立停止车道只消费原冻结 runner 会话；读回执与 HTTP 轮询不执行补写。"""
+    refs = manifest.get("runner_refs", ())
+    if not refs:
+        return
+    from .control_service import _request_agent_for_scope
+
+    manager = _request_agent_for_scope(agent, scope).subagents
+    selected = set()
+    for _, run_id, attempt, sid in refs:
+        if sid:
+            selected.add((run_id, attempt, sid))
+        else:
+            # 冻结时 runner 尚未登记会话；仅正式撤权回执里同代的会话属于原目标。
+            try:
+                task = manager.load(run_id)
+            except Exception:
+                logger.warning("runner stop session inventory unreadable (run_id=%s)", run_id, exc_info=True)
+                continue
+            receipt = ((task.attributes or {}).get("cancel_subagents") or {}).get("stop_receipt") or {}
+            if (receipt.get("schema") == "runner-stop.v1" and receipt.get("run_id") == run_id
+                    and receipt.get("attempt_id") == attempt and isinstance(receipt.get("runner_session_ids"), list)):
+                selected.update((run_id, attempt, key) for key in receipt["runner_session_ids"] if isinstance(key, str) and key)
+    manager.persistence.checkpoint_runner_exits(selected)
 
 
 def _descendant_missing_proofs(owner, refs, acted_roots):
@@ -1152,7 +1216,7 @@ def redeliver_stop_interrupts(paths, manifest: dict) -> None:
 # 函数用途: 把已受理停止的排队目标推进到排队终态。
 def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> None:
     from .control_service import _request_agent_for_scope
-    from .io import GatewayLockDeadlineExpired, gateway_turn_transition
+    from .io import GatewayLockDeadlineExpired, try_gateway_turn_transition
     from .logging import _report_gateway_side_effect_error
     from .queue_service import QueuedStopCleanupPending, settle_pending_stop_locked
 
@@ -1161,7 +1225,9 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
         if not path.is_file():
             continue
         try:
-            with gateway_turn_transition(paths, request_id):
+            with try_gateway_turn_transition(paths, request_id) as acquired:
+                if not acquired:
+                    continue
                 payload = _record_payload(path)
                 if (not payload or payload.get("cancel_requested") is not True
                         or not _request_generation_matches(_manifest_request_generations(manifest), request_id, payload)):
@@ -1198,12 +1264,17 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
         labels = {"requests": "request", "roots": "root", "turns": "turn", "processes": "process"}
         for kind, ids in missing_stop_deliveries(manifest, acted).items():
             pending.extend((labels[kind], target, list(STOP_PROOF_NAMES)) for target in ids)
+    # 原因取自本次四证判定实际读到的资源；仅随原有的有界明细返回。
+    causes = {}
     for request_id in acted["requests"]:
-        missing = request_missing_proofs(paths, request_id, generations)
+        observed_reasons = []
+        missing = request_missing_proofs(paths, request_id, generations, reasons=observed_reasons)
         if missing:
             pending.append(("request", request_id, missing))
+            if observed_reasons and len(pending) <= _STOP_PENDING_DETAIL_RECORDS:
+                causes["request", request_id] = observed_reasons
     if acted["roots"] or acted["turns"] or acted["processes"]:
-        pending.extend(_owner_missing_proofs(agent, scope, manifest, acted))
+        pending.extend(_owner_missing_proofs(agent, scope, manifest, acted, causes))
     roots = set(acted["roots"]) | set(acted["requests"])
     claims = manifest.get("turn_claims", {})
     roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
@@ -1222,11 +1293,13 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
     if manifest.get("pending_database_fence"):
         pending.append(("manifest", "database_fence", ["physical_exit", "capacity_released"]))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
-    return {
-        "converged": not pending, "proofs": proofs, "pending_count": len(pending),
-        "pending": [{"kind": kind, "id": target_id, "missing": missing}
-                    for kind, target_id, missing in pending[:_STOP_PENDING_DETAIL_RECORDS]],
-    }
+    details = []
+    for kind, target_id, missing in pending[:_STOP_PENDING_DETAIL_RECORDS]:
+        detail = {"kind": kind, "id": target_id, "missing": missing}
+        if reasons := causes.get((kind, target_id)):
+            detail["reasons"] = reasons
+        details.append(detail)
+    return {"converged": not pending, "proofs": proofs, "pending_count": len(pending), "pending": details}
 
 
 # LLM: 核证本身失败（期限后的车道、GET 的只读投影）时用：已停目标一律按四项都未证明列出，不推测任何一项已成立。
@@ -1245,11 +1318,10 @@ def unproven_stop_convergence(manifest: dict) -> dict:
 
 
 # 函数用途: 返回一个停止请求尚未成立的退出证明名（空表示四项都已成立）。
-def request_missing_proofs(paths, request_id: str, generations=None) -> list[str]:
-    from ..concurrency.interrupt import is_interruptible_registered
-    from ..conversation.control_commands import conversation_request_interrupt_name
-
+def request_missing_proofs(paths, request_id: str, generations=None, *, reasons=None) -> list[str]:
     if generations is not None and generations.get(request_id) is None:
+        if reasons is not None:
+            reasons.append("original_request_generation_unavailable")
         return list(STOP_PROOF_NAMES)
     in_processing = (paths.processing / f"{request_id}.json").exists()
     in_inbox = (paths.inbox / f"{request_id}.json").exists()
@@ -1257,17 +1329,27 @@ def request_missing_proofs(paths, request_id: str, generations=None) -> list[str
     missing = []
     if not terminal and (in_processing or in_inbox) and not _cancel_marked(paths, request_id, generations):
         missing.append("cancel_delivered")
-    if (in_processing or is_interruptible_registered(conversation_request_interrupt_name(request_id))
-            or _cleanup_unsettled(request_id)):
+        if reasons is not None:
+            reasons.append("original_cancel_mark_unconfirmed")
+    blockers = _local_exit_blockers(request_id)
+    if in_processing:
+        blockers.append("processing_record_present")
+    if blockers:
         missing.append("physical_exit")
+        if reasons is not None:
+            reasons.extend(blockers)
     if not terminal:
         missing.append("terminal_committed")
+        if reasons is not None:
+            reasons.append("original_terminal_unverified")
     if in_processing or in_inbox:
         missing.append("capacity_released")
+        if in_inbox and reasons is not None:
+            reasons.append("inbox_record_present")
     return missing
 
 
-def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str, list[str]]]:
+def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[str, str, list[str]]]:
     from ..common.fast_dataclass import fast_replace
     from ..concurrency.interrupt import is_interruptible_registered
     from ..conversation.control_commands import (
@@ -1287,6 +1369,8 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
         owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
         running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
     except Exception:  # noqa: BLE001 - owner 或登记表读不出：全部按未证明
+        for task_id in acted["roots"][:_STOP_PENDING_DETAIL_RECORDS - len(causes)]:
+            causes["root", task_id] = ["owner_resource_inventory_unavailable"]
         return [(kind[:-1], target_id, unknown) for kind in ("roots", "turns", "processes") for target_id in acted[kind]]
     running_roots = {str(row.get("root_task_id") or "") for row in running}
     running_sessions = {str(row.get("session_id") or "") for row in running}
@@ -1294,18 +1378,26 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
     frozen_claims = manifest.get("turn_claims", {})
     frozen_roots = {frozen_claims[turn][1]: frozen_claims[turn]
                     for turn in acted["turns"] if turn in frozen_claims}
+    def note_root_gap(task_id, missing, observations):
+        pending.append(("root", task_id, missing))
+        if observations and len(causes) < _STOP_PENDING_DETAIL_RECORDS:
+            causes["root", task_id] = observations
+
     for task_id in acted["roots"]:
         missing = []
+        observations = []
         try:
             link, error = store.tasks.load_report(task_id)
         except Exception:  # noqa: BLE001 - 任务链接读不出按未证明
             link, error = None, {"error_type": "unreadable"}
         frozen = frozen_roots.get(task_id)
         if error is not None or (frozen is None and link is not None and link.status == "active"):
+            observations.append("task_link_unreadable" if error is not None else "task_link_active")
             missing += ["cancel_delivered", "terminal_committed"]
         exec_active = False
         if frozen is not None and repo is None:
-            pending.append(("root", task_id, unknown))
+            observations.append("runtime_attempt_store_unavailable")
+            note_root_gap(task_id, unknown, observations)
             continue
         if repo is not None:
             try:
@@ -1318,17 +1410,27 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
                     lock = repo.get_agent_run_exec_lock(run)
                     if (attempt is None or attempt["agent_run_id"] != run
                             or attempt["status"] not in AGENT_RUN_TERMINAL_STATUSES):
+                        observations.append("runtime_attempt_unavailable" if attempt is None or attempt["agent_run_id"] != run
+                                            else "runtime_attempt_not_terminal")
                         if "terminal_committed" not in missing:
                             missing.append("terminal_committed")
                     exec_active = lock is not None and lock["attempt_id"] == attempt_id
             except Exception:  # noqa: BLE001 - 执行锁读不出时，根任务的退出证明不完整
-                pending.append(("root", task_id, unknown))
+                observations.append("runtime_execution_state_unreadable")
+                note_root_gap(task_id, unknown, observations)
                 continue
-        if (exec_active or errors or task_id in running_roots or _cleanup_unsettled(task_id)
-                or is_interruptible_registered(conversation_request_interrupt_name(task_id))):
+        blockers = _local_exit_blockers(task_id)
+        if exec_active:
+            blockers.append("runtime_execution_lock_active")
+        if errors:
+            blockers.append("process_inventory_unreadable")
+        if task_id in running_roots:
+            blockers.append("managed_process_running")
+        if blockers:
+            observations.extend(blockers)
             missing += ["physical_exit", "capacity_released"]
         if missing:
-            pending.append(("root", task_id, missing))
+            note_root_gap(task_id, missing, observations)
     threads = {turn_id: thread_id for thread_id, turn_id in manifest["candidates"]["turns"]}
     for turn_id in acted["turns"]:
         thread_id = threads.get(turn_id, "")
@@ -1422,10 +1524,28 @@ def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict]) -> dict | N
     return report
 
 
-def _cleanup_unsettled(target_id: str) -> bool:
+def _cleanup_blocker(target_id: str):
     with _LOCK:
         state = _CLEANUPS.get(target_id, _NO_CLEANUP)
-    return state is not _NO_CLEANUP and state is not True
+    if state is _NO_CLEANUP or state is True:
+        return None
+    return "resource_cleanup_running" if state is None else "resource_cleanup_unconfirmed"
+
+
+def _cleanup_unsettled(target_id: str) -> bool:
+    return _cleanup_blocker(target_id) is not None
+
+
+def _local_exit_blockers(target_id):
+    from ..concurrency.interrupt import is_interruptible_registered
+    from ..conversation.control_commands import conversation_request_interrupt_name
+
+    reasons = []
+    if is_interruptible_registered(conversation_request_interrupt_name(target_id)):
+        reasons.append("interrupt_registered")
+    if cause := _cleanup_blocker(target_id):
+        reasons.append(cause)
+    return reasons
 
 
 # LLM: 正面证据：只有本进程起的这次清理已结束且全部确认才为真；没登记（重启后、被淘汰）、仍在清理或未全部确认都为假，
@@ -1522,6 +1642,18 @@ def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None 
     if restored:
         _counted("obligation_restored")
     return restored
+
+
+def stop_handoff_available(paths, receipt) -> bool:
+    from .http_lanes import stop_handoff_allowed
+
+    if not stop_handoff_allowed.get():
+        return False
+    key = _root_key(paths)
+    with _LOCK:
+        if not _WAKERS.get(key):
+            return False
+    return (_obligation_directory(paths) / f"{receipt.operation_id}.json").is_file()
 
 
 def _wake(paths) -> None:
@@ -1662,8 +1794,19 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
             record, checks=checks, failures=failures, delay=delay, next_check_at=current + delay)
-    expired = current >= float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
+    deadline = float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
+    expired = current >= max(deadline, record.get("late_deadline", 0.0))
     return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired
+
+
+def mark_stop_obligation_state(paths, operation_id, late_deadline) -> None:
+    # 只给已有的有界车道索引标出确证的阶段；磁盘回执仍是唯一权威。
+    key = _root_key(paths)
+    with _LOCK:
+        index = _INDEXES.get(key)
+        record = index.records.get(operation_id) if index is not None else None
+        if record is not None:
+            index.records[operation_id] = dict(record, late_deadline=late_deadline)
 
 
 # LLM: /status 的停止水位（S0-5 表中的“收尾与停止”一行）：只读本进程索引与计数，不做 IO、不持业务锁。索引还没建
@@ -1674,9 +1817,12 @@ def stop_watermark() -> dict:
         loaded = bool(_INDEXES)
         records = [record for index in _INDEXES.values() for record in index.records.values()]
     now = time.time()
-    watermark = {"instrumented": True, "counts": health_metrics.STOP_CONVERGENCE.snapshot(),
-                 "open_obligations": None, "oldest_open_seconds": None, "next_check_seconds": None}
+    counts = health_metrics.STOP_CONVERGENCE.snapshot()
+    watermark = {"instrumented": True, "counts": counts, "stop_late_promotions": counts.get("late_promotions", 0),
+                 "stop_unconfirmed_open": None, "open_obligations": None, "oldest_open_seconds": None, "next_check_seconds": None}
     if loaded:
+        if all("late_deadline" in record for record in records):
+            watermark["stop_unconfirmed_open"] = sum(record["late_deadline"] > now for record in records)
         watermark.update(
             open_obligations=len(records),
             oldest_open_seconds=round(max((now - float(record["noted_at"]) for record in records), default=0.0), 3),

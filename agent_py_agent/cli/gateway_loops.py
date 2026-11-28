@@ -402,8 +402,8 @@ _DISPATCH_SEGMENT_SITE = _LoopSite("dispatcher", "gateway_request_dispatch.itera
 _RECOVERY_SITE = _LoopSite("dispatcher", "gateway_request_recovery.iteration", "recovery")
 # S1-3 延期终态收尾的定向结清：跑在恢复车道上，退避独立于全量恢复扫描。
 _DEFERRED_CLOSEOUT_SITE = _LoopSite("dispatcher", "gateway_deferred_closeout.iteration", "recovery")
-# S1-4 停止义务的后台收敛：同在恢复车道上，退避独立。
-_STOP_CONVERGENCE_SITE = _LoopSite("dispatcher", "gateway_stop_convergence.iteration", "recovery")
+# 停止关口收原代冻结的待证义务，单条失败沿原收敛退避。
+_STOP_CONVERGENCE_SITE = _LoopSite("dispatcher", "gateway_stop_convergence.iteration", "stop")
 _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "closing-deadline")
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
@@ -991,6 +991,7 @@ class _DispatcherMaintenanceLanes:
         self._history_wake = threading.Event()
         self._ready_wake = threading.Event()
         self._recovery_wake = threading.Event()
+        self._stop_proof_wake = threading.Event()
         # S4-5：事件中心未开启时，输入对账车道靠本进程回执写前登记唤醒（空载退避中也立即醒来）。
         self._reconcile_wake = threading.Event()
         # T5A-11：同理，事件中心未开启时，终态投影车道靠本进程终态写前登记唤醒。
@@ -1008,7 +1009,7 @@ class _DispatcherMaintenanceLanes:
     def start(self) -> None:
         dispatcher = self._dispatcher
         lanes = (
-            (_CLOSING_SITE, dispatcher._closing_lane_step),
+            (_CLOSING_SITE, self._stop_and_closing_step),
             (_CONTROL_RETENTION_SITE, dispatcher._retention_lane_step),
             (_RECOVERY_SITE, dispatcher._recovery_lane_step),
             (_PROJECTION_SITE, dispatcher._projection_lane_step),
@@ -1060,6 +1061,17 @@ class _DispatcherMaintenanceLanes:
             self._ready_backed_off = wait > steady
         return wait
 
+    def _stop_and_closing_step(self):
+        dispatcher = self._dispatcher
+        schedule = getattr(dispatcher, '_schedule_stop_proofs', None)
+        wait = schedule(self._stop_proof_wake) if schedule is not None else None
+        closing = dispatcher._closing_lane_step()
+        if wait is None:
+            return closing
+        if isinstance(closing, LaneIdle):
+            return LaneIdle(closing, wait)
+        return min(closing, wait)
+
     def _note_ready_stale(self, names: tuple[str, ...]) -> None:
         with self._ready_hint_gate:
             for name in names:
@@ -1100,15 +1112,13 @@ class _DispatcherMaintenanceLanes:
                     hooks.callback(register_candidate_repair_waker(home.root, self._history_wake.set))
                 unregister = hooks.pop_all().close
         elif recovery:
-            from ..agent.gateway_parts.stop_convergence import register_stop_obligation_waker
             from ..agent.gateway_parts.terminal_closeout_due import register_deferred_closeout_waker
 
-            unregister_closeout = register_deferred_closeout_waker(self._dispatcher.paths, self._recovery_wake.set)
-            unregister_stop = register_stop_obligation_waker(self._dispatcher.paths, self._recovery_wake.set)
+            unregister = register_deferred_closeout_waker(self._dispatcher.paths, self._recovery_wake.set)
+        elif site is _CLOSING_SITE:
+            from ..agent.gateway_parts.stop_convergence import register_stop_obligation_waker
 
-            def unregister() -> None:
-                unregister_closeout()
-                unregister_stop()
+            unregister = register_stop_obligation_waker(self._dispatcher.paths, self._stop_proof_wake.set)
         elif site is _READY_INDEX_SITE and getattr(self._dispatcher.paths, "inbox", None) is not None:
             # S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时立即唤醒本车道。
             from ..agent.gateway_parts.request_ready_index import register_ready_dirty_waker
@@ -1130,6 +1140,7 @@ class _DispatcherMaintenanceLanes:
                                                          "terminal" if projection else "receipt",
                                                          signal.wake if signal is not None else fallback.set)
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
+                else self._stop_proof_wake if site is _CLOSING_SITE
                 else self._recovery_wake if recovery
                 else self._projection_wake if site is _PROJECTION_SITE and signal is None
                 else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
@@ -1188,6 +1199,7 @@ class _DispatcherMaintenanceLanes:
     # 函数用途: 通知全部车道停止并在总预算内等待退出；仍卡在段内的守护线程，其后续提交仍受后台关停门约束。
     def stop(self, timeout: float) -> None:
         self._stop.set()
+        self._stop_proof_wake.set()
         self._history_wake.set()
         self._ready_wake.set()
         self._recovery_wake.set()
@@ -1486,8 +1498,39 @@ class _RequestDispatcher:
     # LLM: S1-3：每步先结清 due 账已到期的一页（登记即唤醒本车道），S1-4 再推进一页到期的停止义务，然后按原节流跑全量
     #   恢复扫描；两本账里还有记录时按各自下一条到期时刻醒来，取与全量扫描剩余时间的最小者。全量扫描节流与退避不变。
     # 函数用途: 恢复扫描车道的一步，按 due 账、停止义务与恢复节流中最早的到期时刻等待。
+    def _schedule_stop_proofs(self, wake):
+        """每代只投一页，待证身份始终归原磁盘账。队满只退到下个原节拍。"""
+        from ..agent.gateway_parts.stop_convergence import due_stop_obligations
+
+        previous = self.__dict__.get('_stop_proof_flight')
+        if previous is not None:
+            if not previous.done():
+                return None
+            self._stop_proof_flight = None
+            if not previous.cancelled():
+                previous.result()
+        binding = getattr(getattr(self, 'context', None), 'stop_lane_binding', None)
+        if binding is not None and not binding.done():
+            return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+        router = binding.result() if binding is not None else None
+        if router is None or not router.stop_submission_open:
+            return self._drain_stop_obligations()
+        remaining = self.__dict__.get('_stop_retry_at', 0.0) - time.monotonic()
+        if remaining > 0:
+            return remaining
+        page, wait = self._commit_background_segment(
+            lambda: due_stop_obligations(self.paths), watermark=_STOP_CONVERGENCE_SITE.context)
+        if not page:
+            return wait
+        future = router.submit_stop_maintenance(self._drain_stop_obligations)
+        if future is None:
+            return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+        self._stop_proof_flight = future
+        future.add_done_callback(lambda finished: wake.set())
+        return None
+
     def _recovery_lane_step(self) -> float:
-        waits = [self._drain_deferred_closeouts(), self._drain_stop_obligations()]
+        waits = [self._drain_deferred_closeouts()]
         if self._recover_throttle.due():
             self._recover_throttle.defer(
                 self._run_segment(_RECOVERY_SITE, self._recovery_backoff, self._recover_once, lane=True))
@@ -1518,6 +1561,7 @@ class _RequestDispatcher:
             result[0] = drain_stop_obligations(self.bootstrap_agent, self.paths)
 
         delay = self._run_segment(_STOP_CONVERGENCE_SITE, backoff, drain, lane=True)
+        self._stop_retry_at = time.monotonic() + delay if delay else 0.0
         return delay if delay else result[0]
 
     # 函数用途: 构造与周期恢复扫描同口径的恢复上下文（本 dispatcher 的准入门，非启动）。

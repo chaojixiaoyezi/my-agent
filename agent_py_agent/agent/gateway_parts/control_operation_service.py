@@ -30,6 +30,7 @@ from ..common.strict_json import load_strict_json
 from ..concurrency.lock_order import LockLevel
 from ..conversation.control_commands import (
     ConversationControlCommand,
+    ConversationControlResult,
     parse_conversation_control,
     persisted_control_command_text,
 )
@@ -412,7 +413,8 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             from .stop_convergence import stop_ptys_await_proof
 
             manifest = receipt.stop_manifest
-            if _pending_first_delivery_open(manifest) or stop_ptys_await_proof(manifest):
+            if (_pending_first_delivery_open(manifest) or stop_ptys_await_proof(manifest)
+                    or time.time() < _late_stop_proof_deadline(manifest)):
                 result["kept_referenced"] += 1
                 return
         if receipt.updated_at >= cutoff:
@@ -672,6 +674,12 @@ def _execute_gateway_control_operation_locked(
     if receipt.command_kind == "stop" and (receipt.state in _STOP_CONTINUABLE_STATES
             or receipt.state == "prepared" and receipt.stop_manifest is not None):
         # S1-4：同 ID 的 stop 重试只推进首次受理时冻结的目标，不再把 executing 永久写成 terminal_unknown。
+        if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
+                and "stop_requests" in receipt.stop_manifest and receipt.stop_manifest["acted"] is not None):
+            from .stop_convergence import stop_handoff_available
+
+            if stop_handoff_available(paths, receipt):
+                return receipt
         return _continue_stop_operation_locked(agent, paths, receipt)
     if receipt.state in {"completed", "terminal_unknown"}:
         if receipt.command_kind == "stop":
@@ -813,7 +821,11 @@ def _stop_pty_proof_matches(ref, proof):
 
 
 def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadline=None):
-    from .stop_convergence import publish_stop_manifest, recover_stop_request_generations
+    from .stop_convergence import (
+        StopRequestLockBusy,
+        publish_stop_manifest,
+        recover_stop_request_generations,
+    )
 
     if fence:
         if refs := manifest.get("pty_refs"):
@@ -836,7 +848,37 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
         # 旧 prepared 清单只有回执记录了首次受理时刻，恢复不能重置停止期限。
         if "stop_started_at" not in manifest:
             manifest = {**manifest, "stop_started_at": receipt.updated_at}
-        manifest = publish_stop_manifest(agent, paths, scope, manifest, receipt.operation_id, deadline=deadline)
+        waiting = manifest.get("pending_first_delivery", False)
+        if waiting:
+            manifest = dict(manifest)
+            manifest.pop("pending_first_delivery")
+        try:
+            if waiting and time.time() >= _stop_first_delivery_deadline(manifest):
+                raise StopRequestLockBusy(receipt.operation_id)
+            manifest = publish_stop_manifest(agent, paths, scope, manifest, receipt.operation_id, deadline=deadline)
+        except StopRequestLockBusy:
+            if time.time() >= _stop_first_delivery_deadline(manifest):
+                from .stop_convergence import (
+                    STOP_TARGET_KINDS,
+                    settle_stop_obligation,
+                    unproven_stop_convergence,
+                )
+
+                manifest = {**manifest, "complete": False, "acted_partial": True,
+                            "acted": {kind: [] for kind in STOP_TARGET_KINDS},
+                            "fence_errors": {**manifest.get("fence_errors", {}), "request_publish": "request_lock_busy_at_deadline"}}
+                state = "physical_exit_unconfirmed"
+                result = {"kind": "stop", "ok": False, "request_id": receipt.expected_turn_id,
+                          "delivery_status": "unknown", "message": "原停止请求在限定窗口内未取得锁，未确认全部围栏已发布。"}
+                receipt = replace(receipt, state=state, stop_manifest=manifest, updated_at=time.time(),
+                                  result=_stop_convergence_result(manifest, result, unproven_stop_convergence(manifest), state))
+                _stop_receipt_write(paths, receipt)
+                settle_stop_obligation(paths, receipt.operation_id)
+                return receipt
+            pending = replace(receipt, stop_manifest={**manifest, "pending_first_delivery": True})
+            if not waiting:
+                _stop_receipt_write(paths, pending)
+            return pending
     executing = replace(receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
     _stop_receipt_write(paths, executing)
     return executing
@@ -849,6 +891,7 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
 def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     from .stop_convergence import (
         STOP_FIRST_CONVERGENCE_WAIT_SECONDS,
+        StopRequestLockBusy,
         acted_lists,
         freeze_stop_manifest,
         note_stop_obligation,
@@ -870,12 +913,16 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
     executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
                                    deadline=wait_until)
+    if executing.state != "executing":
+        return executing
     if not has_fence_targets:
         note_stop_obligation(paths, executing.operation_id)
     manifest = observe_stop_ptys(agent, effect_scope, executing.stop_manifest, operation_id=executing.operation_id)
     with stop_targets_scope(manifest) as targets:
         try:
             result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
+        except StopRequestLockBusy:
+            result = ConversationControlResult("stop", False, "已登记原停止，原代次仍待送达。", delivery_status="unknown")
         except GatewayLockDeadlineExpired:
             raise
         except QueuedStopCleanupPending as exc:
@@ -897,6 +944,18 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     elif targets.partial:
         manifest["acted_partial"] = True
     acted = replace(executing, stop_manifest=manifest)
+    if has_fence_targets:
+        from .stop_convergence import (
+            settle_marked_queued_stops,
+            stop_handoff_available,
+            unproven_stop_convergence,
+        )
+
+        if stop_handoff_available(paths, acted):
+            # 同步发表已经取得原代取消标记的排队项，真实 runner 与四项证据由 stop 车道核证。
+            settle_marked_queued_stops(agent, paths, effect_scope, manifest)
+            return _converge_stop_locked(agent, paths, acted, result.to_dict(), wait_seconds=0.0, first=True,
+                                         observed=unproven_stop_convergence(manifest))
     return _converge_stop_locked(agent, paths, acted, result.to_dict(),
                                  wait_seconds=max(0.0, wait_until - time.monotonic()),
                                  first=True)
@@ -913,9 +972,10 @@ def _first_stop_wait_seconds(limit: float) -> float:
 #   已停目标按耐久证据计入，过期仍须向能核实的原代补送首次取消。已送达的目标只核验退出。
 #   physical_exit_unconfirmed 只复核证明，全部成立才升级；旧回执没有清单时只核验已知的精确回合并收为未确认。
 # 函数用途: 推进一条进行中的 stop 回执，返回推进后的回执。
-def _continue_stop_operation_locked(agent, paths, receipt):
+def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
+        StopRequestLockBusy,
         acknowledge_stop_pty_proofs,
         acted_lists,
         count_stop_outcome,
@@ -949,6 +1009,8 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         if len(manifest["thread_ids"]) == 1 and not receipt.conversation_thread_id:
             receipt = replace(receipt, conversation_thread_id=manifest["thread_ids"][0])
         receipt = _begin_frozen_stop(agent, paths, receipt, scope, manifest, fence=True)
+        if receipt.state != "executing":
+            return receipt
         manifest = advanced = receipt.stop_manifest
     else:
         advanced = manifest
@@ -969,16 +1031,17 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         if receipt.state != "physical_exit_unconfirmed":
             _stop_receipt_write(paths, receipt)
     if receipt.state == "physical_exit_unconfirmed" and not first_delivery_due:
+        # 此处只复核冻结的原代；届满仍保留原回执。同 ID 的显式重试可再核物证。
         settle_marked_queued_stops(agent, paths, scope, manifest)
         convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
         if not (convergence["converged"] and _stop_manifest_exact(manifest)):
-            if changed:
-                # 库栅栏可能已提交而子代证据过期；同次写入新的清单和准确的未决事项。
-                result = _stop_convergence_result(manifest, receipt.result, convergence, receipt.state)
+            result = _stop_convergence_result(manifest, receipt.result, convergence, receipt.state)
+            if changed or result != receipt.result:
                 receipt = replace(receipt, result=result, updated_at=time.time())
                 _stop_receipt_write(paths, receipt)
             return receipt
-        return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0, first=False)
+        return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0,
+                                     first=False, observed=convergence, automatic=automatic)
     first = receipt.state == "executing"
     result = dict(receipt.result)
     if first_delivery_due:
@@ -993,6 +1056,8 @@ def _continue_stop_operation_locked(agent, paths, receipt):
             try:
                 with stop_targets_scope(delivery_manifest) as targets:
                     outcome = execute_gateway_conversation_control(agent, paths, command, scope).to_dict()
+            except StopRequestLockBusy:
+                pass  # 本拍已提交的目标仍经 acted/evidence 对账，未获准项由原清单补送。
             except GatewayLockDeadlineExpired:
                 raise
             except Exception as exc:  # 首送失败仍欠原代投递，原车道按既有失败退避重试。
@@ -1011,7 +1076,8 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         receipt = replace(receipt, stop_manifest=manifest)
     else:
         redeliver_stop_interrupts(paths, manifest)
-    return _converge_stop_locked(agent, paths, receipt, result, wait_seconds=0.0, first=first)
+    return _converge_stop_locked(agent, paths, receipt, result, wait_seconds=0.0, first=first,
+                                 automatic=automatic)
 
 
 def _stop_deadline_origin(manifest) -> float:
@@ -1035,16 +1101,36 @@ def _classify_stop_first_delivery(agent, paths, scope, manifest, *, partial):
     return manifest
 
 
-def _pending_first_delivery_open(manifest) -> bool:
+def _stop_first_delivery_deadline(manifest) -> float:
     from ..settings.defaults import default_config_int
     from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
 
-    if not manifest.get("pending_first_delivery"):
-        return False
     window = manifest.get("late_proof_window_seconds")
     if window is None:
         window = default_config_int("gateway_stop_late_proof_window_seconds")
-    return time.time() < _stop_deadline_origin(manifest) + max(STOP_CONVERGENCE_DEADLINE_SECONDS, window)
+    return _stop_deadline_origin(manifest) + max(STOP_CONVERGENCE_DEADLINE_SECONDS, window)
+
+
+def _pending_first_delivery_open(manifest) -> bool:
+    return bool(manifest.get("pending_first_delivery") and time.time() < _stop_first_delivery_deadline(manifest))
+
+
+def _has_late_stop_witnesses(manifest) -> bool:
+    # 旧的非栅栏 stop 可显式重核，但其仅按 ID 对照的兼容路径不能给新晚窗签字。
+    acted = manifest.get("acted") or {}
+    generations = manifest.get("stop_request_generations")
+    return (generations is not None and "stop_attempts" in manifest and _stop_manifest_exact(manifest)
+            and bool(any(acted.values()) or manifest.get("pty_acted"))
+            and all(generations.get(request) is not None for request in acted.get("requests", ())))
+
+
+def _late_stop_proof_deadline(manifest) -> float:
+    """只对本次接单时已冻结延期且准确记下投递对象的回执自动补证。"""
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+    if manifest.get("late_proof_window_seconds", 0) <= STOP_CONVERGENCE_DEADLINE_SECONDS:
+        return 0.0
+    return _stop_first_delivery_deadline(manifest) if _has_late_stop_witnesses(manifest) else 0.0
 
 
 def _stop_needs_drive(receipt) -> bool:
@@ -1054,7 +1140,8 @@ def _stop_needs_drive(receipt) -> bool:
         from .stop_convergence import stop_runner_freeze_expired
 
         manifest = receipt.stop_manifest or {}
-        return bool(_pending_first_delivery_open(manifest) or manifest.get("pending_database_fence") or
+        return bool(time.time() < _late_stop_proof_deadline(manifest) or
+                    _pending_first_delivery_open(manifest) or manifest.get("pending_database_fence") or
                     manifest.get("pending_runner_freeze") and not stop_runner_freeze_expired(manifest))
     return receipt.state in _STOP_IN_PROGRESS_STATES
 
@@ -1079,9 +1166,10 @@ def _redriven_stop_result(receipt, outcome, acted):
 #   回执没有实质变化时不重写；离开 executing 的那一次写入才发命令完成事件，非进行中状态即结清停止义务。
 #   这段等待只为省调用方一次 GET：本 HTTP 车道有其它请求排队时立即让出 worker，回执按进行中交后台车道收敛。
 # 函数用途: 按退出证明把 stop 回执收为 completed、stop_convergence_pending 或 physical_exit_unconfirmed。
-def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first):
+def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, observed=None, automatic=False):
     from .http_lanes import http_lane_queued_requests
     from .stop_convergence import (
+        STOP_CONVERGENCE_DEADLINE_SECONDS,
         STOP_CONVERGENCE_POLL_SECONDS,
         count_stop_outcome,
         evaluate_stop_proofs,
@@ -1095,7 +1183,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first)
     if manifest.get("pending_runner_freeze"):
         wait_seconds = 0.0
     until = time.monotonic() + max(0.0, wait_seconds)
-    convergence = _settle_and_evaluate_stop(agent, paths, scope, manifest)
+    convergence = observed if observed is not None else _settle_and_evaluate_stop(agent, paths, scope, manifest)
     yielded = False
     while not convergence["converged"] and time.monotonic() + STOP_CONVERGENCE_POLL_SECONDS <= until:
         if http_lane_queued_requests():
@@ -1107,12 +1195,22 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first)
         count_stop_outcome("first_wait_yielded")
     state = _stop_convergence_state(manifest, convergence)
     manifest = observe_stop_ptys(agent, scope, manifest)
-    updated = replace(receipt, state=state, stop_manifest=manifest, result=_stop_convergence_result(manifest, result, convergence, state),
-                      error={}, updated_at=time.time())
+    now = time.time()
+    promoted = (receipt.state == "physical_exit_unconfirmed" and state == "completed"
+                and now >= _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS)
+    if promoted and automatic and now >= _late_stop_proof_deadline(manifest):
+        return receipt
+    promoted = promoted and _has_late_stop_witnesses(manifest)
+    result = _stop_convergence_result(manifest, result, convergence, state)
+    if promoted:
+        result["details"]["convergence"]["late_proof_at"] = now
+    updated = replace(receipt, state=state, stop_manifest=manifest, result=result, error={}, updated_at=now)
     if not first and (updated.state, updated.result, updated.stop_manifest) == (
             receipt.state, receipt.result, receipt.stop_manifest):
         return receipt
     _stop_receipt_write(paths, updated)
+    if promoted:
+        count_stop_outcome("late_promotions")
     if not _stop_needs_drive(updated):
         settle_stop_obligation(paths, receipt.operation_id)
     count_stop_outcome(f"{'first' if first else 'continued'}_{state}")
@@ -1146,10 +1244,11 @@ def _settle_and_evaluate_stop(agent, paths, scope, manifest) -> dict:
 
 
 def _stop_convergence_state(manifest, convergence) -> str:
-    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS, STOP_PROOF_NAMES
 
     if convergence["converged"]:
-        return "completed" if _stop_manifest_exact(manifest) else "physical_exit_unconfirmed"
+        proven = all(convergence["proofs"].get(proof) is True for proof in STOP_PROOF_NAMES)
+        return "completed" if proven and _stop_manifest_exact(manifest) else "physical_exit_unconfirmed"
     if time.time() >= _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS:
         return "physical_exit_unconfirmed"
     return "stop_convergence_pending"
@@ -1204,9 +1303,12 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
         return projected
     count = convergence["pending_count"]
     reason = f"期限内仍有 {count} 项退出无法确认" if count else "首次受理时的目标清单不完整，未知部分无法确认"
-    next_step = ("后台仅在补送期限内重验原执行身份，可用同一 operation_id 查询。"
-                 if _pending_first_delivery_open(manifest) or manifest["acted"] is None
-                 else "系统不会自动重复停止，请用 /status 核实。")
+    if _pending_first_delivery_open(manifest) or manifest["acted"] is None:
+        next_step = "后台仅在补送期限内重验原执行身份，可用同一 operation_id 查询。"
+    elif time.time() < _late_stop_proof_deadline(manifest):
+        next_step = "后台在原操作的补证期限内核验已停止目标，可用同一 operation_id 查询。"
+    else:
+        next_step = "系统不会自动重复停止，请用 /status 核实。"
     projected["message"] = f"{lead}{reason}；{next_step}"
     if projected.get("error_code"):
         details["stop_error_code"] = projected["error_code"]
@@ -1321,13 +1423,23 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool:
         return True
     if not due(observed):
         return True
+
+    from .stop_convergence import checkpoint_frozen_runner_exits
+
+    checkpoint_frozen_runner_exits(agent, _receipt_scope(observed), observed.stop_manifest)
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if not acquired:
             return False
         receipt = read_gateway_control_operation(paths, operation_id)
         if not due(receipt):
             return True
-        updated = _continue_stop_operation_locked(agent, paths, receipt)
+        from .stop_convergence import mark_stop_obligation_state
+
+        mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(receipt.stop_manifest)
+                                   if receipt.state == "physical_exit_unconfirmed" else 0.0)
+        updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True)
+        if updated.state == "physical_exit_unconfirmed":
+            mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(updated.stop_manifest))
         if updated.state == "physical_exit_unconfirmed" and updated.stop_manifest.get("pending_database_fence"):
             # 超过收敛期限的持续写锁也沿原车道的有界失败退避，保留回执供准确重试。
             code = updated.stop_manifest["fence_errors"]["database_publish"]
@@ -1426,7 +1538,8 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
             first_delivery_due = _pending_first_delivery_open(manifest) or manifest["acted"] is None and _has_frozen_stop_targets(manifest)
             if first_delivery_due or manifest.get("pending_database_fence") or not stop_runner_freeze_expired(manifest):
                 restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
-            return _past_deadline_stop_projection(agent, paths, receipt)
+            if receipt.state != "physical_exit_unconfirmed":
+                return _past_deadline_stop_projection(agent, paths, receipt)
         return receipt
     if receipt.state == "executing":
         receipt = replace(
@@ -1806,7 +1919,7 @@ def _validate_control_operation_receipt(receipt: GatewayControlOperationReceipt)
             or not {"acted", "stop_requests", "stop_attempts"} <= manifest.keys() or manifest["acted"] is not None
             or not _has_frozen_stop_targets(manifest)
             or set(manifest.get("pty_acted", ())) != set(manifest.get("pty_exited", ()))
-            or {"runner_refs", "acted_partial", "pending_runner_freeze", "pending_database_fence", "pending_first_delivery"}
+            or {"runner_refs", "acted_partial", "pending_runner_freeze", "pending_database_fence"}
             & manifest.keys()
         ):
             raise DataCorruptionError("gateway prepared stop has no recoverable original fence targets")

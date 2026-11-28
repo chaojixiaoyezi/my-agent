@@ -698,6 +698,10 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
             request_thread.start()
             background_thread.start()
             http_server = _start_gateway_http(agent, paths, http_port)
+            binding = getattr(context, 'stop_lane_binding', None)
+            if binding is not None:
+                router = getattr(getattr(http_server, 'server', None), '_lanes', None)
+                binding.set_result(router if router and router._stop_executor else None)
             request = replace(request, http_server=http_server)
             heartbeat_thread.start()
             state = {**_build_run_state(request, pid), **_restart_state_fields(restart_marker)}

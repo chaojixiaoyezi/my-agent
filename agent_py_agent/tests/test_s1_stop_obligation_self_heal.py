@@ -73,6 +73,9 @@ def test_unreadable_receipt_retries_quietly_then_abandons_after_the_deadline(gat
     agent, paths, _ = gateway
     clock = _Clock()
     monkeypatch.setattr(stop_convergence, "time", clock)
+    # 水位跨本进程全部 Gateway 根；先登记本根的空账，再精确核对本次增减。
+    assert stop_convergence.due_stop_obligations(paths) == ([], None)
+    previous_open = stop_convergence.stop_watermark()["open_obligations"]
     _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-corrupt", "stop-corrupt")
     _receipt_path(gateway, operation_id).write_bytes(b"{not json")
     capsys.readouterr()
@@ -83,13 +86,15 @@ def test_unreadable_receipt_retries_quietly_then_abandons_after_the_deadline(gat
         operations.drain_stop_obligations(agent, paths)
     assert _obligations(gateway) == [operation_id]
     assert len(_side_effect_lines(capsys, "drain_stop_obligation", operation_id)) == 1
+    assert stop_convergence.stop_watermark()["open_obligations"] == previous_open + 1
     # 期限过后：连续失败已到上限，放弃该义务并报一次；不再以 2 s 节拍永久重试。
     clock.now += stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS
     operations.drain_stop_obligations(agent, paths)
     assert _obligations(gateway) == []
     assert len(_side_effect_lines(capsys, "abandon_stop_obligation", operation_id)) == 1
     assert _counts().get("obligation_abandoned", 0) == abandoned + 1
-    assert stop_convergence.stop_watermark()["open_obligations"] == 0
+    assert stop_convergence.due_stop_obligations(paths) == ([], None)
+    assert stop_convergence.stop_watermark()["open_obligations"] == previous_open
     # 读不出的回执不能被保留扫描当作进行中 stop 补登记。
     operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=7)
     assert _obligations(gateway) == []
@@ -97,6 +102,7 @@ def test_unreadable_receipt_retries_quietly_then_abandons_after_the_deadline(gat
 
 def test_proof_failure_after_the_deadline_still_settles_the_receipt(gateway, monkeypatch):
     agent, paths, _ = gateway
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-proofs", "stop-proofs")
 
     def broken(*_args):
@@ -136,6 +142,7 @@ def test_missing_obligation_is_restored_by_get_without_rewriting_the_receipt(gat
 
 def test_past_deadline_get_projects_a_conclusion_and_the_lane_persists_it(gateway, monkeypatch):
     agent, paths, _ = gateway
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     _fail_first_obligation_write(monkeypatch)
     _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-late", "stop-late")
     before = _receipt_path(gateway, operation_id).read_bytes()
@@ -153,6 +160,7 @@ def test_past_deadline_get_projects_a_conclusion_and_the_lane_persists_it(gatewa
 
 def test_crashed_first_stop_without_obligation_is_restored_by_the_retention_scan(gateway, monkeypatch):
     agent, paths, _ = gateway
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     _path, _release, operation_id = _pending_stop(gateway, monkeypatch, "q-crash", "stop-crash")
     # 模拟首次受理在写下 executing 回执之后、登记停止义务之前崩溃：acted 未知，义务文件不存在。
     receipt_path = _receipt_path(gateway, operation_id)
