@@ -1348,7 +1348,11 @@ def _macos_egress_env_prefix(route: EgressRoute, command_argv: list[str]) -> lis
 #   转发器前提缺失时以 SANDBOX_UNAVAILABLE 失败关闭（规划阶段已先行检查，正常不会走到）。
 # 函数用途: 把 bwrap 规格与命令改写为经出站代理的形态。
 def _linux_egress_spec(spec: SandboxSpec, route: EgressRoute, command_argv: list[str]) -> tuple[SandboxSpec, list[str]]:
-    from .egress_broker import EgressUnavailable, egress_forwarder_runtime
+    from .egress_broker import (
+        _EGRESS_ROUTE_MAX_TUNNELS_COUNT,
+        EgressUnavailable,
+        egress_forwarder_runtime,
+    )
 
     if route.kind != "uds" or not route.socket_path:
         raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: EGRESS_ROUTE_INVALID")
@@ -1359,7 +1363,9 @@ def _linux_egress_spec(spec: SandboxSpec, route: EgressRoute, command_argv: list
     socket_dir = Path(route.socket_path).parent
     updated = replace(spec, network_access=False, public_ro_roots=tuple(dict.fromkeys((*spec.public_ro_roots, *roots))),
                       egress_socket_dir=socket_dir)
-    return updated, [python, "-I", "-S", "-B", script, "--uds", route.socket_path, "--", *command_argv]
+    max_tunnels = route.max_tunnels or _EGRESS_ROUTE_MAX_TUNNELS_COUNT
+    return updated, [python, "-I", "-S", "-B", script, "--uds", route.socket_path,
+                     "--max-tunnels", str(max_tunnels), "--", *command_argv]
 
 
 # LLM: G4：进程内登记运行中 Gateway 的实际绑定端口（server_address 的端口），供模型命令沙箱按端口拒绝。
