@@ -425,12 +425,16 @@ def plugin_egress_plan(spec: AttemptSandboxSpec, egress_record: object) -> tuple
     return replace(spec, network_access=plan.network_access, egress_route=plan.route), plan
 
 
-# LLM: 兼容旧两参调用形状：只返回规格（预检/展示用）。规划在这里被丢弃，其路由租约随即释放、约一个轮询周期内退役，
-#   所以返回规格不能用来启动进程；实际启动路径必须改用 plugin_egress_plan 并在插件进程存活期间持有规划。
-# 函数用途: 按 owner 出站记录返回本次插件启动应使用的沙箱规格。
 def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> AttemptSandboxSpec:
-    return plugin_egress_plan(spec, egress_record)[0]
+    """预检只产出规格。需要代理或策略无效时按断网编译，真实启动再规划路由。"""
+    from .contracts.gates.network_safety import NetworkEgressPolicy
 
+    if egress_record is None or not spec.network_access:
+        return spec
+    policy = NetworkEgressPolicy.from_record(egress_record)
+    if policy is None or policy.restricts:
+        return replace(spec, network_access=False, egress_route=None)
+    return spec
 
 # LLM: 没有宿主来源（未经可信配置的直接构造）时不附加参数，原两参预检调用与客户端工厂参数形状不变；
 #   有来源时原样转交，预检规格与实际客户端消费同一集合。空集合与省略等价，不改变任何隐藏结果。
