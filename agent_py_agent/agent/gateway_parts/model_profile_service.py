@@ -154,7 +154,7 @@ def _scoped_model_host(base_agent, scope, *, metadata_source=None) -> tuple[Simp
         "owner_home": str(scoped_home.owner_home_dir), "channel": scope.channel,
         "channel_conversation_id": scope.conversation_id, "channel_user_id": scope.user_id,
         "title": "会话设置",
-    }, blocking=False)
+    }, blocking=False, metadata_workspace_unbound=True)
     from ..user_space.group_authorization_context import bind_group_control_host
 
     return bind_group_control_host(base_agent, config_host, scope, thread.thread_id), thread

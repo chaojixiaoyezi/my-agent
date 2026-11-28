@@ -205,3 +205,83 @@ def test_workspace_reuse_rejects_different_roots_before_mutating_canonical_threa
     with pytest.raises(GatewayWorkspaceScopeError, match="线程工作目录"):
         threads.get_or_create(request, validate_existing=lambda latest: require_gateway_workspace_thread(record, latest))
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("explicit_thread", [False, True])
+def test_metadata_only_workspace_binding_has_one_concurrent_winner(tmp_path, explicit_thread):
+    from functools import partial
+    from threading import Barrier
+
+    from agent_py_agent.agent.conversation.store_threads import metadata_workspace_is_unbound
+    from agent_py_agent.agent.gateway_parts.workspace_scope import (
+        prepare_gateway_workspace_receipt,
+        require_gateway_workspace_thread,
+    )
+
+    agent = _agent(tmp_path)
+    first, second = agent.root / "first", agent.root / "second"
+    first.mkdir()
+    second.mkdir()
+    threads = ConversationStore(agent.home_paths.owner_home_dir / "conversations").threads
+    request = _thread_request(agent, first)
+    unbound = {**request, "cwd": "", "runtime_workspace_roots": (),
+               "verbose_level": "stream", "verbose_level_source": "tui_default"}
+    thread = threads.get_or_create(unbound, metadata_workspace_unbound=True)
+    assert metadata_workspace_is_unbound(threads.require(thread.thread_id))
+    claims = Barrier(2)
+
+    def bind(project):
+        record = prepare_gateway_workspace_receipt(agent, _ask(project))
+        validate = partial(require_gateway_workspace_thread, record, allow_metadata_unbound=True)
+        claims.wait(timeout=30)
+        if explicit_thread:
+            return threads.bind_initial_workspace(thread.thread_id, cwd=str(project), roots=(str(project),),
+                                                  validate=validate)
+        return threads.get_or_create(_thread_request(agent, project), validate_existing=validate)
+
+    winners = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(bind, project) for project in (first, second)]
+        for future in futures:
+            try:
+                winners.append(future.result(timeout=30))
+            except GatewayWorkspaceScopeError as error:
+                assert error.error_code == "GATEWAY_WORKSPACE_INVALID"
+    assert len(winners) == 1
+    current = threads.require(thread.thread_id)
+    assert current.cwd == winners[0].cwd and current.runtime_workspace_roots == (current.cwd,)
+    assert current.revision == thread.revision + 1 and not metadata_workspace_is_unbound(current)
+    assert current.verbose_level == "stream" and current.metadata["verbose_level_source"] == "tui_default"
+
+
+@pytest.mark.parametrize("kind", ["old", "deleted", "activity", "history"])
+def test_blank_thread_can_only_claim_workspace_with_current_metadata_authority(tmp_path, kind):
+    from functools import partial
+
+    from agent_py_agent.agent.gateway_parts.workspace_scope import (
+        prepare_gateway_workspace_receipt,
+        require_gateway_workspace_thread,
+    )
+
+    agent = _agent(tmp_path)
+    project = agent.root / "project"
+    project.mkdir()
+    store = ConversationStore(agent.home_paths.owner_home_dir / "conversations")
+    threads = store.threads
+    request = _thread_request(agent, project)
+    unbound = {**request, "cwd": "", "runtime_workspace_roots": (), "title": "会话设置",
+               "verbose_level": "stream", "verbose_level_source": "tui_default"}
+    thread = threads.get_or_create(unbound, metadata_workspace_unbound=kind != "old")
+    if kind == "deleted":
+        threads.storage.thread_path(thread.thread_id).unlink()
+        thread = threads.get_or_create(unbound, metadata_workspace_unbound=True)
+    if kind == "activity":
+        threads.record_user_activity(thread.thread_id, request_id="first-default-workspace-request")
+    if kind == "history":
+        store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "已有历史"})
+    receipt = prepare_gateway_workspace_receipt(agent, _ask(project))
+    validate = partial(require_gateway_workspace_thread, receipt, allow_metadata_unbound=True)
+    before = threads.storage.thread_path(thread.thread_id).read_bytes()
+    with pytest.raises(GatewayWorkspaceScopeError):
+        threads.get_or_create(request, validate_existing=validate)
+    assert threads.storage.thread_path(thread.thread_id).read_bytes() == before

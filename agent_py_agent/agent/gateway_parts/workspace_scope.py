@@ -130,8 +130,14 @@ def prepare_gateway_workspace_receipt(
                                                request=request)
 
 
-def require_gateway_workspace_thread(record: dict[str, object], thread: object) -> None:
+def require_gateway_workspace_thread(record: dict[str, object], thread: object, *,
+                                     allow_metadata_unbound: bool = False) -> None:
     """在调用方持有线程原锁时核对当前 cwd 和根，不读写线程文件。"""
+    if allow_metadata_unbound:
+        from ..conversation.store_threads import metadata_workspace_is_unbound
+
+        if metadata_workspace_is_unbound(thread):
+            return
     cwd = getattr(thread, "cwd", "")
     roots = getattr(thread, "runtime_workspace_roots", ())
     # 旧线程空根的原执行语义是以已记录 cwd 为唯一根。

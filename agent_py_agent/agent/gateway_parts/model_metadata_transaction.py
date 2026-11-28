@@ -108,7 +108,7 @@ def scoped_model_host(source, scope):
             'owner_home': str(host.home_paths.owner_home_dir), 'channel': scope.channel,
             'channel_conversation_id': scope.conversation_id, 'channel_user_id': scope.user_id,
             'title': '会话设置',
-        }, blocking=False)
+        }, blocking=False, metadata_workspace_unbound=True)
         return bind_group_control_host(host, host, scope, thread.thread_id), thread
     return source.perform(prepare)
 

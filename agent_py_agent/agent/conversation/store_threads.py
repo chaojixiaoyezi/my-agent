@@ -379,10 +379,12 @@ def _usable_thread(store, thread):
 # LLM: C首次模型元数据仅显式blocking=False透传原锁链；删除/坏账只沿原_create绑定新线程，旧可读记录不改。
 # LLM: 仅由同通道事务入口调用；已修复绑定只重读一次，bound/latest均过可用性校验，显式复用健康候选不变。
 # 函数用途: 在短事务内查找、显式复用或创建会话并提交索引，不持有模型执行锁。
-def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, validate_existing=None) -> ConversationThread:
+def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, validate_existing=None,
+                                metadata_workspace_unbound: bool = False) -> ConversationThread:
     identity = {key: request.get(key, "") for key in ("channel", "channel_conversation_id", "channel_user_id")}
     existing, binding_error = store.resolve_report(**identity)
-    if binding_error is not None:
+    had_binding_error = binding_error is not None
+    if had_binding_error:
         if _quarantine_thread_resolution_error(store, binding_error, **({} if blocking else {"blocking": False})):
             recovered = store._create(request, **({} if blocking else {"blocking": False}))
             logger.warning("CONVERSATION_THREAD_REBOUND thread=%s reason=%s", recovered.thread_id, binding_error["context"])
@@ -409,7 +411,15 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
         validate_existing(latest)
     if _usable_thread(store, latest):
         return store._bind_existing(latest.thread_id, request, **bind_options)
-    return store._create(request, **({} if blocking else {"blocking": False}))
+    options = {} if blocking else {"blocking": False}
+    if metadata_workspace_unbound and not had_binding_error and not request.get("reuse_latest_for_user"):
+        # resolve_report 遇到已删的线程可能返回空；规范绑定仍存在时不能签发首次绑定标记。
+        bound_id, bound_error = store._read_binding_report(_binding_key(
+            identity["channel"], identity["channel_conversation_id"], identity["channel_user_id"],
+        ))
+        if not bound_id and bound_error is None:
+            options["metadata_workspace_unbound"] = True
+    return store._create(request, **options)
 
 
 # LLM: 原文件事务内校验身份与选择版本；omit_empty 的已知字段清空时移除旧键，未知扩展仍保持原样。
@@ -444,9 +454,50 @@ def _validate_workspace_update(previous: ConversationThread, updated: Conversati
     if updated.revision < previous.revision or updated.revision > previous.revision + 1:
         raise RuntimeError("WORKSPACE_REVISION_CONFLICT")
     fields = ("cwd", "workspace_root", "runtime_workspace_roots")
-    if updated.revision == previous.revision and any(getattr(previous, name) != getattr(updated, name) for name in fields):
-        return replace(updated, revision=previous.revision + 1)
+    changed = any(getattr(previous, name) != getattr(updated, name) for name in fields)
+    if updated.revision == previous.revision and changed:
+        updated = replace(updated, revision=previous.revision + 1)
+    if _METADATA_WORKSPACE_UNBOUND in updated.metadata and (changed or not metadata_workspace_is_unbound(updated)):
+        updated = _without_metadata_workspace_marker(updated)
     return updated
+
+
+# 仅由真实的元数据线程创建入口签发，绑定工作区或登记真实用户活动后消费。
+_METADATA_WORKSPACE_UNBOUND = "metadata_workspace_unbound"
+
+
+def metadata_workspace_is_unbound(thread: ConversationThread) -> bool:
+    metadata = getattr(thread, "metadata", None)
+    return (
+        isinstance(metadata, dict) and metadata.get(_METADATA_WORKSPACE_UNBOUND) is True
+        and not (thread.cwd or thread.workspace_root or thread.runtime_workspace_roots or thread.workspace_task_id)
+        and metadata.get("user_activity_generation", 0) == 0
+        and not metadata.get("last_user_activity_request_id")
+        and not (thread.compact_generation or thread.compacted_through_message_id
+                 or thread.compacted_through_byte_offset or thread.model_context_usage)
+    )
+
+
+def _without_metadata_workspace_marker(thread: ConversationThread) -> ConversationThread:
+    metadata = dict(thread.metadata)
+    metadata.pop(_METADATA_WORKSPACE_UNBOUND, None)
+    return replace(thread, metadata=metadata)
+
+
+def _workspace_thread_for_binding(store, thread: ConversationThread) -> ConversationThread:
+    if not metadata_workspace_is_unbound(thread):
+        return thread
+    messages = store.storage.message_path(thread.thread_id)
+    for path in (messages, messages.with_suffix(".manifest.json")):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return _without_metadata_workspace_marker(thread)
+        if not stat.S_ISREG(info.st_mode) or info.st_size:
+            return _without_metadata_workspace_marker(thread)
+    return thread
 
 
 # LLM: 只对已登记插件状态启用且revision不得缺省；普通metadata替换保留来源/回执，实际变更单步推进原修订。
@@ -521,16 +572,31 @@ class ThreadStore:
     # LLM: 通道绑定的查找与创建共用短事务锁；不能与单文件索引锁同路径，不锁模型执行或串行不同会话。
     # 函数用途: 两个窗口首次同时打开同一 session 时只生成一个 thread，避免之后模型选择和消息各走一份。
     def get_or_create(self, request: dict, *, blocking: bool = True,
-                      validate_existing: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+                      validate_existing: Callable[[ConversationThread], None] | None = None,
+                      metadata_workspace_unbound: bool = False) -> ConversationThread:
         options = {} if blocking else {"blocking": False}
         if validate_existing is not None:
             options["validate_existing"] = validate_existing
+        if metadata_workspace_unbound:
+            options["metadata_workspace_unbound"] = True
         with self.channel_transition(channel=request.get("channel", ""),
                                      channel_conversation_id=request.get("channel_conversation_id", ""),
                                      channel_user_id=request.get("channel_user_id", ""), blocking=blocking):
             thread = _get_or_create_bound_thread(self, request, **options)
             validate = {} if validate_existing is None else {"validate": validate_existing}
             return self.adopt_verbose_default(thread, request, blocking=blocking, **validate)
+
+    def bind_initial_workspace(self, thread_id: str, *, cwd: str, roots: tuple[str, ...],
+                               validate: Callable[[ConversationThread], None]) -> ConversationThread:
+        """冻结首次显式工作区，仅在同一线程锁内消费原生元数据凭据。"""
+        def bind(latest):
+            latest = _workspace_thread_for_binding(self, latest)
+            validate(latest)
+            if not metadata_workspace_is_unbound(latest):
+                return latest
+            return replace(latest, cwd=cwd, workspace_root=cwd, runtime_workspace_roots=roots)
+
+        return self.update_atomic(thread_id, bind)
 
     # LLM: 此适配器保持精简；准确身份的创建及冲突检查属于 agent_thread_store，通道绑定存储不得吸收代理运行时策略。
     # 函数用途: 为一个确定的子代理运行创建或校验独立会话线程，不把它绑定成用户聊天会话。
@@ -608,6 +674,7 @@ class ThreadStore:
         def apply(latest):
             # /dir 使用线程文件锁而非通道锁，提交前复核该锁内最新目录。
             if validate is not None:
+                latest = _workspace_thread_for_binding(self, latest)
                 validate(latest)
             return replace(
                 latest,
@@ -1175,9 +1242,14 @@ class ThreadStore:
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 新 thread 同次保存真实默认绑定事件；没有默认引用仍为未知，既有线程不补造初始化或手动事件。
     # 函数用途: 创建会话并冻结初始模型和目录，再登记通道索引；既有线程不重新选择。
-    def _create(self, kwargs: dict, *, blocking: bool = True) -> ConversationThread:
+    def _create(self, kwargs: dict, *, blocking: bool = True,
+                metadata_workspace_unbound: bool = False) -> ConversationThread:
         current = now(kwargs.get("now"))
         initial_model = self.model_default() if self.model_default is not None else ""
+        metadata = ({"verbose_level_source": kwargs["verbose_level_source"]}
+                    if kwargs.get("verbose_level_source") in VERBOSE_LEVEL_SOURCES else {})
+        if metadata_workspace_unbound and not any(kwargs.get(key) for key in ("cwd", "workspace_root", "runtime_workspace_roots")):
+            metadata[_METADATA_WORKSPACE_UNBOUND] = True
         thread = ConversationThread(
             thread_id=new_id("thread"),
             canonical_user_id=kwargs.get("canonical_user_id", ""),
@@ -1185,8 +1257,7 @@ class ThreadStore:
             owner_home=str(kwargs.get("owner_home") or ""),
             learning_source=_thread_learning_source(kwargs.get("learning_source")),
             verbose_level=kwargs.get("verbose_level", "off"),
-            metadata=({"verbose_level_source": kwargs["verbose_level_source"]}
-                      if kwargs.get("verbose_level_source") in VERBOSE_LEVEL_SOURCES else {}),
+            metadata=metadata,
             model_profile_id=initial_model,
             model_selection_revision=1 if initial_model else 0,
             model_selection_source="default" if initial_model else "unknown",
