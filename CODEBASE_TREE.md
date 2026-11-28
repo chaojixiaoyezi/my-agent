@@ -1,3 +1,27 @@
+## 2026-11-28 学习候选分页与 Gateway 返修
+
+```text
+agent_py_agent/agent/
+|-- memory_store/candidate_page_index.py     # 记忆候选排序键、原生页读取及旧 JSONL 投影迁移
+`-- capability/skill_proposal_index.py       # 老 Skill 提案的临时排序投影、逐片预热与换代
+
+agent_py_agent/tests/
+|-- test_r2_store_candidate_paging.py        # 原生排序、代次、旧账本迁移与磁盘回收
+|-- test_r2_page_learning_candidates.py     # 两种来源的分页合并、游标、提案确认和维护交错
+|-- test_r2_scale_native_candidate_page.py  # 真实 HTTP 页读与原生读取工作量
+|-- test_r2_retention_index_maintenance.py  # owner 原有维护时钟中的索引推进
+|-- test_r2_http_read_cancellation.py       # TCP reset、半关闭和只读截止时间
+|-- test_r2_auth_staging.py                 # 同一暂存目录的每次物理启动重新核权
+|-- test_r2_learning_evolution.py           # 学习宿主、演进拒绝与 FIFO 结算
+|-- test_r2_broker_http_response_phase.py   # 慢明文响应、下一次首部时限与代理关停
+|-- test_r2_compact_wire.py                 # 三个模型协议的无工具末槽与真实携带归档
+|-- test_r2_stop.py                         # 晋升任务的领取代次、停止证明与 SQLite 忙
+|-- test_r2_mcp_reader_cleanup.py           # reader 自主清理及精确运输代次释放
+|-- test_r2_err_lifecycle.py                # 默认零准入时错误正文的取消与 FD 生命周期
+|-- test_r2_writer_ready_contention.py      # 就绪投影写入竞争与物理开库计数
+`-- test_r2_owner_capacity_settlement.py    # 终态投影锁外准备与 owner 容量原子结算
+```
+
 ## 2026-11-27 60 路 TUI 第二轮修复回归
 
 ```text
