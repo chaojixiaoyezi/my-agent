@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import weakref
 import zipfile
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
@@ -1426,26 +1427,18 @@ class PluginMCPClient(MCPStdioClient):
             self._source_egress = None
         generation[1].release()
 
-    def call_tool(self, tool_name: str, arguments: dict[str, Any], *, transport: MCPTransport | None = None,
-                  authority_check: Callable[[], None] | None = None,
-                  request_meta: dict[str, object] | None = None,
-                  parallel_safe: bool | None = None) -> dict[str, Any]:
-        try:
-            return super().call_tool(tool_name, arguments, transport=transport, authority_check=authority_check,
-                                     request_meta=request_meta, parallel_safe=parallel_safe)
-        except MCPError:
-            # 发送中断可由原 transport 自行确认清理，无需等到下次重连。
-            if transport is None:
-                with self._state_lock:
-                    transport = self._transport
-            if isinstance(transport, MCPTransport) and self._transport_cleanup_confirmed(transport):
-                self._release_transport_egress(transport)
-            raise
+    def _terminal_cleanup_observer(self) -> Callable[[MCPTransport], None] | None:
+        with self._state_lock:
+            if self._source_egress is None:
+                return None
+        client_ref = weakref.ref(self)
 
-    @staticmethod
-    def _transport_cleanup_confirmed(transport: MCPTransport) -> bool:
-        with transport.cleanup_lock:
-            return transport._receipt is not None and transport._receipt.confirmed
+        def release(transport: MCPTransport) -> None:
+            client = client_ref()
+            if client is not None:
+                client._release_transport_egress(transport)
+
+        return release
 
 
     # LLM: 原重连仍先核旧树清理；外层锁固定为来源→连接，避免set_source通知与基类重连反序死锁。
@@ -1485,9 +1478,7 @@ class PluginMCPClient(MCPStdioClient):
             with self._state_lock:
                 transport = self._transport
                 settled = transport is None and self._launch_failure is None
-            if transport is not None:
-                # 握手失败时基类已尝试清理。读取该连接的现有回执，避免重复终止。
-                settled = self._transport_cleanup_confirmed(transport)
+            # 已建立 transport 的握手失败由原清理通知认领。没有 transport 时核对启动回执。
             self._finish_source_egress_start(generation, transport, settled=settled)
             raise
         self._finish_source_egress_start(generation, transport, settled=False)

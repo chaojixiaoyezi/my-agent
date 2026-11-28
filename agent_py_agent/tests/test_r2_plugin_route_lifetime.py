@@ -44,8 +44,8 @@ def harness(tmp_path, monkeypatch):
     sandbox = AttemptSandboxSpec(tmp_path, tmp_path, tmp_path, tmp_path)
     broker = egress_broker.EgressBroker(gateway_endpoint=lambda: ((), "fixture"))
     policy = egress_broker.NetworkEgressPolicy("public_only")
-    state = SimpleNamespace(broker=broker, leases=[], processes=[], confirmed=True, fail_launch=False,
-                            fail_compile=False, fail_handshake=False)
+    state = SimpleNamespace(broker=broker, policy=policy, leases=[], processes=[], confirmed=True, fail_launch=False,
+                            fail_compile=False, fail_handshake=False, child=None)
 
     plan_egress = egress_broker.plan_sandbox_egress
 
@@ -64,8 +64,13 @@ def harness(tmp_path, monkeypatch):
             raise OSError("fixture launch rejection")
         if state.fail_handshake:
             argv = [sys.executable, "-c", "pass"]
+        child = state.child
+        if child is not None:
+            argv, fds = child
+        else:
+            fds = ()
         process = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=fds)
         state.processes.append(process)
 
         def terminate():

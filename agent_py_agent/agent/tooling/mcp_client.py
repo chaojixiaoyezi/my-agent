@@ -481,6 +481,9 @@ class MCPStdioClient:
                         _EXIT_HOOK_REGISTERED = True
             return self._start_transport()
 
+    def _terminal_cleanup_observer(self) -> Callable[[MCPTransport], None] | None:
+        return None
+
     # LLM: 插件只走原托管启动；两种进程都先擦洗 host 默认继承再叠加原 native env，来源不从 RPC 参数读取。
     # 函数用途: 启动固定来源的进程和读线程，完成握手并保留未知清理事实。
     def _start_transport(self) -> MCPTransport:
@@ -502,7 +505,8 @@ class MCPStdioClient:
                     text=True, encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
                 )
             transport = MCPTransport(process, self.config.name, max_line_chars=self.config.max_line_chars,
-                                     connect_timeout=self.config.connect_timeout, managed=managed)
+                                     connect_timeout=self.config.connect_timeout, managed=managed,
+                                     terminal_cleanup_observer=self._terminal_cleanup_observer())
             with self._state_lock:
                 self._transport = transport
                 self._starting = False

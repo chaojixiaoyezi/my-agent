@@ -51,7 +51,8 @@ class MCPTransport:
     #   connection_id（uuid4），观察绑定的 MCP 代次只取它：出生身份在 macOS 只精确到秒、取不到时为空，不能当代次。
     # 函数用途: 为一次启动创建收发与清理句柄，插件清理保留完整原资源回执。
     def __init__(self, process: subprocess.Popen, name: str, *, max_line_chars: int, connect_timeout: float,
-                 managed: ManagedMCPProcess | None = None):
+                 managed: ManagedMCPProcess | None = None,
+                 terminal_cleanup_observer: Callable[[MCPTransport], None] | None = None):
         if managed is not None and managed.hosted.process is not process:
             raise ValueError("MCP 托管进程绑定冲突")
         birth = managed.hosted.record["pid_birth_token"] if managed is not None else capture_process_birth_token(process.pid)
@@ -72,6 +73,7 @@ class MCPTransport:
         self.admission_lock = threading.Lock()
         self.cleanup_lock = threading.Lock()
         self._next_id = 1
+        self._terminal_cleanup_observer = terminal_cleanup_observer
         self._receipt: MCPCleanupReceipt | None = None
         self._cleanup_error: ProcessSessionCleanupError | None = None
         self.reader = threading.Thread(target=read_messages, args=(self,), name=f"mcp-reader-{name}", daemon=True)
@@ -125,6 +127,11 @@ class MCPTransport:
                     self._receipt = ProcessTerminationReceipt("cleanup_error", False, None, 0,
                                                               (self.binding.process.pid,))
             receipt = self._receipt
+            observer = None
+            if receipt.confirmed:
+                observer, self._terminal_cleanup_observer = self._terminal_cleanup_observer, None
+        if observer is not None:
+            observer(self)
         close_finished_streams(self)
         return receipt
 
@@ -213,29 +220,36 @@ class MCPTransport:
         payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
         if len(payload) > self.max_line_chars:
             raise MCPError("MCP 请求超过单帧大小上限", code="MCP_PROTOCOL_ERROR")
-        with bounded_mcp_lock(self.write_lock, until, closed=self.inbox.closed, allow_cancelled=allow_cancelled):
-            writer = None
-            try:
-                with self._send_admission(message, until, allow_cancelled=allow_cancelled):
-                    require_mcp_execution_authority(authority_check)
-                    require_mcp_wait(until, self.inbox.closed, allow_cancelled=allow_cancelled)
-                    stream = self.binding.process.stdin
-                    if stream is None:
-                        raise OSError("MCP stdin 不可用")
-                    writer = MCPFrameWriter(os.dup(stream.fileno()), payload, self.inbox.name)
-                    writer.start()
-                # 一旦开始发帧，先完成原帧；单调用取消不能截断共享流。
-                writer.wait(until, self.inbox.closed, allow_cancelled=True)
-            except MCPError as exc:
-                exc.effect_outcome = "not_started" if writer is None else "unknown"
-                if writer is not None:
-                    self.terminate(grace_seconds=0)
-                raise
-            except (OSError, ValueError) as exc:
-                if writer is not None:
-                    self.terminate(grace_seconds=0)
-                raise MCPError(f"MCP 写入失败：{exc}", code="MCP_CONNECTION_CLOSED",
-                               effect_outcome="not_started" if writer is None else "unknown") from exc
+        cleanup_needed = False
+        try:
+            with bounded_mcp_lock(self.write_lock, until, closed=self.inbox.closed, allow_cancelled=allow_cancelled):
+                writer = None
+                try:
+                    with self._send_admission(message, until, allow_cancelled=allow_cancelled):
+                        require_mcp_execution_authority(authority_check)
+                        require_mcp_wait(until, self.inbox.closed, allow_cancelled=allow_cancelled)
+                        stream = self.binding.process.stdin
+                        if stream is None:
+                            raise OSError("MCP stdin 不可用")
+                        writer = MCPFrameWriter(os.dup(stream.fileno()), payload, self.inbox.name)
+                        writer.start()
+                    # 一旦开始发帧，先完成原帧；单调用取消不能截断共享流。
+                    writer.wait(until, self.inbox.closed, allow_cancelled=True)
+                except (MCPError, OSError, ValueError) as exc:
+                    outcome = "not_started" if writer is None else "unknown"
+                    if writer is not None:
+                        # 写锁交给下一位前先撤销准入；关闭和清理通知在写锁外执行。
+                        self.revoke()
+                        cleanup_needed = True
+                    if isinstance(exc, MCPError):
+                        exc.effect_outcome = outcome
+                        raise
+                    raise MCPError(f"MCP 写入失败：{exc}", code="MCP_CONNECTION_CLOSED",
+                                   effect_outcome=outcome) from exc
+        finally:
+            if cleanup_needed:
+                self.terminate(grace_seconds=0)
+
 
     # LLM: 原资源锁先于本地准入锁，排队不阻止 revoke；安装表只读，不能持锁等待服务端。只有协议初始化/发现可用 preparing。
     # 函数用途: 为发送线程启动建立可取消的临界区，检查原进程、激活和本次等待条件。
