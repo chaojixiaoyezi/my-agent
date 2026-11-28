@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+from agent_py_agent.agent.common import process_identity as native
 from agent_py_agent.agent.tooling import process_registry as registry
 
 ROOT, CHILD, ORPHAN = 41001, 41002, 41003
@@ -286,10 +286,8 @@ def kernel_record(monkeypatch, tmp_path):
     import ctypes
     from pathlib import Path
 
+    from agent_py_agent.agent.common import darwin_process_types as darwin_types
     from agent_py_agent.agent.common import heartbeat
-    from agent_py_agent.agent.gateway_parts import (
-        multiprocess_takeover_darwin_types as darwin_types,
-    )
 
     # 模拟 Darwin 时不让 Linux 的同号真实 PID 为合成记录提供第二来源。
     def isolated_path(value):
@@ -346,8 +344,8 @@ def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(kernel_record
 def test_zombie_kernel_unknown_never_borrows_cached_identity(monkeypatch, failure):
     import ctypes
 
+    from agent_py_agent.agent.common import darwin_process_types as types
     from agent_py_agent.agent.common import heartbeat
-    from agent_py_agent.agent.gateway_parts import multiprocess_takeover_darwin_types as types
 
     value = types.KinfoProc()
     value.kp_proc.p_pid = ROOT + (failure == 'pid')

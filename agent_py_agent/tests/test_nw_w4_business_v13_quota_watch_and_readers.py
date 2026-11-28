@@ -72,7 +72,6 @@ def w4_http(tmp_path, monkeypatch):
             memory_path="memory.jsonl",
             gateway_http_socket_timeout_seconds=30.0,
             gateway_http_queue_timeout_seconds=30.0,
-            gateway_http_birth_gate_timeout_seconds=10.0,
         ),
         tmp_path / "workspace",
     )

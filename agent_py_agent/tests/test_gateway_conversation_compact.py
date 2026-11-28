@@ -135,10 +135,8 @@ def test_p2a_optional_preflight_failure_restores_seed_and_completes_turn(tmp_pat
 ])
 def test_p2a_preflight_does_not_mask_hard_failures(tmp_path, monkeypatch, failure):
     from agent_py_agent.agent.agent_core import compact_request_recovery as recovery
+    from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
     from agent_py_agent.agent.backends.errors import ProviderTransientError
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionOutcomeUncertainError,
-    )
     from agent_py_agent.agent.conversation import compact
     from agent_py_agent.agent.gateway_parts import request_execution
     from agent_py_agent.agent.runtime_errors import DataCorruptionError
@@ -170,10 +168,7 @@ def test_p2a_preflight_does_not_mask_hard_failures(tmp_path, monkeypatch, failur
         if failure.startswith("COMPACT_"):
             raise ConversationCompactError("structural failure", code=failure)
         if failure == "uncertain":
-            raise RequestExecutionOutcomeUncertainError(
-                {"id": "req-1", "execution_attempt_id": "att-1", "lease_epoch": 1, "lease_owner": "w1"},
-                "compact_commit",
-            )
+            raise BoundedCallExitUnconfirmedError("compact", "worker_exit_unconfirmed")
         if failure == "corruption":
             raise DataCorruptionError("corrupted compact ledger")
         if failure == "cancel":

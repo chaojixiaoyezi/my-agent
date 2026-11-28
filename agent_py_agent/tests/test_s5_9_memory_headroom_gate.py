@@ -255,28 +255,6 @@ def test_status_page_publishes_requested_effective_and_reason(tmp_path, armed):
     assert (gate["footprint_bytes"], gate["source"], gate["memory_bytes"]) == (123, "test", MEMORY)
 
 
-def test_durable_admission_holds_new_work_before_the_durable_decision(tmp_path, armed, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import multiprocess_admission
-
-    armed.reader.available = 1 * GIB
-    armed.arm().refresh()
-    decisions, waits = [], []
-    monkeypatch.setattr(rw, "_durable_request_owner", lambda _gate, _payload: "owner")
-    monkeypatch.setattr(multiprocess_admission, "session_scope_for_request", lambda _payload: "scope")
-    monkeypatch.setattr(rw, "_durable_admission_decision",
-                        lambda _paths, request, *_rest: decisions.append(request.path.stem) or
-                        {"status": "blocked", "reason": "durable_busy"})
-    monkeypatch.setattr(rw, "_record_admission_wait",
-                        lambda request, **kwargs: waits.append((request.path.stem, kwargs["reason"])))
-    lane = (rw.AdmissionLimits(user_inflight=8, global_inflight=500), None, SimpleNamespace())
-    fresh = rw._PendingGatewayRequest(tmp_path / "new.json", {"id": "new", "kind": "ask", "user_id": "u"})
-    resumed = rw._PendingGatewayRequest(tmp_path / "old.json",
-                                        {"id": "old", "kind": "ask", "user_id": "u", "requeued_at": 5.0})
-    assert rw._admit_and_submit_durable(tmp_path, fresh, lane) == "blocked"
-    assert rw._admit_and_submit_durable(tmp_path, resumed, lane) == "blocked"
-    assert waits == [("new", mh.MEMORY_HOLD_REASON), ("old", "durable_busy")] and decisions == ["old"]
-
-
 def test_linux_sample_takes_the_tightest_cgroup_working_set():
     files = {
         "/proc/meminfo": "MemTotal:       134217728 kB\nMemFree:          1000 kB\nMemAvailable:    67108864 kB\n",

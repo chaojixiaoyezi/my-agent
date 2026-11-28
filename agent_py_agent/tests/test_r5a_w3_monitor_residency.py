@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import gc
 import os
-import sys
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -24,9 +23,6 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests import test_gateway_multiprocess_worker_dispatch as worker_cases
-
-worker_case = worker_cases.setup
 
 
 @pytest.fixture(autouse=True)
@@ -315,24 +311,3 @@ def test_notify_full_admission_keeps_existing_slots_and_context(monkeypatch):
         assert all(not thread.daemon for thread in notify._executor._threads)
     finally:
         release.set()
-
-
-def test_worker_pumps_keep_deployment_context_and_original_birth_binding(worker_case):
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_dispatch import WorkerRequestPump
-
-    deployment = ContextVar("deployment-bootstrap", default=None)
-    token = deployment.set("bootstrap")
-    pump = WorkerRequestPump(worker_case.frozen, worker_case.pool, 1)
-    try:
-        executors = (pump._executor, pump.controls._executor, pump.controls._stop_executor)
-        expected = "bootstrap" if getattr(sys.flags, "thread_inherit_context", 0) else None
-        for executor in executors:
-            value, thread = executor.submit(lambda: (deployment.get(), threading.current_thread())).result(timeout=10)
-            assert value == expected
-            resources = (pump._drain_resource, *pump.controls._drain_resources)
-            resource = next(item for item in resources if item.owner is executor)
-            assert resource._born_threads.get(thread) is thread
-    finally:
-        deployment.reset(token)
-        pump.close()
-    assert all(not thread.is_alive() for resource in resources for thread in resource._born_threads)

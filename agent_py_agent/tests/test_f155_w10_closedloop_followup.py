@@ -96,16 +96,11 @@ def _committed_bound_steer(control, *, receipt_state='queued', bound_target='tar
     return receipt, path
 
 
-@pytest.mark.parametrize('multiprocess', [False, True])
-def test_expired_bound_queued_receipt_retires_without_replay(context, monkeypatch, multiprocess):
+def test_expired_bound_queued_receipt_retires_without_replay(context):
     receipt, path = _committed_bound_steer(context)
     canonical = context.paths.terminal / path.name
     before = canonical.read_bytes()
-    gate = None
-    if multiprocess:
-        from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-        gate, _ = _gate(context, monkeypatch)
-    assert expiry.resume_expired_steer(context.paths, path, admission_gate=gate) == 'expired'
+    assert expiry.resume_expired_steer(context.paths, path) == 'expired'
     assert not path.exists()
     assert inputs.read_gateway_input_receipt(context.paths, receipt.request_id).state == 'terminal_unknown'
     assert canonical.read_bytes() == before

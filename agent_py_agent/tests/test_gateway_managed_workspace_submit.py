@@ -250,151 +250,8 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
-def test_cold_coordinator_managed_submit_and_session_reads(tmp_path, monkeypatch):
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
-    from agent_py_agent.agent.gateway_parts.http_service import (
-        GatewayHTTPServer,
-        GatewayHTTPServerParams,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-    from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
-    from agent_py_agent.agent.gateway_parts.multiprocess_takeover_runtime import (
-        prepare_coordinator_takeover,
-    )
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.settings import AgentConfig
-
-    root = tmp_path / "owner"
-    config = AgentConfig(my_agent_home=str(root), business_spaces_enabled=True,
-                         gateway_per_user_owner_scoping=False, model_backend="echo")
-    # 共享模板和调度索引由原宿主准备，后续真实 C 仅持配置及租约。
-    SimpleAgent(config, tmp_path / "startup-workspace")
-    accounts = LocalUserStore(root)
-    lifecycle = LocalUserLifecycle(accounts)
-    for user in ("alice", "bob"):
-        lifecycle.create(user, idempotency_key="coordinator-managed-create-" + user)
-    cwd = _workspace(accounts, "alice")
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Coordinator 未经受限 worker 不得创建业务 Agent")
-
-    actual_agent_constructor = SimpleAgent.__init__
-    monkeypatch.setattr(SimpleAgent, "__init__", forbidden)
-    with coordinator_guard(paths.root, 2):
-        controller = prepare_coordinator_takeover(paths, 2, "managed-workspace-C")
-        control = GatewayControlPlane(config, root, paths, 2, controller.c_run_id, agent_root=tmp_path)
-        runtime = GatewayDrainRuntime(control)
-        server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(control_plane=control, drain_runtime=runtime))
-        server.start()
-        try:
-            portal = server, None, accounts, lifecycle
-            params = {"goal": "项目目录摘要", "workspace": {"cwd": str(cwd), "roots": [str(cwd)]}}
-            status, result = _call(portal, "sessions.submit", params)
-            assert status == 202, result
-            data = result["data"]
-            receipt = read_gateway_input_receipt(paths, data["request_id"], snapshot_only=True)
-            assert receipt.state == "queued"
-            assert receipt.prepared_request["metadata"]["gateway_admin_binding_version"]
-            assert receipt.prepared_request["conversation"]["thread_id"] == data["thread_id"]
-            assert read_json_file(paths.inbox / f"{data['request_id']}.json") == receipt.prepared_request
-            status, listed = _call(portal, "sessions.list", {"include_inflight": False})
-            assert status == 200 and listed["data"]["owner_id"] == data["owner_id"], listed
-            assert [row["thread_id"] for row in listed["data"]["items"]] == [data["thread_id"]]
-            status, space = _call(portal, "sessions.space.get")
-            assert status == 200 and space["data"]["space_id"] is None, space
-            status, other = _call(portal, "sessions.list", {"include_inflight": False}, user="bob")
-            assert status == 200 and other["data"]["items"] == [], other
-            status, waiting = _call(portal, "spaces.list")
-            assert status == 503 and waiting["error_code"] == "COORDINATOR_BUSINESS_NOT_READY"
-            status, waiting = _call(portal, "sessions.list", user="unregistered")
-            assert status == 503 and waiting["error_code"] == "COORDINATOR_BUSINESS_NOT_READY"
-            assert server.agent is None
-        finally:
-            server.stop()
-        monkeypatch.setattr(SimpleAgent, "__init__", actual_agent_constructor)
-        _claim_with_restricted_worker(control, runtime, receipt, monkeypatch)
 
 
-def _claim_with_restricted_worker(control, runtime, receipt, monkeypatch):
-    from os import getpid
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.common.managed_owner_generation import (
-        current_managed_owner_generation,
-        require_agent_managed_owner_generation,
-    )
-    from agent_py_agent.agent.gateway_parts import multiprocess_mode, request_worker
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-        _read_reservation,
-        coordinator_admission_gate,
-        reservation_file,
-        session_scope_for_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import freeze_worker_bootstrap
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_claim import (
-        ClaimCandidate,
-        freeze_claim_snapshot,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import execute_worker_claim
-    from agent_py_agent.agent.gateway_parts.multiprocess_native_materialize import (
-        materialize_coordinator_owner_home,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import WorkerPartition
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-    from agent_py_agent.agent.gateway_parts.queue_service import (
-        claim_request,
-        ensure_gateway_folders,
-    )
-    from agent_py_agent.agent.gateway_parts.request_context import revalidated_request_workspace
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-
-    paths = control.paths
-    ensure_gateway_folders(paths)
-    owner = OwnerIdentity.local_user("alice")
-    gate = coordinator_admission_gate(control, paths, SimpleNamespace(coordinator_worker_count=2))
-    runtime.retain_admission(gate)
-    pending = paths.inbox / f"{receipt.request_id}.json"
-    decision = gate.admit(pending, (owner, session_scope_for_request(receipt.prepared_request)),
-                          request_worker.AdmissionLimits(8, 8))
-    assert decision["status"] == "admitted", decision
-    # 真机 W 先借原 native client 请求 C 物化；本组件验证直接调用同一宿主物化叶。
-    materialize_coordinator_owner_home(control.home_root, owner)
-    stamped = read_json_file(pending)
-    launch = multiprocess_mode.WorkerLaunch(
-        WorkerPartition(stamped["route"]["worker"], 2, control.c_run_id),
-        paths.root, control.home_root, getpid(), "managed-workspace-test-W",
-        workspace_roots=(control.agent_root,),
-    )
-    monkeypatch.setattr(multiprocess_mode, "_WORKER_PARTITION", launch.partition)
-    frozen = freeze_worker_bootstrap(launch)
-    reservation = _read_reservation(reservation_file(paths, receipt.request_id))
-    snapshot = freeze_claim_snapshot(frozen, ClaimCandidate(pending, stamped, reservation))
-    claim = claim_request(paths, pending, worker_snapshot=snapshot)
-    pool = create_worker_pool(frozen, control.config, control.agent_root)
-    checked = []
-
-    def observe_execution(agent, worker_paths, processing, worker_id, *, claim):
-        generation = require_agent_managed_owner_generation(agent, "managed_portal_test")
-        assert current_managed_owner_generation() is generation
-        assert generation.user_id == "alice"
-        assert agent.home_paths.owner_id == receipt.prepared_request["owner_id"]
-        assert worker_paths.root == paths.root and processing == claim.path
-        payload = read_json_file(processing)
-        workspace = revalidated_request_workspace(agent, payload)
-        assert workspace["workspace_path"] == receipt.prepared_request["workspace"]["cwd"]
-        assert workspace["workspace_roots"] == receipt.prepared_request["workspace"]["roots"]
-        checked.append(agent)
-        return True
-
-    # 观察真实认领与受限租用之后的首个调用，避免测试在模型端点产生网络或费用。
-    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request_path", observe_execution)
-    try:
-        assert execute_worker_claim(snapshot, claim, pool) is True
-        assert len(checked) == 1 and current_managed_owner_generation() is None
-    finally:
-        pool.managed_owner_pool.release_idle(0)
 
 @pytest.mark.parametrize("disabled", [False, True])
 def test_generic_ask_cannot_submit_managed_owner(portal, disabled):
@@ -439,7 +296,7 @@ def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatc
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
 
 
-def test_count0_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
+def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 

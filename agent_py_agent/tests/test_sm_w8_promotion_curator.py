@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.backends import ModelResponse
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.capability.persona_repository import PersonaRepository
 from agent_py_agent.agent.capability.skill_learning import (
     SkillLearningRuntime,
@@ -33,9 +34,6 @@ from agent_py_agent.agent.capability.skill_learning_store import (
     request_key,
 )
 from agent_py_agent.agent.capability.skill_proposals import lesson_carrier
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import learning_source as ls
 from agent_py_agent.agent.memory_store.candidate_models import (
@@ -699,9 +697,12 @@ def test_standalone_and_runner_carrier_share_request_key_and_schema(tmp_path: Pa
 
     standalone = lesson_candidate_request(candidate)
     assert standalone["request_key"] == before["request_key"]
-    assert {key: value for key, value in standalone.items() if key != "created_at"} == {
-        key: value for key, value in before.items() if key != "created_at"
-    }
+    from agent_py_agent.agent.capability.skill_learning_store import learning_source_version
+
+    assert all(before[key] == value for key, value in standalone.items() if key != "created_at")
+    assert before["source_version"] == learning_source_version(before)
+    assert before["attempt_id"] and before["stage"] == 0 and before["verified_draft_digest"] == ""
+    assert before["merge_target"] is None
 
 
 def test_curator_run_maintenance_if_due_independent_of_model_and_live_config(tmp_path: Path) -> None:
@@ -964,6 +965,7 @@ def _conversation_event_response(message_id: str) -> dict[str, object]:
 
 def test_p1_live_effective_config_honored_across_run_backlog_and_status(tmp_path: Path) -> None:
     owner, service, conversations, thread, candidates, long_term, lessons, hot = _setup_owner(tmp_path)
+    now = datetime.now(timezone.utc)
     msg = conversations.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -976,7 +978,7 @@ def test_p1_live_effective_config_honored_across_run_backlog_and_status(tmp_path
                 "task_id": "task-p1-cfg",
                 "run_id": "run-p1-cfg",
             },
-            "now": 15.0,
+            "now": now.timestamp(),
         }
     )
     cand = None
@@ -1031,7 +1033,6 @@ def test_p1_live_effective_config_honored_across_run_backlog_and_status(tmp_path
         ),
     )
 
-    now = datetime.now(timezone.utc)
     assert curator.status()["enabled"] is False
     assert curator.run_if_due(now=now).status == "disabled"
     assert backend.calls == 0
@@ -1063,6 +1064,7 @@ def test_p1_maintenance_deterministic_failure_partial_progress_and_uncertain_pro
     tmp_path: Path,
 ) -> None:
     owner, _service, conversations, thread, candidates, long_term, lessons, hot = _setup_owner(tmp_path)
+    t0 = datetime.now(timezone.utc)
     msg = conversations.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -1075,7 +1077,7 @@ def test_p1_maintenance_deterministic_failure_partial_progress_and_uncertain_pro
                 "task_id": "task-p1-maint",
                 "run_id": "run-p1-maint",
             },
-            "now": 16.0,
+            "now": t0.timestamp(),
         }
     )
     backend = _FakeStructuredBackend(_conversation_event_response(msg.message_id))
@@ -1097,7 +1099,6 @@ def test_p1_maintenance_deterministic_failure_partial_progress_and_uncertain_pro
         raise OSError("simulated I/O error during access flush")
 
     long_term.flush_access_events = _failing_flush  # type: ignore[method-assign]
-    t0 = datetime.now(timezone.utc)
     partial_report = curator.run_maintenance_if_due(now=t0)
     assert partial_report["status"] == "partial"
     assert partial_report["lessons_maintained"] is True
@@ -1130,20 +1131,12 @@ def test_p1_maintenance_deterministic_failure_partial_progress_and_uncertain_pro
     curator._maintenance_now_ts = 0.0
 
     def _uncertain_maintain(*args, **kwargs):
-        raise RequestExecutionOutcomeUncertainError(
-            {
-                "id": "req-uncertain",
-                "execution_attempt_id": "attempt-uncertain",
-                "lease_epoch": 1,
-                "lease_owner": "owner-w8",
-            },
-            "lesson_maintain",
-        )
+        raise BoundedCallExitUnconfirmedError("lesson_maintain", "worker_exit_unconfirmed")
 
     lessons.maintain = _uncertain_maintain  # type: ignore[method-assign]
-    with pytest.raises(RequestExecutionOutcomeUncertainError):
+    with pytest.raises(BoundedCallExitUnconfirmedError):
         curator.run_maintenance_if_due(now=t0 + timedelta(seconds=10))
-    with pytest.raises(RequestExecutionOutcomeUncertainError):
+    with pytest.raises(BoundedCallExitUnconfirmedError):
         curator.run_if_due(now=t0 + timedelta(seconds=10))
     lessons.maintain = orig_maintain  # type: ignore[method-assign]
 

@@ -651,12 +651,12 @@ def test_status_applies_same_generation_to_phase_and_fields(tmp_path, capsys, st
     import os
     import time
 
+    from agent_py_agent.agent.common.process_identity import process_birth
     from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
     from agent_py_agent.agent.gateway_parts.daemon_metadata import (
         complete_process_identity,
         process_host_id,
     )
-    from agent_py_agent.agent.gateway_parts.multiprocess_executor_identity import process_birth
 
     args, _, paths = _status_fixture(tmp_path, json_mode=True)
     pid = os.getpid()

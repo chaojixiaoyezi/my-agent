@@ -91,17 +91,6 @@ def test_canonical_local_identity_and_store_agree_without_writes(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-# LLM: 冷home必须同时核对owner字符串和实际目录，不能只认调用者自报UID。
-# 函数用途: 验证管理来源正确识别本地普通用户并拒绝路径调包。
-def test_cold_home_identity_accepts_only_matching_local_home(tmp_path):
-    from agent_py_agent.agent.gateway_parts.owner_management_control import cold_home_identity
-
-    home = SimpleNamespace(root=tmp_path, owner_id="local/alice", owner_provider="local",
-                           owner_kind="user", owner_home_dir=tmp_path / "owners/local/alice")
-    assert cold_home_identity(home) == OwnerIdentity("local", "user", "alice")
-    home.owner_home_dir = tmp_path / "owners/local/main"
-    with pytest.raises(ValueError):
-        cold_home_identity(home)
 
 
 # LLM: 覆盖没有providers目录以及快照缓存已命中后新增local账号的两种入口。

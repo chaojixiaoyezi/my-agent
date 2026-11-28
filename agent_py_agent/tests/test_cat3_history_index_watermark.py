@@ -9,19 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.conversation import ConversationStore, history_index, message_scan
 from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
 from agent_py_agent.agent.local_storage import LocalStore
-from agent_py_agent.tests.test_local_store_coordinator_io import make_store
 
 
-def _case(tmp_path, count=8, *, local=None):
+def _case(tmp_path, count=8):
     store = ConversationStore(tmp_path / "conversation")
     thread = store.threads.get_or_create({"canonical_user_id": "watermark-owner"})
     case = SimpleNamespace(store=store, thread_id=thread.thread_id,
-                           local=local or LocalStore(tmp_path / "local.db", enable_fts=False))
+                           local=LocalStore(tmp_path / "local.db", enable_fts=False))
     case.path = store.storage.message_path(case.thread_id)
     case.rows = _append(case, count)
     return case
@@ -33,8 +31,8 @@ def _append(case, count):
     }) for index in range(count)]
 
 
-def _agent(case, *, reopen=True):
-    local = LocalStore(case.local.db_path, enable_fts=False) if reopen else case.local
+def _agent(case):
+    local = LocalStore(case.local.db_path, enable_fts=False)
     return SimpleNamespace(local_store=local)
 
 
@@ -422,30 +420,16 @@ def test_metadata_write_failure_is_retryable_and_not_marked_complete(tmp_path, m
     assert _watermark(case)["hot_offset"] == case.path.stat().st_size
 
 
-def test_coordinator_watermark_write_uses_current_local_write_gate(tmp_path, monkeypatch):
-    local, door = make_store(tmp_path, enable_fts=False)
-    case = _case(tmp_path, local=local)
+def test_reopened_agent_writes_the_original_thread_watermark_once(tmp_path, monkeypatch):
+    case = _case(tmp_path)
     actual = history_index._write_local_state
     writes = []
 
     def write(conn, key, value):
-        assert door.inside
         writes.append(key)
         return actual(conn, key, value)
 
     monkeypatch.setattr(history_index, "_write_local_state", write)
-    with global_write_commit_scope(door):
-        _ensure(case, _agent(case, reopen=False))
+    _ensure(case, _agent(case))
     assert writes == ["conversation_history_indexed:" + case.thread_id]
-    before = _watermark(case)
-    # 新代理没有新消息，第二次门调用就是水位事务；撤权不能借旧水位跳过写门。
-    door.reject_at = door.calls + 2
-    agent = _agent(case, reopen=False)
-    with global_write_commit_scope(door), pytest.raises(type(door.error)) as failure:
-        _ensure(case, agent)
-    assert failure.value is door.error
-    assert case.thread_id not in agent._conversation_indexed_threads
-    assert _watermark(case) == before
-    door.reject_at = None
-    with global_write_commit_scope(door):
-        _ensure(case, agent)
+    assert _watermark(case)["hot_offset"] == case.path.stat().st_size

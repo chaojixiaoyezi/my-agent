@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage import maintenance as local_maintenance
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
@@ -39,7 +40,7 @@ def _policy(home, **overrides):
     home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(**overrides).to_dict()), encoding="utf-8")
 
 
-def _run_slice(monkeypatch, home, retention, *, coordinator=False):
+def _run_slice(monkeypatch, home, retention, *, include_global_indexes=True):
     """真实调度器与回执校验；只把领域入口换成记录器，返回 {kind: (projection_only, request)}。"""
     calls = {}
 
@@ -50,10 +51,10 @@ def _run_slice(monkeypatch, home, retention, *, coordinator=False):
         return lane
 
     monkeypatch.setattr(storage_lanes, "resolve_storage_lane", resolve)
-    transition = (lambda operation: operation()) if coordinator else None
-    maintenance.run_owner_storage_maintenance_slice(
-        home, {}, retention, now=_NOW, coordinator=coordinator, state_locked=not coordinator,
-        commit_transition=transition, quota_max_entries=1, quota_max_ms=5000, include_global_indexes=True)
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        maintenance.run_owner_storage_maintenance_slice(
+            home, {}, retention, now=_NOW, state_locked=True, quota_max_entries=1,
+            quota_max_ms=5000, include_global_indexes=include_global_indexes)
     return calls
 
 
@@ -65,18 +66,21 @@ def test_declared_lanes_never_read_pin_coverage():
             assert marker not in source, (module.__name__, marker)
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
+@pytest.mark.parametrize("include_global_indexes", [False, True])
 @pytest.mark.parametrize("retention", [
     _retention(scan_partial=True),
     _retention(errors=["bad"]),
     _retention(applied=False, errors=[{"error_code": "MEMORY_RETENTION_CANDIDATES_UNREADABLE", "path": "x"}]),
 ], ids=["scan_partial", "unstructured_error", "candidates_unreadable"])
-def test_pin_veto_no_longer_blocks_own_store_lanes(tmp_path, monkeypatch, retention, coordinator):
+def test_pin_veto_no_longer_blocks_own_store_lanes(tmp_path, monkeypatch, retention, include_global_indexes):
     home = ensure_my_agent_home(tmp_path / "home")
-    calls = _run_slice(monkeypatch, home, retention, coordinator=coordinator)
+    calls = _run_slice(monkeypatch, home, retention, include_global_indexes=include_global_indexes)
     deleting = {kind for kind, (projection_only, _request) in calls.items() if not projection_only}
     assert deleting == _OWN
-    assert set(calls) == set(storage_lanes.LANE_PROJECTION_BINDINGS) | _OWN
+    projections = set(storage_lanes.LANE_PROJECTION_BINDINGS)
+    if not include_global_indexes:
+        projections.discard("global_indexes")
+    assert set(calls) == projections | _OWN
     assert all(request.legal_hold is False for _projection, request in calls.values())
 
 

@@ -114,16 +114,12 @@ def test_real_compact_completion_hands_off_only_last_original_attempt(tmp_path, 
     assert attempts[0].request_id == attempts[1].request_id
 
 
-@pytest.mark.parametrize('kind', ['cancelled', 'actual-context'])
-def test_abnormal_attempt_does_not_publish_completion_identity(tmp_path, monkeypatch, kind):
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-    )
+def test_abnormal_attempt_does_not_publish_completion_identity(tmp_path, monkeypatch):
     from agent_py_agent.tests.test_background_compact_recovery import _background
 
     agent, _store, thread, request, deps, sink = _background(
         tmp_path, backend='openai_compatible', detached=False, with_history=False)
-    error = InterruptedError('原取消') if kind == 'cancelled' else RequestExecutionContextUnavailable('original_request_required')
+    error = InterruptedError('原取消')
     completed = []
 
     def run(*_args, **_kwargs):

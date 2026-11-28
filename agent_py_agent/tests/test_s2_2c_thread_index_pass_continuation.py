@@ -145,7 +145,7 @@ def test_lane_completes_while_threads_keep_changing(tmp_path):
     for tick in range(8):
         request = StorageLaneRequest(kind='thread_index', home=home, now=0, cursor=cursor,
                                      budget=StorageLaneBudget(128, None, None), legal_hold=False,
-                                     coordinator=False, pressure=None, commit=None)
+                                     include_global_indexes=False, pressure=None, commit=None)
         receipts.append(maintain_thread_index_lane(request))
         cursor = receipts[-1]['cursor']
         if receipts[-1]['complete']:

@@ -665,34 +665,6 @@ def test_http_stop_before_first_frame_is_normal_cancellation(native, monkeypatch
     assert server.business_stream_pool.active_count == 0
 
 
-def test_positive_feature_config_does_not_create_second_drain_executor(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.http_service import (
-        GatewayHTTPServer,
-        GatewayHTTPServerParams,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_for_root
-    from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-
-    with curator_case(tmp_path, monkeypatch) as (agent, _service, _backend, gate, _claim, _close):
-        control = coordinator_for_root(gate.paths.root, context=gate.paths).control_plane
-        runtime = GatewayDrainRuntime(control)
-        agent.config.gateway_native_stream_max = 2
-        agent.config.gateway_http_control_lane_workers = 2
-        server = GatewayHTTPServer(0, gate.paths, params=GatewayHTTPServerParams(
-            agent=agent, control_plane=control, drain_runtime=runtime))
-        try:
-            server.start()
-            assert server.business_stream_pool is None
-            assert server.server._lanes is None
-            assert server.server._request_executor is runtime._resources['http/requests'].owner
-            runtime.require_original()
-            runtime.stop_producers()
-        finally:
-            server.stop()
-        assert all(group.observe(time.monotonic() + 2) == 'settled' for group in runtime._resources.values())
-
-
 def test_stop_between_frames_does_not_advance_iterator_again(pool):
     writer, peer = socket.socketpair()
     ticket = pool.reserve(('alice', '/a'))

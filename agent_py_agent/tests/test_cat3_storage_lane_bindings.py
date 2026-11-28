@@ -187,10 +187,9 @@ def test_owner_maintenance_publishes_both_real_history_lane_receipts(tmp_path, m
     assert runtime_totals['bytes'] > 0
 
 
-@pytest.mark.parametrize('coordinator', [False, True])
 @pytest.mark.parametrize('zero_budget', [False, True])
 def test_projection_check_only_survives_outer_yield_without_running_completed_domains(
-    tmp_path, monkeypatch, coordinator, zero_budget,
+    tmp_path, monkeypatch, zero_budget,
 ):
     from agent_py_agent.agent.user_space.owner_resolver import (
         home_paths_with_owner,
@@ -213,8 +212,7 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
     config = SimpleNamespace(retention_scan_slice_entries=128, retention_scan_slice_bytes=8192,
                              retention_scan_slice_ms=1000)
     previous = {'storage_maintenance': {'continuation_pending': True, 'pending_kinds': list(_HISTORY_LANES),
-                                       'retention_deletion_safe': True,
-                                       'coordinator_lanes': {'pending_kinds': list(_HISTORY_LANES)}}}
+                                       'retention_deletion_safe': True}}
     run_slice = owner_maintenance.run_storage_maintenance_slice
     def one_adapter(*args, **kwargs):
         if zero_budget and args[1]:
@@ -230,9 +228,7 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
             checks += 1
             return checks > 1
         return run_slice(*args, **kwargs, should_yield=should_yield)
-    options = dict(now=200_000, config=config, coordinator=coordinator,
-                   state_locked=not coordinator, include_global_indexes=True,
-                   commit_transition=(lambda operation: operation()) if coordinator else None)
+    options = dict(now=200_000, config=config, include_global_indexes=True)
     with monkeypatch.context() as small:
         small.setattr(owner_maintenance, 'run_storage_maintenance_slice', one_adapter)
         first = owner_maintenance.run_owner_storage_maintenance_slice(home, previous, retention, **options)
@@ -245,6 +241,6 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
     assert not second['errors'] and not second['continuation_pending']
     assert second['projection_check_pending'] == []
     assert set(called) == set(_HISTORY_LANES) and len(called) == len(_HISTORY_LANES)
-    ran = second['coordinator_lanes']['ran'] if coordinator else second['lane_reports']
+    ran = second['lane_reports']
     assert not set(storage_lanes.LANE_PROJECTION_BINDINGS).intersection(ran)
     assert second['deletion_enabled'] is False

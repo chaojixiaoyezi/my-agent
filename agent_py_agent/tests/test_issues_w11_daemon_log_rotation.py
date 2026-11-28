@@ -334,12 +334,12 @@ def test_spawners_export_the_actual_stdout_target(tmp_path, monkeypatch, site):
 
 # LLM: 在进业务前的安装点抛出专用哨兵，不启动任何真实Gateway/Adapter服务或改FD。
 # 函数用途: 验证四个生产子入口实际消费继承的日志变量，而不是只检查源码字样。
-@pytest.mark.parametrize('site', ['gateway', 'adapter', 'supervisor', 'worker'])
+@pytest.mark.parametrize('site', ['gateway', 'adapter', 'supervisor'])
 def test_child_entry_invokes_installer_before_business(tmp_path, monkeypatch, site):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.observability import log_volume_rotation as rotation
-    from agent_py_agent.cli import adapter, common, gateway_process, gateway_worker, supervisor
+    from agent_py_agent.cli import adapter, common, gateway_process, supervisor
 
     class Installed(Exception):
         pass
@@ -366,7 +366,4 @@ def test_child_entry_invokes_installer_before_business(tmp_path, monkeypatch, si
             monkeypatch.setattr(adapter, '_adapter_options_from_args', lambda args: SimpleNamespace(daemon=False, pid_file=None))
             monkeypatch.setattr(adapter, 'gateway_paths', lambda agent: SimpleNamespace(root=tmp_path, adapter_pid=tmp_path / 'adapter.pid'))
             adapter.cmd_adapter_start(SimpleNamespace(channel='synthetic', daemon=False))
-        else:
-            monkeypatch.setattr(gateway_worker, '_worker_parser', lambda: SimpleNamespace(parse_args=lambda args: None))
-            gateway_worker.dispatch_worker_entry(['gateway', 'worker'])
     assert seen == [str(tmp_path / 'daemon.log')]

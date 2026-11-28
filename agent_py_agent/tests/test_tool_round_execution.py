@@ -2084,23 +2084,24 @@ def test_human_long_arguments_keep_exact_target_above_bounded_preview():
 @pytest.mark.parametrize('cause_kind', ['ordinary', 'source_unavailable', 'cancelled'])
 def test_input_probe_error_pairs_only_unstarted_suffix_and_preserves_original_exception(monkeypatch, prefix_count, cause_kind):
     from agent_py_agent.agent.common.cancellation import ToolCancelled
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-    )
+    from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 
     causes = {'ordinary': RuntimeError('probe failed password=opaque-secret'),
-        'source_unavailable': RequestExecutionContextUnavailable('original input source unavailable'),
+        'source_unavailable': ToolWriteContextUnavailable('original input source unavailable'),
         'cancelled': ToolCancelled('original cancellation during probe')}
     original = causes[cause_kind]
     executed, records, probes = [], [], []
 
-    def probe(agent, params, *, deadline=None):
-        probes.append(deadline)
+    def probe(agent, params, *, user_input_only=False):
+        if user_input_only:
+            return False
+        probes.append(params)
         raise original
 
-    source = SimpleNamespace(require_original=lambda agent: None, probe=probe)
-    params = SimpleNamespace(tool_context=[], pending_turn_input_source=source,
-                             consume_pending_turn_input=True)
+    from agent_py_agent.agent.agent_core.runtime import guidance
+
+    monkeypatch.setattr(guidance, "has_pending_request_guidance", probe)
+    params = SimpleNamespace(tool_context=[], consume_pending_turn_input=True)
     calls = [{'tool': 'read_file', 'path': f'input-{i}'} for i in range(prefix_count + 2)]
     monkeypatch.setattr(round_module, 'parallel_segment_end',
         lambda batch, position, **kwargs: min(position + prefix_count, len(batch)))
@@ -2136,11 +2137,15 @@ def test_input_probe_error_preserves_unknown_prefix_when_receipt_writer_fails(mo
     original = RuntimeError('original probe failure')
     completed, recorded = [], []
 
-    def probe(agent, params, *, deadline=None):
+    def probe(agent, params, *, user_input_only=False):
+        if user_input_only:
+            return False
         raise original
 
-    params = SimpleNamespace(tool_context=[], pending_turn_input_source=SimpleNamespace(
-        require_original=lambda agent: None, probe=probe))
+    from agent_py_agent.agent.agent_core.runtime import guidance
+
+    monkeypatch.setattr(guidance, "has_pending_request_guidance", probe)
+    params = SimpleNamespace(tool_context=[])
     monkeypatch.setattr(round_module, 'parallel_segment_end', lambda calls, position, **kwargs: position + 1)
     monkeypatch.setattr(round_module, '_should_defer_for_compact', lambda *args: False)
 
@@ -2174,12 +2179,10 @@ def test_input_probe_error_preserves_unknown_prefix_when_receipt_writer_fails(mo
 @pytest.mark.parametrize('outcome', ['confirmed', 'unknown', 'cancelled'])
 def test_running_tool_input_error_records_actual_results_before_same_error(monkeypatch, started_count, outcome):
     from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-    )
+    from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 
     release = threading.Event()
-    original = RequestExecutionContextUnavailable('original source lost while tools run')
+    original = ToolWriteContextUnavailable('original source lost while tools run')
     executed, records = [], []
 
     def reply(_request):

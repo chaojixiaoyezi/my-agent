@@ -33,7 +33,7 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from agent_py_agent.tests.test_gateway_coordinator_client_history import seed, snapshot
+from agent_py_agent.tests.test_gateway_client_history_healthy20 import seed, snapshot
 
 _HISTORY = {"conversation_id": "shared-name", "limit": 2}
 

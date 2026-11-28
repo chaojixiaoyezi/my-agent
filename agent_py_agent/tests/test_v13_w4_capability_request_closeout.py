@@ -207,9 +207,9 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     from contextlib import ExitStack, contextmanager
     from pathlib import Path
 
-    from agent_py_agent.agent.common.runtime_gate_registry import SubagentCreationGuardBusy
     from agent_py_agent.agent.gateway_parts import control_service, request_worker
     from agent_py_agent.agent.gateway_parts.io import read_json_file
+    from agent_py_agent.agent.subagents.coordination import SubagentCreationGuardBusy
     from agent_py_agent.tests.test_v13_w4_conversation_steer_stop import (
         _promote_same_request_without_backfill,
     )
@@ -268,10 +268,9 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
     from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
-    from agent_py_agent.tests.test_rework_v14_admission_io_recovery import fd_count
 
     gc.collect()
-    before = fd_count()
+    before = len(_fd_snapshot())
     before_fds = _fd_snapshot()
     if concurrent:
         monkeypatch.setattr(manager, "root_creation_guard", scheduled_guard)
@@ -313,7 +312,7 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     assert retire_idle_runtime_connections(guidance_path)
     assert str(guidance_path) not in sqlite_pool.held_connections_by_db()
     gc.collect()
-    assert fd_count() - before <= 0
+    assert len(_fd_snapshot()) <= before
     assert _fd_snapshot() <= before_fds
 
 
@@ -541,7 +540,7 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     assert len(calls) == 2 and not tuple(paths.processing.glob("*.json"))
     assert not restarted.conversation_store.threads.require(thread.thread_id).active_task_ids
     assert terminal.read_bytes() == saved
-    from agent_py_agent.tests.test_v13_w4_capability_closeout_multiprocess import (
+    from agent_py_agent.tests.test_v13_w4_capability_closeout_single import (
         _retire_idle_run_index,
     )
 

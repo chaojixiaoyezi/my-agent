@@ -193,20 +193,12 @@ def test_get_empty_string_compat(tmp_path, monkeypatch, capsys, user_line, defau
 
 # LLM: 注入正式写门的受限事实且自动恢复；拒绝前后配置与参数账本都不得变化。
 # 函数用途: 验证 worker/executor 权限拒绝返回结构化非零结果。
-@pytest.mark.parametrize("restricted", ["worker", "executor"])
-def test_set_global_writer_denial(tmp_path, monkeypatch, capsys, restricted):
-    import json
-
-    from agent_py_agent.agent.common import global_write_guard as guard
+@pytest.mark.parametrize("key", ["path_access_mode", "gateway_auth_token"])
+def test_cli_rejects_undelegated_deployment_changes_before_any_write(tmp_path, capsys, key):
     p = _write_config(tmp_path)
     before = p.read_bytes()
-    monkeypatch.setattr(guard, "_restricted_writer", lambda: object() if restricted == "worker" else None)
-    monkeypatch.setattr(guard, "_restricted_executor", restricted == "executor")
-    assert C.cmd_config_set(Namespace(key="feishu_app_id", value="new", config=str(p))) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["ok"] is False and report["executed"] is False
-    assert report["code"] == "GLOBAL_WRITE_IN_" + restricted.upper()
-    assert "权限" in report["error"]
+    assert C.cmd_config_set(Namespace(key=key, value="new", config=str(p))) == 1
+    assert "白名单" in capsys.readouterr().out
     assert p.read_bytes() == before
     assert not (p.parent / "settings-changes.jsonl").exists()
 

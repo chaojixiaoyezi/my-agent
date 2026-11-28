@@ -175,7 +175,8 @@ def test_default_owner_maintenance_runs_protected_storage_adapters(tmp_path, hol
     else:
         assert {'gateway_terminal', 'cache_tmp_trash'} <= set(storage.get('cursors', {}))
         assert storage['unbound_kinds'] == []
-        assert storage['coordinator_deferred'] == ['global_indexes']
+        assert 'global_indexes' in storage['pending_kinds']
+        assert storage['cursors']['global_indexes'] == {}
     assert (home.owner_home_dir / '.owner-quota-ledger.json').is_file()
     assert bool(list((paths.root / 'archive').glob('receipts-seg-*.jsonl'))) is not hold
     assert (paths.terminal / 'request-a.json').exists() is hold
@@ -222,10 +223,8 @@ def test_default_maintenance_archive_is_idempotent_without_busy_partial(tmp_path
     assert not owner_maintenance_due(home.owner_home_dir, now=completed_at + 1)
 
 
-# LLM: C/W原transition不能被新adapter绕过；策略损坏也不能被当默认许可写账或归档。
 # 函数用途: 验证延期路径不调用新领域写者，且不伪报全部完成。
-@pytest.mark.parametrize('reason', ['coordinator', 'policy'])
-def test_storage_maintenance_defers_without_authorized_adapter_protocol(tmp_path, monkeypatch, reason):
+def test_storage_maintenance_defers_when_retention_policy_is_damaged(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.user_space import owner_quota
@@ -237,8 +236,8 @@ def test_storage_maintenance_defers_without_authorized_adapter_protocol(tmp_path
     home = ensure_my_agent_home(tmp_path / 'home')
     monkeypatch.setattr(owner_quota, 'reconcile_owner_quota_slice', lambda *a, **kw: pytest.fail('unauthorized quota write'))
     monkeypatch.setattr(archive, 'seal_gateway_receipts_slice', lambda *a, **kw: pytest.fail('unauthorized receipt write'))
-    policy = SimpleNamespace(load_errors=['bad'] if reason == 'policy' else [], applied=True, legal_hold=False)
-    result = run_owner_storage_maintenance_slice(home, {}, policy, now=2_000_000, coordinator=reason == 'coordinator')
+    policy = SimpleNamespace(load_errors=['bad'], applied=True, legal_hold=False)
+    result = run_owner_storage_maintenance_slice(home, {}, policy, now=2_000_000)
     assert result['partial'] and result['unbound_kinds']
     assert result['continuation_pending'] is False and result['deletion_enabled'] is False
     assert not (home.owner_home_dir / '.owner-quota-ledger.json').exists()

@@ -12,10 +12,6 @@ from agent_py_agent.agent.gateway_parts import (
     control_service,
     execution_target,
     input_delivery_service,
-    multiprocess_admission,
-    multiprocess_processing_recovery,
-    multiprocess_takeover_runtime,
-    multiprocess_unroutable_closeout,
     queued_steer_expiry,
     recovery,
     request_worker,
@@ -172,17 +168,16 @@ def test_unified_json_reader_still_reads_sealed_body(sealed):
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
-def test_admission_does_not_reuse_terminal_processing(sealed, monkeypatch, corrupt):
+def test_admission_does_not_reuse_terminal_processing(sealed, corrupt):
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
     path = _processing(sealed, status='pending')
+    pending = sealed.paths.inbox / path.name
+    write_json_file_atomic(pending, sealed.original)
+    before = path.read_bytes()
     if corrupt:
         _corrupt_index(sealed)
-    monkeypatch.setattr(multiprocess_admission, '_read_reservation',
-                        lambda *_: pytest.fail('终态或未知终态不能继续准入'))
-    gate = SimpleNamespace(paths=sealed.paths)
-    result = multiprocess_admission._processing_recovery_decision_locked(gate, path, None, None)
-    assert result['status'] == 'blocked'
-    assert result['reason'] == ('processing_recovery_terminal_conflict' if corrupt
-                                else 'processing_recovery_path_conflict')
+    assert claim_request(sealed.paths, pending) is None
+    assert path.read_bytes() == before and pending.exists()
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
@@ -319,50 +314,24 @@ def test_expired_steer_blocks_when_terminal_index_is_unknown(sealed):
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
-def test_admission_release_only_uses_known_terminal(sealed, monkeypatch, corrupt):
-    released = []
-    monkeypatch.setattr(multiprocess_admission, 'release_reservation_if_terminal',
-                        lambda gate, key: released.append(key) or {'released': True})
-    if corrupt:
-        _corrupt_index(sealed)
-    assert multiprocess_admission._release_settled_if_terminal(
-        SimpleNamespace(paths=sealed.paths), sealed.key) is not corrupt
-    assert released == ([] if corrupt else [sealed.key])
-
-
-@pytest.mark.parametrize('corrupt', [False, True])
-def test_takeover_does_not_issue_recovery_for_sealed_pending(sealed, monkeypatch, corrupt):
-    path = _processing(sealed, status='pending')
-    monkeypatch.setattr(multiprocess_processing_recovery, 'original_processing_target',
-                        lambda *_: pytest.fail('终态或未知终态不能取得恢复来源'))
-    if corrupt:
-        _corrupt_index(sealed)
-    assert multiprocess_takeover_runtime._processing_request_target(
-        SimpleNamespace(targets=[]), SimpleNamespace(paths=sealed.paths), path, ('owner', 'session')) is None
-
-
-def test_unroutable_resume_blocks_on_unknown_terminal(sealed):
-    _corrupt_index(sealed)
-    gate = multiprocess_admission.PersistentAdmission(
-        sealed.paths, None, SimpleNamespace(count=1, c_run_id='current'))
-    assert multiprocess_unroutable_closeout.resume_unroutable_closeout(
-        sealed.paths, sealed.paths.inbox / f'{sealed.key}.json', admission_gate=gate) == 'blocked'
-
-
-@pytest.mark.parametrize('corrupt', [False, True])
-def test_worker_does_not_refresh_wait_projection_for_terminal(sealed, monkeypatch, corrupt):
+def test_dispatch_preserves_sealed_authority_and_never_resubmits(sealed, corrupt):
     path = sealed.paths.inbox / f'{sealed.key}.json'
     pending = dict(sealed.original, status='pending')
     pending.pop('execution_attempt_id')
     write_json_file_atomic(path, pending)
     before = path.read_bytes()
-    gate = SimpleNamespace(paths=sealed.paths)
-    monkeypatch.setattr(multiprocess_admission, '_runtime_commit_scope', lambda *_: nullcontext())
     if corrupt:
         _corrupt_index(sealed)
-    assert not request_worker._write_admission_wait_field(
-        path, {'admission_wait_at': 1}, paths=sealed.paths, admission_gate=gate)
-    assert path.read_bytes() == before
+    submissions = []
+    limits = request_worker.AdmissionLimits(user_inflight=1, global_inflight=1)
+    assert not request_worker.dispatch_pending_requests(sealed.paths, limits, lambda *args: submissions.append(args))
+    assert not submissions
+    if corrupt:
+        assert path.read_bytes() == before
+    else:
+        assert not path.exists()
+        archived = read_json_file_report(sealed.paths.done / path.name)
+        assert not archived.load_error and archived.payload == sealed.canonical
 
 
 def test_recovery_failure_observes_sealed_terminal_without_losing_original_error(sealed):

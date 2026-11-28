@@ -7,9 +7,8 @@ import pytest
 
 from agent_py_agent.cli import supervisor as cli
 from agent_py_agent.tests.test_gateway_service_role_identity import health
-from agent_py_agent.tests.test_supervisor_generation_recovery import healthy_generation
 
-_FIXTURES = (health, healthy_generation)
+_FIXTURES = (health,)
 
 
 @pytest.mark.parametrize('command', ['status', 'start_all'])
@@ -40,28 +39,3 @@ def cli_read_report():
     from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
 
     return RunningPidReport(12345)
-
-
-@pytest.mark.parametrize('command', ['status', 'start_all'])
-def test_cli_keeps_actual_count2_and_full_worker_health(healthy_generation, monkeypatch, capsys, command):
-    from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
-
-    case = healthy_generation
-    agent = case.supervisor._agent
-    agent.config.config_path = case.supervisor.config_path
-    make = Mock(return_value=agent)
-    monkeypatch.setattr(cli, 'make_agent', make)
-    monkeypatch.setattr(cli, 'gateway_paths', lambda selected: case.paths if selected is agent else None)
-    monkeypatch.setattr(cli, 'get_running_pid_report', lambda *a, **kw: RunningPidReport(case.identity['pid']))
-    monkeypatch.setattr(cli, 'read_supervisor_process_report', lambda *a: SimpleNamespace(payload={}, load_error=None))
-    monkeypatch.setattr(cli, 'is_supervisor_running', lambda *a: True)
-    spawn = Mock(side_effect=AssertionError('healthy existing Count2 must not spawn'))
-    monkeypatch.setattr(cli, '_spawn_daemon', spawn)
-    args = Namespace(config=agent.config.config_path, adapter_channel='none')
-    call = cli.cmd_supervisor_status if command == 'status' else cli.cmd_start_all
-    before = {p: p.read_bytes() for p in case.paths.root.rglob('*.json')}
-    assert call(args) == 0
-    assert make.call_count == 1
-    assert f"pid={case.identity['pid']}" in capsys.readouterr().out
-    assert all(path.read_bytes() == raw for path, raw in before.items())
-    spawn.assert_not_called()

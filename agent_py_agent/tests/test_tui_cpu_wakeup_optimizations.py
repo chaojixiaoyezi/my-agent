@@ -2,7 +2,6 @@
 # 模块用途: 锁住降低空转唤醒时必须保留的显示、截止时间与通知语义。
 from __future__ import annotations
 
-import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +9,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import multiprocess_native_executor_client as executor
 from agent_py_agent.agent.tooling import mcp_transport
 from agent_py_agent.cli.chat_parts import gateway_client, tui_threading, tui_view
 from agent_py_agent.cli.chat_parts.tui_block_renderer import TuiRenderContext
@@ -90,46 +88,6 @@ class _Clock:
 
 # LLM: 只替换C返回事实和管道线程状态，不启动进程，真实等待函数负责期限与轮询。
 # 函数用途: 准备已经开始通信的空管道进程替身。
-def _process(monkeypatch, clock, *, done=False):
-    process = executor.NativeExecutorProcess.__new__(executor.NativeExecutorProcess)
-    process._require_original = lambda: None
-    process.args, process.returncode = ["probe"], None
-    process._communication_lock = __import__("threading").Lock()
-    process._started, process._threads, process._errors = True, [], []
-    process.stdout = process.stderr = None
-    process._poll = Mock(side_effect=lambda: 0 if done else None)
-    monkeypatch.setattr(executor.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(executor.time, "sleep", clock.sleep)
-    return process
-
-
-# LLM: wait和communicate须共享5/10/20/50ms退避，短尾只能睡剩余正预算，RPC参数仍用默认独立预算。
-# 函数用途: 检查长等待减少轮询而最后一拍不越过deadline。
-@pytest.mark.parametrize("method", ["wait", "communicate"])
-def test_executor_bounded_wait_backoff(monkeypatch, method):
-    clock = _Clock()
-    process = _process(monkeypatch, clock)
-    with pytest.raises(subprocess.TimeoutExpired):
-        getattr(process, method)(timeout=.1)
-    assert clock.sleeps == pytest.approx([.005, .01, .02, .05, .015])
-    assert clock.now == pytest.approx(.1)
-    assert all(call.args == () and call.kwargs == {} for call in process._poll.call_args_list)
-
-
-# LLM: timeout=0不允许跳过第一次C查询；通信必须同时确认退出与管道EOF。
-# 函数用途: 已退出零超时能成功，没有退出则查询一次后报超时。
-@pytest.mark.parametrize("method", ["wait", "communicate"])
-@pytest.mark.parametrize("done", [False, True])
-def test_executor_zero_timeout_still_polls(monkeypatch, method, done):
-    process = _process(monkeypatch, _Clock(), done=done)
-    if done:
-        assert getattr(process, method)(timeout=0) == (0 if method == "wait" else (None, None))
-    else:
-        with pytest.raises(subprocess.TimeoutExpired):
-            getattr(process, method)(timeout=0)
-    process._poll.assert_called_once_with()
-
-
 # LLM: writer未完成时检查真实MCP超时分类；完成事件必须按剩余3ms而非固定10ms等待。
 # 函数用途: 防止发送等待超过极短deadline。
 def test_mcp_short_deadline_wait_is_clamped(monkeypatch):
@@ -148,7 +106,7 @@ def test_mcp_short_deadline_wait_is_clamped(monkeypatch):
 # 函数用途: 租约不重置字节退避、新字节立刻恢复0.1秒，保留终态尾读。
 def test_heartbeat_does_not_count_as_chunk_activity(monkeypatch):
     clock = _Clock()
-    offsets = iter([0, 0, 0, 10, 10, 20])
+    offsets = iter([0, 0, 0, 10, 10, 20, 20])
     terminal = Mock(side_effect=[{}, {}, {}, {}, {"ok": True}])
     monkeypatch.setattr(gateway_client.time, "monotonic", lambda: clock.now)
     monkeypatch.setattr(gateway_client.time, "time", lambda: 0.0)

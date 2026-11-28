@@ -15,6 +15,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -59,10 +60,6 @@ from agent_py_agent.agent.common.audit_activation import (
     AUDIT_SOURCE_WORKER_KEY_ATTR,
     audit_source_worker_key,
 )
-from agent_py_agent.agent.common.global_write_commit import (
-    GlobalWriteCommitUnavailable,
-    global_write_commit_scope,
-)
 from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
@@ -92,6 +89,7 @@ from agent_py_agent.agent.local_storage.control_plane_models import (
     AgentRuntimeQueryContext,
     TaskRollupRecord,
 )
+from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from agent_py_agent.agent.plugin_host import subagents_v2_handlers as plugin
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
@@ -124,7 +122,6 @@ from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.tests import test_gap_w1_wire_roundtrip as roundtrip
 from agent_py_agent.tests import test_r5db_jsonl_append_tail_seal as tail_seal
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
-from agent_py_agent.tests.test_local_store_coordinator_io import make_store
 from agent_py_agent.tests.test_persistent_planner_sqlite_scope import _query
 from agent_py_agent.tests.test_r7_a_w2 import _task
 from agent_py_agent.tests.test_rdb_w3_runtime_db_salvage import _damaged_copy, _source
@@ -1254,19 +1251,19 @@ def test_inherited_tail_and_eio(tmp_path, monkeypatch, append_records, tail):
 
 @pytest.fixture
 def populated(tmp_path):
-    store, door = make_store(tmp_path / "store", enable_fts=False)
+    store = LocalStore(tmp_path / "store" / "index.db", enable_fts=False)
+    writer = store._connection = Mock(wraps=store._connection)
     run = AgentRunRecord("child", "task", parent_run_id="parent", depth=1, status="RUNNING",
                          created_at=1.0, updated_at=1.0)
     rollup = TaskRollupRecord("task", status="RUNNING", running_agents=1, updated_at=1.0)
-    with global_write_commit_scope(door):
-        store.upsert_agent_run(run)
-        store.upsert_task_rollup(rollup)
-    return store, door, run, rollup
+    store.upsert_agent_run(run)
+    store.upsert_task_rollup(rollup)
+    return store, writer, run, rollup
 
 
 def test_public_tree_read_needs_no_writer_scope(populated):
-    store, door, run, rollup = populated
-    calls = door.calls
+    store, writer, run, rollup = populated
+    calls = writer.call_count
     report = store.list_agent_tree("task")
     assert report.runs == [run] and report.rollup == rollup
     assert store.get_agent_run(run.run_id) == run
@@ -1274,11 +1271,11 @@ def test_public_tree_read_needs_no_writer_scope(populated):
     assert store.list_subtree(run.run_id).runs == [run]
     assert store.list_blocked_runs("task") == []
     assert store.query_agent_runtime(AgentRuntimeQueryContext(root_task_id="task")).report == report
-    assert door.calls == calls
+    assert writer.call_count == calls
 
 
 def test_passive_tree_has_only_read_transaction_and_no_filesystem_writers(populated, monkeypatch, record_property):
-    store, door, run, _rollup = populated
+    store, _writer, run, _rollup = populated
     actual_connect = sqlite3.connect
     connections, statements = [], []
 
@@ -1322,7 +1319,7 @@ def test_passive_tree_has_only_read_transaction_and_no_filesystem_writers(popula
 
 
 def test_passive_tree_keeps_one_snapshot_across_a_real_wal_commit(populated, monkeypatch):
-    store, _door, run, rollup = populated
+    store, _writer, run, rollup = populated
     actual_connect = sqlite3.connect
     with closing(actual_connect(store.db_path)) as writer:
         assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
@@ -1353,14 +1350,8 @@ def test_passive_tree_keeps_one_snapshot_across_a_real_wal_commit(populated, mon
         assert store.list_agent_tree("task").rollup.status == "DONE"
 
 
-def test_passive_reader_does_not_grant_existing_writers_authority(populated):
-    store, _door, run, rollup = populated
-    for write, value in ((store.upsert_agent_run, replace(run, status="DONE")),
-                         (store.upsert_task_rollup, replace(rollup, status="DONE"))):
-        with pytest.raises(GlobalWriteCommitUnavailable):
-            write(value)
-    with pytest.raises(GlobalWriteCommitUnavailable):
-        store.count_records()
+def test_passive_connection_denies_actual_sql_writes(populated):
+    store, _writer, run, _rollup = populated
     with store._passive_connection() as conn, pytest.raises(sqlite3.OperationalError) as caught:
         conn.execute("DELETE FROM legacy_agent_runs")
     assert caught.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
@@ -1369,7 +1360,7 @@ def test_passive_reader_does_not_grant_existing_writers_authority(populated):
 
 @pytest.mark.parametrize("missing", ["database", "directory"])
 def test_missing_passive_store_is_not_recreated(populated, missing):
-    store, _door, _run, _rollup = populated
+    store, _writer, _run, _rollup = populated
     if missing == "database":
         store.db_path.unlink()
     else:
@@ -1382,7 +1373,7 @@ def test_missing_passive_store_is_not_recreated(populated, missing):
 
 
 def test_corruption_is_explicit_and_does_not_repair(populated):
-    store, _door, _run, _rollup = populated
+    store, _writer, _run, _rollup = populated
     store.db_path.write_bytes(b"not a SQLite database" * 256)
     before = store.db_path.stat()
     with pytest.raises(sqlite3.DatabaseError) as caught:
@@ -1393,7 +1384,7 @@ def test_corruption_is_explicit_and_does_not_repair(populated):
 
 
 def test_unavailable_source_preserves_the_original_error(populated, monkeypatch):
-    store, _door, _run, _rollup = populated
+    store, _writer, _run, _rollup = populated
     error = PermissionError("SQLite source unavailable")
 
     def unavailable(*args, **kwargs):
@@ -1407,7 +1398,7 @@ def test_unavailable_source_preserves_the_original_error(populated, monkeypatch)
 
 @pytest.mark.parametrize("kind", ["database_link", "wal_link", "hardlink"])
 def test_non_plain_sqlite_files_are_not_read_or_repaired(populated, kind):
-    store, _door, _run, _rollup = populated
+    store, _writer, _run, _rollup = populated
     if kind == "hardlink":
         os.link(store.db_path, store.db_path.with_suffix(".link"))
     elif kind == "database_link":
@@ -1425,8 +1416,8 @@ def test_non_plain_sqlite_files_are_not_read_or_repaired(populated, kind):
 
 
 def test_busy_store_does_not_become_a_healthy_empty_tree(populated):
-    store, door, run, _rollup = populated
-    with global_write_commit_scope(door), store._connection() as writer:
+    store, _writer, run, _rollup = populated
+    with store._connection() as writer:
         writer.execute("PRAGMA journal_mode=DELETE")
         writer.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError) as caught:
@@ -1437,13 +1428,13 @@ def test_busy_store_does_not_become_a_healthy_empty_tree(populated):
 
 
 def test_wal_reader_sees_committed_state_while_writer_is_active(populated):
-    store, door, run, _rollup = populated
+    store, _writer, run, _rollup = populated
     ready, release = threading.Event(), threading.Event()
     errors = []
 
     def write():
         try:
-            with global_write_commit_scope(door), store._connection() as conn:
+            with store._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("UPDATE legacy_agent_runs SET status='DONE' WHERE run_id=?", (run.run_id,))
                 ready.set()
@@ -1468,7 +1459,7 @@ def test_wal_reader_sees_committed_state_while_writer_is_active(populated):
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_passive_connections_close_on_normal_and_exceptional_paths(populated, failure, record_property):
-    store, _door, _run, _rollup = populated
+    store, _writer, _run, _rollup = populated
     fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     before = len(os.listdir(fd_dir)) if os.path.isdir(fd_dir) else None
     for _ in range(16):
@@ -1508,8 +1499,8 @@ def _assert_partial_status_wire(client, message_id):
 
 @pytest.mark.parametrize("history", [100, 1000, 10000])
 def test_selected_tree_opens_are_independent_of_unrelated_history(populated, monkeypatch, history, record_property):
-    store, door, run, _rollup = populated
-    with global_write_commit_scope(door), store._connection() as conn:
+    store, writer, run, _rollup = populated
+    with store._connection() as conn:
         conn.executemany(AGENT_RUN_UPSERT_SQL, (
             agent_run_values(AgentRunRecord(f"old-{index}", "other", status="DONE"), 1.0, 1.0)
             for index in range(history)))
@@ -1522,9 +1513,9 @@ def test_selected_tree_opens_are_independent_of_unrelated_history(populated, mon
         return conn
 
     monkeypatch.setattr(schema.sqlite3, "connect", connect)
-    before = door.calls
+    before = writer.call_count
     assert store.list_agent_tree("task").runs == [run]
-    assert len(opened) == 1 and door.calls == before
+    assert len(opened) == 1 and writer.call_count == before
     record_property("history_rows", history)
     record_property("passive_connects", len(opened))
 
@@ -1539,7 +1530,8 @@ def case(tmp_path):
     project = owner.home_dir / "project"
     project.mkdir()
     runtime = runtime_paths_for_agent(SimpleNamespace(), project, paths)
-    local, door = make_store(runtime["local_store_path"].parent, enable_fts=False)
+    local = LocalStore(runtime["local_store_path"], enable_fts=False)
+    writer = local._connection = Mock(wraps=local._connection)
     store = ConversationStore(owner.data_dir / "conversations")
     thread = store.threads.get_or_create({"channel": "chat", "channel_conversation_id": "session-live",
         "channel_user_id": "local-agent", "owner_id": owner.owner_id, "owner_home": str(owner.home_dir),
@@ -1548,11 +1540,10 @@ def case(tmp_path):
     manager = SubAgentManager(runtime["subagent_workspace"], local_store=local, conversation_store=store,
         workspace_root=project, owner_id=owner.owner_id, owner_home_dir=str(owner.home_dir),
         execution_mode="LOCAL_UNMANAGED")
-    with global_write_commit_scope(door):
-        child = manager.create_run(goal="直属工作", parent_id="task-live", root_id="task-live", depth=1,
-            owner=owner.owner_id, attributes={"conversation_thread_id": thread.thread_id})
-        grandchild = manager.create_run(goal="下级工作", parent_id=child.id, root_id="task-live", depth=2,
-            owner=owner.owner_id, attributes={"conversation_thread_id": thread.thread_id})
+    child = manager.create_run(goal="直属工作", parent_id="task-live", root_id="task-live", depth=1,
+        owner=owner.owner_id, attributes={"conversation_thread_id": thread.thread_id})
+    grandchild = manager.create_run(goal="下级工作", parent_id=child.id, root_id="task-live", depth=2,
+        owner=owner.owner_id, attributes={"conversation_thread_id": thread.thread_id})
     config = AgentConfig(my_agent_home=str(root), model_backend="echo", enable_tools=False)
     agent = SimpleNamespace(config=config, root=project, home_paths=paths, conversation_store=store,
         subagents=manager, subagent_run_ids_for_request=lambda key: SubagentRunIndex(
@@ -1560,7 +1551,7 @@ def case(tmp_path):
     context = SimpleNamespace(owner_home=owner, identity=owner.identity)
     with closing(sqlite3.connect(local.db_path)) as keeper:
         keeper.execute("SELECT count(*) FROM legacy_agent_runs").fetchone()
-        yield SimpleNamespace(owner=owner, paths=paths, local=local, door=door, store=store, thread=thread,
+        yield SimpleNamespace(owner=owner, paths=paths, local=local, writer=writer, store=store, thread=thread,
             manager=manager, agent=agent, child=child, grandchild=grandchild, context=context, keeper=keeper)
 
 
@@ -1599,7 +1590,7 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
             index.upsert(task, connection=db)
     _claim_status_fixture(case)
     scans, reads, copies = _observe(case, monkeypatch)
-    calls = case.door.calls
+    calls = case.writer.call_count
     server = GatewayHTTPServer(0, gateway_paths_from_root(case.paths.root / "gateway"),
         params=GatewayHTTPServerParams(agent=case.agent))
     server.start()
@@ -1633,7 +1624,7 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
         assert set(reads) <= {"task-live", case.child.id, case.grandchild.id} and not scans
         assert set(copies) <= {case.child.id, case.grandchild.id}
         assert len(reads) <= 8 and len(copies) <= 8
-        assert case.door.calls == calls
+        assert case.writer.call_count == calls
         # 单一真实缺库故障；已有连接关闭后删源，不能从历史文件补造完整投影。
         case.keeper.close()
         case.local.db_path.unlink()
@@ -1645,7 +1636,7 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
             assert any(error["view"] == "subagents" and error["effect_outcome"] == "not_started"
                        for error in broken["view_errors"])
             _assert_partial_status_wire(client, "status-broken-child-view")
-        assert set(reads) <= {"task-live"} and not scans and case.door.calls == calls
+        assert set(reads) <= {"task-live"} and not scans and case.writer.call_count == calls
         assert not case.local.db_path.exists()
         record_property("failed_child_load_attempts", len([run_id for run_id in reads if run_id != "task-live"]))
         record_property("python", sys.version)
@@ -1673,7 +1664,7 @@ def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypa
     # SQLite 会在仍有 keeper 时暂存并发读者的主库 FD；测量边界须包含 keeper 的实际关闭。
     case.keeper.close()
     before = len(os.listdir(directory)) if os.path.isdir(directory) else None
-    calls = case.door.calls
+    calls = case.writer.call_count
     with closing(sqlite3.connect(case.local.db_path)) as keeper, ThreadPoolExecutor(max_workers=25) as workers:
         keeper.execute("SELECT count(*) FROM legacy_agent_runs").fetchone()
         futures = [workers.submit(conversation_agent_activity, case.agent, case.store, case.thread.thread_id) for _ in range(25)]
@@ -1684,7 +1675,7 @@ def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypa
             release.set()
         results = [future.result(timeout=10) for future in futures]
     assert all(result.subagent_projection_ok and result.subagents[0]["run_id"] == case.child.id for result in results)
-    assert not scans and set(reads) <= {"task-live", case.child.id} and case.door.calls == calls
+    assert not scans and set(reads) <= {"task-live", case.child.id} and case.writer.call_count == calls
     if before is not None:
         assert len(os.listdir(directory)) - before == 0
     record_property("simultaneous_readers", len(results))
@@ -1698,7 +1689,7 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
 
     _claim_status_fixture(case)
     scans, reads, copies = _observe(case, monkeypatch)
-    calls = case.door.calls
+    calls = case.writer.call_count
     index = case.manager.persistence.run_index
     if failure == "pending":
         with index.connect() as db:
@@ -1739,7 +1730,7 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
         audit = _ReadAudit(monkeypatch, case.paths.root)
         with audit.observe():
             _assert_partial_status_wire(client, "unavailable-status-wire")
-        assert not scans and case.door.calls == calls
+        assert not scans and case.writer.call_count == calls
         assert set(reads) <= {case.child.id, case.grandchild.id, "task-live"} and len(reads) <= 8
         assert set(copies) <= {case.child.id, case.grandchild.id} and len(copies) <= 8
     finally:
@@ -1760,7 +1751,7 @@ def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discover
         return snapshot
 
     before = snapshot_files()
-    calls = case.door.calls
+    calls = case.writer.call_count
 
     def forbidden(*args, **kwargs):
         pytest.fail("cold scoped read started a writer, maintenance thread, or workspace discovery")
@@ -1778,14 +1769,13 @@ def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discover
         with pytest.raises(HostAPIError) as error:
             plugin.get_subagent(case.context, {**payload, **extra, "subagent_id": case.child.id})
         assert error.value.code == "SUBAGENT_NOT_FOUND"
-    assert not scans and set(reads) <= {case.child.id, case.grandchild.id} and case.door.calls == calls
+    assert not scans and set(reads) <= {case.child.id, case.grandchild.id} and case.writer.call_count == calls
     after = snapshot_files()
     assert before == after
 
 
 def test_plugin_terminal_roster_and_cross_owner_stay_canonical(case):
-    with global_write_commit_scope(case.door):
-        case.manager.mutate(case.child.id, lambda task: setattr(task, "status", "DONE"))
+    case.manager.mutate(case.child.id, lambda task: setattr(task, "status", "DONE"))
     payload = {"thread_id": case.thread.thread_id, "root_task_id": "task-live"}
     full = plugin.list_subagents(case.context, payload, store=case.store)["items"]
     active = plugin.list_subagents(case.context, {**payload, "include_finished": False}, store=case.store)["items"]

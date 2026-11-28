@@ -38,10 +38,8 @@ from agent_py_agent.agent.adapter import (
 )
 from agent_py_agent.agent.agent_core.orchestration.create_policy import create_run_params
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
-from agent_py_agent.agent.common.owner_write_errors import OwnerManagementIngressUnavailable
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-)
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
+from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
 from agent_py_agent.agent.conversation import (
     ConversationStore,
 )
@@ -860,12 +858,12 @@ def test_unexpected_item_error_fails_only_that_item(tmp_path, monkeypatch):
     assert len(service.long_term.all()) == 2
 
 
-# LLM: 普通异常兜底排在未知结果分支之后；与屏障同为 ValueError 的未知类也必须原对象中止整批。
+# LLM: 执行终结或持久提交无法确认时，以原异常中止整批，保留后续恢复责任。
 # 函数用途: 证明逐条隔离不会吞掉执行结果未知。
 @pytest.mark.parametrize("error", [
-    RequestExecutionContextUnavailable("synthetic missing original source"),
-    OwnerManagementIngressUnavailable("synthetic ingress unavailable"),
-], ids=["runtime-error", "value-error"])
+    BoundedCallExitUnconfirmedError("publication", "worker_exit_unconfirmed"),
+    GlobalWriteCommitUnavailable("synthetic commit authority unavailable"),
+], ids=["unconfirmed-call", "unconfirmed-commit"])
 def test_uncertain_item_outcome_still_aborts_the_batch(tmp_path, monkeypatch, error):
     assert isinstance(error, promotion._UNCERTAIN_PROMOTION_ERRORS)
     service, conversations, thread = _runtime(tmp_path)
@@ -1009,11 +1007,8 @@ def _append(store: LocalStore, appended: list[str], tag: str) -> None:
     appended.append(writer.record_event(tag, payload={"tag": tag}).event_id)
 
 
-@pytest.mark.parametrize("coordinator", [False, True], ids=["local", "coordinator"])
-def test_owner_event_maintenance_completes_with_one_append_per_tick(tmp_path, coordinator):
+def test_owner_event_maintenance_completes_with_one_append_per_tick(tmp_path):
     # Cat3-R4：活动文件不逐行扫描，SQL 有界推进后原字节留待轮转。
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
-
     directory = tmp_path / "local_store"
     store = LocalStore(directory / "local.db")
     lines = _seed(store, [(f"seed-{index:06d}", 1.0 + index * 1e-6) for index in range(20_500)], 400)
@@ -1024,8 +1019,7 @@ def test_owner_event_maintenance_completes_with_one_append_per_tick(tmp_path, co
     now = time.time() + 60
     appended, reports, offsets = [], [], []
     for tick in range(bound):
-        options = {"commit_transition": Door()} if coordinator else {}
-        report = _maintain_event_store(directory, now=now, db_path=store.db_path, **options)
+        report = _maintain_event_store(directory, now=now, db_path=store.db_path)
         assert report["executed"] is True, report
         assert report["scanned_bytes"] <= budget
         reports.append(report)

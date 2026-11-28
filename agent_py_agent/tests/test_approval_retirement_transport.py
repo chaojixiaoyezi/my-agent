@@ -3,9 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core.runner.session_pool import _raise_transport_unknown
+from agent_py_agent.agent.agent_core.runner.session_pool import _raise_unsettled_worker_error
 from agent_py_agent.agent.contracts.tool_approval import (
-    ToolApprovalWaitOptions,
     build_tool_approval_request,
 )
 from agent_py_agent.agent.conversation import agent_tool_approval as approval
@@ -55,9 +54,9 @@ def test_host_command_outer_catch_preserves_original_retirement_without_handler(
 def test_child_outer_helper_preserves_native_and_ignores_plain_code(tmp_path):
     error = original_retirement_error(tmp_path)
     with pytest.raises(approval.ApprovalRetirementUnconfirmedError) as caught:
-        _raise_transport_unknown(error)
+        _raise_unsettled_worker_error(error)
     assert caught.value is error
-    assert _raise_transport_unknown(RuntimeError('APPROVAL_RETIREMENT_UNCONFIRMED')) is None
+    assert _raise_unsettled_worker_error(RuntimeError('APPROVAL_RETIREMENT_UNCONFIRMED')) is None
     # 裸原wait没有Gateway原producer；清理可完成，但不能冒称canonical已接收请求责任。
     assert approval.retry_approval_retirement(error).status == 'no_input'
     assert error._retirement_origin.observation is None

@@ -11,17 +11,11 @@ from urllib.parse import quote
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
 from agent_py_agent.agent.gateway_parts.local_client_token import load_local_client_credential
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
-from agent_py_agent.agent.gateway_parts.multiprocess_takeover_runtime import (
-    prepare_coordinator_takeover,
-)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.admin_password import set_admin_password
@@ -56,19 +50,11 @@ def gateway(tmp_path, request):
     agent = SimpleNamespace(config=config, home_paths=main_paths)
     set_admin_password(root, _PASSWORD)
     paths = gateway_paths_from_root(root / "gateway")
-    control = drain = None
     with ExitStack() as stack:
-        if case == 2:
-            stack.enter_context(coordinator_guard(paths.root, 2))
-            takeover = prepare_coordinator_takeover(paths, 2, "egress-admin-test")
-            control = GatewayControlPlane(config, root, paths, 2, takeover.c_run_id)
-            drain = GatewayDrainRuntime(control)
-            agent = None
-
         def start():
             middleware = None if case == "no_middleware" else _build_gateway_auth_middleware(config)
             server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(
-                agent=agent, control_plane=control, drain_runtime=drain, auth_middleware=middleware,
+                agent=agent, auth_middleware=middleware,
             ))
             server.start()
             stack.callback(server.stop)
@@ -99,7 +85,6 @@ def gateway(tmp_path, request):
 
         def restart():
             nonlocal server, port
-            assert control is None
             server.stop()
             server = start()
             port = server.server.server_address[1]
@@ -186,7 +171,6 @@ def test_cas_hot_scope_noop_and_audit_exactly_once(gateway):
     assert (event["kind"], event["old_sha256"], event["new_sha256"]) == ("policy_update", digest, new_digest)
 
 
-@pytest.mark.parametrize("gateway", [0, 2], indirect=True, ids=["count0", "coordinator"])
 def test_absent_first_update_and_invalid_policy_do_not_confuse_audit(gateway):
     owner = gateway.other
     owner.permissions_json.unlink()

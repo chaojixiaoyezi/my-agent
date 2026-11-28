@@ -153,7 +153,7 @@ def test_managed_local_user_ask_reports_host_error_not_idempotency_conflict(tmp_
     from agent_py_agent.tests.test_gateway_c_http_wait import request
     from agent_py_agent.tests.test_local_ask_owner_transport import _http_case
 
-    with _http_case(tmp_path, monkeypatch, 0) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         LocalUserLifecycle(LocalUserStore(agent.home_paths.root)).create('alice', idempotency_key='r17-create-alice')
         # 运行中的Gateway已为其他owner建好原池；受理时被动查池即由原账号闸门拒绝该已登记用户。
         _owner_pool(agent)

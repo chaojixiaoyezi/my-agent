@@ -1,27 +1,18 @@
-# LLM: 真实薄CLI、回环HTTP、原C/lease/Root与准入，只有供应商使用既有fake；不接真实配置、模型或外部服务。
-# 模块用途: 验本地普通输入经宿主冻结owner后进入Count2准入，防止filequeue绕过认证准备。
+"""真实薄客户端通过本地 HTTP 完成认证、冻结 owner、入队与准入。"""
 from dataclasses import replace
 from types import SimpleNamespace
 
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.request_owner_binding import frozen_request_owner
-from agent_py_agent.agent.gateway_parts.request_worker import _durable_request_owner
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts.gateway_client import ChatRequestContent, submit_chat_request
-from agent_py_agent.tests.test_gateway_c_http_wait import c_http
 
 
-def test_real_thin_tui_local_ask_reaches_actual_count2_owner_admission(tmp_path, monkeypatch):
-    with c_http(tmp_path, monkeypatch) as (
-        agent,
-        backend,
-        gate,
-        _control,
-        _runtime,
-        server,
-        _close,
-    ):
+def test_real_thin_tui_local_ask_reaches_owner_admission(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_worker
+
+    with _http_case(tmp_path, monkeypatch) as (agent, _, server):
         client = GatewayChatClientAgent(
             SimpleNamespace(),
             replace(agent.config, gateway_port=server.server.server_address[1]),
@@ -31,7 +22,7 @@ def test_real_thin_tui_local_ask_reaches_actual_count2_owner_admission(tmp_path,
         )
         allocated = []
         request_id, _chunk, _response = submit_chat_request(
-            gate.paths,
+            server.paths,
             ChatRequestContent(
                 prompt="读取已有材料并说明结果",
                 inject=[],
@@ -44,28 +35,23 @@ def test_real_thin_tui_local_ask_reaches_actual_count2_owner_admission(tmp_path,
             client,
             on_request_allocated=allocated.append,
         )
-        payload = read_json_file(gate.paths.inbox / (request_id + ".json"))
+        payload = read_json_file(server.paths.inbox / (request_id + ".json"))
         assert allocated == [request_id]
         assert frozen_request_owner(payload) == OwnerIdentity.local_main()
-        assert _durable_request_owner(gate, payload) == OwnerIdentity.local_main()
-        assert payload["metadata"]["gateway_admin_binding_version"] == "none"
-        assert backend.calls == 0
-        from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-            session_scope_for_request,
-        )
-        from agent_py_agent.agent.gateway_parts.request_worker import AdmissionLimits
+        admitted = []
+        admission = request_worker.GatewayAdmission()
+        monkeypatch.setattr(request_worker, "admission", admission)
 
-        decision = gate.admit(
-            gate.paths.inbox / (request_id + ".json"),
-            (OwnerIdentity.local_main(), session_scope_for_request(payload)),
-            AdmissionLimits(8, 8),
-        )
-        assert decision["status"] == "admitted"
+        def submit(claim, user_key, conversation_key):
+            admitted.append((claim.request_id, frozen_request_owner(read_json_file(claim.path))))
+            admission.release(user_key, conversation_key=conversation_key)
+
+        assert request_worker.dispatch_pending_requests(
+            server.paths, request_worker.AdmissionLimits(8, 8), submit) == 1
+        assert admitted == [(request_id, OwnerIdentity.local_main())]
 
 
-# LLM: 两Count共真实临时HTTP；Count2复用原C资源/短租约，Count0只用原Agent。全部本机临时路径，finally关闭监听器。
-# 函数用途: 为同一客户端运输合同提供原两种宿主，不启动W、真实模型或飞书。
-def _http_case(tmp_path, monkeypatch, count):
+def _http_case(tmp_path, monkeypatch):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.core import SimpleAgent
@@ -79,10 +65,6 @@ def _http_case(tmp_path, monkeypatch, count):
 
     @contextmanager
     def case():
-        if count == 2:
-            with c_http(tmp_path, monkeypatch) as values:
-                yield values[0], values[2], values[5]
-            return
         agent = SimpleAgent(
             AgentConfig(
                 my_agent_home=str(tmp_path / "home"),
@@ -117,7 +99,6 @@ def _client(agent, server, *, owner=None):
 
 
 # LLM: 捕获的是实际HTTP工作片已通过认证后的payload，调用仍委托原prepare/commit；不改变owner或执行权限。
-# 函数用途: 记录所有输入在C/Count0原入队前是否已正确准备。
 def _capture_prepared(monkeypatch):
     from agent_py_agent.agent.gateway_parts import http_handlers
 
@@ -136,7 +117,6 @@ def _capture_prepared(monkeypatch):
 import pytest
 
 
-@pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize(
     "owner",
     [
@@ -145,12 +125,12 @@ import pytest
         OwnerIdentity.provider_group("feishu", "group-test"),
     ],
 )
-def test_local_submit_both_counts_freeze_only_authenticated_owner(
-    tmp_path, monkeypatch, count, owner
+def test_local_submit_freezes_only_authenticated_owner(
+    tmp_path, monkeypatch, owner
 ):
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
 
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         seen = _capture_prepared(monkeypatch)
         client = _client(agent, server, owner=owner)
         result = submit_chat_request(
@@ -190,35 +170,20 @@ def test_local_submit_both_counts_freeze_only_authenticated_owner(
         assert again[0] == result[0] and len(seen) == 1
 
 
-@pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize("intent", ["queue", "auto"])
 def test_delivery_intent_controls_active_route_through_existing_host_leaf(
-    tmp_path, monkeypatch, count, intent
+    tmp_path, monkeypatch, intent
 ):
     from agent_py_agent.agent.gateway_parts import http_handlers
     from agent_py_agent.tests.test_gateway_c_http_wait import request
 
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         called = []
-        if count == 0:
-            original = http_handlers._route_ask_to_active_turn
-            monkeypatch.setattr(
-                http_handlers,
-                "_route_ask_to_active_turn",
-                lambda *a, **kw: called.append(kw["resolved_owner"]) or None,
-            )
-        else:
-            from agent_py_agent.agent.gateway_parts.multiprocess_input_receipt import (
-                CoordinatorInputReceiptSource,
-            )
-
-            original = CoordinatorInputReceiptSource.route_fresh
-
-            def route(self, receipt, scope, *, allow_active):
-                called.append(allow_active)
-                return original(self, receipt, scope, allow_active=allow_active)
-
-            monkeypatch.setattr(CoordinatorInputReceiptSource, "route_fresh", route)
+        monkeypatch.setattr(
+            http_handlers,
+            "_route_ask_to_active_turn",
+            lambda *a, **kw: called.append(kw["resolved_owner"]) or None,
+        )
         code, body = request(
             server,
             "POST",
@@ -232,20 +197,16 @@ def test_delivery_intent_controls_active_route_through_existing_host_leaf(
             headers={"X-User-Id": "local-agent", "X-Channel": "chat"},
         )
         assert code == 202 and body["input_state"] == "queued"
-        if count == 0:
-            assert called == ([] if intent == "queue" else [OwnerIdentity.local_main()])
-        else:
-            assert called == [intent != "queue"]
+        assert called == ([] if intent == "queue" else [OwnerIdentity.local_main()])
 
 
-@pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize("intent", [None, False, [], {}, "", "future"])
 def test_invalid_delivery_intent_has_no_host_preparation_or_queue_effect(
-    tmp_path, monkeypatch, count, intent
+    tmp_path, monkeypatch, intent
 ):
     from agent_py_agent.tests.test_gateway_c_http_wait import request
 
-    with _http_case(tmp_path, monkeypatch, count) as (_agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (_agent, _gate, server):
         seen = _capture_prepared(monkeypatch)
         before = {p: p.read_bytes() for p in server.paths.inbox.glob("*.json")}
         code, body = request(
@@ -257,11 +218,10 @@ def test_invalid_delivery_intent_has_no_host_preparation_or_queue_effect(
         )
 
 
-@pytest.mark.parametrize("count", [0, 2])
-def test_same_id_cannot_switch_queue_to_auto(tmp_path, monkeypatch, count):
+def test_same_id_cannot_switch_queue_to_auto(tmp_path, monkeypatch):
     from agent_py_agent.tests.test_gateway_c_http_wait import request
 
-    with _http_case(tmp_path, monkeypatch, count) as (_agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (_agent, _gate, server):
         body = {
             "prompt": "相同正文",
             "conversation_id": "intent-conflict",
@@ -353,9 +313,8 @@ def test_registration_error_or_missing_original_task_command_has_zero_post(tmp_p
     "raw",
     ["/audit 安全巡检 prepare 逐条检查来源"],
 )
-@pytest.mark.parametrize("count", [0, 2])
 def test_prepared_plain_job_transports_original_task_slash_and_server_reparses(
-    tmp_path, monkeypatch, raw, count
+    tmp_path, monkeypatch, raw
 ):
     import queue
     import threading
@@ -369,7 +328,7 @@ def test_prepared_plain_job_transports_original_task_slash_and_server_reparses(
     expected = parse_conversation_task_command(raw)
     assert expected.valid and job.user == expected.prompt
     assert job.original_prompt == raw and job.system_task == expected.to_request_payload()
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         result = submit_chat_request(
             server.paths,
             ChatRequestContent(
@@ -393,22 +352,15 @@ def test_prepared_plain_job_transports_original_task_slash_and_server_reparses(
         )
 
 
-# LLM: Count2沿原已准入claim，Count0由实际HTTP准备后取得原claim/会话车道；不伪造host owner或活跃路由。
-# 函数用途: 提供真正已有活跃前台的两种宿主，验证新排队输入不会被误当/btw。
-def _active_case(tmp_path, monkeypatch, count):
+def _active_case(tmp_path, monkeypatch):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.gateway_parts.queue_service import claim_request
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
-    from agent_py_agent.tests.test_gateway_active_input_transport import foreground
 
     @contextmanager
     def case():
-        if count == 2:
-            with foreground(tmp_path, monkeypatch) as values:
-                yield values[0], values[5], values[6]
-            return
-        with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+        with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
             original = submit_chat_request(
                 server.paths,
                 ChatRequestContent(
@@ -441,14 +393,13 @@ def _active_case(tmp_path, monkeypatch, count):
     return case()
 
 
-@pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize("other_owner", [False, True])
 def test_actual_active_turn_local_queue_never_appends_same_or_foreign_owner(
-    tmp_path, monkeypatch, count, other_owner
+    tmp_path, monkeypatch, other_owner
 ):
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
 
-    with _active_case(tmp_path, monkeypatch, count) as (agent, server, active):
+    with _active_case(tmp_path, monkeypatch) as (agent, server, active):
         before = active.path.read_bytes()
         owner = (
             OwnerIdentity.provider_user("local", "another-user")
@@ -469,7 +420,7 @@ def test_actual_active_turn_local_queue_never_appends_same_or_foreign_owner(
             _client(agent, server, owner=owner),
         )
         receipt = read_gateway_input_receipt(server.paths, result[0])
-        assert receipt.state == "queued" and receipt.transport is None
+        assert receipt.state == "queued" and "route" not in receipt.prepared_request
         assert (
             receipt.target_turn_id == "" and frozen_request_owner(receipt.prepared_request) == owner
         )
@@ -478,12 +429,11 @@ def test_actual_active_turn_local_queue_never_appends_same_or_foreign_owner(
         assert agent.conversation_store.guidance.pending("request", active.request_id) == []
 
 
-@pytest.mark.parametrize("count", [0, 2])
-def test_existing_auto_still_finds_real_same_owner_active_turn(tmp_path, monkeypatch, count):
+def test_existing_auto_still_finds_real_same_owner_active_turn(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.tests.test_gateway_c_http_wait import request
 
-    with _active_case(tmp_path, monkeypatch, count) as (_agent, server, active):
+    with _active_case(tmp_path, monkeypatch) as (_agent, server, active):
         code, body = request(
             server,
             "POST",
@@ -499,22 +449,18 @@ def test_existing_auto_still_finds_real_same_owner_active_turn(tmp_path, monkeyp
         receipt = read_gateway_input_receipt(server.paths, body["request_id"])
         assert receipt.state != "queued"
         assert not (server.paths.inbox / (body["request_id"] + ".json")).exists()
-        if count == 2:
-            assert receipt.transport["gateway_claim"]["request_id"] == active.request_id
-        else:
-            assert receipt.target_turn_id == active.request_id
+        assert receipt.target_turn_id == active.request_id
 
 
-@pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize("caller", ["standalone", "adapter"])
 def test_other_formal_local_submitters_use_original_http_owner_gate(
-    tmp_path, monkeypatch, count, caller
+    tmp_path, monkeypatch, caller
 ):
     from agent_py_agent.agent.gateway_parts.adapter import _submit_adapter_gateway_request
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.cli.gateway_client import _submit_gateway_ask
 
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         agent.config = replace(agent.config, gateway_port=server.server.server_address[1])
         if caller == "standalone":
             result = _submit_gateway_ask(
@@ -541,9 +487,8 @@ def test_other_formal_local_submitters_use_original_http_owner_gate(
         assert receipt.client_message_id == receipt.prepared_request["metadata"]["message_id"]
 
 
-@pytest.mark.parametrize("count", [0, 2])
 def test_lost_response_reports_unconfirmed_without_changing_committed_host_request(
-    tmp_path, monkeypatch, count
+    tmp_path, monkeypatch
 ):
     from agent_py_agent.agent.gateway_parts import request_http_client
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
@@ -553,7 +498,7 @@ def test_lost_response_reports_unconfirmed_without_changing_committed_host_reque
     )
     from agent_py_agent.tests.test_gateway_c_http_wait import request
 
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         client = _client(agent, server)
         calls = []
 
@@ -611,7 +556,7 @@ def test_actual_tui_prepared_job_keeps_raw_command_separate_from_display(
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
     from agent_py_agent.cli.chat_parts.tui_worker_paths import _submit_new_gateway_job
 
-    with _http_case(tmp_path, monkeypatch, 2) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         params = SimpleNamespace(
             runtime_inject=[],
             prompt_files=[],
@@ -636,12 +581,11 @@ def test_actual_tui_prepared_job_keeps_raw_command_separate_from_display(
         assert frozen_request_owner(receipt.prepared_request) == OwnerIdentity.local_main()
 
 
-@pytest.mark.parametrize("count", [0, 2])
-def test_bad_gateway_credential_never_falls_back_to_local_queue(tmp_path, monkeypatch, count):
+def test_bad_gateway_credential_never_falls_back_to_local_queue(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import request_http_client
     from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
 
-    with _http_case(tmp_path, monkeypatch, count) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         before = {p: p.read_bytes() for p in server.paths.inbox.glob("*.json")}
         monkeypatch.setattr(
             request_http_client,

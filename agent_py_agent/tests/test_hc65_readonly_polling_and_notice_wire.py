@@ -44,6 +44,7 @@ def test_recovery_read_retains_unavailable_rollback_state_without_writes(tmp_pat
     index = recovery.RecoveryPendingIndex(tmp_path)
     index.begin("terminal", "existing")
     with index.connect() as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
         writer.execute("UPDATE entries SET pending=0")
         files = {p.name: p.stat().st_mtime_ns for p in index.path.parent.iterdir()}
         with pytest.raises(recovery.ProjectionReadUnavailableError):
@@ -235,9 +236,9 @@ def test_count_zero_active_binding_signals_only_after_published_receipt_and_ref(
 
     from agent_py_agent.agent.gateway_parts.input_delivery_service import (
         GatewayInputReceipt,
+        _turn_input_request_ids,
         bind_gateway_input_active_locked,
         read_gateway_input_receipt,
-        transport_turn_input_references,
     )
     from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -250,8 +251,10 @@ def test_count_zero_active_binding_signals_only_after_published_receipt_and_ref(
 
     def wake():
         current = read_gateway_input_receipt(paths, request_id, snapshot_only=True)
-        refs = transport_turn_input_references(paths, turn_id)
-        observed.append((current.state, current.target_turn_id, tuple(ref["request_id"] for ref in refs)))
+        summary = {"errors": 0}
+        refs = _turn_input_request_ids(paths, turn_id, summary)
+        assert summary["errors"] == 0
+        observed.append((current.state, current.target_turn_id, refs))
 
     unsubscribe = subscribe_request_wake(paths, turn_id, wake, kinds=("input",))
     try:

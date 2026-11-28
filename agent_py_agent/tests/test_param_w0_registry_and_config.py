@@ -21,7 +21,6 @@ DEFAULTS = {
     "gateway_http_max_outstanding_requests": 256,
     "gateway_http_socket_timeout_seconds": 5.0,
     "gateway_http_queue_timeout_seconds": 2.0,
-    "gateway_http_birth_gate_timeout_seconds": 1.0,
     "curator_daily_quota": 5000,
     "runner_role_limits": {},
     "gateway_submission_timeout_cap_seconds": 30.0,
@@ -44,7 +43,6 @@ INVALID_NUMBERS = [
     ("gateway_http_max_outstanding_requests", 0),
     ("gateway_http_socket_timeout_seconds", 0.09), ("gateway_http_socket_timeout_seconds", 301),
     ("gateway_http_queue_timeout_seconds", 0.001), ("gateway_http_queue_timeout_seconds", 301),
-    ("gateway_http_birth_gate_timeout_seconds", 0.001), ("gateway_http_birth_gate_timeout_seconds", 31),
     ("curator_daily_quota", -1),
     ("gateway_submission_timeout_cap_seconds", 0.09), ("gateway_submission_timeout_cap_seconds", 301),
     ("retention_scan_slice_entries", 0), ("retention_scan_slice_bytes", 1023),
@@ -170,7 +168,7 @@ def test_valid_boundaries_and_default_factory():
     values = {
         "gateway_http_listen_backlog": 65535, "gateway_http_max_request_workers": 1024,
         "gateway_http_max_outstanding_requests": 1024, "gateway_http_socket_timeout_seconds": 0.1,
-        "gateway_http_queue_timeout_seconds": 0.01, "gateway_http_birth_gate_timeout_seconds": 0.01,
+        "gateway_http_queue_timeout_seconds": 0.01,
         "curator_daily_quota": 0, "runner_role_limits": {" Worker ": 0, "*": 3},
         "gateway_submission_timeout_cap_seconds": 300.0,
         "retention_scan_slice_entries": 1, "retention_scan_slice_bytes": 1024, "retention_scan_slice_ms": 1,
@@ -306,7 +304,7 @@ def test_host_capacity_keys_are_static_and_match_schema():
     expected = {
         "gateway_http_listen_backlog", "gateway_http_max_request_workers",
         "gateway_http_max_outstanding_requests", "gateway_http_socket_timeout_seconds",
-        "gateway_http_queue_timeout_seconds", "gateway_http_birth_gate_timeout_seconds",
+        "gateway_http_queue_timeout_seconds",
         "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes",
         "retention_scan_slice_ms", "memory_reference_pin_chunk_bytes",
         "gateway_receipt_monthly_partitions",

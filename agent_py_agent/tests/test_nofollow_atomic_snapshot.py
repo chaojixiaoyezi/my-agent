@@ -1,4 +1,3 @@
-# LLM: 只在普通临时目录按原atomic writer确定性交错；W正例复用原C/P4/producer与受控端点，不启动真实服务/模型/native。
 # 模块用途: 验证显式snapshot仅有限重读安全A/B，硬路径/权限/目录/清理错误与默认调用仍保守拒绝。
 import os
 from pathlib import Path
@@ -6,15 +5,6 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common import nofollow_fs as fs
-from agent_py_agent.agent.gateway_parts import multiprocess_takeover_runtime as takeover
-from agent_py_agent.tests.test_gateway_prepared_route_immutability import context as context
-from agent_py_agent.tests.test_gateway_role_heartbeat_stability import (
-    publish_heartbeat,
-)
-from agent_py_agent.tests.test_gateway_role_heartbeat_stability import (
-    running as running,
-)
-from agent_py_agent.tests.test_gateway_worker_runtime import physical as physical
 
 
 # LLM: 所有叶尝试复用原os.open；仅指定窗口调用原writer，不代替read/open/身份验证或按文本制造安全异常。
@@ -197,23 +187,16 @@ def test_explicit_snapshot_preserves_read_limit_and_default_call_shape(tmp_path,
     assert fs.read_bytes_beneath(tmp_path, ('leaf',)) == b'1234'
 
 
-def test_original_worker_atomic_publication_does_not_quarantine(running, monkeypatch):
-    supported = fs._supports_dir_fd()
-    monkeypatch.setattr(fs, '_supports_dir_fd', lambda: supported)
-    original = os.open
-    attempts = []
+def test_gateway_snapshot_observes_concurrent_atomic_publication(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.io import read_json_snapshot, write_json_file_atomic
 
-    def opening(name, flags, mode=0o777, **kwargs):
-        if name == 'w0.json':
-            attempts.append(name)
-            if len(attempts) == 1:
-                publish_heartbeat(running, monkeypatch, stamp=2.0, healthy=False)
-        return original(name, flags, mode, **kwargs)
-
-    monkeypatch.setattr(os, 'open', opening)
-    controller = running.control.controller()
-    assert takeover._refresh_targets(controller) is True
-    assert controller._all_quarantined is False and len(attempts) >= 2
+    path = tmp_path / "leaf"
+    write_json_file_atomic(path, {"revision": 1})
+    attempts, _ = replace_at_open(monkeypatch, tmp_path, 'A',
+                                  action=lambda: write_json_file_atomic(path, {"revision": 2}))
+    result = read_json_snapshot(path, trusted_root=tmp_path)
+    assert result.load_error is None and result.payload == {"revision": 2}
+    assert len(attempts) >= 2
 
 
 # LLM: 只跟踪原os.open返回的本次FD，每次close先真实归还再可注入次生错误，不用仅计数伪造释放。

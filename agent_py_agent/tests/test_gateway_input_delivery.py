@@ -6,9 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -180,8 +178,7 @@ def test_cpu6_cursor_batch_continues_past_missing_or_bad_receipt(tmp_path, monke
 @pytest.mark.parametrize("stage", ["read", "reconcile"])
 def test_cpu6_uncertain_exit_commits_previous_completed_path_once(tmp_path, monkeypatch, stage):
     paths = _receipts(tmp_path, ["consumed", "active_pending", "consumed"])
-    error = RequestExecutionOutcomeUncertainError(
-        {"id": "receipt-001", "execution_attempt_id": "test-attempt", "lease_epoch": 1, "lease_owner": "test-attempt"}, "test")
+    error = BoundedCallExitUnconfirmedError("receipt-001", "worker_exit_unconfirmed")
     original = delivery.read_gateway_input_receipt
     before = delivery.gateway_input_receipt_path(paths, "receipt-001").read_bytes()
 
@@ -200,7 +197,7 @@ def test_cpu6_uncertain_exit_commits_previous_completed_path_once(tmp_path, monk
     monkeypatch.setattr(delivery, "read_gateway_input_receipt", read)
     monkeypatch.setattr(delivery, "_reconcile_unsettled_receipt", unsettled)
     events, writes = _observe_cursor(monkeypatch)
-    with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
+    with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
         delivery.reconcile_gateway_input_receipts(paths, object())
     assert caught.value is error
     assert events == [("read", "receipt-000"), ("read", "receipt-001"), ("cursor", "receipt-000")]
@@ -223,9 +220,8 @@ def test_cpu6_empty_batch_does_not_commit_cursor(tmp_path, monkeypatch):
 @pytest.mark.parametrize("cursor_failure", ["ordinary", "typed"])
 def test_cpu6_cursor_failure_preserves_primary_exception(tmp_path, monkeypatch, primary_failure, cursor_failure):
     paths = _receipts(tmp_path, ["consumed", "active_pending" if primary_failure else "consumed"])
-    claim = {"id": "receipt-001", "execution_attempt_id": "test-attempt", "lease_epoch": 1, "lease_owner": "test-attempt"}
-    primary = RequestExecutionOutcomeUncertainError(claim, "test-recovery")
-    secondary = (RequestExecutionOutcomeUncertainError(claim, "test-cursor")
+    primary = BoundedCallExitUnconfirmedError("receipt-001", "worker_exit_unconfirmed")
+    secondary = (BoundedCallExitUnconfirmedError("cursor-write", "cleanup_exit_unconfirmed")
                  if cursor_failure == "typed" else OSError("test cursor write failed"))
     writes = []
 
@@ -243,11 +239,11 @@ def test_cpu6_cursor_failure_preserves_primary_exception(tmp_path, monkeypatch, 
     monkeypatch.setattr(delivery, "_reconcile_unsettled_receipt", unsettled)
     monkeypatch.setattr(delivery, "write_json_file_atomic", fail_cursor)
     if primary_failure:
-        with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
+        with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
             delivery.reconcile_gateway_input_receipts(paths, object())
         assert caught.value is primary and primary.__cause__ is secondary
     elif cursor_failure == "typed":
-        with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
+        with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
             delivery.reconcile_gateway_input_receipts(paths, object())
         assert caught.value is secondary
     else:

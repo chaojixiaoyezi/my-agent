@@ -18,7 +18,7 @@ import pytest
 def _write_public_gateway_config(args, tmp_path):
     if not isinstance(args.config, (str, Path)):
         args.config = str(tmp_path / "config.yaml")
-    Path(args.config).write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\ngateway_worker_process_count: 0\n')
+    Path(args.config).write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\n')
     args.workspace_root = None
 
 
@@ -190,7 +190,7 @@ class TestCmdGatewayStatus:
         paths = gateway_paths_from_root(tmp_path / "gateway")
         paths.root.mkdir()
         args = SimpleNamespace(config=str(tmp_path / "config.yaml"))
-        agent = SimpleNamespace(config=SimpleNamespace(gateway_port=0, gateway_worker_process_count=0))
+        agent = SimpleNamespace(config=SimpleNamespace(gateway_port=0))
         monkeypatch.setattr(gateway_process, "make_lightweight_cli_agent_context", lambda *_args, **_kwargs: agent)
         monkeypatch.setattr(gateway_process, "gateway_paths", lambda _: paths)
 
@@ -231,12 +231,12 @@ class TestCmdGatewayStatus:
 
     def test_gateway_status_marks_running_state_without_pid_as_stale(self, status_cli):
         paths, run = status_cli
-        paths.state.write_text('{"status": "running", "pid": 123, "worker_count": 23}', encoding="utf-8")
+        paths.state.write_text('{"status": "running", "pid": 123}', encoding="utf-8")
         out = run()
         assert "gateway status=stopped pid=none state=stale-running" in out
         assert '"stale_state": true' in out
         assert '"stale_state_reason": "gateway_generation_not_observed"' in out
-        assert '"observed_state_worker_count": null' in out
+        assert "拓扑=" not in out
 
     def test_gateway_status_counts_only_request_json_files(self, live_status):
         paths, run, state = live_status
@@ -254,13 +254,13 @@ class TestCmdGatewayStatus:
     def test_gateway_status_does_not_promote_old_state_for_live_pid(self, live_status):
         paths, run, state = live_status
         old_identity = {**state["process_identity"], "start_time": "prior-process-birth"}
-        stale = {**state, "process_identity": old_identity, "worker_count": 8}
+        stale = {**state, "process_identity": old_identity}
         paths.state.write_text(json.dumps(stale), encoding="utf-8")
         paths.heartbeat.write_text(json.dumps(stale), encoding="utf-8")
         out = run()
         assert "gateway status=running" not in out
         assert "STATUS_GATEWAY_GENERATION_UNVERIFIED" in out
-        assert '"observed_state_worker_count": null' in out
+        assert "拓扑=" not in out
         assert "status_detail=" not in out
         assert "last_heartbeat=" not in out
 
@@ -652,7 +652,6 @@ class TestCmdSupervisorStatus:
 
         mock_agent = MagicMock()
         mock_agent.config.config_path = args.config
-        mock_agent.config.gateway_worker_process_count = 0
 
         mock_paths = MagicMock()
         mock_paths.root = tmp_path
@@ -727,7 +726,6 @@ class TestCmdStartAll:
 
         mock_agent = MagicMock()
         mock_agent.config.config_path = args.config
-        mock_agent.config.gateway_worker_process_count = 0
 
         mock_paths = MagicMock()
         mock_paths.root = tmp_path

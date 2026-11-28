@@ -28,7 +28,7 @@ from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
 # 函数用途: 给原PID/stop fake创建无网络宿主配置，原刺激及断言保持。
 def _public_supervisor_config(tmp_path):
     path = tmp_path / "agent.yaml"
-    path.write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\ngateway_worker_process_count: 0\n', encoding="utf-8")
+    path.write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\n', encoding="utf-8")
     return str(path)
 
 
@@ -41,7 +41,7 @@ def mock_agent_and_paths(tmp_path):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     config_file = config_dir / "agent_config.yaml"
-    config_file.write_text(f'user_id: test\nmodel_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\ngateway_worker_process_count: 0\n', encoding="utf-8")
+    config_file.write_text(f'user_id: test\nmodel_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\n', encoding="utf-8")
 
     # 创建 workspace
     workspace = tmp_path / "home/owners/local/main/workspace"
@@ -250,7 +250,7 @@ def test_is_gateway_healthy_with_heartbeat(supervisor_instance, tmp_path):
     from types import SimpleNamespace
 
     supervisor_instance._paths = paths
-    supervisor_instance._agent = SimpleNamespace(config=SimpleNamespace(gateway_worker_process_count=0))
+    supervisor_instance._agent = SimpleNamespace(config=SimpleNamespace())
     with patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(12345)), \
          patch.object(sv, "process_identity_is_live", return_value=True), \
          patch.object(sv.time, "time", return_value=now):
@@ -482,7 +482,7 @@ def incident_gateway(tmp_path, monkeypatch):
     paths.pid.write_text(json.dumps({**identity, "kind": "my-agent-gateway"}), encoding="utf-8")
     paths.stop_request.write_text(json.dumps({"target_process": identity}), encoding="utf-8")
     paths.state.write_text(json.dumps({"pid": 12345, "process_identity": identity}), encoding="utf-8")
-    agent = SimpleNamespace(config=SimpleNamespace(config_path="test.yaml", gateway_worker_process_count=0))
+    agent = SimpleNamespace(config=SimpleNamespace(config_path="test.yaml"))
     supervisor = sv.GatewaySupervisor("test.yaml", agent=agent)
     supervisor._paths = paths
     events = []
@@ -567,11 +567,18 @@ def test_incident_stop_never_kills_changed_or_unknown_generation(incident_gatewa
 @pytest.mark.parametrize("count", [0, 2])
 def test_incident_stop_retains_unconfirmed_process_records(incident_gateway, monkeypatch, count):
     case = incident_gateway
-    case.supervisor._agent.config.gateway_worker_process_count = count
+    stop_before = case.paths.stop_request.read_bytes()
+    if count:
+        state = json.loads(case.paths.state.read_text())
+        state.update(worker_count=count, c_run_id="retired")
+        case.paths.state.write_text(json.dumps(state))
     monkeypatch.setattr(sv, "_wait_gateway_exit", lambda *a: False)
     assert not sv.stop_gateway(case.supervisor)
     assert (("KILL", 12345) in case.events) is (count == 0)
-    assert case.paths.pid.exists() and case.paths.stop_request.exists()
+    assert case.paths.pid.exists()
+    assert case.paths.stop_request.exists()
+    if count:
+        assert case.events == [] and case.paths.stop_request.read_bytes() == stop_before
 
 
 # LLM: 强停等待期间出现的后继记录不属于旧代，清理必须保持原目标绑定。
@@ -599,7 +606,6 @@ def test_incident_stop_preserves_successor_files(incident_gateway, monkeypatch):
 # LLM: 使用真实未就绪健康链；只替换时间/OS和末次ready，不启动服务。
 # 函数用途: 验证启动瞬态不刷WARN，成功就绪保持原返回PID。
 def test_incident_start_wait_suppresses_transient_unconfirmed(incident_gateway, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import supervisor_generation
 
     case = incident_gateway
     case.paths.pid.unlink()
@@ -614,7 +620,7 @@ def test_incident_start_wait_suppresses_transient_unconfirmed(incident_gateway, 
 
     monkeypatch.setattr(case.supervisor, "_is_gateway_healthy", healthy)
     monkeypatch.setattr(sv.time, "sleep", lambda _: None)
-    monkeypatch.setattr(supervisor_generation, "complete_gateway_start", lambda *a: 12345)
+    monkeypatch.setattr(sv, "complete_gateway_start", lambda *a: 12345)
     assert sv._wait_for_gateway_start(case.supervisor, SimpleNamespace(pid=12345, poll=lambda: None)) == 12345
     assert len(calls) == 3
     assert not [e for e in case.events if e[0] == "WARN"]
@@ -816,7 +822,7 @@ def test_incident_termination_retains_diagnostics_until_cleanup_finishes(inciden
     monkeypatch.setattr(gp.faulthandler, "enable", lambda **k: None)
     log_event = MagicMock()
     monkeypatch.setattr(gp, "log_gateway_event", log_event)
-    context = SimpleNamespace(process_identity=case.identity, process_started_at=1, control_plane=None)
+    context = SimpleNamespace(process_identity=case.identity, process_started_at=1)
     previous = gp._install_gateway_signal_handlers(case.paths, case.identity)
     successor_state = {
         "pid": 12345,

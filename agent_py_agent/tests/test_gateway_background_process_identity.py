@@ -22,54 +22,22 @@ def test_original_process_identity_missing_birth_is_unknown_without_pid_probe(mo
     assert metadata.process_identity_is_live(identity) is None
 
 
-@pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("state", ["same", "different", "unavailable"])
-def test_darwin_kernel_record_always_uses_same_kernel_origin(monkeypatch, managed, state):
-    from agent_py_agent.agent.common import executor_registration
-    from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
-
-    monkeypatch.setattr(executor_registration, "managed_request_execution_required", lambda: managed)
+def test_darwin_kernel_record_always_uses_same_kernel_origin(monkeypatch, state):
     monkeypatch.setattr(metadata.sys, "platform", "darwin")
     monkeypatch.setattr(metadata.os, "kill", lambda *_args: None)
-    monkeypatch.setattr(native, "process_birth", lambda _pid: {"same": "123:000456", "different": "124:000456", "unavailable": None}[state])
+    monkeypatch.setattr(metadata, "_darwin_proc_birth_token", lambda _pid: {"same": "123:000456", "different": "124:000456", "unavailable": None}[state])
     monkeypatch.setattr(metadata, "_get_process_start_time", lambda _pid: pytest.fail("kernel origin cannot be compared with PS"))
     identity = {"host_id": metadata.process_host_id(), "pid": 123, "start_time": "123:000456"}
     assert metadata.process_identity_is_live(identity) is {"same": True, "different": False, "unavailable": None}[state]
 
 
-@pytest.mark.parametrize("birth", ["old PS observation", "1:1", ":123456", "0:123456", "١:000001"])
-def test_darwin_managed_legacy_or_malformed_birth_remains_unknown(monkeypatch, birth):
-    from agent_py_agent.agent.common import executor_registration
-    from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
+def test_standalone_identity_producer_keeps_original_observer(monkeypatch):
+    from agent_py_agent.agent.common import process_identity as native
 
-    monkeypatch.setattr(executor_registration, "managed_request_execution_required", lambda: True)
-    monkeypatch.setattr(metadata.sys, "platform", "darwin")
-    monkeypatch.setattr(metadata.os, "kill", lambda *_args: None)
-    monkeypatch.setattr(native, "process_birth", lambda _pid: pytest.fail("legacy PS is not a kernel observation"))
-    monkeypatch.setattr(metadata, "_get_process_start_time", lambda _pid: pytest.fail("managed identity must not spawn PS"))
-    assert metadata.process_identity_is_live({"host_id": metadata.process_host_id(), "pid": 123, "start_time": birth}) is None
-
-
-@pytest.mark.parametrize("platform,birth", [("darwin", "123:000456"), ("linux", 1234)])
-def test_managed_identity_producer_uses_original_kernel_birth_without_process_spawn(monkeypatch, platform, birth):
-    from agent_py_agent.agent.common import executor_registration
-    from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
-
-    monkeypatch.setattr(executor_registration, "managed_request_execution_required", lambda: True)
-    monkeypatch.setattr(metadata.sys, "platform", platform)
-    monkeypatch.setattr(native, "process_birth", lambda pid: birth if pid == 123 else pytest.fail("foreign pid"))
-    monkeypatch.setattr(metadata, "_get_process_start_time", lambda _pid: pytest.fail("managed production cannot spawn PS"))
-    assert metadata.build_process_identity(123) == {"host_id": metadata.process_host_id(), "pid": 123, "start_time": birth}
-
-
-def test_count_zero_identity_producer_keeps_original_observer(monkeypatch):
-    from agent_py_agent.agent.common import executor_registration
-    from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
-
-    monkeypatch.setattr(executor_registration, "managed_request_execution_required", lambda: False)
-    monkeypatch.setattr(metadata, "_get_process_start_time", lambda pid: "original-count-zero" if pid == 123 else pytest.fail("foreign pid"))
-    monkeypatch.setattr(native, "process_birth", lambda _pid: pytest.fail("Count0 production must retain original observer"))
-    assert metadata.build_process_identity(123)["start_time"] == "original-count-zero"
+    monkeypatch.setattr(metadata, "_get_process_start_time", lambda pid: "standalone-observation" if pid == 123 else pytest.fail("foreign pid"))
+    monkeypatch.setattr(metadata, "_darwin_proc_birth_token", lambda _pid: pytest.fail("standalone production must retain original observer"))
+    assert metadata.build_process_identity(123)["start_time"] == "standalone-observation"
 
 
 @pytest.mark.parametrize("damage", ["bool_pid", "string_pid", "float_pid", "missing_birth", "bool_birth", "empty_birth", "foreign_host"])
@@ -103,7 +71,7 @@ def test_only_exact_esrch_proves_original_pid_missing(monkeypatch):
 
 @pytest.fixture
 def darwin_binding():
-    from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
+    from agent_py_agent.agent.common import process_identity as native
 
     native._darwin_proc_pidinfo.cache_clear()
     try:
@@ -116,9 +84,7 @@ def test_darwin_binding_is_reused_but_birth_is_always_queried(monkeypatch, darwi
     import ctypes
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts import (
-        multiprocess_native_host_observation as observation,
-    )
+    from agent_py_agent.agent.common import process_identity as observation
 
     native = darwin_binding
     calls, loads = [], []
@@ -229,7 +195,7 @@ def test_native_birth_binding_survives_fork_without_caching_parent_identity():
     # 单独子进程在无活动线程时fork；只查询本测试拥有的父子PID，不接触宿主服务。
     script = '''
 import json, os, sys
-from agent_py_agent.agent.gateway_parts.multiprocess_executor_identity import process_birth
+from agent_py_agent.agent.common.process_identity import process_birth
 parent = os.getpid()
 birth = process_birth(parent)
 if not hasattr(os, 'fork'):
@@ -262,9 +228,7 @@ def test_shared_darwin_binding_keeps_errno_thread_local(monkeypatch, darwin_bind
     from threading import Barrier
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts import (
-        multiprocess_native_host_observation as observation,
-    )
+    from agent_py_agent.agent.common import process_identity as observation
 
     barrier = Barrier(4)
 

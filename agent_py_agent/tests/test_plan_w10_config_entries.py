@@ -420,15 +420,14 @@ def test_export_is_private_before_atomic_publication(tmp_path, monkeypatch):
     assert modes == [0o600] and target.stat().st_mode & 0o777 == 0o600
 
 
-def test_restricted_writer_is_rejected_before_scan(config_files, monkeypatch, capsys):
-    from agent_py_agent.agent.common import global_write_guard as guard
-
-    before, called = _before(config_files), []
-    monkeypatch.setattr(guard, "_restricted_writer", lambda: object())
-    monkeypatch.setattr(feishu_cmd, "register_feishu_app_by_scan", lambda **kwargs: called.append(True))
+def test_refused_registration_preserves_configuration_and_credentials(config_files, monkeypatch, capsys):
+    before = _before(config_files)
+    def reject(**_kwargs):
+        raise feishu_cmd.FeishuRegistrationError("access_denied")
+    monkeypatch.setattr(feishu_cmd, "register_feishu_app_by_scan", reject)
     assert _connect(config_files[0], scan=True) == 1
-    assert not called and _before(config_files) == before
-    assert "GLOBAL_WRITE_IN_WORKER" in capsys.readouterr().out
+    assert "FEISHU_REGISTRATION_FAILED" in capsys.readouterr().out
+    assert _before(config_files) == before
 
 
 def test_structured_json_whitespace_keeps_existing_writer_contract(config_files):

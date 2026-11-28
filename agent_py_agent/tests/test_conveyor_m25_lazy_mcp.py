@@ -111,12 +111,12 @@ def _registry(tmp_path, *, defer_mcp_connect=True, servers=None, **settings):
 
 
 def _worker(tmp_path, *, servers=None, **settings):
-    params = SimpleNamespace(root=tmp_path, request_transport=None)
+    params = SimpleNamespace(root=tmp_path)
 
     def agent(config, root, *, defer_mcp_connect=False):
         return SimpleNamespace(tools=_registry(root, defer_mcp_connect=defer_mcp_connect, servers=config, **settings))
 
-    return worker._construct_transported_worker(agent, params, servers), params
+    return worker._construct_worker(agent, params, servers)
 
 
 def _invoke(registry, snapshot, name=_ECHO, *, token=None):
@@ -126,7 +126,7 @@ def _invoke(registry, snapshot, name=_ECHO, *, token=None):
 
 
 def test_worker_prepares_and_enumerates_without_starting_helpers(tmp_path, processes):
-    agent, params = _worker(tmp_path)
+    agent = _worker(tmp_path)
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -141,14 +141,14 @@ def test_worker_prepares_and_enumerates_without_starting_helpers(tmp_path, proce
         assert processes == []
         clients = list(tools._mcp_clients)
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
     assert len(clients) == 2 and all(client.is_closed() for client in clients)
     assert tools._mcp_borrow_count == [0]
     assert processes == []
 
 
 def test_worker_starts_only_the_server_used_by_16_first_calls(tmp_path, processes):
-    agent, params = _worker(tmp_path)
+    agent = _worker(tmp_path)
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -164,12 +164,12 @@ def test_worker_starts_only_the_server_used_by_16_first_calls(tmp_path, processe
             assert all(call.result(_WAIT).ok for call in calls)
         assert [name for name, _ in processes] == ["computer_use"]
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
     assert all(process.poll() is not None for _, process in processes)
 
 
 def test_owner_closes_all_derived_views_before_clients(tmp_path, monkeypatch, processes):
-    agent, params = _worker(tmp_path)
+    agent = _worker(tmp_path)
     tools = agent.tools
     view = tools.with_access_policy(access_mode="full-access", path_access_mode="full", owner_scope_root="")
     nested = view.with_access_policy(access_mode="read-only", path_access_mode="normal", owner_scope_root="")
@@ -185,7 +185,7 @@ def test_owner_closes_all_derived_views_before_clients(tmp_path, monkeypatch, pr
                 return stop()
 
             monkeypatch.setattr(client, "stop", record_stop)
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
         assert tools._mcp_borrow_count == [0]
         assert counts and set(counts) == {0}
         assert all(process.poll() is not None for _, process in processes)
@@ -199,7 +199,7 @@ def test_owner_closes_all_derived_views_before_clients(tmp_path, monkeypatch, pr
 
 
 def test_close_racing_first_process_creation_waits_for_cleanup(tmp_path, processes, monkeypatch):
-    agent, params = _worker(tmp_path, servers={"computer_use": _server("computer_use")})
+    agent = _worker(tmp_path, servers={"computer_use": _server("computer_use")})
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -227,7 +227,7 @@ def test_close_racing_first_process_creation_waits_for_cleanup(tmp_path, process
             call = pool.submit(_invoke, tools, snapshot)
             try:
                 assert process_created.wait(_WAIT)
-                close = pool.submit(worker._close_worker_mcp_clients, agent, params)
+                close = pool.submit(worker._close_worker_mcp_clients, agent)
                 assert close_entered.wait(_WAIT)
                 assert client._closed.wait(_WAIT)
                 assert not close.done()
@@ -238,13 +238,13 @@ def test_close_racing_first_process_creation_waits_for_cleanup(tmp_path, process
         assert len(processes) == 1 and processes[0][1].poll() is not None
         assert not tools._mcp_clients
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
 
 
 def test_cancelled_worker_releases_borrow_and_next_worker_uses_service(tmp_path, processes, monkeypatch):
     owner = _registry(tmp_path)
-    first, first_params = _worker(tmp_path)
-    second, second_params = _worker(tmp_path)
+    first = _worker(tmp_path)
+    second = _worker(tmp_path)
     try:
         assert first.tools.share_same_owner_mcp_state_from(owner)
         first.tools.prepare_for_run()
@@ -271,7 +271,7 @@ def test_cancelled_worker_releases_borrow_and_next_worker_uses_service(tmp_path,
                 resume.set()
             result = call.result(_WAIT)
             assert not result.ok and result.reported_error_code == "MCP_CANCELLED"
-        worker._close_worker_mcp_clients(first, first_params)
+        worker._close_worker_mcp_clients(first)
         assert owner._mcp_borrow_count == [0]
         assert len(processes) == 1 and client.is_running()
         assert second.tools.share_same_owner_mcp_state_from(owner)
@@ -279,7 +279,7 @@ def test_cancelled_worker_releases_borrow_and_next_worker_uses_service(tmp_path,
         assert _invoke(second.tools, second.tools.runtime_snapshot(allowed_tools=[_ECHO])).ok
         assert [name for name, _ in processes] == ["computer_use"]
         assert owner._mcp_clients[0] is client
-        worker._close_worker_mcp_clients(second, second_params)
+        worker._close_worker_mcp_clients(second)
         assert owner._mcp_borrow_count == [0]
     finally:
         first.tools.close_mcp_clients()
@@ -294,7 +294,7 @@ def test_declared_worker_keeps_dynamic_discovery_and_main_eagerness(tmp_path, pr
         "workspace_peek": _server("workspace_peek", declared=False),
     }
     main = _registry(tmp_path, servers=servers)
-    agent, params = _worker(tmp_path, servers=servers)
+    agent = _worker(tmp_path, servers=servers)
     try:
         assert agent.tools.share_same_owner_mcp_state_from(main)
         agent.tools.prepare_for_run()
@@ -305,13 +305,13 @@ def test_declared_worker_keeps_dynamic_discovery_and_main_eagerness(tmp_path, pr
         assert [name for name, _ in processes] == ["workspace_peek", "computer_use"]
         assert _invoke(main, main.runtime_snapshot(allowed_tools=[_ECHO])).ok
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
         main.close_mcp_clients()
 
 
 def test_declared_worker_idle_stop_uses_configured_window(tmp_path, processes, monkeypatch):
     interval = 37
-    agent, params = _worker(tmp_path, capability_pack_mcp_idle_stop_seconds=interval)
+    agent = _worker(tmp_path, capability_pack_mcp_idle_stop_seconds=interval)
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -331,13 +331,13 @@ def test_declared_worker_idle_stop_uses_configured_window(tmp_path, processes, m
         assert [name for name, _ in processes] == ["computer_use", "computer_use"]
         assert tools._mcp_clients[0] is client
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
 
 
 @pytest.mark.parametrize("changed", ["launch", "catalog"])
 def test_config_revision_retires_previous_declared_lease(tmp_path, processes, changed):
     servers = {"computer_use": _server("computer_use")}
-    agent, params = _worker(tmp_path, servers=servers)
+    agent = _worker(tmp_path, servers=servers)
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -360,7 +360,7 @@ def test_config_revision_retires_previous_declared_lease(tmp_path, processes, ch
         assert _invoke(tools, tools.runtime_snapshot(allowed_tools=[_ECHO])).ok
         assert [name for name, _ in processes] == ["computer_use", second_launch]
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
 
 
 def test_live_schema_drift_prevents_tool_send(tmp_path, processes):
@@ -370,7 +370,7 @@ def test_live_schema_drift_prevents_tool_send(tmp_path, processes):
         f'            open({str(marker)!r}, "w").close()\n'
         '            params = req.get("params") or {}',
     )
-    agent, params = _worker(tmp_path, servers={"computer_use": _server("computer_use", script=script)})
+    agent = _worker(tmp_path, servers={"computer_use": _server("computer_use", script=script)})
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -381,11 +381,11 @@ def test_live_schema_drift_prevents_tool_send(tmp_path, processes):
         assert not marker.exists()
         assert len(processes) == 1 and processes[0][1].poll() is not None
     finally:
-        worker._close_worker_mcp_clients(agent, params)
+        worker._close_worker_mcp_clients(agent)
 
 
 def test_owner_drains_derived_lease_queued_by_gc(tmp_path, processes):
-    agent, params = _worker(tmp_path)
+    agent = _worker(tmp_path)
     tools = agent.tools
     try:
         tools.prepare_for_run()
@@ -396,7 +396,7 @@ def test_owner_drains_derived_lease_queued_by_gc(tmp_path, processes):
             del view
             gc.collect()
             assert ref() is None and not completed.is_set()
-            worker._close_worker_mcp_clients(agent, params)
+            worker._close_worker_mcp_clients(agent)
             assert tools._mcp_borrow_count == [0] and completed.is_set()
         assert processes == []
     finally:
@@ -447,12 +447,12 @@ def test_workspace_peek_wheel_worker_starts_on_use_with_read_context(tmp_path, r
     client._activation = None
     monkeypatch.setattr(plugin_registration, "synchronize_plugin_clients", lambda registry: registry._mcp_clients.append(client))
     (tmp_path / "note.txt").write_text("workspace context retained", encoding="utf-8")
-    params = SimpleNamespace(root=tmp_path, request_transport=None)
+    params = SimpleNamespace(root=tmp_path)
 
     def agent(_config, _root, *, defer_mcp_connect=True):
         return SimpleNamespace(tools=plugin_registry(service, defer_mcp_connect=defer_mcp_connect))
 
-    child = worker._construct_transported_worker(agent, params, None)
+    child = worker._construct_worker(agent, params, None)
     tools = child.tools
     try:
         tools.prepare_for_run()
@@ -467,7 +467,7 @@ def test_workspace_peek_wheel_worker_starts_on_use_with_read_context(tmp_path, r
         assert json.loads(json.loads(call["stored_output"])["result"])["text"] == "workspace context retained"
         process = client.connection().binding.process
     finally:
-        worker._close_worker_mcp_clients(child, params)
+        worker._close_worker_mcp_clients(child)
     assert process.poll() is not None and tools._mcp_borrow_count == [0]
 
 

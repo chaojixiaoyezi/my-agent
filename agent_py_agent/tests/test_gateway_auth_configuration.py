@@ -88,7 +88,7 @@ def test_cli_rejects_unsafe_auth_configuration_before_recovery_or_threads(tmp_pa
     agent = _agent(tmp_path, **values)
     config_path = tmp_path / 'unsafe-cli.yaml'
     config_path.write_text(
-        'model_backend: echo\nenable_plugins: false\nenable_subagents: false\ngateway_worker_process_count: 0\n'
+        'model_backend: echo\nenable_plugins: false\nenable_subagents: false\n'
         + f'my_agent_home: {tmp_path / "home"}\n'
         + ''.join(f'{key}: {str(value).lower() if isinstance(value, bool) else value}\n' for key, value in values.items()),
         encoding='utf-8',

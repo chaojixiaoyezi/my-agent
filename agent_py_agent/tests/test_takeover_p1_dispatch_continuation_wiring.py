@@ -19,9 +19,8 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
-from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
 from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_continuation import read_model_wait_closeout
 from agent_py_agent.agent.settings import AgentConfig
@@ -30,7 +29,6 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
 from agent_py_agent.cli.models import GatewayRunContext
-from agent_py_agent.tests.test_gateway_prepared_route_immutability import context as context
 
 
 def wait_for(probe, label, *, timeout=30):
@@ -192,24 +190,6 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
         assert not stop.foreground_blockers()
 
 
-def test_positive_count_keeps_original_p6_request_pool(context):
-    runtime = GatewayDrainRuntime(context)
-    agent = SimpleNamespace(config=context.config, home_paths=home_paths(context.home_root))
-    original = GatewayRunContext(agent, context.paths, Path("fixture.yaml"),
-                                 coordinator_worker_count=context.worker_count,
-                                 control_plane=context, drain_runtime=runtime)
-    dispatcher = gateway_loops._RequestDispatcher(original, context.paths)
-    try:
-        assert dispatcher._continuations is None and dispatcher._ready_executor is None
-        assert dispatcher._executor._max_workers == dispatcher.limits.global_inflight
-        assert dispatcher._drain_group is runtime._resources["gateway/request-pool"]
-        assert dispatcher._drain_group.owner is dispatcher._executor
-        assert dispatcher._admission_gate._runtime_takeover is context.controller()
-        assert runtime._admission_origins[0][0] is dispatcher._admission_gate
-    finally:
-        dispatcher.shutdown()
-
-
 def test_completed_continuations_get_bounded_preference_per_owner(tmp_path, monkeypatch):
     from concurrent.futures import Future
 
@@ -276,7 +256,6 @@ def test_completed_continuations_get_bounded_preference_per_owner(tmp_path, monk
 
 
 def test_review_lanes_wake_on_dedicated_commit_topics(tmp_path):
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.request_event_hub import (
         bind_hub,
         hub_from_config,
@@ -342,12 +321,8 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     from dataclasses import asdict
 
     from agent_py_agent.agent.conversation.store import ConversationStore
-    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
+    from agent_py_agent.agent.gateway_parts.control_service import authenticated_control_store
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
-    from agent_py_agent.agent.gateway_parts.multiprocess_control_target import (
-        authenticated_control_store,
-    )
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.queue_service import claim_request
     from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
@@ -355,13 +330,13 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
     home = tmp_path / "home"
-    paths = gateway_paths_from_root(tmp_path / "gateway")
+    config = AgentConfig(my_agent_home=str(home), model_backend="echo", gateway_event_hub_ring_events=0)
+    agent = SimpleAgent(config, tmp_path / "workspace")
+    paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
-    config = AgentConfig(gateway_event_hub_ring_events=0)
-    control = GatewayControlPlane(config, home, paths, 1, "cold")
     # 空网关和重启中的空观察都走被动读；投影只由之后的原请求写者发布。
     for _ in range(2):
-        gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+        gateway_loops._GatewayHistoryWaitSweep().step(paths, agent)
         assert not (paths.root / "request-ready.sqlite3").exists()
     owner = OwnerIdentity.provider_user("feishu", "original")
     cold = authenticated_control_store(config, home, owner)
@@ -382,14 +357,14 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
         },
     }
     write_json_file_atomic(pending, payload)
-    gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+    gateway_loops._GatewayHistoryWaitSweep().step(paths, agent)
     assert read_json_file(pending)["history_preparation_episode"]["status"] == "waiting"
     assert not select_ready_requests(paths.inbox).candidates
     assert claim_request(paths, pending) is None
 
     assert maintain_gateway_history_repairs() >= 1
     # 新实例没有前一轮的 cursor、通知或内存请求。覆盖证明和停放请求均由原盘恢复。
-    gateway_loops._GatewayHistoryWaitSweep().step(paths, control)
+    gateway_loops._GatewayHistoryWaitSweep().step(paths, agent)
     episode = read_json_file(pending)["history_preparation_episode"]
     assert episode["status"] == "active" and episode["wait_generation"] == 1
     assert episode["last_observation"] == {"status": "ready", "covered_revision": revision, "wait_generation": 1}

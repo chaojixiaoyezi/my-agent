@@ -289,7 +289,7 @@ def test_real_tui_ask_freezes_first_chunk_replay_offer(tmp_path, monkeypatch):
     from agent_py_agent.cli.chat_parts.gateway_client import ChatRequestContent, submit_chat_request
     from agent_py_agent.tests.test_local_ask_owner_transport import _client, _http_case
 
-    with _http_case(tmp_path, monkeypatch, 0) as (agent, _, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _, server):
         client = _client(agent, server)
 
         workspace = client.gateway_request_workspace()

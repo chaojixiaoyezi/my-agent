@@ -331,21 +331,6 @@ def test_ineligible_or_terminal_scheduler_scope_admits_nothing(case, monkeypatch
     assert case.io.sends == [] and _durable_records(case) == _EMPTY
 
 
-# LLM: 原请求执行准入以异常表达拒绝；合法本地执行返回 None 已由其它用例覆盖为可投递。
-# 函数用途: 验证执行准入拒绝时零发送、零持久记录。
-def test_request_execution_refusal_admits_nothing(case, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import request_entry_admission
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch import WorkerDispatchError
-
-    # LLM: 模拟原准入对当前执行上下文的拒绝，不伪造任何许可。
-    # 函数用途: 以原拒绝类型抛出。
-    def refuse(**_kwargs):
-        raise WorkerDispatchError('execution_context_required', 'business_entry')
-
-    _before_admission(monkeypatch, lambda: monkeypatch.setattr(request_entry_admission, 'require_request_execution', refuse))
-    outcome, _data = _run(case)
-    assert not outcome.ok
-    assert case.io.sends == [] and _durable_records(case) == _EMPTY
 
 
 @pytest.mark.parametrize('variant', ['nonzero_exit', 'unregistered_artifact', 'undeclared_ref', 'bad_protocol', 'bad_intent'])

@@ -511,61 +511,51 @@ def test_local_doctor_memory_index_requires_coverage_even_for_empty_generation(m
     assert next(item for item in rebuilt["checks"] if item["name"] == "memory_index")["ok"] is True
 
 
-def _perf_e_event_store(tmp_path, coordinator):
-    from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
-    from agent_py_agent.tests.test_local_store_coordinator_io import make_store
+def _perf_e_event_store(tmp_path):
 
     store = LocalStore(tmp_path / "index.db")
     events = [store.record_event("retention", payload={"index": index}) for index in range(6)]
     with sqlite3.connect(store.db_path) as conn:
         conn.executemany("UPDATE events SET created_at=? WHERE event_id=?",
             [(created, event.event_id) for created, event in zip((1, 2, 3, 50, 50, 50), events, strict=True)])
-    if coordinator:
-        store, door = make_store(tmp_path)
-        return store, events, lambda: global_write_commit_scope(door)
-    from contextlib import nullcontext
-    return store, events, nullcontext
+    return store, events
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_perf_e_prune_events_is_bounded_and_preserves_jsonl_only_bytes(tmp_path, coordinator):
+def test_perf_e_prune_events_is_bounded_and_preserves_jsonl_only_bytes(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     prune = getattr(store, "prune_events", None)
     assert callable(prune), "missing bounded event retention"
     original = store.events_path.read_bytes().splitlines(keepends=True)
     extra = b' { "event_id" : "jsonl-only", "created_at" : 0 }\r\n[1]\nnot-json\xff\n{"unfinished"'
     with store.events_path.open("ab") as handle:
         handle.write(extra)
-    with scope():
-        dry = prune(before=100, keep_last=2, max_delete=2, dry_run=True)
-        assert dry == {"ok": True, "dry_run": True, "selected": 2, "deleted_db": 0, "deleted_jsonl": 0}
-        assert store.stats()["event_count"] == 6
-        assert store.events_path.read_bytes() == b"".join(original) + extra
-        first = prune(before=50, keep_last=2, max_delete=2)
-        assert first == {"ok": True, "dry_run": False, "selected": 2, "deleted_db": 2, "deleted_jsonl": 0}
-        assert store.events_path.read_bytes() == b"".join(original) + extra
-        assert prune(before=50, keep_last=2, max_delete=2)["deleted_db"] == 1  # cutoff严格小于。
-        assert prune(before=100, keep_last=2)["deleted_db"] == 1
-        assert {item.event_id for item in store.timeline()} == {event.event_id for event in events[-2:]}
-        assert store.events_path.read_bytes() == b"".join(original) + extra
-        assert prune(before=100, keep_last=2)["selected"] == 0
+    dry = prune(before=100, keep_last=2, max_delete=2, dry_run=True)
+    assert dry == {"ok": True, "dry_run": True, "selected": 2, "deleted_db": 0, "deleted_jsonl": 0}
+    assert store.stats()["event_count"] == 6
+    assert store.events_path.read_bytes() == b"".join(original) + extra
+    first = prune(before=50, keep_last=2, max_delete=2)
+    assert first == {"ok": True, "dry_run": False, "selected": 2, "deleted_db": 2, "deleted_jsonl": 0}
+    assert store.events_path.read_bytes() == b"".join(original) + extra
+    assert prune(before=50, keep_last=2, max_delete=2)["deleted_db"] == 1  # cutoff严格小于。
+    assert prune(before=100, keep_last=2)["deleted_db"] == 1
+    assert {item.event_id for item in store.timeline()} == {event.event_id for event in events[-2:]}
+    assert store.events_path.read_bytes() == b"".join(original) + extra
+    assert prune(before=100, keep_last=2)["selected"] == 0
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_perf_e_prune_events_only_filters_rows_actually_deleted_by_sqlite(tmp_path, coordinator):
+def test_perf_e_prune_events_only_filters_rows_actually_deleted_by_sqlite(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     prune = getattr(store, "prune_events", None)
     assert callable(prune), "missing bounded event retention"
     original = store.events_path.read_bytes().splitlines(keepends=True)
     with sqlite3.connect(store.db_path) as conn:
         conn.execute(f"CREATE TRIGGER keep_first BEFORE DELETE ON events WHEN OLD.event_id='{events[0].event_id}' "
                      "BEGIN SELECT RAISE(IGNORE); END")
-    with scope():
-        result = prune(before=50, keep_last=0, max_delete=2)
-        assert result == {"ok": True, "dry_run": False, "selected": 2, "deleted_db": 1, "deleted_jsonl": 0}
-        assert store.stats()["event_count"] == 5
+    result = prune(before=50, keep_last=0, max_delete=2)
+    assert result == {"ok": True, "dry_run": False, "selected": 2, "deleted_db": 1, "deleted_jsonl": 0}
+    assert store.stats()["event_count"] == 5
     assert store.events_path.read_bytes() == b"".join(original)
 
 
@@ -582,44 +572,39 @@ def test_perf_e_prune_events_normalizes_limits_and_chunks_sql_parameters(tmp_pat
     assert not store.events_path.exists()
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_perf_e_prune_events_rewrite_failure_reports_partial_without_dropping_jsonl(tmp_path, monkeypatch, coordinator):
+def test_perf_e_prune_events_rewrite_failure_reports_partial_without_dropping_jsonl(tmp_path, monkeypatch):
     # Cat3-R4：活动流不再发表重写，旧 writer 即使不可用也不影响 SQL 裁剪。
     from agent_py_agent.agent.local_storage import maintenance
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     before = store.events_path.read_bytes()
     def refuse(*args, **kwargs):
         raise OSError("atomic rewrite unavailable")
     monkeypatch.setattr(maintenance, "write_private_text_file_atomic_unlocked", refuse, raising=False)
-    with scope():
-        result = store.prune_events(before=50, keep_last=2, max_delete=1)
-        assert result["deleted_db"] == 1 and result["deleted_jsonl"] == 0
-        assert store.stats()["event_count"] == 5
+    result = store.prune_events(before=50, keep_last=2, max_delete=1)
+    assert result["deleted_db"] == 1 and result["deleted_jsonl"] == 0
+    assert store.stats()["event_count"] == 5
     assert store.events_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_perf_e_prune_events_keeps_json_beyond_parser_recursion_limit(tmp_path, coordinator):
+def test_perf_e_prune_events_keeps_json_beyond_parser_recursion_limit(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     import sys
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     lines = store.events_path.read_bytes().splitlines(keepends=True)
     nested = b"[" * (sys.getrecursionlimit() * 2) + b"0" + b"]" * (sys.getrecursionlimit() * 2) + b"\r\n"
     with store.events_path.open("ab") as handle:
         handle.write(nested)
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
+    assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
     assert store.events_path.read_bytes() == b"".join(lines) + nested
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_perf_e_prune_events_keeps_row_when_decoder_reports_recursion_limit(tmp_path, monkeypatch, coordinator):
+def test_perf_e_prune_events_keeps_row_when_decoder_reports_recursion_limit(tmp_path, monkeypatch):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     from agent_py_agent.agent.local_storage import maintenance
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     lines = store.events_path.read_bytes().splitlines(keepends=True)
     unmatched = "[[[[0]]]]\n"
     with store.events_path.open("a") as handle:
@@ -632,8 +617,7 @@ def test_perf_e_prune_events_keeps_row_when_decoder_reports_recursion_limit(tmp_
         return actual(line, *args, **kwargs)
 
     monkeypatch.setattr(maintenance.json, "loads", decode)
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
+    assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
     assert store.events_path.read_bytes() == b"".join(lines) + unmatched.encode()
 
 
@@ -645,42 +629,37 @@ def _b2_pending_ids(store):
     return [] if row is None else json.loads(row[0])
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_failed_rewrite_recovers_without_new_db_deletions(tmp_path, monkeypatch, coordinator):
+def test_b2_failed_rewrite_recovers_without_new_db_deletions(tmp_path, monkeypatch):
     # Cat3-R4：不再走旧重写失败/恢复链；重开仍只维护 SQL，活动文件原样保留。
     from agent_py_agent.agent.common import json_io
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     def fail(*args, **kwargs):
         raise OSError("injected rewrite failure")
     monkeypatch.setattr(json_io, "write_private_text_file_atomic_unlocked", fail)
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_db"] == 3
-        store = LocalStore(store.db_path, coordinator_io=coordinator)
-        result = store.prune_events(before=50, keep_last=2, max_delete=3)
+    assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_db"] == 3
+    store = LocalStore(store.db_path)
+    result = store.prune_events(before=50, keep_last=2, max_delete=3)
     assert result == {"ok": True, "dry_run": False, "selected": 0, "deleted_db": 0, "deleted_jsonl": 0}
     assert store.events_path.read_bytes() == original
     assert _b2_pending_ids(store) == []
     assert list(tmp_path.glob(".events.jsonl.*.tmp")) == []
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_dry_run_keeps_pending_and_never_rewrites(tmp_path, coordinator):
+def test_b2_dry_run_keeps_pending_and_never_rewrites(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("DELETE FROM events WHERE event_id=?", (events[0].event_id,))
         conn.execute("INSERT INTO metadata(key,value) VALUES('events_prune_pending_ids',?)",
                      (json.dumps([events[0].event_id]),))
     original = store.events_path.read_bytes()
-    with scope():
-        result = store.prune_events(before=0, dry_run=True)
+    result = store.prune_events(before=0, dry_run=True)
     assert result == {"ok": True, "dry_run": True, "selected": 0, "deleted_db": 0, "deleted_jsonl": 0}
     assert _b2_pending_ids(store) == [events[0].event_id]
     assert store.events_path.read_bytes() == original
-    with scope():
-        assert store.prune_events(before=0)["deleted_jsonl"] == 0
+    assert store.prune_events(before=0)["deleted_jsonl"] == 0
     assert _b2_pending_ids(store) == []
 
 
@@ -738,12 +717,11 @@ def test_b2_event_rewrite_modes_ignore_unrelated_replacements(tmp_path, monkeypa
 
 # LLM: 共享观察器只核本事件文件，严格保留0600、2MiB峰值、原始字节和无残留断言。
 # 函数用途: 验证两种模式的真实事件重写既流式又私有，不把无关替换算进结果。
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_default_rewrite_streams_with_bounded_memory_and_private_temp(tmp_path, monkeypatch, coordinator):
+def test_b2_default_rewrite_streams_with_bounded_memory_and_private_temp(tmp_path, monkeypatch):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     import tracemalloc
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes().splitlines(keepends=True)
     retained = b'{"event_id":"jsonl-only","body":"' + b"x" * 256 + b'"}\r\n'
     bad = b'bad-utf8\xff\r\n{"unfinished"'
@@ -754,8 +732,7 @@ def test_b2_default_rewrite_streams_with_bounded_memory_and_private_temp(tmp_pat
     modes = _b2_event_rewrite_modes(monkeypatch, store.events_path)
     tracemalloc.start()
     try:
-        with scope():
-            result = store.prune_events(before=50, keep_last=2, max_delete=1)
+        result = store.prune_events(before=50, keep_last=2, max_delete=1)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -777,21 +754,18 @@ def _b2_seed_events(store, count):
             handle.write(json.dumps({"event_id": f"b2-{index:06d}"}) + "\n")
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_steady_state_defaults_keep_latest_twenty_thousand_in_bounded_batches(tmp_path, coordinator):
+def test_b2_steady_state_defaults_keep_latest_twenty_thousand_in_bounded_batches(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
-    with scope():
-        store.reset()
+    store, _events = _perf_e_event_store(tmp_path)
+    store.reset()
     _b2_seed_events(store, 25005)
     prune = getattr(store, "prune_events_steady_state", None)
     assert callable(prune), "missing steady-state maintenance entry"
-    with scope():
-        dry = prune(dry_run=True)
-        assert dry["selected"] == 5000 and dry["deleted_db"] == 0
-        assert prune()["deleted_db"] == 5000
-        assert prune()["deleted_db"] == 5
-        assert prune()["deleted_db"] == 0
+    dry = prune(dry_run=True)
+    assert dry["selected"] == 5000 and dry["deleted_db"] == 0
+    assert prune()["deleted_db"] == 5000
+    assert prune()["deleted_db"] == 5
+    assert prune()["deleted_db"] == 0
     with sqlite3.connect(store.db_path) as conn:
         ids = [row[0] for row in conn.execute("SELECT event_id FROM events ORDER BY seq")]
     assert ids == [f"b2-{index:06d}" for index in range(5005, 25005)]
@@ -814,14 +788,13 @@ def test_b2_event_maintenance_is_explicit_and_bounded_not_record_event_hot_path(
     store.record_event("still-lightweight")
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_clear_ledger_releases_file_lock_before_waiting_for_append_writer(tmp_path, monkeypatch, coordinator):
+def test_b2_clear_ledger_releases_file_lock_before_waiting_for_append_writer(tmp_path, monkeypatch):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     from contextlib import contextmanager
 
     from agent_py_agent.agent.local_storage import events as event_module
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     writer = LocalStore(store.db_path)
     inserted, failures = threading.Event(), []
     event_lock = event_module.locked_json_path
@@ -849,20 +822,8 @@ def test_b2_clear_ledger_releases_file_lock_before_waiting_for_append_writer(tmp
 
     monkeypatch.setattr(event_module, "locked_json_path", blocked_event_lock)
     monkeypatch.setattr(store, "_prune_event_jsonl", prune)
-    if coordinator:
-        transaction = store._coordinator_transaction
-
-        def clear_after_writer(operation):
-            if inserted.is_set():
-                # C的SQLite零等待合同不改；在开始清账事务前证实writer已能取得文件锁。
-                thread.join(2)
-                assert not thread.is_alive(), "cleanup still owns the event file lock"
-            return transaction(operation)
-
-        monkeypatch.setattr(store, "_coordinator_transaction", clear_after_writer)
     try:
-        with scope():
-            assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
+        assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
     finally:
         thread.join(3)
     assert not thread.is_alive() and failures == []
@@ -870,41 +831,36 @@ def test_b2_clear_ledger_releases_file_lock_before_waiting_for_append_writer(tmp
     assert _b2_pending_ids(store) == []
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_retry_syncs_already_replaced_file_before_clearing_pending(tmp_path, monkeypatch, coordinator):
+def test_b2_retry_syncs_already_replaced_file_before_clearing_pending(tmp_path, monkeypatch):
     # Cat3-R4：没有封存段时不发表/同步活动文件，也不建立逐行恢复账。
     from agent_py_agent.agent.local_storage import maintenance
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     def fail(path):
         raise OSError("directory sync must not touch active stream")
     monkeypatch.setattr(maintenance, "_sync_parent_directory", fail)
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_jsonl"] == 0
-        assert store.prune_events(before=50, keep_last=2)["deleted_db"] == 0
+    assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_jsonl"] == 0
+    assert store.prune_events(before=50, keep_last=2)["deleted_db"] == 0
     assert store.events_path.read_bytes() == original
     assert _b2_pending_ids(store) == []
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_ledger_write_failure_rolls_back_db_and_never_touches_jsonl(tmp_path, coordinator):
+def test_b2_ledger_write_failure_rolls_back_db_and_never_touches_jsonl(tmp_path):
     # Cat3-R4：不再 INSERT 新 pending，拒绝旧账登记的触发器不会阻挡 SQL 删除。
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("CREATE TRIGGER fail_ledger BEFORE INSERT ON metadata "
                      "WHEN NEW.key='events_prune_pending_ids' BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END")
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_db"] == 3
-        assert store.stats()["event_count"] == 3
+    assert store.prune_events(before=50, keep_last=2, max_delete=3)["deleted_db"] == 3
+    assert store.stats()["event_count"] == 3
     assert store.events_path.read_bytes() == original and _b2_pending_ids(store) == []
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_pending_merges_only_actually_deleted_trigger_survivors_stay(tmp_path, monkeypatch, coordinator):
+def test_b2_pending_merges_only_actually_deleted_trigger_survivors_stay(tmp_path, monkeypatch):
     # Cat3-R4：只消化旧 pending，不登记新的逐行责任；触发器保护的 SQL 行仍保留。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("DELETE FROM events WHERE event_id=?", (events[0].event_id,))
@@ -912,24 +868,22 @@ def test_b2_pending_merges_only_actually_deleted_trigger_survivors_stay(tmp_path
                      (json.dumps([events[0].event_id]),))
         conn.execute(f"CREATE TRIGGER keep_event BEFORE DELETE ON events WHEN OLD.event_id='{events[1].event_id}' "
                      "BEGIN SELECT RAISE(IGNORE); END")
-    with scope():
-        result = store.prune_events(before=50, keep_last=0, max_delete=2)
-        assert result["deleted_db"] == 1 and result["deleted_jsonl"] == 0
-        assert events[1].event_id in {row.event_id for row in store.timeline()}
+    result = store.prune_events(before=50, keep_last=0, max_delete=2)
+    assert result["deleted_db"] == 1 and result["deleted_jsonl"] == 0
+    assert events[1].event_id in {row.event_id for row in store.timeline()}
     assert _b2_pending_ids(store) == [] and store.events_path.read_bytes() == original
 
 
 def test_b2_cleanup_preserves_concurrently_registered_new_pending_ids(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, False)
-    with scope():
-        assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
+    store, events = _perf_e_event_store(tmp_path)
+    assert store.prune_events(before=50, keep_last=2, max_delete=1)["deleted_jsonl"] == 0
     assert _b2_pending_ids(store) == []
 
 
 @pytest.mark.parametrize("payload", ['{}', '[1]', '[""]', 'not-json'])
 def test_b2_invalid_pending_fails_closed_before_any_deletion(tmp_path, payload):
-    store, _events, _scope = _perf_e_event_store(tmp_path, False)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('events_prune_pending_ids',?)", (payload,))
@@ -939,48 +893,43 @@ def test_b2_invalid_pending_fails_closed_before_any_deletion(tmp_path, payload):
     assert store.stats()["event_count"] == 6
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_bare_carriage_return_inside_bad_jsonl_record_is_preserved(tmp_path, coordinator):
+def test_b2_bare_carriage_return_inside_bad_jsonl_record_is_preserved(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes().splitlines(keepends=True)
     bad = json.dumps({"event_id": events[0].event_id}).encode() + b"\rBROKEN\n"
     with store.events_path.open("ab") as handle:
         handle.write(bad)
-    with scope():
-        result = store.prune_events(before=50, keep_last=2, max_delete=1)
+    result = store.prune_events(before=50, keep_last=2, max_delete=1)
     assert result["deleted_jsonl"] == 0
     assert store.events_path.read_bytes() == b"".join(original) + bad
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_b2_temp_cleanup_failure_does_not_mask_primary_publish_error(tmp_path, monkeypatch, coordinator):
+def test_b2_temp_cleanup_failure_does_not_mask_primary_publish_error(tmp_path, monkeypatch):
     # Cat3-R4：活动流不再创建或发表重写临时文件，两个旧失败叶都不应被调用。
     from agent_py_agent.agent.local_storage import maintenance
 
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes()
     def fail_publish(*args):
         raise OSError("original publish error")
     monkeypatch.setattr(maintenance.os, "replace", fail_publish)
-    with scope():
-        result = store.prune_events(before=50, keep_last=2, max_delete=1)
+    result = store.prune_events(before=50, keep_last=2, max_delete=1)
     assert result["deleted_db"] == 1 and result["deleted_jsonl"] == 0
     assert _b2_pending_ids(store) == [] and store.events_path.read_bytes() == original
 
 
 # LLM: 坏UTF-8位于JSON字符串内仍须原字节保留；替身writer只在过滤后接收surrogateescape文本。
 # 函数用途: 复现surrogateescape让坏字节行冒充可删除JSON事件的问题，覆盖普通/C及兼容发表路径。
-@pytest.mark.parametrize("coordinator", [False, True])
 @pytest.mark.parametrize("patched_writer", [False, True])
 @pytest.mark.parametrize("ending", [b"\n", b""])
 def test_prune_events_preserves_invalid_utf8_inside_json_string_even_when_event_id_matches(
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    tmp_path, monkeypatch, coordinator, patched_writer, ending,
+    tmp_path, monkeypatch, patched_writer, ending,
 ):
     from agent_py_agent.agent.common import json_io
 
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes().splitlines(keepends=True)
     bad = b'{"event_id":"' + events[0].event_id.encode() + b'","payload":{"text":"\xff"}}' + ending
     with store.events_path.open("ab") as handle:
@@ -996,9 +945,8 @@ def test_prune_events_preserves_invalid_utf8_inside_json_string_even_when_event_
             return writer(path, content, **kwargs)
 
         monkeypatch.setattr(json_io, "write_private_text_file_atomic_unlocked", capture)
-    with scope():
-        result = store.prune_events(before=50, keep_last=2, max_delete=1)
-        assert events[0].event_id not in {row.event_id for row in store.timeline()}
+    result = store.prune_events(before=50, keep_last=2, max_delete=1)
+    assert events[0].event_id not in {row.event_id for row in store.timeline()}
     expected = b"".join(original) + bad
     assert result == {"ok": True, "dry_run": False, "selected": 1, "deleted_db": 1, "deleted_jsonl": 0}
     assert store.events_path.read_bytes() == expected
@@ -1008,48 +956,43 @@ def test_prune_events_preserves_invalid_utf8_inside_json_string_even_when_event_
 
 # LLM: LF才是二进制JSONL边界；含原始CR的行即便json.loads接受为合法空白，也不得删除。
 # 函数用途: 验证裸CR、CRLF及无末尾LF的CR记录按任务约定原字节保留。
-@pytest.mark.parametrize("coordinator", [False, True])
 @pytest.mark.parametrize("ending", [b"\r\n", b"\r \n", b"\r"])
-def test_b2_r2_preserves_raw_carriage_return_even_when_json_parser_accepts_it(tmp_path, coordinator, ending):
+def test_b2_r2_preserves_raw_carriage_return_even_when_json_parser_accepts_it(tmp_path, ending):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    store, events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, events = _perf_e_event_store(tmp_path)
     original = store.events_path.read_bytes().splitlines(keepends=True)
     bad = json.dumps({"event_id": events[0].event_id}).encode() + ending
     assert json.loads(bad)["event_id"] == events[0].event_id
     with store.events_path.open("ab") as handle:
         handle.write(bad)
-    with scope():
-        result = store.prune_events(before=50, keep_last=2, max_delete=1)
+    result = store.prune_events(before=50, keep_last=2, max_delete=1)
     assert result["deleted_jsonl"] == 0
     assert store.events_path.read_bytes() == b"".join(original) + bad
 
 
 # LLM: 用真实失败发表建立pending，重复失败不能追加删除；恢复后本轮只清旧账，下轮才继续新批。
 # 函数用途: 覆盖普通/C的当前批次、默认维护5000阈值及大max_delete不能绕过5000恢复闸。
-@pytest.mark.parametrize("coordinator", [False, True])
 @pytest.mark.parametrize("entry", ["small_prune", "maintain", "wide_prune"])
-def test_b2_r2_full_pending_recovers_before_new_delete_batches(tmp_path, monkeypatch, coordinator, entry):
+def test_b2_r2_full_pending_recovers_before_new_delete_batches(tmp_path, monkeypatch, entry):
     # Cat3-R4：旧 pending 一步消化，不再用它阻止新的有界 SQL 批次或重写活动流。
-    store, _events, scope = _perf_e_event_store(tmp_path, coordinator)
+    store, _events = _perf_e_event_store(tmp_path)
     if entry != "small_prune":
-        with scope():
-            store.reset()
+        store.reset()
         _b2_seed_events(store, 25005 if entry == "maintain" else 5010)
     original = store.events_path.read_bytes()
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('events_prune_pending_ids',?)",
                      (json.dumps(["legacy-id"]),))
-    with scope():
-        initial = store.stats()["event_count"]
-        results = []
-        for _ in range(3):
-            result = (store.maintain_events(max_batches=2, before=50) if entry == "maintain" else
-                      store.prune_events(before=50, keep_last=2,
-                          max_delete=10000 if entry == "wide_prune" else 2))
-            results.append(result)
-            assert result["deleted_db"] <= (10000 if entry == "maintain" else 5000)
-            assert result["deleted_jsonl"] == 0 and _b2_pending_ids(store) == []
-        remaining = store.stats()["event_count"]
+    initial = store.stats()["event_count"]
+    results = []
+    for _ in range(3):
+        result = (store.maintain_events(max_batches=2, before=50) if entry == "maintain" else
+                  store.prune_events(before=50, keep_last=2,
+                      max_delete=10000 if entry == "wide_prune" else 2))
+        results.append(result)
+        assert result["deleted_db"] <= (10000 if entry == "maintain" else 5000)
+        assert result["deleted_jsonl"] == 0 and _b2_pending_ids(store) == []
+    remaining = store.stats()["event_count"]
     # Cat3-R4：small_prune 的三个 created_at=50 事件不满足 before=50 的严格过期条件。
     assert remaining == (20000 if entry == "maintain" else 3 if entry == "small_prune" else 2)
     assert sum(row["deleted_db"] for row in results) + remaining == initial
@@ -1070,17 +1013,15 @@ def _r3_owner_store(tmp_path, layout):
 
 
 # LLM: 真实owner入口保留旧批5000的回执，W6同拍继续追平keep_last；清洁周期完成后仍按原not_due节流。
-# 函数用途: 验证普通和transition两种维护周期确实裁剪已存在的owner事件库。
+# 验证维护周期裁剪已存在的 owner 事件库。
 @pytest.mark.parametrize("layout", ["data", "workspace"])
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, monkeypatch, layout, transition):
+def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, monkeypatch, layout):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     from types import SimpleNamespace
 
     from agent_py_agent.agent.conversation import session_pair_rate
     from agent_py_agent.agent.user_space import owner_maintenance, owner_quota, storage_lanes
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     # 本例验证裁剪与周期节流；不要让机器调度把小库变成应立即续扫的 partial。
     clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
@@ -1095,10 +1036,7 @@ def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, mon
     from agent_py_agent.agent.memory_store import retention_scan_budget
     monkeypatch.setattr(retention_scan_budget, "time", clock)
     home, store = _r3_owner_store(tmp_path, layout)
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    result = run_owner_retention_if_due(home, now=200_000, **options)
+    result = run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
@@ -1109,7 +1047,7 @@ def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, mon
     # 日周期中的各领域保留原预算逐拍续扫，清洁观察完成后才恢复日常节流。
     assert marker["maintenance_partial"] is True
     for step in range(1, 129):
-        assert run_owner_retention_if_due(home, now=200_000 + step, **options).ran
+        assert run_owner_retention_if_due(home, now=200_000 + step, include_global_indexes=False).ran
         marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
         with sqlite3.connect(store.db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
@@ -1117,24 +1055,19 @@ def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, mon
             break
     else:
         pytest.fail("真实owner后台维护未在128个预算切片内收敛")
-    assert run_owner_retention_if_due(home, now=200_001 + step, **options).status == "not_due"
+    assert run_owner_retention_if_due(home, now=200_001 + step, include_global_indexes=False).status == "not_due"
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
 
 
 # LLM: owner初始化不等于LocalStore初始化；只记录跳过原因，不创建空local.db或事件流水。
 # 函数用途: 验证两种后台维护路径对未初始化的owner保持无库状态。
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_owner_maintenance_does_not_initialize_missing_local_store(tmp_path, transition):
+def test_b2_r3_owner_maintenance_does_not_initialize_missing_local_store(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home = ensure_my_agent_home(tmp_path / "home")
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    assert run_owner_retention_if_due(home, now=200_000, **options).ran
+    assert run_owner_retention_if_due(home, now=200_000, include_global_indexes=False).ran
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert marker.get("local_store_events_maintenance") == {"executed": False, "reason": "no_local_store"}
     assert not list(home.owner_home_dir.rglob("local.db"))
@@ -1143,21 +1076,16 @@ def test_b2_r3_owner_maintenance_does_not_initialize_missing_local_store(tmp_pat
 
 # LLM: 已有独立events.jsonl属于初始化证据；建缺失SQL库后也不能凭JSONL猜可删除ID。
 # 函数用途: 验证仅有流水时允许维护但原始流水内容不丢失。
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_events_only_store_keeps_original_bytes(tmp_path, transition):
+def test_b2_r3_events_only_store_keeps_original_bytes(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home = ensure_my_agent_home(tmp_path / "home")
     directory = home.owner_data_dir / "local_store"
     directory.mkdir()
     source = b'{"event_id":"jsonl-only","body":"\xff"}\n'
     (directory / "events.jsonl").write_bytes(source)
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    run_owner_retention_if_due(home, now=200_000, **options)
+    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert marker.get("local_store_events_maintenance", {}).get("executed") is True
     assert (directory / "local.db").is_file() and (directory / "events.jsonl").read_bytes() == source
@@ -1165,19 +1093,14 @@ def test_b2_r3_events_only_store_keeps_original_bytes(tmp_path, transition):
 
 # LLM: 两种布局都走旧有界批次，W6再轮转追赶一个库；旧回执数字只代表旧批次的实际删除。
 # 函数用途: 验证不会只维护兼容旧库而遗漏owner的workspace库。
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_owner_maintenance_covers_multiple_existing_stores(tmp_path, transition):
+def test_b2_r3_owner_maintenance_covers_multiple_existing_stores(tmp_path):
     # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home, first = _r3_owner_store(tmp_path, "data")
     second = LocalStore(home.owner_workspace_dir / "runtime" / "workspaces" / "other-scope" / "local_store" / "local.db")
     _b2_seed_events(second, 20001)
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    run_owner_retention_if_due(home, now=200_000, **options)
+    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     counts = []
     for store in (first, second):
         with sqlite3.connect(store.db_path) as conn:
@@ -1219,16 +1142,11 @@ def test_b2_r3_owner_event_discovery_does_not_follow_symlinks(tmp_path, link):
 
 # LLM: 使用早于所有事件的当前时刻来约束before参数，不以默认墙钟代替这轮owner维护的now。
 # 函数用途: 验证两种入口均将本轮截止时刻传给稳态维护。
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_owner_event_maintenance_uses_supplied_now(tmp_path, transition):
+def test_b2_r3_owner_event_maintenance_uses_supplied_now(tmp_path):
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home, store = _r3_owner_store(tmp_path, "data")
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    run_owner_retention_if_due(home, now=0, **options)
+    run_owner_retention_if_due(home, now=0, include_global_indexes=False)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     effect = marker.get("local_store_events_maintenance", {})
     assert effect.get("executed") is True and effect["selected"] == effect["deleted_db"] == 0
@@ -1238,19 +1156,14 @@ def test_b2_r3_owner_event_maintenance_uses_supplied_now(tmp_path, transition):
 
 # LLM: retention拒绝或法律保留时不应新增事件删除副作用；旧status/apply_outcome语义保持。
 # 函数用途: 验证新接入的后台事件裁剪服从原owner的停止删除判定。
-@pytest.mark.parametrize("transition", [False, True])
 @pytest.mark.parametrize("refusal", ["legal_hold", "policy_error"])
-def test_b2_r3_event_maintenance_respects_retention_refusal(tmp_path, transition, refusal):
+def test_b2_r3_event_maintenance_respects_retention_refusal(tmp_path, refusal):
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home, store = _r3_owner_store(tmp_path, "data")
     policy = json.loads(home.owner_retention_json.read_text())
     home.owner_retention_json.write_text(json.dumps({**policy, "legal_hold": True}) if refusal == "legal_hold" else "{broken")
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    result = run_owner_retention_if_due(home, now=200_000, **options)
+    result = run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     assert result.status == ("legal_hold" if refusal == "legal_hold" else "policy_unavailable")
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 25005
@@ -1261,18 +1174,13 @@ def test_b2_r3_event_maintenance_respects_retention_refusal(tmp_path, transition
 
 # LLM: 真库先提交删除再注入JSONL发表失败；故障后pending仍真实存在，effects不能暗示肯定没写过。
 # 函数用途: 验证部分执行诊断及下一维护周期沿R2恢复原pending。
-@pytest.mark.parametrize("transition", [False, True])
-def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path, transition):
+def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path):
     # Cat3-R4：旧 JSONL 发表钩子不再参与活动流维护，真实 SQL 继续推进且不留 pending。
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home, store = _r3_owner_store(tmp_path, "data")
     original = store.events_path.read_bytes()
-    options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = Door()
-    run_owner_retention_if_due(home, now=200_000, **options)
+    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
@@ -1280,7 +1188,7 @@ def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path, tran
     effect = marker["local_store_events_maintenance"]
     assert effect["executed"] is True and effect["deleted_jsonl"] == 0
     assert not effect.get("side_effects_unknown", False)
-    run_owner_retention_if_due(home, now=286_400, **options)
+    run_owner_retention_if_due(home, now=286_400, include_global_indexes=False)
     assert store.events_path.read_bytes() == original
 
 

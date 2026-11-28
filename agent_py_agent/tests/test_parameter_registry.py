@@ -479,11 +479,11 @@ def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
     # 新增宿主线程空闲时限；全部层级、部署名单与运行守卫仍独立核验。
     # 60TUI-W1：新增宿主容量键 sqlite_connections_per_db（deployment，部署专属）。
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 167}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 165}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 144
+    assert len(DEPLOYMENT_ONLY_KEYS) == 142
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 413
+    assert len(registry) == 411
     for key in ("gateway_restart_mode", "gateway_restart_fast_timeout_seconds"):
         assert registry[key].tier == "deployment" and not registry[key].user_editable
     for key in ("technical_cutoff_continuation_enabled", "tool_wait_input_reply_enabled", "workflow_auto_dispatch_reviewers"):
@@ -503,9 +503,7 @@ def test_listed_parameter_classification_has_exact_counts():
     assert pin.value_type == "bool" and pin.default is False and pin.effect == "immediate"
     for key in ("gateway_http_control_lane_workers", "gateway_native_stream_max"):
         assert registry[key].tier == "advanced" and registry[key].writable and registry[key].user_editable
-    topology = registry["gateway_worker_process_count"]
-    assert topology.tier == "deployment" and topology.default == 0
-    assert not topology.writable and not topology.user_editable
+    assert "gateway_worker_process_count" not in registry
     assert registry["max_background_agents"].default == AgentConfig().max_background_agents == 8
     assert registry["max_background_agents"].tier == "deployment"
     assert not registry["max_background_agents"].writable and not registry["max_background_agents"].user_editable

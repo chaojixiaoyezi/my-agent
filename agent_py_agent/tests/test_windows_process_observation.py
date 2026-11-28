@@ -95,7 +95,7 @@ def test_windows_observation_preserves_owned_live_child_and_exit_seven():
 @pytest.mark.parametrize('observed', [True, False, None])
 def test_holder_scheduler_and_identity_consumers_preserve_unknown(monkeypatch, observed):
     from agent.adapter import delivery
-    from agent.gateway_parts import daemon_metadata, multiprocess_control_identity
+    from agent.gateway_parts import daemon_metadata
     from agent.local_storage import tool_operations
     from agent.runtime_db import managed_operation_store, operations
     from agent.scheduler import repository
@@ -106,9 +106,6 @@ def test_holder_scheduler_and_identity_consumers_preserve_unknown(monkeypatch, o
     monkeypatch.setattr(heartbeat, 'windows_process_alive', lambda pid: observed)
     monkeypatch.setattr(daemon_metadata, 'process_host_id', lambda: 'host')
     monkeypatch.setattr(daemon_metadata, '_process_start_observation', lambda *a: 'birth')
-    monkeypatch.setattr(multiprocess_control_identity, 'validate_record', lambda row: row)
-    monkeypatch.setattr(multiprocess_control_identity, 'process_host_id', lambda: 'host')
-    monkeypatch.setattr(multiprocess_control_identity, 'process_birth', lambda pid: 'birth')
     assert heartbeat.process_alive(42) is (observed is not False)
     assert tool_operations._pid_exists(42) is (observed is not False)
     assert managed_operation_store._holder_pid_alive({'pid': 42}) is (observed is not False)
@@ -116,7 +113,6 @@ def test_holder_scheduler_and_identity_consumers_preserve_unknown(monkeypatch, o
     assert repository._process_state(42) == ('dead' if observed is False else 'alive' if observed is True else 'unverifiable')
     assert daemon_metadata.process_identity_is_live(identity) is observed
     assert delivery._dispatch_owner_live(identity) is observed
-    assert multiprocess_control_identity.control_executor_live({**identity, 'schema_version': 'multiprocess_process_identity.v1'}) is observed
 
 
 def test_windows_instance_identity_reuse_requires_readable_birth(monkeypatch):

@@ -1,3 +1,9 @@
+## S2-W6 单进程 Gateway（2026-11-28，本地源码）
+
+Gateway 只启动一套进程内 HTTP、请求派发和后台维护线程。现有每 owner、每会话和全局并发额度继续生效，已领请求在工具等待期间保留同一租约。部署配置已经移除 `gateway_worker_process_count`。含这个旧键的 YAML 沿通用未知键规则给出警告并忽略该值。新的部署无需填写 Gateway 工作进程数量。已有目录如含旧拓扑的持久证据，启动检查会保全原记录并返回 `GATEWAY_REVERSE_MIGRATION_UNSUPPORTED`。
+
+子代理仍通过原派工、会话与执行权限运行。独立 CLI、工具子进程与其它共享目录的调用方仍使用原文件锁、SQLite 写事务及运行代次证明。宿主在观察或停止子进程时继续使用系统出生身份，未知退出保持未确认。下文历史协调器与工作进程方案记录当时的设计和验收范围。单机主线的变更不代表远端部署或后续分布式方案已上线。
+
 ## 2026-11-28 受信任门户与按 owner 的出站管理（本地集成）
 
 - 宿主将受托只读范围及显式目录身份随原收件记录冻结，在受理、线程绑定、执行、工具审批前各自核实所需事实。启用的受管普通用户经本人业务会话进入受限工厂。
@@ -568,7 +574,7 @@ TUI 稳定窗口换代时，块缓存按原版本键淘汰，所有宽度/普通
 
 Cell模板采用1024/2.0/4/true/1800；ThreadingHTTPServer保持唯一传输，长流上限仍受gateway_native_stream_max约束。未增加传输选择、owner预算或停止轮询开关。
 
-边界：此提交基于并行列车，不代替S2-W2/W5B/W6集成验收。gateway_worker_process_count的配置目录记录退役目标值0；旧值校验保持，实际启动迁移必须由S2-W6提供，命令为`my-agent gateway migrate-single-process`。当前生成目录只加入Actor和Timer两个已存在常数；NOTICES常数与MP删除清单须依赖切片合入后重新生成核对，不手工补目录或删除状态。
+这次并行提交完成了 Stage 2 的 Actor 和 Timer 配置接线。此处当时计划的进程数设置及启动迁移命令已随 S2-W6 退役。
 
 ## 2026-11-05 issues-159-179 存储留存 10 车道、配额永久水位与有界增量扫描收口（已落地）
 
@@ -1035,9 +1041,9 @@ fresh公开CLI的默认工作区是原owner home。构造早期普通`mkdir(pare
 
 原scope登记固定实际handle对象与FD；require_held必须仍引用该原handle，closed或替换即拒绝，同inode新句柄不能代替原锁来源。finally只释放活栈捕获的原资源；原句柄已关闭则不重复unlock，不关闭后来塞入属性的其它FD。这是内部Python对象生命周期边界修正，不是外部JSON权限缺口，不新增C/W、迁移能力或物理quiet声明；S2/S3仍待实现。
 
-## 2026-10-20 公开拓扑与单进程生命周期（独立候选，S2/S3未完成）
+## 2026-10-20 公开拓扑与单进程生命周期（旧拓扑候选，S2-W6 后归档）
 
-宿主YAML的`gateway_worker_process_count`是唯一公开数量来源，默认`0`；只接非布尔、非负整数。公开start/run/install/restart、监护者及接班子进程使用同一实际配置文件；不新增数量命令行参数，外来private Namespace不能覆盖YAML。模型工具、聊天请求和用户自助配置不能改该部署键。原`run_coordinated_gateway`直接private入参仅保留内部QA回归，不代表公开配置实际验收。
+当时的宿主 YAML 以`gateway_worker_process_count`作为唯一公开数量来源，默认`0`；只接非布尔、非负整数。公开start/run/install/restart、监护者及接班子进程使用同一实际配置文件；不新增数量命令行参数，外来private Namespace不能覆盖YAML。模型工具、聊天请求和用户自助配置不能改该部署键。原`run_coordinated_gateway`直接private入参仅保留内部QA回归，不代表公开配置实际验收。
 
 Count0在创建Agent、凭据和恢复前持原`coordinator.lock`，不登记C/W或构造MP scope。冷读原state、worker登记/角色/代次及P3来源；规范MP、混代、坏/危险/未知源一律拒绝逆迁移。新home和真实旧Count0投影可运行。正常停止保存context启动时的真实身份；cleanup之后只在原state事务内CAS追加有限观察，`complete=false`，不把三条循环join、后台扫描或模型账本结清当完整责任排空。
 
@@ -10199,7 +10205,7 @@ Owner 墙继续采用原有收紧方向的配置回退，不能把请求漏传�
 
 ### 2. 下一阶段两级并发与多租户扩展架构决议（状态：用户已拍板，待当前批次封板后由 Opus 5.5 max 专项审计与设计）
 - **废弃不引入 Redis 的纯文件轮询复杂变体（放弃方案 3/4）**：不再在磁盘文件轮询多进程架构上叠加更复杂的跨进程拆锁补丁，直接确立**“单机 Python 3.14t 无 GIL 满血版 -> 多机 Python 3.14t + Redis 集群版”**的清晰两步走路线：
-  1. **阶段一（单机满血版：覆盖个人自用 / 团队 / 1～200 并发用户）—— 升级 Python 3.14 Free-Threaded (`python3.14t`，No-GIL) + 单进程真多线程 (`gateway_worker_process_count: 0`)**：
+  1. **阶段一（单机满血版：覆盖个人自用 / 团队 / 1～200 并发用户）—— 升级 Python 3.14 Free-Threaded (`python3.14t`，No-GIL) + 单进程真多线程**：
      - **核心收益**：在同一进程地址空间内实现真正的多核 CPU 线程并行（彻底消除 GIL `take_gil` 抢锁风暴），所有用户、子代理、权限表、会话与流式 chunk 天然内存共享，零跨进程 IPC 序列化开销、零磁盘目录轮询、零外部组件依赖。
      - **Opus 专项审计重点**：① 独立运行时打包与 C 扩展依赖（`cryptography`、`websockets` 等）的 `cp314t` 无 GIL 兼容性核验；② 全仓共享可变内存状态（字典/集合/缓存并发读写、SQLite 连接线程隔离、细粒度锁）的 No-GIL 线程安全审计，确保多核真并行下零数据竞争（Zero Data Race）且无粗粒度大锁瓶颈。
   2. **阶段二（云原生集群版：覆盖 1,000～100,000+ 多租户用户）—— 多台 `python3.14t` 机器节点 + Redis 分布式协调层（`RedisCoordinationBackend`）**：

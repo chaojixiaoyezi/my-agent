@@ -14,10 +14,6 @@ from agent_py_agent.agent import core, owner_scoped_pool
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from agent_py_agent.tests.test_gateway_multiprocess_worker_agent import _shared_snapshot
-from agent_py_agent.tests.test_gateway_multiprocess_worker_agent import (
-    worker as worker,
-)
 
 
 def _real_pool(tmp_path, *, capacity=4):
@@ -269,86 +265,3 @@ def test_failed_in_place_repair_releases_only_the_lookup_lease(tmp_path, monkeyp
     recovered = pool.get(owner)
     assert recovered.home_paths.owner_home_dir.is_dir()
     _assert_message_roundtrip(recovered)
-
-
-def _cached_worker_pool(worker, *, capacity=4):
-    from dataclasses import replace
-
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-    from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home
-
-    frozen, config, root, owner, _ = worker
-    # 原夹具先准备C物化结果；修复只处理池中已存在过的这个owner，不给冷构造新增权限。
-    ensure_owner_home(frozen.launch.owner_root, owner)
-    budget = capacity * frozen.launch.partition.count
-    pool = create_worker_pool(frozen, replace(config, owner_agent_pool_max_agents=budget), root)
-    assert pool._max_agents == capacity
-    return pool, owner, frozen.launch.owner_root
-
-
-@pytest.mark.parametrize("capacity", [1, 2])
-def test_cached_worker_recovers_deleted_home_with_shared_resources_unchanged(worker, monkeypatch, capacity):
-    pool, owner, root = _cached_worker_pool(worker, capacity=capacity)
-    with pool.acquire_pinned(owner) as first:
-        before = _shared_snapshot(root)
-        home = first.home_paths.owner_home_dir
-        closed = []
-        monkeypatch.setattr(first.tools, "close_mcp_clients", lambda: closed.append(first))
-        shutil.rmtree(home)
-        with pool.acquire_pinned(owner) as second:
-            assert (second is first) is (capacity == 1)
-            assert second.home_paths.owner_home_dir == home and home.is_dir()
-            assert pool.gauges()["total_live_instances"] <= capacity
-            assert closed == []
-            _assert_message_roundtrip(second)
-            assert _shared_snapshot(root) == before
-        assert closed == []
-    assert closed == ([] if capacity == 1 else [first])
-    assert not pool._pins and not pool._building and not pool._retired_agents
-
-
-@pytest.mark.parametrize("force_reload", [False, True])
-def test_unpinned_cached_worker_recovers_before_existing_only_reconstruction(worker, force_reload):
-    pool, owner, root = _cached_worker_pool(worker)
-    first = pool.get(owner)
-    home, before = first.home_paths.owner_home_dir, _shared_snapshot(root)
-    shutil.rmtree(home)
-    second = pool.get(owner, force_reload=force_reload)
-    assert second is not first
-    assert second.home_paths.owner_home_dir == home and home.is_dir()
-    _assert_message_roundtrip(second)
-    assert _shared_snapshot(root) == before
-
-
-def test_cached_worker_missing_shared_resource_does_not_recreate_shared_or_owner_paths(worker):
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import WorkerBootstrapError
-
-    pool, owner, root = _cached_worker_pool(worker)
-    first = pool.get(owner)
-    home = first.home_paths.owner_home_dir
-    shutil.rmtree(home)
-    shared = root / "templates" / "memory.md"
-    shared.unlink()
-    with pytest.raises(WorkerBootstrapError, match="resource_missing"):
-        with pool.acquire_pinned(owner):
-            pass
-    assert not shared.exists() and not home.exists()
-    assert not pool._pins and not pool._building
-
-
-def test_cached_worker_drift_rejected_before_recovery_writes(worker):
-    from dataclasses import replace
-
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import WorkerBootstrapError
-
-    pool, owner, root = _cached_worker_pool(worker)
-    first = pool.get(owner)
-    home = first.home_paths.owner_home_dir
-    shutil.rmtree(home)
-    foreign = root.parent / "must-not-create"
-    first.home_paths = replace(first.home_paths, root=foreign)
-    with pytest.raises(WorkerBootstrapError, match="agent_home_root_mismatch"):
-        with pool.acquire_pinned(owner):
-            pass
-    assert not foreign.exists() and not home.exists()
-    assert not pool._pins and not pool._building

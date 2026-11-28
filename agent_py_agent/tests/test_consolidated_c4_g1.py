@@ -118,7 +118,6 @@ from agent_py_agent.agent.capability.skill_usage_receipts import (
     record_exact_negative,
     record_exact_use,
 )
-from agent_py_agent.agent.common import global_write_commit as commits
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_routing import RoutedMemoryContext
@@ -168,7 +167,6 @@ from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordR
 from agent_py_agent.agent.subagents.models import SubAgentParsedOutput, SubAgentTask
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaProjection
-from agent_py_agent.tests.test_local_store_coordinator_io import Door
 from agent_py_agent.tests.test_skill_learning import BODY
 from agent_py_agent.tests.test_skill_proposals import seed_proposals_from_candidates
 from agent_py_agent.tests.test_sm_w2_usage_strikes import (
@@ -3233,15 +3231,14 @@ def test_s1_prune_releases_directory_lock_before_learning_state_lock_concurrency
 #
 # 全部使用 pytest tmp_path、临时测试替身与线程事件屏障，不触碰真实宿主目录或网络。
 
-def _repo(tmp_path: Path, *, coordinator_io: bool = False) -> tuple[LessonRepository, HotRuleRepository]:
+def _repo(tmp_path: Path) -> tuple[LessonRepository, HotRuleRepository]:
     memory_dir = tmp_path / "memory"
     return (
         LessonRepository(
             memory_dir / "lessons",
             memory_dir / "routing" / "INDEX.md",
-            coordinator_io=coordinator_io,
         ),
-        HotRuleRepository(memory_dir / "memory-hot.md", coordinator_io=coordinator_io),
+        HotRuleRepository(memory_dir / "memory-hot.md"),
     )
 
 
@@ -3748,38 +3745,32 @@ def test_supersede_validation_lifecycle_and_hot_retirement(tmp_path: Path) -> No
         )
 
 
-@pytest.mark.parametrize("offset", [1, 2, 3, 4, 5, 6, 7])
-def test_supersede_coordinator_interruption_and_replay_converge_idempotently(
-    tmp_path: Path, offset: int
-) -> None:
-    door = Door()
-    with commits.global_write_commit_scope(door):
-        repo, hot = _repo(tmp_path / "case", coordinator_io=True)
-        old, _ = repo.promote_with_receipt(_cand("door-old", subject_key="door.sup", content="初始内容"))
-        hot.promote_with_receipt(
-            _hot_cand("door-hot", target_lesson_id=old.lesson_id, subject_key="door.sup", rule="旧规则要退役。"),
-            lesson=old,
-        )
-
+@pytest.mark.parametrize("cut", ["successor", "predecessor", "hot", "heat", "routing"])
+def test_supersede_interrupted_file_write_replays_idempotently(tmp_path, monkeypatch, cut):
+    repo, hot = _repo(tmp_path / "case")
+    old, _ = repo.promote_with_receipt(_cand("door-old", subject_key="door.sup", content="初始内容"))
+    hot.promote_with_receipt(
+        _hot_cand("door-hot", target_lesson_id=old.lesson_id, subject_key="door.sup", rule="旧规则要退役。"),
+        lesson=old,
+    )
     cand_new = _cand("door-new", subject_key="door.sup", content="替代后新内容。")
-    door.reject_at = door.calls + offset
-    with commits.global_write_commit_scope(door), pytest.raises(RuntimeError):
-        repo.supersede_with_receipt(
-            cand_new,
-            target_lesson_id=old.lesson_id,
-            hot=hot,
-            expected_revision=old.revision,
-        )
+    predecessor = repo.lessons_dir / Path(old.path).name
+    known = {predecessor: "predecessor", hot.path: "hot", repo.heat_path: "heat", repo.routing_index_path: "routing"}
+    original = lesson_module.write_private_text_file_atomic_unlocked
+    failure = OSError("synthetic atomic write failure")
 
-    # 撤掉阻塞门后重放相同调用，必须收敛到完全一致的确定性结果，且绝不报错或产生第三份教训。
-    door.reject_at = None
-    with commits.global_write_commit_scope(door):
-        rec_replay, _ = repo.supersede_with_receipt(
-            cand_new,
-            target_lesson_id=old.lesson_id,
-            hot=hot,
-            expected_revision=old.revision,
-        )
+    def interrupt(path, raw):
+        if known.get(path, "successor" if path.parent == repo.lessons_dir else None) == cut:
+            raise failure
+        return original(path, raw)
+
+    options = dict(target_lesson_id=old.lesson_id, hot=hot, expected_revision=old.revision)
+    with monkeypatch.context() as patch:
+        patch.setattr(lesson_module, "write_private_text_file_atomic_unlocked", interrupt)
+        with pytest.raises((OSError, LessonRoutingPendingError)) as caught:
+            repo.supersede_with_receipt(cand_new, **options)
+        assert caught.value is failure or caught.value.__cause__ is failure
+    rec_replay, _ = repo.supersede_with_receipt(cand_new, **options)
 
     expected_sid = (
         "lesson-"

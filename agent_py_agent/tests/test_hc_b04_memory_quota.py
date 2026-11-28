@@ -283,17 +283,17 @@ def test_native_worker_construction_shares_packed_projection_bytes(tmp_path, mon
     from types import SimpleNamespace
 
     from agent_py_agent.agent import core
-    from agent_py_agent.agent.agent_core.runner.worker import _construct_transported_worker
+    from agent_py_agent.agent.agent_core.runner.worker import _construct_worker
     from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.tests._hashing_embedder import LocalHashingEmbedder
 
     monkeypatch.setattr(core, "_build_memory_embedder", lambda *args, **kwargs: LocalHashingEmbedder(dim=32))
     config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"),
                          memory_semantic_recall=True, embedding_model_profile="local-test")
-    params = SimpleNamespace(root=tmp_path / "workspace", request_transport=None)
+    params = SimpleNamespace(root=tmp_path / "workspace")
 
     def construct():
-        return _construct_transported_worker(core.SimpleAgent, params, config)
+        return _construct_worker(core.SimpleAgent, params, config)
 
     seed = construct()
     assert seed.memory._embedder is not None

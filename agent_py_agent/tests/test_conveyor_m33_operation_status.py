@@ -19,7 +19,7 @@ import pytest
 
 from agent_py_agent.agent.common.json_io import read_json_object_report
 from agent_py_agent.agent.common.nofollow_fs import _supports_dir_fd
-from agent_py_agent.agent.common.request_execution_ports import RequestExecutionContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.contracts.effect_settlement import (
     classify_effect_settlement,
     operation_status_for_settlement,
@@ -537,13 +537,13 @@ def test_confirmed_non_delivery_settles_failed_and_closes_the_request(ctx, ledge
 
 
 def test_unsettled_host_error_from_card_delivery_propagates_unchanged(ctx, monkeypatch):
-    raised = RequestExecutionContextUnavailable("simulated execution context loss")
+    raised = ToolWriteContextUnavailable("original_tool_dispatch_claim_required")
 
     def lose_context(*_args, **_options):
         raise raised
 
     monkeypatch.setattr(ctx.agent.delivery_service, "deliver_control_card", lose_context)
-    with pytest.raises(RequestExecutionContextUnavailable) as caught:
+    with pytest.raises(ToolWriteContextUnavailable) as caught:
         FeishuAuthTool(ctx.agent).execute({"action": "authorize"})
     row = _row(ctx)
     assert caught.value is raised

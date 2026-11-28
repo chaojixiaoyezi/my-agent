@@ -17,10 +17,7 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import unlink_file_beneath
-from ..common.runtime_gate_registry import (
-    SubagentCreationGuardBusy,
-    current_thread_holds_runtime_gate,
-)
+from ..common.owner_write_errors import SubagentCreationGuardBusy
 from ..concurrency.lock_order import LockLevel
 
 _HELD_GUARDS = threading.local()
@@ -177,8 +174,7 @@ def _exit_guard(key: tuple, held: set, path: Path) -> bool:
     return committed
 
 
-# LLM: 同线程/PID 重入不变；首次获取若已持任一 M/L 则 CG 只 try，竞争异常在 yield 前转换，业务体异常原样传播。
-# 函数用途: 在原创建锁上执行短事务，避免协调者持门等待 CG 形成 AB-BA 环。
+# 同一进程和线程可重入；非阻塞调用只转换取锁竞争，事务内的业务异常原样传播。
 @contextmanager
 def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
     path = _guard_path(workspace)
@@ -191,7 +187,7 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
         raise RuntimeError("根级子代理创建锁禁止升级为项目排他锁")
 
     with ExitStack() as stack:
-        if not blocking or current_thread_holds_runtime_gate():
+        if not blocking:
             try:
                 stack.enter_context(locked_json_path(path, blocking=False, category=LockLevel.CG))
             except BlockingIOError as error:
@@ -227,7 +223,6 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
     roots = getattr(_HELD_GUARDS, "roots", None)
     if roots is None:
         roots = _HELD_GUARDS.roots = {}
-    blocking = blocking and not current_thread_holds_runtime_gate()
     with ExitStack() as stack:
         try:
             stack.enter_context(shared_json_file_lock(workspace_path, category=LockLevel.CG_BARRIER, blocking=blocking))

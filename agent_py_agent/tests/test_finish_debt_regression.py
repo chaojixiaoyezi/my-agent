@@ -1,5 +1,4 @@
-# LLM: 复用原HTTP/Future/ask，仅原响应projection写故障；不核收的原native债务继续保留，不冒称后继已排空。
-# 模块用途: 回归普通IO外层不能吞审批清理失败，事实默认写临时目录，不依赖评审环境。
+"""响应投影写失败保留原诊断，已提交终态和未结审批各由原回执证明。"""
 import threading
 
 import pytest
@@ -45,9 +44,18 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
 
     monkeypatch.setattr(agent.backend, 'generate', observe_provider)
     tool = install_original_approval_loop(world, monkeypatch, lock_kind, seen)
+    from agent_py_agent.agent.gateway_parts import logging as gateway_logging
     from agent_py_agent.agent.gateway_parts import request_worker
     outer_error = OSError('synthetic response projection write unavailable')
     original_response_writer = request_worker.write_json_file_atomic
+    diagnostics = []
+    original_report = gateway_logging._report_gateway_side_effect_error
+
+    def report(stage, request_id, error):
+        diagnostics.append((stage, request_id, error))
+        return original_report(stage, request_id, error)
+
+    monkeypatch.setattr(gateway_logging, '_report_gateway_side_effect_error', report)
     def fail_original_response_projection(path, payload, **kwargs):
         if path.parent == world.paths.responses:
             raise outer_error
@@ -92,6 +100,7 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
         dispatcher._collect_request_futures()
         fact = {
             'outer_same_object': observed_error is outer_error,
+            'projection_error_reported': ('archive_gateway_chunk_stream', submitted['request_id'], outer_error) in diagnostics,
             'native_in_exception_chain': approval.find_approval_retirement_error(observed_error) is native,
             'pending_slot_same_native': native._retirement_origin.observation.pending_error is native,
             'native_terminal_accepted': native._retirement_origin.observation.terminal_acceptance is not None,
@@ -106,10 +115,15 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
         }
         from pathlib import Path
         Path(__import__('os').environ.get('REVIEW39_FACTS', str(tmp_path))).joinpath('finish_' + lock_kind + '.json').write_text(json.dumps(fact, indent=2))
-        assert observed_error is outer_error and tool.calls == 0
-        assert approval.find_approval_retirement_error(observed_error) is native, fact
-        assert future in dispatcher._request_futures, fact
-        return
+        assert fact['projection_error_reported'] and observed_error is native, fact
+        assert approval.find_approval_retirement_error(observed_error) is native and tool.calls == 0
+        assert fact['native_terminal_accepted'] and canonical['status'] == 'cancelled'
+        assert fact['pending_slot_same_native'] and fact['callback_closed']
+        assert future in dispatcher._request_futures and seen['handle'].path.exists()
+        assert not (world.paths.responses / (submitted['request_id'] + '.json')).exists()
+        seen.pop('held_lock').__exit__(None, None, None)
+        dispatcher._collect_request_futures()
+        assert future not in dispatcher._request_futures and not provider_messages
     finally:
         seen['followup_release'].set()
         if 'held_lock' in seen:

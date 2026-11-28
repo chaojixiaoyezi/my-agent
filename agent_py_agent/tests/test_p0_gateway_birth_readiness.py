@@ -106,7 +106,7 @@ def test_real_setup_stamps_birth_before_slow_recovery_and_publishes_same_build(b
     agent.config.gateway_request_max_attempts = 2
     agent.config.gateway_processing_timeout_seconds = 30
     context = SimpleNamespace(paths=paths, agent=agent, process_identity=identity,
-                              process_started_at=started_at, coordinator_worker_count=0,
+                              process_started_at=started_at,
                               config_path=tmp_path / "config.yaml", log_start_offset_bytes=0)
 
     def recover(paths_arg, **kwargs):
@@ -168,7 +168,7 @@ def test_supervisor_health_respects_authoritative_failure_at_delayed_publication
     daemon_metadata._write_json_file(paths.heartbeat, heartbeat)
     config_path = str(tmp_path / "config.yaml")
     supervisor = GatewaySupervisor(config_path, agent=SimpleNamespace(
-        config=SimpleNamespace(config_path=config_path, gateway_worker_process_count=0),
+        config=SimpleNamespace(config_path=config_path),
     ))
     supervisor._paths = paths
     assert supervisor._is_gateway_healthy(quiet_unconfirmed=True)
@@ -306,8 +306,8 @@ def test_delayed_terminal_heartbeat_preserves_successor_in_writer_lock(birth, mo
     running = {"status": "running", "pid": identity["pid"], "process_identity": identity,
                "started_at": started_at}
     terminal = {**running, "status": "stopped"}
-    gateway_loops._commit_gateway_heartbeat(paths, None, running)
-    gateway_loops._commit_gateway_heartbeat(paths, None, terminal)
+    gateway_loops._commit_gateway_heartbeat(paths, running)
+    gateway_loops._commit_gateway_heartbeat(paths, terminal)
     assert json.loads(paths.heartbeat.read_bytes()) == terminal
 
     cleanup_entered = threading.Event()
@@ -326,13 +326,44 @@ def test_delayed_terminal_heartbeat_preserves_successor_in_writer_lock(birth, mo
     successor = {**running, "process_identity": {**identity, "start_time": 99001},
                  "started_at": started_at + 1}
     with ThreadPoolExecutor(max_workers=1) as pool:
-        cleanup = pool.submit(gateway_loops._commit_gateway_heartbeat, paths, None, terminal)
+        cleanup = pool.submit(gateway_loops._commit_gateway_heartbeat, paths, terminal)
         try:
             assert cleanup_entered.wait(5)
-            gateway_loops._commit_gateway_heartbeat(paths, None, successor)
+            gateway_loops._commit_gateway_heartbeat(paths, successor)
             after = paths.heartbeat.read_bytes()
         finally:
             successor_published.set()
         cleanup.result(timeout=5)
     assert paths.heartbeat.read_bytes() == after
     assert json.loads(after) == successor
+
+
+def test_default_constructor_still_initializes(tmp_path):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), model_backend="echo"), tmp_path / "repo")
+    assert agent.home_paths.owner_id == "local/main"
+    assert (agent.home_paths.global_index_dir / "scheduler_due.sqlite3").is_file()
+    assert agent.local_store.get_record("absent") is None
+
+
+def test_gateway_owner_pool_keeps_owner_stores_separate(tmp_path):
+    from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+    home = tmp_path / "home"
+    pool = OwnerScopedAgentPool(AgentConfig(my_agent_home=str(home), model_backend="echo"), tmp_path / "repo")
+    first_owner = OwnerIdentity.provider_user("test", "first")
+    other_owner = OwnerIdentity.provider_user("test", "other")
+    assert pool.peek(first_owner) is None
+    assert not resolve_owner_home(home, first_owner).home_dir.exists()
+    first, other = pool.get(first_owner), pool.get(other_owner)
+    assert pool.peek(first_owner) is first and pool.get(first_owner) is first
+    with pool.pin(first):
+        assert first in pool.hard_agents()
+    row = first.local_store.upsert_record(source_type="test", source_id="one", title="private", content="only first")
+    assert first.local_store.get_record(row.id).content == "only first"
+    assert other.local_store.get_record(row.id) is None
+    assert first.home_paths.owner_home_dir != other.home_paths.owner_home_dir

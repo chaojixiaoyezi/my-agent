@@ -115,7 +115,7 @@ def gateway(evidence, expected_drain):
         port = reserved.getsockname()[1]
     config = evidence / "agent.yaml"
     config.write_text(
-        f'gateway_port: {port}\ngateway_bind_host: 127.0.0.1\ngateway_worker_process_count: 0\n'
+        f'gateway_port: {port}\ngateway_bind_host: 127.0.0.1\n'
         'enable_self_learning: false\nenable_plugins: false\nbusiness_spaces_enabled: false\n'
         'enable_tools: false\ngateway_user_inflight_limit: 1\n'
         f'my_agent_home: {agent_home}\n'
@@ -126,10 +126,9 @@ def gateway(evidence, expected_drain):
     effective = load_config(config)
     assert (effective.gateway_bind_host, effective.gateway_port) == ("127.0.0.1", port)
     assert not effective.model_backend and not effective.api_base
-    assert effective.gateway_worker_process_count == 0
     assert not effective.enable_tools
     assert effective.gateway_port != 8420
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "PYTHONPATH", "PYTHON_GIL") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "PYTHONPATH", "PYTHON_GIL", "PYTHONDONTWRITEBYTECODE") if key in os.environ}
     env["PYTHONPATH"] = os.pathsep.join((str(Path(agent_py_agent.__file__).resolve().parents[1]), env.get("PYTHONPATH", "")))
     env.update(HOME=str(home), MY_AGENT_HOME=str(agent_home), MY_AGENT_CONFIG=str(config),
                TERM="xterm-256color", XDG_CONFIG_HOME=str(home / ".config"), PYTHONNOUSERSITE="1",
@@ -153,7 +152,7 @@ def gateway(evidence, expected_drain):
             return None
 
         path, health = _wait_until(ready)
-        assert json.loads(path.read_text()).get("worker_count", 0) == 0
+        assert "worker_count" not in json.loads(path.read_text())
         assert health["status"] == "running"
         expected_sha = os.environ.get("HC65_ACCEPTANCE_EXPECTED_SHA")
         if expected_sha:

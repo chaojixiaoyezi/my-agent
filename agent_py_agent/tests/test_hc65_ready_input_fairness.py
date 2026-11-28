@@ -10,9 +10,6 @@ import pytest
 from agent_py_agent.agent.concurrency.work_item_pool import ParkedFutureGroup
 from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
-from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import (
-    setup as worker_setup,  # noqa: F401
-)
 
 _WAIT = 8
 
@@ -96,7 +93,6 @@ def test_blocked_physical_start_uses_dedicated_probe_and_leaves_other_owner_runn
         assert scheduler.drain().result(_WAIT) is None
     assert len(first.start_threads) == len(second.start_threads) == len(third.start_threads) == 1
     assert all(parked.start_threads[0].startswith("actual-ready") for parked in (first, second, third))
-
 
 
 @pytest.mark.parametrize("claim_change", ["none", "cancel", "replace"])
@@ -272,7 +268,7 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
     paths = gateway_paths_from_root(tmp_path / "gateway")
     ensure_gateway_folders(paths)
     payload = {
-        "id": "held", "route": {"worker": 3},
+        "id": "held",
         "history_preparation_episode": {
             "schema_version": "gateway_history_preparation_episode.v1",
             "request_id": "held", "thread_id": "thread", "episode_id": "episode",
@@ -296,7 +292,6 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
     assert projection.is_file()
     # 即使原重试时间或审计窗口已过，也只出现在独立的等待页。
     assert not select_ready_requests(paths.inbox, now=10**12).candidates
-    assert not select_ready_requests(paths.inbox, worker=3, now=10**12).candidates
     assert waiting_history_page(paths.inbox, limit=1) == (((path, payload),), "")
 
     publish(dict(payload, cancel_requested=True))
@@ -304,7 +299,7 @@ def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path)
     assert not waiting_history_page(paths.inbox)[0]
     active = dict(payload["history_preparation_episode"], status="active")
     publish(dict(payload, history_preparation_episode=active))
-    assert select_ready_requests(paths.inbox, worker=3).candidates == ((path, {}),)
+    assert select_ready_requests(paths.inbox).candidates == ((path, dict(payload, history_preparation_episode=active)),)
 
 
 def _claim_fixture(tmp_path, request_id="first", user_id="owner"):
@@ -541,43 +536,6 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
     assert final["admission_wait_reason"] == "queued"
     assert final["admission_wait_count"] == 1
     assert "execution_attempt_id" not in final
-
-
-def test_partition_worker_claim_separates_pending_route_stamp_and_move_writers(worker_setup, monkeypatch):  # noqa: F811
-    from contextlib import contextmanager
-
-    from agent_py_agent.agent.gateway_parts import multiprocess_worker_dispatch as worker
-    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
-    from agent_py_agent.agent.gateway_parts import request_worker
-    from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import enqueue
-
-    path = enqueue(worker_setup, worker_setup.request)
-    original_claim = worker.claim_request
-    connect = ready.private_projection_connection
-    writes = []
-
-    @contextmanager
-    def counted(db_path, **kwargs):
-        with connect(db_path, **kwargs) as db:
-            if not kwargs.get("read_only"):
-                writes.append(db_path)
-            yield db
-
-    def claim(*args, **kwargs):
-        with monkeypatch.context() as patch:
-            patch.setattr(ready, "private_projection_connection", counted)
-            return original_claim(*args, **kwargs)
-
-    monkeypatch.setattr(worker, "claim_request", claim)
-    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request",
-                        lambda context: {"id": context.request_id, "ok": True, "status": "done"})
-    pump = worker.WorkerRequestPump(worker_setup.frozen, worker_setup.pool, 1)
-    try:
-        assert pump.poll() == 1
-    finally:
-        pump.close()
-    assert writes == [ready._database(worker_setup.paths.inbox)] * 3
-    assert (worker_setup.paths.terminal / path.name).is_file()
 
 
 def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path, monkeypatch):

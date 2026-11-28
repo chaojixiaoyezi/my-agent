@@ -161,7 +161,7 @@ def test_evicted_active_media_is_pending_until_encoded(tmp_path, monkeypatch, en
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, _b, gate, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, _b, paths, server, claim, thread, _lane):
         refs = [import_input_media_bytes(data, input_media_root(agent)) for data in (b"image-one", b"image-two")]
         receipts = [send(server, message=f"image-{i}", input_media=[ref])[1] for i, ref in enumerate(refs)]
         params = params_for(agent, claim, thread)
@@ -177,11 +177,11 @@ def test_evicted_active_media_is_pending_until_encoded(tmp_path, monkeypatch, en
                     if isinstance(row.get("content"), list) for block in row["content"]
                     if block.get("type") == "image"] == [b"image-two"]
         assert guidance.acknowledge_injected_turn_input(agent, params) == 1
-        states = [inputs.reconcile_gateway_input_request(gate.paths, request_id=row["request_id"],
+        states = [inputs.reconcile_gateway_input_request(paths, request_id=row["request_id"],
                   conversation_store=agent.conversation_store) for row in receipts]
         # 原Gateway把活动回合内未消费输入显示为active_pending；canonical guidance必须精确恢复pending。
         assert states == ["active_pending", "consumed"]
-        receipt = inputs.read_gateway_input_receipt(gate.paths, receipts[0]["request_id"])
+        receipt = inputs.read_gateway_input_receipt(paths, receipts[0]["request_id"])
         pending, _turn = inputs.gateway_input_guidance_binding(receipt, agent.conversation_store)
         assert pending.status == "pending" and not pending.attempt_id and not pending.submission_id
         state = params.live_archive_state
@@ -195,7 +195,7 @@ def test_evicted_active_media_is_pending_until_encoded(tmp_path, monkeypatch, en
         messages = AnthropicMessageAdapter().to_provider_messages(params.tool_ir_history)
         provider_media_messages(project_input_media(messages, len(b"image-one")))
         assert guidance.acknowledge_injected_turn_input(agent, params) == 1
-        assert inputs.reconcile_gateway_input_request(gate.paths, request_id=receipts[0]["request_id"],
+        assert inputs.reconcile_gateway_input_request(paths, request_id=receipts[0]["request_id"],
                conversation_store=agent.conversation_store) == "consumed"
 
 
@@ -215,7 +215,7 @@ def test_wall_guard_media_ack_uses_outbound_observation(tmp_path, monkeypatch):
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, backend, gate, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, backend, paths, server, claim, thread, _lane):
         refs = [media.import_input_media_bytes(data, media.input_media_root(agent)) for data in (b"guard-one", b"guard-two")]
         receipts = [send(server, message=f"guard-image-{i}", input_media=[ref])[1] for i, ref in enumerate(refs)]
         params = params_for(agent, claim, thread)
@@ -251,10 +251,10 @@ def test_wall_guard_media_ack_uses_outbound_observation(tmp_path, monkeypatch):
         assert len(sent) == 1 and sent[0] in {b"guard-one", b"guard-two"}
         assert guidance.acknowledge_injected_turn_input(agent, params) == 1
         expected = ["consumed" if data == sent[0] else "active_pending" for data in (b"guard-one", b"guard-two")]
-        assert [inputs.reconcile_gateway_input_request(gate.paths, request_id=row["request_id"],
+        assert [inputs.reconcile_gateway_input_request(paths, request_id=row["request_id"],
                 conversation_store=agent.conversation_store) for row in receipts] == expected
         unsent = expected.index("active_pending")
-        receipt = inputs.read_gateway_input_receipt(gate.paths, receipts[unsent]["request_id"])
+        receipt = inputs.read_gateway_input_receipt(paths, receipts[unsent]["request_id"])
         pending, _turn = inputs.gateway_input_guidance_binding(receipt, agent.conversation_store)
         assert pending.status == "pending" and not pending.attempt_id and not pending.submission_id
 
@@ -309,7 +309,7 @@ def test_guidance_media_observation_survives_compact(tmp_path, monkeypatch, with
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, _b, _g, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, _b, _paths, server, claim, thread, _lane):
         options = {"input_media": [media.import_input_media_bytes(b"compact-image", media.input_media_root(agent))]} if with_media else {}
         assert send(server, message="compact-guidance", **options)[0] == 202
         params = params_for(agent, claim, thread)

@@ -517,178 +517,6 @@ def test_result_wake_busy_sender_consumes_exact_guidance_without_extra_claim(tmp
     assert agent.conversation_store.claims.load(source.thread_id) == {}
 
 
-# 原fixture只贡献真实W快照/租约/P3；测试业务对象另按同typed owner构造真实SimpleAgent。
-from agent_py_agent.tests.test_gateway_multiprocess_worker_agent import worker as worker_case
-
-_FIXTURES = (worker_case,)
-
-
-def test_positive_count_report_runs_inside_original_worker_and_live_claim(
-    worker_case, tmp_path, monkeypatch
-):
-    from agent_py_agent.agent.capability.config import CapabilityConfig
-    from agent_py_agent.agent.conversation.background_claim import (
-        BackgroundClaimDependencies,
-        run_with_heartbeat,
-    )
-    from agent_py_agent.agent.conversation.claim_execution_binding import current_claim_execution
-    from agent_py_agent.agent.conversation.execution_threads import (
-        IM_TASK_EXECUTION_KEY,
-        ensure_execution_thread,
-    )
-    from agent_py_agent.agent.conversation.session_task_dispatch import (
-        dispatch_owned_background_task,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-        background_request_scope,
-        current_background_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_binding import (
-        bind_claimed_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_claim import (
-        ClaimCandidate,
-        freeze_claim_snapshot,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import (
-        current_worker_execution,
-        worker_execution_scope,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import (
-        RouteStamp,
-        freeze_request_route,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.gateway_parts.queue_service import (
-        claim_request,
-        ensure_gateway_folders,
-    )
-    from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home
-    from agent_py_agent.tests.support.multiprocess_dispatch_cases import (
-        reservation_for,
-        stamped_request,
-    )
-
-    frozen, config, root, owner, _other = worker_case
-    ensure_owner_home(frozen.launch.owner_root, owner)
-    agent = create_worker_pool(frozen, config, root).get(owner)
-    home = agent.home_paths
-    payload = stamped_request(owner)
-    payload = {k: v for k, v in payload.items() if k != "route"}
-    payload = freeze_request_route(
-        payload, owner, RouteStamp(2, frozen.launch.partition.c_run_id, 100.0, "binding-v1")
-    )
-    paths = gateway_paths_from_root(frozen.launch.gateway_root)
-    ensure_gateway_folders(paths)
-    path = paths.inbox / (payload["id"] + ".json")
-    path.write_text(json.dumps(payload))
-    snapshot = freeze_claim_snapshot(
-        frozen, ClaimCandidate(path, payload, reservation_for(payload))
-    )
-    reserved = reservation_file(paths, payload["id"])
-    reserved.parent.mkdir(parents=True, exist_ok=True)
-    reserved.write_bytes(snapshot.reservation_bytes)
-    claim = claim_request(paths, path, worker_snapshot=snapshot)
-    binding = bind_claimed_request(snapshot, claim, json.loads(claim.path.read_bytes()))
-    store = agent.conversation_store
-    source = store.threads.get_or_create(
-        {
-            "canonical_user_id": "alice",
-            "channel": "internal",
-            "channel_user_id": "alice",
-            "channel_conversation_id": "local-session",
-            "owner_id": home.owner_id,
-            "owner_home": str(home.owner_home_dir),
-        }
-    )
-    target = ensure_execution_thread(agent, source.thread_id, "ordinary-positive", kind="delegated")
-    target = store.threads.update_atomic(
-        target.thread_id,
-        lambda row: replace(
-            row,
-            metadata={
-                **row.metadata,
-                IM_TASK_EXECUTION_KEY: {"mode": "delegated", "package_refs": []},
-            },
-        ),
-    )
-    dispatched = dispatch_owned_background_task(
-        agent,
-        source_thread_id=source.thread_id,
-        target_thread=target,
-        goal="合成普通工作",
-        config=CapabilityConfig(),
-    )
-    assert dispatched.ok
-    task = store.session_tasks.load(json.loads(dispatched.output)["task_id"])
-    store.session_tasks.bind_turn(task.task_id, turn_id=task.task_id)
-    args = {"thread_id": target.thread_id, "task_id": "", "reason": "session_task"}
-    row = store.claims.acquire({**args, "lease_seconds": 30})
-    before = binding.claim.path.read_bytes()
-    observed = []
-    append = store.guidance.append_once
-    publish = store.wakes.raise_signal
-
-    def check():
-        assert current_worker_execution().binding is binding
-        assert current_background_request() is not None
-        current = current_claim_execution()
-        assert current.claims is store.claims and current.claim_id == row["claim_id"]
-        assert store.claims.load(target.thread_id)["status"] == "running"
-        observed.append(True)
-
-    def append_result(*a, **kw):
-        check()
-        return append(*a, **kw)
-
-    def publish_result(*a, **kw):
-        check()
-        return publish(*a, **kw)
-
-    monkeypatch.setattr(store.guidance, "append_once", append_result)
-    monkeypatch.setattr(store.wakes, "raise_signal", publish_result)
-
-    def run(_):
-        return close_out_turn(
-            agent, task.task_id, TaskTurnOutcome(True, summary="原W内结束的普通结果")
-        )
-
-    dependencies = BackgroundClaimDependencies(
-        claims=store.claims,
-        claim_scope_id=lambda *_: target.thread_id,
-        child_owns_task=lambda _: False,
-        terminal_task=lambda _: False,
-        recovery_block=lambda _: None,
-        source_admission=lambda _: "",
-        retire_source=lambda _: None,
-        run_once=run,
-        runtime_facts=lambda: {},
-        record_policy_failure=lambda _: pytest.fail("unexpected policy failure"),
-        lease_seconds=30,
-        heartbeat_interval_seconds=1,
-    )
-    context = {
-        "agent": agent,
-        "request": json.loads(binding.claim.path.read_bytes()),
-        "request_path": binding.claim.path,
-        "request_id": binding.claim.request_id,
-    }
-    with worker_execution_scope(binding, agent), background_request_scope(context):
-        result = run_with_heartbeat(
-            dependencies, row["claim_id"], args, claim_scope_id=row["claim_scope_id"]
-        )
-        assert result.status == "done"
-    assert observed == [True, True]
-    assert binding.claim.path.read_bytes() == before
-    key = f"session_task_result:{task.task_id}:done"
-    assert (
-        store.guidance.receipt(key)
-        and store.wakes.delivery_receipt(source.thread_id, key) == "pending"
-    )
-
-
 def test_delegate_quota_notice_keeps_original_wake_and_normal_notice_still_sends(
     tmp_path, monkeypatch
 ):
@@ -832,45 +660,22 @@ def test_conversation_params_missing_attrs_still_checks_canonical_delegate_scope
         current_delegated_delivery_task(agent)
 
 
-@pytest.mark.parametrize("claim_present", [True, False])
-def test_missing_run_params_does_not_downgrade_actual_background_delivery(
-    worker_case, tmp_path, monkeypatch, claim_present
-):
-    import sys
-
+def test_missing_run_params_cannot_downgrade_a_claimed_delivery(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.claim_execution_binding import (
+        ClaimExecutionBinding,
         bind_claim_execution,
-        current_claim_execution,
     )
     from agent_py_agent.agent.conversation.im_delegation_delivery import (
         current_delegated_delivery_task,
     )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-        current_background_request,
-    )
     from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
-    original = close_out_turn
-    observed = []
-
-    # LLM: 复用同文件真实W/P3/后台运输/claim组件，只在原业务栈检查缺params的负例，不制造执行权。
-    # 函数用途: 原claim存在与暂时清空两种情况下，真实后台运输都不能降级成普通可发话身份。
-    def check_missing_params(agent, *args, **kwargs):
-        assert current_background_request() is not None
-        assert current_claim_execution() is not None
-        previous = getattr(agent, "_current_run_params", None)
-        agent._current_run_params = None
-        try:
-            with bind_claim_execution(current_claim_execution() if claim_present else None):
-                with pytest.raises(DataCorruptionError):
-                    current_delegated_delivery_task(agent)
-                observed.append(claim_present)
-        finally:
-            agent._current_run_params = previous
-        return original(agent, *args, **kwargs)
-
-    monkeypatch.setattr(sys.modules[__name__], "close_out_turn", check_missing_params)
-    test_positive_count_report_runs_inside_original_worker_and_live_claim(
-        worker_case, tmp_path, monkeypatch
-    )
-    assert observed == [claim_present]
+    agent, params, task, _, _ = runtime_fixture(tmp_path, monkeypatch)
+    prepare_delegated_execution(agent, params)
+    agent._current_run_params = None
+    claims = agent.conversation_store.claims
+    claim = claims.load(task.target_thread_id)
+    assert claim
+    with bind_claim_execution(ClaimExecutionBinding(claims, task.target_thread_id, claim["claim_id"], claim.get("claim_scope_id", ""))):
+        with pytest.raises(DataCorruptionError):
+            current_delegated_delivery_task(agent)

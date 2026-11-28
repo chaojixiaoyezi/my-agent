@@ -608,7 +608,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
 
     state = startup_gateway
     ordinary = wire != "btw"
-    assert state.host.config.gateway_worker_process_count == 0
+    assert state.server.agent is state.host
     keys, asks = [], {}
     queued = {}
     other_root = state.config.parent / "other-project"
@@ -978,7 +978,7 @@ def test_pending_sse_polls_only_for_terminal_result(live_gateway, monkeypatch):
     from urllib.request import Request
 
     from agent_py_agent.agent.common.authenticated_http import open_authenticated_request
-    from agent_py_agent.agent.gateway_parts import control_plane
+    from agent_py_agent.agent.gateway_parts import http_handlers
 
     paths = live_gateway["paths"]
     record = paths.processing / "r.json"
@@ -987,13 +987,13 @@ def test_pending_sse_polls_only_for_terminal_result(live_gateway, monkeypatch):
     live_gateway["start"]()
     base = f"http://127.0.0.1:{live_gateway['port']}"
     projections = []
-    original = control_plane.server_wait_projection
+    original = http_handlers._send_pending_state
 
-    def track(server, payload):
-        projections.append(payload["id"])
-        return original(server, payload)
+    def track(handler, folder, status, access):
+        projections.append(access.request_id)
+        return original(handler, folder, status, access)
 
-    monkeypatch.setattr(control_plane, "server_wait_projection", track)
+    monkeypatch.setattr(http_handlers, "_send_pending_state", track)
     with open_authenticated_request(Request(base + "/result/r"), timeout=3) as pending:
         assert pending.status == 202 and json.load(pending)["status"] == "processing"
     assert projections == ["r"]

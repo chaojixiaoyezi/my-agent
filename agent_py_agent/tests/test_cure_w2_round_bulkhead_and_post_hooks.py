@@ -44,11 +44,7 @@ from agent_py_agent.agent.capability.skill_learning_host_feedback import (
 from agent_py_agent.agent.capability.skill_learning_publish import SkillLearningGateError
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStoreError
 from agent_py_agent.agent.common.cancellation import ToolCancelled
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from agent_py_agent.agent.common.tool_write_context import ToolWriteContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
 from agent_py_agent.agent.conversation.task_rejected_actions import (
     append_task_rejected_action,
@@ -268,8 +264,6 @@ def test_parallel_tool_unexpected_crash_bulkhead_paired_events_and_isolation():
     [
         InterruptedError,
         ToolCancelled,
-        RequestExecutionOutcomeUncertainError,
-        RequestExecutionContextUnavailable,
         ToolWriteContextUnavailable,
         BoundedCallExitUnconfirmedError,
     ],
@@ -287,16 +281,6 @@ def test_must_propagate_exceptions_never_swallowed(exception_cls):
     calls = [_make_call("read_file", 1)]
 
     def execute_one(work: Any) -> ToolExecution:
-        if exception_cls is RequestExecutionOutcomeUncertainError:
-            raise exception_cls(
-                {
-                    "id": "req-1",
-                    "execution_attempt_id": "attempt-1",
-                    "lease_epoch": 1,
-                    "lease_owner": "owner-1",
-                },
-                "operation_phase",
-            )
         if exception_cls is BoundedCallExitUnconfirmedError:
             raise exception_cls("call-id", "reason")
         raise exception_cls("simulated cancellation or context unavailable")

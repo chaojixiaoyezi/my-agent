@@ -42,7 +42,6 @@ from agent_py_agent.agent.gateway_parts.client_service import (
     GatewayClientMemoryResult,
 )
 from agent_py_agent.agent.gateway_parts.execution_target import GatewayExecutionTarget
-from agent_py_agent.agent.gateway_parts.http_input_receipt import CoordinatorInputRequest
 from agent_py_agent.agent.gateway_parts.request_event_hub import Gap, RequestEvent
 from agent_py_agent.agent.gateway_parts.request_event_routes import DurableCursor
 from agent_py_agent.agent.gateway_parts.status_rendering import (
@@ -64,7 +63,9 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
     (ConversationControlCommand, False, {"kind": "status"}, {
         "kind": "recover", "value": "v", "operation": "dismiss", "name": "n", "duration_seconds": 60,
         "valid": False, "usage": "用法：/recover", "target_id": "t-1", "confirmation_code": "c-1",
-        "message_id_explicit": True, "fork_at": 3}),
+        "message_id_explicit": True, "fork_at": 3, "recover_operations_page": (1, 3),
+        "recover_pending_limit": 5, "recover_pending_cursor": "page-1",
+        "recover_operation_id": "op-1", "recover_operation_disposition": "dismiss"}),
     (ConversationTaskStatus, False, {}, {
         "state": "running", "task": "/Users/someone/a.txt 任务", "elapsed_seconds": 1.5, "queued_count": 2,
         "recent_progress": "读取中", "subagent_total": 3, "subagent_running": 1, "subagent_done": 1,
@@ -72,7 +73,8 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
         "context_usage": {"tokens": 5}, "user_role": "管理员", "permission_mode": "ask",
         "im_task_status": {"pending": 1}, "compact_generation": 4, "verbose_level": "on",
         "durable_work": (_WORK,), "quarantined_wakes": 1, "monitors": {"m": 1},
-        "model_timing": {"model_latency_ms": 5}, "model_usage": {"input_tokens": 3}}),
+        "model_timing": {"model_latency_ms": 5}, "model_usage": {"input_tokens": 3},
+        "background_roots": [{"task_id": "background-task"}]}),
     (NamedConversationWorkStatus, False, {"kind": "audit", "name": "a", "status": "running"}, {
         "kind": "goal", "name": "g", "status": "paused", "elapsed_seconds": 9.5}),
     (ConversationControlResult, False, {"kind": "status", "ok": True, "message": "ok"}, {
@@ -90,11 +92,6 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
         "load_errors": ({"code": "E"},), "display_events": ({"kind": "notice"},), "message_cursor": 7,
         "before_message_cursor": 3, "has_older": True, "active_request_id": "r-9", "in_flight_status": "running",
         "turn_phase": "open", "stream_cursor": 11, "progress_path": "p", "queued_request_ids": ("q-1", "q-2")}),
-    (CoordinatorInputRequest, False, {
-        "prepared_request": {"id": "r-1"}, "scope": "scope-a", "request_id": "r-1", "client_input_digest": "d-1",
-        "client_message_id": "m-1", "guidance_key": "", "allow_active_turn": False}, {
-        "prepared_request": {"id": "r-2", "text": "x"}, "scope": "scope-b", "request_id": "r-2",
-        "client_input_digest": "d-2", "client_message_id": "m-2", "guidance_key": "g-2", "allow_active_turn": True}),
     (Gap, True, {}, {"seq": 7, "reset_required": False, "reason": "overflow"}),
     (RequestEvent, True, {"seq": 1, "kind": "chunk", "request_id": "r-1", "ref": {"offset": 3, "attempt_id": "a1"}}, {
         "seq": 2, "kind": "progress", "request_id": "r-2",
@@ -124,7 +121,7 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
             "stopped", "GATEWAY_NOT_READY", None, False, False, "", "", 0.0, 5.0)}),
     (_GatewayRecordFacts, False, {}, {
         "status": "running", "source": "heartbeat", "started_at": 5.0, "ready": True,
-        "load_errors": {"heartbeat": {"code": "E"}}, "generation": ("g", 1), "restart_request_id": "rr-1",
+        "generation": ("g", 1), "restart_request_id": "rr-1",
         "cleanup_result": {"removed": 1}}),
     (GatewayExecutionTarget, False, {"thread_id": "t", "kind": "request", "turn_id": "r", "claim_id": "c"}, {
         "thread_id": "t2", "kind": "task", "turn_id": "run-2", "claim_id": "c2", "execution_attempt_id": "a2",
@@ -505,9 +502,6 @@ def g1_case_gateway_client_history_result():
     return _g1_operation(lambda n: GatewayClientHistoryResult(True, thread_id="t", message_cursor=n))
 
 
-def g1_case_coordinator_input_request():
-    prepared = {"id": "r-1"}
-    return _g1_operation(lambda n: CoordinatorInputRequest(prepared, None, "r-1", "d", "m", "", False))
 
 
 def g1_case_request_event_gap():

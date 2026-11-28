@@ -4,16 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from agent_py_agent.agent.ingestion import harvest_execution as execution
-from agent_py_agent.agent.ingestion import harvest_request_plan as request_plan
 from agent_py_agent.agent.ingestion import harvester as hv
 from agent_py_agent.agent.ingestion import source_adapter, watch_tool
-from agent_py_agent.agent.ingestion.harvest_execution import harvester_has_due_work
 from agent_py_agent.agent.ingestion.sources import DrainBudget
 from agent_py_agent.agent.ingestion.watch_state import load_state, new_state, persist_state
 
@@ -55,17 +51,17 @@ def test_harvest_error_backoff_survives_expired_deadline(tmp_path):
     assert hv._next_harvest_wait(state, 4) >= 4
 
 
-# LLM: 已冻结窗口后的错误必须服从canonical next_due_at；到点不再反复绕过重试退避。
-# 函数用途: 验证截止后请求发现保留正退避。
-def test_harvest_request_discovery_honors_durable_retry_due():
-    payload = {
-        "closed": False, "window_finalized_at": 0, "audit_guarantee": True,
-        "tuning": {}, "watch_window_seconds": 1, "opened_at": 1, "saved_at": 5,
-        "source_checkpoint": {"_host_harvest": {"next_due_at": 105, "error_backoff_seconds": 4,
-            "boundary": {"deadline": 2, "boundary_mode": "deadline_catchup_unbounded"}}},
-    }
-    assert not harvester_has_due_work(payload, 100)
-    assert harvester_has_due_work(payload, 105)
+def test_harvest_reloaded_window_honors_durable_retry_due(tmp_path, monkeypatch):
+    state = _cursor_state(tmp_path)
+    state.tuning = replace(state.tuning, poll_interval_seconds=0.1)
+    state.source_checkpoint = {"_host_harvest": {"next_due_at": 105, "error_backoff_seconds": 4,
+                               "boundary": {"deadline": 2, "boundary_mode": "deadline_catchup_unbounded"}}}
+    persist_state(state)
+    restored = load_state(state.owner_home, state.watch_id)
+    monkeypatch.setattr(hv.time, "time", lambda: 100)
+    assert hv._next_harvest_wait(restored, 0) == 5
+    monkeypatch.setattr(hv.time, "time", lambda: 105)
+    assert hv._next_harvest_wait(restored, 0) == pytest.approx(restored.tuning.poll_interval_seconds)
 
 
 # LLM: opaque源无数字上界时仍补拉一个有界拍；成功后结束窗口但显式保持partial，而非宣称有限全集。
@@ -127,7 +123,7 @@ def test_harvest_new_window_does_not_reuse_old_frozen_boundary(tmp_path):
 
 
 # LLM: 只创建临时owner及显式query绑定的机械HTTP信封；调用者控制时钟和响应，不探测外网。
-# 函数用途: 为两条harvest入口提供实际可渲染分页位置的来源fixture。
+# 函数用途: 为采集器提供实际可渲染分页位置的来源fixture。
 def _cursor_state(tmp_path):
     state = new_state(tmp_path / "owner", "https://example.invalid/pull?since=<next>&limit=<limit>",
                       {"watch_window_seconds": 1})
@@ -142,24 +138,11 @@ def _cursor_state(tmp_path):
     return state
 
 
-# LLM: 两入口都使用原WAL/spool/audit/state；请求车道只省去Gateway权限夹具，不替代真实prepare/commit计算。
-# 函数用途: 在隔离fixture上执行一拍真实采集提交并重载检查结果。
-def _run_cycle(state, fetch, lane):
-    if lane == "local":
-        return hv._harvest_once(state, fetch)
-    transaction = hv._begin_harvest_transaction(state)
-    plan = SimpleNamespace(working=state, transaction=transaction, finalize_window=True)
-    drain, chunks = request_plan.prepare_harvest_plan(plan, fetch)
-    healthy = request_plan.commit_harvest_plan(plan, drain, chunks)
-    return "error" if not healthy else "stop" if state.window_finalized_at else "ok"
-
-
 # LLM: canonical与旧ordinal均配显式上界；测试单拍末页不足页长及跨拍重载，不混同本地/外部游标。
-# 函数用途: 验证显式边界两入口不越界，末页预算精确且重载后固定目标。
-@pytest.mark.parametrize("lane", ["local", "request"])
+# 函数用途: 验证显式边界采集器不越界，末页预算精确且重载后固定目标。
 @pytest.mark.parametrize("semantics", ["record_ordinal", "contiguous_record_ordinal"])
 @pytest.mark.parametrize("cycle_budget", [2, 5])
-def test_harvest_explicit_cursor_boundary(tmp_path, monkeypatch, lane, semantics, cycle_budget):
+def test_harvest_explicit_cursor_boundary(tmp_path, monkeypatch, semantics, cycle_budget):
     state = _cursor_state(tmp_path)
     state.source_checkpoint = {"external_cursor": 100}
     declared = {"end_cursor": 105}
@@ -182,11 +165,11 @@ def test_harvest_explicit_cursor_boundary(tmp_path, monkeypatch, lane, semantics
                       "next_cursor": start + limit, "has_more": True}, ""
 
     if cycle_budget == 2:
-        assert _run_cycle(state, fetch, lane) == "ok"
+        assert hv._harvest_once(state, fetch) == "ok"
         assert state.window_finalized_at == 0
         state = load_state(state.owner_home, state.watch_id)
-        assert _run_cycle(state, fetch, lane) == "ok"
-    assert _run_cycle(state, fetch, lane) == "stop"
+        assert hv._harvest_once(state, fetch) == "ok"
+    assert hv._harvest_once(state, fetch) == "stop"
     assert calls == [(100, 2), (102, 2), (104, 1)]
     assert state.cursor == 5
     assert state.source_checkpoint["external_cursor"] == 105
@@ -195,8 +178,7 @@ def test_harvest_explicit_cursor_boundary(tmp_path, monkeypatch, lane, semantics
 
 # LLM: 无界末拍发生来源错误时不能finalize或推进游标，重载后成功才收尾；错误不是完成证明。
 # 函数用途: 验证本地与请求入口的失败重试和partial终态一致。
-@pytest.mark.parametrize("lane", ["local", "request"])
-def test_harvest_unbounded_error_retries_before_partial_finalization(tmp_path, lane):
+def test_harvest_unbounded_error_retries_before_partial_finalization(tmp_path):
     state = _cursor_state(tmp_path)
     calls = []
 
@@ -208,23 +190,22 @@ def test_harvest_unbounded_error_retries_before_partial_finalization(tmp_path, l
             return False, "temporary", "NETWORK_REQUEST_FAILED"
         return True, {"items": [], "next_cursor": 0}, ""
 
-    assert _run_cycle(state, fetch, lane) == "error"
+    assert hv._harvest_once(state, fetch) == "error"
     assert state.window_finalized_at == 0
     assert state.cursor == 0
     assert state.last_error_code == "NETWORK_REQUEST_FAILED"
     assert len(calls) == 1
     state = load_state(state.owner_home, state.watch_id)
     assert state.source_checkpoint["_host_harvest"]["next_due_at"] > 0
-    assert _run_cycle(state, fetch, lane) == "stop"
+    assert hv._harvest_once(state, fetch) == "stop"
     assert len(calls) == 2
     assert state.source_checkpoint["_host_harvest"]["partial"] is True
 
 
-# LLM: 真正原子replace产生不同inode；两入口均先读旧文件，再于截止前换成更小/更大新文件。
+# LLM: 真正原子replace产生不同inode；采集器均先读旧文件，再于截止前换成更小/更大新文件。
 # 函数用途: 防止冻结新inode后从旧字节偏移读取，且缺口只能记一次。
-@pytest.mark.parametrize("lane", ["local", "request"])
 @pytest.mark.parametrize("new_count", [2, 40])
-def test_harvest_atomic_file_replacement_before_freeze(tmp_path, monkeypatch, lane, new_count):
+def test_harvest_atomic_file_replacement_before_freeze(tmp_path, monkeypatch, new_count):
     path = tmp_path / "events.ndjson"
     path.write_text(''.join(f'{{"old":{i}}}\n' for i in range(5)))
     state = new_state(tmp_path / "owner", path.as_uri(), {"watch_window_seconds": 10})
@@ -239,7 +220,7 @@ def test_harvest_atomic_file_replacement_before_freeze(tmp_path, monkeypatch, la
     replacement.replace(path)
     assert f"{path.stat().st_dev}:{path.stat().st_ino}" != identity
     monkeypatch.setattr(hv.time, "time", lambda: 110)
-    assert _run_cycle(state, None, lane) == "stop"
+    assert hv._harvest_once(state, None) == "stop"
     restored = load_state(state.owner_home, state.watch_id)
     assert restored.cursor == path.stat().st_size
     assert restored.line_cursor == new_count
@@ -256,46 +237,34 @@ def test_harvest_backoff_clamps_to_deadline_before_first_freeze(tmp_path, monkey
     state.source_checkpoint = {"_host_harvest": {"next_due_at": 120, "error_backoff_seconds": 10}}
     monkeypatch.setattr(hv.time, "time", lambda: 109)
     assert hv._next_harvest_wait(state, 10) == 1
-    payload = {"closed": False, "window_finalized_at": 0, "audit_guarantee": True, "tuning": {},
-               "watch_window_seconds": 10, "opened_at": 100, "saved_at": 109,
-               "source_checkpoint": deepcopy(state.source_checkpoint)}
-    assert not harvester_has_due_work(payload, 109)
-    assert harvester_has_due_work(payload, 110)
     hv._record_harvest_schedule(state, hv.DrainResult(error="temporary"))
     assert state.source_checkpoint["_host_harvest"]["next_due_at"] == 110
 
 
-# LLM: _prepare仅注入Gateway只读准入；实际背压为True时不得调用租约或WAL写入口。
-# 函数用途: 验证非收尾背压无磁盘事务，截止拍仍能冻结边界。
 @pytest.mark.parametrize("expired", [False, True])
-def test_harvest_request_prepare_backpressure_avoids_empty_wal(tmp_path, monkeypatch, expired):
+def test_backpressure_freezes_only_at_deadline_without_consuming_source(tmp_path, monkeypatch, expired):
     state = _cursor_state(tmp_path)
     state.opened_at, state.watch_window_seconds = 100, 10
     persist_state(state)
     monkeypatch.setattr(hv.time, "time", lambda: 110 if expired else 109)
-    monkeypatch.setattr(execution, "_check_request_ref", lambda *_: None)
-    monkeypatch.setattr(execution, "_check_source", lambda *_: None)
-    monkeypatch.setattr(execution, "_parent_active", lambda *_: True)
-    monkeypatch.setattr(hv, "_backpressured", lambda *_: True)
-    calls = []
+    monkeypatch.setattr(hv, "_disk_backpressured", lambda _: True)
+    begun = []
+    begin = hv._begin_harvest_transaction
 
-    # LLM: 只有截止拍允许进入lease/WAL；非截止调用应返回busy而不是靠假事务让测试通过。
-    # 函数用途: 记录租约准入是否被不必要地调用。
-    def claim(*_args):
-        calls.append("lease")
-        return {"lease_id": "fixture"}
+    def observed(working):
+        transaction = begin(working)
+        begun.append(transaction["source_boundary"])
+        return transaction
 
-    monkeypatch.setattr(execution, "_claim_request_lease", claim)
-    observed = SimpleNamespace(parent=None, lease=None)
-    plan = execution._prepare(None, state, {}, None, observed)
+    monkeypatch.setattr(hv, "_begin_harvest_transaction", observed)
+    assert hv._harvest_once(state, lambda _: pytest.fail("backpressure must leave the source untouched")) == "ok"
+    assert state.cursor == 0 and state.window_finalized_at == 0
+    restored = load_state(state.owner_home, state.watch_id)
     if expired:
-        assert isinstance(plan, execution.HarvestRequestPlan)
-        assert plan.transaction["source_boundary"]["deadline"] == 110
-        assert calls == ["lease"]
+        assert [entry["deadline"] for entry in begun] == [110]
+        assert restored.source_checkpoint["_host_harvest"]["boundary"]["deadline"] == 110
     else:
-        assert plan == "busy"
-        assert calls == []
-        assert not hv._harvest_transaction_path(state).exists()
+        assert begun == [] and not hv._harvest_transaction_path(state).exists()
 
 
 # LLM: inline回落的来源checkpoint只替换来源字段，宿主边界/退避必须从原state保留且深拷贝。
@@ -313,9 +282,8 @@ def test_inline_absorb_preserves_host_harvest_checkpoint(tmp_path):
 
 # LLM: 仅替代纯适配器运行器和HTTP，真实plan/accept、drain、source-key去重及WAL提交仍执行。
 # 函数用途: 验证adapter无数字终点的EOF/预算收尾，后页错误则整拍保留待重试。
-@pytest.mark.parametrize("lane", ["local", "request"])
 @pytest.mark.parametrize("ending", ["eof", "budget", "later_error"])
-def test_harvest_adapter_deadline_catchup(tmp_path, monkeypatch, lane, ending):
+def test_harvest_adapter_deadline_catchup(tmp_path, monkeypatch, ending):
     state = _cursor_state(tmp_path)
     state.source_url = "https://example.invalid/adapter"
     state.source_mode = "adapter"
@@ -349,12 +317,12 @@ def test_harvest_adapter_deadline_catchup(tmp_path, monkeypatch, lane, ending):
 
     monkeypatch.setattr(source_adapter, "_invoke", invoke)
     if ending == "later_error":
-        assert _run_cycle(state, fetch, lane) == "error"
+        assert hv._harvest_once(state, fetch) == "error"
         assert state.cursor == 0
         assert state.source_checkpoint["page"] == 1
         assert state.window_finalized_at == 0
         state = load_state(state.owner_home, state.watch_id)
-    assert _run_cycle(state, fetch, lane) == "stop"
+    assert hv._harvest_once(state, fetch) == "stop"
     assert state.cursor == (1 if ending == "eof" else 2)
     assert state.source_checkpoint["page"] == state.cursor + 1
     control = state.source_checkpoint["_host_harvest"]
@@ -363,36 +331,6 @@ def test_harvest_adapter_deadline_catchup(tmp_path, monkeypatch, lane, ending):
     assert control["partial"] is True
     assert phases.count("accept") == (1 if ending == "eof" else 3 if ending == "later_error" else 2)
     assert len(requests) == (1 if ending == "eof" else 4 if ending == "later_error" else 2)
-
-
-# LLM: 准入与发现同用首次deadline闸；已有边界后仍不得绕过next_due_at，避免错误热循环。
-# 函数用途: 验证请求_prepare到点可冻结但后续重试继续等待。
-def test_harvest_request_prepare_freezes_before_old_due(tmp_path, monkeypatch):
-    state = _cursor_state(tmp_path)
-    state.opened_at, state.watch_window_seconds = 100, 10
-    state.source_checkpoint = {"_host_harvest": {"next_due_at": 120}}
-    persist_state(state)
-    monkeypatch.setattr(hv.time, "time", lambda: 110)
-    monkeypatch.setattr(execution, "_check_request_ref", lambda *_: None)
-    monkeypatch.setattr(execution, "_check_source", lambda *_: None)
-    monkeypatch.setattr(execution, "_parent_active", lambda *_: True)
-    claims = []
-
-    # LLM: 只记录lease准入次数；原WAL冻结和状态提交继续使用真实文件。
-    # 函数用途: 验证只有首次冻结拍能越过旧退避。
-    def claim(*_args):
-        claims.append("lease")
-        return {"lease_id": "fixture"}
-
-    monkeypatch.setattr(execution, "_claim_request_lease", claim)
-    observed = SimpleNamespace(parent=None, lease=None)
-    plan = execution._prepare(None, state, {}, None, observed)
-    assert isinstance(plan, execution.HarvestRequestPlan)
-    assert claims == ["lease"]
-    hv._commit_harvest_transaction(plan.working, plan.transaction)
-    plan = execution._prepare(None, state, {}, None, observed)
-    assert plan == "busy"
-    assert claims == ["lease"]
 
 
 # LLM: 冻结后崩溃恢复保留同一目标；文件身份仍为旧代时读取器必须独立核对并归零。
@@ -462,28 +400,21 @@ def test_harvest_error_and_empty_beat_cannot_reuse_catchup_proof(tmp_path):
     assert state.source_checkpoint["_host_harvest"]["partial"] is True
 
 
-# LLM: lease准入可能跨过deadline，真实WAL冻结之后必须重新判定本拍的finalize模式。
-# 函数用途: 防止准备拍首尚未到点而事务中已到点时按普通无界读取。
-def test_harvest_request_rechecks_deadline_after_lease(tmp_path, monkeypatch):
+def test_reloaded_watch_lease_excludes_second_reader_until_release(tmp_path):
     state = _cursor_state(tmp_path)
-    state.opened_at, state.watch_window_seconds = 100, 10
-    persist_state(state)
-    clock = [109]
-    monkeypatch.setattr(hv.time, "time", lambda: clock[0])
-    monkeypatch.setattr(execution, "_check_request_ref", lambda *_: None)
-    monkeypatch.setattr(execution, "_check_source", lambda *_: None)
-    monkeypatch.setattr(execution, "_parent_active", lambda *_: True)
-
-    # LLM: 只在租约准入时推进假时钟，原_begin仍真实冻结边界，不伪造事务结果。
-    # 函数用途: 制造首次短门执行期间刚好到截止时刻的夹具。
-    def claim(*_args):
-        clock[0] = 110
-        return {"lease_id": "fixture"}
-
-    monkeypatch.setattr(execution, "_claim_request_lease", claim)
-    plan = execution._prepare(None, state, {}, None, SimpleNamespace(parent=None, lease=None))
-    assert plan.transaction["source_boundary"]["deadline"] == 110
-    assert plan.finalize_window is True
+    acquired, ticket = hv._claim_harvester_lease(state)
+    assert acquired and ticket["lease_id"]
+    restored = load_state(state.owner_home, state.watch_id)
+    try:
+        held, reused = hv._claim_harvester_lease(restored)
+        assert not held and reused["lease_id"] == ticket["lease_id"]
+    finally:
+        hv._clear_lease(state, ticket["lease_id"])
+    acquired, fresh = hv._claim_harvester_lease(restored)
+    try:
+        assert acquired and fresh["lease_id"] != ticket["lease_id"]
+    finally:
+        hv._clear_lease(restored, fresh["lease_id"])
 
 
 # LLM: 本地入口先看见截止前时间，真实begin才跨点冻结；追加发生于冻结后，不能走普通drain越界。
@@ -525,20 +456,9 @@ def test_harvest_local_begin_crosses_deadline_and_bounds_postfreeze_append(tmp_p
     assert hv._harvest_once(restored, None) == "stop"
 
 
-# LLM: 请求准入仅隔离Gateway权限夹具，真实_prepare仍重载来源、开始WAL并构造plan；不替代冻结结果。
-# 函数用途: 为跨截止回归复用原请求准备入口，不触网或启动服务。
-def _prepare_request_fixture(state, monkeypatch):
-    monkeypatch.setattr(execution, "_check_request_ref", lambda *_: None)
-    monkeypatch.setattr(execution, "_check_source", lambda *_: None)
-    monkeypatch.setattr(execution, "_parent_active", lambda *_: True)
-    monkeypatch.setattr(execution, "_claim_request_lease", lambda *_: {"lease_id": "fixture"})
-    return execution._prepare(None, state, {}, None, SimpleNamespace(parent=None, lease=None))
-
-
 # LLM: 真正冻结发生在截止前，原WAL写入/fsync结束才到点；该事务不能因晚读时钟无边界complete。
-# 函数用途: 验证两入口都把收尾模式绑定冻结事实，下一拍真实补拉成功后仍明确partial。
-@pytest.mark.parametrize("lane", ["local", "request"])
-def test_harvest_fsync_crosses_deadline_without_frozen_boundary(tmp_path, monkeypatch, lane):
+# 函数用途: 验证采集器都把收尾模式绑定冻结事实，下一拍真实补拉成功后仍明确partial。
+def test_harvest_fsync_crosses_deadline_without_frozen_boundary(tmp_path, monkeypatch):
     state = _cursor_state(tmp_path)
     state.opened_at, state.watch_window_seconds = 100, 10
     clock = [109]
@@ -565,31 +485,17 @@ def test_harvest_fsync_crosses_deadline_without_frozen_boundary(tmp_path, monkey
         return True, {"items": [{"seq": 1}, {"seq": 2}], "next_cursor": 2, "has_more": True}, ""
 
     monkeypatch.setattr(hv, "_write_harvest_transaction", write_then_cross)
-    if lane == "local":
-        assert hv._harvest_once(state, fetch) == "ok"
-    else:
-        plan = _prepare_request_fixture(state, monkeypatch)
-        drain, chunks = request_plan.prepare_harvest_plan(plan, fetch)
-        assert request_plan.commit_harvest_plan(plan, drain, chunks)
-        state = plan.working
+    assert hv._harvest_once(state, fetch) == "ok"
     assert boundaries == [None]
     assert len(calls) == 1
     assert state.window_finalized_at == 0
-    if lane == "request":
-        assert plan.finalize_window is False
     restored = load_state(state.owner_home, state.watch_id)
     control = restored.source_checkpoint["_host_harvest"]
     assert "boundary" not in control
     assert "finalization_status" not in control
     monkeypatch.setattr(hv, "_write_harvest_transaction", original_write)
     clock[0] = 111
-    if lane == "local":
-        assert hv._harvest_once(restored, fetch) == "stop"
-    else:
-        plan = _prepare_request_fixture(restored, monkeypatch)
-        assert plan.finalize_window is True
-        drain, chunks = request_plan.prepare_harvest_plan(plan, fetch)
-        assert request_plan.commit_harvest_plan(plan, drain, chunks)
+    assert hv._harvest_once(restored, fetch) == "stop"
     restored = load_state(state.owner_home, state.watch_id)
     assert len(calls) == 2
     assert restored.cursor == 2
@@ -601,9 +507,8 @@ def test_harvest_fsync_crosses_deadline_without_frozen_boundary(tmp_path, monkey
 
 
 # LLM: A边界已有部分提交后临时换B；失败事务必须保留A进度，恢复同一A inode后只能继续未提交部分。
-# 函数用途: 用真实rename和两入口提交验证冻结后换代不污染cursor/identity或重复spool记录。
-@pytest.mark.parametrize("lane", ["local", "request"])
-def test_harvest_frozen_file_rotation_preserves_committed_progress(tmp_path, monkeypatch, lane):
+# 函数用途: 用真实rename和采集器提交验证冻结后换代不污染cursor/identity或重复spool记录。
+def test_harvest_frozen_file_rotation_preserves_committed_progress(tmp_path, monkeypatch):
     path = tmp_path / "events.ndjson"
     path.write_text(''.join(f'{{"seq":{i}}}\n' for i in range(5)))
     upper = path.stat().st_size
@@ -612,7 +517,7 @@ def test_harvest_frozen_file_rotation_preserves_committed_progress(tmp_path, mon
     monkeypatch.setattr(hv.time, "time", lambda: 110)
     monkeypatch.setattr(hv, "_cycle_drain_events", lambda *_: 2)
     persist_state(state)
-    assert _run_cycle(state, None, lane) == "ok"
+    assert hv._harvest_once(state, None) == "ok"
     state = load_state(state.owner_home, state.watch_id)
     cursor, identity, gaps = state.cursor, state.file_identity, state.totals["gap_events"]
     boundary = deepcopy(state.source_checkpoint["_host_harvest"]["boundary"])
@@ -623,7 +528,7 @@ def test_harvest_frozen_file_rotation_preserves_committed_progress(tmp_path, mon
     path.rename(saved_a)
     path.write_text('{"replacement":true}\n')
     assert f"{path.stat().st_dev}:{path.stat().st_ino}" != identity
-    assert _run_cycle(state, None, lane) == "error"
+    assert hv._harvest_once(state, None) == "error"
     state = load_state(state.owner_home, state.watch_id)
     assert state.last_error_code == "SOURCE_FRAGMENT_SOURCE_CHANGED"
     assert state.cursor == cursor
@@ -636,9 +541,9 @@ def test_harvest_frozen_file_rotation_preserves_committed_progress(tmp_path, mon
     assert hv.spool_path(state).read_bytes() == spool_before
     path.rename(saved_b)
     saved_a.rename(path)
-    assert _run_cycle(state, None, lane) == "ok"
+    assert hv._harvest_once(state, None) == "ok"
     state = load_state(state.owner_home, state.watch_id)
-    assert _run_cycle(state, None, lane) == "stop"
+    assert hv._harvest_once(state, None) == "stop"
     state = load_state(state.owner_home, state.watch_id)
     assert state.cursor == upper
     assert state.line_cursor == 5

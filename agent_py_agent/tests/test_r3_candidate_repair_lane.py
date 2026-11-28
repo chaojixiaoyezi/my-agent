@@ -6,12 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation.background_shutdown import BackgroundCommitRefused
 from agent_py_agent.agent.memory_store import candidate_index_repair
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.cli import gateway_loops
-from agent_py_agent.tests.test_coordinator_global_index_compact import actual
 from agent_py_agent.tests.test_v13_w0_harness import v13_native  # noqa: F401
 
 
@@ -97,27 +95,6 @@ def test_stop_between_prepare_and_original_commit_leaves_work_for_successor(tmp_
         worker.join(5)
     assert not worker.is_alive() and written == []
     _dispatcher(home)._history_repair_lane_step()
-    assert written == [home.owner_id]
-
-
-def test_coordinated_repair_rechecks_original_owner_source_at_commit(tmp_path, monkeypatch):
-    home = _source(tmp_path)
-    candidate_index_repair.publish(home)
-    written = []
-    with actual(tmp_path, monkeypatch) as (base, _, source, close):
-        candidate = gateway_loops._CandidateIndexRepairs(base, source.control.config, None, sources=source)
-
-        def advance(scoped, commit, **_options):
-            commit(lambda: written.append(scoped.owner_id))
-            close()
-            try:
-                commit(lambda: written.append('stale'))
-            except (ValueError, BackgroundCommitRefused):
-                pass
-            return {'pending': True}
-
-        monkeypatch.setattr(owner_maintenance, '_advance_candidate_read_index', advance)
-        candidate.step()
     assert written == [home.owner_id]
 
 

@@ -156,5 +156,5 @@ def _pin_same_resident(agent, owner, resident, stack):
         stack.callback(pool._unpin, resident, touch=False)
     finally:
         pool._lock.release()
-    pool._require_worker_owner(owner, resident)
+    pool._require_pool_owner(owner)
     return resident

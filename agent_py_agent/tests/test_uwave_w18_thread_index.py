@@ -113,7 +113,7 @@ def test_lane_zero_budget_has_no_projection_side_effect(tmp_path):
 
     request = StorageLaneRequest(kind='thread_index', home=SimpleNamespace(owner_home_dir=tmp_path),
         now=0, cursor={}, budget=StorageLaneBudget(0, 0, None), legal_hold=False,
-        coordinator=False, pressure=None, commit=None)
+        include_global_indexes=False, pressure=None, commit=None)
     result = maintain_thread_index_lane(request)
     assert result['items'] == result['bytes'] == 0
     assert list(tmp_path.iterdir()) == []

@@ -191,7 +191,7 @@ class GatewayProcess:
         workspace = self.home / "owners" / "local" / "main" / "tasks" / "fixture"
         workspace.mkdir(parents=True, exist_ok=True)
         config = {"my_agent_home": str(self.home), "workspace_root": str(workspace),
-                  "gateway_port": port, "gateway_bind_host": "127.0.0.1", "gateway_worker_process_count": 0,
+                  "gateway_port": port, "gateway_bind_host": "127.0.0.1",
                   "model_backend": "openai_compatible", "api_base": provider.base_url, "model_name": "fixture",
                   "api_key": "", "home_context_enabled": False, "memory_curator_enabled": False,
                   "enable_decision_model": False, "business_spaces_enabled": True, **(overrides or {})}

@@ -1715,7 +1715,7 @@ def test_resident_evicted_between_peek_and_pin_is_not_rebuilt(monkeypatch):
     pool._lock, pool._mcp_lifecycle_lock = threading.Lock(), threading.RLock()
     pool._hard_agents, pool._soft_agents = {key: resident}, {}
     pool._pins, pool._retired_agents, pool._last_used = {}, {}, {key: 1.0}
-    pool._require_worker_owner = Mock()
+    pool._base_config = SimpleNamespace()
     agent = SimpleNamespace(_owner_pool=pool)
     peeked, evicted = threading.Event(), threading.Event()
     original_close = Mock()
@@ -1827,7 +1827,7 @@ def test_closing_pool_lock_contention_does_not_wait_on_peek(tmp_path, monkeypatc
     pool = object.__new__(OwnerScopedAgentPool)
     pool._lock = threading.Lock()
     pool._hard_agents, pool._soft_agents, pool._pins = {}, {}, {}
-    pool._require_worker_owner = Mock()
+    pool._base_config = SimpleNamespace()
     pool.peek = Mock(wraps=pool.peek)
     ctx.agent._owner_pool = pool
     monkeypatch.setattr(request_worker, "_resolve_request_owner_identity", lambda *_: owner)
@@ -2604,23 +2604,6 @@ def test_rework_input_copy_retains_original_and_original_prepare_identity(tmp_pa
         rework_inputs.load_or_prepare_gateway_input_locked(paths, request_id=row.request_id,
             client_input_digest='another input', client_message_id=row.client_message_id,
             guidance_dedupe_key=row.guidance_dedupe_key, prepared_request=row.prepared_request)
-
-
-def test_rework_late_control_still_observes_hot_receipt_without_ordinary_metadata(tmp_path):
-    from agent_py_agent.agent.gateway_parts import control_service as controls
-    from agent_py_agent.agent.gateway_parts.http_handlers import http_input_identity
-
-    paths = rework_paths(tmp_path / 'gateway')
-    scope = controls.GatewayControlScope('user-a', 'chat', 'conversation-a', metadata={'message_id': 'message-a'})
-    key, _ = http_input_identity(user_id=scope.user_id, channel=scope.channel,
-        conversation_id=scope.conversation_id, message_id='message-a')
-    rework_seed(paths, key)
-    store = SimpleNamespace(guidance=SimpleNamespace(append_once=Mock()))
-    before = controls._append_ordinary_input_guidance(store, paths, scope, {'message': 'supplement'}, 'turn-a', None)
-    rework_archive(paths, 'input_receipts')
-    after = controls._append_ordinary_input_guidance(store, paths, scope, {'message': 'supplement'}, 'turn-a', None)
-    store.guidance.append_once.assert_not_called()
-    assert before.error_code == after.error_code == 'INPUT_IDENTITY_CONFLICT'
 
 
 def test_rework_production_maintenance_retains_input_but_archives_empty_outbox(tmp_path):

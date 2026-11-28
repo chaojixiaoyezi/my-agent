@@ -162,6 +162,7 @@ def _queued_prepared_steer(context):
     payload = _request()
     payload["conversation"].update(channel="feishu", channel_conversation_id="fixture-thread", channel_user_id="fixture-alice")
     payload["metadata"]["expected_turn_id"] = "target"
+    payload = context.prepare_input(payload)
     _fingerprint(payload)
     receipt, _ = _prepare(context.paths, payload)
     with delivery.gateway_input_transition(context.paths, receipt.request_id):
@@ -169,53 +170,13 @@ def _queued_prepared_steer(context):
     return receipt
 
 
-@pytest.mark.parametrize("reserved", [False, True])
-def test_multiprocess_expiry_does_not_create_or_leak_reservation(context, monkeypatch, reserved):
-    from agent_py_agent.agent.gateway_parts import request_worker as worker
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-        reservation_file,
-        session_scope_for_request,
-    )
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, _agent = _gate(context, monkeypatch)
-    receipt = _queued_prepared_steer(context)
-    path = context.paths.inbox / (receipt.request_id + ".json")
-    if reserved:
-        current = read_json_file(path)
-        owner = worker._durable_request_owner(gate, current)
-        assert gate.admit(path, (owner, session_scope_for_request(current)), worker.AdmissionLimits(1, 1))["status"] == "admitted"
-    _terminal_target(context.paths, source=receipt.prepared_request)
-    calls = []
-    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: calls.append(True), admission_gate=gate) == 0
-    assert not calls
-    terminal = read_json_file(context.paths.terminal / path.name)
-    assert terminal.get("error_code") == "EXPIRED_TARGET_TURN"
-    assert not path.exists()
-    assert gate.occupied_snapshot()["total"] == 0
-    reservation = reservation_file(context.paths, receipt.request_id)
-    if reserved:
-        assert read_json_file(reservation)["state"] == "released"
-    else:
-        assert not reservation.exists()
-
-
-@pytest.mark.parametrize("reserved", [False, True])
-def test_mp_expiry_projection_crash_retains_inbox_and_retries_canonical(context, monkeypatch, reserved):
+def test_expiry_projection_crash_retains_inbox_and_retries_canonical(context, monkeypatch):
     from agent_py_agent.agent.gateway_parts import recovery
     from agent_py_agent.agent.gateway_parts import request_worker as worker
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import session_scope_for_request
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, _ = _gate(context, monkeypatch)
     receipt = _queued_prepared_steer(context)
     path = context.paths.inbox / (receipt.request_id + ".json")
-    if reserved:
-        current = read_json_file(path)
-        assert gate.admit(path, (worker._durable_request_owner(gate, current), session_scope_for_request(current)), worker.AdmissionLimits(1, 1))["status"] == "admitted"
     _terminal_target(context.paths, source=receipt.prepared_request)
     project = recovery._project_recovered_terminal_response
 
@@ -225,47 +186,20 @@ def test_mp_expiry_projection_crash_retains_inbox_and_retries_canonical(context,
     monkeypatch.setattr(recovery, "_project_recovered_terminal_response", fail)
     calls = []
     try:
-        worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: calls.append(True), admission_gate=gate)
+        worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: calls.append(True))
     except OSError as exc:
         assert str(exc) == "projection crash"
     assert path.exists(), "canonical后不能在投影成功前丢掉重试责任"
     canonical = context.paths.terminal / path.name
     before = canonical.read_bytes()
-    gate.release_settled()
     # 已提交结算补交不能再依赖旧目标仍然可读。
     (context.paths.terminal / "target.json").write_text("{broken", encoding="utf-8")
     monkeypatch.setattr(recovery, "_project_recovered_terminal_response", project)
-    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: calls.append(True), admission_gate=gate) == 0
+    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: calls.append(True)) == 0
     assert not calls and not path.exists()
     assert canonical.read_bytes() == before
     assert read_json_file(context.paths.responses / path.name)["error_code"] == "EXPIRED_TARGET_TURN"
     assert read_gateway_input_receipt(context.paths, receipt.request_id).state == "terminal_unknown"
-    assert gate.occupied_snapshot()["total"] == 0
-
-
-def test_mp_expiry_rechecks_lease_before_projection(context, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import queued_steer_expiry as expiry
-    from agent_py_agent.agent.gateway_parts import request_worker as worker
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, _ = _gate(context, monkeypatch)
-    receipt = _queued_prepared_steer(context)
-    path = context.paths.inbox / (receipt.request_id + ".json")
-    _terminal_target(context.paths, source=receipt.prepared_request)
-    commit = expiry.expire_queued_steer_locked
-
-    def revoked(*args, **kwargs):
-        response = commit(*args, **kwargs)
-        lease = context._coordinator_role_lease
-        with lease._lifecycle_gate:
-            lease._closing = True
-        return response
-
-    monkeypatch.setattr(expiry, "expire_queued_steer_locked", revoked)
-    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: pytest.fail("expired must not execute"), admission_gate=gate) == 0
-    assert (context.paths.terminal / path.name).exists()
-    assert path.exists()
-    assert not (context.paths.responses / path.name).exists(), "失权后不能继续写客户端投影"
 
 
 @pytest.mark.parametrize("field", ["host_request_owner.v1", "owner_id", "route"])
@@ -274,24 +208,22 @@ def test_canonical_resume_rejects_transport_identity_drift(context, monkeypatch,
     from agent_py_agent.agent.gateway_parts import recovery
     from agent_py_agent.agent.gateway_parts import request_worker as worker
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
 
-    gate, _ = _gate(context, monkeypatch)
     receipt = _queued_prepared_steer(context)
     path = context.paths.inbox / (receipt.request_id + ".json")
     _terminal_target(context.paths, source=receipt.prepared_request)
     project = recovery._project_recovered_terminal_response
     monkeypatch.setattr(recovery, "_project_recovered_terminal_response", lambda *_: (_ for _ in ()).throw(OSError("crash")))
-    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: pytest.fail("must not execute"), admission_gate=gate) == 0
+    assert worker.dispatch_pending_requests(context.paths, worker.AdmissionLimits(1, 1), lambda *_: pytest.fail("must not execute")) == 0
     assert path.exists()
     canonical_path = context.paths.terminal / path.name
     canonical = read_json_file(canonical_path)
     canonical[field] = ({"provider": "local", "owner_kind": "main", "owner_id": "main"} if field == "host_request_owner.v1"
-                        else "other-owner" if field == "owner_id" else {"c_run_id": "other-generation"})
+                        else "other-owner" if field == "owner_id" else {"generation": "legacy-source"})
     write_json_file_atomic(canonical_path, canonical)
     before = canonical_path.read_bytes()
     monkeypatch.setattr(recovery, "_project_recovered_terminal_response", project)
-    assert expiry.resume_expired_steer(context.paths, path, admission_gate=gate) == "blocked"
+    assert expiry.resume_expired_steer(context.paths, path) == "blocked"
     assert path.exists() and canonical_path.read_bytes() == before
     assert not (context.paths.responses / path.name).exists()
 
@@ -314,25 +246,6 @@ def test_target_terminal_requires_same_owner_and_session(context, field):
     with pytest.raises(DataCorruptionError, match="scope"):
         queued_steer_expiry_response(context.paths, receipt.prepared_request)
     assert not (context.paths.terminal / (receipt.request_id + ".json")).exists()
-
-
-def test_unsupported_legacy_gate_does_not_commit_expired_canonical(context, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import session_scope_for_request
-    from agent_py_agent.agent.gateway_parts.request_owner_binding import frozen_request_owner
-    from agent_py_agent.agent.gateway_parts.request_worker import AdmissionLimits
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, _ = _gate(context, monkeypatch)
-    receipt = _queued_prepared_steer(context)
-    path = context.paths.inbox / (receipt.request_id + ".json")
-    _terminal_target(context.paths, source=receipt.prepared_request)
-    gate._runtime_takeover = None
-    gate._runtime_takeover_required = False
-    current = read_json_file(path)
-    result = gate.admit(path, (frozen_request_owner(current), session_scope_for_request(current)), AdmissionLimits(1, 1))
-    assert result["status"] == "blocked"
-    assert path.exists() and not (context.paths.terminal / path.name).exists()
 
 
 def test_recovery_requeue_is_not_classified_as_never_started_expiry(tmp_path):
@@ -428,38 +341,3 @@ def test_count0_terminal_projection_conflict_keeps_scanning_and_retries(tmp_path
     assert read_json_file(paths.terminal / path.name)["error_code"] == "EXPIRED_TARGET_TURN"
     assert not (paths.responses / path.name).exists()
     assert worker.admission.snapshot()["total"] == 0
-
-
-def test_mp_terminal_projection_conflict_is_blocked_before_and_after_canonical(context, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import session_scope_for_request
-    from agent_py_agent.agent.gateway_parts.queued_steer_expiry import resume_expired_steer
-    from agent_py_agent.agent.gateway_parts.recovery import _terminal_gateway_request_payload
-    from agent_py_agent.agent.gateway_parts.request_owner_binding import frozen_request_owner
-    from agent_py_agent.agent.gateway_parts.request_worker import AdmissionLimits
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, _ = _gate(context, monkeypatch)
-    receipt = _queued_prepared_steer(context)
-    path = context.paths.inbox / (receipt.request_id + ".json")
-    _terminal_target(context.paths, source=receipt.prepared_request)
-    current = read_json_file(path)
-    conflict = context.paths.failed / path.name
-    write_json_file_atomic(conflict, _terminal_gateway_request_payload(path.stem, current, {
-        "id": path.stem, "ok": False, "status": "failed", "response": "", "error_code": "PREVIOUS_FAILURE",
-    }))
-    before = conflict.read_bytes()
-    results, errors = [], []
-    try:
-        results.append(gate.admit(path, (frozen_request_owner(current), session_scope_for_request(current)), AdmissionLimits(1, 1))["status"])
-    except RuntimeError as exc:
-        errors.append(str(exc))
-    try:
-        results.append(resume_expired_steer(context.paths, path, admission_gate=gate))
-    except RuntimeError as exc:
-        errors.append(str(exc))
-    assert not errors, errors
-    assert results == ["blocked", "blocked"]
-    assert path.exists() and conflict.read_bytes() == before
-    assert gate.occupied_snapshot()["total"] == 0
-    assert not (context.paths.responses / path.name).exists()

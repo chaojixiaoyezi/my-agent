@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.memory_store.candidate_ledger import CandidateRows, read_manifest
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig
 from agent_py_agent.tests.test_memory_candidates import candidate
@@ -107,13 +108,11 @@ def test_public_autonomous_promotion_survives_bad_sibling_with_finite_quota(tmp_
     assert cursor['scan']['wrapped'] and cursor['partial'] and cursor['active']
 
 
-@pytest.mark.parametrize('kind', ['missing', 'transport', 'exit'])
-def test_archive_unknown_remains_original_exception(tmp_path, monkeypatch, kind):
-    from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
+def test_archive_unknown_remains_original_exception(tmp_path, monkeypatch):
 
     store, _, _ = _conversation(tmp_path)
     curator = _service(tmp_path, _StaticStructuredBackend({}), store)
-    error = _unknown(kind)
+    error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
     def fail(**_kwargs):
         raise error
     monkeypatch.setattr(curator.candidate_service, 'compact_terminal_candidates', fail)

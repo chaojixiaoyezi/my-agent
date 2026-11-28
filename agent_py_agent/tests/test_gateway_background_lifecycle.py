@@ -1,106 +1,80 @@
-"""规范后台来源→首次输入→真实C claim→原业务→重排/归档；只用临时home和假模型。"""
-from __future__ import annotations
-
-import json
-import time
-from dataclasses import asdict
+"""后台策展从 owner 原始状态领取。前台占用、来源换代和越权收尾均用真实账本验证。"""
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.backends.request_scope import foreground_model_scope
-from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
-from agent_py_agent.agent.gateway_parts.io import read_json_file
-from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator_execution import (
-    coordinator_execution_scope,
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.memory_store.curator_state import (
+    CuratorLeaseLostError,
+    CuratorSuccessCommit,
 )
-from agent_py_agent.agent.gateway_parts.request_owner_binding import (
-    REQUEST_OWNER_KEY,
-    frozen_request_owner,
-)
-from agent_py_agent.agent.gateway_parts.request_transactions import request_transaction_ports_scope
-from agent_py_agent.agent.gateway_parts.request_worker import (
-    _finish_claimed_gateway_request,
-    _process_claimed_gateway_request_path,
-)
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, _owner_home_dir
+from agent_py_agent.tests.test_curator_dispatch_eligibility import _quiet_case
+from agent_py_agent.tests.test_memory_curator_v2 import _service, _StaticStructuredBackend
 
 
-# LLM: 业务仍走原worker入口和已冻结C来源；前台占用只用原endpoint事实，绝不替换消费者或权限门。
-# 函数用途: 以原后台服务暂忙验证同一请求让槽，保留原来源和P3。
-def test_busy_original_curator_requeues_same_claim_without_terminal_or_source_write(tmp_path, monkeypatch):
-    with curator_case(tmp_path, monkeypatch) as (agent, service, backend, gate, claim, _):
-        backend.api_base = "http://synthetic-model.invalid/v1"
-        source_before = service.state_store.path.read_bytes()
-        p3 = reservation_file(gate.paths, claim.request_id)
-        before_p3 = p3.read_bytes()
-        receipt_before = read_gateway_input_receipt(gate.paths, claim.request_id)
-        original = read_json_file(claim.path)
-        assert frozen_request_owner(original) == OwnerIdentity.local_main()
-        assert original["metadata"][REQUEST_OWNER_KEY] == asdict(OwnerIdentity.local_main())
-        with foreground_model_scope(SimpleNamespace(api_base=backend.api_base)):
-            with coordinator_execution_scope(gate, claim, agent):
-                assert _process_claimed_gateway_request_path(agent, gate.paths, claim.path, "original-C", claim=claim)
-        queued = read_json_file(gate.paths.inbox / claim.path.name)
-        assert not claim.path.exists() and not (gate.paths.terminal / claim.path.name).exists()
-        assert queued["id"] == original["id"] and queued["status"] == "pending"
-        assert queued["request_fingerprint"] == original["request_fingerprint"]
-        assert queued["route"] == original["route"] and queued["metadata"] == original["metadata"]
-        assert queued["not_before_at"] > time.time() and "execution_attempt_id" not in queued
-        assert p3.read_bytes() == before_p3
-        assert service.state_store.path.read_bytes() == source_before and backend.calls == 0
-        assert read_gateway_input_receipt(gate.paths, claim.request_id) == receipt_before
+def _claim(service):
+    service.request("admin")
+    _, lease = service.state_store.acquire(reason="admin", config_revision=service.config.revision(), lease_seconds=60)
+    return lease
+
+
+def _complete(service, lease):
+    return service.state_store.commit_success(CuratorSuccessCommit(
+        lease_id=lease["lease_id"], run_id=lease["run_id"], reason="admin", per_thread_cursors={},
+        last_processed_audit_event_id="", processed_messages=0, processed_audit_events=0,
+        candidate_count=0, daily_event_count=0,
+    ))
+
+
+def test_busy_original_curator_retains_pending_work_without_model_or_state_write(tmp_path):
+    _, _, _, service, backend = _quiet_case(tmp_path)
+    backend.api_base = "http://synthetic-model.invalid/v1"
+    service.request("admin")
+    before = service.state_store.path.read_bytes()
+    with foreground_model_scope(SimpleNamespace(api_base=backend.api_base)):
+        result = service.run_if_due()
+        assert (result.status, result.reason) == ("busy", "admin")
+    assert service.state_store.path.read_bytes() == before
+    assert backend.calls == 0
+    assert service.run_if_due().status == "succeeded"
+    assert service.state_store.load().pending_reasons == []
 
 
 @pytest.mark.parametrize("change", ["changed", "removed"])
-def test_old_source_transport_does_not_consume_new_source_or_call_model(tmp_path, monkeypatch, change):
-    with curator_case(tmp_path, monkeypatch) as (agent, service, backend, gate, claim, _):
-        if change == "changed":
-            # 新trigger也消费原C短写端口，不借本测试绕过正式writer门。
-            with coordinator_execution_scope(gate, claim, agent), request_transaction_ports_scope(agent):
-                service.request("admin")
-            expected = service.state_store.path.read_bytes()
-        else:
-            service.state_store.path.unlink()
-            expected = None
-        with coordinator_execution_scope(gate, claim, agent):
-            assert _process_claimed_gateway_request_path(agent, gate.paths, claim.path, "original-C", claim=claim)
-        terminal = read_json_file(gate.paths.terminal / claim.path.name)
-        assert terminal["terminal_response"]["ok"] is True
-        assert terminal["terminal_response"]["background_result"]["outcome"] == "source_changed"
-        assert not claim.path.exists() and not (gate.paths.inbox / claim.path.name).exists()
-        assert backend.calls == 0 and service.candidate_service.list() == []
-        actual = service.state_store.path.read_bytes() if service.state_store.path.exists() else None
-        assert actual == expected
-        assert read_json_file(reservation_file(gate.paths, claim.request_id))["state"] == "occupied"
-        gate.release_settled()
-        assert read_json_file(reservation_file(gate.paths, claim.request_id))["state"] == "released"
+def test_original_completion_does_not_consume_new_or_removed_source(tmp_path, change):
+    _, _, _, service, backend = _quiet_case(tmp_path)
+    lease = _claim(service)
+    store = service.state_store
+    if change == "changed":
+        service.request("admin")
+        generation = store.load().pending_reason_generations["admin"]
+        _complete(service, lease)
+        after = store.load()
+        assert after.pending_reasons == ["admin"]
+        assert after.pending_reason_generations["admin"] == generation
+    else:
+        store.path.unlink()
+        with pytest.raises(CuratorLeaseLostError):
+            _complete(service, lease)
+        assert not store.path.exists()
+    assert backend.calls == 0 and service.candidate_service.list() == []
 
 
-def test_pending_response_without_original_execution_agent_cannot_archive_or_release(tmp_path, monkeypatch):
-    with curator_case(tmp_path, monkeypatch) as (agent, _, _, gate, claim, _):
-        payload = read_json_file(claim.path)
-        before, p3 = claim.path.read_bytes(), reservation_file(gate.paths, claim.request_id).read_bytes()
-        ref = payload["metadata"]["background_source"]
-        response = {"id": claim.request_id, "kind": "background", "ok": True, "status": "done",
-                    "background_result": {"outcome": "pending", "source_kind": ref["kind"], "source_id": ref["source_id"]}}
-        with coordinator_execution_scope(gate, claim, agent), pytest.raises(ValueError, match="background_original_worker_execution_required"):
-            _finish_claimed_gateway_request(gate.paths, claim.path, claim.request_id, response,
-                expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch)
-        assert claim.path.read_bytes() == before
-        assert reservation_file(gate.paths, claim.request_id).read_bytes() == p3
-        assert not (gate.paths.terminal / claim.path.name).exists()
+def test_another_owner_cannot_complete_or_release_original_work(tmp_path):
+    def owner_service(name):
+        owner = OwnerIdentity.provider_user("local", name)
+        home = _owner_home_dir(tmp_path / "home", owner)
+        service = _service(home, _StaticStructuredBackend({}), ConversationStore(home / "conversations"),
+                           owner_id=owner.owner_id, timezone_name="UTC")
+        assert service.state_store.path.is_relative_to(home)
+        return service
 
-
-def test_original_ref_owner_is_preserved_before_full_prepared_digest(tmp_path, monkeypatch):
-    with curator_case(tmp_path, monkeypatch) as (agent, _, _, gate, claim, _):
-        receipt = read_gateway_input_receipt(gate.paths, claim.request_id)
-        original = receipt.prepared_request
-        ref = original["metadata"]["background_source"]
-        assert ref["owner"] == asdict(OwnerIdentity.local_main())
-        assert frozen_request_owner(original) == OwnerIdentity.local_main()
-        assert original["metadata"][REQUEST_OWNER_KEY] == ref["owner"]
-        assert original["metadata"]["gateway_admin_binding_version"] == "none"
-        assert json.loads(claim.path.read_bytes())["metadata"] == original["metadata"]
+    original, other = owner_service("first"), owner_service("second")
+    original_lease, other_lease = _claim(original), _claim(other)
+    before = [service.state_store.path.read_bytes() for service in (original, other)]
+    with pytest.raises(CuratorLeaseLostError):
+        _complete(original, other_lease)
+    assert before == [service.state_store.path.read_bytes() for service in (original, other)]
+    assert original.state_store.assert_lease(original_lease["lease_id"]).active_lease == original_lease

@@ -125,3 +125,59 @@ def test_missing_heartbeat_with_live_birth_preserves_original_turn(tmp_path):
     assert report.summary["checked"] == 1
     assert report.summary["requeued"] == report.summary["failed"] == 0
     assert claim.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(("lease", "code"), [
+    ({"worker": 1, "generation": "old-generation", "mode": "bridge"}, "GATEWAY_REVERSE_MIGRATION_UNSUPPORTED"),
+    ({"worker": "C", "generation": "old-generation", "mode": "process"}, "GATEWAY_REVERSE_MIGRATION_UNSUPPORTED"),
+    ({"mode": "process"}, "GATEWAY_STANDALONE_SOURCE_UNPROVEN"),
+])
+@pytest.mark.parametrize("stage", ["pending", "processing", "processing_with_terminal"])
+def test_unproven_lease_preserves_original_request(tmp_path, lease, code, stage):
+    from agent_py_agent.agent.gateway_parts.recovery import _terminal_gateway_request_payload
+    from agent_py_agent.agent.gateway_parts.standalone_sources import StandaloneSourceUnproven
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    _, path, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="核验原始租约", save=False))
+    if stage != "pending":
+        path = claim_request(paths, path).path
+    original = read_json_file(path)
+    canonical = paths.terminal / path.name
+    if stage == "processing_with_terminal":
+        # 模拟已写入同请求的原始终态、尚未移走 processing 的崩溃窗口。
+        receipt = _terminal_gateway_request_payload(path.stem, original, {"id": path.stem, "ok": True, "status": "done"})
+        write_json_file_atomic(canonical, receipt)
+        canonical_before = canonical.read_bytes()
+    write_json_file_atomic(path, dict(original, lease_process=lease))
+    before = path.read_bytes()
+    if stage != "pending":
+        report = recover_gateway_processing_requests_report(paths, startup=True)
+        assert report.summary["checked"] == 1
+        assert report.summary["requeued"] == report.summary["failed"] == report.summary["archived"] == 0
+        assert [error["error_code"] for error in report.load_errors] == [code]
+        assert not (paths.inbox / path.name).exists()
+    else:
+        with pytest.raises(StandaloneSourceUnproven) as error:
+            claim_request(paths, path)
+        assert error.value.error_code == code
+        assert not (paths.processing / path.name).exists()
+    assert path.read_bytes() == before
+    assert not (paths.done / path.name).exists()
+    if stage == "processing_with_terminal":
+        assert canonical.read_bytes() == canonical_before
+    else:
+        assert not canonical.exists()
+
+
+def test_new_claim_requires_its_own_heartbeat_to_enable_process_mode(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    _, path, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="新代次领取", save=False))
+    previous = {"worker": "C", "generation": "", "mode": "process"}
+    write_json_file_atomic(path, dict(read_json_file(path), lease_process=previous))
+    claim = claim_request(paths, path)
+    assert claim is not None
+    request = read_json_file(claim.path)
+    assert request["lease_process_identity"] == build_process_identity()
+    assert "lease_process" not in request

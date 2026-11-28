@@ -50,7 +50,7 @@ from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
 from .request_ready_index import move_pending_request
-from .standalone_sources import ReverseMigrationUnsupported, require_standalone_request
+from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
@@ -1420,7 +1420,7 @@ def repair_gateway_terminal_projections(
                     effect_outcome="not_started",
                     next_action="核对原终态文件、同代请求与能力证明。纠正原文件后由维护复查，勿再次执行原请求。",
                 )
-            if isinstance(exc, (_TerminalAuthorityCorruption, ReverseMigrationUnsupported)):
+            if isinstance(exc, (_TerminalAuthorityCorruption, StandaloneSourceUnproven)):
                 try:
                     with locked_json_path(canonical, blocking=False):
                         if projection_file_stamp(canonical) == observed_stamp:
@@ -3357,7 +3357,7 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
 def _recovery_failure_observation(paths, request_path, payload, error):
     report = runtime_error_report(error, context="gateway.recovery.request")
     report["path"] = str(request_path)
-    if isinstance(error, (ReverseMigrationUnsupported, _TerminalAuthorityCorruption)):
+    if isinstance(error, (StandaloneSourceUnproven, _TerminalAuthorityCorruption)):
         return "", report
     try:
         canonical_path = paths.terminal / request_path.name

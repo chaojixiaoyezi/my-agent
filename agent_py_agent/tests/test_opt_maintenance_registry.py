@@ -2,10 +2,24 @@
 # 模块用途: 覆盖生命周期登记的声明完整性与安全续作。
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from agent_py_agent.agent.user_space import home_retention as retention
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
+from agent_py_agent.agent.user_space import (
+    owner_quota,
+    storage_lanes,
+)
+from agent_py_agent.tests.test_issues_w1_lane_framework import (
+    _bind_lane,
+    _policy,
+    _run,
+)
+from agent_py_agent.tests.test_issues_w1_lane_framework import (
+    lane_home as lane_home,
+)
 
 
 # LLM: 登记是结构合同而非删除许可，每类必须有事实来源、策略、引用责任及显式resolver。
@@ -132,25 +146,24 @@ def test_maintenance_result_newer_generation_refuses_before_outcome(tmp_path, mo
     assert not (tmp_path / 'maintenance.json').exists()
 
 
-# LLM: 高代际状态不能只在最终写回拒绝；普通到期与C/W路径必须先于任何业务清理识别。
+# LLM: 高代际状态不能只在最终写回拒绝；到期探测与实际维护必须先于任何业务清理识别。
 # 函数用途: 验证两种维护入口都不会先清理再因版本失败。
-@pytest.mark.parametrize('mode', ['due', 'transition'])
+@pytest.mark.parametrize('mode', ['due', 'execute'])
 def test_maintenance_newer_state_refuses_before_any_domain_work(tmp_path, monkeypatch, mode):
     import json
     from types import SimpleNamespace
 
     from agent_py_agent.agent.contracts.optimization_contracts import StoreSchemaNewerError
-    from agent_py_agent.agent.user_space.owner_maintenance_transition import run_with_transition
 
     (tmp_path / 'data').mkdir()
     (tmp_path / 'data/maintenance.json').write_text(json.dumps({'schema_generation': 2}))
     home = SimpleNamespace(owner_home_dir=tmp_path, owner_retention_json=tmp_path / 'retention.json')
-    monkeypatch.setattr(maintenance, '_cleanup_owner_runtime', lambda *args, **kwargs: pytest.fail('newer state must not clean'))
+    monkeypatch.setattr(maintenance, 'apply_owner_retention', lambda *args, **kwargs: pytest.fail('newer state must not clean'))
     with pytest.raises(StoreSchemaNewerError):
         if mode == 'due':
             maintenance.owner_maintenance_due(tmp_path, now=100)
         else:
-            run_with_transition(home, 100, lambda operation: operation())
+            maintenance.run_owner_retention_if_due(home, now=100)
 
 
 # LLM: 回执丢失后实际工作量未知，同拍不能把未确认额度再次分给别的领域。
@@ -217,7 +230,7 @@ def test_default_adapters_bind_every_kind_with_explicit_preservation(tmp_path):
     assert not ({'thread_index', 'task_call_telemetry'} & set(state.get('lane_fallback_kinds', ())))
     assert state['unbound_kinds'] == []
     assert set(state['cursors']) == {kind.kind for kind in retention.storage_kind_registry()}
-    assert state['coordinator_deferred'] == ['global_indexes']
+    assert state['pending_kinds'] == ['global_indexes']
     assert state['cursors']['long_term']['mode'] == 'preserve_only'
     assert state['cursors']['long_term']['content_verified'] is False
     assert state['cursors']['long_term']['anchor_status'] in {'present', 'missing'}
@@ -317,24 +330,23 @@ def test_default_new_cycle_zero_work_is_pending(tmp_path, monkeypatch):
     assert result['completed'] == []
 
 
-# LLM: 原状态epoch坏类型必须先于保留/清理，普通和transition路径不能等到最终写状态才拒绝。
+# LLM: 原状态epoch坏类型必须先于保留/清理，到期探测和实际维护不能等到最终写状态才拒绝。
 # 函数用途: 验证完整维护头在任何领域副作用之前关闭式校验。
-@pytest.mark.parametrize('mode', ['due', 'transition'])
+@pytest.mark.parametrize('mode', ['due', 'execute'])
 def test_invalid_epoch_refuses_before_any_domain_work(tmp_path, monkeypatch, mode):
     import json
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.user_space.owner_maintenance_transition import run_with_transition
 
     (tmp_path / 'data').mkdir()
     (tmp_path / 'data/maintenance.json').write_text(json.dumps({'schema_generation': 1, 'maintenance_epoch': True}))
     home = SimpleNamespace(owner_home_dir=tmp_path, owner_retention_json=tmp_path / 'retention.json')
-    monkeypatch.setattr(maintenance, '_cleanup_owner_runtime', lambda *a, **kw: pytest.fail('invalid epoch ran cleanup'))
+    monkeypatch.setattr(maintenance, 'apply_owner_retention', lambda *a, **kw: pytest.fail('invalid epoch ran cleanup'))
     with pytest.raises(ValueError, match='MAINTENANCE_EPOCH_INVALID'):
         if mode == 'due':
             maintenance.owner_maintenance_due(tmp_path, now=100)
         else:
-            run_with_transition(home, 100, lambda operation: operation())
+            maintenance.run_owner_retention_if_due(home, now=100)
 
 
 # LLM: 核父目录后换成外部链接，叶stat必须仍相对已绑定FD，不能解析链接读取外部元数据。
@@ -385,3 +397,307 @@ def test_preservation_anchor_uses_bound_parent_fd_during_swap(tmp_path, monkeypa
     assert swapped and result['cursor']['anchor_status'] == 'present'
     assert result['cursor']['anchor_access'] == 'dir_fd_nofollow'
     assert leaf_parents == [expected_parent]
+
+
+# 函数用途: 只增加预算扫描报告字段，原保留报告的动作、统计和序列化保持原样。
+class _ScanReport:
+    # 函数用途: 保存领域服务的真实报告和本拍是否仍有扫描欠账。
+    def __init__(self, report, partial):
+        self.report, self.scan_partial = report, partial
+
+    # 函数用途: 保持原报告的完整读取接口。
+    def __getattr__(self, name):
+        return getattr(self.report, name)
+
+
+# 函数用途: 保留不安全时不进入lane，原配额动作仍按既有合同处理。
+#   S2-2：本库自证通道（runtime_history、local_events）不看全局闸门，策略文件本身可读、无 hold 时照常带删除运行，
+#   所以和投影通道一起出现在 fallback 里；其余通道仍不进入。
+@pytest.mark.parametrize('report', [_policy(applied=False), _policy(load_errors=['unavailable'])])
+def test_unsafe_retention_never_enters_lane(lane_home, monkeypatch, report):
+    _bind_lane(monkeypatch, lambda request: pytest.fail('unsafe retention entered lane'))
+    state = _run(lane_home, retention=report, state_locked=True, include_global_indexes=True)
+    assert state['preservation_lanes']['ran'] == []
+    assert set(state['preservation_lanes']['fallback_kinds']) == (
+        set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
+    assert not state['preservation_lanes']['errors']
+
+
+# 函数用途: 未完成的维护通道也保留pending责任而非等到下个日周期。
+def test_incomplete_lane_retains_continuation(lane_home, monkeypatch):
+    kind = _bind_lane(monkeypatch, lambda request: {
+        'cursor': {'after': 'page-1'}, 'complete': False, 'items': 1, 'bytes': 0})
+    state = _run(lane_home, state_locked=True)
+    assert kind in state['pending_kinds'] and state['continuation_pending']
+
+
+# 函数用途: 两个原入口对旧/新保留签名均可运行，源扫描partial必须真正再次驱动保留服务。
+@pytest.mark.parametrize('supports_budget', [False, True])
+def test_scan_budget_compatibility_and_partial_resumes_real_retention(lane_home, monkeypatch, supports_budget):
+    original = maintenance.apply_owner_retention
+    seen = []
+
+    if supports_budget:
+        # 函数用途: 模拟W2合入后的明确关键字合同，内部仍使用当前真实保留实现。
+        def apply(home, *, now=None, scan_budget=False):
+            seen.append(scan_budget)
+            return _ScanReport(original(home, now=now), len(seen) == 1)
+    else:
+        # 函数用途: 保留W2合入前的精确旧签名，不接受多余参数以验证兼容调用。
+        def apply(home, *, now=None):
+            seen.append(False)
+            return _ScanReport(original(home, now=now), len(seen) == 1)
+
+    monkeypatch.setattr(maintenance, 'apply_owner_retention', apply)
+    options = {'include_global_indexes': False}
+    first = maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options)
+    assert first.ran and seen == [supports_budget]
+    path = lane_home.owner_data_dir / 'maintenance.json'
+    marker = json.loads(path.read_text())
+    assert marker['retention_scan_partial'] is True and marker['maintenance_partial'] is True
+    assert maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_001)
+    second = maintenance.run_owner_retention_if_due(lane_home, now=2_000_001, **options)
+    assert second.ran and seen == [supports_budget, supports_budget]
+    assert json.loads(path.read_text())['retention_scan_partial'] is False
+
+
+# 函数用途: 高水位只改变两入口的调度次序及信息快照，不对策略文件做修改。
+@pytest.mark.parametrize('include_global_indexes', [False, True])
+def test_pressure_prioritizes_display_archives_without_policy_changes(lane_home, monkeypatch, include_global_indexes):
+    calls = []
+    before = lane_home.owner_retention_json.read_bytes()
+    pressure = {'level': 'high', 'used_bytes': 90, 'max_bytes': 100, 'ratio': 0.9, 'authoritative': False, 'reason': 'sample'}
+    monkeypatch.setattr(owner_quota, 'owner_quota_pressure', lambda root: pressure, raising=False)
+
+    # 函数用途: 返回只读回执，观察真实分派顺序与压力信息。
+    def lane(request):
+        calls.append(request.kind)
+        assert request.pressure is pressure
+        return {'cursor': {}, 'complete': True, 'items': 1, 'bytes': 0}
+
+    for kind in tuple(storage_lanes.LANE_BINDINGS):
+        _bind_lane(monkeypatch, lane, kind)
+    options = {'include_global_indexes': include_global_indexes}
+    state = _run(lane_home, **options)
+    assert calls == [kind for kind in storage_lanes.LANE_EVICTION_ORDER
+                     if include_global_indexes or kind != 'global_indexes']
+    assert state['pressure'] is pressure and lane_home.owner_retention_json.read_bytes() == before
+
+
+# 函数用途: 高水位重到期遵守300秒边界，也不越过显式关闭和零间隔。
+@pytest.mark.parametrize('level', ['high', 'critical'])
+def test_pressure_redue_boundary(lane_home, monkeypatch, level):
+    monkeypatch.setattr(owner_quota, 'owner_quota_pressure', lambda root: {'level': level}, raising=False)
+    path = lane_home.owner_data_dir / 'maintenance.json'
+    path.write_text(json.dumps({'last_attempt_at': 2_000_000}))
+    assert not maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_299)
+    assert maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_301)
+    policy = json.loads(lane_home.owner_retention_json.read_text())
+    for changes in ({'maintenance_enabled': False}, {'maintenance_enabled': True, 'maintenance_interval_seconds': 0}):
+        lane_home.owner_retention_json.write_text(json.dumps({**policy, **changes}))
+        assert not maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_301)
+
+
+# 函数用途: 拒绝重复、缺项、未知项及非法类型的调度顺序，领域动作不能先执行。
+@pytest.mark.parametrize('order', [(), ('display_archives',), ('unknown',), ('long_term',) * 36, ([],) * 36])
+def test_dispatcher_rejects_invalid_order(order):
+    with pytest.raises(ValueError, match='^invalid_maintenance_order$'):
+        maintenance.run_storage_maintenance_slice({}, {}, order=order)
+
+
+# 函数用途: 显式压力顺序从首项开始，不受上一片next_kind左右；默认路径仍轮转。
+def test_explicit_order_ignores_previous_rotation():
+    registry = tuple(kind.kind for kind in retention.storage_kind_registry())
+    order = ('display_archives',) + tuple(kind for kind in registry if kind != 'display_archives')
+    seen = []
+
+    # 函数用途: 记录实际获得本片预算的类别。
+    def lane(cursor, budget):
+        seen.append(True)
+        return {'cursor': {}, 'complete': True, 'items': 1, 'bytes': 0}
+
+    state = maintenance.run_storage_maintenance_slice({'next_kind': 'process_sessions'},
+        {'display_archives': lane}, order=order, max_items=1)
+    assert seen == [True] and state['completed'] == ['display_archives']
+
+
+# 函数用途: 经过原维护入口跑两拍，未完或失败的领域不能被仅配额续扫吞掉。
+@pytest.mark.parametrize('first_result', ['pending', 'error'])
+def test_original_entry_retries_lane_on_next_tick(lane_home, monkeypatch, first_result):
+    _bind_lane(monkeypatch, lambda request: {
+        'cursor': {'complete': True}, 'complete': True, 'items': 0, 'bytes': 0}, 'global_indexes')
+    received = []
+
+    # 函数用途: 第一拍留下真实欠账，第二拍必须看到原游标并完成同一领域。
+    def lane(request):
+        received.append(dict(request.cursor))
+        if len(received) == 1 and first_result == 'error':
+            raise ValueError('domain_retry_required')
+        return {'cursor': {'after': 'page-1' if len(received) == 1 else 'done'},
+                'complete': len(received) > 1, 'items': 1, 'bytes': 0}
+
+    kind = _bind_lane(monkeypatch, lane)
+    from types import SimpleNamespace
+    options = {'include_global_indexes': False, 'config': SimpleNamespace(
+        retention_scan_slice_entries=4096, retention_scan_slice_ms=5000)}
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options).ran
+    path = lane_home.owner_data_dir / 'maintenance.json'
+    first = json.loads(path.read_text())
+    assert first['maintenance_partial'] is True
+    assert kind in first['storage_maintenance']['pending_kinds']
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_001, **options).ran
+    assert received == [{}, {} if first_result == 'error' else {'after': 'page-1'}]
+    second = json.loads(path.read_text())
+    assert second['storage_maintenance']['cursors'][kind] == {'after': 'done'}
+    assert kind not in second['storage_maintenance']['pending_kinds']
+    assert not second['storage_maintenance']['errors']
+    # 两拍绑定车道已完成，不等于其它真实保留/配额分片同时完成；保留原预算继续履行欠账。
+    for tick in range(2, 130):
+        if second['maintenance_partial'] is False:
+            break
+        assert maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_000 + tick)
+        assert maintenance.run_owner_retention_if_due(
+            lane_home, now=2_000_000 + tick, **options).ran
+        second = json.loads(path.read_text())
+    assert received[:2] == [{}, {} if first_result == 'error' else {'after': 'page-1'}]
+    assert all(cursor == {'after': 'done'} for cursor in received[2:])
+    assert second['storage_maintenance']['cursors'][kind] == {'after': 'done'}
+    assert not second['storage_maintenance']['errors']
+    assert not second['storage_maintenance']['continuation_pending']
+    assert second['maintenance_partial'] is False
+
+
+# 函数用途: 高水位提前到期须在原入口真正重新分派领域，并更新节拍而非只核配额。
+@pytest.mark.parametrize('level', ['high', 'critical'])
+def test_original_entry_pressure_redue_runs_lanes_again(lane_home, monkeypatch, level):
+    _bind_lane(monkeypatch, lambda request: {
+        'cursor': {'complete': True}, 'complete': True, 'items': 0, 'bytes': 0}, 'global_indexes')
+    # 固定单调时钟（与 test_issues_w1_lane_framework 一致），避免 CI 调度抖动超过 350ms 切片阈值引发偶发 partial。
+    monkeypatch.setattr(maintenance.time, 'monotonic', lambda: 100.0)
+    received = []
+
+    # 函数用途: 观察每次真正进入领域的时刻，不产生领域写入。
+    def lane(request):
+        received.append(request.now)
+        return {'cursor': {}, 'complete': True, 'items': 1, 'bytes': 0}
+
+    _bind_lane(monkeypatch, lane, 'display_archives')
+    options = {'include_global_indexes': False}
+    policy = lane_home.owner_retention_json.read_bytes()
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options).ran
+    monkeypatch.setattr(owner_quota, 'owner_quota_pressure', lambda root: {'level': level}, raising=False)
+    assert not maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_299)
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_301, **options).ran
+    assert received == [2_000_000.0, 2_000_301.0]
+    marker = json.loads((lane_home.owner_data_dir / 'maintenance.json').read_text())
+    assert marker['last_attempt_at'] == 2_000_301
+    assert not maintenance.owner_maintenance_due(lane_home.owner_home_dir, now=2_000_302)
+    assert lane_home.owner_retention_json.read_bytes() == policy
+
+
+# 函数用途: 配额续作不能重开已完成通道，续作结束后的新周期才重开。
+@pytest.mark.parametrize('pressure', [False, True])
+@pytest.mark.parametrize('include_global_indexes', [False, True])
+def test_lane_continuation_keeps_only_pending_then_restarts_new_cycle(lane_home, monkeypatch, pressure, include_global_indexes):
+    _bind_lane(monkeypatch, lambda request: {
+        'cursor': {'complete': True}, 'complete': True, 'items': 0, 'bytes': 0}, 'global_indexes')
+    seen = []
+    pending = 'compact_checkpoints'
+    kinds = ('display_archives', pending, 'process_sessions')
+    if pressure:
+        monkeypatch.setattr(owner_quota, 'owner_quota_pressure', lambda root: {'level': 'high'}, raising=False)
+
+    # 函数用途: 三个真实接线中仅一个跨片，记录完成通道是否被错误重开。
+    def lane(request):
+        seen.append(request.kind)
+        return {'cursor': {'after': 'page-1'}, 'complete': request.kind != pending or bool(request.cursor),
+                'items': 1, 'bytes': 0}
+
+    for kind in kinds:
+        _bind_lane(monkeypatch, lane, kind)
+    options = {'include_global_indexes': include_global_indexes}
+    first = _run(lane_home, **options)
+    assert set(seen) == set(kinds)
+    assert first['pending_kinds'] == ([pending] if include_global_indexes else [pending, 'global_indexes'])
+    seen.clear()
+    second = _run(lane_home, {'storage_maintenance': first}, **options)
+    assert seen == [pending]
+    assert not second['continuation_pending']
+    assert second['pending_kinds'] == ([] if include_global_indexes else ['global_indexes'])
+    seen.clear()
+    _run(lane_home, {'storage_maintenance': second}, **options)
+    assert set(seen) == set(kinds) and len(seen) == len(kinds)
+
+
+# 函数用途: 跨拍变更保留策略后重新取得安全结论，不能沿前拍许可继续领域写入。
+@pytest.mark.parametrize('change', ['hold', 'invalid'])
+def test_lane_continuation_rechecks_changed_retention_policy(lane_home, monkeypatch, change):
+    holds = []
+
+    # 函数用途: 用真实入口观察安全结论，不替代策略加载或保留执行。
+    def lane(request):
+        holds.append(request.legal_hold)
+        return {'cursor': {'after': 'pending'}, 'complete': len(holds) > 1, 'items': 1, 'bytes': 0}
+
+    _bind_lane(monkeypatch, lane)
+    from types import SimpleNamespace
+    options = {'include_global_indexes': False, 'config': SimpleNamespace(
+        retention_scan_slice_entries=4096, retention_scan_slice_ms=5000)}
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options).ran
+    assert holds == [False]
+    policy = json.loads(lane_home.owner_retention_json.read_text())
+    policy.update({'legal_hold': True} if change == 'hold' else {'rejected_candidate_days': 'invalid'})
+    lane_home.owner_retention_json.write_text(json.dumps(policy))
+    assert maintenance.run_owner_retention_if_due(lane_home, now=2_000_001, **options).ran
+    marker = json.loads((lane_home.owner_data_dir / 'maintenance.json').read_text())
+    if change == 'hold':
+        assert holds == [False] and marker['legal_hold'] is True
+        assert 'compact_checkpoints' not in marker['storage_maintenance'].get('preservation_lanes', {}).get('ran', [])
+    else:
+        assert holds == [False] and marker['load_errors']
+
+
+@pytest.mark.parametrize('style', ['keyword', 'positional', 'varargs', 'kwargs'])
+def test_retention_callback_receives_config_and_supported_budget(lane_home, monkeypatch, style):
+    """验证实际维护回调收到原配置和预算。"""
+    original = maintenance.apply_owner_retention
+    config, seen = object(), []
+
+    def invoke(home, received, options):
+        seen.append((received, options.pop('scan_budget', None)))
+        return original(home, config=received, **options)
+
+    if style == 'keyword':
+        def callback(home, *, config, scan_budget, **options):
+            return invoke(home, config, {**options, 'scan_budget': scan_budget})
+    elif style == 'positional':
+        def callback(home, settings, /, *, scan_budget, **options):
+            return invoke(home, settings, {**options, 'scan_budget': scan_budget})
+    elif style == 'varargs':
+        def callback(home, *settings, now, scan_budget):
+            return invoke(home, settings[0], dict(now=now, scan_budget=scan_budget))
+    else:
+        def callback(home, **options):
+            return invoke(home, options.pop('config'), options)
+
+    monkeypatch.setattr(maintenance, 'apply_owner_retention', callback)
+    options = {'include_global_indexes': False, 'config': config}
+    result = maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options)
+    assert result.ran and len(seen) == 1
+    assert seen == [(config, True)]
+    assert (lane_home.owner_data_dir / 'maintenance.json').is_file()
+
+
+def test_retention_callback_internal_typeerror_is_not_retried(lane_home, monkeypatch):
+    error, calls = TypeError('callback body failed after entry'), []
+
+    def broken(home, *, now, config=None, **options):
+        calls.append(home)
+        raise error
+
+    monkeypatch.setattr(maintenance, 'apply_owner_retention', broken)
+    options = {'include_global_indexes': False}
+    with pytest.raises(TypeError) as raised:
+        maintenance.run_owner_retention_if_due(lane_home, now=2_000_000, **options)
+    assert raised.value is error and calls == [lane_home]
+    assert not (lane_home.owner_data_dir / 'maintenance.json').exists()

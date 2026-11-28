@@ -14,7 +14,6 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.authorization_gate import AuthorizationError
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
-from agent_py_agent.agent.subagents.models import SubAgentRunnerResult
 from agent_py_agent.agent.subagents.runner_start import reserve_runner_start
 
 
@@ -239,24 +238,6 @@ def test_single_and_parallel_entries_share_the_injected_worker_seam(host, monkey
     assert len(host.created) == 1 and host.closed == host.created
 
 
-# LLM: A native subclass must retain real bootstrap validation before constructor side effects.
-# 函数用途: 验证原生子类不能跳过启动身份核对。
-def test_native_subclass_still_checks_bootstrap_before_construction(host, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import multiprocess_worker_agent
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import WorkerBootstrapError
-
-    class NativeWorker(host.worker_type, SimpleAgent):
-        pass
-
-    monkeypatch.setattr(multiprocess_worker_agent, "current_worker_partition", lambda: object())
-    params = replace(_reserved_params(host), worker_agent_type=NativeWorker)
-    with pytest.raises(WorkerBootstrapError) as error:
-        runner._run_subagent_worker(params)
-    assert error.value.error_code == "WORKER_BOOTSTRAP_INVALID"
-    assert error.value.reason == "worker_bootstrap_required" and error.value.field == "mode"
-    assert host.created == host.calls == host.closed == []
-
-
 # LLM: Constructor failures must propagate once, not be mistaken for a legacy signature.
 # 函数用途: 验证构造器内部异常不会触发重复构造。
 def test_constructor_internal_typeerror_is_not_retried(host):
@@ -274,41 +255,6 @@ def test_constructor_internal_typeerror_is_not_retried(host):
         runner._run_subagent_worker(params)
     assert attempts == [(params.config, params.root, True)]
     assert host.calls == []
-
-
-# LLM: Only transport admission and orphan selection are stubbed; the worker host remains real.
-# 函数用途: 核对已经过运输准入的孤儿续跑也消费同一个类型接缝。
-def test_orphan_resume_uses_common_injected_type_after_transport_admission(host, monkeypatch):
-    from agent_py_agent.agent.agent_core.orchestration.dispatch import (
-        capability_auto_sweep as sweep,
-    )
-    from agent_py_agent.agent.agent_core.orchestration.dispatch import (
-        conversation_lifecycle_gate as lifecycle,
-    )
-    from agent_py_agent.agent.agent_core.orchestration.dispatch import (
-        orphan_request,
-    )
-
-    task = host.subagents.create_run(goal="orphan worker type seam")
-    dto_type = runner.RunSubagentWorkerParams
-    admitted = []
-    host.runtime_guard_policy = None
-    monkeypatch.setattr(runner, "RunSubagentWorkerParams",
-                        lambda *args, **kwargs: dto_type(*args, **kwargs, worker_agent_type=host.worker_type))
-    monkeypatch.setattr(orphan_request, "_require_original_child_ref",
-                        lambda transport, agent: admitted.append((transport, agent)))
-    monkeypatch.setattr(orphan_request, "background_short_operation", lambda _name, operation: operation())
-    monkeypatch.setattr(sweep, "supervise_stalled_orphans", lambda _agent: {})
-    monkeypatch.setattr(sweep, "_is_stalled_dispatchable_orphan", lambda *_args: True)
-    monkeypatch.setattr(lifecycle, "conversation_lifecycle_decisions", lambda *_args: {})
-    result = orphan_request.execute_orphan_source(host, {"source_id": task.id})
-    assert admitted == [(None, host)]
-    assert result["ok"] and result["status"] == "DONE" and result["run_id"] == task.id
-    # 孤儿入口不传排队预留ID；仍由宿主原子创建新执行轮，而非复用先前失效的启动记录。
-    session = host.subagents.load(task.id).attributes["runner_session"]
-    assert host.calls[0].attempt_id and session["attempt_id"] == host.calls[0].attempt_id
-    assert session["status"] == "completed" and session["ended_at"] > 0
-    assert len(host.created) == 1 and host.closed == host.created
 
 
 # LLM: Simulate an authority revocation at the real pre-construction generation hook.

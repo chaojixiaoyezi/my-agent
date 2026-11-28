@@ -380,10 +380,10 @@ def test_pending_approval_failure_preserves_concurrent_terminal(tmp_path, monkey
 # LLM: 未确认执行异常必须原对象抛出，不能被IO恢复路径变成可自动重放的义务。
 # 函数用途: 验证批准准备遇到未知执行结果时不登记退避或触碰正式库。
 def test_pending_approval_uncertain_outcome_is_not_deferred(tmp_path, monkeypatch):
-    from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
+    from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 
     service, row = _pending_automatic_candidate(tmp_path)
-    failure = GlobalWriteCommitUnavailable("unknown outcome")
+    failure = BoundedCallExitUnconfirmedError("bounded-call:test", "worker_exit_unconfirmed")
 
     # LLM: 只注入原类型异常，不伪造成功或把执行未知改成普通超时。
     # 函数用途: 暴露未知结果到晋升入口。
@@ -392,7 +392,7 @@ def test_pending_approval_uncertain_outcome_is_not_deferred(tmp_path, monkeypatc
 
     monkeypatch.setattr(service.candidates, "transition", uncertain)
     with patch.object(service.candidates, "defer_commit", wraps=service.candidates.defer_commit) as deferred:
-        with pytest.raises(GlobalWriteCommitUnavailable) as raised:
+        with pytest.raises(BoundedCallExitUnconfirmedError) as raised:
             service.promote(row.candidate_id, automatic=True)
     assert raised.value is failure and not deferred.called
     assert service.candidates.get(row.candidate_id) == row
@@ -448,10 +448,10 @@ def test_pending_approval_atomic_io_failure_is_deferred(tmp_path, monkeypatch):
 # LLM: 已批准后的正式写入口同样保留执行未知原对象，不让异常分类或治理收尾伪造可重放结果。
 # 函数用途: 验证正式提交未知时不会登记普通IO退避。
 def test_formal_commit_uncertain_outcome_is_not_deferred(tmp_path, monkeypatch):
-    from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
+    from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 
     service, row = _pending_automatic_candidate(tmp_path)
-    failure = GlobalWriteCommitUnavailable("unknown formal commit")
+    failure = BoundedCallExitUnconfirmedError("bounded-call:test", "worker_exit_unconfirmed")
 
     # LLM: 未知失败不构造目标提交回执，也不声称已有正式副作用。
     # 函数用途: 在正式提交入口暴露未知状态。
@@ -460,7 +460,7 @@ def test_formal_commit_uncertain_outcome_is_not_deferred(tmp_path, monkeypatch):
 
     monkeypatch.setattr(service, "_commit_target", uncertain)
     with patch.object(service.candidates, "defer_commit", wraps=service.candidates.defer_commit) as deferred:
-        with pytest.raises(GlobalWriteCommitUnavailable) as raised:
+        with pytest.raises(BoundedCallExitUnconfirmedError) as raised:
             service.promote(row.candidate_id, automatic=True)
     saved = service.candidates.get(row.candidate_id)
     assert raised.value is failure and not deferred.called

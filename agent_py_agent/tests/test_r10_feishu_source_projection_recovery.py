@@ -1,4 +1,4 @@
-"""索引丢失保未知；复用真实owner分页发现、原C门和同一规范解析器恢复。"""
+"""索引丢失保未知；复用真实 owner 分页发现和规范解析器恢复。"""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -74,35 +74,6 @@ def test_discovery_error_on_earlier_page_is_not_forgotten_at_full_round_end(case
         assert failed and cursor is None and not index.source_discovery_ready()
     finally:
         hints.close()
-
-
-def test_count_positive_uses_original_root_commit_and_same_paged_source_repair(case, tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import multiprocess_background_discovery as discovery
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-        CoordinatorBackgroundRequests,
-    )
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-    from agent_py_agent.tests.test_gateway_coordinator_loops import cold_context
-
-    lose_projection(case)
-    with curator_case(tmp_path, monkeypatch) as (agent, _service, _backend, gate, _claim, _close):
-        context = cold_context(agent, gate)
-        producer = CoordinatorBackgroundRequests(context.control_plane, drain_runtime=context.drain_runtime)
-        monkeypatch.setattr(producer, '_owner_sources', lambda _target: ())
-        original = discovery.discover_owner_home_page
-        monkeypatch.setattr(discovery, 'discover_owner_home_page', lambda root, **kwargs:
-            original(root, limit=1, after_cursor=kwargs['after_cursor']))
-        clock = [100.0]
-        monkeypatch.setattr(discovery, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-        index = agent.scheduler_repository.due_index
-        for _ in range(16):
-            clock[0] += 2
-            producer.poll()
-            if index.source_discovery_ready():
-                break
-        assert index.source_discovery_ready()
-        assert index.source_owner_page(case.event) == ('feishu', 'user', 'ou_a')
-        assert index.source_owner_page(case.event, after=('feishu', 'user', 'ou_a')) == ('feishu', 'user', 'ou_b')
 
 
 def test_pending_receipt_and_unrelated_run_never_call_full_source_rows(case, monkeypatch):

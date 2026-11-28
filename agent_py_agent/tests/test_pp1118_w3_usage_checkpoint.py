@@ -14,9 +14,6 @@ from agent_py_agent.agent.agent_core.tool_model_generation import (
     generate_model_response,
 )
 from agent_py_agent.agent.backends import ModelResponse
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
 from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallLedger,
     ModelCallLedgerContext,
@@ -300,7 +297,7 @@ def test_checkpoint_cas_avoids_events_reread_until_foreign_append(tmp_path, monk
     assert metrics_final["input_tokens"] == 400
 
 
-def test_checkpoint_failure_does_not_break_model_call_and_reraises_transport_uncertain(
+def test_checkpoint_failure_does_not_break_model_call(
     tmp_path, monkeypatch, caplog
 ) -> None:
     store = ConversationStore(tmp_path / "home" / "conversations")
@@ -320,21 +317,3 @@ def test_checkpoint_failure_does_not_break_model_call_and_reraises_transport_unc
         )
     assert response.text == "reply-1"
     assert any("MODEL_USAGE_CHECKPOINT_FAILED error_type=OSError" in rec.getMessage() for rec in caplog.records)
-
-    uncertain = RequestExecutionOutcomeUncertainError(
-        {
-            "id": "req-u",
-            "execution_attempt_id": "att-u",
-            "lease_epoch": 1,
-            "lease_owner": "owner-u",
-        },
-        "usage_checkpoint",
-    )
-
-    def uncertain_append(*_args, **_kwargs):
-        raise uncertain
-
-    monkeypatch.setattr(store.model_usage, "append_snapshot_once", uncertain_append)
-    with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
-        FinalizationService(agent).checkpoint_model_usage(params)
-    assert caught.value is uncertain

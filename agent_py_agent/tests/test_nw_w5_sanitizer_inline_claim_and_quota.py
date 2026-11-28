@@ -17,9 +17,7 @@ from agent_py_agent.agent.conversation.learning_source import (
     dispatch_projection,
     user_dialogue_projection,
 )
-from agent_py_agent.agent.gateway_parts import multiprocess_mode as mp_mode
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
-from agent_py_agent.agent.gateway_parts.multiprocess_dispatch import WorkerDispatchError
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import (
     claim_request,
@@ -39,7 +37,6 @@ from agent_py_agent.agent.user_space.owner_quota import (
     owner_quota_enforcer_from_policy,
     reconcile_owner_quota_slice,
 )
-from agent_py_agent.tests.test_rework_plugin_host_source_scope import _call
 from agent_py_agent.tests.test_rework_plugin_host_source_scope import asset_case as asset_case
 from agent_py_agent.tests.test_rework_plugin_host_source_scope import asset_root as asset_root
 
@@ -150,7 +147,7 @@ def test_delivery_sanitizer_extracts_numeric_vault_secrets_without_corrupting_nu
     assert yaml_exc.value.error_code == "ASSET_DELIVERY_SECRET_DETECTED"
 
 
-def test_claim_request_validates_claim_mode_and_conflict(tmp_path: Path) -> None:
+def test_claim_request_validates_claim_mode(tmp_path: Path) -> None:
     paths = gateway_paths_from_root(tmp_path / "gw-15a")
     ensure_gateway_folders(paths)
     req_path = paths.inbox / "req-mode.json"
@@ -163,50 +160,6 @@ def test_claim_request_validates_claim_mode_and_conflict(tmp_path: Path) -> None
     assert "next_action=" in str(bad_mode.value)
     assert req_path.exists()
 
-    with pytest.raises(ValueError) as conflict_mode:
-        claim_request(
-            paths,
-            req_path,
-            worker_snapshot=object(),
-            claim_mode="inline_direct",
-        )
-    assert "CONFLICTING_CLAIM_MODE" in str(conflict_mode.value)
-    assert "effect_outcome=not_started" in str(conflict_mode.value)
-    assert "next_action=" in str(conflict_mode.value)
-    assert req_path.exists()
-
-
-def test_claim_request_inline_direct_vs_queue_worker_under_worker_partition(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths = gateway_paths_from_root(tmp_path / "gw-15b")
-    ensure_gateway_folders(paths)
-    monkeypatch.setattr(mp_mode, "_WORKER_PARTITION", "worker-0")
-
-    queued_req = paths.inbox / "req-queued.json"
-    write_json_file_atomic(queued_req, {"id": "req-queued", "text": "hello", "status": "pending"})
-    with pytest.raises(WorkerDispatchError):
-        claim_request(paths, queued_req)
-    assert queued_req.exists()
-
-    inline_req = paths.inbox / "req-inline.json"
-    write_json_file_atomic(
-        inline_req,
-        {
-            "id": "req-inline",
-            "text": "run",
-            "source": "plugin",
-            "kind": "ask",
-            "status": "pending",
-            "metadata": {"plugin_provenance": {"kind": "script"}},
-        },
-    )
-    claim = claim_request(paths, inline_req, claim_mode="inline_direct")
-    assert claim is not None
-    assert claim.request_id == "req-inline"
-    assert not inline_req.exists()
-    assert (paths.processing / "req-inline.json").exists()
 
 
 def test_claim_request_queue_worker_skips_inline_plugin_kinds_but_claims_chat(
@@ -215,7 +168,6 @@ def test_claim_request_queue_worker_skips_inline_plugin_kinds_but_claims_chat(
 ) -> None:
     paths = gateway_paths_from_root(tmp_path / "gw-15c")
     ensure_gateway_folders(paths)
-    monkeypatch.setattr(mp_mode, "_WORKER_PARTITION", None)
 
     for exec_kind in ("tool", "script", "workflow", "workflow_resume"):
         req_path = paths.inbox / f"req-{exec_kind}.json"
@@ -262,31 +214,6 @@ def test_claim_request_queue_worker_skips_inline_plugin_kinds_but_claims_chat(
     )
     non_plugin_claim = claim_request(paths, non_plugin_req)
     assert non_plugin_claim is not None and non_plugin_claim.request_id == "req-non-plugin"
-
-
-def test_plugin_host_inline_enqueue_succeeds_under_worker_partition(
-    asset_case,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(mp_mode, "_WORKER_PARTITION", "worker-0")
-    accepted = _call(
-        asset_case,
-        "execute.script",
-        {
-            "thread_id": asset_case.thread,
-            "expected_revision": 1,
-            "script_id": "source-probe",
-            "inputs": asset_case.inputs,
-        },
-        status=202,
-    )
-    assert accepted["accepted"] is True
-    polled = _call(
-        asset_case,
-        "conversations.requests.poll",
-        {"request_id": accepted["request_id"]},
-    )
-    assert polled["request"]["state"] == "succeeded"
 
 
 def test_memory_context_admissible_allows_learnable_working_agreement_only(tmp_path: Path) -> None:

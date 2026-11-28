@@ -366,10 +366,9 @@ def test_legacy_warning_same_inode_skips_reads(tmp_path, monkeypatch):
 
 # LLM: GIL开启时在业务前调优；无GIL时不调用调度API。所有入口仍在首个业务动作停止。
 # 函数用途: 两种GIL状态都核验standalone、普通线程及协调线程的真实入口顺序。
-@pytest.mark.parametrize('entry', ['standalone', 'threads', 'coordinated'])
+@pytest.mark.parametrize('entry', ['standalone', 'threads'])
 @pytest.mark.parametrize('gil_enabled', [False, True])
 def test_gateway_entry_tunes_gil_before_work(monkeypatch, entry, gil_enabled):
-    from agent_py_agent.cli import gateway_coordinated_run
     from agent_py_agent.cli import gateway_process as module
     events = []
     monkeypatch.setattr(module.sys, '_is_gil_enabled', lambda: gil_enabled, raising=False)
@@ -383,9 +382,8 @@ def test_gateway_entry_tunes_gil_before_work(monkeypatch, entry, gil_enabled):
         monkeypatch.setattr(module, 'make_agent', stop)
         invoke = partial(module._run_standalone_gateway, SimpleNamespace(), None)
     else:
-        context = SimpleNamespace(control_plane=object() if entry == 'coordinated' else None, paths=None, agent=None)
-        monkeypatch.setattr(gateway_coordinated_run, 'start_coordinated_loops', stop)
-        monkeypatch.setattr(module.threading, 'Event', stop)
+        context = SimpleNamespace(paths=None, agent=None)
+        monkeypatch.setattr(module, '_configure_owner_capacity_maintenance', stop)
         invoke = partial(module._cmd_gateway_run_threads, SimpleNamespace(context=context))
     with pytest.raises(ValueError, match='stop-before-start'):
         invoke()

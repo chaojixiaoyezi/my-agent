@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-from types import SimpleNamespace
 
 import pytest
 
@@ -50,19 +49,3 @@ def test_gil_observation_works_without_private_api(monkeypatch, caplog):
         observe("after_first_request")
     record = next(record for record in caplog.records if getattr(record, "gil_stage", None) == "after_first_request")
     assert record.gil_enabled is True
-
-
-def test_startup_observation_precedes_coordinated_thread_handoff(monkeypatch):
-    from agent_py_agent.cli import gateway_coordinated_run
-
-    stages = []
-    monkeypatch.setattr(gateway_process, "_record_gil_state", stages.append, raising=False)
-    monkeypatch.setattr(gateway_process, "_tune_gateway_gil_switch_interval", lambda: None)
-
-    def start(request):
-        assert stages == ["startup"]
-        return request
-
-    monkeypatch.setattr(gateway_coordinated_run, "start_coordinated_loops", start)
-    request = SimpleNamespace(context=SimpleNamespace(control_plane=object()))
-    assert gateway_process._cmd_gateway_run_threads(request) is request

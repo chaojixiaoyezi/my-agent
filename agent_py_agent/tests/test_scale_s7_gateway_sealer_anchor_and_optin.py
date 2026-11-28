@@ -26,6 +26,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
+from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery import (
     _terminal_gateway_request_payload,
@@ -35,7 +36,6 @@ from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_envelope_report,
     read_gateway_terminal_response_file,
 )
-from agent_py_agent.agent.gateway_parts.wait_acceptance import confirm_wait_acceptance
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli import gateway_client
 
@@ -88,7 +88,7 @@ def test_envelope_reader_default_keeps_polling_semantics(tmp_path, monkeypatch):
     assert read_gateway_terminal_response_file(terminal) == {}
 
 
-def test_progress_acl_and_wait_confirmation_see_sealed_request(tmp_path):
+def test_progress_acl_and_terminal_lookup_see_sealed_request(tmp_path):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     _settled(paths)
     _seal(paths)
@@ -97,10 +97,9 @@ def test_progress_acl_and_wait_confirmation_see_sealed_request(tmp_path):
     assert _can_read_finished_request(paths, _ResultAccessContext('request-a', 'bob', user)) is _FinishedRequestAccess.DENIED
     assert _can_read_finished_request(paths, _ResultAccessContext('missing', 'alice', user)) is _FinishedRequestAccess.NOT_FOUND
     before = sorted(str(path) for path in paths.root.rglob('*'))
-    confirm_wait_acceptance(paths, 'request-a', {})
+    assert gateway_terminal_exists(paths, 'request-a.json')
     assert sorted(str(path) for path in paths.root.rglob('*')) == before
-    with pytest.raises(FileNotFoundError):
-        confirm_wait_acceptance(paths, 'missing', {})
+    assert not gateway_terminal_exists(paths, 'missing.json')
 
 
 def test_http_result_serves_sealed_request_and_inflight_poll_skips_index(tmp_path, monkeypatch):

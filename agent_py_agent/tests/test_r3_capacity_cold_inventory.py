@@ -1,20 +1,23 @@
-"""协调者从只有旧运行文件的冷盘恢复容量，续点跨实例且每次只发表一页。"""
+"""宿主维护从只有旧运行文件的冷盘恢复容量，续点跨实例且每次只发表一页。"""
 
 import json
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing
 
-from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
 from agent_py_agent.agent.subagents.services.persistence import capacity_inventory_page as pages
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.tests.test_hc65_owner_capacity_migration import _write_flat_legacy_run
+from agent_py_agent.tests.test_hc65_owner_capacity_migration import (
+    _wait_for_maintenance,
+    _write_flat_legacy_run,
+)
 from agent_py_agent.tests.test_r3_owner_capacity_source import _maintenance
 
 
-def test_coordinator_alone_recovers_run_without_an_existing_index(tmp_path, monkeypatch):
+def test_owner_maintenance_recovers_run_without_an_existing_index(tmp_path, monkeypatch):
     home = ensure_my_agent_home(tmp_path / "home")
     project = home.owner_workspace_dir / "runtime" / "workspaces" / "cold-legacy"
     task_path = _write_flat_legacy_run(project, "cold-running", "RUNNING")
@@ -23,22 +26,26 @@ def test_coordinator_alone_recovers_run_without_an_existing_index(tmp_path, monk
     capacity = oc.owner_capacity_dir(home) / "capacity.sqlite3"
     assert not capacity.exists()
 
-    def unexpected(*args, **kwargs):
-        raise AssertionError("冷启动协调者不得借助全库存预热")
+    caller = threading.current_thread()
+    prepare_inventory = oc.SubagentRunIndex.prepare_inventory
 
-    monkeypatch.setattr(oc.SubagentRunIndex, "prepare_inventory", unexpected)
+    def observe_inventory(index):
+        assert threading.current_thread() is not caller, "宿主维护拍不能同步预热项目库存"
+        return prepare_inventory(index)
+
+    monkeypatch.setattr(oc.SubagentRunIndex, "prepare_inventory", observe_inventory)
     try:
         state = {}
-        with BackgroundShutdown().commit_scope():
-            for _ in range(32):
-                state = _maintenance(home, state, coordinator=True)
-                if capacity.is_file():
-                    with closing(sqlite3.connect(capacity.as_uri() + "?mode=ro", uri=True)) as db:
-                        if db.execute("SELECT complete FROM projects WHERE path=?", (str(project_dir),)).fetchone() == (1,):
-                            assert db.execute("SELECT run_id,active FROM occupancy WHERE project=?",
-                                              (str(project_dir),)).fetchall() == [("cold-running", 1)]
-                            return
-        raise AssertionError(f"旧项目没有被协调者自行恢复，最后续点为 {state.get('capacity_source_cursor')}")
+        for _ in range(32):
+            state = _maintenance(home, state)
+            _wait_for_maintenance(home)
+            if capacity.is_file():
+                with closing(sqlite3.connect(capacity.as_uri() + "?mode=ro", uri=True)) as db:
+                    if db.execute("SELECT complete FROM projects WHERE path=?", (str(project_dir),)).fetchone() == (1,):
+                        assert db.execute("SELECT run_id,active FROM occupancy WHERE project=?",
+                                          (str(project_dir),)).fetchall() == [("cold-running", 1)]
+                        return
+        raise AssertionError(f"旧项目没有被宿主维护自行恢复，最后续点为 {state.get('capacity_source_cursor')}")
     finally:
         assert oc.shutdown_owner_capacity_maintenance(home.root)
 

@@ -2171,8 +2171,11 @@ def test_current_message_is_not_a_parent_lookup(tmp_path):
 def test_gateway_params_include_quote_only_in_volatile_injections(tmp_path, monkeypatch):
     from copy import deepcopy
 
-    from agent_py_agent.agent.gateway_parts import multiprocess_active_input, request_execution
-    from agent_py_agent.agent.gateway_parts.request_context import GatewayConversationContext
+    from agent_py_agent.agent.gateway_parts import request_execution
+    from agent_py_agent.agent.gateway_parts.request_context import (
+        GatewayAskRunContext,
+        GatewayConversationContext,
+    )
 
     agent, request, minimal, thread = _case(tmp_path)
     message = _indexed(agent, thread, content='VOLATILE_CANONICAL_ONLY：完整正文')
@@ -2181,8 +2184,7 @@ def test_gateway_params_include_quote_only_in_volatile_injections(tmp_path, monk
     before = deepcopy(request)
     # 本用例检查真实参数组装和正文读取，身份适配器与后台输入源不在此处重建。
     monkeypatch.setattr(request_execution, '_gateway_host_actor', lambda *_args: None)
-    monkeypatch.setattr(multiprocess_active_input, 'pending_turn_input_source', lambda *_args: None)
-    context = SimpleNamespace(agent=agent, request_id='turn-current', request=request,
+    context = GatewayAskRunContext(agent=agent, request_id='turn-current', request=request,
         request_path=tmp_path / 'request.json', response_path=tmp_path / 'response.json', on_chunk=lambda _chunk: None)
     params = request_execution._gateway_run_params(request_execution._GatewayRunParamsRequest(
         request, context, conversation, request['prompt']))

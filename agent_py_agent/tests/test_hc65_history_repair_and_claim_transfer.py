@@ -330,20 +330,26 @@ def test_bad_ledger_exposes_specific_hard_failure(tmp_path):
 def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp_path):
     from dataclasses import asdict
 
-    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
-    from agent_py_agent.agent.gateway_parts.multiprocess_control_target import (
-        authenticated_control_store,
-    )
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.owner_conversation_store import owner_conversation_store
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.settings.config import AgentConfig
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
 
     home = tmp_path / "home"
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    control = GatewayControlPlane(AgentConfig(), home, paths, 1, "cold")
+    def host():
+        return SimpleNamespace(root=tmp_path, home_paths=home_paths(home),
+                               config=AgentConfig(gateway_workspace="gateway", my_agent_home=str(home)))
+    control = host()
+    paths = gateway_paths(control)
     owner = OwnerIdentity.provider_user("feishu", "original")
-    cold = authenticated_control_store(control.config, home, owner)
+    scoped = home_paths_with_owner(control.home_paths, resolve_owner_home(home, owner))
+    cold = owner_conversation_store(control, scoped, initialize=False)
     store = ConversationStore(cold.storage.root)
     thread = store.threads.create().thread_id
     _append(store, thread, "线程原文")
@@ -369,7 +375,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
 
     def bound_probe():
         # 每次都用无业务 Agent 的新控制面读取同一份等待记录。
-        restarted = GatewayControlPlane(control.config, home, paths, 1, "restarted")
+        restarted = host()
         result = request_context.waiting_history_preparation_proof(paths, payload, agent=restarted)
         assert result["thread_id"] == thread and result["wait_generation"] == 2, result
         assert result["owner_id"] == owner_id and result["episode_id"] == "wait-episode", result

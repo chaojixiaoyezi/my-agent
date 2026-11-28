@@ -10,10 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common import executor_registration
 from agent_py_agent.agent.gateway_parts import daemon_control as dc
 from agent_py_agent.agent.gateway_parts import daemon_metadata as metadata
-from agent_py_agent.agent.gateway_parts import multiprocess_executor_identity as native
 
 PID = 43210
 KERNEL_BIRTH = '1792436512:569397'
@@ -25,13 +23,12 @@ HOST = 'synthetic-local-host'
 # 函数用途: 固定本轮kernel/PS/host/liveness输入，不触碰宿主进程或真实home。
 @pytest.fixture
 def pid_case(tmp_path, monkeypatch):
-    state = {'managed': True, 'kernel': KERNEL_BIRTH, 'ps': PS_BIRTH, 'alive': True, 'error': None}
-    monkeypatch.setattr(executor_registration, 'managed_request_execution_required', lambda: state['managed'])
+    state = {'kernel': KERNEL_BIRTH, 'ps': PS_BIRTH, 'alive': True, 'error': None}
     monkeypatch.setattr(metadata, 'sys', SimpleNamespace(platform='darwin', argv=['synthetic-gateway']))
     monkeypatch.setattr(metadata, 'process_host_id', lambda: HOST)
     monkeypatch.setattr(dc, 'process_host_id', lambda: HOST, raising=False)
     monkeypatch.setattr(metadata, 'os', SimpleNamespace(**{**vars(os), 'getpid': lambda: PID}))
-    monkeypatch.setattr(native, 'process_birth', lambda _pid: state['kernel'])
+    monkeypatch.setattr(metadata, '_darwin_proc_birth_token', lambda _pid: state['kernel'])
     monkeypatch.setattr(metadata, '_get_process_start_time', lambda _pid: state['ps'])
     monkeypatch.setattr(dc, '_get_process_start_time', lambda _pid: state['ps'])
     monkeypatch.setattr(dc, '_is_pid_alive', lambda _pid: state['alive'])
@@ -47,13 +44,11 @@ def pid_case(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('cleanup', [False, True])
-@pytest.mark.parametrize('managed_reader', [False, True])
-def test_managed_darwin_writer_record_survives_same_kernel_thin_reader(pid_case, cleanup, managed_reader):
+def test_darwin_kernel_record_survives_same_kernel_reader(pid_case, cleanup):
     path, state = pid_case
-    dc.write_pid_record(path)
+    path.write_text(json.dumps({'pid': PID, 'host_id': HOST, 'start_time': KERNEL_BIRTH}))
     before = path.read_bytes()
     assert json.loads(before)['start_time'] == KERNEL_BIRTH
-    state['managed'] = managed_reader
     report = dc.get_running_pid_report(path, cleanup_stale=cleanup)
     assert report.pid == PID and report.load_error is None
     assert path.read_bytes() == before
@@ -63,9 +58,8 @@ def test_managed_darwin_writer_record_survives_same_kernel_thin_reader(pid_case,
 @pytest.mark.parametrize('birth', ['1792436513:569397', None])
 def test_same_source_reuse_or_unreadable_birth_has_distinct_cleanup(pid_case, cleanup, birth):
     path, state = pid_case
-    dc.write_pid_record(path)
+    path.write_text(json.dumps({'pid': PID, 'host_id': HOST, 'start_time': KERNEL_BIRTH}))
     before = path.read_bytes()
-    state['managed'] = False
     state['kernel'] = birth
     report = dc.get_running_pid_report(path, cleanup_stale=cleanup)
     assert report.load_error is None
@@ -77,12 +71,10 @@ def test_same_source_reuse_or_unreadable_birth_has_distinct_cleanup(pid_case, cl
             assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize('managed', [False, True])
-def test_dot_fingerprint_is_not_normalized_into_managed_colon_identity(pid_case, managed):
+def test_dot_fingerprint_is_not_normalized_into_kernel_colon_identity(pid_case):
     path, state = pid_case
     path.write_text(json.dumps({'pid': PID, 'host_id': HOST, 'start_time': '1792436512.569397'}))
     before = path.read_bytes()
-    state['managed'] = managed
     report = dc.get_running_pid_report(path)
     # 两来源不可比保原活PID发现；这不把dot等同colon，也不授同代stop身份。
     assert report.pid == PID and report.load_error is None
@@ -90,16 +82,16 @@ def test_dot_fingerprint_is_not_normalized_into_managed_colon_identity(pid_case,
     assert metadata.process_identity_is_live({'pid': PID, 'host_id': 'foreign', 'start_time': KERNEL_BIRTH}) is None
 
 
-@pytest.mark.parametrize('platform,managed,birth', [
-    ('darwin', False, PS_BIRTH), ('linux', False, 123456), ('linux', True, 123456),
-    ('linux', False, '123456'), ('linux', True, '123456'), ('win32', False, None),
+@pytest.mark.parametrize('platform,birth', [
+    ('darwin', PS_BIRTH), ('linux', 123456),
+    ('linux', '123456'), ('win32', None),
 ])
-def test_legacy_platform_birth_discovery_is_preserved(pid_case, monkeypatch, platform, managed, birth):
+def test_legacy_platform_birth_discovery_is_preserved(pid_case, monkeypatch, platform, birth):
     path, state = pid_case
     monkeypatch.setattr(metadata, 'sys', SimpleNamespace(platform=platform, argv=['synthetic-gateway']))
     if platform == 'win32':
         monkeypatch.setattr(dc.os, 'name', 'nt')
-    state.update(managed=managed, ps=None if platform == 'win32' else PS_BIRTH if platform == 'darwin' else 123456, kernel=123456)
+    state.update(ps=None if platform == 'win32' else PS_BIRTH if platform == 'darwin' else 123456, kernel=123456)
     path.write_text(json.dumps({'pid': PID, 'start_time': birth}))
     before = path.read_bytes()
     report = dc.get_running_pid_report(path)
@@ -111,7 +103,6 @@ def test_legacy_missing_birth_keeps_live_service_discovery(pid_case):
     path, state = pid_case
     path.write_text(json.dumps({'pid': PID}))
     before = path.read_bytes()
-    state['managed'] = False
     assert dc.get_running_pid(path) == PID
     assert path.read_bytes() == before
 
@@ -188,11 +179,9 @@ def test_original_record_read_errors_are_preserved_without_new_raise(pid_case, m
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize('caller', ['start', 'count0_setup', 'count2_setup'])
+@pytest.mark.parametrize('caller', ['start', 'setup'])
 @pytest.mark.parametrize('reason', ['foreign_host', 'liveness_unverifiable'])
 def test_original_start_callers_block_new_identity_unknown_before_business_effects(tmp_path, monkeypatch, caller, reason):
-    from agent_py_agent.cli import gateway_control_plane as control
-    from agent_py_agent.cli import gateway_coordinated_run as coordinated
     from agent_py_agent.cli import gateway_process as gateway
 
     path = tmp_path / 'gateway.pid'
@@ -211,28 +200,23 @@ def test_original_start_callers_block_new_identity_unknown_before_business_effec
     monkeypatch.setattr(gateway, '_write_gateway_start_files', forbidden)
     monkeypatch.setattr(gateway, '_clear_gateway_stop_request', forbidden)
     monkeypatch.setattr(gateway, 'write_pid_record', forbidden)
-    monkeypatch.setattr(control, 'write_pid_record', forbidden)
-    monkeypatch.setattr(coordinated, 'publish_coordinated_state', forbidden)
     if caller == 'start':
         config_path = tmp_path / 'gateway-start.yaml'
-        config_path.write_text('model_backend: echo\ngateway_worker_process_count: 0\n'
+        config_path.write_text('model_backend: echo\n'
                                + f'my_agent_home: {tmp_path / "config-home"}\n', encoding='utf-8')
         monkeypatch.setattr(gateway, 'make_agent', lambda _args: SimpleNamespace())
         monkeypatch.setattr(gateway, 'gateway_paths', lambda _agent: paths)
         invoke = partial(gateway.cmd_gateway_start, SimpleNamespace(config=str(config_path), force=False))
-    elif caller == 'count0_setup':
-        invoke = partial(gateway._cmd_gateway_run_setup, SimpleNamespace(), paths)
     else:
-        monkeypatch.setattr(coordinated, 'coordinated_state_path', lambda _context: paths.state)
-        invoke = partial(control.setup_control_run, SimpleNamespace(paths=paths))
+        invoke = partial(gateway._cmd_gateway_run_setup, SimpleNamespace(), paths)
     with pytest.raises(RuntimeError, match='勿重复启动'):
         invoke()
     assert effects == [] and path.read_bytes() == before
-    # start继承原exist_ok根目录准备；两个setup在拒绝前仍无mkdir，不能宣称三者均零mkdir。
+    # start继承原exist_ok根目录准备；setup 在拒绝前尚未创建目录。
     assert paths.root.exists() is (caller == 'start')
 
 
-def test_real_readiness_consumes_same_managed_writer_record(pid_case):
+def test_real_readiness_consumes_same_writer_record(pid_case):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.status_rendering import gateway_readiness
 
@@ -241,7 +225,6 @@ def test_real_readiness_consumes_same_managed_writer_record(pid_case):
     dc.write_pid_record(paths.pid)
     before = paths.pid.read_bytes()
     paths.state.write_text(json.dumps({'pid': PID, 'status': 'running', 'started_at': 2000000000.0}))
-    state['managed'] = False
     ready = gateway_readiness(paths)
     assert ready.ready is True and ready.process_alive is True and ready.pid == PID
     assert paths.pid.read_bytes() == before
@@ -259,16 +242,14 @@ def test_windows_uses_original_liveness_probe_without_posix_signal(pid_case, mon
 
 
 @pytest.mark.parametrize('cleanup', [False, True])
-@pytest.mark.parametrize('managed', [False, True])
 @pytest.mark.parametrize('unknown', [
     '1792436512:56939', '1792436512:5693970', '1792436512:569397 suffix',
     'opaque-birth-format', '未知格式的出生指纹',
 ])
-def test_unknown_text_or_noncanonical_kernel_never_proves_pid_reuse(pid_case, cleanup, managed, unknown):
+def test_unknown_text_or_noncanonical_kernel_never_proves_pid_reuse(pid_case, cleanup, unknown):
     path, state = pid_case
     path.write_text(json.dumps({'pid': PID, 'host_id': HOST, 'start_time': unknown}))
     before = path.read_bytes()
-    state['managed'] = managed
     report = dc.get_running_pid_report(path, cleanup_stale=cleanup)
     assert report.pid == PID and report.load_error is None
     assert path.read_bytes() == before
@@ -278,7 +259,6 @@ def test_unknown_text_or_noncanonical_kernel_never_proves_pid_reuse(pid_case, cl
 @pytest.mark.parametrize('same', [False, True])
 def test_legacy_ps_reuse_requires_two_valid_ps_fingerprints(pid_case, cleanup, same):
     path, state = pid_case
-    state['managed'] = False
     path.write_text(json.dumps({'pid': PID, 'start_time': PS_BIRTH}))
     before = path.read_bytes()
     state['ps'] = PS_BIRTH if same else 'Tue Oct 20 12:01:52 2026'
@@ -293,7 +273,7 @@ def test_legacy_ps_reuse_requires_two_valid_ps_fingerprints(pid_case, cleanup, s
 @pytest.mark.parametrize('cleanup', [False, True])
 def test_locale_unparseable_ps_text_is_unknown_not_dead(pid_case, monkeypatch, cleanup):
     path, state = pid_case
-    state.update(managed=False, ps='Tue Oct 20 12:01:52 2026')
+    state.update(ps='Tue Oct 20 12:01:52 2026')
     path.write_text(json.dumps({'pid': PID, 'start_time': PS_BIRTH}))
     before = path.read_bytes()
 
@@ -309,7 +289,7 @@ def test_locale_unparseable_ps_text_is_unknown_not_dead(pid_case, monkeypatch, c
 @pytest.mark.parametrize('cleanup', [False, True])
 def test_noncanonical_kernel_observation_cannot_erase_original_record(pid_case, cleanup):
     path, state = pid_case
-    dc.write_pid_record(path)
+    path.write_text(json.dumps({'pid': PID, 'host_id': HOST, 'start_time': KERNEL_BIRTH}))
     before = path.read_bytes()
     state['kernel'] = 'future-observation-format'
     report = dc.get_running_pid_report(path, cleanup_stale=cleanup)
@@ -323,7 +303,7 @@ def test_noncanonical_kernel_observation_cannot_erase_original_record(pid_case, 
 def test_numeric_birth_kind_keeps_original_shared_relation(pid_case, monkeypatch, cleanup, recorded, current, same):
     path, state = pid_case
     monkeypatch.setattr(metadata, 'sys', SimpleNamespace(platform='linux', argv=['synthetic-gateway']))
-    state.update(managed=False, ps=current, kernel=current)
+    state.update(ps=current, kernel=current)
     path.write_text(json.dumps({'pid': PID, 'start_time': recorded}))
     before = path.read_bytes()
     report = dc.get_running_pid_report(path, cleanup_stale=cleanup)

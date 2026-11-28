@@ -2142,7 +2142,7 @@ def test_wave8_run_parameter_overrides_preserve_subclass_and_host_objects(entry)
     normalize = {"run_params": run_params, "loop_support": loop_support}[entry].run_params_from_values
     opaque, callback, rejected = object(), object(), [{"tool": "read_file"}]
     base = ExtendedRunParams(save=True, source="original", request_id="original", inject=["old"],
-        on_chunk=callback, pending_turn_input_source=opaque, runtime_rejected_actions=rejected)
+        on_chunk=callback, native_compact_carry=opaque, runtime_rejected_actions=rejected)
     overrides = {"save": False, "source": "", "request_id": "", "inject": [], "allowed_tools": [],
                  "write_boundary": {}, "task_attributes": {}, "delivery_contract": {}, "resume_context": False,
                  "context_scope": "", "recovery_task_refs": [], "recovery_content_paths": [], "recovery_next_actions": []}
@@ -2151,7 +2151,7 @@ def test_wave8_run_parameter_overrides_preserve_subclass_and_host_objects(entry)
     assert result.continuation_hint == "keep-subclass"
     for name, value in overrides.items():
         assert getattr(result, name) is value
-    assert result.on_chunk is callback and result.pending_turn_input_source is opaque
+    assert result.on_chunk is callback and result.native_compact_carry is opaque
     assert result.runtime_rejected_actions is rejected
     assert base.inject == ["old"] and base.save is True and base.request_id == "original"
 

@@ -10,14 +10,13 @@ from agent_py_agent.agent.common import capacity_profile as cp
 from agent_py_agent.agent.concurrency import work_item_pool
 from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import (
-    multiprocess_generation_retirement,
     standalone_lifecycle,
     standalone_sources,
 )
 from agent_py_agent.agent.llm_scale import gateway_transport_admission
 from agent_py_agent.agent.observability import log_volume_rotation
 from agent_py_agent.cli import common as cli_common
-from agent_py_agent.cli import gateway_coordinated_run, gateway_log_stamp, gateway_process
+from agent_py_agent.cli import gateway_log_stamp, gateway_process
 
 
 # LLM: 只替换启动链上有进程级副作用或要真实目录/锁的环节；托管作用域与 ExitStack 的先后关系保持原样。
@@ -59,15 +58,14 @@ def gateway_run(monkeypatch, tmp_path):
     monkeypatch.setattr(log_volume_rotation, "install_daemon_log_rotation", noop)
     monkeypatch.setattr(gateway_log_stamp, "install_gateway_log_timestamps", noop)
     monkeypatch.setattr(standalone_lifecycle, "standalone_lifecycle_guard", lifecycle_guard)
-    monkeypatch.setattr(gateway_coordinated_run, "_cold_gateway_paths", lambda _args: SimpleNamespace(root=tmp_path))
-    monkeypatch.setattr(multiprocess_generation_retirement, "retire_dead_multiprocess_generations", noop)
+    monkeypatch.setattr(cli_common, "cold_gateway_paths", lambda _args: SimpleNamespace(root=tmp_path))
     monkeypatch.setattr(standalone_sources, "require_standalone_sources", noop)
     monkeypatch.setattr(gateway_io, "gateway_lock_retirement_scope", lambda _paths, _lifecycle: nullcontext())
     monkeypatch.setattr(gateway_transport_admission, "gateway_transport_binding", lambda _root, _limit: nullcontext())
     monkeypatch.setattr(work_item_pool, "gateway_work_item_retirement", lambda _frozen: nullcontext())
     assert not cp.is_gateway_hosted()
     cp.register_gateway_shutdown_hook(hook)
-    args = SimpleNamespace(after_pid=0, _gateway_worker_count=0, _gateway_frozen_config=None)
+    args = SimpleNamespace(after_pid=0, _gateway_frozen_config=None)
     try:
         yield SimpleNamespace(events=events, behavior=behavior, run=lambda: gateway_process.cmd_gateway_run(args))
     finally:

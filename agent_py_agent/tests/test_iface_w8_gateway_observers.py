@@ -456,7 +456,7 @@ def test_injected_observers_do_not_bypass_real_http_authentication(tmp_path, mon
     from agent_py_agent.tests.test_local_ask_owner_transport import _client, _http_case
 
     # 复用已有真实 Client→HTTP 宿主→Client 夹具，只替换凭据来源，不 mock 认证裁决。
-    with _http_case(tmp_path, monkeypatch, 0) as (agent, _gate, server):
+    with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         monkeypatch.setattr(request_http_client, "gateway_client_credentials", lambda _agent: GatewayClientCredentials(
             tmp_path, configured_token="synthetic-invalid",
         ))

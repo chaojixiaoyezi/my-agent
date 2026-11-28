@@ -353,29 +353,14 @@ def test_dirty_publication_is_deduplicated_transactional_and_tracks_both_sides_o
     assert _ids(store) == set()
 
 
-# LLM: Door仅模拟原提交门，实际C连接/SQL/文件算法不替换；unlink须自己的末写门而非SQL事务门。
-# 函数用途: 验证分拍清理没有丢失C原来源或混入长文件读取。
-def test_bounded_coordinator_path_retains_original_scope_and_hashes_outside_short_gate(tmp_path, monkeypatch):
-    from agent_py_agent.agent.common.global_write_commit import (
-        GlobalWriteCommitUnavailable,
-        global_write_commit_scope,
-    )
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
-
+def test_owner_maintenance_hashes_and_unlinks_outside_sql_transaction(tmp_path, monkeypatch):
     store = LocalStore(tmp_path / "local.db")
     expired = _seed(store, 12)
     _phase(store, "scan", budget=2)  # The unchanged owner helper must resume this bounded cursor.
-    door = Door()
-    with global_write_commit_scope(door):
-        coordinator = LocalStore(store.db_path, coordinator_io=True)
-    with pytest.raises(GlobalWriteCommitUnavailable, match="original_global_write_scope_required"):
-        coordinator.prune_derived_records(before=CUTOFF, protected_refs=(), max_scan=2)
     original_hash, original_unlink = records._derived_file_hash, records.unlink_file_beneath
     original_transaction = records._derived_transaction
     observed, sql_scope = [], []
 
-    # LLM: 不修改原事务算法，只观察它的作用域。
-    # 函数用途: 区分SQL提交门和C独立文件末写门。
     def transaction(actual, operation):
         sql_scope.append(True)
         try:
@@ -383,18 +368,13 @@ def test_bounded_coordinator_path_retains_original_scope_and_hashes_outside_shor
         finally:
             sql_scope.pop()
 
-    # LLM: 保留原hash读取，要求处于两个提交门之外。
-    # 函数用途: 观察C正文读取没有占用短门。
     def file_hash(*args):
-        assert not sql_scope and not door.inside
+        assert not sql_scope
         observed.append("hash")
         return original_hash(*args)
 
-    # LLM: 原unlink仍消费当前来源的文件末写门，不能被包进SQL事务。
-    # 函数用途: 验证C文件末写的授权和SQL边界同时成立。
     def unlink(*args):
-        # C's existing unlink has its own authorized write gate, but must never inherit a SQL transaction.
-        assert not sql_scope and door.inside
+        assert not sql_scope
         observed.append("unlink")
         return original_unlink(*args)
 
@@ -406,12 +386,12 @@ def test_bounded_coordinator_path_retains_original_scope_and_hashes_outside_shor
     for tick in range(30):
         messages.append(_message(case, tick))
         result = _prune_derived_store(store.db_path, now=datetime.fromtimestamp(NOW, timezone.utc),
-            protected_refs=(), commit_transition=door)
+            protected_refs=())
         assert result["executed"], result
         assert result["scanned"] <= 256 and len(result["deleted_ids"]) <= 256
         if not result["partial"]:
             break
     else:
-        pytest.fail(f"coordinator did not finish: {result}")
-    assert door.calls and observed.count("hash") == observed.count("unlink") == len(expired)
+        pytest.fail(f"owner maintenance did not finish: {result}")
+    assert observed.count("hash") == observed.count("unlink") == len(expired)
     assert _ids(store) == set(messages) and _meta(store, "derived_prune_pending_files") is None

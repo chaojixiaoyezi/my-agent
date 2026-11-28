@@ -185,7 +185,6 @@ def test_request_worker_initialization_error_is_terminalized(tmp_path, monkeypat
     )
 
     dispatcher = object.__new__(gateway_loops._RequestDispatcher)
-    dispatcher._admission_gate = dispatcher._drain_runtime = dispatcher._drain_group = None
     dispatcher.paths = paths
 
     def explode():
@@ -199,11 +198,12 @@ def test_request_worker_initialization_error_is_terminalized(tmp_path, monkeypat
         lambda user_key, *, conversation_key: released.append((user_key, conversation_key)),
     )
 
-    dispatcher._execute(
+    steps = dispatcher._execute_steps(
         GatewayClaim(processing, "req-ast", "attempt-test", 1, "attempt-test"),
         "user-1",
         "conversation-1",
     )
+    assert list(steps) == []
 
     response = json.loads((paths.responses / "req-ast.json").read_text(encoding="utf-8"))
     archived = json.loads((paths.failed / "req-ast.json").read_text(encoding="utf-8"))

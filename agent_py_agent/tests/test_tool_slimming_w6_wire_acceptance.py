@@ -153,7 +153,6 @@ def _make_business_agent(
         enable_self_map=enable_self_map,
         gateway_http_socket_timeout_seconds=15.0,
         gateway_http_queue_timeout_seconds=15.0,
-        gateway_http_birth_gate_timeout_seconds=10.0,
     )
     agent = SimpleAgent(config, ws)
     if business_spaces_enabled:

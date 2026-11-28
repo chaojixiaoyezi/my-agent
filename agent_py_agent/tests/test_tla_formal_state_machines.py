@@ -152,24 +152,26 @@ class LockState(NamedTuple):
 
 
 class LockHierarchyDAGModel(FiniteModel):
-    """T1=创建/owner，T2=原执行收口，T3=stop；忙失败逐把退 L/M/T 后重试。"""
+    """容量预留→创建；反向申请遇忙须退根锁，stop 与请求收口使用同一创建锁。"""
 
-    lock_order = ("CG", "GG", "TG", "BSG", "T", "M", "L")
+    lock_order = ("OWNER", "CG", "GG", "TG", "BSG", "T")
     invariants = ("deadlock_freedom",)
-    traces = ((0, 4, 5, 6), (4, 5, 6, 0), (0, 1, 2, 3))
+    traces = ((0, 1), (1, 0), (1, 2, 3, 4), (1, 5))
 
-    def __init__(self, *, blocking_cg=False):
-        self.blocking_cg = blocking_cg
+    def __init__(self, *, blocking_owner=False):
+        self.blocking_owner = blocking_owner
 
     def initial_state(self):
-        return LockState((0, 0, 0), (-1,) * len(self.lock_order))
+        return LockState((0,) * len(self.traces), (-1,) * len(self.lock_order))
 
     def _next_lock(self, thread, pc):
-        return self.traces[thread][pc] if pc < 4 else None
+        trace = self.traces[thread]
+        return trace[pc] if 0 <= pc < len(trace) else None
 
     def successors(self, state):
         for thread, pc in enumerate(state.pc):
-            if pc == 11:
+            trace = self.traces[thread]
+            if pc == 2 * len(trace):
                 continue
             owners, positions = list(state.owners), list(state.pc)
             lock = self._next_lock(thread, pc)
@@ -177,30 +179,27 @@ class LockHierarchyDAGModel(FiniteModel):
                 if owners[lock] == -1:
                     owners[lock], positions[thread] = thread, pc + 1
                     action = f"T{thread + 1}.acquire({self.lock_order[lock]})"
-                elif thread == 1 and pc == 3 and not self.blocking_cg:
-                    # Busy 是启用的异常转移，不是等待边；随后每次只释放一把锁。
-                    positions[thread] = 8
-                    action = "T2.SubagentCreationGuardBusy(CG)"
+                elif thread == 1 and pc == 1 and not self.blocking_owner:
+                    positions[thread] = -1
+                    action = "T2.OwnerCapacityUnavailable(OWNER)"
                 else:
                     continue
-            elif pc < 8:
-                lock = self.traces[thread][7 - pc]
-                owners[lock] = -1
-                positions[thread] = 11 if pc == 7 else pc + 1
-                action = f"T{thread + 1}.release({self.lock_order[lock]})"
+            elif pc == -1:
+                owners[trace[0]], positions[thread] = -1, 0
+                action = "T2.busy_unwind(CG)"
             else:
-                lock = (6, 5, 4)[pc - 8]
-                owners[lock] = -1
-                positions[thread] = 0 if pc == 10 else pc + 1
-                action = f"T2.busy_unwind({self.lock_order[lock]})"
+                lock = trace[2 * len(trace) - 1 - pc]
+                owners[lock], positions[thread] = -1, pc + 1
+                action = f"T{thread + 1}.release({self.lock_order[lock]})"
             yield action, LockState(tuple(positions), tuple(owners))
 
     def is_terminal(self, state):
-        return state.pc == (11, 11, 11) and all(owner == -1 for owner in state.owners)
+        return (all(pc == 2 * len(trace) for pc, trace in zip(state.pc, self.traces, strict=True))
+                and all(owner == -1 for owner in state.owners))
 
     def wait_cycle(self, state, enabled=None):
         # 固定 oracle 只观察实际关系：争锁线程若能退让，就不是阻塞等待。
-        # 不读 blocking_cg 开关，避免突变时偷偷切换检查规则。
+        # 不读 blocking_owner 开关，避免突变时偷偷切换检查规则。
         enabled = list(self.successors(state)) if enabled is None else enabled
         advancing = {thread for _action, target in enabled for thread in range(len(state.pc))
                      if target.pc[thread] != state.pc[thread]}
@@ -217,85 +216,6 @@ class LockHierarchyDAGModel(FiniteModel):
                 seen.add(node)
                 node = waits[node]
         return False
-
-
-class GenerationState(NamedTuple):
-    active_gen: int
-    worker_count: int
-    closure_state: str
-    live_workers_mask: int
-    pending_req_gen: int
-    pending_req_worker: int
-    pending_req_status: str
-
-
-class MultiprocessGenerationAndRoutingModel(FiniteModel):
-    """代次做保持相等关系的商：两 fresh 名轮换，旧请求永久映为 -1，避免 ABA。
-
-    start 的前提是调用方已拥有原生命周期排他权且旧 worker 均退出；不模拟
-    P2 的物理死亡证明。退役与 startup 是同一个受锁原子操作，不补封 closure。
-    """
-
-    needs_progress = True
-    progress_property = "no_zombie_pending_request"
-    invariants = ("no_startup_brick", "no_zombie_pending_request")
-
-    def __init__(self, *, skip_retirement=False, disable_reconcile=False):
-        self.skip_retirement = skip_retirement
-        self.disable_reconcile = disable_reconcile
-
-    def initial_state(self):
-        return GenerationState(0, 0, "sealed", 0, -1, -1, "absent")
-
-    def start_generation(self, state, count):
-        if state.live_workers_mask:
-            return None
-        needs_retirement = state.closure_state == "unclean_null" or state.worker_count != count
-        if needs_retirement and self.skip_retirement:
-            return None
-        # 保留旧请求原归属而非 restamp；-1 代表任何已退役代次，不会被 fresh 复用。
-        old_req = -1 if state.pending_req_status != "absent" else state.pending_req_gen
-        return GenerationState(1 - state.active_gen, count, "open", (1 << count) - 1,
-                               old_req, state.pending_req_worker, state.pending_req_status)
-
-    def successors(self, state):
-        for count in (0, 2):
-            target = self.start_generation(state, count)
-            if target is not None:
-                yield f"start_generation({count};retire_dead_generations)", target
-        for worker in range(state.worker_count):
-            if state.live_workers_mask & (1 << worker):
-                yield f"worker_crash({worker})", state._replace(
-                    live_workers_mask=state.live_workers_mask & ~(1 << worker))
-        if state.closure_state != "unclean_null":
-            yield "unclean_coordinator_crash()", state._replace(closure_state="unclean_null", live_workers_mask=0)
-        if state.pending_req_status != "pending" and state.closure_state == "open":
-            for worker in (0, 1, 2):
-                yield f"submit_request({worker})", state._replace(pending_req_gen=state.active_gen,
-                    pending_req_worker=worker, pending_req_status="pending")
-        if state.pending_req_status == "pending":
-            worker = state.pending_req_worker
-            unroutable = (state.pending_req_gen != state.active_gen or state.worker_count == 0
-                          or worker >= state.worker_count)
-            if unroutable and not self.disable_reconcile:
-                yield "reconcile_unroutable_requests()", state._replace(pending_req_status="failed_unroutable")
-            if not unroutable and state.live_workers_mask & (1 << worker):
-                yield f"worker_claim_and_complete({worker})", state._replace(pending_req_status="completed")
-
-    def is_terminal(self, state):
-        return False  # Gateway 是有环服务，不把空闲状态错误标成停机死锁。
-
-    def state_violations(self, state):
-        if state.live_workers_mask == 0:
-            for count in (0, 2):
-                if self.start_generation(state, count) is None:
-                    yield "no_startup_brick"
-
-    def progress_required(self, state):
-        return state.pending_req_status == "pending"
-
-    def progress_goal(self, state):
-        return state.pending_req_status in ("completed", "failed_unroutable")
 
 
 class StoreState(NamedTuple):
@@ -523,25 +443,23 @@ class WorkflowEngineStateMachineModel(FiniteModel):
                 yield "deterministic_convergence"
 
 
-def verify_counterfactual_blocking_cg_deadlocks():
-    """同一 oracle、仅把 T2 的 CG 获取改为阻塞，必须实际找到等待环。"""
-    report = check_model(LockHierarchyDAGModel(blocking_cg=True))
+def verify_counterfactual_blocking_owner_deadlocks():
+    """同一 oracle、仅把 T2 的 owner 容量获取改为阻塞，必须实际找到等待环。"""
+    report = check_model(LockHierarchyDAGModel(blocking_owner=True))
     return {**report, "mutation_detected": report["deadlock_states"] > 0}
 
 
 def mutation_names():
-    return ("blocking_cg", "skip_retirement", "disable_reconcile", "stale_bind_body",
+    return ("blocking_owner", "stale_bind_body",
             "archive_active_lock", "duplicate_start", "evict_unacked", "late_completion")
 
 
 def run_all_models(*, mutation=None):
-    """五组报告（task/claim 分别穷举后归为一组），计数只来自 BFS，不缓存旧结果。"""
+    """四组报告（task/claim 分别穷举后归为一组），计数只来自 BFS，不缓存旧结果。"""
     if mutation is not None and mutation not in mutation_names():
         raise ValueError("unknown_model_mutation")
     started = time.perf_counter()
-    locks = check_model(LockHierarchyDAGModel(blocking_cg=mutation == "blocking_cg"))
-    generation = check_model(MultiprocessGenerationAndRoutingModel(
-        skip_retirement=mutation == "skip_retirement", disable_reconcile=mutation == "disable_reconcile"))
+    locks = check_model(LockHierarchyDAGModel(blocking_owner=mutation == "blocking_owner"))
     store_flags = {"stale_overwrite": mutation == "stale_bind_body",
                    "archive_active": mutation == "archive_active_lock", "duplicate_start": mutation == "duplicate_start"}
     stores = [check_model(cls(**store_flags)) for cls in (SessionTaskStoreStateMachineModel, ClaimStoreStateMachineModel)]
@@ -549,20 +467,19 @@ def run_all_models(*, mutation=None):
                    "ok": all(report["ok"] for report in stores), "exhaustive": all(report["exhaustive"] for report in stores),
                    **{key: sum(report[key] for report in stores)
                       for key in ("reachable_states", "transitions", "invariant_violations", "deadlock_states")}}
-    models = [locks, generation, store_group,
+    models = [locks, store_group,
               check_model(PtySessionRegistryStateMachineModel(evict_unacked=mutation == "evict_unacked")),
               check_model(WorkflowEngineStateMachineModel(late_completion=mutation == "late_completion"))]
-    counterfactual = verify_counterfactual_blocking_cg_deadlocks()
+    counterfactual = verify_counterfactual_blocking_owner_deadlocks()
     return {"schema": "tla_state_machines.v1", "ok": all(model["ok"] for model in models)
             and counterfactual["mutation_detected"], "models": models,
             **{key: sum(report[key] for report in models)
                for key in ("reachable_states", "transitions", "invariant_violations", "deadlock_states")},
-            "counterfactual_blocking_cg": counterfactual,
+            "counterfactual_blocking_owner": counterfactual,
             "semantics": {"exploration": "exhaustive finite BFS; no depth cutoff",
                           "liveness": "AG(pending implies EF terminal); no scheduler fairness claim",
-                          "workflow": "first canonical terminal wins; all late callback orders converge",
-                          "generation": "fresh identities quotient; old pending generation never reused"},
-            "bounds": {"threads": 3, "worker_counts": [0, 2], "same_scope_records": 2,
+                          "workflow": "first canonical terminal wins; all late callback orders converge"},
+            "bounds": {"threads": 3, "same_scope_records": 2,
                        "pty_capacity": 4, "pty_session_ids": 5, "workflow_steps": 2},
             "elapsed_seconds": time.perf_counter() - started}
 
@@ -611,18 +528,6 @@ def _step(model, state, action):
     return targets[0]
 
 
-def _reachable(model, initial=None):
-    initial = model.initial_state() if initial is None else initial
-    seen, queue = {initial}, deque([initial])
-    while queue:
-        state = queue.popleft()
-        yield state
-        for _action, target in model.successors(state):
-            if target not in seen:
-                seen.add(target)
-                queue.append(target)
-
-
 def _cli(*args):
     root = Path(__file__).resolve().parents[2]
     return subprocess.run([sys.executable, str(Path(__file__).resolve()), "--json", *args],
@@ -630,10 +535,10 @@ def _cli(*args):
         text=True, capture_output=True, timeout=10, check=False)
 
 
-def test_all_five_groups_exhaustive_safe_and_fast(report):
+def test_all_model_groups_exhaustive_safe_and_fast(report):
     result, elapsed = report
     assert result["ok"] is True
-    assert len(result["models"]) == 5
+    assert len(result["models"]) == 4
     assert result["reachable_states"] >= 500
     assert result["invariant_violations"] == result["deadlock_states"] == 0
     assert elapsed < 2.0
@@ -641,8 +546,7 @@ def test_all_five_groups_exhaustive_safe_and_fast(report):
     assert result["elapsed_seconds"] < 2.0
     assert {group["name"]: (group["reachable_states"], group["transitions"])
             for group in result["models"]} == {
-        "LockHierarchyDAGModel": (257, 447),
-        "MultiprocessGenerationAndRoutingModel": (211, 855),
+        "LockHierarchyDAGModel": (248, 384),
         "SessionTaskStoreStateMachineModel+ClaimStoreStateMachineModel": (3016, 9264),
         "PtySessionRegistryStateMachineModel": (15233, 47268),
         "WorkflowEngineStateMachineModel": (23, 42),
@@ -653,11 +557,11 @@ def test_all_five_groups_exhaustive_safe_and_fast(report):
         assert group["ok"] and group["exhaustive"] and group["reachable_states"] > 1
         assert group["transitions"] > 0
         assert group["invariant_violations"] == group["deadlock_states"] == 0
-    stores = result["models"][2]["components"]
+    stores = result["models"][1]["components"]
     assert [item["name"] for item in stores] == ["SessionTaskStoreStateMachineModel", "ClaimStoreStateMachineModel"]
-    for item in (result["models"][1], result["models"][4]):
-        assert item["progress_obligation_states"] > 0
-        assert item["liveness_violations"] == {}
+    workflow = result["models"][3]
+    assert workflow["progress_obligation_states"] > 0
+    assert workflow["liveness_violations"] == {}
 
 
 def test_json_cli_is_real_subprocess_and_bounded():
@@ -668,46 +572,42 @@ def test_json_cli_is_real_subprocess_and_bounded():
     result = json.loads(process.stdout)
     assert result["schema"] == "tla_state_machines.v1" and result["ok"]
     assert result["invariant_violations"] == result["deadlock_states"] == 0
-    assert result["reachable_states"] >= 500 and len(result["models"]) == 5
+    assert result["reachable_states"] >= 500 and len(result["models"]) == 4
     # 真实解释器启动与导入采用5s CI预算，仍小于原10s子进程超时。
     assert elapsed < 5.0
     assert process.stderr == ""
 
 
-def test_blocking_cg_counterfactual_has_exact_shortest_replayable_cycle(report):
-    broken = LockHierarchyDAGModel(blocking_cg=True)
-    result = verify_counterfactual_blocking_cg_deadlocks()
+def test_blocking_owner_counterfactual_has_exact_shortest_replayable_cycle(report):
+    broken = LockHierarchyDAGModel(blocking_owner=True)
+    result = verify_counterfactual_blocking_owner_deadlocks()
     assert result["mutation_detected"] and result["deadlock_states"] > 0 and not result["ok"]
     trace = result["counterexamples"]["deadlock_freedom"]["trace"]
-    assert [step["action"] for step in trace] == ["Init", "T1.acquire(CG)", "T2.acquire(T)",
-                                                "T2.acquire(M)", "T2.acquire(L)"]
+    assert [step["action"] for step in trace] == ["Init", "T1.acquire(OWNER)", "T2.acquire(CG)"]
     final = replay_trace(broken, trace)
     assert broken.wait_cycle(final) and not list(broken.successors(final))
-    assert result == verify_counterfactual_blocking_cg_deadlocks()
-    assert report[0]["counterfactual_blocking_cg"] == result
+    assert result == verify_counterfactual_blocking_owner_deadlocks()
+    assert report[0]["counterfactual_blocking_owner"] == result
 
 
 def test_trylock_is_enabled_and_unwinds_each_gate_before_retry():
     model = LockHierarchyDAGModel()
     state = model.initial_state()
-    for action in ("T1.acquire(CG)", "T2.acquire(T)", "T2.acquire(M)", "T2.acquire(L)"):
+    for action in ("T1.acquire(OWNER)", "T2.acquire(CG)"):
         state = _step(model, state, action)
     assert not model.wait_cycle(state)
-    state = _step(model, state, "T2.SubagentCreationGuardBusy(CG)")
-    for lock in ("L", "M", "T"):
-        state = _step(model, state, f"T2.busy_unwind({lock})")
+    state = _step(model, state, "T2.OwnerCapacityUnavailable(OWNER)")
+    state = _step(model, state, "T2.busy_unwind(CG)")
     assert state.pc[1] == 0 and 1 not in state.owners
-    assert "T2.acquire(T)" in dict(model.successors(state))
+    assert "T2.acquire(CG)" in dict(model.successors(state))
     rank = {lock: index for index, lock in enumerate(model.lock_order)}
-    for thread in (0, 2):
+    for thread in (0, 2, 3):
         assert list(model.traces[thread]) == sorted(model.traces[thread])
-    assert rank["CG"] < rank["GG"] < rank["TG"] < rank["BSG"] < rank["T"] < rank["M"] < rank["L"]
+    assert rank["OWNER"] < rank["CG"] < rank["GG"] < rank["TG"] < rank["BSG"] < rank["T"]
 
 
 @pytest.mark.parametrize("factory,property_name", [
-    (lambda: LockHierarchyDAGModel(blocking_cg=True), "deadlock_freedom"),
-    (lambda: MultiprocessGenerationAndRoutingModel(skip_retirement=True), "no_startup_brick"),
-    (lambda: MultiprocessGenerationAndRoutingModel(disable_reconcile=True), "no_zombie_pending_request"),
+    (lambda: LockHierarchyDAGModel(blocking_owner=True), "deadlock_freedom"),
     (lambda: SessionTaskStoreStateMachineModel(stale_overwrite=True), "terminal_irreversibility"),
     (lambda: ClaimStoreStateMachineModel(stale_overwrite=True), "terminal_irreversibility"),
     (lambda: SessionTaskStoreStateMachineModel(archive_active=True), "active_lock_archive_exclusion"),
@@ -727,9 +627,6 @@ def test_mutated_transition_is_detected_and_counterexample_replays(factory, prop
     final = replay_trace(model, trace)
     if property_name == "deadlock_freedom":
         assert model.wait_cycle(final) or not list(model.successors(final))
-    elif property_name == "no_zombie_pending_request":
-        assert model.progress_required(final)
-        assert not any(model.progress_goal(state) for state in _reachable(model, final))
     elif property_name not in set(model.state_violations(final)):
         previous = replay_trace(model, trace[:-1])
         assert property_name in set(model.edge_violations(previous, trace[-1]["action"], final))
@@ -776,53 +673,11 @@ def test_enabled_cycle_without_terminal_is_a_liveness_failure():
 
 
 def test_counterexample_replay_rejects_forged_action_and_state(report):
-    original = report[0]["counterfactual_blocking_cg"]["counterexamples"]["deadlock_freedom"]["trace"]
+    original = report[0]["counterfactual_blocking_owner"]["counterexamples"]["deadlock_freedom"]["trace"]
     for patch in ({"action": "invented()"}, {"state": {"invented": True}}):
         forged = [*original[:-1], {**original[-1], **patch}]
         with pytest.raises(ValueError, match="counterexample_transition_mismatch"):
-            replay_trace(LockHierarchyDAGModel(blocking_cg=True), forged)
-
-
-@pytest.mark.parametrize("count", [0, 2])
-def test_all_dead_generations_can_start_both_counts_after_null_closure(count):
-    model = MultiprocessGenerationAndRoutingModel()
-    state = model.start_generation(model.initial_state(), 2)
-    state = _step(model, state, "submit_request(0)")
-    state = _step(model, state, "unclean_coordinator_crash()")
-    assert state.closure_state == "unclean_null" and state.live_workers_mask == 0
-    started = model.start_generation(state, count)
-    assert started is not None and started.worker_count == count
-    assert started.closure_state == "open" and started.live_workers_mask == (1 << count) - 1
-    assert started.pending_req_status == "pending" and started.pending_req_gen != started.active_gen
-    failed = _step(model, started, "reconcile_unroutable_requests()")
-    assert failed.pending_req_status == "failed_unroutable"
-    broken = MultiprocessGenerationAndRoutingModel(skip_retirement=True)
-    assert broken.start_generation(state, count) is None
-
-
-def test_generation_quotient_cannot_restamp_old_request_via_aba():
-    model = MultiprocessGenerationAndRoutingModel()
-    state = model.start_generation(model.initial_state(), 2)
-    state = _step(model, state, "submit_request(1)")
-    original = state.pending_req_gen
-    state = _step(model, state, "unclean_coordinator_crash()")
-    state = model.start_generation(state, 0)
-    state = model.start_generation(state, 2)
-    assert state.active_gen == original and state.pending_req_gen == -1
-    assert state.pending_req_status == "pending"
-    assert not any(action.startswith("worker_claim_and_complete") for action, _ in model.successors(state))
-    assert _step(model, state, "reconcile_unroutable_requests()").pending_req_status == "failed_unroutable"
-
-
-def test_generation_oracle_checks_every_reachable_zero_worker_state():
-    model = MultiprocessGenerationAndRoutingModel()
-    dead, pending = 0, 0
-    for state in _reachable(model):
-        if state.live_workers_mask == 0:
-            dead += 1
-            assert all(model.start_generation(state, count) is not None for count in (0, 2))
-        pending += state.pending_req_status == "pending"
-    assert dead > 1 and pending > 1
+            replay_trace(LockHierarchyDAGModel(blocking_owner=True), forged)
 
 
 @pytest.mark.parametrize("model_type", [SessionTaskStoreStateMachineModel, ClaimStoreStateMachineModel])
@@ -899,7 +754,7 @@ def test_workflow_normal_success_keeps_original_terminal_decision(order):
     assert not list(model.successors(state))
 
 
-@pytest.mark.parametrize("mutation", ["blocking_cg", "skip_retirement", "stale_bind_body"])
+@pytest.mark.parametrize("mutation", ["blocking_owner", "stale_bind_body"])
 def test_mutated_cli_exits_one_and_prints_actual_counterexamples(mutation):
     process = _cli("--mutation", mutation)
     assert process.returncode == 1, process.stderr
@@ -946,12 +801,12 @@ def test_mixed_state_and_edge_property_keeps_the_actual_shortest_witness():
 
 @pytest.mark.parametrize("actual_blocking", [False, True])
 def test_wait_graph_oracle_uses_actual_transitions_not_mutation_switch(actual_blocking, monkeypatch):
-    actual = LockHierarchyDAGModel(blocking_cg=actual_blocking)
+    actual = LockHierarchyDAGModel(blocking_owner=actual_blocking)
     # 故意令声明开关与真实转移矛盾；oracle 必须观察真实关系，不能偷看开关。
-    observed = LockHierarchyDAGModel(blocking_cg=not actual_blocking)
+    observed = LockHierarchyDAGModel(blocking_owner=not actual_blocking)
     monkeypatch.setattr(observed, "successors", actual.successors)
     state = actual.initial_state()
-    for action in ("T1.acquire(CG)", "T2.acquire(T)", "T2.acquire(M)", "T2.acquire(L)"):
+    for action in ("T1.acquire(OWNER)", "T2.acquire(CG)"):
         state = _step(actual, state, action)
     assert observed.wait_cycle(state) is actual_blocking
     assert (check_model(observed)["deadlock_states"] > 0) is actual_blocking

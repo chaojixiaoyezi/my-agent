@@ -427,21 +427,11 @@ def test_concurrent_memory_upsert_cannot_lose_its_uncommitted_body(tmp_path, mon
     assert actual.source_type == "memory" and actual.content == "new permanent body"
 
 
-def test_coordinator_prune_keeps_original_scope_and_fts_transaction(tmp_path):
-    from agent_py_agent.agent.common.global_write_commit import (
-        GlobalWriteCommitUnavailable,
-        global_write_commit_scope,
-    )
-    from agent_py_agent.tests.test_local_store_coordinator_io import make_store
-
-    ordinary = LocalStore(tmp_path / "index.db")
-    item = record(ordinary, "coordinator")
-    store, door = make_store(tmp_path)
-    with pytest.raises(GlobalWriteCommitUnavailable, match="original_global_write_scope_required"):
-        prune(store, before=CUTOFF)
+def test_prune_removes_record_and_body_from_disk(tmp_path):
+    store = LocalStore(tmp_path / "index.db")
+    item = record(store, "expired")
     assert ids(store) == {item.id}
-    with global_write_commit_scope(door):
-        result = prune(store, before=CUTOFF)
+    result = prune(store, before=CUTOFF)
     assert result["deleted_ids"] == [item.id] and result["pending_files"] == 0
     assert ids(store) == set() and not (store.root / item.content_path).exists()
 
@@ -886,10 +876,7 @@ def test_r3_failed_head_rotates_behind_files_outside_count_limit(tmp_path, monke
     assert (store.root / head.content_path).is_file()
 
 
-# LLM: 五个真实既存SQLite覆盖兼容名及两个workspace；transition只运输原写叶，不替代TTL或维护算法。
-# 函数用途: 验证单进程和多进程维护都裁剪全部owner库，永久数据保留且事件维护逐库调用。
-@pytest.mark.parametrize("transition_mode", [False, True])
-def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypatch, transition_mode):
+def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
@@ -903,28 +890,21 @@ def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypat
     for store in stores:
         record(store, "expired")
         kept.append(record(store, "permanent", source="memory"))
-    calls, commits = [], []
+    calls = []
     original = LocalStore.maintain_events
 
     def maintain(store, **kwargs):
         calls.append(store.db_path)
         return original(store, **kwargs)
 
-    def commit(operation):
-        commits.append(True)
-        return operation()
-
     monkeypatch.setattr(LocalStore, "maintain_events", maintain)
-    options = {"include_global_indexes": False, "commit_transition": commit} if transition_mode else {}
-    assert run_owner_retention_if_due(home, now=NOW, **options).ran
+    assert run_owner_retention_if_due(home, now=NOW).ran
     assert set(calls) == set(paths) and len(calls) == len(paths)
     for store, permanent in zip(stores, kept, strict=True):
         assert ids(store) == {permanent.id}
         assert (store.root / permanent.content_path).is_file()
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert marker["derived_records_pruned"]["executed"] is True
-    if transition_mode:
-        assert commits
 
 
 # LLM: 用原task和真实重建链，顶层及attributes嵌套欠账不能被旧done时间遮蔽；不改LocalStore终态定义。
@@ -1120,15 +1100,14 @@ def _source_failure(monkeypatch, case, timing, error=None):
     return calls
 
 
-def _maintain_reference_case(case, transition, *, now=NOW, config=None, settle=True, until=None):
+def _maintain_reference_case(case, *, now=NOW, config=None, settle=True, until=None):
     from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
     effective_config = AgentConfig() if config is None else config
-    options = {'commit_transition': lambda operation: operation()} if transition else {}
     for _ in range(32 if settle else 1):
         result = run_owner_retention_if_due(case.home, now=now, include_global_indexes=False,
-            quota_max_ms=5000, config=effective_config, **options)
+            quota_max_ms=5000, config=effective_config)
         assert result.ran
         _assert_reference_records(case)
         marker = _reference_marker(case)
@@ -1172,14 +1151,13 @@ def _assert_reference_records(case):
                for state in states)
 
 
-@pytest.mark.parametrize('transition', [False, True])
 @pytest.mark.parametrize('timing', ['healthy', 'report', 'later', 'supplementary'])
 def test_gptpro_r1_real_maintenance_keeps_referenced_results(
-    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, transition, timing
+    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, timing
 ):
     case = _reference_case(tmp_path)
     calls = _source_failure(monkeypatch, case, timing) if timing != 'healthy' else []
-    result = _maintain_reference_case(case, transition)
+    result = _maintain_reference_case(case)
     marker = _reference_marker(case)
 
     assert result.ran and result.retention.applied and not result.retention.legal_hold
@@ -1202,13 +1180,12 @@ def test_gptpro_r1_real_maintenance_keeps_referenced_results(
             _assert_reference_failure(marker, {})
 
 
-@pytest.mark.parametrize('transition', [False, True])
 @pytest.mark.parametrize('timing', ['later', 'supplementary'])
 def test_gptpro_r1_real_nine_store_continuation_rechecks_sources(
-    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, transition, timing
+    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, timing
 ):
     case = _reference_case(tmp_path, count=9)
-    assert _maintain_reference_case(case, transition,
+    assert _maintain_reference_case(case,
         until=lambda marker: 'stores' in marker['derived_records_pruned']).ran
     initial = _reference_marker(case)
     assert not initial['load_errors'] and initial['apply_outcome'] == 'applied'
@@ -1219,7 +1196,7 @@ def test_gptpro_r1_real_nine_store_continuation_rechecks_sources(
 
     with monkeypatch.context() as patch:
         calls = _source_failure(patch, case, timing)
-        assert _maintain_reference_case(case, transition, now=NOW + 1,
+        assert _maintain_reference_case(case, now=NOW + 1,
             until=lambda _marker: bool(calls)).ran
         assert calls
     assert [ids(row[0]) for row in case.entries] == before
@@ -1227,7 +1204,7 @@ def test_gptpro_r1_real_nine_store_continuation_rechecks_sources(
     failed = _reference_marker(case)
     _assert_reference_failure(failed, initial['derived_records_pruned']['cursor'])
 
-    assert _maintain_reference_case(case, transition, now=NOW + 2,
+    assert _maintain_reference_case(case, now=NOW + 2,
         until=lambda marker: not marker['derived_records_pruned'].get('partial')).ran
     assert not _reference_marker(case)['derived_records_pruned'].get('partial')
     _assert_reference_records(case)
@@ -1266,7 +1243,7 @@ def test_gptpro_r1_expected_missing_non_task_state_allows_cleanup(
 
 
 @pytest.mark.parametrize('via_maintenance', [False, True])
-@pytest.mark.parametrize('kind', ['runtime', 'request', 'context', 'write', 'bounded'])
+@pytest.mark.parametrize('kind', ['runtime', 'write', 'bounded'])
 def test_gptpro_r1_execution_uncertainty_propagates_exact_original(
     tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, via_maintenance, kind
 ):
@@ -1277,10 +1254,6 @@ def test_gptpro_r1_execution_uncertainty_propagates_exact_original(
         _complete_reference_projection(case)
     error = {
         'runtime': RuntimeError('original uncertainty'),
-        'request': maintenance.RequestExecutionOutcomeUncertainError(
-            {'id': 'original-request', 'execution_attempt_id': 'original-attempt',
-             'lease_epoch': 1, 'lease_owner': 'original-owner'}, 'retention.references'),
-        'context': maintenance.RequestExecutionContextUnavailable('original context'),
         'write': maintenance.ToolWriteContextUnavailable('original write context'),
         'bounded': maintenance.BoundedCallExitUnconfirmedError('original-call', 'exit_unconfirmed'),
     }[kind]
@@ -1289,7 +1262,7 @@ def test_gptpro_r1_execution_uncertainty_propagates_exact_original(
     before = ids(store)
     with pytest.raises(type(error)) as caught:
         if via_maintenance:
-            _maintain_reference_case(case, False)
+            _maintain_reference_case(case)
         else:
             prune(store, now=NOW)
     assert calls and caught.value is error
@@ -1297,9 +1270,8 @@ def test_gptpro_r1_execution_uncertainty_propagates_exact_original(
     _assert_reference_records(case)
 
 
-@pytest.mark.parametrize('transition', [False, True])
 def test_paused_retention_slice_still_preserves_expired_and_resumes_pin_error_report(
-    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock, transition
+    tmp_path, monkeypatch, reference_fd_guard, reference_scan_clock
 ):
     from agent_py_agent.agent.settings.config import AgentConfig
 
@@ -1308,14 +1280,14 @@ def test_paused_retention_slice_still_preserves_expired_and_resumes_pin_error_re
     store, _explicit, _inferred, expired = case.entries[0]
 
     paused = _maintain_reference_case(
-        case, transition, now=NOW,
+        case, now=NOW,
         config=AgentConfig(retention_scan_slice_entries=1), settle=False,
     )
     assert paused.ran and paused.retention.scan_partial
     assert store.get_record(expired.id) is not None
     assert _reference_marker(case)['maintenance_partial'] is True
 
-    settled = _maintain_reference_case(case, transition, now=NOW + 1)
+    settled = _maintain_reference_case(case, now=NOW + 1)
     assert settled.ran and not settled.retention.scan_partial
     assert calls
     assert store.get_record(expired.id) is not None

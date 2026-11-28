@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common.nofollow_fs import ManagedFileReadLimitExceeded, read_bytes_beneath
-from agent_py_agent.agent.gateway_parts import multiprocess_generation_retirement as retirement
 from agent_py_agent.agent.gateway_parts import restart_service as service
 from agent_py_agent.agent.gateway_parts.gateway_state_bounds import (
     GATEWAY_STATE_MAX_BYTES,
@@ -28,7 +27,6 @@ from agent_py_agent.agent.gateway_parts.gateway_state_bounds import (
     refs_digest,
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
-from agent_py_agent.agent.gateway_parts.multiprocess_takeover_sources import _role_snapshot
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_sources import (
@@ -132,8 +130,6 @@ def test_stop_with_200_retained_calls_then_restart_twice(tmp_path, monkeypatch):
         # 重启：单进程来源门与代次退役（原 16 KiB 读者）都能读回本代状态。
         with standalone_lifecycle_guard(paths.root) as lifecycle:
             require_standalone_sources(paths, lifecycle)
-            assert retirement.retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle) is None
-        assert set(_role_snapshot(paths.root)) == {"gateway_state.json"}
 
 
 def test_legacy_oversized_state_is_readable_and_healed_by_next_commit(tmp_path):
@@ -142,7 +138,6 @@ def test_legacy_oversized_state_is_readable_and_healed_by_next_commit(tmp_path):
     assert _LEGACY_READER_BYTES < paths.state.stat().st_size < GATEWAY_STATE_MAX_BYTES
     with standalone_lifecycle_guard(paths.root) as lifecycle:
         require_standalone_sources(paths, lifecycle)
-        assert retirement.retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle) is None
     assert gateway_process._commit_gateway_state(paths, {"status": "starting", "pid": os.getpid()})
     assert paths.state.stat().st_size < _LEGACY_READER_BYTES
 
@@ -156,11 +151,6 @@ def test_state_above_shared_limit_reports_oversized_with_size(tmp_path, capsys):
     assert str(raised.value) == "managed file exceeds read limit"
     assert isinstance(raised.value, ValueError) and raised.value.observed_bytes == size
     with standalone_lifecycle_guard(paths.root) as lifecycle:
-        with pytest.raises(StandaloneSourceUnproven, match="retirement_source_oversized"):
-            retirement.retire_dead_multiprocess_generations(paths, target_count=0, lifecycle=lifecycle)
-        event = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
-        assert event["reason"] == "retirement_source_oversized"
-        assert event["size_bytes"] == size and event["max_bytes"] == GATEWAY_STATE_MAX_BYTES
         with pytest.raises(StandaloneSourceUnproven, match=f"retirement_source_oversized：{size} 字节"):
             require_standalone_sources(paths, lifecycle)
 

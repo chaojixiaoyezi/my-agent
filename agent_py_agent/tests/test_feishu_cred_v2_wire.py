@@ -143,10 +143,9 @@ def test_private_interaction_handler_serializes_error_reason_when_present():
     assert body["error_reason"] == "invalid_url"
 
 
-@pytest.mark.parametrize("workers", [0, 2])
-def test_coordinator_mode_form_error_parity_end_to_end(tmp_path, monkeypatch, workers):
-    """Verify both single-worker and coordinator modes return HTTP 400 with form diagnostic."""
-    with validation_case(tmp_path, monkeypatch, workers) as (agent, path, row, body, server, _runtime):
+def test_gateway_form_error_end_to_end(tmp_path, monkeypatch):
+    """通过真实 Gateway 核对可改正表单的 HTTP 400 诊断。"""
+    with validation_case(tmp_path, monkeypatch) as (agent, path, row, body, server):
         adapter = SimpleNamespace(
             my_agent_home=str(agent.home_paths.root),
             _gateway_port=server.server.server_address[1],

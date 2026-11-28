@@ -195,35 +195,23 @@ def test_owner_pending_target_is_revisited_without_holding_the_page_cursor(tmp_p
     assert fourth["background_agent_idle"]["after_thread"] == ids[7]
 
 
-def test_coordinator_gate_refusal_after_idle_proof_preserves_identity_and_slot(tmp_path, monkeypatch):
+def test_idle_policy_revoked_after_proof_preserves_identity_and_slot(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.conversation import background_idle_evidence
-    from agent_py_agent.agent.conversation.background_shutdown import BackgroundCommitRefused
     from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
     host = _host(ensure_my_agent_home(tmp_path / "home"), 24)
-    identity = _thread(host, "old-coordinated")
+    identity = _thread(host, "old-active")
     quota = _tracked(host, [identity.thread_id])
-    active = False
-    prepared = False
-    seen = []
+    observed = []
     actual = background_idle_evidence.idle_activity_evidence
 
     def observe(*args, **kwargs):
-        nonlocal prepared
         evidence = actual(*args, **kwargs)
-        seen.append(active)
-        prepared = evidence.eligible
+        if evidence.eligible:
+            observed.append(identity.thread_id)
+            host.config.background_agent_idle_retire_hours = 0
         return evidence
-
-    def commit(operation):
-        nonlocal active
-        if prepared:
-            raise BackgroundCommitRefused(host.home_paths.owner_id, "authority_rotated")
-        active = True
-        try:
-            return operation()
-        finally:
-            active = False
 
     monkeypatch.setattr(background_idle_evidence, "idle_activity_evidence", observe)
     for _ in range(8):
@@ -234,11 +222,10 @@ def test_coordinator_gate_refusal_after_idle_proof_preserves_identity_and_slot(t
             break
     assert publication["coverage"] == "complete"
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
-    with pytest.raises(BackgroundCommitRefused) as refused:
+    with locked_json_path(host.home_paths.owner_data_dir / "maintenance.json"):
         run_owner_storage_maintenance_slice(host.home_paths, {}, retention, now=200_000,
-                                            coordinator=True, commit_transition=commit, config=host.config)
-    assert refused.value.watermark == "authority_rotated"
-    assert seen == [False]
+                                            state_locked=True, config=host.config)
+    assert observed == [identity.thread_id]
     assert lifecycle.background_identity(host.conversation_store.threads.require(identity.thread_id)).identity_state == "available"
     assert quota.snapshot()["used"] == 1
 

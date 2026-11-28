@@ -1,3 +1,27 @@
+# Gateway 公开启动与生命周期
+
+## 现行入口（S2-W6）
+
+`my-agent gateway run` 启动一个 Gateway 进程。HTTP、请求派发、后台维护和模型传输沿原线程池运行。服务安装与安全重启继续沿选定的 `--config` 路径加载配置。旧 YAML 的 `gateway_worker_process_count` 走未知键规则，加载器记录警告并忽略该值。
+
+启动在恢复请求或构造执行代理之前取得原目录的 `coordinator.lock`，再核查已有状态。这个既有锁文件用于阻止同一根目录启动两个 Gateway。遇到旧协调拓扑的规范记录会返回 `GATEWAY_REVERSE_MIGRATION_UNSUPPORTED`。危险路径、损坏或无法证明的来源会返回 `GATEWAY_STANDALONE_SOURCE_UNPROVEN`。请保留相关目录和回执，先核实旧服务是否已退出及还有哪些请求未结。
+
+## 同 Gateway 实际模型运输额度
+
+`gateway_llm_inflight_limit` 是宿主显式配置，默认 `0` 关闭，范围 `0..4096`。非零时，前台、后台、普通子代理、工作流模型及记忆学习的实际 HTTP / Responses WebSocket 运输，共用当前 Gateway 目录中的 `llm_transport_capacity/`。这是实际模型传输额度，不是业务身份总数、CPU/脚本执行额度、供应商 RPM/TPM 或吞吐容量承诺；容量须通过真实负载测量后设置。
+
+额度只在共享传输入口发出物理尝试之前申请；外层请求、工具执行及父代理等待子代理不持此槽。成功响应持槽到正文结束或连接关闭，异常和取消沿原响应清理归还。原 `LLM_MAX_INFLIGHT` 仍限制单进程调用，`provider_max_concurrent_requests` 仍限制单进程同 origin，两者含义不变。
+
+固定 OS 锁槽跨同目录重启复用，锁文件不可删除或替换；进程死亡由 OS 释放，不按历史任务数量或超时猜测执行结束。容量记录与申请共享短配置锁；改变容量必须先取得全部旧槽，存在活跃运输即以 `GATEWAY_LLM_CAPACITY_BUSY` 拒绝，原容量保持。容量增减不会按请求或重启产生新代槽目录；保留槽数只随曾显式配置的最大容量有界增长。诊断 `counts()` 读取同一 OS 锁权威的占用投影，不建立第二业务账。
+
+宿主只向自身后代继承资源定位环境；该定位不含 owner、凭据、工具授权或业务身份，不授予外部命令访问权。旧未接线进程不受新代码约束，启用前须按原关机/排空流程整体更新同源执行树；不能声称新额度可约束任意独立进程、旧版本或其他 Gateway。该资源额度由当前 Gateway 的传输入口统一申请。
+
+运输等待热路径每轮最多探测4个槽，而非扫描配置容量。每个等待者保留独立循环游标，新等待者和其他进程分别错开起点，不会重置老等待者进度；稳定容量下，每取得 `ceil(limit/4)` 轮配置锁即可覆盖全部槽。有限竞争者在槽最终归还后能推进，但不声称OS锁严格FIFO。等待从5ms有限退避到50ms，并加±20%抖动，避免同步争锁。配置JSON在锁外按文件身份缓存，仅保留一份当前资源快照；短配置锁内核验同一文件身份，再进行常数槽探测。容量诊断 `counts()` 才按显式容量探测，不能将其作为高频热轮询。
+
+---
+
+以下为 2026 年 10 月的历史设计及当时的验收记录。
+
 ## 2026-10-20 迁移run未知与停止摘要窄后继（待非作者复核）
 
 原只读责任核对补用`RUN_STATUS_LEGACY_CREATED`与`AGENT_RUN_TERMINAL_STATUSES`，task_runs/agent_runs未知协议状态拒绝；原空串/created和done/failed/cancelled不因状态本身被判物理busy，TaskLink active/future输入继续保留。后继当前完整责任摘要必须等于正常stop-v1的sources.digest，再沿原本次snapshot/首publisher CAS，不能用停止后变化的新来源替换旧摘要。原2个UNKNOWN+done准确反例复用，原冻结不改；没有补terminal或改deadline。
@@ -8,19 +32,13 @@
 
 实际guard把原(handle,FD)登记为本scope来源；require_held必须保持同一handle对象、原句柄未关闭且FD一致，再核原PID/path/inode。只凭同inode不能把未持锁的新FD当原资源。finally只释放原活栈capture，已关闭则不重复unlock，替换句柄的所有权仍归替换方。此处修复内部对象生命周期，不新增外部授权接口，不改变S2/S3或有限stop观察的含义。
 
-# 公开拓扑与Count0生命周期分片
+## 旧版公开拓扑与 Count0 生命周期分片
 
 状态：S1/原FD补强已由根另行集成；本文追加的S2/S3为独立源码候选，待非作者复核及同home真实验收。旧S1有限观察仍complete=false，不改成物理quiet证明。
 
-## 唯一配置与入口
+## 2026-10-20 的拓扑选择（已退役）
 
-`config/agent_config.yaml`与`settings/config.py::AgentConfig`同为默认`gateway_worker_process_count: 0`，共享`settings/gateway_topology.py`的严格非bool非负int判据。`settings/user_config_capability.py`把它设为宿主部署边界，登记表只展示，不开放模型/聊天自助写入。
-
-`cli/common.py::frozen_gateway_arguments`从真实YAML解析并覆盖外来private count/config；公开start/run/install/restart均使用它。systemd/launchd只保存同一`--config`文件，不复制数量；supervisor共用原CLI配置/owner根解析，其子进程与安全接班argv继续指向同一配置。原`run_coordinated_gateway`直接Namespace只保既有非公开QA，HTTP/requestJSON没有数量权威。
-
-`gateway status`分别展示配置目标和已读state数量，不改变原就绪判据；state未知不补猜为已生效。
-
-运行中拓扑与配置不同，start/restart（包括force）拒绝，不隐式迁移。正常同拓扑安全重启仍沿原实现；MP B4未实现的安全重启继续拒绝。新home继续原正count入口；既有home仅在下述支持版正常停止来源与本次精确迁移门通过后启用。配置本身不构成启用成功。
+旧实现由宿主 YAML 选择单进程或协调器与工作进程拓扑，状态投影分别记录目标数量和探测到的数量。S2-W6 后公开入口只启动单进程 Gateway。以下内容保留当时的实现与未完成实验。
 
 ## Count0同锁与有限身份保存
 
@@ -71,15 +89,3 @@
 新增贯通假例包含历史会话/TaskRun created、原已结attempt、完整native退出和未来pending input/Wake；真实新C publisher及owner/worker原启动门均参与，未启动实际W/服务/模型。真实同home公开0→N、未来卡续接、正常关闭及最终严格/发行门仍由根独占完成，不能用此fake代替。
 
 建议下一步：先由非作者核准确stop/variant/CAS及只读边界，再由根在支持版0正常run/stop后以同一YAML改N，验证原未来输入续接和真实C/W正常退出。生命周期源码单写；其它agent可并行只读复核与Linux验收准备，不并写此源。
-
-## 同 Gateway 实际模型运输额度
-
-`gateway_llm_inflight_limit` 是宿主显式配置，默认 `0` 关闭，范围 `0..4096`。非零时，前台、后台、普通子代理、工作流模型及记忆学习的实际 HTTP / Responses WebSocket 运输，共用当前 Gateway 目录中的 `llm_transport_capacity/`。这是实际模型传输额度，不是业务身份总数、CPU/脚本执行额度、供应商 RPM/TPM 或吞吐容量承诺；容量须通过真实负载测量后设置。
-
-额度只在共享传输入口发出物理尝试之前申请；外层请求、工具执行及父代理等待子代理不持此槽。成功响应持槽到正文结束或连接关闭，异常和取消沿原响应清理归还。原 `LLM_MAX_INFLIGHT` 仍限制单进程调用，`provider_max_concurrent_requests` 仍限制单进程同 origin，两者含义不变。
-
-固定 OS 锁槽跨同目录重启复用，锁文件不可删除或替换；进程死亡由 OS 释放，不按历史任务数量或超时猜测执行结束。容量记录与申请共享短配置锁；改变容量必须先取得全部旧槽，存在活跃运输即以 `GATEWAY_LLM_CAPACITY_BUSY` 拒绝，原容量保持。容量增减不会按请求或重启产生新代槽目录；保留槽数只随曾显式配置的最大容量有界增长。诊断 `counts()` 读取同一 OS 锁权威的占用投影，不建立第二业务账。
-
-宿主只向自身后代继承资源定位环境；该定位不含 owner、凭据、工具授权或业务身份，不授予外部命令访问权。旧未接线进程不受新代码约束，启用前须按原关机/排空流程整体更新同源执行树；不能声称新额度可约束任意独立进程、旧版本或其他 Gateway。当前 Count>0 沿原迁移进入单 Gateway，不为资源限额恢复旧协调器。
-
-运输等待热路径每轮最多探测4个槽，而非扫描配置容量。每个等待者保留独立循环游标，新等待者和其他进程分别错开起点，不会重置老等待者进度；稳定容量下，每取得 `ceil(limit/4)` 轮配置锁即可覆盖全部槽。有限竞争者在槽最终归还后能推进，但不声称OS锁严格FIFO。等待从5ms有限退避到50ms，并加±20%抖动，避免同步争锁。配置JSON在锁外按文件身份缓存，仅保留一份当前资源快照；短配置锁内核验同一文件身份，再进行常数槽探测。容量诊断 `counts()` 才按显式容量探测，不能将其作为高频热轮询。

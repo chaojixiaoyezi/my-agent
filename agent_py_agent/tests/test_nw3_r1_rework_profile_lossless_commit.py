@@ -302,12 +302,12 @@ def test_nw3_r1_p1_04_zero_error_control_and_post_publish_eio_preserves_backup_a
     orig_remove_private = persona_version_ledger.remove_private
     eio_trigger_count = 0
 
-    def _fail_once_post_publish_cleanup(path, *, directory=False, coordinator_io=False):
+    def _fail_once_post_publish_cleanup(path, *, directory=False):
         nonlocal eio_trigger_count
         if eio_trigger_count == 0 and not directory and Path(path).name == "versions.jsonl":
             eio_trigger_count += 1
             raise OSError(errno.EIO, "simulated I/O error")
-        return orig_remove_private(path, directory=directory, coordinator_io=coordinator_io)
+        return orig_remove_private(path, directory=directory)
 
     with monkeypatch.context() as ctx:
         ctx.setattr(persona_version_ledger, "remove_private", _fail_once_post_publish_cleanup)

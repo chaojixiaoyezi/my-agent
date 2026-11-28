@@ -902,7 +902,6 @@ def make_fake_store_func():
             # LLM: 最小Store替身显式选择原False策略，不借缺字段模拟C写权；原SQL/FTS断言保持。
             # 函数用途: 初始化默认本地测试对象，后续维护仍只用原连接与正文替身。
             def __init__(self):
-                self.coordinator_io = False
                 self._fts_available = options["fts_available"]
                 self.db_path = options["db_path"] or Path("/tmp/test.db")
                 self.files_dir = options["files_dir"] or Path("/tmp/files")

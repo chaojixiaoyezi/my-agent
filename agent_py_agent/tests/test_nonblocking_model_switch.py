@@ -1,5 +1,7 @@
 # LLM: 使用真实控制 outbox/claim/线程与受控传输边界；不调用商业模型，不修改用户模型目录。
 # 模块用途: 锁定会话设置非阻塞派发、短事务及菜单收口合同。
+import http.client
+import json
 import threading
 from types import SimpleNamespace
 
@@ -53,10 +55,10 @@ def test_m1_text_model_save_does_not_wait_for_execution_snapshot(monkeypatch):
     calls = []
     listing = {"ok": True, "selected": "A", "profiles": [{"id": "B", "model_name": "B"}]}
     monkeypatch.setattr(service, "_scoped_model_host", lambda *args, **opts: (object(), SimpleNamespace(thread_id="thread")))
-    monkeypatch.setattr(service, "_model_operation", lambda host, operation, payload, thread, source: (calls.append(operation), listing)[1])
+    monkeypatch.setattr(service, "scoped_model_operation", lambda host, operation, payload, thread, scope, *, blocking: (calls.append(operation), listing)[1])
     monkeypatch.setattr(service, "_model_execution_snapshot", lambda *args: (_ for _ in ()).throw(RuntimeError("slow snapshot")))
     result = service.execute_model_text_control(object(), ConversationControlCommand("model", operation="select", value="B"),
-        SimpleNamespace(channel="chat"))
+        SimpleNamespace(channel="chat", metadata={}))
     assert result.ok, result.message
     assert calls == ["list", "select"]
 
@@ -213,48 +215,82 @@ def test_m5_local_save_receipt_without_execution_snapshot(tmp_path, monkeypatch)
     assert result["adoption_status"] == "pending"
 
 
-# LLM: 本机真实 HTTP/C/原 source/原 receipt；只把执行状态快照设为失败，保存不应调用它。
-# 函数用途: 多进程冷菜单也能快速保存，并且原控制操作幂等。
+def post_model(server, body, *, route='/control', actor='ou_fresh_model', credential=True, channel='feishu'):
+    connection = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=3)
+    headers = {'Content-Type': 'application/json', 'X-Channel': channel, 'X-User-Id': actor}
+    if credential:
+        headers['X-Gateway-Token'] = server._local_client_credential
+    try:
+        connection.request('POST', route, json.dumps(body), headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def model_body(*, operation='list', command=None, conversation='model-settings', message='model-message', group=''):
+    metadata = {'message_id': message, 'channel_chat_type': 'group' if group else 'p2p'}
+    if group:
+        metadata['channel_chat_id'] = group
+    result = {'conversation_id': group or conversation, 'metadata': metadata}
+    result.update({'operation': operation} if command is None else {'command': command})
+    return result
+
+
+@pytest.fixture
+def model_gateway(tmp_path):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.tests.test_model_profiles import add
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", auth_enabled=False, feishu_session_lock_enabled=False,
+        gateway_per_user_owner_scoping=False, enable_plugins=False, enable_tools=False, enable_subagents=False,
+        my_agent_home=str(tmp_path / "home")), tmp_path / "workspace")
+    selected, _ = add(agent, model_name="model-B")
+    server = GatewayHTTPServer(0, gateway_paths(agent), params=GatewayHTTPServerParams(agent=agent))
+    try:
+        server.start()
+        yield server, agent, selected
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize("route", ["/client/models", "/control"])
-def test_m5_coordinator_save_skips_slow_snapshot(tmp_path, monkeypatch, route):
-    from agent_py_agent.agent.gateway_parts import model_metadata_transaction as domain
-    from agent_py_agent.tests.test_coordinator_model_card_delivery import delivery_case
-    from agent_py_agent.tests.test_coordinator_model_menu import model_body, post_model
+def test_gateway_save_skips_execution_snapshot(model_gateway, monkeypatch, route):
+    from agent_py_agent.agent.gateway_parts import model_profile_service
 
-    with delivery_case(tmp_path, monkeypatch) as (case, delivered):
-        _agent, host, _path, row, _body, server, _runtime, _sent = case
-        monkeypatch.setattr(domain, "model_execution_snapshot", lambda *args: (_ for _ in ()).throw(RuntimeError("snapshot busy")))
-        selected = "b00f0289-a209-40fe-a3b7-a01cdf972abb"
-        body = ({**model_body(operation="select"), "profile_id": selected} if route == "/client/models"
-                else model_body(command=f"/model {selected}"))
-        status, result = post_model(server, body, route=route, actor=row["actor_id"])
-        assert status == 200 and result["ok"], result
-        receipt = result if route == "/client/models" else result["details"]
-        assert receipt["selected"] == selected and receipt["selection_revision"] > 0
-        assert receipt["saved_at"] > 0 and receipt["adoption_status"] == "pending"
-        thread = host.conversation_store.threads.require(receipt["thread_id"])
-        assert thread.model_profile_id == selected and not delivered
-        if route == "/control":
-            assert post_model(server, body, route=route, actor=row["actor_id"])[1] == result
+    server, agent, selected = model_gateway
+    monkeypatch.setattr(model_profile_service, "_model_execution_snapshot",
+                        lambda *_args: pytest.fail("保存不得读取执行快照"))
+    body = ({**model_body(operation="select"), "profile_id": selected} if route == "/client/models"
+            else model_body(command=f"/model {selected}"))
+    status, result = post_model(server, body, route=route, actor="local", channel="chat")
+    assert status == 200 and result["ok"], result
+    receipt = result if route == "/client/models" else result["details"]
+    assert receipt["selected"] == selected and receipt["selection_revision"] > 0
+    assert receipt["saved_at"] > 0 and receipt["adoption_status"] == "pending"
+    assert agent.conversation_store.threads.require(receipt["thread_id"]).model_profile_id == selected
+    if route == "/control":
+        assert post_model(server, body, route=route, actor="local", channel="chat")[1] == result
 
 
-# LLM: 真实冷 C 的同一设置权限路径；探测入口若被调用立即失败，保存不依赖加载业务 Agent。
-# 函数用途: 档位设置作为纯元数据操作保存，而非排队等待业务工作者。
-def test_m6_cold_effort_save_without_probe_or_business_agent(tmp_path, monkeypatch):
+def test_effort_save_without_provider_probe_when_disabled(model_gateway, monkeypatch):
     from agent_py_agent.agent.settings import reasoning_probe
-    from agent_py_agent.tests.test_coordinator_model_card_delivery import delivery_case
-    from agent_py_agent.tests.test_coordinator_model_menu import model_body, post_model
 
-    monkeypatch.setattr(reasoning_probe, "effort_probe_lines", lambda *args: pytest.fail("保存不得探测"))
-    with delivery_case(tmp_path, monkeypatch) as (case, delivered):
-        _agent, host, _path, row, _body, server, _runtime, _sent = case
-        body = model_body(command="/effort high")
-        status, result = post_model(server, body, route="/control", actor=row["actor_id"])
-        assert status == 200 and result["ok"], result
-        thread = host.conversation_store.threads.require(result["details"]["thread_id"])
-        assert thread.reasoning_effort == "high"
-        assert post_model(server, body, route="/control", actor=row["actor_id"])[1] == result
-        assert server.agent is None and not delivered
+    server, agent, _ = model_gateway
+    agent.config.reasoning_control_auto_probe = False
+    monkeypatch.setattr(reasoning_probe, "_start", lambda *args: pytest.fail("禁用自动探测时不应启动供应商请求"))
+    body = model_body(command="/effort high")
+    status, result = post_model(server, body, actor="local", channel="chat")
+    assert status == 200 and result["ok"], result
+    thread = agent.conversation_store.threads.require(result["details"]["thread_id"])
+    assert thread.reasoning_effort == "high"
+    assert post_model(server, body, actor="local", channel="chat")[1] == result
 
 
 # LLM: 同一个逻辑请求在冻结点后不重新读档位，下一次安全点才采用新值；直接使用原模型依赖作用域。
@@ -391,23 +427,16 @@ def test_m3_full_enqueue_keeps_real_input_draft(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-# LLM: 本机真实 HTTP/C/原收据及 CAS；同 ID 不可换 revision，旧菜单不能覆盖新窗口选择。
-# 函数用途: 验证 Gateway 菜单控制沿原消息携带完整 CAS 输入。
-def test_m4_gateway_menu_keeps_revision_and_identity(tmp_path, monkeypatch):
-    from agent_py_agent.tests.test_coordinator_model_card_delivery import delivery_case
-    from agent_py_agent.tests.test_coordinator_model_menu import model_body, post_model
-
-    with delivery_case(tmp_path, monkeypatch) as (case, _delivered):
-        _agent, _host, _path, row, _body, server, _runtime, _sent = case
-        profile = "b00f0289-a209-40fe-a3b7-a01cdf972abb"
-        body = model_body(command=f"/model {profile}")
-        body["metadata"]["model_payload"] = {"profile_id": profile, "expected_revision": 999}
-        status, result = post_model(server, body, route="/control", actor=row["actor_id"])
-        assert status == 200 and not result["ok"], result
-        assert post_model(server, body, route="/control", actor=row["actor_id"])[1] == result
-        changed = {**body, "metadata": {**body["metadata"], "model_payload": {"profile_id": profile, "expected_revision": 0}}}
-        status, conflict = post_model(server, changed, route="/control", actor=row["actor_id"])
-        assert status == 409 or conflict.get("control_state") == "conflict"
+def test_m4_gateway_menu_keeps_revision_and_identity(model_gateway):
+    server, _agent, profile = model_gateway
+    body = model_body(command=f"/model {profile}")
+    body["metadata"]["model_payload"] = {"profile_id": profile, "expected_revision": 999}
+    status, result = post_model(server, body, actor="local", channel="chat")
+    assert status == 200 and not result["ok"], result
+    assert post_model(server, body, actor="local", channel="chat")[1] == result
+    changed = {**body, "metadata": {**body["metadata"], "model_payload": {"profile_id": profile, "expected_revision": 0}}}
+    status, conflict = post_model(server, changed, actor="local", channel="chat")
+    assert status == 409 or conflict.get("control_state") == "conflict"
 
 
 # LLM: 仅替换运输与弹窗视图，真实 save_selection、持久 outbox、设置 worker/claim 与结果观察者均执行。

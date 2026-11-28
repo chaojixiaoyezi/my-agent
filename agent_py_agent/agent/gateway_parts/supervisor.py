@@ -36,7 +36,11 @@ from .io import read_json_file_report, write_json_file_atomic
 from .paths import GatewayPaths, gateway_paths
 from .process_control import is_pid_alive, terminate_pid, wait_for_pid_exit
 from .restart_service import restart_completed_path, restart_request_path, restart_state_path
-from .standalone_sources import has_retired_gateway_role
+from .standalone_sources import (
+    StandaloneSourceUnproven,
+    check_standalone_sources,
+    has_retired_gateway_role,
+)
 from .status_rendering import _iso_timestamp, gateway_snapshot_readiness
 
 # 计划重启等待旧实例交接的宽限秒数。
@@ -375,6 +379,11 @@ def start_gateway(supervisor) -> int | None:
         return None
     try:
         _require_start_configuration(supervisor)
+        check_standalone_sources(supervisor._paths)
+    except StandaloneSourceUnproven as error:
+        _observe_supervisor_failure(supervisor, error.error_code)
+        supervisor._log_error(f"{error.error_code}：{error}")
+        return None
     except (OSError, ValueError) as error:
         _observe_supervisor_failure(supervisor, "gateway_start_identity_unconfirmed")
         supervisor._log_error(f"Gateway启动配置或目录未确认：{type(error).__name__}；请核对所选配置及 HOME。")

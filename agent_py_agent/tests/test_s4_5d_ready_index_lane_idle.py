@@ -102,7 +102,6 @@ def _dispatcher(paths):
     dispatcher = object.__new__(gateway_loops._RequestDispatcher)
     dispatcher.paths = paths
     dispatcher.context = SimpleNamespace()
-    dispatcher._admission_gate = None
     dispatcher._scan_gate = request_worker.GatewayInboxScanGate()
     dispatcher._commit_background_segment = lambda operation, watermark: operation()
     return dispatcher
@@ -117,12 +116,6 @@ def test_lane_step_idles_until_the_audit_and_never_on_work(tmp_path, monkeypatch
     assert isinstance(result, LaneIdle), "无脏、无到期：空载"
     assert 0.6 <= float(result) <= 0.8 and 0 < result.due_seconds <= 30.5, "到期不越过下一次审计"
     assert not isinstance(dispatcher._ready_index_lane_step(("x.json",)), LaneIdle), "陈旧提示：有活"
-    dispatcher._admission_gate = object()
-    assert not isinstance(dispatcher._ready_index_lane_step(()), LaneIdle), "协调路径不声明空载"
-    dispatcher._admission_gate = None
-    dispatcher.context = SimpleNamespace(control_plane=object())
-    assert not isinstance(dispatcher._ready_index_lane_step(()), LaneIdle), "协调路径不声明空载"
-    dispatcher.context = SimpleNamespace()
     monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", lambda *_a, **_k: True)
     result = dispatcher._ready_index_lane_step(())
     assert not isinstance(result, LaneIdle) and result == gateway_loops.GATEWAY_REQUEST_POLL_INTERVAL_SECONDS

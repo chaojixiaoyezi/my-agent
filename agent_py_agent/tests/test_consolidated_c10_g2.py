@@ -32,11 +32,7 @@ from agent_py_agent.agent.agent_core.runtime.guidance import (
     inject_pending_guidance,
 )
 from agent_py_agent.agent.backends import ModelResponse
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from agent_py_agent.agent.common.tool_write_context import ToolWriteContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.concurrency import interrupt
 from agent_py_agent.agent.concurrency.work_item_pool import WorkItemHandle, WorkItemPool
 from agent_py_agent.agent.contracts.model_call_ledger import (
@@ -436,24 +432,8 @@ def requeue(lane, claim, kind, monkeypatch):
     if kind == "owner":
         return worker._requeue_owner_capacity(lane.paths, claim.path, read_json_file(claim.path))
     response = {"id": claim.request_id, "status": "failed"}
-    if kind == "provider":
-        response["provider_transient_resume"] = {"resume_count": 1, "error_code": "PROVIDER_TIMEOUT"}
-    else:
-        from agent_py_agent.agent.gateway_parts import (
-            multiprocess_background_execution as background,
-        )
-        from agent_py_agent.agent.gateway_parts.recovery import requeue_current_processing_request
-
-        # 只替换后台消费者身份接缝；实际 T/lease CAS、写 pending 和移动仍用生产入口。
-        def pending(*_):
-            return requeue_current_processing_request(
-                lane.paths, claim,
-                GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id),
-                not_before_at=worker.time.time() + 30,
-            )
-
-        monkeypatch.setattr(background, "requeue_pending_background_request", pending)
-        response.update(kind="background", background_result={"outcome": "pending"})
+    assert kind == "provider"
+    response["provider_transient_resume"] = {"resume_count": 1, "error_code": "PROVIDER_TIMEOUT"}
     finish(lane, claim, response)
     return True
 
@@ -495,7 +475,7 @@ def test_terminal_cleans_only_its_claim_binding(lane, provisional):
     assert other in worker._CLAIM_EPOCHS
 
 
-@pytest.mark.parametrize("kind", ["provider", "owner", "background"])
+@pytest.mark.parametrize("kind", ["provider", "owner"])
 @pytest.mark.parametrize("provisional", [False, True])
 def test_successful_requeue_releases_actor_and_can_be_reclaimed(lane, monkeypatch, kind, provisional):
     enqueue(lane)
@@ -559,7 +539,7 @@ def test_uncommitted_terminal_preserves_actor_binding_and_stop(lane, monkeypatch
     assert claim.request_id in lane.scheduler.sequencer._box(key).stopped
 
 
-@pytest.mark.parametrize("kind", ["provider", "owner", "background"])
+@pytest.mark.parametrize("kind", ["provider", "owner"])
 def test_failed_requeue_keeps_its_actor_and_binding(lane, monkeypatch, kind):
     enqueue(lane)
     claim, _, _ = dispatch(lane)
@@ -694,7 +674,7 @@ def test_owner_capacity_process_notifies_only_after_transition_exit(lane, monkey
     assert exact not in worker._CLAIM_EPOCHS
 
 
-@pytest.mark.parametrize("kind", ["provider", "owner", "background"])
+@pytest.mark.parametrize("kind", ["provider", "owner"])
 @pytest.mark.parametrize("stop_at", ["before_move", "after_move"])
 def test_stop_interleaved_with_requeue_preserves_tombstone(lane, monkeypatch, kind, stop_at):
     enqueue(lane)
@@ -744,7 +724,7 @@ def test_owner_capacity_changed_claim_cannot_release_reservation(lane):
 
 
 @pytest.mark.parametrize("lane", [0], indirect=True)
-@pytest.mark.parametrize("kind", ["provider", "background"])
+@pytest.mark.parametrize("kind", ["provider"])
 def test_disabled_actor_requeue_then_terminal_leaves_no_request_bindings(lane, monkeypatch, kind):
     assert lane.scheduler is None
     assert lane.agent.config.owner_epoch_fence_enabled is False
@@ -1047,20 +1027,17 @@ def test_verified_stale_processing_recovery_handoff(lane, outcome, stopped):
 
 @pytest.mark.parametrize("lane", [4], indirect=True)
 def test_unproven_recovery_source_retains_actor_and_claim(lane):
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionOutcomeUncertainError,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_processing_recovery import (
-        recover_stale_processing,
-    )
+    from agent_py_agent.agent.gateway_parts.standalone_sources import ReverseMigrationUnsupported
 
     enqueue(lane)
     claim, _, _ = dispatch(lane)
     payload, key, exact, _ = bind(lane, claim)
+    update_json_file_atomic(claim.path, lambda row: {**row, "route": {"unknown_executor": True}})
     before = claim.path.read_bytes()
-    context = recovery._RecoveryContext(worker.time.time(), 2, 1, False, lane.agent, 1, admission_gate=object())
-    with _no_resource_growth(), pytest.raises(RequestExecutionOutcomeUncertainError):
-        recover_stale_processing(lane.paths, claim.path, payload, context, recovery._settle_stale_processing)
+    context = recovery._RecoveryContext(worker.time.time(), 2, 1, False, lane.agent, 1)
+    report = recovery.read_json_file_report(claim.path)
+    with _no_resource_growth(), pytest.raises(ReverseMigrationUnsupported):
+        recovery._recover_one_processing_request(lane.paths, claim.path, context, report)
     assert claim.path.read_bytes() == before
     assert lane.scheduler.sequencer.snapshot(key)["active"] == (claim.request_id, claim.execution_attempt_id, 7)
     assert exact in worker._CLAIM_EPOCHS
@@ -1195,10 +1172,6 @@ def test_committed_stop_contention_keeps_durable_cancel_authoritative(lane, monk
 @pytest.mark.parametrize("lane", [4], indirect=True)
 @pytest.mark.parametrize("change", ["new_attempt", "new_epoch", "move_error"])
 def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, capsys, change):
-    from agent_py_agent.agent.gateway_parts.multiprocess_processing_recovery import (
-        recover_stale_processing,
-    )
-
     enqueue(lane)
     claim, _, _ = dispatch(lane)
     payload, key, exact, other = bind(lane, claim)
@@ -1221,7 +1194,7 @@ def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, c
 
         monkeypatch.setattr(Path, "replace", move)
     with _no_resource_growth():
-        assert recover_stale_processing(
+        assert recovery._recover_and_release_actor(
             lane.paths, claim.path, payload, context, recovery._settle_stale_processing,
         ) == ""
     if change == "move_error":
@@ -1240,8 +1213,6 @@ def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, c
 @pytest.mark.parametrize("lane", [4], indirect=True)
 @pytest.mark.parametrize("outcome", ["archived", "failed", "requeued"])
 def test_recovery_notifies_actor_after_original_transition_exit(lane, monkeypatch, outcome):
-    from agent_py_agent.agent.gateway_parts import multiprocess_processing_recovery as metadata
-
     enqueue(lane)
     claim, _, _ = dispatch(lane)
     payload, key, exact, _ = bind(lane, claim)
@@ -1250,7 +1221,7 @@ def test_recovery_notifies_actor_after_original_transition_exit(lane, monkeypatc
             claim.request_id, payload, {"id": claim.request_id, "status": "done", "ok": True},
         ))
     entered, notifications, trace = [], [], []
-    original_scope = metadata.gateway_turn_transition
+    original_scope = recovery.gateway_turn_transition
     original_post = lane.scheduler.post
 
     @contextmanager
@@ -1275,7 +1246,7 @@ def test_recovery_notifies_actor_after_original_transition_exit(lane, monkeypatc
             notifications.append(command)
         return original_post(command, **kwargs)
 
-    monkeypatch.setattr(metadata, "gateway_turn_transition", scope)
+    monkeypatch.setattr(recovery, "gateway_turn_transition", scope)
     monkeypatch.setattr(lane.scheduler, "post", post)
     context = recovery._RecoveryContext(
         worker.time.time() + 1000, 2 if outcome == "requeued" else 1, 1, False, None, 1,
@@ -2619,21 +2590,14 @@ def test_final_append_eio_recovers_once_without_retained_shutdown_slice(
     assert manager.wait() == []
 
 
-@pytest.fixture(params=["outcome", "bounded", "context", "tool"])
+@pytest.fixture(params=["bounded", "tool"])
 def unsettled_error(request, monkeypatch):
     if request.param == "bounded":
         # 使用原有界调用实际生成的异常；不伪造 worker 已退出的证明。
         with held_call(monkeypatch, key="r5-pending-delivery") as (error, _call):
             yield error
     else:
-        yield {
-            "outcome": RequestExecutionOutcomeUncertainError({
-                "id": "original-r5-request", "execution_attempt_id": "original-r5-attempt",
-                "lease_epoch": 1, "lease_owner": "original-r5-owner",
-            }, "r5-pending-delivery"),
-            "context": RequestExecutionContextUnavailable("original_context_unavailable"),
-            "tool": ToolWriteContextUnavailable("original_tool_context_unavailable"),
-        }[request.param]
+        yield ToolWriteContextUnavailable("original_tool_context_unavailable")
 
 
 def test_pending_delivery_does_not_settle_uncertain_execution(tmp_path, unsettled_error):

@@ -153,7 +153,7 @@ def test_index_cursor_resumes_after_compaction_inode_swap_and_drains_lane(tmp_pa
     assert sum(rep['repaired'] for rep in followups) == 1, followups
     assert path.read_bytes() == compacted_bytes
 
-    # 协调器维护通道在索引压缩换 inode 后同样不能卡死在同一 page 游标上。
+    # 宿主维护通道在索引压缩换 inode 后同样不能卡死在同一 page 游标上。
     path2 = _write_index(home, _row(home, root) * 3)
     page1 = reconcile_home_index_page(home, owner_id=home.owner_id, limit=1)
     assert compact_index_file(path2).compacted is True
@@ -163,7 +163,7 @@ def test_index_cursor_resumes_after_compaction_inode_swap_and_drains_lane(tmp_pa
         req = SimpleNamespace(
             home=home,
             kind='global_indexes',
-            coordinator=True,
+            include_global_indexes=True,
             cursor=lane_cursor,
             budget=StorageLaneBudget(2, 8388608, None),
             run_write=lambda fn: fn(),

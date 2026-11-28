@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.tests.test_memory_promotion_v2 import _explicit, _runtime
 
 
@@ -146,15 +147,13 @@ def test_m2_failed_condense_remains_durable_and_resumes_on_empty_ready_batch(tmp
 
 # LLM: 隔离真实仓库上的定向回归，不改变权限、原断言或生产输入。
 # 函数用途: 未知批次跳过治理并保留耐久责任。
-@pytest.mark.parametrize("kind", ["missing", "transport", "exit"])
-def test_m2_uncertain_batch_skips_condense_and_keeps_durable_obligation(tmp_path, monkeypatch, kind):
-    from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
+def test_m2_uncertain_batch_skips_condense_and_keeps_durable_obligation(tmp_path, monkeypatch):
     from agent_py_agent.tests.test_memory_curator_v2 import _service
 
     service, store, thread = _runtime(tmp_path)
     candidate = _explicit(service, store, thread, content="未知批次前已提交的事实")
     curator = _service(tmp_path / "curator-data", SimpleNamespace(), store)
-    error = _unknown(kind)
+    error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
     calls = []
 
     # LLM: 仅观察或注入测试边界，未指定替换的行为仍委托真实实现。
@@ -269,7 +268,6 @@ def test_m2_concurrent_empty_batch_cannot_lose_later_formal_commit_debt(tmp_path
     from contextvars import Context
 
     from agent_py_agent.agent.memory_store.promotion import _register_condense_debt, promotion_batch
-    from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
 
     service, store, thread = _runtime(tmp_path)
     candidate = _explicit(service, store, thread, content="空批早结束以后才提交的正式事实")
@@ -289,7 +287,7 @@ def test_m2_concurrent_empty_batch_cannot_lose_later_formal_commit_debt(tmp_path
             pass
 
     monkeypatch.setattr(service.long_term, "condense", condense)
-    error = _unknown("exit")
+    error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
     try:
         with promotion_batch(long_term=service.long_term, candidates=service.candidates):
             _register_condense_debt(service.long_term, service.candidates, False)
@@ -308,14 +306,12 @@ def test_m2_concurrent_empty_batch_cannot_lose_later_formal_commit_debt(tmp_path
 
 # LLM: 隔离真实仓库上的定向回归，不改变权限、原断言或生产输入。
 # 函数用途: 捕获内层未知也不能恢复整批治理资格。
-@pytest.mark.parametrize("kind", ["missing", "transport", "exit"])
-def test_m2_nested_caught_unknown_still_poison_entire_condense_batch(tmp_path, monkeypatch, kind):
+def test_m2_nested_caught_unknown_still_poison_entire_condense_batch(tmp_path, monkeypatch):
     from agent_py_agent.agent.memory_store.promotion import promotion_batch
-    from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
 
     service, store, thread = _runtime(tmp_path)
     candidate = _explicit(service, store, thread, content="嵌套未知被调用方捕获也不能治理")
-    error, calls = _unknown(kind), []
+    error, calls = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed"), []
     monkeypatch.setattr(service.long_term, "condense", lambda: calls.append(True))
     with promotion_batch(long_term=service.long_term, candidates=service.candidates):
         with pytest.raises(type(error)) as caught:

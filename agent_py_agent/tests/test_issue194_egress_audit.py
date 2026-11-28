@@ -15,7 +15,6 @@ from agent_py_agent.agent.attempt.egress_audit import (
     EgressAuditStore,
     EgressAuditUnavailable,
 )
-from agent_py_agent.agent.common import global_write_guard
 from agent_py_agent.agent.contracts.gates.network_safety import NetworkEgressPolicy
 from agent_py_agent.agent.user_space import owner_policy
 
@@ -101,17 +100,11 @@ def test_audit_writer_and_reader_reject_linked_database(tmp_path):
     assert target.read_text(encoding="utf-8") == "unchanged"
 
 
-def test_worker_can_only_append_broker_facts_and_maintenance_preserves_owner_rows(tmp_path, monkeypatch):
+def test_broker_audit_and_maintenance_preserve_owner_rows(tmp_path):
     store = EgressAuditStore(tmp_path)
     _append_update(store)
     _append(store, "local/bob")
-    monkeypatch.setattr(global_write_guard, "_restricted_writer", lambda: "worker")
     _append(store)
-    with pytest.raises(global_write_guard.GlobalWriteInWorkerError):
-        _append_update(store)
-    with pytest.raises(global_write_guard.GlobalWriteInWorkerError):
-        store.maintenance_step(owner_id="local/alice")
-    monkeypatch.setattr(global_write_guard, "_restricted_writer", lambda: None)
     assert store.maintenance_step(owner_id="local/alice", legal_hold=True)["reason"] == "legal_hold"
     assert store.maintenance_step(owner_id="local/alice")["state"] == "preserved"
     assert len(store.page()["entries"]) == 3

@@ -83,10 +83,11 @@ class LocalStoreMaintenanceMixin:
     # LLM: 回收独立于事件裁剪；C沿原事务/末门，NONE整库转换只准小库、足够磁盘且非C。
     # 函数用途: 有界释放增量库空闲页，或明确解释旧库为何需要离线维护。
     def incremental_vacuum_step(self, *, max_pages: int = LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT,
-                                allow_convert: bool = False) -> dict:
+                                allow_convert: bool = False, commit_gate=None) -> dict:
         if type(max_pages) is not int or max_pages <= 0:
             raise ValueError("incremental vacuum page budget must be positive")
         connection = self._connection
+        write = commit_gate or (lambda operation: operation())
         try:
             with connection() as conn:
                 before = _local_store_vacuum_state(conn)
@@ -105,18 +106,24 @@ class LocalStoreMaintenanceMixin:
                     self.db_path, before, allow_convert=allow_convert)
                 if reason is not None:
                     return {**result, "deferred_reason": reason}
-                with self._connection() as conn:
-                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL").fetchall()
-                    conn.execute("VACUUM").fetchall()
-                    conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?, 'false')",
-                                 (FTS_ROWID_ALIGNED_KEY,))
-                    conn.commit()
+                def convert():
+                    with connection() as conn:
+                        conn.execute("PRAGMA auto_vacuum=INCREMENTAL").fetchall()
+                        conn.execute("VACUUM").fetchall()
+                        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?, 'false')",
+                                     (FTS_ROWID_ALIGNED_KEY,))
+                        conn.commit()
+
+                write(convert)
                 mode_name = "converted"
             elif due:
                 statement = f"PRAGMA incremental_vacuum({int(max_pages)})"
-                with self._connection() as conn:
-                    execute_runtime_statement(conn, statement).fetchall()
-                    conn.commit()
+                def release_pages():
+                    with connection() as conn:
+                        execute_runtime_statement(conn, statement).fetchall()
+                        conn.commit()
+
+                write(release_pages)
 
             # LLM: checkpoint不在BEGIN内；C仍消费原末门，完整回填和物理缩小后才报释放量。
             # 函数用途: 返回SQLite自身的checkpoint状态，不把PASSIVE未回填完冒充成功。
@@ -135,7 +142,7 @@ class LocalStoreMaintenanceMixin:
                             conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                     return rows
 
-            checkpoint_rows = checkpoint()
+            checkpoint_rows = write(checkpoint)
             with connection() as conn:
                 _mode, after_free, after_pages, _page_size = _local_store_vacuum_state(conn)
             busy, frames, copied = checkpoint_rows[0]
@@ -601,7 +608,7 @@ def _local_events_advance(
     if budget.exhausted(size=scanned_bytes):
         vacuum = {"performed": False, "deferred_reason": "budget_exhausted"}
     else:
-        vacuum = store.incremental_vacuum_step(allow_convert=True)
+        vacuum = store.incremental_vacuum_step(allow_convert=request.commit is None, commit_gate=commit_gate)
     with store._connection() as conn:
         after = _local_events_snapshot(conn, store.db_path, age_before)
     return deleted_db, deleted_jsonl, scanned_bytes, vacuum, after, segments_pending
@@ -683,7 +690,7 @@ def local_events_deletion_veto(policy, policy_error) -> str | None:
     return None
 
 
-#   按龄删除时若策略已关闭或收紧保留天数，同样以 retention_refused 停止。协调者路径原有提交校验不变。
+# 按龄删除时若策略已关闭或收紧保留天数，同样以 retention_refused 停止。
 # 函数用途: 在破坏性提交前复核本 owner 当前保留策略，被否决时抛出 LocalEventsDeletionVetoed。
 def _check_local_events_policy_before_commit(
     policy_path: Path, *, now: float, age_before: float | None,
@@ -711,6 +718,35 @@ def build_local_events_policy_gate(policy_path: Path, *, now: float, age_before:
     def gate(operation):
         _check_local_events_policy_before_commit(policy_path, now=now, age_before=age_before)
         return operation()
+
+    return gate
+
+
+class _LocalEventsAdmissionError(Exception):
+    """区分调用方撤权和可按通道回执处理的磁盘故障。"""
+
+
+def _local_events_write_gate(request, policy_gate):
+    if request.commit is None:
+        return policy_gate
+
+    def gate(operation):
+        io_error = None
+
+        def apply():
+            nonlocal io_error
+            try:
+                return policy_gate(operation)
+            except (OSError, sqlite3.Error) as exc:
+                io_error = exc
+                raise
+
+        try:
+            return request.run_write(apply)
+        except (OSError, sqlite3.Error) as exc:
+            if exc is io_error:
+                raise
+            raise _LocalEventsAdmissionError() from exc
 
     return gate
 
@@ -773,7 +809,7 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
         vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
         if vacuum_work and snapshot[2][0] == 0:
             reason = _local_store_conversion_deferral(
-                db_path, snapshot[2], allow_convert=True)
+                db_path, snapshot[2], allow_convert=request.commit is None)
             if reason is not None:
                 vacuum_work = False
                 vacuum["deferred_reason"] = reason
@@ -782,18 +818,20 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
             if budget.remaining_ms() <= 0 and not event_work:
                 receipt["backlog"] = snapshot[0] if snapshot else 0
                 return {**receipt, "cursor": prior, "deferred_reason": "budget_exhausted"}
-            # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
-            token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
-            try:
-                store = LocalStore(db_path)
-            finally:
-                _FTS_BATCH_LIMITS.reset(token)
             policy_gate = build_local_events_policy_gate(
                 Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
             )
+            write = _local_events_write_gate(request, policy_gate)
+            # 旧库构造可能更新 schema；管理员在写入前重新核权，正常已就绪空库仍走只读预检。
+            # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
+            token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
+            try:
+                store = write(lambda: LocalStore(db_path)) if request.commit is not None else LocalStore(db_path)
+            finally:
+                _FTS_BATCH_LIMITS.reset(token)
             deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
                 store, request, snapshot, budget, receipt,
-                segments_due=segment_work, age_before=age_before, commit_gate=policy_gate,
+                segments_due=segment_work, age_before=age_before, commit_gate=write,
             )
             receipt.update(deleted_items=deleted, bytes=scanned,
                            freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
@@ -807,6 +845,9 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
             receipt["skipped"]["vacuum_deferred"] = 1
             receipt["deferred_reason"] = vacuum["deferred_reason"]
         receipt["cursor"].update(phase="events" if pending else "vacuum", cycle_pending=cycle_pending)
+    except _LocalEventsAdmissionError as exc:
+        original = exc.__cause__
+        raise original from original.__cause__
     except LocalEventsDeletionVetoed as veto:
         return {
             **receipt,
@@ -890,9 +931,12 @@ def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: 
 def _event_step_transaction(store, operation, *, commit_gate=None):
     with store._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        result = operation(conn) if commit_gate is None else commit_gate(lambda: operation(conn))
-        conn.commit()
-        return result
+        def apply():
+            result = operation(conn)
+            conn.commit()
+            return result
+
+        return apply() if commit_gate is None else commit_gate(apply)
 
 
 _EVENT_STEP_TEMP_NAME = re.compile(r"\.events-prune-[a-zA-Z0-9_-]+\.step")
@@ -1028,7 +1072,7 @@ def _expire_event_segments(store, max_bytes, *, age_before: float | None = None,
     result["removed_bytes"] += removed_bytes
     result["expired_by_age"] += removed
     if cursor != saved:
-        _event_step_transaction(store, lambda conn: _save_segment_verify_cursor(conn, cursor))
+        _event_step_transaction(store, lambda conn: _save_segment_verify_cursor(conn, cursor), commit_gate=commit_gate)
     if isinstance(cursor, dict) or unresolved:
         receipt_cursor = dict(cursor) if isinstance(cursor, dict) else {}
         if unresolved:

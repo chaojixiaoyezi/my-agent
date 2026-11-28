@@ -1,4 +1,4 @@
-"""J1原formal前工具账本隐私链：真实SQLite、JSON门外、精确CAS及原checkpoint。"""
+"""从真实 SQLite 与记忆删除入口核对脱敏的内容、身份和事务边界。"""
 from __future__ import annotations
 
 import json
@@ -6,12 +6,10 @@ import sqlite3
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
-from agent_py_agent.agent.common.owner_write_errors import LocalControlCoordinatorUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.local_storage import ledger_redaction as ledger
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
-from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
 SECRET = "应删除的私有正文"
 
@@ -21,7 +19,7 @@ SECRET = "应删除的私有正文"
 def seed(store, count=1):
     with sqlite3.connect(store.db_path) as conn:
         for index in range(count):
-            payload = json.dumps({"content": SECRET, "nested": [SECRET, {"safe": "unchanged"}]}, ensure_ascii=False)
+            payload = json.dumps({"content": SECRET, "nested": [SECRET, {"safe": "unchanged"}], "numbers": [1, 1.0]}, ensure_ascii=False)
             conn.execute("INSERT INTO runtime_gate_ledger(run_id,operation_id,tool,parameters_json,runtime_gate_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                          ("r", f"op-{index}", "remember", payload, payload, "succeeded", 1, 2))
             conn.execute("INSERT INTO tool_operations(owner_id,run_id,operation_id,tool,args_hash,idempotency_key,idempotency_scope,idempotency_namespace,status,holder_id,lease_expires_at,result_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -37,129 +35,102 @@ def rows(store, table):
         return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY operation_id")]
 
 
-# LLM: 真实C Store与原global scope，fake仅外层同步末门，不替换SQL/JSON业务。
-# 函数用途: 为每次测试创建隔离同库并保实际门持时。
-def store_with_source(tmp_path, count=1):
-    door = Door()
-    with global_write_commit_scope(door):
-        store = LocalStore(tmp_path / "ledger.db", coordinator_io=True)
+def ledger_store(tmp_path, count=1):
+    store = LocalStore(tmp_path / "ledger.db")
     seed(store, count)
-    return store, door
+    return store
 
 
-def test_original_and_c_redaction_produce_same_payloads_and_preserve_identity(tmp_path):
-    default = LocalStore(tmp_path / "default.db")
-    seed(default)
-    store, door = store_with_source(tmp_path / "c")
-    before = {table: rows(store, table) for table in ["runtime_gate_ledger", "tool_operations"]}
-    assert default.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 2
-    with global_write_commit_scope(door):
-        assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 2
-    for table in before:
-        actual = rows(store, table)
-        assert actual == rows(default, table)
-        for key in before[table][0]:
+def test_redaction_preserves_identity_and_unrelated_tool(tmp_path):
+    store = ledger_store(tmp_path, count=2)
+    tables = ("runtime_gate_ledger", "tool_operations")
+    with sqlite3.connect(store.db_path) as conn:
+        for table in tables:
+            conn.execute(f"UPDATE {table} SET tool='other' WHERE operation_id='op-1'")
+    before = {table: rows(store, table) for table in tables}
+    assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 2
+    for table, (changed, untouched) in before.items():
+        actual, other = rows(store, table)
+        assert other == untouched
+        for key, value in changed.items():
             if key not in {"parameters_json", "runtime_gate_json", "result_json"}:
-                assert actual[0][key] == before[table][0][key]
-        assert SECRET not in str(actual)
-
-
-@pytest.mark.parametrize("offset", [1, 2, 3])
-def test_redaction_prepare_transaction_checkpoint_source_failures_keep_same_object(tmp_path, offset):
-    store, door = store_with_source(tmp_path)
-    before = rows(store, "runtime_gate_ledger")
-    door.reject_at = door.calls + offset
-    with global_write_commit_scope(door), pytest.raises(LocalControlCoordinatorUnavailable) as caught:
-        store.redact_tool_ledger_content(tool="remember", contents={SECRET})
-    assert caught.value is door.error
-    assert door.calls == door.reject_at
-    if offset < 3:
-        assert rows(store, "runtime_gate_ledger") == before
-    else:
-        assert SECRET not in str(rows(store, "runtime_gate_ledger"))
-
-
-@pytest.mark.parametrize("table,change", [("runtime_gate_ledger", "update"), ("tool_operations", "update"),
-                                          ("runtime_gate_ledger", "insert"), ("tool_operations", "delete")])
-def test_full_raw_cas_detects_concurrent_changes_before_any_redaction_dml(tmp_path, monkeypatch, table, change):
-    store, door = store_with_source(tmp_path)
-    original = ledger._prepare_ledger_redaction
-    expected = []
-    def prepare_then_change(*args):
-        plan = original(*args)
-        with sqlite3.connect(store.db_path) as conn:
-            if change == "update":
-                conn.execute(f"UPDATE {table} SET updated_at=999 WHERE operation_id='op-0'")
-            elif change == "delete":
-                conn.execute(f"DELETE FROM {table} WHERE operation_id='op-0'")
+                assert actual[key] == value
             else:
-                conn.execute("INSERT INTO runtime_gate_ledger(run_id,operation_id,tool,parameters_json,runtime_gate_json,created_at,updated_at) VALUES('r','new','remember','{}','{}',0,0)")
-        expected.extend([rows(store, "runtime_gate_ledger"), rows(store, "tool_operations")])
-        return plan
-    monkeypatch.setattr(ledger, "_prepare_ledger_redaction", prepare_then_change)
-    with global_write_commit_scope(door), pytest.raises(BlockingIOError):
-        store.redact_tool_ledger_content(tool="remember", contents={SECRET})
-    assert [rows(store, "runtime_gate_ledger"), rows(store, "tool_operations")] == expected
+                payload = json.loads(actual[key])
+                assert payload == {"content": "[deleted-content]", "nested": ["[deleted-content]", {"safe": "unchanged"}],
+                                   "numbers": [1, 1.0]}
+                assert [type(number) for number in payload["numbers"]] == [int, float]
+    assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 0
 
 
-def test_unrelated_tool_change_does_not_conflict(tmp_path, monkeypatch):
-    store, door = store_with_source(tmp_path)
-    original = ledger._prepare_ledger_redaction
-    def prepare_then_change(*args):
-        plan = original(*args)
-        with sqlite3.connect(store.db_path) as conn:
-            conn.execute("INSERT INTO runtime_gate_ledger(run_id,operation_id,tool,parameters_json,runtime_gate_json,created_at,updated_at) VALUES('r','unrelated','other','{}','{}',0,0)")
-        return plan
-    monkeypatch.setattr(ledger, "_prepare_ledger_redaction", prepare_then_change)
-    with global_write_commit_scope(door):
-        assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 2
-
-
-def test_json_scanning_outside_root_and_actual_local_transaction_measurement(tmp_path, monkeypatch, record_property):
-    store, door = store_with_source(tmp_path, count=12)
+@pytest.mark.parametrize("statement", [
+    "UPDATE runtime_gate_ledger SET updated_at=999 WHERE operation_id='op-0'",
+    "UPDATE tool_operations SET updated_at=999 WHERE operation_id='op-0'",
+    "INSERT INTO runtime_gate_ledger(run_id,operation_id,tool,parameters_json,runtime_gate_json,created_at,updated_at) "
+    "VALUES('r','new','remember','{}','{}',0,0)",
+    "DELETE FROM tool_operations WHERE operation_id='op-0'",
+])
+def test_redaction_serializes_concurrent_payload_writer(tmp_path, monkeypatch, statement):
+    store = ledger_store(tmp_path)
     redact = ledger._redact_json_text
-    observed = []
-    def scanner(raw, variants):
-        assert not door.inside
-        observed.append(len(str(raw).encode("utf-8")))
+    tried = []
+
+    def interleave(raw, variants):
+        if not tried:
+            with sqlite3.connect(store.db_path, timeout=0) as concurrent:
+                with pytest.raises(sqlite3.OperationalError) as caught:
+                    concurrent.execute(statement)
+            assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            tried.append(True)
         return redact(raw, variants)
-    monkeypatch.setattr(ledger, "_redact_json_text", scanner)
-    start = len(door.durations)
-    with global_write_commit_scope(door):
-        assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 24
-    record_property("matched_rows", 24)
-    record_property("json_input_bytes", sum(observed))
-    record_property("max_local_root_seconds", max(door.durations[start:]))
-    assert len(observed) == 36
+
+    monkeypatch.setattr(ledger, "_redact_json_text", interleave)
+    assert store.redact_tool_ledger_content(tool="remember", contents={SECRET}) == 2 and tried
+    with sqlite3.connect(store.db_path) as conn:
+        assert conn.execute(statement).rowcount == 1
 
 
-def test_redaction_sql_failure_rolls_back_without_new_compensation(tmp_path, monkeypatch):
-    store, door = store_with_source(tmp_path)
-    before = [rows(store, "runtime_gate_ledger"), rows(store, "tool_operations")]
-    original = ledger._prepare_ledger_redaction
-    def corrupt_target(*args):
-        plan = original(*args)
-        return ledger._LedgerRedactionPlan(plan.runtime, plan.operations, plan.runtime_updates,
-            (("new", "owner", "r", object()),), plan.db_identity, plan.content_bytes)
-    monkeypatch.setattr(ledger, "_prepare_ledger_redaction", corrupt_target)
-    with global_write_commit_scope(door), pytest.raises(sqlite3.ProgrammingError):
+def test_redaction_sql_failure_rolls_back_both_ledgers(tmp_path):
+    store = ledger_store(tmp_path)
+    tables = ("runtime_gate_ledger", "tool_operations")
+    before = [rows(store, table) for table in tables]
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("CREATE TRIGGER reject_redaction BEFORE UPDATE ON tool_operations "
+                     "BEGIN SELECT RAISE(ABORT, 'controlled update failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="controlled update failure"):
         store.redact_tool_ledger_content(tool="remember", contents={SECRET})
-    assert [rows(store, "runtime_gate_ledger"), rows(store, "tool_operations")] == before
+    assert [rows(store, table) for table in tables] == before
 
 
-def test_actual_jsonl_remove_rejects_ledger_source_before_formal_write(tmp_path):
-    store, door = store_with_source(tmp_path)
+def test_actual_jsonl_remove_leaves_memory_intact_when_ledger_write_fails(tmp_path, monkeypatch):
+    store = ledger_store(tmp_path)
     memory = JsonlMemory(tmp_path / "memory.jsonl", local_store=store)
-    with global_write_commit_scope(door):
-        record = memory.add("user", SECRET)
+    record = memory.add("user", SECRET)
     before = memory.path.read_bytes()
-    door.reject_at = door.calls + 1
-    with global_write_commit_scope(door), pytest.raises(LocalControlCoordinatorUnavailable) as caught:
+    error = ToolWriteContextUnavailable("retired tool write")
+
+    def reject(*, tool, contents):
+        assert tool == "remember" and SECRET in contents
+        raise error
+
+    monkeypatch.setattr(store, "redact_tool_ledger_content", reject)
+    with pytest.raises(ToolWriteContextUnavailable) as caught:
         memory.remove(record.entry_id)
-    assert caught.value is door.error
-    assert memory.path.read_bytes() == before
+    assert caught.value is error and memory.path.read_bytes() == before
     assert SECRET in str(rows(store, "runtime_gate_ledger"))
 
 
-def test_raw_cas_does_not_fold_numeric_types():
-    assert not ledger._ledger_snapshot_equal((("x",), ((1,),)), (("x",), ((1.0,),)))
+def test_checkpoint_failure_preserves_committed_redaction(tmp_path, monkeypatch):
+    store = ledger_store(tmp_path)
+    error = ToolWriteContextUnavailable("controlled checkpoint failure")
+
+    def fail():
+        raise error
+
+    monkeypatch.setattr(store, "_truncate_redacted_wal", fail)
+    with pytest.raises(ToolWriteContextUnavailable) as caught:
+        store.redact_tool_ledger_content(tool="remember", contents={SECRET})
+    assert caught.value is error
+    for table in ("runtime_gate_ledger", "tool_operations"):
+        record, = rows(store, table)
+        assert record["operation_id"] == "op-0" and SECRET not in str(record)

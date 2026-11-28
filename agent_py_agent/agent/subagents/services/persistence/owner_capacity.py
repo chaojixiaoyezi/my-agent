@@ -28,7 +28,6 @@ from ....common.json_io import (
 )
 from ....common.nofollow_fs import read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
-from ....common.runtime_gate_registry import current_thread_holds_runtime_gate
 from ....concurrency.lock_order import LockLevel, held_locks
 from ....contracts.owner_capacity_residual import (
     OWNER_CAPACITY_DATABASE_NAME,
@@ -197,13 +196,13 @@ def registered_owner_creation_workspaces(home, *, after_project="", limit=None, 
         return tuple(paths)
 
 
-# LLM: 已持根创建锁、M/L 或任何高于 owner 预留级别的锁时只尝试一次（锁序 owner 预留→根创建锁，绝不反向等待）；
+# LLM: 已持根创建锁或任何不低于 owner 预留级别的锁时只尝试一次（锁序 owner 预留→根创建锁，绝不反向等待）；
 #   否则在固定上限内等待。拿不到统一报忙碌，由调用方整批 not_started。
 # 函数用途: 进入 owner 级预留短事务。
 @contextmanager
 def _owner_transaction(directory: Path):
     ledger = directory / _LEDGER_NAME
-    try_only = (holds_any_creation_guard() or current_thread_holds_runtime_gate()
+    try_only = (holds_any_creation_guard()
                 or any(entry.level is not None and entry.level >= LockLevel.OWNER_CAPACITY for entry in held_locks()))
     with ExitStack() as stack:
         try:

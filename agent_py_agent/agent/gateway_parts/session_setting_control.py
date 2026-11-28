@@ -1,5 +1,5 @@
 # LLM: 只保存已解析合法的 effort set；复用原群权限与线程锁，禁止探测、网络、加载业务 Agent。
-# 模块用途: 为 Count0 与 C 提供同一短档位事务和真实持久回执。
+# 模块用途: 在会话设置事务完成后返回持久化回执。
 from __future__ import annotations
 
 import time
@@ -9,17 +9,11 @@ from ..settings.reasoning_effort import set_thread_reasoning_level
 from ..user_space.group_authorization_context import group_capability_guard
 
 
-# LLM: C 调用方持原 source 门；Count0 同样走群策略锁及原线程 CAS，失败不返回已保存。
-# 函数用途: 保存或清除本会话档位，回执只说待下次请求采用，不等探测。
-def save_effort(host, thread, command, *, source=None):
-    # LLM: 所有实际写均在同一来源生命周期内，返回 canonical 原子更新结果，不用旧读覆盖其它字段。
-    # 函数用途: 按原权限保存线程档位。
-    def persist():
-        with group_capability_guard(host, "assistant.configure", thread_id=thread.thread_id, blocking=False):
-            return set_thread_reasoning_level(host.conversation_store, thread.thread_id,
-                                              "" if command.value == "default" else command.value, blocking=False)
-
-    changed = persist() if source is None else source.perform(persist)
+def save_effort(host, thread, command):
+    """在群策略保护下原子更新本会话档位，供下一次请求采用。"""
+    with group_capability_guard(host, "assistant.configure", thread_id=thread.thread_id, blocking=False):
+        changed = set_thread_reasoning_level(host.conversation_store, thread.thread_id,
+                                             "" if command.value == "default" else command.value, blocking=False)
     return ConversationControlResult("effort", True, _saved_message(host, changed),
         details={"thread_id": changed.thread_id, "reasoning_effort": changed.reasoning_effort,
                  "saved_at": time.time(), "adoption_status": "pending"})

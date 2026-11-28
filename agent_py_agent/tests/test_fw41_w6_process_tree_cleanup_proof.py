@@ -7,11 +7,9 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.multiprocess_native_host_client import NativeHostProcess
 from agent_py_agent.agent.tooling import process_registry, process_session_cleanup
 from agent_py_agent.agent.tooling.process_cleanup_evidence import (
     confirm_cleanup_reference,
@@ -562,7 +560,7 @@ def test_terminate_process_tree_populates_birth_proof_and_incomplete_flags(
         _cleanup_proc(proc)
 
 
-def test_five_arg_receipt_asdict_preserves_native_host_wire_contract_and_extended_replace() -> None:
+def test_five_arg_receipt_preserves_json_fields_and_extended_replace() -> None:
     five_arg = ProcessTerminationReceipt("native_singleton_kernel_exit", True, 0, 1, ())
     wire_dict = asdict(five_arg)
     assert set(wire_dict) == {
@@ -572,15 +570,7 @@ def test_five_arg_receipt_asdict_preserves_native_host_wire_contract_and_extende
         "observed_processes",
         "unresolved_pids",
     }
-    wire_frame = json.loads(json.dumps({"version": 2, "receipt": wire_dict}))
-
-    proxy = NativeHostProcess.__new__(NativeHostProcess)
-    proxy._token = "tok-w6"  # noqa: SLF001
-    proxy._require_original = lambda: None  # noqa: SLF001
-    proxy._client = SimpleNamespace(_rpc=lambda frame, kind: {"result": wire_frame})  # noqa: SLF001
-    parsed = proxy.terminate_tree()
-    assert parsed == five_arg
-    assert proxy.returncode == 0
+    assert json.loads(json.dumps(wire_dict)) == {**wire_dict, "unresolved_pids": []}
 
     extended = ProcessTerminationReceipt(
         "SIGTERM->SIGKILL",

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+from agent_py_agent.agent.common import process_identity as native
 from agent_py_agent.agent.tooling import process_registry as registry
 
 # 超过 Linux 默认 pid_max，/proc 下不存在，测试稳定走原生分支。

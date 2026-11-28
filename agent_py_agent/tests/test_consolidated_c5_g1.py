@@ -67,14 +67,13 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts.business_api_v13 import V13Call
 from agent_py_agent.agent.gateway_parts.command_stream_protocol import command_approval_path
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.permission_bridge import (
     write_gateway_permission_decision,
 )
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
-from agent_py_agent.agent.gateway_parts.standalone_migration_errors import (
-    StandaloneMigrationRejected,
+from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
+    StopInventoryBlocked,
 )
 from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
 from agent_py_agent.agent.local_storage.tool_operations import (
@@ -121,7 +120,7 @@ from agent_py_agent.tests import (
 from agent_py_agent.tests import (
     test_v13_w0_observation_readers as observation_roundtrip,
 )
-from agent_py_agent.tests.test_gateway_standalone_migration import _prepare, stopped_home
+from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
 from agent_py_agent.tests.test_mega_business_api_actions import native_request
 from agent_py_agent.tests.test_v13_w0_harness import v13_call, v13_seed, v13_space
 
@@ -883,7 +882,7 @@ def test_unknown_or_link_owner_entries_never_open_as_directory(tmp_path, monkeyp
         return original(root, parts, **kwargs)
 
     monkeypatch.setattr(inventory, "open_directory_beneath", checked)
-    with pytest.raises((StandaloneMigrationRejected, OSError, ValueError)):
+    with pytest.raises((StopInventoryBlocked, OSError, ValueError)):
         inventory._owners(home, {})
 
 
@@ -927,7 +926,7 @@ def test_unconsumed_or_invalid_approvals_keep_blocking(paths, damage):
     elif damage == "wrong-id":
         row["permission_id"] = "other"
     target.write_text(json.dumps(row))
-    with pytest.raises(StandaloneMigrationRejected, match="processing_auxiliary_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="processing_auxiliary_unsettled"):
         _sources(paths)
 
 
@@ -948,13 +947,13 @@ def test_orphan_lock_report_is_readonly_and_age_bounded(paths):
     assert _sources(paths)[2]["cleanable_locks"] == []
     os.utime(lock, (time.time() - 90000,) * 2)
     lock.with_suffix("").write_text("{}")
-    with pytest.raises(StandaloneMigrationRejected, match="processing_request_present"):
+    with pytest.raises(StopInventoryBlocked, match="processing_request_present"):
         _sources(paths)
 
 
 def test_normal_stop_cleans_only_unlocked_stale_orphan_then_migrates(tmp_path, monkeypatch):
     case = stopped_home(tmp_path, monkeypatch)
-    case.configure(0)
+    case.configure()
     case.paths.processing.mkdir(parents=True, exist_ok=True)
     stale = _orphan(case.paths)
     fresh = case.paths.processing / "gwreq-fresh.json.lock"
@@ -967,14 +966,11 @@ def test_normal_stop_cleans_only_unlocked_stale_orphan_then_migrates(tmp_path, m
         fact = record_standalone_stop(case.context, held, cleanup)
     assert fact["standalone_stop"]["blockers"] == []
     assert not stale.exists() and fresh.exists()
-    case.args, case.config = case.configure(2)
-    with coordinator_guard(case.paths.root, 2):
-        assert not _prepare(case)._all_quarantined
 
 
 def test_occupied_stale_lock_not_deleted_on_stop(tmp_path, monkeypatch):
     case = stopped_home(tmp_path, monkeypatch)
-    case.configure(0)
+    case.configure()
     case.paths.processing.mkdir(parents=True, exist_ok=True)
     lock = _orphan(case.paths)
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
@@ -998,7 +994,7 @@ def test_missing_fcntl_still_fails_closed(paths, monkeypatch):
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", without_fcntl)
-    with pytest.raises(StandaloneMigrationRejected, match="processing_approval_lock_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="processing_approval_lock_unsettled"):
         _sources(paths)
     assert lock.exists()
 
@@ -1033,7 +1029,7 @@ def test_unknown_or_inflight_legacy_control_still_blocks(paths, row):
     target = _legacy(paths, **row) if isinstance(row, dict) and row else _legacy(paths)
     if not row or isinstance(row, list) or row == {"state": "completed"}:
         target.write_text(json.dumps(row))
-    with pytest.raises((StandaloneMigrationRejected, ValueError), match="control_operation_unsettled"):
+    with pytest.raises((StopInventoryBlocked, ValueError), match="control_operation_unsettled"):
         _sources(paths)
 
 
@@ -1059,14 +1055,14 @@ def test_literal_uid_native_namespace_is_inspected_not_just_allowed(tmp_path, mo
     inventory.prepare_standalone_read_facilities(case.home)
     inventory.standalone_inventory(case.home, case.config, case.paths)
     (literal / ".process-sessions.redo.json").write_text("{}")
-    with pytest.raises(StandaloneMigrationRejected, match="native_redo_requires_recovery"):
+    with pytest.raises(StopInventoryBlocked, match="native_redo_requires_recovery"):
         inventory.standalone_inventory(case.home, case.config, case.paths)
 
 
 @pytest.mark.parametrize("damage", ["nonempty", "symlink", "json-present", "young"])
 def test_stop_cleanup_does_not_delete_unproven_orphans(tmp_path, monkeypatch, damage):
     case = stopped_home(tmp_path, monkeypatch)
-    case.configure(0)
+    case.configure()
     case.paths.processing.mkdir(parents=True, exist_ok=True)
     lock = _orphan(case.paths)
     if damage == "nonempty":
@@ -1091,7 +1087,7 @@ def test_stop_cleanup_does_not_delete_unproven_orphans(tmp_path, monkeypatch, da
 
 def test_data_file_appearing_before_unlink_prevents_cleanup(tmp_path, monkeypatch):
     case = stopped_home(tmp_path, monkeypatch)
-    case.configure(0)
+    case.configure()
     case.paths.processing.mkdir(parents=True, exist_ok=True)
     lock = _orphan(case.paths)
     original = inventory._missing_leaf
@@ -1113,7 +1109,7 @@ def test_data_file_appearing_before_unlink_prevents_cleanup(tmp_path, monkeypatc
 
 def test_corrupt_current_receipt_cannot_use_legacy_completed_bypass(paths):
     target = _legacy(paths, schema_version="gateway_control_operation.v2")
-    with pytest.raises(StandaloneMigrationRejected, match="control_operation_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="control_operation_unsettled"):
         _sources(paths)
     assert target.exists()
 
@@ -1121,7 +1117,7 @@ def test_corrupt_current_receipt_cannot_use_legacy_completed_bypass(paths):
 def test_later_bad_receipt_is_not_swallowed_after_legacy_completion(paths):
     _legacy(paths)
     bad = _legacy(paths, 1, state="executing")
-    with pytest.raises(StandaloneMigrationRejected) as rejected:
+    with pytest.raises(StopInventoryBlocked) as rejected:
         _sources(paths)
     assert rejected.value.reason == "control_operation_unsettled"
     assert rejected.value.ref == "control_operations/" + bad.name
@@ -1137,7 +1133,7 @@ def test_missing_fcntl_on_orphan_never_deletes(paths, monkeypatch):
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", without_fcntl)
-    with pytest.raises(StandaloneMigrationRejected, match="processing_approval_lock_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="processing_approval_lock_unsettled"):
         _sources(paths)
     assert lock.exists()
 
@@ -1181,15 +1177,12 @@ def test_31_real_writer_settled_approvals_stop_then_migrate(tmp_path, monkeypatc
     case = stopped_home(tmp_path, monkeypatch)
     targets = [_writer_history(case, i, kind="host-command" if i % 2 else "foreground")[0] for i in range(31)]
     before = {target: target.read_bytes() for target in targets}
-    case.configure(0)
+    case.configure()
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
     with standalone_lifecycle_guard(case.paths.root) as held:
         fact = record_standalone_stop(case.context, held, cleanup)
     assert fact["standalone_stop"]["blockers"] == []
     assert all(target.read_bytes() == raw for target, raw in before.items())
-    case.args, case.config = case.configure(2)
-    with coordinator_guard(case.paths.root, 2):
-        assert not _prepare(case)._all_quarantined
 
 
 # LLM: 同一真实writer，只有权威结算/身份受损；不按文案、年龄或空目录放行。
@@ -1248,7 +1241,7 @@ def test_real_writer_unproven_history_still_blocks(tmp_path, monkeypatch, damage
             conn.commit()
         # 写连接关闭可能回收WAL设施；由原准备口恢复，避免反例只测到sidecar缺失。
         inventory.prepare_standalone_read_facilities(case.home)
-    with pytest.raises((StandaloneMigrationRejected, OSError, ValueError)) as rejected:
+    with pytest.raises((StopInventoryBlocked, OSError, ValueError)) as rejected:
         inventory.standalone_inventory(case.home, case.config, case.paths)
     if damage not in {"corrupt-db", "broken-payload"}:
         assert rejected.value.reason == "processing_auxiliary_unsettled"
@@ -1260,7 +1253,7 @@ def test_real_writer_unproven_history_still_blocks(tmp_path, monkeypatch, damage
 def test_real_writer_new_evidence_is_in_stable_stop_digest(tmp_path, monkeypatch, change):
     case = stopped_home(tmp_path, monkeypatch)
     _target, ids, op = _writer_history(case)
-    case.configure(0)
+    case.configure()
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
     with standalone_lifecycle_guard(case.paths.root) as held:
         fact = record_standalone_stop(case.context, held, cleanup)
@@ -1276,9 +1269,6 @@ def test_real_writer_new_evidence_is_in_stable_stop_digest(tmp_path, monkeypatch
         conn.commit()
     inventory.prepare_standalone_read_facilities(case.home)
     assert inventory.standalone_inventory(case.home, case.config, case.paths) != before
-    case.args, case.config = case.configure(2)
-    with coordinator_guard(case.paths.root, 2), pytest.raises(StandaloneMigrationRejected):
-        _prepare(case)
 
 
 # LLM: 前后完整文件字节核对，仓储仍是真实实现，只观察连接参数，不替换读结果。
@@ -1311,7 +1301,7 @@ def test_real_writer_evidence_inventory_is_readonly(tmp_path, monkeypatch):
 def test_real_writer_evidence_change_between_stop_samples_is_rejected(tmp_path, monkeypatch):
     case = stopped_home(tmp_path, monkeypatch)
     _target, _ids, op = _writer_history(case)
-    case.configure(0)
+    case.configure()
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
 
     # LLM: 真实SQL提交后由原准备口恢复读设施，只改变责任不伪造停止结果。
@@ -1356,19 +1346,16 @@ def test_settled_writer_history_survives_later_attempt(tmp_path, monkeypatch, cu
                 conn.commit()
     inventory.prepare_standalone_read_facilities(case.home)
     if current_state != "settled":
-        with pytest.raises(StandaloneMigrationRejected, match="processing_auxiliary_unsettled"):
+        with pytest.raises(StopInventoryBlocked, match="processing_auxiliary_unsettled"):
             inventory.standalone_inventory(case.home, case.config, case.paths)
         return
     assert inventory.standalone_inventory(case.home, case.config, case.paths)
-    case.configure(0)
+    case.configure()
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
     with standalone_lifecycle_guard(case.paths.root) as held:
         fact = record_standalone_stop(case.context, held, cleanup)
     assert fact["standalone_stop"]["blockers"] == []
     assert target.read_bytes() == before
-    case.args, case.config = case.configure(2)
-    with coordinator_guard(case.paths.root, 2):
-        assert not _prepare(case)._all_quarantined
 
 
 # === Source: agent_py_agent/tests/test_v13_w5_web_integrity_scope.py ===

@@ -987,7 +987,7 @@ def test_rw_overflow_discovery_is_readonly_by_default(tmp_path, monkeypatch, opt
     def forbid_transaction(*args, **kwargs):
         raise AssertionError("readonly discovery entered a write transaction")
 
-    monkeypatch.setattr("agent_py_agent.agent.common.request_execution_ports.gateway_short_transaction", forbid_transaction)
+    monkeypatch.setattr(store, "state_lock", forbid_transaction)
     assert store.pending_requests(**options) == [path]
     assert {p.relative_to(store.directory): p.read_bytes() for p in store.directory.rglob("*") if p.is_file()} == before
 
@@ -1146,35 +1146,13 @@ def test_rw_learner_rejects_foreign_same_named_expected_source(tmp_path):
     assert not ctx.backend.prompts and local.exists()
 
 
-# LLM: 使用生产C的owner来源枚举和真实freeze_source，不替换路径合同；无执行事务时也必须发现纯溢出源且零写盘。
-# 函数用途: 保留纯溢出请求从只读发现进入生产运输的端到端回归，揭示范围外白名单缺口。
-def test_rw_production_discovery_freezes_overflow_without_writes(tmp_path, monkeypatch):
-    from types import MethodType
-
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-        CoordinatorBackgroundRequests,
-    )
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-
+def test_service_discovers_overflow_without_writes(tmp_path):
     ctx = _runtime(tmp_path)
     original = _rw_seed_request(ctx.store, 1, "requests_overflow")
-    config = SimpleNamespace(owner_maintenance_scan_interval_seconds=0, memory_curator_enabled=False, enable_self_learning=True)
-    discovery = SimpleNamespace(control=SimpleNamespace(home_root=ctx.home.root, config=config), _source_cursors={})
-    discovery._managed_canonical_root = MethodType(CoordinatorBackgroundRequests._managed_canonical_root, discovery)
     before = {p.relative_to(ctx.home.owner_home_dir): p.read_bytes() for p in ctx.home.owner_home_dir.rglob("*") if p.is_file()}
-
-    # LLM: 仅把未获授权的短写门变为显式失败，生产发现与冻结逻辑仍原样执行。
-    # 函数用途: 捕获只读来源发现误请求写事务。
-    def forbid_transaction(*args, **kwargs):
-        raise AssertionError("production discovery entered a write transaction")
-
-    monkeypatch.setattr("agent_py_agent.agent.common.request_execution_ports.gateway_short_transaction", forbid_transaction)
-    refs = list(CoordinatorBackgroundRequests._owner_sources(
-        discovery, SimpleNamespace(identity=OwnerIdentity.local_main(), home_dir=ctx.home.owner_home_dir),
-    ))
+    assert ctx.service.has_pending()
+    assert ctx.store.pending_requests() == [original]
     assert {p.relative_to(ctx.home.owner_home_dir): p.read_bytes() for p in ctx.home.owner_home_dir.rglob("*") if p.is_file()} == before
-    assert len(refs) == 1, "overflow learning source must survive production freeze_source validation"
-    assert refs[0]["kind"] == "learning" and refs[0]["source_ref"] == original.relative_to(ctx.home.owner_home_dir).as_posix()
 
 
 def test_segmented_learning_events_preserve_legacy_order_and_logical_cap(tmp_path, monkeypatch):

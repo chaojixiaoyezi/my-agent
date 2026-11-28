@@ -12,32 +12,20 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import client_inflight_projection as projection
 from agent_py_agent.agent.gateway_parts.client_service import (
     GatewayClientHistoryResult,
     read_gateway_client_history_from_store,
 )
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
-from agent_py_agent.agent.gateway_parts.http_service import (
-    GatewayHTTPServer,
-    GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
-from agent_py_agent.tests.test_gateway_coordinator_client_history import (
-    HistoryCase,
-    post,
-    seed,
-    snapshot,
-)
-from agent_py_agent.tests.test_gateway_coordinator_client_history import (
-    case as coordinator_case,  # noqa: F401
-)
+from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as history_case
+from agent_py_agent.tests.test_gateway_client_history_healthy20 import post, snapshot
 from agent_py_agent.tests.test_v13_w2_client_history_inflight import InflightCase, request_record
+
+shared_case = history_case
 
 
 @pytest.fixture(autouse=True)
@@ -52,39 +40,6 @@ def isolated_caches(tmp_path, monkeypatch):
     module = sys.modules.get("agent_py_agent.agent.gateway_parts.client_session_list")
     if module is not None:
         module._COUNT_CACHE.clear()
-
-
-@pytest.fixture
-def shared_case(request):
-    return request.getfixturevalue("coordinator_case")
-
-
-@pytest.fixture(params=["single", "coordinator"])
-def session_case(request, tmp_path, monkeypatch):
-    if request.param == "coordinator":
-        yield request.getfixturevalue("shared_case")
-        return
-    root = tmp_path / "single-home"
-    monkeypatch.setenv("MY_AGENT_HOME", str(root))
-    config = AgentConfig(my_agent_home=str(root), gateway_per_user_owner_scoping=True,
-                         conversation_workspace=str(tmp_path / "single-conversations"),
-                         model_backend="echo", enable_plugins=False, enable_subagents=False,
-                         prompt_files=[])
-    stores, threads = {}, {}
-    base = home_paths(root)
-    for actor in ("alice", "bob"):
-        stores[actor], threads[actor] = seed(
-            config, base, OwnerIdentity.provider_user("local", actor), actor, "shared-name")
-    stores["main"], threads["main"] = seed(
-        config, base, OwnerIdentity.local_main(), "local-agent", "main-session")
-    agent = SimpleAgent(config, tmp_path / "workspace")
-    server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"),
-                               params=GatewayHTTPServerParams(agent=agent))
-    try:
-        server.start()
-        yield HistoryCase(server, config, stores, threads, root)
-    finally:
-        server.stop()
 
 
 def post_as(case, body, headers):
@@ -139,8 +94,8 @@ def page_threads(case, count=120):
     return threads
 
 
-def test_admin_lists_local_tui_sessions_and_not_alice(session_case):
-    case = session_case
+def test_admin_lists_local_tui_sessions_and_not_alice(shared_case):
+    case = shared_case
     expected = {}
     for index in range(3):
         name = f"sess_tui_{index}"
@@ -316,8 +271,8 @@ def test_cold_owner_list_creates_nothing(shared_case):
     assert snapshot(case.home) == before and not expected.home_dir.exists()
 
 
-def test_admin_opens_tui_session_by_target_thread_id(session_case):
-    case = session_case
+def test_admin_opens_tui_session_by_target_thread_id(shared_case):
+    case = shared_case
     _, thread = seed_tui(case.config, home_paths(case.home), "sess_open")
     status, old = post_as(case, {"conversation_id": "sess_open"}, {})
     assert status == 200 and old["ok"] and old["thread_id"] == ""
@@ -347,41 +302,6 @@ def test_target_thread_id_does_not_cross_owner_or_actor(shared_case):
     for value in ("../escape", "missing-thread"):
         status, body = post_as(case, {"conversation_id": "shared-name", "target_thread_id": value}, {})
         assert status == 200 and body["ok"] and body["thread_id"] == ""
-
-
-def test_coordinator_list_and_target_read(shared_case, monkeypatch):
-    from agent_py_agent.agent.conversation.store_messages import MessageStore
-
-    case = shared_case
-    cls = type(case.stores["alice"].threads)
-    original_load = cls.load_report
-
-    def close_after_load(self, thread_id):
-        result = original_load(self, thread_id)
-        case.server.drain_runtime._closing = True
-        return result
-
-    before = snapshot(case.home)
-    with monkeypatch.context() as patch:
-        patch.setattr(cls, "load_report", close_after_load)
-        status, body = post_as(case, {"operation": "list", "include_inflight": False},
-                               {"X-User-Id": "alice", "X-Channel": "local"})
-        assert status == 200 and not body["ok"] and body["items"] == [], body
-        assert body["coverage"] == "unknown"
-    case.server.drain_runtime._closing = False
-    original_page = MessageStore.history_page_report
-
-    def close_after_page(self, *args, **kwargs):
-        result = original_page(self, *args, **kwargs)
-        case.server.drain_runtime._closing = True
-        return result
-
-    with monkeypatch.context() as patch:
-        patch.setattr(MessageStore, "history_page_report", close_after_page)
-        status, body = post_as(case, {"conversation_id": "shared-name", "target_thread_id": case.threads["alice"].thread_id},
-                               {"X-User-Id": "alice", "X-Channel": "local"})
-        assert status == 200 and not body["ok"] and body["turns"] == [], body
-    assert case.server.agent is None and snapshot(case.home) == before
 
 
 def test_history_without_new_fields_is_unchanged(shared_case):
@@ -443,7 +363,7 @@ def test_inflight_index_budget_conflict_and_source_checks(shared_case):
     assert coverage == "complete" and found == {"binding": {
         "status": "running", "active_request_id": "", "active_run_id": ""}}
     assert projection.client_inflight_index(case.server, scope, entries, max_request_files=1) == ({}, "partial")
-    case.server.drain_runtime._closing = True
+    case.server.agent = None
     assert projection.client_inflight_index(case.server, scope, entries) == ({}, "unavailable")
 
 
@@ -524,7 +444,6 @@ def test_message_count_budget_includes_actual_marker_reads(shared_case, monkeypa
     reads.clear()
     assert sessions._message_count(path, case.threads["main"].thread_id, [0], 2) == 24
     assert reads == []
-
 
 
 def test_count_path_exposes_canonical_identity_without_bypassing_read_budget(shared_case, monkeypatch):

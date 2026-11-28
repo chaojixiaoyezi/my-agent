@@ -33,7 +33,6 @@ from agent_py_agent.agent.settings.model_profiles import execute_model_profile_o
 from agent_py_agent.tests.test_gateway_coordinator_client_memory import (
     memory_case,
     request,
-    snapshot,
 )
 
 
@@ -190,34 +189,31 @@ def test_tui_tolerates_an_older_gateway_without_status():
     assert output[0].startswith("后台记忆提取：Gateway 没有返回状态") and output[1] == "- [fact] : x"
 
 
-@pytest.mark.parametrize("healthy", [False, True], ids=["cold", "healthy"])
-def test_coordinator_recent_status_is_opt_in_and_writes_nothing(tmp_path, monkeypatch, healthy):
+def test_local_recent_status_is_opt_in_and_leaves_formal_memory_unchanged(tmp_path, monkeypatch):
     monkeypatch.delenv("MY_AGENT_CONFIG", raising=False)
-    with memory_case(tmp_path, monkeypatch, healthy=healthy) as case:
-        before = snapshot(case.home)
+    with memory_case(tmp_path, monkeypatch) as case:
+        before = {key: path.read_bytes() for key, path in case.paths.items()}
         status, legacy = request(case)
         assert status == 200 and set(legacy) == {"operation", "ok", "records", "error_code"}
         status, result = request(case, {"include_status": True})
         assert status == 200 and result["ok"], result
         assert result["status"] == {"extraction": "disabled", "disabled_reason": "profile_not_configured"}
         assert [r["content"] for r in result["records"]] == case.expected["alice"]
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
+        assert {key: path.read_bytes() for key, path in case.paths.items()} == before
 
 
-@pytest.mark.parametrize("ready", [False, True], ids=["cold", "ready"])
-def test_im_candidate_list_prints_one_status_line_on_both_paths(tmp_path, monkeypatch, ready):
+@pytest.mark.parametrize("route", ["/control", "/ask"])
+def test_im_candidate_list_prints_one_status_line_on_both_paths(tmp_path, monkeypatch, route):
     from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
     from agent_py_agent.agent.gateway_parts import control_operation_service as ops
-    from agent_py_agent.tests.test_coordinator_model_card_delivery import delivery_case
-    from agent_py_agent.tests.test_coordinator_model_menu import post_model
-    from agent_py_agent.tests.test_gateway_ask_control_parity import parity_request
+    from agent_py_agent.tests.test_gateway_ask_control_parity import parity_case, parity_request
+    from agent_py_agent.tests.test_nonblocking_model_switch import post_model
 
     for text in ("/memory", "/memory 资料"):
         assert parse_conversation_control(text) is None, "IM 不拦截裸 /memory 与普通查询"
-    with delivery_case(tmp_path, monkeypatch) as (case, _delivered):
-        _agent, _host, _path, row, _body, server, _runtime, _sent = case
-        body = parity_request(case, ready=ready, text="/memory candidates")
-        status, result = post_model(server, body, route="/control", actor=row["actor_id"])
+    with parity_case(tmp_path, monkeypatch) as (_agent, _host, row, server, _delivered):
+        body = parity_request(row, text="/memory candidates")
+        status, result = post_model(server, body, route=route, actor=row["actor_id"])
         assert status == 200 and result["ok"], result
         lines = result["message"].split("\n")
         assert lines[0].startswith("后台记忆提取：已停用（还没有设置后台辅助模型）")

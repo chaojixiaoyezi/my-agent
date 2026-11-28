@@ -1,15 +1,11 @@
 """片A只验证真实依赖纯提取；不接冷HTTP、seal或第二记忆事实源。"""
-from dataclasses import dataclass, fields
+from dataclasses import fields
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
 from agent_py_agent.agent.gateway_parts.owner_resources import resolve_owner_resource_configuration
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.private_interaction_transaction import (
-    _owner_resource_configuration,
-)
 from agent_py_agent.agent.memory_store.owner_services import (
     ExplicitRememberServices,
     remember_explicit,
@@ -28,12 +24,6 @@ from agent_py_agent.tests._owner_services_preimage import (
 from agent_py_agent.tests.test_memory_promotion_v2 import _runtime
 
 
-@dataclass(frozen=True)
-class _ResourceRequest:
-    control: GatewayControlPlane
-    owner: OwnerIdentity
-
-
 @pytest.mark.parametrize('owner', [OwnerIdentity.local_main(), OwnerIdentity.provider_user('feishu', 'slice-user'),
                                    OwnerIdentity.provider_group('feishu', 'slice-group')])
 @pytest.mark.parametrize('custom_paths', [False, True])
@@ -42,17 +32,15 @@ def test_owner_configuration_matches_original_without_resource_creation(tmp_path
     if custom_paths:
         config.memory_path = str(tmp_path / 'old-runtime/memory.jsonl')
         config.subagent_workspace = str(tmp_path / 'old-runtime/subagents')
-    control = GatewayControlPlane(config, tmp_path / 'uncreated-home',
-        gateway_paths_from_root(tmp_path / 'uncreated-gateway'), 1, 'fixture-unregistered')
-    request = _ResourceRequest(control, owner)
+    control = SimpleNamespace(config=config, home_root=tmp_path / 'uncreated-home')
+    request = SimpleNamespace(control=control, owner=owner)
     before = sorted(str(path) for path in tmp_path.rglob('*'))
     def forbid(*args, **kwargs):
         pytest.fail('pure owner resources constructed an Agent')
     monkeypatch.setattr(SimpleAgent, '__init__', forbid)
     expected = original_configuration(request)
     actual = resolve_owner_resource_configuration(control, owner)
-    wrapped = _owner_resource_configuration(request)
-    assert actual == expected == wrapped
+    assert actual == expected
     assert actual[0].owner_home_dir == expected[0].owner_home_dir
     assert vars(actual[1]) == vars(expected[1])
     assert actual[2] == expected[2]

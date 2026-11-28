@@ -252,7 +252,7 @@ def test_input_probe_skips_child_and_event_snapshot(monkeypatch):
     monkeypatch.setattr(guidance, 'has_pending_request_guidance', lambda *args, **kwargs: False)
     monkeypatch.setattr(guidance, '_has_unseen_direct_child_result', lambda *args: pytest.fail('child scan'))
     monkeypatch.setattr(guidance, '_pending_task_events', lambda *args: pytest.fail('event scan'))
-    params = SimpleNamespace(pending_turn_input_source=None)
+    params = SimpleNamespace()
     assert guidance.has_pending_turn_input(object(), params, user_input_only=True) is False
 
 

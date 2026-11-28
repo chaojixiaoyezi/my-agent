@@ -11,7 +11,6 @@ from agent_py_agent.agent.conversation.background_shutdown import (
     BackgroundCommitRefused,
     BackgroundShutdown,
 )
-from agent_py_agent.agent.gateway_parts import multiprocess_mode
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import OwnerMaintenanceResult
 from agent_py_agent.cli import gateway_loops
@@ -68,7 +67,7 @@ def test_base_due_maintains_existing_host_database_inside_commit_without_deletin
     assert not control._committing
 
 
-@pytest.mark.parametrize("case", ["not_due", "carried", "hold", "unknown", "budget", "worker"])
+@pytest.mark.parametrize("case", ["not_due", "carried", "hold", "unknown", "budget"])
 def test_unproven_or_ineligible_base_tick_does_not_maintain(scope, monkeypatch, case):
     _home, controller, _control = scope
     report = _due()
@@ -81,8 +80,6 @@ def test_unproven_or_ineligible_base_tick_does_not_maintain(scope, monkeypatch, 
                                         apply_outcome="legal_hold", epoch=1)
     elif case == "unknown":
         report = OwnerMaintenanceResult(True, "policy_unavailable", apply_outcome="refused", epoch=1)
-    elif case == "worker":
-        monkeypatch.setattr(multiprocess_mode, "current_worker_partition", lambda: object())
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("ineligible tick entered shared audit maintenance")

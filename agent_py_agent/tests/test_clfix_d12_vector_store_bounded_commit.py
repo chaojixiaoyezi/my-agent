@@ -7,7 +7,7 @@
 - 已有格式照常读：P14 前的整份 id→条目、旧代码写出的单行 v2 快照（新增 id 接在原字节后）、缩进多行的 v2 快照。
 - 压实写完整 v3，保留全部活跃行；旧 v1/v2 仍可读取。
 - 删除与覆盖仍整份写回，盘上不残留旧正文；追加段不超过预算，超了就整份压实；别代快照的记录不会被套到旧快照上。
-- 非私有权限或符号链接的快照不追加，仍整份替换（收紧到 0600、不顺着链接写别处）；C 模式追加只过一次末写门。
+- 非私有权限或符号链接的快照不追加，仍整份替换（收紧到 0600、不顺着链接写别处）。
 全部用确定性向量和临时目录，不调真实嵌入、不碰真实 home。
 """
 from __future__ import annotations
@@ -20,8 +20,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.common import global_write_commit as commits
-from agent_py_agent.agent.common.owner_write_errors import LocalControlCoordinatorUnavailable
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.retrieval import vector_store
 from agent_py_agent.agent.retrieval.embedding import l2_normalize
@@ -54,8 +52,8 @@ def _rows(start: int, count: int) -> list[tuple[str, list[float], str, dict[str,
 
 
 # 函数用途: 用整份快照建一个超过追加门槛的向量库，返回建库实例。
-def _large_store(path: Path, **kwargs) -> VectorStore:
-    store = VectorStore(path, identity=_ID, **kwargs)
+def _large_store(path: Path) -> VectorStore:
+    store = VectorStore(path, identity=_ID)
     store.replace_all(_rows(0, _BASE_COUNT))
     assert path.stat().st_size >= _MIN_BASE_BYTES
     return store
@@ -70,22 +68,6 @@ def _hits(store: VectorStore, query: list[float]) -> list[tuple[str, float, str,
 def _append_record(generation: str, items: dict[str, dict[str, object]]) -> bytes:
     record = {"schema_version": _APPEND_SCHEMA, "generation": generation, "items": items}
     return ("\n" + json.dumps(record, ensure_ascii=False)).encode("utf-8")
-
-
-# 类用途: 计数并可按次拒绝的同步末写门替身，只运输原操作。
-class _Door:
-    # 函数用途: 初始化调用计数与拒绝点。
-    def __init__(self) -> None:
-        self.calls = 0
-        self.reject_at: int | None = None
-        self.error: Exception = LocalControlCoordinatorUnavailable("injected_source_revoked")
-
-    # 函数用途: 计一次门调用，到拒绝点时抛出注入错误，否则执行原操作。
-    def __call__(self, operation):
-        self.calls += 1
-        if self.calls == self.reject_at:
-            raise self.error
-        return operation()
 
 
 def test_single_new_record_commit_appends_without_rewrite_or_reparse(tmp_path, monkeypatch) -> None:
@@ -304,20 +286,27 @@ def test_resident_instances_follow_each_other_and_reject_foreign_generation(tmp_
     assert first.search(_vector(77), top_k=1)[0].text == "别代"
 
 
-def test_coordinator_append_passes_one_raw_write_through_the_gate(tmp_path) -> None:
+def test_append_admission_failure_preserves_disk_and_resident_rows(tmp_path) -> None:
     path = tmp_path / "memory_vectors.json"
-    door = _Door()
-    with commits.global_write_commit_scope(door):
-        store = _large_store(path, coordinator_io=True)
-        calls = door.calls
-        store.upsert("mem-a", _vector(41), text="甲")
-        assert door.calls == calls + 2  # 锁 FD 出生 + 一次追加末写
-        before = path.read_bytes()
-        header, items, stamp = store._header, store._items, store._stamp
-        door.reject_at = door.calls + 2  # 拒绝这一次的追加末写
-        with pytest.raises(LocalControlCoordinatorUnavailable) as caught:
-            store.upsert("mem-b", _vector(42), text="乙")
-        assert caught.value is door.error
+    store = _large_store(path)
+    calls = []
+
+    def admit(target, size, *, append):
+        calls.append((target, size, append))
+
+    store.upsert_many([("mem-a", _vector(41), "甲", {})], admit=admit)
+    assert len(calls) == 1 and calls[0][0] == path and calls[0][1] > 0 and calls[0][2] is True
+    before = path.read_bytes()
+    header, items, stamp = store._header, store._items, store._stamp
+    error = PermissionError("quota denied")
+
+    def refuse(target, size, *, append):
+        assert target == path and size > 0 and append
+        raise error
+
+    with pytest.raises(PermissionError) as caught:
+        store.upsert_many([("mem-b", _vector(42), "乙", {})], admit=refuse)
+    assert caught.value is error
     assert path.read_bytes() == before
     assert store._header is header and store._items is items and store._stamp == stamp
     assert "mem-b" not in VectorStore(path, identity=_ID).ids()

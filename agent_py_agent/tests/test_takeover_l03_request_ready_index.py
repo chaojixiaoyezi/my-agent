@@ -17,7 +17,6 @@ from agent_py_agent.agent.gateway_parts.request_ready_index import (
     reconcile_ready_slice,
     select_ready_requests,
 )
-from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import setup  # noqa: F401
 
 
 def _paths(tmp_path):
@@ -146,43 +145,6 @@ def test_one_ready_dispatch_reads_one_payload_at_future_scale(tmp_path, monkeypa
     print(f"L03 future={count} discovery_pages={pages} staging_s={census_start-created:.6f} discovery_s={census:.6f} "
           f"dispatch_ms={elapsed*1000:.3f} selected_payload_reads={sum(opened.values())} "
           f"future_payload_reads=0 canonical_claim_reads={sum(locked_body_reads.values())} canonical_claims={len(claim_calls)}")
-
-
-def test_worker_selects_only_own_due_route_and_preserves_original_authority(setup, monkeypatch):  # noqa: F811
-    from agent_py_agent.agent.gateway_parts import multiprocess_worker_dispatch as worker
-    from agent_py_agent.tests.test_gateway_multiprocess_worker_dispatch import enqueue
-
-    current = setup.request
-    index = setup.frozen.launch.partition.index
-    due = enqueue(setup, current)
-    foreign = enqueue(setup, dict(current, id="l03-foreign", route={**current["route"], "worker": 1 - index}))
-    future = enqueue(setup, dict(current, id="l03-future", not_before_at=time.time() + 600))
-    while reconcile_ready_slice(setup.paths.inbox):
-        pass
-    opened = []
-    original_read = worker._read_locked_request
-
-    def track(path):
-        opened.append(path.name)
-        return original_read(path)
-
-    seen = []
-    def provider(context):
-        seen.append(context.request_id)
-        return {"id": context.request_id, "ok": True, "status": "done"}
-
-    monkeypatch.setattr(worker, "_read_locked_request", track)
-    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request", provider)
-    pump = worker.WorkerRequestPump(setup.frozen, setup.pool, 1)
-    try:
-        assert pump.poll() == 1
-    finally:
-        pump.close()
-    assert opened == [due.name]
-    assert seen == [due.stem]
-    assert setup.owners == [setup.owner]
-    assert foreign.is_file() and future.is_file()
-    assert (setup.paths.terminal / due.name).is_file()
 
 
 def test_sparse_owner_joins_ready_page_behind_hot_owner_prefix(tmp_path, monkeypatch):

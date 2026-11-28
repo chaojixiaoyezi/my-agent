@@ -88,15 +88,12 @@ class ActiveTurnOutcomeUncertainError(ConversationPersistenceError):
     error_code = "ACTIVE_TURN_OUTCOME_UNCERTAIN"
 
 
-# LLM: 仅原Bounded类型或原心跳/common runner native锚点可保守阻止普通结算；不从字符串/复制marker或失活来源新增unknown事件。
 # 函数用途: 识别有真实出处的资源退出未确认，使清理后仍维持原请求未结。
 def request_resource_exit_unconfirmed(error):
     from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-    from ..common.runner_thread_origin import runner_thread_exit_unconfirmed
     from ..memory_store.curator_lease import lease_heartbeat_error_origin
 
-    return (type(error) is BoundedCallExitUnconfirmedError or lease_heartbeat_error_origin(error) is not None
-            or runner_thread_exit_unconfirmed(error))
+    return type(error) is BoundedCallExitUnconfirmedError or lease_heartbeat_error_origin(error) is not None
 
 
 # LLM: 既存诊断只用于保持当前原tuple未结，不证明Call仍活/已退出或授新写权；没有原位证据也不能为退出未知编造事件。
@@ -139,27 +136,6 @@ def recorded_heartbeat_request_unknown(error, payload, expected):
                 expected, (identity["id"], identity["execution_attempt_id"], identity["lease_epoch"]), strict=True))
             and all(type(payload.get(key)) is type(value) and payload.get(key) == value for key, value in identity.items()))
 
-
-
-# LLM: 仅核同claim已有unknown和common原error锚点诊断，不在失活Context中执行/签权；清理后仍保原请求，不能为旧异常新增事件。
-# 函数用途: 让父层维持原child设施已经原位记下的未结事实。
-def recorded_runner_request_unknown(error, payload, expected):
-    from ..common.runner_thread_origin import runner_thread_error_origin
-
-    origin = runner_thread_error_origin(error)
-    observation = payload.get("execution_outcome")
-    if origin is None or type(observation) is not dict:
-        return False
-    identity = {"id": observation.get("request_id"), "execution_attempt_id": observation.get("execution_attempt_id"),
-                "lease_epoch": observation.get("lease_epoch"), "lease_owner": observation.get("lease_owner")}
-    return (observation.get("schema_version") == "gateway_execution_outcome.v1"
-            and observation.get("status") == "unknown" and payload.get("status") == "processing"
-            and observation.get("phase") == origin[1] and observation.get("operation_entered", False) is None
-            and observation.get("error_code") == "TASK_RESOURCE_STOP_UNCONFIRMED"
-            and observation.get("runner_run_id") == origin[2] and observation.get("runner_attempt_id") == origin[3]
-            and all(type(actual) is type(value) and actual == value for actual, value in zip(
-                expected, (identity["id"], identity["execution_attempt_id"], identity["lease_epoch"]), strict=True))
-            and all(type(payload.get(key)) is type(value) and payload.get(key) == value for key, value in identity.items()))
 
 # LLM: 错误码和交付语义不变；仅附白名单诊断，Gateway失败投影必须同步保留且不能重试。
 # 类用途: 表示没有可安全交付的回复，同时携带无正文的最后调用与循环事实。

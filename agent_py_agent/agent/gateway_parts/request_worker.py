@@ -98,7 +98,7 @@ from .request_ready_index import (
     select_ready_requests,
 )
 from .response_renderer import read_gateway_terminal_response_file
-from .standalone_sources import ReverseMigrationUnsupported, require_standalone_request
+from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
@@ -743,7 +743,7 @@ def dispatch_pending_requests(
         try:
             with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
                 outcome = _dispatch_pending_request(paths, request, (limits, submit))
-        except ReverseMigrationUnsupported as error:
+        except StandaloneSourceUnproven as error:
             _report_unsupported_request(request.path, error)
             outcome = "unsupported"
         except GatewayLockDeadlineExpired:
@@ -1100,7 +1100,7 @@ def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *
         else:
             update_json_file_atomic(request_path, apply, require_existing=True)
         return True
-    except (OSError, ValueError, DataCorruptionError, ReverseMigrationUnsupported):
+    except (OSError, ValueError, DataCorruptionError, StandaloneSourceUnproven):
         return False
 
 
@@ -1160,7 +1160,7 @@ def _process_gateway_requests(
             continue
         try:
             claimed = _process_gateway_request_path(agent, paths, request.path, worker_id, admission_snapshot=request.payload)
-        except ReverseMigrationUnsupported as error:
+        except StandaloneSourceUnproven as error:
             _report_unsupported_request(request.path, error)
             continue
         except GatewayLockDeadlineExpired:
@@ -1218,7 +1218,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
             continue
         try:
             require_standalone_request(payload)
-        except ReverseMigrationUnsupported as error:
+        except StandaloneSourceUnproven as error:
             _report_unsupported_request(path, error)
             continue
         requests.append(_PendingGatewayRequest(path, payload))
@@ -2421,7 +2421,7 @@ def _settle_missing_provider_guidance(
 # LLM: 仅重试 CG 竞争；operation 异常已展开原短门，退避不持锁，30 秒后原异常上抛，不把 IO/来源失败洗成重试。
 # 函数用途: 在释放协调者短门后，有界重跑幂等的孩子申请收口。
 def _retry_on_creation_guard_busy(operation):
-    from ..common.runtime_gate_registry import SubagentCreationGuardBusy
+    from ..common.owner_write_errors import SubagentCreationGuardBusy
 
     deadline = time.monotonic() + 30.0
     if cleanup_deadline := gateway_cleanup_deadline():
@@ -2464,7 +2464,7 @@ def _close_claimed_parent_capabilities(
         return
 
     def attempt(*, freeze_only: bool):
-        from ..common.runtime_gate_registry import SubagentCreationGuardBusy
+        from ..common.owner_write_errors import SubagentCreationGuardBusy
 
         preliminary = read_json_file_report(processing_path, blocking=False)
         if preliminary.lock_busy:
@@ -2577,7 +2577,7 @@ def _close_claimed_parent_capabilities(
                         write_json_file_atomic(processing_path, payload)
 
     def reconcile():
-        from ..common.runtime_gate_registry import SubagentCreationGuardBusy
+        from ..common.owner_write_errors import SubagentCreationGuardBusy
 
         try:
             return attempt(freeze_only=False)
@@ -2904,7 +2904,7 @@ def terminalize_unhandled_claimed_gateway_request(
         request = report.payload
         try:
             require_standalone_request(request)
-        except ReverseMigrationUnsupported as unsupported:
+        except StandaloneSourceUnproven as unsupported:
             _report_unsupported_request(processing_path, unsupported)
             return
         request_id = str(request.get("id") or processing_path.stem)
@@ -2912,13 +2912,11 @@ def terminalize_unhandled_claimed_gateway_request(
         from .request_errors import (
             recorded_bounded_request_unknown,
             recorded_heartbeat_request_unknown,
-            recorded_runner_request_unknown,
             request_resource_exit_unconfirmed,
         )
 
         if (recorded_bounded_request_unknown(error, request, expected)
-                or recorded_heartbeat_request_unknown(error, request, expected)
-                or recorded_runner_request_unknown(error, request, expected)):
+                or recorded_heartbeat_request_unknown(error, request, expected)):
             return
         if request_resource_exit_unconfirmed(error):
             from .logging import _report_gateway_side_effect_error

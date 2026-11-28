@@ -124,7 +124,7 @@ def _lane_request(
         cursor=dict(cursor or {}),
         budget=StorageLaneBudget(max_items=max_items, max_bytes=None, deadline=deadline),
         legal_hold=False,
-        coordinator=True,
+        include_global_indexes=True,
         pressure=None,
         commit=lambda operation: operation(),
         config=SimpleNamespace(retention_scan_slice_ms=500),

@@ -29,7 +29,6 @@ from agent_py_agent.agent.conversation.background_agents import BackgroundAgentS
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
 from agent_py_agent.agent.core import (
-    _curator_model_router,
     _skill_learning_service,
 )
 from agent_py_agent.agent.llm_scale.model_pricing import (
@@ -137,9 +136,6 @@ def test_skill_learning_off_keeps_the_queue_and_never_falls_back_to_the_startup_
 ) -> None:
     """A -> B -> off -> B: only A, B, B are called; while off the request stays queued with no attempt or budget used."""
     from agent_py_agent.agent.capability import skill_learning as sl_module
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-        _auxiliary_model_unavailable,
-    )
     from agent_py_agent.cli.gateway_loops import _run_skill_learning
     from agent_py_agent.tests.test_skill_learning import _ctx, _output
 
@@ -176,7 +172,7 @@ def test_skill_learning_off_keeps_the_queue_and_never_falls_back_to_the_startup_
     assert queue_and_run("run-b", "prof-b").status == "skipped"
     assert queue_and_run("run-off", "").status == "busy"
     _run_skill_learning(fake_agent, "owner")
-    assert _auxiliary_model_unavailable(fake_agent.config, service=service) is True
+    assert service.runtime.backend_provider() is None
     [pending] = service.store.pending_requests()
     assert service.store.read_request(pending)["attempts"] == 0
     assert called == ["model-a", "model-b"], "off must not reach any model, including the startup one"

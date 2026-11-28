@@ -1,3 +1,26 @@
+## S2-W6 单进程 Gateway
+
+Gateway 在本进程使用有界线程池处理请求、等待工具结果和推进后台维护。下面是当前实现入口。旧章节所述的协调器、工作进程和接管实验仅供追溯原设计。
+
+```text
+agent_py_agent/
+|-- cli/gateway_process.py                     # API 服务、派发、后台线程的启动与关闭
+|-- cli/gateway_loops.py                       # 按 owner 公平派发、停泊续作和有界维护
+|-- agent/agent_core/orchestration/coordinator_policy.py  # 主代理和递归子代理共用的派工职责提示
+|-- agent/common/darwin_process_types.py        # macOS 内核进程快照使用的数据结构
+|-- agent/common/process_identity.py           # 工具与工作流核验进程出生标识和退出状态
+|-- agent/gateway_parts/io.py                  # 同一请求在 Gateway 与外部调用方间的文件锁
+|-- agent/subagents/coordination.py            # 同一工作区与根运行的并发创建锁及 SubagentCreationGuardBusy
+|-- agent/runtime_db/schema.py                 # SQLite 写事务与 WAL 持久化
+|-- tests/test_gateway_heartbeat_request_unknown.py  # 策展心跳的退出尚未确认时保留原请求和租约
+|-- tests/test_gateway_processing_recovery_source.py  # 恢复本代请求，保留有旧执行来源的原记录
+|-- tests/test_gateway_process_completion_notification.py  # 原线程接收并仅确认一次子进程退出通知
+|-- tests/test_model_card_dispatch_receipts.py  # 模型卡投递回执、取消和重发保护
+|-- tests/test_private_approval_decision.py  # 本人审批只作用于原请求、等待者和执行尝试
+|-- tests/test_v13_w4_capability_closeout_single.py  # 单进程能力请求结算、关闭与冷启动补交
+`-- tests/support/gateway_lock.py  # 持有真实文件锁的并发测试夹具
+```
+
 ## 门户运行时授权与工作区回归
 
 ```text
@@ -78,7 +101,6 @@ agent_py_agent/tests/
 |-- test_r3_proposal_cache_pressure_progress.py # 共享缓存满额时提案分页仍能逐片完成预热
 |-- test_r3_skill_proposal_verification.py   # 受控写入夹入外部增删时，暖页仍可读且核对会追平
 |-- test_r3_skill_proposal_http_flights.py   # 相同提案页并发读取、冷建争用和损坏后的重读
-|-- test_r3_coordinator_steer_workspace.py  # 协调器按运行时记录的工作区核对前台和后台插话
 |-- test_r3_tui_chat_style_wire.py  # TUI 默认样式、用户注入和旧发件箱的请求摘要往返
 |-- test_r3_candidate_repair_lane.py         # 真实恢复车道的提交权限、失败分流及公平轮转
 |-- test_r3_agents_migration_quota.py        # 迁移快照、归档和断尾恢复材料的配额
@@ -273,7 +295,6 @@ agent_py_agent/tests/
 agent_py_agent/agent/
 `-- gateway_parts/gateway_state_bounds.py              # gateway_state.json 字节上限与收尾引用紧凑投影（每原因 count+规范化摘要，0 条明细）
 agent_py_agent/tests/
-|-- test_gw_stress_r1_role_state_limits.py              # R2/F02 代次角色读者 C 状态 1 MiB 兼容读、W 保持 16 KiB 与封口超限拒绝回归单测
 |-- test_gw_stress_remediation_cold_owner.py            # C9 冷 owner 有界预热池不阻塞后台同步拍回归单测
 |-- test_gw_stress_remediation_control_lane.py          # GW-02/X4 状态/停止独立执行池、/control 正文不检视与手动 compact 占位上限回归单测
 |-- test_gw_stress_remediation_gateway_state.py         # GW-18 停机保留调用后重启两次、旧超大状态自愈、oversized 原因与交接投影读回回归单测
@@ -692,7 +713,7 @@ agent_py_agent/
 deploy/cell-template/agent_config.cell.yaml # 五键的Cell部署值，不改变出厂默认
 ```
 
-事件中心与MP退役切片并行实施，不把未合入文件列为当前源码。MP删除集合应在S2-W6合入后对照其`legacy_mp_migration/RESPONSIBILITY_MAP.md`核验；本片没有删除MP模块。
+11 月 6 日切片交付了事件与配置接线，后续 Gateway 拓扑见本文的 S2-W6 条目。
 
 ## 2026-11-06 SP1 原生沙箱启动器、1s 自适应降权与 12 项网关/并发预装迁移
 
@@ -735,21 +756,17 @@ agent_py_agent/
     |-- tooling/
     |   `-- process_session_retention.py  # W5 后台进程会话日志按终态/激活 TTL 退役与按比例扫描预算
     `-- user_space/
-        `-- storage_lanes.py              # W1 统一存储留存车道（10 条车道绑定、请求/回执契约与多进程/单进程协调器续跑）
+        `-- storage_lanes.py              # W1 统一存储留存车道（10 条车道绑定、请求/回执契约与 Gateway 维护轮次续跑）
 ```
 
 ## 2026-11-05 多进程 Gateway 全系列（MP-00–MP-17）新增生产模块、状态机形式化/混沌回放单测与三阶段扩缩容蓝图
 
-本轮针对多进程协调锁序反转、Worker 扫盘退避与异常存活、跨代次死锁与孤儿 pending 自愈新增以下生产模块与确定性状态机/仿真回放单测，并落盘 `1 -> 500 -> 500,000` 用户三阶段架构与拆单总纲（Opus × GPT-6 Pro 统一版）：
+本轮针对多进程协调锁序反转、Worker 扫盘退避与异常存活、跨代次死锁与孤儿 pending 自愈新增当时的生产模块与确定性状态机/仿真回放单测，并落盘 `1 -> 500 -> 500,000` 用户三阶段架构与拆单总纲（Opus × GPT-6 Pro 统一版）：
 
 ```text
 agent_py_agent/
 |-- agent/
-|   |-- common/
-|   |   `-- runtime_gate_registry.py  # MP-00 进程内运行时锁（M/L）只读持有观察与 SubagentCreationGuardBusy 退避异常，阻断 CG 与 M/L 的 AB-BA 死锁
-|   `-- gateway_parts/
-|       |-- multiprocess_unroutable_closeout.py  # MP-02/MP-06 跨代次/进程数缩容/单进程切换下不可路由 pending 请求的确定性自愈收口
-|       `-- multiprocess_generation_retirement.py  # MP-05/MP-12/MP-13 启动准入前证明已死多进程代次的原子归档退役（multiprocess_retired/）
+|   `-- common/
 `-- tests/
     |-- test_tla_formal_state_machines.py  # 四大核心状态机（SessionTaskStore/ClaimStore/PtySessionRegistry/WorkflowEngine）有界 BFS 穷举与并发交错不变量单测
     `-- test_deterministic_simulation_replay.py  # 多线程 Gateway 确定性随机种子故障注入回放与流式 steer -> /stop -> /new 连续交互序列单测
@@ -825,7 +842,7 @@ agent_py_agent/
 - `agent_py_agent/agent/contracts/optimization_contracts.py`：R1 版本拒写、未知字段深复制往返合同；当前只有部分原写入口采用。
 - `agent_py_agent/agent/gateway_parts/io.py`、`runtime_db/schema.py`、`runtime_db/repository.py`：有界 no-follow JSON header 读取、原 SQLite 首写事务同锁核验；保留原物理连接工厂，不建立第二存储权威。
 - `agent_py_agent/agent/user_space/home_retention.py`：保留原延迟 Memory facade，新增 31 类元数据及显式 resolver 合同；没有全套生产 resolver。
-- `agent_py_agent/agent/user_space/owner_maintenance.py`、`owner_maintenance_transition.py`：原状态保真与代际检查；普通默认周期绑定配额对账/Gateway 副本封存两个真实 adapter；legal hold、坏策略、C/W 延期与未接线状态明确，不能当成 31 类统一维护已投产。
+- `agent_py_agent/agent/user_space/owner_maintenance.py`：普通维护按原周期检查配额与 Gateway 副本封存，并保留保全与坏策略的具体结果。
 - `agent_py_agent/agent/user_space/owner_quota.py`：原 owner 锁内的预留/实际结算及有界前台核对、后台扫描栈；未形成大 owner 的封闭写域增长许可。
 - `agent_py_agent/agent/gateway_parts/owner_retention.py`、`paths.py`：分段副本/索引及规范读口定位；默认保留松散原件，所有 reader 尚未完成切换，不能启用生产删除。
 - `agent_py_agent/agent/settings/config_migration.py`：显式 JSON 配置备份/验证/交换/失败回滚；未接生产 CLI 或强杀恢复日志。
@@ -1291,7 +1308,6 @@ agent_py_agent/
 ## 2026-10-20 公开拓扑与Count0候选增量
 
 ```text
-|-- agent_py_agent/agent/settings/gateway_topology.py # 宿主worker数量唯一严格类型校验
 |-- agent_py_agent/agent/gateway_parts/standalone_lifecycle.py # Count0同锁及有限真实身份停机观察
 |-- agent_py_agent/agent/gateway_parts/standalone_sources.py # 原MP/未知来源的Count0冷启动纯拒绝
 |-- agent_py_agent/tests/test_gateway_public_topology.py # 公开YAML权威及服务配置argv回归
@@ -1345,15 +1361,8 @@ agent_py_agent/
 
 `test_nofollow_fstat_publication.py`固定真实fstat完成至current stat之间的发表交错；通用reader只复采已知原FD，新增节点须两平台包运行，不能替领域权限或真实生命周期验收。
 
-- `agent_py_agent/tests/test_native_refusal_lease_pin_ownership.py`：独立原pin API同owner漏读反例，保持评审原字节。
-- `agent_py_agent/tests/test_native_refusal_lease_pin_guard.py`：完整lease未知来源、已登记foreign及same-owner/source重绑合同。
 
-- `gateway_parts/multiprocess_native_refusal_source.py`：反查原 admission gate/Root 与首次完整 claim/P1/pin 来源，不构造权限。
-- `gateway_parts/multiprocess_native_refusal_terminal.py`：原锁内 FAILED/P3 与 T 外固定响应投影，输入 marker 始终保 pending。
-- `gateway_parts/multiprocess_native_refusal_consume.py`：原 W materialize 词法拒绝的同 client/token/canonical 核收，不写账或清输入。
-- `agent_py_agent/tests/test_native_first_materialize_refusal.py`：首拒出口、fullclaim/来源负链及故障窗组件合同，不代 native 通过。
 
-- `agent_py_agent/tests/test_native_commit_rejection_receipt.py`：验证严格负回执不变成权限、自动重试或claim终态；wire-only仍保原Future未结事实。
 
 - `agent_py_agent/tests/test_public_agent_home_initialization_order.py`：覆盖真实CLI配置/构造顺序、三类umask、原W父链门与外置工作区，不替代原生服务验收。
 
@@ -1372,15 +1381,7 @@ agent_py_agent/
 ## 2026-10-17 冷记忆C2与holder候选增量
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/coordinator_memory_resources.py # 同server、同owner的有界资源借用与生命周期
-|-- agent_py_agent/agent/gateway_parts/coordinator_client_memory.py # 原C1记忆装配和client领域组合，J3接线待闭合
-|-- agent_py_agent/tests/test_coordinator_client_memory_source.py # 原HTTP及C来源同对象、失效与owner边界
 |-- agent_py_agent/tests/test_coordinator_memory_access_flush.py # 真实访问snapshot写成后清理与失败保留
-|-- agent_py_agent/tests/test_coordinator_memory_algorithm_components.py # 原remember/search组件与正式记忆复核
-|-- agent_py_agent/tests/test_coordinator_memory_resources.py # 同owner合流、有界干净LRU和脏pending
-|-- agent_py_agent/tests/test_coordinator_memory_resources_reservations.py # 原借用预留及所有退出路径
-|-- agent_py_agent/tests/test_coordinator_memory_holder_publication.py # 原publication竞态字节反例的回归
-`-- agent_py_agent/tests/test_coordinator_memory_reservation_review.py # Future/operation异常及取得锁后关闭的复核
 ```
 
 关键文件：coordinator_memory_resources只持原资源，不保存权限或执行源；原_LocalControlWriteSource在每末写核当前原来源，客户端与管理模式互不代授。
@@ -1409,9 +1410,6 @@ agent_py_agent/
 
 关键文件：原candidates/promotion/owner_quota继续唯一领域链，C固定末写复用当前scope，不能据此开放冷HTTP或换用新权限源。
 
-```text
-`-- agent_py_agent/tests/test_group_control_lock_birth.py # 实际群配置锁FD出生原P2与锁等待门外、拒绝不重放
-```
 
 关键文件：`group_authorization_context.group_capability_guard`只可选运输原锁出生末门，默认原身份与额外监控授权规则不变。
 
@@ -1427,18 +1425,8 @@ agent_py_agent/
 关键文件：`local_storage/schema.py`承接C固定连接与事务，默认原scope不改；细节见LOCAL_STORE_COORDINATOR_IO。
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/coordinator_actor_resources.py # 实际操作者线程与本人P2固定端口
-|-- agent_py_agent/agent/gateway_parts/coordinator_agents_control.py # 实际冷C到原AGENTS服务领域适配
-|-- agent_py_agent/agent/gateway_parts/coordinator_owner_management.py # 原HTTP管理来源及唯一持久回执组合
-|-- agent_py_agent/tests/test_coordinator_agents_domain.py # 冷规则领域及原来源/异常边界回归
-|-- agent_py_agent/tests/test_coordinator_agents_domain_faults.py # 冷规则领域及原来源/异常边界回归
-|-- agent_py_agent/tests/test_coordinator_owner_management_fault_domains.py # 冷规则领域及原来源/异常边界回归
-|-- agent_py_agent/tests/test_coordinator_owner_management_first_fault.py # 冷规则领域及原来源/异常边界回归
-|-- agent_py_agent/tests/test_coordinator_owner_management_source.py # 冷规则领域及原来源/异常边界回归
-|-- agent_py_agent/tests/test_coordinator_agents_domain_review_edges.py # 冷规则领域及原来源/异常边界回归
 |-- agent_py_agent/agent/common/owner_write_errors.py # 原owner写拒绝类型唯一规范位置，无权限副作用
 |-- agent_py_agent/agent/common/http_listener.py # HTTP 监听复用实际绑定地址与端口，启动不依赖反向 DNS
-`-- agent_py_agent/tests/test_owner_write_errors.py # 冷规则领域及原来源/异常边界回归
 ```
 
 关键文件：common异常只定义原负向类型；coordinator各叶连接真实源和原服务，不创建业务Agent。
@@ -1463,7 +1451,6 @@ agent_py_agent/
 |-- agent_py_agent/tests/test_approval_retirement_future.py # 审批原终态、回收和异常责任回归
 |-- agent_py_agent/tests/test_approval_retirement_lifecycle.py # 审批原终态、回收和异常责任回归
 |-- agent_py_agent/tests/test_approval_retirement_transport.py # 审批原终态、回收和异常责任回归
-|-- agent_py_agent/tests/test_approval_retirement_worker_future.py # 审批原终态、回收和异常责任回归
 |-- agent_py_agent/tests/test_finish_debt_regression.py # 审批原终态、回收和异常责任回归
 `-- agent_py_agent/tests/test_runtime_outer_debt_regression.py # 审批原终态、回收和异常责任回归
 ```
@@ -2174,21 +2161,8 @@ agent_py_agent/
 |       `-- test_turn_asset_extractor.py # 回合检索、真实轨迹、脱敏DRAFT、选择发布、依赖及失败回滚
 ```
 
-```text
-|-- agent_py_agent/tests/test_native_refusal_lease_pin_ownership.py # 原独审同owner pin反例
-`-- agent_py_agent/tests/test_native_refusal_lease_pin_guard.py # 完整lease pin来源增量合同
-```
 
-```text
-|-- agent_py_agent/agent/gateway_parts/multiprocess_native_refusal_source.py # 原首拒完整出处读门
-|-- agent_py_agent/agent/gateway_parts/multiprocess_native_refusal_terminal.py # 原FAILED/P3与pending投影
-|-- agent_py_agent/agent/gateway_parts/multiprocess_native_refusal_consume.py # 原W词法核收
-`-- agent_py_agent/tests/test_native_first_materialize_refusal.py # 首拒出口正负及故障窗
-```
 
-```text
-`-- agent_py_agent/tests/test_native_commit_rejection_receipt.py # 本次pre-pin typed NACK、同seq/父身份与未知保债运行合同
-```
 
 ```text
 `-- agent_py_agent/tests/test_public_agent_home_initialization_order.py # 公开构造私有Home先行、原W消费及内部链接零外建
@@ -2200,8 +2174,6 @@ agent_py_agent/
 |-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 原Count0正常停止writer的版本化真实来源
 |-- agent_py_agent/agent/gateway_parts/standalone_inventory.py # 规范owner/会话/native的无恢复读取组合
 |-- agent_py_agent/agent/gateway_parts/standalone_runtime_inventory.py # 原ro事务的完整规范责任行/ref摘要
-|-- agent_py_agent/agent/gateway_parts/standalone_migration.py # 原接班内的准确来源variant及首publisher CAS
-|-- agent_py_agent/agent/gateway_parts/standalone_migration_errors.py # 固定原因与可行动恢复错误
 `-- agent_py_agent/tests/test_gateway_standalone_migration.py # 历史/native/future贯通与必要硬拒绝
 ```
 
@@ -2217,8 +2189,6 @@ agent_py_agent/
 |-- agent_py_agent/tests/test_progress_message_revision.py # 真实输出索引与活动候选唯一终态冻结
 |-- agent_py_agent/tests/test_credential_card_validation.py # 两种执行入口的表单改正、原权限门与固定回执
 |-- agent_py_agent/tests/test_final_response_projection_roles.py # 内部正文和跨段安全上下文的公开出口回归
-|-- agent_py_agent/agent/gateway_parts/native_diagnostic_projection.py # 原native日志的有限安全schema及无正文投影
-|-- agent_py_agent/tests/test_gateway_safe_native_diagnostics.py # 当前代native诊断、有限资源枚举及拒绝边界
 |-- agent_py_agent/tests/test_admin_self_gateway_diagnostics.py # 真实主身份与工具链的自身日志诊断和权限回归
 |-- agent_py_agent/tests/test_tui_decision_menu_sink_lifecycle.py # 测试helper输出资源的嵌套与失败恢复回归
 |-- agent_py_agent/tests/test_tui_working_indicator.py # typed活动空窗、真实帧动画缓存与终态去重回归
@@ -2241,56 +2211,38 @@ agent_py_agent/
 |-- docs/tasks/PERSONA_COORDINATOR_IO_HANDOFF.md # 准确闭包、原反例与后续验收交接
 |-- agent_py_agent/tests/test_persona_coordinator_io.py # 实际原事务逐叶撤权、默认、partial与FD验证
 |-- agent_py_agent/tests/test_persona_storage_close_priority.py # 两原出口及三个原调用方的真实primary优先级
-|-- agent_py_agent/tests/test_persona_native_close_review.py # 非作者同字节失源加secondary close原反例
-|-- agent_py_agent/tests/test_coordinator_memory_dispatcher.py # 本地/私聊/群七动作的原HTTP正式接线
-`-- agent_py_agent/tests/test_coordinator_memory_dispatch_lifetime_review.py # 非作者complete/event活窗口与原unknown/native重放
 ```
 
 固定后台入口的发行闭包：
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/multiprocess_executor_bootstrap.py # 原固定委托入口，认证匿名交接FD
-|-- agent_py_agent/agent/gateway_parts/multiprocess_native_host_bootstrap.py # 原固定native host入口，保身份与125失败合同
 |-- agent_py_agent/tests/test_gateway_bootstrap_package_closure.py # 同包源码/只读字节码与独立QA来源验证
-`-- agent_py_agent/tests/test_gateway_bootstrap_discovery_review.py # 缺失来源拒绝、Count0及cwd不改固定入口的独立复核
 ```
 
 冷候选接口与来源回归的长期入口：
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/coordinator_memory_candidates.py # 原source、真人seal与同holder领域组合
-|-- agent_py_agent/agent/gateway_parts/memory_preview_transaction.py # 固定nonce、双T try锁、完整raw CAS与一次消费
-|-- agent_py_agent/tests/test_coordinator_memory_candidates_source.py # 原入口seal寿命、outer和父未知收口
-|-- agent_py_agent/tests/test_coordinator_memory_candidates_domain.py # 七动作、真实正式partial与群原身份
 |-- agent_py_agent/tests/test_memory_candidate_services.py # 原默认三引用与C惰性服务束
 |-- agent_py_agent/tests/test_memory_preview_json_writer.py # 无换行JSON默认与一次替换策略
-|-- agent_py_agent/tests/test_memory_preview_transaction.py # 原preview同对象、完整绑定和raw CAS
-|-- agent_py_agent/tests/test_coordinator_memory_binder_native.py # 原固定binder首故障与退出边界
-`-- agent_py_agent/tests/test_coordinator_memory_binding_review.py # 非作者实际ingress失效原字节反例
 ```
 
 审批只读忙重试的原入口和直接验证：
 
 ```text
 |-- agent_py_agent/agent/gateway_parts/private_approval_control.py # W仅重读输入前校验，原input恰一次
-|-- agent_py_agent/tests/test_coordinator_approval_sqlite_read_retry.py # 真实临时WAL锁的同断言红绿及写入不重试
-`-- agent_py_agent/tests/test_private_approval_read_retry_review.py # 实际取消等待与extended BUSY复核
 ```
 
 本轮J3长期入口（沿原目录）：
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/coordinator_client_memory.py # 同holder的原记忆构造、惰性服务及原HTTP算法
 |-- agent_py_agent/tests/test_coordinator_jsonl_write_ports.py # 正式JSONL末写、删除、压缩和当前来源回归
-|-- agent_py_agent/tests/test_coordinator_memory_end_to_end.py # 实际临时HTTP的原冷记忆完整链
-|-- agent_py_agent/tests/test_coordinator_memory_http_current_review.py # 复核用借用后策略变化及付费前撤权
 |-- docs/design/COORDINATOR_CLIENT_MEMORY_CLOSURE.md # 冷C记忆构造、默认与末写合同
 `-- docs/tasks/COORDINATOR_CLIENT_MEMORY_HANDOFF.md # 五路径精确来源与验证交接
 ```
 
 BG queue/replay 新增 `agent_py_agent/tests/test_gateway_queue_recovery.py`：原HTTP同ID恢复、显式同键控制与部分队列发布；产品身份公式统一在http_handlers.http_input_identity，不建立第二状态源。
 
-BG G0 新增 `agent_py_agent/tests/test_gateway_background_fresh_queue.py`：真实首拍未发布、canonical缺席、原队列CAS与迟到控制互斥回归；测试不构成权限来源。
+BG G0 当时使用 `agent_py_agent/tests/test_gateway_background_fresh_queue.py`：真实首拍未发布、canonical缺席、原队列CAS与迟到控制互斥回归；测试不构成权限来源。
 
 片A新增的长期入口：
 
@@ -2305,111 +2257,50 @@ BG G0 新增 `agent_py_agent/tests/test_gateway_background_fresh_queue.py`：真
 
 ### 冷C普通控制POST候选（2026-10-17，未发布）
 
-```text
-|-- agent_py_agent/agent/gateway_parts/coordinator_control_transport.py # 实际HTTP工作片固定原回执运输，不执行领域或接受任意writer
-`-- agent_py_agent/tests/test_coordinator_control_forward.py # 自然冷C/真实Worker池/原领域及锁忙和typed部分发布普通回归
-```
 
 ### F3 真实执行短门与模型责任接缝（候选未发布）
 
 ```text
-|-- agent_py_agent/agent/user_space/owner_maintenance_transition.py # 原维护Policy/完整状态CAS与短门
 |-- agent_py_agent/agent/memory_store/retention_transition.py # 每次保留清理写沿原维护回调
-|-- agent_py_agent/agent/gateway_parts/multiprocess_http_transport.py # 原C设施出生与同Root观察源
-|-- agent_py_agent/agent/gateway_parts/wait_acceptance.py # 原受理回执与队列/终态耐久核对
 |-- agent_py_agent/tests/test_owner_maintenance_execution_ports.py # 取消/状态变更后拒绝维护写入
 |-- agent_py_agent/tests/test_curator_heartbeat_error_origin.py # 原心跳异常来源、复制拒绝与只读诊断
-|-- agent_py_agent/tests/test_gateway_heartbeat_request_unknown.py # 原请求心跳停止未结的保守出口
 |-- agent_py_agent/tests/test_gateway_background_process_identity.py # 内核出生身份与权限错误不判死
 |-- agent_py_agent/tests/test_gateway_pid_record_identity.py # PID发现同来源出生及未知不清理/不重启回归
 |-- agent_py_agent/tests/test_gateway_learning_discovery.py # 原registry自主维护与迟到FIFO隔离
-|-- agent_py_agent/tests/test_runner_thread_start_boundary.py # 子代理真实Thread ACK异常、原来源及未结P3
-|-- agent_py_agent/tests/test_gateway_coordinator_loops.py # 冷C元数据循环和心跳原lease末核
-|-- agent_py_agent/tests/test_gateway_c_http_wiring.py # HTTP可选原控制与Root运输
 |-- agent_py_agent/tests/test_gateway_c_http_wait.py # 原受理耐久与无业务Agent等待
-|-- agent_py_agent/tests/test_gateway_c_http_birth.py # 实际HTTP设施出生失败保unknown
-|-- agent_py_agent/tests/test_gateway_multiprocess_http_transport.py # 原HTTP设施短门与错来源拒绝
 |-- agent_py_agent/tests/test_gateway_global_write_current_consumers.py # 当前共享writer与真实W构造零漂移
-|-- agent_py_agent/tests/test_gateway_worker_global_write_boundaries.py # W共享配置/身份/调度拒门
 |-- agent_py_agent/tests/test_f3_frontier_error_contracts.py # 实际启动/维护/隔离边界统一错误分类
-|-- agent_py_agent/cli/gateway_coordinated_run.py # 实际C启动、同Root设施出生与规范状态末写
-|-- agent_py_agent/cli/gateway_coordinator_request_pump.py # 冷C原准入与周期恢复，只运输metadata不执行Agent业务
-|-- agent_py_agent/tests/test_gateway_cold_request_pump.py # 冷C原P3、route与无业务claim
-|-- agent_py_agent/tests/test_gateway_cold_processing_recovery.py # 实际控制面同源Store读取与原恢复门
-|-- agent_py_agent/tests/test_gateway_cold_recovery_consumer.py # 同gate生产tick恢复与独立修复域
 |-- agent_py_agent/tests/test_cold_recovery_optional_index.py # 原C失败归档后跳过可选业务索引及Count0保持
 |-- agent_py_agent/tests/test_gateway_coordinator_client_memory.py # C recent同一JSONL只读、认证与零构造副作用
 |-- docs/design/COORDINATOR_COLD_REQUEST_PUMP.md # 冷控制面元数据派发与恢复边界
 |-- docs/design/GATEWAY_CLIENT_MEMORY_READONLY.md # C正式记忆recent原唯一读取与未接操作
 |-- agent_py_agent/tests/test_gateway_c_startup_recovery.py # 正式C启动恢复与原计划标记资格
-|-- agent_py_agent/agent/gateway_parts/multiprocess_input_reconcile.py # 原C同源queued修复、cursor与末写try-lock
 |-- agent_py_agent/agent/gateway_parts/http_input_receipt.py # 实际C HTTP工作片的耐久普通输入受理
-|-- agent_py_agent/agent/gateway_parts/multiprocess_input_receipt.py # 原输入T与同源Root下的固定receipt动作
-|-- agent_py_agent/agent/gateway_parts/input_transport.py # 完整v1与显式主BG v2运输codec，定位不授执行权
-|-- agent_py_agent/agent/gateway_parts/multiprocess_background_input.py # 原主后台claim的活动输入安全点与最终结算
-|-- agent_py_agent/tests/test_gateway_background_active_input.py # 实际C/W绑定、ACK及后台claim/Compact收口
 |-- agent_py_agent/agent/gateway_parts/input_target_observation.py # 原owner会话claim与目标的只读观察
-|-- agent_py_agent/agent/gateway_parts/input_guidance_payload.py # 原输入与唯一guidance完整载荷
-|-- agent_py_agent/agent/gateway_parts/input_guidance_observation.py # 原guidance绑定与消费状态读取
 |-- agent_py_agent/agent/gateway_parts/control_guidance_payload.py # 原控制追加的同一guidance字段运输
-|-- agent_py_agent/agent/gateway_parts/multiprocess_active_input.py # 原请求实际执行来源的输入安全点
-|-- agent_py_agent/tests/test_gateway_active_input_identity.py # 原执行/路径/运输身份与同对象错误
 |-- agent_py_agent/tests/test_gateway_active_input_transport.py # C固定路由、完整媒体及幂等运输
-|-- agent_py_agent/tests/test_gateway_active_input_worker.py # 原claimed链到模型安全点与ACK
 |-- agent_py_agent/agent/conversation/input_resource_retry.py # 同次安全点资源预算与门外中断等待
 |-- agent_py_agent/agent/conversation/guidance_injection.py # runtime与Gateway共用已注入ID状态
-|-- agent_py_agent/agent/common/runner_thread_origin.py # 原runner线程出生与退出异常的唯一native锚点
-|-- agent_py_agent/tests/test_gateway_active_input_closeout_pipeline.py # 原请求最终封口与完整输入排队
-|-- agent_py_agent/tests/test_gateway_active_input_publication.py # 原预定位先于规范运输的交错
-|-- agent_py_agent/tests/test_gateway_active_input_resource_retry.py # 原资源忙复现及安全点续行
-|-- agent_py_agent/tests/test_gateway_active_input_retry_contract.py # 同次总预算与typed未结原责任
 |-- agent_py_agent/tests/test_gateway_active_input_budget_fences.py # 每层原锁和末提交共用预算
 |-- agent_py_agent/tests/test_guidance_nonblocking_append.py # 原guidance完整追加链可选try-lock
 |-- agent_py_agent/tests/test_io_resource_budget.py # 原JSON/JSONL末写与默认重试保持
-|-- agent_py_agent/tests/test_coordinator_control_status_readonly.py # 冷C已持久控制回执原权限只读查询
-|-- agent_py_agent/tests/test_gateway_c_input_receipt_source.py # 原HTTP工作与receipt耐久CAS
 |-- agent_py_agent/tests/test_gateway_input_transport_codec.py # v2保持与v3完整类型解析
 |-- docs/design/COORDINATOR_ACTIVE_INPUT_TRANSPORT.md # C/W输入来源、顺序及待修交错
-|-- agent_py_agent/tests/test_gateway_c_queued_input_reconcile.py # 冷/健康C完整prepared修复与公平延期
 |-- agent_py_agent/tests/test_gateway_c_queued_input_trylock.py # 原JSON真实持锁与Count0等待对照
 |-- agent_py_agent/tests/test_gateway_http_current_work.py # 原HTTP工作区间、退出失效与Count0分支
 |-- agent_py_agent/tests/test_gateway_worker_parser_entry.py # 原内部worker早分派与Count0解析保持
-|-- agent_py_agent/tests/test_gateway_partial_startup_drain.py # 未握手native会话保留排空阻塞
-|-- agent_py_agent/tests/test_coordinator_model_card_transactions.py # C原模型选择/默认/保存/取消分段事务
-|-- agent_py_agent/tests/test_coordinator_model_card_delivery.py # 原门外投递、同ID幂等和副作用事实
-|-- agent_py_agent/agent/gateway_parts/model_metadata_transaction.py # C首次模型菜单与原control receipt、模型资源事务
-|-- agent_py_agent/tests/test_coordinator_model_menu.py # 冷/健康C原模型目录、选择及同回执状态读
 |-- agent_py_agent/tests/test_gateway_ask_control_parity.py # /ask与/control真实C模型/管理领域、原来源及重放一致性
 |-- agent_py_agent/tests/test_model_control_signed_projection.py # 原不可变签名投影的合法载荷回归
 |-- agent_py_agent/tests/test_channel_health_paths.py # 原路径健康快照及C不清PID/不建锁
 |-- docs/design/COORDINATOR_STARTUP_RECOVERY.md # 原startup恢复门、预算与B4拒绝边界
-|-- agent_py_agent/agent/gateway_parts/private_interaction_transaction.py # C私卡原owner分段提交与既存输入资源
 |-- agent_py_agent/agent/gateway_parts/private_approval_control.py # 原v5私卡批准/拒绝向真实等待线程转交及负向退休
-|-- agent_py_agent/tests/test_coordinator_approval_decision.py # 实际C原私卡决定与原线程消费
-|-- agent_py_agent/tests/test_private_approval_worker_trylocks.py # 原W审批执行与结算锁忙的未结责任
 |-- agent_py_agent/tests/test_approval_waiter_retirement.py # 原等待线程退休及已决定/资源忙保持
-|-- agent_py_agent/tests/test_coordinator_private_credential_transactions.py # C私卡原认证、输入及幂等事务
-|-- agent_py_agent/tests/test_coordinator_private_credential_boundaries.py # 实际锁竞争、typed未知与密钥边界
 |-- agent_py_agent/tests/test_private_interaction_safe_diagnostic.py # 原503安全异常元数据、秘密与异常hook隔离及回执不变回归
-|-- agent_py_agent/tests/test_coordinator_approval_cancel.py # C原签名审批取消、同锁幂等与失活来源
-|-- agent_py_agent/cli/gateway_coordinated_shutdown.py # 部分启动与停止共用原资源收尾、unknown保留
-|-- agent_py_agent/tests/test_gateway_coordinated_entry.py # 正式内部count、先取锁和默认入口保持
-|-- agent_py_agent/tests/test_gateway_c_state_publication.py # 原C完整state与角色双读共门、取消锁序和失源首写拒绝运行回归
-|-- agent_py_agent/tests/test_gateway_source_refusal_diagnostics.py # 角色源拒绝日志只含白名单数字与函数位置、禁止消息和凭据正文
 |-- agent_py_agent/tests/test_gateway_generation_source_namespace.py # 已发表责任与原辅助流、暂存设施的严格目录分类回归
-|-- agent_py_agent/tests/test_generation_source_stable_names.py # 名称集有限整次重读、跨轮固定身份与旧完整来源硬门回归
-|-- agent_py_agent/tests/test_generation_source_missing_publication.py # 原终态writer在首读前移走责任及末名称/硬错误优先级回归
-|-- agent_py_agent/tests/test_gateway_closed_generation_progress.py # 旧关闭固定范围与本代心跳、新增及规范归档推进的分界回归
-|-- agent_py_agent/tests/test_gateway_generation_facility_second_open.py # 原写入失败清理暂存时第二次打开自然消失的回归
-|-- agent_py_agent/tests/test_gateway_generation_facility_successful_replace.py # 原写入成功替换同内容时暂存自然消失的回归
 |-- agent_py_agent/tests/test_ready_control_receipt_source.py # 真实ready Agent固定管理回执与完整controller、来源失活拒绝回归
-|-- agent_py_agent/tests/test_gateway_coordinated_lifecycle.py # 原Thread ACK、规范状态路径和重启拒绝
-|-- agent_py_agent/tests/test_gateway_coordinator_client_history.py # C只读原Store、认证分页与无冷owner写
 |-- agent_py_agent/tests/test_gateway_client_history_healthy20.py # 已有实际Agent的健康C仍走同一只读分页并拒绝失配来源
 |-- agent_py_agent/tests/test_runner_thread_error_reports.py # 原native线程出处分类、复制与普通伪字段拒升级
-|-- agent_py_agent/tests/test_shared_seed_write_guard.py # 六共享种子入口在副作用前拒绝非全局写者
 |-- agent_py_agent/tests/test_coordinator_global_index_compact.py # 原C共享压缩签名、末写与流式算法回归
-|-- agent_py_agent/cli/gateway_worker_runtime.py # 原C启动回执、精确P4对象和真实退出责任组合
 |-- agent_py_agent/tests/test_skill_learning_execution_ports.py # main v1来源/FIFO、原候选确认与撤权后拒写
 |-- agent_py_agent/tests/test_background_execution_ports.py # 原后台回调、claim和未结对象穿透普通失败出口
 |-- agent_py_agent/tests/test_curator_writer_transactions.py # 策展真实文件短门、撤权后拒写及同线程窗口
@@ -2417,40 +2308,17 @@ BG G0 新增 `agent_py_agent/tests/test_gateway_background_fresh_queue.py`：真
 |-- agent_py_agent/tests/test_f3_worker_error_contracts.py # worker启动错误唯一分类合同
 |-- agent_py_agent/tests/test_control_producer_receipts.py # 原控制分派、claimed身份与精确目标
 |-- agent_py_agent/tests/test_control_receipt_delivery_closure.py # 同步领域结果到真实投递链及claimed等待/隔离边界
-|-- agent_py_agent/tests/test_control_producer_memory_ingress.py # C中保留普通用户Memory活封印与确认
-|-- agent_py_agent/tests/test_gateway_multiprocess_control_forward.py # C唯一初始化新owner、W只读控制与回执重放
 |-- agent_py_agent/tests/test_tool_coordinator_execution_ports.py # 原工具claim短scope与实际未结异常传播
-|-- agent_py_agent/cli/gateway_worker.py # 内部worker命令解析与冻结启动运输
-|-- agent_py_agent/agent/gateway_parts/multiprocess_worker.py # 原W组合根、轮询与停机句柄
-|-- agent_py_agent/agent/gateway_parts/multiprocess_state.py # C/W规范就绪投影
-|-- agent_py_agent/agent/gateway_parts/multiprocess_bootstrap_ready.py # 原登记和实际端口的ready核验
-|-- agent_py_agent/agent/gateway_parts/multiprocess_control_poller.py # 独立控制轮询与原线程启动责任
-|-- agent_py_agent/agent/gateway_parts/multiprocess_worker_dispatch.py # 同分区请求与控制泵
-|-- agent_py_agent/agent/gateway_parts/multiprocess_worker_drain.py # 原出生、调用表与停止排空观察
-|-- agent_py_agent/agent/gateway_parts/multiprocess_control_worker.py # 原控制认领、精确执行及CAS
-|-- agent_py_agent/agent/gateway_parts/multiprocess_control_reconcile.py # 既有guidance回执只读观察
-|-- agent_py_agent/tests/test_gateway_worker_runtime.py # 空/重复/迟到callback和原租约/P4组件回归
-|-- agent_py_agent/tests/test_gateway_admission_closing.py # ordinary末发表与stop同门、原责任收尾及错源拒绝运行回归
 |-- agent_py_agent/tests/test_nofollow_atomic_snapshot.py # 原atomic writer安全A/B有限重读、父链/硬错/FD首因运行回归
 |-- agent_py_agent/tests/test_nofollow_fstat_publication.py # 真实FD采样后原子发表及元数据/链接/父链/清理边界
 |-- agent_py_agent/tests/test_nofollow_zero_link_copyout.py  # 零链接copyout废弃、预算及原身份安全门回归
 |-- agent_py_agent/tests/test_gateway_role_marker_snapshot.py # closed第三次role原atomic窗口、默认kwargs及危险叶运行回归
-|-- agent_py_agent/tests/test_gateway_closed_worker_publication.py # 原旧代封存后首次当前W发表的有界整组读、跨轮固定来源及硬拒绝运行回归
-|-- agent_py_agent/tests/test_gateway_role_heartbeat_stability.py # 当前W原producer动态双读与身份/旧代全raw拒绝运行回归
-|-- agent_py_agent/tests/test_gateway_role_lifecycle_closure.py # 原producer一次关闭封存、同home角色消费和未知保留
-|-- agent_py_agent/tests/test_gateway_role_lifecycle_publication.py # 完整raw CAS、写后未知和晚变来源运行回归
-|-- agent_py_agent/tests/test_gateway_role_lifecycle_successor.py # 三代非空P1、fresh旧scope与一次关闭观察运行回归
-|-- agent_py_agent/tests/test_gateway_role_lifecycle_receipts.py # 后继实际HTTP管理/model/local固定回执来源运行回归
 |-- agent_py_agent/tests/test_local_control_reconciliation_writer.py # 本机插话/审批固定对账、三投递态与来源/fullraw拒绝运行回归
-|-- agent_py_agent/tests/test_gateway_role_lifecycle_old_control.py # 原W控制完成后后继关闭责任的运行回归
 |-- docs/design/GATEWAY_ROLE_LIFECYCLE_CLOSURE.md # 原角色关闭范围v2、生产者封口和新C消费边界
 |-- agent_py_agent/tests/test_gateway_current_requeue.py # 原claim让出、陈旧来源拒写与Count0重复恢复
-|-- agent_py_agent/tests/test_gateway_processing_recovery_source.py # 同原P2/P3/RuntimePolicy的恢复短门与原欠账
-|-- agent_py_agent/tests/support/multiprocess_processing_cases.py # 临时旧域记录夹具，合成进程表不作物理P2证明
 |-- agent_py_agent/tests/test_curator_uncertain_outcome.py # Curator实际未知出口与原lease/pending/cursor责任保留
 |-- agent_py_agent/tests/test_host_command_short_ports.py # 原宿主命令领取、审批时限、未知责任与退出后拒写
 |-- agent_py_agent/tests/test_model_call_drain_snapshot.py # 原模型账本的在途/保留对象只读快照
-|-- agent_py_agent/tests/test_native_transport_diagnostic.py # 原native阶段与Future安全诊断、hash关联及不改变责任的纯组件回归
 `-- agent_py_agent/tests/test_curator_original_transport.py # 同原C/W来源、取消与线程物理退出组件回归
 ```
 
@@ -2458,41 +2326,19 @@ BG G0 新增 `agent_py_agent/tests/test_gateway_background_fresh_queue.py`：真
 
 ### F3 纯合同实施切片（2026-10-16，未启用多进程）
 
-```text
-|-- agent_py_agent/agent/gateway_parts/multiprocess_record_schema.py # C/W 版本记录的纯字段声明，不提供进程权威
-|-- agent_py_agent/agent/gateway_parts/multiprocess_route.py # 原宿主 owner 与完整请求指纹的纯分区、盖章和校验
-|-- agent_py_agent/tests/test_gateway_multiprocess_route.py # 合成归属、代次、媒体与入口 actor 防篡改合同
-`-- agent_py_agent/tests/test_gateway_multiprocess_schema.py # 固定版本字段与无运行时依赖核对
-```
 
 关键文件说明：route 只投影既有 `host_request_owner.v1`，不产生 owner、actor 或执行许可。字段声明不等于完整记录验证、生产消费者或 Count2 运行；未启用的依赖与后续记录/来源/准入/执行切片分别记录。
 
 B1 的唯一记录编码与完整纯校验闭包（仍无生产消费入口）：
 
 ```text
-|-- agent_py_agent/agent/gateway_parts/multiprocess_records.py # 原版本记录、严格codec、FSM与规范终态释放校验
-|-- agent_py_agent/agent/gateway_parts/multiprocess_bootstrap_schema.py # registry与heartbeat的纯结构校验
-|-- agent_py_agent/agent/gateway_parts/multiprocess_executor_domain_schema.py # v2执行域的纯字段、原身份及一致性检查
-|-- agent_py_agent/agent/gateway_parts/multiprocess_session_key.py # 原会话三元组的规范摘要投影
-|-- agent_py_agent/agent/gateway_parts/multiprocess_stop_schema.py # 唯一取消格式与观察时间校验，不执行停止
-|-- agent_py_agent/tests/test_gateway_multiprocess_records.py # 版本字段、规范wire与记录状态机
 |-- agent_py_agent/tests/test_gateway_multiprocess_session_key.py # 会话投影、中文/空键与原单进程分组对照
-|-- agent_py_agent/tests/test_gateway_multiprocess_record_semantics.py # 多版本终态、分区与嵌套身份反例
-`-- agent_py_agent/tests/test_gateway_multiprocess_record_boundaries.py # 非法极值、错误记录类型与纯闭包边界
 ```
 
 关键文件说明：取消结构从原运行模块唯一分离，records 延迟调用同一 schema，不能将它当作 ready、取消许可或完整物理退出证明。错误分类复用 `contracts/error_taxonomy.py` 的准确不可自动重放条目，不用 UNKNOWN 兜底替代协议拒绝。
 
 B2 启动模式组件（不是实际 C/W ready 证明）：
 
-```text
-|-- agent_py_agent/agent/common/executor_registration.py # 受管执行启动上下文与拒绝接口，默认无I/O
-|-- agent_py_agent/agent/common/global_write_guard.py # 仅C可写事实的角色拒绝门，不签发写入权
-|-- agent_py_agent/agent/gateway_parts/multiprocess_mode.py # 原内部启动信封与同进程模式拒绝门
-|-- agent_py_agent/agent/gateway_parts/multiprocess_bootstrap.py # 冻结WorkerLaunch并复核根、分区与代次
-|-- agent_py_agent/tests/test_gateway_multiprocess_bootstrap.py # 启动快照缺失及不可变事实漂移
-`-- agent_py_agent/tests/test_gateway_worker_bootstrap_scope.py # mode/scope拒绝、恢复及默认无I/O
-```
 
 只读委派和遥测接缝的直接运行回归（仍须实际 C/W 组合验收）：
 
@@ -2708,8 +2554,7 @@ B2 启动模式组件（不是实际 C/W ready 证明）：
 
 - `agent_py_agent/tests/test_gateway_pid_record_identity.py`：共享PID发现者的producer/readiness/启动caller运行合同；fake OS与临时文件不替代真实服务验收。
 
-- `agent_py_agent/agent/gateway_parts/native_diagnostic_projection.py`：只验证原safe producer的有限schema与公开literal，不读文件、不授权限，返回六项固定诊断字段。
-- `agent_py_agent/tests/test_gateway_safe_native_diagnostics.py`、`test_admin_self_gateway_diagnostics.py`：分别验证有界无正文投影和完整HomePaths／当前main attempt／claim／ToolExecutor链；新增普通回归须双平台包内实际执行。
+- `agent_py_agent/tests/test_admin_self_gateway_diagnostics.py` 验证 HomePaths、当前 main attempt、claim 与 ToolExecutor 的诊断链。
 
 
 - `agent_py_agent/tests/test_tui_decision_menu_sink_lifecycle.py`：验证真实测试TUI helper退出后归还进入前的全局输出sink，覆盖嵌套及工厂、setup、正文、exit、await异常；9节点属于普通双平台运行义务。
@@ -2734,13 +2579,9 @@ B2 启动模式组件（不是实际 C/W ready 证明）：
 
 - `coordinator_client_memory`复用唯一owner holder、同quota/promotion引用及每次实际来源；JsonlMemory依赖DTO只组织原对象，不携权限或替代原八参构造，详见冷记忆闭包合同。
 
-- `agent_py_agent/agent/gateway_parts/coordinator_control_transport.py`：cold None正count普通POST的固定producer；原HTTP同对象、原pin/lifetime、完整输入与资源预算只约束原receipt运输，不构造Agent或授予管理权限。
-- `agent_py_agent/tests/test_coordinator_control_forward.py`：实际HTTP→原回执→原W真实池和领域的普通验收入口；不替代正式Count2/native、管理/记忆或物理停止验收。
 
-- `gateway_parts/multiprocess_background_input.py`只从原主后台当前claim/binder捕获opaque来源，文字输入经原安全点append/reserve/submit/ACK，原claim.finish fullraw CAS后结算完整队列。旧无transport pending与G0仍未闭，不新增输入状态权威或关闭整个Gateway。
 - `gateway_parts/private_approval_control.py`消费原签名和准确原执行引用，把批准/拒绝交给当前真实等待线程；负向退休只改原permission/JSON，资源忙保留typed未结，不新建审批或执行权威。原Future与恢复链另验，不能以卡片回执假定业务完成。
 - `conversation/guidance_injection.py`与`conversation/input_resource_retry.py`分别维护原内存注入集合和固定安全点资源预算；runtime与Gateway直接共用实际实现，不保留反向依赖或旧转发入口。注入不等于提交或ACK，预算不授执行权。
-- `common/runner_thread_origin.py`只捕获和只读核验原Thread/Context/PID/异常同对象，原runner仍负责stop/join，Gateway仍核完整claim和持久未知；来源观察不运行旧Context或释放P3。
 - `conversation/input_dependencies.input_dependency_owner_resources`组装原配额、canonical child loader和existing-only RuntimeDB，原私卡事务逐次commit门、owner/current和单Wake算法保持，不初始化业务Agent或新库。
 - F3 `multiprocess_records` 是唯一记录codec/FSM入口，取消格式只在 `multiprocess_stop_schema` 实现，真实 stop 必须复用；纯格式校验不能冒充 actual ready、死亡或物理排空。
 - F3 `multiprocess_route` 只投影原 `host_request_owner.v1` 与主线指纹；进程内模式、角色标记及 callback 存在均不签发执行权。真实启动仍须原 C lease 与 source/ports 活性，具体拒绝沿 `contracts/error_taxonomy.py`，不降成 UNKNOWN 或自动重放。
@@ -3645,8 +3486,6 @@ agent_py_agent/
 |   |   |-- owner_recovery.py           # /recover owner：空 thread 历史 unknown 只读投影、集合确认码、批量共享 CAS 与幂等回执
 |   |   `-- executor_liveness.py        # exact attempt 执行区间和 OS 退出事实；慢模型不按时长判死
 |   |-- gateway_parts/                 # gateway request/worker/lease/http/renderer
-|   |   |-- process_completion_source.py # 原受管命令终态的C只读来源与W原Wake/notice交接
-|   |   |-- runtime_wake_source.py       # C只读DB行快照进入原P3/P5，不复制SQLite/WAL作来源
 |   |   |-- execution_target.py        # T 候选：原 claim/request/task 的实际执行投影与代次复核
 |   |   |-- execution_control.py       # T 候选：前后台共用的插话和停止目标解析
 |   |   |-- local_client_token.py       # G1：本机客户端持久凭据，缺则私有生成、宿主严格读取，不进模型环境
@@ -4501,8 +4340,6 @@ agent_py_agent/
 |   |-- test_process_unknown_reason_codes.py # 后台进程/终端会话结果未知时带出具体原因码，工具操作账 unknown_reason 可归因
 |   |-- test_process_activation_scope.py # 共享激活归属、旧 v2 恢复、任务隔离及退出证据保留
 |   |-- test_background_stdio.py       # 实际字节管道、EOF、交接失败及精确资源隔离组件验证
-|   |-- test_process_completion_receipt_install.py # 原receipt安装器的typed硬错/actual同对象回归
-|   |-- test_multiprocess_process_completion.py # 原C/W完成源、收件身份、去重与故障窗
 |   |-- test_process_completion_events.py # 后台完成通知的重启补发、去重和停止边界
 |   |-- test_cache_diagnostics.py       # 请求前缀诊断、无正文存储与线程隔离
 |   |-- test_gateway_status_tool.py    # Gateway 权威身份、端点与生命周期日志诊断回归
@@ -5489,29 +5326,29 @@ agent_py_agent/tests/
 
 owner_resources只计算配置路径不签权；owner_services仅持原三对象并执行原保存链，不拥有生命周期。两者不让冷入口自动可用；HTTP/seal/真正C末writer另片接合。
 
-## 正Count角色生命周期关键文件（127候选）
+## 旧拓扑角色生命周期（历史 127 候选）
 
-`multiprocess_generation_metadata.py`沿原唯一历史路径保存纯count和显式v2关闭范围；`multiprocess_drain_runtime.py`只由原producer完整封口后一次提交。五份`test_gateway_role_lifecycle_*`是最终新包必须实际执行的运行行为回归；合同见[原角色生命周期](docs/design/GATEWAY_ROLE_LIFECYCLE_CLOSURE.md)。
+`multiprocess_generation_metadata.py`沿原唯一历史路径保存纯count和显式v2关闭范围；`multiprocess_drain_runtime.py`只由原producer完整封口后一次提交。当时用角色生命周期回归验收该候选；合同见[原角色生命周期](docs/design/GATEWAY_ROLE_LIFECYCLE_CLOSURE.md)。
 
 ## 本机插话固定对账回归（154候选）
 
 `test_local_control_reconciliation_writer.py`保原callee结果与expected回执绑定；普通commit不能借结果内容跨过unknown，最终两OS包pyc必须实际执行。
 
-当前W心跳双读验证入口：`agent_py_agent/tests/test_gateway_role_heartbeat_stability.py`，复用原P4/producer与受控物理端点，覆盖动态变化不永久隔离及静态/旧代来源继续拒绝；不是source-only或真实native证明。
+旧 W 心跳双读当时由以下测试验证：`agent_py_agent/tests/test_gateway_role_heartbeat_stability.py`，复用原P4/producer与受控物理端点，覆盖动态变化不永久隔离及静态/旧代来源继续拒绝；不是source-only或真实native证明。
 
 原子snapshot读验证入口：`agent_py_agent/tests/test_nofollow_atomic_snapshot.py`，仅普通临时文件及原受控W producer，核严格有界A/B替换窗口与父链/权限/FD拒绝；须最终两OS包pyc实跑，不是source-only或写者/物理证明。
 
-普通准入关闭运行验证入口：`agent_py_agent/tests/test_gateway_admission_closing.py`，仅原临时组件和受控线程核A1/A2共门；停止前无终态的occupied仍不封存，须最终双OS包pyc运行。
+旧拓扑的准入关闭当时由以下测试验证：`agent_py_agent/tests/test_gateway_admission_closing.py`，仅原临时组件和受控线程核A1/A2共门；停止前无终态的occupied仍不封存，须最终双OS包pyc运行。
 
-当前C元数据运行验证入口：`agent_py_agent/tests/test_gateway_c_state_publication.py`，只用原临时control/P4/完整reader及异线程屏障验证controller→lease；须最终双OS新包pyc运行，非source-only或实际native证明。
+旧 C 的元数据发布当时由以下测试验证：`agent_py_agent/tests/test_gateway_c_state_publication.py`，只用原临时control/P4/完整reader及异线程屏障验证controller→lease；须最终双OS新包pyc运行，非source-only或实际native证明。
 
-当前新增运行验证：角色源只读取规范责任，辅助JSONL和精确暂存仍核实际FD与目录身份；ready管理回执不扩普通perform权限。上列五测试入口属于最终两平台包内运行义务，不能归入源码专用或用组件结果替代实际验收。
+当时验证的角色源只读规范责任，辅助 JSONL 和精确暂存核对 FD 与目录身份，ready 管理回执保留 perform 权限边界。
 
 原话备份收缩运行验证入口：`agent_py_agent/tests/test_compact_landmark_remeasure.py`，核完整投影、原容量门、单次重算与中断；修改的原landmarks节点和原mixed长路径节点同属两平台包内运行义务。
 
-原native安全诊断回归入口 `agent_py_agent/tests/test_native_transport_diagnostic.py` 覆盖固定字段、异常隐私与原ACK/责任边界，不替代真实三代或发行门。
+旧 native 安全诊断当时由 `agent_py_agent/tests/test_native_transport_diagnostic.py` 覆盖固定字段、异常隐私与原ACK/责任边界，不替代真实三代或发行门。
 
-`test_gateway_closed_generation_progress.py`只用临时格式fixture及原心跳/归档writer验证旧闭包消费；固定expected/covered/committed不变、本代责任自然推进不授当前终态或关闭权，新增行为须最终双OS新包pyc实跑。
+旧版 `test_gateway_closed_generation_progress.py` 通过临时格式 fixture、心跳和归档 writer 验证旧闭包消费，以及终态和关闭权的边界。
 
 
 委派交付原来源核验统一读`conversation/im_delegation_delivery.py`；单发话及欠账恢复回归见`tests/test_im_delegation_single_speaker.py`。无新持久目录或schema。
@@ -5544,7 +5381,6 @@ closed角色第三次读取验证入口：`agent_py_agent/tests/test_gateway_rol
 
 - `agent_py_agent/agent/runtime_db/maintenance.py`：RuntimeDB 增量页回收入口转发与跨版本 SQLite autocommit 兼容辅助。
 - `agent_py_agent/agent/runtime_db/input_lifecycle.py`：原运行库整行claim、效果窗口和迟到complete/release CAS；新的active-Link例外在最终SQL核整树UNKNOWN/活动。
-- `agent_py_agent/agent/gateway_parts/runtime_wake_source.py`：canonical owner DB行的只读来源快照，不新建业务Agent。
 - `agent_py_agent/agent/conversation/runtime_wake.py`：Count0与P5 W共用单行算法；只有当前claim可expire或发布原Wake。
 - `agent_py_agent/tests/test_runtime_input_deadline_bridge.py`：对应普通runtime回归，覆盖字段绑定、重排/取消时序，非真实服务验收。
 
@@ -5554,9 +5390,6 @@ closed角色第三次读取验证入口：`agent_py_agent/tests/test_gateway_rol
 
 角色收口回归补充：
 
-```text
-|-- agent_py_agent/tests/test_dead_worker_role_closure.py # 原producer异常W退出、未知拒绝与真实waitid子进程
-```
 
 关键职责：`multiprocess_drain_runtime`仅在原已核W物理退出时区分非零退出与正常心跳，仍由完整P6封存；该测试不提供新执行器或自动恢复入口。
 
@@ -5568,7 +5401,6 @@ closed角色第三次读取验证入口：`agent_py_agent/tests/test_gateway_rol
 
 ```text
 agent_py_agent/
-|-- agent/gateway_parts/supervisor_generation.py  # 原配置N/home/Gateway根与S2正常来源的负向预核；不授迁移许可
 `-- tests/test_supervisor_current_configuration.py  # 当前YAML漂移零spawn和支持版Count0来源分界
 ```
 
@@ -5577,11 +5409,10 @@ agent_py_agent/
 
 ```text
 agent_py_agent/
-|-- agent/gateway_parts/supervisor_generation.py  # 原P4健康及完整P6关闭的只读恢复门，不创建执行者或关闭账
 `-- tests/test_supervisor_generation_recovery.py  # 受控OS/start边界的整代恢复正负合同，不代真实服务
 ```
 
-关键文件：`supervisor.py`仍唯一负责原有界监护循环及公开启动/准确停止；`multiprocess_drain_runtime.py`只接受原精确异常退出事实，完整来源/原树关闭边界不变。
+当前的 `supervisor.py` 负责有界监护循环、公开启动与按进程身份停止。
 
 
 ## 监护CLI配置运输回归补充（2026-10-20）
@@ -5599,14 +5430,10 @@ agent_py_agent/tests/
 关键文件说明：`test_gateway_terminal_identity.py` 沿原context/publisher/P4/P6测试终态身份不丢失；不替代真实整代恢复验收。
 
 
-## W末心跳合同测试补充（2026-10-20）
+## 旧 W 末心跳测试记录（2026-10-20）
 
-```text
-agent_py_agent/tests/
-`-- test_worker_terminal_heartbeat.py  # 原run_worker/实际pump关闭和native受控端点的末心跳时序回归
-```
 
-关键文件说明：`test_worker_terminal_heartbeat.py` 通过原执行循环/线程池和原关闭路径区分退出原因与关闭阶段，覆盖首次/第二次pump.close及native.close失败不发表stopped；不构造P6许可或真实服务。
+当时的 `test_worker_terminal_heartbeat.py` 通过原执行循环/线程池和原关闭路径区分退出原因与关闭阶段，覆盖首次/第二次pump.close及native.close失败不发表stopped；不构造P6许可或真实服务。
 
 
 ## 2026-10-20 监护装配层次补充
@@ -5630,23 +5457,20 @@ agent_py_agent/
 
 - `test_supervisor_first_start.py`：公开parser与原make_agent的fresh启动父目录责任；Popen受控，不能替代真实角色生命周期。
 
-## 已发表目录稳定名称回归入口
+## 旧拓扑已发表目录的回归记录
 
 `agent_py_agent/tests/test_generation_source_stable_names.py`：合成发表交错验证 generation 有限完整重读，不授关闭/来源权；默认 P6 与完整历史拒绝保持。
 
-旧W首次当前发表验证入口：`agent_py_agent/tests/test_gateway_closed_worker_publication.py`，原关闭producer和后继P4/心跳受控交错；16普通runtime义务，不是source-only或真实682根因证明。
+旧 W 首次发表当时由以下测试验证：`agent_py_agent/tests/test_gateway_closed_worker_publication.py`，原关闭producer和后继P4/心跳受控交错；16普通runtime义务，不是source-only或真实682根因证明。
 
 
 ## 私卡503诊断回归入口
 
 `agent_py_agent/tests/test_private_interaction_safe_diagnostic.py`仅在隔离fake中核原HTTP回执和安全日志，不代真实凭据提交成功或故障根因确认。
 
-`agent_py_agent/tests/test_generation_source_missing_publication.py`：原归档事务受控交错验证首读前离名，保末names仍在、reader异常、链/设施/未知名、三轮预算、默认P6与旧expected拒绝。
+旧版 `test_generation_source_missing_publication.py` 用受控的原归档事务交错验证首读前离名，以及设施异常、未知名称和旧 expected 的拒绝边界。
 
-- `agent_py_agent/agent/gateway_parts/process_completion_source.py`：MP原ProcessSession只读来源与单会话完成通知，不新进程账。
-- `agent_py_agent/tests/test_multiprocess_process_completion.py`：对应双OS普通运行义务，非真实模型验收。
 
-- `agent_py_agent/tests/test_process_completion_receipt_install.py`：MP通知原redo安装硬错与actual传播，双OS普通运行义务。
 
 关键文件说明：`test_required_notice_reply_slot.py`是normal/required共同回复槽的真实本地管线回归入口，合成运输不代表真实飞书验收。
 

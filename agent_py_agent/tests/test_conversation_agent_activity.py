@@ -1277,28 +1277,6 @@ def test_background_main_activity_sink_shows_registered_final_retry_status_text(
     assert activity["activity"] == PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED_STATUS_TEXT
 
 
-def test_activity_single_thread_read_preserves_original_transport_uncertain():
-    import pytest
-
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionOutcomeUncertainError,
-    )
-    from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
-
-    error = RequestExecutionOutcomeUncertainError({'id': 'request', 'execution_attempt_id': 'attempt',
-        'lease_epoch': 7, 'lease_owner': 'owner'}, 'activity-read')
-    calls = []
-
-    def unavailable(_thread_id):
-        calls.append(True)
-        raise error
-
-    with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
-        conversation_agent_activity(SimpleNamespace(), SimpleNamespace(
-            threads=SimpleNamespace(load_report=unavailable)), 'thread')
-    assert caught.value is error and calls == [True]
-    assert error.phase == 'activity-read' and error.lease_epoch == 7
-
 
 def test_activity_does_not_select_workspace_from_failed_thread_report():
     from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity

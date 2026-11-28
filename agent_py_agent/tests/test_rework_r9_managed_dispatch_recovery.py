@@ -11,7 +11,6 @@ from agent_py_agent.agent.backends import BaseBackend, ModelResponse
 from agent_py_agent.agent.conversation.models import new_id
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_wakes import WakeStore
-from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import managed_dispatch_recovery as recovery
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
@@ -307,62 +306,20 @@ def test_reconcile_respects_time_budget_and_resumes_real_handoffs(home, monkeypa
 
 
 def test_frozen_legacy_wake_request_sees_source_changed_after_handoff(home):
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import (
-        BackgroundSourceChanged,
-        freeze_source,
-        read_source,
-    )
-
     dispatch = _legacy_dispatch(home, "Frozen")
     legacy = open_legacy_conversation_store(home)
-    owner = OwnerIdentity.local_user("alice")
-    ref = freeze_source(home.root, owner, legacy.storage.wake_signal_path(dispatch.legacy_wake), "wake")
-    assert ref["store_ref"] == "conversations" and ref["source_id"] == dispatch.legacy_wake.wake_signal_id
-    read_source(home.root, ref)
+    original = legacy.storage.wake_signal_path(dispatch.legacy_wake)
+    assert original.exists()
     for _ in range(16):
         report = reconcile_managed_dispatches(home, commit_transition=lambda operation: operation())
         if not report["truncated"]:
             break
     assert report["handed_off"] == [dispatch.task_id], report
-    with pytest.raises(BackgroundSourceChanged):
-        read_source(home.root, ref)
-    # 冻结请求不被改投：规范库发布的是另一个来源位置上的同一原唤醒。
     canonical = open_canonical_conversation_store(home, initialize=False)
-    moved = freeze_source(home.root, owner, canonical.storage.wake_signal_path(canonical.wakes.pending()[0]), "wake")
-    assert moved["store_ref"] == canonical_conversation_root(home).relative_to(home.home_dir).as_posix()
-    assert moved["source_id"] == ref["source_id"] and moved["store_ref"] != ref["store_ref"]
-
-
-def test_coordinator_discovery_hands_off_then_scans_only_canonical_store(home, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import managed_owner_runtime
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-        CoordinatorBackgroundRequests,
-    )
-
-    dispatch = _legacy_dispatch(home, "Collect metrics")
-    owner = OwnerIdentity.local_user("alice")
-    commits = []
-    stub = SimpleNamespace(_source_cursors={}, control=SimpleNamespace(home_root=home.root, config=AgentConfig(
-        memory_curator_enabled=False, enable_self_learning=False, owner_maintenance_scan_interval_seconds=0)))
-    stub.commit = lambda target, operation: commits.append(target) or operation()
-    stub._managed_canonical_root = lambda target: CoordinatorBackgroundRequests._managed_canonical_root(stub, target)
-    for attempt in range(16):
-        refs = list(CoordinatorBackgroundRequests._owner_sources(stub, SimpleNamespace(identity=owner, home_dir=home.home_dir)))
-        if any(ref['kind'] == 'wake' for ref in refs):
-            break
-    assert commits == [owner] * (attempt + 2)
-    canonical = canonical_conversation_root(home).relative_to(home.home_dir).as_posix()
-    wakes = [ref for ref in refs if ref["kind"] == "wake"]
-    assert [(ref["source_id"], ref["store_ref"]) for ref in wakes] == [(dispatch.legacy_wake.wake_signal_id, canonical)]
-    assert all(ref["store_ref"] in {"", canonical} for ref in refs)
-    assert CoordinatorBackgroundRequests._managed_canonical_root(stub, OwnerIdentity.local_main()) is None
-    assert commits == [owner] * (attempt + 2)
-
-    def unreadable(*_args):
-        raise OSError("account store unreadable")
-
-    monkeypatch.setattr(managed_owner_runtime, "managed_local_user_id", unreadable)
-    assert list(CoordinatorBackgroundRequests._owner_sources(stub, SimpleNamespace(identity=owner, home_dir=home.home_dir))) == []
+    moved, = canonical.wakes.pending()
+    assert not legacy.wakes.pending()
+    assert moved.wake_signal_id == dispatch.legacy_wake.wake_signal_id
+    assert canonical.storage.wake_signal_path(moved) != original
 
 
 def test_unpublished_task_history_restarts_exactly_after_source_changes(home, monkeypatch):

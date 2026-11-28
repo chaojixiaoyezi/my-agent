@@ -79,7 +79,7 @@ def _poison(store, signal, *, verdict=BUG):
 # product observer. Darwin's kernel producer is used only when legacy ps birth is unavailable.
 # 函数用途: 给死亡夹具提供真实同源出生证明，不拿父进程出生值替换子PID，也不把未知判成已死。
 def _dead_process_identity() -> dict[str, object]:
-    from agent_py_agent.agent.gateway_parts.multiprocess_executor_identity import process_birth
+    from agent_py_agent.agent.common.process_identity import process_birth
 
     with subprocess.Popen([sys.executable, "-c", 'import sys; print("ready", flush=True); sys.stdin.readline()'],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:

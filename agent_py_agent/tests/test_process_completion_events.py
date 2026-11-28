@@ -190,8 +190,7 @@ def test_posix_process_probes_force_c_locale(monkeypatch, probe, locale_name):
 def test_macos_process_birth_matches_kernel_under_non_english_locale(monkeypatch, lc_all):
     from datetime import datetime
 
-    from agent_py_agent.agent.gateway_parts.multiprocess_executor_identity import process_birth
-    from agent_py_agent.agent.gateway_parts.multiprocess_native_host_observation import store_birth
+    from agent_py_agent.agent.common.process_identity import process_birth, store_birth
     from agent_py_agent.agent.tooling import process_registry as registry_module
 
     if lc_all is None:
@@ -843,7 +842,7 @@ def test_live_managed_process_skips_registry_probe_and_unknown_not_pending(tmp_p
 def native_process_probe(monkeypatch):
     from collections import OrderedDict
 
-    from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+    from agent_py_agent.agent.common import process_identity as native
     from agent_py_agent.agent.tooling import process_registry as module
 
     probe = SimpleNamespace(module=module, native=native, calls=[], birth="1792929600:1",

@@ -30,8 +30,6 @@ sys.path.insert(0, str(root))
 from agent_py_agent.agent import assets
 from agent_py_agent.agent.assets import datasource_store
 from agent_py_agent.agent.common import nofollow_fs
-from agent_py_agent.agent.gateway_parts import standalone_inventory
-from agent_py_agent.agent.gateway_parts.standalone_migration_errors import StandaloneMigrationRejected
 
 assert Path(datasource_store.__file__).resolve().is_relative_to(root)
 with MonkeyPatch.context() as patch:
@@ -88,8 +86,6 @@ with MonkeyPatch.context() as patch:
         finally:
             connection.close()
     assert store.list_datasources()[0]["revision"] == 2
-    with raises(StandaloneMigrationRejected):
-        standalone_inventory._settled_approval_lock(home, ("unverified.lock",), {})
 '''
     result = subprocess.run([sys.executable, "-B", "-c", probe, str(root), str(tmp_path / "home"),
         "windows" if simulate_windows else "native"],

@@ -31,7 +31,7 @@ def test_run_cli_constructs_exactly_one_original_agent_and_runtime_reuses_it(tmp
 
     def controlled_loop(supervisor):
         assert supervisor._agent is agents[0]
-        assert supervisor._agent.config.gateway_worker_process_count == count
+        assert not hasattr(supervisor._agent.config, "gateway_worker_process_count")
         assert supervisor.config_path == str(Path(args.config).resolve())
         supervisor._resolve_agent_and_paths()
         assert supervisor._paths == gateway_paths(agents[0])
@@ -67,7 +67,7 @@ def test_process_helpers_consume_paths_from_same_cli_agent_without_reconstructio
     call = cli.cmd_supervisor_start if command == 'start' else cli.cmd_supervisor_stop
     assert call(args) == 0
     assert len(agents) == 1
-    assert agents[0].config.gateway_worker_process_count == count
+    assert not hasattr(agents[0].config, "gateway_worker_process_count")
     assert gateway_paths(agents[0]).supervisor_pid.name == 'supervisor.pid'
     spawn.assert_not_called()
     signal.assert_not_called()

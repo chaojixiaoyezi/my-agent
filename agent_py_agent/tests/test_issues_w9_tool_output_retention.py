@@ -79,7 +79,7 @@ def artifact(setup, name='call', *, blob=False, age=31, status='done', task_root
     return path, value
 
 
-# LLM: 入口是冻结DTO，协调器spy只记录真实提交而不替换领域写者。
+# LLM: 入口是冻结DTO，提交钩子只记录真实提交而不替换领域写者。
 # 函数用途: 创建一次新预算的维护请求。
 def request(setup, *, cursor=None, items=128, now=None, hold=False, commits=None):
     home, _, instant = setup
@@ -91,7 +91,7 @@ def request(setup, *, cursor=None, items=128, now=None, hold=False, commits=None
             commits.append(True)
             return operation()
     return StorageLaneRequest('tool_outputs', home, now or instant.timestamp(), cursor or {},
-        StorageLaneBudget(items, None, None), hold, commits is not None, None, commit)
+        StorageLaneBudget(items, None, None), hold, False, None, commit)
 
 
 # LLM: 每次重建DTO模拟进程重启，游标必须可JSON往返；不放宽失败和完成断言。
@@ -342,7 +342,7 @@ def test_identity_change_at_commit_keeps_new_wrapper(setup):
         assert path.stat().st_ino != initial
         return operation()
     result = _until_observed(setup, lambda row: row['skipped'].get('identity_changed'),
-                             initial=replace(request(setup), coordinator=True, commit=commit))
+                             initial=replace(request(setup), commit=commit))
     assert path.exists() and result['deleted_items'] == 0 and result['skipped']['identity_changed'] == 1
     assert not (path.parent / 'retired').exists()
     assert read_tool_output_artifact(ReadToolOutputArtifactRequest(setup[0].owner_home_dir, str(path)))['ok']
@@ -435,7 +435,7 @@ def test_lock_sweep_directory_swap_never_touches_external(setup, tmp_path):
         directory.rename(directory.with_name('tool_outputs-previous'))
         directory.symlink_to(outside, target_is_directory=True)
         return operation()
-    result = retention.maintain_owner_tool_outputs_lane(replace(request(setup), coordinator=True, commit=commit))
+    result = retention.maintain_owner_tool_outputs_lane(replace(request(setup), commit=commit))
     assert calls and result['complete'] and outside_lock.exists()
 
 

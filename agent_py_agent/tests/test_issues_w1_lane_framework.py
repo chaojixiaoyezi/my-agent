@@ -83,7 +83,7 @@ def test_registry_appends_four_kinds_without_changing_original_order():
 def test_lane_dto_budget_and_run_write(monkeypatch, lane_home):
     assert [field.name for field in fields(storage_lanes.StorageLaneBudget)] == ['max_items', 'max_bytes', 'deadline']
     assert [field.name for field in fields(storage_lanes.StorageLaneRequest)] == [
-        'kind', 'home', 'now', 'cursor', 'budget', 'legal_hold', 'coordinator', 'pressure', 'commit', 'config']
+        'kind', 'home', 'now', 'cursor', 'budget', 'legal_hold', 'include_global_indexes', 'pressure', 'commit', 'config']
     monkeypatch.setattr(storage_lanes.time, 'monotonic', lambda: 100.0)
     unlimited = storage_lanes.StorageLaneBudget(None, None, None)
     assert unlimited.remaining_ms() == math.inf and not unlimited.exhausted()
@@ -104,7 +104,7 @@ def test_lane_dto_budget_and_run_write(monkeypatch, lane_home):
         return operation()
 
     value = object()
-    request = storage_lanes.StorageLaneRequest('compact_checkpoints', lane_home, 1.0, {}, budget, False, True, None, commit)
+    request = storage_lanes.StorageLaneRequest('compact_checkpoints', lane_home, 1.0, {}, budget, False, False, None, commit)
     assert calls == []
     assert request.run_write(lambda: value) is value and len(calls) == 1
     direct = storage_lanes.StorageLaneRequest('compact_checkpoints', lane_home, 1.0, {}, budget, False, False, None, None)
@@ -160,12 +160,12 @@ def test_bound_lane_receives_request_and_publishes_validated_cursor(lane_home, m
     assert len(received) == 1
     request = received[0]
     assert isinstance(request, storage_lanes.StorageLaneRequest) and request.home is lane_home
-    assert request.coordinator is False and request.commit is None and request.legal_hold is legal_hold
+    assert request.include_global_indexes is False and request.commit is None and request.legal_hold is legal_hold
     assert state['cursors'][kind] == {'after': 'confirmed'}
-    reports = state.get('lane_reports', state.get('coordinator_lanes'))
     if legal_hold:
-        assert state['coordinator_lanes']['ran'] == [kind]
+        assert state['preservation_lanes']['ran'] == [kind]
     else:
+        reports = state['lane_reports']
         assert reports[kind]['protected'] == {'active': 2}
         assert 'cursor' not in reports[kind]
 

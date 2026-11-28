@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.local_storage import LocalStore, records
 from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
 
@@ -21,21 +20,6 @@ CUTOFF = NOW - 30 * 86400
 LONG_BODY_CHARS = PREVIEW_CHARS + 4096
 
 
-# LLM: 只提供线程安全同步门，不替代真实 SQLite、文件锁或业务算法。
-# 类用途: 为多线程协调器回归提供串行化的全局写作用域。
-class _ThreadSafeDoor:
-    # LLM: 仅初始化互斥锁与计数器，不持连接或路径状态。
-    # 函数用途: 初始化协调器测试门。
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.calls = 0
-
-    # LLM: 在门内串行执行每个协调器末叶，保持单次提交互斥语义。
-    # 函数用途: 以线程安全方式承接 global_write_commit_scope 回调。
-    def __call__(self, operation):
-        with self._lock:
-            self.calls += 1
-            return operation()
 
 
 # LLM: 按生产 API 写完记录后再以 SQL 回写旧平铺布局，不伪造 schema 或绕过表约束。
@@ -45,8 +29,6 @@ def _seed_legacy_derived_record(
     record_id: str,
     *,
     legacy_body: str = "legacy secret plaintext payload",
-    coordinator: bool = False,
-    door: _ThreadSafeDoor | None = None,
 ):
     db_path = tmp_path / "index.db"
     seed_store = LocalStore(db_path, enable_fts=True)
@@ -66,12 +48,7 @@ def _seed_legacy_derived_record(
             "UPDATE records SET content_path = ? WHERE id = ?",
             (flat.relative_to(seed_store.root).as_posix(), record_id),
         )
-    if coordinator:
-        assert door is not None
-        with global_write_commit_scope(door):
-            store = LocalStore(db_path, enable_fts=True, coordinator_io=True)
-    else:
-        store = LocalStore(db_path, enable_fts=True)
+    store = LocalStore(db_path, enable_fts=True)
     return store, flat, bucketed
 
 
@@ -91,7 +68,6 @@ def _migrate_leaving_stale_flat(
     monkeypatch: pytest.MonkeyPatch,
     *,
     migrated_body: str = "migrated terminal derived body",
-    door: _ThreadSafeDoor | None = None,
 ) -> None:
     original_unlink = store._unlink_body
     injected = False
@@ -107,26 +83,14 @@ def _migrate_leaving_stale_flat(
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "_unlink_body", fail_flat_once)
-        if store.coordinator_io:
-            assert door is not None
-            with global_write_commit_scope(door):
-                store.upsert_record(
-                    source_type="subagent_run",
-                    source_id=f"src-{record_id}",
-                    title="migrated",
-                    content=migrated_body,
-                    metadata={"status": "done"},
-                    record_id=record_id,
-                )
-        else:
-            store.upsert_record(
-                source_type="subagent_run",
-                source_id=f"src-{record_id}",
-                title="migrated",
-                content=migrated_body,
-                metadata={"status": "done"},
-                record_id=record_id,
-            )
+        store.upsert_record(
+            source_type="subagent_run",
+            source_id=f"src-{record_id}",
+            title="migrated",
+            content=migrated_body,
+            metadata={"status": "done"},
+            record_id=record_id,
+        )
     assert injected is True
 
 
@@ -146,17 +110,10 @@ def _run_ttl(
     store: LocalStore,
     *,
     bounded: bool,
-    door: _ThreadSafeDoor | None = None,
     max_ticks: int = 40,
     budget: int = 2,
 ) -> dict:
-    # LLM: 在需要协调器作用域时按需进入 global_write_commit_scope。
-    # 函数用途: 以真实模式执行单次 prune_derived_records 调用。
     def invoke(**kwargs) -> dict:
-        if store.coordinator_io:
-            assert door is not None
-            with global_write_commit_scope(door):
-                return store.prune_derived_records(**kwargs)
         return store.prune_derived_records(**kwargs)
 
     if not bounded:
@@ -301,177 +258,18 @@ def test_q06_default_delete_and_concurrent_upsert_preserves_full_long_body(tmp_p
     assert row is not None and row[0] == expected_hash
 
 
-# LLM: 用 Event 确定性暂停在协调器删除 SQL 提交后、unlink 前，覆盖 C+C 非阻塞拒绝重试及 C+默认阻塞串行两种交错。
-# 函数用途: 验证协调器模式 delete_record / _delete_record_coordinator 全程持派生锁并保留完整新正文与哈希。
-@pytest.mark.parametrize("via_internal", [False, True], ids=["public-delete", "direct-coordinator"])
-@pytest.mark.parametrize("upserter_coordinator", [True, False], ids=["c-upsert", "default-upsert"])
-def test_q06_coordinator_delete_and_concurrent_upsert_preserves_full_long_body(
-    tmp_path, monkeypatch, via_internal, upserter_coordinator
-):
-    db_path = tmp_path / "local.db"
-    door = _ThreadSafeDoor()
-    with global_write_commit_scope(door):
-        deleter = LocalStore(db_path, coordinator_io=True)
-        record_id = "q06-coord-same-id"
-        deleter.upsert_record(
-            source_type="memory",
-            source_id="initial",
-            title="old",
-            content="old-coord-" + ("X" * LONG_BODY_CHARS),
-            record_id=record_id,
-        )
-        upserter = (
-            LocalStore(db_path, coordinator_io=True)
-            if upserter_coordinator
-            else LocalStore(db_path, coordinator_io=False)
-        )
-
-    new_body = "new-coord-" + ("Y" * LONG_BODY_CHARS)
-    expected_hash = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
-    lock_path = db_path.with_name(db_path.name + ".derived-records")
-    before_unlink = threading.Event()
-    allow_unlink = threading.Event()
-    upsert_entered_lock = threading.Event()
-    errors: list[BaseException] = []
-    blocking_errors: list[BlockingIOError] = []
-    original_local_write = deleter._local_write
-    original_lock = records._derived_mutation_lock
-    paused_once = False
-
-    # LLM: 在协调器 SQL 删除已提交、即将进入 unlink 末门之前（door 锁外）暂停，避免占住 door 锁掩盖竞争。
-    # 函数用途: 确定性制造协调器删除提交后与 unlink 前的真实可并发交错窗口。
-    def paused_local_write(operation):
-        nonlocal paused_once
-        if not paused_once:
-            with closing(sqlite3.connect(db_path)) as conn:
-                row_gone = conn.execute("SELECT 1 FROM records WHERE id = ?", (record_id,)).fetchone() is None
-            if row_gone:
-                paused_once = True
-                before_unlink.set()
-                assert allow_unlink.wait(5), "timed out waiting to release coordinator unlink"
-        return original_local_write(operation)
-
-    # LLM: 仅通知主线程并发 upsert 已进入取锁入口，不改变锁行为。
-    # 函数用途: 同步观测并发 upsert 取锁时机。
-    def observed_lock(store: LocalStore):
-        if store is upserter:
-            upsert_entered_lock.set()
-        return original_lock(store)
-
-    monkeypatch.setattr(deleter, "_local_write", paused_local_write)
-    monkeypatch.setattr(records, "_derived_mutation_lock", observed_lock)
-
-    # LLM: 在全局写作用域内运行真实协调器删除。
-    # 函数用途: 触发 delete_record 或直接调用 _delete_record_coordinator。
-    def run_delete() -> None:
-        try:
-            with global_write_commit_scope(door):
-                removed = (
-                    deleter._delete_record_coordinator(record_id)
-                    if via_internal
-                    else deleter.delete_record(record_id)
-                )
-                assert removed is True
-        except BaseException as exc:
-            errors.append(exc)
-
-    # LLM: 在独立线程运行同 ID 长正文 upsert，记录协调器非阻塞冲突。
-    # 函数用途: 触发并发重建，协调器冲突时记录 BlockingIOError。
-    def run_upsert() -> None:
-        try:
-            if upserter_coordinator:
-                with global_write_commit_scope(door):
-                    upserter.upsert_record(
-                        source_type="memory",
-                        source_id="recreated",
-                        title="recreated",
-                        content=new_body,
-                        record_id=record_id,
-                    )
-            else:
-                upserter.upsert_record(
-                    source_type="memory",
-                    source_id="recreated",
-                    title="recreated",
-                    content=new_body,
-                    record_id=record_id,
-                )
-        except BlockingIOError as exc:
-            blocking_errors.append(exc)
-        except BaseException as exc:
-            errors.append(exc)
-
-    delete_thread = threading.Thread(target=run_delete)
-    upsert_thread = threading.Thread(target=run_upsert)
-    delete_thread.start()
-    try:
-        assert before_unlink.wait(5), "coordinator delete did not reach pre-unlink hook"
-        lock_held = json_io.path_thread_lock(lock_path).locked()
-        upsert_thread.start()
-        assert upsert_entered_lock.wait(5), "upsert did not reach lock entry"
-        if upserter_coordinator:
-            # C 模式非阻塞：修好后立即抛 BlockingIOError，基线则会抢跑提交。
-            upsert_thread.join(5)
-            assert not upsert_thread.is_alive()
-            allow_unlink.set()
-            delete_thread.join(5)
-        else:
-            if not lock_held:
-                upsert_thread.join(5)
-                allow_unlink.set()
-            else:
-                with pytest.raises(BlockingIOError):
-                    with json_io.locked_json_path(lock_path, blocking=False):
-                        pass
-                allow_unlink.set()
-            delete_thread.join(5)
-            upsert_thread.join(5)
-    finally:
-        allow_unlink.set()
-        delete_thread.join(5)
-        upsert_thread.join(5)
-
-    assert not errors, errors
-    if upserter_coordinator and blocking_errors:
-        with global_write_commit_scope(door):
-            retried = upserter.upsert_record(
-                source_type="memory",
-                source_id="recreated",
-                title="recreated",
-                content=new_body,
-                record_id=record_id,
-            )
-            assert len(retried.content) == len(new_body)
-
-    with global_write_commit_scope(door):
-        final = LocalStore(db_path, coordinator_io=True).get_record(record_id)
-    assert final is not None
-    assert len(final.content) == len(new_body) > PREVIEW_CHARS
-    assert final.content == new_body
-    if upserter_coordinator:
-        assert len(blocking_errors) == 1, "coordinator upsert must fail fast with BlockingIOError while delete holds lock"
-    with closing(sqlite3.connect(db_path)) as conn:
-        row = conn.execute("SELECT content_hash FROM records WHERE id = ?", (record_id,)).fetchone()
-    assert row is not None and row[0] == expected_hash
 
 
 # LLM: 追踪真实删除的锁、擦除、SQL 提交、unlink 与 checkpoint 顺序，以及孤立正文删除持锁语义。
 # 函数用途: 核实两种模式都保持"持锁内查行→先擦正文→SQL提交→unlink→出锁→checkpoint"，且孤立正文擦删也在锁内。
-@pytest.mark.parametrize("coordinator", [False, True], ids=["default", "coordinator"])
-def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, monkeypatch, coordinator):
+def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, monkeypatch):
     db_path = tmp_path / "local.db"
-    door = _ThreadSafeDoor()
-    if coordinator:
-        with global_write_commit_scope(door):
-            store = LocalStore(db_path, coordinator_io=True)
-            item = store.upsert_record(source_type="memory", source_id="order", title="t", content="secret")
-    else:
-        store = LocalStore(db_path)
-        item = store.upsert_record(source_type="memory", source_id="order", title="t", content="secret")
+    store = LocalStore(db_path)
+    item = store.upsert_record(source_type="memory", source_id="order", title="t", content="secret")
 
     lock_path = db_path.with_name(db_path.name + ".derived-records")
     events: list[str] = []
-    write_attr = "_write_coordinator_content" if coordinator else "_write_body_locked"
+    write_attr = "_write_body_locked"
     orig_write = getattr(store, write_attr)
     orig_unlink = store._unlink_body
     orig_checkpoint = store._truncate_redacted_wal
@@ -515,11 +313,7 @@ def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, mon
     monkeypatch.setattr(store, "_unlink_body", wrapped_unlink)
     monkeypatch.setattr(store, "_truncate_redacted_wal", wrapped_checkpoint)
 
-    if coordinator:
-        with global_write_commit_scope(door):
-            assert store.delete_record(item.id) is True
-    else:
-        assert store.delete_record(item.id) is True
+    assert store.delete_record(item.id) is True
 
     assert events == ["scrub", "sql_delete", "unlink", "checkpoint"]
     assert not json_io.path_thread_lock(lock_path).locked()
@@ -533,11 +327,7 @@ def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, mon
     orphan_flat.write_text("orphan flat plaintext", encoding="utf-8")
     events.clear()
 
-    if coordinator:
-        with global_write_commit_scope(door):
-            assert store.delete_record(orphan_id) is True
-    else:
-        assert store.delete_record(orphan_id) is True
+    assert store.delete_record(orphan_id) is True
 
     assert events == ["scrub", "scrub", "unlink", "unlink"]
     assert not orphan_bucketed.exists() and not orphan_flat.exists()
@@ -547,18 +337,14 @@ def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, mon
 # LLM: 迁移时注入一次旧平铺 unlink 错误，随后走全量批次或有界分拍 TTL，核实两份正文都被擦删且 pending 归零。
 # 函数用途: 验证 Q-12 在普通/协调器及全量/分拍四条 TTL 路径下均消除迁移残留旧平铺明文。
 @pytest.mark.parametrize("bounded", [False, True], ids=["batch", "step"])
-@pytest.mark.parametrize("coordinator", [False, True], ids=["default", "coordinator"])
 def test_q12_ttl_clears_stale_legacy_flat_plaintext_after_migration_unlink_error(
-    tmp_path, monkeypatch, bounded, coordinator
+    tmp_path, monkeypatch, bounded
 ):
-    door = _ThreadSafeDoor() if coordinator else None
     record_id = "q12-migrated-rec"
     store, flat, bucketed = _seed_legacy_derived_record(
         tmp_path,
         record_id,
         legacy_body="sensitive legacy plaintext before migration",
-        coordinator=coordinator,
-        door=door,
     )
     _migrate_leaving_stale_flat(
         store,
@@ -566,13 +352,12 @@ def test_q12_ttl_clears_stale_legacy_flat_plaintext_after_migration_unlink_error
         record_id,
         monkeypatch,
         migrated_body="newer bucketed body with different hash",
-        door=door,
     )
     assert flat.is_file() and flat.read_text(encoding="utf-8") == "sensitive legacy plaintext before migration"
     assert bucketed.is_file() and bucketed.read_text(encoding="utf-8") == "newer bucketed body with different hash"
 
     _age_records(store.db_path)
-    result = _run_ttl(store, bounded=bounded, door=door)
+    result = _run_ttl(store, bounded=bounded)
 
     assert record_id in result["deleted_ids"]
     assert result["pending_files"] == 0
@@ -584,18 +369,14 @@ def test_q12_ttl_clears_stale_legacy_flat_plaintext_after_migration_unlink_error
 # LLM: 在 TTL 清理旧平铺副本时再注入一次 unlink 错误，核实旧明文已先擦空、pending 准确，重启重试后清零且不伤同 ID 新代。
 # 函数用途: 验证 Q-12 的故障重试、重启恢复与同 ID 新代保护不变量。
 @pytest.mark.parametrize("bounded", [False, True], ids=["batch", "step"])
-@pytest.mark.parametrize("coordinator", [False, True], ids=["default", "coordinator"])
 def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreated_generation(
-    tmp_path, monkeypatch, bounded, coordinator
+    tmp_path, monkeypatch, bounded
 ):
-    door = _ThreadSafeDoor() if coordinator else None
     record_id = "q12-retry-recreate"
     store, flat, bucketed = _seed_legacy_derived_record(
         tmp_path,
         record_id,
         legacy_body="old flat secret that must be scrubbed",
-        coordinator=coordinator,
-        door=door,
     )
     _migrate_leaving_stale_flat(
         store,
@@ -603,7 +384,6 @@ def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreat
         record_id,
         monkeypatch,
         migrated_body="migrated bucketed body",
-        door=door,
     )
     _age_records(store.db_path)
 
@@ -622,16 +402,12 @@ def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreat
     with monkeypatch.context() as patch:
         patch.setattr(records, "unlink_file_beneath", fail_flat_ttl_unlink)
         if not bounded:
-            first = _run_ttl(store, bounded=False, door=door)
+            first = _run_ttl(store, bounded=False)
         else:
             deleted_ids: list[str] = []
             first = {}
             for _ in range(10):
-                if store.coordinator_io:
-                    with global_write_commit_scope(door):
-                        first = store.prune_derived_records(before=CUTOFF, protected_refs=(), max_scan=2, max_delete=2)
-                else:
-                    first = store.prune_derived_records(before=CUTOFF, protected_refs=(), max_scan=2, max_delete=2)
+                first = store.prune_derived_records(before=CUTOFF, protected_refs=(), max_scan=2, max_delete=2)
                 deleted_ids.extend(first["deleted_ids"])
                 if flat_unlink_failures >= 1:
                     break
@@ -649,40 +425,22 @@ def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreat
     # 在重试清理之前，以相同 record_id 重建全新一代记录（>12,000 字符）。
     new_body = "recreated-generation-" + ("Z" * LONG_BODY_CHARS)
     expected_hash = hashlib.sha256(new_body.encode("utf-8")).hexdigest()
-    if coordinator:
-        with global_write_commit_scope(door):
-            store.upsert_record(
-                source_type="memory",
-                source_id="recreated-gen",
-                title="new-gen",
-                content=new_body,
-                record_id=record_id,
-            )
-    else:
-        store.upsert_record(
-            source_type="memory",
-            source_id="recreated-gen",
-            title="new-gen",
-            content=new_body,
-            record_id=record_id,
-        )
+    store.upsert_record(
+        source_type="memory",
+        source_id="recreated-gen",
+        title="new-gen",
+        content=new_body,
+        record_id=record_id,
+    )
 
     # 模拟进程重启后重开 LocalStore，继续执行 TTL 结算欠账。
-    if coordinator:
-        with global_write_commit_scope(door):
-            reopened = LocalStore(store.db_path, enable_fts=True, coordinator_io=True)
-    else:
-        reopened = LocalStore(store.db_path, enable_fts=True)
-    second = _run_ttl(reopened, bounded=bounded, door=door)
+    reopened = LocalStore(store.db_path, enable_fts=True)
+    second = _run_ttl(reopened, bounded=bounded)
 
     assert second["pending_files"] == 0
     assert _read_pending_entries(store.db_path) == []
     assert not flat.exists(), "stale legacy flat copy must disappear after retry"
-    if coordinator:
-        with global_write_commit_scope(door):
-            recreated = reopened.get_record(record_id)
-    else:
-        recreated = reopened.get_record(record_id)
+    recreated = reopened.get_record(record_id)
     assert recreated is not None
     assert len(recreated.content) == len(new_body) > PREVIEW_CHARS
     assert recreated.content == new_body

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.user_space import storage_lanes
@@ -21,11 +20,11 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 )
 
 
-def _request(home, *, cursor=None, coordinator=False, commit=None, legal_hold=False, budget=None):
+def _request(home, *, cursor=None, commit=None, legal_hold=False, budget=None):
     return StorageLaneRequest(
         kind="local_events", home=home, now=time.time() + 60, cursor=cursor or {},
         budget=budget or StorageLaneBudget(None, None, None), legal_hold=legal_hold,
-        coordinator=coordinator, pressure=None, commit=commit,
+        include_global_indexes=False, pressure=None, commit=commit,
     )
 
 
@@ -68,9 +67,8 @@ def test_fresh_store_is_incremental_and_existing_none_is_unchanged(tmp_path):
         assert conn.execute("SELECT value FROM preserved").fetchone()[0] == "keep"
 
 
-@pytest.mark.parametrize("coordinator", [False, True], ids=["ordinary", "coordinator"])
 @pytest.mark.parametrize("scoped", [False, True], ids=["short", "leased"])
-def test_incremental_vacuum_reclaims_the_requested_page_budget(tmp_path, coordinator, scoped):
+def test_incremental_vacuum_reclaims_the_requested_page_budget(tmp_path, scoped):
     store = LocalStore(tmp_path / "local.db")
     with store._connection() as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('vacuum-padding',?)", ("x" * 1024 * 1024,))
@@ -80,9 +78,8 @@ def test_incremental_vacuum_reclaims_the_requested_page_budget(tmp_path, coordin
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         before = conn.execute("PRAGMA freelist_count").fetchone()[0]
     assert before > 16
-    with sqlite_connection_scope(enabled=scoped), global_write_commit_scope(lambda operation: operation()):
-        target = LocalStore(store.db_path, coordinator_io=True) if coordinator else store
-        report = target.incremental_vacuum_step(max_pages=16)
+    with sqlite_connection_scope(enabled=scoped):
+        report = store.incremental_vacuum_step(max_pages=16)
     assert report["performed"] and report["released_pages"] == 16, report
     with store._connection() as conn:
         assert before - conn.execute("PRAGMA freelist_count").fetchone()[0] == 16
@@ -134,7 +131,7 @@ def test_legal_hold_makes_no_commits_or_deletions(tmp_path, monkeypatch):
         _append(store, appended, f"hold-{index}")
     before = store.events_path.read_bytes()
     calls = []
-    report = _lane(_request(home, legal_hold=True, coordinator=True,
+    report = _lane(_request(home, legal_hold=True,
                             commit=lambda operation: calls.append(operation) or operation()))
     assert report["complete"] is True
     assert report["deferred_reason"] == "legal_hold"
@@ -164,7 +161,7 @@ def test_workspace_databases_round_robin_and_clean_cycle(tmp_path):
 
 
 @pytest.mark.parametrize("live_wal", [False, True])
-def test_idle_coordinator_zero_commits_including_live_wal(tmp_path, live_wal):
+def test_idle_lane_zero_commits_including_live_wal(tmp_path, live_wal):
     home = home_paths(tmp_path / "home")
     store = _store(home)
     calls = []
@@ -173,7 +170,7 @@ def test_idle_coordinator_zero_commits_including_live_wal(tmp_path, live_wal):
         if live_wal:
             conn.execute("INSERT INTO events(event_id,event_type,created_at) VALUES('retained','note',1)")
             conn.commit()
-        request = _request(home, coordinator=True, commit=lambda operation: calls.append(operation) or operation())
+        request = _request(home, commit=lambda operation: calls.append(operation) or operation())
         report = _lane(request)
         finished = _lane(replace(request, cursor=report["cursor"]))
         assert calls == []
@@ -313,15 +310,17 @@ def test_dirty_cycle_cannot_complete_on_next_idle_database(tmp_path, monkeypatch
 def test_commit_source_oserror_propagates_same_exception(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, "STEADY_STATE_EVENTS_KEEP_LAST", 1)
     home = home_paths(tmp_path / "home")
-    store = _store(home)
+    store = LocalStore(home.owner_data_dir / "local_store" / "local.db")
     for _ in range(3):
         store.record_event("due")
+    ids, mirror = _db_ids(store), store.events_path.read_bytes()
     error = OSError("original commit source rejected")
     def commit(_operation):
         raise error
     with pytest.raises(OSError) as caught:
-        _lane(_request(home, coordinator=True, commit=commit))
+        _lane(_request(home, commit=commit))
     assert caught.value is error
+    assert _db_ids(store) == ids and store.events_path.read_bytes() == mirror
 
 
 def test_confirmed_prune_counts_survive_later_vacuum_io_error(tmp_path, monkeypatch):
@@ -380,9 +379,9 @@ def test_sparse_seq_at_keep_limit_is_idle_without_commits(tmp_path, monkeypatch)
         conn.execute("UPDATE events SET seq=seq*100000")
         conn.commit()
     calls = []
-    report = _lane(_request(home, coordinator=True,
+    report = _lane(_request(home,
                             commit=lambda operation: calls.append(operation) or operation()))
-    finished = _lane(_request(home, cursor=report["cursor"], coordinator=True,
+    finished = _lane(_request(home, cursor=report["cursor"],
                               commit=lambda operation: calls.append(operation) or operation()))
     assert calls == []
     assert finished["complete"] is True

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.memory_store import (
     candidate_page_index,
     candidates,
@@ -20,30 +19,28 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests.test_r2_store_candidate_paging import _rows, _write
 
 
-@pytest.mark.parametrize("coordinator", [True, False])
 @pytest.mark.parametrize("native", [False, True])
-def test_ready_owner_takes_no_candidate_or_build_lock(tmp_path, monkeypatch, coordinator, native):
+def test_ready_owner_takes_no_candidate_or_build_lock(tmp_path, monkeypatch, native):
     home = ensure_my_agent_home(tmp_path / "owner")
     path = home.owner_memory_candidates_jsonl
-    with global_write_commit_scope(lambda operation: operation()):
-        service = candidates.CandidateService(path, coordinator_io=coordinator)
-        if native:
-            _write(candidates.CandidateService(path), _rows(3))
-        else:
-            assert path.stat().st_size == 0
+    service = candidates.CandidateService(path)
+    if native:
+        _write(candidates.CandidateService(path), _rows(3))
+    else:
+        assert path.stat().st_size == 0
 
-        def unexpected(*args, **kwargs):
-            pytest.fail("空闲索引触发了写锁或配额准入")
+    def unexpected(*args, **kwargs):
+        pytest.fail("空闲索引触发了写锁或配额准入")
 
-        monkeypatch.setattr(json_io, "_open_private_lock_descriptor", unexpected)
-        monkeypatch.setattr(json_io, "_flock_descriptor", unexpected)
-        monkeypatch.setattr(candidates, "_quota_admission", unexpected)
-        assert service.advance_read_index()
-        assert service.readonly_page(limit=1).total == (3 if native else 0)
-        with pytest.raises(KeyError):
-            service.readonly_get("absent")
-        assert service.stats()["total"] == (3 if native else 0)
-        assert not candidate_page_index.legacy_projection_path(path).exists()
+    monkeypatch.setattr(json_io, "_open_private_lock_descriptor", unexpected)
+    monkeypatch.setattr(json_io, "_flock_descriptor", unexpected)
+    monkeypatch.setattr(candidates, "_quota_admission", unexpected)
+    assert service.advance_read_index()
+    assert service.readonly_page(limit=1).total == (3 if native else 0)
+    with pytest.raises(KeyError):
+        service.readonly_get("absent")
+    assert service.stats()["total"] == (3 if native else 0)
+    assert not candidate_page_index.legacy_projection_path(path).exists()
 
 
 @pytest.mark.parametrize("native", [False, True])

@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -44,7 +44,6 @@ from agent_py_agent.agent.business_spaces import (
 from agent_py_agent.agent.business_spaces import (
     v13_w10_tenancy as tenancy,
 )
-from agent_py_agent.agent.common import global_write_guard
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.business_observability import (
     BusinessObservationService,
@@ -92,7 +91,7 @@ from agent_py_agent.tests.test_v13_w9_hunting import (
 from agent_py_agent.tests.test_v13_w9_hunting import (
     _error,
     _space,
-    hunting_http,
+    hunting_http,  # noqa: F401 - datasource_http 通过 pytest 动态引用该 fixture。
 )
 
 pytest_plugins = ('agent_py_agent.tests.test_v13_w0_harness',)
@@ -318,18 +317,14 @@ def test_waitlist_cas_concurrency_and_terminal_rejection(env):
         'entry_id': entry['entry_id'], 'status': 'approved'}, revision=3))
 
 # LLM: 入口实时撤权与全局writer保护必须先于原生账号创建和候补提交。
-# 函数用途: 验证撤权和受限执行器均无磁盘副作用。
-def test_provision_live_check_and_global_writer(env, monkeypatch):
+# 函数用途: 验证撤权后两个真实写入口都无磁盘副作用。
+def test_live_revocation_denies_provision_and_waitlist_without_writes(env):
     before = snapshot(env.root)
     env.revoked[0] = True
     rejected_w10_tenancy('CAPABILITY_DENIED', 403, tenancy.provision,
         env.call('tenants.admin.provision', {'user_id': 'carol'}))
-    env.revoked[0] = False
-    monkeypatch.setattr(global_write_guard, '_restricted_writer', lambda: 'unit-executor')
-    with pytest.raises(global_write_guard.GlobalWriteInWorkerError):
-        tenancy.provision(env.call('tenants.admin.provision', {'user_id': 'carol'}))
-    with pytest.raises(global_write_guard.GlobalWriteInWorkerError):
-        tenancy.waitlist_create(env.call('waitlist.entries.create', {'email': 'x@example.test'}))
+    rejected_w10_tenancy('CAPABILITY_DENIED', 403, tenancy.waitlist_create,
+        env.call('waitlist.entries.create', {'email': 'x@example.test'}))
     assert snapshot(env.root) == before and env.port.records == {}
 
 # LLM: 外层回执写失败不能导致相同原生操作被重复执行，重试必须消费原生命周期回执。

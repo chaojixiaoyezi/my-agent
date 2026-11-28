@@ -1,6 +1,7 @@
 """公开supervisor-start首次私有设施准备；原配置/身份与真实log打开保留，进程边界受控。"""
 import os
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -48,7 +49,8 @@ def test_fresh_public_supervisor_start_prepares_private_gateway_parent_before_lo
     assert case.spawned[0][1] == str(paths.root / "supervisor.log")
     assert case.spawned[0][0][-2:] == ['gateway', 'supervisor']
     assert case.spawned[0][0][case.spawned[0][0].index('--config') + 1] == str(case.config)
-    assert agent.config.gateway_worker_process_count == count
+    assert not hasattr(agent.config, "gateway_worker_process_count")
+    assert Path(agent.config.config_path).resolve() == case.config.resolve()
     for directory in [paths.root, paths.root.parent, paths.root.parent.parent]:
         assert directory.is_dir() and not directory.is_symlink()
         if os.name != 'nt':

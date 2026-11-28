@@ -116,17 +116,16 @@ def test_read_only_handler_keeps_scope_for_its_nested_executor(tmp_path):
     assert inner.executions == 0
 
 
-def test_runtime_fields_clear_pending_source_for_delegation_only():
-    original = object()
-    ordinary, ordinary_tool_loop = _tool_loop_params(RunParams(pending_turn_input_source=original))
+def test_runtime_fields_only_consume_pending_input_for_ordinary_turns():
+    ordinary, ordinary_tool_loop = _tool_loop_params(RunParams())
     delegated, delegated_tool_loop = _tool_loop_params(
-        RunParams(pending_turn_input_source=original, delegated_read_only=True),
+        RunParams(delegated_read_only=True),
     )
-    assert ordinary.pending_turn_input_source is original
-    assert ordinary_tool_loop.pending_turn_input_source is original
+    assert not ordinary.delegated_read_only
+    assert not ordinary_tool_loop.delegated_read_only
     assert ordinary_tool_loop.consume_pending_turn_input
-    assert delegated.delegated_read_only and delegated.pending_turn_input_source is None
-    assert delegated_tool_loop.delegated_read_only and delegated_tool_loop.pending_turn_input_source is None
+    assert delegated.delegated_read_only
+    assert delegated_tool_loop.delegated_read_only
     assert not delegated_tool_loop.consume_pending_turn_input
     host_tool_loop = _tool_only_params(
         RunParams(delegated_read_only=True), delegated.tool_runtime_snapshot, None, "echo_tool",

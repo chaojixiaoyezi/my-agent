@@ -144,21 +144,8 @@ def install_original_approval_loop(world, monkeypatch, lock_kind, seen):
                     approval.wait_for_agent_tool_approval(handle, **kwargs)
                 except approval.ApprovalRetirementUnconfirmedError as error:
                     seen['error'] = error
-                    if seen.get('physical_unknown'):
-                        row = agent.subagents.runtime_db.get_agent_run_exec_lock(
-                            agent.subagents.runtime_db.get_attempt(params.attempt_id)['agent_run_id'])
-                        seen['physical_exec_lock'] = None if row is None else dict(row)
-                        from agent_py_agent.agent.agent_core.runner import session_pool
-                        stop = threading.Event()
-                        thread = threading.Thread(target=stop.wait, name='original-retirement-resource')
-                        origin = session_pool._capture_runner_thread(thread, 'child_runner_worker_stop', params.run_id, params.attempt_id)
-                        seen['physical'] = (thread, stop)
-                        thread.start()
-
-                        def unconfirmed():
-                            raise OSError('synthetic original stop not confirmed')
-
-                        session_pool._finish_original_runner_thread(origin, unconfirmed, error)
+                    if 'physical_unknown' in seen:
+                        seen['physical_unknown'](error)
                     raise
                 finally:
                     if not seen.get('retain_lock'):
@@ -373,191 +360,20 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
         server.stop()
 
 
-@pytest.mark.parametrize('physical_unknown', [False, True])
-@pytest.mark.parametrize('lock_kind', ['permission', 'json'])
-def test_actual_worker_agent_run_closes_canonical_but_does_not_release_p3(tmp_path, monkeypatch, lock_kind, physical_unknown):
-    import time
-
-    from agent_py_agent.agent.gateway_parts import multiprocess_mode as mode
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import execute_worker_claim
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_dispatch import WorkerRequestPump
-    from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
-    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
-    from agent_py_agent.tests import test_coordinator_private_credential_transactions as seed
-
-    with seed.original_case(tmp_path, monkeypatch) as case:
-        agent, _peer, _credential, _body, server, _runtime = case
-        _offline_backend(agent)
-        binding, gate = claim_http_worker_input(case, monkeypatch)
-        params, repo, store = agent._current_run_params, agent.subagents.runtime_db, agent.conversation_store
-        assert not params.attempt_id  # 旧卡seed只建原任务/会话；本轮W入口才创建实际运行attempt。
-        old_claim = store.claims.load_report(params.task_attributes['conversation_thread_id'])[0]
-        store.claims.finish({'thread_id': old_claim['thread_id'], 'claim_id': old_claim['claim_id'], 'status': 'finished'})
-        del agent._current_run_params
-        seen = {'retain_lock': True, 'first_request': binding.claim.request_id, 'physical_unknown': physical_unknown}
-        tool = install_original_approval_loop(None, monkeypatch, lock_kind, seen)
-        owner = owner_identity_from_config(agent.config)
-        pool = OwnerScopedAgentPool(agent.config, agent.root, workspace_roots=tuple(agent.workspace_roots))
-
-        def original_agent(_config, _root, selected, _roots):
-            assert selected == owner
-            return agent
-
-        pool._builder = original_agent
-        p3 = reservation_file(server.paths, binding.claim.request_id)
-        p3_before = p3.read_bytes()
-        monkeypatch.setattr(mode, '_WORKER_PARTITION', binding.snapshot.bootstrap.launch.partition)
-        pump = WorkerRequestPump(binding.snapshot.bootstrap, pool, 1)
-        future = pump._executor.submit(execute_worker_claim, binding.snapshot, binding.claim, pool)
-        pump._active[future] = binding.claim
-        try:
-            deadline = time.monotonic() + 5
-            while not future.done():
-                assert time.monotonic() < deadline
-                time.sleep(.01)
-            assert 'error' in seen, {'future_error': repr(future.exception()), 'terminal': read_json_file(server.paths.terminal / binding.claim.path.name), 'seen': seen}
-            assert future.exception() is seen['error'] and tool.calls == 0
-            if physical_unknown:
-                assert not (server.paths.terminal / binding.claim.path.name).exists()
-                canonical = read_json_file(binding.claim.path)
-                assert canonical['status'] == 'processing' and canonical['execution_outcome']['status'] == 'unknown'
-                assert canonical['execution_outcome']['error_code'] == 'TASK_RESOURCE_STOP_UNCONFIRMED'
-                assert canonical['execution_outcome']['operation_entered'] is None
-                attempt = repo.get_attempt(seen['params'].attempt_id)
-                assert attempt['status'] == 'running'
-                lock = repo.get_agent_run_exec_lock(attempt['agent_run_id'])
-                assert (None if lock is None else dict(lock)) == seen['physical_exec_lock']
-                seen.pop('held_lock').__exit__(None, None, None)
-                pump.poll()
-                assert future in pump._active and p3.read_bytes() == p3_before
-                assert not approval.approval_retirement_canonical_received(seen['error'], binding.claim)
-                return
-            canonical = read_json_file(server.paths.terminal / binding.claim.path.name)
-            assert canonical['status'] == 'cancelled' and canonical['turn_phase'] == 'closed'
-            assert 'execution_outcome' not in canonical
-            attempt = repo.get_attempt(seen['params'].attempt_id)
-            assert attempt['status'] == 'cancelled' and repo.get_agent_run_exec_lock(attempt['agent_run_id']) is None
-            assert store.claims.load_report(seen['thread_id'])[0]['status'] != 'running'
-            assert approval.approval_retirement_canonical_received(seen['error'], binding.claim)
-            pump.poll()
-            assert future in pump._active and p3.read_bytes() == p3_before
-            seen.pop('held_lock').__exit__(None, None, None)
-            pump.poll()
-            assert not pump._active and p3.read_bytes() == p3_before
-            assert not (server.paths.inbox / binding.claim.path.name).exists()
-            # 只有原C读同一canonical terminal后释放P3；Future本身从不放行下一业务。
-            from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-                release_reservation_if_terminal,
-            )
-            with monkeypatch.context() as coordinator:
-                coordinator.setattr(mode, '_WORKER_PARTITION', None)
-                assert release_reservation_if_terminal(gate, binding.claim.request_id) == {'released': True}
-                following, _ = claim_http_worker_input(case, monkeypatch, message='worker-same-thread-followup')
-            second = pump._executor.submit(execute_worker_claim, following.snapshot, following.claim, pool)
-            pump._active[second] = following.claim
-            deadline = time.monotonic() + 5
-            assert second.result(timeout=max(0, deadline - time.monotonic())) is True
-            next_terminal_path = server.paths.terminal / following.claim.path.name
-            _drive_followup_until(
-                pump.poll, next_terminal_path.is_file, deadline, repair_limit=1,
-                waiting_for=f"canonical terminal of {following.claim.request_id}",
-            )
-            _drive_followup_until(
-                pump.poll, lambda: not pump._active, deadline, repair_limit=1,
-                waiting_for=f"worker retirement of {following.claim.request_id}",
-            )
-            next_terminal = read_json_file(next_terminal_path)
-            assert next_terminal['request_id'] == following.claim.request_id
-            assert next_terminal['status'] == 'done' and next_terminal['ok']
-            assert seen['followup_params'].task_attributes['conversation_thread_id'] == seen['thread_id']
-            pump.poll()
-            assert not pump._active and tool.calls == 0
-        finally:
-            if 'held_lock' in seen:
-                seen.pop('held_lock').__exit__(None, None, None)
-            if 'physical' in seen:
-                thread, stop = seen['physical']
-                stop.set()
-                thread.join(5)
-                assert not thread.is_alive()
-                with pytest.raises(approval.ApprovalRetirementUnconfirmedError) as unconfirmed:
-                    pump.close()
-                assert unconfirmed.value is seen['error']
-            else:
-                pump.close()
-
-
-# LLM: G1/HTTP本身生成完整actor/owner准备回执，后续P3/P5仍原公开函数；不以手写metadata替代真实宿主身份。
-# 函数用途: 为真实W业务入口取得同一原HTTP请求的认领对象，不建立WorkerExecution替身。
-def claim_http_worker_input(case, monkeypatch, *, message='original-worker-message'):
-    import http.client
-    import json
-
-    from agent_py_agent.agent.gateway_parts import multiprocess_mode as mode
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-        coordinator_admission_gate,
-        reservation_file,
-        session_scope_for_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import freeze_worker_bootstrap
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_binding import (
-        bind_claimed_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_claim import (
-        ClaimCandidate,
-        freeze_claim_snapshot,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import WorkerPartition, owner_worker
-    from agent_py_agent.agent.gateway_parts.queue_service import (
-        claim_request,
-        ensure_gateway_folders,
-    )
-    from agent_py_agent.agent.gateway_parts.request_worker import AdmissionLimits
-    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
-    agent, _peer, row, _body, server, _runtime = case
-    connection = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=3)
-    try:
-        connection.request('POST', '/ask', json.dumps({'goal': '合成普通需求', 'channel': 'feishu',
-            'user_id': row['actor_id'], 'conversation_id': 'oc_private_synthetic',
-            'metadata': {'message_id': message}}), headers={
-                'Content-Type': 'application/json', 'X-Gateway-Token': server._local_client_credential,
-                'X-User-Id': row['actor_id'], 'X-Channel': 'feishu', 'X-Conversation-Id': 'oc_private_synthetic'})
-        response = connection.getresponse()
-        submitted = json.loads(response.read())
-        assert response.status == 202, submitted
-    finally:
-        connection.close()
-    ensure_gateway_folders(server.paths)
-    path = server.paths.inbox / (submitted['request_id'] + '.json')
-    request = read_json_file(path)
-    owner = owner_identity_from_config(agent.config)
-    from agent_py_agent.cli.models import GatewayRunContext
-    context = GatewayRunContext(agent, server.paths, agent.root / 'synthetic.yaml', coordinator_worker_count=2,
-                                control_plane=server.control_plane)
-    gate = coordinator_admission_gate(agent, server.paths, context)
-    _runtime.retain_admission(gate)
-    assert gate.admit(path, (owner, session_scope_for_request(request)), AdmissionLimits(8, 8))['status'] == 'admitted'
-    request = read_json_file(path)
-    partition = WorkerPartition(owner_worker(owner, 2), 2, server.control_plane.c_run_id)
-    launch = mode.WorkerLaunch(partition, server.paths.root, agent.home_paths.root, 101,
-                              workspace_roots=tuple(agent.workspace_roots))
-    with monkeypatch.context() as scoped:
-        scoped.setattr(mode, '_WORKER_PARTITION', partition)
-        snapshot = freeze_claim_snapshot(freeze_worker_bootstrap(launch),
-            ClaimCandidate(path, request, read_json_file(reservation_file(server.paths, request['id']))))
-        claim = claim_request(server.paths, path, worker_snapshot=snapshot)
-        assert claim is not None
-        return bind_claimed_request(snapshot, claim, read_json_file(claim.path)), gate
-
-
 def test_actual_prehandler_physical_unknown_cannot_settle_pure_retirement(tmp_path, monkeypatch):
     world = _foreground(tmp_path, kind='user')
-    seen = {'physical_unknown': True}
-    tool = install_original_approval_loop(world, monkeypatch, 'permission', seen)
-    try:
+    from contextlib import ExitStack
+
+    from agent_py_agent.tests.test_curator_heartbeat_error_origin import heartbeat_unknown
+
+    with ExitStack() as physical:
+        def hold_heartbeat(error):
+            original, heartbeat, _, _ = physical.enter_context(
+                heartbeat_unknown(tmp_path / 'curator', monkeypatch, primary=error))
+            assert original is error and heartbeat.thread.is_alive()
+
+        seen = {'physical_unknown': hold_heartbeat}
+        tool = install_original_approval_loop(world, monkeypatch, 'permission', seen)
         with pytest.raises(approval.ApprovalRetirementUnconfirmedError) as caught:
             world.agent.run('合成普通需求', params=replace(world.params, run_id='physical-retirement', attempt_id='', save=False))
         assert caught.value is seen['error'] and tool.calls == 0
@@ -568,11 +384,6 @@ def test_actual_prehandler_physical_unknown_cannot_settle_pure_retirement(tmp_pa
         assert not approval.approval_retirement_runs_closed(seen['error'])
         assert approval.retry_approval_retirement(seen['error']).status == 'no_input'
         assert not approval.approval_retirement_runs_closed(seen['error'])
-    finally:
-        thread, stop = seen['physical']
-        stop.set()
-        thread.join(5)
-        assert not thread.is_alive()
 
 
 def test_outer_exception_chain_only_retains_native_debt_and_never_signs_settlement(tmp_path):
@@ -583,9 +394,9 @@ def test_outer_exception_chain_only_retains_native_debt_and_never_signs_settleme
     outer = RuntimeError('synthetic actual outer cleanup error')
     outer.__cause__ = original
     assert approval.find_approval_retirement_error(outer) is original
-    from agent_py_agent.agent.agent_core.runner.session_pool import _raise_transport_unknown
+    from agent_py_agent.agent.agent_core.runner.session_pool import _raise_unsettled_worker_error
     with pytest.raises(RuntimeError) as caught:
-        _raise_transport_unknown(outer)
+        _raise_unsettled_worker_error(outer)
     assert caught.value is outer
     assert approval.retry_approval_retirement(original).status == 'no_input'
     assert not approval.complete_approval_retirement_future(outer, object())

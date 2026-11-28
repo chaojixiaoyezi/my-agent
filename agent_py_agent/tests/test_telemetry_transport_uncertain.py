@@ -6,9 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
 from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallLedger,
     ModelCallStartedParams,
@@ -96,27 +93,6 @@ def _invoke(agent, params, thread, binding, stage):
     return model_metrics.publish_model_metrics(agent, params, pending=False, tool_count=0)
 
 
-@pytest.mark.parametrize("stage", _STAGES)
-def test_original_transport_uncertain_is_not_swallowed_by_telemetry(tmp_path, monkeypatch, stage):
-    agent, params, thread, binding = _case(tmp_path, monkeypatch)
-    original = RequestExecutionOutcomeUncertainError({
-        "id": params.request_id, "execution_attempt_id": "attempt-a", "lease_epoch": 7,
-        "lease_owner": "lease-owner-a",
-    }, "telemetry-test")
-    seen = _inject(agent, params, stage, original, monkeypatch)
-    records_before = agent._model_call_ledger.records()
-    with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
-        _invoke(agent, params, thread, binding, stage)
-    assert caught.value is original
-    assert seen == [original]
-    assert (original.request_id, original.execution_attempt_id, original.lease_epoch,
-            original.lease_owner, original.operation_entered, original.phase) == (
-        "request-a", "attempt-a", 7, "lease-owner-a", False, "telemetry-test",
-    )
-    assert agent._model_call_ledger.records() == records_before
-    if stage == "auxiliary-publish":
-        events, errors = agent.conversation_store.model_usage.events_report(thread.thread_id)
-        assert not errors and len(events) == 1
 
 
 @pytest.mark.parametrize("stage", _STAGES)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import control_service, multiprocess_control_target
+from agent_py_agent.agent.gateway_parts import control_service
 from agent_py_agent.agent.gateway_parts.control_service import (
     GatewayControlScope,
     build_gateway_status_snapshot,
@@ -117,7 +117,7 @@ def test_two_active_records_and_store_failures_name_their_gaps(tmp_path, monkeyp
     def unavailable(*_args, **_kwargs):
         raise OSError("fixture: control store unavailable")
 
-    monkeypatch.setattr(multiprocess_control_target, "authenticated_control_store", unavailable)
+    monkeypatch.setattr(control_service, "authenticated_control_store", unavailable)
     result, coverage = _snapshot(paths, tmp_path)
     assert coverage == "unknown" and result["coverage_gaps"] == ["STATUS_STORE_UNAVAILABLE"], result
     # 缺口只随本次快照返回，不留在调用线程的上下文里。

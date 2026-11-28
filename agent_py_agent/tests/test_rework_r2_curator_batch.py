@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.conversation import learning_source as ls
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store import candidates as ledger
@@ -21,7 +22,6 @@ from agent_py_agent.agent.retrieval.vector_store import VectorStore
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.tests._hashing_embedder import LocalHashingEmbedder
 from agent_py_agent.tests.test_curator_observation_identity import _Backend, _output
-from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
 from agent_py_agent.tests.test_memory_promotion_v2 import _explicit
 
 _BATCH_OPTIONS = {"reviewer": "memory-promotion-service", "automatic": True, "confirmed": False}
@@ -186,14 +186,14 @@ def test_public_run_partial_outcome_keeps_durable_obligation(tmp_path, monkeypat
     assert len(agent.memory.all()) == 7
 
 
-@pytest.mark.parametrize("kind", ["ordinary", "missing", "transport", "exit"])
+@pytest.mark.parametrize("kind", ["ordinary", "exit"])
 def test_batch_errors_never_fall_back_to_single_item_promotion(tmp_path, monkeypatch, kind):
     agent = _agent(tmp_path)
     rows = _candidates(agent, _thread(agent), PROMOTION_BATCH_MAX_COUNT + 2)
     curator = _curator(agent, rows)
     _observe(agent, monkeypatch)
     observed = agent.memory_promotion.promote_batch
-    error = RuntimeError("simulated batch failure") if kind == "ordinary" else _unknown(kind)
+    error = RuntimeError("simulated batch failure") if kind == "ordinary" else BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
     sizes = []
 
     def promote_batch(batch, **kwargs):

@@ -8,20 +8,12 @@ from threading import Event, Thread, get_ident
 import pytest
 
 from agent_py_agent.agent.common import global_write_commit as commits
-from agent_py_agent.agent.common import json_io, tool_write_context
-from agent_py_agent.agent.common.global_write_guard import GlobalWriteInWorkerError
+from agent_py_agent.agent.common import json_io
 
 
-def test_required_scope_never_uses_tool_fallback(monkeypatch):
-    def forbidden():
-        raise AssertionError("explicit C must not create fallback scope")
-    monkeypatch.setattr(tool_write_context, "original_tool_write_commit", forbidden)
+def test_writes_require_scope_only_when_explicitly_requested():
     with pytest.raises(commits.GlobalWriteCommitUnavailable):
         commits.execute_global_write(lambda: pytest.fail("writer called"), require_scope=True)
-
-
-def test_default_execute_keeps_original_direct_behavior(monkeypatch):
-    monkeypatch.setattr(tool_write_context, "original_tool_write_commit", lambda: None)
     assert commits.execute_global_write(lambda: "original") == "original"
 
 
@@ -58,16 +50,6 @@ def test_required_scope_cross_thread_cannot_write():
         thread.join(timeout=2)
     assert not thread.is_alive()
     assert len(errors) == 1 and isinstance(errors[0], commits.GlobalWriteCommitUnavailable)
-
-
-def test_actual_global_guard_error_same_object(monkeypatch):
-    error = GlobalWriteInWorkerError("original")
-    def reject(resource):
-        raise error
-    monkeypatch.setattr(commits, "require_global_writer", reject)
-    with pytest.raises(GlobalWriteInWorkerError) as caught:
-        commits.execute_global_write(lambda: pytest.fail("writer called"), require_scope=True)
-    assert caught.value is error
 
 
 def test_source_error_same_object_without_new_error_type():

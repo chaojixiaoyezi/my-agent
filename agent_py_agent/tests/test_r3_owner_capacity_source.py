@@ -2,17 +2,11 @@
 
 import sqlite3
 from contextlib import closing
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
-from agent_py_agent.agent.conversation.background_shutdown import (
-    BackgroundCommitRefused,
-    BackgroundShutdown,
-    commit_transition_gate,
-)
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_storage_maintenance_slice
@@ -31,14 +25,9 @@ def home(tmp_path):
         assert oc.shutdown_owner_capacity_maintenance(paths.root)
 
 
-def _maintenance(home, prior, coordinator):
+def _maintenance(home, prior):
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     previous = {"storage_maintenance": prior} if prior else {}
-    if coordinator:
-        return run_owner_storage_maintenance_slice(
-            home, previous, retention, now=200_000, coordinator=True,
-            commit_transition=partial(commit_transition_gate, owner="local/main"),
-        )
     with locked_json_path(home.owner_data_dir / "maintenance.json"):
         return run_owner_storage_maintenance_slice(home, previous, retention, now=200_000, state_locked=True)
 
@@ -53,20 +42,18 @@ def _legacy_source(home, project_name="old-project"):
     return project / "subagents"
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_plain_workspace_without_subagents_never_creates_capacity(home, coordinator):
+def test_plain_workspace_without_subagents_never_creates_capacity(home):
     plain = home.owner_workspace_dir / "runtime" / "workspaces" / "plain-project" / "local_store"
     plain.mkdir(parents=True)
-    with BackgroundShutdown().commit_scope():
-        _maintenance(home, {}, coordinator)
+    _maintenance(home, {})
     _wait_for_maintenance(home)
     assert not oc.owner_capacity_dir(home).exists()
 
 
-def _assert_inventory_converges(home, source, coordinator, state):
+def _assert_inventory_converges(home, source, state):
     capacity = oc.owner_capacity_dir(home) / "capacity.sqlite3"
     for _ in range(8):
-        state = _maintenance(home, state, coordinator)
+        state = _maintenance(home, state)
         _wait_for_maintenance(home)
         if capacity.is_file():
             with closing(sqlite3.connect(capacity.as_uri() + "?mode=ro", uri=True)) as db:
@@ -78,14 +65,12 @@ def _assert_inventory_converges(home, source, coordinator, state):
     pytest.fail(f"旧项目容量未收敛，容量库存在={capacity.exists()}，续点={state.get('capacity_source_cursor')}")
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_old_project_with_no_owner_capacity_converges_from_maintenance(home, coordinator):
+def test_old_project_with_no_owner_capacity_converges_from_maintenance(home):
     source = _legacy_source(home)
-    with BackgroundShutdown().commit_scope():
-        _assert_inventory_converges(home, source, coordinator, {})
+    _assert_inventory_converges(home, source, {})
 
 
-def test_coordinator_carries_cold_source_cursor_to_later_page(home):
+def test_maintenance_carries_cold_source_cursor_to_later_page(home):
     from agent_py_agent.agent.user_space.directory_paging import directory_page
 
     workspace = home.owner_workspace_dir
@@ -97,11 +82,10 @@ def test_coordinator_carries_cold_source_cursor_to_later_page(home):
     early, _, complete = directory_page(workspace, parts, {}, oc._MIGRATION_PAGE, require_dir_fd=False)
     assert not complete
     source = _legacy_source(home, min(projects.difference(early)))
-    with BackgroundShutdown().commit_scope():
-        state = _maintenance(home, {}, True)
-        assert state.get("capacity_source_cursor") and state["continuation_pending"]
-        assert not oc.owner_capacity_dir(home).exists()
-        _assert_inventory_converges(home, source, True, state)
+    state = _maintenance(home, {})
+    assert state.get("capacity_source_cursor") and state["continuation_pending"]
+    assert not oc.owner_capacity_dir(home).exists()
+    _assert_inventory_converges(home, source, state)
 
 
 @pytest.mark.parametrize("initialized", [False, True])
@@ -112,7 +96,7 @@ def test_revocation_after_source_discovery_preserves_capacity(home, monkeypatch,
         with oc._capacity_index(directory).connect() as db:
             initial = db.execute("SELECT * FROM coverage").fetchall()
             assert db.execute("SELECT count(*) FROM projects").fetchone() == (0,)
-    control = BackgroundShutdown()
+    host = oc.resume_owner_capacity_maintenance(home.root)
     discover = oc.owner_capacity_source_page
     found = []
 
@@ -120,12 +104,11 @@ def test_revocation_after_source_discovery_preserves_capacity(home, monkeypatch,
         result = discover(*args, **kwargs)
         if result[0]:
             found.append(True)
-            control.stop()
+            assert oc.shutdown_owner_capacity_maintenance(home.root, host=host, fence=True)
         return result
 
     monkeypatch.setattr(oc, "owner_capacity_source_page", revoke_after_read)
-    with control.commit_scope(), pytest.raises(BackgroundCommitRefused):
-        _maintenance(home, {}, True)
+    _maintenance(home, {})
     _wait_for_maintenance(home)
     assert found == [True]
     if initialized:
@@ -136,19 +119,26 @@ def test_revocation_after_source_discovery_preserves_capacity(home, monkeypatch,
         assert not directory.exists()
 
 
-def test_source_removed_after_discovery_preserves_continuation_without_new_database(home, monkeypatch):
+@pytest.mark.parametrize("remove_workspace", [False, True])
+def test_source_removed_after_discovery_never_imports_vanished_project(home, monkeypatch, remove_workspace):
     source = _legacy_source(home)
+    retired = source.parent.parent if remove_workspace else source
     discover = oc.owner_capacity_source_page
 
     def remove_after_read(*args, **kwargs):
         result = discover(*args, **kwargs)
         if result[0]:
-            source.rename(source.with_name("retired"))
+            retired.rename(retired.with_name("retired"))
         return result
 
     monkeypatch.setattr(oc, "owner_capacity_source_page", remove_after_read)
-    with BackgroundShutdown().commit_scope():
-        state = _maintenance(home, {}, True)
-    assert state["capacity_maintenance_deferred"] and state["continuation_pending"]
+    _maintenance(home, {})
     _wait_for_maintenance(home)
-    assert not oc.owner_capacity_dir(home).exists()
+    database = oc.owner_capacity_dir(home) / "capacity.sqlite3"
+    if remove_workspace:
+        assert not database.parent.exists()
+    elif database.exists():
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM occupancy").fetchone() == (0,)
+            assert not db.execute("SELECT 1 FROM projects WHERE path=?", (str(source),)).fetchall()
+    assert not source.exists() and retired.with_name("retired").is_dir()

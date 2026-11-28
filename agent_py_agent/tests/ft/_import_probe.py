@@ -41,13 +41,6 @@ def _all_modules():
     for file in files:
         parts = file.relative_to(root.parent).with_suffix("").parts
         name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-        # 此模块直接绑定 Linux waitid；无此系统 API 的主机没有可导入的实现。
-        if name == "agent_py_agent.agent.gateway_parts.multiprocess_native_linux_reference":
-            import os
-
-            if not hasattr(os, "waitid"):
-                skipped.append({"module": name, "missing_extra": "platform API os.waitid absent"})
-                continue
         try:
             importlib.import_module(name)
         except ModuleNotFoundError as exc:

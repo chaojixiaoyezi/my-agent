@@ -87,10 +87,9 @@ def test_worker_cleanup_releases_borrow_once(tmp_path):
     parent._mcp_clients.append(client)
     parent._mcp_connected_state[0] = True
     borrow(child, parent)
-    params = SimpleNamespace(request_transport=SimpleNamespace(scope=SimpleNamespace(execution=SimpleNamespace(agent=SimpleNamespace(tools=parent)))))
     try:
         assert parent._mcp_borrow_count == [1]
-        runner._close_worker_mcp_clients(SimpleNamespace(tools=child), params)
+        runner._close_worker_mcp_clients(SimpleNamespace(tools=child))
         child.close_mcp_clients()
         assert parent._mcp_borrow_count == [0]
         assert client.is_running() and not parent._mcp_closed.is_set()
@@ -267,9 +266,8 @@ def test_gc_inside_prepare_does_not_deadlock(tmp_path):
     parent.close_mcp_clients()
 
 
-# LLM: Owner shutdown cannot interrupt a live same-owner child or view; the final release closes exactly once.
-# 函数用途: 验证父关闭延迟到最后一个借用者退出。
-def test_parent_close_waits_for_child_and_policy_view(tmp_path):
+# 派生权限视图随 owner 关闭撤销；同一 owner 的独立子代理保留租约至自行归还。
+def test_parent_close_revokes_policy_view_and_waits_for_independent_child(tmp_path):
     parent, child = registry(tmp_path), registry(tmp_path)
     client = Client()
     parent._mcp_clients.append(client)
@@ -278,11 +276,12 @@ def test_parent_close_waits_for_child_and_policy_view(tmp_path):
     try:
         parent.close_mcp_clients()
         assert client.is_running() and not parent._mcp_closed.is_set()
+        assert view._mcp_borrow_released and not view._mcp_clients
+        assert parent._mcp_borrow_count == [1]
         child.close_mcp_clients()
-        assert client.is_running()
-        view.close_mcp_clients()
         assert parent._mcp_closed.is_set() and client.stops == 1
-        assert parent._mcp_borrow_count == [0]
+        view.close_mcp_clients()
+        assert parent._mcp_borrow_count == [0] and client.stops == 1
     finally:
         child.close_mcp_clients()
         view.close_mcp_clients()
@@ -356,14 +355,10 @@ def test_owner_capacity_is_distinct_user_backpressure():
         admission.release("a")
 
 
-# LLM: Construction must defer MCP on both original and transported paths, preserving the original workspace roots.
 # 函数用途: 验证worker构造只传延迟标志，不提前建立连接。
-@pytest.mark.parametrize("transported", [False, True])
-def test_worker_construction_defers_mcp(tmp_path, transported):
+def test_worker_construction_defers_mcp(tmp_path):
     options = []
-    parent = SimpleNamespace(workspace_roots=[tmp_path])
-    transport = SimpleNamespace(scope=SimpleNamespace(execution=SimpleNamespace(agent=parent))) if transported else None
-    params = SimpleNamespace(root=tmp_path, request_transport=transport)
+    params = SimpleNamespace(root=tmp_path)
 
     # LLM: Observe real constructor arguments without creating a test-only product path.
     # 函数用途: 捕获构造入口交给Agent的延迟选项。
@@ -371,10 +366,8 @@ def test_worker_construction_defers_mcp(tmp_path, transported):
         options.append(kwargs)
         return object()
 
-    runner._construct_transported_worker(construct, params, AgentConfig())
+    runner._construct_worker(construct, params, AgentConfig())
     assert options[0].get("defer_mcp_connect") is True
-    if transported:
-        assert options[0]["workspace_roots"] is parent.workspace_roots
 
 
 # LLM: The same thread-local descriptors are tested with real separate SimpleAgent facades and synchronized overlap, not copied tool instances.
@@ -519,65 +512,11 @@ def test_configured_owner_capacity_keeps_request_in_inbox(tmp_path, monkeypatch)
     admission.try_acquire_report("a", 8, 500)
     try:
         request = SimpleNamespace(path=path, payload=payload)
-        assert requests._admit_and_submit(paths, request, (limits, lambda *args: claimed.append(args), None)) == "blocked"
+        assert requests._admit_and_submit(paths, request, (limits, lambda *args: claimed.append(args))) == "blocked"
         assert not claimed and path.exists()
         assert json.loads(path.read_text())["admission_wait_reason"] == "owner_capacity"
     finally:
         admission.release("a")
-
-
-# LLM: Durable admission consumes canonical reservations, not process-local counters; this gate double isolates the decision seam.
-# 函数用途: 验证多进程派发拦截新owner，已在途owner仍进入原持久准入。
-@pytest.mark.parametrize("active", [False, True])
-def test_durable_admission_uses_canonical_owner_capacity(tmp_path, monkeypatch, active):
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import owner_digest
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    owner = OwnerIdentity.provider_user("test", "a" if active else "b")
-    first = OwnerIdentity.provider_user("test", "a")
-    seen, waits = [], []
-
-    # LLM: Original gate retains reservation/stamping authority; observe only whether it was called.
-    # 函数用途: 返回W路由，不伪造本地业务执行。
-    def admit(*args, **kwargs):
-        seen.append(args)
-        if args[2].global_inflight <= 1:
-            return {"status": "blocked", "reason": "global_inflight"}
-        return {"status": "admitted", "request": {"route": {"worker": "W1"}}}
-
-    gate = SimpleNamespace(paths=paths, admit=admit, occupied_snapshot=lambda: {
-        "total": 1, "per_owner": {owner_digest(first): 1}, "per_session": {}, "unreadable": 0,
-    })
-    monkeypatch.setattr(requests, "_durable_request_owner", lambda *_args: owner)
-    monkeypatch.setattr(requests, "_record_admission_wait", lambda *args, **kwargs: waits.append(kwargs["reason"]))
-    request = SimpleNamespace(path=paths.inbox / "queued.json", payload={"id": "queued", "user_id": "same-user"})
-    limits = requests.AdmissionLimits.from_config(SimpleNamespace(owner_agent_pool_max_agents=1))
-    result = requests._admit_and_submit_durable(paths, request, (limits, None, gate))
-    assert result == ("dispatched" if active else "blocked")
-    assert len(seen) == 1
-    assert waits == ([] if active else ["owner_capacity"])
-
-
-# LLM: Real gate rejects generation absence before reservation; full owner lanes must not replace this with capacity waiting.
-# 函数用途: 用真实持久准入门证明容量等待不能掩盖原代次拒绝。
-def test_durable_capacity_preserves_real_gate_rejection(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import (
-        CoordinatorAdmissionScope,
-        PersistentAdmission,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import owner_digest
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    first, owner = OwnerIdentity.provider_user("test", "a"), OwnerIdentity.provider_user("test", "b")
-    gate = PersistentAdmission(paths, SimpleNamespace(), CoordinatorAdmissionScope(1, ""))
-    monkeypatch.setattr(gate, "occupied_snapshot", lambda: {"total": 1, "per_owner": {owner_digest(first): 1}, "unreadable": 0})
-    request = SimpleNamespace(path=paths.inbox / "queued.json", payload={"id": "queued"})
-    limits = requests.AdmissionLimits.from_config(SimpleNamespace(owner_agent_pool_max_agents=1))
-    original = gate.admit(request.path, (owner, None), limits, snapshot=request.payload)
-    assert original["reason"] == "coordinator_generation_unavailable"
-    assert requests._durable_admission_decision(paths, request, gate, (owner, None), limits) == original
 
 
 # LLM: Use a real local stdio server and actual tool publication/execution, not only a connection-state flag.
@@ -606,7 +545,7 @@ def test_reopened_registry_replaces_old_proxy_and_invokes_new_client(tmp_path):
 # LLM: Legacy factories are checked by signature, not retried after a constructor's internal TypeError.
 # 函数用途: 验证旧构造器可调用且构造内部异常不会导致重复副作用。
 def test_worker_legacy_factory_and_internal_typeerror(tmp_path):
-    params = SimpleNamespace(root=tmp_path, request_transport=None)
+    params = SimpleNamespace(root=tmp_path)
     calls = []
 
     # LLM: Deliberately omit the optional MCP keyword while retaining the original config/root contract.
@@ -616,7 +555,7 @@ def test_worker_legacy_factory_and_internal_typeerror(tmp_path):
         return calls[-1]
 
     config = AgentConfig()
-    assert runner._construct_transported_worker(legacy, params, config) == (config, tmp_path)
+    assert runner._construct_worker(legacy, params, config) == (config, tmp_path)
 
     # LLM: The exception occurs inside a keyword-compatible factory and must propagate exactly once.
     # 函数用途: 排除把业务TypeError误当成签名不兼容而重试的实现。
@@ -625,7 +564,7 @@ def test_worker_legacy_factory_and_internal_typeerror(tmp_path):
         raise TypeError("internal construction error")
 
     with pytest.raises(TypeError, match="internal construction error"):
-        runner._construct_transported_worker(broken, params, config)
+        runner._construct_worker(broken, params, config)
     assert len(calls) == 2
 
 
@@ -686,10 +625,10 @@ def test_retired_pool_capacity_keeps_request_in_inbox(tmp_path, monkeypatch):
     request = SimpleNamespace(path=path, payload=payload)
     with pool.pin(old):
         pool.evict_soft_agent_id(id(old))
-        assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a), None)) == 'blocked'
+        assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a))) == 'blocked'
         assert not claimed and path.exists()
         assert json.loads(path.read_text())['admission_wait_reason'] == 'owner_capacity'
-    assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a), None)) == 'claimed'
+    assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a))) == 'claimed'
     assert len(claimed) == 1
     requests.admission.release('a')
 
@@ -888,22 +827,4 @@ def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
     assert effects == [claim.request_id]
     assert claim.path.exists() and not (paths.inbox / claim.path.name).exists()
     assert requests.read_json_file(claim.path)['execution_attempt_id'] == payload['execution_attempt_id']
-    assert base._owner_pool.pinned_count == 0
-
-
-def test_frozen_execution_keeps_explicit_instance_pin(tmp_path, monkeypatch):
-    from contextlib import ExitStack
-
-    from agent_py_agent.agent.gateway_parts import multiprocess_execution as execution_module
-
-    base, _paths, _claim, payload = _capacity_canary_claim(tmp_path)
-    selected = base._owner_pool.get(OwnerIdentity.provider_user('test', 'a'))
-    execution = SimpleNamespace(agent=selected)
-    checks = []
-    monkeypatch.setattr(execution_module, 'current_worker_execution', lambda: execution)
-    monkeypatch.setattr(execution_module, 'check_worker_transition', lambda *args: checks.append(args))
-    with ExitStack() as leases:
-        assert requests._resolve_request_agent(base, payload, leases) is selected
-        assert base._owner_pool._pins[id(selected)] == 1
-    assert checks == [(execution, payload)]
     assert base._owner_pool.pinned_count == 0

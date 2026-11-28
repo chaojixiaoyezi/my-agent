@@ -176,32 +176,6 @@ def test_admin_can_discover_existing_gateway_diagnostic_tool(tmp_path, query):
     assert '日志' in found['description'] and 'gateway_status' in data['loaded_for_next_model_call']
 
 
-@pytest.mark.parametrize('resource', ['owner_home', 'owner_directory_0'])
-def test_managed_admin_tool_reports_native_resource_failure_without_raw(tmp_path, resource):
-    import io
-    from contextlib import redirect_stderr
-
-    from agent_py_agent.agent.gateway_parts.logging import report_native_transport_diagnostic
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap_resources import (
-        WorkerSharedResourceError,
-    )
-
-    case = diagnostic_case(tmp_path, 'admin-full')
-    out = io.StringIO()
-    with redirect_stderr(out):
-        report_native_transport_diagnostic('dispatch', WorkerSharedResourceError('resource_missing', resource),
-            op='materialize', seq=1, request_id='SYNTHETIC_PRIVATE_REQUEST_587')
-    case.paths.log.write_text(out.getvalue())
-    result = invoke(case, 'gateway_status', {'include_log_diagnostics': True})
-    assert result.result.ok
-    payload = json.loads(result.result.output)
-    assert payload['log_diagnostics']['status'] == 'noise_observed'
-    row = payload['log_diagnostics']['native_diagnostics'][0]
-    assert row['stage'] == 'dispatch' and row['op'] == 'materialize'
-    assert row['error_code'] == 'WORKER_SHARED_RESOURCE_INVALID'
-    assert row['reason'] == 'resource_missing' and row['field'] == resource
-    assert 'SYNTHETIC_PRIVATE_REQUEST_587' not in result.result.output
-    assert set(row) == {'stage', 'op', 'error_type', 'error_code', 'reason', 'field'}
 
 
 # LLM: 使用原运行身份与schema，真实读取两个合成文件；只请求full_file时允许包含以前生命周期的行。

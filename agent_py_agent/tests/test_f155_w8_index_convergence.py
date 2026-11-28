@@ -63,10 +63,11 @@ def test_page_preview_apply_owner_cursor_and_budget(tmp_path):
     assert rejected['errors'][0]['code'] == 'INVALID_INDEX_CURSOR'
 
 
-def test_lane_without_coordinator_does_no_work(tmp_path):
+def test_disabled_global_index_lane_does_no_work(tmp_path):
     home, _ = setup_workspace(tmp_path)
-    request = SimpleNamespace(home=home, kind='global_indexes', coordinator=False, cursor={})
+    request = SimpleNamespace(home=home, kind='global_indexes', include_global_indexes=False, cursor={})
     receipt = validate_lane_receipt(maintain_home_indexes_lane(request))
+    assert not receipt['complete'] and receipt['deferred_reason'] == 'global_indexes_not_enabled'
     assert receipt['items'] == receipt['bytes'] == 0
 
 

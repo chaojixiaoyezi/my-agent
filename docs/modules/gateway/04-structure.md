@@ -1,3 +1,7 @@
+## S2-W6 的 Gateway 运行入口（2026-11-28）
+
+`cli/gateway_process.py` 在生命周期文件锁内核验已有来源，再建立本进程的 HTTP、派发与后台维护线程。`cli/gateway_loops.py` 用同一请求租约执行停泊和续作。恢复积压请求、单 owner 的公平派发和受管 owner 的代次核验继续沿原入口工作。工具子进程、服务监护者及外部 CLI 共享的文件锁仍按操作系统进程身份工作。下文带日期的协调器与工作进程实现为当时的实验记录。当前配置和旧目录拒绝条件见[公开启动与生命周期](../../design/GATEWAY_PUBLIC_TOPOLOGY_AND_STANDALONE.md)。
+
 ## Gateway 工作线程寿命配置
 
 `gateway_worker_idle_retire_seconds` 由启动时的宿主配置读取，默认 30 秒，可配置为 0 至 86400 的有限数值。正数用于空闲线程自然退出，0 保留空闲线程。已有任务结束后才开始计空闲时间；停机继续沿现有排空和回收流程。安装包示例、范围和只读展示共用原参数中心。写入由宿主配置负责，重启 Gateway 分别初始化 HTTP、模型、工具和请求执行池。当前进程的运行值可用 `/settings show gateway_worker_idle_retire_seconds` 核对。
@@ -311,7 +315,7 @@ SQLite仅在真实0停止设施准备阶段允许原API创建WAL/SHM，不改业
 
 `standalone_lifecycle._HELD`只登记实际guard捕获的(handle,FD)，require_held先核同一对象/原FD未关闭再沿原PID/path/inode门。收尾使用guard活栈的原capture，不读取可替换属性决定close目标。原状态CAS、数量配置、来源拒绝及MP生命周期不改。
 
-## 2026-10-20 公开拓扑与Count0入口
+## 2026-10-20 公开拓扑与 Count0 入口（旧阶段存档）
 
 settings/gateway_topology.py提供唯一严格数量判据；cli.common.frozen_gateway_arguments只接受实际YAML；standalone_lifecycle.py持原coordinator.lock并在原state事务CAS有限身份观察；standalone_sources.py复用原nofollow/严格JSON/MP codec作逆迁移拒绝。Count0不借GatewayDrainRuntime、CoordinatorStopScope或C/W身份。
 

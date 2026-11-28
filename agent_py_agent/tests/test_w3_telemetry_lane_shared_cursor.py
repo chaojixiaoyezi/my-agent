@@ -29,7 +29,7 @@ from agent_py_agent.tests.test_admin_task_telemetry import _request, _task
 def _projection(owner, cursor):
     return validate_lane_receipt(maintain_tool_call_projection_lane(StorageLaneRequest(
         kind='task_call_telemetry', home=SimpleNamespace(owner_home_dir=owner), now=200_000, cursor=cursor,
-        budget=StorageLaneBudget(4, 65536, None), legal_hold=True, coordinator=True, pressure=None,
+        budget=StorageLaneBudget(4, 65536, None), legal_hold=True, include_global_indexes=False, pressure=None,
         commit=lambda op: op())))
 
 

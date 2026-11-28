@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
+
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
+from agent_py_agent.agent.memory_store import candidates as memory_candidates
+from agent_py_agent.agent.memory_store import retention_scan
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.tests.test_issues_w14_lane_wiring_e2e import _fd_count, _settled_fd_delta
+from agent_py_agent.tests.test_r2_store_candidate_paging import _rows
 
 
 def test_owner_maintenance_applies_once_per_configured_interval(tmp_path: Path) -> None:
@@ -255,24 +268,22 @@ def test_perf_e_cli_maintenance_runs_once_and_skips_subagent(tmp_path):
     assert wrapper(SimpleNamespace(home_paths=home.owner_home_dir), now=200_000) is None
 
 
-def test_perf_e_cli_maintenance_refuses_restricted_or_missing_execution(tmp_path, monkeypatch):
+def test_cli_maintenance_refuses_an_unissued_owner_generation(tmp_path):
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts import request_entry_admission
-    from agent_py_agent.agent.user_space import owner_maintenance as module
+    from agent_py_agent.agent.common.managed_owner_generation import (
+        ManagedOwnerGenerationError,
+        require_agent_managed_owner_generation,
+    )
+    from agent_py_agent.agent.user_space import owner_maintenance
 
     home, cache = _home_with_old_cache(tmp_path)
-    wrapper = getattr(module, "maybe_run_cli_owner_maintenance", None)
-    assert callable(wrapper), "missing safe CLI maintenance wrapper"
-    monkeypatch.setattr(request_entry_admission, "request_execution_required", lambda: True)
-    assert wrapper(SimpleNamespace(home_paths=home), now=200_000) is None
-    monkeypatch.setattr(request_entry_admission, "request_execution_required", lambda: False)
-
-    def refuse(**kwargs):
-        raise RuntimeError("execution unavailable")
-
-    monkeypatch.setattr(request_entry_admission, "require_request_execution", refuse)
-    assert wrapper(SimpleNamespace(home_paths=home), now=200_000) is None
+    agent = SimpleNamespace(home_paths=home, _managed_owner_generation=object())
+    with pytest.raises(ManagedOwnerGenerationError) as denied:
+        require_agent_managed_owner_generation(agent, "request_admission")
+    assert denied.value.error_code == "MANAGED_OWNER_GENERATION_INVALID"
+    assert owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=200_000) is None
+    assert not (home.owner_data_dir / "maintenance.json").exists()
     assert cache.exists()
 
 
@@ -358,15 +369,13 @@ def test_perf_e_orphan_cleanup_closes_raw_fd_when_fdopen_fails(tmp_path, monkeyp
 
 # LLM: 使用原异常工厂取得实际四类对象；维护记录不得将未知执行结果改成普通失败或成功。
 # 函数用途: 验证LocalStore维护叶子的未知异常按同一对象从两种owner入口上抛。
-@pytest.mark.parametrize("transition", [False, True])
-@pytest.mark.parametrize("kind", ["outcome", "context", "tool", "bounded"])
-def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatch, kind, transition):
+@pytest.mark.parametrize("kind", ["tool", "bounded"])
+def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatch, kind):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.local_storage import LocalStore
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.tests.test_local_store import _r3_owner_store
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
     from agent_py_agent.tests.test_owner_maintenance_execution_ports import _failure
 
     home, _store = _r3_owner_store(tmp_path, "data")
@@ -379,8 +388,6 @@ def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatc
         # 留存扫描仍走真实条目、字节和时间三重预算，本例验证的是后续事件处理。
         options = {"include_global_indexes": False,
                    "config": SimpleNamespace(retention_scan_slice_entries=1024, retention_scan_slice_ms=5000)}
-        if transition:
-            options["commit_transition"] = Door()
         with pytest.raises(type(error)) as caught:
             run_owner_retention_if_due(home, now=200_000, **options)
         assert caught.value is error
@@ -389,15 +396,13 @@ def test_b2_r3_local_event_unknown_preserves_original_error(tmp_path, monkeypatc
 
 # LLM: 即使普通错误带未知结果同名error_code也不升级类型；保留原retention口径，新增effect说清失败。
 # 函数用途: 验证Store构造或裁剪故障不会反噬owner保留主流程。
-@pytest.mark.parametrize("transition", [False, True])
 @pytest.mark.parametrize("stage", ["construct", "maintain"])
-def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, stage, transition):
+def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, stage):
     from types import SimpleNamespace
 
     from agent_py_agent.agent import local_storage
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.tests.test_local_store import _r3_owner_store
-    from agent_py_agent.tests.test_local_store_coordinator_io import Door
 
     home, _store = _r3_owner_store(tmp_path, "data")
     error = RuntimeError("ordinary synthetic failure")
@@ -412,8 +417,6 @@ def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, sta
         monkeypatch.setattr(local_storage.LocalStore, "maintain_events", refuse)
     options = {"include_global_indexes": False,
                "config": SimpleNamespace(retention_scan_slice_entries=1024, retention_scan_slice_ms=5000)}
-    if transition:
-        options["commit_transition"] = Door()
     result = run_owner_retention_if_due(home, now=200_000, **options)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert result.status == "success" and result.apply_outcome == "applied"
@@ -422,165 +425,14 @@ def test_b2_r3_local_event_ordinary_error_is_isolated(tmp_path, monkeypatch, sta
         "side_effects_unknown": True, "counts_complete": False}
 
 
-# LLM: 借用真实C/claim/P3 fixture；观察真实LocalStore SQL与文件读取，不以Door模拟替代实际短门合同。
-# 函数用途: 验证SQL和封存段删除走原短门，段尾读取与锁等待在门外，活动流水保持原件。
-def test_b2_r3_actual_c_local_events_use_short_writes_and_outside_reads(tmp_path, monkeypatch):
-    import sqlite3
-    import time
-    from contextlib import closing, contextmanager
-
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionOutcomeUncertainError,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-        require_background_transaction,
-    )
-    from agent_py_agent.agent.local_storage import LocalStore, maintenance
-    from agent_py_agent.agent.local_storage.events import (
-        event_segments_dir,
-        read_events_db_identity,
-        write_event_segment_manifest_unlocked,
-    )
-    from agent_py_agent.agent.local_storage.maintenance import STEADY_STATE_EVENTS_KEEP_LAST
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import (
-        curator_case,
-        run_original,
-    )
-    from agent_py_agent.tests.test_local_store import _b2_seed_events
-
-    with curator_case(tmp_path, monkeypatch, source_kind="maintenance") as (agent, _, _, gate, claim, _):
-        # 本例核读写门归属；显式有限预算让初轮完成引用发现，默认续片另有覆盖。
-        agent.config.retention_scan_slice_entries = 1024
-        agent.config.retention_scan_slice_ms = 5000
-        store = LocalStore(agent.config.local_store_path)
-        store.reset()
-        _b2_seed_events(store, 25005)
-        # S2-1 起本地事件另有按龄上限（audit_days）：种子事件的 created_at=1 会被存储通道整批按龄删掉。
-        #   本例只核读写门归属，把种子时间放到当下，留给按条数保留（保留最近两万条）处理。
-        with closing(sqlite3.connect(store.db_path)) as conn, conn:
-            conn.execute("UPDATE events SET created_at=?", (time.time(),))
-        active_bytes = store.events_path.read_bytes()
-        active_inode = store.events_path.stat().st_ino
-        directory = event_segments_dir(store.events_path)
-        directory.mkdir()
-        expired, retained = (directory / name for name in ("2020-01-01.jsonl", "2020-01-02.jsonl"))
-        # S2-1：带 manifest 的封存段按量证明（库身份一致、段内事件都已不在表中）才删；没有 manifest 的段
-        #   只按龄删除，段名日期与段尾 created_at 都要过期——retained 的段尾是新的，两条规则都不删它。
-        expired.write_text(json.dumps({"event_id": "b2-000000", "created_at": 1}) + "\n")
-        retained.write_text(json.dumps({"event_id": "b2-025004", "created_at": time.time()}) + "\n")
-        with store._connection() as conn:
-            write_event_segment_manifest_unlocked(expired, read_events_db_identity(conn))
-        retained_bytes, retained_inode = retained.read_bytes(), retained.stat().st_ino
-        segment_identities = {(path.stat().st_dev, path.stat().st_ino) for path in (expired, retained)}
-        original_open, original_connect = Path.open, sqlite3.connect
-        original_fdopen, original_unlink = os.fdopen, Path.unlink
-        original_lock = LocalStore._coordinator_events_lock
-        original_maintain = LocalStore.maintain_events
-        original_lane = maintenance.maintain_local_events_lane
-        maintaining = []
-        lane_counts = []
-        observed = set()
-        # Cat3-R4 只读封存段尾，活动流水可继续追加，但维护不得读取或重写它。
-        def opened(path, *args, **kwargs):
-            if maintaining and path == store.events_path and "r" in (args[0] if args else kwargs.get("mode", "r")):
-                pytest.fail("维护不得读取活动 JSONL")
-            return original_open(path, *args, **kwargs)
-
-        def segment_open(descriptor, *args, **kwargs):
-            info = os.fstat(descriptor)
-            if maintaining and (info.st_dev, info.st_ino) in segment_identities:
-                with pytest.raises(RequestExecutionOutcomeUncertainError):
-                    require_background_transaction("observe_event_file_read")
-                observed.add("read")
-            return original_fdopen(descriptor, *args, **kwargs)
-
-        def unlink(path, *args, **kwargs):
-            if maintaining and path in (expired, retained, store.events_path):
-                assert path == expired
-                assert require_background_transaction("observe_event_segment_unlink") is None
-                observed.add("unlink")
-            return original_unlink(path, *args, **kwargs)
-        # LLM: 只观察同一维护库的连接出生，不替代SQLite连接或业务SQL。
-        # 函数用途: 核对实际C库连接是在原短写门内打开。
-        def connect(path, *args, **kwargs):
-            if maintaining and Path(path) == store.db_path:
-                assert require_background_transaction("observe_event_connect") is None
-                observed.add("sql")
-            return original_connect(path, *args, **kwargs)
-        # LLM: 原事件双层锁照常运行；观察的是进入等待之前是否已退出短门。
-        # 函数用途: 核对文件锁等待不持后台事务。
-        @contextmanager
-        def event_lock(actual):
-            with pytest.raises(RequestExecutionOutcomeUncertainError):
-                require_background_transaction("observe_event_lock_wait")
-            observed.add("lock")
-            with original_lock(actual):
-                yield
-        # LLM: 仅用本地标记隔离观测范围，不改maintain参数、结果或原C提交来源。
-        # 函数用途: 在真实维护调用期间开启IO观测。
-        def maintain(actual, **kwargs):
-            maintaining.append(True)
-            try:
-                return original_maintain(actual, **kwargs)
-            finally:
-                maintaining.pop()
-
-        # LLM: 真实W6 lane返回时只读采样；后续响应收尾还会追加审计事件，不是该lane的保留结果。
-        # 函数用途: 在准确维护边界记录同一SQL快照，不替换维护实现或修改事件数据。
-        def maintain_lane(request):
-            result = original_lane(request)
-            with closing(original_connect(store.db_path.as_uri() + "?mode=ro", uri=True)) as conn:
-                lane_counts.append(conn.execute(
-                    "SELECT COUNT(*), SUM(event_type!='old'), SUM(event_type='old') FROM events").fetchone())
-            return result
-
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, "open", opened)
-            patch.setattr(os, "fdopen", segment_open)
-            patch.setattr(Path, "unlink", unlink)
-            patch.setattr(sqlite3, "connect", connect)
-            patch.setattr(LocalStore, "_coordinator_events_lock", event_lock)
-            patch.setattr(LocalStore, "maintain_events", maintain)
-            patch.setattr(maintenance, "maintain_local_events_lane", maintain_lane)
-            response = run_original(agent, gate, claim)
-        assert response["ok"] is True, json.dumps(response, ensure_ascii=False)
-        marker = json.loads((agent.home_paths.owner_data_dir / "maintenance.json").read_text())
-        assert marker.get("local_store_events_maintenance", {}).get("deleted_db") == 5000
-        assert marker["local_store_events_maintenance"]["deleted_jsonl"] == 1
-        assert observed == {"sql", "lock", "read", "unlink"}
-        assert not expired.exists()
-        assert (retained.read_bytes(), retained.stat().st_ino) == (retained_bytes, retained_inode)
-        assert store.events_path.stat().st_ino == active_inode
-        assert store.events_path.read_bytes().startswith(active_bytes)
-        assert len(lane_counts) == 1
-        total, non_old, old = lane_counts[0]
-        assert total == STEADY_STATE_EVENTS_KEEP_LAST
-        assert non_old == 2 and old == total - non_old
-        with closing(original_connect(store.db_path)) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM events WHERE event_type='old'").fetchone()[0] == old
-
-
-# LLM: R8-MAINT-01：多进程Coordinator发现层必须识别已提交partial与有限配额待续作账本，且稍晚于24小时的日调度不得令活跃配额游标过期重开。
-# 函数用途: 验证生产发现层与transition执行链在日内续作与稍迟日调度下均能收敛配额对账。
+# 日调度稍晚于 24 小时，仍须保留进行中的配额游标并从下个维护拍继续。
 @pytest.mark.parametrize("quota_tick", [0.000001, 0.001], ids=["entry-budget", "time-budget"])
-def test_r8_maint_01_gateway_discovery_and_daily_jitter_converge(tmp_path, monkeypatch, quota_tick):
+def test_quota_maintenance_due_and_daily_jitter_converge(tmp_path, monkeypatch, quota_tick):
     import types
 
-    from agent_py_agent.agent.gateway_parts import (
-        multiprocess_background_discovery as discovery_module,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-        _maintenance_has_due_work,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import (
-        freeze_source,
-        read_source,
-    )
-    from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.agent.user_space import owner_maintenance as m
     from agent_py_agent.agent.user_space import owner_quota as q
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "isolated-env"))
     home = ensure_my_agent_home(tmp_path / "host")
@@ -603,58 +455,27 @@ def test_r8_maint_01_gateway_discovery_and_daily_jitter_converge(tmp_path, monke
 
     monkeypatch.setattr(q, "time", types.SimpleNamespace(time=lambda: clock[0], monotonic=monotonic))
 
-    def source_payload():
-        ref = freeze_source(
-            home.root, OwnerIdentity.local_main(), home.owner_data_dir / "maintenance.json", "maintenance"
-        )
-        return read_source(home.root, ref)
-
-    config = AgentConfig(
-        my_agent_home=str(home.root),
-        memory_curator_enabled=False,
-        enable_self_learning=False,
-        owner_maintenance_scan_interval_seconds=60,
-        gateway_worker_process_count=1,
-    )
-    discovery = types.SimpleNamespace(
-        control=types.SimpleNamespace(home_root=home.root, config=config),
-        _source_cursors={},
-    )
-    discovery._managed_canonical_root = types.MethodType(
-        discovery_module.CoordinatorBackgroundRequests._managed_canonical_root, discovery)
-    target = types.SimpleNamespace(identity=OwnerIdentity.local_main(), home_dir=home.owner_home_dir)
     for day in range(3):
         clock[0] = 3_000_000_000.0 + day * (86400 + 60)
-        assert _maintenance_has_due_work(source_payload(), clock[0]) is True
+        assert m.owner_maintenance_due(home.owner_home_dir, now=clock[0]) is True
         result = m.run_owner_retention_if_due(
             home,
             now=clock[0],
             include_global_indexes=False,
-            commit_transition=lambda operation: operation(),
         )
         assert result.ran
-        assert not _maintenance_has_due_work(source_payload(), clock[0] + 60)
         if day == 0:
             clock[0] += 60
-            assert _maintenance_has_due_work(source_payload(), clock[0]) is True
-            with monkeypatch.context() as patch:
-                patch.setattr(discovery_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
-                refs = [
-                    ref
-                    for ref in discovery_module.CoordinatorBackgroundRequests._owner_sources(discovery, target)
-                    if ref["kind"] == "maintenance"
-                ]
-            assert len(refs) == 1
+            assert m.owner_maintenance_due(home.owner_home_dir, now=clock[0])
     # 日调度只保证推进一片；时间预算提前耗尽时继续走原维护入口，不能把三天三片当完成证明。
     for _ in range(256):
         ledger = json.loads((home.owner_home_dir / ".owner-quota-ledger.json").read_text())
         if ledger["reconcile_cursor"]["complete"] and ledger["dirty_since"] is None:
             break
         clock[0] += 60
-        assert _maintenance_has_due_work(source_payload(), clock[0])
+        assert m.owner_maintenance_due(home.owner_home_dir, now=clock[0])
         result = m.run_owner_retention_if_due(
             home, now=clock[0], include_global_indexes=False,
-            commit_transition=lambda operation: operation(),
         )
         assert result.ran
     ledger = json.loads((home.owner_home_dir / ".owner-quota-ledger.json").read_text())
@@ -786,7 +607,7 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
     assert report["deletion_enabled"] is False
 
 
-def test_coordinator_projection_completion_survives_quota_continuation_and_new_deletion_proof(tmp_path, monkeypatch):
+def test_projection_completion_survives_quota_continuation_and_new_deletion_proof(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.user_space import owner_maintenance as maintenance
@@ -802,7 +623,7 @@ def test_coordinator_projection_completion_survives_quota_continuation_and_new_d
         return lane
     monkeypatch.setattr(storage_lanes, "resolve_storage_lane", resolve)
     monkeypatch.setattr(maintenance, "_deferred_quota_reconciliation", lambda *args, **kwargs: {"complete": False})
-    options = dict(now=200_000, coordinator=True, commit_transition=lambda operation: operation())
+    options = dict(now=200_000, state_locked=True, include_global_indexes=True, quota_max_entries=4096, quota_max_ms=5000)
     unsafe = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     first = maintenance.run_owner_storage_maintenance_slice(home, {}, unsafe, **options)
     # S2-2：全局否决下本库自证的两条通道仍以删除入口运行。
@@ -844,7 +665,7 @@ def test_completed_quota_observation_revalidates_before_reuse_and_detects_extern
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
     home = ensure_my_agent_home(tmp_path / "home")
-    options = dict(coordinator=False, commit_transition=None, state_locked=True, max_entries=8, max_ms=5000)
+    options = dict(state_locked=True, max_entries=8, max_ms=5000)
     previous = None
     for _ in range(128):
         previous = maintenance._deferred_quota_reconciliation(home, previous=previous, **options)
@@ -864,3 +685,159 @@ def test_completed_quota_observation_revalidates_before_reuse_and_detects_extern
     changed = maintenance._deferred_quota_reconciliation(home, previous=reused, **options)
     assert calls == [True] and changed["complete"] is False
     assert "reused_completed" not in changed
+
+
+def test_foreign_thread_io_does_not_change_owner_fd_balance(tmp_path):
+    home = ensure_my_agent_home(tmp_path / 'foreign')
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
+    stop, ready, installed = threading.Event(), threading.Event(), threading.Event()
+    wrote_after_install, close_requested, closed = threading.Event(), threading.Event(), threading.Event()
+    descriptor_lock = threading.Lock()
+    held, errors = [], []
+
+    def close_held():
+        with descriptor_lock:
+            if held:
+                os.close(held.pop())
+
+    def foreign_writer():
+        try:
+            with descriptor_lock:
+                held.append(os.open(tmp_path / 'held.txt', os.O_WRONLY | os.O_CREAT, 0o600))
+            while not stop.is_set():
+                with descriptor_lock:
+                    observed = installed.is_set()
+                    (tmp_path / 'foreign.txt').write_text('foreign writer\n', encoding='utf-8')
+                    ready.set()
+                    if observed:
+                        wrote_after_install.set()
+                if close_requested.is_set():
+                    close_held()
+                    closed.set()
+                stop.wait(0.01)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            close_held()
+
+    thread = threading.Thread(target=foreign_writer, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(5), '外部写线程没有准备完成'
+        gc.collect()
+        # 只在写入句柄关闭后取同目录范围基准，目录外持有的 FD 不归因于维护。
+        with descriptor_lock:
+            before_fds = _fd_count(root=home.root)
+        installed.set()
+        assert wrote_after_install.wait(5)
+        close_requested.set()
+        assert closed.wait(5)
+        now = time.time()
+        for tick in range(128):
+            assert owner_maintenance.owner_maintenance_due(home.owner_home_dir, now=now + tick)
+            result = owner_maintenance.run_owner_retention_if_due(home, now=now + tick)
+            marker = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+            if marker.get('maintenance_partial') is False:
+                quota = json.loads((home.owner_home_dir / '.owner-quota-ledger.json').read_text())
+                assert quota['reconcile_cursor']['complete'] is True and quota['dirty_since'] is None
+                break
+        else:
+            pytest.fail(f'维护未在有界续片内完成：{marker}')
+    finally:
+        stop.set()
+        thread.join(5)
+        close_held()
+        assert not thread.is_alive(), '外部写线程未退出'
+    assert errors == []
+    assert result.ran
+    assert _settled_fd_delta(before_fds, root=home.root) <= 0
+
+
+# LLM: 冷真实入口沿不可变候选快照读取，不预创建锁或替代领域算法。
+def test_cold_candidate_snapshot_takes_no_write_lock(tmp_path, monkeypatch):
+    """冷 owner 的候选快照不需要写锁；有限续片中的真实读取留在门外。"""
+    home = ensure_my_agent_home(tmp_path / 'candidate-cold')
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
+    lock = home.owner_memory_candidates_jsonl.with_suffix('.jsonl.lock')
+    assert not lock.exists()
+    births, flocks, reads = [], [], []
+    original_open = json_io._open_private_lock_descriptor
+    original_flock = json_io._flock_descriptor
+    original_read = retention_scan._PinProjection._candidate_rows
+
+    # 函数用途: 观察准确候选锁FD的出生窗口。
+    def opened(path):
+        if path == lock:
+            births.append(path)
+        return original_open(path)
+
+    # LLM: 以设备及inode匹配真实候选FD，原flock及其阻塞行为保持。
+    def flocked(descriptor, *, blocking=True):
+        if lock.exists():
+            actual, target = os.fstat(descriptor), lock.stat()
+            if (actual.st_dev, actual.st_ino) == (target.st_dev, target.st_ino):
+                flocks.append(descriptor)
+        return original_flock(descriptor, blocking=blocking)
+
+    # LLM: 透传原只读借用入口，不伪造缓存或返回行。
+    # 函数用途: 观察真实候选解析时的门状态。
+    def scanned(projection, path):
+        if path == home.owner_memory_candidates_jsonl:
+            reads.append(path)
+        yield from original_read(projection, path)
+
+    monkeypatch.setattr(json_io, '_open_private_lock_descriptor', opened)
+    monkeypatch.setattr(json_io, '_flock_descriptor', flocked)
+    monkeypatch.setattr(retention_scan._PinProjection, '_candidate_rows', scanned)
+    for tick in range(128):
+        result = owner_maintenance.run_owner_retention_if_due(home, now=time.time() + tick)
+        if reads:
+            break
+    assert result.ran and result.apply_outcome == 'applied'
+    assert births == flocks == [], '不可变候选快照读取不应创建或等待写锁'
+    assert reads and all(path == home.owner_memory_candidates_jsonl for path in reads)
+    assert not lock.exists()
+    assert (home.owner_data_dir / "maintenance.json").is_file()
+
+
+# LLM: 使用真实候选writer与删除CAS；不重入门、准确删除回执和实际清空均须满足。
+def test_owner_retention_deletes_only_due_candidate(tmp_path):
+    """维护回执的删除 ID 必须与实际退役的候选一致。"""
+    home = ensure_my_agent_home(tmp_path / 'candidate-due')
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
+    candidates = memory_candidates.CandidateService(home.owner_memory_candidates_jsonl)
+    candidate = candidates.observe(memory_candidates.CandidateObservation(candidate_type='lesson',
+        content='到期候选正文', subject_key='w14.candidate-retire', origin='model_inferred',
+        scope=memory_candidates.MemoryScope('personal', 'personal'), promotion_target='lesson'))
+    candidates.transition(candidate.candidate_id, 'rejected', reviewer='fixture')
+    assert len(candidates.list()) == 1
+    clock = time.time() + 40 * 86400
+    removals = []
+    for tick in range(128):
+        result = owner_maintenance.run_owner_retention_if_due(home, now=clock + tick)
+        assert result.ran and result.apply_outcome == 'applied'
+        if result.retention is not None:
+            assert result.retention.ok
+            removals.extend((action.record_id, action.status) for action in result.retention.actions
+                            if action.operation == 'candidate_delete')
+        if not candidates.list():
+            break
+    assert candidates.list() == [] and removals == [(candidate.candidate_id, 'deleted')]
+
+
+def test_candidate_repair_closed_commit_blocks_first_sidecar_and_preserves_source(tmp_path):
+    source = tmp_path / "candidates.jsonl"
+    source.write_text(json.dumps(_rows(1)[0].to_record()) + "\n")
+    initial = source.read_bytes()
+    service = memory_candidates.CandidateService(source)
+    error = GlobalWriteCommitUnavailable("repair owner closed")
+
+    def refuse(_operation):
+        raise error
+
+    with pytest.raises(GlobalWriteCommitUnavailable) as denied:
+        service.advance_read_index(commit=refuse)
+    assert denied.value is error and source.read_bytes() == initial
+    assert set(tmp_path.iterdir()) == {source}
+    assert service.advance_read_index()
+    assert service.readonly_page(limit=1).total == 1

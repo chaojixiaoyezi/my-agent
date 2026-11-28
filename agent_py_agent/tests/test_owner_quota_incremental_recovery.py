@@ -1235,49 +1235,32 @@ def test_quota_reconcile_runs_when_retention_is_not_safe(tmp_path, reason):
     assert json.loads((home.owner_home_dir / '.owner-quota-ledger.json').read_text())['dirty_since'] is None
 
 
-# LLM: C/W配额对账只经原transition提交；此例验证归属而非默认毫秒级时限，显式给5秒测试片预算，仍真实扫描、提交且无transition不落账。
-# 函数用途: 验证协调模式的配额对账只走调用方给出的transition。
-def test_coordinator_quota_reconcile_runs_only_through_transition_commit(tmp_path, monkeypatch):
-    from contextvars import ContextVar
-
+def test_quota_reconcile_defers_without_maintenance_state_lock(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.user_space import owner_maintenance as maintenance
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
-    policy = SimpleNamespace(load_errors=[], applied=True, legal_hold=False)
+    policy = SimpleNamespace(load_errors=['damaged'], applied=False, legal_hold=False)
     home = ensure_my_agent_home(tmp_path / 'home')
-    granted = ContextVar("quota_transition_granted", default=False)
     written = []
     write_bytes = quota.write_bytes_atomic_beneath
 
     def observe_write(root, parts, payload, **kwargs):
         if parts == (quota._QUOTA_LEDGER,):
-            assert granted.get(), "quota ledger write escaped coordinator transition"
             written.append(root)
         return write_bytes(root, parts, payload, **kwargs)
 
-    def commit(operation):
-        token = granted.set(True)
-        try:
-            return operation()
-        finally:
-            granted.reset(token)
-
-    monkeypatch.setattr(quota, "write_bytes_atomic_beneath", observe_write)
-
-    result = maintenance.run_owner_storage_maintenance_slice(home, {}, policy, now=2_000_000, coordinator=True,
-                                                             commit_transition=commit, quota_max_ms=5000)
+    monkeypatch.setattr(quota, 'write_bytes_atomic_beneath', observe_write)
+    deferred = maintenance.run_owner_storage_maintenance_slice(home, {}, policy, now=2_000_000)
+    assert deferred['quota_reconciliation'] == {'complete': False, 'deferred_reason': 'retention_not_safe'}
+    assert not deferred['continuation_pending'] and not written
+    assert not (home.owner_home_dir / quota._QUOTA_LEDGER).exists()
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        result = maintenance.run_owner_storage_maintenance_slice(home, {}, policy, now=2_000_000,
+                                                                 state_locked=True, quota_max_ms=5000)
     assert result['quota_reconciliation']['complete'] is True
     assert written and set(written) == {home.owner_home_dir}
     assert json.loads((home.owner_home_dir / quota._QUOTA_LEDGER).read_text())['dirty_since'] is None
-    permitted_writes = tuple(written)
-    assert result['deferred_reason'] == 'coordinator_adapter_protocol_required'
-    other = ensure_my_agent_home(tmp_path / 'other')
-    deferred = maintenance.run_owner_storage_maintenance_slice(other, {}, policy, now=2_000_000, coordinator=True)
-    assert deferred['quota_reconciliation'] == {'complete': False,
-                                                'deferred_reason': 'coordinator_adapter_protocol_required'}
-    assert deferred['continuation_pending'] is False
-    assert tuple(written) == permitted_writes
-    assert not (other.owner_home_dir / quota._QUOTA_LEDGER).exists()
 
 
 # LLM: 上一版目录行（含七整数旧行）不能当本版表核验，也不能接着累加；受控写按代次维持，下一轮重建本版表。
@@ -1691,10 +1674,7 @@ def test_r8_root_out_of_band_change_during_pass_is_settled(tmp_path):
     assert quota._verify_quota_metadata(tmp_path, report['cursor'])
 
 
-# LLM: R7-MAINT-01：公开维护入口显式给出的配额对账额度在C/W transition路径同样原样传到对账片。
-# 函数用途: 验证transition维护转发显式配额额度。
-@pytest.mark.parametrize('transition', [False, True])
-def test_r8_public_maintenance_forwards_explicit_quota_budget(tmp_path, monkeypatch, transition):
+def test_r8_public_maintenance_forwards_explicit_quota_budget(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import owner_maintenance as maintenance
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
@@ -1710,7 +1690,6 @@ def test_r8_public_maintenance_forwards_explicit_quota_budget(tmp_path, monkeypa
     monkeypatch.setattr(quota, 'reconcile_owner_quota_slice', recorded)
     result = maintenance.run_owner_retention_if_due(
         home, now=2_000_000_000, include_global_indexes=False,
-        commit_transition=(lambda operation: operation()) if transition else None,
         quota_max_entries=7, quota_max_ms=5)
     assert result.ran and len(calls) == 1
     assert calls[0]['max_entries'] == 7 and calls[0]['max_ms'] <= 5

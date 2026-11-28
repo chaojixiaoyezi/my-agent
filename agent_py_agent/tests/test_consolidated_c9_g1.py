@@ -25,6 +25,7 @@ from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
 )
 from agent_py_agent.agent.backends import gateway_helpers as gateway
 from agent_py_agent.agent.backends.base import BackendOptions
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.backends.errors import (
     ProviderRequestRejectedError,
     ProviderTimeoutError,
@@ -39,9 +40,6 @@ from agent_py_agent.agent.common.cancellation import (
     bind_cancellation_token,
 )
 from agent_py_agent.agent.common.log_redaction import redact_sensitive_text
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
 from agent_py_agent.agent.conversation import runtime, store_io
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.display_archive import read_display_archive_page
@@ -2525,18 +2523,15 @@ def test_non_schema_400_is_not_replayed(monkeypatch):
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_unknown_execution_outcome_is_not_replayed(monkeypatch, fallback):
-    error = RequestExecutionOutcomeUncertainError({
-        "id": "fixture-request", "execution_attempt_id": "fixture-attempt",
-        "lease_epoch": 1, "lease_owner": "fixture-holder",
-    }, "fixture")
+    error = BoundedCallExitUnconfirmedError("fixture", "provider_exit_unconfirmed")
     outcomes = [rejection(), error] if fallback else [error]
     agent, sent = _w3_host(monkeypatch, outcomes)
     context = AnalysisContext()
-    with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
+    with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
         bootstrap._workflow_analysis_handler(agent)({}, context, ())
     assert caught.value is error
     assert len(sent) == (2 if fallback else 1)
-    assert context.analysis_attempts[-1]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+    assert context.analysis_attempts[-1]["error_code"] == "BOUNDED_CALL_EXIT_UNCONFIRMED"
 
 
 def test_timeout_is_not_schema_evidence(monkeypatch):

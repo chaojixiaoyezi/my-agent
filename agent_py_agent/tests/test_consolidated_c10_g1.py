@@ -1031,24 +1031,17 @@ def test_owner_fifo_has_one_active_processor_with_deterministic_interleaving(tmp
     assert case.service.run_pending(expected_request_path=next_path).status == 'skipped'
 
 
-@pytest.mark.parametrize('kind', ['outcome', 'context', 'tool', 'bounded', 'interrupt', 'cancel', 'io', 'quota', 'still-running', 'runtime'])
+@pytest.mark.parametrize('kind', ['tool', 'bounded', 'interrupt', 'cancel', 'io', 'quota', 'still-running', 'runtime'])
 def test_evolution_control_or_uncertain_outcome_keeps_original_request(tmp_path, monkeypatch, kind):
     from asyncio import CancelledError
 
     from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionContextUnavailable,
-        RequestExecutionOutcomeUncertainError,
-    )
-    from agent_py_agent.agent.common.tool_write_context import ToolWriteContextUnavailable
+    from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
     from agent_py_agent.agent.memory_store.curator_backend import CuratorModelStillRunningError
     from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
 
     case, _, head, next_path = _queued_structured_target(tmp_path)
     error = {
-        'outcome': RequestExecutionOutcomeUncertainError(
-            {'id': 'request', 'execution_attempt_id': 'attempt', 'lease_epoch': 1, 'lease_owner': 'attempt'}, 'evolution'),
-        'context': RequestExecutionContextUnavailable('original execution missing'),
         'tool': ToolWriteContextUnavailable('original write source missing'),
         'bounded': BoundedCallExitUnconfirmedError('original-call', 'worker_exit_unconfirmed'),
         'interrupt': InterruptedError('original processing interrupted'),

@@ -3,25 +3,21 @@
 import copy
 import json
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.gateway_parts import standalone_lifecycle as lifecycle
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import (
-    CoordinatorUnavailable,
-    coordinator_guard,
-    current_coordinator,
-)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
 def _context(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     identity = {"pid": os.getpid(), "hostname": "test-host", "start_time": "captured-birth"}
-    return SimpleNamespace(paths=paths, process_identity=identity, process_started_at=123.0,
-                           coordinator_worker_count=0, control_plane=None)
+    return SimpleNamespace(paths=paths, process_identity=identity, process_started_at=123.0)
 
 
 def _stopped(context):
@@ -36,7 +32,7 @@ def test_count0_holds_original_lock_without_registering_c(tmp_path):
         held.require_held()
         assert held.path == tmp_path / "coordinator.lock"
         assert not os.get_inheritable(held.handle.fileno())
-        assert current_coordinator(tmp_path, 2) is None
+        assert not (tmp_path / "workers").exists()
         with pytest.raises(lifecycle.StandaloneLifecycleUnavailable):
             with lifecycle.standalone_lifecycle_guard(tmp_path):
                 pytest.fail("不能重叠生命周期")
@@ -44,16 +40,23 @@ def test_count0_holds_original_lock_without_registering_c(tmp_path):
         pass
 
 
-@pytest.mark.skipif(os.name == "nt", reason="原多进程入口仅POSIX开放")
-def test_count0_and_original_mp_guard_exclude_each_other(tmp_path):
+def test_another_process_cannot_take_the_original_lifecycle_lock(tmp_path):
+    probe = """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.gateway_parts.standalone_lifecycle import (
+    StandaloneLifecycleUnavailable, standalone_lifecycle_guard,
+)
+try:
+    with standalone_lifecycle_guard(Path(sys.argv[1])) as held:
+        held.require_held()
+except StandaloneLifecycleUnavailable:
+    sys.exit(23)
+"""
+    command = [sys.executable, "-c", probe, str(tmp_path)]
     with lifecycle.standalone_lifecycle_guard(tmp_path):
-        with pytest.raises(CoordinatorUnavailable):
-            with coordinator_guard(tmp_path, 2):
-                pytest.fail("Count0持锁时不能成为C")
-    with coordinator_guard(tmp_path, 2):
-        with pytest.raises(lifecycle.StandaloneLifecycleUnavailable):
-            with lifecycle.standalone_lifecycle_guard(tmp_path):
-                pytest.fail("C持锁时不能启动Count0")
+        assert subprocess.run(command, check=False, timeout=45).returncode == 23
+    subprocess.run(command, check=True, timeout=45)
 
 
 def test_copied_or_closed_lock_object_is_not_authority(tmp_path):
@@ -99,7 +102,7 @@ def test_normal_stop_keeps_captured_identity_but_never_claims_complete(tmp_path,
     assert "c_run_id" not in result and "closed" not in result
 
 
-@pytest.mark.parametrize("invalid", ["failed", "foreign_identity", "coordinator"])
+@pytest.mark.parametrize("invalid", ["failed", "foreign_identity", "foreign_root"])
 def test_nonmatching_stop_facts_cannot_publish(tmp_path, invalid):
     context = _context(tmp_path)
     with lifecycle.standalone_lifecycle_guard(context.paths.root) as held:
@@ -109,7 +112,8 @@ def test_nonmatching_stop_facts_cannot_publish(tmp_path, invalid):
         elif invalid == "foreign_identity":
             before["process_identity"] = {"pid": os.getpid(), "start_time": "other"}
         else:
-            context.control_plane = object()
+            context.paths = gateway_paths_from_root(tmp_path / "foreign")
+            context.paths.root.mkdir(parents=True)
         write_json_file_atomic(context.paths.state, before)
         original = context.paths.state.read_bytes()
         with pytest.raises(ValueError):

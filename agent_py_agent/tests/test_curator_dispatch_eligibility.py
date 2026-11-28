@@ -7,12 +7,6 @@ import pytest
 
 from agent_py_agent.agent.conversation.learning_source import user_dialogue_projection
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-    CoordinatorBackgroundRequests,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_background_request import (
-    curator_input_revision,
-)
 from agent_py_agent.agent.memory_store.candidate_models import CandidateObservation
 from agent_py_agent.agent.owner_wake_discovery import _has_pending_memory_curator_work
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -52,17 +46,6 @@ def _pending_candidate(service, status):
     return candidate
 
 
-# LLM: 仅调用原只读来源枚举叶；实际owner配置沿原dataclass解析，timezone与本测试consumer同为UTC，不构造controller/Root或enqueue。
-# 函数用途: 查看实际owner是否提供新的策展运输候选，不执行或补造任何队列请求。
-def _curator_sources(root, owner, home, *, policy="conservative_v1"):
-    discovery = SimpleNamespace(control=SimpleNamespace(home_root=root, config=AgentConfig(
-        owner_maintenance_scan_interval_seconds=0, memory_curator_enabled=True, enable_self_learning=False, timezone='UTC',
-        memory_curator_auto_promotion_policy=policy)))
-    discovery._managed_canonical_root = MethodType(CoordinatorBackgroundRequests._managed_canonical_root, discovery)
-    return [ref for ref in CoordinatorBackgroundRequests._owner_sources(
-        discovery, SimpleNamespace(identity=owner, home_dir=home)) if ref['kind'] == 'curator']
-
-
 @pytest.mark.parametrize('status', ['pending_review', 'approved'])
 @pytest.mark.parametrize('policy', ['conservative_v1', 'manual_only', 'no_callback'])
 def test_candidate_only_does_not_publish_new_curator_source(tmp_path, status, policy):
@@ -71,12 +54,11 @@ def test_candidate_only_does_not_publish_new_curator_source(tmp_path, status, po
     if policy != 'no_callback':
         service.config = replace(service.config, auto_promotion_policy=policy)
         service.promotion_callback = lambda _candidate_id: pytest.fail('candidate-only must not attempt promotion')
-    before = service.state_store.path.read_bytes(), service.candidate_service.path.read_bytes(), curator_input_revision(home)
+    before = service.state_store.path.read_bytes(), service.candidate_service.path.read_bytes()
     # R9冷积压先给一次纯晋升维护提示；发现层不推断执行宿主有没有callback。
     automatic = policy != 'manual_only'
     assert _has_pending_memory_curator_work(home, curator_config=service.config, timezone_name='UTC') is automatic
-    assert len(_curator_sources(root, owner, home, policy=service.config.auto_promotion_policy)) == int(automatic)
-    assert (service.state_store.path.read_bytes(), service.candidate_service.path.read_bytes(), curator_input_revision(home)) == before
+    assert (service.state_store.path.read_bytes(), service.candidate_service.path.read_bytes()) == before
     assert backend.calls == 0
 
 
@@ -90,7 +72,7 @@ def test_candidate_only_is_not_due_and_preserves_complete_state(tmp_path, status
         service.config = replace(service.config, auto_promotion_policy=policy)
         service.promotion_callback = lambda identifier: reviewed.append(identifier)
     before_state = service.state_store.load().to_dict()
-    before = service.candidate_service.path.read_bytes(), curator_input_revision(home)
+    before = service.candidate_service.path.read_bytes()
     first = service.run_if_due()
     if policy == 'conservative_v1':
         # 新合同只续晋升；回调不宣布成功，候选安全状态和模型输入消费均保持。
@@ -104,13 +86,11 @@ def test_candidate_only_is_not_due_and_preserves_complete_state(tmp_path, status
     else:
         assert first.status == 'not_due' and first.run_id == '' and not reviewed
         assert service.state_store.load().to_dict() == before_state
-    revision_after_scan = curator_input_revision(home)
+    state_after_scan = service.state_store.load().to_dict()
     second = service.run_if_due()
     assert second.status == 'not_due' and second.run_id == ''
-    assert service.candidate_service.path.read_bytes() == before[0]
-    assert curator_input_revision(home) == revision_after_scan
-    if policy != 'conservative_v1':
-        assert revision_after_scan == before[1]
+    assert service.candidate_service.path.read_bytes() == before
+    assert service.state_store.load().to_dict() == state_after_scan
     assert service.candidate_service.get(candidate.candidate_id).promotion_mode == 'auto_eligible'
     assert backend.calls == 0
 
@@ -121,7 +101,6 @@ def test_explicit_pending_reason_still_runs_original_curator(tmp_path, reason):
     _pending_candidate(service, 'pending_review')
     service.request(reason)
     assert _has_pending_memory_curator_work(home) is True
-    assert len(_curator_sources(root, owner, home)) == 1
     result = service.run_if_due()
     assert result.status == 'succeeded' and result.reason == reason
     assert service.state_store.load().pending_reasons == []
@@ -136,7 +115,6 @@ def test_original_lease_still_keeps_owner_discoverable(tmp_path, expired):
     acquired = service.state_store.acquire(reason='interval', config_revision=service.config.revision(), lease_seconds=60, now=now)
     assert acquired is not None
     assert _has_pending_memory_curator_work(home) is True
-    assert len(_curator_sources(root, owner, home)) == 1
     assert service.state_store.load().active_lease == acquired[1]
 
 
@@ -283,130 +261,11 @@ def test_curator_due_time_failure_backoff_matches_consumer(tmp_path,monkeypatch,
             timezone_name='UTC') is expected
 
 
-@pytest.mark.parametrize('change',['time','config','source','unknown'])
-def test_curator_due_time_final_commit_rechecks_inside_original_c_gate(tmp_path,monkeypatch,change):
-    import json
-    from dataclasses import asdict
-
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import (
-        BackgroundSourceChanged,
-        freeze_source,
-    )
-    from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-    from agent_py_agent.tests.test_gateway_coordinator_loops import cold_context
-
-    with curator_case(tmp_path,monkeypatch) as (agent,service,backend,gate,_claim,_close):
-        context = cold_context(agent,gate)
-        context.control_plane.config.timezone='UTC'
-        context.control_plane.config.memory_curator_daily_finalize_hour=23
-        producer = CoordinatorBackgroundRequests(context.control_plane,drain_runtime=context.drain_runtime)
-        instant = datetime.fromisoformat('2026-10-19T23:59:59+00:00')
-        state = service.state_store.load()
-        state.pending_reasons=[]
-        state.active_lease={}
-        state.last_success_at=instant.isoformat()
-        state.last_daily_finalize_date=''
-        service.state_store.path.write_text(json.dumps(asdict(state)))
-        original_commit = producer.commit
-        entered=[]
-        # LLM: 仍进入真正self.commit持有原C/controller/lease/runtime门；时间交错用内层context先恢复，不能由外层fixture把冻结时钟泄漏给后续测试。
-        # 函数用途: 在最后实际写动作前移动资格或来源，并在原写动作返回后立即恢复时间替身。
-        def commit(owner,operation):
-            def late():
-                entered.append(True)
-                if change=='time':
-                    from agent_py_agent.agent import owner_wake_discovery
-                    with monkeypatch.context() as shift:
-                        shift.setattr(owner_wake_discovery.time,'time',lambda:(instant-timedelta(hours=1)).timestamp())
-                        return operation()
-                elif change=='config':
-                    context.control_plane.config.memory_curator_interval_seconds += 1
-                elif change=='source':
-                    updated={**asdict(state),'last_daily_finalize_date':'2026-10-19'}
-                    service.state_store.path.write_text(json.dumps(updated))
-                else:
-                    service.state_store.path.write_text('{"schema_version":"unknown"}')
-                return operation()
-            return original_commit(owner,late)
-        monkeypatch.setattr(producer,'commit',commit)
-        with _curator_clock(monkeypatch,instant,'UTC'):
-            config = MemoryCuratorConfig.from_agent_config(context.control_plane.config)
-            ref = freeze_source(agent.home_paths.root,OwnerIdentity.local_main(),service.state_store.path,'curator',
-                curator_config=config,timezone_name='UTC')
-            inbox_before={p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}
-            if change=='time':
-                assert producer._submit(ref) is False
-            else:
-                with pytest.raises(BackgroundSourceChanged):
-                    producer._submit(ref)
-        assert entered==[True]
-        assert {p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}==inbox_before
-        assert backend.calls==0
-
-
-def test_curator_commit_clock_fixture_restores_global_time_after_teardown(tmp_path,monkeypatch):
+def test_curator_commit_clock_fixture_restores_global_time_after_teardown(monkeypatch):
     import time
 
-    original_clock = time.time
-    # 注册等值原函数，保证本断言失败时也由外层fixture恢复整个进程的时钟。
-    monkeypatch.setattr(time,'time',original_clock)
-    with monkeypatch.context() as isolated:
-        test_curator_due_time_final_commit_rechecks_inside_original_c_gate(tmp_path,isolated,'time')
-    assert time.time is original_clock
-
-
-@pytest.mark.parametrize('enabled',[True,False])
-def test_curator_due_time_original_commit_creates_once_or_disabled_no_effect(tmp_path,monkeypatch,enabled):
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import freeze_source
-    from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-    from agent_py_agent.tests.test_gateway_coordinator_loops import cold_context
-
-    with curator_case(tmp_path,monkeypatch) as (agent,service,backend,gate,_claim,_close):
-        context=cold_context(agent,gate)
-        context.control_plane.config.timezone='UTC'
-        producer=CoordinatorBackgroundRequests(context.control_plane,drain_runtime=context.drain_runtime)
-        import json
-        from dataclasses import asdict
-        state=service.state_store.load()
-        state.pending_reasons.append('task_complete')
-        service.state_store.path.write_text(json.dumps(asdict(state)))
-        ref=freeze_source(agent.home_paths.root,OwnerIdentity.local_main(),service.state_store.path,'curator',
-            curator_config=MemoryCuratorConfig.from_agent_config(context.control_plane.config),timezone_name='UTC')
-        context.control_plane.config.memory_curator_enabled=enabled
-        before={p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}
-        if enabled:
-            assert producer._submit(ref) is True
-            assert producer._submit(ref) is False
-        else:
-            assert producer._submit(ref) is False
-        after={p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}
-        if enabled:
-            assert len(after)==len(before)+1
-            assert {key:after[key] for key in before}==before
-        else:
-            assert after==before
-        assert backend.calls==0
-
-
-def test_curator_due_time_does_not_catch_ordinary_value_error(tmp_path,monkeypatch):
-    from agent_py_agent.agent.gateway_parts import multiprocess_background_discovery as discovery
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import freeze_source
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-    from agent_py_agent.tests.test_gateway_coordinator_loops import cold_context
-
-    with curator_case(tmp_path,monkeypatch) as (agent,service,backend,gate,_claim,_close):
-        context=cold_context(agent,gate)
-        producer=CoordinatorBackgroundRequests(context.control_plane,drain_runtime=context.drain_runtime)
-        ref=freeze_source(agent.home_paths.root,OwnerIdentity.local_main(),service.state_store.path,'curator')
-        before={p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}
-        # LLM: 仅注入普通配置读取故障，故障文字故意与私有异常相同，不能被正文相等降成not-due。
-        # 函数用途: 验证_submit只捕获准确私有类型。
-        def rejected(*args,**kwargs):
-            raise ValueError('')
-        monkeypatch.setattr(discovery,'_curator_submission_config',rejected)
-        with pytest.raises(ValueError):
-            producer._submit(ref)
-        assert {p.name:p.read_bytes() for p in gate.paths.inbox.glob('*.json')}==before
-        assert backend.calls==0
+    instant = datetime(2026, 10, 19, tzinfo=timezone.utc)
+    clock = time.time
+    with _curator_clock(monkeypatch, instant, "UTC"):
+        assert time.time() == instant.timestamp()
+    assert time.time is clock

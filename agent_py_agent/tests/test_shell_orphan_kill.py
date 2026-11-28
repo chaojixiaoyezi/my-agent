@@ -194,7 +194,7 @@ def test_missing_process_identity_does_not_prove_exit(monkeypatch):
 def test_native_zombie_probe_requires_an_observed_process_state(monkeypatch, status, error, expected):
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+    from agent_py_agent.agent.common import process_identity as native
     from agent_py_agent.agent.tooling import process_registry as module
 
     monkeypatch.setattr(native.sys, "platform", "darwin")

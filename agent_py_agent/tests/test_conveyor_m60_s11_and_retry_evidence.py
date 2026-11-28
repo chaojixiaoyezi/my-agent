@@ -29,33 +29,26 @@ from agent_py_agent.agent.scheduler.repository import (
     SchedulerRunFinish,
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests.support.multiprocess_processing_cases import setup_case
 from agent_py_agent.tests.test_w3_s11_user_input_yield import _scheduled_case
 
 
-@pytest.mark.parametrize("phase", ["processing", "admitted_pending"])
-def test_admitted_user_input_yields_in_another_process(tmp_path, phase):
+def test_admitted_user_input_yields_in_another_process(tmp_path):
     store = ConversationStore(tmp_path / "conversation")
     thread = store.threads.get_or_create({
         "canonical_user_id": "local-agent", "channel": "synthetic",
         "channel_conversation_id": "test-chat", "channel_user_id": "local-cli",
     })
-    if phase == "admitted_pending":
-        paths, _, _, _, active_path, _, _ = setup_case(tmp_path, local=True)
-        ensure_gateway_folders(paths)
-        assert active_path.parent == paths.inbox
-    else:
-        paths = gateway_paths_from_root(tmp_path / "gateway")
-        ensure_gateway_folders(paths)
-        request = paths.inbox / "request-one.json"
-        request.write_text(json.dumps({
-            "id": request.stem, "prompt": "continue",
-            "conversation": {"thread_id": thread.thread_id},
-            "host_request_owner.v1": asdict(OwnerIdentity.local_main()),
-        }), encoding="utf-8")
-        claim = claim_request(paths, request)
-        assert claim is not None
-        active_path = claim.path
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    request = paths.inbox / "request-one.json"
+    request.write_text(json.dumps({
+        "id": request.stem, "prompt": "continue",
+        "conversation": {"thread_id": thread.thread_id},
+        "host_request_owner.v1": asdict(OwnerIdentity.local_main()),
+    }), encoding="utf-8")
+    claim = claim_request(paths, request)
+    assert claim is not None
+    active_path = claim.path
 
     program = """
 import sys

@@ -605,31 +605,6 @@ def test_unknown_due_probe_keeps_original_execution_and_error_isolation(tmp_path
     assert len(reports) == 1 and reports[0].ran
 
 
-def test_not_due_preflight_keeps_exact_worker_owner_gate(tmp_path, monkeypatch, maintenance_clock):
-    from agent_py_agent.agent.gateway_parts import request_entry_admission
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch import WorkerDispatchError
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import worker_execution_scope
-
-    controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 1)
-    original = request_entry_admission.require_request_execution
-    refusals = []
-
-    def checked(**kwargs):
-        try:
-            return original(**kwargs)
-        except WorkerDispatchError as error:
-            refusals.append(error.reason)
-            raise
-
-    monkeypatch.setattr(request_entry_admission, 'require_request_execution', checked)
-    monkeypatch.setattr(gateway_loops, 'owner_maintenance_due', lambda *args, **kwargs: pytest.fail('owner gate must run first'))
-    reports = []
-    with worker_execution_scope(SimpleNamespace(), SimpleNamespace(home_paths=home)):
-        controller._run_scoped_owner(owners[0].identity, 200_000, reports)
-    assert refusals == ['execution_agent_mismatch']
-    assert not reports and not calls and not controller._priority
-
-
 def test_not_due_race_rechecks_new_canonical_continuation(tmp_path, monkeypatch, maintenance_clock):
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 1)
     controller.tick(now=200_000)

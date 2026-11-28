@@ -201,7 +201,7 @@ def test_role_template_store_reuses_parse_until_a_source_changes(template_dir, m
 
 def test_business_root_guards_overlap_but_project_barrier_excludes_them(tmp_path):
     from agent_py_agent.agent.common import json_io
-    from agent_py_agent.agent.common.runtime_gate_registry import SubagentCreationGuardBusy
+    from agent_py_agent.agent.subagents.coordination import SubagentCreationGuardBusy
 
     if json_io.fcntl is None:
         pytest.skip("Windows falls back to the original mutually exclusive file gate")

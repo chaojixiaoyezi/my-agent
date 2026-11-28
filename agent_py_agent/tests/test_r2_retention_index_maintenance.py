@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import execute_global_write
 from agent_py_agent.agent.memory_store.candidates import (
     CandidateService,
     CandidateStoreCorruptError,
@@ -22,48 +21,31 @@ def _owner(tmp_path):
     return home
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, monkeypatch, coordinator):
+def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, monkeypatch):
     home = _owner(tmp_path)
-    calls, writes = [], []
+    calls = []
     ready = iter((False, True))
-    in_commit = False
-
-    def commit(operation):
-        nonlocal in_commit
-        assert not in_commit
-        in_commit = True
-        try:
-            return operation()
-        finally:
-            in_commit = False
 
     def advance(service, *, budget):
         assert budget.max_entries == 512 and budget.max_bytes == 100 * 1024**2
-        assert not in_commit
         assert service.quota_enforcer.owner_root == home.owner_home_dir.resolve()
-        assert service.quota_enforcer.coordinator_io is coordinator
-        calls.append((service.path, service.coordinator_io))
-        if coordinator:
-            execute_global_write(lambda: writes.append(in_commit), require_scope=True)
+        calls.append(service.path)
         return next(ready)
 
     monkeypatch.setattr(CandidateService, "advance_read_index", advance, raising=False)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
-    options = dict(now=200_000, state_locked=not coordinator, coordinator=coordinator,
-                   commit_transition=commit if coordinator else None,
+    options = dict(now=200_000, state_locked=True,
                    config=SimpleNamespace(retention_scan_slice_entries=512, retention_scan_slice_bytes=100 * 1024**2,
                                           retention_scan_slice_ms=5000))
 
     first = owner_maintenance.run_owner_storage_maintenance_slice(home, {}, retention, **options)
-    assert calls == [(home.owner_memory_candidates_jsonl, coordinator)]
+    assert calls == [home.owner_memory_candidates_jsonl]
     assert first["candidate_read_index"]["pending"] is True
     assert first["continuation_pending"] is True
     second = owner_maintenance.run_owner_storage_maintenance_slice(
         home, {"storage_maintenance": first}, retention, **options)
-    assert calls == [(home.owner_memory_candidates_jsonl, coordinator)] * 2
+    assert calls == [home.owner_memory_candidates_jsonl] * 2
     assert second["candidate_read_index"]["pending"] is False
-    assert writes == ([True, True] if coordinator else [])
 
 
 def test_corrupt_candidate_index_reports_domain_failure_without_pinning_scheduler(tmp_path, monkeypatch):

@@ -2480,11 +2480,7 @@ def test_scaling_d_receipt_directory_cache_rotates_without_reglob(tmp_path, monk
 
 # LLM: 回执和canonical文件真实落盘，仅在新helper读取guidance的边界注入消费证明或typed未知；不伪装真实端到端鉴权。
 # 函数用途: 覆盖终态queued的consumed分支，以及原typed异常同对象传播且游标/回执不推进。
-@pytest.mark.parametrize("outcome", ["consumed", "uncertain"])
-def test_scaling_d_terminal_queued_consumption_and_uncertain_cursor(tmp_path, monkeypatch, outcome):
-    from agent_py_agent.agent.common.request_execution_ports import (
-        RequestExecutionOutcomeUncertainError,
-    )
+def test_scaling_d_terminal_queued_consumption(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.tests.test_steer_delivery_recovery import _background_input
@@ -2496,13 +2492,6 @@ def test_scaling_d_terminal_queued_consumption_and_uncertain_cursor(tmp_path, mo
     payload = json.loads(source.read_text())
     source.unlink()
     write_json_file_atomic(paths.terminal / source.name, {**payload, "status": "completed", "turn_phase": "closed"})
-    cursor = paths.root / "input_receipts/state/reconcile_cursor.json"
-    before_cursor = cursor.read_bytes()
-    before_receipt = delivery.gateway_input_receipt_path(paths, request_id).read_bytes()
-    error = RequestExecutionOutcomeUncertainError({
-        "id": request_id, "execution_attempt_id": "test-attempt",
-        "lease_epoch": 1, "lease_owner": "test-attempt",
-    }, "test-original-guidance-read")
     original = delivery.gateway_input_guidance_binding
     calls = []
 
@@ -2512,20 +2501,11 @@ def test_scaling_d_terminal_queued_consumption_and_uncertain_cursor(tmp_path, mo
         calls.append(1)
         if len(calls) == 1:
             return original(*args)
-        if outcome == "uncertain":
-            raise error
         return SimpleNamespace(status="consumed"), ""
 
     monkeypatch.setattr(delivery, "gateway_input_guidance_binding", binding)
-    if outcome == "uncertain":
-        with pytest.raises(RequestExecutionOutcomeUncertainError) as caught:
-            delivery.reconcile_gateway_input_receipts(paths, agent)
-        assert caught.value is error
-        assert cursor.read_bytes() == before_cursor
-        assert delivery.gateway_input_receipt_path(paths, request_id).read_bytes() == before_receipt
-    else:
-        summary = delivery.reconcile_gateway_input_receipts(paths, agent)
-        assert summary["consumed"] == 1 and summary["errors"] == 0
-        assert delivery.read_gateway_input_receipt(paths, request_id).state == "consumed"
+    summary = delivery.reconcile_gateway_input_receipts(paths, agent)
+    assert summary["consumed"] == 1 and summary["errors"] == 0
+    assert delivery.read_gateway_input_receipt(paths, request_id).state == "consumed"
     assert len(calls) == 2
     assert not source.exists()

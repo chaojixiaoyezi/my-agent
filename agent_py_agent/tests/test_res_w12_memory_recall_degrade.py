@@ -13,7 +13,7 @@ from agent_py_agent.agent.agent_core.runtime import loop_support
 from agent_py_agent.agent.agent_core.runtime.loop_models import RuntimeContextRequest
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.capability.memory_search_tool import MemorySearchTool
-from agent_py_agent.agent.common.owner_write_errors import OwnerManagementIngressUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store.generation_manifest import MemoryGenerationStore
 from agent_py_agent.agent.memory_store.jsonl import MemoryAuthorityCorruptError, MemoryRecord
@@ -238,7 +238,7 @@ def test_confirmation_only_error_drops_unconfirmed_records_and_keeps_fixed_sourc
 
 @pytest.mark.parametrize("boundary", ["search_scoped_candidates", "confirm_scoped_access"])
 @pytest.mark.parametrize("error_class", [
-    RuntimeError, AttributeError, InterruptedError, CancelledError, OwnerManagementIngressUnavailable,
+    RuntimeError, AttributeError, InterruptedError, CancelledError, ToolWriteContextUnavailable,
 ])
 def test_unexpected_cancel_and_native_errors_propagate_unchanged(
     recall_case, monkeypatch, caplog, boundary, error_class,

@@ -78,7 +78,7 @@ def _policy(home, **overrides):
 def _request(home, *, now=None, cursor=None, legal_hold=False):
     return StorageLaneRequest(kind="local_events", home=home, now=time.time() if now is None else now,
                               cursor=cursor or {}, budget=StorageLaneBudget(None, None, None), legal_hold=legal_hold,
-                              coordinator=False, pressure=None, commit=lambda operation: operation())
+                              include_global_indexes=False, pressure=None, commit=lambda operation: operation())
 
 
 def test_identity_is_seeded_once_and_rotation_writes_a_manifest(tmp_path):

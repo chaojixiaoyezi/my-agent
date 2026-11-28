@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.memory_store import curator_audit_cursor as audit_cursor
 from agent_py_agent.agent.memory_store.curator import CuratorInputError
 from agent_py_agent.agent.memory_store.curator_commit import (
@@ -23,7 +24,6 @@ from agent_py_agent.agent.memory_store.curator_commit import (
 )
 from agent_py_agent.agent.memory_store.curator_inputs import _audit_input
 from agent_py_agent.agent.memory_store.curator_run_log import CuratorRunRecord
-from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
 from agent_py_agent.tests.test_memory_curator_v2 import (
     _conversation,
     _service,
@@ -42,12 +42,11 @@ def _m2_service(tmp_path):
 
 # LLM: 隔离真实仓库上的定向回归，不改变权限、原断言或生产输入。
 # 函数用途: 未知提交必须保原异常、pending与租约。
-@pytest.mark.parametrize("kind", ["missing", "transport", "exit"])
-def test_m2_commit_unknown_preserves_original_error_and_lease(tmp_path, monkeypatch, kind):
+def test_m2_commit_unknown_preserves_original_error_and_lease(tmp_path, monkeypatch):
     service, _thread, _message = _m2_service(tmp_path)
     service.request("admin")
     before = service.state_store.load()
-    error = _unknown(kind)
+    error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
 
     # LLM: 仅观察或注入测试边界，未指定替换的行为仍委托真实实现。
     # 函数用途: 抛出预设未结异常供上层核对对象身份。
@@ -68,10 +67,9 @@ def test_m2_commit_unknown_preserves_original_error_and_lease(tmp_path, monkeypa
 
 # LLM: 隔离真实仓库上的定向回归，不改变权限、原断言或生产输入。
 # 函数用途: 自动晋升不能吞掉执行未知。
-@pytest.mark.parametrize("kind", ["missing", "transport", "exit"])
-def test_m2_promotion_unknown_is_not_success_warning(tmp_path, kind):
+def test_m2_promotion_unknown_is_not_success_warning(tmp_path):
     service, _thread, _message = _m2_service(tmp_path)
-    error = _unknown(kind)
+    error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
 
     # LLM: 仅观察或注入测试边界，未指定替换的行为仍委托真实实现。
     # 函数用途: 抛出预设未结异常供上层核对对象身份。

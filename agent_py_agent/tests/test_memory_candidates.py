@@ -489,7 +489,7 @@ def test_promoted_remove_retry_still_cleans_orphan_cold_versions(tmp_path):
         target_entry_id="entry-1", target_entry_version=1))
     service.transition(row.candidate_id, "approved", reviewer="test")
     service.mark_promoted(row.candidate_id, reviewer="test", promotion_ref="entry-1")
-    module._write_cold_changes(service.path, {archive.name: old_cold}, coordinator_io=False)
+    module._write_cold_changes(service.path, {archive.name: old_cold})
     service.mark_promoted(row.candidate_id, reviewer="test", promotion_ref="entry-1")
     assert "macOS" not in archive.read_text()
 

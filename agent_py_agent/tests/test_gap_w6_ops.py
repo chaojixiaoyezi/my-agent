@@ -353,6 +353,56 @@ def test_gc_selected_real_binding_names_with_budgeted_fake_lanes_and_replay(case
     assert error.value.code == 'IDEMPOTENCY_CONFLICT'
 
 
+@pytest.mark.parametrize('revoke_at', ['after_precheck', 'before_prune'])
+def test_gc_local_events_rechecks_admin_before_deletion(case, monkeypatch, revoke_at):
+    from time import time
+
+    from agent_py_agent.agent.local_storage import LocalStore, maintenance
+    from agent_py_agent.agent.user_space import storage_lanes
+
+    store = LocalStore(case.host.home_paths.owner_data_dir / 'local_store' / 'local.db')
+    ids = [store.record_event('due').event_id for _ in range(3)]
+    mirror = store.events_path.read_bytes()
+    monkeypatch.setattr(maintenance, 'STEADY_STATE_EVENTS_KEEP_LAST', 1)
+    monkeypatch.setattr(storage_lanes, 'STORAGE_LANE_SLICE_MS', 10_000)
+    case.host.config.retention_scan_slice_ms = 10_000
+
+    def gc():
+        call = _call(case, 'ops.gc.run', {'lanes': ['local_events']})
+        return O.handle_ops(replace(call, clock=time))
+
+    allowed = True
+    case.host.business_native_admin = lambda: allowed
+    precheck, prune = maintenance._local_events_precheck, LocalStore.prune_events_step
+
+    def revoke_after_precheck(*args):
+        nonlocal allowed
+        snapshot = precheck(*args)
+        allowed = False
+        return snapshot
+
+    def revoke_before_prune(store, **kwargs):
+        nonlocal allowed
+        allowed = False
+        return prune(store, **kwargs)
+
+    with monkeypatch.context() as revoked:
+        if revoke_at == 'after_precheck':
+            revoked.setattr(maintenance, '_local_events_precheck', revoke_after_precheck)
+        else:
+            revoked.setattr(LocalStore, 'prune_events_step', revoke_before_prune)
+        with pytest.raises(HostAPIError) as caught:
+            gc()
+    assert caught.value.code == 'BUSINESS_ACCESS_DENIED'
+    with store._connection() as conn:
+        assert [row[0] for row in conn.execute('SELECT event_id FROM events ORDER BY seq')] == ids
+    assert store.events_path.read_bytes() == mirror
+    allowed = True
+    assert gc()['receipt'][0]['removed'] == 2
+    with store._connection() as conn:
+        assert [row[0] for row in conn.execute('SELECT event_id FROM events ORDER BY seq')] == ids[-1:]
+
+
 @pytest.mark.parametrize('hold', [False, True])
 def test_gc_dry_run_and_actual_legal_hold_never_execute_write(case, monkeypatch, hold):
     paths = case.host.home_paths

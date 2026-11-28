@@ -1,14 +1,10 @@
-# LLM: 只读临时规范源并用原codec验证逆迁移拒绝，不启动Agent或服务、不发布旧代关闭证据。
-# 模块用途: 防止Count0绕过MP来源检查，同时保留真实旧单进程和合法空目录。
+"""核实单进程的启动与换代来源，保留旧版和无法识别的目录现场。"""
+import hashlib
 import json
 
 import pytest
 
 from agent_py_agent.agent.common.nofollow_fs import write_bytes_atomic_beneath
-from agent_py_agent.agent.gateway_parts.multiprocess_generation_metadata import (
-    generation_metadata_parts,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_records import serialize_record
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_sources import (
@@ -16,7 +12,6 @@ from agent_py_agent.agent.gateway_parts.standalone_sources import (
     StandaloneSourceUnproven,
     require_standalone_sources,
 )
-from agent_py_agent.tests.test_gateway_multiprocess_record_semantics import heartbeat, registry
 
 
 def _check(root):
@@ -66,12 +61,12 @@ def test_original_mp_facts_refuse_even_if_state_says_stopped(tmp_path, kind):
         parts = ("gateway_state.json",)
         raw = json.dumps({"pid": 1234, "status": "stopped", "worker_count": 2, "c_run_id": "old-c"}).encode()
     elif kind == "registry":
-        parts, raw = ("workers", "registry.json"), serialize_record(registry())
+        parts, raw = ("workers", "registry.json"), json.dumps({"schema_version": "multiprocess_worker_registry.v1", "c_run_id": "old-c", "worker_count": 2}).encode()
     elif kind == "heartbeat":
-        parts, raw = ("workers", "w0.json"), serialize_record(heartbeat())
+        parts, raw = ("workers", "w0.json"), json.dumps({"schema_version": "multiprocess_worker_heartbeat.v1", "worker": 0, "of": 2, "c_run_id": "old-c"}).encode()
     else:
-        parts = generation_metadata_parts("old-c")
-        raw = serialize_record({"schema_version": "multiprocess_c_generation.v1", "c_run_id": "old-c", "worker_count": 2})
+        parts = ("workers", "generations", hashlib.sha256(b"old-c").hexdigest() + ".json")
+        raw = json.dumps({"schema_version": "multiprocess_c_generation.v1", "c_run_id": "old-c", "worker_count": 2}).encode()
     _write(tmp_path, parts, raw)
     with pytest.raises(ReverseMigrationUnsupported):
         _check(tmp_path)
@@ -98,7 +93,7 @@ def test_symlink_worker_namespace_is_hard_refusal(tmp_path):
 
 
 def test_generation_filename_binding_is_not_ignored(tmp_path):
-    raw = serialize_record({"schema_version": "multiprocess_c_generation.v1", "c_run_id": "old-c", "worker_count": 2})
+    raw = json.dumps({"schema_version": "multiprocess_c_generation.v1", "c_run_id": "old-c", "worker_count": 2}).encode()
     _write(tmp_path, ("workers", "generations", "a" * 64 + ".json"), raw)
     with pytest.raises(StandaloneSourceUnproven) as failure:
         _check(tmp_path)

@@ -1,6 +1,8 @@
 """凭据表单错误、卡片类型及原输入重试合同；只用临时owner和合成运输。"""
+import http.client
 import io
 import json
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -8,6 +10,7 @@ from urllib.error import HTTPError
 import pytest
 
 from agent_py_agent.agent.adapter import private_controls as controls
+from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation.input_dependencies import (
     arm_input_dependency,
     input_dependency_path,
@@ -18,16 +21,32 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.user_space import task_credentials as tc
-from agent_py_agent.tests import test_coordinator_private_credential_transactions as cold
 from agent_py_agent.tests.test_credential_callback_replay import _card
 
 
-# LLM: 只复用原签名/任务/输入和回环HTTP；Count0与冷C各走正式入口，不替换授权或保存函数。
+def post(server, row, body, *, actor=None, credential=True):
+    connection = http.client.HTTPConnection("127.0.0.1", server.server.server_address[1], timeout=3)
+    headers = {
+        "Content-Type": "application/json",
+        "X-Channel": "feishu",
+        "X-User-Id": actor or row["actor_id"],
+    }
+    if credential:
+        headers["X-Gateway-Token"] = server._local_client_credential
+    try:
+        connection.request("POST", "/client/private-interaction", json.dumps(body), headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+# LLM: 只复用原签名/任务/输入和回环HTTP，不替换授权或保存函数。
 # 函数用途: 在临时目录准备缺目标的原卡，并关闭每次临时监听器。
 @contextmanager
-def validation_case(tmp_path, monkeypatch, workers, kind='user'):
+def validation_case(tmp_path, monkeypatch, kind='user'):
     # LLM: 只在原卡request入口重发无目标版本，原签名、代次和输入退休继续由产品完成。
-    # 函数用途: 给两种临时HTTP执行链生成同一可改正表单。
+    # 函数用途: 给临时HTTP执行链生成同一可改正表单。
     def missing_target_card(root, owner_kind):
         agent, _path, old, _body = _card(root, owner_kind)
         ref, _ = tc.request_credential_card(agent, options=tc.CredentialCardOptions(
@@ -41,11 +60,6 @@ def validation_case(tmp_path, monkeypatch, workers, kind='user'):
             body['submitter'] = {'actor_id':row['actor_id'], 'chat_id':row['chat_id'], 'current_group_member':True}
         return agent, path, row, body
 
-    if workers:
-        monkeypatch.setattr(cold, '_card', missing_target_card)
-        with cold.original_case(tmp_path, monkeypatch, kind=kind) as values:
-            yield values
-        return
     monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'home'))
     agent, path, row, body = missing_target_card(tmp_path, kind)
     agent.config.feishu_session_lock_enabled = False
@@ -54,15 +68,14 @@ def validation_case(tmp_path, monkeypatch, workers, kind='user'):
                               params=GatewayHTTPServerParams(agent=agent))
     try:
         server.start()
-        yield agent, path, row, body, server, None
+        yield agent, path, row, body, server
     finally:
         server.stop()
 
 
-@pytest.mark.parametrize('workers', [0, 2])
 @pytest.mark.parametrize('fault', ['missing', 'extra', 'empty', 'newline', 'too_long', 'bad_url', 'bad_port'])
-def test_invalid_form_is_safe_correctable_and_does_not_consume_original_card(tmp_path, monkeypatch, workers, fault):
-    with validation_case(tmp_path, monkeypatch, workers) as (agent, path, row, body, server, _runtime):
+def test_invalid_form_is_safe_correctable_and_does_not_consume_original_card(tmp_path, monkeypatch, fault):
+    with validation_case(tmp_path, monkeypatch) as (agent, path, row, body, server):
         valid = dict(body['fields'])
         if fault == 'missing':
             del body['fields']['secret']
@@ -74,15 +87,15 @@ def test_invalid_form_is_safe_correctable_and_does_not_consume_original_card(tmp
                           'bad_port':('target_url','https://example.invalid:bad')}[fault]
             body['fields'][key] = value
         before = path.read_bytes()
-        status, result = cold.post(server, row, body)
+        status, result = post(server, row, body)
         assert path.read_bytes() == before
         assert json.loads(input_dependency_path(agent, row['input_id']).read_text())['status'] == 'pending'
         assert not agent.conversation_store.wakes.pending()
         # 先证明原卡可改正成功一次，再核错误分类，避免首个红遮住重试事实。
         body['fields'] = valid
-        assert cold.post(server, row, body)[1]['ok'] is True
+        assert post(server, row, body)[1]['ok'] is True
         assert len(agent.conversation_store.wakes.pending()) == 1
-        assert cold.post(server, row, body)[1]['ok'] is True
+        assert post(server, row, body)[1]['ok'] is True
         assert len(agent.conversation_store.wakes.pending()) == 1
         assert 'synthetic-secret' not in path.read_text()
         assert status == 400
@@ -110,13 +123,12 @@ def test_custom_fields_do_not_collide_with_form_or_submit_names():
     assert len(set(names)) == len(names)
 
 
-@pytest.mark.parametrize('workers', [0, 2])
 @pytest.mark.parametrize('fault', ['actor', 'reference', 'message', 'group_member', 'generation', 'owner', 'expiry'])
-def test_original_authority_rejection_precedes_form_parser(tmp_path, monkeypatch, workers, fault):
+def test_original_authority_rejection_precedes_form_parser(tmp_path, monkeypatch, fault):
     from agent_py_agent.agent.user_space import task_credential_forms
 
-    with validation_case(tmp_path, monkeypatch, workers, kind='group' if fault=='group_member' else 'user') as (
-        agent, path, row, body, server, _runtime
+    with validation_case(tmp_path, monkeypatch, kind='group' if fault=='group_member' else 'user') as (
+        agent, path, row, body, server
     ):
         def forbidden(*_args):
             pytest.fail('原身份未过不能读取表单')
@@ -146,27 +158,26 @@ def test_original_authority_rejection_precedes_form_parser(tmp_path, monkeypatch
             else:
                 payload['expires_at'] = time.time() - 1
             body['reference'] = sign_interaction_reference(agent.home_paths.owner_home_dir, payload)
-        assert cold.post(server, row, body, **kwargs)[0] == 403
+        assert post(server, row, body, **kwargs)[0] == 403
         assert path.read_bytes() == before
         assert not agent.conversation_store.wakes.pending()
 
 
-@pytest.mark.parametrize('workers', [0, 2])
-def test_saved_original_card_never_parses_new_fields_or_repeats_wake(tmp_path, monkeypatch, workers):
+def test_saved_original_card_never_parses_new_fields_or_repeats_wake(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import task_credential_forms
 
-    with validation_case(tmp_path, monkeypatch, workers) as (agent, path, row, body, server, _runtime):
-        assert cold.post(server, row, body)[1]['ok'] is True
+    with validation_case(tmp_path, monkeypatch) as (agent, path, row, body, server):
+        assert post(server, row, body)[1]['ok'] is True
         before = path.read_bytes()
         def forbidden(*_args):
             pytest.fail('已处理卡不能再次读取表单')
         monkeypatch.setattr(task_credential_forms, 'credential_submission_values', forbidden)
         body['fields'] = {'secret':'synthetic-must-ignore'}
-        assert cold.post(server, row, body)[1]['ok'] is True
+        assert post(server, row, body)[1]['ok'] is True
         assert path.read_bytes() == before
         assert len(agent.conversation_store.wakes.pending()) == 1
         body['decision'] = 'cancel'
-        assert cold.post(server, row, body)[1]['error_code'] == 'IM_INTERACTION_ALREADY_HANDLED'
+        assert post(server, row, body)[1]['error_code'] == 'IM_INTERACTION_ALREADY_HANDLED'
         assert path.read_bytes() == before
 
 
@@ -197,13 +208,12 @@ def test_adapter_preserves_fixed_form_error_and_keeps_original_card(tmp_path, mo
     assert '原卡' in result['toast']['content']
 
 
-@pytest.mark.parametrize('workers', [0, 2])
-def test_adapter_original_http_round_trip_preserves_editable_form_then_saves_once(tmp_path, monkeypatch, workers):
+def test_adapter_original_http_round_trip_preserves_editable_form_then_saves_once(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.adapter import private_controls
 
-    with validation_case(tmp_path, monkeypatch, workers) as (agent, path, row, body, server, _runtime):
+    with validation_case(tmp_path, monkeypatch) as (agent, path, row, body, server):
         adapter = SimpleNamespace(my_agent_home=str(agent.home_paths.root),
             _gateway_port=server.server.server_address[1], _gateway_auth_token=server._local_client_credential)
         norm = {'value':{'kind':'my_agent_task_credential', 'reference':row['reference'], 'decision':'submit'},
@@ -251,3 +261,105 @@ def test_http_error_body_type_does_not_escape_fixed_projection(tmp_path, monkeyp
     result = controls._submit_control_request(adapter, 'ou_synthetic', {'decision':'submit'})
     expected = ('CREDENTIAL_FORM_INVALID', 'form') if code == 'CREDENTIAL_FORM_INVALID' else ('IM_CONTROL_TRANSPORT_UNAVAILABLE', 'http')
     assert result == {'ok':False, 'error_code':expected[0], 'error_stage':expected[1]}
+
+
+def test_existing_only_runtime_missing_does_not_create_or_initialize(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import RuntimeSchemaMixin
+
+    monkeypatch.setattr(
+        RuntimeSchemaMixin,
+        "_init_runtime_schema",
+        lambda _self: pytest.fail("existing-only不能初始化"),
+    )
+    path = tmp_path / "missing" / "runtime.db"
+    repo = RuntimeRepository(path, existing_only=True)
+    with pytest.raises(sqlite3.OperationalError):
+        repo.upsert_wake(root_task_id="original", next_due_at=1)
+    assert not path.parent.exists()
+
+def test_session_lock_read_only_is_original_status_without_schema_or_write(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_py_agent.agent.session_lock.service import UnlockService
+    from agent_py_agent.agent.session_lock.store import SessionLockStore
+
+    path = tmp_path / "locks" / "lock.db"
+    original = SessionLockStore(path)
+    UnlockService(original).set_password("actor", "Synthetic-Private-Password-123")
+    monkeypatch.setattr(SessionLockStore, "_init", lambda _self: pytest.fail("只读不能迁移"))
+    readonly = SessionLockStore(path, read_only=True)
+    assert UnlockService(readonly).status("actor").locked is False
+    with pytest.raises(sqlite3.OperationalError):
+        readonly.record_activity("another")
+    missing = SessionLockStore(tmp_path / "missing" / "none.db", read_only=True)
+    with pytest.raises(sqlite3.OperationalError):
+        missing.has_password("actor")
+    assert not (tmp_path / "missing").exists()
+
+
+def test_existing_only_does_not_inherit_normal_cached_sql_budget(tmp_path):
+    import sqlite3
+
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    path = tmp_path / "owner" / "runtime.db"
+    normal = RuntimeRepository(path)
+    existing = RuntimeRepository(path, existing_only=True)
+    with sqlite_connection_scope(True):
+        with normal._runtime_connection() as connection:
+            assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        with existing._runtime_connection() as connection:
+            assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+        with normal._runtime_connection() as connection:
+            assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        writer = sqlite3.connect(path, timeout=0)
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                existing.upsert_wake(root_task_id="same-original", next_due_at=1)
+            assert time.monotonic() - started < 1
+        finally:
+            writer.rollback()
+            writer.close()
+
+@pytest.mark.parametrize("held", ["signal", "paired_observation"])
+def test_nonblocking_paired_install_preserves_prepared_and_replays_original_pair(tmp_path, held):
+    from agent_py_agent.agent.conversation import store_wake_publication as publication
+    from agent_py_agent.agent.conversation.store_observations import observation_from_request
+    from agent_py_agent.agent.conversation.store_wakes import _wake_signal
+    from agent_py_agent.tests.test_wake_publication_recovery import _fixture, _signal_ids
+
+    store, observation_request, request = _fixture(tmp_path)
+    observation, current = observation_from_request(request["thread_id"], observation_request)
+    signal = _wake_signal(request["thread_id"], current, {**request, "observation": observation})
+    anchor = (
+        store.storage.wake_signal_path(signal)
+        if held == "signal"
+        else store.storage.observation_path(signal.thread_id)
+    )
+    with locked_json_path(anchor):
+        with pytest.raises(BlockingIOError):
+            publication.publish_deduped(
+                store.storage, signal, observation=observation, retain_handled=True, blocking=False
+            )
+    receipt_path = store.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
+    frozen = json.loads(receipt_path.read_text())
+    assert frozen["phase"] == "prepared"
+    installed_ids = _signal_ids(store)
+    original, recovered = publication.publish_deduped(
+        store.storage, signal, observation=observation, retain_handled=True, blocking=False
+    )
+    assert original.observation_id == observation.observation_id
+    assert recovered.wake_signal_id == signal.wake_signal_id
+    assert original.summary == observation.summary
+    assert _signal_ids(store) == {signal.wake_signal_id} and installed_ids <= _signal_ids(store)
+    assert len(store.observations.recent(signal.thread_id, limit=0)) == 1
+    assert (
+        publication.publication_receipt(store.storage, signal.thread_id, signal.dedupe_key)
+        == "pending"
+    )

@@ -59,7 +59,7 @@ def test_i5_new_loop_rebuilds_media_on_the_original_user_turn():
     assert history[-1].media == tuple(packet["input_media"])
 
 
-# LLM: I1 只验证原 coordinator 的选项准入；媒体引用自身的文件与 owner 验证仍在宿主写入边界。
+# LLM: I1 只验证活动回合的选项准入；媒体引用自身的文件与 owner 验证仍在宿主写入边界。
 # 函数用途: 图片变化不应把等价执行选项的普通插话强制排成新任务。
 def test_i1_media_is_input_not_an_execution_option_change():
     from agent_py_agent.agent.gateway_parts.input_target_observation import (
@@ -68,9 +68,9 @@ def test_i1_media_is_input_not_an_execution_option_change():
 
     current = {"kind": "ask", "goal": "正在处理"}
     incoming = {**current, "input_media": _media_packet()["input_media"]}
-    assert active_text_options_match(incoming, current)
-    assert not active_text_options_match({**incoming, "prompt_files": ["extra.md"]}, current)
-    assert not active_text_options_match({**incoming, "workspace": "/another"}, current)
+    assert active_text_options_match(incoming)
+    assert not active_text_options_match({**incoming, "prompt_files": ["extra.md"]})
+    assert not active_text_options_match({**incoming, "workspace": "/another"})
 
 
 # LLM: I1/I5 真实 guidance packet 投影必须保留媒体，不能通过只在测试构造带图包掩盖生产入口丢图。
@@ -240,15 +240,15 @@ def test_i1_http_to_safe_point_to_provider_media_and_ack(tmp_path, monkeypatch):
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, _b, gate, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, _b, paths, server, claim, thread, _lane):
         png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=")
         ref = import_input_media_bytes(png, input_media_root(agent), name="pixel.png")
         code, result = send(server, message="image-on-active", input_media=[ref])
-        assert code == 202 and result["input_state"] == "pending"
+        assert code == 202 and result["input_state"] == "active_pending"
         assert send(server, message="image-on-active", input_media=[ref])[1]["request_id"] == result["request_id"]
         changed = dict(ref, name="changed.png")
         assert send(server, message="image-on-active", input_media=[changed])[0] == 409
-        assert not (gate.paths.inbox / (result["request_id"] + ".json")).exists()
+        assert not (paths.inbox / (result["request_id"] + ".json")).exists()
         params = params_for(agent, claim, thread)
         assert guidance.inject_pending_turn_input(agent, params)
         assert params.active_turn_user_inputs[0].get("input_media") == [ref]
@@ -259,7 +259,7 @@ def test_i1_http_to_safe_point_to_provider_media_and_ack(tmp_path, monkeypatch):
         assert guidance.mark_injected_turn_input_submitted(agent, params, provider_call_id="fixture-call") == 1
         assert guidance.acknowledge_injected_turn_input(agent, params) == 1
         assert not guidance.inject_pending_turn_input(agent, params)
-        assert inputs.reconcile_gateway_input_request(gate.paths, request_id=result["request_id"],
+        assert inputs.reconcile_gateway_input_request(paths, request_id=result["request_id"],
             conversation_store=agent.conversation_store) == "consumed"
         rows = agent.conversation_store.messages.recent(thread.thread_id)
         assert any(row.metadata.get("input_media") == [ref] for row in rows)
@@ -284,7 +284,7 @@ def test_i4_active_media_validation_before_guidance_append(tmp_path, monkeypatch
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, _b, gate, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, _b, paths, server, claim, thread, _lane):
         png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=")
         root = input_media_root(agent)
         ref = import_input_media_bytes(png, root, name="test.png")
@@ -301,12 +301,28 @@ def test_i4_active_media_validation_before_guidance_append(tmp_path, monkeypatch
             refs = [ref] * 100
         else:
             refs = [{"path": ref["path"]}]
+        from agent_py_agent.agent.gateway_parts import control_guidance_payload
+
+        rejected = []
+        validate = control_guidance_payload.validate_guidance_media
+
+        def observe(*args, **kwargs):
+            try:
+                return validate(*args, **kwargs)
+            except InputMediaError as error:
+                rejected.append(error)
+                raise
+
+        monkeypatch.setattr(control_guidance_payload, "validate_guidance_media", observe)
         code, result = send(server, message=f"bad-{fault}", input_media=refs)
-        assert code == 202
-        with pytest.raises(InputMediaError):
-            guidance.inject_pending_turn_input(agent, params_for(agent, claim, thread))
+        assert code == 202 and result["input_state"] == "queued"
+        assert len(rejected) == 1
+        assert not guidance.inject_pending_turn_input(agent, params_for(agent, claim, thread))
         assert not agent.conversation_store.guidance.pending("request", claim.request_id)
-        assert not (gate.paths.inbox / (result["request_id"] + ".json")).exists()
+        from agent_py_agent.agent.gateway_parts.io import read_json_file
+
+        queued = read_json_file(paths.inbox / (result["request_id"] + ".json"))
+        assert queued["input_media"] == refs
 
 
 # LLM: I4 用真实另一目录媒体校验活动写入入口；原 receipt 可以保留待处置，绝不能进入 guidance 或用户 IR。
@@ -315,22 +331,19 @@ def test_i4_foreign_owner_media_never_enters_guidance(tmp_path, monkeypatch):
     import pytest
 
     from agent_py_agent.agent.agent_core.runtime import guidance
-    from agent_py_agent.agent.conversation.input_media import (
-        InputMediaError,
-        import_input_media_bytes,
-    )
+    from agent_py_agent.agent.conversation.input_media import import_input_media_bytes
     from agent_py_agent.tests.test_gateway_active_input_transport import (
         foreground,
         params_for,
         send,
     )
 
-    with foreground(tmp_path, monkeypatch) as (agent, _b, _g, _c, _r, server, claim, thread, _lane):
+    with foreground(tmp_path, monkeypatch) as (agent, _b, _paths, server, claim, thread, _lane):
         ref = import_input_media_bytes(b"foreign", tmp_path / "foreign" / "media" / "input")
-        assert send(server, message="foreign-image", input_media=[ref])[0] == 202
+        status, body = send(server, message="foreign-image", input_media=[ref])
+        assert status == 202 and body["input_state"] == "queued"
         params = params_for(agent, claim, thread)
-        with pytest.raises(InputMediaError):
-            guidance.inject_pending_turn_input(agent, params)
+        assert not guidance.inject_pending_turn_input(agent, params)
         assert not params.active_turn_user_inputs
         assert not agent.conversation_store.guidance.pending("request", claim.request_id)
 

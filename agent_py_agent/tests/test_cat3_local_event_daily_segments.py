@@ -11,10 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.local_storage import events as events_module
-from agent_py_agent.agent.local_storage import schema as schema_module
 from agent_py_agent.agent.local_storage.events import (
     event_segments_dir,
     iter_event_jsonl_paths,
@@ -262,58 +260,26 @@ def test_deleted_segment_directory_is_recreated_on_next_rotation(tmp_path):
     assert json.loads(store.events_path.read_text(encoding="utf-8"))["event_id"] == event.event_id
 
 
-def test_coordinator_rotates_inside_original_write_gate_and_rejects_other_path(tmp_path, monkeypatch):
-    inside = False
-
-    def door(operation):
-        nonlocal inside
-        assert not inside
-        inside = True
-        try:
-            return operation()
-        finally:
-            inside = False
-
-    with global_write_commit_scope(door):
-        store = LocalStore(tmp_path / "local.db", enable_fts=False, coordinator_io=True)
+def test_record_upsert_rotates_event_log_and_keeps_matching_sql_row(tmp_path):
+    store = LocalStore(tmp_path / "local.db", enable_fts=False)
     original = _seed_large(store.events_path)
     inode = store.events_path.stat().st_ino
-    observed = []
-    actual_rotate = schema_module.rotate_event_jsonl_if_due_unlocked
-
-    def rotate(path):
-        assert inside
-        assert path == store.events_path
-        observed.append(path)
-        return actual_rotate(path)
-
-    monkeypatch.setattr(schema_module, "rotate_event_jsonl_if_due_unlocked", rotate)
-    with global_write_commit_scope(door):
-        record = store.upsert_record(source_type="note", source_id="one", title="事件", content="正文")
-        assert store.get_record(record.id) is not None
-        assert len(_sql_events(store)) == 1
+    record = store.upsert_record(source_type="note", source_id="one", title="事件", content="正文")
+    assert store.get_record(record.id) is not None
+    assert len(_sql_events(store)) == 1
     sealed = event_segments_dir(store.events_path) / "2026-11-06.jsonl"
-    assert observed == [store.events_path]
     assert sealed.read_bytes() == original
     assert sealed.stat().st_ino == inode
     assert json.loads(store.events_path.read_text(encoding="utf-8"))["record_id"] == record.id
-    with pytest.raises(ValueError, match="^local_store_event_path_changed$"):
-        store._append_coordinator_event_records(tmp_path / "other.jsonl", [{"created_at": 1}])
-    assert not (tmp_path / "other.jsonl").exists()
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_original_event_lock_stays_held_between_rename_and_append(tmp_path, monkeypatch, coordinator):
-    def door(operation):
-        return operation()
-
-    with global_write_commit_scope(door):
-        store = LocalStore(tmp_path / "local.db", enable_fts=False, coordinator_io=coordinator)
+@pytest.mark.parametrize("upsert", [False, True], ids=["event", "record"])
+def test_original_event_lock_stays_held_between_rename_and_append(tmp_path, monkeypatch, upsert):
+    store = LocalStore(tmp_path / "local.db", enable_fts=False)
     _seed_large(store.events_path)
     renamed, release, done = threading.Event(), threading.Event(), threading.Event()
     errors = []
-    module = schema_module if coordinator else events_module
-    actual_rotate = module.rotate_event_jsonl_if_due_unlocked
+    actual_rotate = events_module.rotate_event_jsonl_if_due_unlocked
 
     def rotate(path):
         result = actual_rotate(path)
@@ -324,17 +290,16 @@ def test_original_event_lock_stays_held_between_rename_and_append(tmp_path, monk
 
     def writer():
         try:
-            with global_write_commit_scope(door):
-                if coordinator:
-                    store.upsert_record(source_type="note", source_id="locked", title="锁", content="正文")
-                else:
-                    store.record_event("locked")
+            if upsert:
+                store.upsert_record(source_type="note", source_id="locked", title="锁", content="正文")
+            else:
+                store.record_event("locked")
         except BaseException as exc:
             errors.append(exc)
         finally:
             done.set()
 
-    monkeypatch.setattr(module, "rotate_event_jsonl_if_due_unlocked", rotate)
+    monkeypatch.setattr(events_module, "rotate_event_jsonl_if_due_unlocked", rotate)
     thread = threading.Thread(target=writer)
     thread.start()
     try:

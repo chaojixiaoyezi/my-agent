@@ -86,7 +86,7 @@ def health(tmp_path, monkeypatch):
                  'dispatcher_alive': True, 'dispatcher_state': 'running'}
     for path, value in [(paths.pid, record), (paths.state, state), (paths.heartbeat, heartbeat)]:
         path.write_text(json.dumps(value))
-    agent = SimpleNamespace(config=SimpleNamespace(gateway_worker_process_count=0, config_path='synthetic.yaml'))
+    agent = SimpleNamespace(config=SimpleNamespace(config_path='synthetic.yaml'))
     supervisor = sv.GatewaySupervisor('synthetic.yaml', agent=agent)
     supervisor._paths = paths
     monkeypatch.setattr(sv, 'get_running_pid_report', lambda path, **kwargs: RunningPidReport(12345))

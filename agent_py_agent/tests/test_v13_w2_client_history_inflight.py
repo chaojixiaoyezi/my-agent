@@ -27,10 +27,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_o
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-from agent_py_agent.tests.test_gateway_coordinator_client_history import (
-    case as coordinator_case,  # noqa: F401
-)
-from agent_py_agent.tests.test_gateway_coordinator_client_history import post, seed, snapshot
+from agent_py_agent.tests.test_gateway_client_history_healthy20 import post, seed, snapshot
 
 
 @pytest.fixture(autouse=True)
@@ -53,14 +50,8 @@ class InflightCase:
     home: Path
 
 
-@pytest.fixture(params=["single", "coordinator"])
-def inflight_case(request, tmp_path, monkeypatch):
-    """两种入口都使用原 server、owner resolver、Store 和认证，不伪造 history JSON。"""
-    if request.param == "coordinator":
-        original = request.getfixturevalue("coordinator_case")
-        yield InflightCase(original.server, GatewayControlScope("alice", "local", "shared-name"),
-                           original.threads["alice"].thread_id, original.home)
-        return
+@pytest.fixture
+def inflight_case(tmp_path, monkeypatch):
     home = tmp_path / "single-home"
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     config = AgentConfig(my_agent_home=str(home), gateway_per_user_owner_scoping=True,
@@ -88,10 +79,7 @@ def request_record(case, request_id, *, pending=False, **updates):
         payload["conversation_claim"] = {"schema_version": "gateway_conversation_claim.v1",
             "request_id": request_id, "thread_id": case.thread_id, "task_id": f"gateway:{request_id}"}
     payload.update(updates)
-    control = case.server.control_plane
-    config = control.config if control is not None else case.server.agent.config
-    home = control.home_root if control is not None else case.server.agent.home_paths.root
-    owner = _resolve_request_owner_from_config(config, payload, home)
+    owner = _resolve_request_owner_from_config(case.server.agent.config, payload, case.server.agent.home_paths.root)
     payload.setdefault(REQUEST_OWNER_KEY, asdict(owner))
     folder = case.server.paths.inbox if pending else case.server.paths.processing
     folder.mkdir(parents=True, exist_ok=True)
@@ -313,28 +301,17 @@ def test_stream_cursor_reads_only_bounded_increment_and_boundary(tmp_path, monke
     assert sum(reads) <= 4 + 256
 
 
-@pytest.mark.parametrize("fault", ["copy_control", "missing_runtime", "closing", "change_during_read"])
-def test_helper_coordinator_keeps_original_source_gate(request, monkeypatch, fault):
-    original = request.getfixturevalue("coordinator_case")
-    case = InflightCase(original.server, GatewayControlScope("alice", "local", "shared-name"),
-                        original.threads["alice"].thread_id, original.home)
-    request_record(case, "active")
-    if fault == "copy_control":
-        case.server.control_plane = copy.copy(case.server.control_plane)
-    elif fault == "missing_runtime":
-        case.server.drain_runtime = None
-    elif fault == "closing":
-        case.server.drain_runtime._closing = True
-    else:
-        read = projection._live_window_requests
+def test_inflight_discards_page_when_original_host_changes(inflight_case, monkeypatch):
+    request_record(inflight_case, "active")
+    read = projection._live_window_requests
 
-        def close_after_read(*args, **kwargs):
-            records = read(*args, **kwargs)
-            case.server.drain_runtime._closing = True
-            return records
+    def replace_source(*args, **kwargs):
+        result = read(*args, **kwargs)
+        monkeypatch.setattr(inflight_case.server, "paths", copy.copy(inflight_case.server.paths))
+        return result
 
-        monkeypatch.setattr(projection, "_live_window_requests", close_after_read)
-    assert discover(case) == idle_fields()
+    monkeypatch.setattr(projection, "_live_window_requests", replace_source)
+    assert discover(inflight_case) == idle_fields()
 
 
 def test_http_history_idle_defaults(inflight_case):

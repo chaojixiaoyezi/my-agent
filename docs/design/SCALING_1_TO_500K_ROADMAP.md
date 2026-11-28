@@ -555,7 +555,6 @@ UPDATE owner_snapshot_head SET version = version + 1, lease_expires_at = 0, upda
 | 键 | 行号 | 取值 |
 |---|---|---|
 | `auth_enabled` | `:447` | `true`（非回环绑定的硬性前置条件） |
-| `gateway_worker_process_count` | `:521` | `0` |
 | `gateway_per_user_owner_scoping` | `:635` | `true` |
 | `gateway_bind_host` | `:645` | Pod IP |
 | `gateway_auth_token` | `:649` | 每个 Cell 独立的部署凭据，由 Secret 注入 |
@@ -1123,6 +1122,8 @@ CREATE TABLE IF NOT EXISTS owner_activity (
 
 ### 5.6 `S2-W6` 退役 MP 子系统（波次 3）
 
+**2026-11-28 实施状态**　Gateway 已收敛为单进程。宿主启动时检查已有目录，旧协调拓扑的持久证据按原始记录保全并拒绝接管。下列改动位置、性能基线与回滚构想记录 11 月 5 日的提案。实际部署入口见[当前生命周期说明](GATEWAY_PUBLIC_TOPOLOGY_AND_STANDALONE.md)。
+
 **① 问题与目标指标**
 
 - **问题**：`multiprocess_*` 共 134 个文件、27,597 行（F25）。
@@ -1150,16 +1151,16 @@ CREATE TABLE IF NOT EXISTS owner_activity (
 | `agent/gateway_parts/request_worker.py:374-478` | 删除 `admission_gate` 参数路径 |
 | `agent/gateway_parts/http_service.py` | 删除 `_coordinator_business_wait` 分支（`:199-206`），以及 `require_http_transport` 中的 MP 分支 |
 | `agent/plugin_host/http_transport.py:213-224` | 出生门调用收敛 |
-| 配置 | `gateway_worker_process_count`（`agent_config.yaml:516-521`）只接受 0，由集成方修改 |
-| 新增 `cli` 子命令 `gateway migrate-single-process` | 排空 → 退役已证明全部进程退出的代次 → 收口无法路由的 pending，复用 `legacy_mp_migration` |
+| 配置 | 该键已从公开参数移除，旧 YAML 的同名键按未知键给出警告并忽略。 |
+| 旧拓扑磁盘状态 | 旧提案中的迁移命令已撤销。启动会识别旧证据、保留原件并提示操作者核实，未提供自动改写旧请求的命令。 |
 
 **③ 不变量与开关**
 
 - M1：`count=0` 的行为不变，以黄金回放判定。
-- M2：迁移是确定性的：已证明全部进程退出的代次归档到 `multiprocess_retired/`，与现有语义一致。
+- M2 的原草案要求归档已退出的旧代次。2026-11-28 实现保全这类目录并提示核查。
 - M3：`count=0` 的启动与运行路径不加载迁移闭包之外的 `multiprocess_*` 模块。由 `tests/` 下的运行时用例检查：在隔离 HOME 中启动 Gateway 并处理一个请求，然后断言 `sys.modules` 中没有这些模块。
 - **前置条件**：`S2-W1`～`S2-W5` A 部分的门禁全部通过；线上 `/status` 汇总确认没有 `count>0` 的部署。
-- **回退**：本工作流不可在线回退。回退方式是使用上一个发布版本；迁移命令只会归档，不会删除状态。
+- **回退（原草案）**：提案以此前版本回退。现行启动按上文规则保全旧状态。
 
 **④ 验证门禁**
 

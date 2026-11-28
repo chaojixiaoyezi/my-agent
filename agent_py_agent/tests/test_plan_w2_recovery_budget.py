@@ -161,32 +161,25 @@ def test_claim_rechecks_eligible_discovery_revision_before_acquiring(tmp_path):
     assert not acquired and not calls
 
 
-def test_history_source_page_does_not_materialize_whole_directory():
-    from pathlib import Path
+def test_history_source_page_does_not_materialize_whole_directory(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io import bounded_directory
 
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import _source_page
+    visited = []
 
-    seen = []
+    def entries(_):
+        for index in range(10000):
+            visited.append(index)
+            yield f"{index:05d}.json"
 
-    class Folder:
-        def __str__(self):
-            return "history"
-
-        def __fspath__(self):
-            return "history"
-
-        def glob(self, _pattern):
-            for index in range(10000):
-                seen.append(index)
-                yield Path("history") / f"{index:05d}.json"
-
-    discovery = SimpleNamespace(_source_cursors={})
-    folder = Folder()
-    first = _source_page(discovery, folder, "*.json")
-    second = _source_page(discovery, folder, "*.json")
-    assert len(first) == len(second) == 64
-    assert not set(first) & set(second)
-    assert len(seen) <= 130
+    monkeypatch.setattr(bounded_directory.os, "scandir", entries)
+    cursor = bounded_directory.DirectoryCursor()
+    try:
+        first = [cursor.next_entry(tmp_path) for _ in range(64)]
+        second = [cursor.next_entry(tmp_path) for _ in range(64)]
+        assert not set(first) & set(second)
+        assert len(visited) == 128
+    finally:
+        cursor.close()
 
 
 def test_derived_prune_resumes_bounded_scan_and_keeps_cross_batch_active_group(tmp_path):
@@ -391,15 +384,17 @@ def test_event_cleanup_recovers_after_publish_before_cursor_commit(tmp_path, mon
 def test_real_source_directory_page_uses_bounded_scandir(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import _source_page
+    from agent_py_agent.agent.user_space.directory_paging import directory_page
 
     for index in range(150):
         (tmp_path / f'{index}.json').write_text('{}')
     monkeypatch.setattr(Path, 'glob', lambda *_: (_ for _ in ()).throw(AssertionError('glob materializes directory')))
-    discovery = SimpleNamespace(_source_cursors={})
-    pages = [_source_page(discovery, tmp_path, '*.json') for _ in range(3)]
-    assert all(len(page) <= 64 for page in pages)
-    assert len({item for page in pages for item in page}) == 150
+    seen, cookie, complete = [], {}, False
+    while not complete:
+        page, cookie, complete = directory_page(tmp_path, (), cookie, limit=64, require_dir_fd=False)
+        assert len(page) <= 64
+        seen.extend(page)
+    assert len(seen) == len(set(seen)) == 150
 
 
 def test_bounded_derived_file_hash_stays_outside_sql_commit_gate(tmp_path, monkeypatch):

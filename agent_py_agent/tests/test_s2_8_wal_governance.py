@@ -108,7 +108,7 @@ def test_history_vacuum_truncate_does_not_wait_for_a_reader(tmp_path):
         # 读者停在最新帧：PASSIVE 能回填全部帧，TRUNCATE 则要等它读完。
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM filler").fetchone()
-        request = SimpleNamespace(coordinator=False, run_write=lambda operation: operation())
+        request = SimpleNamespace(run_write=lambda operation: operation())
         budget = StorageLaneBudget(None, None, time.monotonic() + 60)
         receipt = {"complete": True}
         started = time.monotonic()

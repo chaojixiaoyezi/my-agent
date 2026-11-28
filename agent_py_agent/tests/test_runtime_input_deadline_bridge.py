@@ -86,10 +86,9 @@ def test_frozen_runtime_row_cannot_claim_or_settle_reordered_same_id(tmp_path, c
 def test_runtime_wake_read_only_discovery_then_exact_claim_complete(tmp_path):
     import sqlite3
 
-    from agent_py_agent.agent.gateway_parts.runtime_wake_source import runtime_wake_reader
     repo = RuntimeRepository(tmp_path/'runtime.db')
     row = dict(repo.upsert_wake(root_task_id='task',next_due_at=10,kind='sleep'))
-    reader = runtime_wake_reader(tmp_path)
+    reader = RuntimeRepository(repo.db_path, read_only=True, existing_only=True)
     assert reader.read_only is True and reader.existing_only is True
     with reader._runtime_connection() as connection:
         assert connection.execute('PRAGMA busy_timeout').fetchone()[0] == 0
@@ -108,7 +107,7 @@ def test_runtime_wake_read_only_discovery_then_exact_claim_complete(tmp_path):
         holder.execute('BEGIN EXCLUSIVE')
         started = time.monotonic()
         with pytest.raises(sqlite3.OperationalError):
-            runtime_wake_reader(locked_home).due_runtime_wakes(now=20)
+            RuntimeRepository(locked_repo.db_path, read_only=True, existing_only=True).due_runtime_wakes(now=20)
         assert time.monotonic()-started < 2.0
         holder.rollback()
 
@@ -177,149 +176,6 @@ def test_cancel_between_last_input_check_and_attempt_settle_has_no_orphan(tmp_pa
     assert world.backend.calls == 2
 
 
-def test_cold_c_db_only_deadline_reaches_original_p3_p5_consumer(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.input_dependencies import input_dependency_access
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import session_scope_for_request
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-        CoordinatorBackgroundRequests,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import enqueue_source
-    from agent_py_agent.agent.gateway_parts.multiprocess_coordinator_claim import (
-        freeze_coordinator_claim,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_coordinator_execution import (
-        coordinator_execution_scope,
-    )
-    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
-    from agent_py_agent.agent.gateway_parts.request_execution import _handle_gateway_request
-    from agent_py_agent.agent.gateway_parts.request_transactions import (
-        request_transaction_ports_scope,
-    )
-    from agent_py_agent.agent.gateway_parts.request_worker import AdmissionLimits
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
-    from agent_py_agent.tests.test_gateway_background_curator_transactions import curator_case
-    from agent_py_agent.tests.test_gateway_coordinator_loops import cold_context
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active
-
-    with curator_case(tmp_path,monkeypatch) as (agent,_,backend,gate,old_claim,_):
-        with coordinator_execution_scope(gate,old_claim,agent),request_transaction_ports_scope(agent):
-            _active(agent)
-            scope = tool_approval_scope(agent,agent._current_run_params.run_id)
-            row = create_input_dependency(agent,scope,input_id='db-only',provider='synthetic',expires_at=time.time()+60)
-            arm_input_dependency(agent,row['input_id'])
-            input_dependency_access(agent).mutate(row['input_id'],lambda value:{**value,'expires_at':time.time()-1})
-            agent.subagents.runtime_db.upsert_wake(root_task_id=scope.root_task_id,
-                root_thread_id=scope.thread_id,next_due_at=time.time()-1,kind='task_input_deadline')
-        assert agent.conversation_store.wakes.pending() == []
-        context = cold_context(agent,gate)
-        producer = CoordinatorBackgroundRequests(context.control_plane,drain_runtime=context.drain_runtime)
-        from types import SimpleNamespace
-
-        from agent_py_agent.agent.core import SimpleAgent
-        with monkeypatch.context() as guard:
-            guard.setattr(SimpleAgent,'__init__',lambda *_a,**_k:pytest.fail('C元数据发现不能构造Agent'))
-            refs = [ref for ref in producer._owner_sources(SimpleNamespace(identity=OwnerIdentity.local_main(),home_dir=agent.home_paths.owner_home_dir))
-                    if ref['kind'] == 'runtime_wake']
-        assert len(refs) == 1
-        path,_ = enqueue_source(gate.paths,agent.home_paths.root,refs[0])
-        request = read_json_file(path)
-        decision = gate.admit(path,(OwnerIdentity.local_main(),session_scope_for_request(request)),AdmissionLimits(8,8))
-        assert decision['status'] == 'admitted'
-        claim = claim_request(gate.paths,path,coordinator_snapshot=freeze_coordinator_claim(gate,decision))
-        assert claim is not None
-        with coordinator_execution_scope(gate,claim,agent):
-            response = _handle_gateway_request(agent,claim.path)
-        assert response['ok'] and response['background_result']['outcome'] == 'handled'
-        assert backend.calls == 0
-        wakes = agent.conversation_store.wakes.pending()
-        assert len(wakes) == 1 and wakes[0].reason == 'task_input_resolved'
-        assert agent.subagents.runtime_db.input_deadline_wakes(scope.root_task_id) == []
-
-
-from agent_py_agent.tests.test_gateway_multiprocess_worker_agent import worker
-
-_FIXTURES = (background, worker)
-
-
-def test_db_deadline_is_consumed_by_original_worker_claim_and_real_owner_agent(worker):
-    from dataclasses import asdict
-
-    from agent_py_agent.agent.conversation.input_dependencies import input_dependency_access
-    from agent_py_agent.agent.conversation.tool_approval_scope import ToolApprovalScope
-    from agent_py_agent.agent.gateway_parts.io import (
-        GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
-        gateway_request_fingerprint,
-        read_json_file,
-        write_json_file_atomic,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import source_digest
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_binding import (
-        bind_claimed_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_claim import (
-        ClaimCandidate,
-        freeze_claim_snapshot,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import worker_execution_scope
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import (
-        RouteStamp,
-        freeze_request_route,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.gateway_parts.queue_service import (
-        claim_request,
-        ensure_gateway_folders,
-    )
-    from agent_py_agent.agent.gateway_parts.request_execution import _handle_gateway_request
-    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
-    from agent_py_agent.agent.gateway_parts.runtime_wake_source import (
-        freeze_runtime_wake,
-        runtime_wake_reader,
-    )
-    from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home
-    frozen,config,root,owner,_ = worker
-    ensure_owner_home(frozen.launch.owner_root,owner)
-    agent = create_worker_pool(frozen,config,root).get(owner)
-    agent.backend.generate = lambda *_args, **_kwargs: pytest.fail('期限事务不得调用模型')
-    thread = agent.conversation_store.threads.get_or_create({'canonical_user_id':'synthetic-user',
-        'channel':'test','channel_conversation_id':'deadline-owner-thread'})
-    agent.conversation_store.tasks.bind({'task_id':'original-input-task','thread_id':thread.thread_id,'goal':'synthetic input','status':'active'})
-    scope = ToolApprovalScope(run_id='original-input-task',root_task_id='original-input-task',thread_id=thread.thread_id,
-                              agent_kind='main',agent_name='synthetic',active=True)
-    row = create_input_dependency(agent,scope,input_id='original-w-input',provider='synthetic',expires_at=time.time()+60)
-    arm_input_dependency(agent,row['input_id'])
-    access = input_dependency_access(agent)
-    access.mutate(row['input_id'],lambda value:{**value,'expires_at':time.time()-1})
-    agent.subagents.runtime_db.upsert_wake(root_task_id=scope.root_task_id,root_thread_id=scope.thread_id,
-                                         kind='task_input_deadline',next_due_at=time.time()-1)
-    [observed] = runtime_wake_reader(agent.home_paths.owner_home_dir).due_runtime_wakes(now=time.time())
-    ref = freeze_runtime_wake(agent.home_paths.owner_home_dir,owner,agent.conversation_store,observed)
-    raw = {'id':'background-'+source_digest(ref),'kind':'background','status':'pending','source':'gateway_background',
-        'user_id':owner.owner_id,REQUEST_OWNER_KEY:asdict(owner),'metadata':{'background_source':ref,
-        'client_input_digest':source_digest(ref),'channel':owner.provider,'gateway_admin_binding_version':'binding-v1'},'priority':'background'}
-    raw['request_fingerprint'] = gateway_request_fingerprint(raw,raw['id'])
-    raw['request_fingerprint_schema'] = GATEWAY_REQUEST_FINGERPRINT_SCHEMA
-    request = freeze_request_route(raw,owner,RouteStamp(2,frozen.launch.partition.c_run_id,100,'binding-v1'))
-    paths = gateway_paths_from_root(frozen.launch.gateway_root)
-    ensure_gateway_folders(paths)
-    path = paths.inbox/(request['id']+'.json')
-    write_json_file_atomic(path,request)
-    from agent_py_agent.tests.support.multiprocess_dispatch_cases import reservation_for
-    snapshot = freeze_claim_snapshot(frozen,ClaimCandidate(path,request,reservation_for(request)))
-    p3 = reservation_file(paths,request['id'])
-    p3.parent.mkdir(parents=True,exist_ok=True)
-    p3.write_bytes(snapshot.reservation_bytes)
-    claim = claim_request(paths,path,worker_snapshot=snapshot)
-    binding = bind_claimed_request(snapshot,claim,read_json_file(claim.path))
-    with worker_execution_scope(binding,agent):
-        response = _handle_gateway_request(agent,claim.path)
-    assert response['ok'] and response['background_result']['outcome'] == 'handled'
-    [signal] = agent.conversation_store.wakes.pending()
-    assert signal.reason == 'task_input_resolved' and signal.root_task_id == scope.root_task_id
-    assert agent.subagents.runtime_db.input_deadline_wakes(scope.root_task_id) == []
 
 
 @pytest.mark.parametrize('blocker', ['other_input','unknown_operation','new_attempt'])

@@ -32,6 +32,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
+from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery import (
@@ -44,7 +45,6 @@ from agent_py_agent.agent.gateway_parts.request_owner_binding import bind_reques
 from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_envelope_report,
 )
-from agent_py_agent.agent.gateway_parts.wait_acceptance import confirm_wait_acceptance
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -138,13 +138,13 @@ def test_progress_acl_sees_sealed_request(tmp_path, request_id, user, expected):
     assert _can_read_finished_request(paths, _ResultAccessContext(request_id, user, permission)) is expected
 
 
-def test_confirm_wait_acceptance_accepts_sealed_terminal(tmp_path):
+def test_sealed_terminal_lookup_preserves_original_bytes(tmp_path):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     _settled(paths)
     _seal(paths)
     requests = paths.terminal.parent
     before = {path.relative_to(requests): path.read_bytes() for path in requests.rglob('*') if path.is_file()}
-    confirm_wait_acceptance(paths, 'request-a', {})
+    assert gateway_terminal_exists(paths, 'request-a.json')
     after = {path.relative_to(requests): path.read_bytes() for path in requests.rglob('*') if path.is_file()}
     assert after == before
     assert not (paths.terminal / 'request-a.json').exists()

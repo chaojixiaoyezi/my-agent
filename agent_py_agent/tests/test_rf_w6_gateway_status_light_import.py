@@ -57,7 +57,7 @@ def _write_fixture(paths, kind):
         paths.pid.write_text(json.dumps({**identity, "started_at": started}), encoding="utf-8")
     paths.state.write_text(json.dumps({
         "pid": identity["pid"], "process_identity": identity, "started_at": started,
-        "status": "running", "worker_count": 2, "c_run_id": "rf-w6",
+        "status": "running",
     }), encoding="utf-8")
 
 
@@ -93,13 +93,6 @@ def _legacy_status_output(args, capsys) -> str:
     status = "stopped" if stopped else snapshot.phase
     print(f"gateway status={status} pid={observed_pid} state={state_status}")
     print(f"  workspace={paths.root}")
-    configured = getattr(agent.config, "gateway_worker_process_count", None)
-    current_state = snapshot.state if pid is not None else {}
-    observed = current_state.get("worker_count", 0 if current_state and "c_run_id" not in current_state else None)
-    print("  拓扑=" + json.dumps({
-        "configured_worker_process_count": configured if type(configured) is int and configured >= 0 else None,
-        "observed_state_worker_count": observed if type(observed) is int and observed >= 0 else None,
-    }, ensure_ascii=False))
     if snapshot.state_error:
         print("  state_load_error=" + json.dumps(snapshot.state_error, ensure_ascii=False, sort_keys=True))
     http_port = getattr(agent.config, "gateway_port", 0)

@@ -1,6 +1,5 @@
-# LLM: 使用真实LocalStore/ToolExecutor和临时C claim；故障注入只产生实际typed异常，不能替代权限或伪造操作终态。
+# 使用真实操作账本区分工具检查点与未确认退出的故障。
 # 模块用途: 验证工具执行与原短写来源同寿命，未结和缺来源异常不被普通工具回执掩盖。
-import json
 import threading
 import time
 from contextvars import copy_context
@@ -10,15 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.backends import bounded_call as bounded
-from agent_py_agent.agent.common import tool_write_context as transport
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator_execution import (
-    coordinator_execution_scope,
-    current_coordinator_execution,
-)
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.runtime_db.execution_mode import ExecutionMode
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
@@ -31,8 +22,6 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     home_paths_with_owner,
     resolve_owner_home,
 )
-from agent_py_agent.tests.test_gateway_claim_transition_scope import c_actual as c_actual
-from agent_py_agent.tests.test_gateway_prepared_route_immutability import context as context
 from agent_py_agent.tests.test_tool_operation_idempotency import (
     _call,
     _CountingTool,
@@ -58,7 +47,6 @@ def _record(store):
     return store.get_tool_operation(owner_id="owner-a", run_id="ports-run", operation_id="ports-op")
 
 
-# LLM: MANAGED续租只有原adapter提供；先于C租约创建真实运行链，不给LocalStore伪造续租方法。
 # 函数用途: 为实际续租线程准备临时原repo/store/current attempt。
 @pytest.fixture
 def managed_case(tmp_path):
@@ -68,17 +56,10 @@ def managed_case(tmp_path):
     return ManagedOperationStore(repo), str(chain["attempt_id"])
 
 
-@pytest.fixture(params=["transport", "exit", "request_context", "tool_context"])
-def actual_error(request, managed_case, c_actual, monkeypatch):
-    _gate, claim, _agent = c_actual
-    if request.param == "transport":
-        yield RequestExecutionOutcomeUncertainError(json.loads(claim.path.read_text()), "global_tool_commit")
-        return
-    if request.param == "request_context":
-        yield RequestExecutionContextUnavailable("original_request_transaction_ports_required")
-        return
+@pytest.fixture(params=["exit", "tool_context"])
+def actual_error(request, monkeypatch):
     if request.param == "tool_context":
-        yield transport.ToolWriteContextUnavailable("original_tool_write_claim_required")
+        yield ToolWriteContextUnavailable("original_tool_dispatch_claim_required")
         return
     # 物理退出异常必须来自原bounded Call及真实Thread尾部，不能伪造call_id或operation_entered=False。
     original_run = threading.Thread.run
@@ -208,31 +189,19 @@ def test_same_error_code_ordinary_runtime_error_preserves_original_failure_recei
 
 # LLM: 该工具走原模型规格/运行策略/ToolExecutor，真实文件写仅由原commit门消费；不是权限替身。
 # 类用途: 在已授权工具handler观察原claim与晚回调限制，所有产物仅在pytest临时目录。
-class _PortTool(_CountingTool):
-    # LLM: 注册同一标准mutating测试工具，不改变执行器授权规则。
-    # 函数用途: 保存受控故障或真实写叶子，供原工具执行链调用。
-    def __init__(self, path, *, error=None, use_commit=False):
+class _ErrorTool(_CountingTool):
+    def __init__(self, error):
         super().__init__()
-        self.path, self.error, self.use_commit = path, error, use_commit
-        self.commit = self.context = None
+        self.error = error
 
-    # LLM: 只有原handler进入时计数；typed故障前后都不清数据库权威，写回调不得逃出原claim寿命。
-    # 函数用途: 调用同一次原短写门或抛出测试故障，返回真实工具结果。
     def execute(self, params):
         self.calls += 1
-        if self.error is not None:
-            raise self.error
-        self.context = copy_context()
-        self.commit = transport.original_tool_write_commit()
-        if self.use_commit:
-            assert callable(self.commit)
-            self.commit(lambda: self.path.write_text("original-commit"))
-        return ToolHandlerOutcome("counting_write", True, "completed")
+        raise self.error
 
 
 def test_registry_keeps_typed_failure_and_original_claim_running(tmp_path, actual_error):
     store = LocalStore(tmp_path / "registry.db", enable_fts=False)
-    tool = _PortTool(tmp_path / "unused", error=actual_error)
+    tool = _ErrorTool(actual_error)
     registry = _registry(tmp_path, store, tool)
     before = dict(vars(actual_error))
     with pytest.raises(type(actual_error)) as raised:
@@ -242,57 +211,20 @@ def test_registry_keeps_typed_failure_and_original_claim_running(tmp_path, actua
     assert record is not None and record.status == "running" and record.generation == 1
 
 
-def test_real_C_original_store_and_registry_commit_scope_expires_without_second_write(tmp_path, c_actual):
-    gate, claim, agent = c_actual
-    # 原C fixture只需base HomePaths；真实工具源还须同main owner的完整typed投影，不伪填owner_id绕门。
-    agent.home_paths = home_paths_with_owner(agent.home_paths, resolve_owner_home(agent.home_paths.root, OwnerIdentity.local_main()))
-    store = LocalStore(tmp_path / "C-local.db", enable_fts=False)
-    tool = _PortTool(tmp_path / "committed.txt", use_commit=True)
-    registry = _registry(tmp_path, store, tool, owner_id=agent.home_paths.owner_id)
-    agent.tools = registry
-    agent.local_store = agent._operation_store = store
-    agent.subagents = SimpleNamespace(execution_mode=ExecutionMode.LOCAL_UNMANAGED)
-    with coordinator_execution_scope(gate, claim, agent):
-        result = _execute(registry, _call("C-tool-run", "call-one", 7))
-        assert result.ok is True and tool.path.read_text() == "original-commit" and tool.calls == 1, {"code": result.error_code, "output": result.output}
-        record = store.get_tool_operation(owner_id=agent.home_paths.owner_id, run_id="C-tool-run", operation_id="tool_call:call-one")
-        assert record.status == "succeeded" and record.generation == 1
-        with pytest.raises(transport.ToolWriteContextUnavailable):
-            tool.commit(lambda: tool.path.write_text("late"))
-        with pytest.raises(transport.ToolWriteContextUnavailable):
-            tool.context.run(transport.original_tool_write_commit)
-        assert tool.path.read_text() == "original-commit"
-    with pytest.raises(transport.ToolWriteContextUnavailable):
-        tool.context.run(transport.original_tool_write_commit)
 
 
-def test_real_C_without_tool_claim_cannot_create_write_callback(c_actual):
-    gate, claim, agent = c_actual
-    with coordinator_execution_scope(gate, claim, agent):
-        with pytest.raises(transport.ToolWriteContextUnavailable, match="original_tool_write_claim_required"):
-            transport.original_tool_write_commit()
 
 
-def test_count_zero_original_store_never_constructs_transport_cell(tmp_path, monkeypatch):
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("Count0 added a tool transport cell")
-    monkeypatch.setattr(transport._OriginalCell, "__init__", forbidden)
-    store = LocalStore(tmp_path / "count0.db", enable_fts=False)
-    tool = _PortTool(tmp_path / "unused")
-    registry = _registry(tmp_path, store, tool)
-    assert _execute(registry, _call("count0-run", "call-one", 7)).ok
-    assert tool.calls == 1 and tool.commit is None and transport._CLAIM.get() is None
 
 
 # LLM: 多继承仍是common实际未结类型，不能先按RuntimeConflictError重试并宣告未执行。
 # 类用途: 验证原忙冲突catch的类型优先级，不改错误码或权限来源。
-class _ConflictShapedUncertain(RequestExecutionOutcomeUncertainError, RuntimeConflictError):
+class _ConflictShapedUncertain(ToolWriteContextUnavailable, RuntimeConflictError):
     pass
 
 
-def test_canonical_transport_subclass_cannot_enter_busy_retry(tmp_path, monkeypatch, c_actual):
-    _gate, claim, _agent = c_actual
-    error = _ConflictShapedUncertain(json.loads(claim.path.read_text()), "claim_tool_operation")
+def test_canonical_checkpoint_failure_cannot_enter_busy_retry(tmp_path, monkeypatch):
+    error = _ConflictShapedUncertain("original_tool_dispatch_claim_required")
     store = LocalStore(tmp_path / "conflict.db", enable_fts=False)
     original = store.claim_tool_operation
     calls, delays = [], []
@@ -311,28 +243,18 @@ def test_canonical_transport_subclass_cannot_enter_busy_retry(tmp_path, monkeypa
 
 # LLM: 领取后请求会绑定原操作 attempt；续租和 handler 必须共用这个归一化请求与 claim，typed 异常仍保原对象。
 # 函数用途: 验证真实续租线程保留同一执行来源，不把调用前输入对象的地址当成合同。
-def test_actual_renewal_thread_returns_typed_error_and_preserves_same_context(
-    tmp_path, monkeypatch, managed_case, actual_error, c_actual,
-):
-    gate, claim, agent = c_actual
+def test_actual_renewal_returns_typed_error_for_same_attempt(monkeypatch, managed_case, actual_error):
     store, attempt_id = managed_case
     original = store.renew_tool_operation_lease
-    seen, handler_contexts, entered = [], [], threading.Event()
-    selected = None
+    seen, entered = [], threading.Event()
 
     def renew(**values):
-        cell = transport._CLAIM.get()
-        seen.append((threading.current_thread(), cell.value[:2] if cell else None, current_coordinator_execution()))
-        try:
-            original(**values)
-        finally:
-            entered.set()
+        original(**values)
+        seen.append((threading.get_ident(), values))
+        entered.set()
         raise actual_error
 
     def invoke():
-        cell = transport._CLAIM.get()
-        assert cell is not None
-        handler_contexts.append(cell.value[:2])
         assert entered.wait(3)
         return ToolHandlerOutcome("counting_write", True, "handler-complete")
 
@@ -340,22 +262,15 @@ def test_actual_renewal_thread_returns_typed_error_and_preserves_same_context(
     monkeypatch.setattr(coordinator, "_MINIMUM_LEASE_SECONDS", 1)
     monkeypatch.setattr(coordinator, "_LEASE_GRACE_SECONDS", 0)
     request = replace(_request(store, invoke), attempt_id=attempt_id)
-    before = dict(vars(actual_error))
-    with coordinator_execution_scope(gate, claim, agent):
-        selected = current_coordinator_execution()
-        with pytest.raises(type(actual_error)) as raised:
-            coordinator.execute_tool_operation(request)
-        assert raised.value is actual_error and vars(actual_error) == before
-    assert len(seen) == len(handler_contexts) == 1 and not seen[0][0].is_alive()
-    renewal_request, renewal_claim = seen[0][1]
-    handler_request, handler_claim = handler_contexts[0]
-    assert renewal_request == replace(request, operation_attempt_id=attempt_id)
-    assert renewal_request.operation_attempt_id == renewal_claim.record.attempt_id == attempt_id
-    assert renewal_request is handler_request
-    assert renewal_claim is handler_claim and renewal_claim.action == "execute"
-    assert request.operation_attempt_id == ""
-    assert seen[0][2] is selected
-    assert _record(store).status == "running" and _record(store).generation == 1
+    before = vars(actual_error).copy()
+    with pytest.raises(type(actual_error)) as raised:
+        coordinator.execute_tool_operation(request)
+    assert raised.value is actual_error and vars(actual_error) == before
+    assert len(seen) == 1 and seen[0][0] != threading.get_ident()
+    values = seen[0][1]
+    assert values["run_id"] == request.run_id and values["operation_id"] == request.operation_id
+    record = _record(store)
+    assert record.attempt_id == attempt_id and record.status == "running" and record.generation == 1
 
 
 def test_ordinary_renewal_same_code_failure_keeps_original_handler_result(tmp_path, monkeypatch, managed_case):
@@ -387,7 +302,7 @@ def test_renewal_secondary_typed_error_cannot_replace_primary_handler_unknown(
     store, attempt_id = managed_case
     original = store.renew_tool_operation_lease
     entered = threading.Event()
-    secondary = RequestExecutionContextUnavailable("secondary_renewal_source_missing")
+    secondary = ToolWriteContextUnavailable("secondary_dispatch_claim_missing")
 
     def renew(**values):
         original(**values)

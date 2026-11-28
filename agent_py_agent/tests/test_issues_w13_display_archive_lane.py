@@ -87,7 +87,7 @@ def request(home, cursor=None, *, now=NOW, maximum=128, commit=None, legal_hold=
     return StorageLaneRequest(
         kind="display_archives", home=home, now=now, cursor={} if cursor is None else cursor,
         budget=StorageLaneBudget(maximum, None, None), legal_hold=legal_hold,
-        coordinator=commit is not None, pressure=None, commit=commit,
+        include_global_indexes=False, pressure=None, commit=commit,
     )
 
 
@@ -255,7 +255,7 @@ def test_empty_or_unsafe_archive_roots_make_zero_commits(owners, shape):
         assert not root.exists()
 
 
-def test_coordinator_wraps_each_nonempty_root_phase_in_one_commit(owners, monkeypatch):
+def test_each_nonempty_root_phase_uses_one_commit(owners, monkeypatch):
     home, roots = owners[0]
     for root in roots:
         write_archive(root, age=15)

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -35,13 +36,13 @@ def test_memory_error_does_not_block_non_destructive_lanes(tmp_path, monkeypatch
         return dict(cursor={}, complete=True, items=1, bytes=2)
 
     monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', lambda kind, **kwargs: lane)
-    state = maintenance.run_owner_storage_maintenance_slice(
-        home, {}, retention, now=1, coordinator=True, config=config,
-        commit_transition=lambda op: op())
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        state = maintenance.run_owner_storage_maintenance_slice(
+            home, {}, retention, now=1, state_locked=True, config=config, include_global_indexes=True)
     assert {request.kind for request in requests} == {'global_indexes', 'thread_index', 'task_call_telemetry'}
     assert set(commits) == {'global_indexes', 'thread_index', 'task_call_telemetry'}
     assert state['deletion_enabled'] is False
-    assert state['deferred_reason'] == 'coordinator_adapter_protocol_required'
+    assert state['deferred_reason'] == 'retention_not_safe'
 
 
 def test_outer_exhausted_zero_is_not_reopened(tmp_path, monkeypatch):
@@ -57,8 +58,9 @@ def test_outer_exhausted_zero_is_not_reopened(tmp_path, monkeypatch):
         return original(previous, {}, **kwargs)
 
     monkeypatch.setattr(maintenance, 'run_storage_maintenance_slice', exhausted)
-    maintenance.run_owner_storage_maintenance_slice(home, {}, retention, now=1,
-        coordinator=True, config=config, commit_transition=lambda op: op())
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        maintenance.run_owner_storage_maintenance_slice(home, {}, retention, now=1,
+            state_locked=True, config=config, include_global_indexes=True)
 
 
 def test_canonical_owner_required_without_guessing(tmp_path, monkeypatch):
@@ -66,8 +68,9 @@ def test_canonical_owner_required_without_guessing(tmp_path, monkeypatch):
     # 默认local/main规范路径已有明确身份；负例须为既无身份也非规范默认根的来源。
     home = replace(home, owner_id='', owner_home_dir=home.root / 'unresolved-owner')
     monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', lambda kind, **kwargs: pytest.fail('invalid scope must not resolve lane'))
-    state = maintenance.run_owner_storage_maintenance_slice(home, {}, retention, now=1,
-        coordinator=True, config=config, commit_transition=lambda op: op())
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        state = maintenance.run_owner_storage_maintenance_slice(home, {}, retention, now=1,
+            state_locked=True, config=config, include_global_indexes=True)
     assert state['errors'][0]['error_type'] == 'ValueError'
     assert state['errors'][0]['side_effects_unknown'] is True
 

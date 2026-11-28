@@ -14,7 +14,7 @@ from contextlib import closing
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+from agent_py_agent.agent.common import process_identity as native
 from agent_py_agent.agent.tooling import process_registry as registry
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="需要 Darwin 原生进程身份")
@@ -242,7 +242,7 @@ import locale
 import os
 import time
 from unittest.mock import patch
-from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+from agent_py_agent.agent.common import process_identity as native
 from agent_py_agent.agent.tooling import process_registry as registry
 
 locale.setlocale(locale.LC_TIME, "fr_FR.UTF-8")

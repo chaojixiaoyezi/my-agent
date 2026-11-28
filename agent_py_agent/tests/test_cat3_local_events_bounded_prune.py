@@ -8,7 +8,6 @@ import time
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.local_storage.events import (
@@ -49,9 +48,9 @@ def _meta(store, key):
     return row[0] if row else None
 
 
-def _request(home, cursor=None, *, coordinator=False, items=None, size=None):
+def _request(home, cursor=None, *, items=None, size=None):
     return StorageLaneRequest(kind='local_events', home=home, now=time.time() + 60, cursor=cursor or {},
-        budget=StorageLaneBudget(items, size, None), legal_hold=False, coordinator=coordinator,
+        budget=StorageLaneBudget(items, size, None), legal_hold=False, include_global_indexes=False,
         pressure=None, commit=lambda operation: operation())
 
 
@@ -215,8 +214,7 @@ def test_legacy_pending_cursor_and_only_its_literal_temp_are_consumed(tmp_path):
     assert not temporary.exists() and unrelated.exists()
 
 
-@pytest.mark.parametrize('coordinator', [False, True])
-def test_lane_aligns_existing_fts_in_multiple_bounded_steps(tmp_path, coordinator):
+def test_lane_aligns_existing_fts_in_multiple_bounded_steps(tmp_path, monkeypatch):
     home = home_paths(tmp_path / 'home')
     store = LocalStore(home.owner_data_dir / 'local_store' / 'local.db')
     for index in range(10):
@@ -227,22 +225,28 @@ def test_lane_aligns_existing_fts_in_multiple_bounded_steps(tmp_path, coordinato
         conn.commit()
         assert not fts_rowid_aligned(conn)
     from agent_py_agent.agent.local_storage.fts_upgrade import (
+        FTS_UPGRADE_CATCHUP_MAX_MS,
         advance_upgrade,
         fts_upgrade_tick_scope,
     )
+    from agent_py_agent.agent.user_space import storage_lanes
 
+    # 独立验证每拍的行数/步数，调度等待不应耗尽冷发现默认的 25ms。
+    monkeypatch.setattr(storage_lanes, 'STORAGE_LANE_SLICE_MS', FTS_UPGRADE_CATCHUP_MAX_MS)
+    monkeypatch.setattr(storage_lanes, 'STORAGE_LANE_SLICE_ENTRIES', 3)
     previous, progress = {}, []
-    with global_write_commit_scope(lambda operation: operation()):
-        for turn in range(100):
-            with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
-                result = advance_upgrade(home.owner_home_dir, previous, 1000 + turn * 61,
-                    commit=(lambda operation: operation()) if coordinator else None)
-            previous = {'local_store_fts_upgrade': result}
-            progress.append(result)
-            if _meta(store, FTS_ROWID_ALIGNED_KEY) == 'true':
-                break
+    for turn in range(100):
+        with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
+            result = advance_upgrade(home.owner_home_dir, previous, 1000 + turn * 61)
+        previous = {'local_store_fts_upgrade': result}
+        progress.append(result)
+        if _meta(store, FTS_ROWID_ALIGNED_KEY) == 'true':
+            break
     assert _meta(store, FTS_ROWID_ALIGNED_KEY) == 'true', result
-    assert progress[0]['status'] == 'partial' and progress[0]['copied'] <= 128
+    copies = [item['copied'] for item in progress if 'copied' in item]
+    assert copies and all(0 <= count - prev <= 3 for prev, count in zip([0, *copies], copies))
+    assert any(0 < count < 10 for count in copies)
+    assert all(item['catchup']['steps'] == 1 for item in progress)
     assert any(item['status'] == 'complete' for item in progress)
     with store._connection() as conn:
         assert fts_rowid_aligned(conn)

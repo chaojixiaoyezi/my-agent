@@ -1,56 +1,33 @@
-# LLM: C 真实初始化与只读 W 消费的权限合同；只用临时目录/echo，不放宽 W 或修改进程外 umask。
-# 模块用途: 验证宽松宿主 umask 下规范新资源仍私有，以及既有内容和危险链接边界。
+"""共享和所有者资源的真实权限、既有种子与符号链接保护。"""
 import os
 import stat
 
 import pytest
 
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
-from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap_resources import (
-    WorkerSharedResourceError,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
     resolve_owner_home,
 )
-from agent_py_agent.tests.test_gateway_multiprocess_worker_agent import _shared_snapshot, worker
 
 
-# LLM: 与原 worker fixture 使用完全相同真实 C/冻结参数，只在本测试生命周期内控制 mask 并保证恢复。
-# 函数用途: 构造新共享 home，覆盖生产常见三类 umask。
-@pytest.fixture(params=[0o002, 0o022, 0o077], ids=["0002", "0022", "0077"])
-def masked_worker(request, tmp_path, monkeypatch):
-    previous = os.umask(request.param)
+@pytest.mark.parametrize("mask", [0o002, 0o022, 0o077])
+def test_new_host_and_owner_resources_are_private(tmp_path, mask):
+    home = tmp_path / "private-home"
+    previous = os.umask(mask)
     try:
-        yield worker.__wrapped__(tmp_path, monkeypatch)
+        ensure_my_agent_home(home)
+        owner = ensure_owner_home(home, OwnerIdentity.provider_user("test", "one"))
     finally:
         os.umask(previous)
+    for path in (home, home / "config", owner.home_dir):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    for path in (home / "templates/SOUL.md", owner.soul_md):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_new_c_resources_work_with_readonly_real_worker(masked_worker):
-    frozen, config, root, owner, _ = masked_worker
-    home = frozen.launch.owner_root
-    assert stat.S_IMODE(home.stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "config").stat().st_mode) == 0o700
-    assert stat.S_IMODE((home / "templates/SOUL.md").stat().st_mode) == 0o600
-    before = _shared_snapshot(home)
-    workspace_mode = root.stat().st_mode
-    pool = create_worker_pool(frozen, config, root)
-    result = ensure_owner_home(home, owner)
-    assert stat.S_IMODE(result.home_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(result.soul_md.stat().st_mode) == 0o600
-    agent = pool.get(owner)
-    assert agent.home_paths.owner_home_dir == result.home_dir
-    assert agent.local_store.get_record("absent") is None
-    assert _shared_snapshot(home) == before
-    assert root.stat().st_mode == workspace_mode
-
-
-# LLM: 两个初始化入口必须分别核验，不能靠 shared 的调用先替 owner 修好形状。
-# 函数用途: 为测试返回一次规范初始化和首个种子路径，不接用户真实目录。
 def _case(tmp_path, kind):
     home = tmp_path / "home"
     if kind == "shared":
@@ -97,16 +74,6 @@ def test_seed_symlink_is_rejected_without_touching_target(tmp_path, kind):
         initialize()
     assert external.read_bytes() == b"untouched"
     assert seed.is_symlink()
-
-
-def test_existing_group_writable_directory_is_not_chmoded_or_accepted(masked_worker):
-    frozen, config, root, _, _ = masked_worker
-    path = frozen.launch.owner_root / "config"
-    path.chmod(0o775)
-    before = (path.stat().st_ino, path.stat().st_mode)
-    with pytest.raises(WorkerSharedResourceError, match="resource_permissions"):
-        create_worker_pool(frozen, config, root)
-    assert (path.stat().st_ino, path.stat().st_mode) == before
 
 
 def test_portable_canonical_root_rejects_internal_link_and_default_anchor_is_preserved(tmp_path, monkeypatch):

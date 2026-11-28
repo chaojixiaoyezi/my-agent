@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import time
@@ -18,11 +17,6 @@ from agent_py_agent.agent.conversation.runtime_reconciliation import (
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, fcntl
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-from agent_py_agent.agent.gateway_parts.multiprocess_generation_metadata import (
-    generation_metadata_parts,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_records import serialize_record
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
@@ -58,17 +52,6 @@ def test_old_terminal_receipt_is_retired(tmp_path):
     assert not old.exists() and recent.exists() and pending.exists()
 
 
-@pytest.mark.skipif(fcntl is None, reason="需要原文件事务和目录句柄")
-def test_referenced_receipt_is_retained(tmp_path):
-    paths = gateway_paths_from_root(tmp_path.resolve())
-    old = _receipt(paths, "referenced")
-    registry = paths.root / "workers" / "registry.json"
-    registry.parent.mkdir()
-    registry.write_text("{}", encoding="utf-8")
-    result = ops.prune_terminal_control_operations(paths, now=NOW, retention_days=7, max_ms=500)
-    assert old.exists() and result["kept_referenced"] == 1
-
-
 def test_dispatch_log_uses_utc_launch_date(tmp_path):
     start = datetime(2026, 11, 19, 23, 59, tzinfo=timezone.utc)
     launch_id = f"subagent-start-{int(start.timestamp()) * 1_000_000_000}"
@@ -76,41 +59,6 @@ def test_dispatch_log_uses_utc_launch_date(tmp_path):
     assert dispatch._background_log_path(agent, launch_id) == str(
         tmp_path / "background_dispatch" / "2026-11-19" / f"{launch_id}.log"
     )
-
-
-@pytest.mark.skipif(fcntl is None, reason="需要原文件事务和目录句柄")
-def test_closed_generation_keeps_only_its_receipt_refs(tmp_path):
-    paths = gateway_paths_from_root(tmp_path.resolve())
-    protected = _receipt(paths, "protected")
-    unrelated = _receipt(paths, "unrelated")
-    identity = {"schema_version": "multiprocess_process_identity.v1", "host_id": "fixture",
-                "pid": 999999990, "start_time": "fixture-birth"}
-    registry = {"schema_version": "multiprocess_worker_registry.v1", "c_run_id": "old-c",
-                "worker_count": 1, "process_identity": identity, "http_port": 1, "workers": [
-                    {"worker": 0, "instance_id": "old-instance",
-                     "process_identity": {**identity, "pid": 999999991},
-                     "executor_ledger_ref": "workers/executors/w0"}]}
-    closure = {"registry": registry, "registry_sha256": hashlib.sha256(serialize_record(registry)).hexdigest(),
-               "role_markers": {"gateway_state.json": "a" * 64, "workers/w0.json": "b" * 64},
-               "source_files": {f"control_operations/{protected.name}": hashlib.sha256(protected.read_bytes()).hexdigest()},
-               "tree_evidence": {}}
-    metadata = paths.root.joinpath(*generation_metadata_parts("old-c"))
-    metadata.parent.mkdir(parents=True)
-    (metadata.parent.parent / "registry.json").write_bytes(serialize_record(registry))
-    metadata.write_bytes(serialize_record({"schema_version": "multiprocess_c_generation.v2",
-                                           "c_run_id": "old-c", "worker_count": 1, "closure": closure}))
-    result = ops.prune_terminal_control_operations(paths, now=NOW, retention_days=7, max_ms=500)
-    assert result["kept_referenced"] == result["removed"] == 1
-    assert protected.exists() and not unrelated.exists()
-
-
-@pytest.mark.skipif(fcntl is None, reason="需要原协调者文件租约")
-def test_inflight_coordinator_blocks_retirement(tmp_path):
-    paths = gateway_paths_from_root(tmp_path.resolve())
-    old = _receipt(paths, "inflight")
-    with coordinator_guard(paths.root, 1):
-        result = ops.prune_terminal_control_operations(paths, now=NOW, retention_days=7)
-    assert old.is_file() and result["removed"] == 0
 
 
 @pytest.mark.skipif(fcntl is None, reason="需要原文件事务和目录句柄")

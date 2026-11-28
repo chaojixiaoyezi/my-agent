@@ -6,13 +6,13 @@ from agent_py_agent.agent.conversation.control_commands import parse_conversatio
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store.candidate_models import CandidateObservation, MemoryScope
-from agent_py_agent.tests.test_coordinator_memory_algorithm_components import resources
+from agent_py_agent.tests.test_memory_promotion_v2 import _runtime
 
 
 @pytest.fixture
 def service_case(tmp_path):
-    value = resources(tmp_path)
-    candidate = value.authorities.candidates.observe(CandidateObservation(
+    value, _, _ = _runtime(tmp_path)
+    candidate = value.candidates.observe(CandidateObservation(
         candidate_type="project", content="临时项目使用UTC", subject_key="ordinary.project",
         scope=MemoryScope("personal", "personal"), origin="reviewed", promotion_target="long_term",
     ))
@@ -24,7 +24,7 @@ def test_explicit_services_preserve_real_references_and_preview_contract(service
 
     value, candidate, paths = service_case
     service = review.MemoryCandidateServices(
-        value.authorities.candidates, value.promotion, value.home.owner_id
+        value.candidates, value, "alice"
     )
     scope = GatewayControlScope("alice", "local", "candidate-session", {"message_id": "preview-one"})
     listed = review.run_memory_candidate_control_from_services(
@@ -37,11 +37,9 @@ def test_explicit_services_preserve_real_references_and_preview_contract(service
         scope, "original-thread",
     )
     assert shown.ok and shown.details["state"] == "preview"
-    assert shown.details["owner"] == value.home.owner_id
+    assert shown.details["owner"] == "alice"
     assert shown.details["thread_id"] == "original-thread"
     assert shown.details["value"]["content"] == candidate.content
     assert shown.details["expires_at"] - shown.details["issued_at"] == 600
-    assert service.candidates is value.authorities.candidates
-    assert service.promotion is value.promotion and value.long_term.all() == []
-    assert set(vars(service)) == {'candidates', 'promotion', 'owner_id', 'owner_resources'}
-    assert service.owner_resources is None
+    assert service.candidates is value.candidates
+    assert service.promotion is value and value.long_term.all() == []

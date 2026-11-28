@@ -23,15 +23,12 @@ def _write(path, records):
 
 # LLM: Wave5独立回归只使用临时样本与受控替身，保留真实入口及失败断言。
 # 函数用途: 验证普通及协调批写遇到损坏前像时保持原字节。
-@pytest.mark.parametrize("coordinator", [False, True])
 @pytest.mark.parametrize("bad", [b"{broken\n", b"[]\n", b'{}\n', b'\xff\n', b'{"role":"user","content":5}\n'])
-def test_strict_batch_preserves_corrupt_preimage(tmp_path, monkeypatch, coordinator, bad):
+def test_strict_batch_preserves_corrupt_preimage(tmp_path, bad):
     mem = JsonlMemory(tmp_path / "memory.jsonl")
     mem.add("user", "good")
     mem.path.write_bytes(mem.path.read_bytes() + bad)
     before = mem.path.read_bytes()
-    mem.coordinator_io = coordinator
-    monkeypatch.setattr(jsonl, "_coordinator_memory_write", lambda operation: operation())
     with pytest.raises(ValueError, match="MEMORY_AUTHORITY_UNREADABLE"):
         mem.add("user", "new")
     assert mem.path.read_bytes() == before
@@ -255,7 +252,7 @@ def test_one_orphan_scan_per_remove_batch(tmp_path, monkeypatch):
     mem = JsonlMemory(tmp_path / "memory.jsonl")
     a, b = mem.add("user", "a"), mem.add("user", "b")
     scans = []
-    monkeypatch.setattr(indexing, "_purge_text_vector_orphans", lambda memory: scans.append(memory))
+    monkeypatch.setattr(indexing, "_purge_text_vector_orphans", lambda memory, *, admission=None: scans.append(memory))
     mem.apply_batch([{"action": "remove", "entry_id": r.entry_id} for r in (a, b)])
     assert scans == [mem]
 

@@ -158,19 +158,18 @@ def test_revoke_failure_keeps_stack_port_without_retaining_memory_owner(tmp_path
 @pytest.mark.parametrize('fail', [False, True])
 def test_cmd_gateway_trace_starts_before_agent_and_releases_only_owned_trace(tmp_path, enabled, external, fail):
     result = _child(tmp_path, f'''
-        import tracemalloc
-        from contextlib import ExitStack, nullcontext
+        import sys, tracemalloc
+        from contextlib import ExitStack, redirect_stdout
         from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import patch
         import json
         from agent_py_agent.cli import gateway_process as gp
-        from agent_py_agent.cli import common, gateway_coordinated_run as coordinated
-        from agent_py_agent.agent.gateway_parts import standalone_lifecycle as lifecycle
-        from agent_py_agent.agent.gateway_parts import multiprocess_generation_retirement as retirement
+        from agent_py_agent.cli import common
+        from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
         from agent_py_agent.agent.gateway_parts import standalone_sources as sources
         from agent_py_agent.agent.observability import log_volume_rotation as rotation
-        args = SimpleNamespace(_gateway_worker_count=0, after_pid=0,
+        args = SimpleNamespace(after_pid=0,
             _gateway_frozen_config=SimpleNamespace(enable_gateway_memory_diagnostics={enabled!r}))
         observed = {{'start_calls':0,'stop_calls':0}}
         real_start,real_stop=tracemalloc.start,tracemalloc.stop
@@ -200,15 +199,14 @@ def test_cmd_gateway_trace_starts_before_agent_and_releases_only_owned_trace(tmp
                 (gp,'mark_hosting_gateway_process',lambda:None),
                 (rotation,'install_daemon_log_rotation',lambda *a:None),
                 (gp,'wait_for_predecessor_exit',lambda *a:True),
-                (coordinated,'_cold_gateway_paths',lambda *a:SimpleNamespace(root=Path.cwd())),
-                (lifecycle,'standalone_lifecycle_guard',lambda *a:nullcontext(object())),
-                (retirement,'retire_dead_multiprocess_generations',lambda *a,**k:None),
+                (common,'cold_gateway_paths',lambda *a:gateway_paths_from_root(Path.cwd())),
                 (sources,'require_standalone_sources',lambda *a:None),
                 (gp,'_heal_runtime_db_before_agent',lambda *a:None),
                 (gp,'make_agent',make_agent), (gp,'_run_standalone_gateway',run)]
             for target,name,value in replacements: stack.enter_context(patch.object(target,name,value))
             try:
-                assert gp.cmd_gateway_run(args)==37
+                with redirect_stdout(sys.stderr):
+                    assert gp.cmd_gateway_run(args)==37
                 assert not {fail!r}
             except ExpectedFailure:
                 assert {fail!r}
@@ -575,7 +573,7 @@ def test_native_runtime_diagnostic_gateway_reaches_ready_and_formally_stops(tmp_
     home.mkdir()
     config = tmp_path / 'native.yaml'
     config.write_text(f'model_backend: echo\nmy_agent_home: {home}\nenable_plugins: false\n'
-                      'gateway_worker_process_count: 0\ngateway_port: 0\n'
+                      'gateway_port: 0\n'
                       'enable_gateway_memory_diagnostics: true\n', encoding='utf-8')
     env = {**os.environ, 'HOME': str(home), 'MY_AGENT_HOME': str(home)}
     prefix = f'import sys;sys.path.insert(0,{str(ROOT)!r});'

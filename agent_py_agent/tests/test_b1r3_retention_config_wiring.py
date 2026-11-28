@@ -12,7 +12,7 @@ from agent_py_agent.agent.memory_store import retention, retention_apply, retent
 from agent_py_agent.agent.memory_store.reference_pins import ReferencePinSnapshot
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
 from agent_py_agent.agent.memory_store.retention_scan import _PinProjection
-from agent_py_agent.agent.user_space import owner_maintenance, owner_maintenance_transition
+from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.tests.test_issues_w7_maintenance_controller import (
     _controller,
 )
@@ -81,22 +81,20 @@ def _assert_readers(seen, config, *, budget_count=2):
 
 
 # LLM: Every changed public seam must preserve the old positional parameter surface.
-# 函数用途: 锁定五处新增可选关键字参数的合同。
+# 函数用途: 锁定留存服务、计划执行与维护入口的可选配置。
 @pytest.mark.parametrize("operation", [retention.MemoryRetentionService.__init__,
     retention.apply_owner_retention, retention_apply.execute_retention_plan,
-    owner_maintenance.run_owner_retention_if_due, owner_maintenance_transition.run_with_transition])
+    owner_maintenance.run_owner_retention_if_due])
 def test_config_parameters_are_optional_keyword_only(operation):
     _config_contract(operation)
 
 
 # LLM: Exercise real planning, cursor persistence and executor for ordinary and short-transition paths.
 # 函数用途: 验证保留服务的两个预算创建点都读取原配置。
-@pytest.mark.parametrize("transition", [False, True])
-def test_apply_owner_retention_reaches_both_readers(tmp_path, cfg, readers, transition):
+def test_apply_owner_retention_reaches_both_readers(tmp_path, cfg, readers):
     _config_contract(retention.apply_owner_retention)
     home, _, _ = runtime(tmp_path)
-    options = {"commit_transition": lambda operation: operation()} if transition else {}
-    result = retention.apply_owner_retention(home, now=NOW, scan_budget=True, config=cfg, **options)
+    result = retention.apply_owner_retention(home, now=NOW, scan_budget=True, config=cfg)
     assert result.applied and not result.errors
     _assert_readers(readers, cfg)
     assert (home.owner_data_dir / "retention_scan_cursor.json").is_file()
@@ -116,15 +114,12 @@ def test_executor_passes_config_to_reference_snapshot(tmp_path, cfg, readers):
     assert readers.snapshots[0][1].contents["chunk_bytes"] == 4096
 
 
-# LLM: Use real owner maintenance, real due state and original transition/CAS machinery.
-# 函数用途: 验证到期维护的普通和短提交链都把配置送到两个读取器。
-@pytest.mark.parametrize("transition", [False, True])
-def test_due_maintenance_keeps_config_through_transition(tmp_path, cfg, readers, transition):
+# LLM: Use real owner maintenance and the persisted due state.
+# 函数用途: 验证到期维护把配置送到两个读取器。
+def test_due_maintenance_passes_config_to_readers(tmp_path, cfg, readers):
     _config_contract(owner_maintenance.run_owner_retention_if_due)
     home, _ = _home_with_old_cache(tmp_path)
     options = {"include_global_indexes": False}
-    if transition:
-        options["commit_transition"] = lambda operation: operation()
     result = owner_maintenance.run_owner_retention_if_due(home, now=200_000, config=cfg, **options)
     assert result.ran and result.retention.applied
     _assert_readers(readers, cfg, budget_count=3)
@@ -151,40 +146,6 @@ def test_gateway_tick_passes_base_config_to_both_calls(tmp_path, monkeypatch, ma
     result = controller.tick(now=200_000)
     assert result["ran"] == 2
     assert calls == [(home.owner_home_dir, 200_000, cfg), (owners[0].home_dir, 200_000, cfg)]
-
-
-# LLM: Check only the producer boundary; no claim/P3/P5 or authorization bypass is simulated as E2E.
-# 函数用途: 验证多进程维护入口保留原来源指纹和短提交回调并透传配置。
-def test_multiprocess_maintenance_producer_passes_config(monkeypatch, cfg):
-    from agent_py_agent.agent.gateway_parts import multiprocess_background_execution as bridge
-
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id="local/main"), config=cfg)
-    calls, commits = [], []
-
-    # LLM: Retain every supplied producer keyword for exact boundary assertions.
-    # 函数用途: 保存入口调用并返回原维护结果类型。
-    def record(home, **kwargs):
-        calls.append((home, kwargs))
-        return owner_maintenance.OwnerMaintenanceResult(True, "success")
-
-    # LLM: Execute the callback only in this local producer unit test.
-    # 函数用途: 核对原短提交标签和操作对象没有被改写。
-    def commit(phase, operation):
-        commits.append(phase)
-        return operation()
-
-    monkeypatch.setattr(owner_maintenance, "run_owner_retention_if_due", record)
-    monkeypatch.setattr(bridge, "background_short_operation", commit)
-    result = bridge._execute_maintenance(agent, {"source_id": "maintenance", "input_revision": "policy",
-        "source_sha256": "state", "source_exists": True})
-    assert result["ran"] and result["outcome"] == "handled"
-    home, options = calls[0]
-    assert home is agent.home_paths and options.get("config") is cfg
-    assert options["include_global_indexes"] is False
-    assert options["expected_policy_fingerprint"] == "policy"
-    assert options["expected_state_fingerprint"] == "state"
-    assert options["commit_transition"](lambda: "committed") == "committed"
-    assert commits == ["owner_maintenance_commit"]
 
 
 # LLM: Keep real CLI admission and due checks; observe only the maintenance call boundary.

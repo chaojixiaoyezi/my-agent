@@ -17,8 +17,7 @@ from agent_py_agent.agent.gateway_parts.daemon_metadata import (
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
 from agent_py_agent.cli import gateway_process
-from agent_py_agent.cli.common import frozen_gateway_arguments
-from agent_py_agent.cli.gateway_coordinated_run import _cold_gateway_paths
+from agent_py_agent.cli.common import cold_gateway_paths, frozen_gateway_arguments
 
 
 def _predecessor_stop(paths, identity, *, drained=True):
@@ -47,7 +46,7 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
     config = tmp_path / "config.yaml"
     config.write_text(
         f'my_agent_home: "{home}"\ngateway_workspace: private-gateway\n'
-        "gateway_port: 0\ngateway_worker_process_count: 0\nmodel_backend: echo\n",
+        "gateway_port: 0\nmodel_backend: echo\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
@@ -57,7 +56,7 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
 
     monkeypatch.setenv(HOSTING_GATEWAY_PID_ENV, str(os.getpid()))
     args = Namespace(config=config, workspace_root=str(workspace))
-    paths = _cold_gateway_paths(frozen_gateway_arguments(args))
+    paths = cold_gateway_paths(frozen_gateway_arguments(args))
     child = None
     observed = {}
 

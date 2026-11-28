@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.core import SimpleAgent, configure_canonical_background_contracts
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import recovery, request_worker
 from agent_py_agent.agent.gateway_parts.io import (
     read_json_file,
@@ -28,10 +28,9 @@ _SCOPED_USER = "s51c-user"
 _SCOPED_OWNER = f"providers/web/users/{_SCOPED_USER}"
 
 
-# LLM: 真实 Count0 宿主 + 按用户隔离 owner；echo 模型，不接外部服务。
+# LLM: 真实单进程宿主 + 按用户隔离 owner；echo 模型，不接外部服务。
 # 函数用途: 组一个开启按用户隔离的真实网关宿主及其目录。
 def _gateway(tmp_path, *, scoped=True):
-    configure_canonical_background_contracts()
     agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), model_backend="echo",
                                     gateway_per_user_owner_scoping=scoped), tmp_path / "workspace")
     paths = gateway_paths(agent)
@@ -154,7 +153,7 @@ def test_scoped_owner_pending_closeout_is_reconciled_once_then_lane_idles(tmp_pa
 
     after = read_json_file(canonical)
     closeout = after["capability_closeout"]
-    assert closeout["acknowledged"] is True, "Count0 projector must route the scoped proof to its owner"
+    assert closeout["acknowledged"] is True, "Standalone projector must route the scoped proof to its owner"
     assert closeout["snapshot_pending"] is False and closeout["requests"] == {}
     assert {key: closeout[key] for key in ("owner_id", "parent_task_id", "request_id", "execution_attempt_id",
                                            "lease_epoch", "lease_owner", "reason", "terminal_response",

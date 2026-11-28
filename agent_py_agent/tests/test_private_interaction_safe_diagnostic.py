@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.gateway_parts import private_interaction_service as service
-from agent_py_agent.agent.gateway_parts.multiprocess_global_write import GlobalWriteError
 
 SECRET = 'synthetic-secret-body-password-url-reference'
 
@@ -46,7 +46,7 @@ def diagnostic(capsys):
 def test_original_503_has_only_safe_exception_facts(monkeypatch, capsys, kind):
     errors = {'os': OSError(errno.EACCES, SECRET, '/synthetic/' + SECRET),
         'runtime': RuntimeError(SECRET), 'sqlite': sqlite3.OperationalError(SECRET),
-        'global': GlobalWriteError(SECRET, SECRET)}
+        'global': ToolWriteContextUnavailable(SECRET)}
     error = errors[kind]
     seen = invoke(monkeypatch, error)
     assert seen == [(503, {'ok': False, 'error_code': 'IM_INTERACTION_HOST_UNAVAILABLE',

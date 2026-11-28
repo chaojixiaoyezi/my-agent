@@ -7,8 +7,7 @@ import json
 import socket
 import sys
 import time
-from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +17,6 @@ from agent_py_agent.agent import owner_scoped_pool as owner_pool
 from agent_py_agent.agent.gateway_parts import bounded_http_server as bounded
 from agent_py_agent.agent.gateway_parts import http_service, request_http_client
 from agent_py_agent.agent.gateway_parts import logging as gateway_logging
-from agent_py_agent.agent.gateway_parts import multiprocess_curator_accounting as accounting
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops
@@ -129,7 +127,7 @@ def test_configured_capacity_preserves_pinned_owner(tmp_path):
 # 函数用途: 在独立socket上检查参数在bind/listen前已经捕获，退出回收原执行器。
 @contextmanager
 def _http_server(monkeypatch, config):
-    host = SimpleNamespace(agent=SimpleNamespace(config=config), control_plane=None)
+    host = SimpleNamespace(agent=SimpleNamespace(config=config))
     monkeypatch.setattr(http_service, "_server_instance", host)
     server = bounded.GatewayBoundedHTTPServer(
         ("127.0.0.1", 0), http_service.GatewayHTTPHandler, bind_and_activate=False,
@@ -149,7 +147,6 @@ def test_http_host_config_reaches_actual_resources(monkeypatch, capacity, expect
         gateway_http_max_outstanding_requests=capacity,
         gateway_http_socket_timeout_seconds=0.25,
         gateway_http_queue_timeout_seconds=0.05,
-        gateway_http_birth_gate_timeout_seconds=0.125,
     )
     with _http_server(monkeypatch, config) as server:
         assert server.request_queue_size == 11
@@ -157,7 +154,6 @@ def test_http_host_config_reaches_actual_resources(monkeypatch, capacity, expect
         assert server.max_outstanding_requests == server._request_slots._initial_value == expected
         assert server.request_socket_timeout == 0.25
         assert server.request_queue_timeout == 0.05
-        assert server.http_birth_gate_timeout_seconds == 0.125
         server.server_bind()
         server.server_activate()
         assert server.server_port > 0
@@ -189,15 +185,13 @@ def test_http_missing_config_preserves_defaults_and_subclass(monkeypatch):
     with _http_server(monkeypatch, SimpleNamespace()) as server:
         assert (server.request_queue_size, server.max_request_workers,
                 server.max_outstanding_requests) == (128, 32, 256)
-        assert (server.request_socket_timeout, server.request_queue_timeout,
-                server.http_birth_gate_timeout_seconds) == (5.0, 2.0, 1.0)
+        assert (server.request_socket_timeout, server.request_queue_timeout) == (5.0, 2.0)
 
     class SmallServer(bounded.GatewayBoundedHTTPServer):
         max_request_workers = 1
         max_outstanding_requests = 2
         request_socket_timeout = 0.05
         request_queue_timeout = 0.005
-        http_birth_gate_timeout_seconds = 0.002
 
     from http.server import BaseHTTPRequestHandler
 
@@ -205,8 +199,7 @@ def test_http_missing_config_preserves_defaults_and_subclass(monkeypatch):
     try:
         assert server._request_executor._max_workers == 1
         assert server._request_slots._initial_value == 2
-        assert (server.request_socket_timeout, server.request_queue_timeout,
-                server.http_birth_gate_timeout_seconds) == (0.05, 0.005, 0.002)
+        assert (server.request_socket_timeout, server.request_queue_timeout) == (0.05, 0.005)
     finally:
         server.server_close()
 
@@ -231,31 +224,24 @@ def test_http_configured_queue_timeout_keeps_busy_wire_contract(monkeypatch):
             accepted.close()
 
 
-# LLM: birth门观察只代替锁等待，不改变submit失败后的槽位释放或503策略。
-# 函数用途: 确认accept消费配置后的socket/gate超时，拒绝时不提交线程且归还槽位。
 def test_http_configured_accept_timeouts_release_busy_slot(monkeypatch):
-    config = SimpleNamespace(
-        gateway_http_socket_timeout_seconds=0.25,
-        gateway_http_birth_gate_timeout_seconds=0.125,
-    )
-    with _http_server(monkeypatch, config) as server:
+    with _http_server(monkeypatch, SimpleNamespace(gateway_http_socket_timeout_seconds=0.25)) as server:
         client, accepted = socket.socketpair()
         observed = []
 
-        @contextmanager
-        def busy(_runtime, *, timeout_seconds):
-            observed.append((accepted.gettimeout(), timeout_seconds))
-            raise bounded.HTTPBirthGateBusy("http_birth_gate_busy")
-            yield
+        def reject(_worker, connection, *_args):
+            observed.append(connection.gettimeout())
+            raise RuntimeError("server executor closed before submit")
 
-        monkeypatch.setattr(bounded, "original_http_birth", busy)
+        monkeypatch.setattr(server._request_executor, "submit", reject)
         try:
             before = server._request_slots._value
             server.process_request(accepted, ("127.0.0.1", 1))
-            assert observed == [(0.25, 0.125)]
+            assert observed == [0.25]
             assert server._request_slots._value == before
-            assert server._request_executor._threads == set()
-            assert b"GATEWAY_HTTP_BUSY" in client.recv(4096)
+            client.settimeout(1)
+            reply = client.recv(4096)
+            assert b"503" in reply and b"Retry-After:" in reply
         finally:
             client.close()
             accepted.close()
@@ -317,39 +303,22 @@ def test_unlimited_curator_still_records_consumption(tmp_path):
     assert saved == {"date": supervisor._curator_quota_date, "count": 12}
 
 
-# LLM: 只替代磁盘来源依赖来固定已消费/未结数，原contextmanager仍负责算准入结果与关闭guards。
-# 函数用途: 验证正count零额度不拒绝，正数限额仍将未结占用计入，不改来源验证顺序。
-@pytest.mark.parametrize("limit,count,pending,expected", [
-    (0, 9000, 3, None), (2, 1, 1, "curator_daily_quota_exhausted"), (2, 1, 0, None),
-])
-def test_coordinator_curator_quota_keeps_zero_and_pending_budget(
-    monkeypatch, tmp_path, limit, count, pending, expected,
-):
-    from agent_py_agent.agent.gateway_parts import curator_quota_index as index
-    from agent_py_agent.agent.gateway_parts import multiprocess_background_request as source
-
-    home = SimpleNamespace(root=tmp_path, global_index_dir=tmp_path)
-    gate = SimpleNamespace(agent=SimpleNamespace(home_paths=home,
-                           config=SimpleNamespace(curator_daily_quota=limit)), paths=object())
-    request = {"kind": "background", "metadata": {"background_source": {
-        "kind": "curator", "owner": asdict(OwnerIdentity.local_main()),
-    }}}
-    monkeypatch.setattr(source, "read_source", lambda *_: {})
-    monkeypatch.setattr(accounting, "locked_json_path", lambda *_: nullcontext())
-    monkeypatch.setattr(accounting, "_read_quota", lambda *_: {"count": count, "date": "2026-11-05"})
-    monkeypatch.setattr(index, "ready", lambda *_: True)
-    monkeypatch.setattr(index, "owner_facts", lambda *_: None)
-    monkeypatch.setattr(accounting, "unsettled_curator_requests", lambda *_: pending)
-    with accounting.curator_quota_admission(gate, request) as result:
-        assert result == expected
-
-
-# LLM: 配置集成在其它分片声明字段；动态替换权威类默认能揭示消费者是否仍维护独立5000/False。
-# 函数用途: 验证策展兼容常量与镜像缺省随AgentConfig变化，不依赖当前恰好相同的值。
-def test_curator_fallback_follows_config_default(monkeypatch):
-    monkeypatch.setattr(AgentConfig, "curator_daily_quota", 13, raising=False)
-    quota = _load_consumer(monkeypatch, accounting, "quota")
-    assert quota.CURATOR_DAILY_QUOTA_DEFAULT_COUNT == 13
+def test_curator_quota_reads_current_config_and_charges_actual_consumption(tmp_path, monkeypatch):
+    monkeypatch.setattr(AgentConfig, "curator_daily_quota", 13)
+    supervisor = object.__new__(gateway_loops._BackgroundMainSupervisor)
+    config = SimpleNamespace()
+    supervisor._base_agent = SimpleNamespace(config=config)
+    supervisor._curator_quota_date = gateway_loops.utc_now_iso()[:10]
+    supervisor._curator_quota_count = 12
+    supervisor._curator_quota_path = tmp_path / "quota.json"
+    assert supervisor._curator_daily_quota() == 13 and supervisor._curator_quota_available()
+    supervisor._curator_quota_record_consumed()
+    assert not supervisor._curator_quota_available()
+    assert json.loads(supervisor._curator_quota_path.read_text())["count"] == 13
+    config.curator_daily_quota = 0
+    assert supervisor._curator_quota_available()
+    config.curator_daily_quota = 14
+    assert supervisor._curator_quota_available()
 
 
 # LLM: 仅改变配置类缺省，不设置agent/config实例覆盖，避免与quota断言互相遮挡。

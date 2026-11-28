@@ -1,16 +1,10 @@
 # LLM: 只验原失败归档之后的发布接缝；真C只持原单例/控制器，不伪造P2停止或业务Agent，索引不授恢复权。
 # 模块用途: 覆盖冷C可选日志跳过、Count0原Agent路由及索引失败后原投影事实保持。
 import json
-from contextlib import contextmanager
 
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import logging as gateway_logging
 from agent_py_agent.agent.gateway_parts import recovery
-from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-from agent_py_agent.agent.gateway_parts.multiprocess_takeover_runtime import (
-    prepare_coordinator_takeover,
-)
 from agent_py_agent.agent.gateway_parts.paths import (
     claimed_request_chunk_path,
     gateway_paths_from_root,
@@ -40,18 +34,6 @@ def failure_case(tmp_path):
     return paths, context, response, canonical, chunk
 
 
-# LLM: 原C单例与真实controller绑定同代控制面，不运行服务、W或Agent factory；空临时旧域不构造停止证明。
-# 函数用途: 在原租约内提供真正的冷ControlPlane，保持它没有LocalStore的产品合同。
-@contextmanager
-def cold_control(tmp_path, paths):
-    with coordinator_guard(paths.root, 1):
-        controller = prepare_coordinator_takeover(paths, 1, 'optional-index-c')
-        config = AgentConfig(my_agent_home=str(tmp_path / 'cold-home'), model_backend='echo')
-        control = GatewayControlPlane(config, tmp_path / 'cold-home', paths, 1, controller.c_run_id)
-        assert control.controller() is controller
-        yield control
-
-
 # LLM: 观察原logger但不替换其实现，诊断仅保存固定operation/event和异常类型，不保存请求正文。
 # 函数用途: 记录是否错误进入可选业务索引，同时确认原文件投影先于索引。
 def observe_index(monkeypatch, paths, context, chunk):
@@ -70,23 +52,6 @@ def observe_index(monkeypatch, paths, context, chunk):
     monkeypatch.setattr(recovery, 'log_gateway_payload', indexed)
     monkeypatch.setattr(gateway_logging, '_report_gateway_side_effect_error', report)
     return calls, errors
-
-
-def test_real_cold_c_failure_publisher_keeps_projections_without_business_index(tmp_path, monkeypatch):
-    paths, context, response, canonical, chunk = failure_case(tmp_path)
-    original_terminal = canonical.read_bytes()
-    calls, errors = observe_index(monkeypatch, paths, context, chunk)
-    with cold_control(tmp_path, paths) as control:
-        context['agent'] = control
-        recovery._publish_gateway_failure_response(paths, context, response)
-        assert context['agent'] is control
-        assert {'event_types': [event for _, event in calls], 'diagnostics': errors} == {'event_types': [], 'diagnostics': []}
-        assert not control.home_root.exists()
-    assert canonical.read_bytes() == original_terminal
-    assert recovery.read_json_file_report(recovery.gateway_response_path(paths, canonical.stem)).payload == response
-    assert json.loads(chunk.read_text().splitlines()[-1])['kind'] == 'request_aborted'
-    assert len(paths.history.read_text().splitlines()) == 1
-    assert not any((paths.root / 'admission').rglob('*.json'))
 
 
 # LLM: 使用实际Echo Agent及原LocalStore，但不调用模型；索引仍收到完全同一Agent对象。
@@ -144,21 +109,20 @@ def test_cold_partial_projection_retry_keeps_original_terminal(tmp_path, monkeyp
     def interrupted(*args):
         raise failure
 
-    with cold_control(tmp_path, paths) as control:
-        context['agent'] = control
-        with monkeypatch.context() as m:
-            m.setattr(recovery, 'append_gateway_history_once', interrupted)
-            with pytest.raises(OSError) as actual:
-                recovery._publish_gateway_failure_response(paths, context, response)
-        assert actual.value is failure
-        response_path = recovery.gateway_response_path(paths, canonical.stem)
-        response_bytes = response_path.read_bytes()
-        assert not paths.history.exists() and not chunk.exists()
-        calls, errors = observe_index(monkeypatch, paths, context, chunk)
-        recovery._publish_gateway_failure_response(paths, context, response)
-        assert response_path.read_bytes() == response_bytes
-        assert canonical.read_bytes() == terminal_bytes
-        assert context['agent'] is control
-        assert {'event_types': [event for _, event in calls], 'diagnostics': errors} == {'event_types': [], 'diagnostics': []}
-        assert len(paths.history.read_text().splitlines()) == 1
-        assert json.loads(chunk.read_text().splitlines()[-1])['kind'] == 'request_aborted'
+    assert context['agent'] is None
+    with monkeypatch.context() as m:
+        m.setattr(recovery, 'append_gateway_history_once', interrupted)
+        with pytest.raises(OSError) as actual:
+            recovery._publish_gateway_failure_response(paths, context, response)
+    assert actual.value is failure
+    response_path = recovery.gateway_response_path(paths, canonical.stem)
+    response_bytes = response_path.read_bytes()
+    assert not paths.history.exists() and not chunk.exists()
+    calls, errors = observe_index(monkeypatch, paths, context, chunk)
+    recovery._publish_gateway_failure_response(paths, context, response)
+    assert response_path.read_bytes() == response_bytes
+    assert canonical.read_bytes() == terminal_bytes
+    assert context['agent'] is None
+    assert {'event_types': [event for _, event in calls], 'diagnostics': errors} == {'event_types': [], 'diagnostics': []}
+    assert len(paths.history.read_text().splitlines()) == 1
+    assert json.loads(chunk.read_text().splitlines()[-1])['kind'] == 'request_aborted'

@@ -34,9 +34,8 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.gateway_process import _build_run_payload, _build_run_state
-from agent_py_agent.cli.local_commands import _gateway_status_from_files
 from agent_py_agent.cli.local_status_payload import _gateway_payload
-from agent_py_agent.tests.test_coordinator_control_forward import cold as cold
+from agent_py_agent.cli.local_status_snapshot import read_gateway_status_snapshot
 from agent_py_agent.tests.test_gateway_c_http_wait import request as http_request
 from agent_py_agent.tests.test_s1w1_http_lanes import (
     Handler,
@@ -89,6 +88,11 @@ def test_readiness_shard_count(workers, shards):
 
 
 def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+
+    identity = build_process_identity()
+    started_at = time.time()
     home = tmp_path / "home"
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     agent = SimpleAgent(AgentConfig(
@@ -106,13 +110,14 @@ def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
             context=SimpleNamespace(
                 paths=paths,
                 agent=agent,
-                config_path=tmp_path / "config", coordinator_worker_count=0,
-                log_start_offset_bytes=0, process_identity={}, process_started_at=1,
+                config_path=tmp_path / "config",
+                log_start_offset_bytes=0, process_identity=identity, process_started_at=started_at,
             ),
             requeued=0, failed=0, http_port=listener.server_port,
             http_server=service,
         )
-        capacity = _build_run_state(request, 1)["http_capacity"]
+        state = _build_run_state(request, identity["pid"])
+        capacity = state["http_capacity"]
         assert capacity["max_request_workers"] == 128
         assert capacity["configured_max_request_workers"] == 128
         assert capacity["max_outstanding_requests"] == listener.max_outstanding_requests
@@ -124,10 +129,11 @@ def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
         assert capacity["free_threaded_build"] is bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
         assert _build_run_payload(request, 1)["http_capacity"] == capacity
         paths.root.mkdir(exist_ok=True)
-        paths.state.write_text(json.dumps({"http_capacity": capacity}))
-        *_, runtime = _gateway_status_from_files(request.context.agent, paths, True)
+        write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
+        paths.state.write_text(json.dumps(state))
+        runtime = read_gateway_status_snapshot(paths).state
         status_context = SimpleNamespace(
-            gateway_status="running", pid=1, alive=True, heartbeat_age=0, request_counts={},
+            gateway_status="running", pid=identity["pid"], alive=True, heartbeat_age=0, request_counts={},
             archive_request_counts={}, paths=paths, unidentified_stale_attempts=0,
             surviving_background_sessions=0, gateway_state_load_error=None,
             gateway_heartbeat_load_error=None, http_capacity=runtime["http_capacity"],
@@ -299,21 +305,6 @@ def test_loopback_request_delays_are_isolated_and_first_receipt_wins(tmp_path, m
         service.stop()
 
 
-@pytest.mark.parametrize("cold", [("feishu", True)], indirect=True)
-def test_cold_coordinator_retains_source_for_authenticated_turn_stop(cold):
-    assert cold.server.agent is None
-    body = {"message_id": "readiness-stop", "scope": "session", "conversation_id": "control-session"}
-    code, _ = http_request(cold.server, "POST", "/client/turn-stop", body, credential=False)
-    assert code == 403
-    code, result = http_request(cold.server, "POST", "/client/turn-stop", body)
-    assert code == 202 and result["target_thread_ids"] == [cold.thread.thread_id], result
-    assert not cold.constructions
-    runtime = cold.server.drain_runtime
-    listener = cold.server.server
-    assert runtime._resources["http/requests"].owner is listener._request_executor
-    assert runtime._resources["http/readiness/0"].owner is listener._lanes.shards[0].thread
-
-
 def test_http_params_keep_dataclass_value_semantics():
     @dataclass(frozen=True)
     class PlainParams:
@@ -322,8 +313,6 @@ def test_http_params_keep_dataclass_value_semantics():
         auth_middleware: object = None
         bind_host: str = "127.0.0.1"
         agent: object = None
-        control_plane: object = None
-        drain_runtime: object = None
 
     assert check_slots_compat(GatewayHTTPServerParams) == []
     expected = PlainParams(bind_host="localhost")

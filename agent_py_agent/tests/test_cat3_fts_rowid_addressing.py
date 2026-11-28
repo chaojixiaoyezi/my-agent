@@ -3,20 +3,17 @@ from __future__ import annotations
 
 import pytest
 
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage import schema as schema_module
 from agent_py_agent.agent.local_storage.schema import _FTS_REBUILD_PENDING_KEY
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
 
 
-@pytest.fixture(params=[False, True], ids=["local", "coordinator"])
-def store(tmp_path, request):
-    # 两种写入策略均经过真实事务；测试只提供协调器要求的本地提交来源。
-    with global_write_commit_scope(lambda operation: operation()):
-        instance = LocalStore(tmp_path / "index.db", coordinator_io=request.param)
-        assert instance.fts_available
-        yield instance
+@pytest.fixture
+def store(tmp_path):
+    instance = LocalStore(tmp_path / "index.db")
+    assert instance.fts_available
+    return instance
 
 
 @pytest.fixture

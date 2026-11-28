@@ -437,10 +437,9 @@ def test_w6_24_process_identity_int_and_type_mismatch_cross_platform(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """跨平台确定性验证 Linux int 型 start_time 匹配、同类型失配与跨类型不确定降级分支。"""
-    from agent_py_agent.agent.common import executor_registration, heartbeat
+    from agent_py_agent.agent.common import heartbeat
     from agent_py_agent.agent.gateway_parts import daemon_metadata
 
-    monkeypatch.setattr(executor_registration, "managed_request_execution_required", lambda: False)
     monkeypatch.setattr(daemon_metadata, "_get_process_start_time", lambda _pid: 123456)
     if os.name == "nt":
         monkeypatch.setattr(heartbeat, "windows_process_alive", lambda _pid: True)

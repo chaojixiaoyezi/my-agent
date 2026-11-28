@@ -12,8 +12,8 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_batches impor
     _limited_runner_jobs,
     _runner_role_limits,
 )
+from agent_py_agent.agent.ingestion import harvester
 from agent_py_agent.agent.ingestion.config import IngestTuning, tuning_from_params
-from agent_py_agent.agent.ingestion.harvest_execution import harvester_has_due_work
 from agent_py_agent.agent.subagents.models import SubAgentRunnerResult, SubAgentTask
 from agent_py_agent.agent.user_space import owner_quota as quota
 
@@ -116,44 +116,41 @@ def test_poll_interval_invalid_values_use_existing_default():
     assert tuning.poll_interval_seconds == 0.25
 
 
-def _watch_payload(**overrides):
-    return {"closed": False, "window_finalized_at": 0, "audit_guarantee": True,
-            "tuning": {}, "watch_window_seconds": 0, "opened_at": 1, "saved_at": 100,
-            "source_checkpoint": {}, **overrides}
+@pytest.mark.parametrize("raw, expected", [(4.25, 4.25), (0.25, 0.25), (None, 1.5),
+    (True, 1.5), (0, 1.5), (-1, 1.5), ("nan", 1.5), ("bad", 1.5), (float("inf"), 1.5)])
+def test_harvest_loop_consumes_configured_poll_interval(tmp_path, raw, expected):
+    from agent_py_agent.agent.ingestion.watch_state import new_state
+
+    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": raw})
+    state.watch_window_seconds = 0
+    assert harvester._next_harvest_wait(state, 0) == expected
 
 
-def test_harvest_discovery_consumes_configured_interval_exactly():
-    payload = _watch_payload(tuning={"poll_interval_seconds": 4.25})
-    assert harvester_has_due_work(payload, 101.5) is False
-    assert harvester_has_due_work(payload, 104.249) is False
-    assert harvester_has_due_work(payload, 104.25) is True
-    payload["tuning"]["poll_interval_seconds"] = 0.25
-    assert harvester_has_due_work(payload, 100.249) is False
-    assert harvester_has_due_work(payload, 100.25) is True
-    assert harvester_has_due_work(_watch_payload(), 101.499) is False
-    assert harvester_has_due_work(_watch_payload(), 101.5) is True
+def test_harvest_deadline_and_durable_backoff_precedence(tmp_path, monkeypatch):
+    from agent_py_agent.agent.ingestion.watch_state import new_state
 
+    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": 50})
+    state.watch_window_seconds = 100
+    state.opened_at = 1
+    state.source_checkpoint = {"_host_harvest": {"next_due_at": 200}}
+    monkeypatch.setattr(harvester, "time", SimpleNamespace(time=lambda: 100.0))
+    assert harvester._next_harvest_wait(state, 0) == 1
+    monkeypatch.setattr(harvester, "time", SimpleNamespace(time=lambda: 101.0))
+    assert not harvester._should_stop(state)
+    state.source_checkpoint["_host_harvest"]["boundary"] = {"deadline": 101}
+    assert harvester._next_harvest_wait(state, 0) == 99
+    state.closed = True
+    assert harvester._should_stop(state)
+    state.closed = False
+    state.window_finalized_at = 201
+    assert harvester._should_stop(state)
 
-def test_harvest_invalid_interval_uses_same_default_as_loader():
-    for value in (True, 0, -1, "nan", "bad", float("inf")):
-        payload = _watch_payload(tuning={"poll_interval_seconds": value})
-        assert harvester_has_due_work(payload, 101.499) is False
-        assert harvester_has_due_work(payload, 101.5) is True
-
-
-def test_harvest_deadline_and_durable_backoff_precedence_unchanged():
-    payload = _watch_payload(tuning={"poll_interval_seconds": 50}, watch_window_seconds=100,
-                             source_checkpoint={"_host_harvest": {"next_due_at": 200}})
-    assert harvester_has_due_work(payload, 101) is True  # 首次截止先冻结。
-    payload["source_checkpoint"]["_host_harvest"]["boundary"] = {"deadline": 101}
-    assert harvester_has_due_work(payload, 101) is False
-    assert harvester_has_due_work(payload, 200) is True
-    payload["closed"] = True
-    assert harvester_has_due_work(payload, 300) is False
-    payload["closed"] = False
-    payload["window_finalized_at"] = 201
-    assert harvester_has_due_work(payload, 300) is False
-    assert harvester_has_due_work(_watch_payload(audit_guarantee=False, tuning={"background_harvest": 0}), 300) is False
+    from agent_py_agent.agent.ingestion import watch_tool
+    state.audit_guarantee = False
+    state.window_finalized_at = 0
+    state.tuning = replace(state.tuning, background_harvest=0)
+    tool = SimpleNamespace(_harvester_fetch=lambda: pytest.fail("disabled harvest started"))
+    watch_tool._start_open_watch_harvester(tool, state)
 
 
 def _reconcile(root):
@@ -300,9 +297,7 @@ def test_poll_interval_survives_real_watch_snapshot_and_discovery(tmp_path, inte
     assert restored is not None
     assert restored.tuning.poll_interval_seconds == interval
     assert type(restored.tuning.poll_interval_seconds) is float
-    payload["saved_at"] = 100.0
-    assert harvester_has_due_work(payload, 100.0 + interval - 0.001) is False
-    assert harvester_has_due_work(payload, 100.0 + interval) is True
+    assert harvester._next_harvest_wait(restored, 0) == interval
 
 
 def test_legacy_watch_snapshot_without_poll_interval_keeps_default(tmp_path):
@@ -333,12 +328,13 @@ def test_retry_legacy_budget_does_not_consume_lower_priority_invalid_values():
     assert _analysis(analyzer, 4).should_retry is False
 
 
-def test_poll_oversized_integer_uses_same_default_in_both_consumers():
+def test_poll_oversized_integer_uses_same_default_in_both_consumers(tmp_path):
     value = 10**1000
     assert tuning_from_params({"poll_interval_seconds": value}).poll_interval_seconds == 1.5
-    payload = _watch_payload(tuning={"poll_interval_seconds": value})
-    assert harvester_has_due_work(payload, 101.499) is False
-    assert harvester_has_due_work(payload, 101.5) is True
+    from agent_py_agent.agent.ingestion.watch_state import new_state
+    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": value})
+    state.watch_window_seconds = 0
+    assert harvester._next_harvest_wait(state, 0) == 1.5
 
 
 def test_quota_positive_headroom_rounding_to_zero_does_not_admit_growth(tmp_path):

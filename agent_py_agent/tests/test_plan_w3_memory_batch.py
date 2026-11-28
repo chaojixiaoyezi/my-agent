@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.memory_store import candidates as ledger
 from agent_py_agent.tests.test_memory_promotion_v2 import _explicit, _runtime
 
@@ -294,12 +295,10 @@ def test_conflict_receipt_io_failure_does_not_erase_other_success(tmp_path, monk
     assert pending.status == "approved" and pending.commit_obligation and pending.obligation_retry_after
 
 
-@pytest.mark.parametrize("kind", ["missing", "transport", "exit"])
-def test_uncertain_batch_keeps_original_error_and_approved_obligations(tmp_path, monkeypatch, kind):
-    from agent_py_agent.tests.test_curator_uncertain_outcome import _unknown
+def test_uncertain_batch_keeps_original_error_and_approved_obligations(tmp_path, monkeypatch):
 
     service, rows = _rows(tmp_path, 2)
-    original, error, condenses = service._commit_target, _unknown(kind), []
+    original, error, condenses = service._commit_target, BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed"), []
 
     def commit(row, context):
         if row.candidate_id == rows[1].candidate_id:

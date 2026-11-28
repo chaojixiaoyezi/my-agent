@@ -6,7 +6,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
-from agent_py_agent.agent.common import json_io, runtime_gate_registry
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.memory_archive import tokens
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -113,30 +113,6 @@ def test_json_lock_table_returns_one_live_handle_per_path(tmp_path):
     assert all(handle is original for handle in _parallel(run))
     assert counter[0] == STRESS_THREAD_COUNT * STRESS_ITERATION_COUNT
     assert any(handle is original for handle in json_io._path_lock_snapshot().values())
-
-
-def test_runtime_gate_registry_concurrent_register_and_observe():
-    class Gate:
-        def __init__(self):
-            self._mutex = threading.RLock()
-            self._lease = SimpleNamespace(_lifecycle_gate=threading.RLock())
-
-    owners = [Gate() for _ in range(STRESS_THREAD_COUNT)]
-
-    def run(index):
-        owner = owners[index]
-        for _ in range(STRESS_ITERATION_COUNT):
-            runtime_gate_registry.register_runtime_gate(owner)
-            with owner._mutex:
-                assert runtime_gate_registry.current_thread_holds_runtime_gate()
-            with owner._lease._lifecycle_gate:
-                assert runtime_gate_registry.current_thread_holds_runtime_gate()
-            assert not runtime_gate_registry.current_thread_holds_runtime_gate()
-        return owner
-
-    assert _parallel(run) == owners
-    with runtime_gate_registry._LIVE_LOCK:
-        assert all(owner in runtime_gate_registry._LIVE for owner in owners)
 
 
 def test_owner_pool_concurrent_build_pin_and_owner_isolation(tmp_path):

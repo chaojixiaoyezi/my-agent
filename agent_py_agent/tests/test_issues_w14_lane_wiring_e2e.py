@@ -384,24 +384,19 @@ def _assert_retired(world):
     _assert_live(world.second)
 
 
-def _observe_state(home, *, coordinator):
+def _observe_state(home):
     marker = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
     state = marker['storage_maintenance']
     assert state['errors'] == []
-    if coordinator or state['retention_deletion_safe'] is False:
-        assert state['coordinator_lanes']['fallback_kinds'] == []
-        assert state['coordinator_lanes']['errors'] == []
-        if not coordinator:
-            # 配额续片沿原协调投影保存同一资格，按本轮结构化删除证明核已接线集合。
-            # S2-2：全局闸门不放行时，本库自证删除的两条通道仍按自身闸门接线（本夹具无 legal hold）。
-            allowed = (set(storage_lanes.LANE_BINDINGS) if state['retention_deletion_safe']
-                       else set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
-            assert state['deletion_enabled'] is False
-            assert set(state['unbound_kinds']) == (
-                {kind.kind for kind in home_retention.storage_kind_registry()} - set(allowed))
-            assert set(state['coordinator_lanes']['ran']) <= set(allowed)
-        return marker, set(state['coordinator_lanes']['ran'])
-    assert not coordinator
+    if not state['retention_deletion_safe']:
+        lanes = state['preservation_lanes']
+        assert lanes['fallback_kinds'] == lanes['errors'] == []
+        allowed = set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS
+        assert state['deletion_enabled'] is False
+        assert set(state['unbound_kinds']) == (
+            {kind.kind for kind in home_retention.storage_kind_registry()} - allowed)
+        assert set(lanes['ran']) <= allowed
+        return marker, set(lanes['ran'])
     assert state['unbound_kinds'] == []
     assert state['lane_fallback_kinds'] == []
     for kind, receipt in state['lane_reports'].items():
@@ -587,7 +582,7 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
         observed.clear()
         summary = controller.tick(now=now)
         assert summary['failed'] == summary['refused'] == summary['isolated'] == 0
-        marker, _ = _observe_state(world.home, coordinator=False)
+        marker, _ = _observe_state(world.home)
         cursor = marker['storage_maintenance']['cursors'].get('conversation_messages', {})
         proof = next((row for row in cursor.get('pending', ())
                       if row['root'] == root and row['tid'] == world.active.thread_id), None)

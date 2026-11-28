@@ -171,5 +171,4 @@ def test_owner_local_store_uses_the_fast_constructor_default(tmp_path):
     assert store.db_path == paths["local_store_path"]
     assert store.files_dir == paths["local_store_files_dir"]
     assert store.events_path == paths["local_store_events_path"]
-    assert store.coordinator_io is False
     assert LocalStore(tmp_path / "without-fts.sqlite", enable_fts=False).enable_fts is False

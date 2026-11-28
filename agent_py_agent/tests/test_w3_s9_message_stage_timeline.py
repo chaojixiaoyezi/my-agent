@@ -153,7 +153,7 @@ def test_dispatch_stage_copies_ingress_times_into_the_request_record(tmp_path):
 
 def test_cli_renders_text_and_json_and_picks_the_latest_request(tmp_path, monkeypatch, capsys):
     gateway, owners, _home = _seed(tmp_path)
-    monkeypatch.setattr("agent_py_agent.cli.gateway_coordinated_run._cold_gateway_paths", lambda args: SimpleNamespace(root=gateway))
+    monkeypatch.setattr("agent_py_agent.cli.common.cold_gateway_paths", lambda args: SimpleNamespace(root=gateway))
     monkeypatch.setattr("agent_py_agent.agent.user_space.home_layout.home_paths", lambda: SimpleNamespace(owners_dir=owners))
     assert gateway_timeline.cmd_gateway_timeline(SimpleNamespace(request_id="", json=False)) == 0
     text = capsys.readouterr().out

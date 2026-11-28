@@ -1,4 +1,4 @@
-"""真实原C维护在保留partial时只推进工具审计投影，不授予退役权。"""
+"""真实宿主维护在保留partial时只推进工具审计投影，不授予退役权。"""
 import json
 from pathlib import Path
 
@@ -10,77 +10,79 @@ from agent_py_agent.agent.observability.telemetry_ledger import (
     ToolCallRecord,
     ToolTelemetryLedger,
 )
-from agent_py_agent.tests.test_gateway_background_curator_transactions import (
-    curator_case,
-    run_original,
-)
 
 
-def test_original_c_maintenance_indexes_healthy_calls_past_bad_row_while_retention_partial(tmp_path, monkeypatch):
-    with curator_case(tmp_path, monkeypatch, source_kind='maintenance') as (agent, _, _, gate, claim, _):
-        agent.config.retention_scan_slice_entries = 4
-        agent.config.retention_scan_slice_ms = 100
-        home = agent.home_paths.owner_home_dir
-        source = Path(home).joinpath(*PARTS, 'tool_calls.jsonl')
-        source.parent.mkdir(parents=True, exist_ok=True)
-        records = [ToolCallRecord(call_id=str(i), tool_name='read_file', owner_id='local/main', task_id='audit-task').to_dict()
-                   for i in range(3)]
-        raw = (json.dumps(records[0]) + '\n{broken\n' + json.dumps(records[1]) + '\n' + json.dumps(records[2]) + '\n').encode()
-        source.write_bytes(raw)
-        index = OwnerReadIndex(home)
-        before = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
-        assert before['coverage']['reason'] == 'index_missing'
-        from agent_py_agent.agent.user_space.home_index_rebuild import maintain_home_indexes_lane
-        from agent_py_agent.agent.user_space.home_indexes import (
-            TaskIndexRef,
-            latest_task_refs,
-            register_task_ref,
-        )
-        from agent_py_agent.agent.user_space.storage_lanes import resolve_storage_lane
-        assert resolve_storage_lane('global_indexes') is maintain_home_indexes_lane
-        canonical = Path(home) / 'runs' / 'day' / 'canonical'
-        (canonical / 'work').mkdir(parents=True)
-        (canonical / 'work/state.json').write_text(json.dumps(dict(task_id='canonical', primary_run_id='canonical-run', status='DONE')))
-        register_task_ref(agent.home_paths, TaskIndexRef(owner_id='local/main', task_id='canonical',
-            task_path=canonical, status='active', title='canonical'))
-        response = run_original(agent, gate, claim)
-        assert response['ok'] is True
-        marker = json.loads((agent.home_paths.owner_data_dir / 'maintenance.json').read_text())
-        assert marker['retention_scan_partial'] is True
-        assert {'task_call_telemetry', 'global_indexes'} <= set(marker['storage_maintenance']['coordinator_lanes']['ran'])
-        assert 'global_indexes' not in marker['storage_maintenance']['coordinator_lanes']['fallback_kinds']
-        assert latest_task_refs(agent.home_paths, owner_id='local/main')[0]['status'] == 'done'
-        assert marker['storage_maintenance']['deletion_enabled'] is False
-        assert source.read_bytes() == raw
-        assert (agent.home_paths.owner_cache_dir / 'old.tmp').exists()
-        page = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
-        assert {row['call_id'] for row in page['rows']} == {'0', '1', '2'}
-        assert page['coverage']['skipped_records'] == 1
-        assert page['coverage']['record_errors'][0]['code'] == 'invalid_json'
-        # 跨实例只读仍披露已跳过坏行，不能靠进程缓存隐藏coverage。
-        view = index.capture_view('telemetry', (*PARTS, 'tool_calls.jsonl'))
-        assert view['skipped_records'] == 1
-        assert view['status'] == 'complete'
+def _owner_tick(home, previous, retention, *, now, include_global_indexes, config):
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        run_owner_storage_maintenance_slice,
+    )
 
-        # 第二次真实追加后重新冻结原维护来源、经同一C admission/claim处理下一tick。
-        from agent_py_agent.tests import test_gateway_background_curator_transactions as original
-        ToolTelemetryLedger(home, owner_id='local/main').record_tool_call(
-            ToolCallRecord(call_id='appended', tool_name='read_file', owner_id='local/main', task_id='audit-task'))
-        gate.release_settled()
-        ref = original.freeze_source(agent.home_paths.root, original.OwnerIdentity.local_main(),
-                                     agent.home_paths.owner_data_dir / 'maintenance.json', 'maintenance')
-        path, _ = original.enqueue_source(gate.paths, agent.home_paths.root, ref)
-        request = original.read_json_file(path)
-        decision = gate.admit(path, (original.OwnerIdentity.local_main(), original.session_scope_for_request(request)),
-                              original.AdmissionLimits(8, 8))
-        assert decision['status'] == 'admitted'
-        next_claim = original.claim_request(gate.paths, path,
-            coordinator_snapshot=original.freeze_coordinator_claim(gate, decision))
-        assert next_claim is not None
-        assert run_original(agent, gate, next_claim)['ok'] is True
-        newer = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
-        assert {row['call_id'] for row in newer['rows']} == {'0', '1', '2', 'appended'}
-        assert newer['coverage']['generation'] == view['generation']
+    with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+        return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
+            include_global_indexes=include_global_indexes, state_locked=True, config=config)
+
+
+def test_owner_maintenance_indexes_healthy_calls_past_bad_row_while_retention_partial(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+    home_paths = replace(ensure_my_agent_home(tmp_path / "home"), owner_id="local/main")
+    home = home_paths.owner_home_dir
+    stale_cache = home_paths.owner_cache_dir / "old.tmp"
+    stale_cache.write_text("retain")
+    retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[], scan_partial=True)
+    config = SimpleNamespace(retention_scan_slice_entries=128, retention_scan_slice_bytes=32768, retention_scan_slice_ms=1000)
+    def advance(state):
+        previous = {"storage_maintenance": state} if state else {}
+        return _owner_tick(home_paths, previous, retention, now=200_000,
+                                                   include_global_indexes=True, config=config)
+    source = Path(home).joinpath(*PARTS, 'tool_calls.jsonl')
+    source.parent.mkdir(parents=True, exist_ok=True)
+    records = [ToolCallRecord(call_id=str(i), tool_name='read_file', owner_id='local/main', task_id='audit-task').to_dict()
+               for i in range(3)]
+    raw = (json.dumps(records[0]) + '\n{broken\n' + json.dumps(records[1]) + '\n' + json.dumps(records[2]) + '\n').encode()
+    source.write_bytes(raw)
+    index = OwnerReadIndex(home)
+    before = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
+    assert before['coverage']['reason'] == 'index_missing'
+    from agent_py_agent.agent.user_space.home_index_rebuild import maintain_home_indexes_lane
+    from agent_py_agent.agent.user_space.home_indexes import (
+        TaskIndexRef,
+        latest_task_refs,
+        register_task_ref,
+    )
+    from agent_py_agent.agent.user_space.storage_lanes import resolve_storage_lane
+    assert resolve_storage_lane('global_indexes') is maintain_home_indexes_lane
+    canonical = Path(home) / 'runs' / 'day' / 'canonical'
+    (canonical / 'work').mkdir(parents=True)
+    (canonical / 'work/state.json').write_text(json.dumps(dict(task_id='canonical', primary_run_id='canonical-run', status='DONE')))
+    register_task_ref(home_paths, TaskIndexRef(owner_id='local/main', task_id='canonical',
+        task_path=canonical, status='active', title='canonical'))
+    state = advance(None)
+    assert {'task_call_telemetry', 'global_indexes'} <= set(state['preservation_lanes']['ran'])
+    assert 'global_indexes' not in state['preservation_lanes']['fallback_kinds']
+    assert latest_task_refs(home_paths, owner_id='local/main')[0]['status'] == 'done'
+    assert state['deletion_enabled'] is False
+    assert source.read_bytes() == raw
+    assert (home_paths.owner_cache_dir / 'old.tmp').exists()
+    page = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
+    assert {row['call_id'] for row in page['rows']} == {'0', '1', '2'}
+    assert page['coverage']['skipped_records'] == 1
+    assert page['coverage']['record_errors'][0]['code'] == 'invalid_json'
+    # 跨实例只读仍披露已跳过坏行，不能靠进程缓存隐藏coverage。
+    view = index.capture_view('telemetry', (*PARTS, 'tool_calls.jsonl'))
+    assert view['skipped_records'] == 1
+    assert view['status'] == 'complete'
+
+    ToolTelemetryLedger(home, owner_id='local/main').record_tool_call(
+        ToolCallRecord(call_id='appended', tool_name='read_file', owner_id='local/main', task_id='audit-task'))
+    advance(state)
+    newer = ToolTelemetryLedger(home, owner_id='local/main').query_retained_tool_calls_page(task_id='audit-task')
+    assert {row['call_id'] for row in newer['rows']} == {'0', '1', '2', 'appended'}
+    assert newer['coverage']['generation'] == view['generation']
 
 
 def test_projection_does_not_read_corrupt_retention_or_delete_held_ledger(tmp_path):
@@ -106,7 +108,7 @@ def test_projection_does_not_read_corrupt_retention_or_delete_held_ledger(tmp_pa
     for _ in range(32):
         request = StorageLaneRequest(kind='task_call_telemetry', home=SimpleNamespace(owner_home_dir=owner),
             now=200_000, cursor=cursor, budget=StorageLaneBudget(2, 4096, None),
-            legal_hold=True, coordinator=True, pressure=None, commit=lambda op: op())
+            legal_hold=True, include_global_indexes=True, pressure=None, commit=lambda op: op())
         receipt = validate_lane_receipt(maintain_tool_call_projection_lane(request))
         assert receipt['items'] <= 2 and receipt['bytes'] <= 4096
         assert not receipt.get('deleted_items', 0)
@@ -149,9 +151,6 @@ def test_partial_retention_pending_resumes_completed_projection_on_next_real_tic
 
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.home_retention import maintenance_fence
-    from agent_py_agent.agent.user_space.owner_maintenance import (
-        run_owner_storage_maintenance_slice,
-    )
     home = replace(ensure_my_agent_home(tmp_path / 'home'), owner_id='local/main')
     source = home.owner_home_dir.joinpath(*PARTS, 'tool_calls.jsonl')
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -162,9 +161,9 @@ def test_partial_retention_pending_resumes_completed_projection_on_next_real_tic
     maintenance_fence(previous)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[], scan_partial=True)
     config = SimpleNamespace(retention_scan_slice_entries=4, retention_scan_slice_bytes=8192, retention_scan_slice_ms=100)
-    state = run_owner_storage_maintenance_slice(home, previous, retention, now=200_000,
-        coordinator=True, commit_transition=lambda op: op(), config=config)
-    assert 'task_call_telemetry' in state['coordinator_lanes']['ran']
+    state = _owner_tick(home, previous, retention, now=200_000,
+        include_global_indexes=True, config=config)
+    assert 'task_call_telemetry' in state['preservation_lanes']['ran']
     page = ToolTelemetryLedger(home.owner_home_dir).query_retained_tool_calls_page()
     assert [row['call_id'] for row in page['rows']] == ['new']
     assert state['deletion_enabled'] is False
@@ -176,9 +175,6 @@ def _projection_maintenance(tmp_path, monkeypatch, *, intercept=None):
 
     from agent_py_agent.agent.user_space import storage_lanes
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import (
-        run_owner_storage_maintenance_slice,
-    )
 
     home = replace(ensure_my_agent_home(tmp_path / 'home'), owner_id='local/main')
     original = storage_lanes.resolve_storage_lane
@@ -192,8 +188,8 @@ def _projection_maintenance(tmp_path, monkeypatch, *, intercept=None):
                              retention_scan_slice_ms=1000)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[], scan_partial=True)
     def tick(state=None):
-        return run_owner_storage_maintenance_slice(home, {'storage_maintenance': state} if state else {},
-            retention, now=200_000, coordinator=True, commit_transition=lambda op: op(), config=config)
+        return _owner_tick(home, {'storage_maintenance': state} if state else {},
+            retention, now=200_000, include_global_indexes=True, config=config)
     return home, tick
 
 
@@ -260,22 +256,22 @@ def test_projection_generation_only_resumes_changed_active_or_sealed_sources(tmp
     state = _finish_projection(tick)
     proof = json.loads(json.dumps(state['projection_source_revisions']))
     unchanged = tick(state)
-    assert 'task_call_telemetry' not in unchanged['coordinator_lanes']['ran']
+    assert 'task_call_telemetry' not in unchanged['preservation_lanes']['ran']
     assert unchanged['projection_source_revisions'] == proof
     assert unchanged['pending_kinds'] == ['global_indexes']
     ledger.record_tool_call(ToolCallRecord(call_id='appended', tool_name='read_file'))
     appended = tick(unchanged)
-    assert 'task_call_telemetry' in appended['coordinator_lanes']['ran']
+    assert 'task_call_telemetry' in appended['preservation_lanes']['ran']
     assert _retained_call_ids(ledger) == {'first', 'appended'}
     state = _finish_projection(tick, appended)
     sealed = home.owner_home_dir.joinpath(*PARTS, 'tool_calls.0000000000000000001.jsonl')
     sealed.write_text(json.dumps(ToolCallRecord(call_id='sealed', tool_name='read_file').to_dict()) + '\n')
     changed = tick(state)
-    assert 'task_call_telemetry' in changed['coordinator_lanes']['ran']
+    assert 'task_call_telemetry' in changed['preservation_lanes']['ran']
     state = _finish_projection(tick, changed)
     assert _retained_call_ids(ledger) == {'first', 'appended', 'sealed'}
     assert state['deletion_enabled'] is False and sealed.exists()
-    assert 'task_call_telemetry' not in tick(state)['coordinator_lanes']['ran']
+    assert 'task_call_telemetry' not in tick(state)['preservation_lanes']['ran']
 
 
 def test_projection_completion_does_not_save_a_generation_changed_inside_lane(tmp_path, monkeypatch):

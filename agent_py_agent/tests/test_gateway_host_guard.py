@@ -21,7 +21,7 @@ _HOST_PID = 43210
 # 函数用途: 准备临时配置与旧Agent替身，避免不存在的示例文件抢先遮住原自停拒绝断言。
 def _agent_and_paths(tmp_path):
     (tmp_path / "c.yaml").write_text(
-        "model_backend: echo\ngateway_worker_process_count: 0\ngateway_stop_timeout: 5\ngateway_port: 0\n"
+        "model_backend: echo\ngateway_stop_timeout: 5\ngateway_port: 0\n"
         + f"my_agent_home: {tmp_path / 'home'}\n",
         encoding="utf-8",
     )

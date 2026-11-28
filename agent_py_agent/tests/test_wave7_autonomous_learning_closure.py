@@ -1237,13 +1237,16 @@ def test_r3_b3_package_metadata_scope_survives_projection():
 def test_r3_f17_discovery_uses_maintenance_clock_not_hot_mtime(learned, clock, expected):
     import time
 
-    from agent_py_agent.tests.test_gateway_learning_discovery import learning_sources
+    from agent_py_agent.agent.capability.skill_learning import (
+        SkillLearningService,
+        SkillLearningSettings,
+    )
 
     home, store = learned
     with store.state_lock():
         store.save_registry(replace(store.load_registry(), last_maintenance_at=time.time() if clock == 'recent' else clock))
-    refs = learning_sources(SimpleNamespace(home=home, store=store))
-    assert len(refs) == expected
+    service = SkillLearningService(store, SkillLearningSettings(maintenance_mode='autonomous'), SimpleNamespace())
+    assert service.has_maintenance_work() is bool(expected)
 
 
 # LLM: 分页要同时给出准确 total 和 total_count；内容 hash 不变但激活代次变化时旧游标仍必须失效。

@@ -21,26 +21,20 @@ import pytest
 from agent_py_agent.agent.backends.anthropic import AnthropicCompatibleBackend
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
 from agent_py_agent.agent.backends.errors import ProviderRequestRejectedError
+from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import request_context, request_http_client
 from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.gateway_parts.control_operation_service import drain_stop_obligations
+from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import tui_actions, tui_worker, tui_worker_paths
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
-from agent_py_agent.tests.test_gateway_active_input_transport import (
-    AdmissionLimits,
-    OwnerIdentity,
-    c_http,
-    claim_request,
-    coordinator_execution_scope,
-    freeze_coordinator_claim,
-    inputs,
-    read_json_file,
-    session_scope_for_request,
-)
+from agent_py_agent.tests.test_local_ask_owner_transport import _http_case
 
 PHASES = ("P1_queued", "P2_prep", "P3_between_tools", "P4_final_stream",
           "P5_server_done_client_stale", "P6_both_done", "P7_ended")
@@ -186,8 +180,8 @@ class _Cell:
     # LLM: All paths are fixture-owned; server.agent is the same real owner agent, not a fake service.
     # 函数用途: 组装隔离客户端、运行时、真实工作线程以及独立账本。
     def __init__(self, tmp_path, monkeypatch, pytest_request, real, phase, action, ending):
-        self.agent, _backend, self.gate, _control, _drain, self.server, _close = real
-        self.server.agent = self.agent
+        self.agent, _, self.server = real
+        self.paths = gateway_paths(self.agent)
         self.mp, self.phase, self.action, self.ending = monkeypatch, phase, action, ending
         self.deadline = time.monotonic() + float(pytest_request.config.getoption("timeout") or 60.0)
         self.changed, self.reached, self.release = (threading.Event() for _ in range(3))
@@ -206,7 +200,7 @@ class _Cell:
         assert self.client.home_paths.owner_home_dir == self.agent.home_paths.owner_home_dir
         self.runtime = TuiRuntime("tb-matrix")
         self.jobs, self.stop_event = queue.Queue(), threading.Event()
-        self.params = SimpleNamespace(agent=self.client, paths=self.gate.paths, use_gateway=True,
+        self.params = SimpleNamespace(agent=self.client, paths=self.paths, use_gateway=True,
             args=SimpleNamespace(no_save=False, resume_context=None, gateway_timeout=None),
             state_lock=threading.RLock(), history_lock=threading.RLock(), is_running_ref=[False],
             pending_jobs_ref=[0], running_prompt_ref=[""], running_request_id_ref=[""],
@@ -243,8 +237,8 @@ class _Cell:
             if predicate():
                 return
             print("TB_WAIT", description, "accepted", [row["body"].get("request_id") for row in self.ledger["accepted"]],
-                  "inbox", [path.name for path in self.gate.paths.inbox.glob("*.json")],
-                  "processing", [path.name for path in self.gate.paths.processing.glob("*.json")],
+                  "inbox", [path.name for path in self.paths.inbox.glob("*.json")],
+                  "processing", [path.name for path in self.paths.processing.glob("*.json")],
                   "jobs", self.jobs.unfinished_tasks, flush=True)
             assert self.changed.wait(self.remaining()), f"waiting for {description}: {self.ledger!r}"
 
@@ -476,33 +470,30 @@ class _Cell:
         return ModelResponse(text=f"本轮已完成-{rid}-{call_number}", backend=backend.name)
 
     # LLM: The ledger stores the on-disk claim before the real canonical runner consumes it.
-    # 函数用途: 使用真实 claim、协调作用域及生产执行函数运行一次请求。
-    def run_claim(self, claim):
+    # 函数用途: 用原执行函数消费已准入的请求，结束时归还同一用户和会话的执行位。
+    def run_claim(self, claim, user_key, conversation_key):
         record = read_json_file(claim.path)
         self.ledger["claims"].append(record)
         self.executing_id = claim.request_id
         try:
-            with coordinator_execution_scope(self.gate, claim, self.agent):
-                assert worker._process_claimed_gateway_request_path(
-                    self.agent, self.gate.paths, claim.path, claim.lease_owner, claim=claim) is True
+            assert worker._process_claimed_gateway_request_path(
+                self.agent, self.paths, claim.path, claim.lease_owner, claim=claim) is True
         finally:
+            worker.admission.release(user_key, conversation_key=conversation_key)
             self.executing_id = ""
             self.changed.set()
 
-    # LLM: Admission and claim use the real accepted inbox request and frozen coordinator decision.
     # 函数用途: 只认领真实首条已接收请求，已被真实停止的请求不再执行。
     def start_first(self):
-        path = self.gate.paths.inbox / f"{self.first_id}.json"
+        path = self.paths.inbox / f"{self.first_id}.json"
         if not path.exists():
-            assert (self.gate.paths.terminal / path.name).exists()
+            assert (self.paths.terminal / path.name).exists()
             return
-        receipt = inputs.read_gateway_input_receipt(self.gate.paths, self.first_id)
-        decision = self.gate.admit(path, (OwnerIdentity.local_main(), session_scope_for_request(receipt.prepared_request)),
-                                   AdmissionLimits(8, 8))
-        assert decision["status"] == "admitted", decision
-        claim = claim_request(self.gate.paths, path, coordinator_snapshot=freeze_coordinator_claim(self.gate, decision))
-        assert claim is not None
-        self.runner = self._start(lambda: self.run_claim(claim))
+        submitted = []
+        worker.dispatch_pending_requests(self.paths, worker.AdmissionLimits(1, 1),
+                                        lambda *claimed: submitted.append(claimed))
+        assert len(submitted) == 1 and submitted[0][0].request_id == self.first_id
+        self.runner = self._start(lambda: self.run_claim(*submitted[0]))
 
     # LLM: Wait for canonical reconciler completion; local busy refusals create no outbox row.
     # 函数用途: 在实际边界从真实用户入口注入动作。
@@ -560,7 +551,7 @@ class _Cell:
             assert not self.errors, self.errors
             assert self.remaining() > 0, f"waiting for stop convergence: {self.ledger!r}"
             self.changed.clear()
-            due = drain_stop_obligations(self.agent, self.gate.paths)
+            due = drain_stop_obligations(self.agent, self.paths)
             if len(self.ledger["controls"]) <= count:
                 self.changed.wait(self.remaining() if due is None else min(self.remaining(), due))
         result = self.ledger["controls"][count]
@@ -581,13 +572,12 @@ class _Cell:
             # file: otherwise the test can claim it during acceptance confirmation.
             self.until(lambda: self.quiet() or self.accepted_inbox_ready(),
                        "accepted producer request or settled TUI")
-            self.gate.release_settled()
-            worker.dispatch_pending_requests(self.gate.paths, AdmissionLimits(8, 8),
-                lambda claim, *_scope: submitted.append(claim), admission_gate=self.gate)
-            print("TB_DISPATCH", [claim.request_id for claim in submitted], flush=True)
-            for claim in submitted:
-                self.run_claim(claim)
-            inputs.reconcile_gateway_input_receipts(self.gate.paths, self.agent)
+            worker.dispatch_pending_requests(self.paths, worker.AdmissionLimits(8, 8),
+                                             lambda *claimed: submitted.append(claimed))
+            print("TB_DISPATCH", [claim.request_id for claim, _, _ in submitted], flush=True)
+            for claimed in submitted:
+                self.run_claim(*claimed)
+            inputs.reconcile_gateway_input_receipts(self.paths, self.agent)
             self.until(lambda: self.quiet() or self.accepted_inbox_ready(),
                        "next producer request or settled TUI")
             if not submitted and self.quiet():
@@ -598,7 +588,7 @@ class _Cell:
     # LLM: Only already acknowledged producer files drive test-owned dispatch; no payload is written.
     # 函数用途: 等真实客户端确认接收后，再让测试调度器消费该请求。
     def accepted_inbox_ready(self):
-        return any((self.gate.paths.inbox / f"{row['body']['request_id']}.json").exists()
+        return any((self.paths.inbox / f"{row['body']['request_id']}.json").exists()
                    for row in self.ledger["accepted"])
 
     # LLM: An empty dispatch tick is not quiescence while async producers still own work.
@@ -613,8 +603,8 @@ class _Cell:
     def snapshot(self):
         for row in self.ledger["accepted"]:
             rid = row["body"]["request_id"]
-            self.ledger["receipts"][rid] = inputs.read_gateway_input_receipt(self.gate.paths, rid)
-            path = self.gate.paths.terminal / f"{rid}.json"
+            self.ledger["receipts"][rid] = inputs.read_gateway_input_receipt(self.paths, rid)
+            path = self.paths.terminal / f"{rid}.json"
             if path.exists():
                 self.ledger["terminals"][rid] = read_json_file(path)
         threads = self.agent.conversation_store.threads.list(limit=0)
@@ -645,13 +635,13 @@ class _Cell:
         assert not self.errors, self.errors
 
 
-# LLM: Reuse c_http unchanged; HOME and MY_AGENT_HOME are fixture temp paths for every Python run.
 # 函数用途: 建立和回收一个完整隔离的真实生命周期测试环境。
 @contextmanager
 def _cell(tmp_path, monkeypatch, request, phase="P6_both_done", action="new", ending=""):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
-    with c_http(tmp_path, monkeypatch) as real:
+    monkeypatch.setattr(worker, "admission", worker.GatewayAdmission())
+    with _http_case(tmp_path, monkeypatch) as real:
         case = _Cell(tmp_path, monkeypatch, request, real, phase, action, ending)
         try:
             yield case
@@ -673,7 +663,7 @@ def test_lifecycle_seam_matrix(tmp_path, monkeypatch, request, phase, action, en
         case.until(case.first_submitted.is_set, "first /ask accepted")
         if phase == "P1_queued":
             case.until(case.reached.is_set, "queued phase before client running-state publication")
-            assert (case.gate.paths.inbox / f"{case.first_id}.json").exists()
+            assert (case.paths.inbox / f"{case.first_id}.json").exists()
             case.act(action)
             case.start_first()
         else:
@@ -691,7 +681,7 @@ def test_lifecycle_seam_matrix(tmp_path, monkeypatch, request, phase, action, en
             case.act(action)
         case.settle()
         if phase == "P7_ended":
-            terminal = read_json_file(case.gate.paths.terminal / f"{case.first_id}.json")
+            terminal = read_json_file(case.paths.terminal / f"{case.first_id}.json")
             assert terminal["status"] in ({"cancelled", "stopped", "interrupted"} if ending == "cancelled" else {ending}), terminal
         tui_enter(case.params, "probe-下一轮")
         case.until(lambda: any(row["text"] == "probe-下一轮" for row in case.ledger["accepted"]), "probe HTTP acceptance")

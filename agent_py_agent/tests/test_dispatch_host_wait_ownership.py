@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.background import dispatch
-from agent_py_agent.agent.gateway_parts import multiprocess_drain_process as native_wait
 from agent_py_agent.agent.subagents import process_control
 from agent_py_agent.agent.tooling import process_registry
+from agent_py_agent.agent.tooling.pty_process_lifecycle import darwin_zombie_wait_status
 
 
 @contextmanager
@@ -32,7 +32,11 @@ def child():
 def wait_exit_event(pid):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        if native_wait._original_waitid(pid, nowait=True) is not None:
+        if sys.platform == 'darwin':
+            exited = darwin_zombie_wait_status(pid) is not None
+        else:
+            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        if exited:
             return
         threading.Event().wait(.001)
     pytest.fail('测试自有child没有产生内核退出事件')

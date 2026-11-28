@@ -191,7 +191,6 @@ def test_actual_admit_then_stale_t_releases_exact_unstarted_reservation(tmp_path
     payload = worker.read_json_file_report(claim.path).payload
     key = worker.request_conversation_key(payload)
     executed = []
-    monkeypatch.setattr(worker, "_reject_worker_route", lambda *_: False)
     monkeypatch.setattr(worker, "_resolve_request_agent", lambda *_: agent)
     monkeypatch.setattr(worker, "_execute_claimed_gateway_request", lambda *_: executed.append(True))
     original = worker.gateway_turn_transition

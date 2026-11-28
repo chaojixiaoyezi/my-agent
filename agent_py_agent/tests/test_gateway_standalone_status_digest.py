@@ -1,9 +1,11 @@
 import pytest
 
 from agent_py_agent.agent.gateway_parts import standalone_inventory as inventory
-from agent_py_agent.agent.gateway_parts import standalone_migration as migration
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-from agent_py_agent.tests.test_gateway_standalone_migration import _prepare, stopped_home
+from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
+    StopInventoryBlocked,
+    responsibility_digest,
+)
+from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
 
 
 @pytest.mark.parametrize('table', ['agent_runs', 'task_runs'])
@@ -14,8 +16,8 @@ def test_unknown_runtime_status_is_not_migration_authority(tmp_path, monkeypatch
         conn.commit()
     inventory.prepare_standalone_read_facilities(case.home)
     before=case.paths.state.read_bytes()
-    with coordinator_guard(case.paths.root, 2), pytest.raises(migration.StandaloneMigrationRejected):
-        _prepare(case)
+    with pytest.raises(StopInventoryBlocked):
+        inventory.standalone_inventory(case.home, case.config, case.paths)
     assert case.paths.state.read_bytes()==before
 
 
@@ -25,7 +27,7 @@ def test_original_known_run_states_do_not_become_physical_busy(tmp_path,monkeypa
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
     from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
     case=stopped_home(tmp_path,monkeypatch)
-    case.configure(0)
+    case.configure()
     with case.repo._runtime_connection() as conn:
         conn.execute("UPDATE "+table+" SET status=?",(status,))
         conn.commit()
@@ -33,10 +35,7 @@ def test_original_known_run_states_do_not_become_physical_busy(tmp_path,monkeypa
     with standalone_lifecycle_guard(case.paths.root) as held:
         fact=record_standalone_stop(case.context,held,cleanup)
     assert fact["standalone_stop"]["blockers"]==[]
-    case.args,case.config=case.configure(2)
-    with coordinator_guard(case.paths.root,2):
-        controller=_prepare(case)
-        assert not controller._all_quarantined
+    assert fact["standalone_stop"]["sources"]["digest"]
 
 
 def test_valid_responsibility_row_change_after_stop_cannot_replace_stop_digest(tmp_path,monkeypatch):
@@ -46,6 +45,7 @@ def test_valid_responsibility_row_change_after_stop_cannot_replace_stop_digest(t
         conn.commit()
     inventory.prepare_standalone_read_facilities(case.home)
     before=case.paths.state.read_bytes()
-    with coordinator_guard(case.paths.root,2),pytest.raises(migration.StandaloneMigrationRejected,match="stop_responsibility_changed"):
-        _prepare(case)
+    import json
+    captured = json.loads(before)["standalone_stop"]["sources"]["digest"]
+    assert responsibility_digest(inventory.standalone_inventory(case.home, case.config, case.paths)) != captured
     assert case.paths.state.read_bytes()==before

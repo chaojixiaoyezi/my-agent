@@ -1,4 +1,4 @@
-"""S-EVT 回归测试：Q-15（非协调者冻结复核）、Q-16（整段最大时间戳证明）、Q-17（隔离段 inode 核验）、
+"""S-EVT 回归测试：Q-15（本地冻结复核）、Q-16（整段最大时间戳证明）、Q-17（隔离段 inode 核验）、
 Q-22（无库事件目录扫描游标持久化）、Q-23（不可读与隔离失败回执准确计数及重验位置）。"""
 from __future__ import annotations
 
@@ -88,12 +88,12 @@ def _build_over_slice_segment(events_path: Path, *, include_recent_after_slice: 
 
 
 # ============================================================================
-# Q-15: 非协调者路径提交前 legal_hold 策略复核
+# Q-15: 本地路径提交前 legal_hold 策略复核
 # ============================================================================
 
 
 def test_q15_classic_no_db_rechecks_legal_hold_after_discovery_and_resumes(tmp_path, monkeypatch):
-    """Q-15：普通非协调者路径在发现工作区后、物理删除前遇到 legal_hold 发布，必须停止删除并返回可续游标。"""
+    """Q-15：日常维护路径在发现工作区后、物理删除前遇到 legal_hold 发布，必须停止删除并返回可续游标。"""
     home, _directory, segments = _setup_no_db_workspace(tmp_path)
     expired = segments / "2026-06-25.jsonl"
     expired.write_bytes(_event_line("old-1", _OLD))
@@ -187,7 +187,7 @@ def test_q15_classic_db_and_lane_recheck_legal_hold_before_destructive_commit(tm
     seg.write_bytes(_event_line("seg-old", _OLD))
     write_event_segment_manifest_unlocked(seg, store._events_db_identity)
 
-    # 1. 非协调者日维护路径：在 _local_store_database_paths 返回后立刻发布 legal_hold。
+    # 1. 本地日维护路径：在 _local_store_database_paths 返回后立刻发布 legal_hold。
     real_discover = owner_maintenance._local_store_database_paths
 
     def discover_then_hold(root, *, include_event_files=False, include_segment_only_dirs=False):
@@ -207,7 +207,7 @@ def test_q15_classic_db_and_lane_recheck_legal_hold_before_destructive_commit(tm
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 3
 
-    # 2. 非协调者 storage lane 路径：在 _local_events_precheck 后发布 legal_hold。
+    # 2. 本地 storage lane 路径：在 _local_events_precheck 后发布 legal_hold。
     monkeypatch.setattr(owner_maintenance, "_local_store_database_paths", real_discover)
     _write_policy(home, legal_hold=False)
     real_precheck = maintenance._local_events_precheck
@@ -225,7 +225,7 @@ def test_q15_classic_db_and_lane_recheck_legal_hold_before_destructive_commit(tm
         cursor={},
         budget=StorageLaneBudget(None, None, None),
         legal_hold=False,
-        coordinator=False,
+        include_global_indexes=False,
         pressure=None,
         commit=None,
     )
@@ -259,26 +259,6 @@ def test_q15_policy_tightening_mid_round_vetoes_with_retention_refused(tmp_path,
     assert receipt["reason"] == "retention_refused"
     assert receipt.get("partial") is True
     assert seg.is_file()
-
-
-def test_q15_coordinator_path_preserves_existing_commit_behavior(tmp_path):
-    """Q-15：协调者路径继续沿既有 commit_transition 提交校验，不被普通路径写门改动。"""
-    home, _directory, segments = _setup_no_db_workspace(tmp_path)
-    seg = segments / "2026-06-25.jsonl"
-    seg.write_bytes(_event_line("old-1", _OLD))
-    commits = []
-
-    def coordinator_commit(operation):
-        commits.append(operation)
-        return operation()
-
-    receipt = owner_maintenance._maintain_local_store_events(
-        home, now=_NOW, commit_transition=coordinator_commit,
-    )
-    assert receipt["executed"] is True
-    assert receipt["removed_segments"] == 1
-    assert len(commits) >= 1
-    assert not seg.exists()
 
 
 # ============================================================================

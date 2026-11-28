@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +34,6 @@ from agent_py_agent.agent.agent_core.runtime.context_compactor import RuntimeCom
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.backends import BaseBackend, ModelResponse
 from agent_py_agent.agent.common.managed_owner_generation import (
-    current_managed_owner_generation,
     require_agent_managed_owner_generation,
 )
 from agent_py_agent.agent.conversation import (
@@ -55,7 +54,6 @@ from agent_py_agent.agent.conversation.session_tasks import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import managed_owner_runtime
-from agent_py_agent.agent.gateway_parts import multiprocess_mode as mode
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import (
     ManagedOwnerPool,
     managed_owner_pool_for_agent,
@@ -90,7 +88,6 @@ from agent_py_agent.agent.user_space.managed_dispatch_recovery import (
 from agent_py_agent.agent.user_space.managed_user_governance import ManagedUserGovernanceService
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
-    ensure_owner_home,
     resolve_owner_home,
 )
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
@@ -110,7 +107,6 @@ from agent_py_agent.tests.test_plugin_host_v2_requests import (
 from agent_py_agent.tests.test_plugin_host_v2_requests import (
     public_case as _public_case,
 )
-from agent_py_agent.tests.test_rework_r9_managed_dispatch_recovery import _legacy_dispatch
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_rework_r9_managed_dispatch_runtime.py
@@ -269,153 +265,8 @@ def test_managed_runtime_is_restricted_and_keeps_same_owner_model_selection(host
     assert all("deployment-secret" not in call["messages"] for call in calls)
     assert agent.conversation_store.threads.require(selected["thread_id"]).model_profile_id == chosen
 
-@pytest.fixture
-def countn(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import freeze_worker_bootstrap
-    from agent_py_agent.agent.gateway_parts.multiprocess_route import WorkerPartition, owner_worker
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 
-    monkeypatch.setattr(mode, "_WORKER_PARTITION", None)
-    home = (tmp_path / "home").resolve()
-    repo = (tmp_path / "repo").resolve()
-    config = AgentConfig(my_agent_home=str(home), model_backend="echo", api_key="deployment-secret", prompt_files=[])
-    SimpleAgent(replace(config), repo)
-    names = [f"user{index:02d}" for index in range(40)]
-    good = next(name for name in names if owner_worker(OwnerIdentity.local_user(name), 2) == 0)
-    wrong = next(name for name in names if owner_worker(OwnerIdentity.local_user(name), 2) == 1)
-    lifecycle = LocalUserLifecycle(LocalUserStore(home))
-    for name in (good, wrong):
-        lifecycle.create(name, idempotency_key=f"managed_{name}_0001")
-    # 组件夹具显式准备C物化输出（真实CountN由C在认领前物化）；W本身不补建owner目录。
-    ensure_owner_home(home, OwnerIdentity.local_user(good))
-    managed_home = LocalUserStore(home).owner_home(good)
-    dispatch = _legacy_dispatch(managed_home, "Frozen legacy work")
-    paths = gateway_paths_from_root(home / "gateway")
-    ensure_gateway_folders(paths)
-    launch = mode.WorkerLaunch(WorkerPartition(0, 2, "r9-managed"), home / "gateway", home, os.getppid(),
-                               workspace_roots=(repo,))
-    monkeypatch.setenv("MY_AGENT_GATEWAY_WORKER", mode.worker_environment(launch, {})["MY_AGENT_GATEWAY_WORKER"])
-    assert mode.establish_worker_mode(launch) == {"ok": True}
-    return SimpleNamespace(frozen=freeze_worker_bootstrap(launch), config=config, repo=repo, home=home, paths=paths,
-                           good=OwnerIdentity.local_user(good), wrong=OwnerIdentity.local_user(wrong),
-                           managed_home=managed_home, dispatch=dispatch)
 
-def test_countn_worker_pool_hosts_managed_owner_under_frozen_bootstrap(countn):
-    from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import WorkerBootstrapError
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-
-    pool = create_worker_pool(countn.frozen, countn.config, countn.repo)
-    managed = pool.managed_owner_pool
-    assert isinstance(managed, ManagedOwnerPool)
-    with pytest.raises(HostAPIError) as caught:
-        pool.get(countn.good)
-    assert caught.value.code == "MANAGED_USER_BUSINESS_SCOPE_REQUIRED"
-    with managed.acquire_pinned(countn.good) as agent:
-        assert agent._gateway_worker_partition is countn.frozen.launch.partition
-        assert agent.home_paths.owner_home_dir == countn.managed_home.home_dir
-        assert agent.conversation_store.storage.root == canonical_conversation_root(countn.managed_home)
-        assert agent.root == countn.repo and list(agent.workspace_roots) == [countn.repo]
-        assert agent.config.api_key == "" and agent.config.model_backend != "echo"
-        with pool._lock:
-            assert _pool_total_live_locked(pool) == 1
-        assert managed.gauges() == {"cached": 1, "building": 0, "pinned": 1}
-    with pytest.raises(WorkerBootstrapError):
-        managed.get(countn.wrong)
-    assert managed.gauges() == {"cached": 1, "building": 0, "pinned": 0}
-
-def test_countn_claims_run_on_managed_pool_without_retargeting_frozen_legacy_wake(countn, monkeypatch, calls):
-    from agent_py_agent.agent.gateway_parts import multiprocess_dispatch_binding as binding_module
-    from agent_py_agent.agent.gateway_parts import request_worker
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-        execute_background_request,
-    )
-    from agent_py_agent.agent.gateway_parts.multiprocess_background_request import freeze_source
-    from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_binding import ExecutionBinding
-    from agent_py_agent.agent.gateway_parts.multiprocess_execution import execute_worker_claim
-    from agent_py_agent.agent.gateway_parts.multiprocess_worker_agent import create_worker_pool
-    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
-
-    pool = create_worker_pool(countn.frozen, countn.config, countn.repo)
-    managed = pool.managed_owner_pool
-    checked, processed = [], []
-    monkeypatch.setattr(binding_module, "bind_claimed_request", lambda snapshot, claim, payload: ExecutionBinding(snapshot, claim))
-    monkeypatch.setattr(binding_module, "require_execution_binding", lambda binding, payload: countn.good)
-    monkeypatch.setattr(binding_module, "require_execution_agent",
-                        lambda binding, payload, agent: checked.append(agent) or countn.good)
-    monkeypatch.setattr(pool, "get", lambda *_args, **_kwargs: pytest.fail("ordinary pool must not host a managed owner"))
-
-    # LLM: 替身只替代外层回合收口；后台来源仍由真实原消费者在原T门内读取与处理。
-    # 函数用途: 在受管租用与代次绑定内执行原后台请求消费者。
-    def process(agent, paths, path, worker_id, *, claim):
-        assert current_managed_owner_generation() is agent._managed_owner_generation
-        assert managed.gauges()["pinned"] == 1
-        processed.append(execute_background_request({"agent": agent, "request": json.loads(path.read_text()),
-                                                     "request_path": path, "request_id": claim.request_id}))
-        if processed[-1]['outcome'] == 'pending':
-            from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import (
-                requeue_pending_background_request,
-            )
-
-            assert requeue_pending_background_request({'background_result': processed[-1]}, agent)
-            pending = countn.paths.inbox / path.name
-            assert json.loads(pending.read_text())['metadata']['background_source'] == frozen_ref
-        return True
-
-    monkeypatch.setattr(request_worker, "_process_claimed_gateway_request_path", process)
-
-    # LLM: 请求文件是已认领processing回合的原字段子集；attempt与id即T门复核的执行身份。
-    # 函数用途: 以一个冻结来源执行一次已认领W请求。
-    def run_claim(request_id, ref):
-        path = countn.paths.processing / f"{request_id}.json"
-        path.write_text(json.dumps({"id": request_id, "kind": "background", "status": "processing", "turn_phase": "open",
-                                    "execution_attempt_id": "attempt-1", "lease_epoch": 1, "lease_owner": "worker-0",
-                                    "metadata": {"background_source": ref}}))
-        claim = GatewayClaim(path, request_id, "attempt-1", 1, "worker-0")
-        return execute_worker_claim(SimpleNamespace(bootstrap=countn.frozen), claim, pool)
-
-    legacy = open_legacy_conversation_store(countn.managed_home)
-    wake_id = countn.dispatch.legacy_wake.wake_signal_id
-    # 超过线程窗口，证明迁移完整分页身份，不能只拷task_ids使旧历史丢失或incomplete。
-    for number in range(129):
-        legacy.tasks.bind({"thread_id": countn.dispatch.legacy_wake.thread_id,
-                           "task_id": f"old-history-{number}", "goal": "已完成历史", "status": "completed"})
-    history = tuple(legacy.tasks.iter_task_ids(countn.dispatch.legacy_wake.thread_id))
-    assert len(history) == 130
-    frozen_ref = freeze_source(countn.home, countn.good, legacy.storage.wake_signal_path(countn.dispatch.legacy_wake), "wake")
-    assert run_claim("r9-frozen-legacy", frozen_ref) is True
-    assert processed == [{"source_kind": "wake", "source_id": wake_id, "outcome": "pending",
-                          "report_count": 0}]
-    [agent] = managed.hard_agents()
-    assert checked and all(item is agent for item in checked)
-    assert managed.gauges()["pinned"] == 0 and current_managed_owner_generation() is None
-    canonical = agent.conversation_store
-    receipt = agent.home_paths.owner_data_dir / 'managed_dispatch_handoffs' / (countn.dispatch.task_id + '.json')
-    original_receipt = receipt.read_bytes()
-    for field, invalid in (('phase', 'unknown.v99'), ('owner_id', 'local/other'), ('legacy_store', 'wrong-store'), ('history_copy', {})):
-        row = json.loads(original_receipt)
-        receipt.write_text(json.dumps({**row, field: invalid}))
-        with pytest.raises(ValueError, match='background_source_store_mismatch'):
-            run_claim('r9-invalid-' + field, frozen_ref)
-        assert calls == [] and canonical.threads.load(countn.dispatch.legacy_wake.thread_id) is None
-    receipt.write_bytes(original_receipt)
-    for step in range(len(history) + 16):
-        if canonical.wakes.pending():
-            break
-        assert calls == [] and canonical.threads.load(countn.dispatch.legacy_wake.thread_id) is None
-        assert run_claim(f"r9-history-{step}", frozen_ref) is True
-        assert processed[-1]["outcome"] in {"pending", "source_changed"}
-    assert [wake.wake_signal_id for wake in canonical.wakes.pending()] == [wake_id]
-    assert legacy.wakes.pending() == [] and calls == []
-    assert tuple(canonical.tasks.iter_task_ids(countn.dispatch.legacy_wake.thread_id)) == history
-
-    canonical_ref = freeze_source(countn.home, countn.good, canonical.storage.wake_signal_path(canonical.wakes.pending()[0]), "wake")
-    assert canonical_ref["source_id"] == wake_id and canonical_ref["store_ref"] != frozen_ref["store_ref"]
-    assert run_claim("r9-canonical", canonical_ref) is True
-    assert processed[-1]["outcome"] == "handled" and len(calls) == 1
-    assert "Frozen legacy work" in calls[0]["messages"]
-    assert canonical.tasks.load(countn.dispatch.task_id).status == "completed" and canonical.wakes.pending() == []
-    assert managed.hard_agents() == [agent] and managed.gauges()["pinned"] == 0
 
 @pytest.mark.parametrize("failure", ["constructor", "ownership", "shared_capacity"])
 def test_managed_pool_build_failures_leave_no_entry_or_slot(host, monkeypatch, failure):

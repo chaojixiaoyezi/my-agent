@@ -11,7 +11,6 @@ Merged sources:
 """
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -19,7 +18,7 @@ import threading
 import time
 from argparse import Namespace
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -46,9 +45,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
 from agent_py_agent.agent.common.json_io import locked_json_path, read_json_object_report
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionOutcomeUncertainError,
-)
 from agent_py_agent.agent.concurrency.interrupt import is_interrupted, register_interruptible
 from agent_py_agent.agent.contracts.state_machine import (
     RunStateFacts,
@@ -81,14 +77,8 @@ from agent_py_agent.agent.conversation.wake_poison import (
     quarantine_decision,
     verdict_for_admission,
 )
-from agent_py_agent.agent.core import SimpleAgent, configure_canonical_background_contracts
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.delivery import ChannelCapabilities
-from agent_py_agent.agent.gateway_parts import (
-    multiprocess_background_execution as bridge,
-)
-from agent_py_agent.agent.gateway_parts import (
-    multiprocess_mode as mode,
-)
 from agent_py_agent.agent.gateway_parts import (
     request_worker as rw,
 )
@@ -97,33 +87,6 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts.command_stream import serve_command_stream
 from agent_py_agent.agent.gateway_parts.command_stream_protocol import command_approval_path
-from agent_py_agent.agent.gateway_parts.io import (
-    GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
-    gateway_request_fingerprint,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-from agent_py_agent.agent.gateway_parts.multiprocess_background_request import (
-    freeze_source,
-    read_source,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_bootstrap import freeze_worker_bootstrap
-from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_binding import bind_claimed_request
-from agent_py_agent.agent.gateway_parts.multiprocess_dispatch_claim import (
-    ClaimCandidate,
-    freeze_claim_snapshot,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_drain_sources import (
-    durable_drain_snapshot,
-    durable_items,
-    same_durable_snapshot,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_execution import worker_execution_scope
-from agent_py_agent.agent.gateway_parts.multiprocess_route import (
-    RouteStamp,
-    WorkerPartition,
-    freeze_request_route,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_stop_scope import CoordinatorStopScope
 from agent_py_agent.agent.gateway_parts.paths import (
     GatewayPaths,
     claimed_request_chunk_path,
@@ -137,32 +100,16 @@ from agent_py_agent.agent.gateway_parts.permission_bridge import (
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
-from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
-from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
-from agent_py_agent.agent.gateway_parts.standalone_migration_errors import (
-    StandaloneMigrationRejected,
+from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import (
+    StopInventoryBlocked,
+    responsibility_digest,
 )
-from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import responsibility_digest
 from agent_py_agent.agent.gateway_parts.standalone_stop import record_standalone_stop
 from agent_py_agent.agent.gateway_parts.stream_approval import (
     StreamApproval,
     StreamApprovalRequestOptions,
 )
-from agent_py_agent.agent.ingestion import (
-    harvest_execution as execution,
-)
-from agent_py_agent.agent.ingestion import (
-    harvest_parent,
-    source_worker,
-)
-from agent_py_agent.agent.ingestion import (
-    harvester as hv,
-)
-from agent_py_agent.agent.ingestion import (
-    watch_state as ws,
-)
-from agent_py_agent.agent.ingestion.watch_tool import WatchStreamTool
 from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
@@ -192,7 +139,6 @@ from agent_py_agent.agent.user_space.owner_quota import (
 )
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
-    home_paths_with_owner,
     resolve_owner_home,
 )
 from agent_py_agent.agent.user_space.task_credentials import (
@@ -201,9 +147,8 @@ from agent_py_agent.agent.user_space.task_credentials import (
     request_credential_card,
 )
 from agent_py_agent.cli import common, gateway_process
-from agent_py_agent.cli.gateway_coordinated_run import _cold_gateway_paths
+from agent_py_agent.cli.common import cold_gateway_paths
 from agent_py_agent.cli.gateway_loops import _build_background_scheduler
-from agent_py_agent.tests.support.multiprocess_dispatch_cases import reservation_for
 from agent_py_agent.tests.test_im_delegation_single_speaker import _set_route, ask, ordinary_chain
 
 # ==========================================================================
@@ -1280,10 +1225,10 @@ def _settled_lock(decision):
 def _stop_after(tmp_path, monkeypatch, complete):
     home = tmp_path / "home"
     config_path = tmp_path / "agent.yaml"
-    config_path.write_text(f'model_backend: echo\nmy_agent_home: "{home}"\ngateway_worker_process_count: 0\n')
+    config_path.write_text(f'model_backend: echo\nmy_agent_home: "{home}"\n')
     args = Namespace(config=config_path, workspace_root="")
     config = common.agent_configuration(args)[0]
-    paths = _cold_gateway_paths(args)
+    paths = cold_gateway_paths(args)
     owner = resolve_owner_home(home)
     owner.home_dir.mkdir(parents=True)
     RuntimeRepository(runtime_db_path(owner.home_dir))
@@ -1291,7 +1236,7 @@ def _stop_after(tmp_path, monkeypatch, complete):
     decision = complete(paths, owner.identity)
     identity = {"host_id": "fixture-host", "pid": os.getpid(), "start_time": "fixture-birth"}
     context = SimpleNamespace(paths=paths, config=config, config_path=config_path, process_identity=identity,
-                              process_started_at=1.0, coordinator_worker_count=0, control_plane=None)
+                              process_started_at=1.0, )
     cleanup = {"drain_complete": True, "alive_threads": [], "interrupted_model_calls": 0,
                "host_shutdown_executors": 0, "surviving_background_sessions": []}
     monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *_: None)
@@ -1335,19 +1280,6 @@ def test_normal_stop_after_completed_approval_records_stable_settled_lock(tmp_pa
     assert lock.is_file() and lock.read_bytes() == b""
 
 
-def test_drain_snapshot_classifies_completed_approval_facilities_and_keeps_requests(paths):
-    locks = [_settled_lock(complete(paths)) for complete in COMPLETIONS.values()]
-    scope = CoordinatorStopScope(2, "c-r9")
-    snapshot = durable_drain_snapshot(paths, 2)
-    # 原审批/命令设施只核身份，不变成 processing 责任；同一停止观察可重复确认。
-    assert snapshot[0][1][1] == ()
-    assert durable_items(scope, snapshot) == ()
-    assert same_durable_snapshot(snapshot, durable_drain_snapshot(paths, 2))
-    # 真实 processing 请求仍是排空责任，设施分类不吞业务项。
-    (paths.processing / "gwreq-r9-live.json").write_text(json.dumps({"id": "gwreq-r9-live"}))
-    items = durable_items(scope, durable_drain_snapshot(paths, 2))
-    assert [(item.item_ref, item.state) for item in items] == [("requests/processing/gwreq-r9-live.json", "processing")]
-    assert all(lock.is_file() and lock.read_bytes() == b"" for lock in locks)
 
 
 def _pending_decision(paths, kind):
@@ -1363,7 +1295,7 @@ def _pending_decision(paths, kind):
 @pytest.mark.parametrize("kind", sorted(COMPLETIONS))
 def test_pending_decision_and_unknown_entries_keep_blocking(paths, kind):
     decision = _pending_decision(paths, kind)
-    with pytest.raises(StandaloneMigrationRejected) as pending:
+    with pytest.raises(StopInventoryBlocked) as pending:
         _sources(paths)
     assert pending.value.reason == "processing_auxiliary_unsettled"
     assert pending.value.ref == "/".join(decision.relative_to(paths.root).parts)
@@ -1371,7 +1303,7 @@ def test_pending_decision_and_unknown_entries_keep_blocking(paths, kind):
     lock = decision.with_name(decision.name + ".lock")
     stage = decision.with_name(f".{decision.name}.{'0' * 32}.tmp")
     stage.write_bytes(b"")
-    with pytest.raises(StandaloneMigrationRejected, match="processing_auxiliary_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="processing_auxiliary_unsettled"):
         _sources(paths)
     stage.unlink()
     assert _sources(paths)[1]["gateway/" + "/".join(lock.relative_to(paths.root).parts)] == EMPTY_DIGEST
@@ -1379,7 +1311,7 @@ def test_pending_decision_and_unknown_entries_keep_blocking(paths, kind):
     unknown = (command_approval_path(paths, COMMAND_OWNER, "command-r9-pending") if kind == "host-command"
                else decision.parent.parent / "not-a-request-bucket")
     unknown.write_bytes(b"")
-    with pytest.raises(StandaloneMigrationRejected) as unexpected:
+    with pytest.raises(StopInventoryBlocked) as unexpected:
         _sources(paths)
     assert (unexpected.value.reason, unexpected.value.ref) == (
         "processing_auxiliary_unsettled", "/".join(unknown.relative_to(paths.root).parts))
@@ -1391,14 +1323,14 @@ def test_live_lock_holder_and_nonempty_lock_keep_blocking(paths, kind):
     lock = _settled_lock(decision)
     # 原锁原语持有即活跃 writer/consumer；探测不等待也不改动锁。
     with locked_json_path(decision):
-        with pytest.raises(StandaloneMigrationRejected) as held:
+        with pytest.raises(StopInventoryBlocked) as held:
             _sources(paths)
     assert (held.value.reason, held.value.ref) == (
         "processing_approval_lock_unsettled", "/".join(lock.relative_to(paths.root).parts))
     before = os.stat(lock)
     assert _sources(paths)[1]
     lock.write_bytes(b"x")
-    with pytest.raises(StandaloneMigrationRejected, match="processing_approval_lock_unsettled"):
+    with pytest.raises(StopInventoryBlocked, match="processing_approval_lock_unsettled"):
         _sources(paths)
     assert (os.stat(lock).st_dev, os.stat(lock).st_ino) == (before.st_dev, before.st_ino)
 
@@ -1421,260 +1353,3 @@ def test_unsafe_links_keep_blocking(paths, tmp_path, kind, unsafe):
         bucket.symlink_to(outside / "bucket", target_is_directory=True)
     with pytest.raises(OSError):
         _sources(paths)
-
-
-
-# ==========================================================================
-# Source: agent_py_agent/tests/test_rework_r9_harvester_request_cleanup.py
-# LLM: 真实 P3/P5 worker claim、原 background_request_scope、原租约/WAL/提交与 _finish；只替换来源 HTTP 抓取、
-#   父 Audit 任务观察与 Audit 岗位通知这三处外部协作者，每个场景至多一次普通模拟 I/O 错误或一次 typed 权限变化。
-# 模块用途: 回归 P1-R9-15——收割提交后通知失败仍在 finally 内执行原租约收尾，typed 未知/过期/冲突不删租约、不新领租约。
-# ==========================================================================
-
-_ENVELOPE = {
-    "mode": "cursor", "record_boundary": "array_item", "record_list_key": "items",
-    "cursor_field": "next_cursor", "cursor_semantics": "next_position",
-    "request": {"method": "GET", "cursor_binding": {"location": "query", "name": "since", "initial": 0},
-                "page_size_binding": {"location": "query", "name": "limit"}},
-    "valid": True,
-}
-
-
-# LLM: 与原 stamped_request 同一字段与指纹顺序，只在指纹前放入原 producer 冻结的 harvester 来源引用。
-# 函数用途: 构造携带精确 background_source 的已盖戳合成请求。
-def _stamped_harvester_request(owner, ref):
-    request = {"id": "harvest-request", "kind": "ask", "prompt": "合成收割请求", "status": "pending",
-               "user_id": "synthetic-user", "metadata": {"provider": "synthetic", "channel": "synthetic",
-               "user_id": "synthetic-user", "chat_id": "chat-a", "background_source": ref},
-               "conversation": {"channel": "synthetic", "canonical_user_id": "synthetic-user",
-                                "channel_conversation_id": "chat-a"}}
-    request[REQUEST_OWNER_KEY] = asdict(owner)
-    request["metadata"]["gateway_admin_binding_version"] = "binding-v1"
-    request["request_fingerprint"] = gateway_request_fingerprint(request, request["id"])
-    request["request_fingerprint_schema"] = GATEWAY_REQUEST_FINGERPRINT_SCHEMA
-    return freeze_request_route(request, owner, RouteStamp(2, "c-p5", 100.0, "binding-v1"))
-
-
-# LLM: 真实 owner home、真实保证档 watch 快照与原 freeze_source 引用；请求经 P3 预留、P5 快照与原 claim 入口认领。
-# 函数用途: 准备一拍原请求收割所需的 claim、来源引用、agent 与抓取计数。
-@pytest.fixture
-def harvest_case(tmp_path, monkeypatch):
-    configure_canonical_background_contracts()
-    monkeypatch.setattr(execution, "registry", ws.WatchRegistry())
-    owner = OwnerIdentity.provider_user("synthetic", "alice")
-    root = tmp_path / "home"
-    agent = SimpleNamespace(home_paths=home_paths_with_owner(home_paths(root), resolve_owner_home(root, owner)))
-    owner_home = agent.home_paths.owner_home_dir
-    state = ws.new_state(owner_home, "http://src.example/pull", {"full_read_per_pull": 4})
-    state.source_envelope = dict(_ENVELOPE)
-    state.audit_guarantee = True
-    state.owner_id = agent.home_paths.owner_id
-    ws.persist_state(state)
-    ref = freeze_source(root, owner, owner_home / "watch_state" / f"{state.watch_id}.json", "harvester")
-    request = _stamped_harvester_request(owner, ref)
-    launch = mode.WorkerLaunch(WorkerPartition(request["route"]["worker"], 2, "c-p5"), tmp_path / "gateway", root, 101)
-    monkeypatch.setattr(mode, "_WORKER_PARTITION", launch.partition)
-    paths = gateway_paths_from_root(launch.gateway_root)
-    ensure_gateway_folders(paths)
-    path = paths.inbox / f"{request['id']}.json"
-    path.write_text(json.dumps(request), encoding="utf-8")
-    snapshot = freeze_claim_snapshot(freeze_worker_bootstrap(launch), ClaimCandidate(path, request, reservation_for(request)))
-    reservation = reservation_file(paths, request["id"])
-    reservation.parent.mkdir(parents=True, exist_ok=True)
-    reservation.write_bytes(snapshot.reservation_bytes)
-    claim = claim_request(paths, path, worker_snapshot=snapshot)
-    assert claim is not None
-    current = json.loads(claim.path.read_text(encoding="utf-8"))
-    binding = bind_claimed_request(snapshot, claim, current)
-    fetches = []
-
-    def fetch(_tool, request_obj):
-        fetches.append(request_obj)
-        return True, {"items": [{"seq": n, "kind": "beat", "note": f"n{n}"} for n in range(3)],
-                      "next_cursor": 3, "has_more": False}, ""
-
-    monkeypatch.setattr(WatchStreamTool, "_fetch_json", fetch)
-    monkeypatch.setattr(harvest_parent, "observe_harvest_parent", lambda *_args: None)
-    monkeypatch.setattr(execution, "_parent_active", lambda *_args: True)
-    context = {"agent": agent, "request": current, "request_path": claim.path, "request_id": claim.request_id}
-    return SimpleNamespace(agent=agent, binding=binding, context=context, ref=ref, root=root,
-                           state=state, fetches=fetches)
-
-
-# LLM: 只在原 worker 执行域与原后台请求域内调用产品入口；返回值或异常原样交给断言。
-# 函数用途: 以原运输作用域执行一拍收割。
-def _run(case):
-    with worker_execution_scope(case.binding, case.agent), bridge.background_request_scope(case.context):
-        return execution.execute_harvester_source(case.agent, case.ref, read_source(case.root, case.ref))
-
-
-# 函数用途: 返回该 watch 的原租约文件路径。
-def _harvester_lease(case) -> Path:
-    return hv._lease_path(case.state)
-
-
-# 函数用途: 读取盘上已提交的 watch 快照。
-def _committed(case):
-    return ws.load_state(case.state.owner_home, case.state.watch_id)
-
-
-# LLM: 通知一次普通失败：已提交游标/spool 保持，原租约仍按 finally 收尾释放，对外异常就是通知失败本身。
-# 函数用途: 验证通知失败不遗留租约、不回滚提交、不被收尾吞掉。
-def test_notification_failure_still_releases_original_lease(harvest_case, monkeypatch):
-    def failing_wake(_agent, _state):
-        assert _harvester_lease(harvest_case).exists()
-        raise OSError(errno.EIO, "simulated I/O error")
-
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", failing_wake)
-    with pytest.raises(OSError, match="simulated I/O error"):
-        _run(harvest_case)
-
-    assert not _harvester_lease(harvest_case).exists()
-    committed = _committed(harvest_case)
-    assert committed.cursor == 3 and committed.spool_seq >= 1
-    assert hv._read_harvest_transaction(committed) is None
-    assert len(harvest_case.fetches) == 1
-
-
-# LLM: 收尾删除租约遇一次普通 I/O 错误：沿同一原计划/作用域有界重试后释放，本拍结果照常 handled。
-# 函数用途: 验证普通清理错误的有界重试。
-def test_ordinary_cleanup_error_is_retried_with_same_plan(harvest_case, monkeypatch):
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", lambda *_args: True)
-    lease_path = _harvester_lease(harvest_case)
-    original = Path.unlink
-    calls = {"failed": 0}
-
-    def flaky_unlink(self, *args, **kwargs):
-        if self == lease_path and not calls["failed"]:
-            calls["failed"] += 1
-            raise OSError(errno.EIO, "simulated I/O error")
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", flaky_unlink)
-    result = _run(harvest_case)
-
-    assert calls["failed"] == 1
-    assert result == {"outcome": "handled", "status": "ok", "cursor": 3}
-    assert not lease_path.exists() and _committed(harvest_case).cursor == 3
-
-
-# LLM: 通知期间租约被接手者换代（冲突）：收尾核到非原租约即 typed 未知，不删接手者租约、不新领租约。
-# 函数用途: 验证租约冲突不授权删除。
-def test_lease_conflict_during_notification_is_typed_and_keeps_successor(harvest_case, monkeypatch):
-    lease_path = _harvester_lease(harvest_case)
-    successor = {}
-
-    def takeover(_agent, _state):
-        current = json.loads(lease_path.read_text(encoding="utf-8"))
-        successor.update(current, lease_id="successor-lease")
-        lease_path.write_text(json.dumps(successor), encoding="utf-8")
-        return True
-
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", takeover)
-    with pytest.raises(RequestExecutionOutcomeUncertainError):
-        _run(harvest_case)
-
-    assert json.loads(lease_path.read_text(encoding="utf-8")) == successor
-    assert _committed(harvest_case).cursor == 3
-
-
-# LLM: 通知期间原执行窗口过期（原 lifetime 失活）：收尾短门报 typed 未知，原租约记录保留给确实死者接手，不删除。
-# 函数用途: 验证执行权过期不授权删除租约。
-def test_expired_scope_during_notification_keeps_original_lease(harvest_case, monkeypatch):
-    lease_path = _harvester_lease(harvest_case)
-    held = {}
-
-    def expire(_agent, _state):
-        held["lease"] = lease_path.read_bytes()
-        bridge.current_background_request().lifetime.active = False
-        return True
-
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", expire)
-    with pytest.raises(RequestExecutionOutcomeUncertainError):
-        _run(harvest_case)
-
-    assert lease_path.read_bytes() == held["lease"]
-    assert _committed(harvest_case).cursor == 3
-
-
-def _harvester_open_fd_count() -> int:
-    for fd_dir in ("/proc/self/fd", "/dev/fd"):
-        if os.path.isdir(fd_dir):
-            return len(os.listdir(fd_dir))
-    return -1
-
-
-# LLM: 提交落盘前遇到普通 I/O 写错时，保留持久事务标记以便现有恢复核验并释放原租约，下一拍可继续推进。
-# 函数用途: 回归 P1-02——写 WatchState 快照遇普通 OSError 不清除事务标记，不卡死租约。
-def test_pre_replacement_state_write_error_recovers_intent_releases_lease_and_advances(harvest_case, monkeypatch):
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", lambda *_args: True)
-    target = ws.state_dir(harvest_case.state.owner_home) / f"{harvest_case.state.watch_id}.json"
-    write_state = ws._write_state_payload
-    faults = 0
-
-    def fail_once(path, state_doc):
-        nonlocal faults
-        if path == target and faults == 0:
-            faults += 1
-            raise OSError(errno.EIO, "simulated I/O error")
-        return write_state(path, state_doc)
-
-    monkeypatch.setattr(ws, "_write_state_payload", fail_once)
-    fd_before = _harvester_open_fd_count()
-    with pytest.raises(OSError) as exc_info:
-        _run(harvest_case)
-    fd_after = _harvester_open_fd_count()
-    if fd_before >= 0 and fd_after >= 0:
-        assert fd_after - fd_before == 0
-
-    assert type(exc_info.value) is OSError
-    assert faults == 1
-    assert not _harvester_lease(harvest_case).exists()
-    assert not hv._harvest_transaction_path(harvest_case.state).exists()
-    assert _committed(harvest_case).cursor == 0
-    assert execution._observe_lease(harvest_case.state)[1] is True
-
-    next_call = _run(harvest_case)
-    assert next_call == {"outcome": "handled", "status": "ok", "cursor": 3}
-    assert len(harvest_case.fetches) == 2
-    assert _committed(harvest_case).cursor == 3
-    assert not _harvester_lease(harvest_case).exists()
-    assert not hv._harvest_transaction_path(harvest_case.state).exists()
-
-
-# LLM: 提交前读取规范快照遇普通 I/O 读错时，同样保持事务标记供原恢复回滚并释放原租约，下一拍可推进。
-# 函数用途: 回归 P1-01/P1-02 联合路径——提交阶段读盘失败保留意图、释放原租约并允许后继请求推进。
-def test_commit_state_merge_read_error_recovers_intent_releases_lease_and_advances(harvest_case, monkeypatch):
-    monkeypatch.setattr(source_worker, "wake_audit_source_worker", lambda *_args: True)
-    target = ws.state_dir(harvest_case.state.owner_home) / f"{harvest_case.state.watch_id}.json"
-    original_read_bytes = Path.read_bytes
-    faults = 0
-
-    def fail_once(self, *args, **kwargs):
-        nonlocal faults
-        if self == target and faults == 0 and hv._harvest_transaction_path(harvest_case.state).exists():
-            faults += 1
-            raise OSError(errno.EIO, "simulated I/O error")
-        return original_read_bytes(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_bytes", fail_once)
-    fd_before = _harvester_open_fd_count()
-    with pytest.raises(OSError) as exc_info:
-        _run(harvest_case)
-    fd_after = _harvester_open_fd_count()
-    if fd_before >= 0 and fd_after >= 0:
-        assert fd_after - fd_before == 0
-
-    assert type(exc_info.value) is OSError
-    assert faults == 1
-    assert not _harvester_lease(harvest_case).exists()
-    assert not hv._harvest_transaction_path(harvest_case.state).exists()
-    assert _committed(harvest_case).cursor == 0
-    assert execution._observe_lease(harvest_case.state)[1] is True
-
-    next_call = _run(harvest_case)
-    assert next_call == {"outcome": "handled", "status": "ok", "cursor": 3}
-    assert len(harvest_case.fetches) == 2
-    assert _committed(harvest_case).cursor == 3
-    assert not _harvester_lease(harvest_case).exists()
-    assert not hv._harvest_transaction_path(harvest_case.state).exists()

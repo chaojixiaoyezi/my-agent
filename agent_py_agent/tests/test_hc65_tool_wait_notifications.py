@@ -28,13 +28,12 @@ from agent_py_agent.agent.gateway_parts.request_event_hub import (
 _WAIT = 10
 
 
-def _request(tmp_path, *, ring=0, transport=False, token=None):
+def _request(tmp_path, *, ring=0, token=None):
     config = SimpleNamespace(tool_wait_input_reply_enabled=True, gateway_event_hub_ring_events=ring,
                              gateway_event_fallback_poll_seconds=0.05, gateway_global_inflight_limit=10,
                              gateway_user_inflight_limit=5)
     params = SimpleNamespace(
         task_attributes={}, request_id="request", cancellation_token=token,
-        pending_turn_input_source=SimpleNamespace(paths=SimpleNamespace(root=tmp_path / "gw")) if transport else None,
     )
     agent = SimpleNamespace(config=config, conversation_store=ConversationStore(tmp_path / "conversation"))
     return SimpleNamespace(agent=agent, params=params)
@@ -176,7 +175,7 @@ def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, 
 
     monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 60)
     monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
-    with foreground(tmp_path, monkeypatch) as (agent, _, _, _, _, server, claim, thread, _):
+    with foreground(tmp_path, monkeypatch) as (agent, _, _, server, claim, thread, _):
         request = SimpleNamespace(agent=agent, params=params_for(agent, claim, thread))
         future = Future()
         probes = []
@@ -190,7 +189,8 @@ def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, 
             ready = Event()
             parked.notify_when_ready(ready.set)
             code, reply = send(server)
-            assert code == 202 and reply["input_state"] == "pending", reply
+            assert code == 202 and reply["input_state"] == "active_pending", reply
+            assert reply["target_turn_id"] == claim.request_id
             assert ready.wait(_WAIT) and not parked.exited()
             parked = next(steps)
             assert probes == [False, True]

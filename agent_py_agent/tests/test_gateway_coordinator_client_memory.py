@@ -1,8 +1,5 @@
-# LLM: 只用临时原C/control/Root/lease、原middleware与Handler内存I/O；不绑定socket、建W或调用模型。
-# 模块用途: 证明recent只读叶子与cold/healthy C真实入口缺口，保owner隔离、虚方法和零写入。
 from __future__ import annotations
 
-import copy
 import hashlib
 import io
 import json
@@ -17,17 +14,11 @@ import pytest
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import http_service, request_worker
-from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
+from agent_py_agent.agent.gateway_parts import http_service
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPHandler,
     GatewayHTTPServer,
     GatewayHTTPServerParams,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-from agent_py_agent.agent.gateway_parts.multiprocess_drain_runtime import GatewayDrainRuntime
-from agent_py_agent.agent.gateway_parts.multiprocess_takeover_runtime import (
-    prepare_coordinator_takeover,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
@@ -72,21 +63,18 @@ def seed(path, label):
     return [label + "当前", label + "末项"]
 
 
-# LLM: 载体只保存真实对象和预备事实，不实现Agent/权限接口或伪造原scope。
-# 类用途: 把临时C和唯一记忆路径传给原Handler测试。
+
 @dataclass
 class Case:
     server: GatewayHTTPServer
     home: Path
     paths: dict
     expected: dict
-    forbidden_calls: list
 
 
-# LLM: 先原路径预置数据，再建立真实C和可选实际Echo主Agent；禁foreign/JsonlMemory构造，不启动任何HTTP服务或socket。
-# 函数用途: 为cold和healthy两种C入口提供同一受管凭据与冻结来源。
+
 @contextmanager
-def memory_case(tmp_path, monkeypatch, *, healthy):
+def memory_case(tmp_path, monkeypatch):
     root = (tmp_path / "home").resolve()
     monkeypatch.setenv("MY_AGENT_HOME", str(root))
     config = AgentConfig(
@@ -113,49 +101,14 @@ def memory_case(tmp_path, monkeypatch, *, healthy):
         ]
         expected[key] = seed(paths[key], key)
     gateway = gateway_paths_from_root(tmp_path / "gateway")
-    with coordinator_guard(gateway.root, 2):
-        controller = prepare_coordinator_takeover(gateway, 2, "memory-C")
-        control = GatewayControlPlane(
-            config,
-            root,
-            gateway,
-            2,
-            controller.c_run_id,
-            agent_root=tmp_path / "workspace",
-            agent_factory=lambda: SimpleAgent(config, tmp_path / "workspace"),
-        )
-        runtime = GatewayDrainRuntime(control)
-        agent = control.start_business(control.agent_factory) if healthy else None
-        if healthy:
-            assert type(agent) is SimpleAgent
-            agent._gateway_control_plane = control
-        middleware = AuthMiddleware(AuthManager(auth_enabled=True))
-        server = GatewayHTTPServer(
-            0,
-            gateway,
-            params=GatewayHTTPServerParams(
-                agent=agent,
-                control_plane=control,
-                drain_runtime=runtime,
-                auth_middleware=middleware,
-            ),
-        )
-        server._prepare_local_credential()
-        assert server.server is None and server._thread is None
-        monkeypatch.setattr(http_service, "_server_instance", server)
-        calls = []
-
-        # LLM: 只禁止读期间发生不应有的构造与登记；不替代真实凭据、owner或C来源判断。
-        # 函数用途: 若产品回落foreign Agent或带副作用的记忆构造器就保留真实原红。
-        def forbidden(*args, **kwargs):
-            calls.append("foreign-or-constructor")
-            raise AssertionError("C recent cannot construct owner services")
-
-        monkeypatch.setattr(SimpleAgent, "__init__", forbidden)
-        monkeypatch.setattr(JsonlMemory, "__init__", forbidden)
-        monkeypatch.setattr(request_worker, "_owner_pool", forbidden)
-        monkeypatch.setattr(request_worker, "_record_active_owner", forbidden)
-        yield Case(server, root, paths, expected, calls)
+    agent = SimpleAgent(config, tmp_path / "workspace")
+    middleware = AuthMiddleware(AuthManager(auth_enabled=True))
+    server = GatewayHTTPServer(
+        0, gateway, params=GatewayHTTPServerParams(agent=agent, auth_middleware=middleware),
+    )
+    server._prepare_local_credential()
+    monkeypatch.setattr(http_service, "_server_instance", server)
+    yield Case(server, root, paths, expected)
 
 
 # LLM: 原HTTP Handler只换内存字节流，不开监听/网络；真实route、G1 middleware、身份副本、body和JSON编码全部执行。
@@ -185,7 +138,6 @@ def request(case, body=None, *, actor="alice", credential=True, headers=()):
     return int(head.split(b" ", 2)[1]), json.loads(content)
 
 
-@pytest.mark.parametrize("healthy", [False, True], ids=["cold", "healthy"])
 @pytest.mark.parametrize(
     "key,actor,metadata",
     [
@@ -196,11 +148,11 @@ def request(case, body=None, *, actor="alice", credential=True, headers=()):
         ("main", "local-agent", {}),
     ],
 )
-def test_c_recent_reads_only_original_owner_without_constructing_or_writing(
-    tmp_path, monkeypatch, healthy, key, actor, metadata
+def test_recent_reads_only_authenticated_owner_memory(
+    tmp_path, monkeypatch, key, actor, metadata
 ):
-    with memory_case(tmp_path, monkeypatch, healthy=healthy) as case:
-        before = snapshot(case.home)
+    with memory_case(tmp_path, monkeypatch) as case:
+        before = {k: p.read_bytes() for k, p in case.paths.items()}
         status, result = request(
             case, {"metadata": metadata, "user_id": "body-spoof", "channel": "chat"}, actor=actor
         )
@@ -208,39 +160,13 @@ def test_c_recent_reads_only_original_owner_without_constructing_or_writing(
         assert [r["content"] for r in result["records"]] == case.expected[key]
         assert [r["entry_id"] for r in result["records"]] == ["stable", "tail"]
         assert all(set(r) == {"entry_id", "kind", "role", "content"} for r in result["records"])
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
+        assert {k: p.read_bytes() for k, p in case.paths.items()} == before
         assert case.server.server is None and case.server._thread is None
 
 
-@pytest.mark.parametrize("healthy", [False, True])
-@pytest.mark.parametrize("operation", ["search", "remember"])
-def test_c_nonrecent_uses_original_current_owner_resources_without_agent(
-    tmp_path, monkeypatch, healthy, operation
-):
-    from agent_py_agent.tests.test_coordinator_model_menu import post_model
-    from agent_py_agent.tests.test_coordinator_private_credential_transactions import original_case
-
-    # 原recent内存dispatch夹具没有真实HTTP work，不能伪造来给写源；两个已支持节点改用既有真实loopback设施。
-    with original_case(tmp_path, monkeypatch) as (agent, _path, row, _body, server, _runtime):
-        server.control_plane.config.memory_semantic_recall = False
-        if healthy:
-            server.agent = agent
-        status, result = post_model(server,
-            {"operation": operation, "conversation_id": "j3-supported-original",
-             "query": "needle", "content": "save current owner"},
-            route="/client/memory", actor=row["actor_id"])
-        assert status == 200 and result["ok"], result
-        if operation == "search":
-            assert result["records"] == []
-        else:
-            assert result["records"][0]["content"] == "save current owner"
-        assert server.agent is (agent if healthy else None)
-
-
-@pytest.mark.parametrize("healthy", [False, True])
-def test_c_missing_owner_stays_empty_without_creating_home(tmp_path, monkeypatch, healthy):
-    with memory_case(tmp_path, monkeypatch, healthy=healthy) as case:
-        before = snapshot(case.home)
+def test_new_owner_cannot_read_existing_owner_memory(tmp_path, monkeypatch):
+    with memory_case(tmp_path, monkeypatch) as case:
+        before = {k: p.read_bytes() for k, p in case.paths.items()}
         status, result = request(case, actor="never-seen")
         assert status == 200 and result == {
             "operation": "recent",
@@ -248,40 +174,13 @@ def test_c_missing_owner_stays_empty_without_creating_home(tmp_path, monkeypatch
             "records": [],
             "error_code": "",
         }
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
-
-
-@pytest.mark.parametrize(
-    "fault", ["copy_control", "copy_runtime", "paths", "closed", "no_control", "no_runtime"]
-)
-def test_c_recent_rejects_original_source_fault_without_returning_records(
-    tmp_path, monkeypatch, fault
-):
-    with memory_case(tmp_path, monkeypatch, healthy=True) as case:
-        server = case.server
-        if fault == "copy_control":
-            server.control_plane = copy.copy(server.control_plane)
-        elif fault == "copy_runtime":
-            server.drain_runtime = copy.copy(server.drain_runtime)
-        elif fault == "paths":
-            server.paths = gateway_paths_from_root(server.paths.root)
-        elif fault == "closed":
-            server.drain_runtime._closing = True
-        elif fault == "no_control":
-            server.control_plane = None
-        else:
-            server.drain_runtime = None
-        before = snapshot(case.home)
-        status, result = request(case)
-        assert status == 200 and not result["ok"] and result["records"] == [], result
-        assert result["error_code"] == "ValueError"
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
+        assert {k: p.read_bytes() for k, p in case.paths.items()} == before
 
 
 @pytest.mark.parametrize("fault", ["credential", "duplicate_actor"])
 def test_original_auth_and_scope_reject_before_memory_body_or_leaf(tmp_path, monkeypatch, fault):
-    with memory_case(tmp_path, monkeypatch, healthy=False) as case:
-        before = snapshot(case.home)
+    with memory_case(tmp_path, monkeypatch) as case:
+        before = {k: p.read_bytes() for k, p in case.paths.items()}
         status, _ = request(
             case,
             {},
@@ -289,7 +188,7 @@ def test_original_auth_and_scope_reject_before_memory_body_or_leaf(tmp_path, mon
             headers=(("X-User-Id", "bob"),) if fault == "duplicate_actor" else (),
         )
         assert status == 403
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
+        assert {k: p.read_bytes() for k, p in case.paths.items()} == before
 
 
 def test_explicit_path_leaf_reuses_original_materialization_without_constructor(
@@ -328,61 +227,52 @@ def test_all_keeps_original_file_and_event_virtual_overrides(tmp_path):
     assert File(tmp_path / "file.jsonl").all() == [record]
 
 
-@pytest.mark.parametrize("fault", ["closing", "control", "runtime", "paths"])
-def test_c_source_closing_after_original_read_discards_records(tmp_path, monkeypatch, fault):
-    with memory_case(tmp_path, monkeypatch, healthy=False) as case:
-        module = import_module("agent_py_agent.agent.memory_store.jsonl")
-        original = module.read_memory_records_from_path
-
-        def close_after_read(*args, **kwargs):
-            records = original(*args, **kwargs)
-            if fault == "closing":
-                case.server.drain_runtime._closing = True
-            elif fault == "control":
-                case.server.control_plane = copy.copy(case.server.control_plane)
-            elif fault == "runtime":
-                case.server.drain_runtime = copy.copy(case.server.drain_runtime)
-            else:
-                case.server.paths = gateway_paths_from_root(case.server.paths.root)
-            return records
-
-        monkeypatch.setattr(module, "read_memory_records_from_path", close_after_read)
-        before = snapshot(case.home)
-        status, result = request(case)
-        assert status == 200 and not result["ok"] and result["records"] == []
-        assert result["error_code"] == "ValueError" and snapshot(case.home) == before
-
-
-def test_c_default_conversation_keeps_original_same_owner_semantics(tmp_path, monkeypatch):
-    with memory_case(tmp_path, monkeypatch, healthy=False) as case:
-        before = snapshot(case.home)
+def test_default_conversation_keeps_same_owner_scope(tmp_path, monkeypatch):
+    with memory_case(tmp_path, monkeypatch) as case:
+        before = {k: p.read_bytes() for k, p in case.paths.items()}
         status, result = request(case, {"conversation_id": ""})
         assert status == 200 and result["ok"]
         assert [row["content"] for row in result["records"]] == case.expected["alice"]
-        assert case.forbidden_calls == [] and snapshot(case.home) == before
+        assert {k: p.read_bytes() for k, p in case.paths.items()} == before
 
 
-def test_c_materialization_error_remains_safe_and_does_not_return_partial_records(
-    tmp_path, monkeypatch
-):
-    with memory_case(tmp_path, monkeypatch, healthy=False) as case:
-        case.paths["alice"].write_text(
-            json.dumps(
-                {
-                    "role": "user",
-                    "content": "never expose",
-                    "entry_id": "bad",
-                    "version": "not-an-integer",
-                }
-            )
-            + "\n"
-        )
-        before = snapshot(case.home)
-        status, result = request(case)
-        assert status == 200 and result == {
-            "operation": "recent",
-            "ok": False,
-            "records": [],
-            "error_code": "ValueError",
-        }
-        assert "never expose" not in str(result) and snapshot(case.home) == before
+
+def test_search_and_remember_are_bound_to_authenticated_owner_over_http(tmp_path, monkeypatch):
+    import urllib.request
+
+    with memory_case(tmp_path, monkeypatch) as case:
+        server = case.server
+        server.start()
+        try:
+            port = server.server.server_address[1]
+            def post(actor, operation, **fields):
+                query = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/client/memory",
+                    data=json.dumps({"operation": operation, "conversation_id": "memory-test", **fields}).encode(),
+                    headers={"Content-Type": "application/json", "X-Gateway-Token": server._local_client_credential,
+                             "X-User-Id": actor, "X-Channel": "local"},
+                )
+                with urllib.request.urlopen(query, timeout=20) as reply:
+                    assert reply.status == 200
+                    return json.load(reply)
+            content = "请记住隔离测试的图书索引是海棠。"
+            result = post("writer", "remember", content=content)
+            assert result["ok"] and result["records"][0]["content"] == content
+            key = result["records"][0]["entry_id"]
+            for actor, expected in [("writer", True), ("other", False)]:
+                found = post(actor, "search", query="图书索引")
+                assert found["ok"]
+                assert (key in {r["entry_id"] for r in found["records"]}) is expected
+        finally:
+            server.stop()
+
+
+def test_materialization_error_returns_no_partial_rows_or_internal_text(tmp_path, monkeypatch):
+    with memory_case(tmp_path, monkeypatch) as case:
+        def failed(_memory):
+            raise ValueError("private content marker")
+
+        monkeypatch.setattr(JsonlMemory, "all", failed)
+        code, error = request(case)
+        assert code == 200 and not error["ok"] and error["records"] == []
+        assert error["error_code"] == "ValueError" and "private content marker" not in str(error)

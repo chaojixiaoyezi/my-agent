@@ -672,17 +672,17 @@ def test_atomic_acquire_prevents_concurrent_eviction_before_yield(tmp_path, monk
     if cached:
         pool.get(owner)
     checked, competed = threading.Event(), threading.Event()
-    validate = pool._require_worker_owner
+    validate = pool._require_pool_owner
 
     # LLM: Delay only post-acquisition owner validation, after publication/cache lookup but before the context yields.
     # 函数用途: 固定取得实例后、业务租用体开始前的真实并发淘汰压力。
-    def check(identity, agent=None):
-        validate(identity, agent)
-        if identity == owner and agent is not None:
+    def check(identity):
+        validate(identity)
+        if identity == owner and pool._pins:
             checked.set()
             assert competed.wait(10)
 
-    monkeypatch.setattr(pool, '_require_worker_owner', check)
+    monkeypatch.setattr(pool, '_require_pool_owner', check)
 
     def compete():
         assert checked.wait(10)
@@ -710,19 +710,19 @@ def test_atomic_acquire_releases_pin_on_validation_and_body_errors(tmp_path, mon
     owner = OwnerIdentity.provider_user('test', 'a')
     acquire = getattr(pool, 'acquire_pinned', None)
     assert callable(acquire), 'atomic owner acquisition API is missing'
-    validate = pool._require_worker_owner
+    validate = pool._require_pool_owner
 
-    def reject(identity, agent=None):
-        validate(identity, agent)
-        if agent is not None:
+    def reject(identity):
+        validate(identity)
+        if pool._pins:
             raise PermissionError('owner validation changed')
 
-    monkeypatch.setattr(pool, '_require_worker_owner', reject)
+    monkeypatch.setattr(pool, '_require_pool_owner', reject)
     with pytest.raises(PermissionError, match='validation changed'):
         with acquire(owner):
             pytest.fail('invalid owner reached business body')
     assert not pool._pins
-    monkeypatch.setattr(pool, '_require_worker_owner', validate)
+    monkeypatch.setattr(pool, '_require_pool_owner', validate)
     with pytest.raises(ValueError, match='business error'):
         with acquire(owner):
             raise ValueError('business error')

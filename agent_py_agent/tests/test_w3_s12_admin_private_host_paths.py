@@ -86,38 +86,20 @@ def test_fresh_capture_freezes_the_display_and_replay_never_rereads(server, monk
     assert read_gateway_input_receipt(server.paths, request_id).prepared_request == prepared
 
 
-# 函数用途: 生产多进程网关走 C 受理：用 prepare_input 同一次绑定快照冻结 full，且不物化业务 Agent。
-def test_c_capture_freezes_full_paths_for_the_bound_admin(server, monkeypatch):  # noqa: F811
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.gateway_parts.control_plane import GatewayControlPlane
-    from agent_py_agent.agent.gateway_parts.multiprocess_coordinator import coordinator_guard
-    from agent_py_agent.agent.gateway_parts.multiprocess_takeover_runtime import (
-        prepare_coordinator_takeover,
-    )
-
-    config, constructor_root = server.agent.config, server.agent.root
+def test_ingress_freezes_full_paths_only_for_bound_admin(server):  # noqa: F811
+    config = server.agent.config
     config.admin_channel_identity_enabled, config.access_mode = True, "full-access"
     bind_admin_channel_identity(server.agent.home_paths.root, "feishu", "ou_admin")
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("C受理不能物化业务Agent")
-
-    monkeypatch.setattr(SimpleAgent, "__init__", forbidden)
-    with coordinator_guard(server.paths.root, 2):
-        prepare_coordinator_takeover(server.paths, 2, "fixture-c")
-        control = GatewayControlPlane(config, server.agent.home_paths.root, server.paths, 2, "fixture-c",
-                                      agent_root=constructor_root)
-        server.agent, server.control_plane = None, control
-        displays = {}
-        for user in ("ou_admin", "ou_other"):
-            body = _body()
-            body["metadata"].update({"channel_chat_type": "p2p", "message_id": f"m-{user}"})
-            (status, _result), request_id = _submit(server, body, channel="feishu", user_id=user)
-            assert status == 202
-            displays[user] = read_gateway_input_receipt(server.paths, request_id).prepared_request["metadata"]
+    displays = {}
+    for user in ("ou_admin", "ou_other"):
+        body = _body()
+        body["metadata"].update({"channel_chat_type": "p2p", "message_id": f"m-{user}"})
+        (status, _result), request_id = _submit(server, body, channel="feishu", user_id=user)
+        assert status == 202
+        displays[user] = read_gateway_input_receipt(server.paths, request_id).prepared_request["metadata"]
     assert displays["ou_admin"]["host_path_display"] == "full"
-    assert displays["ou_admin"]["gateway_admin_binding_version"] != "none"
-    assert displays["ou_other"]["host_path_display"] == "basename"
+    assert admin_private_host_paths(config, server.agent.home_paths.root, _payload(), binding_snapshot=read_admin_channel_identity_snapshot(server.agent.home_paths.root))
+    assert displays["ou_other"].get("host_path_display", "basename") == "basename"
 
 
 def test_approval_card_keeps_full_paths_only_when_asked():

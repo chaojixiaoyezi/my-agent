@@ -5,11 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
-from agent_py_agent.agent.common.request_execution_ports import (
-    RequestExecutionContextUnavailable,
-    RequestExecutionOutcomeUncertainError,
-)
-from agent_py_agent.agent.common.tool_write_context import ToolWriteContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
@@ -43,12 +39,10 @@ def _case(tmp_path):
     return paths, path, request
 
 
-@pytest.mark.parametrize("kind", ["outcome", "context", "tool_context", "bounded"])
+@pytest.mark.parametrize("kind", ["tool_context", "bounded"])
 def test_actual_transport_types_keep_structured_state(tmp_path, kind):
     _, _, request = _case(tmp_path)
     error = {
-        "outcome": RequestExecutionOutcomeUncertainError(request, "post"),
-        "context": RequestExecutionContextUnavailable("source required"),
         "tool_context": ToolWriteContextUnavailable("claim required"),
         "bounded": BoundedCallExitUnconfirmedError("call-one", "worker_exit_unconfirmed"),
     }[kind]
@@ -57,11 +51,6 @@ def test_actual_transport_types_keep_structured_state(tmp_path, kind):
     assert row["recoverable"] is False and row["error_type"] == type(error).__name__
     if kind == "bounded":
         assert row["call_id"] == "call-one" and "operation_entered" not in row
-    if kind == "outcome":
-        assert (
-            row["execution_attempt_id"] == request["execution_attempt_id"]
-            and row["operation_entered"] is False
-        )
 
 
 def test_code_spoof_does_not_acquire_typed_state():
@@ -74,7 +63,7 @@ def test_code_spoof_does_not_acquire_typed_state():
 @pytest.mark.parametrize("ok", [False, True])
 def test_actual_canonical_count_survives_post_refusal(tmp_path, monkeypatch, ok):
     paths, path, request = _case(tmp_path)
-    error = RequestExecutionOutcomeUncertainError(request, "post_input")
+    error = BoundedCallExitUnconfirmedError("call-recovery", "post_input")
 
     def commit_then_refuse(*_):
         response = {"id": request["id"], "ok": ok, "status": "done" if ok else "failed"}
@@ -119,7 +108,7 @@ def test_unrelated_or_corrupt_canonical_never_counts(tmp_path, monkeypatch, dama
             else:
                 row.pop("terminal_response")
             write_json_file_atomic(paths.terminal / path.name, row)
-        raise RequestExecutionOutcomeUncertainError(request, "pre")
+        raise BoundedCallExitUnconfirmedError("call-recovery", "pre")
 
     monkeypatch.setattr(recovery, "_recover_one_processing_request", refuse)
     before = path.read_bytes()
@@ -142,7 +131,7 @@ def test_observation_read_failure_preserves_original_error(tmp_path, monkeypatch
     )
     write_json_file_atomic(canonical, row)
     write_json_file_atomic(marker, {"settlement_pending": True})
-    original = RequestExecutionOutcomeUncertainError(request, "original-post-commit")
+    original = BoundedCallExitUnconfirmedError("call-recovery", "original-post-commit")
     read = recovery.read_json_file_report
     fault_path = canonical if stage == "canonical" else marker
 
@@ -163,11 +152,10 @@ def test_observation_read_failure_preserves_original_error(tmp_path, monkeypatch
     report = result.load_errors[0]
     assert report["error_type"] == type(original).__name__
     assert report["error_code"] == original.error_code
-    assert report["execution_attempt_id"] == original.execution_attempt_id
-    assert report["phase"] == original.phase
+    assert report["call_id"] == original.call_id
+    assert report["reason"] == original.reason
     assert report.get("terminal_committed") is not True
     assert all(p.read_bytes() == content for p, content in before.items())
-
 
 
 @pytest.mark.parametrize("condition", ["fresh", "stale", "invalid_chunk", "invalid_proof", "typed_corruption"])

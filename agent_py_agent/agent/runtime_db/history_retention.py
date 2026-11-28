@@ -559,7 +559,8 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         mode, free, pages, _ = state
         before = os.stat(db_path).st_size
         incremental = mode == 2 and free >= LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
-        convert = (mode == 0
+        # 管理员的在线 GC 只做有界维护；旧库的整库转换留给常规维护。
+        convert = (mode == 0 and request.commit is None
                    and free * 100 >= LOCAL_STORE_VACUUM_FREE_PERCENT * max(1, pages)
                    and _local_store_conversion_deferral(db_path, state, allow_convert=True) is None)
         if not incremental and not convert and not _local_store_checkpoint_pending(db_path, state):

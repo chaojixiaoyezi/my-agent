@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import sharded_dir_routing as routing
-from agent_py_agent.agent.common.global_write_commit import global_write_commit_scope
 from agent_py_agent.agent.conversation import display_archive as archive
 from agent_py_agent.agent.conversation import display_archive_maintenance as maintenance
 from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _OwnerReaders
@@ -246,17 +245,16 @@ def _upsert(store, record_id, content):
     )
 
 
-# 函数用途: 校验普通模式和协调器模式均在提交后迁移旧版正文。
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_local_store_migrates_committed_flat_path(tmp_path, coordinator):
+# 检查已启动和从缺失清单重开的存储都按事务提交后迁移。
+@pytest.mark.parametrize("reopen_without_manifest", [False, True])
+def test_local_store_migrates_committed_flat_path(tmp_path, reopen_without_manifest):
     store, record_id, flat, bucketed = _legacy_record(tmp_path)
     assert store.get_record(record_id).content == "committed old body"
     assert not confirm_local_store_files_legacy_empty(store.files_dir)
-    with global_write_commit_scope(lambda leaf: leaf()):
-        if coordinator:
-            (store.files_dir / routing.ROUTING_MANIFEST_NAME).unlink()
-            store = LocalStore(store.db_path, enable_fts=False, coordinator_io=True)
-        result = _upsert(store, record_id, "committed new body")
+    if reopen_without_manifest:
+        (store.files_dir / routing.ROUTING_MANIFEST_NAME).unlink()
+        store = LocalStore(store.db_path, enable_fts=False)
+    result = _upsert(store, record_id, "committed new body")
     assert store.root / result.content_path == bucketed
     assert bucketed.read_text() == "committed new body"
     assert not flat.exists()

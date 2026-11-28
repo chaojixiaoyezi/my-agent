@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.request_execution_ports import RequestExecutionContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.subagents.services.persistence import locator_hygiene as hygiene
 from agent_py_agent.agent.user_space import directory_paging
@@ -30,14 +30,14 @@ def _fixture(tmp_path, commit, *, phase="prepared"):
     queue = _dedupe_queue(home, 1, phase=phase)
     request = replace(
         _lane_request(home, now, cursor={"wake_pending": True}, max_items=256),
-        coordinator=True,
+        include_global_indexes=True,
         commit=commit,
         config=SimpleNamespace(retention_scan_slice_ms=30_000),
     )
     return request, run, queue, home.owner_home_dir / "data" / "subagent_wake_cover.sqlite3"
 
 
-def test_cold_coordinator_cover_writes_in_short_gate_scan_stays_outside(tmp_path, monkeypatch):
+def test_cold_owner_cover_writes_in_short_gate_scan_stays_outside(tmp_path, monkeypatch):
     held = ContextVar("cover_write_held", default=False)
     gate = Lock()
 
@@ -116,14 +116,14 @@ def test_cold_coordinator_cover_writes_in_short_gate_scan_stays_outside(tmp_path
         )
 
 
-def test_revoked_coordinator_cannot_create_cover_or_retire_referenced_run(tmp_path):
-    revoked = RequestExecutionContextUnavailable("测试撤回协调器写权")
+def test_rejected_write_cannot_create_cover_or_retire_referenced_run(tmp_path):
+    revoked = ToolWriteContextUnavailable("写入上下文已撤回")
 
     def reject(_operation):
         raise revoked
 
     request, run, _, cover = _fixture(tmp_path, reject)
-    with pytest.raises(RequestExecutionContextUnavailable) as caught:
+    with pytest.raises(ToolWriteContextUnavailable) as caught:
         hygiene.maintain_subagents_lane(request)
     assert caught.value is revoked
     assert not cover.exists()

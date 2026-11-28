@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from agent_py_agent.agent.common.tool_write_context import ToolWriteContextUnavailable
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.local_storage import LocalStore

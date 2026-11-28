@@ -384,7 +384,7 @@ def claim_request(
                 return None
             try:
                 move_pending_request(request_path, processing_path)
-                claimed_payload = _gateway_claim_payload(report.payload, processing_path)
+                claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)
             except OSError as exc:
@@ -436,10 +436,12 @@ def claim_request(
 
 
 # 此围栏与搬运共用请求锁，保留单进程身份、租约代次与初次心跳。
-def _gateway_claim_payload(payload: dict, processing_path: Path) -> dict:
+def _gateway_claim_payload(paths: GatewayPaths, payload: dict, processing_path: Path) -> dict:
     from .daemon_metadata import build_process_identity
+    from .process_lease import claim_process_lease
 
     claimed = dict(payload)
+    claimed.pop("lease_process", None)
     identity_error = _gateway_request_identity_error(payload, processing_path)
     now = time.time()
     try:
@@ -477,6 +479,9 @@ def _gateway_claim_payload(payload: dict, processing_path: Path) -> dict:
             "updated_at": now,
         }
     )
+    process_lease = claim_process_lease(paths, claimed["lease_process_identity"])
+    if process_lease is not None:
+        claimed["lease_process"] = process_lease
     if "request_id" in claimed:
         claimed["request_id"] = processing_path.stem
     if identity_error is not None:

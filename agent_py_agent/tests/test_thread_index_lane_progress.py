@@ -19,7 +19,7 @@ def _tick(owner, cursor=None, *, commit=None):
         kind="thread_index",
         home=SimpleNamespace(owner_home_dir=owner, owner_workspace_dir=owner / "workspace"),
         now=0, cursor=cursor or {}, budget=StorageLaneBudget(128, None, None),
-        legal_hold=False, coordinator=False, pressure=None, commit=commit,
+        legal_hold=False, include_global_indexes=False, pressure=None, commit=commit,
     )
     return validate_lane_receipt(maintain_thread_index_lane(request))
 

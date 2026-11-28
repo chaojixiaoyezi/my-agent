@@ -35,7 +35,7 @@ def test_owned_child_exit_only_and_no_alert_from_observation(tmp_path, monkeypat
     monkeypatch.setattr(module, '_deliver_supervisor_admin_alert', lambda *a: (_ for _ in ()).throw(AssertionError('unexpected alert')))
     module._observe_supervisor_failure(item, 'gateway_health_unconfirmed')
     assert json.loads(item._paths.supervisor_state.read_text())['last_exit_code'] is None
-    from agent_py_agent.agent.gateway_parts.supervisor_generation import SpawnedGateway
+    from agent_py_agent.agent.gateway_parts.supervisor import SpawnedGateway
 
     with subprocess.Popen([sys.executable, '-c', 'raise SystemExit(17)']) as process:
         process.wait(timeout=10)

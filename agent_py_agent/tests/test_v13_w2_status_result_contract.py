@@ -23,9 +23,6 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     owner_identity_from_config,
     resolve_owner_home,
 )
-from agent_py_agent.tests.test_gateway_coordinator_client_history import (
-    case as coordinator_case,  # noqa: F401
-)
 from agent_py_agent.tests.test_gateway_identity_trust import _TOKEN, _server
 from agent_py_agent.tests.test_gateway_model_profiles import Handler
 from agent_py_agent.tests.test_model_profiles import profile
@@ -54,8 +51,7 @@ def _configured_host(tmp_path):
 
 
 @pytest.mark.parametrize("trusted", [False, True])
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_status_configured_read_only_without_agent_or_backend(tmp_path, monkeypatch, trusted, coordinator):
+def test_status_configured_read_only_without_agent_or_backend(tmp_path, monkeypatch, trusted):
     from agent_py_agent.agent import backends, core
 
     host = _configured_host(tmp_path)
@@ -65,9 +61,7 @@ def test_status_configured_read_only_without_agent_or_backend(tmp_path, monkeypa
 
     monkeypatch.setattr(core.SimpleAgent, "__init__", forbidden)
     monkeypatch.setattr(backends, "get_backend", forbidden)
-    control = SimpleNamespace(config=host.config, home_root=host.home_paths.root)
-    server = SimpleNamespace(agent=None if coordinator else host,
-                             control_plane=control if coordinator else None)
+    server = SimpleNamespace(agent=host)
     before = {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = summary_module.status_model_summary(server, trusted=trusted)
     assert result == {"model_configured": True, "default_model": "MiniMax-M2.7" if trusted else ""}
@@ -111,8 +105,9 @@ def test_status_missing_source_and_read_failure_keep_required_keys(monkeypatch):
     def broken(_):
         raise PermissionError("private-secret-path")
 
-    monkeypatch.setattr(summary_module, "_configuration_host", broken)
-    assert summary_module.status_model_summary(object(), trusted=True) == {
+    host = SimpleNamespace(home_paths=SimpleNamespace())
+    monkeypatch.setattr(summary_module, "model_profiles_path", broken)
+    assert summary_module.status_model_summary(SimpleNamespace(agent=host), trusted=True) == {
         "model_configured": False, "default_model": "",
         "model_summary_error": "MODEL_SUMMARY_READ_FAILED"}
 
@@ -179,22 +174,17 @@ def _wire(server, path, body=None, *, credential=_TOKEN):
 
 
 def _configure(server):
-    host = summary_module._configuration_host(server)
+    host = server.agent
     added = execute_model_profile_operation(host, "add", {"profile_id": str(uuid4()), "profile": profile()})
     execute_model_profile_operation(host, "set_default", {"profile_id": added["profiles"][0]["id"]})
     return host
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_status_http_public_trust_and_no_agent_construction(tmp_path, monkeypatch, request, coordinator):
+def test_status_http_public_trust_and_no_agent_construction(tmp_path, monkeypatch):
     from agent_py_agent.agent import backends, core
 
-    if coordinator:
-        server = request.getfixturevalue("coordinator_case").server
-        credential = server._local_client_credential
-    else:
-        server, credential = _server(tmp_path), _TOKEN
-        server.start()
+    server, credential = _server(tmp_path), _TOKEN
+    server.start()
     try:
         status, unconfigured = _wire(server, "/status", credential=credential)
         assert status == 200 and unconfigured["model_configured"] is False
@@ -215,8 +205,7 @@ def test_status_http_public_trust_and_no_agent_construction(tmp_path, monkeypatc
         assert result["model_summary_error"] == "MODEL_SUMMARY_READ_FAILED"
         assert "synthetic-corrupt" not in json.dumps(result)
     finally:
-        if not coordinator:
-            server.stop()
+        server.stop()
 
 
 @pytest.mark.parametrize("conversation", [None, "explicit-conversation"])

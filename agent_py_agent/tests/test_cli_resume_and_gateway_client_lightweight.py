@@ -341,12 +341,12 @@ def test_management_entrypoints_defer_before_original_factory(tmp_path, monkeypa
     import importlib
 
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.cli import common, gateway_coordinated_run
+    from agent_py_agent.cli import common
 
     cli = importlib.import_module(f"agent_py_agent.cli.{module}")
     args = Namespace(config="selected.yaml", force=False)
     monkeypatch.setattr(common, "frozen_gateway_arguments", lambda selected: selected)
-    monkeypatch.setattr(gateway_coordinated_run, "_cold_gateway_paths", lambda _: gateway_paths_from_root(tmp_path))
+    monkeypatch.setattr(common, "cold_gateway_paths", lambda _: gateway_paths_from_root(tmp_path))
     if module == "gateway_process":
         monkeypatch.setattr(cli, "get_running_pid", lambda _: None)
 

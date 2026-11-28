@@ -1,11 +1,10 @@
 """错配持久停止回执不能凭同owner/终态/PID消失成为确认事实。"""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.user_space.owner_maintenance import _cleanup_owner_runtime
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 
 def receipt():
@@ -30,8 +29,6 @@ def receipt():
 
 
 def _database(tmp_path, count):
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-
     repo = RuntimeRepository(tmp_path / "runtime.db")
     parent = repo.record_run_creation(
         owner_id="owner",
@@ -93,10 +90,8 @@ def test_missing_source_binding_never_attaches_confirmation(tmp_path, monkeypatc
         original = json.dumps(payload)
         conn.execute("UPDATE tool_operations SET outcome_json=?", (original,))
     monkeypatch.setattr("os.kill", lambda *args: pytest.fail("diagnostics must not observe a PID"))
-    report = _cleanup_owner_runtime(
-        SimpleNamespace(owner_home_dir=tmp_path), now=1, commit_transition=lambda action: action()
-    )
-    assert report["executed"] is True
+    report = RuntimeRepository(tmp_path / "runtime.db", existing_only=True).cleanup_stale_runtime(now=1)
+    assert report == {"recovered": [], "settled": [], "released_locks": []}
     assert "stop_reconciliation" not in report
     with repo._runtime_connection() as conn:
         row = conn.execute("SELECT status,outcome_json FROM tool_operations").fetchone()
@@ -143,9 +138,8 @@ def test_owned_process_exit_does_not_upgrade_unbound_legacy_receipt(tmp_path, mo
         process.stdin.close()
         assert process.wait(timeout=5) == 0
         monkeypatch.setattr('os.kill', lambda *_args: pytest.fail('legacy diagnostic cannot authorize PID observations'))
-        report = _cleanup_owner_runtime(SimpleNamespace(owner_home_dir=tmp_path), now=1,
-                                        commit_transition=lambda action: action())
-        assert report['executed'] is True and 'stop_reconciliation' not in report
+        report = RuntimeRepository(tmp_path / 'runtime.db', existing_only=True).cleanup_stale_runtime(now=1)
+        assert report == {'recovered': [], 'settled': [], 'released_locks': []}
         with repo._runtime_connection() as conn:
             row = conn.execute('SELECT status,outcome_json FROM tool_operations').fetchone()
             assert row['status'] == 'UNKNOWN' and row['outcome_json'] == original

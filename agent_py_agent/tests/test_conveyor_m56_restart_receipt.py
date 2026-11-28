@@ -161,15 +161,14 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"my_agent_home: {home}\ngateway_workspace: private-gateway\n"
-        "gateway_port: 0\ngateway_worker_process_count: 0\nmodel_backend: echo\n",
+        "gateway_port: 0\nmodel_backend: echo\n",
         encoding="utf-8",
     )
     args = build_parser().parse_args(["--config", str(config_path), "gateway", "run",
                                       "--workspace-root", str(workspace)])
-    from agent_py_agent.cli.common import frozen_gateway_arguments
-    from agent_py_agent.cli.gateway_coordinated_run import _cold_gateway_paths
+    from agent_py_agent.cli.common import cold_gateway_paths, frozen_gateway_arguments
 
-    paths = _cold_gateway_paths(frozen_gateway_arguments(args))
+    paths = cold_gateway_paths(frozen_gateway_arguments(args))
     paths.root.mkdir(parents=True, exist_ok=True)
     old = subprocess.Popen([sys.executable, "-c", "pass"])
     assert old.wait(timeout=5) == 0

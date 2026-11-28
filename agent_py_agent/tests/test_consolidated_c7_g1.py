@@ -282,7 +282,6 @@ def test_authority_change_denies_each_new_effect_barrier(host, monkeypatch, kind
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.backends import gateway_helpers
     from agent_py_agent.agent.backends.provider_headers import provider_runtime_scope
-    from agent_py_agent.agent.gateway_parts.request_entry_admission import require_request_execution
     from agent_py_agent.agent.workflows import script_runner
     from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 
@@ -300,7 +299,7 @@ def test_authority_change_denies_each_new_effect_barrier(host, monkeypatch, kind
                                                       instruction="child work", dry_run=False, max_cards=1,
                                                       probe=False, retry_reason="")
         with provider_runtime_scope(agent, params):
-            assert require_request_execution(agent=agent) is None
+            assert require_agent_managed_owner_generation(agent, "request_admission") is generation
         assert runner.run_script("hello").ok and launched == [1]
         assert tool.run(host.tmp).result.handler_executed is True and tool.executions == 1
     assert child.managed_owner_generation is generation
@@ -323,7 +322,7 @@ def test_authority_change_denies_each_new_effect_barrier(host, monkeypatch, kind
         "provider_runtime": _code(lambda: provider_scope().__enter__()),
         "model_generation": _code(lambda: tool_model_generation._mark_call_before_send(
             None, "prompt", SimpleNamespace(agent=agent, params=None, call_id="call-1"))),
-        "request_admission": _code(lambda: require_request_execution(agent=agent)),
+        "request_admission": _code(lambda: require_agent_managed_owner_generation(agent, "request_admission")),
     }
     with bind_managed_owner_generation(generation):
         codes["gateway_provider_call"] = _code(lambda: gateway_helpers._gateway_urlopen_unlimited(object(), object()))

@@ -54,7 +54,6 @@ CASES: list[tuple[str, str]] = [
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_gateway_client_credentials', 'm05_gateway_client_credentials'),
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_gateway_client_memory_result', 'm05_gateway_client_memory_result'),
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_gateway_client_history_result', 'm05_gateway_client_history_result'),
-    ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_coordinator_input_request', 'm05_coordinator_input_request'),
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_request_event_gap', 'm05_request_event_gap'),
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_request_event', 'm05_request_event'),
     ('agent_py_agent.tests.test_conveyor_m05_cure_a_http.g1_case_durable_cursor', 'm05_durable_cursor'),
@@ -200,7 +199,6 @@ CASES: list[tuple[str, str]] = [
     ('agent_py_agent.tests.test_conveyor_m20_profile_pause.g1_case_claimed_gateway_request_context', 'm20_claimed_gateway_request_context'),
     ('agent_py_agent.tests.test_conveyor_m20_profile_pause.g1_case_pending_gateway_request', 'm20_pending_gateway_request'),
     ('agent_py_agent.tests.test_conveyor_m20_profile_pause.g1_case_admission_limits', 'm20_admission_limits'),
-    ('agent_py_agent.tests.test_conveyor_m20_profile_pause.g1_case_worker_route_check', 'm20_worker_route_check'),
 ]
 
 # C0 规则 9 的 GIL 探针：3.11/3.12 没有 sys._is_gil_enabled，按“GIL 开启”处理，收集阶段不会 AttributeError。

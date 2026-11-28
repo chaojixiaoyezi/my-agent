@@ -6,7 +6,6 @@ import json
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.multiprocess_background_sources import maintenance_due
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import owner_quota
@@ -99,16 +98,3 @@ def test_old_partial_marker_without_progress_keys_stays_due(home, script):
         marker.pop(key)
     path.write_text(json.dumps(marker))
     assert _due(home, T0 + 1)
-
-
-def test_multiprocess_discovery_shares_the_same_pacing(home, script):
-    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
-
-    script.extend([({"pins": {"steps": 128}}, {"offset": 10})] * 2)
-    _run(home, T0)
-    _result, state = _run(home, T0 + 1)
-    policy = MemoryRetentionPolicy.from_payload(json.loads(home.owner_retention_json.read_text()))
-    assert maintenance_due(state, policy, T0 + 2, quota_pending=False) is False
-    assert maintenance_due(state, policy, T0 + 2, quota_pending=True) is True
-    assert maintenance_due(state, policy, T0 + 1 + REDUE, quota_pending=False) is True
-    assert maintenance_due({**state, "maintenance_partial_stalled": False}, policy, T0 + 2, quota_pending=False) is True

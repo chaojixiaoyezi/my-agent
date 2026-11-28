@@ -84,7 +84,7 @@ def _llm(conn, identity, *, owner="owner", created=100, status="completed"):
 
 def _request(home, *, now=200 * 86400, items=None, deadline=None, cursor=None, legal_hold=False, commit=None):
     return StorageLaneRequest("runtime_history", home, now, cursor or {}, StorageLaneBudget(items, None, deadline),
-                              legal_hold, commit is not None, None, commit)
+                              legal_hold, False, None, commit)
 
 
 def _fill(home, conn, count):
@@ -352,7 +352,7 @@ def test_checkpoint_continues_after_reader_defers_last_eligible_pages(database, 
     assert repo.db_path.stat().st_size < before
 
 
-def test_legacy_coordinator_never_converts_or_adds_a_vacuum_commit(legacy_database, monkeypatch):
+def test_admin_gc_never_converts_legacy_db_or_adds_a_vacuum_commit(legacy_database, monkeypatch):
     home, repo, conn = legacy_database
     _large_output(conn)
     _event(conn, "event")

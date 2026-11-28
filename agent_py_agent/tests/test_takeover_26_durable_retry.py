@@ -12,7 +12,6 @@ from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayRunContext
-from agent_py_agent.tests.test_gateway_durable_dispatch_scope import context as context
 from agent_py_agent.tests.test_opus60_0b_admission import (
     _ask,
     _enqueue,
@@ -147,55 +146,6 @@ def test_restart_keeps_retry_budget_and_does_not_reconfigure_existing_deadline(g
         assert scope.deadline_wall == now + 180
 
 
-def test_coordinator_returns_execution_worker_while_p3_stays_occupied(context, monkeypatch, tmp_path):
-    from agent_py_agent.agent.gateway_parts.multiprocess_admission import reservation_file
-    from agent_py_agent.agent.observability import concurrency_metrics
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _enqueue as enqueue_durable
-    from agent_py_agent.tests.test_gateway_durable_dispatch_scope import _gate
-
-    gate, agent = _gate(context, monkeypatch)
-    receipt = enqueue_durable(context, local=True)
-    current = GatewayRunContext(agent, context.paths, tmp_path / "synthetic.yaml",
-        coordinator_worker_count=2, control_plane=context)
-    dispatcher = gateway_loops._RequestDispatcher(current, context.paths)
-    dispatcher._admission_gate = gate
-    lifecycle = []
-    observe_worker_busy = concurrency_metrics.gateway_worker_busy
-
-    def observe(delta):
-        lifecycle.append(delta)
-        observe_worker_busy(delta)
-
-    def finish_provider_failure(execution_agent, paths, path, _worker_id, *, claim):
-        now = time.time()
-        response = {"id": claim.request_id, "kind": "ask", "ok": False, "status": "failed",
-                    "provider_transient_resume": {"resume_count": 1, "error_code": "PROVIDER_UNAVAILABLE",
-                        "first_failed_at": now, "deadline_at": now + 300, "not_before_at": now + 60}}
-        rw._finish_claimed_gateway_request(paths, path, claim.request_id, response,
-            execution_agent=execution_agent, expected_execution_attempt_id=claim.execution_attempt_id,
-            expected_lease_epoch=claim.lease_epoch)
-
-    monkeypatch.setattr(concurrency_metrics, "gateway_worker_busy", observe)
-    monkeypatch.setattr(gateway_loops, "_process_claimed_gateway_request_path", finish_provider_failure)
-    try:
-        assert rw.dispatch_pending_requests(context.paths, rw.AdmissionLimits(1, 1), dispatcher._submit,
-            admission_gate=gate) == 1
-        with dispatcher._future_gate:
-            futures = tuple(dispatcher._request_futures)
-        assert len(futures) == 1
-        futures[0].result(timeout=10)
-        assert lifecycle == [1, -1]
-        pending = read_json_file(context.paths.inbox / f"{receipt.request_id}.json")
-        assert pending["status"] == "pending" and pending["active_turn_recovery"]["provider_resume_count"] == 1
-        assert pending["queue_transport_source"]["request_id"] == receipt.request_id
-        assert pending["queue_transport_source"]["lease_epoch"] == pending["lease_epoch"]
-        assert read_json_file(reservation_file(context.paths, receipt.request_id))["state"] == "occupied"
-        assert gate.occupied_snapshot()["total"] == 1 and gate.release_settled()["released"] == 0
-        assert not (context.paths.terminal / f"{receipt.request_id}.json").exists()
-    finally:
-        dispatcher._executor.shutdown(wait=True)
-
-
 @pytest.mark.parametrize(("ok", "lock_kind"), [(True, "turn"), (False, "turn"), (True, "creation"), (True, "creation_pending"), (True, "processing_json"), (False, "projection_index")])
 def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
     gateway, admission, monkeypatch, tmp_path, ok, lock_kind,
@@ -267,7 +217,7 @@ def test_terminal_deadline_hands_off_same_result_when_cleanup_lock_is_held(
         path = claims[0][0].path
         original = read_json_file(path)
         if lock_kind == "creation_pending":
-            from agent_py_agent.tests.test_v13_w4_capability_closeout_multiprocess import _blocked
+            from agent_py_agent.tests.test_v13_w4_capability_closeout_single import _blocked
 
             child_id, capability_id = _blocked(gateway.agent, "A")
         holder.start()

@@ -1,14 +1,7 @@
-"""在三个真实 runner 入口验证同一 gauge 的开始、结束和拒绝语义。"""
+"""在串行与并行 runner 入口验证同一 gauge 的开始、结束和拒绝语义。"""
 
 import pytest
 
-from agent_py_agent.agent.agent_core.orchestration.dispatch import (
-    capability_auto_sweep,
-    orphan_request,
-)
-from agent_py_agent.agent.agent_core.orchestration.dispatch import (
-    conversation_lifecycle_gate as lifecycle,
-)
 from agent_py_agent.agent.agent_core.runner import gate, worker
 from agent_py_agent.agent.common import capacity_profile
 from agent_py_agent.agent.contracts import model_call_ledger
@@ -25,7 +18,7 @@ def _value():
     return 0.0
 
 
-def _invoke(agent, task, route, monkeypatch):
+def _invoke(agent, task, route):
     if route == "single":
         return gate.run_single_runner(gate.SingleRunnerParams(
             agent=agent, run_id=task.id, task_timeout=0, instruction="",
@@ -38,17 +31,8 @@ def _invoke(agent, task, route, monkeypatch):
         ))[task.id]
         return result
 
-    # 只固定孤儿派工的外围资格。入口依旧按原逻辑呼叫真实 worker。
-    monkeypatch.setattr(orphan_request, "capture_child_transport", lambda *_: None)
-    monkeypatch.setattr(orphan_request, "background_short_operation", lambda *_: None)
-    monkeypatch.setattr(capability_auto_sweep, "supervise_stalled_orphans", lambda *_: {})
-    monkeypatch.setattr(capability_auto_sweep, "_runtime_authority_recovery_block", lambda *_: None)
-    monkeypatch.setattr(capability_auto_sweep, "_is_stalled_dispatchable_orphan", lambda *_: True)
-    monkeypatch.setattr(lifecycle, "conversation_lifecycle_decisions", lambda *_: {})
-    return orphan_request.execute_orphan_source(agent, {"source_id": task.id})
 
-
-@pytest.mark.parametrize("route", ["single", "concurrent", "orphan"])
+@pytest.mark.parametrize("route", ["single", "concurrent"])
 @pytest.mark.parametrize("closed", [False, True])
 def test_gauge_counts_each_admitted_runner_once(hot, monkeypatch, route, closed):
     monkeypatch.setattr(capacity_profile, "is_gateway_hosted", lambda: False)
@@ -70,8 +54,8 @@ def test_gauge_counts_each_admitted_runner_once(hot, monkeypatch, route, closed)
 
     monkeypatch.setattr(concurrency_metrics, "subagent_runner_inflight", count)
     monkeypatch.setattr(worker, "_run_admitted_subagent_worker", admitted)
-    result = _invoke(hot.agent, task, route, monkeypatch)
-    assert (result["ok"] if route == "orphan" else result.ok) is not closed
+    result = _invoke(hot.agent, task, route)
+    assert result.ok is not closed
     assert observed == ([] if closed else [baseline + 1])
     assert deltas == ([] if closed else [1, -1])
     assert _value() == baseline

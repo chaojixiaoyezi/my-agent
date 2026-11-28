@@ -36,17 +36,11 @@ from agent_py_agent.agent.capability.skill_learning_publish import (
 from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
 from agent_py_agent.agent.capability.skill_proposals import SkillProposalService
 from agent_py_agent.agent.capability.skill_usage_receipts import record_exact_use
-from agent_py_agent.agent.common.request_execution_ports import gateway_short_transaction
 from agent_py_agent.agent.conversation.learning_source import (
     TRIGGER_USER_DIALOGUE,
     subagent_projection,
 )
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts.multiprocess_background_discovery import (
-    CoordinatorBackgroundRequests,
-    _owner_scan_page_limit,
-)
-from agent_py_agent.agent.gateway_parts.multiprocess_background_execution import _execute_learning
 from agent_py_agent.agent.memory_store.candidate_models import (
     CandidateObservation,
     MemoryScope,
@@ -559,7 +553,7 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
     main_home = ensure_my_agent_home(home_root)
 
     cfg_path = tmp_path / "user_config.yaml"
-    cfg_path.write_text("self_learning_owner_scan_page_limit: 2\n", encoding="utf-8")
+    cfg_path.write_text("{}", encoding="utf-8")
     cfg = AgentConfig(
         my_agent_home=str(home_root),
         config_path=str(cfg_path),
@@ -569,18 +563,11 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
         memory_curator_model_profile="",
     )
 
-    # 先验证按 config/YAML 实时生效的 self_learning_owner_scan_page_limit=2 分页扫描全部远程用户与本地默认用户；
-    assert _owner_scan_page_limit(cfg) == 2
-    page1 = discover_owner_home_page(home_root / "owners", limit=_owner_scan_page_limit(cfg), after_cursor=None)
-    page2 = discover_owner_home_page(home_root / "owners", limit=_owner_scan_page_limit(cfg), after_cursor=page1.next_cursor)
-
-    assert len(page1.targets) == 2
-    assert len(page2.targets) == 2
+    page1 = discover_owner_home_page(home_root / "owners", limit=2, after_cursor=None)
+    page2 = discover_owner_home_page(home_root / "owners", limit=2, after_cursor=page1.next_cursor)
+    assert len(page1.targets) == len(page2.targets) == 2
     assert page2.next_cursor is None
-    discovered_ids = {f"{t.identity.provider}:{t.identity.owner_kind}:{t.identity.owner_id}" for t in (*page1.targets, *page2.targets)}
-    assert {f"feishu:user:{uid}" for uid in ("u1", "u2", "u3", "u4")} <= discovered_ids
-    cfg_path.write_text("self_learning_owner_scan_page_limit: 3\n", encoding="utf-8")
-    assert _owner_scan_page_limit(cfg) == 3
+    assert {t.identity.owner_id for t in (*page1.targets, *page2.targets)} == {"u1", "u2", "u3", "u4"}
 
     # 验证发现模块在某个远程 owner 下能发现 pending FIFO，且对空 owner 跳过；
     remote_store = SkillLearningStore(
@@ -598,14 +585,8 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
         ),
     )
     assert remote_svc.enqueue_from_finalize(_finalize_ctx("remote-u2")) == "queued"
-    discovery = CoordinatorBackgroundRequests.__new__(CoordinatorBackgroundRequests)
-    discovery.control = SimpleNamespace(home_root=home_root, config=cfg)
-    u2_target = next(t for t in (*page1.targets, *page2.targets) if t.identity.provider == "feishu" and t.identity.owner_id == "u2")
-    u2_refs = list(CoordinatorBackgroundRequests._owner_sources(discovery, u2_target))
-    assert any(r["kind"] == "learning" and r["source_ref"].startswith("data/skill_learning/requests/") for r in u2_refs)
-    local_target = SimpleNamespace(identity=OwnerIdentity.local_main(), home_dir=main_home.owner_home_dir)
-    local_refs = list(CoordinatorBackgroundRequests._owner_sources(discovery, local_target))
-    assert not any(r["kind"] == "learning" for r in local_refs)
+    assert len(remote_store.pending_requests()) == 1
+    assert not SkillLearningStore.for_home(main_home).pending_requests()
 
     # 校验无辅助模型时：FIFO 不消费且保持 deferred/pending，仅执行确定性维护；
     agent = SimpleAgent(cfg, tmp_path / "ws")
@@ -631,7 +612,7 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
         ),
     )
     reg_before = store.load_registry()
-    with gateway_short_transaction("test"), store.state_lock():
+    with store.state_lock():
         store.save_registry(replace(reg_before, last_maintenance_at=1.0))
     os.utime(store.registry_path, (1, 1))
 
@@ -647,6 +628,13 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
     _run_skill_learning(agent, "test")
     assert maint_calls == [True]
     assert len(store.pending_requests()) == 1
+    # 普通宿主维护按持久游标分片，所有分片均须保留原 FIFO。
+    for _ in range(32):
+        if store.load_registry().last_maintenance_at > 1.0:
+            break
+        _run_skill_learning(agent, "test")
+        assert len(store.pending_requests()) == 1
+    assert all(maint_calls)
     assert store.load_registry().last_maintenance_at > 1.0
 
     # 校验 curator 在无辅助模型场景下仅走零模型确定性维护；
@@ -657,15 +645,6 @@ def test_multiuser_paged_discovery_and_missing_aux_model_run_maintenance_only(tm
     _run_memory_curator_maintenance(agent, "test")
     assert curator_calls == ["maint"]
 
-    # execution 端口收到 FIFO ref 在缺席模型下必须推迟消费 FIFO，仅走 maintenance_only=True；
-    [fifo_path] = store.pending_requests()
-    ref = {
-        "kind": "learning",
-        "source_id": "learning-fifo",
-        "source_ref": fifo_path.relative_to(main_home.owner_home_dir).as_posix(),
-    }
-    exec_res = _execute_learning(agent, ref)
-    assert exec_res["status"] == "deferred" and exec_res["outcome"] == "pending"
     assert len(store.pending_requests()) == 1
     assert store.registry_path.is_file()
 

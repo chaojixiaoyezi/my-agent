@@ -626,8 +626,6 @@ def _is_guidance_context(context: str) -> bool:
     return any(context.startswith(prefix) for prefix in _GUIDANCE_CONTEXT_PREFIXES)
 
 
-# LLM: 只接受实际工具/后台调用类型或common原runner异常native锚点的只读query；不join/运行Context，诊断白名单不含原对象，合同表仍唯一分类。
-#   复制异常、普通同码或替换Thread/Context不能升级；展示不授claim、停止、补账或释放权。
 # 函数用途: 报告原请求/工具短门拒绝和物理退出未知，普通同码异常保持原分类。
 def _execution_transport_report(exc: BaseException, *, context: str) -> dict[str, Any] | None:
     from .backends.bounded_call import BoundedCallExitUnconfirmedError
@@ -641,15 +639,7 @@ def _execution_transport_report(exc: BaseException, *, context: str) -> dict[str
         code = ToolWriteContextUnavailable.error_code
         details = {}
     else:
-        from .common.runner_thread_origin import runner_thread_error_origin
-
-        original = runner_thread_error_origin(exc)
-        if original is None:
-            return None
-        _, phase, run_id, attempt_id = original
-        code = "TASK_RESOURCE_STOP_UNCONFIRMED"
-        details = {"phase": phase, "runner_run_id": run_id, "runner_attempt_id": attempt_id,
-                   "operation_entered": None}
+        return None
     contract = error_contract(code)
     report = _report(
         exc,
