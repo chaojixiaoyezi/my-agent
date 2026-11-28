@@ -139,9 +139,42 @@ def test_session_stop_updates_initial_unknown_after_tracked_process_exits(gatewa
 
     stopped = store.load(entry["session_id"]).record
     assert stopped["stop_requested"]
-    store.write({**stopped, "status": "exited", "exit_code": 0, "finished_at": time.time()})
-    operations.drain_stop_obligations(agent, paths)
-    code, final = _request(gateway, "GET", f"/control-status/{first['operation_id']}")
+    terminal = store.write({**stopped, "status": "exited", "exit_code": 0, "finished_at": time.time()})
+    from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
+
+    clock = _Clock()
+    monkeypatch.setattr(stop_convergence, "time", clock)
+    wait = operations.drain_stop_obligations(agent, paths)
+    assert wait is not None and wait > 0
+    status_url = f"/control-status/{first['operation_id']}"
+    code, pending = _request(gateway, "GET", status_url)
+    assert code == 200 and pending["control_state"] == "stop_convergence_pending"
+    assert pending["details"]["convergence"]["proofs"]["physical_exit"] is False
+    assert not (terminal.get("termination") or {}).get("cleanup")
+
+    # 夹具只模拟已退出的两个 OS 实例；正式清理器负责核对原出生身份并提交退出凭证。
+    from agent_py_agent.agent.tooling import process_session_cleanup as cleanup
+
+    original = {(entry["pid"], entry["pid_birth_token"]), (entry["child_pid"], entry["child_pid_birth_token"])}
+    observed = set()
+
+    def instance_gone(pid, birth):
+        assert (pid, birth) in original
+        observed.add((pid, birth))
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cleanup, "capture_process_birth_token", lambda _pid: "")
+        patch.setattr(cleanup, "_process_instance_terminated", instance_gone)
+        patch.setattr(cleanup, "terminate_process_tree", lambda *a, **kw: pytest.fail("不得向已经退出的实例发信号"))
+        assert cleanup.stop_process_session(store, terminal).confirmed
+    assert observed == original
+    assert store.load(entry["session_id"]).record["termination"]["cleanup"]["confirmed"] is True
+    clock.now += wait
+    assert stop_convergence.due_stop_obligations(paths)[0] == [first["operation_id"]]
+    assert operations.drain_stop_obligations(agent, paths) is None
+    code, final = _request(gateway, "GET", status_url)
+    assert final["operation_id"] == first["operation_id"]
     assert code == 200 and final["control_state"] == "completed" and final["ok"], final
     assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
     assert final["details"]["partial"] is False and final["details"]["pending_identity_checks"] == 0

@@ -1275,7 +1275,7 @@ def _project_pending_stop_delivery(result, manifest):
     status = _stop_delivery_status(result, manifest, proofs)
     result["delivery_status"] = status
     if status == "accepted":
-        message = "停止已送达，正在确认目标全部退出。"
+        message = "停止已送达本次冻结的目标，正在核实退出情况。"
     elif status == "rejected":
         message = "原停止请求已被拒绝。"
     else:
