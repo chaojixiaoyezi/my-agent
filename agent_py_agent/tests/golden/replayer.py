@@ -168,6 +168,7 @@ class Replayer:
         # 直接调用回放也执行同一预算规则，不能绕过 fixture 退回共享 SLO 的短等待。
         self.bounds = replay_bounds(fixture_parameters)
         self.recorder = Recorder(self.root / "evidence")
+        self.stop_observations = Recorder(self.recorder.root / "control_status")
         self.requests, self.aliases, self.last_stopped, self.delivered = {}, {}, None, set()
         # 持有的 provider 阶段必须晚于观察超时，不能在被测状态尚未观察到时自行结束。
         script = [{**entry, "deadline_seconds": max(float(entry.get("deadline_seconds", 0)),
@@ -274,6 +275,10 @@ class Replayer:
             assert closeout and closeout.get("acknowledged") is True, row
             if "shell_pid" in state:
                 self.prove_process_exit({"target": alias})
+            if "stop" in state:
+                delivered, session, original_fence = state["stop"]
+                assert self.fence(row) == original_fence, row
+                self._wait_stop(delivered, request_id, session, exit_required=True)
             edge = self.recorder.event("queue", "exit_proof", **self.fence(row), confirmed=True,
                 proof_kind="canonical_capability_and_exact_pid_absent" if "shell_pid" in state else "canonical_capability_closeout")
             self.last_stopped = {**self.fence(row), "edge": edge}
@@ -317,18 +322,51 @@ class Replayer:
         state["finished"] = True
         return row
 
+    def _wait_stop(self, initial, target, session, *, exit_required):
+        """按最初受理的身份查询。投递确认与四证收口分开，先保留真实首回包。"""
+        op = initial.get("operation_id")
+        assert isinstance(op, str) and op, initial
+        route = "/control-status/" + op
+        headers = {**self.gateway.headers(), "X-Conversation-Id": session}
+
+        def proven(row):
+            assert row.get("operation_id") == row.get("receipt_id") == op, row
+            assert row.get("kind") == "stop" and row.get("request_id") == target and row.get("ok") is True, row
+            state = row.get("control_state")
+            assert state in {"prepared", "executing", "stop_convergence_pending", "completed"}, row
+            convergence = row.get("details", {}).get("convergence", {})
+            proofs = convergence.get("proofs", {})
+            if state == "completed":
+                assert convergence.get("manifest_complete") is True and convergence.get("pending_count") == 0, row
+                assert all(proofs.get(key) is True for key in
+                           ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")), row
+            if proofs.get("cancel_delivered") is True and not (exit_required and state != "completed"):
+                assert row.get("delivery_status") == "accepted", row
+                return row
+            return None
+
+        def read():
+            code, row = json_request(self.gateway.base_url, route, headers=headers, timeout=self.bounds["condition_seconds"])
+            self.stop_observations.raw("control_status", {"path": route, "status": code, "body": row})
+            assert code == 200, row
+            return proven(row)
+
+        return proven(initial) or wait_until(read, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+
     # LLM: Stop and new enter the same persistent control service used by clients.
     # 函数用途: Execute a typed control and retain acknowledgement separately from exit proof.
     def control(self, step):
         session = step.get("session", "main")
         result = self.call("/control", {"command": "/" + step["action"], "conversation_id": session,
             "metadata": {"message_id": step["ref"]}}, session=session)
-        assert result.get("ok") and result.get("delivery_status") == "accepted", result
         if step["action"] == "stop":
             request_id = self.aliases[step["target"]]
             row = self.observe_start(request_id)
+            delivered = self._wait_stop(result, request_id, session, exit_required=False)
+            self.requests[request_id]["stop"] = (delivered, session, self.fence(row))
             self.recorder.event("client", "stop_ack", **self.fence(row), receipt_id=result.get("receipt_id"))
         if step["action"] == "new":
+            assert result.get("ok") and result.get("delivery_status") == "accepted", result
             self.recorder.event("client", "new_session", thread_id=result.get("details", {}).get("thread_id"),
                 predecessor_thread_id=result.get("details", {}).get("predecessor_thread_id"), receipt_id=result.get("receipt_id"))
 

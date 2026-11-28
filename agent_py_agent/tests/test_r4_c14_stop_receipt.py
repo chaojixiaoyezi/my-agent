@@ -1,0 +1,104 @@
+"""同一停止操作先交车道、再确认送达，最后用原执行代次核准退出。"""
+from contextlib import ExitStack
+from threading import Event, current_thread
+
+from agent_py_agent.agent.concurrency.interrupt import (
+    InterruptHandle,
+    close_continuation_interrupt,
+    register_interruptible,
+)
+from agent_py_agent.agent.conversation.control_commands import conversation_request_interrupt_name
+from agent_py_agent.agent.gateway_parts import control_operation_service as operations
+from agent_py_agent.agent.gateway_parts import request_worker, stop_convergence
+from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+from agent_py_agent.tests.test_r4_stop_prepared_recovery import _bound_request
+from agent_py_agent.tests.test_stop_convergence_state_machine import (
+    _ALL_PROVEN,
+    _receipt_path,
+    _request,
+    _thread,
+)
+from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway):
+    agent, paths, server = gateway
+    claim, repo, run = _bound_request(gateway, _thread(gateway))
+    target = claim.request_id
+    body = {"command": "/stop", "metadata": {"message_id": "proof-before-ack"}}
+    note = Event()
+
+    def post():
+        return _request(gateway, "POST", "/control", body)
+
+    def assert_unknown(reply):
+        assert reply["delivery_status"] == "unknown" and reply["control_state"] == "stop_convergence_pending", reply
+        assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+        assert "已送达" not in reply["message"] and "operation_id" in reply["message"]
+
+    def prove_on_stop_lane():
+        assert current_thread().name.startswith("gateway-http-stop")
+        return operations.drain_stop_obligations(agent, paths)
+
+    generation = {target: [claim.execution_attempt_id, claim.lease_epoch, run["agent_run_id"], run["attempt_id"]]}
+    with ExitStack() as life:
+        life.callback(stop_convergence.register_stop_obligation_waker(paths, note.set))
+        handle = InterruptHandle()
+        life.callback(close_continuation_interrupt, handle)
+        life.enter_context(register_interruptible(conversation_request_interrupt_name(target), handle=handle))
+        code, pending = post()
+        assert code == 202 and note.is_set(), pending
+        assert_unknown(pending)
+        op = pending["operation_id"]
+        path = _receipt_path(gateway, op)
+        stored = read_json_file(path)
+        assert stored["stop_manifest"]["stop_request_generations"] == generation
+
+        # 模拟升级前真实 pending 文件。只读 GET 不能改正文、借另一代进度或声称已送达。
+        stored["result"].pop("delivery_status", None)
+        stored["result"]["message"] = "停止已送达，正在确认目标全部退出；可用同一 operation_id 查询进度。"
+        write_json_file_atomic(path, stored)
+        old = path.read_bytes()
+        code, reread = _request(gateway, "GET", f"/control-status/{op}")
+        assert code == 200 and reread["operation_id"] == op and path.read_bytes() == old
+        assert_unknown(reread)
+
+        future = server.server._lanes.submit_stop_maintenance(prove_on_stop_lane)
+        assert future is not None
+        future.result(10)
+        code, delivered = _request(gateway, "GET", f"/control-status/{op}")
+        assert code == 200 and delivered["operation_id"] == op and delivered["control_state"] == "stop_convergence_pending"
+        evidence = delivered["details"]["convergence"]["proofs"]
+        assert delivered["delivery_status"] == "accepted" and evidence["cancel_delivered"] is True, delivered
+        assert evidence["physical_exit"] is False and "已送达" in delivered["message"]
+        assert claim.path.is_file() and read_json_file(claim.path)["cancel_requested"] is True
+        assert repo.get_attempt(run["attempt_id"])["status"] == "cancelled"
+
+        # 旧回执也可能保留真实资源失败；已核实的取消与该失败分开，显式拒绝仍须保留。
+        positive = read_json_file(path)
+        legacy = read_json_file(path)
+        original_error = "原资源仍未退出，请核实原任务。"
+        legacy["result"].update(ok=False, delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED")
+        legacy["result"]["details"]["stop_message"] = original_error
+        for previous, expected in (("unknown", "accepted"), ("rejected", "rejected")):
+            legacy["result"]["delivery_status"] = previous
+            write_json_file_atomic(path, legacy)
+            old = path.read_bytes()
+            code, observed = _request(gateway, "GET", f"/control-status/{op}")
+            assert code == 200 and observed["operation_id"] == op and path.read_bytes() == old
+            assert observed["delivery_status"] == expected and observed["ok"] is False
+            assert observed["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED"
+            assert observed["details"]["stop_message"] == original_error
+            assert observed["details"]["convergence"]["proofs"] == evidence
+        write_json_file_atomic(path, positive)
+
+        request_worker._finish_claimed_gateway_request(
+            paths, claim.path, target, {"id": target, "status": "interrupted", "ok": False, "response": "已中断"},
+            conversation_store=agent.conversation_store, execution_agent=agent,
+            expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+        )
+    assert (paths.terminal / f"{target}.json").is_file() and not claim.path.exists()
+    code, finished = post()
+    assert code == 200 and finished["control_state"] == "completed" and finished["operation_id"] == op, finished
+    assert finished["details"]["convergence"]["proofs"] == _ALL_PROVEN and finished["delivery_status"] == "accepted"
+    assert read_json_file(path)["stop_manifest"]["stop_request_generations"] == generation

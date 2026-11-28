@@ -469,3 +469,69 @@ def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim)
     assert requeued["runtime_authority"] == row["runtime_authority"]
     assert requeued["active_turn_recovery"]["runtime_predecessor"] == marker["runtime_predecessor"]
     assert requeued["conversation_claim"] == row["conversation_claim"]
+
+
+@pytest.mark.parametrize("fault", [None, "other_operation", "other_request", "missing_proof", "unconfirmed", "deadline", "forbidden"])
+def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fault):
+    from . import replayer
+
+    player = object.__new__(Replayer)
+    player.recorder = Recorder(tmp_path / "http")
+    player.stop_observations = Recorder(tmp_path / "control_status")
+    player.gateway = SimpleNamespace(base_url="http://fixture", headers=lambda: {"X-Channel": "chat"})
+    player.bounds = {"condition_seconds": 1.0, "poll_seconds": 0.01}
+    player.requests, player.aliases = {"req": {}}, {"one": "req"}
+    row = {"id": "req", "conversation_claim": {"thread_id": "thread"}, "execution_attempt_id": "attempt", "lease_epoch": 1}
+    monkeypatch.setattr(player, "observe_start", lambda _request: row)
+    proofs = dict.fromkeys(("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released"), False)
+
+    def receipt(state, delivered, evidence):
+        return {"operation_id": "op", "receipt_id": "op", "request_id": "req", "kind": "stop", "ok": True,
+                "control_state": state, "delivery_status": delivered,
+                "details": {"convergence": {"proofs": evidence, "manifest_complete": True,
+                                             "pending_count": int(state != "completed")}}}
+
+    pending = receipt("stop_convergence_pending", "unknown", proofs)
+    delivered = receipt("stop_convergence_pending", "accepted", {**proofs, "cancel_delivered": True})
+    complete = receipt("completed", "accepted", dict.fromkeys(proofs, True))
+    if fault == "other_operation":
+        complete.update(operation_id="another", receipt_id="another")
+    elif fault == "other_request":
+        complete["request_id"] = "successor"
+    elif fault == "missing_proof":
+        complete["details"]["convergence"]["proofs"]["capacity_released"] = False
+    elif fault == "unconfirmed":
+        complete["control_state"] = "physical_exit_unconfirmed"
+    responses = iter([(202, pending), (200, delivered), (200, complete)])
+    routes = []
+
+    def request(_origin, path, body=None, *, headers, timeout):
+        routes.append(path)
+        if body is None:
+            assert headers["X-Conversation-Id"] == "main"
+        if len(routes) > 2 and fault == "deadline":
+            return 200, delivered
+        if len(routes) > 2 and fault == "forbidden":
+            return 403, {"error_code": "FORBIDDEN"}
+        return next(responses)
+
+    monkeypatch.setattr(replayer, "json_request", request)
+    player.control({"action": "stop", "target": "one", "ref": "stop-one"})
+    assert routes == ["/control", "/control-status/op"]
+    assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response", "stop_ack"]
+    first = player.recorder.events[1]
+    assert (first["status_code"], first["control_state"], first["delivery_status"]) == (202, "stop_convergence_pending", "unknown")
+    ack, session, frozen = player.requests["req"]["stop"]
+    assert ack == delivered and frozen == player.fence(row)
+    if fault == "deadline":
+        player.bounds["condition_seconds"] = 0.025
+        with pytest.raises(AssertionError, match="observable condition deadline expired"):
+            player._wait_stop(ack, "req", session, exit_required=True)
+        assert len(routes) > 3 and set(routes[1:]) == {"/control-status/op"}
+        return
+    if fault:
+        with pytest.raises(AssertionError):
+            player._wait_stop(ack, "req", session, exit_required=True)
+    else:
+        assert player._wait_stop(ack, "req", session, exit_required=True) == complete
+    assert routes == ["/control", "/control-status/op", "/control-status/op"]

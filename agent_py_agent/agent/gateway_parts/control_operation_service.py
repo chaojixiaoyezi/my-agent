@@ -1254,6 +1254,36 @@ def _stop_convergence_state(manifest, convergence) -> str:
     return "stop_convergence_pending"
 
 
+def _stop_delivery_status(result, manifest, proofs) -> str:
+    from .stop_convergence import STOP_REDO_PENDING_DETAIL
+
+    if result.get("delivery_status") == "rejected":
+        return "rejected"
+    # 空集的 all() 以及根已收取消、子代仍待补送，都不是冻结范围已送达的证据。
+    has_targets = any((manifest.get("acted") or {}).values()) or manifest.get("pty_acted") or manifest.get("pty_exited")
+    if (not has_targets or manifest.get("acted_partial") or manifest.get("pending_first_delivery")
+            or (result.get("details") or {}).get(STOP_REDO_PENDING_DETAIL)):
+        return "unknown"
+    return "accepted" if isinstance(proofs, dict) and proofs.get("cancel_delivered") is True else "unknown"
+
+
+def _project_pending_stop_delivery(result, manifest):
+    """新发表、同 ID 重放和旧件冷读共用冻结回执里的投递证据，不在查询时发起停止。"""
+    details = result.get("details") or {}
+    convergence = details.get("convergence")
+    proofs = convergence.get("proofs") if isinstance(convergence, dict) else None
+    status = _stop_delivery_status(result, manifest, proofs)
+    result["delivery_status"] = status
+    if status == "accepted":
+        message = "停止已送达，正在确认目标全部退出。"
+    elif status == "rejected":
+        message = "原停止请求已被拒绝。"
+    else:
+        message = "已登记停止请求，尚未确认全部原目标收到停止。"
+    reason = details.get("stop_message") if result.get("error_code") or status == "rejected" else None
+    result["message"] = (f"{reason}\n" if reason else "") + message + "请用同一 operation_id 查询进度。"
+
+
 # 冻结目标全部退出后，首轮的等待字段不再描述当前事实；独立资源错误只有本进程的清理确认可以解除。
 def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     from .stop_convergence import (
@@ -1290,6 +1320,8 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
               and any((manifest.get("acted") or {}).values())):
             projected.update(ok=True, delivery_status="accepted", message="本次停止的目标均已确认退出。")
         if projected.get("ok") and not projected.get("error_code") and (not redone or redo_proven):
+            if projected.get("delivery_status") == "unknown":
+                projected["delivery_status"] = _stop_delivery_status(projected, manifest, convergence["proofs"])
             if "partial" in details:
                 details["partial"] = False
             if "pending_identity_checks" in details:
@@ -1299,7 +1331,7 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     details["partial"] = True
     lead = f"{base}\n" if base else ""
     if state == "stop_convergence_pending":
-        projected["message"] = f"{lead}停止已送达，正在确认目标全部退出；可用同一 operation_id 查询进度。"
+        _project_pending_stop_delivery(projected, manifest)
         return projected
     count = convergence["pending_count"]
     reason = f"期限内仍有 {count} 项退出无法确认" if count else "首次受理时的目标清单不完整，未知部分无法确认"
@@ -1312,9 +1344,8 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     projected["message"] = f"{lead}{reason}；{next_step}"
     if projected.get("error_code"):
         details["stop_error_code"] = projected["error_code"]
+    projected["delivery_status"] = _stop_delivery_status(projected, manifest, convergence["proofs"])
     projected["error_code"] = "STOP_PHYSICAL_EXIT_UNCONFIRMED"
-    if convergence["proofs"]["cancel_delivered"] and not projected.get("delivery_status"):
-        projected["delivery_status"] = "accepted"
     return projected
 
 
@@ -1606,6 +1637,8 @@ def gateway_control_operation_status_payload(
                 if key in receipt.result
             }
         )
+        if receipt.state == "stop_convergence_pending":
+            _project_pending_stop_delivery(payload, receipt.stop_manifest)
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):
             payload["delivery_status"] = "accepted"
