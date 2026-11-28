@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import ToolCancelled, raise_if_cancelled, register_cancellation_callback
+from ..common.process_spawn import SpawnPopen
 from ._filesystem_helpers import (
     _FALLBACK_SCAN_MAX_FILES,
     _FALLBACK_SCAN_MAX_SECONDS,
@@ -778,7 +779,10 @@ def _start_rg_find_process(
     ]
     args.extend(["--", *(str(path) for path in candidates)])
     try:
-        return subprocess.Popen(
+        popen = subprocess.Popen
+        if os.name == "posix" and popen is SpawnPopen.__base__:
+            popen = SpawnPopen
+        return popen(
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

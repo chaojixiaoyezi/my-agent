@@ -32,6 +32,7 @@ from ..capability.agents_source_processes import (
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested, raise_if_cancelled
 from ..common.fd_wait import fd_ready
+from ..common.process_spawn import SpawnPopen
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from .models import (
@@ -516,7 +517,10 @@ class PtySessionRegistry:
         master_fd, slave_fd = pty.openpty()
         try:
             os.set_blocking(master_fd, False)
-            process = subprocess.Popen(
+            popen = subprocess.Popen
+            if os.name == "posix" and popen is SpawnPopen.__base__:
+                popen = SpawnPopen
+            process = popen(
                 exec_arg,
                 shell=use_shell,
                 cwd=str(target),

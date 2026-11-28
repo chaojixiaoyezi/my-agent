@@ -1,8 +1,8 @@
 """不 fork 网关大进程的子进程派生（S50-14，C1.5，R3 §5.10；Layer-2 M00-fix F2/F3/F4）。
 
-macOS 上 subprocess.Popen 只要带 cwd、pass_fds、start_new_session 或 process_group 就走 fork；多 GB 的网关进程
-每次 fork 都要复制页表，在忙线程下停顿数十毫秒（R3 §2.11）。SpawnPopen 在 Darwin 上经 ctypes 直接调用 libc 的
-posix_spawn 启动目标程序本身，不经过任何中间进程：
+macOS 上 CPython 的 subprocess.Popen 在默认 close_fds=True 时走 fork，因为 _HAVE_POSIX_SPAWN_CLOSEFROM 为假。
+多 GB 的网关进程每次 fork 都要复制页表，在忙线程下停顿数十毫秒（R3 §2.11）。
+SpawnPopen 在 Darwin 上经 ctypes 直接调用 libc 的 posix_spawn 启动目标程序本身，不经过任何中间进程：
 - fd：POSIX_SPAWN_CLOEXEC_DEFAULT 让子进程只保留文件动作点名的 fd（管道 dup2 到的 0/1/2、未重定向且可继承的
   0/1/2、pass_fds），其它线程在任何时刻新开的可继承 fd 都到不了子进程（F2）；
 - env：按 Popen 的规则编码为 envp，与 argv 分开交给内核；env=None 时传 libc 当前的 environ，os.putenv 的修改

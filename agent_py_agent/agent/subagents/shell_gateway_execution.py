@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
+from ..common.process_spawn import SpawnPopen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     foreground_admission_owner_key,
@@ -151,7 +152,10 @@ def _run_subprocess_with_budget(
             try:
                 if lease.state == "active" and timeout_seconds > 0 and deadline <= time.monotonic():
                     raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
-                process = subprocess.Popen(
+                popen = subprocess.Popen
+                if os.name == "posix" and popen is SpawnPopen.__base__:
+                    popen = SpawnPopen
+                process = popen(
                     decision.argv,
                     cwd=decision.cwd,
                     stdin=subprocess.DEVNULL,
