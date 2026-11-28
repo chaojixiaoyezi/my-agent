@@ -2191,6 +2191,34 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
             "可以继续不依赖 shell 的工作，由内部调度把执行任务放到 sandbox-ready 节点。"
         ),
     ),
+    "DELEGATED_SCOPE_DENIED": ErrorContract(
+        code="DELEGATED_SCOPE_DENIED",
+        category="permission",
+        retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="仅可使用冻结快照中的只读工具；写入操作需要原宿主另行授权。",
+    ),
+    "DELEGATED_SCOPE_INVALID": ErrorContract(
+        code="DELEGATED_SCOPE_INVALID",
+        category="validation",
+        retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="请核对受信任入口的只读委托字段类型，修正后提交新请求。",
+    ),
+    "MANAGED_USER_BUSINESS_SCOPE_REQUIRED": ErrorContract(
+        code="MANAGED_USER_BUSINESS_SCOPE_REQUIRED",
+        category="permission",
+        retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="受管本地用户请通过已授权的业务会话提交入口。",
+    ),
+    "USER_DISABLED": ErrorContract(
+        code="USER_DISABLED",
+        category="permission",
+        retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="账号已停用。请联系账户管理员核实启用状态。",
+    ),
     "TOOL_NOT_ALLOWED": ErrorContract(
         code="TOOL_NOT_ALLOWED",
         category="permission",

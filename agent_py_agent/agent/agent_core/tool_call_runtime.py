@@ -18,6 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..tooling.delegated_scope import delegated_tool_denial, is_delegated_read_only
 from ..tooling.models import (
     ToolFailureStage,
     ToolHandlerOutcome,
@@ -86,6 +87,17 @@ def guarded_tool_call_result(runtime_request: ToolCallRuntimeRequest):
     # Runtime guards reject before Registry handlers; keep that boundary explicit for recovery and audit.
     request = runtime_request.request
     payload = runtime_request.payload
+    if is_delegated_read_only(getattr(request.params, "delegated_read_only", False)):
+        snapshot = getattr(request.params, "tool_runtime_snapshot", None)
+        runtime = snapshot.runtime(runtime_request.call.tool_name) if snapshot is not None else None
+        denial = delegated_tool_denial(runtime, runtime_request.call.arguments)
+        if denial is not None:
+            return ToolHandlerOutcome(
+                runtime_request.call.tool_name, False, str(denial.evidence["boundary_error"]),
+                error_code=denial.reason_codes[0], effect_outcome="not_started",
+                handler_executed=False, failure_stage=ToolFailureStage.RUNTIME_GATE.value,
+                next_action=str(denial.evidence["next_action"]),
+            )
     worker_scope = _audit_source_worker_tool_scope_result(
         runtime_request.agent,
         payload,
@@ -180,6 +192,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from .tool_loop.recovery import runtime_run_scope
 
+    delegated = is_delegated_read_only(getattr(runtime_request.request.params, "delegated_read_only", False))
     runtime_request, prepared_promotion_outcome = _prepare_traced_tool_runtime_request(
         runtime_request
     )
@@ -198,6 +211,8 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
         prepared_request = fast_replace(runtime_request, call=call)
         outcome = guarded_tool_call_result(prepared_request) or prepared_promotion_outcome
         if outcome is None:
+            if delegated:
+                return None
             # 能力包 v2 块 3：本 run 第一次改工作区之前记基线（开关关着时零开销）。
             try:
                 _pack_verification_hooks().capture_baseline_before_tool(
@@ -220,8 +235,8 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
     try:
         write_boundary = write_boundary_with_runtime_ledger(
             runtime_request.agent, runtime_request.request.params,
-            for_artifact_reconciliation=runtime_request.call.tool_name == "run_command",
-            for_attachment_lookup=(runtime_request.call.tool_name == "send_message"
+            for_artifact_reconciliation=not delegated and runtime_request.call.tool_name == "run_command",
+            for_attachment_lookup=(not delegated and runtime_request.call.tool_name == "send_message"
                                    and bool(runtime_request.call.arguments.get("attachments"))),
         )
     except RuntimeDatabaseDeferred as error:
@@ -237,7 +252,8 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
         runtime_snapshot=runtime_request.request.params.tool_runtime_snapshot,
         **business_scope,
         trusted_run_context={
-            "interactive": _interactive_approvals(runtime_request),
+            "interactive": not delegated and _interactive_approvals(runtime_request),
+            **({"delegated_read_only": True} if delegated else {}),
             **_tool_program_context(runtime_request),
             "process_completion_target": process_completion_target(runtime_request.agent, runtime_request.request.params),
             "task_attributes": dict(
@@ -256,8 +272,10 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
         required_action=_required_action_for_call(runtime_request),
         pre_handler_gate=pre_handler_gate,
         output_archiver=lambda call, outcome: _archive_runtime_tool_output(runtime_request, call, outcome),
-        **_pending_input_wait_context(runtime_request),
+        **({} if delegated else _pending_input_wait_context(runtime_request)),
     )
+    if delegated and execution.result.error_code == "DELEGATED_SCOPE_DENIED":
+        return execution
     return _finish_traced_tool_call(runtime_request, execution, one_shot_keys)
 
 
@@ -459,9 +477,10 @@ def _prepare_traced_tool_runtime_request(
 ) -> tuple[ToolCallRuntimeRequest, ToolHandlerOutcome | None]:
     token = getattr(runtime_request.request.params, "cancellation_token", None)
     cancelled = bool(token and getattr(token, "cancelled", False))
+    delegated = is_delegated_read_only(getattr(runtime_request.request.params, "delegated_read_only", False))
     promotion_outcome = (
         None
-        if cancelled
+        if cancelled or delegated
         else _promote_conversation_task_for_work_tool(runtime_request)
     )
     return runtime_request, promotion_outcome

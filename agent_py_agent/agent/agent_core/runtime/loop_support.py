@@ -61,6 +61,7 @@ from ...prompting_parts.memory_context import (
 from ...runtime_context import current_subagent_run_id
 from ...runtime_errors import runtime_error_report
 from ...settings.defaults import context_window_or_default
+from ...tooling.delegated_scope import is_delegated_read_only
 from ...tooling.output_projection import project_tool_output_body, redact_tool_output_text
 from ...tooling.registry_workspace import WorkspaceRef as WorkspaceRef
 from ...tooling.runtime_facts import render_tool_runtime_facts
@@ -120,6 +121,7 @@ def _runtime_loop_params(
     prepared: PreparedRuntimeContext,
     params: RunParams,
 ) -> RuntimeLoopParams:
+    delegated = is_delegated_read_only(params.delegated_read_only)
     return RuntimeLoopParams(
         user_prompt=user_prompt,
         root_user_prompt=params.root_user_prompt or user_prompt,
@@ -148,7 +150,8 @@ def _runtime_loop_params(
         turn_trigger=params.turn_trigger,
         runtime_rejected_actions=params.runtime_rejected_actions,
         active_turn_transition_callback=params.active_turn_transition_callback,
-        pending_turn_input_source=params.pending_turn_input_source,
+        pending_turn_input_source=None if delegated else params.pending_turn_input_source,
+        delegated_read_only=delegated,
         host_foreground_interactive=params.host_foreground_interactive is True,
         host_channel_actor=params.host_channel_actor,
         tool_runtime_snapshot=prepared.tool_runtime_snapshot,
@@ -1814,6 +1817,7 @@ def _with_stable_prompt_sections(agent, loop_params: ToolLoopExecuteParams) -> T
 # 函数用途: 从新权限快照及完整归档恢复执行状态与初始工具表；应用摘要由typed IR唯一承载，同进程carry保留原IR。
 def _tool_loop_execute_params(agent, seed: RuntimeToolLoopSeed) -> ToolLoopExecuteParams:
     params = _authorized_im_media_params(agent, seed.params)
+    delegated = is_delegated_read_only(params.delegated_read_only)
     seed = replace(seed, params=params)
     from ...conversation.compact_carry import restore_native_compact_carry
 
@@ -1902,7 +1906,9 @@ def _tool_loop_execute_params(agent, seed: RuntimeToolLoopSeed) -> ToolLoopExecu
         provider_history_messages=_native_provider_history_messages(params, include_compact_summary=False),
         active_turn_user_inputs=active_turn_user_inputs,
         active_turn_transition_callback=params.active_turn_transition_callback,
-        pending_turn_input_source=params.pending_turn_input_source,
+        consume_pending_turn_input=not delegated,
+        pending_turn_input_source=None if delegated else params.pending_turn_input_source,
+        delegated_read_only=delegated,
         host_foreground_interactive=params.host_foreground_interactive is True,
         host_channel_actor=params.host_channel_actor,
         runtime_rejected_actions=params.runtime_rejected_actions,

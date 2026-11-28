@@ -50,6 +50,7 @@ class RecoveryEligibility:
 @dataclass
 class RunParams:
     host_foreground_interactive: bool = field(default=False, kw_only=True, repr=False, metadata={"host_only": True})
+    delegated_read_only: bool = field(default=False, kw_only=True, repr=False, metadata={"host_only": True})
     inject: list[str] | None = None
     prompt_files: list[str] | None = None
     save: bool | None = None
@@ -219,6 +220,7 @@ class RuntimeLoopParams:
     #   task_attributes恢复，不授新权限。
     # 字段用途: 把本次宿主签发的前台事实与发起人原样交给工具循环参数。
     host_foreground_interactive: bool = field(default=False, repr=False, compare=False)
+    delegated_read_only: bool = field(default=False, kw_only=True, repr=False, metadata={"host_only": True})
     host_channel_actor: HostChannelActor | None = field(default=None, repr=False, compare=False)
     tool_runtime_snapshot: object = None
     tool_protocol_snapshot: object = None

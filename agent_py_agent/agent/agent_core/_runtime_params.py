@@ -164,6 +164,7 @@ class ToolLoopExecuteParams:
     #   task_attributes恢复，不授新权限，工具账本每次调用仍经owner_access重新核验。
     # 字段用途: 让工具执行时的前台管理员核验与审批诊断身份读到本次宿主签发的原值。
     host_foreground_interactive: bool = field(default=False, repr=False, compare=False)
+    delegated_read_only: bool = field(default=False, kw_only=True, repr=False, metadata={"host_only": True})
     host_channel_actor: object = field(default=None, repr=False, compare=False)
     # Completed conversation history stays separate from the current run's tool IR. The seed is
     # immutable and already bounded/compacted by ConversationStore.

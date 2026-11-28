@@ -38,6 +38,11 @@ from ..runtime_db.managed_operation_store import (
 )
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
 from .action_policy import ActionDecision, ActionPolicy, ActionPolicyRequest
+from .delegated_scope import (
+    delegated_read_only_scope,
+    delegated_tool_denial,
+    is_delegated_read_only,
+)
 from .event_observation import ToolEventObservation
 from .liveness import ActivityHeartbeat
 from .models import (
@@ -162,11 +167,12 @@ class ToolExecutor:
     # LLM: 协议代次只读宿主trusted_run_context；v1归一与已退役叶子别名解码均发生在schema/effect/审批/claim前，不变更调用ID与幂等键。
     # 函数用途: 在唯一执行链前解码旧输入与已退役业务别名，保留原请求迁移事实而不重执行历史。
     def execute(self, request: ToolExecutorRequest) -> ToolExecution:
-        if request.host_output_redaction is None:
-            return self._execute(request)
-        from ..common.log_redaction import configured_secret_redaction
-        with configured_secret_redaction(request.host_output_redaction.snapshot.secret_values):
-            return self._execute(request)
+        with delegated_read_only_scope((request.trusted_run_context or {}).get("delegated_read_only") is True):
+            if request.host_output_redaction is None:
+                return self._execute(request)
+            from ..common.log_redaction import configured_secret_redaction
+            with configured_secret_redaction(request.host_output_redaction.snapshot.secret_values):
+                return self._execute(request)
 
     def _execute(self, request: ToolExecutorRequest) -> ToolExecution:
         from .versioned_input_decoder import (
@@ -322,8 +328,12 @@ class ToolExecutor:
         started_at = time.monotonic()
         states = ["received"]
         runtime = request.runtime_snapshot.runtime(request.call.tool_name)
+        delegated = is_delegated_read_only()
         if runtime is None:
-            decision = _missing_snapshot_runtime_decision(request.runtime_snapshot, request.call.tool_name)
+            decision = (
+                delegated_tool_denial(None, request.call.arguments) if delegated
+                else _missing_snapshot_runtime_decision(request.runtime_snapshot, request.call.tool_name)
+            )
             result = _decision_result(request.call, decision, started_at, host_authorization_identity=(request.write_boundary or {}).get("host_authorization_identity"))
             return ToolExecution(
                 request.call,
@@ -370,6 +380,10 @@ class ToolExecutor:
                 result,
                 (*states, "cancelled", "persisted", "projected"),
             )
+
+        if delegated and (denial := delegated_tool_denial(runtime, call.arguments)) is not None:
+            result = _decision_result(call, denial, started_at, input_sources=sources)
+            return ToolExecution(call, denial, result, (*states, "persisted", "projected"))
 
         decision = self.policy.decide(
             ActionPolicyRequest(

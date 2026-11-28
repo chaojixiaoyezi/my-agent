@@ -60,7 +60,8 @@ def _tool_only_params(bound, snapshot, cancellation, tool_name):
         task_attributes=bound.task_attributes, request_id=bound.request_id, run_id=bound.run_id, task_id=bound.task_id,
         attempt_id=bound.attempt_id, one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=[],
         tool_runtime_snapshot=snapshot, cancellation_token=cancellation, source=bound.source, save=bound.save,
-        conversation_turn_id=bound.conversation_turn_id, consume_pending_turn_input=False)
+        conversation_turn_id=bound.conversation_turn_id, consume_pending_turn_input=False,
+        delegated_read_only=bound.delegated_read_only)
 
 
 # LLM: 原通知阶段传入同一个HostTurn则不二次绑定/结算；独立旧入口仍自行创建原core轮，工具始终为空。
