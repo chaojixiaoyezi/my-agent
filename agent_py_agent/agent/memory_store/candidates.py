@@ -584,7 +584,10 @@ class CandidateService:
                 return False
             if not hasattr(rows, "page_build_end"):
                 return True
-            _write_candidates_unlocked(self.path, rows, admission=admission, coordinator_io=self.coordinator_io)
+            _write_incremental_candidates(
+                self.path, rows, admission=admission, coordinator_io=self.coordinator_io,
+                cold_changes=None, cold_redaction=None, projection_only=True,
+            )
             return rows.page_build_end == len(rows)
 
     def _commit_legacy_projection(self, source, changes, operation):
@@ -2402,36 +2405,48 @@ def _finish_candidate_cleanup(path, manifest, *, coordinator_io, admissions=()):
         _coordinator_candidate_write(operation) if coordinator_io else operation()
 
 
-def _write_incremental_candidates(path, candidates, *, admission, coordinator_io, cold_changes, cold_redaction):
+def _write_incremental_candidates(
+    path, candidates, *, admission, coordinator_io, cold_changes, cold_redaction, projection_only=False,
+):
     from ..common.nofollow_fs import write_bytes_atomic_beneath
     from ..conversation.store_io import _touch_node
 
     original_stamp = _candidate_load_stamp(path)
     previous = read_manifest(path)
-    if previous is not None:
-        _finish_candidate_cleanup(path, previous, coordinator_io=coordinator_io, admissions=(admission,))
-    if isinstance(candidates, CandidateRows):
-        rows = candidates
-        redacted = [row for _, row, _ in rows.changed() if row.content_redacted_at and not row._raw_json_line]
+    if projection_only:
+        if (not isinstance(candidates, CandidateRows) or previous is None or candidates.changed()
+                or cold_changes or cold_redaction or not hasattr(candidates, "page_build_end")):
+            raise ValueError("candidate projection publication accepts only an unchanged indexed source")
+        rows, archives = candidates, {}
+        root, writes = rows.plan_page_backfill()
+        # 既有清理义务原样转交：排序索引维护不得清理或碰触历史正文。
+        # 本次替换的纯索引路径交给本来的有界可达性回收。
+        cleanup = previous["cleanup"]
     else:
-        # 旧账首次迁移或显式保留/硬删除整表规划；普通mutation始终传递惰性工作副本。
-        rows = CandidateRows(path, {'root': None, 'count': 0})
-        for item in candidates:
-            rows.append(item)
-        redacted = [row for row in candidates if row.content_redacted_at and not row._raw_json_line]
-    options = cold_redaction or {'hashes': {row.content_hash for row in redacted},
-        'excluded': {row.candidate_id for _, row, _ in rows.changed() if row.content},
-        'reviewer': 'memory-hard-delete', 'now': utc_now_iso()}
-    archives = dict(cold_changes or {})
-    archives.update(_cold_redaction_plan(path, options, archives))
-    if isinstance(candidates, CandidateRows) and not rows.changed() and not archives and not hasattr(rows, "anchor_build_end") and not hasattr(rows, "page_build_end"):
-        return
-    root, writes, cleanup = rows.plan()
-    if not isinstance(candidates, CandidateRows) and previous is not None:
-        old = CandidateRows(path, previous)
-        family = set(_candidate_node_family(old.index, previous['root']))
-        cleanup = sorted(family - set(writes))
-    cleanup = seal_cleanup(writes, cleanup)
+        if previous is not None:
+            _finish_candidate_cleanup(path, previous, coordinator_io=coordinator_io, admissions=(admission,))
+        if isinstance(candidates, CandidateRows):
+            rows = candidates
+            redacted = [row for _, row, _ in rows.changed() if row.content_redacted_at and not row._raw_json_line]
+        else:
+            # 旧账首次迁移或显式保留/硬删除整表规划；普通mutation始终传递惰性工作副本。
+            rows = CandidateRows(path, {'root': None, 'count': 0})
+            for item in candidates:
+                rows.append(item)
+            redacted = [row for row in candidates if row.content_redacted_at and not row._raw_json_line]
+        options = cold_redaction or {'hashes': {row.content_hash for row in redacted},
+            'excluded': {row.candidate_id for _, row, _ in rows.changed() if row.content},
+            'reviewer': 'memory-hard-delete', 'now': utc_now_iso()}
+        archives = dict(cold_changes or {})
+        archives.update(_cold_redaction_plan(path, options, archives))
+        if isinstance(candidates, CandidateRows) and not rows.changed() and not archives and not hasattr(rows, "anchor_build_end") and not hasattr(rows, "page_build_end"):
+            return
+        root, writes, cleanup = rows.plan()
+        if not isinstance(candidates, CandidateRows) and previous is not None:
+            old = CandidateRows(path, previous)
+            family = set(_candidate_node_family(old.index, previous['root']))
+            cleanup = sorted(family - set(writes))
+        cleanup = seal_cleanup(writes, cleanup)
     text = manifest_text(root, len(rows), cleanup)
     directory = candidate_records_directory(path)
     targets = {name: candidate_record_path(directory, name) for name in writes}
@@ -2472,7 +2487,8 @@ def _write_incremental_candidates(path, candidates, *, admission, coordinator_io
             write_private_text_file_atomic_unlocked(path, text, **({'replace_once': True} if coordinator_io else {}))
         _coordinator_candidate_write(publish) if coordinator_io else publish()
         _publish_written_candidates(path, text, [])
-        _finish_candidate_cleanup(path, {'cleanup': cleanup}, coordinator_io=coordinator_io, admissions=(admission,))
+        if not projection_only:
+            _finish_candidate_cleanup(path, {'cleanup': cleanup}, coordinator_io=coordinator_io, admissions=(admission,))
         # 头的cleanup只包含已幂等完成的相对名字；保留它无需第二次权威写入。
     except BaseException:
         _drop_candidate_load_cache(path)

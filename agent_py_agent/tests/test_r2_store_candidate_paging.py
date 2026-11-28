@@ -306,3 +306,39 @@ def test_schema_valid_oversize_legacy_row_is_single_flight_then_next_row_is_inde
     assert page.total == 2
     assert list(page.rows) == [(row.candidate_id, row.created_at) for row in sorted((large, follow), key=_rank, reverse=True)]
     assert service.readonly_get(follow.candidate_id).candidate_id == follow.candidate_id
+
+
+def test_page_backfill_under_legal_hold_preserves_pending_body_cleanup(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+    from agent_py_agent.tests.test_r8_candidate_pin_stream import _ledger
+
+    home, path = _ledger(tmp_path, 0)
+    service = candidates.CandidateService(path)
+    with monkeypatch.context() as old:
+        old.setattr(candidate_page_index, "plan_page_index", lambda _rows, root, _changes: root)
+        _write(service, _rows(4))
+
+    # 旧事务已完成头发布但未完成历史正文回收；保留证据测试不允许投影维护代为回收。
+    old_header = candidate_ledger.read_manifest(path)
+    writer = candidate_ledger.PlannedIndex(path)
+    retired = writer.save_row(candidate(80))
+    retired_name = retired["ref"]
+    directory = candidate_ledger.candidate_records_directory(path)
+    retired_path = directory / retired_name
+    retired_path.write_bytes(writer.staged[retired_name])
+    path.write_text(candidate_ledger.manifest_text(old_header["root"], old_header["count"], [retired_name]))
+    body_before = {entry.name: (entry.read_bytes(), entry.stat().st_mtime_ns)
+                   for entry in directory.glob("*.row")}
+
+    policy = MemoryRetentionPolicy(legal_hold=True)
+    home.owner_retention_json.write_text(json.dumps(policy.to_dict()))
+    assert MemoryRetentionService(home_paths=home, candidates=service).apply().legal_hold
+    assert service.advance_read_index()
+
+    current = candidate_ledger.read_manifest(path)
+    assert current["cleanup"] == [retired_name]
+    assert current["root"] != old_header["root"]
+    assert {entry.name: (entry.read_bytes(), entry.stat().st_mtime_ns)
+            for entry in directory.glob("*.row")} == body_before
+    assert service.readonly_page(limit=4).total == 4

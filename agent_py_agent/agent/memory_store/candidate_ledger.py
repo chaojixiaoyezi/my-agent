@@ -348,6 +348,17 @@ class CandidateRows(MutableSequence):
         return [(position, row, self.baselines.get(position)) for position, row in self.loaded.items()
                 if row != self.baselines.get(position)]
 
+    def plan_page_backfill(self):
+        """只增量写排序树和必要的主索引节点，保留原正文及锚索引。"""
+        from .candidate_anchor_index import seal_root, source_valid
+        from .candidate_page_index import plan_page_index
+
+        preserve_anchor_seal = source_valid(self)
+        root = plan_page_index(self, self.root, ())
+        if preserve_anchor_seal:
+            root = seal_root(self.index, root)
+        return root, self.index.finish(root)[0]
+
     def plan(self):
         from .candidate_target_binding import binding_history
         from .candidates import _rejected_draft
