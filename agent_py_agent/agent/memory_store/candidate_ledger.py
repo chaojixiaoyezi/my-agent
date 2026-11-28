@@ -148,6 +148,54 @@ def read_candidate_entry(index, identifier, entry):
     return row
 
 
+class _ReviewNodeError(ValueError):
+    """保留本次核验的节点错误类型，不缓存异常栈或未核实的数据。"""
+
+
+class _ReviewIndex(ImmutableJsonIndex):
+    def __init__(self, path):
+        super().__init__(path.parent, (candidate_records_directory(path).name,))
+        self.nodes = {}
+
+    def _load(self, reference):
+        # 引用来自同一头或已核节点。保留原引用，避免对象标识重用或同名伪造引用。
+        key = id(reference)
+        if key not in self.nodes:
+            try:
+                node = super()._load(reference)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                node = type(error).__name__
+            self.nodes[key] = (reference, node)
+        _, node = self.nodes[key]
+        if isinstance(node, str):
+            raise _ReviewNodeError(node)
+        return node
+
+
+def review_candidate_rows(path, manifest, project):
+    """人工审核逐条认证正文，只保留展示字段、诊断和本次定位用的索引节点。"""
+    from .candidates import CandidateStoreCorruptError
+
+    index = _ReviewIndex(path)
+    root = manifest['root']
+    readable, unreadable = [], []
+    for position in range(manifest['count']):
+        identifier = ''
+        try:
+            identifier = index.get(root, 'pos/' + str(position)) or ''
+            entry = index.get(root, 'row/' + identifier) if identifier else None
+            if not entry or entry['position'] != position:
+                raise ValueError('候选序号索引损坏')
+            row = read_candidate_entry(index, identifier, entry)
+        except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as error:
+            kind = error.args[0] if isinstance(error, _ReviewNodeError) else type(error).__name__
+            unreadable.append({'position': position, 'candidate_id': str(identifier),
+                               'reason': 'body_unreadable', 'error_type': kind})
+        else:
+            readable.append(project(row))
+    return readable, unreadable
+
+
 def iter_candidate_rows(path: Path, manifest):
     """只读完整位置流；正文逐条释放，不保留修改基线、历史行或已读节点集合。"""
     header = _validate_manifest(manifest)

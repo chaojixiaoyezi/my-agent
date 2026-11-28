@@ -92,6 +92,7 @@ from .candidate_page_index import (
     _counts,
     advance_legacy_index,
     candidate_projection_stamp,
+    legacy_index_leaves_present,
     legacy_projection_path,
     page_index_progress,
     prepare_index_window,
@@ -106,7 +107,7 @@ from .candidate_source_coverage import (
 )
 from .candidate_target_binding import TargetEvidenceVersionBindings, binding_history
 from .operations import memory_content_hash
-from .retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+from .retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES, RetentionScanBudget
 from .scope_contract import canonical_scope_key
 
 # 保留清理只认合法的未晋升状态；扫描、执行与仓库删除共用同一集合，promoted 永不参与。
@@ -537,9 +538,11 @@ class CandidateService:
         if candidate_projection_stamp(self.path) != source:
             raise CandidateIndexUnavailableError.changed()
 
-    def advance_read_index(self) -> bool:
+    def advance_read_index(self, *, budget: RetentionScanBudget | None = None) -> bool:
         """维护入口只补一片旧排序树。争用时立即返回，继续下一次维护拍。"""
         import sqlite3
+
+        from ..io.sqlite_connection import sqlite_error_details
 
         source = None
         try:
@@ -550,29 +553,56 @@ class CandidateService:
             options = {"birth_commit": _coordinator_candidate_write} if self.coordinator_io else {}
             build_lock = legacy_projection_path(self.path)
             if manifest is None:
-                if source is None:
+                if source is None or source[1] == 0:
                     return True
+                if budget is None:
+                    budget = RetentionScanBudget.default()
+                if budget.exhausted():
+                    return False
                 # 同一代昂贵正文的准备单飞，并且不占用候选读写/配额锁。
                 with locked_json_path(build_lock, blocking=False, **options):
-                    return advance_legacy_index(self.path, source, commit_projection=self._commit_legacy_projection)
+                    return advance_legacy_index(self.path, source, budget=budget, commit_projection=self._commit_legacy_projection)
             rows = CandidateRows(self.path, manifest)
             start = page_index_progress(rows)
+            if start == len(rows) and not legacy_index_leaves_present(self.path):
+                return candidate_projection_stamp(self.path) == source
+            if budget is None:
+                budget = RetentionScanBudget.default()
+            if budget.exhausted():
+                return False
             if start == len(rows):
                 return self._commit_v2_projection(source, rows)
             with locked_json_path(build_lock, blocking=False, **options):
                 if candidate_projection_stamp(self.path) != source:
                     return False
-                prepare_index_window(rows, start)
+                prepare_index_window(rows, start, budget)
+                if rows.page_build_end == start:
+                    return False
                 return self._commit_v2_projection(source, rows)
         except (BlockingIOError, CandidateIndexUnavailableError, OwnerQuotaLockContention):
             return False
-        except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY):
+        except sqlite3.Error as error:
+            category = sqlite_error_details(error).get("category")
+            if category in {"locked", "busy"}:
                 return False
-            raise CandidateStoreCorruptError("candidate legacy index maintenance failed") from error
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            if candidate_projection_stamp(self.path) != source:
+            if category == "structural":
+                if candidate_projection_stamp(self.path) != source:
+                    return False
+                raise CandidateStoreCorruptError("candidate legacy index is damaged") from error
+            raise
+        except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as error:
+            try:
+                changed = candidate_projection_stamp(self.path) != source
+            except OSError:
+                if not isinstance(error, OSError):
+                    raise
+                changed = False
+            if changed:
                 return False
+            if isinstance(error, OSError) and getattr(error, "reason", None) != "immutable_index_corrupt":
+                raise
+            if isinstance(error, CandidateStoreCorruptError):
+                raise
             raise CandidateStoreCorruptError("candidate index source is damaged") from error
 
     def _commit_v2_projection(self, source, rows):
@@ -600,29 +630,25 @@ class CandidateService:
             else:
                 operation()
 
-    # LLM: 只给 /memory candidates 列表做只读兜底：整表严格解析因单条正文读不出（缺失、摘要不符、非 UTF-8）失败时，
-    #   逐位读取，读不出的条目只记位置、编号和原因，原字节不动。写入、规划、晋升和策展仍走严格解析，不能拿本结果改写账本。
-    # 函数用途: 返回可读候选（按创建时间排序的副本）和读不出条目的诊断，让一条坏正文不挡住其余候选的查看。
-    def readable_rows_isolating_unreadable(self) -> tuple[list[MemoryCandidate], list[dict[str, object]]]:
-        with self._locked_candidates():
-            header = read_manifest(self.path)
-            if header is None:
-                return deepcopy(list(self._load_unlocked())), []
-            rows = CandidateRows(self.path, header)
-            readable: list[MemoryCandidate] = []
-            unreadable: list[dict[str, object]] = []
-            for position in range(len(rows)):
-                try:
-                    readable.append(rows[position])
-                except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as error:
-                    try:
-                        identifier = str(rows.index.get(rows.root, 'pos/' + str(position)) or '')
-                    except (OSError, ValueError, TypeError, KeyError):
-                        identifier = ''
-                    unreadable.append({'position': position, 'candidate_id': identifier,
-                                       'reason': 'body_unreadable', 'error_type': type(error).__name__})
-        readable.sort(key=lambda row: (row.created_at, row.candidate_id))
-        return deepcopy(readable), unreadable
+    def review_candidate_summaries(self, project):
+        """仅显式人工审核完整核验。换代导致旧叶退休时不得误报数据损坏。"""
+        from .candidate_ledger import review_candidate_rows
+
+        source = candidate_projection_stamp(self.path)
+        try:
+            manifest = read_manifest(self.path)
+            if manifest is None:
+                _, readable = _parse_candidate_ledger(self.path, project=project)
+                unreadable = []
+            else:
+                readable, unreadable = review_candidate_rows(self.path, manifest, project)
+        except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError):
+            if candidate_projection_stamp(self.path) != source:
+                raise CandidateIndexUnavailableError.changed() from None
+            raise
+        if candidate_projection_stamp(self.path) != source:
+            raise CandidateIndexUnavailableError.changed()
+        return readable, unreadable
 
     # LLM: 仅内部消费者只读提取字段，不得修改候选或嵌套字段；实例/子类覆盖list或load时调用原覆盖入口。
     # 函数用途: 在原文件锁内生成只读扫描元组，避免保留规划和学习排除复制全账本。
@@ -2249,10 +2275,11 @@ def _write_cold_changes(path: Path, changes: dict[str, str], *, coordinator_io: 
 
 # LLM: 默认持原锁同FD流式校验；显式旧读取器覆盖仍只读此FD，重复ID/坏行及schema全部拒绝，不改变热缓存规则。
 # 函数用途: 单遍构造模型和稳定磁盘探针，避免整表原文及中间字典列表同时驻留。
-def _parse_candidate_ledger(path: Path):
+def _parse_candidate_ledger(path: Path, *, project=None):
     manifest = read_manifest(path)
     if manifest is not None:
-        records = list(iter_candidate_rows(path, manifest))
+        rows = iter_candidate_rows(path, manifest)
+        records = list(rows if project is None else map(project, rows))
         return _candidate_load_probe(path), records
     stamp = _candidate_load_stamp(path)
     records = []
@@ -2268,7 +2295,7 @@ def _parse_candidate_ledger(path: Path):
                     raise CandidateStoreCorruptError("candidate ledger contains duplicate candidate_id")
                 probe = ((stamp, checksum) if checksum is not None and stamp is not None
                          and stamp[1] <= _CANDIDATE_LOAD_CACHE_MAX_BYTES and _candidate_load_stamp(path) == stamp else None)
-                return probe, records
+                return probe, records if project is None else list(map(project, records))
             for line_no, raw in enumerate(stream, start=1):
                 digest.update(raw.encode("utf-8"))
                 if not raw.strip():
@@ -2277,7 +2304,7 @@ def _parse_candidate_ledger(path: Path):
                 if candidate.candidate_id in ids:
                     raise CandidateStoreCorruptError("candidate ledger contains duplicate candidate_id")
                 ids.add(candidate.candidate_id)
-                records.append(candidate)
+                records.append(candidate if project is None else project(candidate))
     except FileNotFoundError:
         if stamp is not None:
             raise CandidateStoreCorruptError("candidate ledger disappeared during read") from None

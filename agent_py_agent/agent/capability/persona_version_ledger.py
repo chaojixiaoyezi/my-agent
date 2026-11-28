@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .persona_storage_io import (
     _PERSONA_NATIVE_ERRORS,
+    PersonaRecovery,
     append_encoded_version_records,
     encode_version_records,
     make_private_directory,
@@ -143,7 +144,7 @@ def _publish_ledger_current(stage, path, before, state, *, coordinator_io=False)
 def _capture_ledger(path, before):
     if before is None:
         return None
-    directory = make_private_directory(path.parent, '.persona-ledger-recovery-')
+    directory = make_private_directory(path.parent, PersonaRecovery.LEDGER.directory_name(path.name))
     captured = directory / 'captured'
     transfer(path, captured, move=True)
     try:

@@ -15,6 +15,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,11 @@ from ..gateway_parts.business_api_v13 import (
     v13_resolve_space,
     v13_start_model_job,
 )
-from .learning_candidate_flights import read_candidate_cards
+from .learning_candidate_flights import (
+    CandidatePageReadFailure,
+    page_failure_code,
+    read_candidate_cards,
+)
 from .v13_store import v13_store_for
 
 # 预览令牌只用于本进程内绑定本次用户看到的版本，不是持久账本；进程重启后旧令牌自然失效。
@@ -1132,9 +1137,16 @@ def _candidate_read_failure(reason):
 
 # 候选索引按原生创建键读取，各取一行前瞻后归并。游标签名绑定调用范围、位置与来源版本。
 def candidates_list(call):
-    from ..capability.skill_proposal_index import ProposalIndexUnavailable
+    from ..capability.skill_proposal_index import (
+        ProposalIndexUnavailable,
+        directory_generation,
+        has_warm_projection,
+    )
     from ..capability.skill_proposals import SkillProposalError
     from ..contracts.memory_vocabulary import CANDIDATE_STATUSES
+    from ..gateway_parts.io import gateway_request_remaining_seconds
+    from ..memory_store.candidate_index_repair import publish
+    from ..memory_store.candidate_page_index import CandidateIndexUnavailableError
 
     _require(call)
     kind, status = call.params.get('kind'), call.params.get('status')
@@ -1158,10 +1170,21 @@ def candidates_list(call):
             query = (*binding, statuses, limit, boundary)
 
             def load_cards():
-                page = service.readonly_page(
-                    statuses=statuses, limit=limit + 1, before=boundary,
-                    project=lambda row: tuple(_memory_row(row, None).items()),
-                )
+                try:
+                    page = service.readonly_page(
+                        statuses=statuses, limit=limit + 1, before=boundary,
+                        project=lambda row: tuple(_memory_row(row, None).items()),
+                    )
+                except CandidateIndexUnavailableError as error:
+                    if error.error_code == 'CANDIDATE_INDEX_WARMING':
+                        raise_if_cancelled()
+                        remaining = gateway_request_remaining_seconds()
+                        deadline = None if remaining is None else time.monotonic() + remaining
+                        try:
+                            publish(_home_paths(call), deadline=deadline)
+                        except sqlite3.Error as cause:
+                            raise CandidatePageReadFailure(getattr(cause, 'sqlite_errorname', type(cause).__name__)) from cause
+                    raise
                 return page.generation, page.rows
 
             generations[0], cards = read_candidate_cards(service.path, query, load_cards)
@@ -1177,14 +1200,25 @@ def candidates_list(call):
     if kind in (None, 'skill') and status != 'previewed':
         native_status = {'pending': 'pending_confirmation', 'confirmed': 'committed', 'rejected': 'rejected'}.get(status)
         try:
-            proposals, generation = _proposal_service(call).page(
-                status=native_status, limit=limit + 1, before=boundary,
-                inclusive=position is not None and position[2] == 'memory',
-            )
-            generations[1] = generation
-            rows.extend(_proposal_row(row) for row in proposals)
-        except (SkillProposalError, ProposalIndexUnavailable, OSError, sqlite3.Error) as error:
-            raise _candidate_read_failure(getattr(error, 'code', getattr(error, 'sqlite_errorname', type(error).__name__))) from error
+            service = _proposal_service(call)
+            inclusive = position is not None and position[2] == 'memory'
+            query = (*binding, native_status, limit, boundary, inclusive)
+
+            def load_proposal_cards():
+                proposals, generation = service.page(status=native_status, limit=limit + 1,
+                                                     before=boundary, inclusive=inclusive)
+                return generation, tuple(tuple(_proposal_row(proposal).items()) for proposal in proposals)
+
+            if has_warm_projection(service.directory):
+                generations[1], cards = read_candidate_cards(
+                    service.directory, query, load_proposal_cards, stamp_for=directory_generation,
+                    changed_error=lambda: ProposalIndexUnavailable('SKILL_PROPOSAL_INDEX_CHANGED'),
+                )
+            else:
+                generations[1], cards = load_proposal_cards()
+            rows.extend(dict(card) for card in cards)
+        except (SkillProposalError, ProposalIndexUnavailable, CandidatePageReadFailure, OSError, sqlite3.Error) as error:
+            raise _candidate_read_failure(page_failure_code(error)) from error
     raise_if_cancelled()
     # 游标只暴露来源代次的固定长度摘要，不携带文件身份元数据。
     version = hashlib.sha256(json.dumps(generations, separators=(',', ':')).encode()).hexdigest()

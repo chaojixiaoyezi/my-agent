@@ -17,6 +17,7 @@ from collections import OrderedDict, deque
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from weakref import WeakValueDictionary
@@ -465,8 +466,11 @@ def settle_capacity_changes(intent):
                 _settle_run_intent(db, project, generation, run_id, token, row)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as error:
         # 本地索引已经提交，保守投影保留同一恢复令牌。
+        from ....io.sqlite_pool import sqlite_checkout_may_wait
+
         logger.warning("subagent capacity settlement deferred: %s", type(error).__name__)
-        _start_owner_capacity_maintenance(projection.workspace, ensure_followup=True)
+        if sqlite_checkout_may_wait():
+            _start_owner_capacity_maintenance(projection.workspace, ensure_followup=True)
 
 
 def _settle_run_intent(db, project, generation, run_id, token, row):
@@ -623,8 +627,33 @@ def _inventory_generation(source):
     return json.dumps(directory_generation(source), separators=(",", ":"))
 
 
-def _advance_native_discovery(projection):
-    """单页检查不持 owner 锁。目录代次换了就从新目录重新起页。"""
+def _capacity_write(commit, operation, *args):
+    if commit is None:
+        return operation(*args)
+    return commit(lambda: operation(*args))
+
+
+def _capacity_maintenance_service(directory, path, commit):
+    if commit is None:
+        return _legacy_project_service(directory, path)
+    return commit(lambda: _legacy_project_service(directory, path, prepare_inventory_index=False))
+
+
+def _advance_native_discovery(projection, *, commit=None):
+    return _advance_discovery_page(projection, directory_page, commit)
+
+
+def _portable_capacity_page(source, cursor, *, limit):
+    from ....user_space.directory_paging import directory_page as read_owner_page
+
+    names, following, finished = read_owner_page(
+        source, (), json.loads(cursor) if cursor else {}, limit, require_dir_fd=False,
+    )
+    return names, json.dumps(following, separators=(",", ":")), finished
+
+
+def _advance_discovery_page(projection, read_page, commit):
+    """门外读一页，原游标与目录代次未变时才在原写门发表。"""
     source = _project_source(projection)
     with projection.committed() as db:
         previous = _discovery_state(db)
@@ -635,8 +664,8 @@ def _advance_native_discovery(projection):
     if generation == "null":
         names, next_cursor, finished = (), "", True
     else:
-        names, next_cursor, finished = directory_page(source, cursor, limit=_MIGRATION_PAGE)
-    published = _publish_discovery_page(projection, source, previous, generation, next_cursor, names, finished)
+        names, next_cursor, finished = read_page(source, cursor, limit=_MIGRATION_PAGE)
+    published = _publish_discovery_page(projection, source, previous, generation, next_cursor, names, finished, commit=commit)
     return finished and published, published
 
 
@@ -676,7 +705,7 @@ def _portable_discovery(projection, *, first_page_only=False):
                 return True
 
 
-def _publish_discovery_page(projection, source, previous, generation, cursor, names, finished):
+def _publish_discovery_page(projection, source, previous, generation, cursor, names, finished, *, commit=None):
     # 文件核验在写锁外。目录代次或另一扫描者的续点变化时拒绝发布旧页。
     discovered = {}
     for name in names:
@@ -702,18 +731,35 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
             path = row["workspace"]
             inspected = _inspect_project(path)
             discovered[path] = "missing_reservation_project" if inspected is None else inspected
-    with projection.connect(write=True) as db:
-        if _discovery_state(db) != previous or _inventory_generation(source) != generation:
+
+    registered = frozenset(registered)
+
+    def publish(items, last):
+        with projection.connect(write=True) as db:
+            if _discovery_state(db) != previous or _inventory_generation(source) != generation:
+                return False
+            for path, observation in items:
+                if observation:
+                    _register_project(db, path, observation)
+                elif observation == "":
+                    db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (path,))
+                if path in registered:
+                    db.execute("UPDATE projects SET retirement_registered=1 WHERE path=?", (path,))
+            if last:
+                db.execute("UPDATE coverage SET complete=?,discovery_generation=?,discovery_cursor=?",
+                           (int(finished), generation, "" if finished else cursor))
+        return True
+
+    if commit is None or len(discovered) <= _MIGRATION_PAGE:
+        return _capacity_write(commit, publish, discovered.items(), True)
+    # 旧预留账可能登记多个分页的项目。每次提交都重验原游标，最后一页才能签发覆盖证明。
+    items = iter(discovered.items())
+    remaining = len(discovered)
+    while remaining:
+        page = list(islice(items, _MIGRATION_PAGE))
+        remaining -= len(page)
+        if not _capacity_write(commit, publish, page, not remaining):
             return False
-        for path, observation in discovered.items():
-            if observation:
-                _register_project(db, path, observation)
-            elif observation == "":
-                db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (path,))
-        if finished:
-            db.executemany("UPDATE projects SET retirement_registered=1 WHERE path=?", ((path,) for path in registered))
-        db.execute("UPDATE coverage SET complete=?,discovery_generation=?,discovery_cursor=?",
-                   (int(finished), generation, "" if finished else cursor))
     return True
 
 
@@ -871,7 +917,7 @@ def initialize_owner_capacity(service):
     _start_owner_capacity_maintenance(directory, ensure_followup=True)
 
 
-def _legacy_project_service(directory, path):
+def _legacy_project_service(directory, path, prepare_inventory_index=True):
     from functools import partial
 
     from .service import SubAgentPersistenceService
@@ -883,11 +929,12 @@ def _legacy_project_service(directory, path):
     service = SubAgentPersistenceService(manager, capacity_directory=directory, start_maintenance=False)
     if _capacity_for_workspace(workspace) != directory:
         service.run_index.bind_capacity_directory(directory)
-    service.run_index.prepare_capacity_inventory_index()
+    if prepare_inventory_index:
+        service.run_index.prepare_capacity_inventory_index()
     return service
 
 
-def _verify_project_generations(projection):
+def _verify_project_generations(projection, *, commit=None):
     with projection.committed() as db:
         position = db.execute("SELECT verified_after FROM coverage").fetchone()[0]
         page = db.execute("SELECT path,generation FROM projects WHERE path>? ORDER BY path LIMIT ?",
@@ -902,16 +949,19 @@ def _verify_project_generations(projection):
             generation = ""
         if generation != recorded:
             mismatches.append((path, recorded))
-    with projection.connect(write=True) as db:
-        db.executemany(
-            "UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
-            "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=? AND generation=? "
-            "AND (complete!=0 OR after_run!='' OR capacity_slots IS NOT NULL OR capacity_seeded!=0 "
-            "OR inventory_after!=0 OR inventory_slots!=0 OR inventory_complete_basis!=0)", mismatches,
-        )
-        next_position = page[-1][0] if len(page) == _MIGRATION_PAGE else ""
-        db.execute("UPDATE coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
-                   (next_position, position, next_position))
+    def publish():
+        with projection.connect(write=True) as db:
+            db.executemany(
+                "UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+                "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=? AND generation=? "
+                "AND (complete!=0 OR after_run!='' OR capacity_slots IS NOT NULL OR capacity_seeded!=0 "
+                "OR inventory_after!=0 OR inventory_slots!=0 OR inventory_complete_basis!=0)", mismatches,
+            )
+            next_position = page[-1][0] if len(page) == _MIGRATION_PAGE else ""
+            db.execute("UPDATE coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
+                       (next_position, position, next_position))
+
+    _capacity_write(commit, publish)
 
 
 def _project_source_stamp(path):
@@ -930,7 +980,7 @@ def _project_source_stamp(path):
         return None
 
 
-def _maintenance_pass(projection, after_project):
+def _maintenance_pass(projection, after_project, *, commit=None, on_progress=None):
     with projection.committed() as db:
         # RF-W8：库存已完成、仍有活跃占用的项目也进页，只做无人监管核查；子查询自带上限，页成本不随活跃行数增长。
         projects = db.execute(
@@ -951,7 +1001,7 @@ def _maintenance_pass(projection, after_project):
     for path, old_issue, has_intent, complete in page:
         if complete and not has_intent:
             window = window or _supervision_window(projection)
-            pending |= _supervise_project(projection, path, old_issue, window)
+            pending |= _supervise_project(projection, path, old_issue, window, commit=commit)
             continue
         key = projection.workspace, path
         now = time.monotonic()
@@ -965,24 +1015,31 @@ def _maintenance_pass(projection, after_project):
         issue = ""
         seed_more = False
         try:
-            service = _legacy_project_service(projection.workspace, path)
+            service = _capacity_maintenance_service(projection.workspace, path, commit)
             state = service.run_index.readiness()
             if not state["complete"] or state["pending"]:
                 with service.run_index.committed() as local:
                     before = local.execute("SELECT value FROM meta WHERE key='offset'").fetchone()
-                report = service.backfill_run_index(batch_size=_MIGRATION_PAGE)
+                report = (service.backfill_run_index(batch_size=_MIGRATION_PAGE) if commit is None else
+                          service.backfill_run_index(batch_size=_MIGRATION_PAGE, commit=commit))
+                if on_progress and (report["loaded"] or report["recovered"] or report["discarded"]
+                                    or report.get("inventory_progressed") or (before and report["offset"] > before[0])):
+                    on_progress()
                 if report["errors"]:
                     issue = report["errors"][0]["error_type"]
                 elif not report["complete"] or report["pending"]:
                     pending |= bool(report["loaded"] or report["recovered"] or report["discarded"]
+                                    or report.get("inventory_progressed")
                                     or (before and report["offset"] > before[0]))
-            seed_more = _seed_project_capacity(projection, service.run_index)
+            seed_more = _capacity_write(commit, _seed_project_capacity, projection, service.run_index)
+            if on_progress and seed_more:
+                on_progress()
             pending |= seed_more
         except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable,
                 SubagentRunIndexUnavailable) as error:
             issue = issue or type(error).__name__
         if issue:
-            if _set_project_issue(projection, path, issue):
+            if _capacity_write(commit, _set_project_issue, projection, path, issue):
                 logger.warning("subagent owner inventory deferred: %s", issue)
             stamp = _project_source_stamp(path)
             if stamp is not None and not seed_more:
@@ -1026,12 +1083,12 @@ def _supervision_window(projection):
 # LLM: 只在本项目自身规范守卫内读权威记录；终态经本地索引提交、退出事务时由原 stage/settle 结清投影占用，
 #   与正常保存同一锁序（规范守卫→本地索引→owner 投影）。规范记录缺失或不可读时不能证明终态，占用保留。
 # 函数用途: 结清一个已终态的活跃占用，或判定它是否仍有存活 runner；返回 settled/supervised/unsupervised。
-def _settle_or_classify_run(service, run_id, now):
+def _settle_or_classify_run(service, run_id, now, blocking=True):
     from .service import _canonical_state_guard_path
 
     if not (service.workspace / run_id / "task.json").is_file():
         return "unsupervised"
-    with locked_json_path(_canonical_state_guard_path(service.workspace, SimpleNamespace(id=run_id))):
+    with locked_json_path(_canonical_state_guard_path(service.workspace, SimpleNamespace(id=run_id)), blocking=blocking):
         try:
             task = service.load(run_id)
         except Exception:  # noqa: BLE001 坏/缺规范记录不能证明终态，按无人监管保留并列出
@@ -1052,7 +1109,7 @@ def _settle_or_classify_run(service, run_id, now):
 #   已标记项目在源戳变化（有人写过索引）时复核，全部转为有人监管或已结清才清除标记。
 #   自身结清会改动源戳，记下写后源戳并沿用原静默起点，自己的写入不冒充监管心跳。
 # 函数用途: 对一个项目做一页无人监管核查，终态结清、非终态陈旧只标记告警；返回本项目是否还有下一页。
-def _supervise_project(projection, path, old_issue, window):
+def _supervise_project(projection, path, old_issue, window, *, commit=None):
     stale_after, observed_for = window
     key = projection.workspace, path
     marked = old_issue == UNSUPERVISED_ACTIVE_RUNS_ISSUE
@@ -1077,7 +1134,7 @@ def _supervise_project(projection, path, old_issue, window):
     settled = 0
     changed = False
     try:
-        service = _legacy_project_service(projection.workspace, path)
+        service = _capacity_maintenance_service(projection.workspace, path, commit)
         with projection.committed() as db:
             run_ids = [run_id for (run_id,) in db.execute(
                 "SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
@@ -1086,7 +1143,7 @@ def _supervise_project(projection, path, old_issue, window):
             )]
         now = time.time()
         for run_id in run_ids:
-            verdict = _settle_or_classify_run(service, run_id, now)
+            verdict = _capacity_write(commit, _settle_or_classify_run, service, run_id, now, commit is None)
             settled += verdict == "settled"
             if verdict == "unsupervised":
                 count += 1
@@ -1094,7 +1151,7 @@ def _supervise_project(projection, path, old_issue, window):
                     listed.append(run_id)
         more = len(run_ids) == _MIGRATION_PAGE
         if not more and bool(count) != marked:
-            changed = _set_unsupervised_issue(projection, path, bool(count))
+            changed = _capacity_write(commit, _set_unsupervised_issue, projection, path, bool(count))
     except (OSError, ValueError, sqlite3.Error, OwnerCapacityUnavailable, SubagentRunIndexUnavailable) as error:
         logger.warning("subagent capacity supervision deferred: %s", type(error).__name__)
         return False
@@ -1130,9 +1187,78 @@ def _set_unsupervised_issue(projection, path, unsupervised):
                                (path, UNSUPERVISED_ACTIVE_RUNS_ISSUE)).rowcount)
 
 
-def maintain_owner_capacity(home):
+def owner_capacity_source_page(home, cursor):
+    """没有容量目录时，只读一页项目名；普通工作区别触发建库，旧运行盘仍由原库存维护接手。"""
+    from ....user_space.directory_paging import directory_page as read_owner_page
+
+    directory = owner_capacity_dir(home)
+    if directory is None:
+        return False, {}
+    generation = directory_generation(directory)
+    if generation is not None:
+        return (directory, generation[:2], _file_identity(directory.parent)), {}
+    workspace = directory.parent.parent.parent
+    parts = ("runtime", "workspaces")
+    names, next_cursor, complete = read_owner_page(
+        workspace, parts, cursor, _MIGRATION_PAGE, require_dir_fd=False,
+    )
+    for name in names:
+        project = workspace.joinpath(*parts, name)
+        try:
+            info = project.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+            try:
+                child = project / "subagents"
+                child_info = child.lstat()
+            except FileNotFoundError:
+                continue
+            return (child, (child_info.st_dev, child_info.st_ino), (info.st_dev, info.st_ino)), {}
+        elif stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            # 原发现器把不可信项目登记为未知，不能因未跟随链接把范围当空。
+            return (project, (info.st_dev, info.st_ino), _file_identity(project.parent)), {}
+    return False, {} if complete else next_cursor
+
+
+def maintain_owner_capacity(home, *, commit_transition=None, source=None, on_progress=None):
     """返回 False 表示队列满，owner 维护保留下一片唤回责任。"""
     directory = owner_capacity_dir(home)
+    if directory is not None and commit_transition is not None:
+        from ....io.sqlite_pool import nonblocking_sqlite_checkout
+
+        def publish(operation):
+            def nonblocking_write():
+                with nonblocking_sqlite_checkout():
+                    return operation()
+            return commit_transition(nonblocking_write)
+
+        def open_source():
+            if not source:
+                return None
+            path, identity, parent_identity = source
+            if _file_identity(path.parent) != parent_identity or _file_identity(path) != identity:
+                return None
+            return _capacity_index(directory)
+
+        try:
+            projection = publish(open_source)
+            if projection is None:
+                return False
+            more = _maintain_capacity_slice(projection, page_limit=1, commit=publish, on_progress=on_progress)
+            publish(projection.checkpoint_oversized_wal)
+            if more:
+                return False
+            # 未就绪的原库存、跨库意图仍由原索引承载；下拍保留真实维护责任。
+            with projection.committed() as db:
+                unresolved = db.execute(
+                    "SELECT 1 FROM projects WHERE complete=0 UNION ALL "
+                    "SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1"
+                ).fetchone()
+            return unresolved is None
+        except (BlockingIOError, sqlite3.OperationalError, SubagentRunIndexUnavailable) as error:
+            logger.warning("subagent owner capacity maintenance deferred: %s", type(error).__name__)
+            return False
     if directory is not None and (directory.exists() or (directory.parent.parent / "workspaces").exists()):
         return _start_owner_capacity_maintenance(directory)
     return True
@@ -1331,15 +1457,22 @@ def _read_capacity_discovery(projection):
         return bool(_discovery_state(db)[0])
 
 
-def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
-    discovered = _read_capacity_discovery(projection)
+def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=None, on_progress=None):
+    discovered = (_read_capacity_discovery(projection) if commit is None else
+                  _capacity_write(commit, _read_capacity_discovery, projection))
     if not discovered:
-        if native_directory_cursor_supported():
+        native = native_directory_cursor_supported()
+        if native or commit is not None:
             deadline = time.monotonic() + _DISCOVERY_TICK_SECONDS
             progressed = False
             for _ in range(_DISCOVERY_TICK_PAGES):
-                discovered, published = _advance_native_discovery(projection)
+                if native:
+                    discovered, published = _advance_native_discovery(projection, commit=commit)
+                else:
+                    discovered, published = _advance_discovery_page(projection, _portable_capacity_page, commit)
                 progressed |= published
+                if on_progress and published:
+                    on_progress()
                 if discovered or time.monotonic() >= deadline:
                     break
             if not discovered:
@@ -1347,7 +1480,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
                 return progressed
         elif not _portable_discovery(projection):
             return False
-    _verify_project_generations(projection)
+    _verify_project_generations(projection, commit=commit)
 
     with projection.committed() as db:
         progress = db.execute(
@@ -1355,17 +1488,22 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE):
         ).fetchone()
     if progress is None:
         raise OwnerCapacityUnavailable("owner 容量维护游标缺失；请核查容量库存 schema")
+    write_options = {"commit": commit, "on_progress": on_progress} if commit is not None else {}
     for _ in range(page_limit):
-        after_project, pending = _maintenance_pass(projection, progress[0])
+        after_project, pending = _maintenance_pass(projection, progress[0], **write_options)
         retry = bool(progress[1] or pending)
         following = after_project, int(bool(after_project) and retry)
         if following != progress:
-            with projection.connect(write=True) as db:
-                updated = db.execute(
-                    "UPDATE capacity_maintenance_progress SET after_project=?,retry_pass=? "
-                    "WHERE only_row=1 AND after_project=? AND retry_pass=?",
-                    (*following, *progress),
-                ).rowcount
+            def publish_cursor(following, progress):
+                with projection.connect(write=True) as db:
+                    return db.execute(
+                        "UPDATE capacity_maintenance_progress SET after_project=?,retry_pass=? "
+                        "WHERE only_row=1 AND after_project=? AND retry_pass=?",
+                        (*following, *progress),
+                    ).rowcount
+            updated = _capacity_write(commit, publish_cursor, following, progress)
+            if on_progress and updated:
+                on_progress()
             if not updated:
                 # 另一宿主已推进该代的游标，下一片重读后续位置。
                 return True
@@ -1389,8 +1527,6 @@ def _unindexed_locators(workspace, run_ids, known):
 
 
 def _reclaim_expired(directory, ledger, now):
-    from itertools import islice
-
     freed = 0
     expired = ((key, row) for key, row in ledger["reservations"].items() if row["expires_at"] <= now)
     for reservation_id, row in islice(expired, _RECLAIM_BATCH):

@@ -315,7 +315,14 @@ def _touch_node(root, parts, raw):
 # LLM: 只区分已确认缺失的节点；不将digest、长度、形状或危险路径错误重新归类为空索引。
 # 类用途: 让有限恢复入口辨识数据丢失，其余OSError调用者仍按原错误处理。
 class ImmutableIndexNodeMissing(FileNotFoundError):
-    pass
+    reason = "immutable_index_corrupt"
+
+
+def _invalid_immutable_index(message):
+    # 保留现有 OSError 对外类型，给调用方区分已核实的损坏及底层存储 I/O 异常。
+    error = OSError(message)
+    error.reason = "immutable_index_corrupt"
+    return error
 
 
 def immutable_node_path(directory: Path, ref_name: str) -> Path:
@@ -367,14 +374,14 @@ class ImmutableJsonIndex:
         from ..common.nofollow_fs import read_bytes_beneath
 
         if type(reference) is not dict or set(reference) != {'ref', 'maximum'}:
-            raise OSError('immutable index root is invalid')
+            raise _invalid_immutable_index('immutable index root is invalid')
         ref = reference['ref']
         if type(ref) is not dict or set(ref) != {'sha256', 'byte_length', 'ref'}:
-            raise OSError('immutable index reference is invalid')
+            raise _invalid_immutable_index('immutable index reference is invalid')
         digest, size = ref['sha256'], ref['byte_length']
         if (type(digest) is not str or len(digest) != 64 or any(ch not in '0123456789abcdef' for ch in digest)
                 or type(size) is not int or not 0 < size <= 1024 * 1024 or ref['ref'] != f'{digest}.json'):
-            raise OSError('immutable index reference is invalid')
+            raise _invalid_immutable_index('immutable index reference is invalid')
         from .immutable_node_store import ImmutableNodeStore
 
         if read_budget is not None:
@@ -404,18 +411,18 @@ class ImmutableJsonIndex:
                 str(self.root.joinpath(*self.parts, name)),
             )
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
-            raise OSError('immutable index node digest or length mismatches')
+            raise _invalid_immutable_index('immutable index node digest or length mismatches')
         try:
             node = json.loads(raw)
         except (ValueError, UnicodeError) as exc:
-            raise OSError('immutable index node is unreadable') from exc
+            raise _invalid_immutable_index('immutable index node is unreadable') from exc
         if (type(node) is not dict or set(node) not in ({'entries'}, {'children'})
                 or type(next(iter(node.values()))) is not dict):
-            raise OSError('immutable index node shape is invalid')
+            raise _invalid_immutable_index('immutable index node shape is invalid')
         if ('entries' in node and len(node['entries']) > 8) or ('children' in node and (
             len(node['children']) > 16 or any(key not in '0123456789abcdef' or len(key) != 1 for key in node['children'])
         )):
-            raise OSError('immutable index node exceeds its fanout')
+            raise _invalid_immutable_index('immutable index node exceeds its fanout')
         return node
 
     # LLM: 节点出生即0600，逐段no-follow且先刷盘再返回；相同字节复用时刷新引用寿命，不覆盖损坏对象。
@@ -435,7 +442,7 @@ class ImmutableJsonIndex:
         else:
             previous = read_bytes_beneath(self.root, parts, max_bytes=len(raw))
             if previous is not None and previous != raw:
-                raise OSError('immutable index node digest mismatches')
+                raise _invalid_immutable_index('immutable index node digest mismatches')
             if previous is None:
                 self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 write_bytes_atomic_beneath(self.root, parts, raw)
@@ -464,7 +471,7 @@ class ImmutableJsonIndex:
                 children[digit] = self._put(children.get(digit), item, item_value, item_route, depth + 1)
         else:
             if depth >= 64:
-                raise OSError('immutable index depth exceeds hash width')
+                raise _invalid_immutable_index('immutable index depth exceeds hash width')
             children = dict(node['children'])
             digit = route[depth]
             children[digit] = self._put(children.get(digit), key, value, route, depth + 1)
@@ -505,7 +512,7 @@ class ImmutableJsonIndex:
                 groups.setdefault(route[depth], {})[key] = (value, route)
         else:
             if depth >= 64:
-                raise OSError('immutable index depth exceeds hash width')
+                raise _invalid_immutable_index('immutable index depth exceeds hash width')
             groups, children = {}, dict(node['children'])
             for key, item in batch.items():
                 groups.setdefault(item[1][depth], {})[key] = item
@@ -526,7 +533,7 @@ class ImmutableJsonIndex:
             if 'entries' in node:
                 return node['entries'].get(key)
             if depth == 64:
-                raise OSError('immutable index depth exceeds hash width')
+                raise _invalid_immutable_index('immutable index depth exceeds hash width')
             reference = node['children'].get(route[depth])
         return None
 
@@ -546,7 +553,7 @@ class ImmutableJsonIndex:
                     values[key] = node["entries"].get(key)
                 return
             if depth == 64:
-                raise OSError("immutable index depth exceeds hash width")
+                raise _invalid_immutable_index("immutable index depth exceeds hash width")
             branches = {}
             for key in group:
                 branches.setdefault(routes[key][depth], []).append(key)
@@ -566,7 +573,7 @@ class ImmutableJsonIndex:
             if current is None:
                 continue
             if depth > 64:
-                raise OSError('immutable index depth exceeds hash width')
+                raise _invalid_immutable_index('immutable index depth exceeds hash width')
             node = self._load(current)
             if 'entries' in node:
                 yield from node['entries'].items()
@@ -588,7 +595,7 @@ class ImmutableJsonIndex:
                 candidates.extend(value for key, value in node['entries'].items() if key <= boundary)
                 break
             if depth == 64:
-                raise OSError('immutable index depth exceeds hash width')
+                raise _invalid_immutable_index('immutable index depth exceeds hash width')
             candidates.extend(child['maximum'] for digit, child in node['children'].items() if digit < boundary[depth])
             reference = node['children'].get(boundary[depth])
         return self._maximum(candidates)

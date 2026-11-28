@@ -17,6 +17,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from contextvars import Context
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -28,6 +29,7 @@ from ....common.json_io import (
     locked_json_path,
     read_json_object_report,
     write_private_json_file_atomic,
+    write_private_json_file_atomic_unlocked,
 )
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
@@ -379,9 +381,11 @@ class SubAgentPersistenceService:
 
     # LLM: 只有显式维护和后台线程可建立库存；与创建共用原锁，每批 canonical 复核和 pending 点查均有上界。
     # 函数用途: 执行一批旧运行迁移与中断提交恢复并报告实际覆盖。
-    def backfill_run_index(self, *, batch_size=64):
+    def backfill_run_index(self, *, batch_size=64, commit=None):
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        if commit is not None:
+            return self.run_index.backfill_prepared(self, batch_size=batch_size, commit=commit)
         if not creation_guard_held(self.workspace):
             self.run_index.prepare_inventory()
         with self.manager.creation_guard():
@@ -445,9 +449,11 @@ class SubAgentPersistenceService:
 
     # LLM: 同创建锁和原 canonical guard 内按精确 ID 重读 pending；首写未发表须由定位证据和缺失事实共同证明。
     # 函数用途: 固定一批恢复中断提交，不枚举历史、不重放 canonical 写入或推进业务版本。
-    def recover_pending_run_index(self, *, batch_size=64):
+    def recover_pending_run_index(self, *, batch_size=64, commit=None):
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        if commit is not None:
+            return self._recover_prepared_pending(batch_size, commit)
         recovered, discarded, errors = 0, 0, []
         with self.manager.creation_guard():
             for run_id, _, _ in self.run_index.pending_rows(batch_size=batch_size):
@@ -467,6 +473,66 @@ class SubAgentPersistenceService:
                 except Exception as exc:  # noqa: BLE001 未知身份/坏 canonical 保持 pending，不能当成未发表
                     errors.append({"run_id": run_id, "error_type": type(exc).__name__})
         return {"recovered": recovered, "discarded": discarded, "errors": errors}
+
+    def _recover_prepared_pending(self, batch_size, commit):
+        from ....io.sqlite_pool import nonblocking_sqlite_checkout
+
+        identity = self._run_index_identity()
+        report = {"recovered": 0, "discarded": 0, "errors": []}
+        for record in self.run_index.pending_rows(batch_size=batch_size):
+            try:
+                prepared = self._prepare_pending(record)
+            except Exception as exc:  # noqa: BLE001 坏行仍保留，其他准确 ID 可继续
+                report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
+                continue
+            # 原发行来源失效或锁忙必须离开当前维护片，不能误报已恢复。
+            with nonblocking_sqlite_checkout():
+                result = commit(lambda: self._commit_pending(identity, record, prepared))
+            if result is not None:
+                report[result] += 1
+        return report
+
+    def _prepare_pending(self, record):
+        validate_opaque_id(record[0], kind="run_id")
+        sources = {}
+
+        def observe(path):
+            if path not in sources:
+                sources[path] = self.run_index._inventory_source_signature(path)
+
+        task = _pending_canonical_task(self, record, observe=observe)
+        if task is None:
+            return sources, (), None
+        repairs = list(_pending_locator_updates(self, task, observe=observe))
+        return sources, repairs, self.run_index._prepare_projection(task)
+
+    def _commit_pending(self, identity, record, prepared):
+        sources, repairs, projection = prepared
+        run_id = record[0]
+        guard = _canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))
+        def sources_changed():
+            return any(self.run_index._inventory_source_signature(path) != stamp for path, stamp in sources.items())
+
+        self._require_run_index_identity(identity)
+        if sources_changed():
+            return None
+        with self.manager.creation_guard(blocking=False), locked_json_path(guard, blocking=False):
+            self._require_run_index_identity(identity)
+            if self.run_index.pending_record(run_id) != record:
+                return None
+            with ExitStack() as locators:
+                for path, _ in repairs:
+                    locators.enter_context(locked_json_path(path, blocking=False))
+                if sources_changed():
+                    return None
+                if projection is None:
+                    self.run_index.discard_unpublished(run_id)
+                    return "discarded"
+                with self.run_index.connect(write=True) as db:
+                    for path, locator in repairs:
+                        write_private_json_file_atomic_unlocked(path, locator)
+                    self.run_index._write_projection(db, projection, watch=True)
+                return "recovered"
 
     # LLM: 轻查询仍逐文件复核原指纹/负缓存，不返回私有任务引用或递归副本，也不缓存跨轮结果。
     # 函数用途: 返回标量运行摘要，供后台仅收集身份时避免复印全部任务内容。
@@ -886,10 +952,20 @@ class SubAgentPersistenceService:
 
 # LLM: pending 恢复只读取已钉住的框架定位字段；无 locator 的首存不能退回目录发现或靠缺文件猜已经提交。
 # 函数用途: 在原 canonical guard 内读取一个精确中断提交，或证明该首存从未发表。
-def _pending_canonical_task(service, record):
+def _pending_canonical_task(service, record, *, observe=None):
     run_id, encoded, was_published = record
     if encoded is None:
         # 旧版本 pending 没有首存定位字段，只允许通过已有 locator 读回；缺失时保持未知。
+        if observe is not None:
+            locator = service.workspace / validate_opaque_id(run_id, kind="run_id") / "task.json"
+            observe(locator)
+            content = read_bytes_beneath(locator.parent, (locator.name,), require_dir_fd=_supports_dir_fd())
+            if content is None:
+                raise FileNotFoundError("pending locator unavailable")
+            payload = json.loads(content)
+            canonical = canonical_state_path_from_payload(payload)
+            if canonical is not None:
+                observe(canonical)
         task = service.load(run_id)
         if task.id != run_id:
             raise ValueError("pending canonical identity mismatch")
@@ -902,6 +978,8 @@ def _pending_canonical_task(service, record):
     canonical = canonical_state_path_from_payload(binding)
     if canonical is None:
         raise ValueError("pending canonical path unavailable")
+    if observe is not None:
+        observe(canonical)
     retries = 2 if _supports_dir_fd() else 0
     try:
         content = read_bytes_beneath(
@@ -919,6 +997,8 @@ def _pending_canonical_task(service, record):
         if binding.get("task_dir"):
             paths.extend(Path(binding["task_dir"]) / name for name in ("task.json", "run.json"))
         for path in paths:
+            if observe is not None:
+                observe(path)
             try:
                 path.lstat()
             except FileNotFoundError:
@@ -940,19 +1020,27 @@ def _pending_canonical_task(service, record):
 # LLM: 只补原保存入口的四个 locator，不重写 canonical、业务版本、工作单或其它派生账本。
 # 函数用途: 用已验证的 canonical 状态修复失败的定位发表，保持首次提交可按精确 ID 加载。
 def _repair_index_locators(service, task):
+    for path, locator in _pending_locator_updates(service, task):
+        write_private_json_file_atomic(path, locator)
+
+
+def _pending_locator_updates(service, task, *, observe=None):
     state = build_agent_run_state(task)
     if state.canonical_path is None:
         return  # 可读旧格式 task.json 本身就是 canonical，不强行迁移其物理格式。
     if not state.canonical_path.is_file():
         raise FileNotFoundError("pending canonical state unavailable")
     locator = build_agent_state_locator(task, state)
-    locator_dir = service.workspace / _directory_id_for_task(service, task)
-    paths = [locator_dir / name for name in ("task.json", "run.json")]
+    directory_id = (_directory_id_for_task(service, task) if observe is None else
+                    directory_id_for_opaque(task.id, kind="run_id"))
+    paths = [service.workspace / directory_id / name for name in ("task.json", "run.json")]
     if task.task_dir:
         paths.extend(Path(task.task_dir) / name for name in ("task.json", "run.json"))
     for path in dict.fromkeys(paths):
+        if observe is not None:
+            observe(path)
         if read_json_object_report(path).payload != locator:
-            write_private_json_file_atomic(path, locator)
+            yield path, locator
 
 
 # LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。

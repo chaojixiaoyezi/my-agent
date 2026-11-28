@@ -66,10 +66,30 @@ docs/design/
 
 ```text
 agent_py_agent/agent/
+|-- subagents/services/persistence/capacity_inventory_page.py # 分片发现旧项目子代理占用，并按原来源提交
+|-- memory_store/candidate_index_repair.py   # 持久登记各用户的候选索引修复需求，由 Gateway 原有恢复车道推进
+|-- capability/skill_proposal_cache.py       # Skill 提案临时数据库的连接租用与空闲回收
 |-- memory_store/candidate_page_index.py     # 记忆候选排序键、原生页读取及旧 JSONL 投影迁移
 `-- capability/skill_proposal_index.py       # 老 Skill 提案的临时排序投影、逐片预热与换代
 
 agent_py_agent/tests/
+|-- test_r2_candidate_idle_lockfree.py       # 空账本与就绪索引免锁、迁移预算和旧目录权限
+|-- test_r3_skill_proposal_index_lifecycle.py # 提案分页的并发读取、跨进程隔离与空闲连接归还
+|-- test_r3_proposal_cache_pressure_progress.py # 共享缓存满额时提案分页仍能逐片完成预热
+|-- test_r3_skill_proposal_verification.py   # 受控写入夹入外部增删时，暖页仍可读且核对会追平
+|-- test_r3_skill_proposal_http_flights.py   # 相同提案页并发读取、冷建争用和损坏后的重读
+|-- test_r3_candidate_repair_lane.py         # 真实恢复车道的提交权限、失败分流及公平轮转
+|-- test_r3_agents_migration_quota.py        # 迁移快照、归档和断尾恢复材料的配额
+|-- test_r3_capacity_cold_inventory.py       # 冷盘项目的实际占用、分页续点与并发提交
+|-- test_r3_capacity_pending_recovery.py     # 待提交运行记录的原身份复核、恢复与占用保留
+|-- test_r3_owner_capacity_source.py         # 容量维护的旧项目发现、撤权和无子代理目录
+|-- test_r3_prepared_run_index.py           # 旧运行索引准备与当前提交源的复核、单片回填
+|-- test_r3_capacity_fence_contention.py     # 短提交遇 SQLite 锁或容量耗尽时的退出与归还
+|-- test_r3_wake_cover_write_gate.py         # 唤醒覆盖索引冷建时的读取与提交边界
+|-- test_r3_candidate_repair_registry.py     # 修复需求合并、用户身份、重启及失效目录
+|-- test_r3_candidate_repair_scale.py        # 旧候选大账本在停用可选维护后的分页恢复
+|-- test_r3_manual_candidate_review.py       # 人工审核页外坏记录、可读总数和回执重放
+|-- test_r3_persona_recovery_quota.py        # 已保留版本恢复文件的配额核算
 |-- test_r2_store_candidate_paging.py        # 原生排序、代次、旧账本迁移与磁盘回收
 |-- test_r2_page_learning_candidates.py     # 两种来源的分页合并、游标、提案确认和维护交错
 |-- test_r2_scale_native_candidate_page.py  # 真实 HTTP 页读与原生读取工作量

@@ -24,7 +24,9 @@ def reconcile_completed_cleanup(store: object, directory: Path, initial: dict) -
 def _reconcile_locked(store: object, directory: Path, initial: dict) -> dict:
     from . import agents_migration as migration
 
-    with locked_json_path(store.path), locked_json_path(directory / migration._RECORD_NAME):
+    record_path = directory / migration._RECORD_NAME
+    migration._reserve_migration_locks(store.path, record_path)
+    with locked_json_path(store.path), locked_json_path(record_path):
         record = migration._read_record(directory)
         if not migration._is_completed(record) or not _matches_cleanup_identity(directory, record, initial):
             raise ValueError("completed migration identity changed")
@@ -38,12 +40,17 @@ def _reconcile_locked(store: object, directory: Path, initial: dict) -> dict:
             return record
         if outcome == "dead_holder_released":
             record = _append_cleanup_fact(record, state.active_lease, "dead_holder_confirmed")
-            migration.write_private_json_file_atomic_unlocked(directory / migration._RECORD_NAME, record)
+            _write_reconciled_record(migration, record_path, record)
         settled = _settled_record(record, state.active_lease, outcome)
         if outcome == "dead_holder_released":
             store._write_unlocked(replace(state, active_lease={}))
-        migration.write_private_json_file_atomic_unlocked(directory / migration._RECORD_NAME, settled)
+        _write_reconciled_record(migration, record_path, settled)
         return settled
+
+
+def _write_reconciled_record(migration, path: Path, payload: dict) -> None:
+    migration._reserve_migration_file(path, migration._migration_json_size(payload), with_lock=False)
+    migration.write_private_json_file_atomic_unlocked(path, payload)
 
 
 # LLM: 标记停止未确认或缺精确身份时拒绝；同 ID 仍存在只接受既有唯一“持有者确定死亡”判据，不用过期或 phase 猜死亡。
@@ -106,7 +113,9 @@ def _record_reconcile_failure(directory: Path, initial: dict, error: Exception) 
 def _record_failure_locked(directory: Path, initial: dict, error: Exception) -> dict:
     from . import agents_migration as migration
 
-    with locked_json_path(directory / migration._RECORD_NAME):
+    record_path = directory / migration._RECORD_NAME
+    migration._reserve_migration_locks(record_path)
+    with locked_json_path(record_path):
         latest = migration._read_record(directory)
         if not migration._is_completed(latest) or not _matches_cleanup_identity(directory, latest, initial):
             return _failure_projection(initial, error)
@@ -114,7 +123,7 @@ def _record_failure_locked(directory: Path, initial: dict, error: Exception) -> 
         payload["lease_cleanup_history"][-1]["reconcile_error_class"] = type(error).__name__
         if latest.get("lease_cleanup_pending") or latest.get("lease_cleanup"):
             payload = _failure_projection(payload, error)
-        migration.write_private_json_file_atomic_unlocked(directory / migration._RECORD_NAME, payload)
+        _write_reconciled_record(migration, record_path, payload)
         return payload
 
 

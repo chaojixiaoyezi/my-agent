@@ -23,6 +23,7 @@ from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.display_archive import (
     archive_display_rows,
+    display_archive_dir,
     read_display_archive_page,
 )
 from agent_py_agent.agent.conversation.hamt_reachability import HAMT_SWEEP_GRACE_SECONDS
@@ -33,6 +34,7 @@ from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
 from agent_py_agent.agent.gateway_parts import gateway_history_index
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage import maintenance as local_maintenance
 from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
@@ -214,7 +216,7 @@ def _tool_output(home, repo, now, *, name, settled):
 def _display(store, home, thread_id, now, *, days):
     ref = archive_display_rows(SimpleNamespace(conversation_store=store), thread_id=thread_id,
         rows=[{'text': '展示原文' * 8000}])
-    root = store.storage.root / 'display_archives' / ref['archive_id']
+    root = display_archive_dir(store.storage.root / 'display_archives', ref['archive_id'])
     _age(root / 'manifest.json', now, days)
     return root
 
@@ -408,6 +410,11 @@ def _observe_state(home, *, coordinator):
     return marker, set(state['lane_reports'])
 
 
+def _expire_idle_sqlite_connections():
+    """两端统一观测空闲期限已到的状态，借出中的连接及其它未关闭 FD 仍由原计数检出。"""
+    sqlite_pool.retire_idle_connections(now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+
+
 def _fd_count(root: Path | str | None = None):
     """读取真实 FD 表；指定目录时仅统计其原路径或规范路径下的描述符。"""
     prefixes = () if root is None else tuple({str(Path(root)), str(Path(root).resolve())})
@@ -570,6 +577,7 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
 
     _lane_service_clock(monkeypatch, on_lane=observe_lane)
     gc.collect()
+    _expire_idle_sqlite_connections()
     before_fds = _fd_count(root=world.home.root)
     # R2 的 complete 表示扫描一轮完成，不表示 pending 宽限证明已消费；继续驱动后续周期。
     now = world.now
@@ -610,6 +618,7 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
         now = next_now
     else:
         pytest.fail(f'真实控制器未在有界拍数内消费宽限证明并重新走完全部登记车道：{marker}')
+    _expire_idle_sqlite_connections()
     assert _settled_fd_delta(before_fds, root=world.home.root) <= 0
     assert seen == revisited == set(LANE_BINDINGS)
     assert repeated_all, '首轮真正完成后，必须再逐片走完全部车道并完成第二轮'

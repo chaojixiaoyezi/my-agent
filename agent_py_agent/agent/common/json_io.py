@@ -644,7 +644,7 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
 
 # LLM: 调用方持原锁；缺失/链接不动，其余打开错误原样上抛；完整对象补LF，半行先0600留档再截回末个LF刷盘。
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
-def seal_private_jsonl_tail_unlocked(path: Path) -> str:
+def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     from ..conversation.store_io import complete_jsonl_end
     try:
         handle = os.fdopen(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "r+b", buffering=0)
@@ -667,10 +667,14 @@ def seal_private_jsonl_tail_unlocked(path: Path) -> str:
         except (ValueError, UnicodeError, RecursionError):
             completed = False
         if completed:
+            if before_repair is not None:
+                before_repair(size + 1, None, 0)
             handle.seek(size)
             handle.write(b"\n")
         else:
             sidecar = path.with_name(f".{path.name}.torn-{time.time_ns() // 1_000_000}")
+            if before_repair is not None:
+                before_repair(end, sidecar, len(tail))
             with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as kept:
                 kept.write(tail)
                 kept.flush()

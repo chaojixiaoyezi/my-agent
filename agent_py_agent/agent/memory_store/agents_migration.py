@@ -14,6 +14,8 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,17 +29,58 @@ from ..capability.persona_repository import (
     versions_ledger_tail,
 )
 from ..common.json_io import (
+    _encode_text,
     append_private_jsonl_records,
+    append_private_jsonl_records_unlocked,
     locked_json_path,
     read_jsonl_objects_report,
+    seal_private_jsonl_tail_unlocked,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import write_bytes_atomic_beneath
 from ..user_space.owner_policy import LearningExclusionEntry, append_learning_exclusions_locked
-from ..user_space.owner_quota import OwnerQuotaAdmission
+from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
 from .curator_lease import curator_lease_heartbeat, lease_exception_metadata, retire_curator_lease
 from .curator_state import CuratorStateCorruptError, CuratorSuccessCommit, MemoryCuratorStateStore
+
+_MIGRATION_ADMISSION: ContextVar[OwnerQuotaAdmission | None] = ContextVar("agents_migration_quota", default=None)
+
+
+@contextmanager
+def _migration_quota(enforcer):
+    """迁移叶写共用已持有的 owner 准入，避免在 policy、人格及收尾锁内重入。"""
+    with enforcer.admission() as admission:
+        token = _MIGRATION_ADMISSION.set(admission if admission.enabled else None)
+        try:
+            yield admission
+        finally:
+            _MIGRATION_ADMISSION.reset(token)
+
+
+def _migration_json_size(payload):
+    if _MIGRATION_ADMISSION.get() is None:
+        return 0
+    return len(_encode_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"))
+
+
+def _reserve_migration_locks(*paths):
+    admission = _MIGRATION_ADMISSION.get()
+    if admission is not None:
+        locks = [path.with_name(path.name + ".lock") for path in paths]
+        changes = [OwnerQuotaChange(lock, 0, append=True) for lock in locks if not lock.exists()]
+        if changes:
+            admission.check(changes)
+
+
+def _reserve_migration_file(path, size, *, append=False, with_lock=True):
+    admission = _MIGRATION_ADMISSION.get()
+    if admission is not None:
+        changes = [OwnerQuotaChange(path, size, append=append)]
+        if with_lock:
+            changes.append(OwnerQuotaChange(path.with_name(path.name + ".lock"), 0, append=True))
+        admission.check(changes, staging_bytes=0 if append else size)
+
 
 # 自动晋升写入 Persona 时使用的来源前缀（见 promotion._commit_persona）。
 _PROMOTION_SOURCE_PREFIX = "memory-promotion:"
@@ -392,7 +435,8 @@ def apply_agents_cleanup(
     if _is_completed(record):
         from .agents_migration_reconcile import reconcile_completed_cleanup
 
-        record = reconcile_completed_cleanup(curator_state_store, directory, record)
+        with _migration_quota(persona.quota_enforcer):
+            record = reconcile_completed_cleanup(curator_state_store, directory, record)
         return _completed_report(migration_id, directory, record)
     lease = _acquire_migration_lease(curator_state_store)
     return _execute_migration(_CleanupContext(home_paths, persona, candidate_service, request), curator_state_store, lease)
@@ -450,7 +494,10 @@ def _release_after_primary(store: object, lease: dict, primary: BaseException) -
 def _persist_cleanup_diagnostic(context: _CleanupContext, detail: dict[str, object]) -> None:
     directory = _migration_dir(context.home_paths, context.request.migration_id)
     try:
-        _persist_cleanup_diagnostic_locked(directory, detail)
+        if _read_record(directory) is None:
+            return
+        with _migration_quota(context.persona.quota_enforcer):
+            _persist_cleanup_diagnostic_locked(directory, detail)
     except Exception as exc:
         detail["diagnostic_write_error_class"] = type(exc).__name__
 
@@ -458,11 +505,16 @@ def _persist_cleanup_diagnostic(context: _CleanupContext, detail: dict[str, obje
 # LLM: 诊断只追加到已存在记录；读改写共用 record 锁，私有原子写不重复准入，避免并发覆盖和自死锁。
 # 函数用途: 持锁合并并耐久保存迁移的收尾诊断。
 def _persist_cleanup_diagnostic_locked(directory: Path, detail: dict[str, object]) -> None:
-    with locked_json_path(directory / _RECORD_NAME):
+    path = directory / _RECORD_NAME
+    if not path.is_file() or path.is_symlink():
+        return
+    _reserve_migration_locks(path)
+    with locked_json_path(path):
         record = _read_record(directory)
         if record is not None:
-            write_private_json_file_atomic_unlocked(directory / _RECORD_NAME,
-                {**record, "lease_cleanup": detail, "lease_cleanup_pending": False})
+            updated = {**record, "lease_cleanup": detail, "lease_cleanup_pending": False}
+            _reserve_migration_file(path, _migration_json_size(updated), with_lock=False)
+            write_private_json_file_atomic_unlocked(path, updated)
 
 
 # LLM: 租约已领取；quota admission 先于目标锁，固定 policy→人格锁覆盖重判定到 completed。
@@ -470,7 +522,8 @@ def _persist_cleanup_diagnostic_locked(directory: Path, detail: dict[str, object
 # 函数用途: 建立迁移唯一外层临界区，首次和续作使用相同锁集合与顺序。
 def _run_cleanup(context: _CleanupContext) -> dict[str, object]:
     persona = context.persona
-    with persona.quota_enforcer.admission() as admission:
+    with _migration_quota(persona.quota_enforcer) as admission:
+        _reserve_migration_locks(context.home_paths.owner_memory_policy_json, persona.path_for("agents"))
         with locked_json_path(context.home_paths.owner_memory_policy_json), locked_json_path(persona.path_for("agents")):
             return _run_cleanup_locked(context, admission)
 
@@ -866,6 +919,7 @@ def _ensure_snapshot(home_paths: object, directory: Path, migration_id: str) -> 
         _verify_snapshot_manifest(directory, meta_path)
         return {"reused": True, "snapshot_dir": str(directory)}
     snapshot_dir = directory / "snapshot"
+    _reserve_migration_locks(snapshot_dir / _RECORD_NAME)
     _ensure_dir(snapshot_dir)
     files: dict[str, object] = {}
     for name, source in _snapshot_sources(home_paths, directory).items():
@@ -877,6 +931,7 @@ def _ensure_snapshot(home_paths: object, directory: Path, migration_id: str) -> 
         _SNAPSHOT_BACKUPS,
     )
     meta = {"migration_id": migration_id, "created_at": _now_iso(), "files": files}
+    _reserve_migration_file(meta_path, _migration_json_size(meta))
     write_private_json_file_atomic(meta_path, meta)
     return {"reused": False, "snapshot_dir": str(directory), "files": files}
 
@@ -943,6 +998,7 @@ def _copy_snapshot_file(source: Path, target: Path, files: dict[str, object], ke
     if not source.name or source.is_symlink() or not source.is_file():
         return
     content = source.read_bytes()
+    _reserve_migration_file(target, len(content))
     with locked_json_path(target):
         write_bytes_atomic_beneath(target.parent, (target.name,), content)
     digest = hashlib.sha256(content).hexdigest()
@@ -1025,8 +1081,29 @@ def _archive_planned(
             }
         )
     if records:
-        append_private_jsonl_records(archive_path, records)
+        _append_archive_records(archive_path, records)
     return len(records)
+
+
+def _append_archive_records(path, records):
+    admission = _MIGRATION_ADMISSION.get()
+    if admission is None:
+        append_private_jsonl_records(path, records)
+        return
+
+    # 确切残尾和恢复副本只在原 archive 锁内确定；配额拒绝必须先于截短或创建副本。
+    def reserve_repair(final_size, sidecar, kept_bytes):
+        changes = [OwnerQuotaChange(path, final_size)]
+        if sidecar is not None:
+            changes.append(OwnerQuotaChange(sidecar, kept_bytes))
+        admission.check(changes, staging_bytes=kept_bytes)
+
+    _reserve_migration_locks(path)
+    with locked_json_path(path):
+        seal_private_jsonl_tail_unlocked(path, before_repair=reserve_repair)
+        size = sum(len(json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8")) + 1 for row in records)
+        _reserve_migration_file(path, size, append=True, with_lock=False)
+        append_private_jsonl_records_unlocked(path, records)
 
 
 # LLM: 来源候选引用只做结构化复制；候选不存在或读取失败时归档仍保留（引用为空），不阻断迁移。
@@ -1105,6 +1182,8 @@ def _expire_thread_snapshots(persona: PersonaRepository, contents: list[str]) ->
         return 0
     from ..prompting_parts.thread_persona import expire_thread_personas_containing
 
+    if (admission := _MIGRATION_ADMISSION.get()) is not None:
+        return expire_thread_personas_containing(persona.owner_home, contents, admission=admission)
     return expire_thread_personas_containing(persona.owner_home, contents)
 
 
@@ -1154,8 +1233,10 @@ def _ensure_dir(path: Path) -> None:
 
 # 函数用途: 写事务记录到迁移目录（原子替换）。
 def _write_record(directory: Path, record: dict) -> None:
+    path = directory / _RECORD_NAME
+    _reserve_migration_file(path, _migration_json_size(record))
     _ensure_dir(directory)
-    write_private_json_file_atomic(directory / _RECORD_NAME, record)
+    write_private_json_file_atomic(path, record)
 
 
 # 函数用途: 返回当前 UTC 时间的 ISO 字符串。

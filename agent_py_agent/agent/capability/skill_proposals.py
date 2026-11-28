@@ -14,9 +14,9 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,10 +42,11 @@ from ..user_space.owner_quota import (
     OwnerQuotaUnavailable,
     owner_quota_enforcer_from_policy,
 )
+from . import skill_proposal_index
 from .skill_snapshot import skill_content_sha256
 from .skills import parse_skill_file
 
-_PROPOSAL_QUOTA = ContextVar("skill_proposal_quota",default=None)
+_PROPOSAL_WRITE = threading.local()
 
 SKILL_PROPOSAL_SCHEMA_VERSION = "my-agent.skill-proposal.v1"
 SKILL_PROPOSAL_TRIGGER = "subagent_lesson_candidate"
@@ -254,7 +255,13 @@ class SkillProposalService:
         rows = []
         for proposal_id, indexed_status, created_at in keys:
             raise_if_cancelled()
-            item = self.show(proposal_id)
+            try:
+                item = self.show(proposal_id)
+            except SkillProposalError as exc:
+                if exc.code != CODE_NOT_FOUND:
+                    raise
+                projection.missing(f"{proposal_id}.json")
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED") from exc
             if (item.status, item.created_at) != (indexed_status, created_at):
                 projection.invalidate(version)
                 raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
@@ -359,7 +366,9 @@ class SkillProposalService:
                         if (_read_proposal(path) != expected
                                 or _candidate_file_generation(self.candidates_path) != source_generation):
                             continue
-                        path.unlink()
+                        with skill_proposal_index.proposal_change(path) as publish:
+                            path.unlink()
+                            publish(None)
                     except (SkillProposalError, OSError):
                         continue
                     pruned_ids.append(expected.proposal_id)
@@ -420,12 +429,15 @@ class SkillProposalService:
         _verify_source(CandidateService(self.candidates_path), proposal.source)
         target = self.skills_root / proposal.target.skill_name
         _require_absent(target)
-        stage = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.directory))
+        # 暂存目录的创建与回收也改变父目录代次。只记录这两个短操作，中间扫描不占增量窗口。
+        with skill_proposal_index.proposal_change(path) as publish:
+            stage = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.directory))
+            publish(proposal)
         try:
-            _PROPOSAL_QUOTA.get().check([OwnerQuotaChange(stage/proposal.target.skill_name/'SKILL.md',len(render_skill_markdown(proposal.target.skill_name,proposal.draft).encode()))])
+            _PROPOSAL_WRITE.held[2].check([OwnerQuotaChange(stage/proposal.target.skill_name/'SKILL.md',len(render_skill_markdown(proposal.target.skill_name,proposal.draft).encode()))])
             staged, scan = _stage_and_scan(stage, proposal, self.config)
             committed = _committed_proposal(proposal, target, scan, actor)
-            _PROPOSAL_QUOTA.get().check([OwnerQuotaChange(path,len(_encode_record(committed)))])
+            _PROPOSAL_WRITE.held[2].check([OwnerQuotaChange(path,len(_encode_record(committed)))])
             _install(staged, target)
             try:
                 _write_record(path, committed)
@@ -433,25 +445,30 @@ class SkillProposalService:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
         finally:
-            shutil.rmtree(stage, ignore_errors=True)
+            with skill_proposal_index.proposal_change(path) as publish:
+                shutil.rmtree(stage, ignore_errors=True)
+                publish(proposal)
         return SkillProposalOutcome(True, CODE_COMMITTED, committed, {"skill_path": str(target / "SKILL.md")})
 
     # LLM: 暂存文件完整后以不覆盖链接发布；不向无锁读者暴露半成品。
     # 函数用途: 提案文件不存在时创建它并返回提案，已存在时返回 None。
     def _create_if_absent(self, proposal: SkillProposal) -> SkillProposal | None:
         path = self.directory / f"{proposal.proposal_id}.json"
-        _PROPOSAL_QUOTA.get().check([OwnerQuotaChange(path,len(_encode_record(proposal)))])
         encoded = _encode_record(proposal)
-        with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".proposal-", delete=False) as staging:
-            stage = Path(staging.name)
-            try:
-                staging.write(encoded)
-                staging.close()
-                os.link(stage, path)
-            except FileExistsError:
-                return None
-            finally:
-                stage.unlink(missing_ok=True)
+        with self._locked() as admission:
+            admission.check([OwnerQuotaChange(path, len(encoded))])
+            with skill_proposal_index.proposal_change(path) as publish:
+                with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".proposal-", delete=False) as staging:
+                    stage = Path(staging.name)
+                    try:
+                        staging.write(encoded)
+                        staging.close()
+                        os.link(stage, path)
+                    except FileExistsError:
+                        return None
+                    finally:
+                        stage.unlink(missing_ok=True)
+                publish(proposal)
         return proposal
 
     # LLM: 提案 ID 必须是 24 位小写十六进制，才能拼出提案路径；符号链接或非普通文件按不存在处理。
@@ -469,13 +486,21 @@ class SkillProposalService:
     # 函数用途: 返回当前 owner 提案目录的互斥临界区。
     @contextmanager
     def _locked(self):
+        held = getattr(_PROPOSAL_WRITE, "held", None)
+        if held is not None and held[0] == os.getpid():
+            if held[1] != self.directory:
+                raise OwnerQuotaUnavailable("finish the active owner proposal write before entering another owner")
+            yield held[2]
+            return
         with owner_quota_enforcer_from_policy(self.skills_root.parent).admission() as admission:
             with locked_json_path(self.directory / _LOCK_NAME):
-                token = _PROPOSAL_QUOTA.set(admission)
+                _PROPOSAL_WRITE.held = (os.getpid(), self.directory, admission)
                 try:
-                    yield
+                    yield admission
                 finally:
-                    _PROPOSAL_QUOTA.reset(token)
+                    del _PROPOSAL_WRITE.held
+        skill_proposal_index.advance_unverified(self.directory, _read_proposal, _S1_PRUNE_MAX_INSPECT_COUNT,
+                                                read_error=SkillProposalError)
 
 
 # LLM: 资格只看结构化字段：MemoryCandidate、lesson 类型、subagent_lesson 来源（排除 model_inferred 自省）、同时具备
@@ -842,10 +867,12 @@ def _read_proposal(path: Path) -> SkillProposal:
 # 函数用途: 原子覆盖一条提案文件。
 def _write_record(path: Path, proposal: SkillProposal) -> None:
     try:
-        admission = _PROPOSAL_QUOTA.get()
-        if admission is not None:
-            admission.check([OwnerQuotaChange(path,len(_encode_record(proposal)))])
-        write_json_file_atomic_unlocked(path, proposal.to_record())
+        held = getattr(_PROPOSAL_WRITE, "held", None)
+        if held is not None and held[:2] == (os.getpid(), path.parent):
+            held[2].check([OwnerQuotaChange(path,len(_encode_record(proposal)))])
+        with skill_proposal_index.proposal_change(path) as publish:
+            write_json_file_atomic_unlocked(path, proposal.to_record())
+            publish(proposal)
     except (OSError, TypeError, ValueError) as exc:
         raise SkillProposalError(CODE_RECORD_WRITE_FAILED, f"{type(exc).__name__}: {exc}") from exc
 

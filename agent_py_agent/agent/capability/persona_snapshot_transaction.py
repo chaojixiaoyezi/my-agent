@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .persona_storage_io import (
     _PERSONA_NATIVE_ERRORS,
+    PersonaRecovery,
     make_private_directory,
     open_file,
     parent_directory,
@@ -119,7 +120,7 @@ def _withdraw_snapshot(path, descriptor, body, *, coordinator_io=False):
     if current is None:
         return
     _require_owned(current, descriptor, body)
-    directory = make_private_directory(path.parent, '.persona-recovery-')
+    directory = make_private_directory(path.parent, PersonaRecovery.SNAPSHOT.directory_name(path.name))
     captured = directory / 'captured'
     transfer(path, captured, move=True)
     try:

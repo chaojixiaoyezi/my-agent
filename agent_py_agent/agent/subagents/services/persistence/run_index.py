@@ -29,7 +29,7 @@ from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import text_value
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from ....io.sqlite_connection import TrackedSQLiteConnection
-from ....io.sqlite_pool import PooledSqlite
+from ....io.sqlite_pool import PooledSqlite, sqlite_checkout_may_wait
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
@@ -115,8 +115,8 @@ class _RunIndexPool(PooledSqlite):
     @contextmanager
     def _open_guard(self, state):
         guard = (nullcontext() if self.read_only else
-                 locked_json_path(self.workspace / ".run-index-access.guard"))
-        with (nullcontext() if self.read_only else state.writer), guard:
+                 locked_json_path(self.workspace / ".run-index-access.guard", blocking=sqlite_checkout_may_wait()))
+        with (nullcontext() if self.read_only else self._writer_guard(state)), guard:
             yield
 
     def _fingerprint(self, root, db):
@@ -419,7 +419,8 @@ class SubagentRunIndex:
                 if len(files) == 1:
                     uri += "&immutable=1"
             # 3.14t 的 Python 语句缓存可能把已关闭连接的 FD 留到原线程再次运行。
-            db = sqlite3.connect(uri, uri=True, timeout=0 if self.read_only else 5,
+            may_wait = sqlite_checkout_may_wait()
+            db = sqlite3.connect(uri, uri=True, timeout=0 if self.read_only or not may_wait else 5,
                                  check_same_thread=False, cached_statements=0, factory=_RunIndexConnection)
             try:
                 _verify_sqlite_files(self.workspace, self.path, root, files)
@@ -435,6 +436,8 @@ class SubagentRunIndex:
                         db.execute("PRAGMA journal_mode=WAL").close()
                     except sqlite3.OperationalError:
                         pass
+                    if not may_wait:
+                        db.execute("PRAGMA busy_timeout=5000").close()
                 return db
             except BaseException:
                 db.close()
@@ -1069,6 +1072,161 @@ class SubagentRunIndex:
                 if changed:
                     db.run_creation_basis_changed = True
             return {**self.coverage(), "loaded": loaded, "errors": errors}
+
+    def backfill_prepared(self, service, *, batch_size, commit):
+        """协调者只在原门内提交稳定的一条规范投影，目录及正文读取均在门外。"""
+        from ....io.sqlite_pool import nonblocking_sqlite_checkout
+
+        size = min(256, max(1, int(batch_size)))
+        recovery = {'recovered': 0, 'discarded': 0, 'errors': []}
+        state = self._prepared_state()
+        if state['pending']:
+            recovery = service.recover_pending_run_index(batch_size=size, commit=commit)
+            return {**self._prepared_state(), **recovery, 'loaded': 0}
+        if not state['complete'] and not state['inventory_ready']:
+            from .capacity_inventory_page import advance_capacity_inventory
+
+            progressed = advance_capacity_inventory(self, commit, batch_size=size)
+            return {**self._prepared_state(), **recovery, 'loaded': 0, 'inventory_progressed': progressed}
+        if state['complete']:
+            return {**state, **recovery, 'loaded': 0}
+        identity = service._run_index_identity()
+        with self.committed() as db:
+            batch = db.execute('SELECT seq,run_id FROM inventory WHERE done=0 ORDER BY seq LIMIT ?', (size,)).fetchall()
+        loaded, errors = 0, []
+        for seq, run_id in batch:
+            prepared = self._prepare_inventory_source(service, run_id)
+            sources, projection, error_type, skipped = prepared
+            if error_type and not skipped:
+                errors.append({'run_id': run_id, 'error_type': error_type})
+            # 发行来源本身的拒绝必须原样传播，不能将其变成坏运行或已执行。
+            with nonblocking_sqlite_checkout():
+                loaded += commit(lambda: self._commit_inventory_source(
+                    service, identity, seq, (run_id, sources, projection, error_type, skipped)))
+        if not batch:
+            with nonblocking_sqlite_checkout():
+                commit(lambda: self._commit_inventory_source(service, identity, None, None))
+        return {**self._prepared_state(), **recovery, 'loaded': loaded, 'errors': errors}
+
+    def _prepared_state(self):
+        with self.committed() as db:
+            db.execute("BEGIN")
+            meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready','offset')"))
+            pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
+        if (meta.get('complete') not in (0, 1) or meta.get('inventory_ready') not in (0, 1)
+                or type(meta.get('offset')) is not int or meta['offset'] < 0):
+            raise SubagentRunIndexUnavailable('subagent run index inventory coverage is invalid')
+        return {'complete': meta['complete'] == 1, 'inventory_ready': meta['inventory_ready'] == 1,
+                'pending': bool(pending), 'offset': meta['offset']}
+
+    def _prepare_inventory_source(self, service, run_id):
+        sources = {}
+        try:
+            validate_opaque_id(run_id, kind='run_id')
+            locator = self.workspace / run_id / 'task.json'
+            sources[locator] = self._inventory_observation(locator)
+            if sources[locator][0] == 'rejected':
+                raise NoFollowPathError('inventory locator is not a regular file')
+            raw = nofollow_fs.read_bytes_beneath(self.workspace, (run_id, 'task.json'))
+            if raw is None:
+                raise FileNotFoundError(locator)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise TypeError('subagent task state must be a JSON object')
+            canonical = canonical_state_path_from_payload(payload)
+            if canonical is not None and canonical != locator:
+                sources[canonical] = self._inventory_observation(canonical)
+                if sources[canonical][0] == 'rejected':
+                    raise NoFollowPathError('inventory canonical state is not a regular file')
+            task = service.load(run_id)
+            if task.id != run_id:
+                raise InventoryCanonicalMismatch('inventory canonical identity mismatch')
+            return sources, self._prepare_projection(task), '', False
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            # 必须观察到同一根源的缺失/拒绝；即便碰巧同类，读后因替换造成的失败也不能给旧行结项。
+            skipped = (isinstance(error, InventoryCanonicalMismatch)
+                       or isinstance(error, (FileNotFoundError, NotADirectoryError))
+                       and any(kind in ('missing', 'rejected') for kind, _ in sources.values())
+                       or isinstance(error, NoFollowPathError) and not error.transient_open_race
+                       and any(kind == 'rejected' for kind, _ in sources.values()))
+            return sources, None, type(error).__name__, skipped
+
+    @staticmethod
+    def _inventory_source_signature(path):
+        from ....common.cache_freshness import cache_stat_signature
+
+        try:
+            if not nofollow_fs._supports_dir_fd():
+                parent = nofollow_fs._portable_directory(path.parent, (), create=False)
+                source = (parent / path.name).lstat()
+                if (not stat.S_ISREG(source.st_mode) or source.st_nlink != 1
+                        or getattr(source, 'st_file_attributes', 0) & 0x400):
+                    raise NoFollowPathError('inventory canonical file is not regular')
+                return cache_stat_signature(source)
+            descriptor = open_readonly_file_beneath(path.parent, (path.name,))
+        except FileNotFoundError:
+            return None
+        try:
+            return cache_stat_signature(os.fstat(descriptor))
+        finally:
+            os.close(descriptor)
+
+    def _inventory_observation(self, path):
+        from ....common.cache_freshness import cache_stat_signature
+
+        try:
+            signature = self._inventory_source_signature(path)
+            return ('missing', None) if signature is None else ('regular', signature)
+        except (NotADirectoryError, NoFollowPathError) as error:
+            if isinstance(error, NoFollowPathError) and error.transient_open_race:
+                raise
+            # 保留实际被拒对象的 lstat 身份，不跟随被拒的目录或叶链接。
+            parent = path.parent.lstat()
+            if stat.S_ISDIR(parent.st_mode) and not getattr(parent, 'st_file_attributes', 0) & 0x400:
+                source = path.lstat()
+                if (stat.S_ISREG(source.st_mode) and source.st_nlink == 1
+                        and not getattr(source, 'st_file_attributes', 0) & 0x400):
+                    raise
+                return 'rejected', cache_stat_signature(source)
+            return 'rejected', cache_stat_signature(parent)
+
+    def _commit_inventory_source(self, service, identity, seq, prepared):
+        from .service import _canonical_state_guard_path
+
+        service._require_run_index_identity(identity)
+        with ExitStack() as locks:
+            locks.enter_context(service.manager.creation_guard(blocking=False))
+            locks.enter_context(locked_json_path(self.workspace / '.run-index-maintenance.guard', blocking=False))
+            service._require_run_index_identity(identity)
+            if prepared is not None:
+                run_id, sources, projection, error_type, skipped = prepared
+                if sources:
+                    guard = _canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))
+                    try:
+                        directory = guard.parent.lstat()
+                    except FileNotFoundError:
+                        directory = None
+                    if (directory is not None and stat.S_ISDIR(directory.st_mode)
+                            and not getattr(directory, 'st_file_attributes', 0) & 0x400):
+                        locks.enter_context(locked_json_path(guard, blocking=False))
+                    if any(self._inventory_observation(path) != stamp for path, stamp in sources.items()):
+                        return 0
+            with self.connect(write=True) as db:
+                ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()
+                if ready != (1,) or db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone():
+                    return 0
+                if prepared is not None:
+                    if not db.execute("UPDATE inventory SET done=?,error_type=? WHERE seq=? AND run_id=? AND done=0",
+                                      (int(skipped or projection is not None), error_type, seq, run_id)).rowcount:
+                        return 0
+                    if projection is not None:
+                        self._write_projection(db, projection, watch=True)
+                first = db.execute('SELECT min(seq) FROM inventory WHERE done=0').fetchone()[0]
+                offset = first - 1 if first is not None else db.execute('SELECT coalesce(max(seq),0) FROM inventory').fetchone()[0]
+                db.execute("UPDATE meta SET value=? WHERE key='offset' AND value!=?", (offset, offset))
+                if first is None and db.execute("UPDATE meta SET value=1 WHERE key='complete' AND value!=1").rowcount:
+                    db.run_creation_basis_changed = True
+            return int(prepared is not None and projection is not None)
 
     # LLM: 只在原canonical guard内加载指定库存行；根及run目录重检，不因缺目录FD跳过身份或类型核验。
     # 函数用途: 让便携平台以同一事务和完成标记迁移一条真实规范记录。

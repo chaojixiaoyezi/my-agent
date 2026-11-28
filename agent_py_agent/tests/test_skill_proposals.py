@@ -5,6 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
+import sys
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -581,3 +585,323 @@ def test_cli_human_output_shows_review_facts(tmp_path: Path, capsys) -> None:
     for text in (ctx.proposal.proposal_id, "subagent_lesson_candidate", "project-root", LESSON, GOAL):
         assert text in output
     assert f"--expected-revision {ctx.proposal.revision}" in output
+
+
+def _numbered_proposal(source, number, *, status=skill_proposals.PROPOSAL_PENDING):
+    candidate_id = f"memory-candidate-fixture-{number}"
+    identity = skill_proposals.skill_proposal_id(candidate_id, source.source.content_hash)
+    return replace(source, source=replace(source.source, candidate_id=candidate_id),
+                   proposal_id=identity, created_at=f"2099-01-01T00:00:00.{number:06d}+00:00", status=status)
+
+
+def test_native_proposal_publication_advances_warm_index_across_scan_limit(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.skill_proposal_index import ProposalIndexUnavailable
+
+    ctx = _proposal_ctx(tmp_path)
+    service, source = ctx.service, ctx.proposal
+
+    proposal = partial(_numbered_proposal, source)
+
+    def path(row):
+        return service.directory / f"{row.proposal_id}.json"
+
+    # 遗留存量跨过完整扫描预算，首读可以分批，但后续每次宿主落盘都必须能直接翻页。
+    for number in range(258):
+        archived = proposal(number, status=skill_proposals.PROPOSAL_REJECTED)
+        path(archived).write_bytes(skill_proposals._encode_record(archived))
+    read = skill_proposals._read_proposal
+    reads = []
+
+    def observe(leaf):
+        reads.append(leaf)
+        return read(leaf)
+
+    def page(status=None):
+        reads.clear()
+        rows, _ = service.page(limit=1, status=status)
+        assert len(reads) <= 2
+        return rows
+
+    monkeypatch.setattr(skill_proposals, "_read_proposal", observe)
+    with pytest.raises(ProposalIndexUnavailable) as first:
+        service.page(limit=1)
+    assert first.value.code == "SKILL_PROPOSAL_INDEX_WARMING"
+    for step in range(4):
+        during_scan = replace(proposal(1000 + step, status=skill_proposals.PROPOSAL_REJECTED),
+                              created_at="2000-01-01T00:00:00+00:00")
+        with service._locked():
+            assert service._create_if_absent(during_scan) == during_scan
+        try:
+            initial, _ = service.page(limit=1)
+            break
+        except ProposalIndexUnavailable as exc:
+            assert exc.code == "SKILL_PROPOSAL_INDEX_WARMING"
+    else:
+        pytest.fail("原生提案持续发布导致冷建反复丢失游标")
+    assert initial[0].proposal_id == proposal(257).proposal_id
+    assert len(reads) <= 259 + step + 3  # 冷建不得在每次单条发布后重新解码历史。
+    assert service.confirm(source.proposal_id, source.revision).ok
+    assert page(skill_proposals.PROPOSAL_COMMITTED)[0].proposal_id == source.proposal_id
+    for number in range(258, 262):
+        row = proposal(number)
+        with service._locked():
+            assert service._create_if_absent(row) == row
+        assert page()[0] == row
+        assert service.reject(row.proposal_id, row.revision).ok
+        assert page(skill_proposals.PROPOSAL_REJECTED)[0].proposal_id == row.proposal_id
+    orphan = proposal(262)
+    with service._locked():
+        assert service._create_if_absent(orphan) == orphan
+    assert page()[0] == orphan
+    assert service.prune_orphaned(batch_count=32) == 1
+    assert page(skill_proposals.PROPOSAL_PENDING) == ()
+
+    # 外部替换一个已拒绝条目、删除另一个，再发布新提案；不能只应用宿主记录的变化。
+    stale = replace(row, status=skill_proposals.PROPOSAL_PENDING, revision=row.revision + 2)
+    external = proposal(263)
+    replacement, new_file = tmp_path / "replacement", tmp_path / "new"
+    replacement.write_bytes(skill_proposals._encode_record(stale))
+    new_file.write_bytes(skill_proposals._encode_record(external))
+    subprocess.run([
+        sys.executable, "-c",
+        "import os, sys\nos.replace(sys.argv[1], sys.argv[2])\nos.unlink(sys.argv[3])\nos.replace(sys.argv[4], sys.argv[5])",
+        replacement, path(row), path(proposal(260)), new_file, path(external),
+    ], cwd=tmp_path, timeout=10, check=True)
+    reads.clear()
+    for _ in range(3):
+        try:
+            pending, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_PENDING)
+            break
+        except ProposalIndexUnavailable as exc:
+            assert exc.code == "SKILL_PROPOSAL_INDEX_WARMING"
+    else:
+        pytest.fail("外部变更后提案分页未收敛")
+    assert pending == (external, stale)
+    assert len(reads) <= 5  # 两处变化的正文和本页两项，不能重读 259 份旧正文。
+    rejected, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_REJECTED)
+    assert [item.proposal_id for item in rejected] == [proposal(n).proposal_id for n in (259, 258, 257)]
+
+
+@pytest.mark.parametrize("invalid_position", ("same", "chain_start", "chain_middle"))
+def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_position):
+    from agent_py_agent.agent.capability.skill_proposal_index import (
+        ProposalIndexUnavailable,
+        directory_generation,
+        index_for,
+    )
+
+    ctx = _proposal_ctx(tmp_path)
+    service, first = ctx.service, ctx.proposal
+    next_proposals = [
+        seed_proposals_from_candidates(service, _record_lesson(ctx, f"在提案修订前核验真实版本 {n}", f"run-{n}"))[0]
+        for n in (2, 3)
+    ]
+    rows, original = service.page(limit=3)
+    assert len(rows) == 3
+    projection = index_for(service.directory)
+    limit = skill_proposals._S1_PRUNE_MAX_INSPECT_COUNT
+    assert projection._changes(original, original, limit) == {}
+    if invalid_position == "chain_middle":
+        earlier = next_proposals[1]
+        assert service.reject(earlier.proposal_id, earlier.revision).ok
+
+    # 原位改正文，不变更目录时间；分页须从现读正文发现状态与索引排序键不符。
+    stale_generation = directory_generation(service.directory)
+    changed = replace(first, status=skill_proposals.PROPOSAL_REJECTED, revision=first.revision + 1)
+    _proposal_path(ctx).write_bytes(skill_proposals._encode_record(changed))
+    assert directory_generation(service.directory) == stale_generation
+    with pytest.raises(ProposalIndexUnavailable) as observed:
+        service.page(limit=3)
+    assert observed.value.code == "SKILL_PROPOSAL_INDEX_CHANGED"
+
+    if invalid_position != "same":
+        later = next_proposals[0]
+        # 已有读占住投影工位，原生写成功后将校核留给下一次请求。
+        with projection.lock:
+            assert service.reject(later.proposal_id, later.revision).ok
+        current = directory_generation(service.directory)
+        assert current != stale_generation
+        # 必须确实取得原生写者的连续代次链，避免平台不提供增量时误当作覆盖了污点分支。
+        edges = set(projection.changes)
+        assert (stale_generation, current, f"{later.proposal_id}.json") in edges
+        if invalid_position == "chain_middle":
+            assert (original, stale_generation, f"{earlier.proposal_id}.json") in edges
+        assert projection._changes(original, current, limit) is None
+        projection.invalidate(stale_generation)
+
+    rejected, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_REJECTED)
+    pending, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_PENDING)
+    assert changed in rejected and first.proposal_id not in {row.proposal_id for row in pending}
+
+
+def test_concurrent_external_rename_is_not_hidden_by_native_change_hint(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.skill_proposal_index import ProposalIndexUnavailable
+
+    ctx = _proposal_ctx(tmp_path)
+    service, native = ctx.service, ctx.proposal
+    external, = seed_proposals_from_candidates(service, _record_lesson(ctx, "另一份原生提案", "run-external"))
+    first, _ = service.page(limit=2, status=skill_proposals.PROPOSAL_PENDING)
+    assert {row.proposal_id for row in first} == {native.proposal_id, external.proposal_id}
+
+    updated = replace(external, status=skill_proposals.PROPOSAL_REJECTED, revision=external.revision + 1)
+    staged = tmp_path / "external-revision.json"
+    staged.write_bytes(skill_proposals._encode_record(updated))
+    canonical = service.directory / f"{external.proposal_id}.json"
+    write = skill_proposals.write_json_file_atomic_unlocked
+
+    def native_then_external(path, row):
+        write(path, row)
+        # A 已经落盘但尚未登记代次；外部进程不参与 owner 锁，替换 B。
+        subprocess.run([sys.executable, "-c", "import os,sys; os.replace(sys.argv[1], sys.argv[2])",
+                        staged, canonical], check=True, timeout=10, cwd=tmp_path)
+
+    monkeypatch.setattr(skill_proposals, "write_json_file_atomic_unlocked", native_then_external)
+    assert service.reject(native.proposal_id, native.revision).ok
+    assert service.show(external.proposal_id) == updated
+    for _ in range(3):
+        try:
+            rejected, _ = service.page(limit=2, status=skill_proposals.PROPOSAL_REJECTED)
+            break
+        except ProposalIndexUnavailable as exc:
+            assert exc.code in {"SKILL_PROPOSAL_INDEX_WARMING", "SKILL_PROPOSAL_INDEX_CHANGED"}
+    else:
+        pytest.fail("外部替换未能与原生修改收敛")
+    assert {row.proposal_id for row in rejected} == {native.proposal_id, external.proposal_id}
+
+
+@pytest.mark.parametrize("removed_status", [skill_proposals.PROPOSAL_PENDING, skill_proposals.PROPOSAL_REJECTED])
+def test_unlocked_create_and_remove_within_native_hint_converge_on_warm_pages(tmp_path, monkeypatch, removed_status):
+    from agent_py_agent.agent.capability.skill_proposal_index import ProposalIndexUnavailable
+
+    ctx = _proposal_ctx(tmp_path)
+    service, native = ctx.service, ctx.proposal
+    proposal = partial(_numbered_proposal, native)
+
+    def leaf(row):
+        return service.directory / f"{row.proposal_id}.json"
+
+    for number in range(520):
+        row = proposal(number)
+        leaf(row).write_bytes(skill_proposals._encode_record(row))
+    removed = proposal(997, status=removed_status)
+    added = proposal(998, status=skill_proposals.PROPOSAL_REJECTED)
+    leaf(removed).write_bytes(skill_proposals._encode_record(removed))
+    for _ in range(4):
+        try:
+            original, _ = service.page(limit=1, status=removed_status)
+            break
+        except ProposalIndexUnavailable as exc:
+            assert exc.code == "SKILL_PROPOSAL_INDEX_WARMING"
+    assert original == (removed,)
+    stage = tmp_path / "new.json"
+    stage.write_bytes(skill_proposals._encode_record(added))
+    write = skill_proposals.write_json_file_atomic_unlocked
+
+    def interleave(path, value):
+        write(path, value)
+        subprocess.run([sys.executable, "-c", "import os,sys; os.remove(sys.argv[1]); os.replace(*sys.argv[2:])",
+                        leaf(removed), stage, leaf(added)], check=True, cwd=tmp_path, timeout=10)
+
+    monkeypatch.setattr(skill_proposals, "write_json_file_atomic_unlocked", interleave)
+    assert service.reject(native.proposal_id, native.revision).ok
+    for _ in range(8):
+        try:
+            rows, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_REJECTED)
+            if {item.proposal_id for item in rows} == {native.proposal_id, added.proposal_id}:
+                pending, _ = service.page(limit=1, status=skill_proposals.PROPOSAL_PENDING)
+                if pending == (proposal(519),):
+                    break
+        except ProposalIndexUnavailable as exc:
+            assert exc.code == "SKILL_PROPOSAL_INDEX_CHANGED"
+    else:
+        pytest.fail("连续暖读未消除外部新增或删除的提案差异")
+
+
+@pytest.mark.parametrize("change, expected", [("delete", "SKILL_PROPOSAL_INDEX_CHANGED"),
+                                              ("damage", "SKILL_PROPOSAL_CORRUPT")])
+def test_selected_proposal_compares_disappearance_and_damage_with_current_record(tmp_path, monkeypatch, change, expected):
+    from agent_py_agent.agent.capability.skill_proposal_index import ProposalIndexUnavailable
+
+    ctx = _proposal_ctx(tmp_path)
+    assert ctx.service.page(limit=1)[0] == (ctx.proposal,)
+    original = ctx.service.show
+
+    def disappear(proposal_id):
+        leaf = _proposal_path(ctx)
+        if change == "delete":
+            leaf.unlink()
+        else:
+            leaf.write_bytes(b"{")
+        return original(proposal_id)
+
+    monkeypatch.setattr(ctx.service, "show", disappear)
+    with pytest.raises((ProposalIndexUnavailable, SkillProposalError)) as refused:
+        ctx.service.page(limit=1)
+    assert refused.value.code == expected
+
+
+def _second_proposal_writer(paths, creation, confirmation, ready):
+    from agent_py_agent.agent.common.json_io import locked_json_path
+
+    service = SkillProposalService(paths)
+    with pytest.raises(BlockingIOError), locked_json_path(service.directory / skill_proposals._LOCK_NAME, blocking=False):
+        pass
+    with ready:
+        ready.send("owner lock held")
+    assert service._create_if_absent(creation) == creation
+    assert service.confirm(confirmation.proposal_id, confirmation.revision).ok
+
+
+def test_spawned_proposal_writer_serializes_create_and_confirm_with_reject(tmp_path):
+    from multiprocessing import get_context
+
+    ctx = _proposal_ctx(tmp_path)
+    service, existing = ctx.service, ctx.proposal
+    confirmation, = seed_proposals_from_candidates(service, _record_lesson(ctx, "异进程审核另一条", "another"))
+    creation = _numbered_proposal(existing, 999)
+    service.page(limit=3)
+    spawn = get_context("spawn")
+    receive, send = spawn.Pipe(duplex=False)
+    worker = spawn.Process(target=_second_proposal_writer, args=(ctx.home, creation, confirmation, send))
+    try:
+        with receive, service._locked():
+            worker.start()
+            send.close()
+            assert receive.poll(15) and receive.recv() == "owner lock held"
+            assert service.reject(existing.proposal_id, existing.revision).ok
+        worker.join(15)
+        assert worker.exitcode == 0
+    finally:
+        send.close()
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(5)
+        worker.close()
+    rows, _ = service.page(limit=3)
+    assert {row.proposal_id: row.status for row in rows} == {
+        existing.proposal_id: skill_proposals.PROPOSAL_REJECTED,
+        creation.proposal_id: skill_proposals.PROPOSAL_PENDING,
+        confirmation.proposal_id: skill_proposals.PROPOSAL_COMMITTED,
+    }
+
+
+def test_proposal_create_with_another_owner_admission_never_writes(tmp_path):
+    first = _proposal_ctx(tmp_path / "first")
+    other = _proposal_ctx(tmp_path / "other")
+    creation = _numbered_proposal(other.proposal, 123)
+    with first.service._locked(), pytest.raises(skill_proposals.OwnerQuotaUnavailable):
+        other.service._create_if_absent(creation)
+    assert not (other.service.directory / f"{creation.proposal_id}.json").exists()
+
+
+def test_post_write_verification_keeps_committed_receipt_and_reports_corrupt_record_on_read(tmp_path):
+    ctx = _proposal_ctx(tmp_path)
+    service = ctx.service
+    other, = seed_proposals_from_candidates(service, _record_lesson(ctx, "另一份不合规记录", "another"))
+    assert len(service.page(limit=2)[0]) == 2
+    (service.directory / f"{other.proposal_id}.json").write_bytes(b"{")
+    assert service.reject(ctx.proposal.proposal_id, ctx.proposal.revision).ok
+    assert service.show(ctx.proposal.proposal_id).status == skill_proposals.PROPOSAL_REJECTED
+    with pytest.raises(SkillProposalError) as refused:
+        service.page(limit=2)
+    assert refused.value.code == skill_proposals.CODE_CORRUPT

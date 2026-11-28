@@ -15,6 +15,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
 )
 from ..io.readonly_sqlite import (
+    ProjectionPermissionRepairRequired,
     ProjectionReadUnavailableError,
     _projection_directory,
     _regular_file_stat,
@@ -27,7 +28,6 @@ from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
 from ..runtime_errors import RecoverableRuntimeError
-from .retention_scan_budget import RETENTION_SCAN_SLICE_BYTES, RETENTION_SCAN_SLICE_ENTRIES
 
 _PageRow = TypeVar("_PageRow")
 
@@ -212,14 +212,13 @@ def page_index_progress(rows):
     return progress
 
 
-def prepare_index_window(rows, start):
+def prepare_index_window(rows, start, budget):
     """准备旧 v2 的排序标量，单飞调用方在候选权威锁之外执行。"""
     from .candidate_ledger import read_candidate_by_id
 
     prepared = {}
-    remaining = RETENTION_SCAN_SLICE_BYTES
-    for position in range(start, min(len(rows), start + RETENTION_SCAN_SLICE_ENTRIES)):
-        if remaining <= 0:
+    for position in range(start, len(rows)):
+        if budget.exhausted():
             break
         identifier = rows.index.get(rows.root, "pos/" + str(position))
         if not isinstance(identifier, str):
@@ -230,14 +229,14 @@ def prepare_index_window(rows, start):
         size = entry["record"]["byte_length"]
         if type(size) is not int or size < 1:
             raise ValueError("candidate indexed body size is invalid")
-        if prepared and size > remaining:
+        if (budget.entries or budget.size) and size > budget.max_bytes - budget.size:
             break
         row = read_candidate_by_id(rows.index, rows.root, identifier)
         if row is None:
             raise ValueError("candidate indexed body is missing")
         # 仅保留排序标量。历史格式允许一条大正文，本片随后结束。
         prepared[position] = (row.status, _key(row))
-        remaining -= size
+        budget.charge(entries=1, size=size)
     rows.page_build_rows = prepared
     rows.page_build_end = start + len(prepared)
 
@@ -414,7 +413,7 @@ def _legacy_make_schema(conn):
     """)
 
 
-def _legacy_records(path, source, offset):
+def _legacy_records(path, source, offset, budget):
     import os
 
     from ..common.nofollow_fs import open_readonly_file_beneath
@@ -426,24 +425,24 @@ def _legacy_records(path, source, offset):
         if _fdstamp(fd) != source:
             raise CandidateIndexUnavailableError.changed()
         stream.seek(offset)
-        for _ in range(RETENTION_SCAN_SLICE_ENTRIES):
+        while not budget.exhausted():
             start = stream.tell()
-            remaining = RETENTION_SCAN_SLICE_BYTES - (start - offset)
-            raw = stream.readline(remaining + 1)
-            if len(raw) > remaining:
-                if start != offset:
-                    stream.seek(start)
-                    break
-                # 旧格式无聚合行上限；允许一条大行，且本片不再取下一条。
-                if not raw.endswith(b"\n"):
-                    raw += stream.readline()
+            remaining = budget.max_bytes - budget.size
+            raw = stream.readline(remaining)
             if not raw:
                 break
+            if len(raw) == remaining and not raw.endswith(b"\n") and stream.tell() < source[1]:
+                if budget.entries or budget.size:
+                    # 记入已经读取的前缀，游标保留在下一整行的起点。
+                    budget.charge(size=len(raw))
+                    stream.seek(start)
+                    break
+                # 旧格式允许单条合法大记录；核完这一整条后本片结束。
+                raw += stream.readline()
+            budget.charge(entries=1, size=len(raw))
             if raw.strip():
                 row = _parse_candidate_line(raw.decode(), preserve_raw=False)
                 records.append((row.candidate_id, _key(row)[0], row.status, row.candidate_type, start, len(raw)))
-            if stream.tell() - offset >= RETENTION_SCAN_SLICE_BYTES:
-                break
         end = stream.tell()
         if _fdstamp(fd) != source:
             raise CandidateIndexUnavailableError.changed()
@@ -457,23 +456,28 @@ def _fdstamp(fd):
     return _stamp(info, file_descriptor_change_ns(fd, info))
 
 
-def _retire_legacy_projection_rows(conn, generation):
-    stale = conn.execute(
+def _old_legacy_generation(conn, generation):
+    return conn.execute(
         "SELECT generation FROM watermark WHERE generation != ? LIMIT 1", (generation,),
     ).fetchone()
-    if stale is None:
+
+
+def _retire_legacy_projection_rows(conn, generation, budget):
+    stale = _old_legacy_generation(conn, generation)
+    if stale is None or budget.exhausted():
         return
     old = stale[0]
-    conn.execute("""
+    deleted = conn.execute("""
         DELETE FROM rows WHERE (generation, candidate_id) IN
           (SELECT generation, candidate_id FROM rows WHERE generation=? LIMIT ?)
-    """, (old, RETENTION_SCAN_SLICE_ENTRIES))
+    """, (old, budget.max_entries - budget.entries))
+    budget.charge(entries=deleted.rowcount)
     if conn.execute("SELECT 1 FROM rows WHERE generation=? LIMIT 1", (old,)).fetchone() is None:
         conn.execute("DELETE FROM counter WHERE generation=?", (old,))
         conn.execute("DELETE FROM watermark WHERE generation=?", (old,))
 
 
-def advance_legacy_index(path, source, *, commit_projection):
+def advance_legacy_index(path, source, *, budget, commit_projection):
     import sqlite3
     from collections import Counter
 
@@ -485,12 +489,41 @@ def advance_legacy_index(path, source, *, commit_projection):
     try:
         with _legacy_connection(database) as conn:
             saved = _legacy_checkpoint(conn, generation)
+            if saved and saved[1] and not _old_legacy_generation(conn, generation):
+                return True
     except FileNotFoundError:
         saved = None
+    except ProjectionReadUnavailableError as error:
+        if error.reason != ProjectionPermissionRepairRequired.reason:
+            raise
+        # 只修复已打开且核实归属的目录，保留既有进度；只读请求不会进入这里。
+        import os
 
-    if saved is not None and saved[1]:
-        return True
-    rows, end = _legacy_records(path, source, 0 if saved is None else saved[0])
+        with _projection_directory(database.absolute(), read_only=True, require_private_directory=False) as (fd, verify):
+            def repair_directory():
+                verify()
+                os.fchmod(fd, 0o700)
+                verify()
+
+            commit_projection(source, [], repair_directory)
+        return False
+
+    if saved and saved[1]:
+        # 大账整片消耗完读预算时，沿同一维护入口继续有界回收上一代索引。
+        retired = False
+
+        def cleanup():
+            nonlocal retired
+            with _legacy_connection(database, write=True) as conn, conn:
+                _retire_legacy_projection_rows(conn, generation, budget)
+                retired = not _old_legacy_generation(conn, generation)
+
+        commit_projection(source, [], cleanup)
+        return retired
+    offset = 0 if saved is None else saved[0]
+    rows, end = _legacy_records(path, source, offset, budget)
+    if end == offset and end != source[1]:
+        return False
     counts = Counter((dimension, value) for row in rows for dimension, value in
                      (("statuses", row[2]), ("types", row[3])))
     # 起始建表和各主/副索引可能分裂；准入按计划行个数给 B-tree 分裂余量。
@@ -498,7 +531,10 @@ def advance_legacy_index(path, source, *, commit_projection):
     size = 0 if info is None else info.st_size
     changes = [OwnerQuotaChange(database, size + (8 + 4 * len(rows)) * _SQLITE_PAGE_BYTES)]
 
+    ready = False
+
     def commit():
+        nonlocal ready
         with _legacy_connection(database, write=True) as conn:
             if _legacy_checkpoint(conn, generation) != saved:
                 raise CandidateIndexUnavailableError.changed()
@@ -509,7 +545,7 @@ def advance_legacy_index(path, source, *, commit_projection):
                 if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                     _legacy_make_schema(conn)
                     conn.execute("PRAGMA user_version=1")
-                _retire_legacy_projection_rows(conn, generation)
+                _retire_legacy_projection_rows(conn, generation, budget)
                 conn.executemany("INSERT INTO rows VALUES (?,?,?,?,?,?,?)",
                                  ((generation, *record) for record in rows))
                 conn.executemany("""
@@ -518,12 +554,13 @@ def advance_legacy_index(path, source, *, commit_projection):
                 """, ((generation, dimension, label, count) for (dimension, label), count in counts.items()))
                 conn.execute("INSERT OR REPLACE INTO watermark VALUES (?,?,?)",
                              (generation, end, int(end == source[1])))
+                ready = end == source[1] and not _old_legacy_generation(conn, generation)
 
     try:
         commit_projection(source, changes, commit)
     except sqlite3.IntegrityError as error:
         raise CandidateStoreCorruptError("candidate legacy ledger contains a duplicate identity") from error
-    return end == source[1]
+    return ready
 
 
 def _legacy_counts(conn, generation):
@@ -577,6 +614,10 @@ def read_legacy(path, source, *, statuses=None, limit=None, before=None, candida
     import sqlite3
 
     generation = _source_key(source)
+    if source[1] == 0:
+        if candidate_id is not None:
+            return None
+        return {"statuses": {}, "types": {}} if limit is None else CandidatePage((), None, 0, generation)
     try:
         with _legacy_connection(legacy_projection_path(path)) as conn:
             counts = _legacy_counts(conn, generation)
@@ -594,6 +635,12 @@ def read_legacy(path, source, *, statuses=None, limit=None, before=None, candida
                 selected = list(islice(merge(*cursors, reverse=True), limit + 1))
     except FileNotFoundError as error:
         raise CandidateIndexUnavailableError.warming() from error
+    except ProjectionReadUnavailableError as error:
+        if error.reason == ProjectionPermissionRepairRequired.reason:
+            raise CandidateIndexUnavailableError(
+                "CANDIDATE_INDEX_WARMING", "候选索引目录权限需要属主维护收紧，稍后重试。"
+            ) from error
+        raise
     except sqlite3.OperationalError as error:
         if sqlite_error_details(error).get("category") in {"busy", "locked"}:
             raise CandidateIndexUnavailableError.changed() from error
@@ -605,14 +652,23 @@ def read_legacy(path, source, *, statuses=None, limit=None, before=None, candida
                          sum(status_counts[status] for status in wanted), generation)
 
 
+def _legacy_index_leaves(path):
+    database = legacy_projection_path(path).absolute()
+    return (database, *(database.with_name(database.name + suffix) for suffix in ("-journal", "-wal", "-shm")))
+
+
+def legacy_index_leaves_present(path):
+    return any(_regular_file_stat(leaf, require_owner=True) is not None for leaf in _legacy_index_leaves(path))
+
+
 def retire_legacy_index(path, *, admission, publish):
     """规范 v2 已发表且仍持原候选锁时，等遗留索引的跨进程共享门排空再清理。"""
     from ..user_space.owner_quota import OwnerQuotaChange
 
-    database = legacy_projection_path(path).absolute()
-    files = (database, *(database.with_name(database.name + suffix) for suffix in ("-journal", "-wal", "-shm")))
-    if not any(_regular_file_stat(leaf, require_owner=True) is not None for leaf in files):
+    if not legacy_index_leaves_present(path):
         return True
+    files = _legacy_index_leaves(path)
+    database = files[0]
     admission.check([OwnerQuotaChange(leaf, None) for leaf in files])
 
     def commit():

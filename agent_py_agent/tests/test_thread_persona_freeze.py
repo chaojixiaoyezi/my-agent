@@ -384,3 +384,34 @@ def test_empty_compact_source_does_not_prepare_unused_provider_prefix(
     assert result.compacted is False and result.messages == ()
     assert result.thread.thread_id == thread.thread_id
     assert agent.conversation_store.threads.require(thread.thread_id).compact_generation == 0
+
+
+def test_quota_expiration_accounts_epoch_lock_births_and_selected_deletion(tmp_path):
+    from agent_py_agent.agent.prompting_parts.thread_persona import (
+        expire_thread_personas_containing,
+    )
+    from agent_py_agent.agent.user_space.owner_quota import (
+        OwnerQuotaEnforcer,
+        owner_logical_usage_bytes,
+    )
+
+    directory = tmp_path / "persona" / "thread_prefix"
+    directory.mkdir(parents=True)
+    for name, content in [("match", "待清理的约定"), ("keep", "保留的约定")]:
+        sections = {"agents": content, "soul": "", "user": "", "diagnostics": ""}
+        (directory / (name + ".json")).write_text(
+            json.dumps({"schema_version": 1, "epoch": {}, "sections": sections}), encoding="utf-8")
+
+    quota = OwnerQuotaEnforcer(tmp_path, max_bytes=2**20)
+    with quota.admission() as admission:
+        assert expire_thread_personas_containing(tmp_path, ["待清理的约定"], admission=admission) == 1
+
+    assert not (directory / "match.json").exists()
+    assert (directory / "keep.json").is_file()
+    assert {entry.name for entry in directory.glob("*.lock")} == {"keep.json.lock", "match.json.lock"}
+    persona = tmp_path / "persona"
+    assert (persona / "thread_prefix.lock.lock").is_file() and (persona / "thread_prefix_epoch.json.lock").is_file()
+    assert json.loads((persona / "thread_prefix_epoch.json").read_bytes())["epoch"] == 1
+    ledger = json.loads((tmp_path / ".owner-quota-ledger.json").read_bytes())
+    assert ledger["dirty_since"] is None
+    assert ledger["used_bytes"] == owner_logical_usage_bytes(tmp_path, exact=True)

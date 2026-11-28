@@ -1,18 +1,18 @@
 # LLM: 首次来源创建回滚先隔离认领，绝不销毁捕获物；私有路径不代表排斥已打开的外部FD。
 # 模块用途: 消除校验到unlink之间的公开路径替换竞态，冲突时保留外部数据。
 import os
-import secrets
 
 from ..common.nofollow_fs import _openat_directory, _openat_file
 from ._agents_contract_fields import AgentsContractError
 from .agents_source_files import AGENTS_SOURCE_MAX_BYTES, read_descriptor
+from .persona_storage_io import PersonaRecovery
 
 
 # LLM: 调用方持来源锁和父FD；私有隔离目录只容纳一次失败事务，无法无覆盖恢复时保留材料并报冲突。
 # 函数用途: 撤销自己创建的叶子，但不删除恰好抢占同名路径的外部文件。
 def withdraw_created_source(parent: int, name: str, owned: int, expected: bytes) -> None:
     control = _openat_directory(parent, "persona")
-    temporary = "agents-rollback-" + secrets.token_hex(12)
+    temporary = PersonaRecovery.BODY.directory_name(name)
     quarantine = None
     try:
         os.mkdir(temporary, mode=0o700, dir_fd=control)

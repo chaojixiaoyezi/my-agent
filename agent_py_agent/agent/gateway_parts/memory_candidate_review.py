@@ -8,7 +8,7 @@ from hashlib import sha256
 from ..common.log_redaction import redact_sensitive_text
 from ..conversation.channels import project_user_reply, redact_host_absolute_paths
 from ..conversation.control_commands import ConversationControlResult
-from ..memory_store.candidates import CandidateStoreCorruptError
+from ..memory_store.candidate_page_index import CandidateIndexUnavailableError
 from ..memory_store.promotion import _absolute_authority_block, _promotion_target
 from .memory_candidate_control import memory_control_failure
 
@@ -65,16 +65,17 @@ def candidate_display(candidate):
 # LLM: 列表仅投影编号和结构化状态，不展示正文或把候选误报正式记忆；原memory搜索仍保持不变。
 # 函数用途: 分页查看本人唯一候选库，并给出可复制的精确预览命令。
 def _list_candidates(services, command, extraction_status=None):
-    unreadable = []
+    def summary(row):
+        return row.created_at, row.candidate_id, row.status, row.candidate_type, _promotion_target(row)
+
     try:
-        rows = services.candidates.list(limit=0)
-    except (ValueError, OSError, CandidateStoreCorruptError):
-        # 2026-11-17 W3 F01 实测：一条候选正文字节损坏，整张列表就只回 MEMORY_CONTROL_UNAVAILABLE；
-        # 现在只跳过读不出的那一条并点名，原字节不动。
-        rows, unreadable = services.candidates.readable_rows_isolating_unreadable()
+        rows, unreadable = services.candidates.review_candidate_summaries(summary)
+    except CandidateIndexUnavailableError as error:
+        return memory_control_failure(error.error_code)
+    rows.sort()
     offset = int(command.target_id or 0)
-    items = [{'candidate_id': row.candidate_id, 'status': row.status, 'candidate_type': row.candidate_type,
-              'promotion_target': _promotion_target(row)} for row in rows[offset:offset + 20]]
+    items = [{'candidate_id': candidate_id, 'status': status, 'candidate_type': kind, 'promotion_target': target}
+             for _, candidate_id, status, kind, target in rows[offset:offset + 20]]
     details = {'state': 'list', 'candidates': items, 'count': len(rows), 'offset': offset}
     if offset + 20 < len(rows):
         details['next_command'] = '/memory candidates list ' + str(offset + 20)

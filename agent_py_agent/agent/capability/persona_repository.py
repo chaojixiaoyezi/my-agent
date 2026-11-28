@@ -28,7 +28,13 @@ from ..user_space.persona_templates import (
 )
 from .agents_source_contract import AgentsContractError, AgentsSourceSnapshot
 from .agents_source_limits import enforce_agents_write_limit
-from .persona_storage_io import _PERSONA_NATIVE_ERRORS, persona_io, versions_lock
+from .persona_storage_io import (
+    _PERSONA_NATIVE_ERRORS,
+    PersonaRecovery,
+    persona_io,
+    planned_recovery_names,
+    versions_lock,
+)
 from .persona_storage_io import append_version_records as append_private_jsonl_records
 from .persona_version_ledger import _ledger_image, read_version_records
 
@@ -1062,6 +1068,18 @@ def _admit_persona_mutation(
             append=True,
         )
     )
+    if admission.enabled:
+        # 原峰值预留已包含暂存和原像。补报可能保留的实际路径，让结算同时计入字节、inode 和父目录项。
+        captures = [(PersonaRecovery.LEDGER, repository.versions_path, repository.versions_path.parent),
+                    (PersonaRecovery.SNAPSHOT, prepared.backup_path, prepared.backup_path.parent)]
+        if prepared.baseline is not None:
+            baseline = prepared.baseline.backup_path
+            captures.append((PersonaRecovery.SNAPSHOT, baseline, baseline.parent))
+        if not context.document_existed:
+            captures.append((PersonaRecovery.BODY, path, path.parent / 'persona'))
+        for kind, source, parent in captures:
+            captured = parent / kind.directory_name(source.name) / 'captured'
+            changes.append(OwnerQuotaChange(captured, 0, append=True))
     admission.check(changes)
 
 
@@ -1082,7 +1100,7 @@ def _commit_persona_mutation(
     from .persona_version_ledger import PersonaLedgerPublishedError, append_persona_versions
 
     path, document_existed = context.path, context.document_existed
-    with snapshot_transaction(**({} if not repository.coordinator_io else {"coordinator_io": True})) as snapshots, _persona_mutation_writer(
+    with planned_recovery_names(), snapshot_transaction(**({} if not repository.coordinator_io else {"coordinator_io": True})) as snapshots, _persona_mutation_writer(
         repository, path, prepared.previous, document_existed,
     ) as write_content:
         original = write_content.original if document_existed else b''

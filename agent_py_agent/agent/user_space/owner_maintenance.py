@@ -29,6 +29,9 @@ from ..common.request_execution_ports import (
 )
 from ..common.tool_write_context import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
+from ..memory_store.candidate_index_repair import (
+    register_waker as register_candidate_repair_waker,  # noqa: F401
+)
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
@@ -1377,7 +1380,20 @@ def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], cur
     return isinstance(previous.get("storage_maintenance"), dict)
 
 
-def _advance_candidate_read_index(home, commit_transition):
+def advance_requested_candidate_index(base_home, config, commit_owner, *, on_corrupt):
+    """仅补建读者报修的 owner 投影，不消费保留清理或缺省维护节拍。"""
+    from ..memory_store.candidate_index_repair import step
+
+    def advance(home):
+        report = _advance_candidate_read_index(
+            home, lambda operation: commit_owner(home.owner_id, operation), config=config, raise_on_error=True,
+        )
+        return report is None or not report['pending']
+
+    return step(base_home, advance, on_corrupt=on_corrupt)
+
+
+def _advance_candidate_read_index(home, commit_transition, *, config=None, raise_on_error=False):
     """只推进已有候选账的索引。协调者仅在候选服务原有短写叶消费末门。"""
     import sqlite3
     import stat
@@ -1387,6 +1403,7 @@ def _advance_candidate_read_index(home, commit_transition):
     from ..contracts.diagnostics import redact_diagnostic_text
     from ..memory_store.candidates import CandidateStoreCorruptError
     from ..memory_store.owner_resources import build_owner_candidates, build_owner_memory_quota
+    from ..memory_store.retention_scan_budget import RetentionScanBudget
     from .owner_policy import resolve_effective_owner_policy
     from .owner_quota import OwnerQuotaExceeded, OwnerQuotaLockContention, OwnerQuotaUnavailable
 
@@ -1405,10 +1422,13 @@ def _advance_candidate_read_index(home, commit_transition):
         coordinator = commit_transition is not None
         quota = build_owner_memory_quota(home, resolve_effective_owner_policy(home), coordinator_io=coordinator)
         with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
-            ready = build_owner_candidates(home, quota, coordinator_io=coordinator).advance_read_index()
+            service = build_owner_candidates(home, quota, coordinator_io=coordinator)
+            ready = service.advance_read_index(budget=RetentionScanBudget.default(config))
     except (BlockingIOError, OwnerQuotaLockContention):
         return {"pending": True}
     except (CandidateStoreCorruptError, OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable, sqlite3.Error) as exc:
+        if raise_on_error:
+            raise
         return {
             "pending": False,
             "code": "CANDIDATE_INDEX_MAINTENANCE_FAILED",
@@ -1451,7 +1471,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
         quota_only = False
     idle = storage.get('background_agent_idle')
     candidate_index = storage.get('candidate_read_index')
-    if (storage.get('capacity_maintenance_deferred')
+    if (storage.get('capacity_maintenance_deferred') or storage.get('capacity_source_cursor')
             or isinstance(idle, dict) and idle.get('pending') is True
             or isinstance(candidate_index, dict) and candidate_index.get('pending') is True):
         quota_only = False
@@ -1600,11 +1620,48 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             return
         state.pop('capacity_maintenance_deferred', None)
         from ..conversation.agent_activity import maintain_registered_creation_roots
-        from ..subagents.services.persistence.owner_capacity import maintain_owner_capacity
+        from ..subagents.services.persistence.owner_capacity import (
+            maintain_owner_capacity,
+            owner_capacity_source_page,
+        )
+
+        def advance_capacity():
+            cursor = previous.get('storage_maintenance', {}).get('capacity_source_cursor', {})
+            state.pop('capacity_source_error', None)
+            state.pop('capacity_maintenance_step', None)
+            try:
+                source, next_cursor = owner_capacity_source_page(home, cursor)
+            except (OSError, ValueError) as error:
+                state.update(capacity_maintenance_deferred=True, continuation_pending=True,
+                             capacity_source_error={'type': type(error).__name__, 'errno': getattr(error, 'errno', None)})
+                return
+            if next_cursor:
+                state['capacity_source_cursor'] = next_cursor
+                state['continuation_pending'] = True
+            else:
+                state.pop('capacity_source_cursor', None)
+            unresolved = state.get('creation_root_retirement', {}).get('registration_unavailable')
+            if source or unresolved:
+                if coordinator:
+                    prior_step = previous.get('storage_maintenance', {}).get('capacity_maintenance_step', 0)
+                    state['capacity_maintenance_step'] = prior_step
+
+                    def mark_progress():
+                        # 只有领域库存页、规范运行或原 SQL 游标确实提交，才算本拍前进。
+                        state['capacity_maintenance_step'] = prior_step + 1
+
+                    completed = maintain_owner_capacity(
+                        home, commit_transition=commit_transition, source=source, on_progress=mark_progress,
+                    )
+                else:
+                    completed = maintain_owner_capacity(home)
+                if completed is False:
+                    state.update(capacity_maintenance_deferred=True, continuation_pending=True)
+                else:
+                    state.pop('capacity_maintenance_step', None)
 
         if _retention_policy_missing(retention):
-            if maintain_owner_capacity(home) is False:
-                state.update(capacity_maintenance_deferred=True, continuation_pending=True)
+            advance_capacity()
             return
 
         prior = previous.get('storage_maintenance', {}).get('creation_root_retirement', {})
@@ -1618,8 +1675,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
 
         state['creation_root_retirement'] = commit_transition(step) if coordinator else step()
         # 先完成本拍的已提交读取，再唤醒同一库存库的维护写者。
-        if maintain_owner_capacity(home) is False:
-            state.update(capacity_maintenance_deferred=True, continuation_pending=True)
+        advance_capacity()
 
     def advance_background_agent_idle(state):
         from ..conversation.background_idle_maintenance import maintain_background_idle_page
@@ -1650,7 +1706,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
             return
         state.pop('candidate_read_index', None)
         # 必要索引可在保全期间修复。候选账的清理义务由索引专用发表原样继承。
-        report = _advance_candidate_read_index(home, commit_transition if coordinator else None)
+        report = _advance_candidate_read_index(home, commit_transition if coordinator else None, config=config)
         if report is not None:
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']

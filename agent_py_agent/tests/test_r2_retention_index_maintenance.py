@@ -38,7 +38,8 @@ def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, m
         finally:
             in_commit = False
 
-    def advance(service):
+    def advance(service, *, budget):
+        assert budget.max_entries == 512 and budget.max_bytes == 100 * 1024**2
         assert not in_commit
         assert service.quota_enforcer.owner_root == home.owner_home_dir.resolve()
         assert service.quota_enforcer.coordinator_io is coordinator
@@ -50,7 +51,9 @@ def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, m
     monkeypatch.setattr(CandidateService, "advance_read_index", advance, raising=False)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     options = dict(now=200_000, state_locked=not coordinator, coordinator=coordinator,
-                   commit_transition=commit if coordinator else None)
+                   commit_transition=commit if coordinator else None,
+                   config=SimpleNamespace(retention_scan_slice_entries=512, retention_scan_slice_bytes=100 * 1024**2,
+                                          retention_scan_slice_ms=5000))
 
     first = owner_maintenance.run_owner_storage_maintenance_slice(home, {}, retention, **options)
     assert calls == [(home.owner_memory_candidates_jsonl, coordinator)]
@@ -66,7 +69,7 @@ def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, m
 def test_corrupt_candidate_index_reports_domain_failure_without_pinning_scheduler(tmp_path, monkeypatch):
     home = _owner(tmp_path)
 
-    def corrupt(_service):
+    def corrupt(_service, *, budget):
         raise CandidateStoreCorruptError("candidate header unreadable")
 
     monkeypatch.setattr(CandidateService, "advance_read_index", corrupt, raising=False)
@@ -86,7 +89,7 @@ def test_absent_candidate_ledger_never_starts_migration(tmp_path, monkeypatch):
     home = _owner(tmp_path)
     home.owner_memory_candidates_jsonl.unlink()
 
-    def no_advance(_service):
+    def no_advance(_service, *, budget):
         pytest.fail("absent candidate ledger must not start index migration")
 
     monkeypatch.setattr(CandidateService, "advance_read_index", no_advance, raising=False)

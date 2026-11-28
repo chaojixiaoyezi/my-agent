@@ -11,6 +11,7 @@ from pathlib import Path
 from ..common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.opaque_id import validate_path_segment
+from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
 
 # 动态人格行变化总字符预算；超出仅给数量，避免尾巴吞掉窗口。
 PERSONA_UPDATES_MAX_CHARS = 4000
@@ -275,7 +276,7 @@ def _change_counts(target: str, rows: list[str], additions_only: bool) -> str:
 #   旧代次冻结会被 freeze_thread_persona 拒绝，不会把已清理的旧约定写回固定前缀（2905）。
 #   锁外预筛减少锁竞争，锁内复核保证与冻结写入不竞态；失效=删除快照文件，下轮重建时用当前人格。
 # 函数用途: 让包含被清理条目的线程快照受控失效，返回实际删除的快照数。
-def expire_thread_personas_containing(home: Path, contents: list[str]) -> int:
+def expire_thread_personas_containing(home: Path, contents: list[str], *, admission: OwnerQuotaAdmission | None = None) -> int:
     needles = _content_needles(contents)
     if not needles:
         return 0
@@ -284,22 +285,31 @@ def expire_thread_personas_containing(home: Path, contents: list[str]) -> int:
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     # LLM: 「推进代次→失效快照」与 freeze 的「核对代次→写快照」共用同一把线程前缀锁：
     #   在途渲染的旧代次冻结要么发生在失效前（会被失效清掉）、要么发生在推进后（核对拒绝）。
-    with locked_json_path(_thread_prefix_lock_path(home)):
-        _bump_persona_epoch(home)
-        return _expire_snapshots_locked(directory, needles)
+    with _expiration_lock(_thread_prefix_lock_path(home), admission):
+        _bump_persona_epoch(home, admission=admission)
+        return _expire_snapshots_locked(directory, needles, admission)
+
+
+def _expiration_lock(path, admission):
+    if admission is not None:
+        lock = path.with_name(path.name + ".lock")
+        if not lock.exists():
+            # 零字节锁不收费，但创建会改变配额所核验的目录内容。
+            admission.check([OwnerQuotaChange(lock, 0, append=True)])
+    return locked_json_path(path)
 
 
 # LLM: 目录遍历与失效收成单层小函数（mc4-3102 拆平）：调用方已持线程前缀锁，遍历中跳过
 #   链接与非普通文件（IO 安全错误仍由底层抛出）；返回失效个数。
 # 函数用途: 让目录里命中内容的快照失效，返回失效个数。
-def _expire_snapshots_locked(directory: Path, needles: list[str]) -> int:
+def _expire_snapshots_locked(directory: Path, needles: list[str], admission) -> int:
     if not directory.is_dir():
         return 0
     expired = 0
     for path in sorted(directory.glob("*.json")):
         if path.is_symlink() or not path.is_file():
             continue
-        if _expire_snapshot_locked(path, needles):
+        if _expire_snapshot_locked(path, needles, admission):
             expired += 1
     return expired
 
@@ -336,25 +346,31 @@ def _read_persona_epoch(home: Path) -> int:
 
 
 # 函数用途: 在文件锁内把人格失效代次 +1，返回新代次。
-def _bump_persona_epoch(home: Path) -> int:
+def _bump_persona_epoch(home: Path, *, admission=None) -> int:
     if any(part.is_symlink() for part in (home, home / "persona")):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     ensure_private_dir(home / "persona")
     path = _persona_epoch_path(home)
     if path.is_symlink():
         raise ValueError("PERSONA_PREFIX_SYMLINK")
-    with locked_json_path(path):
+    with _expiration_lock(path, admission):
         next_value = _read_persona_epoch(home) + 1
-        write_private_text_file_atomic_unlocked(path, json.dumps({"epoch": next_value}))
+        text = json.dumps({"epoch": next_value})
+        if admission is not None:
+            size = len(text.encode("utf-8"))
+            admission.check([OwnerQuotaChange(path, size)], staging_bytes=size)
+        write_private_text_file_atomic_unlocked(path, text)
     return next_value
 
 
 # LLM: 复核与删除在同一把快照锁内完成，避免预筛后快照被冻结刷新导致误删新快照。
 # 函数用途: 在锁内复核命中后删除一个快照文件，返回是否删除。
-def _expire_snapshot_locked(path: Path, needles: list[str]) -> bool:
-    with locked_json_path(path):
+def _expire_snapshot_locked(path: Path, needles: list[str], admission) -> bool:
+    with _expiration_lock(path, admission):
         if not _snapshot_contains(path, needles):
             return False
+        if admission is not None:
+            admission.check([OwnerQuotaChange(path, None)])
         path.unlink()
         return True
 

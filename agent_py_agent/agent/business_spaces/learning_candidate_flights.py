@@ -49,13 +49,22 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_after_fork)
 
 
-def read_candidate_cards(path, query, load):
+def page_failure_code(error):
+    for field_name in ('error_code', 'code', 'sqlite_errorname'):
+        code = getattr(error, field_name, None)
+        if type(code) is str:
+            return code
+    return type(error).__name__
+
+
+def read_candidate_cards(path, query, load, *, stamp_for=candidate_projection_stamp,
+                         changed_error=CandidateIndexUnavailableError.changed):
     """共享不可变卡片。每个调用独立核验来源和取消，失败不留回执或异常。"""
     state = _flights
     while True:
         raise_if_cancelled()
-        stamp = candidate_projection_stamp(path)
-        key = (path, stamp, query)
+        stamp = stamp_for(path)
+        key = (stamp_for, path, stamp, query)
         with state.lock:
             flight = state.active.get(key)
             leader = flight is None
@@ -67,15 +76,14 @@ def read_candidate_cards(path, query, load):
             reader_cancelled = False
             try:
                 loaded = load()
-                if candidate_projection_stamp(path) != stamp:
-                    raise CandidateIndexUnavailableError.changed()
+                if stamp_for(path) != stamp:
+                    raise changed_error()
                 result = loaded
             except ToolCancelled:
                 reader_cancelled = True
                 raise
-            except (OSError, ValueError, RuntimeError) as error:
-                code = getattr(error, 'error_code', None)
-                error_code = code if type(code) is str else type(error).__name__
+            except Exception as error:  # 仅传原生错误码给同代读者，首读者仍抛回原异常。
+                error_code = page_failure_code(error)
                 raise
             finally:
                 if flight is not None:
@@ -91,8 +99,8 @@ def read_candidate_cards(path, query, load):
         while not flight.finished.wait(PARKED_SELECT_RETRY_SECONDS):
             raise_if_cancelled()
         raise_if_cancelled()
-        if candidate_projection_stamp(path) != stamp:
-            raise CandidateIndexUnavailableError.changed()
+        if stamp_for(path) != stamp:
+            raise changed_error()
         raise_if_cancelled()
         if flight.result is not None:
             return flight.result

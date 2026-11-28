@@ -434,6 +434,7 @@ _STOP_CONVERGENCE_SITE = _LoopSite("dispatcher", "gateway_stop_convergence.itera
 _CLOSING_SITE = _LoopSite("dispatcher", "gateway_closing_deadline.iteration", "closing-deadline")
 _PROJECTION_SITE = _LoopSite("dispatcher", "gateway_terminal_projection.iteration", "terminal-projector")
 _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "history-repair")
+_CANDIDATE_REPAIR_SITE = _LoopSite("dispatcher", "candidate_index_repair.tick", "history-repair")
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
 _READY_INDEX_SITE = _LoopSite("ready-index", "gateway_ready_index.reconcile", "ready-index")
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
@@ -720,12 +721,82 @@ class _GatewayHistoryWaitSweep:
         return max(0.0, self._next_at - time.monotonic())
 
 
+class _CandidateIndexRepairs:
+    """在已有历史车道公平跑一片。只有索引末写消费本代 owner 的原提交门。"""
+
+    def __init__(self, home, config, control, *, sources=None):
+        self.home, self.config, self.control, self.sources = home, config, control, sources
+        self.backoff = LoopErrorBackoff()
+        self.retry_at = 0.0
+
+    def step(self, stop_event=None):
+        from ..agent.user_space.owner_maintenance import advance_requested_candidate_index
+        from ..agent.user_space.owner_resolver import owner_identity_from_owner_id
+
+        remaining = self.retry_at - time.monotonic()
+        if remaining > 0:
+            return remaining
+
+        def commit(owner_id, operation):
+            if stop_event is not None and stop_event.is_set():
+                raise BackgroundCommitRefused(owner_id, _CANDIDATE_REPAIR_SITE.context)
+            if self.sources is not None:
+                return self.sources.commit(owner_identity_from_owner_id(owner_id), operation)
+            return commit_transition_gate(operation, owner=owner_id, watermark=_CANDIDATE_REPAIR_SITE.context)
+
+        def report_corruption(error):
+            cause = error.__cause__ or error
+            diagnostic = DataCorruptionError(str(error))
+            diagnostic.__cause__ = error
+            diagnostic._gateway_segment_detail = {
+                'error_code': 'CANDIDATE_INDEX_MAINTENANCE_FAILED', 'error_type': type(error).__name__,
+                'cause_type': type(cause).__name__,
+                'side_effects': 'projection_only',
+                'next_action': '核查并修复候选正文或私有索引，然后重新读取候选列表以触发补建。',
+            }
+            if isinstance(cause, json.JSONDecodeError):
+                diagnostic._gateway_segment_detail.update(line=cause.lineno, column=cause.colno)
+            _note_loop_tick_error(_CANDIDATE_REPAIR_SITE, diagnostic, self.backoff)
+
+        def advance():
+            return advance_requested_candidate_index(self.home, self.config, commit, on_corrupt=report_corruption)
+
+        try:
+            if self.sources is not None:
+                self.sources.require_original()
+            if stop_event is not None and stop_event.is_set():
+                raise BackgroundCommitRefused('local/main', _CANDIDATE_REPAIR_SITE.context)
+            pending = _commit_gateway_background(
+                self.control, advance, owner='local/main', watermark=_CANDIDATE_REPAIR_SITE.context,
+            )
+        except BackgroundCommitRefused:
+            raise
+        except Exception as exc:
+            _note_loop_tick_error(_CANDIDATE_REPAIR_SITE, exc, self.backoff)
+            delay = max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, self.backoff.delay())
+            self.retry_at = time.monotonic() + delay
+            return delay
+        self.backoff.record_success()
+        return _LOCK_SIDECAR_SLICE_PAUSE_SECONDS if pending else None
+
+
+def _dispatcher_candidate_home(dispatcher):
+    # 正数 worker 的唯一写者是持本代 sources 的协调车道。
+    from ..agent.gateway_parts.multiprocess_mode import current_worker_partition
+
+    if (getattr(getattr(dispatcher, 'context', None), 'control_plane', None) is not None
+            or current_worker_partition() is not None):
+        return None
+    home = getattr(getattr(dispatcher, 'bootstrap_agent', None), 'home_paths', None)
+    return home if getattr(home, 'root', None) is not None else None
+
+
 class _GatewayViewMaintenance:
     """在既有后台车道按基础、活跃与磁盘 owner 轮转，只推进一组有界投影片。"""
 
     # LLM: S4-5c：owner 轮转的空载退避状态只在本线程读写；读视图维护与锁清扫仍按 0.5 s 节拍，不受影响。
     # 函数用途: 绑定 Gateway 上下文与目录，建空的轮转与空载证明状态。
-    def __init__(self, context, paths):
+    def __init__(self, context, paths, *, candidate_sources=None):
         self.paths = paths
         self.agent = getattr(context, "agent", None)
         self.home = getattr(self.agent, "home_paths", None)
@@ -734,6 +805,14 @@ class _GatewayViewMaintenance:
         self.ready = getattr(context, "cold_start_ready_event", None)
         self._control_plane = getattr(context, "control_plane", None)
         self.coordinated = self._control_plane is not None
+        self._candidate_repairs = None
+        if candidate_sources is not None:
+            from ..agent.user_space.home_layout import home_paths
+
+            self._candidate_repairs = _CandidateIndexRepairs(
+                home_paths(self._control_plane.home_root), self._control_plane.config,
+                self.control, sources=candidate_sources,
+            )
         self._history_wait = _GatewayHistoryWaitSweep()
         self._next_tick = time.monotonic() + random.uniform(0.0, _LOCK_SIDECAR_SLICE_PAUSE_SECONDS)
         self._turn = 0
@@ -789,6 +868,11 @@ class _GatewayViewMaintenance:
                 pass
             except Exception as exc:
                 _print_gateway_loop_error(_HISTORY_REPAIR_SITE.context, "gateway", exc)
+            if self._candidate_repairs is not None:
+                try:
+                    self._candidate_repairs.step(stop_event)
+                except BackgroundCommitRefused:
+                    return
             return
         if self.home is None:
             return
@@ -1087,7 +1171,14 @@ class _DispatcherMaintenanceLanes:
         if history:
             from ..agent.gateway_parts.request_context import register_history_repair_waker
 
-            unregister = register_history_repair_waker(self._history_wake.set)
+            with ExitStack() as hooks:
+                hooks.callback(register_history_repair_waker(self._history_wake.set))
+                home = _dispatcher_candidate_home(self._dispatcher)
+                if home is not None:
+                    from ..agent.user_space.owner_maintenance import register_candidate_repair_waker
+
+                    hooks.callback(register_candidate_repair_waker(home.root, self._history_wake.set))
+                unregister = hooks.pop_all().close
         elif recovery:
             from ..agent.gateway_parts.stop_convergence import register_stop_obligation_waker
             from ..agent.gateway_parts.terminal_closeout_due import register_deferred_closeout_waker
@@ -1635,6 +1726,26 @@ class _RequestDispatcher:
     #   按原节拍（出错时取退避）返回。
     # 函数用途: 历史修复车道的一步：先推进有界修复，再推进等待中的历史准备。
     def _history_repair_lane_step(self) -> float:
+        home = _dispatcher_candidate_home(self)
+        if home is None:
+            return self._history_repair_step()
+        candidate = self.__dict__.get('_candidate_repairs')
+        if candidate is None:
+            control = getattr(getattr(self, 'context', None), 'background_shutdown', None)
+            candidate = self._candidate_repairs = _CandidateIndexRepairs(home, getattr(self.bootstrap_agent, 'config', None), control)
+        history = self.__dict__.get('_history_retry_at', 0.0) - time.monotonic()
+        if history <= 0:
+            history = self._history_repair_step()
+            if self._history_backoff.delay():
+                self._history_retry_at = time.monotonic() + float(history)
+        candidate_due = candidate.step(getattr(self.__dict__.get('maintenance_lanes'), '_stop', None))
+        if candidate_due is None:
+            return history
+        if isinstance(history, LaneIdle):
+            return min(candidate_due, history.due_seconds) if history.due_seconds is not None else candidate_due
+        return min(history, candidate_due)
+
+    def _history_repair_step(self):
         backoff = self.__dict__.setdefault("_history_backoff", LoopErrorBackoff())
         def maintain():
             phase = "history_repairs"
@@ -2380,7 +2491,7 @@ def _run_coordinator_background_sources(context, stop_event):
 
     _require_coordinator_loop_source(context)
     sources = CoordinatorBackgroundRequests(context.control_plane, drain_runtime=context.drain_runtime)
-    views = _GatewayViewMaintenance(context, context.paths)
+    views = _GatewayViewMaintenance(context, context.paths, candidate_sources=sources)
     backoff = LoopErrorBackoff()
     site = _LoopSite("background-main", "gateway_background_main.sources", "background-main", _background_main_poll_interval())
     while not stop_event.is_set():

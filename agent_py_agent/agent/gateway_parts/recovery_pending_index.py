@@ -78,7 +78,8 @@ def _wait_observed_on_failure(path: Path, asked: float, granted):
 # LLM: 仅供可重建投影使用。仅在同一跨进程锁内借用写连接，空闲连接交由统一连接池退休。
 #   写等待从请求算到连接就绪（含取得写权之前的失败），写持有从就绪算到成功提交。
 @contextmanager
-def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None, read_only: bool = False):
+def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
+                                  read_only: bool = False, existing_parent: bool = False):
     path = Path(path).absolute()
     if read_only:
         check_io_deadline(deadline)
@@ -92,8 +93,11 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         granted = None
         # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
         lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
-        with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(path) as (
-                parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
+        directory_options = {"read_only": True} if existing_parent else {}
+        with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(
+                path, **directory_options) as (parent_fd, verify), locked_json_path(
+                path, blocking=blocking, **lock_options,
+                birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent else None):
             entered_lock = True
             try:
                 check_io_deadline(deadline)
@@ -116,7 +120,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     raise ValueError("projection identity missing before connect")
                 identity = (info.st_dev, info.st_ino)
                 # 权限收紧只操作元数据，不能为已打开库另开关裸 FD。
-                if info.st_mode & 0o777 != 0o600:
+                if info.st_mode & 0o777 != 0o600 and not (existing_parent and os.name == "nt"):
                     os.chmod(path.name, 0o600, dir_fd=parent_fd, follow_symlinks=False)
                     verify()
                     if _regular_identity(path) != identity:
@@ -161,6 +165,24 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         if not entered_lock and not isinstance(error, BlockingIOError):
             # 父链验证失败仍须收回旧连接。未获得路径锁或已有截止的调用方没有该租约。
             discard_budgeted_writer(path)
+        raise
+
+
+def _existing_parent_lock(path, parent_fd, verify):
+    """登记后台请求时只允许出生锁叶子；目录被摘除后，禁止路径锁帮助重建它。"""
+    from ..common.nofollow_fs import _open_lock_leaf, _open_private_lock_portable
+
+    verify()
+    leaf = path.name + ".lock"
+    if parent_fd is None:
+        return _open_private_lock_portable(path.parent, (leaf,), exclusive=False)
+    descriptor = _open_lock_leaf(parent_fd, leaf, exclusive=False)
+    try:
+        if os.fstat(descriptor).st_mode & 0o077:
+            os.fchmod(descriptor, 0o600)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
         raise
 
 

@@ -32,6 +32,13 @@ def _write(service, rows):
         candidates._write_candidates_unlocked(service.path, rows, admission=candidates._NullAdmission())
 
 
+def _entry_limited_slice():
+    # 精确验收 128 条一片；墙钟边界在独立预算测试中验证。
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+    return replace(RetentionScanBudget.default(), deadline=float("inf"))
+
+
 def _rank(row):
     return row.created_at, row.candidate_id
 
@@ -82,7 +89,7 @@ def test_old_v2_backfill_is_resumable_and_concurrent_mutation_updates_covered_ro
         _write(service, rows)
     with pytest.raises(candidates.CandidateIndexUnavailableError, match="正在准备"):
         service.readonly_page(limit=3)
-    assert not service.advance_read_index()
+    assert not service.advance_read_index(budget=_entry_limited_slice())
     # 一个已覆盖行改状态，第二个未覆盖行改排序字段，追加仍未纳入首个检查点。
     with service._locked_candidates():
         current = service._load_unlocked()
@@ -91,8 +98,8 @@ def test_old_v2_backfill_is_resumable_and_concurrent_mutation_updates_covered_ro
         current.append(replace(candidate(999), created_at="2028-01-01T00:00:00+00:00"))
         candidates._write_candidates_unlocked(path, current, admission=candidates._NullAdmission())
     reopened = candidates.CandidateService(path)
-    assert not reopened.advance_read_index()
-    assert reopened.advance_read_index()
+    assert not reopened.advance_read_index(budget=_entry_limited_slice())
+    assert reopened.advance_read_index(budget=_entry_limited_slice())
     page = reopened.readonly_page(limit=4)
     assert [row.candidate_id for row in page.rows[:2]] == [candidate(999).candidate_id, rows[150].candidate_id]
     assert page.total == 301
@@ -107,10 +114,10 @@ def test_legacy_offsets_are_resumable_exact_and_generation_bound(tmp_path, monke
     service = candidates.CandidateService(path)
     with pytest.raises(candidates.CandidateIndexUnavailableError):
         service.readonly_page(limit=10)
-    assert not service.advance_read_index()
+    assert not service.advance_read_index(budget=_entry_limited_slice())
     resumed = candidates.CandidateService(path)
-    assert not resumed.advance_read_index()
-    assert resumed.advance_read_index()
+    assert not resumed.advance_read_index(budget=_entry_limited_slice())
+    assert resumed.advance_read_index(budget=_entry_limited_slice())
     with monkeypatch.context() as read_only:
         _no_full_parse(read_only)
         statuses = {"pending_review"}
@@ -284,15 +291,15 @@ def test_schema_valid_oversize_legacy_row_is_single_flight_then_next_row_is_inde
     entered, release = Event(), Event()
     original = candidate_page_index._legacy_records
 
-    def controlled(source_path, source, offset):
+    def controlled(source_path, source, offset, budget):
         if offset == 0:
             entered.set()
             assert release.wait(20)
-        return original(source_path, source, offset)
+        return original(source_path, source, offset, budget)
 
     monkeypatch.setattr(candidate_page_index, "_legacy_records", controlled)
     with ThreadPoolExecutor() as pool:
-        first_migration = pool.submit(service.advance_read_index)
+        first_migration = pool.submit(service.advance_read_index, budget=_entry_limited_slice())
         try:
             assert entered.wait(20)
             # 大行准备只占派生单飞锁；当前候选权威锁仍可立即获得。

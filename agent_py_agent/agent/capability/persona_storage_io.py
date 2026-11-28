@@ -6,6 +6,8 @@ import os
 import secrets
 import sys
 from contextlib import contextmanager
+from contextvars import ContextVar
+from enum import Enum
 from pathlib import Path
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
@@ -79,11 +81,37 @@ def remove_private(path, *, directory=False, coordinator_io=False):
         persona_io(lambda: operation(path.name, dir_fd=parent), coordinator_io=coordinator_io)
 
 
-# LLM: C仅准确目录/锁FD/本地写叶进入原execute_global_write，等待/编码/scan在外；native primary保留，必要FD关闭不授清理权。
-# 函数用途: 安全读写与收尾人格私有文件，只按显式bool选择原当前提交门。
-def make_private_directory(parent, prefix, *, coordinator_io=False):
+_RECOVERY_NAMES = ContextVar('persona_recovery_names', default=None)
+
+
+@contextmanager
+def planned_recovery_names():
+    """准入与发布在同一事务复用恢复叶名，预报路径本身不创建目录。"""
+    token = _RECOVERY_NAMES.set({})
+    try:
+        yield
+    finally:
+        _RECOVERY_NAMES.reset(token)
+
+
+class PersonaRecovery(Enum):
+    LEDGER = '.persona-ledger-recovery-'
+    SNAPSHOT = '.persona-recovery-'
+    BODY = 'agents-rollback-'
+
+    def directory_name(self, source_name):
+        names = _RECOVERY_NAMES.get()
+        key = (self, source_name)
+        if names is not None and key in names:
+            return names[key]
+        name = self.value + secrets.token_hex(16)
+        if names is not None:
+            names[key] = name
+        return name
+
+
+def make_private_directory(parent, name, *, coordinator_io=False):
     with parent_directory(parent / '_anchor', create=True, **({} if not coordinator_io else {'coordinator_io': True})) as descriptor:
-        name = prefix + secrets.token_hex(16)
         persona_io(lambda: os.mkdir(name, mode=0o700, dir_fd=descriptor), coordinator_io=coordinator_io)
         return parent / name
 

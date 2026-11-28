@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Hashable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -49,6 +49,7 @@ _EXTERNAL_IDLE_TICKET = None
 _POOLED_WRITE_DEPTH = threading.local()
 # S3 复审 D-P1-4：本线程正借出的池连接（读写都算，只由本线程增删），供“事务内不等待”判定逐条看 in_transaction。
 _POOLED_LEASED = threading.local()
+_CHECKOUT_POLICY = threading.local()
 # S3-4b：本线程经 open_budgeted_sqlite 打开的独立连接（弱引用列表，只由本线程增删），供“事务内不等待”判定。
 _BUDGETED_OPENED = threading.local()
 # S3-4b：上面的列表长到这么多条时，先清掉已关闭或已回收的连接再追加。
@@ -252,7 +253,7 @@ _INHERITED_REGISTRIES: list[_Registry] = []
 def _after_fork() -> None:
     global _REGISTRY, _CAPACITY, _EXTERNAL_POOL_LOCK, _EXTERNAL_POOLS, _ACTIVE_EXTERNAL_POOLS
     global _EXTERNAL_IDLE_CLOCK, _EXTERNAL_IDLE_TICKET, _COLLECTED_RELEASES
-    global _BUDGETED_OPENED, _POOLED_LEASED, _POOLED_WRITE_DEPTH
+    global _BUDGETED_OPENED, _POOLED_LEASED, _POOLED_WRITE_DEPTH, _CHECKOUT_POLICY
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
     _REGISTRY = _Registry()
@@ -265,6 +266,7 @@ def _after_fork() -> None:
     _COLLECTED_RELEASES = queue.SimpleQueue()
     _BUDGETED_OPENED = threading.local()
     _POOLED_LEASED = threading.local()
+    _CHECKOUT_POLICY = threading.local()
     _POOLED_WRITE_DEPTH = threading.local()
 
 
@@ -476,19 +478,24 @@ class _CapacityLedger:
                 self.live_fd += ticket.fds
                 ticket.state = "open"
 
-    def offer_cache(self, ticket):
+    def offer_cache(self, ticket, *, replace_idle=False):
         with self.lock:
             if ticket.cached:
                 return True
             limits = _APPLIED_LIMITS
-            if (ticket.state != "open" or ticket.lane != "ordinary"
-                    or self.cache_total >= max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process)
-                    or self.cached[ticket.database] >= max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db)):
+            if ticket.state != "open" or ticket.lane != "ordinary":
                 return False
-            ticket.cached = True
-            self.cached[ticket.database] += 1
-            self.cache_total += 1
-            return True
+            db_full = self.cached[ticket.database] >= max(SQLITE_CACHE_PER_DB_COUNT, limits.cache_per_db)
+            if not db_full and self.cache_total < max(SQLITE_CACHE_PER_PROCESS_COUNT, limits.cache_per_process):
+                ticket.cached = True
+                self.cached[ticket.database] += 1
+                self.cache_total += 1
+                return True
+        # 匿名库保存跨租期扫描进度：只替换一条空闲连接，再按原两项额度竞争，不等待或超卖。
+        if replace_idle and _evict_for_refusal(ticket.database,
+                "sqlite_connection_capacity_database" if db_full else "sqlite_connection_capacity_process"):
+            return self.offer_cache(ticket)
+        return False
 
     # LLM: S3-11e：调用方不持 self.lock。两个等待格由调用方在推进序号的同一段 self.lock 内取出（等待者的登记/注销也在
     #   self.lock 内），所以取到的就是推进那一刻在等的全部等待者；之后才来的等待者登记时已能看到新序号，不会入睡。
@@ -717,8 +724,8 @@ class _ConnectionTicket:
         for key in (self.type_key, self.db_key, self.source_key):
             hash(key)
 
-    def offer_cache(self):
-        return self.ledger.offer_cache(self)
+    def offer_cache(self, *, replace_idle=False):
+        return self.ledger.offer_cache(self, replace_idle=replace_idle)
 
     def opened(self):
         self.ledger.opened(self)
@@ -1424,11 +1431,38 @@ def sqlite_health_snapshot() -> dict[str, object]:
     return {"ledger": _CAPACITY.snapshot(), "by_db": by_db, "limits": sqlite_capacity_limits()}
 
 
+def sqlite_checkout_may_wait() -> bool:
+    return getattr(_CHECKOUT_POLICY, "may_wait", True)
+
+
+@contextmanager
+def nonblocking_sqlite_checkout():
+    """同步短提交不排容量或写锁队，不继承到另一线程。"""
+    previous = sqlite_checkout_may_wait()
+    _CHECKOUT_POLICY.may_wait = False
+    try:
+        yield
+    finally:
+        _CHECKOUT_POLICY.may_wait = previous
+
+
+@contextmanager
+def _without_busy_wait(db):
+    with closing(db.execute("PRAGMA busy_timeout")) as cursor:
+        previous, = cursor.fetchone()
+    db.execute("PRAGMA busy_timeout=0").close()
+    try:
+        yield
+    finally:
+        db.execute(f"PRAGMA busy_timeout={previous:d}").close()
+
+
 class PooledSqlite:
     """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程复用与及时回收。"""
 
     def __init__(self, path: Path, *, verify_open: Callable[[], sqlite3.Connection],
-                 ensure_schema: Callable[[sqlite3.Connection], None]) -> None:
+                 ensure_schema: Callable[[sqlite3.Connection], None], replace_idle_cache: bool = False) -> None:
+        self._replace_idle_cache = replace_idle_cache
         self.path = _absolute(path)
         self._verify_open = verify_open
         self._ensure_schema = ensure_schema
@@ -1460,6 +1494,15 @@ class PooledSqlite:
     def _fingerprint(self, root: os.stat_result, db: os.stat_result) -> tuple | None:
         return (root.st_dev, root.st_ino), (db.st_dev, db.st_ino)
 
+    @contextmanager
+    def _writer_guard(self, state: _PathState):
+        if not state.writer.acquire(blocking=sqlite_checkout_may_wait()):
+            raise BlockingIOError(errno.EWOULDBLOCK, "SQLite pool writer is busy", str(self.path))
+        try:
+            yield
+        finally:
+            state.writer.release()
+
     def _open_guard(self, state: _PathState):
         return nullcontext()
 
@@ -1488,7 +1531,7 @@ class PooledSqlite:
                 identity = self._identity()
                 if identity is None or (before is not None and before != identity):
                     raise OSError("SQLite file or directory identity changed during open")
-                with conn:
+                with (nullcontext() if sqlite_checkout_may_wait() else _without_busy_wait(conn)), conn:
                     migrated = self._initialize(conn)
                     self._validate_before_return(conn, identity)
                 if migrated:
@@ -1518,8 +1561,9 @@ class PooledSqlite:
             registry.close(entry)
             return False
         try:
-            if self._cached_schema_current(entry.conn):
-                return True
+            with nullcontext() if sqlite_checkout_may_wait() else _without_busy_wait(entry.conn):
+                if self._cached_schema_current(entry.conn):
+                    return True
         except BaseException:
             self._release(registry, entry, keep=False)
             raise
@@ -1550,7 +1594,11 @@ class PooledSqlite:
                 if shared is not None:
                     return shared, True
             raise
-        return fresh, fresh.capacity.offer_cache()
+        try:
+            return fresh, fresh.capacity.offer_cache(replace_idle=self._replace_idle_cache)
+        except BaseException:
+            self._release(registry, fresh, keep=False)
+            raise
 
     def _acquire(self, registry: _Registry, state: _PathState) -> tuple[_Entry, bool]:
         from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
@@ -1570,7 +1618,7 @@ class PooledSqlite:
                                               effect_outcome="not_started")
         # S3 复审 D-P1-4：本线程借出着处在事务中的受管连接时（例如运行索引的写事务里再借投影库的池连接）不进入
         #   容量等待，直接拒绝，拒绝上标 skipped_in_transaction；与 open_budgeted_sqlite 等普通路径一致。
-        if not _may_wait_outside_transaction(refusal):
+        if not sqlite_checkout_may_wait() or not _may_wait_outside_transaction(refusal):
             raise refusal
         deadline = _now() + SQLITE_POOLED_CAPACITY_WAIT_SECONDS
         with _CAPACITY.fifo_turn(wait_key, deadline, refusal):
@@ -1632,10 +1680,11 @@ class PooledSqlite:
     def checkout(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         registry, state = self._state()
         now = _now()
-        if now >= registry.next_retirement:
+        may_wait = sqlite_checkout_may_wait()
+        if may_wait and now >= registry.next_retirement:
             registry.retire_idle(now, from_checkout=True)
         write_from = health_metrics.monotonic() if write else 0.0
-        with state.writer if write else nullcontext():
+        with self._writer_guard(state) if write else nullcontext():
             entry, cacheable = self._acquire(registry, state)
             db = entry.conn
             leased = getattr(_POOLED_LEASED, "connections", None)
@@ -1644,11 +1693,12 @@ class PooledSqlite:
             leased.append(db)
             keep = False
             try:
-                with db:
+                with (nullcontext() if may_wait else _without_busy_wait(db)), db:
                     if write:
                         try:
                             self._validate_before_return(db, entry.identity)
-                            db.execute("PRAGMA busy_timeout=5000").close()
+                            if may_wait:
+                                db.execute("PRAGMA busy_timeout=5000").close()
                             db.execute("BEGIN IMMEDIATE").close()
                         finally:
                             # S0-5：写事务开启等待（进程内写锁 + 借连接 + BEGIN IMMEDIATE，含失败），按库文件名分组。

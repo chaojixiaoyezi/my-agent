@@ -587,50 +587,48 @@ def _initialize_wake_cover(conn) -> None:
 
 
 @contextmanager
-def _wake_cover_connection(owner_home: Path):
-    from ....common.nofollow_fs import ensure_private_dir
+def _wake_cover_connection(owner_home: Path, run_write):
     from ....io.sqlite_connection import sqlite_error_details
     from ....io.sqlite_pool import open_budgeted_sqlite
     from ....io.sqlite_scope import ensure_private_sqlite_birth
 
     path = owner_home.joinpath(*_WAKE_COVER_PARTS)
-    ensure_private_dir(path.parent)
-    # All cover connections share the stable owner lock, including generation replacement.
-    with locked_json_path(path, blocking=False):
+    # 锁文件及缺失父目录的出生是写，取线程锁和 flock 仍在写门外且不等待。
+    with locked_json_path(path, blocking=False, birth_commit=run_write):
         for allow_upgrade in (True, False):
-            created = ensure_private_sqlite_birth(path)
+            created = run_write(lambda: ensure_private_sqlite_birth(path))
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError("invalid wake cover store")
             try:
                 with closing(open_budgeted_sqlite(path, path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0,
-                                             isolation_level=None)) as conn:
+                                             isolation_level=None, check_same_thread=False)) as conn:
+                    # 写门可同步委托另一线程；本连接始终受同一非阻塞路径锁独占，发起者等待回调返回。
                     conn.execute("PRAGMA foreign_keys=ON")
                     conn.execute("PRAGMA synchronous=NORMAL")
                     conn.execute("PRAGMA journal_size_limit=1048576")
                     if created:
-                        _initialize_wake_cover(conn)
+                        run_write(lambda: _initialize_wake_cover(conn))
                     version = conn.execute("PRAGMA user_version").fetchone()[0]
                     if version == _WAKE_COVER_VERSION:
                         yield conn
                         return
                     if version != 0 or not allow_upgrade:
                         raise ValueError("unsupported wake cover version")
-                    # A busy legacy connection keeps its current generation.
                     conn.execute("BEGIN EXCLUSIVE")
                     conn.rollback()
-                    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    if run_write(lambda: conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]):
                         raise BlockingIOError("legacy wake cover journal is busy")
             except sqlite3.Error as error:
                 if sqlite_error_details(error)["sqlite_primary_code"] in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                    _discard_wake_cover(path, info)
+                    run_write(lambda: _discard_wake_cover(path, info))
                 raise
-            _discard_wake_cover(path, info)
+            run_write(lambda: _discard_wake_cover(path, info))
 
 
-def _forget_wake_folder(conn, folder: str) -> None:
-    conn.execute("DELETE FROM wake_cover_entries WHERE folder=?", (folder,))
-    conn.execute("DELETE FROM wake_cover_folders WHERE folder=?", (folder,))
+def _forget_wake_folder(work, folder: str) -> None:
+    work.stage("DELETE FROM wake_cover_entries WHERE folder=?", (folder,))
+    work.stage("DELETE FROM wake_cover_folders WHERE folder=?", (folder,))
 
 
 def _wake_entry_signature(info: os.stat_result) -> str:
@@ -639,7 +637,7 @@ def _wake_entry_signature(info: os.stat_result) -> str:
 
 # LLM: 只 lstat，不读正文；签名 (st_ino, st_size, st_mtime_ns) 未变的条目沿用原覆盖值，变化或新条目置待读。
 # 函数用途: 把目录分页中的一个名字登记进本轮覆盖。
-def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, sweep: int) -> None:
+def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, sweep: int, work) -> None:
     if kind != "workspaces" and not name.endswith(".json"):
         return
     try:
@@ -647,7 +645,7 @@ def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, s
     except FileNotFoundError:
         return
     except OSError:
-        conn.execute("INSERT OR REPLACE INTO wake_cover_entries VALUES (?,?,?,?,?)",
+        work.stage("INSERT OR REPLACE INTO wake_cover_entries VALUES (?,?,?,?,?)",
                      (folder, name, "", sweep, _WAKE_COVER_UNKNOWN if kind == "workspaces" else _WAKE_COVER_RETRY))
         return
     if kind == "workspaces":
@@ -659,14 +657,14 @@ def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, s
         value = None if stat.S_ISREG(info.st_mode) else _WAKE_COVER_UNKNOWN
     row = conn.execute("SELECT sig FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name)).fetchone()
     if row is not None and row[0] == sig:
-        conn.execute("UPDATE wake_cover_entries SET sweep=? WHERE folder=? AND name=?", (sweep, folder, name))
+        work.stage("UPDATE wake_cover_entries SET sweep=? WHERE folder=? AND name=?", (sweep, folder, name))
     else:
-        conn.execute("INSERT OR REPLACE INTO wake_cover_entries VALUES (?,?,?,?,?)", (folder, name, sig, sweep, value))
+        work.stage("INSERT OR REPLACE INTO wake_cover_entries VALUES (?,?,?,?,?)", (folder, name, sig, sweep, value))
 
 
 # LLM: 读前后签名一致才记录结果；读中被替换则留待读，绝不把半途结果当覆盖；缺失即删条目。
 # 函数用途: 读取一个新增或变化的唤醒文件并写入覆盖值；返回 False 表示仍待读。
-def _read_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, work) -> bool:
+def _read_wake_entry(directory: Path, folder: str, name: str, kind: str, work) -> bool:
     path = directory / name
     try:
         before = os.lstat(path)
@@ -689,29 +687,47 @@ def _read_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, w
                     value = _WAKE_COVER_UNKNOWN
         after = os.lstat(path)
     except FileNotFoundError:
-        conn.execute("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
+        work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
         return True
     except OSError:
-        conn.execute("UPDATE wake_cover_entries SET refs=? WHERE folder=? AND name=?",
+        work.stage("UPDATE wake_cover_entries SET refs=? WHERE folder=? AND name=?",
                      (_WAKE_COVER_RETRY, folder, name))
         return True
     signature = _wake_entry_signature(before)
     if signature != _wake_entry_signature(after):
         value = None
-    conn.execute("UPDATE wake_cover_entries SET sig=?, refs=? WHERE folder=? AND name=?", (signature, value, folder, name))
+    work.stage("UPDATE wake_cover_entries SET sig=?, refs=? WHERE folder=? AND name=?", (signature, value, folder, name))
     if value not in (None, _WAKE_COVER_UNKNOWN, _WAKE_COVER_RETRY, _WAKE_COVER_TERMINAL):
-        conn.executemany("INSERT INTO wake_cover_refs VALUES (?,?,?)",
-                         ((folder, name, ref) for ref in json.loads(value)))
+        for ref in json.loads(value):
+            work.stage("INSERT INTO wake_cover_refs VALUES (?,?,?)", (folder, name, ref))
     return True
 
 
+class _WakeCoverIncomplete(Exception):
+    """末次资格检查发现尚未验证的队列，保留准确候选游标。"""
+
+
 class _WakeCoverWork:
-    def __init__(self, time_expired, budget, usage, visited_entries):
+    def __init__(self, time_expired, budget, usage, visited_entries, run_write):
+        self.run_write = run_write
+        self.statements = []
         self.time_expired = time_expired
         self.budget = budget
         self.usage = usage
         self.visited_entries = visited_entries
         self.started = False
+
+    def stage(self, sql, values):
+        self.statements.append((sql, values))
+
+    def flush(self, conn):
+        if self.statements:
+            # 一页观察先在门外完成，仍在原事务中，有关读取与最终提交只能看到同一页的完整变更。
+            def apply():
+                for sql, values in self.statements:
+                    conn.execute(sql, values)
+            self.run_write(apply)
+            self.statements.clear()
 
     def capacity(self):
         from ....user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
@@ -731,7 +747,7 @@ class _WakeCoverWork:
 
 
 def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: str,
-                         work: _WakeCoverWork, strict: bool) -> str:
+                         work: _WakeCoverWork, strict: bool, *, verify_only: bool = False) -> str:
     from ....common.cache_freshness import cache_entry_trustworthy
     from ....user_space.directory_paging import directory_page
 
@@ -742,19 +758,38 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
         info = os.lstat(directory)
     except FileNotFoundError:
         if row is not None:
-            _forget_wake_folder(conn, folder)
+            if verify_only:
+                return "pending"
+            _forget_wake_folder(work, folder)
+            work.flush(conn)
         return "covered"
     if not stat.S_ISDIR(info.st_mode):
         return "protect"
     identity = f"{info.st_dev}:{info.st_ino}"
     signature = f"{identity}:{info.st_mtime_ns}"
     if row is not None and row[0] != identity:
-        _forget_wake_folder(conn, folder)
+        if verify_only:
+            return "pending"
+        _forget_wake_folder(work, folder)
+        work.flush(conn)
         row = None
     cursor, sweep, start_sig, covered_sig, covered_at = (
         (None, 0, "", "", 0.0) if row is None else (json.loads(row[1]) if row[1] else None, *row[2:]))
     if cursor is None and covered_sig == signature and 0 <= time.time() - covered_at < _WAKE_PROJECTION_REVERIFY_SECONDS:
         return "covered"
+    if verify_only:
+        # 新近的空目录不靠粗 mtime 证明：原覆盖为空时只核同一 no-follow FD 当前连第一项都没有。
+        # 任一条目立即保护，实际列表与文件内容留到门外；无需等待两秒才回收空队列下的投影。
+        if (cursor is None and start_sig == signature and os.scandir in os.supports_fd
+                and conn.execute("SELECT 1 FROM wake_cover_entries WHERE folder=? LIMIT 1", (folder,)).fetchone() is None):
+            descriptor = open_directory_beneath(owner_home, parts, require_dir_fd=True)
+            try:
+                with os.scandir(descriptor) as entries:
+                    if os.path.samestat(os.fstat(descriptor), info) and next(entries, None) is None:
+                        return "covered"
+            finally:
+                os.close(descriptor)
+        return "pending"
     outcome = "pending"
     recheck_changed = True
     while limit := work.capacity():
@@ -766,7 +801,8 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
             names, resume, complete = directory_page(owner_home, parts, cursor["page"], limit, require_dir_fd=strict)
             work.charge(resume.get("last_scanned", len(names)))
             for name in names:
-                _list_wake_entry(conn, directory, folder, name, kind, sweep)
+                _list_wake_entry(conn, directory, folder, name, kind, sweep, work)
+            work.flush(conn)
             cursor = {"durable": cursor["durable"], **({} if complete else {"page": resume})}
             continue
         # Persist a keyset for both virgin and retryable entries. A failed read cannot hide later entries.
@@ -781,10 +817,11 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
                     deferred = True
                     break
                 work.charge(1)
-                if not _read_wake_entry(conn, directory, folder, name, kind, work):
+                if not _read_wake_entry(directory, folder, name, kind, work):
                     deferred = True
                     break
                 cursor["read_after"] = name
+            work.flush(conn)
             if deferred:
                 break
             continue
@@ -803,8 +840,10 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
             for (name,) in conn.execute("SELECT name FROM wake_cover_entries WHERE folder=? AND sweep!=? AND refs=?",
                                         (folder, sweep, _WAKE_COVER_DIRECTORY)):
                 for queue in _WAKE_QUEUE_KINDS:
-                    _forget_wake_folder(conn, "/".join((*parts, name, "conversations", "wake_queue", queue)))
-        conn.execute("DELETE FROM wake_cover_entries WHERE folder=? AND sweep!=?", (folder, sweep))
+                    _forget_wake_folder(work, "/".join((*parts, name, "conversations", "wake_queue", queue)))
+                work.flush(conn)
+        work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND sweep!=?", (folder, sweep))
+        work.flush(conn)
         latest = os.lstat(directory)
         if f"{latest.st_dev}:{latest.st_ino}" != identity:
             raise ValueError("wake queue directory replaced during cover sweep")
@@ -816,9 +855,10 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
             break
         # 扫描期间目录有变化或有条目读中被替换（留待读）：按最新签名在剩余预算内重扫（未变条目仅 lstat）。
         info, signature = latest, f"{identity}:{latest.st_mtime_ns}"
-    conn.execute("INSERT OR REPLACE INTO wake_cover_folders VALUES (?,?,?,?,?,?,?)",
+    work.stage("INSERT OR REPLACE INTO wake_cover_folders VALUES (?,?,?,?,?,?,?)",
                  (folder, identity, None if cursor is None else json.dumps(cursor), sweep, start_sig, covered_sig,
                   covered_at))
+    work.flush(conn)
     return outcome
 
 
@@ -826,33 +866,50 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
 #   链接、非目录、不可读、未知 phase 与未完成覆盖一律返回 None（保护全部候选）；每次调用至少推进一个单元以保证极短片仍有进展。
 # 函数用途: 为 lane 计时调用提供不随唤醒文件总数增长而失效的引用集合。
 def _covered_active_wake_ids(owner_home: Path, time_expired: Callable[[], bool], *,
-                             budget=None, usage=None, visited_entries=0,
-                             candidate_ids: set[str] | None = None) -> set[str] | None:
+                             budget=None, usage=None, visited_entries=0, run_write=None,
+                             candidate_ids: set[str] | None = None, verify_only: bool = False) -> set[str] | None:
     from ....user_space.directory_paging import _native_directory_supported
 
+    write = run_write or (lambda operation: operation())
     work = _WakeCoverWork(time_expired, budget, usage if usage is not None else {"items": 0, "bytes": 0},
-                          visited_entries)
+                          visited_entries, write)
     strict = _native_directory_supported()
     try:
-        with _wake_cover_connection(owner_home) as conn:
+        if verify_only:
+            from ....io.sqlite_pool import open_budgeted_sqlite
+
+            # 最终退役门只核已有库的覆盖身份。覆盖过期、队列变更或库缺失都保护候选，下一片重新观察。
+            path = owner_home.joinpath(*_WAKE_COVER_PARTS)
+            with locked_json_path(path, blocking=False):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return None
+                with closing(open_budgeted_sqlite(path, path.absolute().as_uri() + "?mode=ro",
+                                                  uri=True, timeout=0)) as conn:
+                    if conn.execute("PRAGMA user_version").fetchone()[0] != _WAKE_COVER_VERSION:
+                        return None
+                    return _read_wake_cover(conn, owner_home, work, strict, candidate_ids, verify_only=True)
+        with _wake_cover_connection(owner_home, write) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 refs = _read_wake_cover(conn, owner_home, work, strict, candidate_ids)
-                conn.execute("COMMIT")
+                write(lambda: conn.execute("COMMIT"))
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
                 raise
             # 有界回收已删条目的空闲页；pragma 逐步执行，必须取尽结果才真正完成。
-            conn.execute("PRAGMA incremental_vacuum(64)").fetchall()
+            write(lambda: conn.execute("PRAGMA incremental_vacuum(64)").fetchall())
     except (OSError, ValueError, TypeError, RecursionError, sqlite3.Error):
         return None
     return refs
 
 
-def _read_wake_cover(conn, owner_home, work, strict, candidate_ids):
+def _read_wake_cover(conn, owner_home, work, strict, candidate_ids, *, verify_only=False):
     def covered(parts, kind):
-        if _advance_wake_folder(conn, owner_home, parts, kind, work, strict) != "covered":
+        if verify_only and work.time_expired():
+            return False
+        if _advance_wake_folder(conn, owner_home, parts, kind, work, strict, verify_only=verify_only) != "covered":
             return False
         return conn.execute("SELECT 1 FROM wake_cover_entries INDEXED BY wake_cover_unverified WHERE folder=? "
                             "AND (refs IS NULL OR refs IN ('*', '!')) LIMIT 1", ("/".join(parts),)).fetchone() is None
@@ -1552,10 +1609,16 @@ def maintain_owner_agent_projections(owner_home: Path, *, now: float | None = No
                                       archive_after_days=archive_after_days,
                                       time_expired=time_expired if slice_budget is not None else None,
                                       wake_recheck=wake_recheck if covered_wake_lookup is not None else None))
-        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, TypeError, sqlite3.Error, _WakeCoverIncomplete) as exc:
             error = {"run_id": run_dir.name, "error_type": type(exc).__name__}
             if getattr(exc, "projection_recovery", None) is not None:
                 error["recovery"] = exc.projection_recovery
+            if isinstance(exc, _WakeCoverIncomplete):
+                # 保留生成器尚未推进的候选游标；已隔离过的保留真实恢复回执。
+                if "recovery" in error:
+                    report["errors"].append(error)
+                report["protected_dirs"] += 1
+                break
             report["errors"].append(error)
     return report
 
@@ -1656,11 +1719,16 @@ def maintain_subagents_lane(request) -> dict:
 
     def slice_wake_lookup(visited_entries=0, candidate_ids=None) -> set[str] | None:
         if candidate_ids is not None:
-            return _covered_active_wake_ids(home, time_expired, budget=budget, usage=receipt,
-                                            visited_entries=visited_entries, candidate_ids=candidate_ids)
+            refs = _covered_active_wake_ids(home, time_expired, budget=budget, usage=receipt,
+                                            visited_entries=visited_entries, candidate_ids=candidate_ids,
+                                            verify_only=request.commit is not None)
+            if refs is None and request.commit is not None:
+                cursor["wake_pending"] = True
+                raise _WakeCoverIncomplete()
+            return refs
         if not wake_cache:
             refs = _covered_active_wake_ids(home, time_expired, budget=budget, usage=receipt,
-                                           visited_entries=visited_entries)
+                                           visited_entries=visited_entries, run_write=request.run_write)
             wake_cache.append(refs)
             if refs is None:
                 cursor["wake_pending"] = True
@@ -1813,6 +1881,9 @@ def maintain_subagents_lane(request) -> dict:
                         receipt["skipped"]["lock_busy"] = receipt["skipped"].get("lock_busy", 0) + 1
                     reason = "transcript_changed_or_busy"
             receipt["protected"][reason] = receipt["protected"].get(reason, 0) + 1
+        except _WakeCoverIncomplete:
+            cursor["directory"] = previous
+            return receipt
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             receipt["protected"]["transcript_error"] = receipt["protected"].get("transcript_error", 0) + 1
             if len(receipt["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:

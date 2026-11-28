@@ -30,6 +30,7 @@ from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS, Storage
 from agent_py_agent.tests.test_issues_w14_lane_wiring_e2e import (
     _assert_live,
     _assert_retired,
+    _expire_idle_sqlite_connections,
     _fd_count,
     _lane_service_clock,
     _observe_state,
@@ -325,6 +326,7 @@ def test_transition_wires_all_lanes_and_fences_real_mutations(lane_world, monkey
     first_round_complete = repeated_all = False
     wall_clock = _lane_service_clock(monkeypatch)
     gc.collect()
+    _expire_idle_sqlite_connections()
     before_fds = _fd_count(root=world.home.root)
     with monkeypatch.context() as patch:
         unfenced, lane_writes = _watch_mutations(patch, transition)
@@ -356,6 +358,7 @@ def test_transition_wires_all_lanes_and_fences_real_mutations(lane_world, monkey
                 MemoryRetentionPolicy().maintenance_interval_seconds)
         else:
             pytest.fail(f'协调维护未在有界拍数内排空配额、消费宽限证明并重新走完全部登记车道：{marker}')
+    _expire_idle_sqlite_connections()
     assert _settled_fd_delta(before_fds, root=world.home.root) <= 0
     assert seen == revisited == set(LANE_BINDINGS)
     assert repeated_all
