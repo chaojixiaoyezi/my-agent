@@ -126,6 +126,20 @@ class _LaneBudget:
         return self.original.exhausted(self.entries, self.size)
 
 
+def _skip_refused_root(state, root, budget, exc):
+    """保留工作区发现续点，下一完整轮次再核验本根。"""
+    state.pop("root", None)
+    return {
+        "cursor": state, "complete": False, "items": budget.entries, "bytes": budget.size,
+        "errors": [{
+            "code": "THREAD_INDEX_MAINTENANCE_DEFERRED", "disposition": "root_skipped",
+            "root": root, "error_type": type(exc).__name__, "message": str(exc),
+            "side_effects": "projection_only",
+            "next_action": "沿当前游标维护其余根。检查该根和投影路径中的符号链接、文件类型或身份变化。下一轮完整扫描会重新核验。",
+        }],
+    }
+
+
 def maintain_thread_index_lane(request):
     """每轮推进一个canonical会话根；工作区发现也使用同一共享预算和续点。"""
     import sqlite3
@@ -168,18 +182,21 @@ def maintain_thread_index_lane(request):
         # 相对路径来源只有本模块的规范发现器；恢复游标不授予越界或链接目录读取权。
         import os
 
-        from ..common.nofollow_fs import open_directory_beneath
-        descriptor = None
+        from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
         try:
             descriptor = open_directory_beneath(owner, Path(root).parts, require_dir_fd=False)
         except (FileNotFoundError, NotADirectoryError):
             state.pop("root", None)
+        except NoFollowPathError as exc:
+            return _skip_refused_root(state, root, budget, exc)
         else:
             os.close(descriptor)
             threads = ThreadStore(ConversationStorage(owner / root, initialize=False))
             state["root"] = root
             try:
                 outcome = request.run_write(lambda: ThreadReadIndex(threads).maintain(budget=budget))
+            except NoFollowPathError as exc:
+                return _skip_refused_root(state, root, budget, exc)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 return {"cursor": state, "complete": False, "items": budget.entries, "bytes": budget.size,
                         "errors": [{"code": "THREAD_INDEX_MAINTENANCE_DEFERRED", "error_type": type(exc).__name__,
