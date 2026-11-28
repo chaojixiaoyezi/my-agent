@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -21,11 +22,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from ..common.cancellation import raise_if_cancelled
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..common.nofollow_fs import file_identity_snapshot
 from ..contracts.gates.skill_guard import SkillScanResult, install_decision, scan_skill
 from ..contracts.skill_proposal_status import PROPOSAL_COMMITTED as PROPOSAL_COMMITTED
 from ..contracts.skill_proposal_status import PROPOSAL_PENDING as PROPOSAL_PENDING
@@ -85,7 +88,7 @@ _SCENARIO_EXCERPT_CHARS = 240
 _S1_PRUNE_DEFAULT_BATCH_COUNT = 50
 # 单次 S1 裁剪扫描在启用游标断点续扫前的最大检查文件数。
 _S1_PRUNE_MAX_INSPECT_COUNT = 256
-_PRUNE_CURSOR_NAME = ".prune-cursor.json"
+_PRUNE_CURSOR_NAME = ".skill-proposals-prune-cursor.json"
 _PRUNABLE_SOURCE_CODES = frozenset({
     CODE_SOURCE_MISSING,
     CODE_SOURCE_CHANGED,
@@ -232,17 +235,39 @@ class SkillProposalService:
     def list(self, status: str | None = None) -> list[SkillProposal]:
         if not self.directory.is_dir():
             return []
-        with self._locked():
-            records = [_read_proposal(path) for path in _proposal_files(self.directory)]
+        records = [_read_proposal(path) for path in _proposal_files(self.directory)]
         selected = [item for item in records if status is None or item.status == status]
         return sorted(selected, key=lambda item: (item.created_at, item.proposal_id))
+
+    def page(self, *, limit: int, status: str | None = None,
+             before: tuple[str, str] | None = None, inclusive: bool = False):
+        """按更新时间无关的创建键分页，正文仍逐条读取原档。"""
+        from .skill_proposal_index import ProposalIndexUnavailable, directory_generation, index_for
+
+        if not self.directory.exists():
+            return (), None
+        projection = index_for(self.directory)
+        keys, version = projection.page(
+            self.directory, read=_read_proposal, scan_limit=_S1_PRUNE_MAX_INSPECT_COUNT,
+            status=status, before=before, inclusive=inclusive, limit=limit,
+        )
+        rows = []
+        for proposal_id, indexed_status, created_at in keys:
+            raise_if_cancelled()
+            item = self.show(proposal_id)
+            if (item.status, item.created_at) != (indexed_status, created_at):
+                projection.invalidate(version)
+                raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+            rows.append(item)
+        if directory_generation(self.directory) != version:
+            raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
+        return tuple(rows), version
 
     # LLM: 先校验 ID 形状再拼路径，防止路径穿越；只读，不创建目录。
     # 函数用途: 读取一条提案的完整内容供用户确认前查看。
     def show(self, proposal_id: str) -> SkillProposal:
         path = self._existing_path(proposal_id)
-        with self._locked():
-            return _read_proposal(path)
+        return _read_proposal(path)
 
     # LLM: 只由用户CLI或已认证control调用，必须带确认方看到的revision；确认后按原来源/hash纳入统一维护登记，runner不能自动确认。
     #   成功时安装 Skill 并把提案标为 committed（revision+1），回执 confirmed_by 记录确认方。
@@ -254,7 +279,7 @@ class SkillProposalService:
             from .skill_learning_store import SkillLearningStore
             try:
                 adopt_committed_lessons(SkillLearningStore.for_home(self.home_paths),self)
-            except (OSError,ValueError,RuntimeError):
+            except (SkillProposalError, OSError, ValueError, RuntimeError):
                 # 正式确认已成功，纳管失败不能改写安装回执或删除内容；下一维护批重试原来源。
                 return replace(outcome,detail={**outcome.detail,'maintenance_adoption':'pending_retry'})
         return outcome
@@ -277,60 +302,80 @@ class SkillProposalService:
             return 0
         limit = requested if requested > 0 else _S1_PRUNE_DEFAULT_BATCH_COUNT
         inspect_budget = max(limit * 16, _S1_PRUNE_MAX_INSPECT_COUNT)
+        from ..user_space.directory_paging import directory_page
+
         pruned_ids: list[str] = []
-        with self._locked():
-            names = sorted(
-                entry.name
-                for entry in os.scandir(self.directory)
-                if not entry.name.startswith(".")
-                and entry.name.endswith(".json")
-                and entry.is_file(follow_symlinks=False)
+        # 此维护续点不是提案变动，放在同一 owner 数据目录的同级路径。
+        cursor_path = self.directory.with_name(_PRUNE_CURSOR_NAME)
+        cursor = _read_prune_cursor(cursor_path)
+        try:
+            names, next_cursor, exhausted = directory_page(
+                self.directory, (), cursor, inspect_budget, require_dir_fd=False,
             )
-            cursor_path = self.directory / _PRUNE_CURSOR_NAME
-            if not names:
-                cursor_path.unlink(missing_ok=True)
-                return 0
-            cursor_name = _read_prune_cursor(cursor_path)
-            ordered_names = (
-                [name for name in names if name > cursor_name]
-                + [name for name in names if name <= cursor_name]
-                if cursor_name
-                else names
-            )
-            candidates = CandidateService(self.candidates_path)
-            inspected = 0
-            last_inspected = ""
-            completed_full_pass = True
-            for name in ordered_names:
-                if len(pruned_ids) >= limit or inspected >= inspect_budget:
-                    completed_full_pass = False
-                    break
-                inspected += 1
-                last_inspected = name
-                path = self.directory / name
-                try:
-                    proposal = _read_proposal(path)
-                except (SkillProposalError, OSError):
-                    # 损坏或不可读提案文件不能阻塞其余待清理提案前进。
-                    continue
-                if proposal.status != PROPOSAL_PENDING:
-                    continue
-                try:
-                    _verify_source(candidates, proposal.source)
-                except SkillProposalError as exc:
-                    if exc.code not in _PRUNABLE_SOURCE_CODES:
+        except (OSError, TypeError, ValueError) as exc:
+            if cursor and self.directory.is_dir():
+                with locked_json_path(cursor_path):
+                    if _read_prune_cursor(cursor_path) == cursor:
+                        cursor_path.unlink(missing_ok=True)
+            raise SkillProposalError("SKILL_PROPOSAL_PRUNE_SCAN_FAILED", type(exc).__name__, detail={
+                "effect_outcome": "not_started",
+                "next_action": "候选提案裁剪将在下一维护批从当前原生目录重试。",
+            }) from exc
+        candidates = CandidateService(self.candidates_path)
+        to_prune: list[tuple[Path, SkillProposal, tuple | None]] = []
+        for name in names:
+            raise_if_cancelled()
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            path = self.directory / name
+            try:
+                proposal = _read_proposal(path)
+            except (SkillProposalError, OSError):
+                continue
+            if proposal.status != PROPOSAL_PENDING:
+                continue
+            try:
+                source_generation = _candidate_file_generation(self.candidates_path)
+                _verify_source(candidates, proposal.source)
+            except OSError:
+                continue
+            except SkillProposalError as exc:
+                if exc.code in _PRUNABLE_SOURCE_CODES:
+                    try:
+                        if _candidate_file_generation(self.candidates_path) != source_generation:
+                            continue
+                    except OSError:
                         continue
-                else:
-                    continue
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    continue
-                pruned_ids.append(proposal.proposal_id)
-            if completed_full_pass:
-                cursor_path.unlink(missing_ok=True)
-            elif inspected >= inspect_budget and last_inspected:
-                _write_prune_cursor(cursor_path, last_inspected)
+                    to_prune.append((path, proposal, source_generation))
+                    if len(to_prune) == limit:
+                        # 本区间可能还有未检查记录，下轮从本区间重读。
+                        break
+        advance = len(to_prune) < limit and (not exhausted or bool(cursor))
+        if to_prune:
+            # 候选点读可能等待自己的锁。仅在删除时取得提案锁并重读完整提案作 CAS。
+            with self._locked():
+                for path, expected, source_generation in to_prune:
+                    try:
+                        if (_read_proposal(path) != expected
+                                or _candidate_file_generation(self.candidates_path) != source_generation):
+                            continue
+                        path.unlink()
+                    except (SkillProposalError, OSError):
+                        continue
+                    pruned_ids.append(expected.proposal_id)
+        if advance:
+            # 单独串行化维护续点。空转维护也不会首次创建提案锁文件。
+            try:
+                with (owner_quota_enforcer_from_policy(self.skills_root.parent).admission() as admission,
+                      locked_json_path(cursor_path)):
+                    if _read_prune_cursor(cursor_path) == cursor:
+                        if exhausted:
+                            cursor_path.unlink(missing_ok=True)
+                        else:
+                            _write_prune_cursor(cursor_path, next_cursor, admission=admission)
+            except (OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable):
+                # 续点未落盘，下次有界重读本批。
+                pass
         if pruned_ids:
             from .skill_learning_store import SkillLearningStore
 
@@ -367,7 +412,7 @@ class SkillProposalService:
         except (OwnerQuotaExceeded,OwnerQuotaUnavailable):
             return SkillProposalOutcome(False,"SKILL_PROPOSAL_STORAGE_LIMIT")
 
-    # LLM: 顺序固定：草稿 hash→来源 Candidate→目标不存在→临时目录写入并解析→guard→os.replace 安装→写 committed；
+    # LLM: 提案 CAS 后复验草稿及当前来源，再经目标及 guard 检查安装并写 committed；
     #   写 committed 失败时删除刚安装的目标，保证失败不留下正式 Skill。副作用：写 skills/<name>/ 与提案文件。
     # 函数用途: 在锁内复核并安装一条待确认提案。
     def _commit_locked(self, path: Path, proposal: SkillProposal, actor: str) -> SkillProposalOutcome:
@@ -391,21 +436,22 @@ class SkillProposalService:
             shutil.rmtree(stage, ignore_errors=True)
         return SkillProposalOutcome(True, CODE_COMMITTED, committed, {"skill_path": str(target / "SKILL.md")})
 
-    # LLM: O_EXCL 保证同一提案只创建一次；写入异常时删除本次刚创建的半成品文件，不影响已存在的提案。
+    # LLM: 暂存文件完整后以不覆盖链接发布；不向无锁读者暴露半成品。
     # 函数用途: 提案文件不存在时创建它并返回提案，已存在时返回 None。
     def _create_if_absent(self, proposal: SkillProposal) -> SkillProposal | None:
         path = self.directory / f"{proposal.proposal_id}.json"
         _PROPOSAL_QUOTA.get().check([OwnerQuotaChange(path,len(_encode_record(proposal)))])
-        try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-        except FileExistsError:
-            return None
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(_encode_record(proposal))
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
+        encoded = _encode_record(proposal)
+        with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".proposal-", delete=False) as staging:
+            stage = Path(staging.name)
+            try:
+                staging.write(encoded)
+                staging.close()
+                os.link(stage, path)
+            except FileExistsError:
+                return None
+            finally:
+                stage.unlink(missing_ok=True)
         return proposal
 
     # LLM: 提案 ID 必须是 24 位小写十六进制，才能拼出提案路径；符号链接或非普通文件按不存在处理。
@@ -419,7 +465,7 @@ class SkillProposalService:
             raise SkillProposalError(CODE_NOT_FOUND, detail={"proposal_id": text})
         return path
 
-    # LLM: 同一 owner 的提案读写共用这把线程锁 + 文件锁；锁文件位于提案目录，首次加锁会创建该目录。
+    # LLM: 同一 owner 的提案写入共用线程锁 + 文件锁。原子文件读取不加入写锁队列。
     # 函数用途: 返回当前 owner 提案目录的互斥临界区。
     @contextmanager
     def _locked(self):
@@ -524,26 +570,34 @@ def _prune_candidate_assets(
     return updated
 
 
-def _read_prune_cursor(path: Path) -> str:
+def _candidate_file_generation(path: Path) -> tuple | None:
+    """候选存储的权威叶身份。变动时延后裁剪，不持候选锁，不读正文。"""
+    try:
+        info, changed = file_identity_snapshot(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("candidate authority is not a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+def _read_prune_cursor(path: Path) -> dict:
     if not path.is_file() or path.is_symlink():
-        return ""
+        return {}
     report = read_json_object_report(path, context="skill_proposals.prune_cursor")
     if report.load_error is not None or not isinstance(report.payload, dict):
-        return ""
+        return {}
+    # 旧游标为按名称扫描的字符串；升级时从原生目录头重扫一次。
     value = report.payload.get("cursor")
-    return value if isinstance(value, str) else ""
+    return value if isinstance(value, dict) else {}
 
 
-def _write_prune_cursor(path: Path, cursor_name: str) -> None:
-    payload = {"cursor": cursor_name}
-    try:
-        admission = _PROPOSAL_QUOTA.get()
-        if admission is not None:
-            encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-            admission.check([OwnerQuotaChange(path, len(encoded))])
-        write_json_file_atomic_unlocked(path, payload)
-    except (OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable):
-        pass
+def _write_prune_cursor(path: Path, cursor: dict, *, admission=None) -> None:
+    payload = {"cursor": cursor}
+    if admission is not None:
+        encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        admission.check([OwnerQuotaChange(path, len(encoded))])
+    write_json_file_atomic_unlocked(path, payload)
 
 
 # LLM: proposal_id 由 candidate_id 与正文 hash 确定（候选身份或正文变化都得到新 ID），目标名只取正文 hash 前 12 位，

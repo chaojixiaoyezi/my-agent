@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..capability.skills import skill_catalog_roots
+from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath, write_text_atomic_beneath
 from ..conversation.business_access import BusinessError
@@ -1089,33 +1091,102 @@ def _skill_preview_target(call, preview_id, expected_version_ref):
     return match.group(2)
 
 
-# LLM: 候选列表合并两个原生来源后统一排序与分页，不写第二份候选索引。
-# 函数用途: 列出记忆与 Skill 自学习候选。
-def candidates_list(call):
-    _require(call)
-    now = _now(call)
-    kind = call.params.get('kind')
-    rows = []
-    if kind in (None, 'memory'):
-        service = _memory_service(call)
+def _candidate_cursor(binding, *, cursor=None, position=None, generations=None):
+    if cursor is None and position is None:
+        return None, None
+    if cursor is not None:
         try:
-            rows.extend(_memory_row(row, now) for row in service.list(limit=0))
-        except (OSError, ValueError, RuntimeError) as error:
-            raise BusinessError('HOST_NOT_READY') from error
-    if kind in (None, 'skill'):
-        from ..capability.skill_proposals import SkillProposalError
+            data, signature = json.loads(cursor)
+            expected = hmac.digest(_PREVIEW_KEY, json.dumps([binding, data]).encode(), 'sha256').hex()
+            key, versions = data
+            if (type(key) is not list or len(key) != 3 or any(type(value) is not str for value in key)
+                    or key[2] not in {'memory', 'skill'} or type(versions) is not str
+                    or not hmac.compare_digest(expected, signature)):
+                raise ValueError('cursor')
+            return key, versions
+        except (ValueError, TypeError) as error:
+            raise BusinessError('CURSOR_EXPIRED', details={
+                'reason': 'LEARNING_CANDIDATE_CURSOR_INVALID', 'next_action': '清除 cursor 后重新读取第一页。',
+            }) from error
+    data = [position, generations]
+    signature = hmac.digest(_PREVIEW_KEY, json.dumps([binding, data]).encode(), 'sha256').hex()
+    return json.dumps([data, signature], separators=(',', ':'))
 
+
+def _candidate_order(row):
+    return row['created_at'], row['candidate_id'], row['kind'] == 'memory'
+
+
+def _candidate_read_failure(reason):
+    retryable = reason in {'SKILL_PROPOSAL_INDEX_WARMING', 'SKILL_PROPOSAL_INDEX_BUSY',
+                           'SKILL_PROPOSAL_INDEX_CHANGED', 'CANDIDATE_INDEX_WARMING', 'CANDIDATE_INDEX_CHANGED'}
+    if retryable:
+        step = '保留筛选条件稍后重试。若游标过期，清除 cursor 后从第一页重读。'
+    else:
+        step = '核对当前用户候选来源的可读性和宿主日志中的错误码，修复后从第一页重读。'
+    return BusinessError('HOST_NOT_READY', details={'reason': reason, 'next_action': step},
+                         effect_outcome='not_started')
+
+
+# 候选索引按原生创建键读取，各取一行前瞻后归并。游标签名绑定调用范围、位置与来源版本。
+def candidates_list(call):
+    from ..capability.skill_proposal_index import ProposalIndexUnavailable
+    from ..capability.skill_proposals import SkillProposalError
+    from ..contracts.memory_vocabulary import CANDIDATE_STATUSES
+
+    _require(call)
+    kind, status = call.params.get('kind'), call.params.get('status')
+    limit = call.params.get('limit', 50)
+    if limit is None:
+        limit = 50
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise BusinessError('INVALID_SCHEMA')
+    binding = [call.owner_id, call.subject_id, call.action, kind, status, call.params.get('space_id')]
+    position, previous = _candidate_cursor(binding, cursor=call.params.get('cursor'))
+    boundary = tuple(position[:2]) if position is not None else None
+    raise_if_cancelled()
+    now = _now(call)
+    rows, generations = [], [None, None]
+    if kind in (None, 'memory'):
+        statuses = None if status is None else frozenset(
+            item for item in CANDIDATE_STATUSES if _memory_status(item) == status
+        )
         try:
-            rows.extend(_proposal_row(row) for row in _proposal_service(call).list())
-        except SkillProposalError as error:
-            raise BusinessError('HOST_NOT_READY') from error
-    status = call.params.get('status')
-    if status:
-        rows = [row for row in rows if row['status'] == status]
-    rows.sort(key=lambda row: (row['created_at'], row['candidate_id']), reverse=True)
-    limit = call.params.get('limit')
-    return _page(rows, [call.owner_id, call.action, kind, status, call.params.get('space_id')],
-                 cursor=call.params.get('cursor'), limit=50 if limit is None else limit)
+            page = _memory_service(call).readonly_page(
+                statuses=statuses, limit=limit + 1, before=boundary, project=lambda row: _memory_row(row, now),
+            )
+            generations[0] = page.generation
+            rows.extend(page.rows)
+        except ToolCancelled:
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise _candidate_read_failure(getattr(error, 'error_code', type(error).__name__)) from error
+    raise_if_cancelled()
+    if kind in (None, 'skill') and status != 'previewed':
+        native_status = {'pending': 'pending_confirmation', 'confirmed': 'committed', 'rejected': 'rejected'}.get(status)
+        try:
+            proposals, generation = _proposal_service(call).page(
+                status=native_status, limit=limit + 1, before=boundary,
+                inclusive=position is not None and position[2] == 'memory',
+            )
+            generations[1] = generation
+            rows.extend(_proposal_row(row) for row in proposals)
+        except (SkillProposalError, ProposalIndexUnavailable, OSError, sqlite3.Error) as error:
+            raise _candidate_read_failure(getattr(error, 'code', getattr(error, 'sqlite_errorname', type(error).__name__))) from error
+    raise_if_cancelled()
+    # 游标只暴露来源代次的固定长度摘要，不携带文件身份元数据。
+    version = hashlib.sha256(json.dumps(generations, separators=(',', ':')).encode()).hexdigest()
+    if position is not None and previous != version:
+        raise BusinessError('CURSOR_EXPIRED', details={
+            'reason': 'LEARNING_CANDIDATE_SOURCE_CHANGED', 'next_action': '清除 cursor 后重新读取第一页。',
+        })
+    rows.sort(key=_candidate_order, reverse=True)
+    continuation = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        continuation = _candidate_cursor(binding, position=[last['created_at'], last['candidate_id'], last['kind']],
+                                         generations=version)
+    return {'items': rows[:limit], 'next_cursor': continuation, 'coverage': 'partial' if continuation else 'complete'}
 
 
 # LLM: 完整预览必须能返回用户将看到的全文和目标版本，不能只给摘要。
