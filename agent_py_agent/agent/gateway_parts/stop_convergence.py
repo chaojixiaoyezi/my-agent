@@ -405,16 +405,59 @@ def _fence_request_bindings(paths, scope, manifest, stop_id):
     return roots
 
 
-def publish_stop_manifest(agent, paths, scope, manifest, stop_id):
-    roots = _fence_request_bindings(paths, scope, manifest, stop_id)
-    roots.update(map(tuple, manifest.get("stop_attempts", ())))
-    if roots:
-        from .control_service import _request_agent_for_scope
+def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=None):
+    from ..io.sqlite_connection import sqlite_error_details
+    from .control_operation_service import _first_stop_wait_seconds
+    from .control_service import _request_agent_for_scope
 
-        with _fence_observation(manifest, "database_publish"):
-            owner = _request_agent_for_scope(agent, scope)
-            owner.subagents.runtime_db.publish_thread_stop(sorted(roots), stop_id)
-    return _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
+    prior = manifest.get("pending_database_fence")
+    manifest = dict(manifest)
+    errors = dict(manifest.pop("fence_errors", {}))
+    if prior is not None:
+        # 原失败只属于抢库，读不全的清单、缺失的 runner 或其它失败绝不由一次补交抹除。
+        errors.pop("database_publish", None)
+        manifest["complete"] = prior["inventory_complete"]
+    if errors:
+        manifest["fence_errors"] = errors
+    if prior is None:
+        roots = _fence_request_bindings(paths, scope, manifest, stop_id)
+        roots.update(map(tuple, manifest.get("stop_attempts", ())))
+    else:
+        roots = set(map(tuple, prior["roots"]))
+    if not roots:
+        return _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
+
+    started = manifest.get("stop_started_at") or time.time()
+    if deadline is None:
+        deadline = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
+    try:
+        repo = _request_agent_for_scope(agent, scope).subagents.runtime_db
+        published = repo.publish_thread_stop(sorted(roots), stop_id, deadline=deadline)
+    except Exception as exc:  # 仍投递停止；只有有结构码的锁忙由原车道按原身份重试。
+        detail = sqlite_error_details(exc)
+        if prior is None:
+            manifest = _freeze_stop_runners(agent, scope, manifest)
+        if detail.get("category") == "busy":
+            manifest["pending_database_fence"] = {
+                "inventory_complete": manifest["complete"], "roots": [list(row) for row in sorted(roots)],
+            }
+        else:
+            manifest.pop("pending_database_fence", None)
+        _note_fence_failure(manifest, "database_publish", detail.get("sqlite_errorname") or type(exc).__name__)
+        return {**manifest, "stop_started_at": started, "frozen_at": 0}
+    manifest.pop("pending_database_fence", None)
+    if not published:
+        _note_fence_failure(manifest, "database_publish", "target_generation_changed")
+        return {**manifest, "stop_started_at": started, "frozen_at": 0}
+    # 在提交之后补收本轮等待期间入场的子执行体；此前尚未退出的准确身份也保留。
+    previous_refs = manifest.get("runner_refs", [])
+    sealed = _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
+    if previous_refs and "runner_refs" in sealed:
+        combined = sorted(set(map(tuple, previous_refs)) | set(map(tuple, sealed["runner_refs"])))
+        if len(combined) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+            _note_fence_failure(sealed, "runner_limit", "target_limit")
+        sealed["runner_refs"] = [list(ref) for ref in combined[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
+    return sealed
 
 
 def _freeze_stop_runners(agent, scope, manifest):
@@ -512,7 +555,8 @@ def _string_list(value: object) -> bool:
 
 # 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
-                                 "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors"})
+                                 "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
+                                 "pending_database_fence", "stop_started_at"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -545,6 +589,19 @@ def validate_stop_manifest(value: object) -> None:
     if (type(errors) is not dict or (errors and value["complete"])
             or not all(type(stage) is str and type(reason) is str and stage and reason for stage, reason in errors.items())):
         raise DataCorruptionError("gateway stop fence diagnostics are invalid")
+    started = value.get("stop_started_at", frozen_at)
+    if type(started) not in (int, float) or not math.isfinite(started) or started < 0:
+        raise DataCorruptionError("gateway stop deadline origin is invalid")
+    waiting = value.get("pending_database_fence")
+    if waiting is not None:
+        if (type(waiting) is not dict or set(waiting) != {"inventory_complete", "roots"}
+                or type(waiting["inventory_complete"]) is not bool or value["complete"] or frozen_at != 0
+                or not started or not errors.get("database_publish") or type(waiting["roots"]) is not list
+                or not 0 < len(waiting["roots"]) <= 2 * _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+                or any(type(row) is not list or len(row) != 3 or type(row[0]) is not str
+                       or (row[0] and row[0] not in value["thread_ids"]) or not _string_list(row[1:])
+                       for row in waiting["roots"])):
+            raise DataCorruptionError("gateway pending database fence is invalid")
     requests = value.get("stop_requests", [])
     if (not _string_list(requests) or not set(requests).issubset(candidates["requests"])
             or any(Path(request).name != request or request in {".", ".."} for request in requests)):
@@ -675,6 +732,8 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
             pending.extend(_descendant_missing_proofs(owner, manifest["runner_refs"], roots))
         except Exception:
             pending.append(("manifest", "runner_refs", ["physical_exit", "capacity_released"]))
+    if manifest.get("pending_database_fence"):
+        pending.append(("manifest", "database_fence", ["physical_exit", "capacity_released"]))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
     return {
         "converged": not pending, "proofs": proofs, "pending_count": len(pending),

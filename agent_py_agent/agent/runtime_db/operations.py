@@ -426,18 +426,23 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
 
 class RuntimeOperationsMixin:
     # ------------------------------------------------------------- 三层 fence
-    def publish_thread_stop(self, roots: list, stop_id: str) -> None:
+    def publish_thread_stop(self, roots: list, stop_id: str, *, deadline: float | None = None) -> bool:
         """仅封闭已观测的根代及同树活跃子代，新代不受旧停止回执影响。"""
         from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 
         with sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT), self._runtime_connection() as conn:
-            # 库暂忙时仍应立即投递既有停止信号；仅本次抢写不等待，恢复原物理连接的等待预算。
-            timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-            conn.execute("PRAGMA busy_timeout=0")
-            try:
+            # 普通调用沿用原连接预算；停止车道只把抢写等待收紧到本步剩余时间。
+            if deadline is None:
                 conn.execute("BEGIN IMMEDIATE")
-            finally:
-                conn.execute(f"PRAGMA busy_timeout={timeout}")
+            else:
+                timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                conn.execute(f"PRAGMA busy_timeout={min(timeout, remaining_ms)}")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}")
+            complete = True
             for thread_id, run_id, attempt_id in roots:
                 root = conn.execute(
                     "SELECT r.task_run_id,t.thread_id FROM agent_runs r JOIN task_runs tr ON tr.task_run_id=r.task_run_id "
@@ -445,6 +450,10 @@ class RuntimeOperationsMixin:
                     "AND r.parent_agent_run_id='' AND (?='' OR t.thread_id=?)", (run_id, attempt_id, thread_id, thread_id),
                 ).fetchone()
                 if root is None:
+                    # 旧代可能已被真正换出。只有同一回执已封闭过这个准确身份才可补签。
+                    if not conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=? AND stop_id=?",
+                                        (attempt_id, stop_id)).fetchone():
+                        complete = False
                     continue
                 thread_id = root["thread_id"]
                 conn.execute("INSERT OR IGNORE INTO thread_stop_fences VALUES (?, ?, ?)",
@@ -457,6 +466,7 @@ class RuntimeOperationsMixin:
                     (thread_id, stop_id, root["task_run_id"]),
                 )
             conn.commit()
+        return complete
 
     def register_id_path(self, opaque_id: str, *, kind: str) -> str:
         """B.3：登记 opaque ID → 目录 ID 映射（幂等）。

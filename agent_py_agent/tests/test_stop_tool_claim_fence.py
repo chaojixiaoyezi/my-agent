@@ -1,5 +1,7 @@
 """验证停止冻结与新工具领取的真实 SQLite 提交顺序及后继执行隔离。"""
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from threading import Event
 
@@ -10,6 +12,15 @@ from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOpera
 from agent_py_agent.agent.runtime_db.operations import RuntimeStopFenced
 from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
+from agent_py_agent.tests.test_stop_convergence_state_machine import (
+    _obligations,
+    _queued,
+    _receipt_path,
+    _request,
+    _stop,
+    _thread,
+)
+from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
 from agent_py_agent.tests.test_tool_operation_managed_gate import (
     _direct_register_chain,
     _gate_call,
@@ -182,30 +193,138 @@ def test_partially_readable_links_keep_confirmed_root(hot, monkeypatch):
     manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, scope, prepare_fence=True)
     assert manifest["stop_attempts"] == [[hot.scope.thread_id, hot.record["agent_run_id"], hot.record["attempt_id"]]]
     assert manifest["complete"] is False and manifest["fence_errors"]["links_lookup"] == "incomplete_links"
-    stop_convergence.publish_stop_manifest(hot.agent, hot.paths, scope, manifest, "partial")
+    sealed = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, scope, manifest, "partial")
     with pytest.raises(RuntimeStopFenced):
         hot.repo.create_tool_operation(agent_run_id=hot.record["agent_run_id"], attempt_id=hot.record["attempt_id"],
                                       operation_type="blocked")
 
-
-def test_busy_fence_allows_transport_cancel_but_never_certifies_exit(hot):
-    import sqlite3
-
     from agent_py_agent.agent.gateway_parts.control_operation_service import _stop_convergence_state
-    from agent_py_agent.tests.test_gateway_unpromoted_stop import _stop
+    from agent_py_agent.tests.test_gateway_unpromoted_stop import _stop as stop_live
+    from agent_py_agent.tests.test_stop_authority_closure import _commit_terminal
 
-    assert _publish(hot)
-    partial = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope, prepare_fence=True)
-    blocker = sqlite3.connect(hot.repo.db_path)
-    try:
-        blocker.execute("BEGIN IMMEDIATE")
-        manifest = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, hot.control_scope, partial, "busy")
-    finally:
-        blocker.close()
-    assert manifest["complete"] is False and manifest["fence_errors"]["database_publish"] == "SQLITE_BUSY"
-    with stop_convergence.stop_targets_scope(manifest) as targets:
-        _stop(hot)
-    assert "message" in stop_convergence.acted_lists(targets)["requests"]
-    manifest["acted"] = stop_convergence.acted_lists(targets)
-    proofs = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
-    assert _stop_convergence_state(manifest, proofs) != "completed"
+    with stop_convergence.stop_targets_scope(sealed) as targets:
+        assert stop_live(hot).ok
+    sealed["acted"] = stop_convergence.acted_lists(targets)
+    _commit_terminal(hot)
+    proofs = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, scope, sealed)
+    assert proofs["converged"] and _stop_convergence_state(sealed, proofs) == "physical_exit_unconfirmed"
+
+
+@pytest.mark.parametrize("outlast_budget", [False, True], ids=["transient_busy", "budget_expired"])
+def test_sqlite_busy_fence_recovers_on_original_stop_lane(gateway, monkeypatch, outlast_budget):
+    from agent_py_agent.agent.concurrency.interrupt import (
+        register_interrupt_wakeup,
+        register_interruptible,
+    )
+    from agent_py_agent.agent.conversation.control_commands import (
+        conversation_request_interrupt_name,
+    )
+    from agent_py_agent.agent.gateway_parts import control_operation_service, request_worker
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+    from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
+
+    if not outlast_budget:
+        monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 1.0)
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    queued = _queued(gateway, thread, "message")
+    path = paths.processing / queued.name
+    queued.rename(path)
+    write_json_file_atomic(path, {**read_json_file(path), "status": "processing", "turn_phase": "open",
+                                  "execution_attempt_id": "transport"})
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id="task", run_id="main",
+                                   thread_id=thread.thread_id, role="main")
+    assert GatewayTaskBindingWriter(path, "message", execution_attempt_id="transport").bind_runtime_authority({
+        "invocation_run_id": "message", "task_id": "task", "run_id": "main",
+        "agent_run_id": run["agent_run_id"], "attempt_id": run["attempt_id"],
+    })
+
+    ready, cancel, exit_allowed = Event(), Event(), Event()
+    begin, locked, attempted = Event(), Event(), Event()
+    execute = RuntimeWriteFence.execute
+
+    def observe_begin(conn, sql, parameters=()):
+        if sql == "BEGIN IMMEDIATE" and conn._write_key == str(repo.db_path) and not begin.is_set():
+            begin.set()
+            assert locked.wait(5)
+            try:
+                return execute(conn, sql, parameters)
+            finally:
+                attempted.set()
+        return execute(conn, sql, parameters)
+
+    monkeypatch.setattr(RuntimeWriteFence, "execute", observe_begin)
+
+    def sqlite_writer():
+        assert begin.wait(5)
+        with closing(sqlite3.connect(repo.db_path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            locked.set()
+            if outlast_budget:
+                assert attempted.wait(5) and cancel.wait(5)
+            else:
+                assert not attempted.wait(0.05)
+            conn.commit()
+
+    def running_request():
+        with register_interruptible(conversation_request_interrupt_name("message")), register_interrupt_wakeup(cancel):
+            ready.set()
+            assert cancel.wait(10) and exit_allowed.wait(10)
+        request_worker._finish_claimed_gateway_request(
+            paths, path, "message", {"id": "message", "status": "interrupted", "ok": False, "response": "已中断"},
+            conversation_store=agent.conversation_store, execution_agent=agent,
+        )
+
+    def fence_row():
+        with closing(sqlite3.connect(repo.db_path)) as conn:
+            return conn.execute("SELECT stop_id FROM thread_stop_fences WHERE attempt_id=?", (run["attempt_id"],)).fetchone()
+
+    with ThreadPoolExecutor(2) as workers:
+        writer, runner = workers.submit(sqlite_writer), workers.submit(running_request)
+        try:
+            assert ready.wait(5)
+            code, body = _stop(gateway, "stop-busy")
+            writer.result(5)
+            assert code == 202 and body["control_state"] == "stop_convergence_pending", body
+            op = body["operation_id"]
+            stored = read_json_file(_receipt_path(gateway, op))["stop_manifest"]
+            assert cancel.is_set() and read_json_file(path)["cancel_requested"]
+            assert stored["acted"]["requests"] == ["message"] and _obligations(gateway) == [op]
+            if outlast_budget:
+                receipt_path = _receipt_path(gateway, op)
+                before = receipt_path.read_bytes()
+                get_code, status = _request(gateway, "GET", f"/control-status/{op}")
+                assert get_code == 200 and status["control_state"] == "stop_convergence_pending"
+                with monkeypatch.context() as expired:
+                    expired.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0.0)
+                    get_code, status = _request(gateway, "GET", f"/control-status/{op}")
+                    assert get_code == 200 and status["control_state"] == "physical_exit_unconfirmed"
+                    assert any(item["id"] == "database_fence" for item in status["details"]["convergence"]["pending"])
+                assert receipt_path.read_bytes() == before and _obligations(gateway) == [op]
+                assert stored["frozen_at"] == 0 and fence_row() is None
+                assert stored["fence_errors"]["database_publish"] == "SQLITE_BUSY"
+                assert not stored["complete"] and stored["pending_database_fence"]["roots"] == stored["stop_attempts"]
+            else:
+                assert stored["frozen_at"] > 0 and stored["complete"] and "fence_errors" not in stored
+                assert fence_row() == (op,)
+                with pytest.raises(RuntimeStopFenced):
+                    repo.create_tool_operation(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"],
+                                               operation_type="after-freeze")
+        finally:
+            exit_allowed.set()
+        runner.result(5)
+
+    later = _queued(gateway, thread, "later")
+    control_operation_service.drain_stop_obligations(agent, paths)
+    code, result = _request(gateway, "GET", f"/control-status/{op}")
+    assert code == 200 and result["control_state"] == "completed", result
+    assert all(result["details"]["convergence"]["proofs"].values()) and not _obligations(gateway)
+    sealed = read_json_file(_receipt_path(gateway, op))["stop_manifest"]
+    assert sealed["candidates"] == stored["candidates"] and not read_json_file(later).get("cancel_requested")
+    assert sealed["frozen_at"] > 0 and sealed["complete"] and "fence_errors" not in sealed
+    assert "pending_database_fence" not in sealed and fence_row() == (op,)
+    with pytest.raises(RuntimeStopFenced):
+        repo.create_tool_operation(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"],
+                                   operation_type="after-convergence")
