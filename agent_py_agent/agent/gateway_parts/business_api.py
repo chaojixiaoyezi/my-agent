@@ -9,13 +9,14 @@ import os
 import re
 import secrets
 import sqlite3
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock, RLock
 from weakref import WeakSet
 
+from ..common.cancellation import ToolCancelled
 from ..common.opaque_id import is_opaque_id
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.background_agents import BackgroundAgentService
@@ -1105,6 +1106,11 @@ def execute_business(request, context, services):
         if isinstance(error, HostAPIError):
             message = _public_host_error_message(error)
     except (OSError, ValueError, TypeError, RuntimeError, KeyError) as error:
+        if isinstance(error, ToolCancelled) and spec is not None and spec.metadata["effect"] == "read":
+            from .http_service import http_read_cancellation_requested
+
+            if http_read_cancellation_requested():
+                raise
         # 未声明可公开的异常可能带参数原文。发布已知动作、失败阶段、异常类型和系统原因，
         # 领域端口返回以后出错时保留它已经产生的效果，不能把一次提交解释成可重试的写失败。
         mutating = entered and spec is not None and spec.metadata['effect'] != 'read'
@@ -1680,7 +1686,24 @@ def _send_list_method_busy(handler, request_id, decision):
     handler.wfile.write(body)
 
 
+def _business_read_scope(handler, action):
+    if type(action) is str:
+        try:
+            spec = resolve_business_action_spec(action)
+        except HostAPIError:
+            # 未知动作仍由原入口生成业务错误信封。
+            pass
+        else:
+            if spec.metadata["effect"] == "read":
+                from .http_service import cooperative_http_read
+
+                return cooperative_http_read(handler)
+    return nullcontext()
+
+
 def handle_client_business(handler, server):
+    from .http_service import HTTPReadDeadlineExpired
+
     seat = None
     request_id = 'invalid-request'
     try:
@@ -1707,7 +1730,19 @@ def handle_client_business(handler, server):
                 _send_list_method_busy(handler, request_id, decision)
                 return
             seat = (action, owner)
-        status, response = execute_business(request, context, services)
+        with _business_read_scope(handler, action):
+            status, response = execute_business(request, context, services)
+    except HTTPReadDeadlineExpired:
+        candidate = request.get("request_id")
+        if is_opaque_id(candidate, kind="request_id") and redact_diagnostic_text(candidate) == candidate:
+            request_id = candidate
+        status = 503
+        response = _response(request_id, error={
+            "code": "GATEWAY_HTTP_READ_DEADLINE_EXPIRED",
+            "message": "只读查询超过请求时限，查询已停止，未提交业务变更。请重新发起查询。",
+            "retryable": True,
+            "details": [],
+        }, effect="not_started")
     except (HostAPIError, BusinessError) as error:
         code, status, effect = _error_code(error)
         response = _response(request_id, error={'code': code, 'message': code,

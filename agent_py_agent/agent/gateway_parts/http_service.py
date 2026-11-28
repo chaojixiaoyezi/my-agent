@@ -23,6 +23,7 @@ import os
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from operator import attrgetter
@@ -32,6 +33,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..auth.configuration import build_gateway_auth_middleware, validate_gateway_auth_configuration
 from ..common import hot_json
+from ..common.cancellation import (
+    CancellationToken, ToolCancelled, bind_cancellation_token, current_cancellation_token,
+)
 from ..common.direct_socket_io import makefile_rb
 from ..common.fast_dataclass import fast_frozen
 from ..runtime_errors import runtime_error_report
@@ -62,6 +66,7 @@ from . import http_lanes
 from .io import (
     GatewayLockDeadlineExpired,
     gateway_request_deadline_scope,
+    gateway_request_remaining_seconds,
     gateway_request_response_committed,
     update_json_file_atomic,
 )
@@ -127,6 +132,56 @@ def _is_client_disconnect_error(exc: OSError) -> bool:
         exc,
         (BrokenPipeError, ConnectionAbortedError, ConnectionResetError),
     ) or exc.errno in _CLIENT_DISCONNECT_ERRNOS
+
+
+class HTTPReadDeadlineExpired(TimeoutError):
+    """已声明只读的 HTTP 业务超过原入队截止。"""
+
+
+class _HTTPReadCancellationToken(CancellationToken):
+    """只在真实 HTTP 只读业务的同步处理范围内绑定。"""
+
+
+def http_read_cancellation_requested() -> bool:
+    token = current_cancellation_token()
+    return isinstance(token, _HTTPReadCancellationToken) and token.cancelled
+
+
+@contextmanager
+def cooperative_http_read(handler):
+    """只让已确认只读的业务共享入队期限，并在可观察到传输中止时退出。"""
+    if gateway_request_remaining_seconds() is None:
+        yield
+        return
+    peer = getattr(handler, "connection", None)
+    abort = None
+
+    def cancelled():
+        nonlocal abort
+        if abort is not None:
+            return True
+        # 读取 SO_ERROR 不消费正文。正常 FIN 也可能来自仍在等待响应的半关闭客户端。
+        try:
+            socket_error = peer.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) if peer is not None else 0
+            disconnected = type(socket_error) is int and socket_error != 0
+        except OSError as exc:
+            disconnected = _is_client_disconnect_error(exc)
+        if disconnected:
+            abort = ConnectionAbortedError("HTTP read peer disconnected")
+        elif gateway_request_remaining_seconds() == 0:
+            abort = HTTPReadDeadlineExpired("HTTP read deadline expired")
+        return abort is not None
+
+    token = _HTTPReadCancellationToken(_external_check=cancelled)
+    try:
+        with bind_cancellation_token(token):
+            token.raise_if_cancelled()
+            yield
+            token.raise_if_cancelled()
+    except ToolCancelled as exc:
+        if abort is not None:
+            raise abort from exc
+        raise
 
 
 # 进程内单调计数器:ThreadingHTTPServer 下并发请求跑在同进程多线程,同毫秒同 pid 会撞出相同
