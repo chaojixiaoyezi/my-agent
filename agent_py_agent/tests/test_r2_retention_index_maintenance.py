@@ -82,19 +82,15 @@ def test_corrupt_candidate_index_reports_domain_failure_without_pinning_schedule
     assert report["next_action"]
 
 
-def test_held_or_absent_candidate_ledger_never_starts_migration(tmp_path, monkeypatch):
+def test_absent_candidate_ledger_never_starts_migration(tmp_path, monkeypatch):
     home = _owner(tmp_path)
+    home.owner_memory_candidates_jsonl.unlink()
 
     def no_advance(_service):
-        pytest.fail("held or absent candidate ledger must not start index migration")
+        pytest.fail("absent candidate ledger must not start index migration")
 
     monkeypatch.setattr(CandidateService, "advance_read_index", no_advance, raising=False)
-    retention = SimpleNamespace(applied=False, legal_hold=True, load_errors=[])
-    held = owner_maintenance.run_owner_storage_maintenance_slice(
-        home, {}, retention, now=200_000, state_locked=True)
-    assert "candidate_read_index" not in held
-    home.owner_memory_candidates_jsonl.unlink()
-    retention.legal_hold = False
+    retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     absent = owner_maintenance.run_owner_storage_maintenance_slice(
         home, {}, retention, now=200_000, state_locked=True)
     assert "candidate_read_index" not in absent

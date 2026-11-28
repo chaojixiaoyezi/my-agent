@@ -1649,8 +1649,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         if partition is not None or (coordinator and commit_transition is None) or (not coordinator and not state_locked):
             return
         state.pop('candidate_read_index', None)
-        if retention.legal_hold:
-            return
+        # 必要索引可在保全期间修复。候选账的清理义务由索引专用发表原样继承。
         report = _advance_candidate_read_index(home, commit_transition if coordinator else None)
         if report is not None:
             state['candidate_read_index'] = report
