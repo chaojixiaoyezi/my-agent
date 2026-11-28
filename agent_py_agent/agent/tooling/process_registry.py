@@ -24,7 +24,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
 from ..common.json_io import read_json_object
@@ -485,6 +485,26 @@ def _log_tail_result(raw: bytes, *, size: int, limit: int) -> ProcessLogTail:
                           "short_read" if short_read else "")
 
 
+# 本进程建过的 registry（弱引用，不延长无人再用的实例寿命）；fork 子侧回调逐个重置它们的进程私有状态。
+_LIVE_REGISTRIES: WeakSet[ProcessRegistry] = WeakSet()
+
+
+# LLM: after_in_child 在 fork 返回子进程之前、子进程任何代码取用继承锁之前运行；只换新锁和清本地句柄，不读写磁盘、不发信号。
+#   模块级出生身份/ps 关系缓存锁同理（ps 采集期间一直持锁），在途采集的领头线程不在子进程里，跟随者会无限等待；
+#   已缓存的内核出生身份描述的是别的进程，fork 后仍有效，保留。
+# 函数用途: fork 子侧重置全部存活 registry 的互斥、根锁表、回收标记与父进程 Popen 句柄缓存，以及模块级缓存锁与在途表。
+def _reset_registries_after_fork() -> None:
+    global _LEGACY_BIRTH_CACHE_LOCK, _PID_BIRTH_TOKEN_FLIGHTS, _PS_RELATION_CACHE_LOCK
+    _LEGACY_BIRTH_CACHE_LOCK, _PS_RELATION_CACHE_LOCK = threading.Lock(), threading.Lock()
+    _PID_BIRTH_TOKEN_FLIGHTS = {}
+    for registry in tuple(_LIVE_REGISTRIES):
+        registry._reset_after_fork_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_registries_after_fork)
+
+
 # LLM: 只缓存原Store记录和本进程句柄；指纹比较共用旧locale复核门，观察未知不复用句柄，锁仍registry到Store。
 #   移除缓存不放弃host回收责任；最多64个未退出Popen等后续操作非阻塞poll，不改变业务终态或发送信号。
 # 类用途: 按精确范围查询、等待和停止后台会话，兼容旧出生指纹但不新建权威或改写持久记录。
@@ -498,6 +518,20 @@ class ProcessRegistry:
         self._pending_reap: list[subprocess.Popen[str]] = []
         # 后台回收线程所属进程号；0 表示未运行。fork 后子进程里号不相等，按未运行重新拉起。
         self._reaper_pid = 0
+        _LIVE_REGISTRIES.add(self)
+
+    # LLM: fork 子进程只剩执行 fork 的线程；父进程其它线程持有的 _lock / 根锁在子进程里永远没人释放，第一次登记、
+    #   查询或拉起回收线程就会永久等待（daemonize 等 fork 不 exec 的路径）。父进程的 Popen 句柄不是子进程的子进程：
+    #   在子进程里 poll 会因 ECHILD 被误记成已退出，发信号则打到不属于自己的进程。
+    # 函数用途: 在 fork 子侧、任何继承锁被获取之前，重建进程私有互斥/根锁表/回收标记，并丢掉父进程的 Popen 句柄；
+    #   磁盘会话记录仍是权威，子进程按出生标识核对，不认领父进程句柄。
+    def _reset_after_fork_in_child(self) -> None:
+        self._lock = threading.Lock()
+        self._root_locks = WeakValueDictionary()
+        self._pending_reap = []
+        self._reaper_pid = 0
+        for record in self._processes.values():
+            record.process = None
 
     def _resolve_root(self, session_id: str, store_root: str | Path | None) -> str | None:
         if store_root:

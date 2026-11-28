@@ -78,7 +78,11 @@ def evaluate_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
     policy = facts.egress_policy
     if policy is None:
         return _evaluate_baseline_network_safety_gate(facts)
-    port = _url_port(facts.url)
+    try:
+        port = _url_port(facts.url)
+    except ValueError:
+        # 与原闸同一结构化拒绝：非法/越界端口不能以异常形式逃出闸门（被调用方误归为凭据或参数错误）。
+        return _deny("NETWORK_PORT_INVALID", {"url": _text(facts.url)})
     grants = _egress_private_grants(policy, port)
     if grants:
         facts = replace(facts, allowed_private_hosts=(*_string_items(facts.allowed_private_hosts), *grants))
@@ -660,14 +664,16 @@ class NetworkEgressPolicy:
                              separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    # LLM: 记录来自宿主边界，仍按同一严格校验重建；任何不合法都返回 None，由调用方失败关闭。
+    # LLM: 记录来自宿主边界/子代理快照，仍按同一逐条严格校验重建（source 不是授权依据）；任何不合法都返回 None，由调用方
+    #   失败关闭。条目数不套 owner 单份文档上限：合法封顶结果（deny 并集、allow 交集）必须能原样回读。
     # 函数用途: 从宿主边界记录还原策略对象。
     @classmethod
     def from_record(cls, record: object) -> NetworkEgressPolicy | None:
         if not isinstance(record, Mapping):
             return None
         try:
-            normalized = validate_network_egress({key: record[key] for key in _EGRESS_KEYS if key in record})
+            normalized = _normalized_network_egress({key: record[key] for key in _EGRESS_KEYS if key in record},
+                                                    max_entries=None)
         except NetworkEgressInvalid:
             return None
         if normalized is None or normalized["mode"] is None:
@@ -692,6 +698,13 @@ class _EgressRule:
 #   mode 缺省且 allow 非空即 allowlist；mode 与 allow 都缺省时返回 mode=None，交给调用方按 owner 身份取默认。
 # 函数用途: 校验并规范化 permissions.v1 network.egress，返回规范字典；字段缺失返回 None。
 def validate_network_egress(value: object) -> dict[str, Any] | None:
+    return _normalized_network_egress(value, max_entries=_EGRESS_RULE_MAX_ENTRIES)
+
+
+# LLM: owner 文档与宿主内部快照共用同一份逐条严格校验；条目数上限只约束 owner 手写文档（max_entries），宿主由合法文档
+#   封顶得到的有效快照（deny 并集、allow 交集）可以超过单份文档上限，回读时不能因此判为损坏而关网。
+# 函数用途: 校验并规范化出站策略对象，max_entries 为 None 时不限制条目数。
+def _normalized_network_egress(value: object, *, max_entries: int | None) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, Mapping):
@@ -702,8 +715,8 @@ def validate_network_egress(value: object) -> dict[str, Any] | None:
     mode = value.get("mode")
     if "mode" in value and (type(mode) is not str or mode not in EGRESS_MODES):
         raise NetworkEgressInvalid("network.egress.mode 只能是 open、public_only 或 allowlist")
-    allow = _validated_egress_rules(value.get("allow", []), "allow")
-    deny = _validated_egress_rules(value.get("deny", []), "deny")
+    allow = _validated_egress_rules(value.get("allow", []), "allow", max_entries=max_entries)
+    deny = _validated_egress_rules(value.get("deny", []), "deny", max_entries=max_entries)
     ports = _validated_denied_ports(value.get("denied_ports", []))
     if mode is None and allow:
         mode = "allowlist"
@@ -728,7 +741,8 @@ def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkE
 
 # LLM: 子代理只能更严：模式取更严一档（open < public_only < allowlist），deny/端口取并集。allow 在 allowlist 下是可达集合、
 #   在 public_only/open 下是私网授权，两种含义都只能取交集：只有一边是“open 且无条目”（不施加任何限制）时取另一边原样；
-#   其余情况按语义覆盖取双方都覆盖的条目（子域被父通配覆盖、子网被父网段覆盖、端口必须相容），任一边为空即为空。
+#   其余情况逐对求精确交集（地址维：主机/通配/网段取更窄者；端口维：不限 ∩ 端口 = 端口），去重并去掉被其它结果覆盖的
+#   冗余条目，结果恰为双方可达集合之交；任一边为空即为空。主机名规则与 IP 规则不同维，交集无法用单条规则表达时舍弃（保守）。
 #   public_only 与 allowlist 混合时结果是 allowlist + 交集条目（保守：丢掉另一边未覆盖的公网条目，宁可少放不可多放）。
 # 函数用途: 用父级策略给子级出站策略封顶；父级为 None 时原样返回。
 def cap_network_egress(child: NetworkEgressPolicy, parent: NetworkEgressPolicy | None) -> NetworkEgressPolicy:
@@ -737,15 +751,10 @@ def cap_network_egress(child: NetworkEgressPolicy, parent: NetworkEgressPolicy |
     mode = max((child.mode, parent.mode), key=lambda item: _EGRESS_MODE_RANK.get(item, 2))
     if child.mode == "open" and not child.allow:
         allow = parent.allow
-    elif parent.mode == "open" and not parent.allow:
+    elif (parent.mode == "open" and not parent.allow) or child.allow == parent.allow:
         allow = child.allow
     else:
-        child_rules = _parsed_egress_rules(child.allow)
-        parent_rules = _parsed_egress_rules(parent.allow)
-        allow = tuple(dict.fromkeys(
-            [rule.text for rule in child_rules if any(_rule_covers(other, rule) for other in parent_rules)]
-            + [rule.text for rule in parent_rules if any(_rule_covers(other, rule) for other in child_rules)]
-        ))
+        allow = _allow_intersection(_parsed_egress_rules(child.allow), _parsed_egress_rules(parent.allow))
     return NetworkEgressPolicy(
         mode=mode,
         allow=allow,
@@ -931,11 +940,12 @@ def _egress_next_step(decision: EgressDecision) -> str:
 
 # LLM: 规则文本先做长度/ASCII/空白检查，再拆端口；IPv6 带端口必须用方括号；/0 网段与永久禁止目标不能进 allow。
 # 函数用途: 校验一组 allow/deny 条目并返回去重后的规范文本元组。
-def _validated_egress_rules(values: object, field_name: str) -> tuple[str, ...]:
+def _validated_egress_rules(values: object, field_name: str, *,
+                            max_entries: int | None = _EGRESS_RULE_MAX_ENTRIES) -> tuple[str, ...]:
     if not isinstance(values, (list, tuple)):
         raise NetworkEgressInvalid(f"network.egress.{field_name} 必须是字符串列表")
-    if len(values) > _EGRESS_RULE_MAX_ENTRIES:
-        raise NetworkEgressInvalid(f"network.egress.{field_name} 超过 {_EGRESS_RULE_MAX_ENTRIES} 条")
+    if max_entries is not None and len(values) > max_entries:
+        raise NetworkEgressInvalid(f"network.egress.{field_name} 超过 {max_entries} 条")
     texts: list[str] = []
     for value in values:
         if not isinstance(value, str):
@@ -1082,6 +1092,59 @@ def _rule_covers(parent: _EgressRule, child: _EgressRule) -> bool:
     if child.host:
         return child.host.endswith("." + parent.suffix)
     return bool(child.suffix) and (child.suffix == parent.suffix or child.suffix.endswith("." + parent.suffix))
+
+
+# LLM: 地址维与端口维分别求交：网段只与同版本网段相交（CIDR 要么嵌套要么不相交，取更窄者）；精确主机与通配取被覆盖的主机，
+#   两个通配取更深者；主机名规则与 IP 规则不同维，交集不能用单条规则表达，返回 None（保守）。端口：不限 ∩ p = p，p ≠ q 为空。
+# 函数用途: 返回两条规则的精确交集规则，空交集返回 None。
+def _rule_intersection(left: _EgressRule, right: _EgressRule) -> _EgressRule | None:
+    if left.port is not None and right.port is not None and left.port != right.port:
+        return None
+    port = left.port if left.port is not None else right.port
+    if left.network is not None or right.network is not None:
+        if left.network is None or right.network is None or left.network.version != right.network.version:
+            return None
+        if left.network.subnet_of(right.network):  # type: ignore[arg-type]
+            narrower = left
+        elif right.network.subnet_of(left.network):  # type: ignore[arg-type]
+            narrower = right
+        else:
+            return None
+    elif left.host and right.host:
+        narrower = left if left.host == right.host else None
+    elif left.host:
+        narrower = left if left.host.endswith("." + right.suffix) else None
+    elif right.host:
+        narrower = right if right.host.endswith("." + left.suffix) else None
+    elif left.suffix == right.suffix or left.suffix.endswith("." + right.suffix):
+        narrower = left
+    elif right.suffix.endswith("." + left.suffix):
+        narrower = right
+    else:
+        narrower = None
+    if narrower is None:
+        return None
+    if narrower.port == port:
+        return narrower
+    body = narrower.text
+    if narrower.network is not None and narrower.network.version == 6:
+        body = f"[{body}]"
+    return _parse_egress_rule(f"{body}:{port}")
+
+
+# LLM: 交集是双方可达集合之交（逐对精确交集之并）；保持子级在前的确定顺序并去重，再删去被另一结果严格覆盖的冗余条目，
+#   使同一份策略与自身相交得到原集合。只读已校验的规范规则，不放宽任何一边。
+# 函数用途: 计算两组 allow 规则的精确交集，返回规范文本元组。
+def _allow_intersection(child_rules: tuple[_EgressRule, ...], parent_rules: tuple[_EgressRule, ...]) -> tuple[str, ...]:
+    merged: dict[str, _EgressRule] = {}
+    for left in child_rules:
+        for right in parent_rules:
+            rule = _rule_intersection(left, right)
+            if rule is not None:
+                merged.setdefault(rule.text, rule)
+    rules = tuple(merged.values())
+    return tuple(rule.text for rule in rules
+                 if not any(other is not rule and _rule_covers(other, rule) for other in rules))
 
 
 # LLM: 与原白名单主机名语法相同（通配只在开头 *.、后缀至少两级、无 URI 分隔符），但不在语法层排除 metadata 主机：

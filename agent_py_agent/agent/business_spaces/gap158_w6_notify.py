@@ -122,20 +122,30 @@ def notify_ready(call):
     return bool(getattr(_config(call), 'notify_delivery_enabled', False))
 
 
-# LLM: Layer 3：owner 出站策略（宿主网络闸同一判定）在 Agent 宿主可得的入口取一次，随投递链路传递；网络关闭或无 owner
-#   信息时返回 None，保持原通知行为（L1 不在本模块改变）。
-# 函数用途: 返回某个 owner Agent 宿主的出站策略。
+# LLM: owner 网络总开关关闭（含权限文件无效）的出站判定标记：permissions.v1 network 段管全部工具与宿主出站（信任文档 §7），
+#   通知配置、测试与投递都在 DNS 解析和发送之前按 NETWORK_DISABLED 拒绝，不能当作“没有 owner 出站层”放行。
+_OWNER_NETWORK_DISABLED = object()
+
+
+# LLM: Layer 3：owner 网络判定（宿主网络闸同一判定）在 Agent 宿主可得的入口取一次，随投递链路传递；总开关关闭返回
+#   _OWNER_NETWORK_DISABLED，策略不收窄或无 owner 信息的独立库返回 None（原通知行为不变）。
+# 函数用途: 返回某个 owner Agent 宿主的通知出站判定（关网标记、收窄策略或 None）。
 def _agent_egress(agent):
     from ..user_space.owner_policy import owner_network_scope
 
     enabled, egress = owner_network_scope(agent)
-    return egress if enabled and egress is not None and egress.restricts else None
+    if not enabled:
+        return _OWNER_NETWORK_DISABLED
+    return egress if egress is not None and egress.restricts else None
 
 
 def _validate_url(value, config, previous=(), *, deadline=None, egress=None):
     """配置检查和发送共用有界解析；传入期限时 DNS 消耗计入同次 HTTP 总预算。"""
     deadline = time.monotonic() + _timeout(config) if deadline is None else deadline
     try:
+        if egress is _OWNER_NETWORK_DISABLED:
+            # owner 已关网：不解析 DNS、不发送；错误码与其他宿主网络工具一致。
+            raise BusinessError('NETWORK_DISABLED')
         if type(value) is not str or any(ord(char) <= 32 or ord(char) == 127 for char in value):
             raise ValueError('url')
         url = _normalize_url(value)

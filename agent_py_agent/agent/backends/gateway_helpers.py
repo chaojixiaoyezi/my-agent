@@ -388,11 +388,15 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
             with _provider_interrupt_callback(response_guard.cancel):
                 try:
                     with _request_deadline_scope(request, response_guard):
-                        return finish_body_read(resp, read_response_body(resp, request))
+                        body = finish_body_read(resp, read_response_body(resp, request))
                 except _NETWORK_IO_ERRORS as exc:
                     if response_guard.cancelled:
                         raise InterruptedError("模型接口请求已被用户停止") from exc
                     raise
+                # 停止关 socket 也可能让读取以正常 EOF 返回：解码前在结束边界裁决，不把截断正文报成解析错误。
+                if response_guard.settle_completion():
+                    raise InterruptedError("模型接口请求已被用户停止")
+                return body
 
     try:
         raw = _retry_unlabeled_rejection(_once) if request.max_retries is None else _once()
@@ -427,6 +431,8 @@ def get_json(request: GatewayRequest) -> dict[str, Any]:
                     if response_guard.cancelled:
                         raise InterruptedError("模型接口请求已被用户停止") from exc
                     raise
+                if response_guard.settle_completion():
+                    raise InterruptedError("模型接口请求已被用户停止")
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
@@ -527,6 +533,9 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                     initial_deadline=initial_deadline,
                     hard_deadline=request.deadline,
                 )
+                # 流结束前先裁决停止：停止关 socket 让读取以正常 EOF 结束时，不能当作完整流静默收尾。
+                if response_guard.settle_completion():
+                    raise InterruptedError("模型接口流式请求已被用户停止")
                 if watchdog.timed_out:
                     raise _stream_timeout_error(request, watchdog.timeout_stage)
                 remaining_deadline_seconds(request.deadline)
@@ -682,19 +691,31 @@ class _GatewayResponseGuard:
         self.response = response
         self._lock = threading.Lock()
         self._closed = False
+        self._settled = False
         self.aborted = False
         self.cancelled = False
 
     # LLM: 只挂在停止回调上：先记下“本响应因用户/父任务停止而被关”，再唤醒读取。读线程据此把随后的断流判为用户停止，
     #   不再只靠读线程自己的中断标记（标记可能已被消费，或停止投递在另一线程/续体上）；否则一次主动取消会按传输失败
     #   计入端点熔断，把同节点其它新调用拦 60 s（2026-11-27 60 路压测：节点 1 客户端 cancel 后 20 s 出现
-    #   consecutive_failures=2 的共享退避）。空闲/期限超时仍走 interrupt，不置此位。
+    #   consecutive_failures=2 的共享退避）。空闲/期限超时仍走 interrupt，不置此位。读方已在结束边界裁决完成
+    #   （settle_completion）后到达的停止不再改判这份已完整读完的响应。
     # 函数用途: 以用户停止的名义关闭当前响应，并留下停止证明。
     def cancel(self) -> None:
         """用户停止关闭本响应，并留下可供读线程核对的停止证明。"""
         with self._lock:
+            if self._settled:
+                return
             self.cancelled = True
         self.interrupt()
+
+    # LLM: 读方在正常读到 EOF / 流结束、解码或宣布完成之前调用：与 cancel 同锁原子地关闭停止窗口。停止先到时
+    #   （关 socket 使读取以正常 EOF 返回）返回 True，由读方改抛用户停止；之后到达的停止不再改判已完成的响应。
+    # 函数用途: 在响应结束边界裁决“用户停止”还是“真正完成”。
+    def settle_completion(self) -> bool:
+        with self._lock:
+            self._settled = True
+            return self.cancelled
 
     # LLM: 当前响应的关闭只走这个串行 guard；socket 获取与严格读取共用唯一 helper，不关闭其它请求资源。
     #   aborted 记下“被中断/到期/读失败中止过”，长连接收尾据此拒绝把这条连接放回池。
@@ -1101,20 +1122,23 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
     opener = urllib.request.build_opener(*handlers)
     response = [None]
     try:
-        with (_provider_interrupt_callback(open_guard.abort), _request_deadline_scope(request, open_guard),
+        with (_provider_interrupt_callback(open_guard.cancel), _request_deadline_scope(request, open_guard),
               _capture_open_error_response(response)):
             _ensure_provider_open_active(open_guard)
             response[0] = (pooled_urlopen(target, req, transport_options) if target is not None
                            else opener.open(req, timeout=read_timeout))
             _ensure_provider_open_active(open_guard)
             first_event_deadline = open_guard.release()
+            if open_guard.cancelled:
+                # 停止与移交竞态：release 前已记下的停止证明仍归本次 open，关闭刚得到的响应并改抛用户停止。
+                raise InterruptedError("模型接口请求已被用户停止")
             if stream:
                 if first_event_deadline is not None and time.monotonic() >= first_event_deadline:
                     raise _stream_timeout_error(request, "first_event")
                 response[0]._provider_first_event_deadline = first_event_deadline
             return response[0]
     except Exception as exc:
-        _close_failed_provider_open(response[0], exc)
+        _close_failed_provider_open(response[0], exc, cancelled=open_guard.cancelled)
         if stream:
             remaining_deadline_seconds(request.deadline)
             if open_guard.first_event_expired or _is_timeout_exception(exc):
@@ -1138,22 +1162,23 @@ def _capture_open_error_response(response: list):
 
 
 
-# LLM: 中断只关本次打开的连接，不等待其它请求；打开前和打开后共用同一停止判据。
+# LLM: 中断只关本次打开的连接，不等待其它请求；打开前和打开后共用同一停止判据（线程中断标记或 guard 的停止证明）。
 # 函数用途: 在物理打开边界检查用户停止，并立即关闭本次连接。
 def _ensure_provider_open_active(guard) -> None:
-    if _provider_is_interrupted():
+    if _provider_is_interrupted() or getattr(guard, "cancelled", False):
         guard.abort()
         raise InterruptedError("模型接口请求已被用户停止")
 
 
 
-# LLM: HTTPError 正文留给原分类层读取；普通响应失败才中止，中断仍优先于底层网络异常。
+# LLM: HTTPError 正文留给原分类层读取；普通响应失败才中止，中断（线程标记或 open guard 的停止证明）仍优先于底层网络
+#   异常与首事件超时分类，用户停止不计入端点熔断。
 # 函数用途: 清理打开阶段失败的响应，保留原异常或改抛用户停止异常。
-def _close_failed_provider_open(response, exc: BaseException) -> None:
+def _close_failed_provider_open(response, exc: BaseException, *, cancelled: bool = False) -> None:
     if response is not None and response is not exc:
         with _gateway_response_scope(response) as (_, guard):
             guard.abort()
-    if _provider_is_interrupted():
+    if _provider_is_interrupted() or cancelled:
         raise InterruptedError("模型接口请求已被用户停止") from exc
 
 
@@ -1232,6 +1257,7 @@ class _GatewayOpenGuard:
         self._first_event_timer: DeferredCall | None = None
         self.first_event_deadline: float | None = None
         self.first_event_expired = False
+        self.cancelled = False
 
     # LLM: attach 只接受当前 attempt 创建的连接；若停止已先到达，连接必须在锁外立即关闭。
     # 函数用途: 登记 urllib 刚创建、可能正等待连接或响应头的 HTTP 连接。
@@ -1272,6 +1298,17 @@ class _GatewayOpenGuard:
             self._aborted = True
             if self._connection is not None:
                 _shutdown_http_connection(self._connection)
+
+    # LLM: 只挂在停止回调上（与 _GatewayResponseGuard.cancel 同一合同）：先留下“本次 open 因用户停止被关”的证明，再中断
+    #   connect/TLS/等待响应头（含长预填排队）。打开线程据此把随后的传输异常判为用户停止，不计入端点熔断；读线程自己的
+    #   中断标记可能已被消费或停止投递在另一线程/续体上。移交（release）之后到达的停止归响应 guard 处理。
+    # 函数用途: 以用户停止的名义中止 provider open 阶段，并留下停止证明。
+    def cancel(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self.cancelled = True
+        self.abort()
 
     # LLM: release 表示 HTTPResponse 已移交给 response guard 或 open 已失败；后续 callback 不得再碰该连接。
     # 函数用途: 清除 open 阶段连接引用并结束守卫生命周期。

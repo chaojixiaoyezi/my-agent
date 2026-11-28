@@ -9,6 +9,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
@@ -19,7 +20,13 @@ from ..common.cancellation import (
     cancellation_requested,
     register_cancellation_callback,
 )
-from ..contracts.gates.network_safety import NetworkEgressPolicy, egress_decision
+from ..contracts.gates.network_safety import (
+    GatewayEndpointConfig,
+    NetworkEgressPolicy,
+    NetworkSafetySettings,
+    _canonical_ip,
+    egress_decision,
+)
 from .models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -32,13 +39,33 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
-from .web import _default_network_resolver, _has_control_chars, _normalize_url
+from .web import (
+    _default_network_resolver,
+    _has_control_chars,
+    _network_safety_error,
+    _normalize_url,
+)
+from .web_fetch_runtime import FetchRawRequest, PinResult, fetch_raw_response
 from .web_http_helpers import scalar_text
 
 # 搜索查询词最多 512 字符：超长拒绝，防畸形查询。
 _MAX_QUERY_CHARS = 512
 # 搜索最多返回 10 条结果：够用又不刷屏。
 _MAX_SEARCH_RESULT_COUNT = 10
+# 搜索页面读取上限 2 MiB：与抓取正文一样有界，超过即报告该来源失败。
+_SEARCH_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+
+# LLM: 本次 provider 调用的宿主出站范围，仅在 owner 出站策略收窄时由 _search_with_providers 设置（按调用上下文隔离，
+#   不改共享 provider 对象）；内置 provider 的读取口据此改走与 web_fetch 相同的逐跳校验、固定 IP 传输。
+_SEARCH_EGRESS_SCOPE: ContextVar[NetworkSafetySettings | None] = ContextVar("web_search_egress_scope", default=None)
+
+
+# LLM: 逐跳校验传输拒绝某一跳（owner 出站策略或宿主网络闸）时携带原因码与说明，作为该 provider 的失败记录，不发请求。
+# 类用途: 表示一次搜索请求的某跳被网络闸拒绝。
+class _SearchEgressDenied(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(code)
+        self.code, self.message = code, message
 
 
 @dataclass(frozen=True)
@@ -75,6 +102,9 @@ class WebSearchProvider:
     """
 
     name = "base"
+    # Layer 3 传输能力：为 True 表示该 provider 的全部请求都经 _read_search_response（owner 出站策略收窄时逐跳校验、
+    #   固定 IP 连接）；自带传输的 provider 不能证明这一点，策略收窄时不使用。
+    checked_transport = False
 
     def search(self, query: str, limit: int) -> list[dict[str, str]]:
         raise NotImplementedError
@@ -87,6 +117,7 @@ class DuckDuckGoHtmlProvider(WebSearchProvider):
     parser_version = "duckduckgo_html.v1"
     # Layer 3：provider 固定出站目标，owner 出站策略按它裁决（与命令代理同一判定）。
     endpoint = ("duckduckgo.com", 443)
+    checked_transport = True
 
     def __init__(self, *, timeout: int):
         self.timeout = timeout
@@ -126,6 +157,7 @@ class BingHtmlProvider(WebSearchProvider):
     name = "bing_html"
     parser_version = "bing_html.v1"
     endpoint = ("www.bing.com", 443)
+    checked_transport = True
 
     def __init__(self, *, timeout: int):
         self.timeout = timeout
@@ -327,9 +359,12 @@ def _dedupe_search_results(results: list[_SearchResult], limit: int) -> list[_Se
 
 class WebSearchTool(BaseTool):
 
-    def __init__(self, *, max_results: int = 5, timeout: int, providers: list[WebSearchProvider] | None = None):
+    def __init__(self, *, max_results: int = 5, timeout: int, providers: list[WebSearchProvider] | None = None,
+                 gateway_endpoint_config: GatewayEndpointConfig | None = None):
         self.max_results = max(1, min(_MAX_SEARCH_RESULT_COUNT, max_results))
         self.timeout = timeout
+        # 本机 Gateway 端点配置（与 web_fetch 同源）；owner 出站策略收窄时逐跳 G6 判定使用。
+        self.gateway_endpoint_config = gateway_endpoint_config or GatewayEndpointConfig()
         # 多后端冗余(Bing 首选,DuckDuckGo 兜底):任一可用即可,告别单点故障。
         self.providers = providers or [
             BingHtmlProvider(timeout=timeout),
@@ -408,6 +443,7 @@ class WebSearchTool(BaseTool):
                 allowed_domains=request.allowed_domains,
                 blocked_domains=request.blocked_domains,
                 egress_policy=self.network_egress_policy,
+                gateway_endpoint=self.gateway_endpoint_config,
             )
         except ToolCancelled:
             return ToolHandlerOutcome(
@@ -456,9 +492,13 @@ def _search_with_providers(
     providers: list[WebSearchProvider], query: str, limit: int, *,
     allowed_domains: list[str] | None = None, blocked_domains: list[str] | None = None,
     egress_policy: NetworkEgressPolicy | None = None,
+    gateway_endpoint: GatewayEndpointConfig | None = None,
 ) -> _ProviderSearchResult:
     failures: list[dict[str, str]] = []
     observations: list[dict[str, Any]] = []
+    restricted = egress_policy is not None and egress_policy.restricts
+    scope = (NetworkSafetySettings(gateway_endpoint=gateway_endpoint or GatewayEndpointConfig(), egress_policy=egress_policy)
+             if restricted else None)
     for provider in providers:
         if cancellation_requested():
             raise ToolCancelled("cancelled")
@@ -466,16 +506,22 @@ def _search_with_providers(
         if denied is not None:
             failures.append(denied)
             continue
+        token = _SEARCH_EGRESS_SCOPE.set(scope)
         try:
             rows = provider.search(query, limit)
         except ToolCancelled:
             raise
+        except _SearchEgressDenied as exc:
+            failures.append({"provider": provider.name, "error": exc.code, "message": exc.message})
+            continue
         except urllib.error.HTTPError as exc:
             failures.append({"provider": provider.name, "error": f"HTTP {exc.code}"})
             continue
         except (urllib.error.URLError, TimeoutError, Exception) as exc:
             failures.append({"provider": provider.name, "error": exc.__class__.__name__})
             continue
+        finally:
+            _SEARCH_EGRESS_SCOPE.reset(token)
         observations.append({"provider": provider.name, "returned_count": len(rows),
                              "parser_version": str(getattr(provider, "parser_version", "unknown"))})
         if rows:
@@ -495,6 +541,10 @@ def _search_with_providers(
 def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPolicy | None) -> dict[str, str] | None:
     if policy is None or not policy.restricts:
         return None
+    if getattr(provider, "checked_transport", False) is not True:
+        # 自带传输的 provider 无法让每一跳都经宿主判定与固定 IP 连接：收窄策略下不使用（失败关闭）。
+        return {"provider": provider.name, "error": "EGRESS_TRANSPORT_UNCHECKED",
+                "message": "该搜索来源不经宿主逐跳出站校验传输；owner 出站策略收窄时不能使用，请改用内置搜索来源或 web_fetch。"}
     endpoint = getattr(provider, "endpoint", None)
     host, port = endpoint if isinstance(endpoint, tuple) and len(endpoint) == 2 else ("", 0)
     decision = egress_decision(host, port, policy, resolver=_default_network_resolver)
@@ -503,16 +553,20 @@ def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPo
     return {"provider": provider.name, "error": decision.code, "message": decision.message()}
 
 
-# LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。
+# LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。owner 出站策略收窄时改走逐跳
+#   校验传输（每跳含重定向都过同一网络闸并固定连接 IP）；未收窄时 urlopen 路径逐字节不变。
 # 函数用途: 可取消地读取最多 2 MiB 搜索页面，避免异常上游撑爆内存。
 def _read_search_response(request: urllib.request.Request, timeout: int) -> str:
     if cancellation_requested():
         raise ToolCancelled("cancelled")
+    scope = _SEARCH_EGRESS_SCOPE.get()
+    if scope is not None:
+        return _read_checked_search_response(request, timeout, scope)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         with register_cancellation_callback(response.close):
             try:
-                body = response.read(2 * 1024 * 1024 + 1)
-                if len(body) > 2 * 1024 * 1024:
+                body = response.read(_SEARCH_RESPONSE_MAX_BYTES + 1)
+                if len(body) > _SEARCH_RESPONSE_MAX_BYTES:
                     raise ValueError("搜索响应超过 2 MiB 上限")
             except (OSError, ValueError) as exc:
                 if cancellation_requested():
@@ -521,6 +575,61 @@ def _read_search_response(request: urllib.request.Request, timeout: int) -> str:
     if cancellation_requested():
         raise ToolCancelled("cancelled")
     return body.decode("utf-8", "replace")
+
+
+# LLM: 复用 web_fetch 的逐跳传输：每跳（含重定向）先过同一网络闸（owner 出站策略、Gateway 端口与本机探针、DNS 重绑定），
+#   再按判定的固定 IP 连接、TLS 仍用原主机名；整次预算、取消与 2 MiB 上限保持。结构化失败转回原 provider 失败口径。
+# 函数用途: 在 owner 出站策略收窄时读取一次搜索页面。
+def _read_checked_search_response(request: urllib.request.Request, timeout: int, settings: NetworkSafetySettings) -> str:
+    resolved_by_host: dict[str, tuple[str, ...]] = {}
+    raw = fetch_raw_response(
+        FetchRawRequest("web_search", request.full_url, request.get_method(), dict(request.header_items()), None,
+                        timeout, max_bytes=_SEARCH_RESPONSE_MAX_BYTES),
+        format_http_error=_search_http_error,
+        resolve_pin=lambda url: _search_pin(url, settings, resolved_by_host),
+    )
+    if not isinstance(raw, ToolHandlerOutcome):
+        if cancellation_requested():
+            raise ToolCancelled("cancelled")
+        return raw.body.decode("utf-8", "replace")
+    code = raw.reported_error_code or raw.error_code
+    status = raw.result_envelope.get("http_status")
+    if code == "CANCELLED" or cancellation_requested():
+        raise ToolCancelled("cancelled")
+    if isinstance(status, int):
+        raise urllib.error.HTTPError(request.full_url, status, "", None, None)  # type: ignore[arg-type]
+    if "network_safety_gate" in raw.result_envelope:
+        raise _SearchEgressDenied(code, raw.output)
+    if code == "TOOL_TIMEOUT":
+        raise TimeoutError("搜索请求超时")
+    if code == "ARTIFACT_TOO_LARGE":
+        raise ValueError("搜索响应超过 2 MiB 上限")
+    raise urllib.error.URLError(code or "NETWORK_REQUEST_FAILED")
+
+
+# LLM: 与 WebFetchTool._resolve_pin 同一做法：只解析一次并用这组地址过闸，同主机后续跳带上首次解析结果防重绑定。
+# 函数用途: 返回搜索请求某一跳的固定连接 IP 或结构化拒绝。
+def _search_pin(url: str, settings: NetworkSafetySettings, resolved_by_host: dict[str, tuple[str, ...]]) -> PinResult:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower().strip("[]").rstrip(".")
+        literal_ip = _canonical_ip(host)
+        resolved = (literal_ip,) if literal_ip else tuple(str(ip) for ip in _default_network_resolver(host))
+    except Exception:
+        host, literal_ip, resolved = "", "", ()
+    previous = resolved_by_host.get(host, ()) if host else ()
+    hop_settings = NetworkSafetySettings(gateway_endpoint=settings.gateway_endpoint, egress_policy=settings.egress_policy,
+                                         previous_resolved_ips=previous)
+    error = _network_safety_error("web_search", url, lambda _host: resolved, hop_settings)
+    if error is not None:
+        return PinResult(None, error)
+    if host and not literal_ip and resolved:
+        resolved_by_host.setdefault(host, resolved)
+    return PinResult(resolved[0] if resolved else None, None)
+
+
+# 函数用途: 逐跳传输遇到 HTTP 错误状态时返回结构化失败（状态码由传输层写入 http_status），交回 provider 失败口径。
+def _search_http_error(tool: str, error: urllib.error.HTTPError, _preview_chars: int) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(tool, False, f"HTTP {error.code}", error_code="NETWORK_REQUEST_FAILED")
 
 
 def _normalized_provider_results(provider_result: _ProviderSearchResult) -> list[_SearchResult]:

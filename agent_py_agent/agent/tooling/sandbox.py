@@ -508,12 +508,16 @@ def _resolved_existing_roots(roots: tuple[Path, ...]) -> tuple[Path, ...]:
 
 
 # LLM: allowlist 从空 tmpfs 根搭视图，不挂宿主 /；只读系统/授权根与显式写根分层覆盖，别名只恢复获准入口。
+#   Layer 3 出站 socket 目录要到 build_bwrap_argv 末尾（--remount-ro / 之后）才 --ro-bind，它的挂载点须先进脚手架，
+#   否则 bwrap 要在只读根上建目录（EROFS）而启动失败；无出站目录时脚手架与 argv 逐字节不变。
 # 函数用途: 构造 B7 有限读 bwrap 视图，未列出的宿主目录不会进入插件进程。
 def _allowlist_root_argv(bwrap: str, spec: SandboxSpec) -> list[str]:
     if spec.write_roots is None or not spec.system_read_roots:
         raise SandboxUnavailable("SANDBOX_UNAVAILABLE: ALLOWLIST_ROOTS_UNAVAILABLE")
     mount_roots = (*spec.system_read_roots, *spec.public_ro_roots,
                    *spec.write_roots, *spec.hidden_paths, *spec.read_only_paths)
+    if spec.egress_socket_dir is not None:
+        mount_roots = (*mount_roots, spec.egress_socket_dir)
     argv = [
         bwrap, "--die-with-parent", "--unshare-pid", "--unshare-uts", "--unshare-ipc",
         "--share-net" if spec.network_access else "--unshare-net", "--new-session", "--tmpfs", "/",

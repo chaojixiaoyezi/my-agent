@@ -136,7 +136,10 @@ def _register_network_tools(registry: Any, params: Any) -> None:
     from .remote_agent_push_tool import RemoteAgentPushTool
 
     registry.register(RemoteAgentPushTool(getattr(params, "remote_push_agent", None), timeout=params.http_timeout))
-    registry.register(WebSearchTool(max_results=params.max_matches, timeout=params.http_timeout))
+    registry.register(WebSearchTool(
+        max_results=params.max_matches, timeout=params.http_timeout,
+        gateway_endpoint_config=GatewayEndpointConfig(configured_port=getattr(params, "gateway_port", None)),
+    ))
     hosts_provider = getattr(params, "allowed_private_hosts_provider", None)
     owner_root = getattr(params, "artifact_root", None)
     registry.register(

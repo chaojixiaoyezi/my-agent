@@ -175,7 +175,9 @@ class ProviderBackoff:
                     row.failures, row.open_until = 0, 0.0
                     row.recovered_until = now + PROVIDER_SHARED_BACKOFF_MAX_SECONDS
                     row.generation += 1
-                elif outcome == "success" and permit.confirmed:
+                elif outcome == "success":
+                    # 本代次任一请求完整成功都证明线路已能完整交付：清掉确认探针暂存的连击数。只认整条成功的
+                    #   确认票据会让被放弃（/stop、非瞬时错误）的确认探针把连击数永久留在常驻线路上。
                     row.streak = 0
             if not row.active and not row.failures and now >= row.recovered_until:
                 self._circuits.pop(permit.key, None)

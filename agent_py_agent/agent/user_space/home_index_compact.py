@@ -588,8 +588,11 @@ def _retire_stage_group(target: Path, stem: str, cutoff: float) -> bool:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             held, current = os.fstat(fd), os.stat(lock, follow_symlinks=False)
-            if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
-                return False
+        except OSError:
+            return False  # 拿不到锁，或锁路径在 open 与 stat 之间被删/被换：不持有该组的活锁，不删
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            return False
+        try:
             if staging.stat(follow_symlinks=False).st_mtime > cutoff:
                 return False
         except FileNotFoundError:
@@ -605,14 +608,23 @@ def _retire_stage_group(target: Path, stem: str, cutoff: float) -> bool:
 
 # LLM: 本拍对 .stage.lock 持共享锁直到拍末，清扫者因此删不掉正在用的组；续拍不建 staging，staging 已被删时
 #   返回 None 让调用方按原"暂存缺失"重扫，绝不在空库上按旧偏移续扫（那会拼出缺行输出并替换权威索引）。
-#   锁路径若已换 inode（清扫者刚删完），本拍同样按缺失处理。
+#   锁路径若已换 inode（清扫者刚删完），本拍同样按缺失处理。无 flock 的平台（Windows）锁文件保护不了任何东西，
+#   陈旧清扫也整体跳过；在那里打开它反而让收尾删不掉（非共享删除），每个 token 永久漂一个，故不建锁文件，
+#   只建/touch staging，返回 -1（不是 FD，调用方不关闭）。
 # 函数用途: 锁住本拍要用的暂存组并 touch staging 作为在用证据；不可用时返回 None。
 def _hold_stage(lock: Path, staging: Path, *, create: bool) -> int | None:
     nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if fcntl is None:
+        if create:
+            os.close(os.open(staging, os.O_RDWR | os.O_CREAT | nofollow, 0o600))
+        try:
+            os.utime(staging)
+        except FileNotFoundError:
+            return None
+        return -1
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
     try:
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+        fcntl.flock(fd, fcntl.LOCK_SH)
         held, current = os.fstat(fd), os.stat(lock, follow_symlinks=False)
         if (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino):
             if create:
@@ -707,7 +719,8 @@ def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=
         if abandon:
             for suffix in _STAGE_SUFFIXES:
                 _discard(target.with_name(stem + suffix))
-        os.close(held)
+        if held >= 0:  # 无 flock 平台没有锁 FD（-1），没有可关的句柄
+            os.close(held)
 
 
 # LLM: compact_index_page 持有 staging 共享锁后的原分拍主体（逐字未改语义）：扫描、写出与提交三阶段。

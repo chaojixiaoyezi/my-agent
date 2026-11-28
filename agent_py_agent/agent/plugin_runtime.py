@@ -56,7 +56,7 @@ from .plugin_sandbox import (
     SANDBOX_TMP_DIRECTORY,
     PluginInterpreterPaths,
     PluginV8Sandbox,
-    plugin_egress_spec,
+    plugin_egress_plan,
     plugin_owner_egress_record,
     plugin_sandbox_problem,
     plugin_sandbox_spec,
@@ -1116,6 +1116,8 @@ class PluginMCPClient(MCPStdioClient):
         self._source_raw_argv = (command, *args)
         self._source_sandbox_spec = None
         self._source_egress_record = None
+        # 本次启动 argv 所用路由的出站规划（持有路由租约）：保留到下一次启动刷新替换或客户端永久关闭，丢弃即释放路由。
+        self._source_egress_plan = None
         self._source_configurations = ()
         # 插件自有数据按 owner + 插件 ID 固定一处，跨版本、停用和重新启用保留；卸载默认也不清（见 PLUGIN_LIFECYCLE）
         data_dir = plugin_data_dir(owner, installation.manifest.plugin_id)
@@ -1138,7 +1140,8 @@ class PluginMCPClient(MCPStdioClient):
                                        host_exclusive_roots=self._host_exclusive_roots)
             self._source_sandbox_spec = spec
             self._source_egress_record = plugin_owner_egress_record(owner) if spec.network_access else None
-            command, *args = sandboxed_plugin_argv([command, *args], plugin_egress_spec(spec, self._source_egress_record))
+            launch_spec, self._source_egress_plan = plugin_egress_plan(spec, self._source_egress_record)
+            command, *args = sandboxed_plugin_argv([command, *args], launch_spec)
             sandbox_env = {"TMPDIR": str(data_dir / SANDBOX_TMP_DIRECTORY)}
         settings = canonical_plugin_settings(load_strict_json(installation.settings_json or "{}"),
                                              installation.manifest.settings_schema)
@@ -1387,12 +1390,16 @@ class PluginMCPClient(MCPStdioClient):
         with self._credential_session_lock:
             self._credential_session_bindings.clear()
         stop_transport = super().stop
-        receipt = stop_transport()
-        if self.lazy and getattr(receipt, "method", "") == "launch_pending":
-            # 当前启动线程会按原托管回执回收候选，关闭者等待同一次启动收口。
-            with self._lazy_lock:
-                return stop_transport()
-        return receipt
+        try:
+            receipt = stop_transport()
+            if self.lazy and getattr(receipt, "method", "") == "launch_pending":
+                # 当前启动线程会按原托管回执回收候选，关闭者等待同一次启动收口。
+                with self._lazy_lock:
+                    return stop_transport()
+            return receipt
+        finally:
+            # 永久关闭后不再有本客户端的插件进程使用出站路由；清理未确认的残留进程随路由退役断网（失败关闭）。
+            self._swap_source_egress_plan(None)
 
     def disconnect(self, *, transport):
         with self._state_lock:
@@ -1412,16 +1419,36 @@ class PluginMCPClient(MCPStdioClient):
 
 
     # LLM: 只用固定激活owner、原未包装argv和原沙箱权限spec；来源从唯一repository现读，替换config不修改旧transport。
-    # 函数用途: 为下一次实际启动刷新来源CAS和平台argv，禁止嵌套包装或沿用构造时的旧profile。
+    #   owner 网络段每次实际启动都现读：关网/收窄立即生效，放宽以客户端创建期记录为上界（与冻结沙箱规格同一原则）。
+    #   只在无旧transport时调用（首启或重连已确认清理原进程），所以新规划替换并释放上一份不会切断仍在运行的插件。
+    # 函数用途: 为下一次实际启动刷新来源CAS、出站规划和平台argv，禁止嵌套包装或沿用构造时的旧profile。
     def _refresh_source_launch(self):
         spec = self._source_sandbox_spec
         configurations = process_source_configurations(self.activation_ref.owner().home_dir,
                                                        full_access=bool(spec and spec.full_access))
         argv = list(self._source_raw_argv)
+        plan = None
         if spec is not None:
-            argv = sandboxed_plugin_argv(argv, plugin_egress_spec(spec, getattr(self, "_source_egress_record", None)))
+            record = (plugin_owner_egress_record(self.activation_ref.owner(),
+                                                 ceiling=getattr(self, "_source_egress_record", None))
+                      if spec.network_access else None)
+            launch_spec, plan = plugin_egress_plan(spec, record)
+            argv = sandboxed_plugin_argv(argv, launch_spec)
         self.config = replace(self.config, command=argv[0], args=argv[1:])
         self._source_configurations = configurations
+        self._swap_source_egress_plan(plan)
+        if self.is_closed():
+            # 与 stop 并发：关闭已发生则本次规划不会被任何进程使用。
+            self._swap_source_egress_plan(None)
+
+    # LLM: 交换在状态锁内完成，释放在锁外（租约释放只入无锁队列，不取出站代理锁）；同一规划重复释放无副作用。
+    # 函数用途: 换上新的出站规划并释放被替换的那一份。
+    def _swap_source_egress_plan(self, plan):
+        with self._state_lock:
+            previous = getattr(self, "_source_egress_plan", None)
+            self._source_egress_plan = plan
+        if previous is not None and previous is not plan:
+            previous.release()
 
 
     # LLM: 固定激活owner不来自模型；沙箱FullAccess依赖集合每次鲜活复核，普通插件只比较本owner。

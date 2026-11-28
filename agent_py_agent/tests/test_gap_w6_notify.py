@@ -23,6 +23,7 @@ from agent_py_agent.agent.business_spaces.v13_store import V13Store
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.gateway_parts.business_api import bind_business_context
 from agent_py_agent.agent.gateway_parts.business_api_v13 import V13Call
+from agent_py_agent.agent.user_space import owner_policy
 
 
 @pytest.fixture
@@ -53,6 +54,9 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, 'getaddrinfo', no_network)
     monkeypatch.setattr(socket, 'create_connection', no_network)
     monkeypatch.setattr(notify, '_default_network_resolver', lambda _host: ('93.184.216.34',))
+    # 本夹具的宿主是没有可读权限文件的假 local/main home；按 owner 网络合同读不到权限即关网，这里显式给出
+    #   “网络开启、无出站收窄”的 owner 判定。关网与收窄的通知行为由 test_triple_rework_owner_network_scope 覆盖。
+    monkeypatch.setattr(owner_policy, 'owner_network_scope', lambda _agent: (True, None))
     raw_send = notify._send_webhook
     monkeypatch.setattr(notify, '_send_webhook', send)
     raw_kick = notify._kick

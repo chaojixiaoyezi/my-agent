@@ -1596,19 +1596,19 @@ class RuntimeRepository(
                 if stale is None:
                     return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed", **diagnostics}
                 diagnostics["stale_unbound_attempt"] = stale
-                # 请求最后绑定的 attempt 仍按原口径过副作用证明：unknown 必须证明，非终态不能被跳过。
+                # 请求最后绑定的 attempt 仍按原口径过副作用证明，非终态不能被跳过。证明不看生命周期标签：被新代取代转成
+                #   cancelled（正常路径）或 failed 的 A1 同样可能已执行工具，未结算/缺回执/资源不稳就照原结构阻断。
                 bound_status = str(stale["bound_attempt_status"])
                 if bound_status not in _ATTEMPT_TERMINAL_STATUSES:
                     return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed", **diagnostics}
-                if bound_status == ATTEMPT_STATUS_UNKNOWN:
-                    bound_report = _active_turn_effect_recovery_report(conn, expected_attempt_id, recorded)
-                    if bound_report.get("ok") is not True:
-                        return {"recovered": False, "status": "blocked", "attempt_id": expected_attempt_id,
-                                **bound_report, **diagnostics}
-                    if int(bound_report.get("cancelled_unstarted_operation_count") or 0):
-                        # 原路径只在 current attempt 上取消未启动的领取；这里不替非 current 的绑定 attempt 改账，仍拒绝。
-                        return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed",
-                                "attempt_id": expected_attempt_id, **diagnostics}
+                bound_report = _active_turn_effect_recovery_report(conn, expected_attempt_id, recorded)
+                if bound_report.get("ok") is not True:
+                    return {"recovered": False, "status": "blocked", "attempt_id": expected_attempt_id,
+                            **bound_report, **diagnostics}
+                if int(bound_report.get("cancelled_unstarted_operation_count") or 0):
+                    # 原路径只在 current attempt 上取消未启动的领取；这里不替非 current 的绑定 attempt 改账，仍拒绝。
+                    return {"recovered": False, "status": "blocked", "reason": "execution_binding_changed",
+                            "attempt_id": expected_attempt_id, **diagnostics}
             attempt_status = str(row["attempt_status"] or "")
             if attempt_status in {"running", "created"} and _mark_dead_runner_attempt_unknown(
                 conn, row, time.time(),

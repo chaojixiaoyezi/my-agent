@@ -1207,10 +1207,15 @@ class ScriptRunner:
         agent_home_root: str | Path | None = None,
         run_out_quota: object = None,
         network_egress: dict[str, object] | None = None,
+        network_enabled: bool = True,
     ):
         self.owner_home = Path(owner_home).absolute()
         # Layer 3：宿主下发的 owner 出站记录（owner_policy.owner_egress_record 形状）；None 不施加出站层，执行链不变。
         self.network_egress = dict(network_egress) if isinstance(network_egress, dict) else None
+        # L1：宿主下发的 owner/父级网络总开关；False 时任何脚本声明或调用覆盖都只能断网运行。
+        if type(network_enabled) is not bool:
+            raise ValueError('network_enabled必须是布尔值')
+        self.network_enabled = network_enabled
         self.owner_scope_root, self.agent_home_root = _owner_read_boundary(owner_scope_root, agent_home_root)
         self.scripts_root = self.owner_home / 'scripts'
         self.use_sandbox, self.strict_sandbox = use_sandbox, strict_sandbox
@@ -1354,6 +1359,8 @@ class ScriptRunner:
         cred_stack = ExitStack()
         cred_file = None
         cancelling: ToolCancelled | None = None
+        # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
+        egress: SandboxEgressPlan | None = None
         try:
             history = script_history_record(self.owner_home, script_id, self.workspace_root)
             if history is not None:
@@ -1365,10 +1372,13 @@ class ScriptRunner:
             if history is None:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                           metadata['code'], file_mode=0o700)
-            net_allowed = _network_access(metadata, network_access)
+            net_allowed = _network_access(metadata, network_access) and self.network_enabled
+            # owner 关网或出站收窄时必须有平台沙箱或断网守卫兜底；不能在规划改写 egress 之后再推导。
+            network_enforced = not self.network_enabled or self.network_egress is not None
             egress = plan_sandbox_egress(self.network_egress, network_access=net_allowed)
             if egress.route is not None and not self.use_sandbox:
-                # 出站强制只能在平台沙箱里实现；无沙箱时按无法强制断网。
+                # 出站强制只能在平台沙箱里实现；无沙箱时按无法强制断网，本次不用的路由立即释放。
+                egress.release()
                 egress = SandboxEgressPlan(False, None, 'unavailable:EGRESS_SANDBOX_REQUIRED')
             net_allowed = egress.network_access
             if egress.fact:
@@ -1469,7 +1479,8 @@ class ScriptRunner:
                 capture['egress'] = 'unavailable:EGRESS_SANDBOX_NOT_APPLIED'
             enforces_scope = exact_read_scope or self.restrict_to_roots or cred_lease is not None or bool(self.owner_scope_root or hidden_paths or protected_paths
                 or denied_write_roots or host.patterns or host.directory_write_patterns or host.directory_unlink_patterns)
-            guarded = enforces_scope and interpreter == 'python3'
+            # 平台沙箱未生效时，owner 关网/出站收窄同样需要 Python 断网守卫（network_access 已为 False）。
+            guarded = (enforces_scope or (network_enforced and not applied_sandbox)) and interpreter == 'python3'
             if guarded:
                 guard = safe_path(folder, '_sandbox_guard.py')
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, guard.name),
@@ -1499,7 +1510,7 @@ class ScriptRunner:
                     guard_cfg['credential_read_file'] = str(cred_file.env_path)
                 env['MY_AGENT_SCRIPT_GUARD_JSON'] = json.dumps(guard_cfg)
                 command = [executable, '-I', '-B', str(guard), str(entrypoint)]
-            elif (enforces_scope or egress.route is not None) and not applied_sandbox:
+            elif (enforces_scope or network_enforced) and not applied_sandbox:
                 refusal = SandboxUnavailableError('SANDBOX_UNAVAILABLE: NESTED_SHELL_SANDBOX_UNAVAILABLE')
                 refusal.inner_code, refusal.stage, refusal.effect_outcome = (
                     'NESTED_SHELL_SANDBOX_UNAVAILABLE', 'sandbox_prepare', 'not_started')
@@ -1517,6 +1528,8 @@ class ScriptRunner:
             cancelling = exc
             raise
         finally:
+            if egress is not None:
+                egress.release()
             try:
                 try:
                     cred_stack.close()

@@ -6,20 +6,24 @@
 # 模块用途: 把沙箱命令的代理请求从命名空间回环转发到宿主出站代理，并以原命令替换自身。
 from __future__ import annotations
 
+import errno
 import os
 import selectors
 import signal
 import socket
 import sys
 import threading
+import time
 
 _PRCTL_PDEATHSIG_CODE = 1  # prctl PR_SET_PDEATHSIG 操作码（协议身份，非可调数值）
 # 单次转发读取的字节数。
 _FORWARDER_CHUNK_BYTES = 65536
-# 父进程意外先于死亡信号设置退出时，子进程轮询父进程身份的间隔（秒）。
+# 父进程意外先于死亡信号设置退出时，子进程轮询父进程身份的间隔（秒）；accept 瞬时错误的退避也沿用此间隔。
 _FORWARDER_PARENT_POLL_SECONDS = 1.0
 _PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 _CLEARED_NAMES = ("ALL_PROXY", "all_proxy")
+# 表示监听 socket 本身已关闭/失效的 accept 错误码（协议身份）；其余错误码（EMFILE/ENFILE/ECONNABORTED 等）按瞬时处理。
+_LISTENER_CLOSED_ERRNOS = frozenset({errno.EBADF, errno.EINVAL, errno.ENOTSOCK})
 
 
 # LLM: 参数固定为 --uds <路径> -- <命令...>；任何缺项都以 2 退出且不执行命令，不猜测。
@@ -107,6 +111,14 @@ def _serve(listener: socket.socket, socket_path: str, parent: int) -> None:
     signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
     if os.getppid() != parent:
         return
+    _accept_loop(listener, socket_path, parent)
+
+
+# LLM: 单个连接的失败只影响该连接：转发线程起不来时只关闭该客户端；accept 的瞬时错误（EMFILE/ENFILE/ECONNABORTED 等）
+#   按父进程轮询间隔退避后继续并复查父进程身份；只有监听 socket 真正关闭或父进程身份变化才结束循环，否则命令还在运行、
+#   转发器却已退出，之后每个代理连接都会被拒。不做 setsid/dup2，可在进程内测试。
+# 函数用途: 转发子进程的接受循环。
+def _accept_loop(listener: socket.socket, socket_path: str, parent: int) -> None:
     listener.settimeout(_FORWARDER_PARENT_POLL_SECONDS)
     while True:
         try:
@@ -115,8 +127,18 @@ def _serve(listener: socket.socket, socket_path: str, parent: int) -> None:
             if os.getppid() != parent:
                 return
             continue
-        client.settimeout(None)
-        threading.Thread(target=_forward, args=(client, socket_path), daemon=True).start()
+        except OSError as exc:
+            if listener.fileno() == -1 or exc.errno in _LISTENER_CLOSED_ERRNOS:
+                return
+            time.sleep(_FORWARDER_PARENT_POLL_SECONDS)
+            if os.getppid() != parent:
+                return
+            continue
+        try:
+            client.settimeout(None)
+            threading.Thread(target=_forward, args=(client, socket_path), daemon=True).start()
+        except (OSError, RuntimeError):
+            client.close()
 
 
 # 函数用途: 入口：绑定回环端口、fork 出转发子进程，再用注入代理环境的原命令替换当前进程。

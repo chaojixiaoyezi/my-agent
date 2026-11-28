@@ -369,37 +369,67 @@ def plugin_sandbox_problem(
     return ""
 
 
-# LLM: 插件进程按其 owner 的 permissions.v1 network.egress（含 Option B 身份默认）走 Layer 3；读不到策略时返回无效记录，
-#   由出站规划按 unavailable:EGRESS_POLICY_INVALID 断网启动（失败关闭）。owner 网络总开关关闭或策略不收窄时返回 None，
-#   插件 argv 逐字节不变。宿主全局内网白名单不在插件运行上下文中，插件只认 owner 自己的 allow 条目（更严）。
-# 函数用途: 为插件 owner 生成出站规划记录。
-def plugin_owner_egress_record(owner: object) -> dict[str, object] | None:
+# owner 网络总开关关闭（含坏权限）时的插件出站记录模式：插件按 L1 断网启动，不经出站代理、不记代理失败。
+PLUGIN_OWNER_NETWORK_DISABLED_MODE = "disabled"
+# owner 策略读不到或记录损坏时的插件出站记录模式：交给出站规划按 EGRESS_POLICY_INVALID 断网（失败关闭）。
+PLUGIN_OWNER_NETWORK_INVALID_MODE = "invalid"
+
+
+# LLM: 插件进程按其 owner 的 permissions.v1 network 段（含 Option B 身份默认）走 L1 + Layer 3：总开关关闭返回
+#   {"mode": "disabled"}（断网启动），读不到策略返回 {"mode": "invalid"}（失败关闭），策略不收窄返回 None（argv 逐字节不变）。
+#   ceiling 为客户端创建期的同形记录：每次实际启动都重读 owner 策略并与它取交集（收窄立即生效、放宽以创建期为上界）。
+#   宿主全局内网白名单不在插件运行上下文中，插件只认 owner 自己的 allow 条目（更严）。
+# 函数用途: 为插件 owner 生成本次启动的出站规划记录。
+def plugin_owner_egress_record(owner: object, *, ceiling: object = None) -> dict[str, object] | None:
+    from collections.abc import Mapping
     from types import SimpleNamespace
 
+    from .contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
     from .user_space.home_layout import home_paths
     from .user_space.owner_policy import owner_egress_record, resolve_effective_owner_policy
     from .user_space.owner_resolver import home_paths_with_owner
 
+    closed = (PLUGIN_OWNER_NETWORK_DISABLED_MODE, PLUGIN_OWNER_NETWORK_INVALID_MODE)
+    if isinstance(ceiling, Mapping) and ceiling.get("mode") in closed:
+        return {"mode": ceiling["mode"]}
     try:
         paths = home_paths_with_owner(home_paths(owner.root), owner)  # type: ignore[attr-defined]
         policy = resolve_effective_owner_policy(paths)
     except (AttributeError, OSError, TypeError, ValueError):
-        return {"mode": "invalid"}
+        return {"mode": PLUGIN_OWNER_NETWORK_INVALID_MODE}
     if not policy.network_enabled:
-        return None
-    return owner_egress_record(SimpleNamespace(home_paths=paths, config=None), policy.network_egress)
+        return {"mode": PLUGIN_OWNER_NETWORK_DISABLED_MODE}
+    egress = policy.network_egress
+    if ceiling is not None:
+        bound = NetworkEgressPolicy.from_record(ceiling)
+        if bound is None:
+            return {"mode": PLUGIN_OWNER_NETWORK_INVALID_MODE}
+        egress = cap_network_egress(egress, bound)
+    return owner_egress_record(SimpleNamespace(home_paths=paths, config=None), egress)
 
 
-# LLM: Layer 3 在调用 sandboxed_plugin_argv 之前套到规格上，该函数的调用形状不变。每次实际启动（含重连刷新）都
-#   重新规划，路由失效后不沿用旧端口；无法强制时断网启动。无记录或规格本就断网时原样返回，argv 逐字节不变。
-# 函数用途: 按 owner 出站记录返回本次插件启动应使用的沙箱规格。
-def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> AttemptSandboxSpec:
+# LLM: Layer 3 在调用 sandboxed_plugin_argv 之前套到规格上。每次实际启动（含重连刷新）都重新规划，路由失效后不沿用旧端口；
+#   owner 关网按 L1 断网，无法强制时断网启动；无记录或规格本就断网时原样返回，argv 逐字节不变。返回的规划持有路由租约，
+#   调用方须在插件传输存活期间保留它，丢弃即释放路由。
+# 函数用途: 按 owner 出站记录返回本次插件启动的沙箱规格及其出站规划（无规划时为 None）。
+def plugin_egress_plan(spec: AttemptSandboxSpec, egress_record: object) -> tuple[AttemptSandboxSpec, object]:
+    from collections.abc import Mapping
+
     if egress_record is None or not spec.network_access:
-        return spec
+        return spec, None
+    if isinstance(egress_record, Mapping) and egress_record.get("mode") == PLUGIN_OWNER_NETWORK_DISABLED_MODE:
+        return replace(spec, network_access=False, egress_route=None), None
     from .attempt.egress_broker import plan_sandbox_egress
 
     plan = plan_sandbox_egress(egress_record, network_access=True)
-    return replace(spec, network_access=plan.network_access, egress_route=plan.route)
+    return replace(spec, network_access=plan.network_access, egress_route=plan.route), plan
+
+
+# LLM: 兼容旧两参调用形状：只返回规格（预检/展示用）。规划在这里被丢弃，其路由租约随即释放、约一个轮询周期内退役，
+#   所以返回规格不能用来启动进程；实际启动路径必须改用 plugin_egress_plan 并在插件进程存活期间持有规划。
+# 函数用途: 按 owner 出站记录返回本次插件启动应使用的沙箱规格。
+def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> AttemptSandboxSpec:
+    return plugin_egress_plan(spec, egress_record)[0]
 
 
 # LLM: 没有宿主来源（未经可信配置的直接构造）时不附加参数，原两参预检调用与客户端工厂参数形状不变；

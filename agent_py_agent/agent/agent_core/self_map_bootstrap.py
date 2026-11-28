@@ -244,11 +244,14 @@ def _script_runtime_options(agent):
     )
     from ..settings.secret_ref import managed_secret_environment_names
     from ..tooling.write_boundary import SandboxWriteProtection, _boundary_paths
-    from .tool_runtime_ledger import write_boundary_with_runtime_ledger
+    from .tool_runtime_ledger import _attach_owner_network_scope, write_boundary_with_runtime_ledger
 
     params = getattr(agent, '_current_run_params', None)
     boundary = write_boundary_with_runtime_ledger(agent, params) if params is not None else {}
     boundary = boundary or {}
+    if params is None:
+        # 无 RunParams 的原生/定时入口同样复核 owner 网络总开关与出站策略（与工具入口同一判定），不沿空边界开网。
+        _attach_owner_network_scope(boundary, agent)
     owner_scope = (str(boundary.get('effective_owner_scope_root') or '').strip() or effective_owner_scope_root(
         agent, context_scope=getattr(params, 'context_scope', 'default'), write_boundary=boundary))
     workspace = (boundary.get('execution_cwd')
@@ -281,6 +284,8 @@ def _script_runtime_options(agent):
         'owner_scope_root': owner_scope or None, 'agent_home_root': agent.home_paths.root,
         'delivery_handler': _script_delivery_handler(agent, params),
         'run_out_quota': getattr(agent, 'owner_quota', None),
+        # L1：owner/父级网络总开关（含坏权限关网）只能收窄脚本声明，不能被丢成“无出站层”。
+        'network_enabled': boundary.get('network_access_mode') != 'disabled',
         # Layer 3：与命令沙箱同一份宿主下发的 owner 出站记录（含子代理封顶）。
         'network_egress': boundary.get('network_egress')}
 

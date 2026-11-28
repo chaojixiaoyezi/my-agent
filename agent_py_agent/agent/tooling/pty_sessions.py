@@ -534,6 +534,10 @@ class PtySessionRegistry:
             os.close(slave_fd)
             raise
         launch.spawned = True
+        # Layer 3：出站路由租约锚定到本会话进程句柄；规划随本帧丢弃后，路由仍保活到进程结束（或句柄回收）。
+        bind_egress = getattr(sandbox.egress_plan, "bind_process", None)
+        if bind_egress is not None:
+            bind_egress(process)
         tail_hold_fd = _hold_slave_for_tail(slave_fd)
         from .host_output_redaction import HostOutputStreamRedactor
         redaction = sandbox.host_output_redaction

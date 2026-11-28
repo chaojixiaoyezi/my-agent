@@ -1674,6 +1674,8 @@ class ShellTool(BaseTool):
             return ToolHandlerOutcome(self.model_spec.name, False, f"后台命令未启动：{type(exc).__name__}",
                                       error_code="SANDBOX_UNAVAILABLE" if isinstance(exc, SandboxUnavailable) else "COMMAND_FAILED",
                                       effect_outcome="not_started")
+        # Layer 3：出站路由租约交给后台宿主进程句柄，进程结束（或句柄回收）前路由不退役；启动失败时规划随本帧释放。
+        egress.bind_process(hosted.process)
         try:
             record = process_registry.attach(hosted.record, hosted.process, hosted.store_root)
             _record_background_job(jobs_dir, record.pid, command, log_path, session_id=record.session_id, process_pid=record.child_pid)

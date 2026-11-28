@@ -5,6 +5,8 @@
 #   HTTP 代理（向上游也只发固定 IP）。每条隧道一条结构化审计日志；全局与单路由并发都有上限；监听线程退出后由下一次
 #   取路由重建（监督）；close() 关闭全部监听与在途隧道。拒绝一律返回带原因码、目标、模式与下一步的 403，不静默断开。
 #   路由一经创建只按快照策略裁决：策略变化产生新路由，下一次启动的进程立即生效；已运行进程沿用启动时策略（与 L1 一致）。
+#   路由按租约存活（RouteLease：规划持有、或经 bind_process 锚定到进程句柄）：最后一个租约释放且无在途隧道后，由该路由
+#   监听线程的空闲周期（或 reap_idle_routes）退役，路由上限只数存活路由；route_for 取得的路由被钉住、永不自动退役。
 #   改动须同步 test_egress_broker.py、test_egress_sandbox_e2e.py 与 docs/design/GATEWAY_LOCAL_TRUST.md。
 # 模块用途: 为受 owner 出站策略约束的沙箱进程提供唯一出网通道，并为沙箱规划、/status 与工具结果提供出站事实。
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import atexit
 import base64
 import binascii
+import collections
 import hashlib
 import hmac
 import importlib.util
@@ -29,6 +32,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +63,10 @@ _EGRESS_REPLY_TIMEOUT_SECONDS = 2.0
 _EGRESS_FORWARDER = Path(importlib.util.find_spec("agent_py_agent.agent.attempt.egress_forwarder").origin)
 _HOP_BY_HOP = frozenset({"proxy-authorization", "proxy-connection", "connection", "keep-alive"})
 _TOKEN_USER = "egress"
+# bind_process 在进程句柄上挂租约强引用所用的属性名（句柄存活即租约存活）。
+_LEASE_ATTRIBUTE = "_my_agent_egress_lease"
+# RFC 9110 token 字符集：请求头名只能由这些字符组成。
+_HEADER_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 
 class EgressUnavailable(RuntimeError):
@@ -87,18 +95,72 @@ class EgressRoute:
 
 
 # LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、或无法强制
-#   （network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。
+#   （network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。经代理时 lease 让路由保活：持有规划
+#   （或其租约）即保活，全部引用丢弃即释放；lease 不参与相等比较与 repr，规划相等语义不变。
 # 类用途: 一次沙箱启动的出站规划结论。
 @dataclass(frozen=True)
 class SandboxEgressPlan:
     network_access: bool
     route: EgressRoute | None = None
     fact: str = ""
+    lease: RouteLease | None = field(default=None, compare=False, repr=False)
 
     # 函数用途: 返回 egress=<事实> 文本；没有 owner 出站层时为空串。
     @property
     def fact_text(self) -> str:
         return f"egress={self.fact}" if self.fact else ""
+
+    # 函数用途: 释放本次规划持有的路由租约；没有租约时不做任何事。
+    def release(self) -> None:
+        if self.lease is not None:
+            self.lease.release()
+
+    # 函数用途: 把路由租约锚定到进程句柄（进程结束或句柄被回收即释放）；没有租约时不做任何事。
+    def bind_process(self, process: object) -> None:
+        if self.lease is not None:
+            self.lease.bind_process(process)
+
+
+# LLM: 代理侧的租约账目，不引用租约对象本身（否则租约永远不会被回收）；绑定进程只存弱引用，句柄回收不受阻。
+# 类用途: 记录一个租约所属的监听与可选的绑定进程。
+class _LeaseRecord:
+    __slots__ = ("listener", "process")
+
+    # 函数用途: 建立未绑定进程的租约账目。
+    def __init__(self, listener: _Listener) -> None:
+        self.listener = listener
+        self.process: weakref.ref | None = None
+
+
+# LLM: 租约三种释放途径：显式 release()、租约对象被回收（weakref.finalize）、绑定进程 returncode 非空或句柄被回收。
+#   release 与 finalizer 都只往无锁队列追加（GC 可能在本线程已持代理锁时触发，取锁会自锁），由取路由、快照、
+#   reap_idle_routes 与监听线程空闲周期在锁内排空；重复释放只会重复入队，排空时幂等。
+# 类用途: 一次沙箱启动对一条出站路由的持有凭据。
+class RouteLease:
+    # 函数用途: 由 EgressBroker.acquire_route 创建；登记回收时的释放回调。
+    def __init__(self, route: EgressRoute, record: _LeaseRecord, released: collections.deque) -> None:
+        self.route = route
+        self._record = record
+        self._finalizer = weakref.finalize(self, released.append, record)
+
+    # 函数用途: 释放租约（幂等，不取代理锁）。
+    def release(self) -> None:
+        self._finalizer()
+
+    # LLM: 句柄上挂租约强引用（句柄存活即租约存活），代理侧只弱引用句柄；returncode 非空或句柄被回收即视为释放。
+    #   句柄不接受属性或弱引用时尽力而为，退化为由调用方引用决定寿命，不抛错（不能因此让已启动的进程报失败）。
+    # 函数用途: 把租约锚定到一个进程句柄（如 subprocess.Popen）。
+    def bind_process(self, process: object) -> None:
+        if not self._finalizer.alive:
+            return
+        try:
+            setattr(process, _LEASE_ATTRIBUTE, self)
+        except (AttributeError, TypeError):
+            pass
+        try:
+            self._record.process = weakref.ref(process)
+        except TypeError:
+            pass
 
 
 # 类用途: 宿主上游 HTTP 代理（host、port 与可选的 Proxy-Authorization 头值）。
@@ -134,7 +196,8 @@ class _ProxyRequest:
         return next((value for key, value in self.headers if key.lower() == lowered), "")
 
 
-# 类用途: 一条路由的运行时状态（监听 socket、监听线程、策略快照、宿主私网授权、路由级并发槽）。
+# LLM: leases/pinned/tunnels 只在代理锁内读写；退役条件 = 未钉住、无存活租约、无在途隧道。
+# 类用途: 一条路由的运行时状态（监听 socket、监听线程、策略快照、宿主私网授权、路由级并发槽、租约与在途隧道）。
 @dataclass
 class _Listener:
     route: EgressRoute
@@ -145,6 +208,9 @@ class _Listener:
     thread: threading.Thread | None = None
     alive: bool = True
     closing: bool = False
+    leases: set[_LeaseRecord] = field(default_factory=set)
+    pinned: bool = False
+    tunnels: int = 0
 
 
 # LLM: 上游只认 http:// 代理（SOCKS 等不串联，直接连接）；NO_PROXY 命中的目标直连，与宿主其它 HTTP 客户端一致。
@@ -256,38 +322,130 @@ class EgressBroker:
         self._lock = threading.Lock()
         self._routes: dict[str, _Listener] = {}
         self._active: set[socket.socket] = set()
+        # 租约释放队列：只追加（无锁），由持锁方排空。
+        self._released: collections.deque[_LeaseRecord] = collections.deque()
         self._closed = False
         self._counters = {"tunnels_total": 0, "allowed_total": 0, "denied_total": 0, "errors_total": 0,
-                          "busy_total": 0, "listener_restarts_total": 0}
+                          "busy_total": 0, "listener_restarts_total": 0, "routes_retired_total": 0}
 
-    # LLM: 同一 owner×策略×授权复用同一监听；监听线程已死或 socket 文件被删时重建（监督重启）；超出路由上限失败关闭。
-    # 函数用途: 返回（必要时创建）一条可用路由。
+    # LLM: 规划入口用的取路由：与 route_for 同一套复用/监督重建/发布逻辑，但不钉住，而是登记一个租约；租约全部释放且
+    #   无在途隧道后路由自动退役。租约在同一次持锁内登记，取到的路由不会在交给调用方之前被退役。
+    # 函数用途: 取得（必要时创建）一条正在服务的路由并返回其租约。
+    def acquire_route(self, policy: NetworkEgressPolicy, *, owner_id: str = "", kind: str = "tcp",
+                      grants: Iterable[str] = ()) -> RouteLease:
+        with self._lock:
+            listener = self._ready_listener_locked(policy, owner_id, kind, grants)
+            record = _LeaseRecord(listener)
+            listener.leases.add(record)
+            return RouteLease(listener.route, record, self._released)
+
+    # LLM: 兼容入口：同一 owner×策略×授权复用同一监听；监听线程已死或 socket 文件被删时重建（监督重启）；超出路由上限
+    #   失败关闭。返回的路由被钉住、永不自动退役（旧语义），只随 close() 或监督重建结束。
+    # 函数用途: 返回（必要时创建）一条可用且被钉住的路由。
     def route_for(self, policy: NetworkEgressPolicy, *, owner_id: str = "", kind: str = "tcp",
                   grants: Iterable[str] = ()) -> EgressRoute:
+        with self._lock:
+            listener = self._ready_listener_locked(policy, owner_id, kind, grants)
+            listener.pinned = True
+            return listener.route
+
+    # LLM: 查找、监督重建、上限前先回收、建监听、起监听线程、发布都在同一次持锁内完成：线程起不来时关闭 socket、删私有
+    #   目录、不发布并抛 EGRESS_BROKER_THREAD_UNAVAILABLE，同 key 的并发调用方只会拿到已在服务的路由，下一次取路由可重新
+    #   成功。锁内启动线程不会死锁：Thread.start 只等新线程完成自举，监听线程要到首个空闲周期才取本锁。
+    # 函数用途: 返回（必要时创建并发布）一条正在服务的路由监听；调用方须持锁。
+    def _ready_listener_locked(self, policy: NetworkEgressPolicy, owner_id: str, kind: str,
+                               grants: Iterable[str]) -> _Listener:
         if kind not in ("tcp", "uds"):
             raise EgressUnavailable("EGRESS_ROUTE_KIND_INVALID")
         grant_tuple = tuple(dict.fromkeys(item for item in grants if isinstance(item, str) and item))
         digest = hashlib.sha256(json.dumps([owner_id, list(grant_tuple)]).encode()).hexdigest()[:12]
         key = f"{kind}-{digest}-{policy.fingerprint()}"
-        with self._lock:
-            if self._closed:
-                raise EgressUnavailable("EGRESS_BROKER_CLOSED")
-            listener = self._routes.get(key)
-            if listener is not None and listener.alive and (kind == "tcp" or os.path.exists(listener.route.socket_path)):
-                return listener.route
-            if listener is not None:
-                self._counters["listener_restarts_total"] += 1
-                self._close_listener(listener)
-                del self._routes[key]
+        if self._closed:
+            raise EgressUnavailable("EGRESS_BROKER_CLOSED")
+        self._drain_released_locked()
+        listener = self._routes.get(key)
+        if listener is not None and listener.alive and (kind == "tcp" or os.path.exists(listener.route.socket_path)):
+            return listener
+        pinned = False
+        if listener is not None:
+            # 旧监听的端口/目录已不可用，持旧租约的进程也连不到新监听，租约不迁移；钉住属性随 key 保留。
+            self._counters["listener_restarts_total"] += 1
+            pinned = listener.pinned
+            self._close_listener(listener)
+            del self._routes[key]
+        if len(self._routes) >= _EGRESS_BROKER_MAX_ROUTES_COUNT:
+            self._reap_locked()
             if len(self._routes) >= _EGRESS_BROKER_MAX_ROUTES_COUNT:
                 raise EgressUnavailable("EGRESS_ROUTE_LIMIT")
-            listener = self._open_listener(key, policy, owner_id, kind, grant_tuple)
-            self._routes[key] = listener
+        listener = self._open_listener(key, policy, owner_id, kind, grant_tuple)
+        listener.pinned = pinned
         thread = threading.Thread(target=self._accept_loop, args=(listener,), daemon=True,
                                   name=f"egress-accept-{key[:20]}")
         listener.thread = thread
-        thread.start()
-        return listener.route
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            self._close_listener(listener)
+            raise EgressUnavailable("EGRESS_BROKER_THREAD_UNAVAILABLE") from exc
+        self._routes[key] = listener
+        return listener
+
+    # LLM: 确定性回收入口（测试与路由上限前调用）；生产中各路由监听线程每个空闲周期也对自己做同样检查。
+    # 函数用途: 排空租约释放队列，退役全部无租约、无在途隧道的未钉住路由（含监听线程已死的），返回退役条数。
+    def reap_idle_routes(self) -> int:
+        with self._lock:
+            return 0 if self._closed else self._reap_locked()
+
+    # 函数用途: reap_idle_routes 的锁内实现；调用方须持锁。
+    def _reap_locked(self) -> int:
+        self._drain_released_locked()
+        retired = 0
+        for listener in list(self._routes.values()):
+            self._prune_process_leases_locked(listener)
+            if self._idle_locked(listener):
+                self._retire_locked(listener)
+                retired += 1
+        return retired
+
+    # 函数用途: 锁内排空租约释放队列（只有持锁方出队，追加方不取锁）。
+    def _drain_released_locked(self) -> None:
+        while self._released:
+            record = self._released.popleft()
+            record.listener.leases.discard(record)
+
+    # LLM: 只读句柄的 returncode，不替调用方 poll/wait（回收 PID 归进程属主，如 PTY 组长要留到清退时才回收）。
+    # 函数用途: 锁内释放本路由中绑定进程已结束或句柄已被回收的租约。
+    def _prune_process_leases_locked(self, listener: _Listener) -> None:
+        for record in [item for item in listener.leases if item.process is not None]:
+            process = record.process()
+            if process is None or getattr(process, "returncode", None) is not None:
+                listener.leases.discard(record)
+
+    # 函数用途: 判断路由是否可退役（未钉住、无存活租约、无在途隧道）；调用方须持锁。
+    @staticmethod
+    def _idle_locked(listener: _Listener) -> bool:
+        return not listener.pinned and not listener.leases and listener.tunnels == 0
+
+    # LLM: 锁内关闭：UDS 私有目录由 key 决定，锁外删除可能误删同 key 新建路由的目录。
+    # 函数用途: 退役一条路由（移出路由表、关闭监听并删除私有目录）；调用方须持锁。
+    def _retire_locked(self, listener: _Listener) -> None:
+        if self._routes.get(listener.route.key) is listener:
+            del self._routes[listener.route.key]
+        self._close_listener(listener)
+        self._counters["routes_retired_total"] += 1
+
+    # LLM: 监听线程空闲周期调用；顺带排空全局释放队列，使释放无需额外监控线程即可在约一个轮询周期内生效。
+    # 函数用途: 本路由空闲（或代理已关闭）时退役并返回 True，监听线程随即退出。
+    def _retire_if_idle(self, listener: _Listener) -> bool:
+        with self._lock:
+            if self._closed or listener.closing:
+                return True
+            self._drain_released_locked()
+            self._prune_process_leases_locked(listener)
+            if not self._idle_locked(listener):
+                return False
+            self._retire_locked(listener)
+            return True
 
     # 函数用途: 返回代理是否仍在服务。
     @property
@@ -297,9 +455,12 @@ class EgressBroker:
     # 函数用途: 结构化运行事实（/status 与诊断用），不含令牌或 socket 路径。
     def snapshot(self) -> dict[str, object]:
         with self._lock:
+            self._drain_released_locked()
             alive = sum(1 for item in self._routes.values() if item.alive)
+            leases = sum(len(item.leases) for item in self._routes.values())
             return {"state": "closed" if self._closed else "running", "routes": len(self._routes),
-                    "routes_alive": alive, "active_sockets": len(self._active), **self._counters}
+                    "routes_alive": alive, "route_leases": leases, "active_sockets": len(self._active),
+                    **self._counters}
 
     # LLM: 先置关闭标志再关监听与在途 socket；已在转发的线程会因 socket 关闭而结束，不等待它们。
     # 函数用途: 关闭全部路由与隧道，删除本代理创建的 socket 目录；可重复调用。
@@ -319,9 +480,12 @@ class EgressBroker:
         if self._owns_socket_root and self._socket_root is not None:
             shutil.rmtree(self._socket_root, ignore_errors=True)
 
+    # LLM: bind/chmod/listen 任一步失败都先关 socket、删本次建的私有目录再抛，不把 FD 与目录留给 GC 或下一次重建。
     # 函数用途: 创建一条路由的监听 socket（TCP 回环临时端口或私有 Unix socket）。
     def _open_listener(self, key: str, policy: NetworkEgressPolicy, owner_id: str, kind: str,
                        grants: tuple[str, ...]) -> _Listener:
+        sock: socket.socket | None = None
+        created_dir: Path | None = None
         try:
             if kind == "tcp":
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -333,6 +497,7 @@ class EgressBroker:
                 route_dir = self._socket_directory() / hashlib.sha256(key.encode()).hexdigest()[:20]
                 shutil.rmtree(route_dir, ignore_errors=True)
                 route_dir.mkdir(mode=0o700)
+                created_dir = route_dir
                 path = route_dir / "egress.sock"
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.bind(str(path))
@@ -341,6 +506,10 @@ class EgressBroker:
             sock.listen(socket.SOMAXCONN)
             sock.settimeout(_EGRESS_ACCEPT_POLL_SECONDS)
         except OSError as exc:
+            if sock is not None:
+                sock.close()
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
             raise EgressUnavailable("EGRESS_BROKER_LISTEN_FAILED") from exc
         return _Listener(route, policy, grants, sock, threading.BoundedSemaphore(self._route_max_tunnels))
 
@@ -360,7 +529,8 @@ class EgressBroker:
         if listener.route.socket_path:
             shutil.rmtree(Path(listener.route.socket_path).parent, ignore_errors=True)
 
-    # LLM: 监听线程只做 accept 与限流；异常退出时标记死亡，由下一次 route_for 重建。
+    # LLM: 监听线程只做 accept 与限流；每个空闲轮询周期检查本路由是否可退役（无租约、无在途隧道、未钉住），可退役即
+    #   关闭自身监听并退出；异常退出时标记死亡，由下一次取路由重建。
     # 函数用途: 路由监听循环。
     def _accept_loop(self, listener: _Listener) -> None:
         try:
@@ -368,6 +538,8 @@ class EgressBroker:
                 try:
                     conn, _address = listener.sock.accept()
                 except TimeoutError:
+                    if self._retire_if_idle(listener):
+                        return
                     continue
                 except OSError:
                     if listener.closing or self._closed:
@@ -380,6 +552,7 @@ class EgressBroker:
             listener.alive = False
 
     # LLM: 全局与路由两级非阻塞取槽；取不到立即回 503，不排队，保证单 owner 不能拖垮其它 owner。
+    #   在途隧道计数在启动隧道线程前加一（_serve 的 finally 或启动失败时减一），退役判定因此看得到尚未开始服务的隧道。
     # 函数用途: 为新连接分配并发槽并启动隧道线程。
     def _dispatch(self, listener: _Listener, conn: socket.socket) -> None:
         conn.settimeout(None)
@@ -390,9 +563,13 @@ class EgressBroker:
             self._slots.release()
             self._busy(conn)
             return
+        with self._lock:
+            listener.tunnels += 1
         try:
             threading.Thread(target=self._serve, args=(listener, conn), daemon=True, name="egress-tunnel").start()
         except RuntimeError:
+            with self._lock:
+                listener.tunnels -= 1
             listener.slots.release()
             self._slots.release()
             self._busy(conn)
@@ -406,16 +583,20 @@ class EgressBroker:
         _linger_close(conn)
 
     # LLM: 一条隧道的完整处理：读请求 → 校验令牌 → 判定 → 连接固定 IP（可经上游）→ 回 200 或转发原请求 → 双向转发；
-    #   每个分支都落一条审计记录，finally 归还并发槽并关闭两端。
+    #   每个分支都落一条审计记录，finally 归还并发槽、在途计数并关闭两端。conn 与 upstream 都在锁内核对关闭标志后才登记：
+    #   close() 之后才到的一端不登记、不计入放行，直接由 finally 关闭（close() 已清点过在途集合，晚到的一端它关不到）。
     # 函数用途: 处理一个代理连接。
     def _serve(self, listener: _Listener, conn: socket.socket) -> None:
         started = time.monotonic()
         audit: dict[str, object] = {"event": "egress_tunnel", "route": listener.route.key,
                                     "owner_id": listener.route.owner_id, "mode": listener.policy.mode}
         upstream: socket.socket | None = None
-        with self._lock:
-            self._active.add(conn)
         try:
+            with self._lock:
+                if self._closed:
+                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
+                    return
+                self._active.add(conn)
             conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
             request = _read_request(conn)
             audit["method"] = request.method
@@ -436,6 +617,9 @@ class EgressBroker:
                 return
             upstream = self._connect(decision)
             with self._lock:
+                if self._closed:
+                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
+                    return
                 self._active.add(upstream)
                 self._counters["allowed_total"] += 1
             audit["decision"] = "allow"
@@ -468,6 +652,7 @@ class EgressBroker:
                 self._active.discard(conn)
                 if upstream is not None:
                     self._active.discard(upstream)
+                listener.tunnels -= 1
             if upstream is not None:
                 _shutdown_close(upstream)
             _shutdown_close(conn)
@@ -499,7 +684,14 @@ class EgressBroker:
                               f"（{type(exc).__name__}）[EGRESS_UPSTREAM_CONNECT_FAILED]；目标服务可能未启动或不可达。") from exc
 
 
+# 函数用途: 判断文本是否含控制字符（0x00-0x1F 与 0x7F；allow_tab 时放行 HTAB）。
+def _has_control_char(text: str, *, allow_tab: bool) -> bool:
+    return any((ord(char) < 0x20 and not (allow_tab and char == "\t")) or ord(char) == 0x7F for char in text)
+
+
 # LLM: 请求头有总字节与时限上界；只接受 CONNECT authority 形式与 http 绝对形式，其余返回 400 并说明原因。
+#   按 CRLF 切行后，请求行与头行里不得再有裸 CR/LF 或其它控制字符（头值只容许 HTAB），头名必须是 RFC 9110 token：
+#   目标服务器可能把裸 LF 当行尾，把一个头值拆成新的头（转发后的请求走私）。
 # 函数用途: 读取并解析一个代理请求。
 def _read_request(conn: socket.socket) -> _ProxyRequest:
     buffer = bytearray()
@@ -513,6 +705,8 @@ def _read_request(conn: socket.socket) -> _ProxyRequest:
     head, _separator, leftover = bytes(buffer).partition(b"\r\n\r\n")
     try:
         lines = head.decode("latin-1").split("\r\n")
+        if _has_control_char(lines[0], allow_tab=False):
+            raise ValueError("control character in request line")
         method, target, version = lines[0].split(" ")
     except ValueError as exc:
         raise _ProxyError(400, "EGRESS_REQUEST_INVALID", "代理请求行不合法 [EGRESS_REQUEST_INVALID]。") from exc
@@ -521,7 +715,8 @@ def _read_request(conn: socket.socket) -> _ProxyRequest:
     headers: list[tuple[str, str]] = []
     for line in lines[1:]:
         name, separator, value = line.partition(":")
-        if not separator or not name or name != name.strip() or line[:1] in (" ", "\t"):
+        if (not separator or not name or not _HEADER_TOKEN_CHARS.issuperset(name)
+                or _has_control_char(value, allow_tab=True)):
             raise _ProxyError(400, "EGRESS_REQUEST_INVALID", "代理请求头不合法 [EGRESS_REQUEST_INVALID]。")
         headers.append((name, value.strip()))
     request = _ProxyRequest(method, target, version, headers, leftover)
@@ -532,6 +727,7 @@ def _read_request(conn: socket.socket) -> _ProxyRequest:
     return request
 
 
+# LLM: authority 形式（RFC 9112 §3.2.3）只有 host:port；"?"/"#" 会被 urlsplit 静默切进 query/fragment，必须拒绝。
 # 函数用途: 解析 CONNECT 的 host:port / [v6]:port，端口必填。
 def _authority(target: str) -> tuple[str, int]:
     parsed = urllib.parse.urlsplit(f"//{target}")
@@ -539,7 +735,8 @@ def _authority(target: str) -> tuple[str, int]:
         port = parsed.port
     except ValueError:
         port = None
-    if not parsed.hostname or port is None or parsed.username is not None or parsed.path or not 1 <= port <= 65535:
+    if ("?" in target or "#" in target or not parsed.hostname or port is None or parsed.username is not None
+            or parsed.path or not 1 <= port <= 65535):
         raise _ProxyError(400, "EGRESS_REQUEST_INVALID", f"CONNECT 目标 {target!r} 不是 host:port [EGRESS_REQUEST_INVALID]。")
     return parsed.hostname, port
 
@@ -562,19 +759,17 @@ def _absolute_target(target: str) -> tuple[str, int, str]:
 
 
 # LLM: 改写为 origin 形式并去掉逐跳头，固定 Connection: close，使每个连接只服务一个请求（下一请求可能换目标，必须重新判定）。
+#   RFC 9112 §3.2.2：代理收到绝对形式请求必须忽略客户端 Host 头，改用目标 authority；丢弃全部客户端 Host，只发一个。
 # 函数用途: 生成转发给目标服务器的请求头字节。
 def _origin_form_head(request: _ProxyRequest) -> bytes:
-    lines = [f"{request.method} {request.origin} {request.version}"]
-    has_host = False
+    host = f"[{request.host}]" if ":" in request.host else request.host
+    lines = [f"{request.method} {request.origin} {request.version}",
+             f"Host: {host}" if request.port == 80 else f"Host: {host}:{request.port}"]
     for name, value in request.headers:
         lowered = name.lower()
-        if lowered in _HOP_BY_HOP:
+        if lowered in _HOP_BY_HOP or lowered == "host":
             continue
-        has_host = has_host or lowered == "host"
         lines.append(f"{name}: {value}")
-    if not has_host:
-        host = f"[{request.host}]" if ":" in request.host else request.host
-        lines.append(f"Host: {host}" if request.port == 80 else f"Host: {host}:{request.port}")
     lines.append("Connection: close")
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
@@ -750,7 +945,8 @@ def egress_status() -> dict[str, object]:
 
 
 # LLM: 单一规划入口：网络已关、无记录或策略不收窄时原样返回（argv 逐字节不变）；记录损坏、平台不支持、转发器缺失或
-#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由才经代理开网。
+#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由才经代理开网。经代理时规划携带路由租约：
+#   调用方须在进程存活期间持有规划，或用 plan.bind_process(进程句柄) 把租约交给进程；全部引用丢弃即释放，路由随后退役。
 # 函数用途: 根据宿主下发的 owner 出站记录为一次沙箱启动做出站规划。
 def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: str | None = None,
                         broker: EgressBroker | None = None) -> SandboxEgressPlan:
@@ -771,18 +967,19 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
             egress_forwarder_runtime()
         record_map = record if isinstance(record, Mapping) else {}
         grants = record_map.get("private_grants") if isinstance(record_map.get("private_grants"), (list, tuple)) else ()
-        route = (broker or default_egress_broker()).route_for(
+        lease = (broker or default_egress_broker()).acquire_route(
             policy, owner_id=str(record_map.get("owner_id") or ""), kind=kind, grants=grants)
     except EgressUnavailable as exc:
         _record_unavailable(exc.reason)
         return SandboxEgressPlan(False, None, f"unavailable:{exc.reason}")
-    return SandboxEgressPlan(True, route, policy.mode)
+    return SandboxEgressPlan(True, lease.route, policy.mode, lease=lease)
 
 
 __all__ = [
     "EgressBroker",
     "EgressRoute",
     "EgressUnavailable",
+    "RouteLease",
     "SandboxEgressPlan",
     "UpstreamProxy",
     "default_egress_broker",

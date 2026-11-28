@@ -41,17 +41,18 @@ from .v13_store import v13_store_for
 _PAGE_KEY = os.urandom(32)
 
 
-# LLM: 分片被注册器反向导入，模块加载期不能再次装载注册器。
-# 函数用途: 在实际调用阶段取得已经完成初始化的 W0 基础模块。
-# LLM: Layer 3：原生脚本运行与模型脚本同一出站层；owner 网络关闭或策略不收窄时返回 None（执行链不变）。
-# 函数用途: 取原生脚本运行使用的 owner 出站记录。
-def _owner_script_egress(host):
+# LLM: 原生脚本运行与模型脚本同一网络判定：owner 总开关（含坏权限）关闭时以 network_enabled=False 断网运行，
+#   Layer 3 出站记录只在策略收窄时下发；两者都不能被丢成“无出站层”开网。
+# 函数用途: 取原生脚本运行使用的 owner 网络 runner 参数。
+def _owner_script_network(host):
     from ..user_space.owner_policy import owner_egress_record, owner_network_scope
 
     enabled, egress = owner_network_scope(host)
-    return owner_egress_record(host, egress) if enabled else None
+    return {'network_enabled': enabled, 'network_egress': owner_egress_record(host, egress) if enabled else None}
 
 
+# LLM: 分片被注册器反向导入，模块加载期不能再次装载注册器。
+# 函数用途: 在实际调用阶段取得已经完成初始化的 W0 基础模块。
 def _foundation():
     from ..gateway_parts import business_api_v13
     return business_api_v13
@@ -659,7 +660,7 @@ def _run_low(call, store, script, row, inputs):
         result = run_script_with_datasources(call.owner_home, script['id'], inputs,
             runner=ScriptRunner(call.owner_home, workspace_root=store.workspace_root,
                 owner_scope_root=call.owner_home, agent_home_root=call.context.host.home_paths.root,
-                network_egress=_owner_script_egress(call.context.host)),
+                **_owner_script_network(call.context.host)),
             workspace_root=store.workspace_root, expected_script_pin=pin)
         raw = result if isinstance(result, dict) else asdict(result)
         unknown = raw.get('effect_outcome') == 'unknown'
