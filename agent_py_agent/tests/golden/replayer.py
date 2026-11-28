@@ -340,7 +340,8 @@ class Replayer:
                 assert convergence.get("manifest_complete") is True and convergence.get("pending_count") == 0, row
                 assert all(proofs.get(key) is True for key in
                            ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")), row
-            if proofs.get("cancel_delivered") is True and not (exit_required and state != "completed"):
+            if (convergence.get("manifest_complete") is True and proofs.get("cancel_delivered") is True
+                    and not (exit_required and state != "completed")):
                 assert row.get("delivery_status") == "accepted", row
                 return row
             return None

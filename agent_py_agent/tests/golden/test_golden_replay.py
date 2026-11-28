@@ -471,7 +471,10 @@ def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim)
     assert requeued["conversation_claim"] == row["conversation_claim"]
 
 
-@pytest.mark.parametrize("fault", [None, "other_operation", "other_request", "missing_proof", "unconfirmed", "deadline", "forbidden"])
+@pytest.mark.parametrize("fault", [
+    None, "other_operation", "other_request", "missing_proof", "unconfirmed", "deadline", "forbidden",
+    "partial_manifest", "missing_manifest", "partial_manifest_deadline", "partial_completed",
+])
 def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fault):
     from . import replayer
 
@@ -492,6 +495,15 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
                                              "pending_count": int(state != "completed")}}}
 
     pending = receipt("stop_convergence_pending", "unknown", proofs)
+    untrusted = fault in {"partial_manifest", "missing_manifest", "partial_manifest_deadline"}
+    if untrusted:
+        # 旧件会对已知子集给出全真和 accepted；必须等原操作返回可信的全范围清单。
+        pending = receipt("stop_convergence_pending", "accepted", dict.fromkeys(proofs, True))
+        convergence = pending["details"]["convergence"]
+        if fault == "missing_manifest":
+            del convergence["manifest_complete"]
+        else:
+            convergence["manifest_complete"] = False
     delivered = receipt("stop_convergence_pending", "accepted", {**proofs, "cancel_delivered": True})
     complete = receipt("completed", "accepted", dict.fromkeys(proofs, True))
     if fault == "other_operation":
@@ -502,6 +514,8 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         complete["details"]["convergence"]["proofs"]["capacity_released"] = False
     elif fault == "unconfirmed":
         complete["control_state"] = "physical_exit_unconfirmed"
+    elif fault == "partial_completed":
+        complete["details"]["convergence"]["manifest_complete"] = False
     responses = iter([(202, pending), (200, delivered), (200, complete)])
     routes = []
 
@@ -509,6 +523,8 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         routes.append(path)
         if body is None:
             assert headers["X-Conversation-Id"] == "main"
+        if body is None and fault == "partial_manifest_deadline":
+            return 200, pending
         if len(routes) > 2 and fault == "deadline":
             return 200, delivered
         if len(routes) > 2 and fault == "forbidden":
@@ -516,11 +532,21 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         return next(responses)
 
     monkeypatch.setattr(replayer, "json_request", request)
-    player.control({"action": "stop", "target": "one", "ref": "stop-one"})
+    step = {"action": "stop", "target": "one", "ref": "stop-one"}
+    if fault == "partial_manifest_deadline":
+        player.bounds["condition_seconds"] = 0.025
+        with pytest.raises(AssertionError, match="observable condition deadline expired"):
+            player.control(step)
+        assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response"]
+        assert len(routes) > 1 and set(routes[1:]) == {"/control-status/op"}
+        assert json.loads((player.stop_observations.root / "raw.jsonl").read_text().splitlines()[-1])["payload"]["body"] == pending
+        return
+    player.control(step)
     assert routes == ["/control", "/control-status/op"]
     assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response", "stop_ack"]
     first = player.recorder.events[1]
-    assert (first["status_code"], first["control_state"], first["delivery_status"]) == (202, "stop_convergence_pending", "unknown")
+    assert (first["status_code"], first["control_state"], first["delivery_status"]) == (
+        202, "stop_convergence_pending", "accepted" if untrusted else "unknown")
     ack, session, frozen = player.requests["req"]["stop"]
     assert ack == delivered and frozen == player.fence(row)
     if fault == "deadline":
@@ -529,7 +555,7 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
             player._wait_stop(ack, "req", session, exit_required=True)
         assert len(routes) > 3 and set(routes[1:]) == {"/control-status/op"}
         return
-    if fault:
+    if fault and not untrusted:
         with pytest.raises(AssertionError):
             player._wait_stop(ack, "req", session, exit_required=True)
     else:

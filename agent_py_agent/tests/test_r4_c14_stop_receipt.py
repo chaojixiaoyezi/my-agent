@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 from threading import Event, current_thread
 
+import pytest
+
 from agent_py_agent.agent.concurrency.interrupt import (
     InterruptHandle,
     close_continuation_interrupt,
@@ -102,3 +104,128 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
     assert code == 200 and finished["control_state"] == "completed" and finished["operation_id"] == op, finished
     assert finished["details"]["convergence"]["proofs"] == _ALL_PROVEN and finished["delivery_status"] == "accepted"
     assert read_json_file(path)["stop_manifest"]["stop_request_generations"] == generation
+
+
+def _assert_incomplete(reply, op, delivery):
+    facts = reply["details"]["convergence"]
+    assert reply["operation_id"] == op and facts["manifest_complete"] is False
+    assert reply["delivery_status"] == delivery and facts["proofs"] == dict.fromkeys(_ALL_PROVEN, False), reply
+    assert "停止已送达" not in reply["message"]
+
+
+def _cold_read_incomplete(workspace, path, missing_task):
+    from pathlib import Path
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), Path(workspace))
+    paths = gateway_paths(agent)
+    path = Path(path)
+    op = path.stem
+    assert operations.gateway_control_operation_path(paths, op) == path
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
+    server.start()
+    try:
+        for stored_delivery, expected in (("accepted", "unknown"), ("rejected", "rejected")):
+            legacy = read_json_file(path)
+            if stored_delivery == "rejected":
+                legacy["result"]["delivery_status"] = stored_delivery
+                write_json_file_atomic(path, legacy)
+            assert legacy["result"]["delivery_status"] == stored_delivery
+            facts = legacy["result"]["details"]["convergence"]
+            before = path.read_bytes()
+            for _ in range(2):
+                code, public = _request((agent, paths, server), "GET", f"/control-status/{op}")
+                assert code == 200 and public["control_state"] == legacy["state"]
+                _assert_incomplete(public, op, expected)
+                assert public["details"]["convergence"]["pending"] == facts["pending"]
+                assert public.get("error_code") == legacy["result"].get("error_code")
+                assert path.read_bytes() == before
+                assert agent.conversation_store.tasks.load(missing_task).status == "active"
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("processing", [False, True], ids=["queued", "processing"])
+def test_one_corrupt_task_read_leaves_original_stop_scope_unverified(gateway, monkeypatch, tmp_path, processing):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _queued, _settled
+
+    agent, paths, _ = gateway
+    tasks = agent.conversation_store.tasks
+    thread = _thread(gateway)
+    hidden = "omitted-original"
+    tasks.bind({"thread_id": thread.thread_id, "task_id": hidden, "goal": "仍应核实", "status": "active"})
+    source = tasks.storage.task_path(hidden)
+    original = source.read_bytes()
+    queued = _queued(gateway, thread, "visible-request")
+    claim = claim_request(paths, queued) if processing else None
+    if processing:
+        assert claim is not None
+    active_report = tasks.active_report
+    native_errors = []
+
+    def broken_read_once(thread_id):
+        if native_errors or thread_id != thread.thread_id:
+            return active_report(thread_id)
+        try:
+            source.write_bytes(b'{"task_id":')
+            links, errors = active_report(thread_id)
+            native_errors.extend(errors)
+            return links, errors
+        finally:
+            source.write_bytes(original)
+
+    message = {"command": "/stop", "metadata": {"message_id": "incomplete-source"}}
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "active_report", broken_read_once)
+        code, first = _request(gateway, "POST", "/control", message)
+    assert code in (200, 202)
+    assert [(row["task_id"], row["error_type"]) for row in native_errors] == [(hidden, "JSONDecodeError")]
+    op = first["operation_id"]
+    path = _receipt_path(gateway, op)
+    saved = read_json_file(path)
+    manifest = saved["stop_manifest"]
+    assert manifest["complete"] is False and manifest["candidates"]["roots"] == []
+    assert manifest["acted"]["requests"] == [queued.stem]
+    assert tasks.load(hidden).status == "active" and source.read_bytes() == original
+    state = "stop_convergence_pending" if processing else "physical_exit_unconfirmed"
+    assert first["control_state"] == state, first
+    if processing:
+        assert read_json_file(claim.path)["cancel_requested"] is True
+    else:
+        assert _settled(gateway, queued)
+    _assert_incomplete(first, op, "unknown")
+    assert saved["result"]["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+
+    # 全新解释器从相同的旧回执读起，明确拒绝与未知各做两次 GET，再让原进程重放同一操作。
+    later = _queued(gateway, thread, "arrived-after-freeze")
+    saved["result"]["delivery_status"] = "accepted"
+    saved["result"]["message"] = "停止已送达，正在确认目标全部退出。"
+    legacy_proofs = saved["result"]["details"]["convergence"]["proofs"]
+    if processing:
+        legacy_proofs["cancel_delivered"] = True
+    else:
+        legacy_proofs.update(_ALL_PROVEN)
+    write_json_file_atomic(path, saved)
+    script = ("import runpy,sys; ns=runpy.run_path(sys.argv[1]); "
+              "ns['_cold_read_incomplete'](*sys.argv[2:])")
+    subprocess.run([sys.executable, "-c", script, __file__, str(tmp_path), str(path), hidden], check=True, timeout=45)
+    write_json_file_atomic(path, saved)
+    before_replay = path.read_bytes()
+    code, replay = _request(gateway, "POST", "/control", message)
+    assert code in (200, 202) and replay["control_state"] == state
+    _assert_incomplete(replay, op, "unknown")
+    assert path.read_bytes() == before_replay
+    assert read_json_file(path)["stop_manifest"]["candidates"] == manifest["candidates"]
+    assert tasks.load(hidden).status == "active" and source.read_bytes() == original
+    assert later.is_file() and not read_json_file(later).get("cancel_requested")

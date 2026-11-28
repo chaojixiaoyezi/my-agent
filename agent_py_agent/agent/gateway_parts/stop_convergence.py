@@ -1244,6 +1244,11 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
             _report_gateway_side_effect_error("settle_queued_stop", request_id, exc)
 
 
+def whole_stop_proofs(manifest, known_proofs):
+    """有漏读或截断的原清单不能证明全范围；已知目标的 acted 和逐项缺证仍保留。"""
+    return known_proofs if manifest["complete"] else dict.fromkeys(STOP_PROOF_NAMES, False)
+
+
 # LLM: 四项证明只读耐久事实与本进程登记：请求看终态、processing/inbox 记录与中断名；根任务看任务链接、RuntimeDB 执行锁、受管后台
 #   进程登记与本进程资源清理结果；后台回合看线程认领与中断名；进程看登记表是否仍在运行。读不出的一律按未证明。
 # 函数用途: 对冻结清单里实际停止的目标逐项给出四项退出证明。
@@ -1299,7 +1304,9 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
         if reasons := causes.get((kind, target_id)):
             detail["reasons"] = reasons
         details.append(detail)
-    return {"converged": not pending, "proofs": proofs, "pending_count": len(pending), "pending": details}
+    # converged 表示已知目标无需再等；这让不完整清单及时收为未确认，不能由它签发全范围四证。
+    return {"converged": not pending, "proofs": whole_stop_proofs(manifest, proofs),
+            "pending_count": len(pending), "pending": details}
 
 
 # LLM: 核证本身失败（期限后的车道、GET 的只读投影）时用：已停目标一律按四项都未证明列出，不推测任何一项已成立。
