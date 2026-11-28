@@ -487,7 +487,7 @@ class EgressBroker:
                     "routes_alive": alive, "route_leases": leases, "active_sockets": len(self._active),
                     **self._counters}
 
-    # LLM: 先置关闭标志再关监听与在途 socket；已在转发的线程会因 socket 关闭而结束，不等待它们。
+    # LLM: 关监听并唤醒在途线程；连接描述符由持有它的线程关闭。
     # 函数用途: 关闭全部路由与隧道，删除本代理创建的 socket 目录；可重复调用。
     def close(self) -> None:
         with self._lock:
@@ -501,7 +501,8 @@ class EgressBroker:
         for listener in listeners:
             self._close_listener(listener)
         for sock in active:
-            _shutdown_close(sock)
+            # 跨线程 close 会先撤销选择器登记，等待线程可能收不到 shutdown 的就绪事件。
+            _shutdown_socket(sock)
         if self._owns_socket_root and self._socket_root is not None:
             shutil.rmtree(self._socket_root, ignore_errors=True)
 
@@ -687,6 +688,9 @@ class EgressBroker:
                 self._counters["allowed_total"] += 1
             audit["decision"] = "allow"
             if framing is not None:
+                # 已通过首部和建连阶段，正文传输不沿用其超时。
+                conn.settimeout(None)
+                upstream.settimeout(None)
                 sent, received, keep_client = _forward_http(request, reader, upstream, framing)
                 audit.update(bytes_up=sent, bytes_down=received)
                 return keep_client
@@ -1307,12 +1311,17 @@ def _linger_close(sock: socket.socket) -> None:
     _shutdown_close(sock)
 
 
-# 函数用途: 尽力关闭一个 socket（先 shutdown 唤醒对端读）。
-def _shutdown_close(sock: socket.socket) -> None:
+def _shutdown_socket(sock: socket.socket) -> None:
+    """唤醒两端的阻塞 I/O，描述符仍由连接所有者持有。"""
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+
+
+# 函数用途: 尽力关闭一个 socket（先 shutdown 唤醒对端读）。
+def _shutdown_close(sock: socket.socket) -> None:
+    _shutdown_socket(sock)
     try:
         sock.close()
     except OSError:
