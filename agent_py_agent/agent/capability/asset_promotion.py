@@ -311,6 +311,10 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, 
         read_bytes_beneath,
     )
     from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
+    from ..user_space.owner_resolver import (
+        owner_identity_from_owner_id,
+        resolve_owner_home_location,
+    )
     from ..workflows.script_runner import bind_script_staging_scope
     from .skill_learning_publish import SkillLearningGateError
 
@@ -359,19 +363,34 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, 
                     initial = initial_network
                 current_policy = NetworkEgressPolicy.from_record(current)
                 initial_policy = NetworkEgressPolicy.from_record(initial)
+                host_root = current.get('host_root')
                 if (initial_policy is None or current_policy is None
                         or initial.get('owner_id') != current['owner_id']
+                        or initial.get('host_root') != host_root
                         or (runner_network is not None and runner_network != initial)):
                     return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
+                if host_root is not None:
+                    # 代理将按该宿主根和 owner 编号重读权限，必须指回原暂存授权目录。
+                    try:
+                        location = resolve_owner_home_location(
+                            host_root, owner_identity_from_owner_id(current['owner_id']),
+                        )
+                        if str(location.root) != host_root or location.owner_home_dir != home.resolve():
+                            return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
+                    except (OSError, RuntimeError, TypeError, ValueError):
+                        return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
                 grants = initial.get('private_grants', ())
                 if not isinstance(grants, (list, tuple)) or any(not isinstance(grant, str) for grant in grants):
                     return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
                 initial_grants = frozenset(grants)
-                return {
+                effective = {
                     **cap_network_egress(current_policy, initial_policy).to_record(),
                     'owner_id': current['owner_id'],
                     'private_grants': [host for host in current['private_grants'] if host in initial_grants],
-                }, ''
+                }
+                if host_root is not None:
+                    effective['host_root'] = host_root
+                return effective, ''
 
             with bind_script_staging_scope(staging, identity, resolve_network=resolve_network):
                 yield (staging, stage_fd) if with_fd else staging

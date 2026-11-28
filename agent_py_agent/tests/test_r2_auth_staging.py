@@ -151,3 +151,120 @@ def test_staging_entry_stops_after_revocation_between_samples_or_steps(tmp_path,
             })
             assert result is None
     assert len(launches) == 1
+
+
+@pytest.mark.parametrize("mismatch", ["snapshot_host", "first_host", "current_host", "current_owner"])
+def test_staging_refuses_a_changed_egress_authority(tmp_path, monkeypatch, mismatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.user_space import owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    owner = ensure_owner_home(tmp_path / "original")
+    other = ensure_owner_home(tmp_path / "other")
+    other_owner = ensure_owner_home(owner.root, OwnerIdentity.local_user("other"))
+    paths = home_paths_with_owner(home_paths(owner.root), owner)
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+    original_record = owner_policy.owner_egress_record
+
+    def record(authority, policy, **kwargs):
+        return {**original_record(authority, policy, **kwargs), "host_root": str(authority.home_paths.root)}
+
+    # 原 auth 父还没有 #194 的字段，模拟其纯投影。代理联测走真实 owner_policy。
+    monkeypatch.setattr(owner_policy, "owner_egress_record", record)
+    with bind_promotion_host(host):
+        initial = _staging_network_args(owner.home_dir)["network_egress"]
+        if mismatch == "snapshot_host":
+            initial["host_root"] = str(other.root)
+        if mismatch == "first_host":
+            host.home_paths = replace(paths, root=other.root)
+            initial = None
+        with _stage_dir(owner.home_dir, network_egress=initial) as stage:
+            if mismatch in {"current_host", "current_owner"}:
+                accepted = script_runner._resolve_staging_network_scope(stage, True, initial)
+                assert accepted["host_root"] == str(owner.root)
+                if mismatch == "current_host":
+                    host.home_paths = replace(paths, root=other.root)
+                else:
+                    host.home_paths = home_paths_with_owner(home_paths(owner.root), other_owner)
+            with pytest.raises(script_runner.SandboxUnavailableError) as caught:
+                script_runner._resolve_staging_network_scope(stage, True, initial)
+            assert caught.value.inner_code == "OWNER_PERMISSIONS_UNAVAILABLE"
+            assert caught.value.effect_outcome == "not_started"
+
+
+def test_staged_route_audits_and_rechecks_original_owner_after_hot_disable(tmp_path):
+    import base64
+    import http.client
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from agent_py_agent.agent.attempt.egress_broker import EgressBroker, plan_sandbox_egress
+
+    audit = pytest.importorskip("agent_py_agent.agent.attempt.egress_audit", reason="需要集成 #194 的 broker 审计")
+    owner = ensure_owner_home(tmp_path)
+    paths = home_paths_with_owner(home_paths(owner.root), owner)
+    requests = []
+
+    class Origin(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):  # noqa: N802
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Origin) as origin:
+        thread = Thread(target=origin.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = origin.server_address[1]
+            permissions = json.loads(owner.permissions_json.read_text(encoding="utf-8"))
+            permissions["network"] = {"enabled": True, "egress": {
+                "mode": "allowlist", "allow": [f"127.0.0.1:{port}"],
+            }}
+            owner.permissions_json.write_text(json.dumps(permissions), encoding="utf-8")
+            host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+            with bind_promotion_host(host):
+                initial = _staging_network_args(owner.home_dir)["network_egress"]
+                with _stage_dir(owner.home_dir, network_egress=initial) as stage:
+                    effective = script_runner._resolve_staging_network_scope(stage, True, initial)
+                    broker = EgressBroker(gateway_endpoint=lambda: ((), "not_applicable"))
+                    plan = plan_sandbox_egress(effective, network_access=True, platform_name="Darwin", broker=broker)
+                    try:
+                        assert plan.route is not None
+                        auth = base64.b64encode(f"egress:{plan.route.token}".encode()).decode()
+                        client = http.client.HTTPConnection("127.0.0.1", plan.route.port, timeout=3)
+                        url = f"http://127.0.0.1:{port}/stage"
+                        try:
+                            client.request("GET", url, headers={"Proxy-Authorization": f"Basic {auth}"})
+                            response = client.getresponse()
+                            assert response.status == 200 and response.read() == b"ok"
+                            open_client = client.sock
+                            assert open_client is not None
+                            permissions["network"]["enabled"] = False
+                            owner.permissions_json.write_text(json.dumps(permissions), encoding="utf-8")
+                            client.request("GET", url, headers={"Proxy-Authorization": f"Basic {auth}"})
+                            assert client.sock is open_client
+                            response = client.getresponse()
+                            status = response.status, response.getheader("X-My-Agent-Egress")
+                            response.read()
+                        finally:
+                            client.close()
+                    finally:
+                        plan.release()
+                        broker.close()
+            rows = audit.EgressAuditStore(owner.root).page(owner_id=owner.owner_id)["entries"]
+            assert (status, [row["decision"] for row in rows], requests) == (
+                (403, "NETWORK_DISABLED"), ["deny", "allow"], ["/stage"],
+            )
+            assert rows[0]["code"] == "NETWORK_DISABLED"
+        finally:
+            origin.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
