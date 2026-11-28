@@ -4261,9 +4261,8 @@ def test_http_ask_routes_verbose_before_active_turn_guidance(tmp_path) -> None:
     assert list(paths.inbox.glob("*.json")) == []
 
 
-# LLM: 真实HTTP停止结果在fixture_cleanup前固定；HTTP拒绝/断言异常仍收尾本测试线程，不能把cleanup算业务停止。
-# 函数用途: 核对stop入站触发准确live请求，并保证任一失败路径都不遗留解释器退出阻塞。
-def test_http_ask_routes_stop_to_live_window_interrupt(tmp_path) -> None:
+# 函数用途: 用同一个原账准备正例与故障子进程的活动回合，不启动 worker 或 HTTP 服务。
+def _prepare_http_live_window_stop(tmp_path):
     agent = SimpleAgent(
         AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False),
         tmp_path,
@@ -4272,6 +4271,30 @@ def test_http_ask_routes_stop_to_live_window_interrupt(tmp_path) -> None:
     paths.processing.mkdir(parents=True, exist_ok=True)
     request_path = paths.processing / "req-1.json"
     write_json_file(request_path, _request("req-1"))
+    _hold_foreground_lane(agent, request_path)
+    _bind_live_main_request(agent, request_path)
+    # 已晋升的 live 回合应由前台执行目标处理，不能先被排队取消路径认领。
+    _thread, link = _bind_durable_task(agent, "req-1")
+    assert GatewayTaskBindingWriter(request_path, "req-1")(link)
+    agent.conversation_store.guidance.append(
+        {
+            "target_type": "request",
+            "target_id": "req-1",
+            "message": "尚未消费的旧引导",
+            "sender": "feishu:u-1",
+            "delivery": "current_request",
+        }
+    )
+    return agent, paths, request_path
+
+
+def test_http_ask_routes_stop_to_live_window_interrupt(tmp_path) -> None:
+    _exercise_http_live_window_stop(*_prepare_http_live_window_stop(tmp_path))
+
+
+# LLM: 业务停止证据在 fixture cleanup 前固定；故障子进程的行为预算仍覆盖活 worker、原注入和所有收尾。
+# 函数用途: 在已准备的真实前台回合执行 HTTP 停止，并收尾本测试拥有的服务和线程。
+def _exercise_http_live_window_stop(agent, paths, request_path) -> None:
     ready = threading.Event()
     stopped = threading.Event()
     fixture_cleanup = threading.Event()
@@ -4289,15 +4312,6 @@ def test_http_ask_routes_stop_to_live_window_interrupt(tmp_path) -> None:
     server = None
     try:
         assert ready.wait(timeout=2)
-        agent.conversation_store.guidance.append(
-            {
-                "target_type": "request",
-                "target_id": "req-1",
-                "message": "尚未消费的旧引导",
-                "sender": "feishu:u-1",
-                "delivery": "current_request",
-            }
-        )
         auth = AuthMiddleware(AuthManager(admin_user_id="admin", auth_enabled=True))
         port = _free_port()
         server = GatewayHTTPServer(
@@ -4958,7 +4972,7 @@ def _write_stop_fixture_phase(directory, *, token, pid, phase):
     pending.replace(target)
 
 
-# LLM: 仅原fresh-child模块导入完成后调用；有界等待parent的同身份start，不执行entry或启动观察线程。
+# LLM: 原模块导入与无执行体的准备完成后发表 ready；有界等待 parent 的同身份 start。
 # 函数用途: 发表ready，收到准确放行后发表entered；原entry及退出仍受parent单一5秒行为门约束。
 def _await_stop_fixture_child_start():
     import os
@@ -4977,7 +4991,7 @@ def _await_stop_fixture_child_start():
 
 
 # LLM: 仅测试侧启动/回收本次Popen；准备默认30秒，放行entry到清理及解释器真实退出总5秒，不累计放大。
-# 函数用途: 用私有文件握手分开冷导入与原行为门；stdout/stderr进临时文件避免pipe塞满，不建观察线程。
+# 函数用途: 用私有文件握手分开冷导入、夹具准备与原行为门；stdout/stderr 落临时文件。
 def _run_stop_fixture_child(script, arguments, *, cwd, environment, handshake_root,
                             startup_timeout=30.0, behavior_timeout=5.0):
     import math
@@ -5077,13 +5091,20 @@ assert spec is not None and spec.loader is not None
 controls = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = controls
 spec.loader.exec_module(controls)
+if case == 'http':
+    entry_arguments = controls._prepare_http_live_window_stop(root)
+    entry = controls._exercise_http_live_window_stop
+    patch_name = '_http_host_headers'
+    error = HTTPError('http://127.0.0.1/owned-test', 403, 'synthetic rejection', {}, None)
+else:
+    entry_arguments = (root,)
+    entry = controls.test_stop_ack_is_bounded_when_provider_transport_close_blocks
+    patch_name = 'execute_gateway_conversation_control'
+    error = RuntimeError('synthetic control failure')
 controls._await_stop_fixture_child_start()
-error = HTTPError('http://127.0.0.1/owned-test', 403, 'synthetic rejection', {}, None) if case == 'http' else RuntimeError('synthetic control failure')
-entry = controls.test_http_ask_routes_stop_to_live_window_interrupt if case == 'http' else controls.test_stop_ack_is_bounded_when_provider_transport_close_blocks
-patch_name = '_http_host_headers' if case == 'http' else 'execute_gateway_conversation_control'
 with patch.object(controls, patch_name, side_effect=error):
     try:
-        entry(root)
+        entry(*entry_arguments)
     except type(error):
         pass
     else:
@@ -5092,6 +5113,8 @@ assert not [thread for thread in threading.enumerate() if thread is not threadin
 '''
     environment = {'PATH': os.defpath, 'HOME': str(tmp_path / 'host-home'),
         'MY_AGENT_HOME': str(tmp_path / 'host-home' / '.my-agent'), 'PYTHONDONTWRITEBYTECODE': '1'}
+    if "PYTHON_GIL" in os.environ:
+        environment["PYTHON_GIL"] = os.environ["PYTHON_GIL"]
     result = _run_stop_fixture_child(script, [str(tmp_path / 'work'), case,
         str(Path(__file__).resolve()), str(Path(pytest.__file__).resolve().parent.parent)],
         cwd=Path(__file__).resolve().parents[2], environment=environment, handshake_root=tmp_path)

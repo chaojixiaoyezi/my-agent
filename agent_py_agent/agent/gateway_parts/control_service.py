@@ -3327,7 +3327,11 @@ def _stop_active_task(
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         prepared = _prepare_main_task_stop(owner_agent, active, task_id, scope)
-    except Exception:
+    except Exception as exc:
+        from .logging import _report_gateway_side_effect_error
+
+        note_stop_acted_partial()
+        _report_gateway_side_effect_error("prepare_main_task_stop", task_id, exc)
         if linked_marked:
             interrupt_by_name(conversation_request_interrupt_name(linked_request_id))
         return ConversationControlResult(
@@ -3350,8 +3354,11 @@ def _stop_active_task(
         # 未确认只因子代理可重试步骤待重做（没有准备错误或永久失败）时带结构化标记（值是锁外清理的登记键），
         #   停止回执收敛后据此改报成功。
         redo_pending = not prepared.preparation_errors and prepared.resources.only_deferred
+        authority_unconfirmed = any(error.startswith("authority_close:") for error in prepared.preparation_errors)
+        message = ("本轮已请求中断，但任务资源停止结果尚未确认。" if authority_unconfirmed
+                   else "原执行轮已关闭，部分资源停止仍未确认；已选中的资源继续清理。")
         return ConversationControlResult(
-            "stop", False, "原执行轮已关闭，部分资源停止仍未确认；已选中的资源继续清理。",
+            "stop", False, message,
             request_id=task_id, delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
             details={STOP_REDO_PENDING_DETAIL: task_id} if redo_pending else None,
         )
@@ -3452,24 +3459,29 @@ def _prepare_main_task_stop(
                     freeze_task_resources,
                 )
 
+                same_request_promotion = (active.linked_request is not None
+                    and task_id == _record_id(active.linked_request)
+                    and not _linked_conversation_task_id(active.linked_request))
+                # 先关闭任务链接；即使执行权关闭失败，后续唤醒也不能给本任务换代。
+                stopped = store.tasks.update_status({
+                    "task_id": task_id, "status": "cancelled" if same_request_promotion else "interrupted",
+                    "expected_status": expected_status,
+                })
+                if stopped is None:
+                    raise ValueError("停止时任务状态发生冲突")
+                note_stop_target("roots", task_id)
                 with owner_agent.subagents.creation_guard():
-                    resource_scope = close_main_task_authority(
-                        getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
-                        owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
-                        task_id=task_id, thread_id=thread_id,
-                        binding=binding,
-                    )
+                    try:
+                        resource_scope = close_main_task_authority(
+                            getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
+                            owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
+                            task_id=task_id, thread_id=thread_id,
+                            binding=binding,
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        preparation_errors.append(f"authority_close:{type(exc).__name__}")
+                        resource_scope = None
                     interrupt_by_name(conversation_request_interrupt_name(task_id))
-                    same_request_promotion = (active.linked_request is not None
-                        and task_id == _record_id(active.linked_request)
-                        and not _linked_conversation_task_id(active.linked_request))
-                    stopped = store.tasks.update_status({
-                        "task_id": task_id, "status": "cancelled" if same_request_promotion else "interrupted",
-                        "expected_status": expected_status,
-                    })
-                    if stopped is None:
-                        raise ValueError("停止时任务状态发生冲突")
-                    note_stop_target("roots", task_id)
                     try:
                         from ..conversation.input_dependencies import cancel_task_inputs
                         cancel_task_inputs(owner_agent, task_id)
@@ -3524,6 +3536,9 @@ def _fresh_stop_runtime_binding(
     decision = _control_command_decision(paths, scope, "stop", request_id)
     with gateway_turn_transition(paths, request_id):
         if not _control_decision_current(decision):
+            return None
+        # 运输记录可能已在同一请求锁下归档，任务锁内再取当前主执行轮。
+        if not record.path.exists() and gateway_terminal_exists(paths, f"{request_id}.json"):
             return None
         report = read_json_file_report(record.path)
         if (report.load_error or not _request_matches_scope(report.payload, scope)

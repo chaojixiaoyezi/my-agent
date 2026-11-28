@@ -332,7 +332,7 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
             _report_gateway_side_effect_error("settle_queued_stop", request_id, exc)
 
 
-# LLM: 四项证明只读耐久事实与本进程登记：请求看终态、processing/inbox 记录与中断名；根任务看任务链接、受管后台
+# LLM: 四项证明只读耐久事实与本进程登记：请求看终态、processing/inbox 记录与中断名；根任务看任务链接、RuntimeDB 执行锁、受管后台
 #   进程登记与本进程资源清理结果；后台回合看线程认领与中断名；进程看登记表是否仍在运行。读不出的一律按未证明。
 # 函数用途: 对冻结清单里实际停止的目标逐项给出四项退出证明。
 def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
@@ -399,6 +399,7 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
     try:
         owner = _request_agent_for_scope(agent, scope)
         store = owner.conversation_store
+        repo = getattr(getattr(owner, "subagents", None), "runtime_db", None)
         owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
         running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
     except Exception:  # noqa: BLE001 - owner 或登记表读不出：全部按未证明
@@ -414,7 +415,15 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
             link, error = None, {"error_type": "unreadable"}
         if error is not None or (link is not None and link.status == "active"):
             missing += ["cancel_delivered", "terminal_committed"]
-        if (errors or task_id in running_roots or _cleanup_unsettled(task_id)
+        exec_active = False
+        if repo is not None:
+            try:
+                row = repo.main_agent_run_for_task(task_id) or repo.agent_run_for_run_id(task_id)
+                exec_active = row is not None and repo.has_active_exec_lock(str(row["agent_run_id"]))
+            except Exception:  # noqa: BLE001 - 执行锁读不出时，根任务的退出证明不完整
+                pending.append(("root", task_id, unknown))
+                continue
+        if (exec_active or errors or task_id in running_roots or _cleanup_unsettled(task_id)
                 or is_interruptible_registered(conversation_request_interrupt_name(task_id))):
             missing += ["physical_exit", "capacity_released"]
         if missing:

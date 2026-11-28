@@ -205,7 +205,7 @@ def _runner_admission_owner_key(params: RunSubagentWorkerParams) -> str:
 
 
 # LLM: worker 先精确激活再发布 session，退出后把原 attempt 传给待续跑核对；拒绝接纳不写 runner 结果或租约，不能覆盖后来轮次。
-#   入口先问准入关门（_admission_closed_refusal）：这是顺序批次（gate.run_single_runner）与并行批次（gate._counted_worker）
+#   入口先问准入关门（_admission_closed_refusal）：这是顺序批次（gate.run_single_runner）与并行批次
 #   共同的启动边界，关门时不建 worker、不激活、不续派也不唤醒父级。
 #   T7-10/T7-17: Gateway 托管时，真启动（非预览）先在这条边界领进程级 runner 准入名额，跑完归还；所有批次、各层子代理
 #   合计受同一上限约束，超出的在本线程排队（不建 worker、不激活）。排队中宿主关门按同一拒绝结果返回。CLI 与预览不领名额。
@@ -216,27 +216,33 @@ def _runner_admission_owner_key(params: RunSubagentWorkerParams) -> str:
 def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
     from ...common.capacity_profile import is_gateway_hosted
     from ...common.subprocess_admission import global_runner_admission
+    from ...observability.concurrency_metrics import subagent_runner_inflight
 
     if (refusal := _admission_closed_refusal(params)) is not None:
         return refusal
-    if params.dry_run or not is_gateway_hosted():
-        _note_runner_admitted(params.admission)
-        return _run_admitted_subagent_worker(params)
-    if params.admission is None:
-        params = replace(params, admission=RunnerAdmissionContext())
-    admission = params.admission
-    gate = global_runner_admission()
+    # 已通过关闭检查的调用从排队开始计数，每条调用路径只计一次。
+    subagent_runner_inflight(1)
     try:
-        lease = _acquire_runner_admission(params, admission, gate)
-    except _RunnerAdmissionClosed as closed:
-        return _admission_closed_refusal(params, closed.closure)
-    except _RunnerAdmissionStopped:
-        return _queued_stop_result(params)
-    try:
-        _note_runner_admitted(admission)
-        return _run_admitted_subagent_worker(params)
+        if params.dry_run or not is_gateway_hosted():
+            _note_runner_admitted(params.admission)
+            return _run_admitted_subagent_worker(params)
+        if params.admission is None:
+            params = replace(params, admission=RunnerAdmissionContext())
+        admission = params.admission
+        gate = global_runner_admission()
+        try:
+            lease = _acquire_runner_admission(params, admission, gate)
+        except _RunnerAdmissionClosed as closed:
+            return _admission_closed_refusal(params, closed.closure)
+        except _RunnerAdmissionStopped:
+            return _queued_stop_result(params)
+        try:
+            _note_runner_admitted(admission)
+            return _run_admitted_subagent_worker(params)
+        finally:
+            _release_runner_admission(gate, lease, admission)
     finally:
-        _release_runner_admission(gate, lease, admission)
+        subagent_runner_inflight(-1)
 
 
 # 函数用途: 已获准入（或无需准入）后建 worker 并运行子代理工作片，收尾独立MCP客户端。
