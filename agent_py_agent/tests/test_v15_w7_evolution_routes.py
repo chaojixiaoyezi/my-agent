@@ -161,30 +161,36 @@ def test_draft_expiry(tmp_path):
 
 # LLM: 后台只消费准确run请求；重跑不创建第二份草稿，不再次发通知。
 # 函数用途: 验证服务幂等与freeze请求的消费。
-def test_background_service_and_independent_auto_promotion(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import asset_evolution_routes as route_module
-    from agent_py_agent.agent.workflows import script_runner
+def test_background_service_and_independent_auto_promotion(tmp_path):
+    from agent_py_agent.agent.capability.asset_promotion import bind_promotion_host
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
 
-    monkeypatch.setattr(script_runner, 'ScriptRunner', InProcessReplayRunner)
-    monkeypatch.setattr(route_module, 'original_evolution_inputs', lambda home, request, execution: {})
-    # route_new_script局部从workflows导入，保留真实stage/store，仅替换执行器。
-    import agent_py_agent.agent.workflows as workflows
-    monkeypatch.setattr(workflows, 'ScriptRunner', InProcessReplayRunner)
+    owner = ensure_owner_home(tmp_path)
+    paths = home_paths_with_owner(home_paths(tmp_path), owner)
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+    home = owner.home_dir
     code = 'def main(inputs):\n return {"result": "04:27"}\n'
     target = verified_target(code, literals=['04:27'])
-    blob_put(tmp_path, code.encode())
+    blob_put(home, code.encode())
     request = {'schema_version': 'asset_evolution_request.v1', 'run_id': 'r1', 'thread_id': 't1',
                'created_at': datetime.now(timezone.utc).isoformat(), 'targets': [target], 'evidence_tags': []}
-    write_evolution_json(tmp_path, ('data', 'asset_evolution', 'requests', 'r1.json'), request)
-    service = AssetEvolutionService(tmp_path, maintenance_mode='autonomous')
-    first = service.process('r1')
-    assert first['routes'][0]['status'] == 'draft'
-    assert service.process('r1')['duplicate'] is True
+    write_evolution_json(home, ('data', 'asset_evolution', 'requests', 'r1.json'), request)
+    service = AssetEvolutionService(home, maintenance_mode='autonomous')
+    with bind_promotion_host(host):
+        first = service.process('r1')
+        assert first['routes'][0]['status'] == 'draft'
+        assert service.process('r1')['duplicate'] is True
     second_request = {**request, 'run_id': 'r2', 'thread_id': 't2'}
-    write_evolution_json(tmp_path, ('data', 'asset_evolution', 'requests', 'r2.json'), second_request)
-    second = service.process('r2')
+    write_evolution_json(home, ('data', 'asset_evolution', 'requests', 'r2.json'), second_request)
+    with bind_promotion_host(host):
+        second = service.process('r2')
     assert second['routes'][0]['status'] == 'promoted'
-    assert ScriptStore(tmp_path).get_script(second['routes'][0]['asset_id']) is not None
+    assert ScriptStore(home).get_script(second['routes'][0]['asset_id']) is not None
 
 
 # LLM: verified标志不是执行证明，历史中已存在的字面量不是本次新引入的专化。
@@ -215,15 +221,18 @@ def test_freeze_preserves_two_execution_failures(tmp_path):
     assert request['targets'] == []
 
 
-# LLM: 接真实工具观察接缝、收口冻结、原学习FIFO及演进服务；只将OS执行器换成显式受控执行器。
+# LLM: 接真实工具观察接缝、收口冻结、原学习FIFO及演进服务，复用真实 OS 执行器。
 # 函数用途: 验证失败修复后的新脚本在无模型调用时形成草稿和一次教训候选。
 def test_capture_finalize_background_lane_without_model(tmp_path, monkeypatch):
-    import agent_py_agent.agent.workflows as workflows
     from agent_py_agent.agent.agent_core import _finalization_service as finalization
     from agent_py_agent.agent.agent_core import _tool_loop_service as loop
     from agent_py_agent.agent.capability.skill_learning import SkillLearningService
     from agent_py_agent.agent.conversation import tool_discovery
-    from agent_py_agent.agent.workflows import script_runner
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
     from agent_py_agent.tests.test_skill_learning import _ctx, _runtime
 
     runtime = _runtime(tmp_path)
@@ -235,8 +244,6 @@ def test_capture_finalize_background_lane_without_model(tmp_path, monkeypatch):
     book = loop.MutationBook(params.run_id, params.attempt_id, [])
     monkeypatch.setattr(loop, '_record_tool_call_ir_if_native', lambda record, rendered: None)
     monkeypatch.setattr(tool_discovery, 'persist_discovered_tools', lambda agent, params, archive: None)
-    monkeypatch.setattr(script_runner, 'ScriptRunner', InProcessReplayRunner)
-    monkeypatch.setattr(workflows, 'ScriptRunner', InProcessReplayRunner)
 
     # LLM: 回执是本测试明确控制的执行事实，不声称已运行真实shell或OS沙箱。
     # 函数用途: 经产品post-archive挂点观察一次工具结果。
@@ -258,7 +265,12 @@ def test_capture_finalize_background_lane_without_model(tmp_path, monkeypatch):
                 tool_runtime_evidence={}, mutation_book=book)
     finalization._freeze_turn_asset_mutations(agent, ctx)
     assert ctx.tool_runtime_evidence['asset_evolution_run_id'] == 'seam-run'
-    service = SkillLearningService(runtime.store, runtime.service.settings, runtime.service.runtime)
+    from dataclasses import replace
+
+    paths = home_paths_with_owner(runtime.home, resolve_owner_home(runtime.home.root))
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+    service = SkillLearningService(runtime.store, runtime.service.settings,
+                                   replace(runtime.service.runtime, task_completion_host=host))
     assert service.enqueue_from_finalize(ctx) == 'queued'
     result = service.run_pending()
     assert runtime.backend.prompts == [] and result.status == 'skipped'

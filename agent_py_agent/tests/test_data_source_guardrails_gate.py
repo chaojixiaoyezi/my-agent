@@ -121,8 +121,8 @@ def _make_gate(home, *, declared=('events-a', 'events-b'), available=None,
                                       context.step_inputs.get('values', [])))}
 
     engine = WorkflowEngine(home, analysis_handler=analyze)
-    # 使用公开配置的原进程执行器，不 mock runner，也不依赖嵌套 OS 沙箱。
-    engine.runner = ScriptRunner(home, use_sandbox=False, restrict_to_roots=True)
+    # 本地文件查询也走真实系统断网边界，验证独立进程与业务健康回执。
+    engine.runner = ScriptRunner(home, use_sandbox=True, restrict_to_roots=True)
     WorkflowStore(home).save_workflow({
         'descriptor': {'id': 'guardrails', 'kind': 'workflow', 'name': '来源健康验收'},
         'steps': [

@@ -696,6 +696,7 @@ class SkillLearningService:
             return self._finish(path, request, _request_event(EVENT_REJECTED, exc.code, request))
         if request.get('asset_evolution_run_id'):
             from .asset_evolution import AssetEvolutionService
+            from .asset_promotion import bind_promotion_host
 
             # LLM: 演进回放在短写门外，每次真实持久化重新核当前来源；不占模型预算。
             # 函数用途: 提交一项确定性演进写入。
@@ -704,11 +705,12 @@ class SkillLearningService:
                     return operation()
 
             try:
-                result = AssetEvolutionService(
-                    self.store.skills_root.parent,
-                    maintenance_mode=live_settings.maintenance_mode,
-                    commit=evolution_commit,
-                ).process(request['asset_evolution_run_id'])
+                with bind_promotion_host(getattr(self.runtime, "task_completion_host", None)):
+                    result = AssetEvolutionService(
+                        self.store.skills_root.parent,
+                        maintenance_mode=live_settings.maintenance_mode,
+                        commit=evolution_commit,
+                    ).process(request['asset_evolution_run_id'])
             except (RequestExecutionOutcomeUncertainError, RequestExecutionContextUnavailable,
                     ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
                     OwnerQuotaExceeded, OwnerQuotaUnavailable, SkillLearningStoreError):

@@ -11,6 +11,7 @@ from ..assets.pitfalls import add_known_pitfall
 from ..assets.revision_history import blob_get
 from ..assets.script_store import ScriptStore
 from ..common.json_io import locked_json_path
+from ..tooling.sandbox import SandboxUnavailable
 from .asset_evolution_routes import (
     observe_evolution_trial,
     read_evolution_json,
@@ -19,6 +20,7 @@ from .asset_evolution_routes import (
     write_evolution_json,
 )
 from .skill_learning_promotion import _commit
+from .skill_learning_publish import SkillLearningGateError
 
 
 # LLM: 每项保留完整JSON类型与声明，字符串/对象不能混排或只取name丢掉约束；不读取文件。
@@ -133,6 +135,21 @@ def route_evolution_lesson(home, request, target, *, asset_id=None, lesson_sink=
     return _commit(commit, write)
 
 
+def _not_started_refusal(exc):
+    """只投影可证明尚未启动的宿主拒绝。"""
+    if isinstance(exc, SkillLearningGateError):
+        if exc.detail.get('effect_outcome') != 'not_started':
+            return None
+        reason, next_action = exc.code, exc.detail.get('next_action')
+    else:
+        if getattr(exc, 'effect_outcome', '') != 'not_started':
+            return None
+        reason = getattr(exc, 'inner_code', '') or getattr(exc, 'error_code', 'SANDBOX_UNAVAILABLE')
+        next_action = getattr(exc, 'next_action', None)
+    return {'reason': reason, 'error_code': reason, 'effect_outcome': 'not_started',
+            'next_action': next_action or '请由宿主核对原 owner 的有效权限和系统沙箱后重新验证。'}
+
+
 # LLM: 每个run请求锁内幂等消费，所有正式写单独经commit；不持模型锁，也不调用模型。
 # 类用途: 连接确定性分类、三条路线和回滚。
 class AssetEvolutionService:
@@ -193,7 +210,13 @@ class AssetEvolutionService:
                     maintenance_mode=self.maintenance_mode, candidate={'io_contract': target.get('io_contract', {})},
                     commit=self.commit, evidence_ref=request['run_id'])
             else:
-                result = route_new_script(self.home, request, target, code, family, commit=self.commit)
+                try:
+                    result = route_new_script(self.home, request, target, code, family, commit=self.commit)
+                except (SandboxUnavailable, SkillLearningGateError) as exc:
+                    refusal = _not_started_refusal(exc)
+                    if refusal is None:
+                        raise
+                    result = {'status': 'skipped', **refusal}
                 if (result.get('status') == 'draft' and result.get('independent_reuse') is True
                         and not result.get('network') and self.maintenance_mode == 'autonomous'):
                     result = self._promote_reused_draft(result)
@@ -218,9 +241,15 @@ class AssetEvolutionService:
         spec = proposal['candidate_scripts'][0]
         if ScriptStore(self.home).get_script(spec['script_id']) is not None:
             return result
-        binding = _promote_script_asset(self.home, spec['script_id'], spec['descriptor']['summary'],
-            {'entry_source': spec['entry_source'], 'io_contract': spec['descriptor']['io_contract'],
-             'descriptor': spec['descriptor']}, commit=self.commit)
+        try:
+            binding = _promote_script_asset(self.home, spec['script_id'], spec['descriptor']['summary'],
+                {'entry_source': spec['entry_source'], 'io_contract': spec['descriptor']['io_contract'],
+                 'descriptor': spec['descriptor']}, commit=self.commit)
+        except (SandboxUnavailable, SkillLearningGateError) as exc:
+            refusal = _not_started_refusal(exc)
+            if refusal is None:
+                raise
+            return {**result, **refusal}
         return {**result, 'status': 'promoted'} if binding else result
 
 

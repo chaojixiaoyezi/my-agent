@@ -141,9 +141,17 @@ def test_asset_promotion_rejects_version_replaced_after_commit(tmp_path, monkeyp
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.capability.asset_promotion import promote_verified_asset
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
     from agent_py_agent.agent.workflows import ScriptRunner
 
-    home = ensure_my_agent_home(tmp_path / 'home').owner_home_dir
+    root_paths = ensure_my_agent_home(tmp_path / 'home')
+    paths = home_paths_with_owner(root_paths, resolve_owner_home(root_paths.root))
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+    home = paths.owner_home_dir
     original = ScriptStore.save_script
     replaced = []
 
@@ -159,7 +167,7 @@ def test_asset_promotion_rejects_version_replaced_after_commit(tmp_path, monkeyp
     monkeypatch.setattr(ScriptStore, 'save_script', race)
     monkeypatch.setattr(ScriptRunner, 'run_script', lambda *a, **kw: SimpleNamespace(ok=True, output_data={'executed': True}))
     with pytest.raises(SkillLearningGateError):
-        promote_verified_asset(home, {'kind': 'script', 'name': 'race-script', 'description': '核对提交', 'code': 'print(\'{"executed": true}\')'})
+        promote_verified_asset(home, {'kind': 'script', 'name': 'race-script', 'description': '核对提交', 'code': 'print(\'{"executed": true}\')'}, host=host)
     assert replaced
     assert not SkillLearningStore(home / 'data' / 'skill_learning', home / 'skills').load_registry().assets
 
@@ -191,25 +199,36 @@ def test_asset_promotion_workflow_dependency_change_rejects_commit(tmp_path, mon
     from agent_py_agent.agent.assets.workflow_store import WorkflowStore
     from agent_py_agent.agent.capability.asset_promotion import promote_verified_asset
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
     from agent_py_agent.agent.workflows import WorkflowEngine
 
-    home = ensure_my_agent_home(tmp_path / 'home').owner_home_dir
+    root_paths = ensure_my_agent_home(tmp_path / 'home')
+    paths = home_paths_with_owner(root_paths, resolve_owner_home(root_paths.root))
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+    home = paths.owner_home_dir
     descriptor = AssetDescriptor(id='dependency', kind='script', name='dependency')
     scripts = ScriptStore(home)
     scripts.save_script(descriptor, 'print("{}")')
-    monkeypatch.setattr(WorkflowEngine, 'run_workflow', lambda *a, **kw: SimpleNamespace(status='succeeded', final_output={}))
+    monkeypatch.setattr(WorkflowEngine, 'run_workflow', lambda *a, **kw: SimpleNamespace(status='succeeded', final_output={}, steps=()))
 
     # LLM: 仅第一次短Commit前改变真实脚本版本，原workflow存储/CAS不替代。
     # 函数用途: 确定性触发Verify后、写入前的依赖换版窗口。
+    replaced = []
+
     def commit(operation):
+        replaced.append(True)
         current = scripts.get_script('dependency')
         scripts.save_script(descriptor, 'print(1)', expected_revision=current['revision'])
         return operation()
 
     with pytest.raises(SkillLearningGateError):
         promote_verified_asset(home, {'kind': 'workflow', 'name': 'with-dependency', 'description': '核对依赖',
-            'steps': [{'step_id': 'one', 'name': '执行依赖', 'mode': 'deterministic_script', 'script_id': 'dependency'}]}, commit=commit)
-    assert WorkflowStore(home).get_workflow('with-dependency') is None
+            'steps': [{'step_id': 'one', 'name': '执行依赖', 'mode': 'deterministic_script', 'script_id': 'dependency'}]}, commit=commit, host=host)
+    assert replaced and WorkflowStore(home).get_workflow('with-dependency') is None
 
 
 # LLM: 验证输入、成员、版本、依赖和声明范围变化均使精确身份变化，不能套旧receipt。

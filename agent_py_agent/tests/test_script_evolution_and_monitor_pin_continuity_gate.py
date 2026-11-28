@@ -34,6 +34,7 @@ from agent_py_agent.agent.assets.revision_history import (
 )
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.capability.asset_evolution import AssetEvolutionService
+from agent_py_agent.agent.capability.asset_promotion import bind_promotion_host
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.execution import _execute_target_tool
 from agent_py_agent.agent.scheduler.execution_policy import (
@@ -236,7 +237,8 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
 
     # 3. 后台服务真实选择 Route 1，回放依赖快照后发布 v2 并写通过边。
     service = AssetEvolutionService(gate.home, maintenance_mode='autonomous')
-    promoted = service.process('gate3-turn')
+    with bind_promotion_host(gate.host):
+        promoted = service.process('gate3-turn')
     assert promoted['status'] == 'processed'
     route = promoted['routes'][0]
     assert route['status'] == 'promoted' and route['asset_id'] == 'continuity', promoted
@@ -369,7 +371,8 @@ def test_gate3_changed_replay_output_cannot_advance_monitor(gate):
     assert output['value'] == 2
     request = freeze_asset_mutations(gate.home, state, run_id='gate3-output-change')
     assert request['targets'][0]['verified'] is True
-    result = AssetEvolutionService(gate.home, maintenance_mode='autonomous').process('gate3-output-change')
+    with bind_promotion_host(gate.host):
+        result = AssetEvolutionService(gate.home, maintenance_mode='autonomous').process('gate3-output-change')
     route = result['routes'][0]
     assert route['status'] == 'proposal', result
     assert route['replay']['verdict'] == 'failed' and route['replay']['reason'] == 'output_changed'
