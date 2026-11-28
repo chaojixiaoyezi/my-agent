@@ -211,7 +211,6 @@ def test_absent_first_update_and_invalid_policy_do_not_confuse_audit(gateway):
 @pytest.mark.parametrize("fault", ["before_replace", "after_replace", "before_audit_commit", "after_audit_commit", "unknown"])
 def test_failure_receipts_and_durable_audit_recovery(gateway, monkeypatch, fault):
     from agent_py_agent.agent.attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
-
     from agent_py_agent.agent.user_space import owner_policy
 
     owner = gateway.other

@@ -490,13 +490,12 @@ def test_candidate_flight_fork_hook_discards_parent_lock_and_pending_rows(monkey
 
 
 def test_candidate_flight_reports_same_generation_store_failure_once(tmp_path, monkeypatch):
-    from agent_py_agent.agent.memory_store.candidate_page_index import (
-        CandidateIndexUnavailableError,
-    )
-
     from agent_py_agent.agent.business_spaces.learning_candidate_flights import (
         CandidatePageReadFailure,
         read_candidate_cards,
+    )
+    from agent_py_agent.agent.memory_store.candidate_page_index import (
+        CandidateIndexUnavailableError,
     )
 
     path = tmp_path / "authority"
