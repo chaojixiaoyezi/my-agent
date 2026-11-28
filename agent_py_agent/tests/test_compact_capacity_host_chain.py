@@ -132,7 +132,14 @@ def _assert_fixed_measured_once(seen, fields, *, expected_code: str = "COMPACT_C
 # 函数用途: 输出预留自然拒绝唯一候选，验证准确容量及一次固定开销实测。
 @pytest.mark.parametrize("host", ["gateway", "child", "background"])
 def test_transcript_entry_measures_fixed_overhead_once_through_the_host(tmp_path, monkeypatch, host):
-    _agent, _tid, run, _requirement = _case(tmp_path, host, "anthropic_compatible", large=True)
+    agent, thread_id, run, _requirement = _case(tmp_path, host, "anthropic_compatible", large=True)
+    if host == "gateway":
+        from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+
+        # _case 向原文直接写两条大消息；先用真实去重账追平这个有界尾段再观察容量失败。
+        ledger = GatewayHistoryLedger(agent.conversation_store)
+        with ledger.connection() as connection:
+            assert ledger.catch_up(connection, thread_id)
     seen = _listen(monkeypatch)
     monkeypatch.setattr(compact, "_summarize", lambda *args, **kwargs: "旧资料已完成核对，后续遵守当前完整要求。")
     sent = []
@@ -206,8 +213,9 @@ def test_mixed_transcript_entry_counts_only_ir_the_candidate_sends(tmp_path, mon
 # 活动回合入口（空 transcript、原生工具 IR）：固定开销走宿主 fixed_request_projector，候选投影器不再收到空摘要。
 @pytest.mark.parametrize("outcome", ["too_large", "no_progress", "committed"])
 def test_active_entry_measures_fixed_overhead_through_the_host_only_on_failure(tmp_path, monkeypatch, outcome):
+    full_result = "FULL-CONTENT-" + "y" * (100 if outcome == "no_progress" else 5_000)
     _agent, _store, _thread, execution, sink, history, params, context, _recorded = _native_ir_attempt(
-        tmp_path, monkeypatch, backend="anthropic_compatible", full_result="FULL-CONTENT-" + "y" * 5_000,
+        tmp_path, monkeypatch, backend="anthropic_compatible", full_result=full_result,
     )
     seen, summaries, business = _listen(monkeypatch), [], []
     original_summary = active_turn_compact._active_turn_replacement_summary
@@ -226,7 +234,10 @@ def test_active_entry_measures_fixed_overhead_through_the_host_only_on_failure(t
         original_ceiling = compact._compact_request_input_ceiling
         monkeypatch.setattr(compact, "_compact_request_input_ceiling",
                             lambda *args: 1 if summaries else original_ceiling(*args))
-    http_helper = _http if outcome == "no_progress" else partial(_http_with_live_summary, is_summary=lambda: in_summary)
+    http_helper = partial(_http_with_live_summary, is_summary=lambda: in_summary)
+    if outcome == "no_progress":
+        # 供应商给出合法但反复复述原短结果的交接，真实投影应判定无进展。
+        http_helper = partial(http_helper, completed=("已核对工具结果：" + full_result) * 20)
     http_helper(monkeypatch, backend="anthropic_compatible",
                 on_business=lambda wire, _number: (summaries if in_summary else business).append(wire))
     run = partial(background_execution._run_background_recovery_attempt, execution, "继续核对完整工具结果",

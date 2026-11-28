@@ -12,7 +12,11 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
     from ..agent_core.runtime.loop_models import RunParams
     from ..agent_core.tool_only_execution import execute_tool_work
     from ..conversation.background_execution import _BackgroundRunControl
-    from ..conversation.runtime import _background_task_attributes, _run_request
+    from ..conversation.runtime import (
+        _background_task_attributes,
+        _background_thread_workspace_ref,
+        _run_request,
+    )
     from .execution_policy import scheduled_business_context
     from .schedule import ScheduleValidationError
 
@@ -62,7 +66,8 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source='scheduler_tool', root_user_prompt=claim.run['name'],
         business_context=business_context,
-        conversation_task_binding_callback=_BackgroundRunControl(claim.run_id, None),
+        conversation_task_binding_callback=_BackgroundRunControl(
+            claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
         write_boundary={'task_id': claim.run_id})
     action = claim.run['tool']

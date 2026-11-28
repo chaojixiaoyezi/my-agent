@@ -141,6 +141,7 @@ class ConversationRunClaimHeartbeat:
         self.thread_id = thread_id
         self.claim_scope_id = str(config.get("claim_scope_id") or "").strip()
         self.claim_id = str(config.get("claim_id") or "")
+        self._claim_clock = config.get("claim_clock") or time.time
         self.lease_seconds = max(1, int(config.get("lease_seconds") or 1))
         self.interval_seconds = max(0.05, float(config.get("interval_seconds") or 0.05))
         self.stop_event = threading.Event()
@@ -227,7 +228,7 @@ class ConversationRunClaimHeartbeat:
                             "claim_scope_id": self.claim_scope_id,
                             "claim_id": self.claim_id,
                             "lease_seconds": self.lease_seconds,
-                            "now": time.time(),
+                            "now": self._claim_clock(),
                             "blocking": False,
                         }
                     )

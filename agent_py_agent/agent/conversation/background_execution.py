@@ -112,7 +112,7 @@ class BackgroundCapacityDeferred(RuntimeError):
 class _BackgroundRunControl(LocalRunControl):
     # LLM: 每次 agent.run 创建独立句柄，只保存本调用的发布投影；不跨片持久化或变更任务状态。
     # 函数用途: 组合后台原回调与现有本地身份校验。
-    def __init__(self, request_id: str, previous: object, *, workspace_ref=None) -> None:
+    def __init__(self, request_id: str, previous: object, *, workspace_ref) -> None:
         super().__init__(request_id)
         self._previous = previous
         self._workspace_ref = workspace_ref

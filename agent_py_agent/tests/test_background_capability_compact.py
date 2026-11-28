@@ -134,7 +134,7 @@ def test_background_binding_keeps_original_task_confirmation_and_closes(previous
     )
 
     original = _publish_current_request_task_binding(SimpleNamespace(conversation_task_binding_callback=previous), "link")
-    control = execution._BackgroundRunControl("request", previous)
+    control = execution._BackgroundRunControl("request", previous, workspace_ref=None)
     wrapped = SimpleNamespace(conversation_task_binding_callback=control)
     assert _publish_current_request_task_binding(wrapped, "link") is original
     control.finish()
@@ -143,7 +143,7 @@ def test_background_binding_keeps_original_task_confirmation_and_closes(previous
 
 def test_background_closed_binding_does_not_forward_late_publication():
     published = []
-    control = execution._BackgroundRunControl("request", SimpleNamespace(bind_runtime_authority=published.append))
+    control = execution._BackgroundRunControl("request", SimpleNamespace(bind_runtime_authority=published.append), workspace_ref=None)
     control.finish()
     with pytest.raises(InterruptedError):
         control.bind_runtime_authority({"invocation_run_id": "request"})

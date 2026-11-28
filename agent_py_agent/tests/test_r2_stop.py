@@ -60,7 +60,8 @@ def test_promoted_original_blank_claim_remains_unproven_while_body_is_held(gatew
     store.session_tasks.advance(task.task_id, SessionTaskUpdate("accepted", conversation_request_id=turn_id))
     claim = store.claims.acquire({"thread_id": thread.thread_id, "task_id": "", "reason": "session_task"})
     assert claim and claim["task_id"] == ""
-    control = _BackgroundRunControl(turn_id, params.conversation_task_binding_callback)
+    control = _BackgroundRunControl(turn_id, params.conversation_task_binding_callback,
+                                    workspace_ref=params.workspace_ref)
     monkeypatch.setattr(agent, "_current_run_params", _bind_main_agent_authority(
         agent, replace(params, conversation_task_binding_callback=control)), raising=False)
     root = promote_conversation_task_for_run(agent, agent._current_run_params)

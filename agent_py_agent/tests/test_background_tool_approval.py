@@ -99,7 +99,7 @@ def _bind_background_authority(ctx):
         bind_claim_execution,
     )
 
-    control = _BackgroundRunControl("main-source", None)
+    control = _BackgroundRunControl("main-source", None, workspace_ref=None)
     with bind_claim_execution(ClaimExecutionBinding(ctx.store.claims, ctx.thread.thread_id, ctx.claim["claim_id"], "")):
         params = _bind_main_agent_authority(ctx.agent, RunParams(request_id="main-source", run_id="main-core",
             task_id=ctx.task_id, task_attributes={"conversation_thread_id": ctx.thread.thread_id,

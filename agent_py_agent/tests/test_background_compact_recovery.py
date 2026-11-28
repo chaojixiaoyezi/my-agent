@@ -497,7 +497,7 @@ def test_uncommitted_background_recovery_sends_no_restored_business(tmp_path, mo
 
 
 # 函数用途: 让活动归档摘要请求在 HTTP 层返回合规的六字段结构化交接，避免误落入机械回退并保留工具探针通道。
-def _http_with_live_summary(monkeypatch, *, backend: str, on_business, is_summary):
+def _http_with_live_summary(monkeypatch, *, backend: str, on_business, is_summary, completed="已核对旧归档结果中的关键数据。"):
     from agent_py_agent.agent.backends import http
 
     business, probes = _http(monkeypatch, backend=backend, on_business=on_business)
@@ -506,7 +506,7 @@ def _http_with_live_summary(monkeypatch, *, backend: str, on_business, is_summar
         "[compact-live-handoff.v1]\n"
         "current_progress: 已完成先前工具材料核对，继续基于关键结论推进。\n"
         "user_constraints: 保持原任务目标，仅基于已核对事实作答。\n"
-        "completed: 已核对旧归档结果中的关键数据。\n"
+        f"completed: {completed}\n"
         "failures: 无工具失败。\n"
         "unresolved: 等待结合新请求继续输出最终结果。\n"
         "next_step: 直接继续当前任务。"
@@ -647,10 +647,10 @@ def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, back
 
 
 @pytest.mark.parametrize("failure", [
-    "candidate_too_large", "no_progress", "unread_retained_ir", "summary_failure", "candidate_cancel", "generation_race",
+    "candidate_too_large", "no_progress", "invalid_summary", "unread_retained_ir", "summary_failure", "candidate_cancel", "generation_race",
 ])
 def test_uncommitted_active_recovery_sends_no_restored_business(tmp_path, monkeypatch, failure):
-    agent, store, thread, request, execution, sink, _, _ = _active_background(
+    agent, store, thread, request, execution, sink, _, archived = _active_background(
         tmp_path, backend="anthropic_compatible", narrow=True,
     )
     original_project = background_compact_recovery._project_background_active_candidate
@@ -719,7 +719,17 @@ def test_uncommitted_active_recovery_sends_no_restored_business(tmp_path, monkey
             raise ProviderContextWindowError("测试供应商上下文溢出")
         pytest.fail("活动摘要未提交时发送了恢复业务请求")
 
-    http_helper = _http if failure == "no_progress" else partial(_http_with_live_summary, is_summary=lambda: in_summary)
+    def unexpected_tool(call, **kwargs):
+        pytest.fail(f"未提交活动摘要时重放工具 {call.name}")
+
+    monkeypatch.setattr(agent.tools, "execute_tool", unexpected_tool)
+    # 无进展须让合法交接原样展开旧工具材料；裸文本则应在投影之前被拒绝。
+    http_helper = partial(_http_with_live_summary, is_summary=lambda: in_summary)
+    if failure == "no_progress":
+        old = archived[0]
+        http_helper = partial(http_helper, completed=old["model_summary"] + old["output_preview"])
+    elif failure == "invalid_summary":
+        http_helper = _http
     business, _ = http_helper(monkeypatch, backend="anthropic_compatible", on_business=on_business)
     with pytest.raises((ConversationCompactError, InterruptedError)) as raised:
         background_execution.run_background_turn_with_compact(
@@ -728,8 +738,11 @@ def test_uncommitted_active_recovery_sends_no_restored_business(tmp_path, monkey
         )
     if failure == "no_progress":
         assert isinstance(raised.value, ConversationCompactError) and raised.value.code == "COMPACT_NO_PROGRESS"
+    if failure == "invalid_summary":
+        assert isinstance(raised.value, ConversationCompactError) and raised.value.code == "COMPACT_EMPTY_SUMMARY"
     assert len(sent_business) == 1
-    assert len(sent_summaries) == (0 if failure == "summary_failure" else 1)
+    # 协议给不合规交接一次定向纠正机会，两次响应均不能触发业务重发。
+    assert len(sent_summaries) == {"summary_failure": 0, "invalid_summary": 2}.get(failure, 1)
     assert len(business) == 1 + len(sent_summaries)
     if failure == "unread_retained_ir":
         assert len(projected_candidates) == 1

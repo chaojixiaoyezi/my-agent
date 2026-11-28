@@ -6104,6 +6104,8 @@ def _failed_background_root_admission(agent, kwargs, eligibility):
     row = agent.subagents.runtime_db.get_agent_run(eligibility["agent_run_id"])
     if row is None or row["status"] != "failed" or row["current_attempt_id"] != eligibility["attempt_id"]:
         return None
+    if agent.subagents.runtime_db.failed_attempt_background_resumable(eligibility["attempt_id"]):
+        return True
     return failed_root_can_resume(agent, thread_id=thread_id, task_id=task_id,
                                   run_id=row["run_id"], attempt_id=eligibility["attempt_id"],
                                   agent_run_id=eligibility["agent_run_id"])

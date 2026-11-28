@@ -686,7 +686,7 @@ def _bind_detached(ctx, *, lane=None, claim_id=None):
         bind_claim_execution,
     )
 
-    control = _BackgroundRunControl("detached-source", None)
+    control = _BackgroundRunControl("detached-source", None, workspace_ref=None)
     binding = ClaimExecutionBinding(ctx.store.claims, ctx.thread.thread_id, claim_id or ctx.claim["claim_id"],
                                     ctx.lane if lane is None else lane)
     with bind_claim_execution(binding):

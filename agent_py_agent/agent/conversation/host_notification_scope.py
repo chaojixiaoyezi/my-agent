@@ -104,7 +104,8 @@ def notification_scope(agent, request):
     thread = agent.conversation_store.threads.require(request.thread_id)
     params = _run_params(request.thread_id, request, agent, thread=thread)
     resolved = replace(params, source='background_user_action_notice', allowed_tools=[])
-    control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback)
+    control = _BackgroundRunControl(resolved.request_id, resolved.conversation_task_binding_callback,
+                                    workspace_ref=resolved.workspace_ref)
     try:
         with host_turn_scope(agent, '', replace(resolved, conversation_task_binding_callback=control),
                 reason='required_user_action_notice', tool_rounds=0) as turn:

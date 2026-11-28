@@ -218,6 +218,10 @@ class RuntimeRecoveryRequiredError(RuntimeConflictError):
     error_code = "RUN_RECOVERY_REQUIRED"
 
 
+class BackgroundFailedRootAuthorityRequired(RuntimeRecoveryRequiredError):
+    """后台挂载失败根时尚无本代有效授权；模型和工具均未启动。"""
+
+
 def sha256_of(path: Path) -> str:
     """文件内容 digest（preimage/postimage/ArtifactRecord 共用）。"""
     digest = hashlib.sha256()

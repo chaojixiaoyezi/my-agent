@@ -62,7 +62,8 @@ def runtime_fixture(tmp_path, monkeypatch, *, conversation_id='oc_a', promote_ro
         reason="session_task", host_session_task_id=task.task_id), agent=agent, thread=thread)
     from agent_py_agent.agent.conversation.background_execution import _BackgroundRunControl
 
-    control = _BackgroundRunControl(background.request_id, background.conversation_task_binding_callback)
+    control = _BackgroundRunControl(background.request_id, background.conversation_task_binding_callback,
+                                    workspace_ref=background.workspace_ref)
     bind_fixture_control_cleanup(monkeypatch, control)
     # run_id 沿真实后台装配（派活回合号即会话任务号）：孩子的父边与创建时工具快照的 parent_run_id 必须一致，
     # 否则能力裁决按"缺可信父快照"拒绝（1132a3f35 起 fail-closed）。
@@ -452,8 +453,8 @@ def test_fixture_controls_finish_and_restore_undo_when_nested(fail_second_finish
 
     patch = pytest.MonkeyPatch()
     original_undo = patch.undo
-    first = _BackgroundRunControl('first-fixture-control', None)
-    second = _BackgroundRunControl('second-fixture-control', None)
+    first = _BackgroundRunControl('first-fixture-control', None, workspace_ref=None)
+    second = _BackgroundRunControl('second-fixture-control', None, workspace_ref=None)
     error = RuntimeError('synthetic-finish-failure')
     try:
         bind_fixture_control_cleanup(patch, first)

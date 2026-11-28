@@ -4,9 +4,10 @@
 # 模块用途: 领取原后台车道并重查状态；actual未结保原claim，其它结果沿原精确结算，不新造执行状态。
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
@@ -17,6 +18,7 @@ from ..backends.errors import (
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted, register_interruptible
+from ..runtime_db.operations import BackgroundFailedRootAuthorityRequired
 from ..settings.thread_model_selection import is_model_configuration_unavailable
 from .background_execution import (
     BackgroundCapacityDeferred,
@@ -170,6 +172,9 @@ def run_claimed(
         with scope as eligibility:
             if eligibility is not None and not eligibility["eligible"]:
                 return None
+            current = dependencies.claim_clock() if dependencies.claim_clock else kwargs.get("now")
+            if dependencies.claim_clock is None and current is not None:
+                dependencies = replace(dependencies, claim_clock=_clock_from_scheduler_tick(now(current)))
             claim = dependencies.claims.acquire(
                 {
                     "thread_id": kwargs.get("thread_id", ""),
@@ -177,7 +182,7 @@ def run_claimed(
                     "task_id": kwargs.get("task_id", ""),
                     "reason": kwargs.get("reason", ""),
                     "lease_seconds": dependencies.lease_seconds,
-                    "now": dependencies.claim_clock() if dependencies.claim_clock is not None else kwargs.get("now"),
+                    "now": current,
                 }
             )
         if claim is None:
@@ -245,6 +250,12 @@ def run_claimed(
         )
 
 
+def _clock_from_scheduler_tick(tick: float) -> Callable[[], float]:
+    # 显式调度拍使用自己的纪元，片内仍按单调时钟自然经过和到期。
+    start = time.monotonic()
+    return lambda: tick + (time.monotonic() - start)
+
+
 # LLM: 领取后登记唯一 claim 中断名，旧控制不能打到同任务的新片；保留外层旧任务名与 stop→facts→finish 顺序。
 # LLM: unsettled仅控制本栈finally，不是第二状态源；四actual原对象上抛且不finish原tuple，普通/取消语义不变。
 # LLM: 只延长原claim binding到finally，interrupt注册范围不变；原BG输入finish在still-live source里提交，不提前closing Gateway。
@@ -257,18 +268,20 @@ def run_with_heartbeat(
     *,
     claim_scope_id: str = "",
 ) -> BackgroundMainAgentReport | None:
+    clock = dependencies.claim_clock or time.time
     heartbeat = _start_heartbeat(
         dependencies,
         claim_id,
         kwargs["thread_id"],
         claim_scope_id=claim_scope_id,
+        claim_clock=clock,
     )
     status = "finished"
     attempt_status = WAKE_CLAIM_FINISHED
     error: BaseException | None = None
     admission = ""
     unsettled = False
-    with bind_claim_execution(ClaimExecutionBinding(dependencies.claims, kwargs["thread_id"], claim_id, claim_scope_id)):
+    with bind_claim_execution(ClaimExecutionBinding(dependencies.claims, kwargs["thread_id"], claim_id, claim_scope_id, clock)):
         try:
             with register_interruptible(conversation_claim_interrupt_name(claim_id)):
                 from .background_shutdown import observe_background_claim
@@ -297,6 +310,9 @@ def run_with_heartbeat(
             # 收回本片执行权，保留原唤醒。异常交给原有界失败账和车道退避，策略本身没有执行。
             attempt_status = WAKE_CLAIM_YIELDED
             raise
+        except BackgroundFailedRootAuthorityRequired:
+            attempt_status, admission = WAKE_CLAIM_NOT_EXECUTED, "authority_recovery_required"
+            return None
         except BackgroundCapacityDeferred:
             attempt_status, admission = WAKE_CLAIM_NOT_EXECUTED, "im_subagent_capacity"
             return None
@@ -355,6 +371,7 @@ def _start_heartbeat(
     thread_id: str,
     *,
     claim_scope_id: str = "",
+    claim_clock: Callable[[], float],
 ) -> ConversationRunClaimHeartbeat:
     heartbeat = ConversationRunClaimHeartbeat(
         {
@@ -364,6 +381,7 @@ def _start_heartbeat(
             "claim_id": claim_id,
             "lease_seconds": dependencies.lease_seconds,
             "interval_seconds": dependencies.heartbeat_interval_seconds,
+            "claim_clock": claim_clock,
         }
     )
     heartbeat.start()

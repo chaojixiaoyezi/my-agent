@@ -373,7 +373,11 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     from ..agent_core.runtime.loop_models import RunParams
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
     from ..conversation.background_execution import _BackgroundRunControl
-    from ..conversation.runtime import _background_task_attributes, _run_request
+    from ..conversation.runtime import (
+        _background_task_attributes,
+        _background_thread_workspace_ref,
+        _run_request,
+    )
     from .schedule import ScheduleValidationError
 
     prior = scheduled_target_outcome(agent, _run_request(kwargs))
@@ -384,7 +388,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     thread = service.conversation_store.threads.require(claim.run['thread_id'])
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source='scheduler_tool', root_user_prompt=claim.run['name'],
-        conversation_task_binding_callback=_BackgroundRunControl(claim.run_id, None),
+        conversation_task_binding_callback=_BackgroundRunControl(
+            claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
         write_boundary={'task_id': claim.run_id})
     try:

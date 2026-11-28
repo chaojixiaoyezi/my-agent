@@ -576,6 +576,7 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
             thread_id=thread_id,
             run_id=run_id,
             role="main",
+            invocation_source=params.source,
             **({"task_run_metadata": metadata} if metadata else {}),
         )
         attempt_id = str(record.get("attempt_id") or "").strip()
@@ -602,9 +603,9 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
                                             attempt_id=str(row["current_attempt_id"]), agent_run_id=row["agent_run_id"])
             ):
                 authorization["authorized_failed_attempt_id"] = str(row["current_attempt_id"])
-            attempt = repo.create_attempt(str(row["agent_run_id"]), **authorization)
+            attempt = repo.create_attempt(str(row["agent_run_id"]), invocation_source=params.source, **authorization)
         else:
-            attempt = repo.create_attempt(str(row["agent_run_id"]))
+            attempt = repo.create_attempt(str(row["agent_run_id"]), invocation_source=params.source)
         attempt_id = str(attempt["attempt_id"] or "").strip()
         agent_run_id = str(row["agent_run_id"] or "")
         authority_run_id = str(row["run_id"] or "")
@@ -665,7 +666,7 @@ def _same_background_claim_attempt(agent, params, row, task_id):
             or claim.get("task_id") not in ("", task_id) or claim.get("status") != "running"
             or claim.get("claim_scope_id", binding.thread_id) != (binding.claim_scope_id or binding.thread_id)
             or claim.get("cancel_requested", False) is not False or type(expires) not in (int, float)
-            or not time.time() < expires < float("inf")):
+            or not binding.clock() < expires < float("inf")):
         return False
     authority = claim.get("runtime_authority")
     expected = {"schema_version": "conversation_claim_execution.v1", "claim_id": binding.claim_id,

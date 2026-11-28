@@ -2,9 +2,11 @@
 # 模块用途: 将后台 core 发布的 run/attempt 投影到原会话租约，让插话和停止识别同片中的代次变化。
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..gateway_parts.io import update_json_file_atomic
 
@@ -17,6 +19,7 @@ class ClaimExecutionBinding:
     thread_id: str
     claim_id: str
     claim_scope_id: str
+    clock: Callable[[], float] = field(default_factory=lambda: time.time, compare=False, repr=False)
 
 
 _CURRENT_CLAIM: ContextVar[ClaimExecutionBinding | None] = ContextVar("conversation_execution_claim", default=None)

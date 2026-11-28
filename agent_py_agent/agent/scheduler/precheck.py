@@ -87,13 +87,18 @@ def _execute_read_only(agent, claim, spec: dict, *, run_kwargs: dict) -> tuple[s
     from ..agent_core.runtime.loop_models import RunParams
     from ..agent_core.tool_only_execution import execute_read_only_tool
     from ..conversation.background_execution import _BackgroundRunControl
-    from ..conversation.runtime import _background_task_attributes, _run_request
+    from ..conversation.runtime import (
+        _background_task_attributes,
+        _background_thread_workspace_ref,
+        _run_request,
+    )
 
     thread = agent.conversation_store.threads.require(str(claim.run["thread_id"]))
     attributes = _background_task_attributes(thread.thread_id, _run_request(run_kwargs), agent, thread=thread)
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source="scheduler_precheck", root_user_prompt=str(claim.run["prompt"]),
-        conversation_task_binding_callback=_BackgroundRunControl(claim.run_id, None),
+        conversation_task_binding_callback=_BackgroundRunControl(
+            claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=attributes, write_boundary={"task_id": claim.run_id})
     execution, output = execute_read_only_tool(agent, params, tool_name=spec["tool_name"], arguments=spec["arguments"])
     if not execution.result.ok:

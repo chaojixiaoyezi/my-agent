@@ -52,7 +52,7 @@ def diagnostic_case(tmp_path, profile):
     store.tasks.bind({'thread_id': thread.thread_id, 'task_id': task_id, 'goal': '合成自身日志诊断', 'status': 'active'})
     store.tasks.select_workspace_task({'thread_id': thread.thread_id, 'task_id': task_id})
     claim = store.claims.acquire({'thread_id': thread.thread_id, 'task_id': task_id, 'reason': 'thread_goal_continue'})
-    control = _BackgroundRunControl('diagnostic-request', None)
+    control = _BackgroundRunControl('diagnostic-request', None, workspace_ref=None)
     with bind_claim_execution(ClaimExecutionBinding(store.claims, thread.thread_id, claim['claim_id'], '')):
         params = _bind_main_agent_authority(agent, RunParams(request_id='diagnostic-request', run_id='diagnostic-core',
             task_id=task_id, task_attributes={'conversation_thread_id': thread.thread_id, 'conversation_task_id': task_id},

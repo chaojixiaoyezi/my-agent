@@ -55,7 +55,12 @@ from agent_py_agent.agent.conversation.store_guidance import GuidanceStore
 from agent_py_agent.agent.conversation.wake_domain_closeout import WAKE_POISON_NOTICE_SOURCE
 from agent_py_agent.agent.conversation.wake_poison import WAKE_POISON_SAME_CAUSE_LIMIT_COUNT
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import control_service, request_context, request_execution
+from agent_py_agent.agent.gateway_parts import (
+    control_service,
+    request_context,
+    request_execution,
+    request_history,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 from agent_py_agent.agent.settings import AgentConfig
@@ -376,6 +381,13 @@ class RealChain:
     # LLM: 本 helper 与 ask 共用完整生产 worker；只在测试末尾按原函数移动请求文件，不另外写消费回执。
     # 函数用途: 返回 worker 落下的真实响应，供已知失败用例核对状态与消息释放。
     def ask_via_worker(self, label: str, prompt: str) -> dict:
+        # 夹具直接进入执行体，没有生产调度器的历史维护轮。先用真实账本追平后台刚写入的消息。
+        progress, errors = {}, []
+        request_history.repair_gateway_conversation_messages(
+            self.agent.conversation_store, self.threads[label], errors, progress=progress,
+        )
+        _require(not errors and request_history.history_repair_ready(progress),
+                 f"前台会话的历史索引尚未就绪：{progress}, {errors}")
         request_id = f"rc-{label.lower()}-{next(self.asks)}"
         request = {"id": request_id, "kind": "ask", "prompt": prompt, "status": "processing", "turn_phase": "open",
                    "execution_attempt_id": f"rc-attempt-{request_id}", "conversation": self._conversation(label)}

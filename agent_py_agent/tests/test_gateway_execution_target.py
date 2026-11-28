@@ -238,7 +238,7 @@ def test_same_claim_new_core_attempt_rejects_old_control_and_uses_real_turn_id(t
     binding = {"invocation_run_id": "background-turn", "task_id": link.task_id,
                "run_id": "run-main", "agent_run_id": "agent-main", "attempt_id": "attempt-1"}
     with bind_claim_execution(ClaimExecutionBinding(store.claims, thread.thread_id, claim["claim_id"], thread.thread_id)):
-        control = _BackgroundRunControl("background-turn", None)
+        control = _BackgroundRunControl("background-turn", None, workspace_ref=None)
         assert control.bind_runtime_authority(binding)
         target = read_gateway_execution_target(paths, store, thread.thread_id)
         assert target.turn_id == "background-turn" and target.task_id == link.task_id
@@ -249,7 +249,7 @@ def test_same_claim_new_core_attempt_rejects_old_control_and_uses_real_turn_id(t
         entry = store.guidance.pending("task", link.task_id)[0]
         assert entry.metadata["expected_turn_id"] == "background-turn"
         control.finish()
-        assert _BackgroundRunControl("background-turn", None).bind_runtime_authority({**binding, "attempt_id": "attempt-2"})
+        assert _BackgroundRunControl("background-turn", None, workspace_ref=None).bind_runtime_authority({**binding, "attempt_id": "attempt-2"})
 
     stale = replace(scope, metadata={"expected_turn_id": target.turn_id, "expected_execution": target.to_dict()})
     result = execute_gateway_conversation_control(agent, paths, _command("/stop"), stale)
@@ -272,7 +272,7 @@ def test_background_publication_cannot_overwrite_replaced_claim(tmp_path):
     newer = store.claims.acquire({"thread_id": thread.thread_id, "task_id": link.task_id, "reason": "thread_goal_continue"})
     with bind_claim_execution(ClaimExecutionBinding(store.claims, thread.thread_id, claim["claim_id"], thread.thread_id)):
         with pytest.raises(InterruptedError):
-            _BackgroundRunControl("background-turn", None).bind_runtime_authority({
+            _BackgroundRunControl("background-turn", None, workspace_ref=None).bind_runtime_authority({
                 "invocation_run_id": "background-turn", "task_id": link.task_id,
                 "run_id": "run-main", "agent_run_id": "agent-main", "attempt_id": "attempt-1",
             })

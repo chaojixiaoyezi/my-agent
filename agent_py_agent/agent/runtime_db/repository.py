@@ -118,10 +118,12 @@ from .operations import (
     OP_SUCCEEDED,
     OP_UNKNOWN,
     RUN_STATUS_LEGACY_CREATED,
+    BackgroundFailedRootAuthorityRequired,
     RuntimeConflictError,
     RuntimeExecutionBusyError,
     RuntimeOperationsMixin,
     RuntimeRecoveryRequiredError,
+    RuntimeStopFenced,
     exec_lock_scope,
     holder_is_alive,
     require_unfenced_attempt,
@@ -443,6 +445,23 @@ def _attempt_effect_blocker(conn, agent_run_id, attempt_id, generation) -> tuple
                     or _operation_effect(op) in {SETTLEMENT_UNKNOWN, SETTLEMENT_PARTIAL}):
                 return "tool_operation", str(op["operation_id"])
     return None
+
+
+BACKGROUND_INVOCATION_SOURCES: frozenset[str] = frozenset({"background_main_agent", "background_user_action_notice", "scheduler_tool"})
+
+
+def _failed_attempt_background_resumable(conn, attempt_id: str, *, require_origin: bool = True) -> bool:
+    row = conn.execute(
+        "SELECT metadata_json FROM agent_attempts a WHERE a.attempt_id=? "
+        "AND NOT EXISTS (SELECT 1 FROM thread_stop_fences f WHERE f.attempt_id=a.attempt_id)",
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    if not require_origin:
+        return True
+    source = _json_object(row["metadata_json"]).get("invocation_source")
+    return isinstance(source, str) and source in BACKGROUND_INVOCATION_SOURCES
 
 
 def _require_background_compact_predecessor(conn, run, agent_run_id, predecessor):
@@ -942,6 +961,7 @@ class RuntimeRepository(
         attempt_status: str = "running",
         task_run_metadata: dict[str, Any] | None = None,
         host_parent_execution: HostParentExecutionRef | None = None,
+        invocation_source: str = "",
     ) -> dict[str, str]:
         """create_run 权威主链写入（单事务）。
 
@@ -1000,11 +1020,11 @@ class RuntimeRepository(
                     thread_id=thread_id, run_id=run_id, role=role, parent_run_id=parent_run_id,
                     attempt_status=normalized_attempt_status,
                     task_run_metadata=metadata,
-                    attempt_metadata=(
-                        _runner_identity_metadata()
-                        if normalized_attempt_status == "running"
-                        else {"lifecycle": ATTEMPT_STATUS_PENDING}
-                    ),
+                    attempt_metadata={
+                        **(_runner_identity_metadata() if normalized_attempt_status == "running"
+                           else {"lifecycle": ATTEMPT_STATUS_PENDING}),
+                        **({"invocation_source": invocation_source} if invocation_source else {}),
+                    },
                 ),
                 now=time.time(),
             )
@@ -2089,7 +2109,11 @@ class RuntimeRepository(
             raise RuntimeConflictError(
                 f"pending attempt 已存在执行权锁，拒绝重复启动: {scope}"
             )
-        metadata_json = json.dumps(_runner_identity_metadata(attempt_id=str(attempt["attempt_id"])), ensure_ascii=False)
+        metadata = _runner_identity_metadata(attempt_id=attempt_id)
+        source = _json_object(attempt["metadata_json"]).get("invocation_source")
+        if isinstance(source, str) and source:
+            metadata["invocation_source"] = source
+        metadata_json = json.dumps(metadata, ensure_ascii=False)
         updated_attempt = conn.execute(
             "UPDATE agent_attempts SET status = 'running', started_at = ?, metadata_json = ? "
             "WHERE attempt_id = ? AND agent_run_id = ? AND status = ? AND ended_at = 0",
@@ -2558,6 +2582,7 @@ class RuntimeRepository(
         expected_pending_attempt_id: str | None = None,
         authorized_failed_attempt_id: str | None = None,
         compact_predecessor_attempt_id: str = "",
+        invocation_source: str = "",
     ) -> sqlite3.Row:
         """单事务创建新 attempt + 原子取得执行权（R1-03 v5）。
 
@@ -2614,11 +2639,20 @@ class RuntimeRepository(
             # 后台核实的授权只属于读取时的准确失败代次；若入事务前发生换代，旧许可不能复活它。
             if compact_predecessor_attempt_id:
                 _require_background_compact_predecessor(conn, run, agent_run_id, compact_predecessor_attempt_id)
-            elif (authorized_failed_attempt_id is not None and status == "failed"
-                    and (not authorized_failed_attempt_id or run["current_attempt_id"] != authorized_failed_attempt_id)):
-                raise RuntimeRecoveryRequiredError("前台执行已失败且没有当前代次的后台续作授权；请由用户新回合接手")
+            elif status == "failed" and (authorized_failed_attempt_id is not None
+                                         or invocation_source in BACKGROUND_INVOCATION_SOURCES):
+                current_attempt = run["current_attempt_id"]
+                exact_grant = bool(authorized_failed_attempt_id and current_attempt == authorized_failed_attempt_id)
+                # 调度工具与宿主通知由其原入口准入；无需 Goal，仍须在本事务看见原代未停。
+                host_admitted = authorized_failed_attempt_id is None and invocation_source != "background_main_agent"
+                if not _failed_attempt_background_resumable(conn, current_attempt, require_origin=not (exact_grant or host_admitted)):
+                    try:
+                        require_unfenced_attempt(conn, current_attempt)
+                    except RuntimeStopFenced as stopped:
+                        raise BackgroundFailedRootAuthorityRequired(str(stopped)) from stopped
+                    raise BackgroundFailedRootAuthorityRequired("前台执行已失败且没有当前代次的后台续作授权；请由用户新回合接手")
             latest_attempt = conn.execute(
-                "SELECT attempt_id, agent_run_id, attempt_generation, status, ended_at "
+                "SELECT attempt_id, agent_run_id, attempt_generation, status, ended_at, metadata_json "
                 "FROM agent_attempts WHERE agent_run_id = ? "
                 "ORDER BY attempt_generation DESC LIMIT 1",
                 (agent_run_id,),
@@ -2741,11 +2775,12 @@ class RuntimeRepository(
             if latest_attempt is not None and \
                     str(latest_attempt["status"] or "") == ATTEMPT_STATUS_RECOVERED:
                 recovered_from = str(latest_attempt["attempt_id"] or "")
-            meta_json = json.dumps(_runner_identity_metadata(attempt_id=attempt_id), ensure_ascii=False)
+            meta = _runner_identity_metadata(attempt_id=attempt_id)
+            if invocation_source:
+                meta["invocation_source"] = invocation_source
             if recovered_from:
-                meta = _runner_identity_metadata(attempt_id=attempt_id)
                 meta["recovered_from_attempt_id"] = recovered_from
-                meta_json = json.dumps(meta, ensure_ascii=False)
+            meta_json = json.dumps(meta, ensure_ascii=False)
             conn.execute(
                 """
                 INSERT INTO agent_attempts(attempt_id, agent_run_id, attempt_generation,
@@ -2900,6 +2935,11 @@ class RuntimeRepository(
             (uuid.uuid4().hex, event_type, attempt_id, agent_run_id, task_run_id,
              json.dumps(payload or {}, ensure_ascii=False), time.time()),
         )
+
+    def failed_attempt_background_resumable(self, attempt_id: str) -> bool:
+        """读取失败执行轮的宿主来源及停止记录，创建新代时会在写事务中重验。"""
+        with self._runtime_connection() as conn:
+            return _failed_attempt_background_resumable(conn, attempt_id)
 
     # LLM: RuntimeDB 精确读取 attempt 行，含历史代次；读取到记录不代表 current，执行或回写前仍须核指针。
     # 函数用途: 按 attempt_id 查一轮执行的状态和元数据。
