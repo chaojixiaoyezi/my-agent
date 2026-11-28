@@ -165,7 +165,7 @@ class ProposalIndex:
         self.hint_lock = Lock()
         self.changes = deque(maxlen=0)
         self.invalid_generation = None
-        self.missing_names = {}
+        self.stale_names = {}
         self.warm_progress = None
         self.unverified_write = False
         self.write_serial = 0
@@ -228,14 +228,17 @@ class ProposalIndex:
         with self.hint_lock:
             self.warm_progress = ref(progress)
             serial = self.write_serial
-            missing, self.missing_names = self.missing_names, {}
+            stale, self.stale_names = self.stale_names, {}
+        # 正文已证实排序键失效；即使文件系统时间戳未变，该叶也必须重新解码。
+        if stale:
+            db.executemany("UPDATE proposals SET signature=NULL WHERE name=?", ((name,) for name in stale))
         changes = self._changes(progress.generation, start, scan_limit)
         if changes is None:
             # 目录身份、未通知的代次或已失效行发生变化，按原合同重新有界建表。
             progress.build, progress.complete, progress.verification = _Sweep(write_serial=serial), False, None
             progress.epoch += 1
         else:
-            changes.update(missing)
+            changes.update(stale)
             for name in changes:
                 raise_if_cancelled()
                 if not name.startswith(".") and name.endswith(".json"):
@@ -303,14 +306,15 @@ class ProposalIndex:
             raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_WARMING")
         return rows, start
 
-    def missing(self, name):
-        # show 报告有名有姓的失踪项。下一读在物理库锁内重查，路径复生也不会误删。
+    def stale(self, name, generation):
+        # show 定位的单叶下次重查。若异常叶超过有界保留量，保留整代失效证据。
         with self.hint_lock:
-            if name in self.missing_names or not self.changes.maxlen:
+            if name in self.stale_names or not self.changes.maxlen:
                 return
-            if len(self.missing_names) == self.changes.maxlen:
-                del self.missing_names[next(iter(self.missing_names))]
-            self.missing_names[name] = None
+            if len(self.stale_names) >= self.changes.maxlen:
+                self.invalid_generation = generation
+                self.stale_names.clear()
+            self.stale_names[name] = None
             self.write_serial += 1
 
     def invalidate(self, generation):

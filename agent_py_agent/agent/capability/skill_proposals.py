@@ -260,10 +260,10 @@ class SkillProposalService:
             except SkillProposalError as exc:
                 if exc.code != CODE_NOT_FOUND:
                     raise
-                projection.missing(f"{proposal_id}.json")
+                projection.stale(f"{proposal_id}.json", version)
                 raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED") from exc
             if (item.status, item.created_at) != (indexed_status, created_at):
-                projection.invalidate(version)
+                projection.stale(f"{proposal_id}.json", version)
                 raise ProposalIndexUnavailable("SKILL_PROPOSAL_INDEX_CHANGED")
             rows.append(item)
         if directory_generation(self.directory) != version:

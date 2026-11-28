@@ -683,7 +683,8 @@ def test_native_proposal_publication_advances_warm_index_across_scan_limit(tmp_p
 
 
 @pytest.mark.parametrize("invalid_position", ("same", "chain_start", "chain_middle"))
-def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_position):
+@pytest.mark.parametrize("changed_field", ("status", "created_at"))
+def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_position, changed_field):
     from agent_py_agent.agent.capability.skill_proposal_index import (
         ProposalIndexUnavailable,
         directory_generation,
@@ -701,13 +702,17 @@ def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_
     projection = index_for(service.directory)
     limit = skill_proposals._S1_PRUNE_MAX_INSPECT_COUNT
     assert projection._changes(original, original, limit) == {}
+    original_build = projection.warm_progress().build
     if invalid_position == "chain_middle":
         earlier = next_proposals[1]
         assert service.reject(earlier.proposal_id, earlier.revision).ok
 
     # 原位改正文，不变更目录时间；分页须从现读正文发现状态与索引排序键不符。
     stale_generation = directory_generation(service.directory)
-    changed = replace(first, status=skill_proposals.PROPOSAL_REJECTED, revision=first.revision + 1)
+    edit = {"status": skill_proposals.PROPOSAL_REJECTED} if changed_field == "status" else {
+        "created_at": "2099-01-01T00:00:00+00:00",
+    }
+    changed = replace(first, **edit, revision=first.revision + 1)
     _proposal_path(ctx).write_bytes(skill_proposals._encode_record(changed))
     assert directory_generation(service.directory) == stale_generation
     with pytest.raises(ProposalIndexUnavailable) as observed:
@@ -721,17 +726,42 @@ def test_in_place_invalidation_survives_native_revision_chain(tmp_path, invalid_
             assert service.reject(later.proposal_id, later.revision).ok
         current = directory_generation(service.directory)
         assert current != stale_generation
-        # 必须确实取得原生写者的连续代次链，避免平台不提供增量时误当作覆盖了污点分支。
+        # 真实的后续原生代次不能吞掉任何先前已发现的单叶差异。
         edges = set(projection.changes)
         assert (stale_generation, current, f"{later.proposal_id}.json") in edges
         if invalid_position == "chain_middle":
             assert (original, stale_generation, f"{earlier.proposal_id}.json") in edges
-        assert projection._changes(original, current, limit) is None
-        projection.invalidate(stale_generation)
 
     rejected, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_REJECTED)
     pending, _ = service.page(limit=3, status=skill_proposals.PROPOSAL_PENDING)
-    assert changed in rejected and first.proposal_id not in {row.proposal_id for row in pending}
+    if changed_field == "status":
+        assert changed in rejected and first.proposal_id not in {row.proposal_id for row in pending}
+    else:
+        assert pending[0] == changed and first.proposal_id not in {row.proposal_id for row in rejected}
+    assert projection.warm_progress().build is original_build
+
+
+def test_unmapped_invalidation_in_middle_of_native_chain_requires_full_recheck(tmp_path):
+    from agent_py_agent.agent.capability.skill_proposal_index import directory_generation, index_for
+
+    ctx = _proposal_ctx(tmp_path)
+    service = ctx.service
+    later, = seed_proposals_from_candidates(service, _record_lesson(ctx, "核对中间未知代次", "run-next"))
+    _, original = service.page(limit=2)
+    projection = index_for(service.directory)
+    with projection.lock:
+        assert service.reject(ctx.proposal.proposal_id, ctx.proposal.revision).ok
+        middle = directory_generation(service.directory)
+        assert service.reject(later.proposal_id, later.revision).ok
+    current = directory_generation(service.directory)
+    assert len({original, middle, current}) == 3
+    assert {(original, middle, f"{ctx.proposal.proposal_id}.json"),
+            (middle, current, f"{later.proposal_id}.json")} <= set(projection.changes)
+    projection.invalidate(middle)
+    assert projection._changes(original, current, skill_proposals._S1_PRUNE_MAX_INSPECT_COUNT) is None
+    projection.invalidate(middle)
+    rejected, _ = service.page(limit=2, status=skill_proposals.PROPOSAL_REJECTED)
+    assert {row.proposal_id for row in rejected} == {ctx.proposal.proposal_id, later.proposal_id}
 
 
 def test_concurrent_external_rename_is_not_hidden_by_native_change_hint(tmp_path, monkeypatch):
