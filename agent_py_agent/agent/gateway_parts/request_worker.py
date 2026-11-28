@@ -668,7 +668,20 @@ def _request_pool_has_capacity(agent, payload: dict) -> bool:
     except (OwnerScopeUnavailableError, PermissionError, ValueError):
         # 身份错误继续交原处理入口拒绝，不把它变成容量等待或执行许可。
         return True
-    return owner == owner_identity_from_config(agent.config) or pool.can_acquire(owner)
+    if owner == owner_identity_from_config(agent.config) or pool.can_acquire(owner):
+        return True
+
+    # 共享池中的受管名额已计入上限，但普通池看不到该实例的 owner。这里只提示复用本代，
+    # 不初始化受管池、不借用新名额；实际认领仍复核原收件并取得原受限租约。
+    managed_pool = getattr(agent, "_managed_owner_pool", None)
+    if managed_pool is None:
+        return False
+    from .managed_workspace_submit import managed_business_ingress_owner
+
+    try:
+        return managed_business_ingress_owner(payload) == owner and managed_pool.peek(owner) is not None
+    except ValueError:
+        return False
 
 
 def _positive_int(value: object, fallback: int) -> int:

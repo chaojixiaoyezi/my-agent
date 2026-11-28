@@ -325,3 +325,33 @@ def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatc
     assert response["effect_outcome"] == "committed" and written
     assert not list(server.paths.inbox.glob("*.json"))
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
+
+
+def test_count0_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    server, base, accounts, _ = portal
+    base.config.owner_agent_pool_max_agents = 1
+
+    def submit(user, key):
+        path = _workspace(accounts, user)
+        status, result = _call(portal, "sessions.submit", {
+            "goal": "项目摘要", "workspace": {"cwd": str(path), "roots": [str(path)]},
+        }, user=user, conversation=f"managed-{user}", key=key)
+        assert status == 202, result
+        return read_json_file(server.paths.inbox / f"{result['data']['request_id']}.json")
+
+    alice = submit("alice", "saturated-pool-alice")
+    with ExitStack() as lease:
+        scoped = _resolve_request_agent(base, alice, lease, managed_paths=server.paths)
+        assert scoped.home_paths.owner_id == "local/alice"
+    shared = request_worker._owner_pool(base)
+    assert shared.gauges()["max_agents"] == shared.gauges()["total_live_instances"] == 1
+    assert not shared.can_acquire(OwnerIdentity.local_user("alice"))
+    assert request_worker._request_pool_has_capacity(base, alice)
+    with ExitStack() as lease:
+        assert _resolve_request_agent(base, alice, lease, managed_paths=server.paths) is scoped
+        assert shared.gauges()["total_live_instances"] == 1
+    bob = submit("bob", "saturated-pool-bob")
+    assert not request_worker._request_pool_has_capacity(base, bob)
