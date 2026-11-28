@@ -14,6 +14,8 @@ import socket
 import sys
 import threading
 import time
+from contextlib import suppress
+from threading import BoundedSemaphore
 
 _PRCTL_PDEATHSIG_CODE = 1  # prctl PR_SET_PDEATHSIG 操作码（协议身份，非可调数值）
 # 单次转发读取的字节数。
@@ -26,12 +28,21 @@ _CLEARED_NAMES = ("ALL_PROXY", "all_proxy")
 _LISTENER_CLOSED_ERRNOS = frozenset({errno.EBADF, errno.EINVAL, errno.ENOTSOCK})
 
 
-# LLM: 参数固定为 --uds <路径> -- <命令...>；任何缺项都以 2 退出且不执行命令，不猜测。
-# 函数用途: 解析转发器参数，返回 (socket 路径, 原命令 argv)。
-def _parse(argv: list[str]) -> tuple[str, list[str]]:
-    if len(argv) < 4 or argv[0] != "--uds" or argv[2] != "--" or not argv[1]:
-        raise ValueError("usage: egress_forwarder --uds <socket> -- <command...>")
-    return argv[1], argv[3:]
+def _parse(argv: list[str]) -> tuple[str, list[str], int | None]:
+    usage = "usage: egress_forwarder --uds <socket> [--max-tunnels <positive int>] -- <command...>"
+    if len(argv) < 4 or argv[0] != "--uds" or not argv[1]:
+        raise ValueError(usage)
+    socket_path, tail = argv[1], argv[2:]
+    max_tunnels = None
+    if len(tail) >= 2 and tail[0] == "--max-tunnels":
+        try:
+            max_tunnels = int(tail[1])
+        except ValueError:
+            raise ValueError(usage) from None
+        tail = tail[2:]
+    if len(tail) < 2 or tail[0] != "--" or (max_tunnels is not None and max_tunnels <= 0):
+        raise ValueError(usage)
+    return socket_path, tail[1:], max_tunnels
 
 
 # LLM: 代理地址只指向命名空间自己的回环；NO_PROXY 只放行命名空间内回环（与宿主隔离），清掉可能指向宿主 SOCKS 的 ALL_PROXY。
@@ -64,10 +75,10 @@ def _set_parent_death_signal() -> None:
 # 函数用途: 在一条已建立的连接与宿主代理 socket 之间双向搬运字节。
 def _pump(client: socket.socket, upstream: socket.socket) -> None:
     selector = selectors.DefaultSelector()
-    selector.register(client, selectors.EVENT_READ, upstream)
-    selector.register(upstream, selectors.EVENT_READ, client)
     open_reads = 2
     try:
+        selector.register(client, selectors.EVENT_READ, upstream)
+        selector.register(upstream, selectors.EVENT_READ, client)
         while open_reads:
             for key, _events in selector.select():
                 source, target = key.fileobj, key.data
@@ -87,38 +98,50 @@ def _pump(client: socket.socket, upstream: socket.socket) -> None:
         selector.close()
 
 
-# 函数用途: 为一个回环连接打开宿主代理 Unix socket 并转发，结束后关闭两端。
+# 线程接管客户端，Unix socket 创建失败时也会关闭客户端。
 def _forward(client: socket.socket, socket_path: str) -> None:
-    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        upstream.connect(socket_path)
-        _pump(client, upstream)
+        with client, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+            upstream.connect(socket_path)
+            _pump(client, upstream)
     except OSError:
         pass
-    finally:
-        upstream.close()
-        client.close()
 
 
 # LLM: 子进程脱离会话（不占 PTY、不收终端信号），标准流改到 /dev/null；父进程身份变化即退出，避免孤儿。
 # 函数用途: 转发子进程主循环。
-def _serve(listener: socket.socket, socket_path: str, parent: int) -> None:
+def _serve(listener: socket.socket, socket_path: str, parent: int, *, max_tunnels: int | None = None) -> None:
     os.setsid()
     devnull = os.open(os.devnull, os.O_RDWR)
-    for fd in (0, 1, 2):
-        os.dup2(devnull, fd)
+    try:
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+    finally:
+        if devnull > 2:
+            os.close(devnull)
     _set_parent_death_signal()
     signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
     if os.getppid() != parent:
         return
-    _accept_loop(listener, socket_path, parent)
+    _accept_loop(listener, socket_path, parent, max_tunnels=max_tunnels)
 
 
 # LLM: 单个连接的失败只影响该连接：转发线程起不来时只关闭该客户端；accept 的瞬时错误（EMFILE/ENFILE/ECONNABORTED 等）
 #   按父进程轮询间隔退避后继续并复查父进程身份；只有监听 socket 真正关闭或父进程身份变化才结束循环，否则命令还在运行、
 #   转发器却已退出，之后每个代理连接都会被拒。不做 setsid/dup2，可在进程内测试。
 # 函数用途: 转发子进程的接受循环。
-def _accept_loop(listener: socket.socket, socket_path: str, parent: int) -> None:
+def _accept_loop(
+    listener: socket.socket, socket_path: str, parent: int, *, max_tunnels: int | None = None,
+) -> None:
+    # 直接使用旧 argv 时无宿主预算，用标准库的单槽默认值维持转发。
+    slots = BoundedSemaphore() if max_tunnels is None else BoundedSemaphore(max_tunnels)
+
+    def forward_reserved(client: socket.socket) -> None:
+        try:
+            _forward(client, socket_path)
+        finally:
+            slots.release()
+
     listener.settimeout(_FORWARDER_PARENT_POLL_SECONDS)
     while True:
         try:
@@ -134,17 +157,23 @@ def _accept_loop(listener: socket.socket, socket_path: str, parent: int) -> None
             if os.getppid() != parent:
                 return
             continue
+        if not slots.acquire(blocking=False):
+            with suppress(OSError):
+                client.close()
+            continue
         try:
             client.settimeout(None)
-            threading.Thread(target=_forward, args=(client, socket_path), daemon=True).start()
+            threading.Thread(target=forward_reserved, args=(client,), daemon=True).start()
         except (OSError, RuntimeError):
-            client.close()
+            with suppress(OSError):
+                client.close()
+            slots.release()
 
 
 # 函数用途: 入口：绑定回环端口、fork 出转发子进程，再用注入代理环境的原命令替换当前进程。
 def main(argv: list[str]) -> int:
     try:
-        socket_path, command = _parse(argv)
+        socket_path, command, max_tunnels = _parse(argv)
     except ValueError as exc:
         print(f"egress forwarder: {exc}", file=sys.stderr)
         return 2
@@ -156,7 +185,7 @@ def main(argv: list[str]) -> int:
     child = os.fork()
     if child == 0:
         try:
-            _serve(listener, socket_path, parent)
+            _serve(listener, socket_path, parent, max_tunnels=max_tunnels)
         finally:
             os._exit(0)
     listener.close()
