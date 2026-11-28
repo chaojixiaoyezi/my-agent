@@ -61,7 +61,7 @@ from .provider_backoff import (
     provider_transport_scope,
 )
 from .provider_send_gate import provider_send_attempt
-from .request_scope import acquire_provider_request, release_provider_response
+from .request_scope import ProviderLease, acquire_provider_request, release_provider_response
 from .transport_timing import (
     PROGRESS_STATUS,
     AttemptTiming,
@@ -879,18 +879,31 @@ def _open_gateway_request(request: GatewayRequest):
     raise RuntimeError("unreachable gateway retry state")
 
 
+class _ProviderOpenAdmission:
+    """物理打开和外层兜底都在请求线程内，只有先到的失败出口归还实际名额。"""
+
+    def __init__(self, lease: ProviderLease) -> None:
+        self.lease: ProviderLease | None = lease
+
+    def release(self) -> None:
+        lease, self.lease = self.lease, None
+        if lease is not None:
+            lease.release()
+
+
 # LLM: 名额申请在 started、发送许可和分段计时之前；队列失败没有物理尝试，发送前拒绝与重试出口均归还本票据。
 # 函数用途: 只在配置非零时先排队，再执行原 HTTP 尝试；成功响应继续持有同一名额。
 def _gateway_admitted_attempt(request: GatewayRequest, attempt: int, last_attempt: int):
     lease = acquire_provider_request(request, _emit_provider_queue)
+    admission = _ProviderOpenAdmission(lease) if lease is not None else None
     try:
-        response = _gateway_request_attempt(request, attempt, last_attempt, provider_lease=lease)
+        response = _gateway_request_attempt(request, attempt, last_attempt, provider_lease=admission)
     except BaseException:
-        if lease is not None:
-            lease.release()
+        if admission is not None:
+            admission.release()
         raise
-    if response is None and lease is not None:
-        lease.release()
+    if response is None and admission is not None:
+        admission.release()
     return response
 
 
@@ -1052,7 +1065,7 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
         return _gateway_urlopen_unlimited(req, request)
     try:
         response = _gateway_urlopen_unlimited(req, request)
-        response._provider_request_lease = lease
+        response._provider_request_lease = lease.lease if isinstance(lease, _ProviderOpenAdmission) else lease
         return response
     except urllib.error.HTTPError as exc:
         try:
@@ -1069,12 +1082,21 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
 # 函数用途: 在归还名额之前关闭失败响应，保留之后分类所需的错误事实。
 def _read_admitted_http_error(exc: urllib.error.HTTPError, request: GatewayRequest) -> None:
     with _gateway_response_scope(exc) as (response, guard):
-        if request.max_retries == 0:
-            setattr(exc, _HTTP_ERROR_DETAIL_ATTR, "")
-            return
-        with _provider_interrupt_callback(guard.interrupt), _request_deadline_scope(request, guard):
-            raw = read_response_body(response, request)
-            setattr(exc, _HTTP_ERROR_DETAIL_ATTR, raw.decode("utf-8", "replace"))
+        raw = b""
+        if request.max_retries != 0:
+            try:
+                with _provider_interrupt_callback(guard.cancel), _request_deadline_scope(request, guard):
+                    if not _provider_is_interrupted():
+                        raw = read_response_body(response, request)
+            except (ProviderTimeoutError, *_NETWORK_IO_ERRORS) as read_error:
+                if not (guard.cancelled or _provider_is_interrupted()):
+                    raise
+                guard.abort()
+                raise InterruptedError("模型接口请求已被用户停止") from read_error
+        if guard.settle_completion() or _provider_is_interrupted():
+            guard.abort()
+            raise InterruptedError("模型接口请求已被用户停止") from exc
+        setattr(exc, _HTTP_ERROR_DETAIL_ATTR, raw.decode("utf-8", "replace"))
 
 
 
@@ -1138,6 +1160,7 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
                 response[0]._provider_first_event_deadline = first_event_deadline
             return response[0]
     except Exception as exc:
+        open_guard.release()
         _close_failed_provider_open(response[0], exc, cancelled=open_guard.cancelled)
         if stream:
             remaining_deadline_seconds(request.deadline)
@@ -1171,14 +1194,14 @@ def _ensure_provider_open_active(guard) -> None:
 
 
 
-# LLM: HTTPError 正文留给原分类层读取；普通响应失败才中止，中断（线程标记或 open guard 的停止证明）仍优先于底层网络
-#   异常与首事件超时分类，用户停止不计入端点熔断。
-# 函数用途: 清理打开阶段失败的响应，保留原异常或改抛用户停止异常。
+# 非取消的 HTTPError 把正文交给分类层；停止或超时替换原异常时，本层必须先收回正文。
 def _close_failed_provider_open(response, exc: BaseException, *, cancelled: bool = False) -> None:
-    if response is not None and response is not exc:
+    stopped = cancelled or _provider_is_interrupted() or isinstance(exc, InterruptedError)
+    if response is not None and (stopped or response is not exc):
         with _gateway_response_scope(response) as (_, guard):
             guard.abort()
-    if _provider_is_interrupted() or cancelled:
+        stopped = stopped or _provider_is_interrupted()
+    if stopped:
         raise InterruptedError("模型接口请求已被用户停止") from exc
 
 
