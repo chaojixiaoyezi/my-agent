@@ -1536,21 +1536,49 @@ def _transient_migration(case, monkeypatch, record):
     assert _fd_count() == before
 
 
-def _queued_without_wake(case, action):
+def _queued_for_recovery(case, action, *, existing_wake=False):
+    from agent_py_agent.agent.conversation import session_task_dispatch
+    from agent_py_agent.agent.conversation.background_team_lifecycle import (
+        BACKGROUND_IDENTITY_KEY,
+        background_identity,
+    )
+
     host, client, _sid, view, _model, _scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
     current = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
+    assert current["identity_state"] == "available"
+    # 先按真实派发入口写任务和正文，模拟唤醒投影没有发表。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session_task_dispatch, "_maybe_wake", lambda *args, **kwargs: "")
+        task_id = _tool_dispatch(host, view, "整理一份简短文字结果：R6迁移恢复")
+    task = store.session_tasks.require(task_id)
+    assert task.status == "queued" and task.body_guidance_id
+    assert task_wakes(store, task_id) == []
+    live = None
+    if existing_wake:
+        # 原已发表责任在身份归档前产生，兼容输入不凭退休后的新唤醒绕过准入。
+        live = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task", "urgency": "normal",
+            "dedupe_key": f"session_task:{task_id}:original", "retain_handled": True,
+            "metadata": {"session_task_id": task_id}})
+
     if action == "restore":
-        parked = completed(client, "background_agents.retire", {"agent_id": thread_id, "disposition": "drain"},
-            expected_revision=current["revision"])["agent"]
-        assert parked["identity_state"] == "retired"
+        # 兼容输入：旧记录可能在退休身份保留 queued 正文；当前公开 retire 不能产生这种状态。
+        thread = store.threads.require(thread_id)
+        identity = background_identity(thread)
+        retired = replace(identity, identity_state="retired", identity_revision=identity.identity_revision + 1)
+        store.threads.update_atomic(thread_id, lambda current: replace(
+            current, metadata={**current.metadata, BACKGROUND_IDENTITY_KEY: retired.to_dict()},
+        ))
+        assert background_identity(store.threads.require(thread_id)) == retired
+        revision = retired.identity_revision
     else:
         parked = completed(client, "background_agents.suspend", {"agent_id": thread_id},
             expected_revision=current["revision"])["agent"]
-    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：R6迁移恢复")
-    assert store.session_tasks.require(task_id).status == "queued"
-    assert task_wakes(store, task_id) == []
-    return task_id, parked["revision"]
+        assert parked["identity_state"] == "suspended"
+        revision = parked["revision"]
+    assert store.session_tasks.require(task_id) == task
+    assert task_wakes(store, task_id) == ([live] if live is not None else [])
+    return task_id, revision
 
 
 def _transition(client, thread_id, action, revision):
@@ -1569,7 +1597,7 @@ def test_transient_migration_recovers_automatically_with_explicit_rebuild_contro
     service, actor = producer_service(case)
     record, proof = _unknown_after_normal_turn(case)
     action = "resume" if boundary == "writable-open" else boundary
-    task_id, revision = _queued_without_wake(case, action)
+    task_id, revision = _queued_for_recovery(case, action)
     task_before = store.session_tasks.require(task_id)
     _transient_migration(case, monkeypatch, record)
     before = _fd_count()
@@ -1647,7 +1675,7 @@ def test_unfinished_recovery_is_visible_and_same_wire_request_can_retry(business
     host, client, _sid, view, model, scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
     record, proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_without_wake(case, action)
+    task_id, revision = _queued_for_recovery(case, action)
     params = {"agent_id": thread_id, **({"disposition": "drain"} if action == "retire" else {})}
     request = client.prepare("background_agents." + action, params, expected_revision=revision)
     failures, read_text = [], Path.read_text
@@ -1858,11 +1886,9 @@ def test_recovery_preserves_existing_live_wake_and_executes_once(business_wire, 
     host, client, _sid, view, model, scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
     record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_without_wake(case, action)
+    task_id, revision = _queued_for_recovery(case, action, existing_wake=True)
     # 原真实队列保留的工作责任；恢复不能凭当前身份revision另发一条。
-    live = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task", "urgency": "normal",
-        "dedupe_key": f"session_task:{task_id}:original", "retain_handled": True,
-        "metadata": {"session_task_id": task_id}})
+    [live] = task_wakes(store, task_id)
     _transient_migration(case, monkeypatch, record)
     _transition(client, thread_id, action, revision)
     assert task_wakes(store, task_id) == [live]
@@ -1878,7 +1904,7 @@ def test_failed_rebuild_between_recovery_and_task_guard_is_not_silent_success(bu
     host, client, _sid, view, model, scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
     record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_without_wake(case, "resume")
+    task_id, revision = _queued_for_recovery(case, "resume")
     store.wakes.recover_task_responsibility_index()
     request = client.prepare("background_agents.resume", {"agent_id": thread_id}, expected_revision=revision)
     reading, checked, release = Event(), Event(), Event()
@@ -1943,7 +1969,7 @@ def test_terminal_transition_during_recovery_never_revives_task(business_wire, m
     host, client, _sid, view, model, scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
     record, _proof = _unknown_after_normal_turn(case)
-    task_id, revision = _queued_without_wake(case, "resume")
+    task_id, revision = _queued_for_recovery(case, "resume")
     reading, release = Event(), Event()
     read_text, failures, results = Path.read_text, [], []
 
