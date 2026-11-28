@@ -6,7 +6,7 @@ import hashlib
 import ipaddress
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -741,7 +741,7 @@ def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkE
 
 # LLM: 子代理只能更严：模式取更严一档（open < public_only < allowlist），deny/端口取并集。allow 在 allowlist 下是可达集合、
 #   在 public_only/open 下是私网授权，两种含义都只能取交集：只有一边是“open 且无条目”（不施加任何限制）时取另一边原样；
-#   其余情况逐对求精确交集（地址维：主机/通配/网段取更窄者；端口维：不限 ∩ 端口 = 端口），去重并去掉被其它结果覆盖的
+#   其余情况经地址与端口索引求精确交集（地址维：主机/通配/网段取更窄者；端口维：不限 ∩ 端口 = 端口），去重并去掉被其它结果覆盖的
 #   冗余条目，结果恰为双方可达集合之交；任一边为空即为空。主机名规则与 IP 规则不同维，交集无法用单条规则表达时舍弃（保守）。
 #   public_only 与 allowlist 混合时结果是 allowlist + 交集条目（保守：丢掉另一边未覆盖的公网条目，宁可少放不可多放）。
 # 函数用途: 用父级策略给子级出站策略封顶；父级为 None 时原样返回。
@@ -1079,72 +1079,188 @@ def _explicit_allow_match(rules: tuple[_EgressRule, ...], host: str, port: int, 
     return ""
 
 
-# LLM: 父规则覆盖子规则：端口相容（父不限或相等），且主机/通配/网段在语义上包含子规则。
-# 函数用途: 判断 parent 规则是否完全覆盖 child 规则，用于父子 allow 交集。
-def _rule_covers(parent: _EgressRule, child: _EgressRule) -> bool:
-    if parent.port is not None and parent.port != child.port:
-        return False
-    if parent.network is not None:
-        return (child.network is not None and child.network.version == parent.network.version
-                and child.network.subnet_of(parent.network))
-    if parent.host:
-        return child.host == parent.host
-    if child.host:
-        return child.host.endswith("." + parent.suffix)
-    return bool(child.suffix) and (child.suffix == parent.suffix or child.suffix.endswith("." + parent.suffix))
+_EgressRanks = tuple[dict[int | None, int], dict[int | None, int]]
 
 
-# LLM: 地址维与端口维分别求交：网段只与同版本网段相交（CIDR 要么嵌套要么不相交，取更窄者）；精确主机与通配取被覆盖的主机，
-#   两个通配取更深者；主机名规则与 IP 规则不同维，交集不能用单条规则表达，返回 None（保守）。端口：不限 ∩ p = p，p ≠ q 为空。
-# 函数用途: 返回两条规则的精确交集规则，空交集返回 None。
-def _rule_intersection(left: _EgressRule, right: _EgressRule) -> _EgressRule | None:
-    if left.port is not None and right.port is not None and left.port != right.port:
-        return None
-    port = left.port if left.port is not None else right.port
-    if left.network is not None or right.network is not None:
-        if left.network is None or right.network is None or left.network.version != right.network.version:
-            return None
-        if left.network.subnet_of(right.network):  # type: ignore[arg-type]
-            narrower = left
-        elif right.network.subnet_of(left.network):  # type: ignore[arg-type]
-            narrower = right
-        else:
-            return None
-    elif left.host and right.host:
-        narrower = left if left.host == right.host else None
-    elif left.host:
-        narrower = left if left.host.endswith("." + right.suffix) else None
-    elif right.host:
-        narrower = right if right.host.endswith("." + left.suffix) else None
-    elif left.suffix == right.suffix or left.suffix.endswith("." + right.suffix):
-        narrower = left
-    elif right.suffix.endswith("." + left.suffix):
-        narrower = right
-    else:
-        narrower = None
-    if narrower is None:
-        return None
-    if narrower.port == port:
-        return narrower
-    body = narrower.text
-    if narrower.network is not None and narrower.network.version == 6:
-        body = f"[{body}]"
-    return _parse_egress_rule(f"{body}:{port}")
+@dataclass
+class _EgressAddressNode:
+    """地址包含树的节点，保留两侧规则各自的首次出现位置。"""
+
+    children: dict[str, _EgressAddressNode] = field(default_factory=dict)
+    ranks: _EgressRanks = field(default_factory=lambda: ({}, {}))
+    start: int | None = None
+    scopes: dict[str | None, _EgressRanks] = field(default_factory=dict)
 
 
-# LLM: 交集是双方可达集合之交（逐对精确交集之并）；保持子级在前的确定顺序并去重，再删去被另一结果严格覆盖的冗余条目，
-#   使同一份策略与自身相交得到原集合。只读已校验的规范规则，不放宽任何一边。
-# 函数用途: 计算两组 allow 规则的精确交集，返回规范文本元组。
+def _index_egress_addresses(
+    child: tuple[_EgressRule, ...], parent: tuple[_EgressRule, ...],
+) -> _EgressAddressNode:
+    root = _EgressAddressNode()
+    networks: dict[int, dict[tuple[int, int], _EgressAddressNode]] = {4: {}, 6: {}}
+    for side, rules in enumerate((child, parent)):
+        for rank, rule in enumerate(rules):
+            if rule.network is not None:
+                intervals = networks[rule.network.version]
+                address = rule.network.network_address
+                start = int(address)
+                end = start + rule.network.num_addresses
+                node = intervals.setdefault((start, end), _EgressAddressNode(start=start))
+                scope = address.scope_id if isinstance(address, ipaddress.IPv6Address) else None
+                node.scopes.setdefault(scope, ({}, {}))[side].setdefault(rule.port, rank)
+            else:
+                labels = (rule.host or rule.suffix).split(".")
+                node = root
+                for label in reversed(labels[1:] if rule.host else labels):
+                    node = node.children.setdefault(label, _EgressAddressNode())
+                if rule.host:
+                    # *.example.test 只覆盖其严格子域。精确同名主机挂在通配节点的同级。
+                    node = node.children.setdefault("." + labels[0], _EgressAddressNode())
+            node.ranks[side].setdefault(rule.port, rank)
+
+    for version, intervals in networks.items():
+        stack: list[tuple[int, _EgressAddressNode]] = []
+        family = _EgressAddressNode()
+        root.children[f"{version}:"] = family
+        # 同协议族的 CIDR 数值区间要么包含，要么分离。先扫宽段，栈顶即最窄的父段。
+        for (start, end), node in sorted(intervals.items(), key=lambda item: (item[0][0], -item[0][1])):
+            while stack and start >= stack[-1][0]:
+                stack.pop()
+            container = stack[-1][1] if stack else family
+            container.children[f"{start}:{end}"] = node
+            stack.append((end, node))
+    return root
+
+
+@dataclass(frozen=True)
+class _EgressPortSet:
+    """显式端口是有界位图，不限端口另有布尔位。"""
+
+    bits: int = 0
+    any_port: bool = False
+
+    def union(self, other: _EgressPortSet) -> _EgressPortSet:
+        return _EgressPortSet(self.bits | other.bits, self.any_port or other.any_port)
+
+    def overlap(self, other: _EgressPortSet) -> _EgressPortSet:
+        bits = (self.bits & other.bits) | (other.bits if self.any_port else 0) | (self.bits if other.any_port else 0)
+        return _EgressPortSet(bits, self.any_port and other.any_port)
+
+    @classmethod
+    def from_ranks(cls, ranks: dict[int | None, int], port_bits: dict[int, int]) -> _EgressPortSet:
+        bits = 0
+        for port in ranks:
+            if port is not None:
+                bits |= 1 << port_bits[port]
+        return cls(bits, None in ranks)
+
+
+@dataclass(frozen=True)
+class _EgressPortState:
+    left: _EgressPortSet = field(default_factory=_EgressPortSet)
+    right: _EgressPortSet = field(default_factory=_EgressPortSet)
+    covered: _EgressPortSet = field(default_factory=_EgressPortSet)
+
+    def union(self, other: _EgressPortState) -> _EgressPortState:
+        return _EgressPortState(self.left.union(other.left), self.right.union(other.right),
+                                self.covered.union(other.covered))
+
+
+def _first_egress_pair(
+    path: list[_EgressAddressNode], local: _EgressRanks, scope: str | None, port: int | None,
+    limits: tuple[int, int],
+) -> tuple[int, int]:
+    """在至少一侧使用当前地址的配对中，找旧双重循环最早访问的位置。"""
+    active = list(limits)
+    active_any = list(limits)
+    start = path[-1].start
+    for node in path:
+        # IPv6 scope 只影响数值起点相等时的包含关系。同一起点只读同一 scope 的规则。
+        ranks_at_node = node.scopes.get(scope) if start is not None and node.start == start else node.ranks
+        if ranks_at_node is None:
+            continue
+        for side, ranks in enumerate(ranks_at_node):
+            active[side] = min(active[side], ranks.get(port, limits[side]))
+            active_any[side] = min(active_any[side], ranks.get(None, limits[side]))
+    left, right = local
+    child_limit, parent_limit = limits
+    candidates = (
+        (left.get(port, child_limit), min(active[1], active_any[1])),
+        (left.get(None, child_limit), active[1]),
+        (min(active[0], active_any[0]), right.get(port, parent_limit)),
+        (active[0], right.get(None, parent_limit)),
+    )
+    return min(pair for pair in candidates if pair[0] < child_limit and pair[1] < parent_limit)
+
+
 def _allow_intersection(child_rules: tuple[_EgressRule, ...], parent_rules: tuple[_EgressRule, ...]) -> tuple[str, ...]:
-    merged: dict[str, _EgressRule] = {}
-    for left in child_rules:
-        for right in parent_rules:
-            rule = _rule_intersection(left, right)
-            if rule is not None:
-                merged.setdefault(rule.text, rule)
-    rules = tuple(merged.values())
-    return tuple(rule.text for rule in rules
-                 if not any(other is not rule and _rule_covers(other, rule) for other in rules))
+    """先消除被覆盖的地址/端口，再按旧配对顺序发射剩余规则。
+
+    地址排序之外只扫描规则与发射结果。地址深度由规则文本和 IP 位数约束，
+    端口位图受协议端口空间约束，同一批输入内按出现的端口紧凑编号。
+    """
+    if not child_rules or not parent_rules:
+        return ()
+    root = _index_egress_addresses(child_rules, parent_rules)
+    ports = tuple(dict.fromkeys(
+        rule.port for rules in (child_rules, parent_rules) for rule in rules if rule.port is not None
+    ))
+    port_bits = {port: bit for bit, port in enumerate(ports)}
+    limits = (len(child_rules), len(parent_rules))
+    by_parent: list[list[tuple[int, str]]] = [[] for _ in parent_rules]
+    path: list[_EgressAddressNode] = []
+
+    def emit(local: _EgressRanks, scope: str | None, port: int | None) -> None:
+        left, right = _first_egress_pair(path, local, scope, port, limits)
+        child_rule = child_rules[left]
+        # 交集沿用当前节点的较窄地址。同地址时沿用旧算法的左侧优先。
+        rule = child_rule if local[0].get(child_rule.port) == left else parent_rules[right]
+        text = rule.text
+        if rule.port != port:
+            body = f"[{text}]" if rule.network is not None and rule.network.version == 6 else text
+            text = _parse_egress_rule(f"{body}:{port}").text
+        by_parent[right].append((left, text))
+
+    def visit(node: _EgressAddressNode, earlier: _EgressPortState, aggregate: _EgressPortState,
+              same_start: dict[str | None, _EgressPortState]) -> None:
+        path.append(node)
+        for scope, local in (node.scopes.items() if node.scopes else ((None, node.ranks),)):
+            prior = earlier
+            if scope in same_start:
+                prior = prior.union(same_start[scope])
+            left, right = (_EgressPortSet.from_ranks(ranks, port_bits) for ranks in local)
+            overlaps = left.overlap(prior.right.union(right)).union(prior.left.overlap(right))
+            if not prior.covered.any_port:
+                if overlaps.any_port:
+                    emit(local, scope, None)
+                else:
+                    new = overlaps.bits & ~prior.covered.bits
+                    while new:
+                        bit = new & -new
+                        emit(local, scope, ports[bit.bit_length() - 1])
+                        new ^= bit
+            introduced = _EgressPortState(left, right, overlaps)
+            if node.start is not None:
+                # 同起点只有一个更窄的孩子，可以共享并增量更新本组 scope 索引。
+                same_start[scope] = (same_start[scope].union(introduced)
+                                     if scope in same_start else introduced)
+            aggregate = aggregate.union(introduced)
+
+        # 相同起点的更窄节点会修改 same_start。其它分支只读不可变的 aggregate。
+        for descendant in node.children.values():
+            if node.start is not None and node.start == descendant.start:
+                visit(descendant, earlier, aggregate, same_start)
+            elif not aggregate.covered.any_port:
+                visit(descendant, aggregate, aggregate, {})
+        path.pop()
+
+    initial = _EgressPortState()
+    visit(root, initial, initial, {})
+    # 旧顺序按配对的左、右位置排列。先入右桶，再稳定分配到左桶，避免比较排序。
+    by_child: list[list[str]] = [[] for _ in child_rules]
+    for bucket in by_parent:
+        for left, body in bucket:
+            by_child[left].append(body)
+    return tuple(body for bucket in by_child for body in bucket)
 
 
 # LLM: 与原白名单主机名语法相同（通配只在开头 *.、后缀至少两级、无 URI 分隔符），但不在语法层排除 metadata 主机：
