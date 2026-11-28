@@ -102,7 +102,9 @@ from .stop_convergence import (
     report_cleanup_escape,
     run_tracked_cleanup,
     stop_claim_allowed,
+    stop_request_generation_allowed,
     stop_root_allowed,
+    stop_root_generation_allowed,
     stop_target_allowed,
     stop_turn_has_frozen_claim,
 )
@@ -807,7 +809,7 @@ def _settle_stopped_queued_turn(paths, scope, request_id, thread_ids, expected, 
             or not _stop_request_owner_matches(payload, scope)
             or _stop_request_thread_id(payload) not in thread_ids
             or gateway_conversation_execution_identity(payload)["execution_attempt_id"] != expected.execution_attempt_id
-            or not stop_target_allowed("requests", request_id)):
+            or not stop_target_allowed("requests", request_id) or not stop_request_generation_allowed(request_id, payload)):
         return False
     finish_settled_pending_stop_locked(payload, request_id, conversation_store)
     note_stop_target("requests", request_id)
@@ -3197,6 +3199,7 @@ def _mark_request_stopping_locked(
     scope: GatewayControlScope,
     *, queued_paths: GatewayPaths | None = None, conversation_store=None,
 ) -> tuple[bool, str, dict]:
+
     request_id = _record_id(active)
     updated_ref = [False]
     # S1-4：所有请求停止都经过这里；冻结清单之外（首次受理之后才出现）的请求不写取消标记。
@@ -3207,7 +3210,7 @@ def _mark_request_stopping_locked(
     # 函数用途: 在原取消事务里标记请求取消，保留目标身份与并发检查。
     def mark_cancel(current: dict) -> dict:
         path_stem = active.path.stem if active.path is not None else ""
-        if str(current.get("id") or path_stem) != request_id:
+        if str(current.get("id") or path_stem) != request_id or not stop_request_generation_allowed(request_id, current):
             return current
         if str(current.get("execution_attempt_id") or "") != str(active.payload.get("execution_attempt_id") or ""):
             return current
@@ -3236,6 +3239,8 @@ def _mark_request_stopping_locked(
 
             # 已有取消标记的原排队记录可由同一 owner 补交其终态。
             committed = dict(active.payload)
+            if not stop_request_generation_allowed(request_id, committed):
+                return False, "原请求的执行代次已经改变，无法确认该次停止。", {}
             already_marked = committed.get("cancel_requested") is True and committed.get("turn_phase") == "closing"
             if not already_marked:
                 committed = mark_cancel(committed)
@@ -3320,7 +3325,7 @@ def _stop_active_task(
     if prepared.task_link is None:
         return ConversationControlResult("stop", False, "任务状态已经变化，未停止新的执行轮。", request_id=task_id)
     _interrupt_task_registry_record(owner_agent, task_id)
-    if linked_request_id:
+    if linked_marked:
         interrupt_by_name(conversation_request_interrupt_name(linked_request_id))
     _cancel_request_execution(
         task_id, resources=prepared.resources,
@@ -3425,9 +3430,14 @@ def _prepare_main_task_stop(
     preparation_errors = []
     with owner_agent.subagents.creation_guard():
         binding = _fresh_stop_runtime_binding(active.linked_request, scope)
+        if binding:
+            row = owner_agent.subagents.runtime_db.main_agent_run_for_task(task_id)
+            if (row is None or row["agent_run_id"] != binding["agent_run_id"]
+                    or row["current_attempt_id"] != binding["attempt_id"]):
+                raise ValueError("停止目标的原运行与当前执行代次不一致")
         with store.goals.transition_guard(thread_id):
             with store.tasks.transition_guard(task_id), background_stop_guard(store, scope) as matches:
-                if not matches:
+                if not matches or not stop_root_generation_allowed(task_id, getattr(owner_agent.subagents, "runtime_db", None)):
                     return _MainTaskStop()
                 current = store.tasks.load(task_id)
                 if current is None or current.status != expected_status or current.thread_id != thread_id:

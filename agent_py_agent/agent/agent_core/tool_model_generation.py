@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -179,6 +179,7 @@ class ModelGenerateParams:
     context_snapshot: object | None = field(default=None, repr=False, compare=False)
     budget_input_identity: str = ""
     logical_call_id: str = ""
+    _runner_admission: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -207,14 +208,20 @@ class ModelCallAbandonedError(RuntimeError):
     error_code = "MODEL_CALL_ABANDONED_BEFORE_SEND"
 
 
+class _RunnerModelStoppedBeforeSend(InterruptedError):
+    error_code = ModelCallAbandonedError.error_code
+
+
 # LLM: 每次物理模型调用一份；guard 放弃（墙钟超时、用户停止）时置位，worker 在发出前于同一把锁内复核。
 #   只表达当前调用事实，不替代终态或重试；放弃时锁外收回展示观察，不等待尚未返回的模型 worker。
 # 类用途: 阻止迟到调用发请求，并在 stop/timeout 时收回该调用的进度心跳。
 class _CallLiveness:
     # LLM: 每物理调用独占执行标记与展示引用；不复用上一次调用的 observer，不产生 I/O。
     # 函数用途: 初始化本次调用的发出守卫和可停止进度观察。
-    def __init__(self) -> None:
+    def __init__(self, runner_admission: Callable[[], None] | None = None) -> None:
         self._lock = Lock()
+        self._runner_admission = runner_admission
+        self.runner_admission_failed = False
         self.abandoned = False
         self._display_waiter = None
         self._stop_fence = None
@@ -255,6 +262,14 @@ class _CallLiveness:
 
     # 函数用途: 在同一把锁内复核仍是当前调用后执行发出前登记；已放弃则不执行并返回 False。
     def run_if_current(self, operation) -> bool:
+        # 原执行轮冻结在提交线程。排队取槽后读取持久事实，数据库等待不占本调用的取消锁。
+        if self._runner_admission is not None:
+            try:
+                self._runner_admission()
+            except Exception:
+                # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
+                self.runner_admission_failed = True
+                raise
         with self._lock:
             if not self.accepting():
                 return False
@@ -318,7 +333,8 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
         return request_budget_failure_response(request, exc)
     if preflight:
         return preflight
-    _check_runner_model_admission(request.agent)
+    runner_admission = _capture_runner_model_admission(request.agent)
+    _check_runner_model_admission(runner_admission)
     _trace_model_start(request)
     # LLM: 覆盖的清除归「消费它的这次逻辑调用」：入口判定归属，结束时统一清（含异常路径），
     #   重试与自然回执轮都不再各自碰它。判定只读结构化字段，不读正文。
@@ -328,7 +344,7 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
              "run_id": str(getattr(request.params, "run_id", "") or ""), "purpose": "main"}
     managed_call_id = provider_logical_call_id()
     logical_call_id = managed_call_id or ledger.open_logical_call(**scope, identity=logical_model_call_id(request))
-    request = replace(request, logical_call_id=logical_call_id)
+    request = replace(request, logical_call_id=logical_call_id, _runner_admission=runner_admission)
     close_logical_group = False
     try:
         state = _start_model_generation(request)
@@ -748,7 +764,7 @@ def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderT
     from .model.call_runtime import model_call_ledger
 
     request = replace(request, context_assembly_started_at=float(model_call_ledger(request.agent).context.now()))
-    _check_runner_model_admission(request.agent)
+    _check_runner_model_admission(request._runner_admission)
     retry_state = _start_model_generation(request)
     try:
         response = yield from _generate_with_wall_timeout_steps(
@@ -763,6 +779,12 @@ def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderT
     except ProviderTimeoutError as exc:
         _record_provider_timeout(_provider_timeout_record(request, retry_state, exc))
         return None  # 无第三次
+    except Exception as exc:
+        if retry_state.liveness.runner_admission_failed:
+            record_model_call_failed(retry_state.ledger, retry_state.call_id, exc)
+            publish_model_metrics(request.agent, request.params, pending=False)
+            _trace_model_failure(request, exc)
+        raise
 
 
 def _ir_last_tool_use_confirmed(request: ModelGenerateParams) -> bool:
@@ -824,18 +846,29 @@ def _provider_timeout_record(
     )
 
 
-def _check_runner_model_admission(agent: object) -> None:
-    """准备与重试可能跨过停止提交；在开始事件和物理账本前复核原 runner 的执行轮。"""
+def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
+    """从运行线程认领本轮身份；工作池和重试始终核对原宿主的同一执行轮。"""
     from ..runtime_context import current_subagent_attempt_id, current_subagent_run_id
     from ..subagents.runner_control import runner_attempt_cancelled
 
+    run_id = current_subagent_run_id(agent)
+    if not run_id or not (attempt_id := current_subagent_attempt_id(agent)):
+        return None
+    manager = agent.subagents
+
+    def require_current_attempt() -> None:
+        if runner_attempt_cancelled(manager, run_id, attempt_id):
+            raise _RunnerModelStoppedBeforeSend(f"子代理执行轮已停止，模型请求未发送（run={run_id}, attempt={attempt_id}）。")
+
+    return require_current_attempt
+
+
+def _check_runner_model_admission(runner_admission: Callable[[], None] | None) -> None:
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
-    run_id = current_subagent_run_id(agent)
-    if run_id and (attempt_id := current_subagent_attempt_id(agent)):
-        if runner_attempt_cancelled(agent.subagents, run_id, attempt_id):
-            raise InterruptedError(f"子代理执行轮已停止，未开始新的模型请求（run={run_id}, attempt={attempt_id}）。")
+    if runner_admission is not None:
+        runner_admission()
 
 
 def _trace_model_start(request: ModelGenerateParams) -> None:
@@ -884,6 +917,7 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
         first_token_timeout_seconds=first_token_estimate.timeout_seconds,
         on_chunk=on_chunk,
         retry_sink=request.params.effective_on_chunk,
+        liveness=_CallLiveness(request._runner_admission),
         tools=tools,
         tool_choice=tool_choice,
         messages=_native_provider_messages(request.agent, request.params),
@@ -1866,7 +1900,11 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
                 raise
             except Exception as exc:
                 # 发送前的本地拒绝（共享退避未放行、预算拒绝等）且本次没有任何物理尝试：记 not_sent，不冒充上游错误。
-                not_sent = not transport_attempted[0] and is_pre_send_rejection(exc)
+                if isinstance(exc, _RunnerModelStoppedBeforeSend):
+                    state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
+                not_sent = not transport_attempted[0] and (
+                    state.liveness.runner_admission_failed or is_pre_send_rejection(exc)
+                )
                 record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
                 raise
             finally:

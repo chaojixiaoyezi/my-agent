@@ -527,10 +527,20 @@ class ProcessSessionTransaction:
 
     # LLM: scope 必须是宿主冻结身份；坏记录拒绝整批，v1/共享激活不参加；终态仅在调用方明确核验全部资源时纳入。
     # 函数用途: 在同一锁内冻结任务资源；管理清理可包含已结束命令的 host，普通任务停止仍只选未终态。
-    def request_stop(self, scope: ProcessExecutionScope, *, include_terminal: bool = False) -> ProcessSessionCommitReceipt:
-        records, errors = self.list_records()
-        if errors:
-            raise ValueError("damaged managed process records prevent complete stop selection")
+    def request_stop(
+        self, scope: ProcessExecutionScope, *, include_terminal: bool = False, session_ids: frozenset[str] | None = None,
+    ) -> ProcessSessionCommitReceipt:
+        if session_ids is None:
+            records, errors = self.list_records()
+            if errors:
+                raise ValueError("damaged managed process records prevent complete stop selection")
+        else:
+            records = []
+            for session_id in sorted(session_ids):
+                record = self.load(session_id)
+                if record is None:
+                    raise FileNotFoundError(f"已冻结的受管进程会话记录缺失：{session_id}")
+                records.append(record)
         selected = [
             record
             for record in records

@@ -441,7 +441,7 @@ class SessionLeftoverStop:
 #   每组按记录自己的 (thread, root_task, run) 精确归属走任务停止同一个冻结入口 freeze_process_stop，不构造通配目标、
 #   不按进程名或命令正文选。缺 run 归属的记录不停，记进 failed。登记表有读不出的记录就整体抛错，由调用方报未确认、
 #   一个都不停。owner_home 必须是已 resolve 的路径（与登记记录里的 owner_home 逐字相等才匹配）。
-#   副作用：为选中记录写停止意图（stop_requested），同归属的 PTY 会话一并请求回收。改口径同步 test_gateway_stop_session_leftovers.py。
+#   副作用：为选中记录写停止意图（stop_requested），整域停止还请求回收同域 PTY，显式进程清单只处理其中的受管会话。改口径同步 test_gateway_stop_session_leftovers.py。
 # 函数用途: 冻结本会话遗留后台进程的停止意图，返回选中的进程事实、已冻结批次和没冻结成的记录。
 def freeze_session_leftover_processes(
     owner_home: str, thread_id: str, protected_root_task_ids: frozenset[str],
@@ -451,6 +451,34 @@ def freeze_session_leftover_processes(
     running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
     if errors:
         raise ValueError("后台进程登记表存在读不出的记录")
+    selected = session_leftover_candidates(
+        running, thread_id, protected_root_task_ids, task_link_report=task_link_report,
+        allowed_session_ids=allowed_session_ids,
+    )
+    sessions_by_scope: dict[tuple[str, str], set[str]] = {}
+    for row in selected:
+        key = str(row.get("root_task_id") or ""), str(row.get("run_id") or "")
+        sessions_by_scope.setdefault(key, set()).add(str(row["session_id"]))
+    batches = tuple(
+        freeze_process_stop(ProcessExecutionScope(
+            owner_home=owner_home, thread_id=thread_id, root_task_id=root_task_id, run_id=run_id,
+        ), session_ids=frozenset(session_ids) if allowed_session_ids is not None else None)
+        for (root_task_id, run_id), session_ids in sessions_by_scope.items()
+        if run_id
+    )
+    failed = tuple(
+        {"session_id": str(row.get("session_id") or ""), "stopped": False, "reason": "scope_incomplete"}
+        for row in selected
+        if not row.get("run_id")
+    )
+    return SessionLeftoverStop(selected, batches, failed)
+
+
+def session_leftover_candidates(
+    running, thread_id: str, protected_root_task_ids: frozenset[str],
+    *, task_link_report, allowed_session_ids: frozenset[str] | None = None,
+) -> tuple[dict[str, object], ...]:
+    """受理与投递用同一选择条件核对原任务归属，托管进程与伴随终端共享保护集。"""
     mine = session_background_processes(running, thread_id)
     if allowed_session_ids is not None:
         # S1-4：停止操作首次受理时冻结的进程清单是唯一来源，之后才登记的进程不纳入旧停止。
@@ -466,21 +494,7 @@ def freeze_session_leftover_processes(
             raise ValueError("后台资源的任务归属暂不可确认")
         if link is not None and getattr(link, "status", "") == "active":
             protected.add(task_id)
-    selected = tuple(row for row in mine if str(row.get("root_task_id") or "") not in protected)
-    owners = dict.fromkeys((str(row.get("root_task_id") or ""), str(row.get("run_id") or "")) for row in selected)
-    batches = tuple(
-        freeze_process_stop(ProcessExecutionScope(
-            owner_home=owner_home, thread_id=thread_id, root_task_id=root_task_id, run_id=run_id,
-        ))
-        for root_task_id, run_id in owners
-        if run_id
-    )
-    failed = tuple(
-        {"session_id": str(row.get("session_id") or ""), "stopped": False, "reason": "scope_incomplete"}
-        for row in selected
-        if not row.get("run_id")
-    )
-    return SessionLeftoverStop(selected, batches, failed)
+    return tuple(row for row in mine if str(row.get("root_task_id") or "") not in protected)
 
 
 # LLM: 锁外逐批清理，只消费 freeze_session_leftover_processes 交回的固定批次（按进程组终止并核对）；单批异常不影响

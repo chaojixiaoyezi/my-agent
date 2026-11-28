@@ -24,6 +24,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from io import TextIOBase
 from pathlib import Path
 from typing import Literal
 
@@ -1181,7 +1182,7 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 
 # LLM: 锁文件与数据文件同口径私有（文件 0600、父目录 0700、不跟随符号链接）：原来 lock_path.open("a+")+mkdir
 #   会按 umask 落成 0644/0755，同机他用户可打开并 flock 卡住宿主写入（ds3 统一锁写法时漏掉的第四处）。
-#   经 open_private_lock_beneath_tightened 拿 fd（已存在宽权限锁打开时收紧到 0600），再包回文本句柄；
+#   经 open_private_lock_beneath_tightened 拿 fd（已存在宽权限锁打开时收紧到 0600），再包为无缓冲二进制句柄；
 #   flock / Windows byte-lock / close 的既有用法不变。
 # 函数用途: 打开一个私有锁文件句柄，顺带把已存在的宽权限锁收紧到 0600。
 def _open_lock_handle(path: Path):
@@ -1298,7 +1299,7 @@ def _flock_unlock(handle) -> None:
 def _ensure_windows_lock_byte(handle) -> None:
     handle.seek(0, 2)
     if handle.tell() == 0:
-        handle.write("\0")
+        handle.write("\0" if isinstance(handle, TextIOBase) else b"\0")
         handle.flush()
     handle.seek(0)
 

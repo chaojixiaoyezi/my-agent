@@ -397,8 +397,8 @@ def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_
                     return publish(*args, **kwargs)
             first_post.setattr(repo, "publish_thread_stop", contended)
         record = control_operation_service._stop_receipt_write
-        def on_receipt(paths, receipt, source):
-            record(paths, receipt, source)
+        def on_receipt(paths, receipt):
+            record(paths, receipt)
             if receipt.state == "executing" and (receipt.stop_manifest or {}).get("pending_runner_freeze"):
                 finish()
         first_post.setattr(control_operation_service, "_stop_receipt_write", on_receipt)

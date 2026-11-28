@@ -154,6 +154,7 @@ class PtySession:
     # 保持 resize 返回原会话的契约；额外携带同一次 FD 借用内的内核读回值。
     resize_readback: tuple[int, int] | None = None
     owner_id: str = ""
+    gateway_stop_requested: bool = field(default=False, init=False, repr=False, compare=False)
     output_sanitizer: object | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def append(self, chunk: bytes) -> None:
@@ -277,7 +278,9 @@ class _PtyCleanupProof:
     execution_scope: ProcessExecutionScope
     identity: dict | None = None
     consumers: list = field(default_factory=list)
+    delivering: list = field(default_factory=list, init=False)
     not_started: bool = False
+    stop_operations: dict[str, Any] = field(default_factory=dict)
 
 
 # 宿主停止事务在冻结前绑定的清理证明消费者；仅本线程本次request_stop的准确选择可见，不进入模型参数。
@@ -363,6 +366,8 @@ class PtySessionRegistry:
         self._lock = threading.Lock()
         self._pending_starts: dict[str, _PtyStart] = {}
         # 宿主取消选中、尚未确认持久化的清理证明；退役后不占活跃容量，也不计入无关会话的历史上限。
+        self._stop_pid = os.getpid()
+        self._stop_registry_id = os.urandom(16).hex()
         self._cleanup_proofs: dict[str, _PtyCleanupProof] = {}
         # 仅供未指定会话超时的直接调用继承；工具装配不再改它，巡检在正超时会话登记后惰性启动。
         self.idle_timeout_seconds = 0.0
@@ -681,7 +686,14 @@ class PtySessionRegistry:
         session = _session_in_scope(self, session_id, access_scope)
         if session is None:
             return None
+        was_retired = _source_resource_retired(session)
         _close_known_session(session)
+        if not was_retired and _source_resource_retired(session):
+            with self._lock:
+                proof = self._cleanup_proofs.get(session_id)
+                notify = proof is not None and bool(proof.consumers)
+            if notify:
+                _start_cleanup_proof_checkpoint(self, session_id)
         return session
 
     # LLM: 使用process_scope精确选择；父进程退出不免除后代责任，全部未退役原资源均可被停止。
@@ -714,6 +726,126 @@ class PtySessionRegistry:
             threading.Thread(target=_close_and_checkpoint, args=(self, session.session_id),
                              name=f"stop-{session.session_id}", daemon=True).start()
         return tuple(dict.fromkeys([*pending, *(session.session_id for session in sessions)]))
+
+    def freeze_stop_refs(self, scopes) -> list[dict]:
+        """受理时冻结原终端和已取得编号的启动预留，不触发关闭。"""
+        if os.getpid() != self._stop_pid:
+            raise RuntimeError("不能使用由其他进程创建的 PTY 注册表")
+        targets = {(s.owner_home, s.thread_id, s.run_id, s.root_task_id, s.attempt_id) for s in scopes
+                   if s.owner_home and s.thread_id and s.run_id}
+        with self._lock:
+            refs = []
+            for sid, item in (*self._pending_starts.items(), *self._sessions.items()):
+                scope = item.execution_scope
+                if not any((scope.owner_home, scope.thread_id, scope.run_id, root, attempt) in targets
+                           for root in ("", scope.root_task_id) for attempt in ("", scope.attempt_id)):
+                    continue
+                session = self._sessions.get(sid)
+                if session is not None and (item is not session or _source_resource_retired(session)):
+                    continue
+                refs.append({"registry_id": self._stop_registry_id, "session_id": sid, "scope": asdict(scope),
+                             "pid": session.process.pid if session else 0, "started_at": session.started_at if session else 0})
+        return refs
+
+    def _stop_ref_state_locked(self, ref):
+        sid = ref["session_id"]
+        session = self._sessions.get(sid)
+        pending = self._pending_starts.get(sid)
+        if session is not None:
+            if not _frozen_pty_matches(ref, _pty_identity(session)):
+                return "unknown"
+            if _source_resource_retired(session):
+                return "retired"
+            return "requested" if session.gateway_stop_requested or (pending and pending.cancelled) else "selected"
+        if pending is not None and not ref["pid"] and ref["scope"] == asdict(pending.execution_scope):
+            return "requested" if pending.cancelled else "selected"
+        proof = self._cleanup_proofs.get(sid)
+        if (proof and proof.not_started and proof.identity is None and not ref["pid"]
+                and ref["scope"] == asdict(proof.execution_scope)):
+            return "not_started"
+        return "unknown"
+
+    def _local_stop_ref(self, ref):
+        return (os.getpid() == self._stop_pid and valid_stop_ref(ref)
+                and ref["registry_id"] == self._stop_registry_id)
+
+    def stop_ref_state(self, ref: dict) -> str:
+        if not self._local_stop_ref(ref):
+            return "unknown"
+        with self._lock:
+            return self._stop_ref_state_locked(ref)
+
+    def hold_stop_refs(self, refs, *, operation_id: str, consumer=None) -> None:
+        """已持久受理的操作保留其原证明，直到该操作已落盘的退出回执确认接收。"""
+        if not operation_id or os.getpid() != self._stop_pid:
+            return
+        ready = []
+        with self._lock:
+            for ref in refs:
+                if not self._local_stop_ref(ref):
+                    continue
+                state = self._stop_ref_state_locked(ref)
+                if state == "unknown":
+                    continue
+                sid = ref["session_id"]
+                proof = self._cleanup_proofs.get(sid)
+                if proof is None:
+                    session = self._sessions.get(sid)
+                    item = session or self._pending_starts[sid]
+                    proof = _PtyCleanupProof(sid, item.execution_scope, _pty_identity(session) if session else None)
+                    self._cleanup_proofs[sid] = proof
+                proof.stop_operations.setdefault(operation_id, None)
+                if consumer is not None and consumer not in proof.consumers:
+                    proof.stop_operations[operation_id] = consumer
+                    proof.consumers.append(consumer)
+                    if state in {"retired", "not_started"}:
+                        ready.append(sid)
+        # 调用者可能正持有该操作的回执锁；已结证明也由锁外独立检查点交付。
+        for sid in ready:
+            _start_cleanup_proof_checkpoint(self, sid)
+
+    def ack_stop_refs(self, refs, *, operation_id: str) -> None:
+        if not operation_id or os.getpid() != self._stop_pid:
+            return
+        with self._lock:
+            for ref in refs:
+                if not self._local_stop_ref(ref) or self._stop_ref_state_locked(ref) not in {"retired", "not_started"}:
+                    continue
+                sid = ref["session_id"]
+                proof = self._cleanup_proofs.get(sid)
+                if proof is not None:
+                    acknowledged = proof.stop_operations.pop(operation_id, None)
+                    if acknowledged is not None and acknowledged not in proof.stop_operations.values():
+                        proof.consumers = [item for item in proof.consumers if item != acknowledged]
+                    if not proof.consumers and not proof.stop_operations:
+                        del self._cleanup_proofs[sid]
+
+    def request_stop_refs(self, refs, *, operation_id="") -> tuple[str, ...]:
+        """只消费同一注册表实例的精确选择，原预留可交接到随后出生的同一会话。"""
+        refs = tuple(refs)
+        self.hold_stop_refs(refs, operation_id=operation_id)
+        delivered = []
+        for ref in refs:
+            if not self._local_stop_ref(ref):
+                continue
+            sid = ref["session_id"]
+            with self._lock:
+                state = self._stop_ref_state_locked(ref)
+                if state == "unknown":
+                    continue
+                session = self._sessions.get(sid)
+                pending = self._pending_starts.get(sid)
+                if state == "selected" and pending is not None:
+                    pending.cancelled = True
+            if state == "selected" and session is not None:
+                with session.retirement_lock:
+                    if session.retirement_future is None or session.retirement_future.done() and not _source_resource_retired(session):
+                        _submit_pty_retirement(self, session)
+                # 执行池确实受理后才发表；某条提交失败时尚未投递的同批次会话仍为 selected。
+                with self._lock:
+                    session.gateway_stop_requested = True
+            delivered.append(sid)
+        return tuple(delivered)
 
     # LLM: 正常取消对账在宿主线程调用（不持注册表/关闭/进程锁）；只重试已保留原证明的检查点，不发停止、不等待。
     # 函数用途: 重新把已就绪的原PTY清理证明交给消费者持久化，返回本次就绪的证明快照。
@@ -1464,6 +1596,26 @@ def _source_resource_retired(session):
     return bool(session.closed and receipt is not None and receipt.confirmed and receipt.method != "already_exited")
 
 
+def valid_stop_ref(ref) -> bool:
+    if (type(ref) is not dict or set(ref) != {"registry_id", "session_id", "scope", "pid", "started_at"}
+            or type(ref["registry_id"]) is not str or not ref["registry_id"]
+            or type(ref["session_id"]) is not str or not ref["session_id"]):
+        return False
+    scope = ref["scope"]
+    if (type(scope) is not dict or set(scope) != {"owner_home", "thread_id", "root_task_id", "run_id", "attempt_id"}
+            or not all(type(value) is str for value in scope.values())
+            or not scope["owner_home"] or not scope["thread_id"] or not scope["run_id"]):
+        return False
+    pid, started = ref["pid"], ref["started_at"]
+    return (type(pid) is int and type(started) in (float, int) and 0 <= started <= sys.float_info.max
+            and (pid == 0 and started == 0 or pid > 0 and started > 0))
+
+
+def _frozen_pty_matches(ref, identity):
+    return (ref["scope"] == identity["scope"]
+            and (ref["pid"] == 0 or (ref["pid"], ref["started_at"]) == (identity["pid"], identity["started_at"])))
+
+
 # LLM: 与 _business_resource_references 的选择快照同口径：原PID、启动时间与执行范围，不含可变状态。
 # 函数用途: 返回一个已登记PTY会话的不可变出生身份。
 def _pty_identity(session):
@@ -1519,7 +1671,9 @@ def _checkpoint_cleanup_proofs(registry, session_ids):
             proof = registry._cleanup_proofs.get(session_id)
             snapshot = _ready_cleanup_proof(proof, registry._sessions.get(session_id)) if proof is not None else None
             if snapshot is not None:
-                ready.append((session_id, snapshot, tuple(proof.consumers)))
+                due = tuple(item for item in proof.consumers if item not in proof.delivering)
+                proof.delivering.extend(due)
+                ready.append((session_id, snapshot, due))
     for session_id, snapshot, consumers in ready:
         acknowledged = []
         for consumer in consumers:
@@ -1531,8 +1685,9 @@ def _checkpoint_cleanup_proofs(registry, session_ids):
         with registry._lock:
             proof = registry._cleanup_proofs.get(session_id)
             if proof is not None:
+                proof.delivering = [item for item in proof.delivering if item not in consumers]
                 proof.consumers = [item for item in proof.consumers if item not in acknowledged]
-                if not proof.consumers:
+                if not proof.consumers and not proof.stop_operations:
                     del registry._cleanup_proofs[session_id]
     return {session_id: snapshot for session_id, snapshot, _ in ready}
 

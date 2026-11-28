@@ -26,7 +26,9 @@ class FrozenProcessStop:
 
 # LLM: owner/执行范围已由宿主校验；只消费本次 request_stop 的回执，其它 redo 恢复失败单列错误。
 # 函数用途: 冻结后台清单并请求原 PTY 回收；部分失败保留已提交清单，不把未确认写成未发生。
-def freeze_process_stop(scope: ProcessExecutionScope) -> FrozenProcessStop:
+def freeze_process_stop(
+    scope: ProcessExecutionScope, *, session_ids: frozenset[str] | None = None,
+) -> FrozenProcessStop:
     if not scope.owner_home or not scope.run_id:
         raise ValueError("后台停止必须提供原 owner 和 run 身份")
     root = process_session_store_root(scope.owner_home, scope.owner_home)
@@ -37,18 +39,22 @@ def freeze_process_stop(scope: ProcessExecutionScope) -> FrozenProcessStop:
         if root.exists():
             with store.transaction() as transaction:
                 try:
-                    receipt = transaction.request_stop(scope)
+                    receipt = transaction.request_stop(scope, session_ids=session_ids)
                 except ProcessSessionCommitPendingError as exc:
                     receipt = exc.receipt
+        elif session_ids:
+            raise FileNotFoundError("已冻结的受管进程登记目录缺失")
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         background_error = type(exc).__name__
-    try:
-        terminals = pty_session_registry.request_stop(
-            owner_home=scope.owner_home, thread_id=scope.thread_id, task_id=scope.root_task_id,
-            run_id=scope.run_id, attempt_id=scope.attempt_id,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        pty_error = type(exc).__name__
+    # 精确清单来自受管后台进程 Store，不能据此关闭独立注册表中的同域 PTY。
+    if session_ids is None:
+        try:
+            terminals = pty_session_registry.request_stop(
+                owner_home=scope.owner_home, thread_id=scope.thread_id, task_id=scope.root_task_id,
+                run_id=scope.run_id, attempt_id=scope.attempt_id,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            pty_error = type(exc).__name__
     return FrozenProcessStop(root, receipt, terminals, background_error, pty_error)
 
 

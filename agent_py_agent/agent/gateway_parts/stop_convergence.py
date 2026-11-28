@@ -72,13 +72,15 @@ _NO_CLEANUP = object()
 # 类用途: 一次停止执行期间的候选目标过滤器与实际停止目标的收集器（只在本线程本次执行里有效）；partial 表示有选中的
 #   目标没能计入 acted。
 class _StopTargets:
-    __slots__ = ("candidates", "acted", "partial", "turn_claims", "claim_roots")
+    __slots__ = ("candidates", "acted", "partial", "turn_claims", "claim_roots", "request_generations", "root_attempts")
 
-    def __init__(self, candidates: dict[str, frozenset[str]], turn_claims: dict) -> None:
+    def __init__(self, candidates, turn_claims, request_generations, root_attempts) -> None:
         self.candidates = candidates
         self.acted: dict[str, set[str]] = {kind: set() for kind in STOP_TARGET_KINDS}
         self.partial = False
         self.turn_claims = turn_claims
+        self.request_generations = request_generations
+        self.root_attempts = root_attempts
         self.claim_roots = frozenset(ref[1] for ref in turn_claims.values())
 
 
@@ -95,7 +97,7 @@ def stop_targets_scope(manifest: dict) -> Iterator[_StopTargets]:
         "roots": frozenset(candidates["roots"]),
         "turns": frozenset(turn for _thread_id, turn in candidates["turns"]),
         "processes": frozenset(candidates["processes"]),
-    }, manifest.get("turn_claims") or {})
+    }, manifest.get("turn_claims") or {}, manifest.get("stop_request_generations"), manifest.get("_delivery_root_attempts"))
     token = _ACTIVE_TARGETS.set(targets)
     try:
         yield targets
@@ -193,6 +195,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     turns: set[tuple[str, str]] = set()
     turn_claims = {}
     processes: set[str] = set()
+    running = []
     thread_ids: list[str] = []
     expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
     for turn_id in (_steer_expected_turn_id(scope), expected.turn_id if expected is not None else ""):
@@ -252,16 +255,102 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     if prepare_fence:
         # 先持久化原代。进程在 DB 提交后、执行回执写入前退出，重试也不会另选新回合。
         roots, selected = set(), set()
+        manifest["stop_roots"] = []
         with _fence_observation(manifest, "resolve_owner"):
             owner = _request_agent_for_scope(agent, scope)
             _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
         if len(roots) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             _note_fence_failure(manifest, "root_limit", "target_limit")
+        # 同一请求可在维护重排后再次领取，首次受理所见的 transport 和 runtime 两个代次都须保留。
+        generations = dict.fromkeys(candidates["requests"])
+        for record in records:
+            request_id = _record_id(record)
+            if request_id in generations:
+                with _fence_observation(manifest, "request_generation"):
+                    generations[request_id] = _request_generation(record.payload, request_id)
+        manifest["stop_request_generations"] = generations
         manifest["stop_attempts"] = [list(row) for row in sorted(roots)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
         manifest["stop_requests"] = sorted(selected)
+        manifest["stop_roots"] = sorted(set(manifest["stop_roots"]))
+        manifest["stop_processes"], manifest["pty_refs"] = [], []
+        if candidates["processes"]:
+            with _fence_observation(manifest, "leftover_resources"):
+                _freeze_leftover_targets(owner, paths, scope, manifest, records, running)
+        manifest["stop_started_at"] = frozen_at
         manifest["frozen_at"] = 0
         return manifest
     return refresh_stop_runner_freeze(agent, scope, manifest)
+
+
+def _freeze_leftover_targets(owner, paths, scope, manifest, records, running):
+    from ..tooling.process_scope import ProcessExecutionScope
+    from ..tooling.pty_sessions import pty_session_registry
+    from .background_resource_report import session_leftover_candidates
+    from .control_service import _record_id, _session_protected_task_ids, _steer_expected_turn_id
+
+    wide = scope.metadata.get("stop_scope") == "session" or scope.metadata.get("target_thread_id")
+    if not wide and (_steer_expected_turn_id(scope) or scope.metadata.get("expected_execution") or manifest["stop_roots"]
+                     or any(record.path.parent == paths.processing and _record_id(record) in manifest["stop_requests"]
+                            for record in records)):
+        return
+    home = str(owner.home_paths.owner_home_dir)
+    store = owner.conversation_store
+    scopes = set()
+    allowed = frozenset(manifest["candidates"]["processes"])
+    for thread_id in manifest["thread_ids"]:
+        for row in session_leftover_candidates(running, thread_id, _session_protected_task_ids(store, thread_id),
+                                              task_link_report=store.tasks.load_report, allowed_session_ids=allowed):
+            manifest["stop_processes"].append(row["session_id"])
+            if row.get("run_id"):
+                scopes.add(ProcessExecutionScope(home, thread_id, row["root_task_id"], row["run_id"], row["attempt_id"]))
+    if scopes:
+        refs = pty_session_registry.freeze_stop_refs(scopes)
+        if len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+            _note_fence_failure(manifest, "pty_freeze", "target_limit")
+        manifest["pty_refs"] = refs[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]
+
+
+def acknowledge_stop_pty_proofs(receipt):
+    manifest = receipt.stop_manifest or {}
+    if exited := set(manifest.get("pty_exited", ())):
+        from ..tooling.pty_sessions import pty_session_registry
+
+        refs = [ref for ref in manifest["pty_refs"] if ref["session_id"] in exited]
+        pty_session_registry.ack_stop_refs(refs, operation_id=receipt.operation_id)
+
+
+def observe_stop_ptys(agent, scope, manifest, *, operation_id=None):
+    """只为首次冻结的 PTY 读取/投递，已亲见的退出结果随原停止回执保存。"""
+    refs = manifest.get("pty_refs", ())
+    if not refs:
+        return manifest
+    from ..tooling.pty_sessions import pty_session_registry
+    from .control_service import _request_agent_for_scope
+
+    home = str(_request_agent_for_scope(agent, scope).home_paths.owner_home_dir)
+    acted, exited = set(manifest.get("pty_acted", ())), set(manifest.get("pty_exited", ()))
+    outstanding = []
+    for ref in refs:
+        sid = ref["session_id"]
+        if sid in exited or ref["scope"]["owner_home"] != home:
+            continue
+        state = pty_session_registry.stop_ref_state(ref)
+        if state in {"retired", "not_started"}:
+            exited.add(sid)
+            acted.add(sid)
+        elif state == "requested":
+            acted.add(sid)
+        elif operation_id is not None and state == "selected" and sid not in acted:
+            outstanding.append(ref)
+    if outstanding:
+        acted.update(pty_session_registry.request_stop_refs(outstanding, operation_id=operation_id))
+    if acted == set(manifest.get("pty_acted", ())) and exited == set(manifest.get("pty_exited", ())):
+        return manifest
+    return {**manifest, "pty_acted": sorted(acted), "pty_exited": sorted(exited)}
+
+
+def stop_ptys_await_delivery(manifest):
+    return bool({ref["session_id"] for ref in manifest.get("pty_refs", ())} - set(manifest.get("pty_acted", ())))
 
 
 def _note_fence_failure(manifest, stage, reason):
@@ -349,6 +438,8 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
                     binding = gateway_runtime_authority(record.payload, _record_id(record))
                     if binding:
                         roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+                        if binding["task_id"] in candidates["roots"]:
+                            manifest["stop_roots"].append(binding["task_id"])
         if expected:
             continue
         if wide:
@@ -365,12 +456,82 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
         else:
             tasks = []
         for task_id in set(tasks).intersection(candidates["roots"]):
+            manifest["stop_roots"].append(task_id)
             with _fence_observation(manifest, "root_lookup"):
                 row = repo.main_agent_run_for_task(task_id)
                 if row is not None and row["current_attempt_id"]:
                     roots.add((thread, row["agent_run_id"], row["current_attempt_id"]))
     if not manifest["thread_ids"] and len(by_thread.get("", [])) == 1 and expected_execution is None:
         selected.add(_record_id(by_thread[""][0]))
+
+
+def _request_generation(payload, request_id):
+    from .request_binding import gateway_runtime_authority
+
+    binding = gateway_runtime_authority(payload, request_id)
+    row = [payload.get("execution_attempt_id", ""), payload.get("lease_epoch", 0),
+           binding.get("agent_run_id", ""), binding.get("attempt_id", "")]
+    if not _valid_request_generation(row):
+        raise DataCorruptionError("gateway stop request generation is invalid")
+    return row
+
+
+def _valid_request_generation(row):
+    return (type(row) is list and len(row) == 4 and type(row[0]) is str and type(row[1]) is int and row[1] >= 0
+            and type(row[2]) is str and type(row[3]) is str and bool(row[2]) == bool(row[3]))
+
+
+def _request_generation_matches(generations, request_id, payload):
+    if generations is None:
+        return True
+    expected = generations.get(request_id)
+    if expected is None:
+        return False
+    from .request_errors import ConversationPersistenceError
+
+    try:
+        current = _request_generation(payload, request_id)
+    except (ConversationPersistenceError, DataCorruptionError):
+        return False
+    # 接受新队列请求的首次认领；同 ID 重领会递增 lease_epoch，不能继承停止权。
+    first_claim = expected[:2] == ["", 0] and current[1] == 1 and payload.get("attempts") == 1
+    return (first_claim or current[:2] == expected[:2]) and (not expected[2] or current[2:] == expected[2:])
+
+
+def stop_root_generation_allowed(task_id, repository):
+    targets = _ACTIVE_TARGETS.get()
+    if targets is None or targets.root_attempts is None:
+        return True
+    row = repository.main_agent_run_for_task(task_id) if repository is not None else None
+    return bool(row and (row["agent_run_id"], row["current_attempt_id"]) in targets.root_attempts)
+
+
+def stop_request_generation_allowed(request_id, payload):
+    targets = _ACTIVE_TARGETS.get()
+    if targets is None or _request_generation_matches(targets.request_generations, request_id, payload):
+        return True
+    targets.partial = True
+    return False
+
+
+def recover_stop_request_generations(paths, manifest, origin):
+    """旧草案没有 transport 快照，只从草案冻结的 runtime 和早于草案的同一次真实领取恢复。"""
+    from .request_binding import gateway_runtime_authority
+
+    generations = dict.fromkeys(manifest["candidates"]["requests"])
+    attempts = {tuple(row[1:]) for row in manifest["stop_attempts"]}
+    for request_id in generations:
+        with _fence_observation(manifest, "request_generation"):
+            payload = _record_payload(paths.processing / f"{request_id}.json") or {}
+            binding = gateway_runtime_authority(payload, request_id)
+            started = payload.get("lease_started_at")
+            if (type(started) in (float, int) and 0 < started <= origin
+                    and binding and binding["gateway_execution_attempt_id"] == payload.get("execution_attempt_id")
+                    and (binding["agent_run_id"], binding["attempt_id"]) in attempts):
+                generations[request_id] = _request_generation(payload, request_id)
+            else:
+                _note_fence_failure(manifest, "request_generation", "original_generation_unproven")
+    return generations
 
 
 def _fence_request_bindings(paths, scope, manifest, stop_id):
@@ -395,6 +556,9 @@ def _fence_request_bindings(paths, scope, manifest, stop_id):
                 thread = _stop_request_thread_id(payload)
                 if (payload.get("id") != request_id or not _stop_request_owner_matches(payload, scope)
                         or (thread and thread not in manifest["thread_ids"])):
+                    return payload
+                if not _request_generation_matches(manifest.get("stop_request_generations"), request_id, payload):
+                    _note_fence_failure(manifest, "request_generation", "original_generation_changed")
                     return payload
                 binding = gateway_runtime_authority(payload, request_id)
                 if binding:
@@ -622,10 +786,11 @@ def _string_list(value: object) -> bool:
     return type(value) is list and all(type(item) is str and item for item in value)
 
 
-# 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
+# acted_partial 记录执行时无法核实的其余效果；欠原代首次投递单独显式持久化。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
                                  "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
-                                 "pending_database_fence", "stop_started_at", "pending_runner_freeze"})
+                                 "pending_database_fence", "stop_started_at", "pending_runner_freeze", "stop_request_generations",
+                                 "stop_roots", "pending_first_delivery", "stop_processes", "pty_refs", "pty_acted", "pty_exited"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -673,6 +838,29 @@ def validate_stop_manifest(value: object) -> None:
                        or (row[0] and row[0] not in value["thread_ids"]) or not _string_list(row[1:])
                        for row in waiting["roots"])):
             raise DataCorruptionError("gateway pending database fence is invalid")
+    if "stop_request_generations" in value:
+        generations = value["stop_request_generations"]
+        if (type(generations) is not dict or set(generations) != set(candidates["requests"])
+                or any(row is not None and not _valid_request_generation(row) for row in generations.values())):
+            raise DataCorruptionError("gateway stop request generation is invalid")
+    if (type(value.get("pending_first_delivery", False)) is not bool or not _string_list(value.get("stop_roots", []))
+            or not set(value.get("stop_roots", ())).issubset(candidates["roots"])):
+        raise DataCorruptionError("gateway stop delivery targets are invalid")
+    if ("stop_processes" in value and (not _string_list(value["stop_processes"])
+            or not set(value["stop_processes"]).issubset(candidates["processes"]))):
+        raise DataCorruptionError("gateway stop managed sessions are invalid")
+    if {"pty_refs", "pty_acted", "pty_exited"} & value.keys():
+        from ..tooling.pty_sessions import valid_stop_ref
+
+        refs = value.get("pty_refs")
+        if (type(refs) is not list or len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+                or not all(valid_stop_ref(ref) and ref["scope"]["thread_id"] in value["thread_ids"] for ref in refs)):
+            raise DataCorruptionError("gateway stop PTY identities are invalid")
+        ids = {ref["session_id"] for ref in refs}
+        sent, exited = value.get("pty_acted", []), value.get("pty_exited", [])
+        if (len(ids) != len(refs) or not _string_list(sent) or not _string_list(exited)
+                or not set(exited) <= set(sent) <= ids or len(sent) != len(set(sent)) or len(exited) != len(set(exited))):
+            raise DataCorruptionError("gateway stop PTY proofs are invalid")
     requests = value.get("stop_requests", [])
     if (not _string_list(requests) or not set(requests).issubset(candidates["requests"])
             or any(Path(request).name != request or request in {".", ".."} for request in requests)):
@@ -694,11 +882,10 @@ def validate_stop_manifest(value: object) -> None:
 # 函数用途: 从冻结候选的耐久状态里找出已被停止的目标。
 def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[str, list[str]]:
     from .control_service import _request_agent_for_scope
-    from .owner_retention import gateway_terminal_exists
-
     candidates = manifest["candidates"]
+    generations = manifest.get("stop_request_generations")
     requests = [request_id for request_id in candidates["requests"]
-                if gateway_terminal_exists(paths, f"{request_id}.json") or _cancel_marked(paths, request_id)]
+                if _terminal_for_generation(paths, request_id, generations) or _cancel_marked(paths, request_id, generations)]
     roots: list[str] = []
     if candidates["roots"]:
         try:
@@ -711,7 +898,29 @@ def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[s
             roots = []
     stopped_roots = set(roots)
     turns = [turn for turn, ref in manifest.get("turn_claims", {}).items() if ref[1] in stopped_roots]
-    return {"requests": requests, "roots": roots, "turns": turns, "processes": []}
+    processes = []
+    if candidates["processes"]:
+        owner = _request_agent_for_scope(agent, scope)
+        for session_id in candidates["processes"]:
+            record = _frozen_process_record(owner, manifest, session_id)
+            if record and record.get("stop_requested") is True:
+                processes.append(session_id)
+    return {"requests": requests, "roots": roots, "turns": turns, "processes": processes}
+
+
+def _frozen_process_record(owner, manifest, session_id):
+    from ..tooling.process_session_records import MANAGED_PROCESS_SESSION_SCHEMAS
+    from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
+
+    home = str(owner.home_paths.owner_home_dir)
+    report = ProcessSessionStore(process_session_store_root(home, home)).load(session_id)
+    record = report.record
+    scope = record.get("execution_scope") or {}
+    if (not report.load_error and record.get("schema") in MANAGED_PROCESS_SESSION_SCHEMAS
+            and record.get("session_id") == session_id and scope.get("owner_home") == home
+            and scope.get("thread_id") in manifest["thread_ids"] and scope.get("run_id")):
+        return record
+    return None
 
 
 def _record_payload(path: Path) -> dict | None:
@@ -721,11 +930,62 @@ def _record_payload(path: Path) -> dict | None:
     return report.payload if report.load_error is None and isinstance(report.payload, dict) else {}
 
 
-def _cancel_marked(paths, request_id: str) -> bool:
+def _terminal_for_generation(paths, request_id, generations):
+    from .owner_retention import gateway_terminal_exists
+    from .response_renderer import read_gateway_terminal_envelope_report
+
+    if not gateway_terminal_exists(paths, f"{request_id}.json"):
+        return False
+    if generations is None:
+        return True
+    report = read_gateway_terminal_envelope_report(paths.terminal / f"{request_id}.json", request_id=request_id,
+                                                  include_sealed=True)
+    return (not report.load_error and bool(report.payload)
+            and _request_generation_matches(generations, request_id, report.payload))
+
+
+def frozen_stop_delivery_targets(manifest):
+    candidates = manifest["candidates"]
+    claims = manifest.get("turn_claims", {})
+    return {"requests": manifest.get("stop_requests", candidates["requests"]),
+            "roots": sorted(set(manifest.get("stop_roots", candidates["roots"])) | {ref[1] for ref in claims.values()}),
+            "turns": [turn for _, turn in candidates["turns"]],
+            "processes": manifest.get("stop_processes", candidates["processes"])}
+
+
+def missing_stop_deliveries(manifest, acted):
+    return {kind: sorted(set(ids) - set(acted.get(kind, ())))
+            for kind, ids in frozen_stop_delivery_targets(manifest).items()}
+
+
+def outstanding_stop_scope(paths, manifest, acted):
+    """仍欠首送的原代走原取消入口，最终写入在原回合/任务锁内再验身份。"""
+    missing = missing_stop_deliveries(manifest, acted)
+    requests = []
+    generations = manifest.get("stop_request_generations")
+    if generations is not None:
+        for request_id in missing["requests"]:
+            for folder in (paths.processing, paths.inbox):
+                payload = _record_payload(folder / f"{request_id}.json")
+                if payload is not None:
+                    if (payload.get("id") == request_id and not payload.get("cancel_requested")
+                            and _request_generation_matches(generations, request_id, payload)):
+                        requests.append(request_id)
+                    break
+    claims = manifest.get("turn_claims", {})
+    turns = set(missing["turns"]) & claims.keys()
+    attempts = {tuple(row[1:]) for row in manifest.get("stop_attempts", ())}
+    attempts.update(tuple(claims[turn][2:]) for turn in turns)
+    selected = {**missing, "requests": requests, "roots": missing["roots"] if attempts else [],
+                "turns": [pair for pair in manifest["candidates"]["turns"] if pair[1] in turns]}
+    return {**manifest, "candidates": selected, "_delivery_root_attempts": attempts}
+
+
+def _cancel_marked(paths, request_id: str, generations=None) -> bool:
     for folder in (paths.processing, paths.inbox):
         payload = _record_payload(folder / f"{request_id}.json")
         if payload is not None:
-            return payload.get("cancel_requested") is True
+            return payload.get("cancel_requested") is True and _request_generation_matches(generations, request_id, payload)
     return False
 
 
@@ -742,7 +1002,8 @@ def redeliver_stop_interrupts(paths, manifest: dict) -> None:
             interrupt_by_name(conversation_claim_interrupt_name(claims[turn_id][0]))
     for request_id in (manifest.get("acted") or {}).get("requests", ()):
         payload = _record_payload(paths.processing / f"{request_id}.json")
-        if payload and payload.get("cancel_requested") is True:
+        if (payload and payload.get("cancel_requested") is True
+                and _request_generation_matches(manifest.get("stop_request_generations"), request_id, payload)):
             interrupt_by_name(conversation_request_interrupt_name(request_id))
 
 
@@ -763,7 +1024,8 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
         try:
             with gateway_turn_transition(paths, request_id):
                 payload = _record_payload(path)
-                if not payload or payload.get("cancel_requested") is not True:
+                if (not payload or payload.get("cancel_requested") is not True
+                        or not _request_generation_matches(manifest.get("stop_request_generations"), request_id, payload)):
                     continue
                 store = (_request_agent_for_scope(agent, scope).conversation_store
                          if payload.get("conversation_claim") is not None else None)
@@ -783,8 +1045,22 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
 def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
     acted = manifest.get("acted") or {kind: [] for kind in STOP_TARGET_KINDS}
     pending: list[tuple[str, str, list[str]]] = []
+    observed = observe_stop_ptys(agent, scope, manifest)
+    sent, exited = set(observed.get("pty_acted", ())), set(observed.get("pty_exited", ()))
+    for ref in observed.get("pty_refs", ()):
+        sid = ref["session_id"]
+        if sid not in exited:
+            pending.append(("pty", sid, list(STOP_PROOF_NAMES[1:]) if sid in sent else list(STOP_PROOF_NAMES)))
+    if "pty_refs" not in manifest and manifest.get("candidates", {}).get("processes") and "stop_requests" in manifest:
+        pending.append(("manifest", "pty_refs", ["physical_exit", "capacity_released"]))
+    generations = manifest.get("stop_request_generations")
+    if (manifest.get("acted") is None or manifest.get("pending_first_delivery") or manifest.get("acted_partial")
+            or "request_generation" in manifest.get("fence_errors", {})):
+        labels = {"requests": "request", "roots": "root", "turns": "turn", "processes": "process"}
+        for kind, ids in missing_stop_deliveries(manifest, acted).items():
+            pending.extend((labels[kind], target, list(STOP_PROOF_NAMES)) for target in ids)
     for request_id in acted["requests"]:
-        missing = request_missing_proofs(paths, request_id)
+        missing = request_missing_proofs(paths, request_id, generations)
         if missing:
             pending.append(("request", request_id, missing))
     if acted["roots"] or acted["turns"] or acted["processes"]:
@@ -819,23 +1095,26 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
 def unproven_stop_convergence(manifest: dict) -> dict:
     labels = {"requests": "request", "roots": "root", "turns": "turn", "processes": "process"}
     acted = manifest.get("acted") or {kind: [] for kind in STOP_TARGET_KINDS}
+    if manifest.get("acted") is None:
+        acted = frozen_stop_delivery_targets(manifest)
     pending = [{"kind": labels[kind], "id": target_id, "missing": list(STOP_PROOF_NAMES)}
                for kind in STOP_TARGET_KINDS for target_id in acted[kind]]
+    pending.extend({"kind": "pty", "id": ref["session_id"], "missing": list(STOP_PROOF_NAMES)}
+                   for ref in manifest.get("pty_refs", ()))
     return {"converged": False, "proofs": dict.fromkeys(STOP_PROOF_NAMES, False), "pending_count": len(pending),
             "pending": pending[:_STOP_PENDING_DETAIL_RECORDS]}
 
 
 # 函数用途: 返回一个停止请求尚未成立的退出证明名（空表示四项都已成立）。
-def request_missing_proofs(paths, request_id: str) -> list[str]:
+def request_missing_proofs(paths, request_id: str, generations=None) -> list[str]:
     from ..concurrency.interrupt import is_interruptible_registered
     from ..conversation.control_commands import conversation_request_interrupt_name
-    from .owner_retention import gateway_terminal_exists
 
     in_processing = (paths.processing / f"{request_id}.json").exists()
     in_inbox = (paths.inbox / f"{request_id}.json").exists()
-    terminal = gateway_terminal_exists(paths, f"{request_id}.json")
+    terminal = _terminal_for_generation(paths, request_id, generations)
     missing = []
-    if not terminal and (in_processing or in_inbox) and not _cancel_marked(paths, request_id):
+    if not terminal and (in_processing or in_inbox) and not _cancel_marked(paths, request_id, generations):
         missing.append("cancel_delivered")
     if (in_processing or is_interruptible_registered(conversation_request_interrupt_name(request_id))
             or _cleanup_unsettled(request_id)):
@@ -940,7 +1219,12 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
         if missing:
             pending.append(("turn", turn_id, missing))
     for session_id in acted["processes"]:
-        if errors or session_id in running_sessions:
+        record = _frozen_process_record(owner, manifest, session_id)
+        if not record:
+            pending.append(("process", session_id, unknown))
+            continue
+        cleanup = (record.get("termination") or {}).get("cleanup") or {}
+        if errors or session_id in running_sessions or cleanup.get("confirmed") is not True:
             pending.append(("process", session_id, ["physical_exit", "terminal_committed", "capacity_released"]))
     return pending
 
@@ -1233,10 +1517,10 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         if record is None:
             return 0, False
         checks = int(record["checks"]) + 1
+        delay = min(_STOP_CHECK_MAX_SECONDS, 2 * record["delay"] if "delay" in record else _STOP_CHECK_BASE_SECONDS)
         failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
-            record, checks=checks, failures=failures,
-            next_check_at=current + min(_STOP_CHECK_MAX_SECONDS, _STOP_CHECK_BASE_SECONDS * (2 ** (checks - 1))))
+            record, checks=checks, failures=failures, delay=delay, next_check_at=current + delay)
     expired = current >= float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
     return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired
 

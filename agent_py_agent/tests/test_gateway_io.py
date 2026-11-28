@@ -62,11 +62,12 @@ class TestWriteJsonFileAtomic:
 
         assert target.exists()
 
-    def test_windows_byte_range_lock_is_used_without_fcntl(self, tmp_path: Path, monkeypatch):
-        """Windows 分支必须真正获取并释放 byte-range lock，不能只发降级告警。"""
+    @pytest.mark.parametrize("stream", ["raw", "text"])
+    def test_windows_byte_range_lock_is_used_without_fcntl(self, tmp_path: Path, monkeypatch, stream):
+        """真实锁句柄与文本句柄均只出生一个哨兵，两种取锁从字节零开始。"""
         import agent_py_agent.agent.gateway_parts.io as gateway_io
 
-        calls: list[tuple[int, int, int]] = []
+        calls = []
 
         class FakeMsvcrt:
             LK_LOCK = 1
@@ -75,19 +76,22 @@ class TestWriteJsonFileAtomic:
 
             @staticmethod
             def locking(fd: int, mode: int, count: int) -> None:
-                calls.append((fd, mode, count))
+                calls.append((mode, count, os.lseek(fd, 0, os.SEEK_CUR), os.fstat(fd).st_size))
 
         monkeypatch.setattr(gateway_io, "fcntl", None)
         monkeypatch.setattr(gateway_io, "msvcrt", FakeMsvcrt)
-        with (tmp_path / "windows.lock").open("a+", encoding="utf-8") as handle:
+        path = tmp_path / "windows.lock"
+        handle = gateway_io._open_lock_handle(tmp_path / "windows") if stream == "raw" else path.open("a+", encoding="utf-8")
+        with handle:
             gateway_io._flock_exclusive(handle)
             gateway_io._flock_unlock(handle)
+            handle.seek(0, os.SEEK_END)
+            assert gateway_io._try_flock_exclusive(handle)
+            gateway_io._flock_unlock(handle)
 
-        assert [mode for _fd, mode, _count in calls] == [
-            FakeMsvcrt.LK_LOCK,
-            FakeMsvcrt.LK_UNLCK,
-        ]
-        assert (tmp_path / "windows.lock").stat().st_size == 1
+        assert calls == [(mode, 1, 0, 1) for mode in (
+            FakeMsvcrt.LK_LOCK, FakeMsvcrt.LK_UNLCK, FakeMsvcrt.LK_NBLCK, FakeMsvcrt.LK_UNLCK)]
+        assert path.read_bytes() == b"\0"
 
     def test_windows_nonblocking_lock_distinguishes_busy_from_invalid_handle(
         self,
@@ -497,23 +501,44 @@ class TestCleanupOrphanLockFiles:
         assert cleanup_orphan_lock_files(tmp_path / "nope") == 0
 
     def test_sidecar_dirs_cover_queue_terminal_and_transitions(self, tmp_path: Path):
-        """清理巡覆盖队列、终态、响应、turn_transitions、input_receipts、client_outbox 和 control_operations。"""
-        from agent_py_agent.agent.gateway_parts.io import gateway_lock_sidecar_dirs
+        """普通数据锁可超龄回收，转场锁必须留给持有该请求终态与排空证明的清理者。"""
+        from agent_py_agent.agent.gateway_parts.io import (
+            cleanup_orphan_lock_files,
+            gateway_lock_sidecar_dirs,
+            gateway_turn_transition,
+        )
         from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
         paths = gateway_paths_from_root(tmp_path / "gateway")
-        assert set(gateway_lock_sidecar_dirs(paths)) == {
+        directories = gateway_lock_sidecar_dirs(paths)
+        assert set(directories) == {
             paths.inbox,
             paths.processing,
             paths.done,
             paths.failed,
             paths.terminal,
             paths.responses,
-            tmp_path / "gateway" / "turn_transitions",
             tmp_path / "gateway" / "input_receipts",
             tmp_path / "gateway" / "client_outbox",
             tmp_path / "gateway" / "control_operations",
         }
+        with gateway_turn_transition(paths, "old-turn"):
+            pass
+        transition, = (paths.root / "turn_transitions").glob("*.transition.lock")
+        self._age(transition, self._DAY + 3600)
+        original = transition.stat()
+        orphans = []
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
+            orphan = directory / "old.json.lock"
+            orphan.write_bytes(b"\0")
+            self._age(orphan, self._DAY + 3600)
+            orphans.append(orphan)
+        removed = sum(cleanup_orphan_lock_files(directory) for directory in directories)
+        assert removed == sum(not path.exists() for path in orphans)
+        if os.name != "nt":  # Windows 可拒绝删除仍被持有的锁文件。
+            assert removed == len(orphans)
+        assert os.path.samestat(original, transition.stat())
 
 
 # LLM: 当前版本JSON读口没有JSON_READ_CACHE；通过真实读写跨越256KiB，验证不存在旧小文件残留，而非新造缓存。
