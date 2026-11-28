@@ -243,6 +243,12 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_agent_attempts_run ON agent_attempts(agent_run_id)",
+    # 停止代次随原 attempt 保留与回收，续跑的新 attempt 不继承旧门。
+    "CREATE TABLE IF NOT EXISTS thread_stop_fences ("
+    "attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id) ON DELETE CASCADE, "
+    "thread_id TEXT NOT NULL, stop_id TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_runs_active_tree ON agent_runs(task_run_id, current_attempt_id) "
+    "WHERE status IN ('', 'created')",
     """
     CREATE TABLE IF NOT EXISTS delegations (
         delegation_id TEXT PRIMARY KEY,

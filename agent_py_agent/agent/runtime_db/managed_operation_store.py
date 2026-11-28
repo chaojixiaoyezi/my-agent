@@ -83,7 +83,9 @@ from .operations import (
     OP_UNKNOWN,
     RUN_STATUS_LEGACY_CREATED,
     RuntimeConflictError,
+    RuntimeStopFenced,
     next_tool_operation_generation,
+    require_unfenced_attempt,
     tool_operation_request_fingerprint,
 )
 from .recovery_guard import retry_settlement_admission
@@ -215,7 +217,8 @@ class ManagedOperationStore:
                 """
                 SELECT ar.current_attempt_id, ar.current_attempt_generation,
                        ar.status AS agent_run_status,
-                       at.status AS attempt_status, tr.task_id
+                       at.status AS attempt_status, tr.task_id,
+                       EXISTS(SELECT 1 FROM thread_stop_fences sf WHERE sf.attempt_id=at.attempt_id) AS stopped
                 FROM agent_runs ar
                 JOIN agent_attempts at
                   ON at.attempt_id = ? AND at.agent_run_id = ar.agent_run_id
@@ -238,6 +241,8 @@ class ManagedOperationStore:
             raise AuthorityContextMissing(
                 f"调用者 attempt {attempt_id} 不是 current attempt {current}"
             )
+        if row["stopped"]:
+            raise RuntimeStopFenced("此执行轮已停止，工具尚未执行；请由用户发起新的请求。")
         _require_running_authority(row, request.run_id, attempt_id)
 
     # ------------------------------------------------------------- claim
@@ -295,11 +300,13 @@ class ManagedOperationStore:
                 raise AuthorityContextMissing(
                     f"调用者 attempt {attempt_id} 不是 current attempt {current}"
                 )
-            _require_running_authority(run, request.run_id, attempt_id)
             existing = conn.execute(
                 "SELECT * FROM tool_operations WHERE operation_id = ?",
                 (request.operation_id,),
             ).fetchone()
+            if not (existing is not None and existing["status"] in {OP_SUCCEEDED, OP_FAILED, OP_CANCELLED}):
+                require_unfenced_attempt(conn, attempt_id)
+            _require_running_authority(run, request.run_id, attempt_id)
             if existing is not None:
                 decision = _existing_operation_decision(conn, existing, request, now)
                 conn.commit()

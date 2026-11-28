@@ -99,6 +99,7 @@ class BackgroundClaimDependencies:
     claim_clock: Callable[[], float] | None = field(default=None, kw_only=True)
     pending_delivery: Callable[[dict], bool] | None = field(default=None, kw_only=True)
     after_slice: Callable[[str], None] | None = field(default=None, kw_only=True)
+    failed_root_admission: Callable[[dict, dict], bool | None] | None = field(default=None, kw_only=True)
 
 
 # LLM: 子代理归属必须来自调用方的 canonical 查询；此回执不调用主模型，也不替孩子续跑。
@@ -222,6 +223,24 @@ def run_claimed(
             )
             _retire_finished_source(dependencies, kwargs, source_admission)
             return None
+        if (eligibility and eligibility.get("run_status") == "failed"
+                and dependencies.failed_root_admission is not None):
+            try:
+                allowed = dependencies.failed_root_admission(kwargs, eligibility)
+            except Exception as exc:
+                _finish_nonexecuted_claim(
+                    dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=claim["claim_id"],
+                    admission="authority_state_unreadable", recovery_block={"error_type": type(exc).__name__},
+                )
+                return None
+            if allowed is not True:
+                _finish_nonexecuted_claim(
+                    dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=claim["claim_id"],
+                    admission="terminal_foreground_request" if allowed is False else "authority_state_unconfirmed",
+                )
+                if allowed is False:
+                    dependencies.retire_source(kwargs)
+                return None
         return run_with_heartbeat(
             dependencies,
             str(claim.get("claim_id") or ""),

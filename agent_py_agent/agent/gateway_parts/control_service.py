@@ -1077,6 +1077,21 @@ def _execute_current_stop(agent, paths, scope, command):
 def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
     store = owner.conversation_store
     active = roots = processes = pending = 0
+    deferred_cleanups: set[str] = set()
+    failures: dict[str, str] = {}
+
+    def unconfirmed(outcome):
+        if outcome.delivery_status != "unknown":
+            return 0
+        redo = (outcome.details or {}).get(STOP_REDO_PENDING_DETAIL)
+        if isinstance(redo, str) and redo:
+            deferred_cleanups.add(redo)
+        elif outcome.error_code:
+            # 精确执行已退出不能代替未纳入四证的资源或身份核验。
+            failures.setdefault(outcome.error_code, outcome.message)
+            note_stop_acted_partial()
+        return 1
+
     expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
     expected_turn_id = _steer_expected_turn_id(scope)
     live_by_thread = {}
@@ -1091,17 +1106,18 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
         if expected is not None or expected_turn_id:
             result = _execute_current_stop(agent, paths, scoped, command)
             active += int(result.ok)
-            pending += int(result.delivery_status == "unknown")
+            pending += unconfirmed(result)
             continue
         for record in live_by_thread.get(thread_id, ()):
             result = _stop_live_window_request(agent, paths, record, scoped)
             active += int(result.ok)
-            pending += int(result.delivery_status == "unknown")
+            pending += unconfirmed(result)
         target = read_gateway_execution_target(paths, store, thread_id)
         if target is not None and (target.kind != "task" or not target.runtime_authority):
             target = None
         claim, claim_error = store.claims.load_report(thread_id)
         if claim_error:
+            note_stop_acted_partial()
             pending += 1
         if _claim_is_current(claim, thread_id):
             authority = claim.get("runtime_authority")
@@ -1110,8 +1126,11 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
                 exact = fast_replace(scoped, metadata={**scoped.metadata, "expected_turn_id": turn_id})
                 result = _stop_bound_background_turn(agent, paths, exact, command)
                 roots += int(result.ok)
+                pending += unconfirmed(result)
         links, errors, execution = _control_conversation_links_snapshot(store, thread_id)
-        pending += bool(errors)
+        if errors:
+            note_stop_acted_partial()
+            pending += 1
         if not errors:
             links = _root_control_links(owner, _control_active_conversation_links(
                 store, thread_id, links, execution=execution, include_detached=True,
@@ -1122,14 +1141,16 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
                 if target is not None and target.task_id == link.task_id:
                     root_scope = bind_execution_scope(scoped, target)
                     if root_scope is None:
+                        note_stop_acted_partial()
                         pending += 1
                         continue
                 result = _stop_active_task(agent, record, root_scope)
                 roots += int(result.ok)
-                pending += int(result.delivery_status == "unknown")
+                pending += unconfirmed(result)
         result = _stop_session_leftovers(agent, scoped, command, wait_for_cleanup=True)
         processes += (result.details or {}).get("processes_stopped", 0)
-        pending += (result.details or {}).get("pending_identity_checks", int(result.delivery_status == "unknown"))
+        unknown = unconfirmed(result)
+        pending += (result.details or {}).get("pending_identity_checks", unknown)
     schedules = _durable_stop_schedules(owner, thread_ids)
     ok = bool(active or roots or processes)
     message = f"已停止 {active} 个活动回合、{roots} 个后台根和 {processes} 个托管进程。" if ok else "当前范围内没有已确认的停止目标。"
@@ -1137,7 +1158,13 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
         message += f"已保留 {len(schedules)} 个耐久计划。"
     if pending:
         message += f"仍有 {pending} 项身份或退出状态待确认。"
-    return ConversationControlResult("stop", ok, message, delivery_status="accepted" if ok or pending else ""), active, roots, processes, pending, schedules
+    if failures:
+        message += " ".join(failures.values())
+    details = {STOP_REDO_PENDING_DETAIL: sorted(deferred_cleanups)} if deferred_cleanups and not failures else None
+    error_code = next(iter(failures), "TASK_RESOURCE_STOP_UNCONFIRMED" if deferred_cleanups else "")
+    return (ConversationControlResult("stop", ok, message, delivery_status="accepted" if ok or pending else "",
+                                      error_code=error_code, details=details),
+            active, roots, processes, pending, schedules)
 
 
 def _durable_stop_schedules(owner, thread_ids):

@@ -6059,7 +6059,31 @@ def _background_claim_dependencies(
         claim_clock=None if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time,
         pending_delivery=lambda kwargs: _has_pending_canonical_delivery(scheduler.store, kwargs),
         after_slice=partial(_reconcile_background_lifecycle, scheduler.runtime.agent, scheduler.store),
+        failed_root_admission=partial(_failed_background_root_admission, scheduler.runtime.agent),
     )
+
+
+def _failed_background_root_admission(agent, kwargs, eligibility):
+    from .background_recovery import failed_root_can_resume
+    from .process_events import process_completion_delivery_state
+    from .session_task_report import delegated_result_report_pending
+
+    store = agent.conversation_store
+    thread_id, task_id = kwargs["thread_id"], kwargs["task_id"]
+    signal = kwargs.get("wake_signal")
+    if (_has_pending_canonical_delivery(store, kwargs)
+            or delegated_result_report_pending(agent, thread_id, task_id=task_id)
+            or (isinstance(signal, WakeSignal) and signal.thread_id == thread_id and signal.root_task_id == task_id
+                and process_completion_delivery_state(agent, signal) == "ready")):
+        return True  # 冻结结果补报不重开模型轮；实际领取执行代次还要核验授权。
+    if kwargs.get("reason") in {SESSION_TASK_WAKE_REASON, "scheduled_job_due"}:
+        return True  # 委派/定时由各自宿主核实派活或领取身份，模型挂载时仍有事务检查。
+    row = agent.subagents.runtime_db.get_agent_run(eligibility["agent_run_id"])
+    if row is None or row["status"] != "failed" or row["current_attempt_id"] != eligibility["attempt_id"]:
+        return None
+    return failed_root_can_resume(agent, thread_id=thread_id, task_id=task_id,
+                                  run_id=row["run_id"], attempt_id=eligibility["attempt_id"],
+                                  agent_run_id=eligibility["agent_run_id"])
 
 
 def _reconcile_background_lifecycle(agent, store, thread_id):

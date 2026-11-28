@@ -1,3 +1,12 @@
+## 停止冻结与后台恢复回归
+
+```text
+agent_py_agent/tests/
+|-- test_stop_tool_claim_fence.py    # 原请求、子执行与后续新请求在停止代次两侧的工具准入
+|-- test_r3_stop_runner_proofs.py    # 后代运行、实际会话与容量归还的退出证明
+`-- test_r3_background_remount.py    # 前台失败后后台续作的确切授权与代次
+```
+
 ## 结构化数据类型判断
 
 ```text

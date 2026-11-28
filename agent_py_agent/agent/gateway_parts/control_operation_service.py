@@ -991,11 +991,17 @@ def _execute_first_stop_locked(agent, paths, receipt, command, effect_scope, *, 
         acted_lists,
         freeze_stop_manifest,
         note_stop_obligation,
+        publish_stop_manifest,
         settle_stop_obligation,
         stop_targets_scope,
     )
 
-    manifest = freeze_stop_manifest(agent, paths, effect_scope)
+    fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
+    manifest = receipt.stop_manifest or freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence)
+    if fence:
+        if (manifest.get("stop_attempts") or manifest.get("stop_requests")) and receipt.stop_manifest is None:
+            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest), owner_management_source)
+        manifest = publish_stop_manifest(agent, paths, effect_scope, manifest, receipt.operation_id)
     executing = replace(receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
     _stop_receipt_write(paths, executing, owner_management_source)
     note_stop_obligation(paths, executing.operation_id)
@@ -1184,12 +1190,7 @@ def _stop_convergence_state(manifest, convergence) -> str:
     return "stop_convergence_pending"
 
 
-# LLM: 停止结果的原文案与计数保持不变，只在详情里追加四项证明；进行中/未确认时在原文案后追加一句结构化说明，
-#   原文案另存于 stop_message，状态再变时从它重建，避免重复追加。唯一改写：首次结果未确认只因子代理可重试步骤待重做
-#   （详情带 STOP_REDO_PENDING_DETAIL，永久失败不带）、回执收为 completed、且本进程确认那次重做清理已全部完成时，
-#   改报成功并去掉过时的未确认错误码，HTTP 与 IM 才能按终态回送；收敛前该标记原样保留。没有这份正面证据（重启后
-#   只剩耐久事实、重做窗口耗尽）时保持原未确认结果，不推断成功。
-# 函数用途: 把收敛证明投影进 stop 结果。
+# 冻结目标全部退出后，首轮的等待字段不再描述当前事实；独立资源错误只有本进程的清理确认可以解除。
 def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
@@ -1206,12 +1207,29 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
         "deadline_at": float(manifest["frozen_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS,
     }
     projected = dict(result, details=details, message=base)
+    if projected.get("error_code") == "STOP_PHYSICAL_EXIT_UNCONFIRMED":
+        projected.pop("error_code")
+        original_error = details.pop("stop_error_code", "")
+        if original_error:
+            projected["error_code"] = original_error
     if state == "completed":
         redone = details.pop(STOP_REDO_PENDING_DETAIL, None)
-        if type(redone) is str and redone and cleanup_confirmed(redone):
+        redo_keys = [redone] if isinstance(redone, str) else redone
+        redo_proven = isinstance(redo_keys, list) and bool(redo_keys) and all(
+            isinstance(key, str) and key and cleanup_confirmed(key) for key in redo_keys
+        )
+        if redo_proven:
             projected.pop("error_code", None)
             projected.update(ok=True, delivery_status="accepted",
                              message="停止已完成：延后重做的子代理停止步骤已补齐，本次停止的目标均已确认退出。")
+        elif (not redone and not projected.get("error_code") and details.get("pending_identity_checks")
+              and any((manifest.get("acted") or {}).values())):
+            projected.update(ok=True, delivery_status="accepted", message="本次停止的目标均已确认退出。")
+        if projected.get("ok") and not projected.get("error_code") and (not redone or redo_proven):
+            if "partial" in details:
+                details["partial"] = False
+            if "pending_identity_checks" in details:
+                details["pending_identity_checks"] = 0
         return projected
     details["stop_message"] = base
     details["partial"] = True
@@ -1222,6 +1240,8 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
     count = convergence["pending_count"]
     reason = f"仍有 {count} 项退出未能在期限内确认" if count else "首次受理时的目标清单不完整，未知部分无法确认"
     projected["message"] = f"{lead}{reason}；系统不会自动重复停止，请用 /status 核实。"
+    if projected.get("error_code"):
+        details["stop_error_code"] = projected["error_code"]
     projected["error_code"] = "STOP_PHYSICAL_EXIT_UNCONFIRMED"
     if convergence["proofs"]["cancel_delivered"] and not projected.get("delivery_status"):
         projected["delivery_status"] = "accepted"

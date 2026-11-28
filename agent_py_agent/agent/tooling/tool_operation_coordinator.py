@@ -63,6 +63,7 @@ from ..runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     RuntimeConflictError,
 )
+from ..runtime_db.operations import RuntimeStopFenced
 from .input_schema import clone_json_value
 from .models import (
     ToolFailureStage,
@@ -305,6 +306,10 @@ def _claim_operation(
             )
             conflict_error = None  # 重试成功：清除之前记录的冲突
             break
+        except RuntimeStopFenced as exc:
+            result = _operation_error(request.tool_name, exc.error_code, str(exc))
+            _attach_operation_facts(result, request, status="not_started", action="cancelled")
+            return apply_tool_execution_facts(result, failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False)
         except RuntimeConflictError as exc:
             raise_if_transport_uncertain(exc)
             if isinstance(exc, (BoundedCallExitUnconfirmedError, RequestExecutionContextUnavailable, ToolWriteContextUnavailable)):

@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -79,6 +79,7 @@ class RunSubagentWorkerParams:
     worker_agent_type: type[SimpleAgent] | None = field(default=None, repr=False, compare=False, kw_only=True)
     # 本进程 runner 准入的协调信息（Q-02/Q-05）；不序列化，复制参数时沿用同一对象。
     admission: RunnerAdmissionContext | None = field(default=None, repr=False, compare=False, kw_only=True)
+    bind_admission_attempt: Callable[[str], None] | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 # 类用途: 子代理 runner 排队等准入名额期间宿主关门（runner 尚未启动）；带上排队期间读到的关门事实。
@@ -154,6 +155,8 @@ def _acquire_runner_admission(params: RunSubagentWorkerParams, admission: Runner
     with _runner_wait_interrupt_scope(params, gate):
         lease = gate.acquire(admission.owner_key or _runner_admission_owner_key(params), kind="runner",
                              check_cancelled=_raise_if_runner_wait_withdrawn, on_queued=on_queued)
+        if params.expected_attempt_id:
+            gate.bind_runner_attempt(lease, params.run_id, params.expected_attempt_id)
         stopped = is_interrupted()
     if stopped or (queued and _runner_stop_recorded(params, admission)):
         gate.release(lease)
@@ -238,11 +241,20 @@ def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResul
             return _queued_stop_result(params)
         try:
             _note_runner_admitted(admission)
-            return _run_admitted_subagent_worker(params)
+            return _run_admitted_subagent_worker(replace(
+                params, bind_admission_attempt=partial(gate.bind_runner_attempt, lease, params.run_id)))
         finally:
             _release_runner_admission(gate, lease, admission)
     finally:
         subagent_runner_inflight(-1)
+
+
+def _worker_transport_scope(transport, worker):
+    if transport is None:
+        return nullcontext()
+    from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
+
+    return child_worker_scope(transport, worker)
 
 
 # 函数用途: 已获准入（或无需准入）后建 worker 并运行子代理工作片，收尾独立MCP客户端。
@@ -256,7 +268,6 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
     with bind_managed_owner_generation(generation):
         if (refusal := _managed_generation_refusal(params)) is not None:
             return refusal
-        from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
         worker = _build_worker_agent(params.worker_agent_type or SimpleAgent, params)
         if generation is not None and params.worker_agent_type is None:
             # 子worker沿父执行的同一原代次；其后续线程经provider/工具关口只收窄复核，不重新签发。
@@ -265,7 +276,7 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
         try:
             if params.request_transport is not None:
                 params = replace(params, request_transport=replace(params.request_transport, worker_agent=worker))
-            with child_worker_scope(params.request_transport, worker):
+            with _worker_transport_scope(params.request_transport, worker):
                 return _run_bound_subagent_worker(worker, params)
         finally:
             _close_worker_mcp_clients(worker, params)
@@ -302,6 +313,8 @@ def _run_bound_subagent_worker(worker, params):
                 verification_status="UNVERIFIED", message=f"启动接纳已失效：{exc}",
             )
         attempt_id = prepared.runner_active_attempt_id
+        if params.bind_admission_attempt is not None:
+            params.bind_admission_attempt(attempt_id)
         start = (prepared.attributes or {}).get("background_start") or {}
         if start.get("attempt_id") == attempt_id:
             launch_id = str(start.get("launch_id") or "")
@@ -730,9 +743,7 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
         try:
             if params.request_transport is not None and timeout_requested.is_set():
                 raise InterruptedError("原worker启动确认失败，停止未进入的业务")
-            from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
-
-            with child_worker_scope(params.request_transport, worker), register_interruptible(interrupt_name), provider_agent_owner_scope(worker):
+            with _worker_transport_scope(params.request_transport, worker), register_interruptible(interrupt_name), provider_agent_owner_scope(worker):
                 if runner_attempt_cancelled(worker.subagents, params.run_id, attempt_id):
                     raise InterruptedError("原子代理执行轮已停止")
                 # Close the registration race: a very short timeout may fire

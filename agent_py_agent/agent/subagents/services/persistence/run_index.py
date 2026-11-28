@@ -718,10 +718,26 @@ class SubagentRunIndex:
 
     # LLM: 历史仅选精确 id；调用方仍逐 id 读 canonical 并应用原末次身份校验。
     # 函数用途: 返回指定请求或根任务的候选 id，不枚举其它树的历史。
-    def request_ids(self, scope_ids, request_key, epoch) -> list[str]:
+    def request_ids(self, scope_ids, request_key, epoch, *, limit=None) -> list[str]:
         with self.committed() as db:
             db.execute("BEGIN")
             self._require_scope_complete(db, scope_ids, request_key)
+            if limit is not None:
+                # 停止只需有界的成员集；沿原成员主键流读，在读取规范正文之前检测超额。
+                ids = set()
+                keys = [(scope, "lineage") for scope in sorted(scope_ids)] + [(request_key, "request")]
+                for scope, kind in keys:
+                    query = ("SELECT m.run_id FROM membership m JOIN runs r ON r.run_id=m.run_id "
+                             "WHERE m.scope_id=? AND m.kind=?")
+                    args = [scope, kind]
+                    if epoch is not None:
+                        query += " AND r.audit_epoch=?"
+                        args.append(epoch)
+                    for (run_id,) in db.execute(query, args):
+                        ids.add(run_id)
+                        if len(ids) > limit:
+                            raise SubagentRunIndexUnavailable("停止范围内的子代理记录超过冻结清单上限")
+                return sorted(ids)
             sql, params = self._selection(scope_ids, request_key, epoch)
             return [row[0] for row in db.execute(sql + " ORDER BY r.updated DESC,r.run_id", params)]
 

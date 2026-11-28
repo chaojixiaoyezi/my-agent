@@ -318,6 +318,7 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
         return request_budget_failure_response(request, exc)
     if preflight:
         return preflight
+    _check_runner_model_admission(request.agent)
     _trace_model_start(request)
     # LLM: 覆盖的清除归「消费它的这次逻辑调用」：入口判定归属，结束时统一清（含异常路径），
     #   重试与自然回执轮都不再各自碰它。判定只读结构化字段，不读正文。
@@ -747,6 +748,7 @@ def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderT
     from .model.call_runtime import model_call_ledger
 
     request = replace(request, context_assembly_started_at=float(model_call_ledger(request.agent).context.now()))
+    _check_runner_model_admission(request.agent)
     retry_state = _start_model_generation(request)
     try:
         response = yield from _generate_with_wall_timeout_steps(
@@ -820,6 +822,20 @@ def _provider_timeout_record(
         first_token_timeout_seconds=state.first_token_timeout_seconds,
         exc=exc,
     )
+
+
+def _check_runner_model_admission(agent: object) -> None:
+    """准备与重试可能跨过停止提交；在开始事件和物理账本前复核原 runner 的执行轮。"""
+    from ..runtime_context import current_subagent_attempt_id, current_subagent_run_id
+    from ..subagents.runner_control import runner_attempt_cancelled
+
+    raise_if_cancelled()
+    if is_interrupted():
+        raise InterruptedError("model generation interrupted")
+    run_id = current_subagent_run_id(agent)
+    if run_id and (attempt_id := current_subagent_attempt_id(agent)):
+        if runner_attempt_cancelled(agent.subagents, run_id, attempt_id):
+            raise InterruptedError(f"子代理执行轮已停止，未开始新的模型请求（run={run_id}, attempt={attempt_id}）。")
 
 
 def _trace_model_start(request: ModelGenerateParams) -> None:

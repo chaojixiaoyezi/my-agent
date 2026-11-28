@@ -367,7 +367,7 @@ def creation_run_index(manager):
 
 # LLM: 正式 manager 复用唯一 prepare/索引接线；仅非 manager 适配器保留原列表协议。
 # 函数用途: 为请求谱系按索引选择精确记录，并保留旧内存适配器的接口。
-def request_scope_runs(manager, scope_ids, request_key, epoch):
+def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
     if not isinstance(manager, SubAgentManager):
         return manager.list_runs()
     from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
@@ -375,7 +375,9 @@ def request_scope_runs(manager, scope_ids, request_key, epoch):
     scope_ids = {str(value).strip() for value in scope_ids if str(value).strip()}
     request_key = str(request_key or "").strip()
     identity = manager.persistence._run_index_identity()
-    run_ids = creation_run_index(manager).request_ids(scope_ids, request_key, epoch)
+    index = creation_run_index(manager)
+    run_ids = (index.request_ids(scope_ids, request_key, epoch) if limit is None
+               else index.request_ids(scope_ids, request_key, epoch, limit=limit))
     manager.persistence._require_run_index_identity(identity)
     report = manager.list_runs_by_ids_report(run_ids)
     if report.load_errors:

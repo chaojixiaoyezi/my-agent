@@ -22,10 +22,16 @@ from agent_py_agent.agent.gateway_parts.background_resource_report import Sessio
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.subagents import cancellation
+from agent_py_agent.agent.tooling.process_session_store import (
+    ProcessSessionStore,
+    process_session_store_root,
+)
 from agent_py_agent.tests.test_control_receipt_delivery_closure import delivery_case
+from agent_py_agent.tests.test_session_stop_background_resources import _seed_running
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
     _obligations,
+    _queued,
     _receipt_path,
     _request,
     _thread,
@@ -115,6 +121,67 @@ def test_deferred_child_redo_converges_to_an_accepted_completed_receipt(gateway,
     assert worker.store.terminal_receipt(operation_id)["disposition"] == "sent"
     assert worker.store.pending() == [] and len(attempts) == len(messages) == 1
     assert "已确认退出" in next(iter(messages.values()))[1]
+
+
+def test_session_stop_updates_initial_unknown_after_tracked_process_exits(gateway, monkeypatch, tmp_path):
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    owner = str(agent.home_paths.owner_home_dir)
+    entry = _seed_running(tmp_path, "bg-slow-exit", thread=thread.thread_id, owner=owner)
+    store = ProcessSessionStore(process_session_store_root(tmp_path, owner))
+    # 模拟已送达停止、进程尚未退出；登记、核证、持久回执、GET 与重放均走原路径。
+    monkeypatch.setattr(background_resource_report, "cleanup_session_leftover_processes", lambda _frozen: [])
+    body = {"scope": "session", "message_id": "stop-slow-exit"}
+    code, first = _request(gateway, "POST", "/client/turn-stop", body)
+    assert code == 202 and first["control_state"] == "stop_convergence_pending", first
+    assert first["ok"] is False and first["pending_identity_checks"] == 1 and first["partial"]
+    assert first["convergence"]["pending"][0]["id"] == entry["session_id"]
+
+    stopped = store.load(entry["session_id"]).record
+    assert stopped["stop_requested"]
+    store.write({**stopped, "status": "exited", "exit_code": 0, "finished_at": time.time()})
+    operations.drain_stop_obligations(agent, paths)
+    code, final = _request(gateway, "GET", f"/control-status/{first['operation_id']}")
+    assert code == 200 and final["control_state"] == "completed" and final["ok"], final
+    assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
+    assert final["details"]["partial"] is False and final["details"]["pending_identity_checks"] == 0
+    code, replay = _request(gateway, "POST", "/client/turn-stop", body)
+    assert code == 200 and replay["ok"] and replay["partial"] is False and replay["pending_identity_checks"] == 0
+    code, empty = _request(gateway, "POST", "/client/turn-stop", {**body, "message_id": "stop-after-exit"})
+    assert empty["control_state"] == "completed" and empty["ok"] is False
+
+
+def test_session_stop_waits_for_all_deferred_child_cleanups(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    child = _active_task_with_child(gateway)
+    release = threading.Event()
+    _refuse_until(monkeypatch, child.id, release)
+    body = {"scope": "session", "message_id": "session-redo"}
+    try:
+        code, first = _request(gateway, "POST", "/client/turn-stop", body)
+        assert code == 202 and first["control_state"] == "stop_convergence_pending" and not first["ok"], first
+        assert first["details"][stop_convergence.STOP_REDO_PENDING_DETAIL] == ["task"]
+        assert first["pending_identity_checks"] == 1
+    finally:
+        release.set()
+    _wait_cleanup_confirmed("task")
+    operations.drain_stop_obligations(agent, paths)
+    code, final = _request(gateway, "POST", "/client/turn-stop", body)
+    assert code == 200 and final["ok"] and final["partial"] is False and final["pending_identity_checks"] == 0
+    assert "error_code" not in final and final["convergence"]["proofs"] == _ALL_PROVEN
+
+
+def test_session_stop_keeps_unverified_request_resources_separate_from_exit(gateway):
+    _, paths, _ = gateway
+    queued = _queued(gateway, _thread(gateway), "request-without-resource-binding")
+    # 请求可中断，但从未发布资源归属；请求的物理退出不能证明未知资源已经停止。
+    queued.rename(paths.processing / queued.name)
+    _, first = _request(gateway, "POST", "/client/turn-stop",
+                        {"scope": "session", "message_id": "stop-missing-resource-binding"})
+    receipt = read_json_file(_receipt_path(gateway, first["operation_id"]))
+    assert receipt["stop_manifest"]["acted"]["requests"] == ["request-without-resource-binding"]
+    assert receipt["stop_manifest"]["acted_partial"] and not receipt["result"]["ok"]
+    assert receipt["result"]["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED"
 
 
 def test_untracked_leftovers_never_let_the_stop_receipt_claim_completion(gateway, monkeypatch, tmp_path):

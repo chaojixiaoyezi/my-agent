@@ -1256,6 +1256,77 @@ def test_stream_transport_idle_timeout_is_not_reapplied_as_total_wall_timeout():
     assert response.text == "ok"
 
 
+@pytest.mark.parametrize("cancel_at", ["preflight", "before_retry"])
+@pytest.mark.parametrize("stop_action", ["close_attempt", "publish_fence"])
+def test_stopped_runner_cannot_start_next_model_attempt(tmp_path, monkeypatch, cancel_at, stop_action):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.runtime_context import (
+        restore_current_subagent_context,
+        set_current_subagent_context,
+    )
+    from agent_py_agent.agent.settings import AgentConfig
+
+    host = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")), tmp_path)
+    repo = host.subagents.runtime_db
+    root = repo.record_run_creation(owner_id=host.home_paths.owner_id, conversation_task_id="main-task",
+                                    run_id="main-run", thread_id="root-thread", role="main")
+    child = host.subagents.create_run(goal="验证子代理停止", parent_id="main-run", root_id="main-task", depth=1)
+    attempt = host.subagents.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
+    runtime_id = repo.agent_run_for_run_id(child.id)["agent_run_id"]
+    entered, release = threading.Event(), threading.Event()
+    starts, sends = [], []
+
+    def wait_for_stop():
+        entered.set()
+        assert release.wait(10)
+
+    def generate(prompt, on_chunk=None, **kwargs):
+        sends.append(prompt)
+        if cancel_at == "before_retry" and len(sends) == 1:
+            wait_for_stop()
+            raise ProviderTimeoutError("模拟首次物理请求超时", stage="wall_clock")
+        return ModelResponse(text="ok", backend="echo")
+
+    agent = SimpleNamespace(backend=SimpleNamespace(name="echo", generate=generate),
+                            config=SimpleNamespace(request_timeout=15), subagents=host.subagents)
+    monkeypatch.setattr(generation_module, "trace_runner_model_request_started", starts.append)
+    preflight = generation_module.preflight_context_pressure_response
+
+    def checked_preflight(request):
+        value = preflight(request)
+        if cancel_at == "preflight":
+            wait_for_stop()
+        return value
+
+    monkeypatch.setattr(generation_module, "preflight_context_pressure_response", checked_preflight)
+
+    def next_round():
+        previous = set_current_subagent_context(agent, run_id=child.id, attempt_id=attempt)
+        try:
+            params = replace(_tool_loop_params(), run_id=child.id, attempt_id=attempt)
+            return generate_model_response(ModelGenerateParams(agent, params, "下一轮", 1))
+        finally:
+            restore_current_subagent_context(agent, previous)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(next_round)
+        try:
+            assert entered.wait(10)
+            if stop_action == "publish_fence":
+                repo.publish_thread_stop([["root-thread", root["agent_run_id"], root["attempt_id"]]], "stop-model")
+                assert repo.get_attempt(attempt)["status"] == "running"
+            else:
+                assert repo.settle_agent_run(agent_run_id=runtime_id, attempt_id=attempt, status="cancelled")["settled"]
+        finally:
+            release.set()
+        with pytest.raises(InterruptedError):
+            future.result(timeout=10)
+    expected = int(cancel_at == "before_retry")
+    assert len(sends) == len(starts) == len(generation_module.model_call_ledger(agent).records()) == expected
+
+
 def test_model_generate_relays_named_task_interrupt_to_timeout_guard_thread():
     from agent_py_agent.agent.concurrency.interrupt import (
         interrupt_by_name,

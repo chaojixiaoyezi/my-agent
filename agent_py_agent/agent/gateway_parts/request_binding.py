@@ -252,6 +252,8 @@ class GatewayTaskBindingWriter:
         # 函数用途: 在当前回合锁内只更新执行绑定，不覆盖租约、停止标记或展示任务。
         def persist() -> bool:
             def update(current: dict) -> dict:
+                if current.get("tool_stop_fence"):
+                    raise InterruptedError("此请求已由停止回执冻结，尚未进入模型或工具")
                 previous = current.get("runtime_authority")
                 if isinstance(previous, dict):
                     for key in ("delegable_scope", "workspace_ref", "staged_deliverables"):

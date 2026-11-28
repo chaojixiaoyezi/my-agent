@@ -169,7 +169,7 @@ def merge_acted(first: dict, second: dict) -> dict[str, list[str]]:
 #   客户端在首次受理前给出的精确回合（expected_turn_id / expected_execution）直接计入。任一来源读错或超上限只把
 #   清单标为不完整（未知部分最终如实报 physical_exit_unconfirmed），不阻止停止本身。
 # 函数用途: 在首次受理时冻结本次停止的候选目标清单。
-def freeze_stop_manifest(agent: object, paths, scope) -> dict:
+def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = False) -> dict:
     from .background_resource_report import (
         background_store_root,
         list_running_background_processes,
@@ -198,8 +198,11 @@ def freeze_stop_manifest(agent: object, paths, scope) -> dict:
     for turn_id in (_steer_expected_turn_id(scope), expected.turn_id if expected is not None else ""):
         if turn_id:
             requests.add(turn_id)
+    records = []
     for folder in (paths.inbox, paths.processing):
         for record in _matching_requests(folder, scope):
+            if prepare_fence:
+                records.append(record)
             if request_id := _record_id(record):
                 requests.add(request_id)
             # 处理中请求所连的持久任务与请求同属一次执行，一并计入候选根任务。
@@ -243,9 +246,264 @@ def freeze_stop_manifest(agent: object, paths, scope) -> dict:
             candidates[kind] = values[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]
             complete = False
     turn_claims = {turn_id: turn_claims[turn_id] for _, turn_id in candidates["turns"] if turn_id in turn_claims}
-    return {"schema": STOP_MANIFEST_SCHEMA, "frozen_at": frozen_at, "complete": complete,
-            "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None,
-            **({"turn_claims": turn_claims} if turn_claims else {})}
+    manifest = {"schema": STOP_MANIFEST_SCHEMA, "frozen_at": frozen_at, "complete": complete,
+                "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None,
+                **({"turn_claims": turn_claims} if turn_claims else {})}
+    if prepare_fence:
+        # 先持久化原代。进程在 DB 提交后、执行回执写入前退出，重试也不会另选新回合。
+        roots, selected = set(), set()
+        with _fence_observation(manifest, "resolve_owner"):
+            owner = _request_agent_for_scope(agent, scope)
+            _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
+        if len(roots) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+            _note_fence_failure(manifest, "root_limit", "target_limit")
+        manifest["stop_attempts"] = [list(row) for row in sorted(roots)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
+        manifest["stop_requests"] = sorted(selected)
+        manifest["frozen_at"] = 0
+        return manifest
+    return _freeze_stop_runners(agent, scope, manifest)
+
+
+def _note_fence_failure(manifest, stage, reason):
+    manifest["complete"] = False
+    # 每个阶段仅记录首因，坏条目不遮盖已确认的兄弟，也不会使回执随错误数量膨胀。
+    manifest.setdefault("fence_errors", {}).setdefault(stage, reason)
+
+
+@contextmanager
+def _fence_observation(manifest, stage):
+    try:
+        yield
+    except Exception as exc:  # 取消信号仍须投递，退出证明显式保留未确认。
+        _note_fence_failure(manifest, stage, getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
+
+
+def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected):
+    from dataclasses import replace
+
+    from .control_service import (
+        _active_conversation_task,
+        _active_turn_request_id,
+        _control_active_conversation_links,
+        _control_conversation_links_snapshot,
+        _record_id,
+        _request_accepts_active_input,
+        _request_is_detached,
+        _root_control_links,
+        _stop_request_owner_matches,
+        _stop_request_thread_id,
+    )
+    from .execution_control import (
+        bind_execution_scope,
+        rebind_stop_to_original_request,
+        resolve_execution_control,
+    )
+    from .execution_target import GatewayExecutionTarget
+    from .request_binding import gateway_runtime_authority
+
+    repo = getattr(getattr(owner, "subagents", None), "runtime_db", None)
+    if repo is None:
+        return
+    expected = scope.metadata.get("expected_turn_id")
+    wide = bool(scope.metadata.get("target_thread_id") or scope.metadata.get("stop_scope") == "session")
+    candidates = manifest["candidates"]
+    requests = set(candidates["requests"])
+    expected_execution = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
+    by_thread = {}
+    for record in records:
+        if (_record_id(record) in requests and _request_accepts_active_input(record)
+                and (not scope.metadata.get("stop_scope") or _stop_request_owner_matches(record.payload, scope))):
+            thread = _stop_request_thread_id(record.payload)
+            if not thread and len(manifest["thread_ids"]) == 1:
+                thread = manifest["thread_ids"][0]
+            if expected and _active_turn_request_id(record) != expected:
+                continue
+            if record.path.parent == paths.inbox:
+                if (record.payload.get("source") != "plugin" and (wide or not _request_is_detached(record))
+                        and (thread in manifest["thread_ids"] or not thread)
+                        and (expected_execution is None or (expected_execution.kind == "request"
+                             and expected_execution.turn_id == _record_id(record)
+                             and isinstance(record.payload.get("active_turn_recovery"), dict)
+                             and record.payload.get("execution_attempt_id") in ("", None, expected_execution.execution_attempt_id)))):
+                    selected.add(_record_id(record))
+            else:
+                by_thread.setdefault(thread, []).append(record)
+    for thread in manifest["thread_ids"]:
+        scoped = replace(scope, metadata={**scope.metadata, "selected_stop_thread_id": thread})
+        target = active = None
+        with _fence_observation(manifest, "execution_lookup"):
+            target, active = resolve_execution_control(agent, paths, scoped)
+        if target and active and (bind_execution_scope(scoped, target) or rebind_stop_to_original_request(scoped, target)):
+            if target.kind == "request" and target.turn_id in requests:
+                selected.add(target.turn_id)
+            binding = target.runtime_authority
+            if binding and (target.turn_id in requests or [thread, target.turn_id] in candidates["turns"]):
+                roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+        if "expected_execution" in scope.metadata or (target and active and not wide):
+            continue
+        live = by_thread.get(thread, [])
+        if wide or len(live) == 1:
+            for record in live:
+                selected.add(_record_id(record))
+                with _fence_observation(manifest, "request_binding"):
+                    binding = gateway_runtime_authority(record.payload, _record_id(record))
+                    if binding:
+                        roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+        if expected:
+            continue
+        if wide:
+            tasks = []
+            with _fence_observation(manifest, "links_lookup"):
+                links, errors, execution = _control_conversation_links_snapshot(owner.conversation_store, thread)
+                if errors:
+                    _note_fence_failure(manifest, "links_lookup", "incomplete_links")
+                tasks = [link.task_id for link in _root_control_links(owner, _control_active_conversation_links(
+                    owner.conversation_store, thread, links, execution=execution, include_detached=True))]
+        elif not live:
+            active = _active_conversation_task(agent, scoped, ordinary_only=True)
+            tasks = [_record_id(active)] if active is not None else []
+        else:
+            tasks = []
+        for task_id in set(tasks).intersection(candidates["roots"]):
+            with _fence_observation(manifest, "root_lookup"):
+                row = repo.main_agent_run_for_task(task_id)
+                if row is not None and row["current_attempt_id"]:
+                    roots.add((thread, row["agent_run_id"], row["current_attempt_id"]))
+    if not manifest["thread_ids"] and len(by_thread.get("", [])) == 1 and expected_execution is None:
+        selected.add(_record_id(by_thread[""][0]))
+
+
+def _fence_request_bindings(paths, scope, manifest, stop_id):
+    from .control_service import _stop_request_owner_matches, _stop_request_thread_id
+    from .io import gateway_turn_transition, update_json_file_atomic
+    from .owner_retention import gateway_terminal_exists
+    from .request_binding import gateway_runtime_authority
+
+    roots = set()
+    for request_id in manifest.get("stop_requests", ()):
+        with _fence_observation(manifest, "request_publish"), gateway_turn_transition(paths, request_id):
+            name = f"{request_id}.json"
+            if gateway_terminal_exists(paths, name):
+                continue
+            path = paths.processing / name
+            if not path.exists():
+                path = paths.inbox / name
+            if not path.exists():
+                continue
+
+            def fence(payload):
+                thread = _stop_request_thread_id(payload)
+                if (payload.get("id") != request_id or not _stop_request_owner_matches(payload, scope)
+                        or (thread and thread not in manifest["thread_ids"])):
+                    return payload
+                binding = gateway_runtime_authority(payload, request_id)
+                if binding:
+                    roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+                return {**payload, "tool_stop_fence": stop_id}
+
+            update_json_file_atomic(path, fence, require_existing=True)
+    return roots
+
+
+def publish_stop_manifest(agent, paths, scope, manifest, stop_id):
+    roots = _fence_request_bindings(paths, scope, manifest, stop_id)
+    roots.update(map(tuple, manifest.get("stop_attempts", ())))
+    if roots:
+        from .control_service import _request_agent_for_scope
+
+        with _fence_observation(manifest, "database_publish"):
+            owner = _request_agent_for_scope(agent, scope)
+            owner.subagents.runtime_db.publish_thread_stop(sorted(roots), stop_id)
+    return _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
+
+
+def _freeze_stop_runners(agent, scope, manifest):
+    from .control_service import _request_agent_for_scope
+
+    candidates = manifest["candidates"]
+    try:
+        owner = _request_agent_for_scope(agent, scope)
+        runner_refs = _freeze_descendant_runners(owner, set(candidates["roots"]) | set(candidates["requests"])
+                                                  | {ref[1] for ref in manifest.get("turn_claims", {}).values()})
+    except Exception:  # 规范谱系、执行轮或会话读不全时，不能为整棵树签退出证明。
+        return {**manifest, "complete": False}
+    return {**manifest, "runner_refs": runner_refs}
+
+
+def _runner_sessions(task):
+    attrs = task.attributes or {}
+    current = attrs.get("runner_session")
+    history = attrs.get("runner_session_history") or []
+    return [*history, *([current] if current is not None else [])]
+
+
+def _runner_has_exited(session):
+    ended = session.get("ended_at")
+    return (session.get("status") in {"completed", "failed"} and type(ended) in (int, float)
+            and math.isfinite(ended) and ended > 0)
+
+
+def _freeze_descendant_runners(owner, roots):
+    from ..common.subprocess_admission import runner_attempt_occupies_slot
+    from ..concurrency.interrupt import is_interruptible_registered
+    from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
+
+    refs = set()
+    manager = owner.subagents
+    remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+    for root in sorted(roots):
+        tasks = owner.subagent_runs_for_request(root, limit=remaining)
+        remaining -= len(tasks)
+        for task in tasks:
+            active = task.runner_active_attempt_id
+            sessions = _runner_sessions(task)
+            for session in sessions:
+                if session.get("run_id") != task.id or not session.get("session_id"):
+                    raise ValueError("停止清单缺少原 runner 会话身份")
+                attempt = session.get("attempt_id") or ""
+                if (not _runner_has_exited(session) or runner_attempt_occupies_slot(task.id, attempt)
+                        or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
+                    refs.add((root, task.id, attempt, session["session_id"]))
+            # 已激活但会话还没发表的窗口；停止交付后只核此 attempt，不追到后继。
+            if not active and not sessions and task.status not in SUBAGENT_ENDED_STATUSES and manager.runtime_db is not None:
+                row = manager.runtime_db.agent_run_for_run_id(task.id)
+                active = row["current_attempt_id"] if row is not None else ""
+            if active and not any(s.get("attempt_id") == active for s in sessions):
+                refs.add((root, task.id, active, ""))
+            if len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+                raise ValueError("停止清单的 runner 会话超过冻结上限")
+    return [list(ref) for ref in sorted(refs)]
+
+
+def _descendant_missing_proofs(owner, refs, acted_roots):
+    from ..common.subprocess_admission import runner_attempt_occupies_slot
+    from ..concurrency.interrupt import is_interruptible_registered
+
+    pending = []
+    selected_refs = sorted({(run_id, attempt, session_id) for root, run_id, attempt, session_id in refs
+                            if root in acted_roots})
+    for run_id, attempt_id, session_id in selected_refs:
+        try:
+            task = owner.subagents.load(run_id)
+            sessions = _runner_sessions(task)
+            wanted = [session_id] if session_id else None
+            if wanted is None:
+                # 会话可能在冻结后、关权前发表。只认关闭原代的规范 CAS 所见集合，空集也须有凭据。
+                receipt = ((task.attributes or {}).get("cancel_subagents") or {}).get("stop_receipt") or {}
+                if (receipt.get("schema") == "runner-stop.v1" and receipt.get("run_id") == run_id
+                        and receipt.get("attempt_id") == attempt_id):
+                    wanted = receipt.get("runner_session_ids")
+            exited = isinstance(wanted, list) and all(isinstance(sid, str) and sid and any(
+                s.get("run_id") == run_id and s.get("attempt_id", "") == attempt_id
+                and s.get("session_id") == sid and _runner_has_exited(s) for s in sessions
+            ) for sid in wanted)
+            if (exited and not runner_attempt_occupies_slot(run_id, attempt_id)
+                    and not is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt_id}")):
+                continue
+        except Exception:  # 原代丢失、读失败或历史被裁剪，都不能用当前代次补证。
+            pass
+        pending.append(("runner", run_id, ["physical_exit", "capacity_released"]))
+    return pending
 
 
 def _string_list(value: object) -> bool:
@@ -254,7 +512,7 @@ def _string_list(value: object) -> bool:
 
 # 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
-                                 "acted_partial", "turn_claims"})
+                                 "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -282,6 +540,25 @@ def validate_stop_manifest(value: object) -> None:
     if (type(claims) is not dict or not set(claims) <= turns
             or not all(_string_list(ref) and len(ref) == 4 for ref in claims.values())):
         raise DataCorruptionError("gateway stop claim references are invalid")
+
+    errors = value.get("fence_errors", {})
+    if (type(errors) is not dict or (errors and value["complete"])
+            or not all(type(stage) is str and type(reason) is str and stage and reason for stage, reason in errors.items())):
+        raise DataCorruptionError("gateway stop fence diagnostics are invalid")
+    requests = value.get("stop_requests", [])
+    if (not _string_list(requests) or not set(requests).issubset(candidates["requests"])
+            or any(Path(request).name != request or request in {".", ".."} for request in requests)):
+        raise DataCorruptionError("gateway stop request fence is invalid")
+    attempts = value.get("stop_attempts", [])
+    if (type(attempts) is not list or len(attempts) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+            or any(not _string_list(row) or len(row) != 3 or row[0] not in value["thread_ids"] for row in attempts)):
+        raise DataCorruptionError("gateway stop attempts are invalid")
+    refs = value.get("runner_refs", [])
+    roots = set(candidates["roots"]) | set(candidates["requests"]) | {ref[1] for ref in claims.values()}
+    if (type(refs) is not list or len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+            or any(type(ref) is not list or len(ref) != 4 or not all(type(x) is str for x in ref)
+                   or ref[0] not in roots or not ref[1] or not (ref[2] or ref[3]) for ref in refs)):
+        raise DataCorruptionError("gateway stop runner references are invalid")
 
 
 # LLM: 首次执行中途结束（期限到或进程退出）时 acted 未知：重跑只补上仍在运行的候选；已带停止标记或已有终态的候选
@@ -384,6 +661,20 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
             pending.append(("request", request_id, missing))
     if acted["roots"] or acted["turns"] or acted["processes"]:
         pending.extend(_owner_missing_proofs(agent, scope, manifest, acted))
+    roots = set(acted["roots"]) | set(acted["requests"])
+    claims = manifest.get("turn_claims", {})
+    roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
+    if roots and "runner_refs" not in manifest:
+        # 旧在途回执没有冻结子代身份，重启后的当前树不能用来证明旧树已退出。
+        pending.append(("manifest", "runner_refs", ["physical_exit", "capacity_released"]))
+    elif roots and manifest.get("runner_refs"):
+        from .control_service import _request_agent_for_scope
+
+        try:
+            owner = _request_agent_for_scope(agent, scope)
+            pending.extend(_descendant_missing_proofs(owner, manifest["runner_refs"], roots))
+        except Exception:
+            pending.append(("manifest", "runner_refs", ["physical_exit", "capacity_released"]))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
     return {
         "converged": not pending, "proofs": proofs, "pending_count": len(pending),

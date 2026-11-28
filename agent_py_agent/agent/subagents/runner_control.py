@@ -20,15 +20,23 @@ def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> b
     repo = manager.runtime_db
     if repo is not None:
         with parked_runtime_connection_reuse(RUNNER_STOP_PROBE_SQLITE_OPENER):
-            row = repo.agent_run_for_run_id(run_id)
+            read_stop = getattr(repo, "runner_attempt_stop_status", None)
+            row = read_stop(run_id, attempt_id) if callable(read_stop) else repo.agent_run_for_run_id(run_id)
             if row is None:
                 raise RuntimeError("runner 原执行权记录不可读")
             if str(row["current_attempt_id"] or "") != attempt_id:
                 return True
-            attempt = repo.get_attempt(attempt_id)
-            if attempt is None:
+            if callable(read_stop):
+                status = row["status"]
+                if row["stop_requested"]:
+                    return True
+            else:
+                # 嵌入式旧仓储没有网关停止栅栏，继续核原本的两项执行权事实。
+                attempt = repo.get_attempt(attempt_id)
+                status = attempt["status"] if attempt is not None else None
+            if status is None:
                 raise RuntimeError("runner 原执行轮不可读")
-            if attempt["status"] in {"cancelled", "unknown", "abandoned"}:
+            if status in {"cancelled", "unknown", "abandoned"}:
                 return True
     task = manager.load(run_id)
     from .capability_updates import observe_capability_updates

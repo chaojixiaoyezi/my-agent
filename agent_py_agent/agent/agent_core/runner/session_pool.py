@@ -329,9 +329,9 @@ def _record_runner_session(
     error: dict[str, object] | None = None,
     require_persisted: bool = False,
 ) -> bool:
-    from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
-
     if lease.request_transport is not None:
+        from ...gateway_parts.multiprocess_subagent_execution import child_worker_scope
+
         with child_worker_scope(lease.request_transport, lease.request_transport.worker_agent):
             return _record_runner_session_unscoped(lease, session, status=status, error=error, require_persisted=require_persisted)
     return _record_runner_session_unscoped(lease, session, status=status, error=error, require_persisted=require_persisted)

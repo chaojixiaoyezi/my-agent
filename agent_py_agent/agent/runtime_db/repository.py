@@ -124,6 +124,7 @@ from .operations import (
     RuntimeRecoveryRequiredError,
     exec_lock_scope,
     holder_is_alive,
+    require_unfenced_attempt,
 )
 from .recovery_guard import (
     classify_sqlite_operational_error,
@@ -2334,6 +2335,8 @@ class RuntimeRepository(
                 conn,
                 agent_run_id,
             )
+            if current["status"] in {ATTEMPT_STATUS_PENDING, "running"}:
+                require_unfenced_attempt(conn, current["attempt_id"])
             if exact and str(current["attempt_id"]) != expected_current_attempt_id:
                 raise RuntimeConflictError("预留原轮已变化，不能复用后来的 current")
             reusable = self._validate_pending_attempt_transition_conn(
@@ -2531,6 +2534,7 @@ class RuntimeRepository(
         reuse_pending: bool = False,
         reject_running: bool = False,
         expected_pending_attempt_id: str | None = None,
+        authorized_failed_attempt_id: str | None = None,
     ) -> sqlite3.Row:
         """单事务创建新 attempt + 原子取得执行权（R1-03 v5）。
 
@@ -2574,8 +2578,7 @@ class RuntimeRepository(
             if expected_pending_attempt_id is not None:
                 if not expected_pending_attempt_id or not reuse_pending:
                     raise ValueError("精确激活必须提供非空 pending 身份并启用 reuse_pending")
-            if expected_pending_attempt_id is not None or reuse_pending:
-                conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN IMMEDIATE")
             run = conn.execute(
                 "SELECT current_attempt_generation, current_attempt_id, "
                 "status, task_run_id, workspace_epoch FROM agent_runs "
@@ -2585,6 +2588,10 @@ class RuntimeRepository(
             if run is None:
                 raise KeyError(f"agent_run 不存在: {agent_run_id}")
             status = str(run["status"] or "")
+            # 后台核实的授权只属于读取时的准确失败代次；若入事务前发生换代，旧许可不能复活它。
+            if (authorized_failed_attempt_id is not None and status == "failed"
+                    and (not authorized_failed_attempt_id or run["current_attempt_id"] != authorized_failed_attempt_id)):
+                raise RuntimeRecoveryRequiredError("前台执行已失败且没有当前代次的后台续作授权；请由用户新回合接手")
             latest_attempt = conn.execute(
                 "SELECT attempt_id, agent_run_id, attempt_generation, status, ended_at "
                 "FROM agent_attempts WHERE agent_run_id = ? "
@@ -2594,6 +2601,9 @@ class RuntimeRepository(
             latest_attempt_status = (
                 str(latest_attempt["status"] or "") if latest_attempt is not None else ""
             )
+            if (latest_attempt is not None and latest_attempt["attempt_id"] == run["current_attempt_id"]
+                    and latest_attempt_status in {ATTEMPT_STATUS_PENDING, "running"}):
+                require_unfenced_attempt(conn, latest_attempt["attempt_id"])
             if expected_pending_attempt_id is not None and (
                 latest_attempt is None
                 or str(run["current_attempt_id"] or "") != expected_pending_attempt_id
@@ -2872,6 +2882,16 @@ class RuntimeRepository(
         with self._runtime_connection() as conn:
             return conn.execute(
                 "SELECT * FROM agent_attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+
+    def runner_attempt_stop_status(self, run_id: str, attempt_id: str):
+        """同一读快照核对执行指针、原代状态和已发表的会话停止栅栏。"""
+        with self._runtime_connection() as conn:
+            return conn.execute(
+                "SELECT r.current_attempt_id, a.status, EXISTS(SELECT 1 FROM thread_stop_fences f "
+                "WHERE f.attempt_id=a.attempt_id) AS stop_requested FROM agent_runs r "
+                "LEFT JOIN agent_attempts a ON a.agent_run_id=r.agent_run_id AND a.attempt_id=? WHERE r.run_id=?",
+                (attempt_id, run_id),
             ).fetchone()
 
     # LLM: RuntimeDB current 只由 agent_runs.current_attempt_id 的 JOIN 决定，不按时间选择最新 attempt；缺失保持 None。

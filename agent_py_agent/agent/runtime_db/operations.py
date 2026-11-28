@@ -187,6 +187,17 @@ INBOX_PROCESSED = "PROCESSED"
 DEFAULT_LEASE_SECONDS = 60
 
 
+class RuntimeStopFenced(RuntimeError):
+    """同一线程内本代执行已收到持久停止，不能再领取工作。"""
+
+    error_code = "CANCELLED"
+
+
+def require_unfenced_attempt(conn, attempt_id: str) -> None:
+    if conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone():
+        raise RuntimeStopFenced("此执行轮已停止，工具尚未执行；请由用户发起新的请求。")
+
+
 class RuntimeConflictError(RuntimeError):
     """权威库内状态冲突（CAS 失败/资源已被占/版本失配）。"""
 
@@ -415,6 +426,38 @@ def directory_id_for_opaque(opaque_id: str, *, kind: str) -> str:
 
 class RuntimeOperationsMixin:
     # ------------------------------------------------------------- 三层 fence
+    def publish_thread_stop(self, roots: list, stop_id: str) -> None:
+        """仅封闭已观测的根代及同树活跃子代，新代不受旧停止回执影响。"""
+        from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
+
+        with sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT), self._runtime_connection() as conn:
+            # 库暂忙时仍应立即投递既有停止信号；仅本次抢写不等待，恢复原物理连接的等待预算。
+            timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
+            for thread_id, run_id, attempt_id in roots:
+                root = conn.execute(
+                    "SELECT r.task_run_id,t.thread_id FROM agent_runs r JOIN task_runs tr ON tr.task_run_id=r.task_run_id "
+                    "JOIN tasks t ON t.task_id=tr.task_id WHERE r.agent_run_id=? AND r.current_attempt_id=? "
+                    "AND r.parent_agent_run_id='' AND (?='' OR t.thread_id=?)", (run_id, attempt_id, thread_id, thread_id),
+                ).fetchone()
+                if root is None:
+                    continue
+                thread_id = root["thread_id"]
+                conn.execute("INSERT OR IGNORE INTO thread_stop_fences VALUES (?, ?, ?)",
+                             (attempt_id, thread_id, stop_id))
+                conn.execute(
+                    "INSERT OR IGNORE INTO thread_stop_fences(attempt_id,thread_id,stop_id) "
+                    "SELECT a.attempt_id, ?, ? FROM agent_runs r JOIN agent_attempts a "
+                    "ON a.attempt_id=r.current_attempt_id WHERE r.task_run_id=? "
+                    "AND r.status IN ('', 'created') AND a.status IN ('pending', 'running')",
+                    (thread_id, stop_id, root["task_run_id"]),
+                )
+            conn.commit()
+
     def register_id_path(self, opaque_id: str, *, kind: str) -> str:
         """B.3：登记 opaque ID → 目录 ID 映射（幂等）。
 
@@ -566,14 +609,21 @@ class RuntimeOperationsMixin:
 
         tool_operation_generation 由 attempt_tool_generations 的持久高水位单调分配（F.5 独立代数，S2-6）。
         """
-        self.verify_fence(agent_run_id=agent_run_id, attempt_id=attempt_id)
-        now = time.time()
         operation_id = new_id("session_id")  # 操作 ID 复用 session 前缀（框架 ID 族）
         with self._runtime_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             attempt = conn.execute(
-                "SELECT attempt_generation FROM agent_attempts WHERE attempt_id = ?",
-                (attempt_id,),
+                "SELECT a.attempt_generation,a.status AS attempt_status,r.status AS run_status FROM agent_runs r JOIN agent_attempts a "
+                "ON a.agent_run_id=r.agent_run_id AND a.attempt_id=r.current_attempt_id "
+                "AND a.attempt_generation=r.current_attempt_generation WHERE r.agent_run_id=? AND a.attempt_id=?",
+                (agent_run_id, attempt_id),
             ).fetchone()
+            if attempt is None:
+                raise RuntimeConflictError(f"fence 失败: attempt {attempt_id!r} 已不是 current pointer")
+            require_unfenced_attempt(conn, attempt_id)
+            if OP_CANCELLED.lower() in (attempt["run_status"], attempt["attempt_status"]):
+                raise RuntimeStopFenced("此执行轮已取消，工具尚未执行；请由用户发起新的请求。")
+            now = time.time()
             generation = next_tool_operation_generation(conn, attempt_id)
             conn.execute(
                 """
@@ -632,8 +682,12 @@ class RuntimeOperationsMixin:
         验证与写入之间的竞争窗口）。不传（测试/非主链路径）＝ 仅
         CLAIMED CAS，行为与 G.2 一致。
         """
-        now = time.time()
         with self._runtime_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            operation = conn.execute("SELECT attempt_id FROM tool_operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if operation is not None:
+                require_unfenced_attempt(conn, operation["attempt_id"])
+            now = time.time()
             if all(v is not None for v in (agent_run_id, attempt_id, tool_operation_generation)):
                 updated = conn.execute(
                     """

@@ -36,6 +36,7 @@ from ..runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     ToolOperationAuthorityRequest,
 )
+from ..runtime_db.operations import RuntimeStopFenced
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
 from .action_policy import ActionDecision, ActionPolicy, ActionPolicyRequest
 from .delegated_scope import (
@@ -1084,7 +1085,7 @@ def _invoke_with_operation_policy(
             outcome.result_envelope["input_migration"] = dict(call.input_migration)
         return outcome
 
-    blocked = _require_operation_authority(request, call)
+    blocked = _require_operation_authority(request, call, checked_at_claim=decision.resolved_effect != "read_only")
     if blocked is not None:
         return blocked
     if decision.resolved_effect == "read_only":
@@ -1171,6 +1172,7 @@ def _operation_authority_check(
 def _require_operation_authority(
     request: ToolExecutorRequest,
     call: ToolCall,
+    *, checked_at_claim: bool = False,
 ) -> ToolHandlerOutcome | None:
     """MANAGED 权威门（a1/a2/a3/l）：所有工具（含 read-only）handler 前过门。
 
@@ -1195,6 +1197,14 @@ def _require_operation_authority(
                     raise
                 time.sleep((0.060, 0.120)[attempt])
         return None
+    except RuntimeStopFenced as exc:
+        if checked_at_claim:
+            # 写工具在原 claim 事务分辨既有终态重放和新执行，不能提前吞掉已提交的结果。
+            return None
+        return apply_tool_execution_facts(
+            ToolHandlerOutcome(call.tool_name, False, str(exc), error_code=exc.error_code, effect_outcome="not_started"),
+            failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False,
+        )
     except AuthorityContextMissing as exc:
         return apply_tool_execution_facts(
             ToolHandlerOutcome(

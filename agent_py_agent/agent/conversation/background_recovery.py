@@ -11,6 +11,102 @@ from collections.abc import Callable
 _LOGGER = logging.getLogger("agent.conversation.background_claim_heartbeat")
 
 
+def failed_root_can_resume(agent, *, thread_id, task_id, run_id, attempt_id, agent_run_id) -> bool | None:
+    """True 为同根授权，False 为已核实终态且无授权，None 保留未知来源待核。"""
+    from ..common.path_segments import safe_path_segment
+    from ..gateway_parts.paths import gateway_paths
+    from ..gateway_parts.request_binding import gateway_runtime_authority
+    from ..gateway_parts.request_errors import ConversationPersistenceError
+    from ..gateway_parts.request_owner_binding import frozen_request_owner
+    from ..gateway_parts.response_renderer import read_gateway_terminal_envelope_report
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .technical_continuation import _valid, receipt_for
+
+    store = agent.conversation_store
+    owner = agent.home_paths.owner_id
+    if not task_id or not thread_id or store.threads.require(thread_id).owner_id != owner:
+        return None
+    link = store.tasks.load(task_id)
+    if link is not None:
+        if link.thread_id != thread_id or link.status != "active":
+            return None
+        if link.cancellation_scope == "detached":
+            return True
+        receipt = receipt_for(link)
+        if receipt and receipt.attempt_id == attempt_id and _valid(agent, store, link, receipt):
+            return True
+    goal = store.goals.load(thread_id, task_id=task_id)
+    if goal and goal.task_id == task_id and goal.thread_id == thread_id and goal.status == "active":
+        return True
+    task = store.session_tasks.load(task_id)
+    if task and task.target_thread_id == thread_id and task.status in {"queued", "accepted"}:
+        return True
+    # 历史运行没有单列后台授权。原请求的结构化移交可给该根续作，消息正文、投影及文件名均不能授权。
+    if not run_id or safe_path_segment(run_id) != run_id:
+        return None
+    paths = gateway_paths(agent)
+    if _active_gateway_root(paths, store, owner, thread_id, task_id, run_id, attempt_id, agent_run_id):
+        return True
+    terminal = read_gateway_terminal_envelope_report(
+        paths.terminal / (run_id + ".json"), request_id=run_id, include_sealed=True,
+    )
+    if terminal.load_error or terminal.durability_pending or not terminal.payload:
+        return None
+    payload = terminal.payload
+    binding = payload.get("conversation_runtime") or {}
+    response = payload["terminal_response"]
+    if (not isinstance(binding, dict) or binding.get("thread_id") != thread_id
+            or binding.get("request_id") != run_id or binding.get("task_id") != task_id
+            or frozen_request_owner(payload) != owner_identity_from_owner_id(owner)):
+        return None
+    try:
+        authority = gateway_runtime_authority(payload, run_id)
+    except ConversationPersistenceError:
+        return None
+    if (authority.get("run_id") != run_id or authority.get("task_id") != task_id
+            or authority.get("agent_run_id") != agent_run_id or authority.get("attempt_id") != attempt_id
+            or authority.get("gateway_execution_attempt_id") != payload.get("execution_attempt_id")):
+        return None
+    if "foreground_work" not in response:
+        return False
+    work = response["foreground_work"]
+    if (not isinstance(work, dict) or work.get("foreground_ended") is not True
+            or type(work.get("work_pending")) is not bool or not isinstance(work.get("wakeable_root"), str)):
+        return None
+    return work["work_pending"] and work["wakeable_root"] == task_id
+
+
+def _active_gateway_root(paths, store, owner, thread_id, task_id, run_id, attempt_id, agent_run_id):
+    from ..gateway_parts.execution_target import read_gateway_execution_target
+    from ..gateway_parts.io import read_json_snapshot
+    from ..gateway_parts.request_owner_binding import frozen_request_owner
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+
+    # 原定位器核对前台 claim、processing 和终态；同一份请求额外核对 owner 及实际运输代次。
+    payload = {}
+
+    def read_request(path, *, context):
+        report = read_json_snapshot(path, context=context)
+        payload.update(report.payload)
+        return report
+
+    target = read_gateway_execution_target(paths, store, thread_id, _request_reader=read_request)
+    if target is None or target.kind != "request":
+        return False
+    binding = target.runtime_authority
+    claim = store.claims.load(thread_id) or {}
+    epoch = payload.get("lease_epoch")
+    return (binding.get("task_id") == task_id and binding.get("run_id") == run_id
+            and binding.get("agent_run_id") == agent_run_id and binding.get("attempt_id") == attempt_id
+            and bool(target.execution_attempt_id)
+            and binding.get("gateway_execution_attempt_id") == target.execution_attempt_id
+            and type(epoch) is int and epoch > 0 and claim.get("claim_id") == target.claim_id
+            and claim.get("gateway_execution_identity") == {
+                "lease_epoch": epoch, "execution_attempt_id": target.execution_attempt_id,
+            }
+            and frozen_request_owner(payload) == owner_identity_from_owner_id(owner))
+
+
 # LLM: checker 按调用时解析；日志指纹沿原 scheduler 实例寿命共享，不新增持久状态或恢复动作。
 # 类用途: 将权威恢复检查和重复日志控制放在同一小组件，供领取前后及就绪扫描共用。
 class BackgroundRecoveryGuard:

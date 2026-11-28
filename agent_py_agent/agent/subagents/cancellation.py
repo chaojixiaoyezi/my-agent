@@ -484,6 +484,29 @@ def _close_authority(manager: object, request: CancelSubagentTaskRequest) -> dic
     )
 
 
+def _stop_receipt_with_sessions(receipt, task, attempt_id):
+    """在撤权的规范行写锁内冻结本轮已发表的会话。只有明确空列表才证明没有发表。"""
+    result = dict(receipt or {})
+    if (not attempt_id or not task.id or result.get("schema") != "runner-stop.v1"
+            or result.get("run_id") != task.id or result.get("attempt_id") != attempt_id):
+        return result
+    attrs = task.attributes or {}
+    history = attrs.get("runner_session_history", [])
+    if not isinstance(history, list):
+        return result
+    sessions = [*history, attrs["runner_session"]] if "runner_session" in attrs else history
+    ids = set()
+    for session in sessions:
+        if (not isinstance(session, dict) or session.get("run_id") != task.id
+                or not isinstance(session.get("attempt_id"), str) or not session["attempt_id"]
+                or not isinstance(session.get("session_id"), str) or not session["session_id"]):
+            return result
+        if session["attempt_id"] == attempt_id:
+            ids.add(session["session_id"])
+    result["runner_session_ids"] = sorted(ids)
+    return result
+
+
 # LLM: 已完成/失败或 UNKNOWN 不改业务终态和执行锁；文件接纳即便处于业务终态也须撤销，DB 事务早已退出。
 #   显式 PAUSED/ABANDONED 投影只核同一代 requested 回执后改写这一 run，不写 cancel_subagents、取消失败类型或取消经验；
 #   暂停保留未决授权申请、必要输入和原 runner 会话句柄，句柄由原宿主收尾随正向清理证明结束。
@@ -529,7 +552,7 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
                 "cancelled_at": now, "previous_status": str(current.status), "previous_failure_type": str(current.failure_type),
                 "abandoned_attempt_id": attempt_id, "closed_capability_request_ids": closed_requests,
                 "findings_ledger": findings_ledger, "findings_recorded": findings_recorded,
-                "stop_receipt": dict(stop_receipt or {}),
+                "stop_receipt": _stop_receipt_with_sessions(stop_receipt, current, attempt_id),
             }
             session = attrs.get("runner_session")
             if isinstance(session, dict):

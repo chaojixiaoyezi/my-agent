@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from ..common.id_generator import new_id
+from .operations import require_unfenced_attempt
 
 
 # LLM: 仅携带一次创建需要的事实，attempt 状态和 runner 元数据由原仓储入口验证与提供。
@@ -81,11 +82,12 @@ def create_run_chain(conn: sqlite3.Connection, request: RunCreation, *, now: flo
 def _task_tree(conn: sqlite3.Connection, request: RunCreation, now: float) -> tuple[str, str, str]:
     if str(request.parent_run_id or "").strip():
         parent = conn.execute(
-            "SELECT ar.agent_run_id, ar.task_run_id, tr.task_id FROM agent_runs ar "
+            "SELECT ar.agent_run_id, ar.current_attempt_id, ar.task_run_id, tr.task_id FROM agent_runs ar "
             "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id WHERE ar.run_id = ?",
             (request.parent_run_id,),
         ).fetchone()
         if parent is not None:
+            require_unfenced_attempt(conn, parent["current_attempt_id"])
             return str(parent["task_id"] or ""), str(parent["task_run_id"]), str(parent["agent_run_id"])
     task_id = str(request.conversation_task_id or "").strip() or new_id("task_id")
     existing = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()

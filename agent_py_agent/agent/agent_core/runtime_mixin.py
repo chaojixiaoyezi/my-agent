@@ -588,7 +588,21 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
             if stored != params.business_context:
                 raise ValueError("business execution snapshot conflicts with canonical TaskRun")
         params = _auto_recover_unknown_for_foreground_user_turn(agent, repo, row, params)
-        attempt = repo.create_attempt(str(row["agent_run_id"]))
+        if params.source == "background_main_agent":
+            from ..conversation.background_recovery import failed_root_can_resume
+
+            authorized = ""
+            if row["status"] == "failed" and (
+                business_metadata or _pending_operation_source_metadata(
+                    agent, params, owner_id, str(attrs.get("conversation_thread_id") or ""),
+                ) or failed_root_can_resume(agent, thread_id=str(attrs.get("conversation_thread_id") or ""),
+                                            task_id=task_id, run_id=str(row["run_id"]),
+                                            attempt_id=str(row["current_attempt_id"]), agent_run_id=row["agent_run_id"])
+            ):
+                authorized = str(row["current_attempt_id"])
+            attempt = repo.create_attempt(str(row["agent_run_id"]), authorized_failed_attempt_id=authorized)
+        else:
+            attempt = repo.create_attempt(str(row["agent_run_id"]))
         attempt_id = str(attempt["attempt_id"] or "").strip()
         agent_run_id = str(row["agent_run_id"] or "")
         authority_run_id = str(row["run_id"] or "")

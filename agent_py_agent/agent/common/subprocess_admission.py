@@ -60,6 +60,7 @@ class SubprocessLease:
         "_tracked",
         "_thread_id",
         "_gate_id",
+        "_attempt_key",
     )
 
     # 函数用途: 初始化单次子进程准入租约凭据。
@@ -84,6 +85,7 @@ class SubprocessLease:
         self._tracked = tracked
         self._thread_id = thread_id
         self._gate_id = gate_id
+        self._attempt_key: tuple[str, str] | None = None
 
 
 # 函数用途: 规范化子进程类别标签，确保计量标签非空且受控。
@@ -137,6 +139,7 @@ class SubprocessAdmissionGate:
         self._by_owner_occupied: dict[str, int] = {}
         self._by_owner_waiting: dict[str, int] = {}
         self._thread_active: dict[int, int] = {}
+        self._occupied_attempts: dict[tuple[str, str], int] = {}
         self._late_exit: dict[int, SubprocessLease] = {}
         self._reaper_running = False
         # Q-02：显式唤醒代次（wake_waiters 加一），等待者入睡前比对，不丢锁外检查空档里落地的唤醒。
@@ -352,6 +355,29 @@ class SubprocessAdmissionGate:
             self._wake_gen += 1
             self._cond.notify_all()
 
+    def bind_runner_attempt(self, lease: SubprocessLease, run_id: str, attempt_id: str) -> None:
+        """名额一直归原执行轮，超时后保留到原执行线程真正退出。"""
+        if not attempt_id:
+            return
+        with self._cond:
+            if lease._gate_id != id(self) or lease.state not in ("active", "nested"):
+                return
+            key = (run_id, attempt_id)
+            if lease._attempt_key is None:
+                lease._attempt_key = key
+                self._occupied_attempts[key] = self._occupied_attempts.get(key, 0) + 1
+            elif lease._attempt_key != key:
+                raise ValueError("runner 准入名额已绑定另一执行轮")
+
+    def attempt_occupies_slot(self, run_id: str, attempt_id: str) -> bool:
+        with self._cond:
+            return (run_id, attempt_id) in self._occupied_attempts
+
+    def _forget_attempt_locked(self, lease):
+        if lease._attempt_key is not None:
+            self._decrement_map_locked(self._occupied_attempts, lease._attempt_key)
+            lease._attempt_key = None
+
     # LLM: 幂等释放。已确认退出（参数或先到的 confirm_late_exit 事实）才归还名额并唤醒等待者；未确认时转为
     #   unconfirmed_retained 保留名额但解除线程嵌套占位，计一次 <kind>:exit_unconfirmed 并记一次告警，留了探针的
     #   交给后台确证线程。嵌套租约本不占名额：确认退出即结束；未确认时为它的子进程单独保留一个名额（可暂超容量，
@@ -380,6 +406,7 @@ class SubprocessAdmissionGate:
                     lease.exit_confirmed = True
                     lease.exit_probe = None
                     lease.state = "released"
+                    self._forget_attempt_locked(lease)
                     self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
                     self._free_gen += 1
                     self._cond.notify()
@@ -389,6 +416,7 @@ class SubprocessAdmissionGate:
                     lease.exit_confirmed = True
                     lease.exit_probe = None
                     lease.state = "released"
+                    self._forget_attempt_locked(lease)
                     return
                 self._by_owner_occupied[lease.owner_key] = self._by_owner_occupied.get(lease.owner_key, 0) + 1
                 lease._tracked = True
@@ -433,6 +461,7 @@ class SubprocessAdmissionGate:
             lease.exit_confirmed = True
             lease.exit_probe = None
             lease.state = "released"
+            self._forget_attempt_locked(lease)
             self._late_exit.pop(id(lease), None)
             self._unconfirmed = max(0, self._unconfirmed - 1)
             self._decrement_map_locked(self._by_owner_occupied, lease.owner_key)
@@ -605,6 +634,12 @@ def reset_global_runner_admission_for_tests(*, capacity: int | None = None) -> S
         _runner_gate = gate
         health_metrics.register_health_provider("subprocess_admission", "runner_gate", gate.snapshot)
     return gate
+
+
+def runner_attempt_occupies_slot(run_id: str, attempt_id: str) -> bool:
+    """只观察既有的 runner 闸门，不为查询创建单例。"""
+    gate = _runner_gate
+    return gate is not None and gate.attempt_occupies_slot(run_id, attempt_id)
 
 
 # LLM: Q-03②：宿主关门（模型调用准入关闭）不在名额归还路径上；关门后唤醒 runner 闸门全部排队者，让它们在撤回检查里

@@ -803,6 +803,10 @@ class SimpleAgent(
     # LLM: 按同步索引定位候选后逐 id 读取规范状态；容量复用相同范围解析，不再扫描其它请求历史。
     # 函数用途: 列出某个会话请求真正派生的子代理编号。
     def subagent_run_ids_for_request(self, request_id: str) -> list[str]:
+        return list(dict.fromkeys(str(task.id).strip() for task in SimpleAgent.subagent_runs_for_request(self, request_id)))
+
+    def subagent_runs_for_request(self, request_id: str, *, limit: int | None = None):
+        """读取本次请求的规范子树；停止清单可在读正文前限制覆盖数。"""
         from .subagents.manager import request_scope_runs
         from .subagents.services.persistence.run_index import request_selection
 
@@ -810,8 +814,8 @@ class SimpleAgent(
         if not request_key:
             return []
         scope_ids, request_key, current_audit_epoch = request_selection(self, request_key)
-        run_ids: list[str] = []
-        for task in request_scope_runs(self.subagents, scope_ids, request_key, current_audit_epoch):
+        runs = []
+        for task in request_scope_runs(self.subagents, scope_ids, request_key, current_audit_epoch, limit=limit):
             task_id = str(getattr(task, "id", "") or "").strip()
             attrs = getattr(task, "attributes", None)
             linked_request = (
@@ -830,8 +834,8 @@ class SimpleAgent(
                 and (linked_request == request_key or bool(scope_ids.intersection(lineage)))
                 and _task_matches_audit_run_epoch(task, current_audit_epoch)
             ):
-                run_ids.append(task_id)
-        return list(dict.fromkeys(run_ids))
+                runs.append(task)
+        return runs
 
     # LLM: 控制调用方已关闭主链；同一 C 内解析原 request/task 谱系并准备固定子树，返回后不再选择后代。
     #   可重试准入拒绝留作批次的 deferred，由锁外异步清理决定是否重做；created_before 只在重做选择时给出，
