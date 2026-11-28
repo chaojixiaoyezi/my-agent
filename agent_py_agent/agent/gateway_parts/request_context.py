@@ -1196,16 +1196,26 @@ def _load_gateway_thread(
 
     receipt = revalidated_request_workspace(inputs.agent, inputs.request)
     validate = {}
+    validate_existing = {}
+    allow_initial_workspace = False
     if receipt is None:
         cwd, runtime_workspace_roots = gateway_request_workspace_scope(inputs.agent, inputs.request)
     else:
         cwd, runtime_workspace_roots = receipt["workspace_path"], tuple(receipt["workspace_roots"])
         validate = {"validate": partial(require_gateway_workspace_thread, receipt)}
+        allow_initial_workspace = MANAGED_BUSINESS_INGRESS_KEY not in inputs.request
+        validate_existing = {"validate_existing": partial(
+            require_gateway_workspace_thread, receipt, allow_metadata_unbound=allow_initial_workspace)}
     explicit_tid = str(spec.get("thread_id") or "").strip()
     if explicit_tid:
         thread, error = store.threads.load_report(explicit_tid)
         if error is not None or thread is None:
             return None, error or {"error_code": "thread_unavailable"}
+        if allow_initial_workspace and not thread.cwd:
+            thread = store.threads.bind_initial_workspace(
+                thread.thread_id, cwd=cwd, roots=runtime_workspace_roots,
+                validate=validate_existing["validate_existing"],
+            )
         if validate:
             validate["validate"](thread)
         thread = store.threads.adopt_verbose_default(thread, initial_verbose_settings(
@@ -1233,7 +1243,7 @@ def _load_gateway_thread(
                 # 网关前台请求是用户对话入口；线程创建时写入可学来源，已有线程保持原来源不覆盖。
                 "learning_source": user_dialogue_projection(),
             },
-            **({"validate_existing": validate["validate"]} if validate else {}),
+            **validate_existing,
         )
         if inputs.request_id:
             thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
