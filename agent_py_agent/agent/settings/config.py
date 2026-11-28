@@ -367,6 +367,9 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     gateway_control_operation_retention_days: int = field(
         default=_GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS, metadata={"bounds": (0, None), "unit": "天"},
     )
+    gateway_stop_late_proof_window_seconds: int = field(
+        default=600, kw_only=True, metadata={"bounds": (0, None), "unit": "秒"},
+    )
     gateway_receipt_monthly_partitions: bool = field(
         default=False, kw_only=True, metadata={"effect": "immediate", "model_read_only": True},
     )

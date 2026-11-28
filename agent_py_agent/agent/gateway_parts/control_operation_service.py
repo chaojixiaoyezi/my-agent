@@ -409,8 +409,10 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             result["kept_nonterminal"] += 1
             return
         if receipt.state == "physical_exit_unconfirmed" and receipt.stop_manifest:
+            from .stop_convergence import stop_ptys_await_proof
+
             manifest = receipt.stop_manifest
-            if manifest.get("pending_first_delivery") or set(manifest.get("pty_acted", ())) - set(manifest.get("pty_exited", ())):
+            if _pending_first_delivery_open(manifest) or stop_ptys_await_proof(manifest):
                 result["kept_referenced"] += 1
                 return
         if receipt.updated_at >= cutoff:
@@ -852,7 +854,6 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         note_stop_obligation,
         observe_stop_ptys,
         settle_stop_obligation,
-        stop_ptys_await_delivery,
         stop_targets_scope,
     )
 
@@ -872,8 +873,6 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     if not has_fence_targets:
         note_stop_obligation(paths, executing.operation_id)
     manifest = observe_stop_ptys(agent, effect_scope, executing.stop_manifest, operation_id=executing.operation_id)
-    if stop_ptys_await_delivery(manifest):
-        manifest = {**manifest, "pending_first_delivery": True}
     with stop_targets_scope(manifest) as targets:
         try:
             result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
@@ -892,8 +891,12 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
             _report_gateway_side_effect_error("execute_gateway_stop", executing.operation_id, exc)
             return executing
     # 有选中的目标没能计入 acted 时清单记 acted_partial：退出证明覆盖不到它们，回执不能收为 completed。
-    acted = replace(executing, stop_manifest={**manifest, "acted": acted_lists(targets),
-                                              **({"acted_partial": True} if targets.partial else {})})
+    manifest = {**manifest, "acted": acted_lists(targets)}
+    if "stop_requests" in manifest:
+        manifest = _classify_stop_first_delivery(paths, manifest, partial=targets.partial)
+    elif targets.partial:
+        manifest["acted_partial"] = True
+    acted = replace(executing, stop_manifest=manifest)
     return _converge_stop_locked(agent, paths, acted, result.to_dict(),
                                  wait_seconds=max(0.0, wait_until - time.monotonic()),
                                  first=True)
@@ -918,14 +921,13 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         count_stop_outcome,
         evaluate_stop_proofs,
         evidence_stop_targets,
+        expire_first_delivery,
         merge_acted,
-        missing_stop_deliveries,
         observe_stop_ptys,
         outstanding_stop_scope,
         redeliver_stop_interrupts,
         refresh_stop_runner_freeze,
         settle_marked_queued_stops,
-        stop_ptys_await_delivery,
         stop_targets_scope,
     )
 
@@ -956,7 +958,9 @@ def _continue_stop_operation_locked(agent, paths, receipt):
             advanced = publish_stop_manifest(agent, paths, scope, manifest, receipt.operation_id)
         if advanced.get("pending_runner_freeze") and (advanced is manifest or not advanced["frozen_at"]):
             advanced = refresh_stop_runner_freeze(agent, scope, advanced)
-    first_delivery_due = advanced["acted"] is None or advanced.get("pending_first_delivery")
+    first_delivery_due = advanced["acted"] is None or _pending_first_delivery_open(advanced)
+    if advanced.get("pending_first_delivery") and not first_delivery_due:
+        advanced = expire_first_delivery(advanced)
     advanced = observe_stop_ptys(agent, scope, advanced, operation_id=receipt.operation_id if first_delivery_due else None)
     changed = advanced != manifest
     if changed:
@@ -964,7 +968,7 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         receipt = replace(receipt, stop_manifest=manifest)
         if receipt.state != "physical_exit_unconfirmed":
             _stop_receipt_write(paths, receipt)
-    if receipt.state == "physical_exit_unconfirmed" and not manifest.get("pending_first_delivery"):
+    if receipt.state == "physical_exit_unconfirmed" and not first_delivery_due:
         settle_marked_queued_stops(agent, paths, scope, manifest)
         convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
         if not (convergence["converged"] and _stop_manifest_exact(manifest)):
@@ -977,7 +981,7 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0, first=False)
     first = receipt.state == "executing"
     result = dict(receipt.result)
-    if manifest["acted"] is None or manifest.get("pending_first_delivery"):
+    if first_delivery_due:
         acted = merge_acted(manifest["acted"] or {}, evidence_stop_targets(agent, paths, scope, manifest))
         redrive = time.time() < _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS
         first_delivery = "stop_requests" in manifest or not redrive
@@ -1001,16 +1005,9 @@ def _continue_stop_operation_locked(agent, paths, receipt):
             acted = merge_acted(acted_lists(targets), acted)
             partial = targets.partial
             count_stop_outcome("redriven")
-        missing = any(missing_stop_deliveries(manifest, acted).values())
         result = _redriven_stop_result(receipt, outcome, acted)
         manifest = {**manifest, "acted": acted}
-        if (stop_ptys_await_delivery(manifest)
-                or missing and (first_delivery or partial or "request_generation" in manifest.get("fence_errors", {}))):
-            manifest["pending_first_delivery"] = True
-        else:
-            manifest.pop("pending_first_delivery", None)
-        if partial and not missing:
-            manifest["acted_partial"] = True
+        manifest = _classify_stop_first_delivery(paths, manifest, partial=partial)
         receipt = replace(receipt, stop_manifest=manifest)
     else:
         redeliver_stop_interrupts(paths, manifest)
@@ -1023,6 +1020,33 @@ def _stop_deadline_origin(manifest) -> float:
     return float(min(frozen, started) if frozen and started else frozen or started)
 
 
+def _classify_stop_first_delivery(paths, manifest, *, partial):
+    from .stop_convergence import classify_missing_stop_deliveries, expire_first_delivery
+
+    manifest, deliverable, awaiting_original = classify_missing_stop_deliveries(paths, manifest, manifest["acted"])
+    if deliverable or awaiting_original:
+        manifest["pending_first_delivery"] = True
+        if not _pending_first_delivery_open(manifest):
+            return expire_first_delivery(manifest)
+    else:
+        manifest.pop("pending_first_delivery", None)
+        if partial:
+            manifest["acted_partial"] = True
+    return manifest
+
+
+def _pending_first_delivery_open(manifest) -> bool:
+    from ..settings.defaults import default_config_int
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+    if not manifest.get("pending_first_delivery"):
+        return False
+    window = manifest.get("late_proof_window_seconds")
+    if window is None:
+        window = default_config_int("gateway_stop_late_proof_window_seconds")
+    return time.time() < _stop_deadline_origin(manifest) + max(STOP_CONVERGENCE_DEADLINE_SECONDS, window)
+
+
 def _stop_needs_drive(receipt) -> bool:
     if receipt.state == "prepared":
         return receipt.stop_manifest is not None
@@ -1030,7 +1054,7 @@ def _stop_needs_drive(receipt) -> bool:
         from .stop_convergence import stop_runner_freeze_expired
 
         manifest = receipt.stop_manifest or {}
-        return bool(manifest.get("pending_first_delivery") or manifest.get("pending_database_fence") or
+        return bool(_pending_first_delivery_open(manifest) or manifest.get("pending_database_fence") or
                     manifest.get("pending_runner_freeze") and not stop_runner_freeze_expired(manifest))
     return receipt.state in _STOP_IN_PROGRESS_STATES
 
@@ -1180,8 +1204,8 @@ def _stop_convergence_result(manifest, result, convergence, state) -> dict:
         return projected
     count = convergence["pending_count"]
     reason = f"期限内仍有 {count} 项退出无法确认" if count else "首次受理时的目标清单不完整，未知部分无法确认"
-    next_step = ("后台将按原执行身份补送首次取消，请用同一 operation_id 查询。"
-                 if manifest.get("pending_first_delivery") or manifest["acted"] is None
+    next_step = ("后台仅在补送期限内重验原执行身份，可用同一 operation_id 查询。"
+                 if _pending_first_delivery_open(manifest) or manifest["acted"] is None
                  else "系统不会自动重复停止，请用 /status 核实。")
     projected["message"] = f"{lead}{reason}；{next_step}"
     if projected.get("error_code"):
@@ -1284,18 +1308,24 @@ def drain_stop_obligations(agent, paths) -> float | None:
 
 
 def _advance_stop_obligation(agent, paths, operation_id) -> bool:
+    def due(receipt):
+        if receipt is None or receipt.command_kind != "stop" or receipt.stop_manifest is None:
+            return False
+        # 已登记的义务到期后还要结清一次耐久的首送标志。GET 和保留扫描不会重新登记它。
+        return (_stop_needs_drive(receipt) or
+                receipt.state == "physical_exit_unconfirmed" and receipt.stop_manifest.get("pending_first_delivery"))
+
     try:
         observed = read_gateway_control_operation(paths, operation_id)
     except ValueError:
         return True
-    if (observed is None or observed.command_kind != "stop"
-            or observed.stop_manifest is None or not _stop_needs_drive(observed)):
+    if not due(observed):
         return True
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if not acquired:
             return False
         receipt = read_gateway_control_operation(paths, operation_id)
-        if receipt is None or receipt.stop_manifest is None or not _stop_needs_drive(receipt):
+        if not due(receipt):
             return True
         updated = _continue_stop_operation_locked(agent, paths, receipt)
         if updated.state == "physical_exit_unconfirmed" and updated.stop_manifest.get("pending_database_fence"):
@@ -1393,7 +1423,7 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
 
             # 单独的 runner 快照到期停止补采，已冻结的首送和库栅栏仍由原义务接续。
             manifest = receipt.stop_manifest
-            first_delivery_due = manifest.get("pending_first_delivery") or manifest["acted"] is None and _has_frozen_stop_targets(manifest)
+            first_delivery_due = _pending_first_delivery_open(manifest) or manifest["acted"] is None and _has_frozen_stop_targets(manifest)
             if first_delivery_due or manifest.get("pending_database_fence") or not stop_runner_freeze_expired(manifest):
                 restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
             return _past_deadline_stop_projection(agent, paths, receipt)

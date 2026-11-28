@@ -1390,6 +1390,9 @@ retention_scan_slice_bytes: 8388608
 retention_scan_slice_ms: 25
 # 终态控制回执留存天数，0 表示永久保留。被运行中代次引用的回执继续保留。
 gateway_control_operation_retention_days: 7
+# 停止操作的补证总窗口，从本次停止开始计时，默认 600 秒。0 关闭延期补证；首轮 120 秒证明期限照常生效。
+# 仅重验原执行代次。修改后重启 Gateway，对新受理的停止操作生效。
+gateway_stop_late_proof_window_seconds: 600
 # 启用后，下一维护轮新封存的回执按 UTC 月分区。开启前须升级所有参与读取的 Gateway。
 # 现行读者同时读取原平铺段及已写入的月段。停用仅影响新段，旧版本读者无法读取已写月段。
 gateway_receipt_monthly_partitions: false

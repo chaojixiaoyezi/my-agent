@@ -765,12 +765,12 @@ class PtySessionRegistry:
             return "not_started"
         return "unknown"
 
-    def _local_stop_ref(self, ref):
+    def owns_stop_ref(self, ref):
         return (os.getpid() == self._stop_pid and valid_stop_ref(ref)
                 and ref["registry_id"] == self._stop_registry_id)
 
     def stop_ref_state(self, ref: dict) -> str:
-        if not self._local_stop_ref(ref):
+        if not self.owns_stop_ref(ref):
             return "unknown"
         with self._lock:
             return self._stop_ref_state_locked(ref)
@@ -782,7 +782,7 @@ class PtySessionRegistry:
         ready = []
         with self._lock:
             for ref in refs:
-                if not self._local_stop_ref(ref):
+                if not self.owns_stop_ref(ref):
                     continue
                 state = self._stop_ref_state_locked(ref)
                 if state == "unknown":
@@ -809,7 +809,7 @@ class PtySessionRegistry:
             return
         with self._lock:
             for ref in refs:
-                if not self._local_stop_ref(ref) or self._stop_ref_state_locked(ref) not in {"retired", "not_started"}:
+                if not self.owns_stop_ref(ref) or self._stop_ref_state_locked(ref) not in {"retired", "not_started"}:
                     continue
                 sid = ref["session_id"]
                 proof = self._cleanup_proofs.get(sid)
@@ -826,7 +826,7 @@ class PtySessionRegistry:
         self.hold_stop_refs(refs, operation_id=operation_id)
         delivered = []
         for ref in refs:
-            if not self._local_stop_ref(ref):
+            if not self.owns_stop_ref(ref):
                 continue
             sid = ref["session_id"]
             with self._lock:

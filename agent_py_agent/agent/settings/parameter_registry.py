@@ -72,7 +72,7 @@ _HOST_CAPACITY_KEYS = frozenset({
 })
 DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
     # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。
-    "gateway_control_operation_retention_days",
+    "gateway_control_operation_retention_days", "gateway_stop_late_proof_window_seconds",
     "llm_call_records_max_rows", "acp_bridge_agents", "background_dispatch_log_max_bytes",
     "workflow_condition_max_subject_chars",
     "workflow_foreach_max_parallel",

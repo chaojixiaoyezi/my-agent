@@ -266,6 +266,7 @@ def test_prepared_stop_preserves_same_request_id_successor(gateway, monkeypatch,
         ProviderTransientResume,
         requeue_provider_transient_processing,
     )
+    from agent_py_agent.tests.test_r4_stop_undeliverable import _retention_after_deadline
 
     agent, paths, _ = gateway
     claim, repo, old = _bound_request(gateway, _thread(gateway))
@@ -335,6 +336,12 @@ def test_prepared_stop_preserves_same_request_id_successor(gateway, monkeypatch,
                                       operation_type="after-recovery")["status"] == "CLAIMED"
     with closing(sqlite3.connect(repo.db_path)) as conn:
         assert conn.execute("SELECT stop_id FROM thread_stop_fences WHERE attempt_id=?", (new["attempt_id"],)).fetchone() is None
+
+    successor_bytes = successor.path.read_bytes()
+    final = _retention_after_deadline(gateway, operation_id)
+    assert final["stop_manifest"]["fence_errors"]["request_delivery"] in {
+        "original_generation_changed", "original_generation_unproven"}
+    assert successor.path.read_bytes() == successor_bytes
 
 
 def test_stop_draft_for_queued_request_protects_first_claim_and_late_runtime_binding(gateway, monkeypatch):
