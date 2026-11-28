@@ -1646,6 +1646,12 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
 
 
 def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypatch, record_property):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    reader_count = 25
+    # 此用例要求所有读者同时获准；容量拒绝由独立的 SQLite 限额回归验证。
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT",
+                        max(sqlite_pool.SQLITE_CONNECTIONS_PER_DB_COUNT, reader_count))
     scans, reads, _copies = _observe(case, monkeypatch)
     ready, release = threading.Event(), threading.Event()
     entered, lock = [], threading.Lock()
@@ -1654,7 +1660,7 @@ def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypa
     def wait_for_release(run_ids):
         with lock:
             entered.append(tuple(run_ids))
-            if len(entered) == 25:
+            if len(entered) == reader_count:
                 ready.set()
         assert release.wait(10)
         return selected(run_ids)
@@ -1665,12 +1671,12 @@ def test_25_passive_readers_use_real_tree_and_release_descriptors(case, monkeypa
     case.keeper.close()
     before = len(os.listdir(directory)) if os.path.isdir(directory) else None
     calls = case.writer.call_count
-    with closing(sqlite3.connect(case.local.db_path)) as keeper, ThreadPoolExecutor(max_workers=25) as workers:
+    with closing(sqlite3.connect(case.local.db_path)) as keeper, ThreadPoolExecutor(max_workers=reader_count) as workers:
         keeper.execute("SELECT count(*) FROM legacy_agent_runs").fetchone()
-        futures = [workers.submit(conversation_agent_activity, case.agent, case.store, case.thread.thread_id) for _ in range(25)]
+        futures = [workers.submit(conversation_agent_activity, case.agent, case.store, case.thread.thread_id) for _ in range(reader_count)]
         try:
             assert ready.wait(10)
-            assert entered == [(case.child.id,)] * 25
+            assert entered == [(case.child.id,)] * reader_count
         finally:
             release.set()
         results = [future.result(timeout=10) for future in futures]
@@ -1700,6 +1706,7 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
         index = SubagentRunIndex(cold_root, read_only=True)
         broken_bytes = b"unavailable index"
         index.path.write_bytes(broken_bytes)
+        index.path.chmod(0o600)  # 只注入数据库损坏，通过实际文件身份核验。
         monkeypatch.setattr(case.manager.persistence, "run_index", index)
         monkeypatch.setattr(case.agent, "subagent_run_ids_for_request", lambda key: index.request_ids((key,), "", None))
     else:

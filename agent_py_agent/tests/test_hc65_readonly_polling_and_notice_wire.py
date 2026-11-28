@@ -40,18 +40,34 @@ def test_recovery_read_cold_root_and_writer_gate(tmp_path):
             assert (path.stat().st_mode, path.stat().st_mtime_ns, path.read_bytes()) == expected
 
 
-def test_recovery_read_retains_unavailable_rollback_state_without_writes(tmp_path):
+@pytest.mark.parametrize("exclusive", [False, True], ids=["reserved", "exclusive"])
+def test_recovery_read_retains_unavailable_rollback_state_without_writes(tmp_path, exclusive):
     index = recovery.RecoveryPendingIndex(tmp_path)
-    index.begin("terminal", "existing")
+    expected = (("existing", index.begin("terminal", "existing")),)
     with index.connect() as writer:
         assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        writer.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
         writer.execute("UPDATE entries SET pending=0")
-        files = {p.name: p.stat().st_mtime_ns for p in index.path.parent.iterdir()}
-        with pytest.raises(recovery.ProjectionReadUnavailableError):
-            index.page("terminal")
-        assert {p.name: p.stat().st_mtime_ns for p in index.path.parent.iterdir()} == files
+        # 持 SQLite 锁期间只 stat；本进程额外打开并关闭主库 FD 会释放 POSIX 记录锁。
+        def files():
+            snapshot = {}
+            for path in index.path.parent.iterdir():
+                info = path.stat()
+                snapshot[path.name] = info.st_ino, info.st_size, info.st_mtime_ns
+            return snapshot
+
+        before = files()
+        if exclusive:
+            with pytest.raises(recovery.ProjectionReadUnavailableError) as blocked:
+                index.page("terminal")
+            assert blocked.value.error_code == "PROJECTION_READ_UNAVAILABLE"
+            assert blocked.value.reason == "sqlite_read_busy" and blocked.value.retryable
+            assert blocked.value.effect_scope == "projection_read"
+        else:
+            assert index.page("terminal") == expected
+        assert files() == before
         writer.rollback()
-    assert index.page("terminal")[0][0] == "existing"
+    assert index.page("terminal") == expected
 
 
 def test_off_lock_observation_cannot_overwrite_new_registration(tmp_path, monkeypatch):

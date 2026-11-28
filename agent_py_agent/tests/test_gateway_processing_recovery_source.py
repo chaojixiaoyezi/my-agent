@@ -4,7 +4,11 @@ from dataclasses import asdict
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import (
+    read_json_file,
+    write_gateway_request,
+    write_json_file_atomic,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery import (
@@ -21,7 +25,14 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 def test_processing_recovery_keeps_old_source_and_accepts_ordinary_owner(tmp_path, monkeypatch, marker):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     ensure_gateway_folders(paths)
-    request_id, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt='恢复同一请求', save=False))
+    if marker == 'owner_only':
+        request_id = 'gwreq-bound'
+        queued = write_gateway_request(paths, {
+            'id': request_id, 'kind': 'ask', 'prompt': '恢复同一请求', 'save': False,
+            'metadata': {REQUEST_OWNER_KEY: asdict(OwnerIdentity.local_main())},
+        })
+    else:
+        request_id, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt='恢复同一请求', save=False))
     claim = claim_request(paths, queued)
     payload = read_json_file(claim.path)
     if marker == 'full_route':
@@ -32,8 +43,6 @@ def test_processing_recovery_keeps_old_source_and_accepts_ordinary_owner(tmp_pat
         payload['route'] = None
     elif marker == 'binding_only':
         payload['metadata']['gateway_admin_binding_version'] = 1
-    elif marker == 'owner_only':
-        payload['metadata'][REQUEST_OWNER_KEY] = asdict(OwnerIdentity.local_main())
     write_json_file_atomic(claim.path, payload)
     before = claim.path.read_bytes()
 
@@ -51,6 +60,7 @@ def test_processing_recovery_keeps_old_source_and_accepts_ordinary_owner(tmp_pat
         assert restored['id'] == request_id and restored['status'] == 'pending'
         if marker == 'owner_only':
             assert restored['metadata'][REQUEST_OWNER_KEY] == asdict(OwnerIdentity.local_main())
+            assert restored['request_fingerprint'] == payload['request_fingerprint']
     else:
         [error] = report.load_errors
         assert error['error_code'] == 'GATEWAY_REVERSE_MIGRATION_UNSUPPORTED'

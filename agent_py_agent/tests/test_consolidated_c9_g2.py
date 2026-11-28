@@ -768,17 +768,53 @@ def test_observation_ack_refuses_linked_source(tmp_path, backing):
     _r4_append(store, thread, "pending")
     store.observations.mark_handled(["other"], now=10)
     index = store.observations._index
+    assert index.handled(("pending",)) == {}
+
+    def fd_bindings():
+        if os.name == "nt":
+            import ctypes
+
+            descriptors = range(ctypes.CDLL("ucrtbase")._getmaxstdio())
+        else:
+            directory = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+            descriptors = map(int, os.listdir(directory))
+        opened = {}
+        for descriptor in descriptors:
+            try:
+                info = os.fstat(descriptor)
+            except OSError:
+                continue  # 忽略已关闭的 FD，包括 listdir 本身临时使用的描述符。
+            opened[descriptor] = (info.st_dev, info.st_ino)
+        return opened
+
     path = store.storage.observation_handled_path if backing == "legacy" else index.journal_path
     outside = tmp_path / "outside-ack"
     outside.write_bytes(b'{"pending": 20}' if backing == "legacy" else b'{"id":"pending","at":20}\n')
     old = outside.read_bytes()
     path.unlink(missing_ok=True)
     path.symlink_to(outside)
-    before = _fds()
-    with pytest.raises(ValueError, match="single regular file"):
-        index.handled(("pending",))
-    assert path.is_symlink() and outside.read_bytes() == old
-    assert _fds() == before
+    before = fd_bindings()
+    source = outside.stat()
+    assert (source.st_dev, source.st_ino) not in before.values()
+    releasable = set()
+    for suffix in ("-wal", ".generation.lock"):
+        sidecar = Path(str(index.path) + suffix)
+        if sidecar.exists():
+            info = sidecar.stat()
+            releasable.add((info.st_dev, info.st_ino))
+
+    def refused():
+        with pytest.raises(ValueError, match="single regular file"):
+            index.handled(("pending",))
+        assert path.is_symlink() and outside.read_bytes() == old
+
+    refused()
+    steady = fd_bindings()
+    assert steady.items() <= before.items()
+    assert {binding for _, binding in before.items() - steady.items()} <= releasable
+    for _ in range(5):
+        refused()
+        assert fd_bindings() == steady
 
 
 # ============================================================================

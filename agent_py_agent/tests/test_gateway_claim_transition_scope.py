@@ -172,32 +172,42 @@ def test_claim_request_preserves_transition_before_json_body_lock_order(tmp_path
         },
     )
 
-    observed_locks = []
+    observed = []
     original_read = queue_service.read_json_file_report
+    original_move = queue_service.move_pending_request
     original_write = queue_service.write_json_file_atomic
 
+    def record(operation, *paths):
+        levels = [entry.level for entry in lock_order.held_locks()]
+        assert levels.count(LockLevel.T) == 1
+        observed.append((operation, paths))
+
     def traced_read(path, *args, **kwargs):
-        observed_locks.append(("read", path.name, [entry.level for entry in lock_order.held_locks()]))
+        record("read", path)
         return original_read(path, *args, **kwargs)
 
+    def traced_move(source, target, *args, **kwargs):
+        record("move", source, target)
+        return original_move(source, target, *args, **kwargs)
+
     def traced_write(path, payload, *args, **kwargs):
-        observed_locks.append(("write", path.name, [entry.level for entry in lock_order.held_locks()]))
+        record("write", path)
         return original_write(path, payload, *args, **kwargs)
 
     monkeypatch.setattr(queue_service, "read_json_file_report", traced_read)
+    monkeypatch.setattr(queue_service, "move_pending_request", traced_move)
     monkeypatch.setattr(queue_service, "write_json_file_atomic", traced_write)
 
     before_violations = lock_order.lockdep_snapshot()["violations"]
     claim = queue_service.claim_request(paths, req_path)
     assert claim is not None
     assert lock_order.lockdep_snapshot()["violations"] == before_violations
-    assert [(op, name) for op, name, _ in observed_locks] == [
-        ("read", "ordered-req.json"),
-        ("write", "ordered-req.json"),
-        ("write", "ordered-req.json"),
+    processing_path = paths.processing / req_path.name
+    assert observed == [
+        ("read", (req_path,)),
+        ("move", (req_path, processing_path)),
+        ("write", (processing_path,)),
     ]
-    for _op, _name, held_levels in observed_locks:
-        assert LockLevel.T in held_levels
 
 
 def test_claim_request_rollback_on_atomic_write_oserror_allows_subsequent_clean_claim(tmp_path, monkeypatch):
