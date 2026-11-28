@@ -12,7 +12,7 @@ from agent_py_agent.agent.conversation import display_archive_maintenance as mai
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store_layout import ConversationStorage
 from agent_py_agent.agent.conversation.store_threads import ThreadStore
-from agent_py_agent.agent.memory_store import retention_scan
+from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_maintenance import run_storage_maintenance_slice
@@ -47,8 +47,9 @@ def clean_domain_scans():
 
 
 @pytest.fixture
-def owners(tmp_path):
-    """每个 owner 同时具有直接会话根和运行时工作区会话根。"""
+def owners(tmp_path, monkeypatch):
+    """每个 owner 有两处会话根；固定引用扫描的单调时钟，使单轮生命周期断言可重复。"""
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
     result = []
     for name in ("owner-a", "owner-b"):
         home = home_paths(tmp_path / name)
@@ -151,7 +152,7 @@ def test_lane_roundtrip_lifecycle_in_two_owner_writer_roots(owners):
                    for root, old, *_ in rows)
 
 
-def test_conversation_message_reference_projection_pins_archive(owners):
+def test_conversation_message_reference_projection_pins_archive(owners, monkeypatch):
     home, roots = owners[0]
     pinned = write_archive(roots[0], age=15)
     unpinned = write_archive(roots[0], age=15)
@@ -162,6 +163,15 @@ def test_conversation_message_reference_projection_pins_archive(owners):
                               "content": unpinned["archive_id"]}},
     )
     (roots[0] / "threads" / "thread-w13.json").write_text(json.dumps(thread.to_dict()))
+    # 首片真实耗尽时，两档均应保留；下一轮按完整引用投影仅清无引用档。
+    ticks = iter((0.0,))
+    deadline = retention_scan_budget.RETENTION_SCAN_SLICE_MS / 1000
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: next(ticks, deadline)))
+    deferred = drain(home)
+    assert sum(row.get("skipped", {}).get("pins_incomplete", 0) for row in deferred) == 1
+    assert all(not row["deleted_items"] and not row.get("errors") for row in deferred)
+    for reference in (pinned, unpinned):
+        assert archive.read_display_archive_page(store(roots[0]), reference, 0)["rows"]
     drain(home)
     assert not json.loads((archive_dir(roots[0], pinned["archive_id"]) / "manifest.json").read_text()).get("expired")
     assert archive.read_display_archive_page(store(roots[0]), pinned, 0)["rows"]

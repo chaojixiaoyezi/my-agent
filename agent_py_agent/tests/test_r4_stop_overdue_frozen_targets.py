@@ -184,8 +184,8 @@ def _live_process(agent, thread_id, directory):
     access = ProcessAccessScope(agent.home_paths.owner_id, thread_id, owner)
     scope = ProcessExecutionScope(owner, thread_id, "finished-task", "original-run", "attempt")
     root = process_session_store_root(owner, owner)
-    hosted = start_background_process(managed_request(directory, access_scope=access, execution_scope=scope,
-                                                      store_root=root))
+    request = managed_request(directory, access_scope=access, execution_scope=scope, store_root=root)
+    hosted = start_background_process(request, startup_timeout_seconds=8)
     try:
         handle = process_registry.attach(hosted.record, hosted.process, hosted.store_root)
         yield handle.session_id, hosted.process, ProcessSessionStore(root)
