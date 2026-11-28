@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
@@ -729,54 +730,62 @@ class TestPostStreamIter:
         assert result == []
 
 
-def test_stream_watchdog_aborts_hanging_stream():
-    """看门狗硬超时兜底:provider 半行 trickle(发字节但不完成整行)时 readline 永久阻塞,
-    idle deadline 检查在逐行循环内永远执行不到 → request_timeout 形同虚设、子代理冻结。
-    看门狗在完整空闲区间后强制关 socket，返回 typed idle timeout 而非普通网络错误。"""
-    import threading
-    import time as _t
+class BlockedSocketResponse:
+    """真实缓冲读取只会因套接字关闭唤醒，记录最终 close 的线程身份。"""
 
+    def __init__(self, reader):
+        self.fp = reader
+        self.read_started = threading.Event()
+        self.reader_thread = None
+        self.close_threads = []
+        self.teardown_error = None
+
+    def __iter__(self):
+        self.reader_thread = threading.get_ident()
+        self.read_started.set()
+        row = self.fp.readline()
+        if self.teardown_error is not None:
+            raise self.teardown_error
+        if row:
+            yield row
+
+    def close(self):
+        self.close_threads.append(threading.get_ident())
+        self.fp.close()
+
+
+@pytest.fixture
+def blocked_socket_response():
+    client, peer = socket.socketpair()
+    with client, peer:
+        client.settimeout(5)  # 当前参与者异常时允许测试清理；正常唤醒由请求守卫负责。
+        with client.makefile("rb") as reader:
+            client.close()
+            yield BlockedSocketResponse(reader), peer
+
+
+def test_stream_watchdog_aborts_hanging_stream(blocked_socket_response):
+    """半行响应在首事件期限由真实 socket shutdown 唤醒。"""
+    response, peer = blocked_socket_response
+    peer.sendall(b"data: partial")
+    _assert_socket_watchdog_timeout(response)
+
+
+def _assert_socket_watchdog_timeout(response):
     from agent_py_agent.agent.backends.errors import ProviderTimeoutError
     from agent_py_agent.agent.backends.gateway_helpers import post_stream
 
-    closed = threading.Event()
+    request = GatewayRequest("https://api.example.com", "k", "/v1/chat", {}, {}, timeout=1)
+    with patch("agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen", return_value=response):
+        started = time.monotonic()
+        with pytest.raises(ProviderTimeoutError) as caught:
+            post_stream(request)
+        assert time.monotonic() - started < 4
 
-    class HangingResponse:
-        def __iter__(self):
-            # 模拟半行 trickle 冻结:阻塞直到被 close(看门狗到点)
-            if not closed.wait(timeout=8):
-                raise AssertionError("看门狗未在超时内关闭卡住的流")
-            raise OSError("stream socket closed by watchdog")
-
-        def close(self):
-            closed.set()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            self.close()
-            return False
-
-    req = GatewayRequest(
-        api_base="https://api.example.com",
-        api_key="k",
-        path="/v1/chat",
-        payload={},
-        headers={"Content-Type": "application/json"},
-        timeout=1,
-    )
-    with patch(
-        "agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen",
-        return_value=HangingResponse(),
-    ):
-        start = _t.monotonic()
-        with pytest.raises(ProviderTimeoutError) as err:
-            list(post_stream(req))
-        assert err.value.stage == "first_event"
-        elapsed = _t.monotonic() - start
-    assert closed.is_set(), "看门狗应关闭卡住的流"
-    assert elapsed < 5, f"看门狗应在 ~timeout(1s) 内解除冻结,实际 {elapsed:.1f}s"
+    assert caught.value.stage == "first_event"
+    assert response.close_threads == [response.reader_thread] == [threading.get_ident()]
+    assert response.fp.closed
+    return caught.value
 
 
 def test_stream_watchdog_shuts_down_stdlib_socket_when_response_close_cannot_cancel_read():
@@ -834,40 +843,13 @@ def test_stream_watchdog_shuts_down_stdlib_socket_when_response_close_cannot_can
     assert elapsed < 2.5, f"socket shutdown 应在 1 秒 idle 门附近解除阻塞，实际 {elapsed:.1f}s"
 
 
-def test_stream_watchdog_maps_reader_teardown_attribute_error_to_typed_timeout():
-    """The reader-side close race is timeout cleanup, not a provider/programmer failure."""
-    from agent_py_agent.agent.backends.errors import ProviderTimeoutError
-    from agent_py_agent.agent.backends.gateway_helpers import post_stream
+def test_stream_watchdog_maps_reader_teardown_attribute_error_to_typed_timeout(blocked_socket_response):
+    """读线程在 socket 唤醒后的清理错误按守卫已有的超时事实归类。"""
+    response, _ = blocked_socket_response
+    response.teardown_error = AttributeError("'NoneType' object has no attribute 'close'")
 
-    closed = threading.Event()
-
-    class ReaderCloseRaceResponse:
-        def __iter__(self):
-            if not closed.wait(timeout=5):
-                raise AssertionError("看门狗没有关闭卡住的读取器")
-            raise AttributeError("'NoneType' object has no attribute 'close'")
-
-        def close(self):
-            closed.set()
-
-    request = GatewayRequest(
-        api_base="https://api.example.com",
-        api_key="k",
-        path="/v1/chat",
-        payload={},
-        headers={"Content-Type": "application/json"},
-        timeout=1,
-    )
-
-    with patch(
-        "agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen",
-        return_value=ReaderCloseRaceResponse(),
-    ):
-        with pytest.raises(ProviderTimeoutError) as err:
-            list(post_stream(request))
-        assert err.value.stage == "first_event"
-
-    assert closed.is_set()
+    result = _assert_socket_watchdog_timeout(response)
+    assert result.__cause__ is response.teardown_error
 
 
 def test_stream_reader_attribute_error_without_teardown_remains_visible():
@@ -890,60 +872,36 @@ def test_stream_reader_attribute_error_without_teardown_remains_visible():
             list(post_stream(_request()))
 
 
-def test_user_interrupt_aborts_hanging_provider_stream_without_waiting_for_timeout():
+def test_user_interrupt_aborts_hanging_provider_stream_without_waiting_for_timeout(blocked_socket_response):
+    response, peer = blocked_socket_response
+    _assert_socket_stream_stop(response, peer)
+
+
+def _assert_socket_stream_stop(response, peer):
     from agent_py_agent.agent.backends.gateway_helpers import post_stream
     from agent_py_agent.agent.concurrency.interrupt import interrupt_by_name, register_interruptible
 
-    closed = threading.Event()
-    ready = threading.Event()
-    outcome: dict[str, object] = {}
-
-    class HangingResponse:
-        def __iter__(self):
-            ready.set()
-            if not closed.wait(timeout=5):
-                raise AssertionError("停止信号没有关闭模型流")
-            raise OSError("stream socket closed by user interrupt")
-
-        def close(self):
-            closed.set()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            self.close()
-            return False
-
-    req = GatewayRequest(
-        api_base="https://api.example.com",
-        api_key="k",
-        path="/v1/chat",
-        payload={},
-        headers={"Content-Type": "application/json"},
-        timeout=600,
-    )
+    request = GatewayRequest("https://api.example.com", "k", "/v1/chat", {}, {}, timeout=600)
 
     def worker():
-        try:
-            with register_interruptible("provider-stream-stop"):
-                with patch(
-                    "agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen",
-                    return_value=HangingResponse(),
-                ):
-                    post_stream(req)
-        except BaseException as exc:
-            outcome["error"] = exc
+        with register_interruptible("provider-stream-stop"):
+            return post_stream(request)
 
-    thread = threading.Thread(target=worker)
-    thread.start()
-    assert ready.wait(timeout=2)
-    assert interrupt_by_name("provider-stream-stop") is True
-    thread.join(timeout=2)
+    with patch("agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen", return_value=response):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(worker)
+            try:
+                assert response.read_started.wait(2)
+                assert interrupt_by_name("provider-stream-stop")
+                with pytest.raises(InterruptedError) as caught:
+                    job.result(timeout=2)
+            finally:
+                peer.close()
 
-    assert closed.is_set()
-    assert not thread.is_alive()
-    assert isinstance(outcome.get("error"), InterruptedError)
+    assert response.reader_thread != threading.get_ident()
+    assert response.close_threads == [response.reader_thread]
+    assert response.fp.closed
+    return caught.value
 
 
 def test_user_interrupt_aborts_response_header_wait_before_http_response_exists():
@@ -1040,75 +998,10 @@ def test_header_open_error_uses_current_interrupt_without_retry(operation, error
     opener.open.assert_called_once()
 
 
-def test_user_interrupt_serializes_response_close_with_reader_cleanup():
-    """Stopping a blocked stream must not race urllib's owning-thread close path."""
-    from agent_py_agent.agent.backends.gateway_helpers import post_stream
-    from agent_py_agent.agent.concurrency.interrupt import interrupt_by_name, register_interruptible
+def test_user_interrupt_serializes_response_close_with_reader_cleanup(blocked_socket_response):
+    """停止线程只唤醒套接字；遭遇清理异常的读取线程仍独占且只执行一次 close。"""
+    response, peer = blocked_socket_response
+    response.teardown_error = AttributeError("'NoneType' object has no attribute 'close'")
 
-    ready = threading.Event()
-    release_read = threading.Event()
-    close_started = threading.Event()
-    outcome: dict[str, object] = {}
-
-    class CloseRaceResponse:
-        def __init__(self) -> None:
-            self._closing = False
-            self.close_calls = 0
-
-        def __iter__(self):
-            ready.set()
-            if not release_read.wait(timeout=5):
-                raise AssertionError("停止信号没有解除模型流读取")
-            # CPython's buffered reader can surface this cleanup race after
-            # another thread closes HTTPResponse.fp.  Structured interrupt
-            # state, not the incidental exception class, owns the outcome.
-            raise AttributeError("'NoneType' object has no attribute 'close'")
-
-        def close(self):
-            self.close_calls += 1
-            if self._closing:
-                raise AttributeError("'NoneType' object has no attribute 'close'")
-            self._closing = True
-            close_started.set()
-            release_read.set()
-            # Give the reader thread time to enter its normal cleanup path.
-            time.sleep(0.05)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            self.close()
-            return False
-
-    response = CloseRaceResponse()
-    request = GatewayRequest(
-        api_base="https://api.example.com",
-        api_key="k",
-        path="/v1/chat",
-        payload={},
-        headers={"Content-Type": "application/json"},
-        timeout=600,
-    )
-
-    def worker():
-        try:
-            with register_interruptible("provider-close-race"):
-                with patch(
-                    "agent_py_agent.agent.backends.gateway_helpers._gateway_urlopen",
-                    return_value=response,
-                ):
-                    post_stream(request)
-        except BaseException as exc:
-            outcome["error"] = exc
-
-    thread = threading.Thread(target=worker)
-    thread.start()
-    assert ready.wait(timeout=2)
-    assert interrupt_by_name("provider-close-race") is True
-    assert close_started.wait(timeout=2)
-    thread.join(timeout=2)
-
-    assert not thread.is_alive()
-    assert response.close_calls == 1
-    assert isinstance(outcome.get("error"), InterruptedError)
+    result = _assert_socket_stream_stop(response, peer)
+    assert result.__cause__ is response.teardown_error

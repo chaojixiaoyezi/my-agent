@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers as http
+from agent_py_agent.agent.backends import gateway_request_limits as limits
 from agent_py_agent.agent.backends import request_scope as scope
 from agent_py_agent.agent.backends.errors import (
     ProviderConnectionError,
@@ -167,7 +168,9 @@ def test_websocket_slot_releases_at_terminal_and_on_failed_handshake(monkeypatch
     req = request(max_retries=0)
     connection = SimpleNamespace(close=lambda: None, close_socket=lambda: None, send=lambda x: None)
     monkeypatch.setattr(ws, "_connect", lambda request: connection)
-    monkeypatch.setattr(ws, "_events", lambda *a: iter(['{"type":"response.completed"}']))
+    monkeypatch.setattr(
+        ws, "_events", lambda _connection, _sending, *, first_event_deadline: iter(['{"type":"response.completed"}']),
+    )
     stream = ws.iter_responses_websocket(req)
     assert next(stream) == '{"type":"response.completed"}'
     assert scope.provider_endpoint_counts(req) == (0, 0)
@@ -184,14 +187,9 @@ def test_websocket_slot_releases_at_terminal_and_on_failed_handshake(monkeypatch
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
-def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch):
-    from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
-
-    req = request()
-    held = scope.acquire_provider_request(req)
+@pytest.fixture
+def queue_clock(monkeypatch):
     clock = [0.0]
-    sleeps = []
-    sends = []
     tickets = scope._QueueTicket
 
     class ClockEvent:
@@ -204,47 +202,66 @@ def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch):
         def wait(self, seconds):
             clock[0] += seconds
 
+    clock_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(scope, "time", clock_time)
+    monkeypatch.setattr(limits, "time", clock_time)
+    monkeypatch.setattr(scope, "_QueueTicket", lambda owner: tickets(owner, wake=ClockEvent()))
+    monkeypatch.setattr(scope, "PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.125)
+    return clock, clock_time
+
+
+def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch, queue_clock):
+    from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+
+    req = request()
+    held = scope.acquire_provider_request(req)
+    clock, clock_time = queue_clock
+    sleeps = []
+    sends = []
+
     def wait(seconds):
         sleeps.append(seconds)
         assert scope.provider_endpoint_counts(req) == (1, 0)
         clock[0] += seconds
 
-    monkeypatch.setattr(scope, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(scope, "_QueueTicket", lambda owner: tickets(owner, wake=ClockEvent()))
-    monkeypatch.setattr(scope, "PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.02)
-    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _: (0.005,) * 3)
+    monkeypatch.setattr(retry, "time", clock_time)
+    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _: (0.03125,) * 3)
     monkeypatch.setattr(retry, "apply_retry_jitter", lambda delay: delay)
     monkeypatch.setattr(retry, "wait_interruptibly", wait)
     opener(monkeypatch, lambda *a, **k: sends.append(1))
     with ExitStack() as stack:
         stack.callback(held.release)
-        with scope.provider_request_budget(0.065):
+        with scope.provider_request_budget(0.375):
             original_deadline = scope._DEADLINE.get()
-            _assert_retry_queue_deadline(retry, req)
+            with pytest.raises(ProviderTimeoutError) as caught:
+                retry.run_with_provider_transient_auto_resume(lambda: http.post_json(req))
+            assert caught.value.stage == "wall_clock"
             assert scope._DEADLINE.get() == original_deadline
-        assert len(sleeps) == 3
+        assert sleeps == [0.03125, 0.03125]
         assert sends == []
-        # 三次排队已花光同一总预算，第四次不得获得新的两分钟窗口。
-        assert 0.065 <= clock[0] <= 0.071
+        # 前两次触发队列窗口并重试，第三次被同一请求总期限截断。
+        assert clock[0] == original_deadline == 0.375
         assert scope.provider_endpoint_counts(req) == (1, 0)
     assert scope._DEADLINE.get() is None
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
-def _assert_retry_queue_deadline(retry, req):
-    with pytest.raises(ProviderQueueTimeoutError):
-        retry.run_with_provider_transient_auto_resume(lambda: http.post_json(req))
-
-
-def test_explicit_envelope_deadline_queue_expiry_never_sends(monkeypatch):
-    req = request(deadline=time.monotonic() + 0.03)
+@pytest.mark.parametrize("deadline, expected, elapsed", [
+    (0.0625, ProviderTimeoutError, 0.0625),
+    (0.375, ProviderQueueTimeoutError, 0.125),
+])
+def test_explicit_envelope_deadline_queue_expiry_never_sends(monkeypatch, queue_clock, deadline, expected, elapsed):
+    clock, _ = queue_clock
+    req = request(deadline=deadline)
     held = scope.acquire_provider_request(request())
     sends = []
     opener(monkeypatch, lambda *a, **k: sends.append(1))
     try:
-        with pytest.raises(ProviderQueueTimeoutError):
+        with pytest.raises(expected) as caught:
             http.post_json(req)
+        if expected is ProviderTimeoutError:
+            assert caught.value.stage == "wall_clock"
+        assert clock[0] == elapsed
         assert sends == []
         assert scope.provider_endpoint_counts(req) == (1, 0)
     finally:
