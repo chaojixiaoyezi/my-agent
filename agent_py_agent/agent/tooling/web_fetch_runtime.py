@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from ..attempt.egress_broker import FROM_ENVIRONMENT, EgressConnectError, connect_pinned
 from ..common.cancellation import (
     ToolCancelled,
     cancellation_requested,
@@ -112,6 +113,7 @@ class _Target:
     host: str
     port: int
     ip: str
+    use_host_upstream: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -135,30 +137,68 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, target: _Target, timeout: int, context: ssl.SSLContext) -> None:
         super().__init__(target.host, target.port, timeout=timeout, context=context)
         self._pin_ip = target.ip
+        self._use_host_upstream = target.use_host_upstream
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pin_ip, self.port), self.timeout)
+        _connect_pinned_socket(self, self._pin_ip, use_host_upstream=self._use_host_upstream)
         if self._tunnel_host:
             self._tunnel()
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+        # 先挂载 TLS socket，取消与截止回调才能中断 TLS 握手。
+        secure_sock = self._context.wrap_socket(self.sock, server_hostname=self.host, do_handshake_on_connect=False)
+        self.sock = secure_sock
+        try:
+            _check_connection_budget(self)
+            secure_sock.do_handshake()
+        except BaseException:
+            self.close()
+            raise
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     def __init__(self, target: _Target, timeout: int) -> None:
         super().__init__(target.host, target.port, timeout=timeout)
         self._pin_ip = target.ip
+        self._use_host_upstream = target.use_host_upstream
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pin_ip, self.port), self.timeout)
+        _connect_pinned_socket(self, self._pin_ip, use_host_upstream=self._use_host_upstream)
         if self._tunnel_host:
             self._tunnel()
 
 
-def _target_for(url: str, pin_ip: str) -> _Target:
+def _check_connection_budget(conn: http.client.HTTPConnection) -> None:
+    if cancellation_requested():
+        raise ToolCancelled("cancelled")
+    if _connection_timed_out(conn):
+        raise TimeoutError()
+
+
+def _connect_pinned_socket(conn: http.client.HTTPConnection, pin_ip: str, *, use_host_upstream: bool) -> None:
+    _check_connection_budget(conn)
+    try:
+        conn.sock = connect_pinned(
+            conn.host, pin_ip, conn.port, timeout=conn.timeout,
+            upstream=FROM_ENVIRONMENT if use_host_upstream else None,
+        )
+    except EgressConnectError as exc:
+        if isinstance(exc.__cause__, TimeoutError) or (
+            not use_host_upstream and isinstance(exc.__cause__, OSError)
+        ):
+            raise exc.__cause__ from None
+        raise
+    try:
+        # C2 返回前拥有隧道 socket。若这段期间已取消或到期，关闭连接再退出。
+        _check_connection_budget(conn)
+    except (ToolCancelled, TimeoutError):
+        conn.close()
+        raise
+
+
+def _target_for(url: str, pin_ip: str, *, use_host_upstream: bool = False) -> _Target:
     parts = urlsplit(url)
     scheme = (parts.scheme or "http").lower()
     port = parts.port or (443 if scheme == "https" else 80)
-    return _Target(scheme, parts.hostname or "", port, pin_ip)
+    return _Target(scheme, parts.hostname or "", port, pin_ip, use_host_upstream=use_host_upstream)
 
 
 def _request_path(url: str) -> str:
@@ -191,6 +231,13 @@ def _network_failure(tool: str, exc: BaseException) -> ToolHandlerOutcome:
     if isinstance(exc, TimeoutError):
         # 网络失败带可重试错误码;无码会 fallback UNKNOWN_ERROR 误导模型"放弃报阻塞"(实测暴露)。
         return ToolHandlerOutcome(tool, False, f"请求超时: {exc.__class__.__name__}", error_code="TOOL_TIMEOUT")
+    if isinstance(exc, EgressConnectError):
+        # 代理响应可包含任意文案，工具只公开 C2 返回的结构化原因码。
+        return ToolHandlerOutcome(
+            tool, False,
+            f"固定地址连接失败 [{exc.error_code}]，本跳尚未发送源站 HTTP 请求。请核对宿主代理配置或目标连通性。",
+            error_code=exc.error_code,
+        )
     return ToolHandlerOutcome(tool, False, f"请求失败: {exc.__class__.__name__}", error_code="NETWORK_REQUEST_FAILED")
 
 
@@ -204,6 +251,8 @@ def fetch_raw_response(request: FetchRawRequest, *, format_http_error, resolve_p
     """
     url, body = request.url, request.data
     deadline = time.monotonic() + max(0.0, float(request.timeout))
+    # 同一传输也用于内部固定目的地推送，只有 web 工具使用宿主代理配置。
+    use_host_upstream = request.tool in {"web_search", "web_fetch"}
     for _hop in range(_MAX_REDIRECT_COUNT + 1):
         if cancellation_requested():
             return _network_failure(request.tool, ToolCancelled("cancelled"))
@@ -216,7 +265,8 @@ def fetch_raw_response(request: FetchRawRequest, *, format_http_error, resolve_p
         if remaining <= 0:
             return _network_failure(request.tool, TimeoutError())
         request = replace(request, timeout=remaining)
-        outcome = _do_hop(_HopReq(_target_for(url, pin.ip), request, url, body), format_http_error)
+        target = _target_for(url, pin.ip, use_host_upstream=use_host_upstream)
+        outcome = _do_hop(_HopReq(target, request, url, body), format_http_error)
         if outcome.redirect_to:
             if request.authorization_origin:
                 from ..user_space.task_credentials import credential_origin
@@ -233,6 +283,7 @@ def fetch_raw_response(request: FetchRawRequest, *, format_http_error, resolve_p
 # 函数用途: 执行一跳并返回结构化状态，或读取受大小上限保护的最终正文。
 def _do_hop(hop: _HopReq, format_http_error) -> _HopOutcome:
     conn: http.client.HTTPConnection | None = None
+    resp: Any = None
     try:
         conn, resp = _send_pinned(hop)
         with register_cancellation_callback(lambda: _abort_connection(conn)):
@@ -249,6 +300,9 @@ def _do_hop(hop: _HopReq, format_http_error) -> _HopOutcome:
         # 连接或读取被取消/超时/断流时使用同一结构化网络结果。
         return _HopOutcome("", _network_failure(hop.request.tool, TimeoutError() if _connection_timed_out(conn) else exc))
     finally:
+        # Connection: close 响应可独立持有 socket 的读取句柄。
+        if isinstance(resp, http.client.HTTPResponse):
+            resp.close()
         if conn is not None:
             timer = getattr(conn, "_request_deadline_timer", None)
             if timer is not None:
@@ -325,7 +379,10 @@ def _send_pinned(hop: _HopReq) -> tuple[http.client.HTTPConnection, Any]:
         with register_cancellation_callback(lambda: _abort_connection(conn)):
             if cancellation_requested():
                 raise ToolCancelled("cancelled")
-            headers = dict(hop.request.headers)
+            headers = {
+                key: value for key, value in hop.request.headers.items()
+                if key.lower() != "proxy-authorization"
+            }
             _setdefault_header(headers, "Host", _target_authority(hop.target))
             _setdefault_header(headers, "Accept-Encoding", "gzip, deflate")
             conn.request(
