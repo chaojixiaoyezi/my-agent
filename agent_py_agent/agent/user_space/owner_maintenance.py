@@ -1377,6 +1377,49 @@ def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], cur
     return isinstance(previous.get("storage_maintenance"), dict)
 
 
+def _advance_candidate_read_index(home, commit_transition):
+    """只推进已有候选账的索引。协调者仅在候选服务原有短写叶消费末门。"""
+    import sqlite3
+    import stat
+    from contextlib import nullcontext
+
+    from ..common.global_write_commit import global_write_commit_scope
+    from ..contracts.diagnostics import redact_diagnostic_text
+    from ..memory_store.candidates import CandidateStoreCorruptError
+    from ..memory_store.owner_resources import build_owner_candidates, build_owner_memory_quota
+    from .owner_policy import resolve_effective_owner_policy
+    from .owner_quota import OwnerQuotaExceeded, OwnerQuotaLockContention, OwnerQuotaUnavailable
+
+    if not _canonical_owner_home(home):
+        return None
+    path = Path(home.owner_memory_candidates_jsonl)
+    if not _real_owner_directory(home, path.parent):
+        return None
+    try:
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise NoFollowPathError("候选清单必须是单链接的普通文件")
+        coordinator = commit_transition is not None
+        quota = build_owner_memory_quota(home, resolve_effective_owner_policy(home), coordinator_io=coordinator)
+        with global_write_commit_scope(commit_transition) if coordinator else nullcontext():
+            ready = build_owner_candidates(home, quota, coordinator_io=coordinator).advance_read_index()
+    except (BlockingIOError, OwnerQuotaLockContention):
+        return {"pending": True}
+    except (CandidateStoreCorruptError, OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable, sqlite3.Error) as exc:
+        return {
+            "pending": False,
+            "code": "CANDIDATE_INDEX_MAINTENANCE_FAILED",
+            "error_type": type(exc).__name__,
+            "message": redact_diagnostic_text(str(exc))[:1024],
+            "side_effects": "projection_only",
+            "next_action": "检查候选清单、私有索引和当前配额。修复报告的原因后等待下一次 owner 维护。",
+        }
+    return {"pending": not ready}
+
+
 # LLM: 在日周期内仅推进配额对账或剩余storage_maintenance适配器并刷新宿主目录行，不重跑apply_owner_retention与七项日维护步骤。
 # 函数用途: 执行日周期内的轻量续扫片并原子更新maintenance.json。
 def _run_quota_continuation_slice(state_path, home, previous, current, *, coordinator=False,
@@ -1407,8 +1450,10 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *, coordi
             and (coordinator_lanes.get('pending_kinds') or coordinator_lanes.get('errors'))):
         quota_only = False
     idle = storage.get('background_agent_idle')
+    candidate_index = storage.get('candidate_read_index')
     if (storage.get('capacity_maintenance_deferred')
-            or isinstance(idle, dict) and idle.get('pending') is True):
+            or isinstance(idle, dict) and idle.get('pending') is True
+            or isinstance(candidate_index, dict) and candidate_index.get('pending') is True):
         quota_only = False
     if (storage.get('retention_deletion_safe') is False
             and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
@@ -1597,7 +1642,20 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     projection_kinds = set(LANE_PROJECTION_BINDINGS)
     from ..gateway_parts.multiprocess_mode import current_worker_partition
 
-    global_allowed = (coordinator or include_global_indexes) and current_worker_partition() is None
+    partition = current_worker_partition()
+    global_allowed = (coordinator or include_global_indexes) and partition is None
+
+    def advance_candidate_read_index(state):
+        if partition is not None or (coordinator and commit_transition is None) or (not coordinator and not state_locked):
+            return
+        state.pop('candidate_read_index', None)
+        if retention.legal_hold:
+            return
+        report = _advance_candidate_read_index(home, commit_transition if coordinator else None)
+        if report is not None:
+            state['candidate_read_index'] = report
+            state['continuation_pending'] |= report['pending']
+
     pressure = _owner_pressure(home)
     order = (LANE_EVICTION_ORDER + tuple(kind.kind for kind in registry if kind.kind not in LANE_EVICTION_ORDER)
              if pressure and pressure.get('level') in ('high', 'critical') else None)
@@ -1754,6 +1812,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
         advance_creation_root_retirement(state)
         advance_background_agent_idle(state)
+        advance_candidate_read_index(state)
         return state
     if not state_locked:
         with locked_json_path(_maintenance_state_path(home.owner_home_dir)):
@@ -1975,6 +2034,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now, coord
     state['deletion_enabled'] = False
     advance_creation_root_retirement(state)
     advance_background_agent_idle(state)
+    advance_candidate_read_index(state)
     return state
 
 
