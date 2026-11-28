@@ -85,6 +85,10 @@ class MCPTransport:
     def is_running(self) -> bool:
         return self.ready and not self.inbox.closed.is_set()
 
+    def cleanup_unconfirmed(self) -> bool:
+        receipt = self._receipt
+        return receipt is not None and not receipt.confirmed
+
     # LLM: 线程都绑定 self 的原进程和响应箱；不得从客户端读取后来替换的 transport。
     # 函数用途: 启动 stdout 与 stderr 的独立排空线程。
     def start_readers(self) -> None:
@@ -352,9 +356,16 @@ def read_messages(transport: MCPTransport) -> None:
     except (MCPError, OSError, ValueError):
         pass
     finally:
-        transport.inbox.close()
-        if stream is not None:
-            stream.close()
+        try:
+            # 主动断开和写失败已在原清理路径；自然 EOF 或读取失败由本 reader 接手。
+            if not transport.inbox.closed.is_set():
+                transport.terminate()
+        except ProcessSessionCleanupError as exc:
+            # 原回执已由 transport 保存，显式 stop/reconnect 仍能取到同一异常。
+            logging.getLogger(__name__).warning("MCP 原连接清理未确认：%s", exc.report["error_type"])
+        finally:
+            if stream is not None:
+                stream.close()
 
 
 # LLM: 长行必须持续排空且有界分段，不能一次读入剩余全部输出。

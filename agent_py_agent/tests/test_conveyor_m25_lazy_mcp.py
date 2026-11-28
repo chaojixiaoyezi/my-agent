@@ -255,11 +255,11 @@ def test_cancelled_worker_releases_borrow_and_next_worker_uses_service(tmp_path,
         entered, resume = Event(), Event()
         await_response = mcp_protocol.MCPInbox.await_response
 
-        def pause_business_response(inbox, request_id, method, deadline):
+        def pause_business_response(inbox, request_id, pending, method):
             if method == "tools/call":
                 entered.set()
                 assert resume.wait(_WAIT)
-            return await_response(inbox, request_id, method, deadline)
+            return await_response(inbox, request_id, pending, method)
 
         with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
             patch.setattr(mcp_protocol.MCPInbox, "await_response", pause_business_response)

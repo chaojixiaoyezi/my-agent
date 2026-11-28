@@ -1054,11 +1054,17 @@ class DeclaredMCPClient(MCPStdioClient):
 
     def idle_stop_if_due(self, now, idle_stop_seconds):
         with self._ready:
-            if (self._active is None or self._startup is not None or self._in_flight or not self.is_running()
+            if (self._startup is not None or self._in_flight or self.is_closed()
                     or idle_stop_seconds <= 0 or now - self.last_used < idle_stop_seconds):
                 return None
-            receipt = self.disconnect(transport=self._active[0])
-            self._active = None
+            with self._state_lock:
+                transport = self._transport
+                published = self._active is not None and self._active[0] is transport
+                if transport is None or not (published and transport.is_running() or transport.cleanup_unconfirmed()):
+                    return None
+            receipt = self.disconnect(transport=transport)
+            if published:
+                self._active = None
             return receipt
 
     def stop(self):
@@ -1239,13 +1245,18 @@ class PluginMCPClient(MCPStdioClient):
         if not self._lazy_lock.acquire(blocking=False):
             return None
         try:
-            if (not self.lazy or not self.is_running() or self._in_flight or idle_stop_seconds <= 0
+            if (not self.lazy or self._in_flight or self.is_closed() or idle_stop_seconds <= 0
                     or now - self.last_used < idle_stop_seconds):
                 return None
-            transport = self.connection()
+            with self._state_lock:
+                transport = self._transport
+                if transport is None or not (transport.is_running() or transport.cleanup_unconfirmed()):
+                    return None
             receipt = self.disconnect(transport=transport)
             if receipt.confirmed:
-                self.validated_tools = ()
+                with self._state_lock:
+                    if self._transport is transport:
+                        self.validated_tools = ()
             return receipt
         finally:
             self._lazy_lock.release()

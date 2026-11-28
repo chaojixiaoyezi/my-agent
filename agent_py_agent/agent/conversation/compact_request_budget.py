@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import cache
 from uuid import uuid4
 
 from ..agent_core.model.call_runtime import (
@@ -224,13 +225,16 @@ def generate_bounded_compact_response(
         result = None
         independent_switch = None
         if cached_source is not None:
+            independent_route = not serialize_tool_free_history and (
+                shared_prefix or bool(request.tools and (preserve_complete_fallback or handoff_validator is not None))
+            )
+            if independent_route and attempt_budget.remaining == 1:
+                # 已进入独立末次额度时保留原契约：完整来源不适用则不消费网络尝试。
+                return _generate_independent_summary(request, attempt, source_progress)
             cached_attempt = replace(
                 attempt, message_source=cached_source.source,
-                reserve_independent=not serialize_tool_free_history and (
-                    shared_prefix or bool(request.tools and (
-                        preserve_complete_fallback or handoff_validator is not None
-                    ))
-                ),
+                # 首发成功无需重读；只有实际修复才查询一次文字可读性。
+                independent_text=cache(lambda: _independent_text_supported(request, cached_source.source)) if independent_route else None,
             )
             try:
                 result = _try_cached_compact_requests(cached_request, cached_attempt)
@@ -242,7 +246,7 @@ def generate_bounded_compact_response(
         if result is not None:
             if result.response is not None:
                 return result.response
-            if (cached_attempt.reserve_independent and preserve_complete_fallback and attempt_budget.remaining == 1):
+            if (preserve_complete_fallback and attempt_budget.remaining == 1 and cached_attempt.reserve_independent):
                 return _generate_independent_summary(request, attempt, source_progress)
             if attempt_budget.remaining <= 0:
                 raise _compact_attempt_exhausted(attempt_budget, "cached_fallback")
@@ -492,7 +496,11 @@ class _CompactAttemptContext:
     attempt_budget: CompactAttemptBudget | None = None
     cached_empty: bool = False
     handoff_validator: Callable[[str], tuple[bool, str]] | None = None
-    reserve_independent: bool = False
+    independent_text: Callable[[], bool] | None = None
+
+    @property
+    def reserve_independent(self) -> bool:
+        return self.independent_text is not None and self.independent_text()
 
 
 class _UseIndependentSummary(Exception):
@@ -524,6 +532,11 @@ def _try_cached_compact_requests(
         raise_if_compact_interrupted(attempt.interrupt_check)
         response = _generate_cached_summary_response(request, attempt)
         raise_if_compact_interrupted(attempt.interrupt_check)
+        if (getattr(response, "text", None) is not None and attempt.message_source is not None
+                and attempt.message_source.preserve_prefix):
+            _, failure, _ = _compact_summary_response_facts(response, reject_truncated=attempt.preserve_complete_fallback)
+            if failure in {"TRUNCATED", "EMPTY"} and not attempt.reserve_independent:
+                return _prefix_failure_or_tool_reply(attempt)
         _raise_if_preserved_compact_truncation(response, request, attempt)
         if getattr(response, "text", None) is not None and _compact_summary_response_facts(
                 response, reject_truncated=True)[1] == "EMPTY" and attempt.attempt_budget is not None:
@@ -546,8 +559,6 @@ def _try_cached_compact_requests(
 
 # 响应形状纠正共用一次缓存面重试，追加说明后重新计量动态尾部。
 def _generate_cached_summary_response(request, attempt):
-    if attempt.reserve_independent and attempt.attempt_budget.remaining == 1:
-        raise _UseIndependentSummary
     source_range = (("prompt_characters", 0, len(str(request.prompt or "")))
                     if attempt.message_source is None and request.messages is None else None)
     response = _generate_materialized_response(request, attempt.message_source, attempt=attempt,
@@ -603,6 +614,8 @@ def _generate_cached_summary_response(request, attempt):
         ):
             compact_summary_response_outcome(repaired, request=retry)
             raise _UseIndependentSummary(failure)
+    elif attempt.handoff_validator is not None and attempt.independent_text is not None:
+        return _validate_independent_summary(repaired, retry, attempt)
     elif handoff_failure:
         _, response_failure = compact_summary_response_outcome(repaired, request=retry)
         if response_failure:
@@ -782,7 +795,7 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
     def admit_retry():
         raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
         # 退避阶梯为空时运行器在唯一一次发送前也会询问；按即将发送的阶段判定，片段首发仍可用来源推进的额度。
-        if dispatch.attempt.reserve_independent and budget.remaining == 1:
+        if budget.remaining == 1 and dispatch.attempt.reserve_independent:
             raise _UseIndependentSummary
         if not budget.admits(stage):
             raise _compact_attempt_exhausted(budget, stage)
@@ -797,7 +810,7 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
 def _send_compact_attempt(request, dispatch, budget, stage):
     raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
     # 兼容无内置传输的后端：执行前预留首次发送，内置传输逐次扣减后续发送。
-    if dispatch.attempt.reserve_independent and budget.remaining == 1:
+    if budget.remaining == 1 and dispatch.attempt.reserve_independent:
         raise _UseIndependentSummary
     if not budget.consume(stage):
         raise _compact_attempt_exhausted(budget, stage)
@@ -809,7 +822,7 @@ def _send_compact_attempt(request, dispatch, budget, stage):
         if attempt_id is not None:
             _record_compact_attempt(request, dispatch, stage, attempt_id)
             attempt_id = None
-            if dispatch.attempt.reserve_independent and budget.remaining == 1:
+            if budget.remaining == 1 and dispatch.attempt.reserve_independent:
                 raise _UseIndependentSummary
             if not budget.consume("transient"):
                 raise _compact_attempt_exhausted(budget, "transient")
@@ -920,7 +933,12 @@ def _generate_independent_summary(request, attempt, source_progress, *, repair_r
     """用同一来源投影生成完整单条文本请求，避免发送无工具目录的原生工具块。"""
     budget = compact_cache_surface_budget(request.agent)
     independent_attempt = replace(attempt, budget=budget)
-    independent, extent = _independent_summary_candidate(request, independent_attempt, repair_reason=repair_reason)
+    try:
+        independent, extent = _independent_summary_candidate(request, independent_attempt, repair_reason=repair_reason)
+    except ConversationCompactError as exc:
+        if exc.code == "COMPACT_SOURCE_NON_TEXT" and attempt.message_source is not None and attempt.message_source.preserve_prefix:
+            return _prefix_failure_or_tool_reply(attempt)
+        raise
     if independent is not None:
         try:
             response = _generate_materialized_response(
@@ -979,6 +997,17 @@ def _validate_independent_summary(response, request, attempt):
     if reason == "EMPTY":
         raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary")
     return response
+
+
+def _independent_text_supported(request, message_source):
+    """逐条读冻结来源，图片或未知块出现即停止；禁止用引用文本替代原内容。"""
+    if message_source is None:
+        return request.messages is None or text_messages_supported(request.messages)
+    iterator = iter(message_source)
+    try:
+        return all(text_messages_supported((message,)) for message in iterator)
+    finally:
+        iterator.close()
 
 
 def _summary_text_factory(request, message_source):

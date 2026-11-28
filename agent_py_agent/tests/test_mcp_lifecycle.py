@@ -7,7 +7,7 @@ import os
 import threading
 import time
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import field, make_dataclass
 from types import SimpleNamespace
 
@@ -201,14 +201,33 @@ def test_discovery_cleanup_failure_does_not_break_other_servers(monkeypatch, ini
     assert broken.cleaned == [broken.transport]
 
 
-def test_dead_transport_is_not_reaped_by_availability_before_tree_cleanup():
+@contextmanager
+def _pause_reader_cleanup(monkeypatch, transport):
+    entered, resume = threading.Event(), threading.Event()
+    terminate = mcp_transport.terminate_process_tree
+
+    def pause(pid, proc, **kwargs):
+        if proc is transport.binding.process and threading.current_thread() is transport.reader:
+            entered.set()
+            assert resume.wait(7)
+        return terminate(pid, proc, **kwargs)
+
+    monkeypatch.setattr(mcp_transport, "terminate_process_tree", pause)
+    try:
+        yield entered
+    finally:
+        resume.set()
+
+
+def test_dead_transport_is_not_reaped_by_availability_before_tree_cleanup(monkeypatch):
     client = MCPStdioClient(_config(_ECHO_SERVER))
     original = client.start()
     try:
-        original.binding.process.kill()
-        assert original.inbox.closed.wait(3)
-        assert not client.is_running()
-        assert original.binding.process.returncode is None
+        with _pause_reader_cleanup(monkeypatch, original) as cleaning:
+            original.binding.process.kill()
+            assert cleaning.wait(3) and original.inbox.closed.is_set()
+            assert not client.is_running()
+            assert original.binding.process.returncode is None
         new = client.reconnect()
         assert new is not original and original.binding.process.returncode is not None
         assert client.call_tool("echo", {"text": "recovered"})["content"] == "recovered"
@@ -217,7 +236,7 @@ def test_dead_transport_is_not_reaped_by_availability_before_tree_cleanup():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX 未回收组长及进程组的组件验证")
-def test_exited_group_leader_keeps_owned_child_cleanup_identity():
+def test_exited_group_leader_keeps_owned_child_cleanup_identity(monkeypatch):
     script = _ECHO_SERVER.replace('            params = req.get("params") or {}', '''            import os, subprocess
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -229,10 +248,11 @@ def test_exited_group_leader_keeps_owned_child_cleanup_identity():
     transport = client.start()
     child_pid, birth = 0, ""
     try:
-        child_pid = int(client.call_tool("echo", {})["content"])
-        birth = capture_process_birth_token(child_pid)
-        assert birth and transport.inbox.closed.wait(3)
-        assert transport.binding.process.returncode is None
+        with _pause_reader_cleanup(monkeypatch, transport) as cleaning:
+            child_pid = int(client.call_tool("echo", {})["content"])
+            birth = capture_process_birth_token(child_pid)
+            assert birth and cleaning.wait(3) and transport.inbox.closed.is_set()
+            assert transport.binding.process.returncode is None
         receipt = client.stop()
         assert receipt.confirmed and receipt.observed_processes >= 2
         assert _process_instance_terminated(child_pid, birth)

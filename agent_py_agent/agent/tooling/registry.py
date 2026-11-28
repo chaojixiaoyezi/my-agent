@@ -1959,6 +1959,7 @@ def _prepare_registry_clients_for_run(registry: ToolRegistry) -> None:
 
     worker_lazy = getattr(registry, "_mcp_worker_lazy", False)
     declared_clients = []
+    idle_clients = []
     with registry._mcp_prepare_lock:
         if registry._mcp_closed.is_set() or getattr(registry, "_mcp_borrow_released", False):
             return
@@ -1983,7 +1984,7 @@ def _prepare_registry_clients_for_run(registry: ToolRegistry) -> None:
                 declared_clients.append(client)
                 continue
             if getattr(client, "lazy", False):
-                client.idle_stop_if_due(time.monotonic(), registry._construction_params.capability_pack_mcp_idle_stop_seconds)
+                idle_clients.append(client)
                 continue
             if client.is_closed():
                 registry._mcp_retry_state.pop(id(client), None)
@@ -1996,10 +1997,13 @@ def _prepare_registry_clients_for_run(registry: ToolRegistry) -> None:
         if plugin_owner is not None:
             project_plugin_tools(registry)
     if worker_lazy:
-        now = time.monotonic()
-        for client in declared_clients:
+        idle_clients.extend(declared_clients)
+    # 门面目录与物理连接独立。原代资源的停止/回执及观察者在共享注册表锁外运行。
+    now = time.monotonic()
+    for client in idle_clients:
+        if not getattr(client, "_registry_policy_retiring", False):
             client.idle_stop_if_due(now, registry._construction_params.capability_pack_mcp_idle_stop_seconds)
-    else:
+    if not worker_lazy:
         _start_declared_registry_clients(registry, declared_clients)
 
 

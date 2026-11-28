@@ -1,3 +1,4 @@
+import base64
 import json
 from contextlib import contextmanager
 from dataclasses import replace
@@ -72,16 +73,17 @@ def _reply(protocol, *, complete, complete_text):
 
 
 @contextmanager
-def _provider(protocol, *, complete_text="完整摘要"):
+def _provider(protocol, *, complete_text="完整摘要", replies=()):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, payload))
-            body = json.dumps(_reply(
-                protocol, complete=not payload.get("tools"), complete_text=complete_text,
-            )).encode()
+            index = len(requests) - 1
+            response = (replies[index] if index < len(replies) else
+                        _reply(protocol, complete=not payload.get("tools"), complete_text=complete_text))
+            body = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -306,3 +308,119 @@ def test_independent_source_floor_respects_calibration_formula_boundary():
     assert kwargs["tools"] == []
     start, end, total, history = segment_part(final)
     assert start == 0 and end == total and json.loads(history) == request.messages
+
+
+def _image_transcript():
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK8sAAAAASUVORK5CYII="}}
+    return [{"role": "user", "content": [{"type": "text", "text": "核对这张图片"}, image]}]
+
+
+@pytest.mark.parametrize("protocol,backend_type", [("anthropic", AnthropicCompatibleBackend),
+                                                 ("chat", OpenAICompatibleBackend),
+                                                 ("responses", OpenAIResponsesBackend)])
+@pytest.mark.parametrize("prefix", [True, False])
+def test_truncated_multimodal_retry_sends_identical_image_with_tools_disabled(protocol, backend_type, prefix):
+    messages = _image_transcript()
+    complete = _reply(protocol, complete=True, complete_text="完整图像摘要")
+    truncated = _reply(protocol, complete=False, complete_text="")
+    budget = CompactAttemptBudget(2, {})
+    with _provider(protocol, replies=[truncated, complete]) as (url, requests):
+        backend = backend_type(BackendOptions(api_base=url, api_key="local-test", model_name="fixture",
+                                              max_tokens=128, stream_enabled=False))
+        tools = [{"name": "read_file", "description": "测试工具", "input_schema": {"type": "object"}}]
+        request = replace(_request(""), messages=None if prefix else messages, tools=tools)
+        request.agent.backend = backend
+        request.agent.config.model_context_window_tokens = 65_536
+        source = CompactMessageSource(lambda: iter(messages), preserve_prefix=True) if prefix else None
+        response = generate_bounded_compact_response(request, message_source=source, attempt_budget=budget,
+                                                     preserve_complete_fallback=True)
+    assert response.text == "完整图像摘要" and len(requests) == 2
+    assert budget.consumed_by_stage == {"cached": 1, "auxiliary": 1}
+    first, retry = (data for _, data in requests)
+    assert first["tools"] == retry["tools"]
+    assert retry["tool_choice"] in ("none", {"type": "none"})
+    history = "input" if protocol == "responses" else "messages"
+    source = messages[0]["content"][-1]["source"]
+    for payload in (first, retry):
+        blocks = [block for item in payload[history] for block in item.get("content", []) if isinstance(block, dict)]
+        if protocol == "anthropic":
+            assert [block["source"] for block in blocks if block["type"] == "image"] == [source]
+        else:
+            urls = [block["image_url"] for block in blocks if block["type"] in {"input_image", "image_url"}]
+            assert [(v["url"] if isinstance(v, dict) else v) for v in urls] == ["data:image/png;base64," + source["data"]]
+    assert messages == _image_transcript()
+
+
+@pytest.mark.parametrize("failure,expected_requests", [("empty", 3), ("tool", 2), ("truncated", 3), ("repaired", 2)])
+def test_frozen_image_prefix_retries_or_recovers_from_archived_rows(tmp_path, failure, expected_requests):
+    from agent_py_agent.agent.conversation.compact import _CompactSummaryCall, _summarize
+    from agent_py_agent.agent.conversation.compact_provider_surface import (
+        ConversationCompactProviderSurface,
+    )
+    from agent_py_agent.agent.conversation.input_media import (
+        import_input_media_bytes,
+        input_media_blocks,
+    )
+    from agent_py_agent.agent.conversation.native_history import (
+        CANONICAL_NATIVE_MESSAGES_METADATA_KEY,
+        canonical_native_messages_envelope,
+    )
+
+    store = ConversationStore(tmp_path / "transcript")
+    thread = store.threads.get_or_create({"canonical_user_id": "media-test"})
+    messages = _image_transcript()
+    image_bytes = base64.b64decode(messages[0]["content"][-1]["source"]["data"])
+    ref = import_input_media_bytes(image_bytes, tmp_path / "media", name="fixture.png")
+    description = "原始记录的附件描述"
+    native = [{"role": "user", "content": [{"type": "text", "text": description}, *input_media_blocks([ref])]}]
+    row = store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": description, "metadata": {
+        CANONICAL_NATIVE_MESSAGES_METADATA_KEY: canonical_native_messages_envelope(native)}})
+    prefix = CompactMessageSource(lambda: iter(messages), preserve_prefix=True)
+    surface = ConversationCompactProviderSurface("主缓存前缀", ({"name": "read_file"},), "摘要", transcript_prefix=lambda _: prefix)
+    failures = {
+        "empty": {"content": [{"type": "text", "text": ""}], "stop_reason": "end_turn"},
+        "tool": {"content": [{"type": "tool_use", "id": "fixture", "name": "read_file", "input": {}}], "stop_reason": "tool_use"},
+        "truncated": _reply("anthropic", complete=False, complete_text=""),
+    }
+    replies = ([failures["truncated"]] if failure == "repaired" else [failures[failure]] * 2) + [_reply("anthropic", complete=True, complete_text="归档来源摘要")]
+    with _provider("anthropic", replies=replies) as (url, requests):
+        agent = _request("").agent
+        agent.config.model_context_window_tokens = 65_536
+        agent.backend = AnthropicCompatibleBackend(BackendOptions(api_base=url, api_key="local-test", model_name="fixture",
+                                                                   max_tokens=128, stream_enabled=False))
+        result = _summarize(agent, "", {}, [row], call=_CompactSummaryCall(
+            provider_surface=surface, preserve_complete_fallback=True, media_policy="archived_refs"))
+    assert len(requests) == expected_requests
+    source = messages[0]["content"][-1]["source"]
+    for _, payload in requests[:2]:
+        assert any(block.get("source") == source for item in payload["messages"] for block in item["content"]
+                   if isinstance(block, dict))
+    if failure == "tool":
+        assert row.content in result
+    elif failure == "repaired":
+        assert "归档来源摘要" in result
+    else:
+        assert "归档来源摘要" in result
+        archive = json.dumps(requests[2][1], ensure_ascii=False)
+        assert row.content in archive and f"sha256:{ref['sha256'][:12]}" in archive
+        assert source["data"] not in archive and ref["path"] not in archive
+    assert messages == _image_transcript() and store.threads.require(thread.thread_id).compact_generation == 0
+
+
+@pytest.mark.parametrize("handoff,code", [(False, "COMPACT_SUMMARY_TRUNCATED"), (True, "COMPACT_EMPTY_SUMMARY")])
+def test_multimodal_retry_rejects_incomplete_summary_or_invalid_handoff(handoff, code):
+    messages = _image_transcript()
+    truncated = _reply("anthropic", complete=False, complete_text="")
+    invalid = _reply("anthropic", complete=True, complete_text="缺少交接字段")
+    budget = CompactAttemptBudget(2, {})
+    with _provider("anthropic", replies=[truncated, invalid if handoff else truncated]) as (url, requests):
+        request = replace(_request(""), messages=messages)
+        request.agent.backend = AnthropicCompatibleBackend(BackendOptions(
+            api_base=url, api_key="local-test", model_name="fixture", max_tokens=128, stream_enabled=False))
+        with pytest.raises(ConversationCompactError) as caught:
+            generate_bounded_compact_response(request, preserve_complete_fallback=True, attempt_budget=budget,
+                                              handoff_validator=(lambda _: (False, "HANDOFF_INCOMPLETE")) if handoff else None)
+    assert caught.value.code == code
+    assert len(requests) == 2 and budget.consumed_by_stage == {"cached": 1, "auxiliary": 1}
+    assert messages == _image_transcript()

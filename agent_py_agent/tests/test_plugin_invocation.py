@@ -239,10 +239,10 @@ def test_external_cancellation_is_observed_inside_original_mcp_initialization_wa
         if "serverInfo" in message.get("result", {}):
             return None
         return dispatch(self, message)
-    def observe_wait(self, req_id, method, deadline):
+    def observe_wait(self, req_id, pending, method):
         if method == "initialize":
             entered.set()
-        return await_response(self, req_id, method, deadline)
+        return await_response(self, req_id, pending, method)
     monkeypatch.setattr(MCPInbox, "dispatch", drop_initialization)
     monkeypatch.setattr(MCPInbox, "await_response", observe_wait)
     with ThreadPoolExecutor(max_workers=1) as pool:

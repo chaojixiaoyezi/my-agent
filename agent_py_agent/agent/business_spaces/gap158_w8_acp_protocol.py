@@ -117,15 +117,13 @@ class AcpTransport(MCPTransport):
         with self.inbox.condition:
             req_id = self._next_id
             self._next_id += 1
-            self.inbox.pending.add(req_id)
+            pending = self.inbox.register(req_id, deadline)
         try:
             self.send({'jsonrpc': '2.0', 'id': req_id, 'method': method, 'params': params},
                 deadline=deadline, authority_check=authority_check)
-            return self.inbox.await_response(req_id, method, deadline)
+            return self.inbox.await_response(req_id, pending, method)
         finally:
-            with self.inbox.condition:
-                self.inbox.pending.discard(req_id)
-                self.inbox.responses.pop(req_id, None)
+            self.inbox.discard(req_id)
 
     def reply(self, req_id, *, result=None, error=None):
         self.send({'jsonrpc': '2.0', 'id': req_id,
