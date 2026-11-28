@@ -41,6 +41,8 @@ from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .search import fts_rowid_aligned
 
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+
 DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
     "subagent_dispatch", "subagent_work_log", "subagent_channel_probe",
     "subagent_runner_result", "subagent_run", "subagent_execution_context",
@@ -319,7 +321,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
     # LLM: 正文的原子保存已同步桶内文件；迁移还须在 SQL 提交前同步桶在根中的目录项。
     # 函数用途: 将新桶目录项持久化后再允许提交权威路径。
     def _sync_migrated_bucket(self) -> None:
-        if os.open not in os.supports_dir_fd:
+        if not _OPEN_BY_DIR_FD:
             return
         descriptor = open_directory_beneath(self.files_dir, (), require_dir_fd=True)
         try:

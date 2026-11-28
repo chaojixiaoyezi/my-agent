@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import logging
+import os
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -17,6 +18,8 @@ from typing import Any, BinaryIO
 
 from ..common.json_io import jsonl_lines, read_jsonl_text_lines
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+
+_UTIME_NOFOLLOW_BY_DIR_FD = os.utime in os.supports_dir_fd and os.utime in os.supports_follow_symlinks
 
 
 # LLM: 会话 JSONL 读取同时返回成功行和损坏事实；调用方不能把 load_errors 当成空账本。
@@ -286,14 +289,13 @@ def unlink_quietly(path: Path) -> None:
 # LLM: 只刷新已验证相同字节的单链接对象；父链不跟随链接，消失时沿原原子写者恢复完整字节。
 # 函数用途: 让重新采用的不可变节点、载荷及检查点副本获得新的清扫宽限期。
 def _touch_node(root, parts, raw):
-    import os
     import stat
 
     from ..common import nofollow_fs as fs
 
     fs._validate_relative_parts(parts)
     try:
-        if fs._supports_dir_fd() and os.utime in os.supports_dir_fd and os.utime in os.supports_follow_symlinks:
+        if fs._supports_dir_fd() and _UTIME_NOFOLLOW_BY_DIR_FD:
             parent = fs.open_directory_beneath(root, parts[:-1])
             try:
                 info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)

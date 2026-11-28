@@ -42,6 +42,8 @@ from .lessons import HOT_SCHEMA_VERSION, LESSON_SCHEMA_VERSION, LessonRepository
 from .operations import memory_content_hash
 from .retention_models import RETENTION_SCHEMA_VERSION, MemoryRetentionPolicy
 
+_UTIME_CAN_NOFOLLOW = os.utime in os.supports_follow_symlinks
+
 MEMORY_MIGRATION_SCHEMA_VERSION = "my-agent.memory-migration.v2"
 # 迁移恢复日志：canonical 变更前落盘的 prepared 事实（owner/run、备份摘要、正式记录身份及确定性替代 ID）。
 MEMORY_MIGRATION_JOURNAL_SCHEMA = "my-agent.memory-migration-journal.v1"
@@ -630,7 +632,7 @@ class _MigrationLegacyProjectionMixin:
                     with locked_json_path(target):
                         restore_private_capped_jsonl_snapshot_unlocked(target, raw)
                         if backup_info is not None:
-                            options = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+                            options = {"follow_symlinks": False} if _UTIME_CAN_NOFOLLOW else {}
                             os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns), **options)
                 elif backup is None:
                     target.unlink(missing_ok=True)

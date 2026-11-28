@@ -17,7 +17,7 @@ from .models import Action, Permission, Role
 logger = logging.getLogger(__name__)
 
 # 回环地址仅用于缺失凭据诊断和有界计数，不能授予本机可信身份。
-_LOOPBACK_PEERS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
 
 # LLM: G2b 后旧客户端的可判别拒绝码（设计稿 1.2，9b 建议）：强制档下回环请求没带有效凭据时，
 #   它和"远程不可信来源"一样被拒，但两者的处置完全不同——前者只需重启客户端补上凭据，

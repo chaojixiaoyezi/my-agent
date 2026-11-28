@@ -658,7 +658,8 @@ def test_log_unlink_supports_no_dir_fd_platform(domain, monkeypatch):
     home, store = domain
     path = _log(home)
     _retire(store, path)
-    monkeypatch.setattr(retention.os, "supports_dir_fd", set())
+    monkeypatch.setattr(retention, "_OPEN_UNLINK_STAT_BY_DIR_FD", False)
+    monkeypatch.setattr(retention, "_OPEN_BY_DIR_FD", False)
     _finish(home)
     assert not path.exists()
 

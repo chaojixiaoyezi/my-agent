@@ -23,6 +23,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import is_interrupted
@@ -293,7 +294,8 @@ def _gateway_task_links(store, thread_id, load_errors, *, required_task_ids=()):
 
 # LLM: 模型面/钩子/defer只由内部宿主构造，不从请求JSON读取；defer不是force=False，而是明确不执行摘要和CAS。
 # 类用途: 保存会话加载要求；恢复轮可先只读加载来源，等待完整请求准备后再压缩。
-@dataclass(frozen=True)
+@fast_frozen
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class GatewayConversationLoadRequest:
     agent: SimpleAgent
     request: dict

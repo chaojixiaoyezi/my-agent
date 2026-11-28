@@ -8,7 +8,7 @@ from ..runtime_errors import DataCorruptionError
 from .channels import supports_transcript_delivery
 from .execution_threads import EXECUTION_ORIGIN_KEY, IM_TASK_EXECUTION_KEY, execution_origin_thread
 
-_FIELDS = {"owner_id", "source_thread_id", "entry_request_id", "channel", "conversation_id", "actor_id"}
+_FIELDS = frozenset({"owner_id", "source_thread_id", "entry_request_id", "channel", "conversation_id", "actor_id"})
 _MESSAGES = {
     "SCHEDULER_MEMBERSHIP_UNAVAILABLE": "创建者成员状态待核验：群成员权限、网络或完整分页不可用，未授权代为清理。",
     "SCHEDULER_CURRENT_MEMBER_REQUIRED": "当前操作者不在原群，已拒绝代为清理。",

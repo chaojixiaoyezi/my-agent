@@ -91,7 +91,7 @@ class FetchFormatRequest:
 
 # 跟随重定向最多 5 次：防重定向环无限跳转。
 _MAX_REDIRECT_COUNT = 5
-_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CROSS_ORIGIN_SAFE_HEADERS = frozenset({
     "accept", "accept-encoding", "accept-language", "cache-control", "content-language",
     "content-type", "if-match", "if-modified-since", "if-none-match", "if-unmodified-since",

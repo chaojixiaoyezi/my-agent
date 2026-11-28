@@ -46,7 +46,7 @@ def test_standalone_service_retires_expired_receipts(tmp_path):
 
 
 def test_retirement_without_dir_fd_verifies_paths_and_keeps_ambiguous_objects(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "supports_dir_fd", set())
+    monkeypatch.setattr(ops.nofollow_fs, "_DIR_FD_SUPPORTED", False)
     paths = gateway_paths_from_root(tmp_path.resolve() / "gateway")
     expired = _receipt(paths, "expired")
     recent = _receipt(paths, "recent", updated_at=NOW - DAY)

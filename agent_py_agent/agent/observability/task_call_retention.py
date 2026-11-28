@@ -21,6 +21,8 @@ from .task_call_inspector import TaskCallInspector
 from .task_rounds import _parts, _segment_parts, _validate_frame
 from .telemetry_ledger import PARTS, TELEMETRY_VOLUME_MAX_BYTES, _lock
 
+_RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
+
 
 def _policy(home, max_bytes=None):
     owner = Path(home.owner_home_dir)
@@ -284,7 +286,7 @@ def rotate_task_summary(owner):
         return
     import time
     target = f'task_calls_index.{time.time_ns():019d}.jsonl'
-    if os.rename in os.supports_dir_fd:
+    if _RENAME_BY_DIR_FD:
         directory = open_directory_beneath(owner, PARTS)
         try:
             os.rename(parts[-1], target, src_dir_fd=directory, dst_dir_fd=directory)

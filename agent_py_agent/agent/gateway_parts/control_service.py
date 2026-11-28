@@ -112,14 +112,14 @@ from .turn_recovery_control import execute_turn_recovery_control
 from .wake_ops_control import execute_wake_ops_control
 from .workspace_scope import GatewayWorkspaceScopeError, gateway_request_workspace_scope
 
-_ACTIVE_SUBAGENT_STATUSES = {
+_ACTIVE_SUBAGENT_STATUSES = frozenset({
     "PLANNING",
     "PENDING",
     "RUNNING",
     "BLOCKED",
     "PAUSED",
-}
-_DONE_SUBAGENT_STATUSES = {"DONE", "CANCELLED"}
+})
+_DONE_SUBAGENT_STATUSES = frozenset({"DONE", "CANCELLED"})
 
 
 # LLM: 前四项保持原四元组的位置与含义（_control_record_is_executing 等按下标读）；other_labels 是“异常”那一类按

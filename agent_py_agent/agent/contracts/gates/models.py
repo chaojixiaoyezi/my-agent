@@ -209,22 +209,22 @@ class GateDecision:
         return payload
 
 
-_SAFETY_GATES = {
+_SAFETY_GATES = frozenset({
     "approval_binding",
     "network_safety",
     "path_url_command",
     "skill_guard",
     "tool_effect",
     "tool_manifest",
-}
+})
 
-_QUALITY_GATES = {
+_QUALITY_GATES = frozenset({
     "artifact_gate",
     "artifact_provenance",
     "artifact_report",
     "document_content_quality",
     "fact_evidence",
-}
+})
 
 _SAFETY_CODE_PREFIXES = (
     "APPROVAL_",

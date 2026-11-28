@@ -16,6 +16,7 @@ agent_py_agent/
 |-- tests/test_gateway_processing_recovery_source.py  # 恢复本代请求，保留有旧执行来源的原记录
 |-- tests/test_gateway_process_completion_notification.py  # 原线程接收并仅确认一次子进程退出通知
 |-- tests/test_r4_stop_backend_send.py         # 子代理排队取模型名额后仍受原执行轮的停止围栏约束
+|-- tests/test_r4_hot_abc_compatibility.py    # 热路径直接处理内置类型，并保留自定义映射和序列的既有行为
 |-- tests/test_r4_stop_prepared_recovery.py    # 首次停止写入中断后的义务重建和请求换代隔离
 |-- tests/test_r4_stop_undeliverable.py        # 原代缺证的有限补送、冷启动后 PTY 身份隔离和回执退役
 |-- tests/test_r4_stop_overdue_frozen_targets.py  # 证明期限后的后台领取、运行根和受管进程首送

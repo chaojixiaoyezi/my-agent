@@ -79,7 +79,7 @@ from .responses_ws_pool import (
 
 # Responses WebSocket 协议版本头；与官方命令行使用的取值一致，服务端据此启用 response.create 消息。
 BETA_HEADER_VALUE = "responses_websockets=2026-02-06"
-_DROPPED_HEADERS = {"content-type", "accept", "content-length", "user-agent", "openai-beta"}
+_DROPPED_HEADERS = frozenset({"content-type", "accept", "content-length", "user-agent", "openai-beta"})
 # 与 HTTP 传输的默认 UA 保持一致（gateway_helpers._urllib_request），不冒充其他客户端。
 _DEFAULT_USER_AGENT = "my-agent/1.0 (anthropic-compatible client)"
 # 终态事件会带回整份请求配置（含 instructions、tools），单条消息可能很大；只防失控，不截断正常回复。

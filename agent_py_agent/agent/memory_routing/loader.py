@@ -15,7 +15,7 @@ from typing import Any
 
 from .models import MemoryRoute
 
-LIST_FIELDS = {"trigger_keywords", "related_terms"}
+LIST_FIELDS = frozenset({"trigger_keywords", "related_terms"})
 
 
 def load_memory_routes(index_path: str | Path) -> list[MemoryRoute]:

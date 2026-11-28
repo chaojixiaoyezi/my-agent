@@ -179,9 +179,9 @@ _LOGGER = logging.getLogger(__name__)
 # 显式配置 max_tool_rounds 或任务属性仍可覆盖(正数=限制,0=不限制)。
 _DEFAULT_MAX_TOOL_ROUND_COUNT = 5000
 
-_ORCHESTRATION_TOOLS = {
+_ORCHESTRATION_TOOLS = frozenset({
     "create_subagents",
-}
+})
 
 
 # LLM: 冻结单步输入引用，不额外取得执行权限；由工具轮步进器传给原执行链。

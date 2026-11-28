@@ -57,8 +57,8 @@ _ACTIONS = (
 _EMBEDDING_ACTIONS = frozenset({"set_embedding", "disable_embedding"})
 # 写之前就拒绝的两种结果 → 工具控制码；其余失败（参数中心写入出错）按执行失败、副作用未知交给对账。
 _EMBEDDING_REFUSALS = {"PARAMETER_BOUNDARY": "TOOL_PERMISSION_DENIED", "EMBEDDING_HOST_DIFFERS": "EMBEDDING_HOST_DIFFERS"}
-_PROFILE_ID_ACTIONS = {"select", "set_default", "delete_model", "probe"}
-_PROVIDER_ID_ACTIONS = {"save_provider", "delete_provider"}
+_PROFILE_ID_ACTIONS = frozenset({"select", "set_default", "delete_model", "probe"})
+_PROVIDER_ID_ACTIONS = frozenset({"save_provider", "delete_provider"})
 _DESCRIPTION = (
     "直接管理当前用户的模型目录（等价于 TUI /model）：list 列出、add 快捷新增（服务商+模型一步保存）、"
     "save_provider/save_model 保存或编辑、select 切换当前会话模型、set_default 设置新会话默认模型、"

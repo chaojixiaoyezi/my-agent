@@ -42,11 +42,11 @@ def long_content_recovery_context(request: LongContentRecoveryRequest) -> str:
     return "\n".join(lines)
 
 
-_TRUNCATION_WRITE_RECOVERY_CODES = {
+_TRUNCATION_WRITE_RECOVERY_CODES = frozenset({
     "TOOL_PARAMETER_REQUIRED",
     "TOOL_CALL_UNCLOSED",
     "TOOL_INLINE_CONTENT_STREAM_ABORTED",
-}
+})
 
 
 def _needs_long_content_recovery(request: LongContentRecoveryRequest) -> bool:

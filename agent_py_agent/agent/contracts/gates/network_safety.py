@@ -21,8 +21,8 @@ GatewayPortState = Literal["known", "not_applicable", "unavailable"]
 _GATE = "network_safety"
 _DEFAULT_GATEWAY_PROTOCOL_PORT = 8420
 _DEFAULT_PROTECTED_GATEWAY_PORT = _DEFAULT_GATEWAY_PROTOCOL_PORT
-_PRIVATE_HOSTS = {"localhost"}
-_ALWAYS_BLOCKED_HOSTS = {"metadata.google.internal", "metadata.goog"}
+_PRIVATE_HOSTS = frozenset({"localhost"})
+_ALWAYS_BLOCKED_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 _ALWAYS_BLOCKED_NETWORKS = (
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("::ffff:169.254.0.0/112"),

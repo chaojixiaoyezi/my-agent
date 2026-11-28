@@ -38,7 +38,7 @@ from .task_rounds import (
 )
 
 SCHEMA = "task_call_telemetry.v1"
-STATUSES = {"running", "succeeded", "failed", "paused", "cancelled"}
+STATUSES = frozenset({"running", "succeeded", "failed", "paused", "cancelled"})
 _MODEL_SCOPE_LOCK = threading.Lock()
 
 

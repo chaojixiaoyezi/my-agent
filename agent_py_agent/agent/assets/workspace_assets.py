@@ -70,7 +70,7 @@ _CATALOG_LOCK = threading.Lock()
 _CATALOG_REFRESH_PENDING = OrderedDict()
 _CATALOG_REFRESH_WORKER = None
 _BATCH_LIMIT = MAX_ASSET_BYTES * 16
-_DESCRIPTOR_FIELDS = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
+_DESCRIPTOR_FIELDS = frozenset(item.name for item in fields(AssetDescriptor)) | {'schema_version'}
 # 已提交集合的缓存上限。冷重建互斥锁表只保存持有者和等待者。
 _LIST_CACHE_MAX_ENTRIES = 256
 _LIST_CACHE_LOCK = threading.Lock()

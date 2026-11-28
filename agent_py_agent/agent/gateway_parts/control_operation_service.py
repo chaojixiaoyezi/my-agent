@@ -62,15 +62,15 @@ _CONTROL_OPERATION_SCHEMA = "gateway_control_operation.v2"
 _CONTROL_INPUT_DIGEST_LEGACY_VERSION = 1
 _CONTROL_INPUT_DIGEST_TARGET_VERSION = 2
 _CONTROL_INPUT_DIGEST_CURRENT_VERSION = 4
-_CONTROL_INPUT_DIGEST_VERSIONS = {
+_CONTROL_INPUT_DIGEST_VERSIONS = frozenset({
     6,
     5,  # 仅原签名私卡决定action；正常slash仍选择原v1-v4。
     _CONTROL_INPUT_DIGEST_LEGACY_VERSION,
     _CONTROL_INPUT_DIGEST_TARGET_VERSION,
     3,
     _CONTROL_INPUT_DIGEST_CURRENT_VERSION,
-}
-_CONTROL_OPERATION_STATES = {
+})
+_CONTROL_OPERATION_STATES = frozenset({
     "prepared",
     "executing",
     "completed",
@@ -79,7 +79,7 @@ _CONTROL_OPERATION_STATES = {
     "stop_convergence_pending",
     # S1-4（D-4）：只用于 stop。期限内未能证明全部退出，或旧回执没有冻结清单；客户端据此停止轮询，不自动重复停止。
     "physical_exit_unconfirmed",
-}
+})
 # 不再推进的回执状态：保留期到后可退役，客户端据此停止轮询。
 _CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "physical_exit_unconfirmed"})
 # 带冻结清单的 stop 回执仍在收敛中的状态；只有这两种状态需要停止义务驱动。
@@ -99,7 +99,7 @@ _CONTROL_RETENTION_RACY_STAMP_SECONDS = 2.0
 # S4-5g：「目录过新」判定读真实墙钟与文件 mtime 比较，导入时单独绑定，替换本模块 time 属性（只控单调时钟）的调用方不受影响。
 _retention_wall_clock = time.time
 _CONTROL_RETENTION_SCAN_LOCK = threading.Lock()
-_CONTROL_RESULT_PROJECTION_FIELDS = {
+_CONTROL_RESULT_PROJECTION_FIELDS = frozenset({
     "kind",
     "ok",
     "message",
@@ -111,7 +111,7 @@ _CONTROL_RESULT_PROJECTION_FIELDS = {
     "details",
     # 目标请求冻结的完整路径展示事实（S12），只在 full 时出现，IM 适配层回送本条控制回复时沿用。
     "host_path_display",
-}
+})
 
 
 # LLM: Missing stable client identity is a protocol error, not permission to invent a retry key.

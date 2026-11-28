@@ -13,6 +13,7 @@ import logging
 import sqlite3
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from ..agent_core.run_task_workspace_writer import current_run_task_workspace_root
@@ -30,6 +31,7 @@ from .repository import VerificationContext, VerificationEvidence, VerificationE
 
 # 已告警过的工具遥测写入失败类型；同类失败每进程只告警一次并附堆栈，之后降为调试日志，避免逐次工具调用刷屏。
 _TELEMETRY_FAILURE_KINDS_WARNED: set[type[BaseException]] = set()
+_TELEMETRY_WARNING_LOCK = Lock()
 
 
 # LLM: this is the only runtime integration point for the evidence ledger.  Do
@@ -111,8 +113,10 @@ def record_tool_verification(
         raise
     except Exception as exc:
         # 遥测失败不改变工具结果，但不能静默丢失：同类失败首次告警并附堆栈，重复的降为调试日志。
-        first = type(exc) not in _TELEMETRY_FAILURE_KINDS_WARNED
-        _TELEMETRY_FAILURE_KINDS_WARNED.add(type(exc))
+        kind = type(exc)
+        with _TELEMETRY_WARNING_LOCK:
+            first = kind not in _TELEMETRY_FAILURE_KINDS_WARNED
+            _TELEMETRY_FAILURE_KINDS_WARNED.add(kind)
         logging.getLogger(__name__).log(
             logging.WARNING if first else logging.DEBUG,
             "tool telemetry recording failed for %s call %s: %s", call.tool_name, call.call_id, exc,

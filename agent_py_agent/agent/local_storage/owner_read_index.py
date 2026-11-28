@@ -274,13 +274,13 @@ _TIME_FIELDS = {
     "scheduler": "ended_at", "usage": "at",
 }
 _JSON_ROOTS = {
-    "task_rounds": {"schema", "generation", "row"},
-    "telemetry": {"schema", "args_summary", "metadata"},
-    "audit": {"details", "metadata"},
-    "scheduler": {"schema", "metadata", "event", "result"},
-    "usage": {
+    "task_rounds": frozenset({"schema", "generation", "row"}),
+    "telemetry": frozenset({"schema", "args_summary", "metadata"}),
+    "audit": frozenset({"details", "metadata"}),
+    "scheduler": frozenset({"schema", "metadata", "event", "result"}),
+    "usage": frozenset({
         "totals", "by_skill", "daily_history", "last_sequence", "metadata",
-    },
+    }),
 }
 
 

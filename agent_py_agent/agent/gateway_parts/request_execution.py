@@ -11,6 +11,7 @@
 # 模块用途: 协调请求租约、执行与收尾；区别soft预检和provider溢出，统一恢复守住权限、额度与原CAS。
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import math
@@ -30,6 +31,7 @@ from ..backends.errors import ProviderTimeoutError
 from ..backends.provider_backoff import check_provider_retry_start, provider_retry_scope
 from ..command_catalog import system_slash_command_name
 from ..common.continuation import finish_immediate_steps
+from ..common.fast_dataclass import fast_replace
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.audit_lifecycle import (
     AuditLifecycleError,
@@ -472,7 +474,7 @@ class GatewayProjectionReadDeferred(RuntimeError):
         self.execution_attempt_id = context.request.get("execution_attempt_id")
         self.lease_epoch = context.request.get("lease_epoch")
         self.reason = reason
-        super().__init__("前置会话投影读取暂缓，当前执行代次尚未进入正文。原请求会保留并等待重新认领。")
+        builtins.super(GatewayProjectionReadDeferred, self).__init__("前置会话投影读取暂缓，当前执行代次尚未进入正文。原请求会保留并等待重新认领。")
 
 
 @contextmanager
@@ -544,7 +546,7 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
                 try:
                     with _gateway_preparation_read(context):
                         conversation = request_context.gateway_conversation_context(
-                            replace(load_request, defer_compact=True, allow_history_defer=True))
+                            fast_replace(load_request, defer_compact=True, allow_history_defer=True))
                 finally:
                     _record_gateway_stage(context.stages, "conversation_prep_ms", _conversation_prep_started)
                 if isinstance(context.stages, dict):

@@ -38,6 +38,8 @@ from .telemetry_ledger import (
     _number,
 )
 
+_RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
+
 _SCHEMA = "task_rounds.v1"
 
 
@@ -119,7 +121,7 @@ def _rotate_rounds(home, metadata):
     if generation == reference['generation'] and stamp[2] < TELEMETRY_VOLUME_MAX_BYTES:
         return
     if generation == reference['generation']:
-        if os.rename in os.supports_dir_fd:
+        if _RENAME_BY_DIR_FD:
             descriptor = open_directory_beneath(home, _parts(task_id)[:-1])
             try:
                 os.rename(_parts(task_id)[-1], target[-1], src_dir_fd=descriptor, dst_dir_fd=descriptor)

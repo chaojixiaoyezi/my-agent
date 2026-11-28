@@ -222,7 +222,7 @@ def test_projection_rejects_non_exact_types_and_nonfinite_time(protected, field,
 def test_projection_missing_strict_fd_support_fails_closed_without_plain_open(protected, monkeypatch):
     from agent_py_agent.agent import path_access_policy
     p = protected
-    monkeypatch.setattr(path_access_policy.os, "supports_dir_fd", set())
+    monkeypatch.setattr(path_access_policy, "_PROTECTION_FD_SUPPORTED", False)
     decision = PathAccessPolicy.from_values(mode="full", agent_home_root=p.root).check_write(p.source)
     assert not decision.allowed and decision.code == "PATH_AGENTS_SOURCE_PROTECTION_INVALID"
     assert p.source.read_bytes() == p.before

@@ -12,14 +12,6 @@
       "count": 1,
       "reason": "baseline-d9caa95af pending M18"
     },
-    "agent/agent_core/orchestration/background/dispatch.py::_reap_then_settle_unactivated_exit::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M18"
-    },
-    "agent/agent_core/orchestration/background/dispatch.py::_start_background_dispatch::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M18"
-    },
     "agent/agent_core/orchestration/background/dispatch.py::_start_inprocess_dispatch::thread_ctor": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M18"
@@ -36,13 +28,9 @@
       "count": 2,
       "reason": "slots-incompatible: the shared ToolLoopExecuteParams carries undeclared gate state and is defined outside M10"
     },
-    "agent/agent_core/tool_loop/round_execution.py::execute_tool_round::object_setattr": {
+    "agent/agent_core/tool_loop/round_execution.py::execute_tool_round_steps::object_setattr": {
       "count": 2,
-      "reason": "slots-incompatible: the shared ToolLoopExecuteParams carries undeclared gate state and is defined outside M10"
-    },
-    "agent/agent_core/tool_loop/tool_wait_input.py::_reply_params::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
+      "reason": "cold-path: clear the same two shared legacy no-action fields only after a halted tool loop receives a valid execution round"
     },
     "agent/agent_core/tool_loop/tool_wait_input.py::reply_to_pending_input::json_dumps_default": {
       "count": 2,
@@ -78,14 +66,6 @@
     },
     "agent/agent_core/tool_model_generation.py::_request_budget_input_identity::json_dumps_default": {
       "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
-    },
-    "agent/agent_core/tool_model_generation.py::_retry_once_after_timeout::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
-    },
-    "agent/agent_core/tool_model_generation.py::generate_model_response::replace_on_fast_frozen": {
-      "count": 2,
       "reason": "baseline-d9caa95af pending M14"
     },
     "agent/assets/descriptor.py::AccessTarget.__post_init__::super0": {
@@ -160,10 +140,6 @@
       "count": 1,
       "reason": "cold-path: on-demand session listing, reached only on message-count cache misses; delegates the marker's compiler-interned file attribute names (fileno, seek, tell, close)"
     },
-    "agent/gateway_parts/control_service.py::_cancel_request_execution::thread_ctor": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M21"
-    },
     "agent/gateway_parts/control_service.py::_legacy_active_turn_guidance_dedupe_key::json_dumps_default": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M21"
@@ -193,10 +169,6 @@
       "reason": "baseline-d9caa95af pending M21"
     },
     "agent/gateway_parts/http_handlers.py::_read_payload_report::read_write_text": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M21"
-    },
-    "agent/gateway_parts/http_handlers.py::_read_state_report::read_write_text": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M21"
     },
@@ -244,10 +216,6 @@
       "count": 2,
       "reason": "baseline-d9caa95af pending M14"
     },
-    "agent/gateway_parts/request_execution.py::_run_gateway_ask_with_model::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
-    },
     "agent/gateway_parts/response_renderer.py::_int_value::dyn_getattr": {
       "count": 1,
       "reason": "cold-path: client-side response rendering, once per completed response; keys are the four literal context-estimate field names"
@@ -280,25 +248,13 @@
       "count": 1,
       "reason": "cold-path: one process-wide borrowed lease release worker"
     },
-    "agent/tooling/tool_operation_coordinator.py::_invoke_with_lease_renewal::thread_ctor": {
-      "count": 1,
-      "reason": "cold-path: a renewable operation lease owns its existing worker through handler exit"
-    },
     "agent/tooling/tool_operation_coordinator.py::_reconcile_unknown_operation::replace_on_fast_frozen": {
       "count": 1,
       "reason": "cold-path: the unknown-outcome reconciliation branch replaces a storage-layer claim"
     },
-    "cli/gateway_loops.py::_start_orphan_reconcile_loop::thread_ctor": {
+    "cli/gateway_loops.py::_start_gateway_loop_thread::thread_ctor": {
       "count": 1,
-      "reason": "cold-path: loop thread created once"
-    },
-    "cli/gateway_loops.py::_start_owner_maintenance_loop::thread_ctor": {
-      "count": 1,
-      "reason": "cold-path: loop thread created once"
-    },
-    "cli/gateway_loops.py::_start_scheduler_due_loop::thread_ctor": {
-      "count": 1,
-      "reason": "cold-path: loop thread created once"
+      "reason": "cold-path: create each named daemon once when its Gateway controller starts and retain the original handle until shutdown"
     }
   },
   "version": 1

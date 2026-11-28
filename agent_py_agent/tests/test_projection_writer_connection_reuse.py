@@ -276,7 +276,7 @@ def test_handled_sql_error_is_not_reused(path, opens):
 def test_windows_without_dir_fd_keeps_existing_writer_refusal(path, opens, monkeypatch):
     _append(path, 1)
     monkeypatch.setattr(nofollow_fs, "_supports_dir_fd", lambda: False)
-    monkeypatch.setattr(readonly_sqlite.os, "supports_dir_fd", set())
+    monkeypatch.setattr(readonly_sqlite, "_OPEN_BY_DIR_FD", False)
     with pytest.raises(OSError) as error:
         _append(path, 2)
     assert error.value.errno == errno.ENOTSUP

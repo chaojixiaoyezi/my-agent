@@ -36,6 +36,7 @@ from ..auth.middleware import (
 )
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..backends.http import unaccounted_probe_attempt_count
+from ..common import hot_json
 from ..common.build_identity import get_build_identity
 from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
@@ -287,7 +288,7 @@ def send_gateway_lock_busy(handler, error: GatewayLockDeadlineExpired | None = N
                    if reference is not None else "Gateway 已进入写入，结果待确认。请核对原操作状态后再处理。")
     else:
         message = "Gateway 记录正忙，本次未执行，请稍后用同一请求重试。"
-    body = json.dumps({"ok": False, "error_code": GatewayLockDeadlineExpired.error_code,
+    body = hot_json.dumps({"ok": False, "error_code": GatewayLockDeadlineExpired.error_code,
                        "effect_outcome": outcome, "retryable": not started, "message": message, **details},
                       ensure_ascii=False).encode("utf-8")
     handler.close_connection = True
@@ -319,7 +320,7 @@ def _send_inbox_refused(handler, error: GatewayInboxRefused) -> None:
                "effect_outcome": error.effect_outcome, "retryable": error.retryable,
                "message": message, "next_action": next_action, "bound": error.bound, "limit": error.limit,
                "occupied": error.occupied, "requested": error.requested}
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = hot_json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.close_connection = True
     handler.send_response(503 if error.retryable else 413)
     handler.send_header("Content-Type", "application/json; charset=utf-8")

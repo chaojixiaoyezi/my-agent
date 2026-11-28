@@ -10,8 +10,11 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
-from collections import Counter
+import symtable
+from collections import Counter, defaultdict
+from importlib.util import resolve_name
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +32,6 @@ HOT_PREFIXES: tuple[str, ...] = (
     "agent/gateway_parts/execution_control.py",
     "agent/gateway_parts/execution_target.py",
     "agent/gateway_parts/response_renderer.py",
-    "agent/gateway_parts/request_entry_admission.py",
     "agent/gateway_parts/http_input_receipt.py",
     # model chunk
     "agent/backends/",
@@ -227,6 +229,15 @@ class _TriggerScanner(ast.NodeVisitor):
         for statement in node.body:
             self.visit(statement)
         self._scopes.pop()
+
+    def visit_Compare(self, node: ast.Compare) -> None:  # noqa: N802 - ast 回调名
+        if self._in_function():
+            for operation, operand in zip(node.ops, node.comparators):
+                if isinstance(operation, (ast.In, ast.NotIn)):
+                    name = self._canonical(operand) or ""
+                    if name.startswith("os.supports_") and name.count(".") == 1:
+                        self._add("runtime_os_supports")
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802 - ast 回调名
         func = node.func
@@ -428,3 +439,262 @@ def test_w0_primitives_import_no_runtime_layers():
                     target = "agent_py_agent." + target
                 assert not any(target == prefix or target.startswith(prefix + ".")
                                for prefix in _W0_FORBIDDEN_IMPORTS), (relative, target)
+
+
+def _runtime_os_supports_hits(root: Path):
+    hits = {}
+    for relative in _package_files(root):
+        source = (root / relative).read_bytes()
+        if b"supports_" not in source:
+            continue
+        for (qualname, _), count in scan_source(source, frozenset(("runtime_os_supports",))).items():
+            hits[(relative, qualname)] = count
+    return hits
+
+
+def test_production_functions_use_cached_os_supports():
+    assert not (hits := _runtime_os_supports_hits(PACKAGE_ROOT)), hits
+
+
+def test_runtime_os_supports_scanner_distinguishes_queries_and_replacements():
+    source = """
+import os as platform
+from os import supports_fd as fd_ops
+READY = all(f in platform.supports_dir_fd for f in (platform.open, platform.stat))
+class Imported:
+    supports = platform.open in fd_ops
+def outer(eager=platform.open in platform.supports_dir_fd):
+    def window(f):
+        return (x for x in f if x not in fd_ops)
+    async def downstream(f):
+        return f in platform.supports_fd in (fd_ops,)
+    return lambda f: f in platform.supports_fd
+def script():
+    return "return os.open in os.supports_dir_fd"
+def replacement():
+    setattr(platform, "supports_fd", set())
+"""
+    assert dict(scan_source(source, frozenset(("runtime_os_supports",)))) == {
+        ('outer.<locals>.window', 'runtime_os_supports'): 1,
+        ('outer.<locals>.downstream', 'runtime_os_supports'): 1,
+        ('outer', 'runtime_os_supports'): 1,
+    }
+
+
+_MUTATORS = frozenset(["add", "remove", "discard", "pop", "clear", "update", "difference_update", "intersection_update", "symmetric_difference_update", "__ior__", "__iand__", "__isub__", "__ixor__"])
+
+
+_SET_OPERATORS = (ast.BitOr, ast.BitAnd, ast.BitXor, ast.Sub)
+
+
+def _assignments(node):
+    if isinstance(node, ast.Assign):
+        return ((target, node.value) for target in node.targets)
+    if isinstance(node, ast.AnnAssign):
+        return ((node.target, node.value),)
+    return ()
+
+
+def _mutable(value):
+    while isinstance(value, ast.BinOp) and isinstance(value.op, _SET_OPERATORS):
+        value = value.left
+    return (isinstance(value, (ast.Set, ast.SetComp))
+            or isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "set")
+
+
+def _scoped_nodes(tree, table, scopes=()):
+    # 同名局部变量的写入不能证明模块集合可变，用编译器的词法作用域辨别它们。
+    blocks = {(child.get_name(), child.get_lineno()): child for child in table.get_children()}
+
+    def visit(node):
+        yield node, scopes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            name = "lambda" if isinstance(node, ast.Lambda) else node.name
+            body = (node.body,) if isinstance(node, ast.Lambda) else node.body
+            if child := blocks.get((name, node.lineno)):
+                yield from _scoped_nodes(body, child, (*scopes, child))
+            for field, value in ast.iter_fields(node):
+                if field != "body" and isinstance(value, ast.AST):
+                    yield from visit(value)
+                elif field != "body" and isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            yield from visit(item)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child)
+
+    for node in tree:
+        yield from visit(node)
+
+
+def _reference(node, module, scopes):
+    if isinstance(node, ast.Attribute):
+        base = _reference(node.value, module, scopes)
+        return f"{base}.{node.attr}" if base else ""
+    if isinstance(node, ast.Name):
+        for scope in reversed(scopes):
+            if node.id in scope.get_identifiers():
+                name = scope.lookup(node.id)
+                if name.is_global():
+                    break
+                if name.is_local():
+                    return f"{module}.<{scope.get_id()}>.{node.id}"
+        return f"{module}.{node.id}"
+    return ""
+
+
+def readonly_module_sets(sources):
+    """记录可见写调用及导入别名，返回缺少写入证据的模块集合及行号。"""
+    candidates, aliases, writes = {}, defaultdict(set), set()
+    for path, source in sources:
+        module = path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+        package = module if path.endswith("/__init__.py") else module.rpartition(".")[0]
+        tree = ast.parse(source, filename=path)
+        for node in tree.body:
+            for name, value in _assignments(node):
+                if isinstance(name, ast.Name) and _mutable(value):
+                    candidates[f"{module}.{name.id}"] = (path, name.id, name.lineno)
+        for node, scopes in _scoped_nodes(tree.body, symtable.symtable(source, path, "exec")):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                target = ""
+                if isinstance(node, ast.ImportFrom):
+                    requested = "." * node.level + (node.module or "")
+                    target = (resolve_name(requested, package) if node.level else requested) + "."
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    origin = alias.name if target or alias.asname else name
+                    local = _reference(ast.Name(id=name), module, scopes)
+                    aliases[local].add(target + origin)
+            for name, value in _assignments(node):
+                if isinstance(name, ast.Name) and (origin := _reference(value, module, scopes)):
+                    aliases[_reference(name, module, scopes)].add(origin)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATORS:
+                target = _reference(node.func.value, module, scopes)
+                if target in (f"{module}.set", f"{module}.builtins.set") and node.args:
+                    target = _reference(node.args[0], module, scopes)
+                if target:
+                    writes.add(target)
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, _SET_OPERATORS):
+                writes.add(_reference(node.target, module, scopes))
+    # 部分别名指回自身；一条写入证据只展开每个别名前缀一次。
+    for written in writes:
+        pending, expanded = [written], set()
+        while pending:
+            name = pending.pop()
+            candidates.pop(name, None)
+            prefix, suffix = name, ""
+            while prefix:
+                if prefix in aliases and prefix not in expanded:
+                    expanded.add(prefix)
+                    pending.extend(origin + suffix for origin in aliases[prefix])
+                prefix, mark, tail = prefix.rpartition(".")
+                suffix = mark + tail + suffix
+    return sorted(candidates.values())
+
+
+def test_visible_mutation_does_not_escape_lexical_scope():
+    first = """KEEP = {'x'}
+ACTIVE = set()
+REMOTE = {'stored'}
+def unrelated(self):
+    KEEP = set()
+    KEEP.clear()
+    self.KEEP.add(1)
+def read():
+    return getattr(KEEP, 'add')
+"""
+    second = """from . import a as shared
+from .a import REMOTE as alias
+def write():
+    shared.ACTIVE.add(1)
+    local = alias
+    local |= {'new'}
+    local = local.child
+    local.active.add(1)
+"""
+    assert readonly_module_sets((("pkg/a.py", first), ("pkg/b.py", second))) == [("pkg/a.py", "KEEP", 1)]
+
+
+def test_production_module_sets_have_a_writer():
+    sources = (("agent_py_agent/" + path, (PACKAGE_ROOT / path).read_bytes()) for path in _package_files(PACKAGE_ROOT))
+    assert not (hits := readonly_module_sets(sources)), hits
+
+
+def test_supports_dir_fd_has_no_per_call_set_membership():
+    import dis
+    from types import CodeType
+
+    from agent_py_agent.agent.common.nofollow_fs import _supports_dir_fd
+
+    # 老实现把查询藏在 all() 的生成器里，外层字节码本身看不到 CONTAINS_OP。
+    for _ in range(64):
+        _supports_dir_fd()
+    pending = [_supports_dir_fd.__code__]
+    while pending:
+        code = pending.pop()
+        ops = [op.opname for op in dis.get_instructions(code, adaptive=True) if op.opname.startswith("CONTAINS_OP")]
+        assert not ops, (code.co_name, ops)
+        pending.extend(item for item in code.co_consts if isinstance(item, CodeType))
+
+
+_REFERENCE_DIR_FD_SUPPORTED = all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
+
+
+def _reference_dir_fd():
+    return _REFERENCE_DIR_FD_SUPPORTED
+
+
+def test_supports_dir_fd_throughput_with_sixteen_threads(request):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from statistics import median
+    from threading import Barrier
+    from time import perf_counter
+
+    from agent_py_agent.agent.common.nofollow_fs import _supports_dir_fd
+
+    assert _supports_dir_fd() is _reference_dir_fd()
+
+    def rate(call, workers):
+        ready = Barrier(workers)
+
+        def sample(_):
+            fn, clock = call, perf_counter
+            assert fn() is _REFERENCE_DIR_FD_SUPPORTED
+            ready.wait(timeout=10)
+            start = clock()
+            count = 0
+            while clock() - start < 0.16:
+                for _ in range(256):
+                    fn()
+                count += 256
+            return count, start, clock()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            spans = list(pool.map(sample, range(workers)))
+        return sum(n for n, _, _ in spans) / (max(end for _, _, end in spans) - min(start for _, start, _ in spans))
+
+    # 固定时窗、同步启跑；同机交替方向取中位数，让共享 CI 的有效核心数由无锁对照实测。
+    actual, control = {}, {}
+    for call, rates in ((_supports_dir_fd, actual), (_reference_dir_fd, control)):
+        samples = {1: [], 16: []}
+        for order in ((1, 16), (16, 1), (1, 16)):
+            for workers in order:
+                samples[workers].append(rate(call, workers))
+        rates.update({workers: median(values) for workers, values in samples.items()})
+    speedup = actual[16] / actual[1]
+    reference_speedup = control[16] / control[1]
+    # 两端都核验实际调用率；仅无 GIL 的多核解释器应表现出并行加速。
+    for key, value in (("dir_fd_rate_1", actual[1]), ("dir_fd_rate_16", actual[16]),
+                       ("dir_fd_ratio_16_to_1", speedup), ("dir_fd_control_factor", reference_speedup)):
+        request.node.user_properties.append((key, value))
+    print(f"nofollow _supports_dir_fd rate 1={actual[1]:.0f}, 16={actual[16]:.0f}, "
+          f"ratio={speedup:.3f}x, reference={reference_speedup:.3f}x")
+    assert all(rate > 0 for rates in (actual, control) for rate in rates.values())
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        if (os.cpu_count() or 1) >= 4:
+            assert reference_speedup > 1.5, control
+            assert speedup >= max(2.0, reference_speedup / 2), (actual, control)
+        else:
+            assert speedup >= reference_speedup / 2, (actual, control)

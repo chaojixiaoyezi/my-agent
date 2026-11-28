@@ -24,8 +24,8 @@ class TestValidInjectModes:
     def test_valid_inject_modes_contains_expected_values(self):
         assert {"always", "on_hit", "never"} == VALID_INJECT_MODES
 
-    def test_valid_inject_modes_is_set(self):
-        assert isinstance(VALID_INJECT_MODES, set)
+    def test_valid_inject_modes_is_immutable(self):
+        assert isinstance(VALID_INJECT_MODES, frozenset)
 
 
 class TestMemoryRouteModel:

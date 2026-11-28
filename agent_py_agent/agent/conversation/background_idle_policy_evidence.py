@@ -244,7 +244,7 @@ class _SpaceMembership(dict):
         return False
 
 
-_CATALOG_SECTIONS = {"spaces", "bindings", "assets", "receipts", "subscriptions"}
+_CATALOG_SECTIONS = frozenset({"spaces", "bindings", "assets", "receipts", "subscriptions"})
 _CATALOG_VALIDATED = _CATALOG_SECTIONS - {"subscriptions"}
 
 

@@ -78,7 +78,7 @@ _BOUNDARY_FILESYSTEM_TOOL_NAMES = WRITE_TOOL_NAMES | {
     "read_file",
     "search_text",
 }
-_SANDBOX_WRITE_BOUNDARY_TOOL_NAMES = {"run_command", "terminal_session", "lsp"}
+_SANDBOX_WRITE_BOUNDARY_TOOL_NAMES = frozenset({"run_command", "terminal_session", "lsp"})
 _BOUNDARY_CONTEXT_TOOL_NAMES = _BOUNDARY_FILESYSTEM_TOOL_NAMES | _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES
 
 

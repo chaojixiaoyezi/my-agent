@@ -43,6 +43,8 @@ from ..local_storage.owner_read_index import (
 )
 from ..workflows.models import redact_bearer_values
 
+_RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
+
 SCHEMA = "tool_call_telemetry.v1"
 PARTS = ("data", "telemetry")
 # 大于2 MiB的账本追加见证最多核验16 KiB头中尾历史窗口字节（<=2 MiB旧前缀整读核验全部锚点），新增记录另计。
@@ -65,7 +67,7 @@ _LOGGER = logging.getLogger(__name__)
 # 函数用途: 把活动卷封存并创建空的新卷，失败只告警，不能把已成功追加变成工具失败。
 def _seal_active_volume(home):
     try:
-        if os.rename in os.supports_dir_fd:
+        if _RENAME_BY_DIR_FD:
             descriptor = open_directory_beneath(home, PARTS)
             try:
                 stamp = time.time_ns()
@@ -459,7 +461,7 @@ class ToolTelemetryLedger:
             _LAST_APPEND_PRE_STAMP.set(None)
             append_text_beneath(self._home, (*PARTS, "tool_calls.jsonl"), payload)
             pre_stamp = last_append_pre_stamp()
-            if (before is None or before[2] == 0) and os.rename in os.supports_dir_fd:
+            if (before is None or before[2] == 0) and _RENAME_BY_DIR_FD:
                 _sync_active_directory(self._home)
             after = _append_stamp(self._home)
             self._verified_tail_stamp = after

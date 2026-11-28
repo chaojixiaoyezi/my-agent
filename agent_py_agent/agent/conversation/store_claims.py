@@ -117,7 +117,7 @@ def float_value(value: object) -> float:
     return parsed if math.isfinite(parsed) else 0.0
 
 
-_FINISH_STATUSES = {"finished", "failed", "cancelled"}
+_FINISH_STATUSES = frozenset({"finished", "failed", "cancelled"})
 _INVALID_FINISH_STATUS = "invalid_status"
 
 

@@ -1064,7 +1064,7 @@ __all__ = [
 # Guidance model (lightweight — imported by guidance_tool to avoid circular deps)
 # ---------------------------------------------------------------------------
 
-GUIDANCE_TARGET_TYPES = {"agent_run", "thread", "task", "case", "request"}
+GUIDANCE_TARGET_TYPES = frozenset({"agent_run", "thread", "task", "case", "request"})
 
 
 @dataclass(frozen=True)

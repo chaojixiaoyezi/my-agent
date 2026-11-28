@@ -21,6 +21,7 @@ from typing import Any
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
+from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice, ToolProtocolSnapshot
 from . import gateway_helpers
@@ -144,7 +145,7 @@ def _capability_probe_transport_identity(backend: object) -> tuple[object, ...]:
         getattr(backend_cls, "generate", None),
         getattr(backend_cls, "_send_responses_request", None),
     ]
-    if isinstance(backend_dict, Mapping):
+    if is_mapping(backend_dict):
         for attr in (
             "request_json",
             "request_stream",
@@ -178,7 +179,7 @@ def _oauth_credential_fingerprint(ref: Mapping) -> str:
 def _credential_fingerprint(backend: object) -> str:
     """Return a short non-secret SHA-256 digest representing backend auth identity and key."""
     auth_ref = getattr(backend, "auth_ref", None)
-    if isinstance(auth_ref, Mapping):
+    if is_mapping(auth_ref):
         # 轮换访问令牌仍属同一登录；代次来自已冻结的登录引用。
         return _oauth_credential_fingerprint(auth_ref)
     auth_part = str(auth_ref) if auth_ref else ""
@@ -194,7 +195,7 @@ def _credential_fingerprint(backend: object) -> str:
 # 函数用途: 计算能力缓存键中的静态路由头身份，键与日志不含原始头值。
 def _route_header_fingerprint(backend: object) -> str:
     headers = getattr(backend, "custom_headers", None)
-    if not isinstance(headers, Mapping) or not headers:
+    if not is_mapping(headers) or not headers:
         return ""
     material = hot_json.dumps(sorted((str(name).lower(), str(value)) for name, value in headers.items()))
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
@@ -455,7 +456,7 @@ def invalidate_capability_probe_memo(
     if isinstance(previous_key, tuple) and len(previous_key) >= 5:
         keys.add(previous_key)
         logical_targets.add(_logical_probe_identity(previous_key))
-    credential_wide = normalized_reason != "http_400_tool" and isinstance(getattr(backend, "auth_ref", None), Mapping)
+    credential_wide = normalized_reason != "http_400_tool" and is_mapping(getattr(backend, "auth_ref", None))
     with _capability_probe_lock:
         if credential_wide:
             for credential in {key[-1] for key in keys}:
@@ -493,13 +494,13 @@ def _http_rejection_reason(exc: BaseException, request_body: object = None) -> s
 def _is_tool_rejection_error(exc: BaseException, request_body: object = None) -> bool:
     """Check whether an HTTP 400 rejection targets tool calling capability."""
     details = getattr(exc, "details", None)
-    provider = details.get("provider_error") if isinstance(details, Mapping) else None
-    error = provider.get("error") if isinstance(provider, Mapping) else None
-    if not isinstance(error, Mapping) and isinstance(provider, Mapping):
+    provider = details.get("provider_error") if is_mapping(details) else None
+    error = provider.get("error") if is_mapping(provider) else None
+    if not is_mapping(error) and is_mapping(provider):
         error = provider
-    param = str(error.get("param") or "").lower() if isinstance(error, Mapping) else ""
-    code = str(error.get("code") or "").lower() if isinstance(error, Mapping) else ""
-    message = str(error.get("message") or "").lower() if isinstance(error, Mapping) else ""
+    param = str(error.get("param") or "").lower() if is_mapping(error) else ""
+    code = str(error.get("code") or "").lower() if is_mapping(error) else ""
+    message = str(error.get("message") or "").lower() if is_mapping(error) else ""
     exc_text = str(exc).lower()
     if "configuration_update" in param or "configuration_update" in message:
         return False
@@ -507,7 +508,7 @@ def _is_tool_rejection_error(exc: BaseException, request_body: object = None) ->
     if any(token in haystack for token in ("tool", "function_call", "function calling", "functions")):
         return True
     return bool(
-        isinstance(request_body, Mapping)
+        is_mapping(request_body)
         and request_body.get("tools")
         and any(token in param for token in ("tool", "function"))
     )
@@ -899,7 +900,7 @@ class HttpBackend(BaseBackend):
                 return cached
             key = _capability_probe_key(self)
             revocation_generation = _probe_revocation_generation(key[-1])
-            oauth = isinstance(getattr(self, "auth_ref", None), Mapping)
+            oauth = is_mapping(getattr(self, "auth_ref", None))
             memo_hit, _generation = self._install_memo_capability(key, revocation_generation=revocation_generation)
             if memo_hit is not None:
                 return memo_hit

@@ -951,6 +951,13 @@ def _run_lock_sidecar_sweeper(stop_event: threading.Event, sweeper: _LockSidecar
         sweeper.close()
 
 
+def _start_gateway_loop_thread(name: str, target: Callable, args: tuple) -> threading.Thread:
+    """只在控制器启动时创建守护线程；返回原句柄，供所有者停止后等待退出。"""
+    thread = threading.Thread(name=name, target=target, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
 # LLM: 清扫线程与派发线程共用同一停止事件，随网关停止退出；初始化失败只打印，不影响派发。
 # 函数用途: 启动独立的锁 sidecar 增量清扫线程并返回线程对象。
 def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: threading.Event) -> threading.Thread | None:
@@ -960,14 +967,7 @@ def _start_lock_sidecar_sweeper(context, paths: GatewayPaths, stop_event: thread
         _print_gateway_loop_error("gateway_lock_sidecar_cleanup.initialize", "lock-sidecar-cleanup", exc)
         return None
     views = _GatewayViewMaintenance(context, paths)
-    thread = threading.Thread(
-        target=_run_lock_sidecar_sweeper,
-        name="gateway-lock-sidecar-sweep",
-        args=(stop_event, sweeper, views),
-        daemon=True,
-    )
-    thread.start()
-    return thread
+    return _start_gateway_loop_thread("gateway-lock-sidecar-sweep", _run_lock_sidecar_sweeper, (stop_event, sweeper, views))
 
 
 def _maintain_gateway_history_repairs() -> None:
@@ -1024,9 +1024,7 @@ class _DispatcherMaintenanceLanes:
         self.running = True
         try:
             for site, step in lanes:
-                thread = threading.Thread(target=self._run, args=(site, step),
-                                          name=f"gateway-lane-{site.worker_id}", daemon=True)
-                thread.start()
+                thread = _start_gateway_loop_thread(f"gateway-lane-{site.worker_id}", self._run, (site, step))
                 started.append(thread)
                 if site is _READY_INDEX_SITE:
                     self._ready_thread = thread
@@ -2310,14 +2308,7 @@ def _start_orphan_reconcile_loop(
         return None
     if reconciler.interval <= 0:
         return None
-    thread = threading.Thread(
-        target=reconciler.run,
-        name="gateway-orphan-reconcile",
-        args=(stop_event,),
-        daemon=True,
-    )
-    thread.start()
-    return thread
+    return _start_gateway_loop_thread("gateway-orphan-reconcile", reconciler.run, (stop_event,))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -2337,14 +2328,7 @@ def _start_owner_maintenance_loop(
     hints = getattr(getattr(context, "agent", None), "_owner_wake_hints", None)
     if hints is not None and controller.interval > 0:
         hints.bind_controller("maintenance", controller)
-    thread = threading.Thread(
-        target=controller.run,
-        name="gateway-owner-maintenance",
-        args=(stop_event,),
-        daemon=True,
-    )
-    thread.start()
-    return thread
+    return _start_gateway_loop_thread("gateway-owner-maintenance", controller.run, (stop_event,))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -2361,14 +2345,7 @@ def _start_scheduler_due_loop(
     hints = getattr(getattr(context, "agent", None), "_owner_wake_hints", None)
     if hints is not None:
         hints.bind_controller("scheduler_due", controller)
-    thread = threading.Thread(
-        target=controller.run,
-        name="gateway-scheduler-due",
-        args=(stop_event,),
-        daemon=True,
-    )
-    thread.start()
-    return thread
+    return _start_gateway_loop_thread("gateway-scheduler-due", controller.run, (stop_event,))
 
 
 # LLM: 返回下一拍前要等的秒数：有活 0、空闲 site.interval、出错 max(interval, 退避)（连续出错翻倍封顶 30 秒，打印限流）。

@@ -18,10 +18,10 @@ from ..contracts.error_taxonomy import error_contract
 from .batching import BatchContinuation
 
 # 旧工作流回执中的确切传输错误码，按同一工具超时合同判定。
-_LEGACY_TRANSIENT_CODES = {
+_LEGACY_TRANSIENT_CODES = frozenset({
     'TIMEOUT', 'NETWORK_TIMEOUT', 'CONNECTION_REFUSED',
     'HTTP_503_SERVICE_UNAVAILABLE', 'HTTP_504_GATEWAY_TIMEOUT',
-}
+})
 _SIDE_EFFECTING_MODES: tuple[str, ...] = (
     'tool_call',
     'notification',

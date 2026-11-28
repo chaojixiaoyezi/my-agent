@@ -23,7 +23,7 @@ from . import safe_asset_id
 
 ASSET_KINDS = ("monitor", "workflow", "script", "skill")
 SCHEMA_VERSION = "asset_descriptor.v1"
-REQUIRED_DEFINITION_KEYS = {'name', 'access_targets', 'data_sources', 'credential_refs', 'io_contract'}
+REQUIRED_DEFINITION_KEYS = frozenset({'name', 'access_targets', 'data_sources', 'credential_refs', 'io_contract'})
 _TOKEN_METRICS = frozenset(('tokens', 'max_tokens', 'input_tokens', 'output_tokens', 'total_tokens',
                           'token_count', 'prompt_tokens', 'completion_tokens'))
 # 短sk-前缀也可能是locale或引用名；真实密钥形状由公共redactor统一识别。

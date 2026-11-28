@@ -13,6 +13,7 @@ GET /result/<id>、GET /progress/<id>、GET /status、POST /stop、POST /client/
 # 路由导入按对外 HTTP 分组顺序排列，保持和下方分派表一致。
 # ruff: noqa: I001
 
+import builtins
 import errno
 import importlib
 import inspect
@@ -101,14 +102,14 @@ class GatewayHTTPServerParams:
 
 
 # 回环地址:仅本机可达。空串/0.0.0.0/::/LAN IP 一律判非回环(=暴露到网络,须鉴权)。默认仅监听回环地址。
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
 
 
-_CLIENT_DISCONNECT_ERRNOS = {
+_CLIENT_DISCONNECT_ERRNOS = frozenset({
     errno.EPIPE,
     errno.ECONNABORTED,
     errno.ECONNRESET,
-}
+})
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -289,7 +290,7 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
     def end_headers(self) -> None:
         self._headers_committed = True
         gateway_request_response_committed()
-        super().end_headers()
+        builtins.super(GatewayHTTPHandler, self).end_headers()
 
     def _dispatch_gateway_route(self, method: str) -> None:
         self._inject_auth_middleware()

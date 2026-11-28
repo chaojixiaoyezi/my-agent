@@ -21,7 +21,7 @@ from time import monotonic
 from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, _supports_dir_fd, open_directory_beneath
 from ..common.process_identity import process_birth
 from ..gateway_parts.daemon_metadata import process_host_id
 
@@ -65,10 +65,7 @@ def _supported() -> bool:
         fcntl is not None
         and bool(getattr(os, "O_NOFOLLOW", 0))
         and bool(getattr(os, "O_DIRECTORY", 0))
-        and all(
-            function in os.supports_dir_fd
-            for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink)
-        )
+        and _supports_dir_fd()
     )
 
 

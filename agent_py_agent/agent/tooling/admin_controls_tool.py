@@ -44,7 +44,7 @@ TOOL_NAME = "admin_controls"
 _MAX_OWNERS_COUNT = 200
 _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource": "resource_grant",
                    "revoke_resource": "resource_revoke"}
-_USER_ACTIONS = {"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"}
+_USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"})
 # 拒绝原因码到错误码：身份/范围类是权限拒绝，策略文件坏了按持久化阻塞，其余按参数错误
 _REASON_CODES = {"not_admin": "ADMIN_CONTROL_DENIED", "admin_self_only": "ADMIN_CONTROL_DENIED",
                  "policy_unreadable": "TOOL_PERSISTENCE_FAILED"}

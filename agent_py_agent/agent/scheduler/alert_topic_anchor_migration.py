@@ -28,8 +28,8 @@ from . import alert_topic_anchors as anchors
 
 _PROGRESS_PARTS = (*anchors._STORE_PARTS, 'migration.json')
 _PROGRESS_SCHEMA = 'alert_topic_anchors.migration.v2'
-_PHASES = {'initializing', 'root', 'top_start', 'top_item', 'top_separator',
-    'bucket_start', 'bucket_item', 'bucket_separator', 'tail', 'publish', 'complete'}
+_PHASES = frozenset({'initializing', 'root', 'top_start', 'top_item', 'top_separator',
+    'bucket_start', 'bucket_item', 'bucket_separator', 'tail', 'publish', 'complete'})
 
 
 # LLM: Class-owned limits preserve all budgets without unregistered module numeric declarations.

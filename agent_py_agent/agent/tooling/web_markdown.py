@@ -6,9 +6,9 @@ from html.parser import HTMLParser
 
 from .web_html_preview import visible_html_text
 
-_SKIP_TAGS = {"script", "style", "noscript", "svg", "head"}
-_HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-_BREAK_TAGS = {"p", "div", "section", "article", "main", "tr", "br"}
+_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "head"})
+_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_BREAK_TAGS = frozenset({"p", "div", "section", "article", "main", "tr", "br"})
 _BLOCK_END_TAGS = _HEADING_TAGS | {"p", "div", "section", "article", "main", "li", "tr"}
 
 

@@ -9,7 +9,7 @@ from typing import Any
 
 from .config_layers import ConfigLayer, EffectiveConfig, compact_policy_percent, merge_config_layers
 
-INTERNAL_RUNTIME_CONFIG_FIELDS = {
+INTERNAL_RUNTIME_CONFIG_FIELDS = frozenset({
     "_capacity_resolution",
     "_compact_trigger_previous_auto",
     "config_layers",
@@ -18,7 +18,7 @@ INTERNAL_RUNTIME_CONFIG_FIELDS = {
     "host_credential_env_names",
     "host_home_snapshot",
     "runtime_guard_policy",
-}
+})
 
 
 # LLM: 宿主专有和模型目录投影均不进入公开键；元数据只限定输入，不签发权限或重建运行秘密。

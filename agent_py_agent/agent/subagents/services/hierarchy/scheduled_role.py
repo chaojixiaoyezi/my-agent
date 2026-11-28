@@ -8,15 +8,15 @@ from ...role_contracts import normalize_subagent_role
 from ...role_templates import role_template_id_for_role
 from .tool_policy import LeafWriteIntentRequest, should_infer_leaf_coding_tools
 
-_PLACEHOLDER_ROLES = {"", "general", "child"}
-_PLACEHOLDER_AGENT_NAMES = {
+_PLACEHOLDER_ROLES = frozenset({"", "general", "child"})
+_PLACEHOLDER_AGENT_NAMES = frozenset({
     "",
     "worker",
     "general",
     "subagent",
     "agent",
     "child",
-}
+})
 
 
 def child_context_manifest(parent: Any, spec: Any):

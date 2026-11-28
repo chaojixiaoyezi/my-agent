@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-_OWNER_HOME_ALIAS_TOOL_NAMES = {
+_OWNER_HOME_ALIAS_TOOL_NAMES = frozenset({
     "apply_patch",
     "edit_file",
     "find_files",
@@ -16,13 +16,13 @@ _OWNER_HOME_ALIAS_TOOL_NAMES = {
     "read_file",
     "search_text",
     "write_file",
-}
-_READ_BOUNDARY_TOOL_NAMES = {
+})
+_READ_BOUNDARY_TOOL_NAMES = frozenset({
     "find_files",
     "list_files",
     "read_file",
     "search_text",
-}
+})
 _MODEL_OWNER_HOME_ALIAS = "~/.my-agent/owner"
 
 

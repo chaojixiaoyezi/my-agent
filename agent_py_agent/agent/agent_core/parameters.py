@@ -16,9 +16,9 @@ from pathlib import Path
 
 from ..common.value_parsing import bool_value, non_negative_int, positive_int
 
-ONE_SHOT_TOOL_NAMES = {
+ONE_SHOT_TOOL_NAMES = frozenset({
     "create_subagents",
-}
+})
 
 
 def _one_shot_tool_call_key(payload: dict[str, object]) -> str:

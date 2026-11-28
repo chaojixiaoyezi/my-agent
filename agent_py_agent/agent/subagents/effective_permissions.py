@@ -7,7 +7,7 @@ from typing import Any
 
 from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
 
-_ACCESS_MODES = {"restricted", "workspace-write", "full-access"}
+_ACCESS_MODES = frozenset({"restricted", "workspace-write", "full-access"})
 _DEFAULT_CHILD_ACCESS_MODE = "workspace-write"
 
 

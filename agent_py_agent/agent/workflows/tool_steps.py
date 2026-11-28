@@ -16,22 +16,22 @@ from .models import output_value, payload, redact_bearer_values
 WORKFLOW_TOOL_RECEIPT_SCHEMA = "workflow-tool-receipt.v1"
 
 # 默认禁止递归运行工作流的工具名称
-_RECURSIVE_WORKFLOW_TOOL_NAMES = {
+_RECURSIVE_WORKFLOW_TOOL_NAMES = frozenset({
     "workflows",
     "workflows.run",
     "workflow_run",
     "run_workflow",
     "workflow.run",
-}
+})
 
 # 默认受保护/破坏性工具名称，需要显式授权
-_DEFAULT_DESTRUCTIVE_TOOL_NAMES = {
+_DEFAULT_DESTRUCTIVE_TOOL_NAMES = frozenset({
     "delete_file",
     "rm",
     "remove_file",
     "drop_table",
     "truncate_table",
-}
+})
 
 
 # 函数用途: 解析单个参数引用，支持 $inputs、上游 outputs、step.input_snapshot 与字面量。

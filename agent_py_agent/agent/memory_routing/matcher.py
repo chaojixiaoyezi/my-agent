@@ -13,7 +13,7 @@ from .models import MemoryPathResolution, MemoryReadReceipt, MemoryRoute, Memory
 if TYPE_CHECKING:
     from ..memory_store.recall import MemoryRecallScope
 
-VALID_MODES = {"soft", "strict"}
+VALID_MODES = frozenset({"soft", "strict"})
 
 
 def match_routes(

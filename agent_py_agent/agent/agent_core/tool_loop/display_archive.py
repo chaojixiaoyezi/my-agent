@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from typing import Any
 
+from ...common.mapping_types import is_mapping
+
 
 # LLM: 调用方必须是完成的真实ToolResult；child使用agent_thread_id而非父conversation_thread_id。
 # 函数用途: 对本次输出保存公开原文归档；无会话或归档失败时返回明确展示缺口，不影响执行结果。
@@ -55,7 +57,7 @@ def command_display_incomplete(display: object) -> bool:
 def _original_output(event: Any) -> str:
     result = event.result
     archive = result.metadata.get("archive_output_record")
-    if not isinstance(archive, Mapping) or not archive.get("output_externalized"):
+    if not is_mapping(archive) or not archive.get("output_externalized"):
         return str(result.output or "")
     from ...memory_archive.artifact.reader import (
         ReadToolOutputArtifactRequest,

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -20,10 +20,10 @@ from .network_safety import (
     private_host_or_ip_is_allowlisted,
 )
 
-_PATH_KEYS = {"path", "file_path", "target_path", "output_path", "working_dir", "cwd", "directory"}
-_URL_KEYS = {"url", "endpoint", "webhook_url"}
-_COMMAND_KEYS = {"command", "cmd", "argv"}
-_PRIVATE_HOSTS = {"localhost"}
+_PATH_KEYS = frozenset({"path", "file_path", "target_path", "output_path", "working_dir", "cwd", "directory"})
+_URL_KEYS = frozenset({"url", "endpoint", "webhook_url"})
+_COMMAND_KEYS = frozenset({"command", "cmd", "argv"})
+_PRIVATE_HOSTS = frozenset({"localhost"})
 
 # LLM: 私网总开关由宿主传入，逐调用显式 False 可收紧部署设置；本事实对象不读取环境或增加授权。
 # 类用途: 保存工具参数预检所需的同一次路径和网络设置。
@@ -245,11 +245,11 @@ def _normalized_roots(workspace_root: Path, workspace_roots: list[Path] | None) 
     return roots or [Path.cwd().resolve(strict=False)]
 
 
-def _matching_fields(data: Mapping[object, object], names: set[str]) -> list[tuple[object, object]]:
+def _matching_fields(data: Mapping[object, object], names: Collection[str]) -> list[tuple[object, object]]:
     return [(key, value) for key, value in data.items() if str(key) in names]
 
 
-def _matching_values(data: Mapping[object, object], names: set[str]) -> list[tuple[str, object]]:
+def _matching_values(data: Mapping[object, object], names: Collection[str]) -> list[tuple[str, object]]:
     return [(str(key), item) for key, value in _matching_fields(data, names) for item in _iter_values(value)]
 
 

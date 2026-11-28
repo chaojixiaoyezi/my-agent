@@ -248,7 +248,7 @@ def _unique_roots(values) -> list[str]:
     return result
 
 
-_GENERIC_AGENT_NAMES = {
+_GENERIC_AGENT_NAMES = frozenset({
     "",
     "general",
     "worker",
@@ -260,8 +260,8 @@ _GENERIC_AGENT_NAMES = {
     "agent-d1-researcher",
     "agent-d1-writer",
     "agent-d1-tester",
-}
-_GENERIC_LINEAGE_ROLES = {
+})
+_GENERIC_LINEAGE_ROLES = frozenset({
     "worker",
     "general",
     "researcher",
@@ -270,7 +270,7 @@ _GENERIC_LINEAGE_ROLES = {
     "bug-finder",
     "coordinator",
     "leaf-worker",
-}
+})
 _INDEXED_SYSTEM_AGENT_RE = re.compile(r"^agent-d\d+-(?P<role>[a-z0-9_-]+)-(?P<index>\d+)$")
 
 

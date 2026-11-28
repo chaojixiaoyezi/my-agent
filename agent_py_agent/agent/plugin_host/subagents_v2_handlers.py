@@ -36,7 +36,7 @@ from ..user_space.runtime_paths import runtime_paths_for_agent
 from .errors import HostAPIError
 from .tasks import resource_id
 
-_TERMINAL = {"DONE", "FAILED", "CANCELLED", "ABANDONED", "TAKEN_OVER", "TIMEOUT", "CHANNEL_ERROR"}
+_TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TAKEN_OVER", "TIMEOUT", "CHANNEL_ERROR"})
 # LLM: 原服务只读构造不创建manager/DB；注入agent须属同一owner；目录逐段nofollow，坏记录不降级空列表。
 # 函数用途: 找出本owner原持久化读取口。
 def _readers(context, agent, *, payload=None, store=None):

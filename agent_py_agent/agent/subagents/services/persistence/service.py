@@ -128,7 +128,7 @@ class _RunIndexMaintenanceRun:
         return not self._done.is_set()
 
 
-_HIGH_RISK_FAILURE_TYPES = {"tool_output_context_overflow", "context_overflow", "blackbox_output_overflow"}
+_HIGH_RISK_FAILURE_TYPES = frozenset({"tool_output_context_overflow", "context_overflow", "blackbox_output_overflow"})
 
 
 # LLM: 缓存时效比较统一经过此局部时钟入口；不得替代持久化生命周期时间，测试只应打桩这里而非全局 time 模块。

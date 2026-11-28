@@ -42,7 +42,10 @@ DEFAULT_DANGEROUS_PATH_ROOTS = (
     "~/.kube",
     "~/.docker",
 )
-_VALID_MODES = {PATH_ACCESS_MODE_NORMAL, PATH_ACCESS_MODE_FULL}
+_VALID_MODES = frozenset((PATH_ACCESS_MODE_NORMAL, PATH_ACCESS_MODE_FULL))
+_PROTECTION_FD_SUPPORTED = (
+    os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.stat in os.supports_follow_symlinks
+)
 # 一次运行的读取范围只有这三种，与 PathAccessPolicy.check 的判定顺序一一对应：先看 owner 墙，再看 full，最后是 normal。
 # 常量用途: 给“按调用方实际路径范围渲染工具说明”这类展示用；它们是宿主策略的归类，不是授权本身。
 PATH_SCOPE_OWNER_WALL = "owner_wall"
@@ -1687,9 +1690,7 @@ def _protection_open_node(parent: int, name: str, *, directory: bool) -> int:
 def _protection_file(path: Path, *, read_config: bool = False) -> tuple[bytes, str]:
     parent = descriptor = None
     try:
-        if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
-                or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
-                or os.stat not in os.supports_follow_symlinks):
+        if not _PROTECTION_FD_SUPPORTED or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
             raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: no strict FD support")
         directory_flags = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY)) | os.O_NOFOLLOW | os.O_DIRECTORY
         parent = os.open(path.anchor, directory_flags)

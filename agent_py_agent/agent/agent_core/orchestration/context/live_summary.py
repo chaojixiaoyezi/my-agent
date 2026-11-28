@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-_ORCHESTRATION_TOOLS = {
+_ORCHESTRATION_TOOLS = frozenset({
     "create_subagents",
-}
+})
 # 实时摘要中内联 JSON 的最大字符数，超长改为引用不塞正文。
 _MAX_INLINE_JSON_CHARS = 900
 # 实时摘要中内联文本的最大字符数，超长截断。

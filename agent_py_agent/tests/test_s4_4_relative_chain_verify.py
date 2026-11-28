@@ -222,7 +222,7 @@ def test_projection_verify_falls_back_to_absolute_lstat_without_stat_dir_fd(tmp_
         return original(*args, **kwargs)
 
     monkeypatch.setattr(os, "stat", stat_without_dir_fd)
-    monkeypatch.setattr(os, "supports_dir_fd", set(os.supports_dir_fd) - {original})
+    monkeypatch.setattr(ro, "_STAT_BY_DIR_FD", False)
     assert _read(path) == (17,)
     with pytest.raises(ProjectionReadUnavailableError) as caught:
         with readonly_sqlite_connection(path, blocking=False) as db:

@@ -8,6 +8,12 @@ from types import MappingProxyType
 _last_mapping = local()
 
 
+def is_mapping(value: object) -> bool:
+    """内建映射无需查询 ABC。自定义类型仍沿 Mapping 的完整判定。"""
+    kind = type(value)
+    return kind is dict or kind is MappingProxyType or isinstance(value, Mapping)
+
+
 def is_structured_mapping(value: object) -> bool:
     kind = type(value)
     if kind is dict or kind is MappingProxyType:

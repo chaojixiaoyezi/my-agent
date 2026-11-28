@@ -245,7 +245,7 @@ def redact_datasource_values(value, secrets):
     return value
 
 
-_SPEC_CONTENT_KEYS = {'title', 'description', 'dsn_template', 'host', 'database', 'username', 'options'}
+_SPEC_CONTENT_KEYS = frozenset({'title', 'description', 'dsn_template', 'host', 'database', 'username', 'options'})
 
 
 # LLM: 只在DatasourceConnectionSpec顶层保护宿主结构属性，对用户内容与options嵌套数据执行完整递归脱敏。

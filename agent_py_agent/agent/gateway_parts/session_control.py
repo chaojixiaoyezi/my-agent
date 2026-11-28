@@ -8,7 +8,7 @@ from ..conversation.control_commands import ConversationControlResult, parse_con
 from ..user_space.approval_mode import is_permission_admin
 from .execution_target import read_gateway_execution_target
 
-_OPERATIONS={'status','context','stop','steer','recover','compact','endtask','wakes','approve','deny'}
+_OPERATIONS=frozenset({'status','context','stop','steer','recover','compact','endtask','wakes','approve','deny'})
 
 
 # LLM: 列表只包含当前 owner 的线程编号、类型和状态，不读取消息正文；控制资格必须在服务端复核管理员身份。

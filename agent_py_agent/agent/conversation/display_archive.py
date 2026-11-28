@@ -19,6 +19,8 @@ from ..common.sharded_dir_routing import (
     legacy_fallback_enabled,
 )
 
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
 DISPLAY_PAGE_ROWS_COUNT = 256
@@ -261,7 +263,7 @@ def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
 # 函数用途: 固定归档的桶或UUID目录，退出关闭描述符。
 @contextmanager
 def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = False):
-    if os.open in os.supports_dir_fd:
+    if _OPEN_BY_DIR_FD:
         descriptor = open_directory_beneath(root, parts, create=create, require_dir_fd=True)
         try:
             yield descriptor

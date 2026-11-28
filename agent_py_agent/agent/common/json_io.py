@@ -29,6 +29,8 @@ from .nofollow_fs import (
     split_existing_anchor,
 )
 
+_CHMOD_CAN_NOFOLLOW = os.chmod in os.supports_follow_symlinks
+
 
 # LLM: 错误格式化只在实际错误路径加载原实现，避免SDK正常预载拉入模型账本；签名、异常和返回值原样保留。
 # 函数用途: 延迟取得统一错误报告器，不复制错误分类逻辑。
@@ -875,7 +877,7 @@ def _stage_capped_file(path: Path, data: bytes, *, private: bool) -> None:
         if private:
             if hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), 0o600)
-            elif os.chmod in os.supports_follow_symlinks:
+            elif _CHMOD_CAN_NOFOLLOW:
                 os.chmod(path, 0o600, follow_symlinks=False)
         handle.write(data)
         handle.flush()

@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
+from ..common.mapping_types import is_mapping
 
 # 响应头白名单：只有这些头名（或前缀）允许进诊断。带注释说明用途；不认识的头一律不记。
 _REJECTION_HEADER_ALLOWLIST = frozenset({
@@ -151,7 +152,7 @@ def provider_rejection_diagnostic(
 #   状态码不合法时整体返回空（没有 typed 事实就不展示诊断）。
 # 函数用途: 把一份可能来自持久化或异常 details 的诊断清洗成可安全展示的子集。
 def public_rejection_diagnostic(value: object) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
+    if not is_mapping(value):
         return {}
     status = value.get("status_code")
     if type(status) is not int or not (100 <= status <= 599):

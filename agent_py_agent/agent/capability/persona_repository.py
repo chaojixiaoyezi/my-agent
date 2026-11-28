@@ -47,11 +47,11 @@ _DEFAULT_PROMPT_MAX_CHARS = 20_000
 _SAME_KEY_ENTRIES_MAX_ENTRIES = 8
 # 同键旧条目在回执里的单行预览最多字符数。
 _SAME_KEY_PREVIEW_MAX_CHARS = 120
-_LEGACY_TEMPLATE_PLACEHOLDER_VALUES = {
+_LEGACY_TEMPLATE_PLACEHOLDER_VALUES = frozenset({
     "(简短结论 / 详细解释 / 带步骤)",
     "(格式、长度、要不要代码/表格/要点)",
     "(预算 / 合规 / 设备 / 不能碰的)",
-}
+})
 
 
 class PersonaRepositoryError(RuntimeError):

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ...common.fast_dataclass import fast_frozen
 from ...tooling.content_transport_policy import streaming_inline_write_abort_limit
 
-_WRITE_TOOL_NAMES = {"write_file"}
+_WRITE_TOOL_NAMES = frozenset({"write_file"})
 _JSON_TOOL_RE = re.compile(r'"tool"\s*:\s*"(?P<tool>write_file)"')
 _JSON_PATH_RE = re.compile(r'"(?:path|target_path)"\s*:\s*"(?P<path>(?:\\.|[^"\\]){0,240})"')
 _JSON_CONTENT_RE = re.compile(r'"content"\s*:\s*"')

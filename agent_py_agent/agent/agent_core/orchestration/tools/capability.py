@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from ....core import SimpleAgent
 
 _FILESYSTEM_WRITE_TOOLS = WRITE_TOOL_ORDER
-_CAPABILITY_DECISIONS = {"grant", "deny"}
+_CAPABILITY_DECISIONS = frozenset({"grant", "deny"})
 
 
 @dataclass(frozen=True)

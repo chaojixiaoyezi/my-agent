@@ -1333,7 +1333,7 @@ _FTS_RETIRED_MAP_INDEX_SQL = """CREATE INDEX maintenance_fts_retired_map_id
 _FTS_TABLES = {'maintenance_fts_job': _FTS_JOB_SQL,
                'maintenance_fts_docs': _FTS_DOCS_SQL, 'maintenance_fts_delta': _FTS_DELTA_SQL,
                'maintenance_fts_retired_map': _FTS_RETIRED_MAP_SQL}
-_FTS_PHASES = {'copy', 'delta', 'verify', 'map_gc', 'map', 'complete'}
+_FTS_PHASES = frozenset({'copy', 'delta', 'verify', 'map_gc', 'map', 'complete'})
 
 
 # LLM: 初始化器只捕获OperationalError；延期维护不能变成功，也不包装撤权异常。

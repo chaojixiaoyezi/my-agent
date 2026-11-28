@@ -8,7 +8,7 @@ from typing import Any
 
 from .artifact_integrity import ArtifactIntegrityDecision, ArtifactIntegrityIssue
 
-_WEB_ASSET_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".cjs"}
+_WEB_ASSET_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".cjs"})
 _STATIC_SITE_ISSUE_CODES = {
     "missing_required_files": "STATIC_SITE_MISSING_REQUIRED_FILES",
     "placeholder_hits": "STATIC_SITE_PLACEHOLDER_HITS",

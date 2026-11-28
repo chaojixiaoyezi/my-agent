@@ -329,7 +329,7 @@ def _validate_generic_request(request: ArtifactAcceptanceRequest) -> ArtifactAcc
     return _validate_generic(path)
 
 
-_BUILTIN_OPENER_KINDS = {"csv", "xlsx", "pdf", "docx", "json"}
+_BUILTIN_OPENER_KINDS = frozenset({"csv", "xlsx", "pdf", "docx", "json"})
 
 
 def _has_generic_structure_requirements(contract: dict[str, object]) -> bool:

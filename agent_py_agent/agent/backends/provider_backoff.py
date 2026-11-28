@@ -1,6 +1,7 @@
 """在实际传输门共享供应商退避，并保存可跨重排的失败时间和截止。"""
 from __future__ import annotations
 
+import builtins
 import hashlib
 import hmac
 import json
@@ -331,12 +332,12 @@ class ProviderRetryBudgetExpired(ProviderTransientError):
     error_code = PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED
 
     def __init__(self):
-        super().__init__("供应商重试期限已到，本次未发起请求。")
+        builtins.super(ProviderRetryBudgetExpired, self).__init__("供应商重试期限已到，本次未发起请求。")
 
 
 class ProviderRetryBlocked(ProviderTransientError):
     def __init__(self, wait: float, changed: _CircuitChange | None = None, *, key: str = ""):
-        super().__init__("供应商共享退避窗口尚未放行，本次未发起请求。")
+        builtins.super(ProviderRetryBlocked, self).__init__("供应商共享退避窗口尚未放行，本次未发起请求。")
         self.wait = wait
         self.changed = changed
         self.key = key

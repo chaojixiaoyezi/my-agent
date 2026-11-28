@@ -570,7 +570,7 @@ _ACTION_LABELS = {
     "list": "list(列出当前 owner 的 watch)",
 }
 
-_OPEN_PARAMETERS = {
+_OPEN_PARAMETERS = frozenset({
     "url",
     "mode",
     "http_request",
@@ -590,8 +590,8 @@ _OPEN_PARAMETERS = {
     "max_candidates_per_pull",
     "guarantee_batch_max_tokens",
     "full_read_per_pull",
-}
-_SOURCE_PARAMETERS = {
+})
+_SOURCE_PARAMETERS = frozenset({
     "watch_id",
     "delivery_ref",
     "verdicts",
@@ -599,19 +599,19 @@ _SOURCE_PARAMETERS = {
     "source_ref",
     "max_wait_seconds",
     "target_records",
-}
+})
 _PREPARE_OPEN_PARAMETERS = _OPEN_PARAMETERS - {
     "rare_threshold",
     "max_candidates_per_pull",
     "guarantee_batch_max_tokens",
     "full_read_per_pull",
 }
-_PREPARE_SOURCE_PARAMETERS = {
+_PREPARE_SOURCE_PARAMETERS = frozenset({
     "watch_id",
     "ack_id",
     "max_wait_seconds",
     "target_records",
-}
+})
 
 
 def _surface_parameter_names(surface: str) -> set[str]:

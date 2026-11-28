@@ -48,6 +48,10 @@ from .process_session_store import (
     process_session_store_root,
 )
 
+_OPEN_UNLINK_STAT_BY_DIR_FD = os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd and os.stat in os.supports_dir_fd
+_OPEN_STAT_BY_DIR_FD = os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+
 # 已结束后台命令日志的默认保留天数。
 BACKGROUND_JOB_LOG_RETENTION_DAYS = 7
 # 日志退役台账已消费前缀达到该字节数时尝试压缩。
@@ -454,7 +458,7 @@ def _locks(p, directory):
                 return 0
             if not _real_directories(directory):
                 raise OSError("process_session_lock_directory_unsafe")
-            if os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd:
+            if _OPEN_STAT_BY_DIR_FD:
                 descriptor = open_directory_beneath(directory.anchor, directory.parts[1:])
                 try:
                     return cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True,
@@ -490,7 +494,7 @@ def _sync_log_parent(row):
     try:
         if not _real_directories(path.parent):
             return
-        if os.open in os.supports_dir_fd:
+        if _OPEN_BY_DIR_FD:
             descriptor = open_directory_beneath(path.anchor, path.parts[1:-1])
         else:
             descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
@@ -506,7 +510,7 @@ def _sync_log_parent(row):
 # 函数用途: 删除仍绑定台账原始身份的一个日志，返回实际释放字节。
 def _unlink_log(row):
     path = Path(row["output_file"])
-    if os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd and os.stat in os.supports_dir_fd:
+    if _OPEN_UNLINK_STAT_BY_DIR_FD:
         descriptor = open_directory_beneath(path.anchor, path.parts[1:-1])
         try:
             info = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)

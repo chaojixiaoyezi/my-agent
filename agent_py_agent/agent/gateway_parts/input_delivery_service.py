@@ -75,13 +75,13 @@ _receipt_page_versions: ContextVar[tuple[str, tuple[tuple[str, int], ...]] | Non
 _receipt_consumer_ack: ContextVar[bool] = ContextVar("receipt_consumer_ack", default=False)
 _periodic_reconcile_busy_skip: ContextVar[bool] = ContextVar("periodic_reconcile_busy_skip", default=False)
 _RECEIPT_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], tuple[str, ...], tuple[Path, ...]]] = OrderedDict()
-_INPUT_RECEIPT_STATES = {
+_INPUT_RECEIPT_STATES = frozenset({
     "pending",
     "active_pending",
     "consumed",
     "terminal_unknown",
     "queued",
-}
+})
 
 
 # LLM: This record is the sole routing authority. Inbox files and active indexes are repairable

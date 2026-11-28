@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.backends import ModelResponse
@@ -99,3 +101,26 @@ def test_telemetry_write_failure_is_logged_once_per_kind_and_keeps_the_tool_resu
     assert [item.levelno for item in records] == [logging.WARNING, logging.DEBUG], "首次告警，同类重复降为调试日志"
     assert records[0].exc_info is not None
     assert "read_file" in records[0].getMessage() and "call-1" in records[0].getMessage()
+
+
+def test_simultaneous_telemetry_failures_claim_one_warning(tmp_path, monkeypatch, caplog):
+    agent, _, home = _agent(tmp_path)
+    home.mkdir()
+    calls = 8
+    ready = Barrier(calls)
+    monkeypatch.setattr(runtime, "_TELEMETRY_FAILURE_KINDS_WARNED", set())
+
+    def unavailable(*args, **kwargs):
+        ready.wait(timeout=10)
+        raise OSError("telemetry volume unavailable")
+
+    monkeypatch.setattr(runtime, "_record_tool_telemetry", unavailable)
+    call = _call("read_file", {"path": "README.md"})
+    original = _success(call, "正文", {})
+    with caplog.at_level(logging.DEBUG, logger=runtime.__name__), ThreadPoolExecutor(calls) as pool:
+        results = [pool.submit(runtime.record_tool_verification, agent, call, original) for _ in range(calls)]
+        assert all(future.result().output == "正文" for future in results)
+    levels = [record.levelno for record in caplog.records if record.name == runtime.__name__
+              and "tool telemetry" in record.getMessage()]
+    assert levels.count(logging.WARNING) == 1
+    assert levels.count(logging.DEBUG) == calls - 1

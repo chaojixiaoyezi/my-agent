@@ -20,8 +20,8 @@ from .owner_resolver import owner_identity_from_config
 from .task_credential_schema import credential_ready_expired
 from .task_credential_storage import CredentialInputError, credential_stage
 
-_RETIRED = {'revoked', 'cancelled', 'failed'}
-_MANAGEMENT = {'configure', 'update', 'revoke', 'share'}
+_RETIRED = frozenset({'revoked', 'cancelled', 'failed'})
+_MANAGEMENT = frozenset({'configure', 'update', 'revoke', 'share'})
 
 
 # LLM: 默认选择只在部署能力明确开启的群生效；私聊/旧task不升级，启用群缺实时身份则失败而非降级发卡。

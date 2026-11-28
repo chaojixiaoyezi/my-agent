@@ -1763,7 +1763,7 @@ def refused(root, code, *, limits=None):
 
 
 def test_platform_without_fd_is_an_executed_refusal(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "supports_fd", set())
+    monkeypatch.setattr(imp, "_LISTDIR_BY_FD", False)
     assert refused(tmp_path, "PLUGIN_IMPORT_SOURCE_INVALID").detail == "platform_unsupported"
 
 

@@ -24,7 +24,7 @@ _MAX_HEADER_VALUE_CHARS = 8192
 _MAX_METHOD_CHARS = 16
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _HTTP_METHOD_RE = re.compile(r"^[A-Z][A-Z0-9_-]*$")
-_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.mapping_types import is_mapping
 
 ToolApprovalDecisionValue = Literal[
     "approved",
@@ -153,11 +154,11 @@ class ToolApprovalRequest:
             description=str(value.get("description") or ""),
             binding=(
                 {str(key): str(item or "") for key, item in raw_binding.items()}
-                if isinstance(raw_binding, Mapping)
+                if is_mapping(raw_binding)
                 else {}
             ),
             options=tuple(
-                dict(item) for item in raw_options if isinstance(item, Mapping)
+                dict(item) for item in raw_options if is_mapping(item)
             )
             if isinstance(raw_options, (list, tuple))
             else (),
@@ -381,7 +382,7 @@ def operation_grant_key(
     arguments: Mapping[str, object] | None,
     owner_grant_parameters: object,
 ) -> str:
-    values = arguments if isinstance(arguments, Mapping) else {}
+    values = arguments if is_mapping(arguments) else {}
     for item in owner_grant_parameters or ():
         try:
             name, allowed = item

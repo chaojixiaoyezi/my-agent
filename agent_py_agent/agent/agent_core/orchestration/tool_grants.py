@@ -48,7 +48,7 @@ READ_ONLY_SUBAGENT_TOOLS = [
     # 经验账只写本 run 自己的 lessons.jsonl（内部记账面，不碰用户空间）；研读类任务同样会形成可复用做法。
     RECORD_LESSON_TOOL,
 ]
-_CODING_TOOL_PRESETS = {"coding"}
+_CODING_TOOL_PRESETS = frozenset({"coding"})
 
 
 # LLM: 先规范化显式发现grant再合并预设；目录令牌不得被预设补入的tool_search覆盖，精确Audit仍取宿主scope，无IO。

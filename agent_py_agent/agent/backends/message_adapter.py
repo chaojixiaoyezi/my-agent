@@ -118,7 +118,9 @@ def _as_tool_results(item: HistoryItem) -> list[ToolResult] | None:
         return None
     if isinstance(item, RuntimeFactsTurn):
         return None
-    if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+    kind = type(item)
+    if (kind is list or kind is tuple
+            or isinstance(item, Sequence) and not isinstance(item, (str, bytes))):
         results = list(item)
         if results and all(isinstance(result, ToolResult) for result in results):
             return results

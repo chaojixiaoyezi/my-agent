@@ -24,6 +24,8 @@ from ..tooling.package_build_tool import _VERSION
 from .package_build import BuiltPackage, PackageBuildError, build_capability_pack
 from .skills import split_skill_frontmatter
 
+_LISTDIR_BY_FD = os.listdir in os.supports_fd
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -107,7 +109,7 @@ def _check_path(path: str) -> None:
 # 函数用途: 在文件类型和大小限制内读出目录快照。
 def _walk(request: ExternalImportRequest) -> tuple[dict[str, bytes], list[dict]]:
     """每目录一次列名、每普通文件一次安全读取；先守类型与预算，再过滤隐藏项。"""
-    if os.listdir not in os.supports_fd:
+    if not _LISTDIR_BY_FD:
         raise ExternalImportError("PLUGIN_IMPORT_SOURCE_INVALID", "platform_unsupported")
     root = Path(request.source_root)
     if ".." in root.parts:

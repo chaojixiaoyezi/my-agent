@@ -46,6 +46,9 @@ from .shell_operation_journal import (
     write_operation_manifest,
 )
 
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+_UTIME_BY_FD = os.utime in os.supports_fd
+
 _BACKUP_REF_PREFIX = "owner-artifact-backup:"
 _BACKUP_SCHEMA = "v1"
 _ACTIVE_OPERATION_KEYS: set[str] = set()
@@ -1455,7 +1458,7 @@ def _open_regular_source(
         )
     candidate = Path(os.path.normpath(str(raw_candidate)))
     anchor, relative = _source_anchor(candidate, source_roots)
-    if os.open in os.supports_dir_fd:
+    if _OPEN_BY_DIR_FD:
         return _open_regular_beneath(anchor, relative, candidate)
     return _open_regular_portable(candidate, source_roots)
 
@@ -1992,7 +1995,7 @@ def _filesystem_clock(store_root: Path) -> tuple[int, int] | None:
         probe = _ensure_reuse_directory(store_root) / _REUSE_CLOCK_NAME
         descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            if os.utime in os.supports_fd:
+            if _UTIME_BY_FD:
                 os.utime(descriptor)
             else:
                 os.utime(probe)

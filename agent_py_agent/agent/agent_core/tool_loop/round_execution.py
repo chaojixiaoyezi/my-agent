@@ -17,6 +17,7 @@ from functools import partial
 from operator import attrgetter
 from typing import ClassVar, Literal
 
+from ...common.mapping_types import is_mapping
 from .tool_wait_input import await_tool_futures_steps, flush_resume_inputs, submit_wait_item
 from .tool_wait_input import enabled as wait_input_reply_enabled
 
@@ -139,14 +140,14 @@ from ..tool_context.decision_action_execute import HostAction, record_auto_execu
 # 无动作闸门停止的次数阈值。
 _NO_ACTION_GATE_HALT_COUNT = 2
 
-_STATEFUL_ORCHESTRATION_TOOLS = {
+_STATEFUL_ORCHESTRATION_TOOLS = frozenset({
     "create_subagents",
-}
-_DEPENDENT_ORCHESTRATION_TOOLS = {
+})
+_DEPENDENT_ORCHESTRATION_TOOLS = frozenset({
     "create_subagents",
     "send_guidance",
-}
-_CONTENT_OUTPUT_TOOLS = {
+})
+_CONTENT_OUTPUT_TOOLS = frozenset({
     "controlled_exec",
     "exec_command",
     "find_files",
@@ -159,7 +160,7 @@ _CONTENT_OUTPUT_TOOLS = {
     "watch_stream",
     "web_fetch",
     "web_search",
-}
+})
 
 
 # LLM: A tool record keeps the executed call and the provider-authored call separate. Host-completed
@@ -745,7 +746,7 @@ def _consume_tool_approval(request, execution, approval_request, consumer):
             raw_decision
             if isinstance(raw_decision, ToolApprovalDecision)
             else ToolApprovalDecision.from_mapping(raw_decision)
-            if isinstance(raw_decision, Mapping)
+            if is_mapping(raw_decision)
             else ToolApprovalDecision(approval_request.permission_id, "unavailable")
         )
     except ModelCallAdmissionClosedError:
@@ -840,7 +841,7 @@ def _matching_runtime_rejection(
     if not isinstance(runtime_items, list):
         return None
     for item in reversed(runtime_items):
-        if not isinstance(item, Mapping):
+        if not is_mapping(item):
             continue
         if (
             str(item.get("tool_name") or "").strip() == tool_name
@@ -2123,7 +2124,7 @@ def _task_progress_items_from_output(output: object) -> list[dict[str, object]] 
         payload = json.loads(text)
     except (TypeError, ValueError):
         return None
-    return _task_progress_items_from_mapping(payload) if isinstance(payload, Mapping) else None
+    return _task_progress_items_from_mapping(payload) if is_mapping(payload) else None
 
 
 # LLM: Handler envelopes survive output externalization, so this scalar/list
@@ -2158,10 +2159,10 @@ def _task_progress_projection_from_mapping(
     payload: Mapping[str, object],
 ) -> Mapping[str, object] | None:
     projection = payload.get("task_progress_projection")
-    if isinstance(projection, Mapping):
+    if is_mapping(projection):
         return projection
     seed = payload.get("task_progress_seed")
-    if isinstance(seed, Mapping):
+    if is_mapping(seed):
         return seed
     return payload if isinstance(payload.get("items"), list) else None
 
@@ -2246,7 +2247,7 @@ def _tool_progress_input(event: ToolProgressEvent, *, max_input_chars: int = 163
     from ...common.log_redaction import redact_sensitive_value
 
     arguments = getattr(event.call, "arguments", None)
-    if not isinstance(arguments, Mapping):
+    if not is_mapping(arguments):
         return {}, False
     inputs, truncated = {}, False
     for key in ("path", "url", "query", "artifact_ref", "root_id", "run_id", "status", "scope", "command"):
@@ -2272,7 +2273,7 @@ def _tool_progress_output(event: ToolProgressEvent) -> str:
     if result is None:
         return ""
     archive = result.metadata.get("archive_output_record")
-    if isinstance(archive, Mapping) and archive.get("output_externalized") is True:
+    if is_mapping(archive) and archive.get("output_externalized") is True:
         preview = archive.get("output_preview")
         if not isinstance(preview, str) or not preview.strip():
             # ToolResult.output 会把 ref 物理路径也拼入正文；这里只取已经投影好的文字块。
@@ -2290,7 +2291,7 @@ def _task_progress_items_from_result(
     handler_details = result.metadata.get("handler_details")
     items = (
         _task_progress_items_from_mapping(handler_details)
-        if isinstance(handler_details, Mapping)
+        if is_mapping(handler_details)
         else None
     )
     return items if items is not None else _task_progress_items_from_output(result.output)
@@ -2301,7 +2302,7 @@ def _task_progress_items_from_result(
 # 函数用途: 读取工具结果中的 Todo 回合标识与修订号。
 def _task_progress_identity_from_result(result: ToolResult) -> tuple[str, int]:
     handler_details = result.metadata.get("handler_details")
-    if not isinstance(handler_details, Mapping):
+    if not is_mapping(handler_details):
         return "", 0
     projection = _task_progress_projection_from_mapping(handler_details)
     if projection is None:

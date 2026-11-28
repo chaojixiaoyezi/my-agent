@@ -482,6 +482,7 @@ def _portable_checkpoint_io(monkeypatch):
     portable.open, portable.fdopen = tracked_open, tracked_fdopen
     portable.opened_paths, portable.opens, portable.O_BINARY = opened_paths, opens, binary
     with monkeypatch.context() as patch:
+        patch.setattr(nofollow_fs, '_DIR_FD_SUPPORTED', False)
         for module in (checkpoints, nofollow_fs, json_io):
             patch.setattr(module, 'os', portable)
         try:

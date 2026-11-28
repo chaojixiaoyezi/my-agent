@@ -155,8 +155,8 @@ STAGE_BY_TAG = {
     "local_progress_blocked": "loop",
 }
 
-P0_TAGS = {"dry_run_real_conflict", "invalid_state_transition"}
-P1_TAGS = {
+P0_TAGS = frozenset({"dry_run_real_conflict", "invalid_state_transition"})
+P1_TAGS = frozenset({
     "artifact_missing",
     "artifact_empty",
     "artifact_path_mismatch",
@@ -171,7 +171,7 @@ P1_TAGS = {
     "approval_anomaly",
     "context_contract_lost",
     "local_progress_blocked",
-}
+})
 
 __all__ = ["P0_TAGS", "P1_TAGS", "STAGE_BY_TAG", "TAG_RULES"]
 
@@ -184,7 +184,7 @@ from typing import Any
 
 _MARKER_RE = re.compile(r"\[([A-Z][A-Z0-9_]+)\]")
 _REPORT_NAME_PARTS = ("report", "acceptance", "validation", "execution")
-_LOG_NAMES = {"stdout.txt", "stderr.txt", "events.jsonl"}
+_LOG_NAMES = frozenset({"stdout.txt", "stderr.txt", "events.jsonl"})
 
 
 @dataclass(frozen=True)

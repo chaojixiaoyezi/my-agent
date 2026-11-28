@@ -20,6 +20,9 @@ from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 
+# dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
+_DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
+
 _LAST_APPEND_PRE_STAMP: ContextVar[tuple[int, int, int, int, int] | None] = ContextVar(
     "nofollow_last_append_pre_stamp", default=None,
 )
@@ -1274,13 +1277,9 @@ def _write_bytes_portable(
         temporary.unlink(missing_ok=True)
 
 
-# LLM: Feature detection is runtime-based because supported dir_fd sets differ by platform build.
-# 函数用途: 判断当前 Python/操作系统是否支持安全逐段目录调用。
 def _supports_dir_fd() -> bool:
-    return all(
-        function in os.supports_dir_fd
-        for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink)
-    )
+    """返回当前解释器支持安全逐段目录调用的能力。"""
+    return _DIR_FD_SUPPORTED
 
 
 # LLM: Device and inode form the stable local identity for lstat/fstat comparisons.

@@ -14,6 +14,8 @@ from threading import local
 from .json_io import locked_json_path
 from .nofollow_fs import open_directory_beneath, read_bytes_beneath, write_text_atomic_beneath
 
+_SCANDIR_BY_FD = os.scandir in os.supports_fd
+
 ROUTING_MANIFEST_NAME = ".dir-routing.json"
 _ROUTING_SCHEMA = "sharded_dir_routing.v1"
 _BUCKET_NAME = re.compile(r"[0-9a-f]{2}\Z")
@@ -150,7 +152,7 @@ def confirm_and_mark_legacy_flat_empty(
     metadata = scanned_root
     if metadata is None:
         try:
-            if os.scandir in os.supports_fd:
+            if _SCANDIR_BY_FD:
                 descriptor = open_directory_beneath(root, (), require_dir_fd=True)
                 try:
                     with os.scandir(descriptor) as entries:

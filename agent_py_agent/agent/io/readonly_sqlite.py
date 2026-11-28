@@ -12,6 +12,9 @@ from pathlib import Path
 from ..common.json_io import check_io_deadline
 from .sqlite_connection import TrackedSQLiteConnection
 
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+_STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
+
 
 def _windows_sqlite_platform():
     return os.name == "nt"
@@ -149,7 +152,7 @@ def _ensure_trusted_ancestor(descriptor, current_path: Path, parent_stat, *, rea
 #   退回绝对路径 lstat（逐级从根重走，O(深度)分量）。两种观测都不跟随该级自身的符号链接，结论一致。
 # 函数用途: 观测投影父链某一级当前名字所指的目录项。
 def _chain_level_stat(directory: Path, parent_fd: int | None) -> os.stat_result:
-    if parent_fd is None or os.stat not in os.supports_dir_fd:
+    if parent_fd is None or not _STAT_BY_DIR_FD:
         return directory.lstat()
     return os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
 
@@ -171,7 +174,7 @@ def _projection_directory(path: Path, *, read_only=False, require_private_direct
         with _portable_read_directory(path) as state:
             yield state
         return
-    if os.open not in os.supports_dir_fd:
+    if not _OPEN_BY_DIR_FD:
         raise OSError(errno.ENOTSUP, "projection requires descriptor-relative directory access")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     chain = []

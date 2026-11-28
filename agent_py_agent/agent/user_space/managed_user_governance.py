@@ -33,7 +33,7 @@ _GLOBAL_COMPACT_POLICY_PARTS = ("data", "managed_user_governance", "compact_forc
 _COMPACT_POLICY_CACHE_MAX = 128
 _COMPACT_POLICY_CACHE: OrderedDict = OrderedDict()
 _COMPACT_POLICY_CACHE_LOCK = RLock()
-_PERSONA_MODES = {"admin_locked", "admin_base_plus_user", "user_autonomous"}
+_PERSONA_MODES = frozenset({"admin_locked", "admin_base_plus_user", "user_autonomous"})
 _ADMIN_WRITE: ContextVar[bool] = ContextVar("managed_governance_admin_write", default=False)
 _ADMIN_MEMORY_WRITE: ContextVar[tuple[str, str] | None] = ContextVar("managed_admin_memory_write", default=None)
 _POLICY_FIELDS = {

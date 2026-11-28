@@ -33,13 +33,13 @@ _MAX_ERROR_TEXT_CHARS = 300
 # 结构化错误码的唯一形状：大写字母开头，只含大写字母、数字和下划线。
 STRUCTURED_ERROR_CODE_PATTERN = re.compile(r"[A-Z][A-Z0-9_]+")
 
-_SUBAGENT_LEDGER_CONTEXTS = {
+_SUBAGENT_LEDGER_CONTEXTS = frozenset({
     "background_dispatch.agent_tree",
     "cancel_subagents.load",
     "subagents.load",
     "subagents.list_runs",
     "create_subagents.nested_load",
-}
+})
 _SUBAGENT_LEDGER_CONTEXT_SUFFIXES = (
     ".subagents.load",
     ".subagents.save",

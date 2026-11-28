@@ -790,7 +790,7 @@ def _temp_suffix_for(target: Path) -> str:
     return suffix if suffix in _PREWRITE_VALIDATED_SUFFIXES else ".tmp"
 
 
-_PREWRITE_VALIDATED_SUFFIXES = {
+_PREWRITE_VALIDATED_SUFFIXES = frozenset({
     ".docx",
     ".gz",
     ".gzip",
@@ -798,7 +798,7 @@ _PREWRITE_VALIDATED_SUFFIXES = {
     ".png",
     ".xlsx",
     ".zip",
-}
+})
 
 
 def _validate_final_artifact_candidate(candidate: Path, target: Path) -> None:

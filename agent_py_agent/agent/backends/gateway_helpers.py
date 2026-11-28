@@ -100,10 +100,13 @@ _RETRYABLE_NETWORK_ERROR_MARKERS = frozenset(
 # EINVAL：macOS 上连接刚建立就被对端重置后，http.client 紧接着 setsockopt(TCP_NODELAY) 会报 EINVAL
 # （2026-11-27 60 路压测 w56：两条隧道同秒断开，126 轮工具的长任务被当成"配置错误"直接终止）。
 _TRANSIENT_SOCKET_ERRNOS = frozenset(
-    value for value in (getattr(errno, name, None) for name in (
-        "EINVAL", "ECONNRESET", "ECONNABORTED", "EPIPE", "ENOTCONN", "ENETRESET",
-        "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EHOSTDOWN",
-    )) if isinstance(value, int)
+    value for value in (
+        getattr(errno, "EINVAL", None), getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ECONNABORTED", None), getattr(errno, "EPIPE", None),
+        getattr(errno, "ENOTCONN", None), getattr(errno, "ENETRESET", None),
+        getattr(errno, "EHOSTUNREACH", None), getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ENETDOWN", None), getattr(errno, "EHOSTDOWN", None),
+    ) if isinstance(value, int)
 )
 _CONTEXT_WINDOW_HTTP_STATUS_CODES = frozenset({400, 413, 422})
 _CONTEXT_WINDOW_ERROR_MARKERS = frozenset(
@@ -1075,7 +1078,7 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
 def _consume_http_error(
     exc: urllib.error.HTTPError, request: GatewayRequest, *, read_body: bool, require_body: bool = False,
 ) -> None:
-    if isinstance(getattr(exc, _HTTP_ERROR_DETAIL_ATTR, None), str):
+    if isinstance(getattr(exc, "_my_agent_provider_error_detail", None), str):
         return
     with _gateway_response_scope(exc) as (response, guard):
         raw = b""
@@ -1835,7 +1838,7 @@ def _provider_error_indicates_context_window(detail: str) -> bool:
 
 
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
-    cached = getattr(exc, _HTTP_ERROR_DETAIL_ATTR, None)
+    cached = getattr(exc, "_my_agent_provider_error_detail", None)
     if isinstance(cached, str):
         return cached
     try:
@@ -1852,7 +1855,7 @@ def _cache_http_error_detail(exc: urllib.error.HTTPError, raw: object) -> str:
         detail = raw.decode("utf-8", "replace")
     else:
         detail = str(raw or "")
-    setattr(exc, _HTTP_ERROR_DETAIL_ATTR, detail)
+    exc._my_agent_provider_error_detail = detail
     return detail
 
 

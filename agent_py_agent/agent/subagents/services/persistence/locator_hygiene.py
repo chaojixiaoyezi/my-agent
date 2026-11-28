@@ -31,6 +31,8 @@ from ....io.sqlite_probe import sqlite_readonly_probe_uri
 from ....runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from ....runtime_db.schema import runtime_db_path
 
+_SCANDIR_BY_FD = os.scandir in os.supports_fd
+
 TERMINAL_STATUSES = frozenset({"DONE", "COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT"})
 # 子代理孤儿定位目录被判定可回收前必须等待的宽限秒数。
 ORPHAN_GRACE_SECONDS = 3600.0
@@ -780,7 +782,7 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
     if verify_only:
         # 新近的空目录不靠粗 mtime 证明：原覆盖为空时只核同一 no-follow FD 当前连第一项都没有。
         # 任一条目立即保护，实际列表与文件内容留到门外；无需等待两秒才回收空队列下的投影。
-        if (cursor is None and start_sig == signature and os.scandir in os.supports_fd
+        if (cursor is None and start_sig == signature and _SCANDIR_BY_FD
                 and conn.execute("SELECT 1 FROM wake_cover_entries WHERE folder=? LIMIT 1", (folder,)).fetchone() is None):
             descriptor = open_directory_beneath(owner_home, parts, require_dir_fd=True)
             try:

@@ -50,7 +50,7 @@ class Permission:
 # ---------------------------------------------------------------------------
 
 # 终端通道天然是管理员
-_TERMINAL_CHANNELS = {"chat", "cli", "terminal", ""}
+_TERMINAL_CHANNELS = frozenset({"chat", "cli", "terminal", ""})
 
 
 def infer_role(channel: str, user_id: str, admin_user_id: str = "admin") -> Role:

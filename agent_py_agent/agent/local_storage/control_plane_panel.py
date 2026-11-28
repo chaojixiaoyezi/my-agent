@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from .control_plane_models import AgentRunRecord, AgentRuntimeQueryContext, SharedProgressPanel
 
-_BLOCKED_STATUSES = {"BLOCKED"}
+_BLOCKED_STATUSES = frozenset({"BLOCKED"})
 
 
 class LocalStoreSharedProgressPanelMixin:

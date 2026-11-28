@@ -27,6 +27,9 @@ from ..user_space.storage_lanes import (
 )
 from .events import EVENT_SEGMENT_MANIFEST_SCHEMA, event_segment_manifest_path
 
+_STAT_UNLINK_BY_DIR_FD = os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+_SCANDIR_BY_FD = os.scandir in os.supports_fd
+
 # metadata 里按量证明续读游标的键；只记录当前正在核对的那一个段。
 EVENT_SEGMENT_VERIFY_KEY = "events_segment_verify"
 # 封存段目录下的隔离子目录名；坏段移进来后只按龄删除。
@@ -411,7 +414,7 @@ def _event_directory_entries(directory: Path):
     identity = _event_directory_identity(directory)
     if identity is None:
         yield ()
-    elif os.scandir in os.supports_fd:
+    elif _SCANDIR_BY_FD:
         descriptor = open_directory_beneath(directory, ())
         try:
             with os.scandir(descriptor) as entries:
@@ -761,7 +764,7 @@ def _unlink_quarantined_intent(
     seg_identity: tuple[int, int],
     companions: tuple[tuple[str, tuple[int, int] | None], ...],
 ) -> str:
-    use_dir_fd = all(fn in os.supports_dir_fd for fn in (os.stat, os.unlink)) and os.name != "nt"
+    use_dir_fd = _STAT_UNLINK_BY_DIR_FD and os.name != "nt"
     if use_dir_fd:
         dir_fd = open_directory_beneath(segment_dir, (EVENT_SEGMENT_QUARANTINE_DIRNAME,))
         try:

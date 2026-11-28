@@ -14,8 +14,8 @@ from ..backends.sampling import validate_top_p
 from ..backends.structured_output_mode import JSON_OBJECT_BACKENDS, normalize_structured_output
 
 SCHEMA = "owner_model_profiles.v6"
-BACKENDS = {"openai_compatible", "anthropic_compatible", "openai_responses", "typesafe_decision", "echo"}
-CAPABILITIES = {"agentic", "embedding", "decision"}
+BACKENDS = frozenset({"openai_compatible", "anthropic_compatible", "openai_responses", "typesafe_decision", "echo"})
+CAPABILITIES = frozenset({"agentic", "embedding", "decision"})
 # 用途标签是开放的小写标识符（不是封闭枚举）；数量与长度只防止滥填撑大决策材料。
 _USAGE_TAG = re.compile(r"[a-z][a-z0-9_]{0,39}")
 # 模型用途标签最多 16 个：防滥填撑大决策材料。

@@ -300,7 +300,10 @@ def _lane_clock(monkeypatch):
 def _without_dir_fd(monkeypatch, dir_fd):
     if not dir_fd:
         # A POSIX platform without dir_fd support: strict descriptor opening is unavailable.
-        monkeypatch.setattr(os, "supports_dir_fd", set())
+        monkeypatch.setattr(directory_paging.nofollow_fs, "_DIR_FD_SUPPORTED", False)
+        monkeypatch.setattr(retention, "_OPEN_STAT_BY_DIR_FD", False)
+        monkeypatch.setattr(retention, "_OPEN_UNLINK_STAT_BY_DIR_FD", False)
+        monkeypatch.setattr(retention, "_OPEN_BY_DIR_FD", False)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory descriptors")

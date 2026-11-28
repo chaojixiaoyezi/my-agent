@@ -197,7 +197,7 @@ def _path_ref_matches(ref: str, output_ref: str) -> bool:
     return left_path.endswith("/" + right_path) or right_path.endswith("/" + left_path)
 
 
-_PRODUCT_TARGET_SUFFIXES = {
+_PRODUCT_TARGET_SUFFIXES = frozenset({
     ".html",
     ".htm",
     ".css",
@@ -217,7 +217,7 @@ _PRODUCT_TARGET_SUFFIXES = {
     ".xlsx",
     ".xls",
     ".pdf",
-}
+})
 
 
 def normalized_write_root(value: object) -> str:

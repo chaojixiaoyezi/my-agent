@@ -9,11 +9,12 @@ import threading
 import time
 from collections import OrderedDict
 from contextvars import Context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 from ....backends.provider_headers import provider_agent_owner_scope
+from ....common.fast_dataclass import fast_frozen, fast_replace
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
 from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
 from ....concurrency.interrupt import register_interruptible
@@ -35,7 +36,8 @@ _NATIVE_THREAD_TYPE = threading.Thread
 _NATIVE_THREAD_START = getattr(threading.Thread.start, "__wrapped__", threading.Thread.start)
 
 
-@dataclass(frozen=True)
+@fast_frozen
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class _BackgroundDispatchRequest:
     agent: object
     run_ids: list[str]
@@ -191,7 +193,7 @@ def _start_background_dispatch(
         run_ids = [run_id for run_id in run_ids if run_id not in reused]
         if not run_ids:
             return {"status": "started", "run_ids": reused, "reused_run_ids": reused, "acceptance_status": "accepted"}
-        request = replace(request, run_ids=run_ids)
+        request = fast_replace(request, run_ids=run_ids)
         dispatch_params.include_run_ids = list(run_ids)
         dispatch_params.expected_attempt_ids = {
             run_id: reserve_runner_start(
@@ -604,7 +606,7 @@ def _reap_then_settle_unactivated_exit(agent, request: _BackgroundDispatchReques
             pending.append(run_id)
     if pending:
         _background_process_startup_failure(_ProcessStartupFailureRequest(
-            agent, replace(request, run_ids=pending), process, returncode, []))
+            agent, fast_replace(request, run_ids=pending), process, returncode, []))
 
 
 def _reap_background_process(agent, launch_id: str, process: subprocess.Popen) -> int | None:
@@ -804,16 +806,17 @@ def _split_unmarked_runs(
     request: _BackgroundDispatchRequest, unmarked: set[str],
 ) -> tuple[_BackgroundDispatchRequest, _BackgroundDispatchRequest]:
     kept = [run_id for run_id in request.run_ids if run_id not in unmarked]
+    kept_ids = set(kept)
     params = request.params
-    narrowed = replace(
+    narrowed = fast_replace(
         params,
         include_run_ids=None if params.include_run_ids is None
-        else [run_id for run_id in params.include_run_ids if run_id in kept],
+        else [run_id for run_id in params.include_run_ids if run_id in kept_ids],
         expected_attempt_ids=None if params.expected_attempt_ids is None
-        else {run_id: attempt for run_id, attempt in params.expected_attempt_ids.items() if run_id in kept},
+        else {run_id: attempt for run_id, attempt in params.expected_attempt_ids.items() if run_id in kept_ids},
     )
-    return (replace(request, run_ids=kept, params=narrowed),
-            replace(request, run_ids=[run_id for run_id in request.run_ids if run_id in unmarked]))
+    return (fast_replace(request, run_ids=kept, params=narrowed),
+            fast_replace(request, run_ids=[run_id for run_id in request.run_ids if run_id in unmarked]))
 
 
 def _restore_background_backend_override(

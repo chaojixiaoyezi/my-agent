@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 REQUEST_SPACE_KEY = "host_session_space.v1"
-_FIELDS = {"owner_id", "actor_id", "thread_id", "space_id", "revision", "source"}
+_FIELDS = frozenset({"owner_id", "actor_id", "thread_id", "space_id", "revision", "source"})
 
 
 class GatewayMemoryScopeError(ValueError):

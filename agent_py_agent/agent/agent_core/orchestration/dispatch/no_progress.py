@@ -99,19 +99,19 @@ def _record_action_is_mutating(record) -> bool:
     return True
 
 
-_RECORD_ONLY_ACTIONS = {
+_RECORD_ONLY_ACTIONS = frozenset({
     "classify_blocker",
     "inspect_failure",
     "recover_child_after_parent_timeout",
     "stop_no_progress_and_escalate",
     "route_capability_request",
     "triage_capability_gap",
-}
+})
 
-_AUDIT_ONLY_ACTIONS = {
+_AUDIT_ONLY_ACTIONS = frozenset({
     ("due_check", "scan"),
     ("leadership_recovery_plan", "inspect_refs"),
-}
+})
 
 
 def _safe_str(record, field_name: str) -> str | None:

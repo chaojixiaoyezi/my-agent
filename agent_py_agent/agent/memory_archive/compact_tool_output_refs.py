@@ -20,7 +20,7 @@ from ..tooling.runtime_facts import project_process_runtime_facts
 from .artifact.reader import _verified_scope_index_rows
 from .tool_output_externalizer import model_visible_tool_parameters
 
-_INTERNAL_LEDGER_TOOLS = {"task_progress"}
+_INTERNAL_LEDGER_TOOLS = frozenset({"task_progress"})
 # 与 conversation/compact_tool_identity.TOOL_REF_FIELDS 同一四元身份；本层不上引 conversation。
 _CALL_IDENTITY_FIELDS = ("run_id", "attempt_id", "turn_id", "call_id")
 # 携带记录上的结构化标记：值为 True 表示这条记录属于已经写进会话历史的回合（历史里已有它的原生工具对），

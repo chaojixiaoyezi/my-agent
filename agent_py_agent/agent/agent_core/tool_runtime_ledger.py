@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.fast_dataclass import fast_replace
+from ..common.mapping_types import is_mapping
 from ..common.value_parsing import text_value as _text
 from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
 from ..contracts.protocol_status import TOOL_STATUS_DONE, TOOL_STATUS_FAILED
@@ -366,10 +367,10 @@ def _attach_runtime_approved_actions(
     if not isinstance(runtime_items, list) or not runtime_items:
         return
     existing = boundary.get("approved_actions")
-    combined = [dict(item) for item in existing if isinstance(item, Mapping)] if isinstance(existing, (list, tuple)) else []
+    combined = [dict(item) for item in existing if is_mapping(item)] if isinstance(existing, (list, tuple)) else []
     seen = {_approval_binding_key(item) for item in combined}
     for item in runtime_items:
-        if not isinstance(item, Mapping):
+        if not is_mapping(item):
             continue
         normalized = {str(key): str(value or "").strip() for key, value in item.items()}
         key = _approval_binding_key(normalized)
@@ -1115,7 +1116,7 @@ def _merged_rate_limit_rows(
 ) -> tuple[dict[str, object], ...]:
     by_identity: dict[tuple[str, str], dict[str, object]] = {}
     for item in [*(existing if isinstance(existing, (list, tuple)) else ()), *persisted]:
-        if not isinstance(item, Mapping):
+        if not is_mapping(item):
             continue
         tool = _text(item.get("tool_name") or item.get("tool"))
         args_hash = _text(item.get("args_hash"))
@@ -1140,13 +1141,13 @@ def _merged_tool_guardrail_rows(
 ) -> tuple[dict[str, object], ...]:
     rows: list[dict[str, object]] = []
     for item in [*(existing if isinstance(existing, (list, tuple)) else ()), *runtime_rows]:
-        if isinstance(item, Mapping):
+        if is_mapping(item):
             rows.append(dict(item))
     return tuple(rows[-256:])
 
 
 def _dict_value(value: object) -> dict[str, Any]:
-    return dict(value) if isinstance(value, Mapping) else {}
+    return dict(value) if is_mapping(value) else {}
 
 
 __all__ = [

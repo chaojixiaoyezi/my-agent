@@ -21,7 +21,7 @@ from ...agent.gateway_parts.request_client import GatewayAskExecutionOptions
 from ..chat_client_context import ActiveTurnInputDelivery, ActiveTurnInputResult
 
 _OUTBOX_SCHEMA = "tui_active_input_outbox.v3"
-_LEGACY_OUTBOX_SCHEMAS = {"tui_active_input_outbox.v1", "tui_active_input_outbox.v2"}
+_LEGACY_OUTBOX_SCHEMAS = frozenset({"tui_active_input_outbox.v1", "tui_active_input_outbox.v2"})
 _LEGACY_TUI_EXECUTION_OPTIONS = GatewayAskExecutionOptions(
     tool_approval=True,
     rich_transcript=True,

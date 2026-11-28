@@ -96,7 +96,7 @@ class OutgoingMessage:
 # 飞书消息转换
 # ---------------------------------------------------------------------------
 
-FEISHU_MESSAGE_TYPES = {"text", "post", "image", "audio", "video", "file", "sticker", "share_chat", "system"}
+FEISHU_MESSAGE_TYPES = frozenset({"text", "post", "image", "audio", "video", "file", "sticker", "share_chat", "system"})
 
 
 # LLM: webhook/WS共用内容解析；先规范bot寻址及明确群监控授权的准确平台目标提及，再判敏感命令/落盘；目标ID不授予操作者角色或改变群触发。

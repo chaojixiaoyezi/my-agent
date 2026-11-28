@@ -11,6 +11,7 @@ from copy import deepcopy
 
 from ..common.cancellation import raise_if_cancelled
 from ..common.fast_dataclass import fast_replace
+from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.input_media import project_input_media
 from ..prompting_parts.cache_layout import prompt_cache_layout
@@ -374,18 +375,18 @@ def _is_reasoning_update_rejection(exc: BaseException, *, payload: dict, inserte
     if not isinstance(exc, ProviderRequestRejectedError) or type(exc.status_code) is not int or exc.status_code != 400:
         return False
     details = exc.details
-    provider = details.get("provider_error") if isinstance(details, Mapping) else None
-    error = provider.get("error") if isinstance(provider, Mapping) else None
-    if not isinstance(error, Mapping):
-        error = provider if isinstance(provider, Mapping) else None
-    if not isinstance(error, Mapping):
+    provider = details.get("provider_error") if is_mapping(details) else None
+    error = provider.get("error") if is_mapping(provider) else None
+    if not is_mapping(error):
+        error = provider if is_mapping(provider) else None
+    if not is_mapping(error):
         return False
     items = payload.get("input")
     if not (
         isinstance(items, list)
         and type(inserted_index) is int
         and 0 <= inserted_index < len(items)
-        and isinstance(items[inserted_index], Mapping)
+        and is_mapping(items[inserted_index])
         and items[inserted_index].get("type") == "configuration_update"
     ):
         return False

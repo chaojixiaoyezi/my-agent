@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from .models import MemoryRoute
 
-VALID_INJECT_MODES = {"always", "on_hit", "never"}
+VALID_INJECT_MODES = frozenset({"always", "on_hit", "never"})
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from ..user_space.admin_channel_identity import find_admin_channel_identity
 from .schedule import ScheduleValidationError
 
 SCHEMA = 'scheduler_notification_binding.v1'
-_FIELDS = {'schema_version', 'version', 'owner', 'source_thread_id', 'binding', 'admin_bound_at', 'request_id'}
+_FIELDS = frozenset({'schema_version', 'version', 'owner', 'source_thread_id', 'binding', 'admin_bound_at', 'request_id'})
 
 
 # LLM: 原账本解析及写入共用严格形状；未知引用不得成为外发地址，owner 仍由原 repository 核对。

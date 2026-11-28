@@ -25,7 +25,8 @@ from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..capability import runtime_config_reload
 from ..capability.config import CapabilityConfig
 from ..common.cancellation import raise_if_cancelled
-from ..common.fast_dataclass import fast_replace
+from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import (
     continuation_interrupt_scope,
     is_interrupted,
@@ -163,7 +164,8 @@ register_item_local_reset(_reset_model_worker_scope)
 
 # LLM: 只携同一次请求的单调时钟起点，不以账本可注入时钟计算组装或准备时长。
 # 类用途: 固定模型生成输入及纯组装/总准备计时边界。
-@dataclass(frozen=True)
+@fast_frozen
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class ModelGenerateParams:
     agent: object
     params: ToolLoopExecuteParams
@@ -323,7 +325,7 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
     if request.context_assembly_started_at <= 0.0:
-        request = replace(request, context_assembly_started_at=time.monotonic())
+        request = fast_replace(request, context_assembly_started_at=time.monotonic())
     capture_first_request_input(request.agent, request.params, request.prompt)
     request = _materialize_native_prompt_facts(request)
     try:
@@ -344,7 +346,7 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
              "run_id": str(getattr(request.params, "run_id", "") or ""), "purpose": "main"}
     managed_call_id = provider_logical_call_id()
     logical_call_id = managed_call_id or ledger.open_logical_call(**scope, identity=logical_model_call_id(request))
-    request = replace(request, logical_call_id=logical_call_id, _runner_admission=runner_admission)
+    request = fast_replace(request, logical_call_id=logical_call_id, _runner_admission=runner_admission)
     close_logical_group = False
     try:
         state = _start_model_generation(request)
@@ -763,7 +765,7 @@ def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderT
         return None
     from .model.call_runtime import model_call_ledger
 
-    request = replace(request, context_assembly_started_at=float(model_call_ledger(request.agent).context.now()))
+    request = fast_replace(request, context_assembly_started_at=float(model_call_ledger(request.agent).context.now()))
     _check_runner_model_admission(request._runner_admission)
     retry_state = _start_model_generation(request)
     try:
@@ -1938,7 +1940,7 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
         return None
     params = getattr(state, "params", None)
     attrs = getattr(params, "task_attributes", None)
-    attrs = attrs if isinstance(attrs, Mapping) else {}
+    attrs = attrs if is_mapping(attrs) else {}
     thread_id = str(attrs.get("conversation_thread_id") or "")
     run_id = str(getattr(params, "run_id", "") or "")
     record_fn = getattr(ledger, "record", None)
@@ -1946,9 +1948,9 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
     purpose = ""
     if current is not None:
         current_meta = getattr(current, "metadata", None)
-        if isinstance(current_meta, Mapping) and current_meta.get("thread_id"):
+        if is_mapping(current_meta) and current_meta.get("thread_id"):
             thread_id = str(current_meta["thread_id"])
-        if isinstance(current_meta, Mapping):
+        if is_mapping(current_meta):
             purpose = str(current_meta.get("purpose") or "")
         if getattr(current, "run_id", ""):
             run_id = str(current.run_id)
@@ -1960,7 +1962,7 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
         if getattr(item, "call_id", None) == state.call_id:
             continue
         meta = getattr(item, "metadata", None)
-        if not isinstance(meta, Mapping):
+        if not is_mapping(meta):
             continue
         if thread_id:
             if meta.get("thread_id") != thread_id:
@@ -1971,7 +1973,7 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
             continue
         for key in ("request_surface", "cache_request_surface"):
             surface = meta.get(key)
-            if isinstance(surface, Mapping) and surface:
+            if is_mapping(surface) and surface:
                 count = surface.get("message_count")
                 return count if type(count) is int and count > 0 else None
         count = meta.get("current_message_count")

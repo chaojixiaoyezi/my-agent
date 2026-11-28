@@ -59,6 +59,8 @@ from .process_session_records import (
     validate_session_id,
 )
 
+_STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
+
 try:
     from ..common import cache_capacity
 except ImportError:  # R0 尚未合入的独立分片沿当前 main 已登记的容量运行。
@@ -929,7 +931,7 @@ class ProcessSessionStore:
                     name = f"{validate_session_id(session_id)}.json"
                     raw = read_bytes_beneath(
                         self.root, (name,), max_bytes=1024 * 1024,
-                        snapshot_retries=int(os.stat in os.supports_dir_fd),
+                        snapshot_retries=int(_STAT_BY_DIR_FD),
                     )
                     record = validate_process_record(json.loads(raw)) if raw is not None else None
                     if (record is None or record.get("activation_scope") is not None

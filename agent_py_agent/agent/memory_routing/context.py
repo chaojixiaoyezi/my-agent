@@ -33,7 +33,7 @@ from .validator import validate_routes
 if TYPE_CHECKING:
     from ..memory_store.recall import MemoryRecallScope
 
-VALID_CONTEXT_MODES = {"soft", "strict"}
+VALID_CONTEXT_MODES = frozenset({"soft", "strict"})
 
 
 # LLM: 本轮记忆路由与正式召回的过程事实；findings 只放结构化码，supplement_entry_ids 只记召回前补充查询真正追加的

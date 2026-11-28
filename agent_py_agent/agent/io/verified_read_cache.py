@@ -15,6 +15,8 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy
 
+_STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
+
 # 已核读结果缓存的条目上限（进程内 LRU，所有 owner 共用这一份额度）
 VERIFIED_READ_CACHE_ENTRIES_COUNT = 512
 # 已核读结果不重做完整链式核验时最多复用的秒数（祖先目录权限漂移最迟在这个间隔内被原核验发现）
@@ -70,7 +72,7 @@ def _leaf_signature(info: os.stat_result | None, *, identity_only: bool) -> tupl
 #   共约 10 次系统调用，与路径深度、子代理数量无关。任何错误、平台不支持、主库缺失或不是单链接普通文件都返回 None。
 # 函数用途: 生成一个 SQLite 投影文件族的 O(1) 观测戳，供已核读结果的复用判定。
 def projection_file_stamp(db_path: Path | str) -> tuple | None:
-    if os.name == "nt" or os.stat not in os.supports_dir_fd:
+    if os.name == "nt" or not _STAT_BY_DIR_FD:
         return None
     path = Path(db_path)
     if not path.is_absolute() or not path.name:

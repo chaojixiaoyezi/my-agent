@@ -2,6 +2,7 @@
 # 模块用途: 合并用户、父级与临时授权策略，保留读取诊断并让失效网络授权安全关闭。
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.json_io import (
     JsonObjectReadReport,
@@ -696,7 +698,7 @@ class OwnerPermissionsSnapshot:
 
 class OwnerNetworkUpdateError(RuntimeError):
     def __init__(self, code: str, effect_outcome: str, *, digest: str = "") -> None:
-        super().__init__(code)
+        builtins.super(OwnerNetworkUpdateError, self).__init__(code)
         self.code = code
         self.effect_outcome = effect_outcome
         self.digest = digest
@@ -864,7 +866,7 @@ def cas_update_owner_network_permissions(home_root: Path, owner_id: str, *, expe
                       "network_enabled": enabled,
                       "policy_mode": _effective_network_egress(payload, home, None).mode}
             try:
-                write_bytes_atomic_beneath(home.root, parts, json.dumps(intent, sort_keys=True).encode("utf-8"))
+                write_bytes_atomic_beneath(home.root, parts, hot_json.dumps(intent, sort_keys=True).encode("utf-8"))
             except OSError as exc:
                 raise OwnerNetworkUpdateError("EGRESS_AUDIT_INTENT_UNAVAILABLE", "not_started",
                                               digest=before.digest) from exc
