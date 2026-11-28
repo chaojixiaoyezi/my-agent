@@ -10,7 +10,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline, locked_json_path
@@ -20,11 +20,18 @@ from ..io.readonly_sqlite import (
 )
 from ..io.readonly_sqlite import (
     _projection_directory,
+    _regular_file_stat,
     _regular_identity,
     readonly_sqlite_connection,
 )
-from ..io.sqlite_pool import open_budgeted_sqlite
+from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
+from ..io.sqlite_pool import checkout_budgeted_writer, discard_budgeted_writer, open_budgeted_sqlite
 from ..observability import health_metrics
+from ..runtime_db.recovery_guard import (
+    RuntimeDatabaseRecoveryRequired,
+    request_runtime_db_recovery,
+    runtime_db_recovery_pending,
+)
 
 _logger = logging.getLogger(__name__)
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
@@ -68,65 +75,228 @@ def _wait_observed_on_failure(path: Path, asked: float, granted):
         raise
 
 
-# LLM: 仅供可重建投影使用；父链已私有且稳定，不吞损坏、不截断文件、不改变canonical；连接/描述符逐次关闭。
-#   S5-10：写者在投影锁上排队，锁内 SQLite 不再争写权；从请求到连接就绪记为该库的写等待，
-#   从就绪到事务提交记为写持有（异常路径不记持有）。B5B：与其它写等待点同一口径“含失败”——没等到写权就失败
-#   （锁等待截止、忙、连接前核验失败）也按请求到失败的时长记一次写等待。
-# 函数用途: 在原路径跨进程锁内安全连接私有SQLite并原子提交单次投影事务。
+# LLM: 仅供可重建投影使用。仅在同一跨进程锁内借用写连接，空闲连接交由统一连接池退休。
+#   写等待从请求算到连接就绪（含取得写权之前的失败），写持有从就绪算到成功提交。
 @contextmanager
 def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None, read_only: bool = False):
-    check_io_deadline(deadline)
     path = Path(path).absolute()
     if read_only:
+        check_io_deadline(deadline)
         with readonly_sqlite_connection(path, blocking=blocking, deadline=deadline) as db:
             yield db
         return
-    asked = health_metrics.monotonic()
-    granted = None
-    # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
-    lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
-    with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(path) as (
-            parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
+    entered_lock = False
+    try:
         check_io_deadline(deadline)
-        verify()
-        identity = _regular_identity(path)
-        if identity is None:
-            from ..io.sqlite_scope import ensure_private_sqlite_birth
-            ensure_private_sqlite_birth(path, parent_fd=parent_fd)
-            identity = _regular_identity(path)
-        db = None
-        try:
-            if identity is None:
-                raise ValueError("projection identity missing before connect")
-            for suffix in ("-journal", "-wal", "-shm"):
-                _regular_identity(path.with_name(path.name + suffix))
-            # 权限收紧只操作元数据，不能为已打开库另开关裸 FD。
-            os.chmod(path.name, 0o600, dir_fd=parent_fd, follow_symlinks=False)
-            verify()
-            timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else 5.0
-            db = open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=timeout if blocking else 0.0)
-            verify()
-            if _regular_identity(path) != identity:
-                raise ValueError("projection identity changed during connect")
-            db.execute("PRAGMA synchronous=FULL")
-            if os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False).st_size == 0:
-                # 空库还没有数据页，可以在建表前设置增量回收。旧库需离线转换。
-                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            db.execute(f"PRAGMA journal_size_limit={_PROJECTION_JOURNAL_LIMIT}")
-            db.execute("PRAGMA cache_size=-256")
-            granted = health_metrics.monotonic()
-            health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
-            with db:
-                yield db
+        asked = health_metrics.monotonic()
+        granted = None
+        # 显式非阻塞调用保持一次试锁；阻塞调用的两层锁与 SQLite 共用绝对截止。
+        lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
+        with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(path) as (
+                parent_fd, verify), locked_json_path(path, blocking=blocking, **lock_options):
+            entered_lock = True
+            try:
                 check_io_deadline(deadline)
-            health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                raise BlockingIOError(errno.EBUSY, "projection is busy", str(path)) from exc
+                verify()
+                _require_projection_generation(path)
+                sidecars = _projection_sidecar_identities(path)
+                info = _regular_file_stat(path)
+                if info is None:
+                    # 主库缺失仍有侧车时不能把无法核实的 WAL 当作新库内容。
+                    if any(sidecars):
+                        _request_projection_generation_review(path)
+                        _require_projection_generation(path)
+                    # 先退休旧库，避免旧 SQLite 连接仍持有已摘除库的侧车。
+                    discard_budgeted_writer(path)
+                    from ..io.sqlite_scope import ensure_private_sqlite_birth
+
+                    ensure_private_sqlite_birth(path, parent_fd=parent_fd)
+                    info = _regular_file_stat(path)
+                if info is None:
+                    raise ValueError("projection identity missing before connect")
+                identity = (info.st_dev, info.st_ino)
+                # 权限收紧只操作元数据，不能为已打开库另开关裸 FD。
+                if info.st_mode & 0o777 != 0o600:
+                    os.chmod(path.name, 0o600, dir_fd=parent_fd, follow_symlinks=False)
+                    verify()
+                    if _regular_identity(path) != identity:
+                        raise ValueError("projection identity changed during permission repair")
+                timeout = _projection_busy_timeout(blocking, deadline)
+                with checkout_budgeted_writer(
+                    path, identity,
+                    open_connection=lambda: _open_projection_writer(
+                        path, identity, verify, info.st_size, timeout, active_wal=_has_projection_wal(sidecars),
+                    ),
+                    prepare_close=lambda db: _prepare_projection_writer_close(db, path, identity),
+                    retain_connection=lambda db: db._projection_checkpoint_disabled,
+                ) as db:
+                    old_sidecars = getattr(db, "_projection_sidecar_binding", None)
+                    if _has_projection_wal(old_sidecars) and old_sidecars[1:] != sidecars[1:]:
+                        _request_projection_generation_review(path)
+                        _require_projection_generation(path)
+                    # 每次借用共享本次锁截止时间，并从 FULL 开始。历史投影可按原合同自行降至 NORMAL。
+                    timeout_ms = int(_projection_busy_timeout(blocking, deadline) * 1000)
+                    db.execute(f"PRAGMA busy_timeout={timeout_ms}").close()
+                    db.execute("PRAGMA synchronous=FULL").close()
+                    check_io_deadline(deadline)
+                    granted = health_metrics.monotonic()
+                    health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
+                    with db:
+                        yield db
+                        check_io_deadline(deadline)
+                    health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
+                    if not _has_projection_wal(old_sidecars):
+                        _remember_projection_wal_binding(db, path, identity, old_sidecars, sidecars)
+            except BaseException:
+                discard_budgeted_writer(path)
+                raise
+    except sqlite3.OperationalError as exc:
+        if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
+            raise BlockingIOError(errno.EBUSY, "projection is busy", str(path)) from exc
+        raise
+    except (OSError, ValueError):
+        if not entered_lock:
+            discard_budgeted_writer(path)
+        raise
+
+
+def _projection_busy_timeout(blocking: bool, deadline: float | None) -> float:
+    if not blocking:
+        return 0.0
+    return max(0.0, deadline - time.monotonic()) if deadline is not None else 5.0
+
+
+def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], None], size: int, timeout: float, *,
+                            active_wal: bool = False):
+    # 淘汰上一代连接可能刚刚登记了混代意图；在打开 SQLite 之前再看一次。
+    verify()
+    _require_projection_generation(path)
+    db = open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=timeout,
+                              factory=TrackedSQLiteConnection, check_same_thread=False, cached_statements=0)
+    try:
+        verify()
+        if _regular_identity(path) != identity:
+            raise ValueError("projection identity changed during connect")
+        # 池只保留能够禁用关闭检查点的物理连接。旧 SQLite/Python 继续短连接。
+        db._projection_checkpoint_disabled = _set_projection_close_checkpoint(db, disabled=True)
+        if active_wal:
+            # 让 SQLite 按原生 WAL 快照检验 schema；不主动 checkpoint，也不扫描业务行。
+            db.execute("SELECT rootpage FROM sqlite_master LIMIT 1").close()
+        if size == 0:
+            # 空库还没有数据页，可以在建表前设置增量回收。旧库需离线转换。
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL").close()
+        db.execute(f"PRAGMA journal_size_limit={_PROJECTION_JOURNAL_LIMIT}").close()
+        db.execute("PRAGMA cache_size=-256").close()
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _projection_sidecar_identities(path: Path, *, require_owner: bool = False) -> tuple:
+    return tuple(
+        _regular_identity(path.with_name(path.name + suffix), require_owner=require_owner)
+        for suffix in ("-journal", "-wal", "-shm")
+    )
+
+
+def _has_projection_wal(sidecars: tuple | None) -> bool:
+    return sidecars is not None and sidecars[0] is None and all(sidecars[1:])
+
+
+def _remember_projection_wal_binding(db: sqlite3.Connection, path: Path, identity: tuple,
+                                     old_sidecars: tuple | None, sidecars: tuple) -> None:
+    # journal_mode=WAL 能先改库头、到下一次实际写事务才生侧车。只在冷借用或待生 WAL 时补采样。
+    if old_sidecars is not None and not _has_projection_wal(sidecars) and not db._projection_wal_awaiting_sidecars:
+        return
+    try:
+        if _regular_identity(path) != identity:
+            return
+        observed = _projection_sidecar_identities(path)
+        awaiting = False
+        if not _has_projection_wal(observed):
+            with closing(db.execute("PRAGMA journal_mode")) as cursor:
+                cursor.row_factory = None
+                awaiting = cursor.fetchone()[0] == "wal"
+        db._projection_sidecar_binding = observed
+        db._projection_wal_awaiting_sidecars = awaiting
+    except (OSError, ValueError, sqlite3.Error):
+        # 原事务已提交；缺少这份观察只能收紧后续退休准入，不能将已完成写入报告为失败。
+        return
+
+
+def _is_fresh_projection_wal(db: sqlite3.Connection, path: Path, old_main: tuple, new_main: tuple | None,
+                             new_sidecars: tuple) -> bool:
+    old_sidecars = getattr(db, "_projection_sidecar_binding", None)
+    if new_main is None or not _has_projection_wal(old_sidecars) or not _has_projection_wal(new_sidecars):
+        return False
+    if not {new_main, *new_sidecars[1:]}.isdisjoint((old_main, *old_sidecars[1:])):
+        return False
+    # 新主库及其侧车必须全换代，且都属于当前身份，才交给原生 SQLite 核验。
+    try:
+        return (_regular_identity(path, require_owner=True) == new_main
+                and _projection_sidecar_identities(path, require_owner=True) == new_sidecars)
+    except (OSError, ValueError):
+        return False
+
+
+def _require_projection_generation(path: Path) -> None:
+    if runtime_db_recovery_pending(path):
+        error = RuntimeDatabaseRecoveryRequired(
+            "connection_generation_conflict", effect_scope="projection_write", effect_outcome="not_started",
+        )
+        error.next_action = "restore a coherent projection database and sidecars through the original recovery controller before retrying"
+        raise error
+
+
+def _request_projection_generation_review(path: Path) -> None:
+    # 混代意图沿原恢复门跨进程保留，等原控制者核实；写者不删除、不搬动、不重放任何侧车。
+    request_runtime_db_recovery(path, reason="connection_generation_conflict")
+
+
+def _set_projection_close_checkpoint(db: sqlite3.Connection, *, disabled: bool) -> bool:
+    option = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+    configure = getattr(db, "setconfig", None)
+    if option is None or configure is None:
+        return False
+    try:
+        configure(option, disabled)
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def _prepare_projection_writer_close(db: sqlite3.Connection, path: Path, identity: tuple) -> None:
+    """只在父链可信且 WAL 属于原代时恢复 SQLite 正常关闭检查点。"""
+    if not db._projection_checkpoint_disabled:
+        return
+    old_sidecars = getattr(db, "_projection_sidecar_binding", None)
+    needs_review = False
+    try:
+        with _projection_directory(path, read_only=True, require_private_directory=False) as (parent_fd, verify):
+            verify()
+            info = _regular_file_stat(path)
+            current = (info.st_dev, info.st_ino) if info is not None else None
+            sidecars = _projection_sidecar_identities(path)
+            if current == identity:
+                needs_review = _has_projection_wal(old_sidecars) and old_sidecars[1:] != sidecars[1:]
+                if (not needs_review and (not any(sidecars[1:]) or _has_projection_wal(old_sidecars))
+                        and not runtime_db_recovery_pending(path)
+                        and info.st_mode & 0o777 == 0o600 and info.st_uid == os.geteuid()
+                        and parent_fd is not None and not os.fstat(parent_fd).st_mode & 0o077
+                        and _projection_sidecar_identities(path, require_owner=True) == sidecars):
+                    _set_projection_close_checkpoint(db, disabled=False)
+                    return
+            else:
+                needs_review = any(sidecars) and not _is_fresh_projection_wal(db, path, identity, current, sidecars)
+            if needs_review:
+                _request_projection_generation_review(path)
+    except (OSError, ValueError):
+        if needs_review:
+            # 意图落盘失败就保留禁 checkpoint 的登记，下一次退役再处理；不能放行新代。
             raise
-        finally:
-            if db is not None:
-                db.close()
+        # 旧连接仍禁止关闭检查点；不向已失信的目录写恢复意图。
+        return
 
 
 def maintain_private_projection(db: sqlite3.Connection, *, max_pages: int = 16,
