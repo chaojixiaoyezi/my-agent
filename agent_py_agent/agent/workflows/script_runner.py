@@ -719,9 +719,9 @@ def _resolve_staging_network_scope(owner_home, network_enabled, network_egress):
     except OSError:
         current = None
     if network_enabled and current is not None and (current.st_dev, current.st_ino) == identity:
-        expected, error = resolve_network()
-        if expected is not None and (network_egress is None or network_egress == expected):
-            return expected
+        effective, error = resolve_network(network_egress)
+        if effective is not None:
+            return effective
         reason = error or reason
     elif not network_enabled:
         reason = 'NETWORK_DISABLED'
@@ -905,11 +905,14 @@ def _script_admission_owner_key(capture, folder) -> str:
 # LLM: Q-04：与 f22876f77 的携卡 shell 同一合同。排队等名额期间受管 owner 代次、执行授权、卡片状态与代次都可能变化；
 #   名额内、启动之前按已解出材料再核一次。不通过就不启动：名额由 _execute 归还，凭据 FD 与 scratch 由 _prepare 关闭清理，
 #   错误按原类型上抛，回执记未启动。
-# 函数用途: 名额内、启动脚本进程之前复核受管 owner 代次，以及携卡脚本的执行授权与卡片代次。
+# 函数用途: 拿到名额后复核 owner 代次、脚本凭据和暂存脚本的出站计划。
 def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: dict) -> None:
     require_managed_owner_generation("native_script_launch")
     if cred_lease is not None:
         cred_lease.verify_before_attempt(capture.get('definition_ref', ''), capture.get('cred_material'))
+    staging_network_check = capture.get('staging_network_check')
+    if staging_network_check is not None:
+        staging_network_check()
 
 
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
@@ -1365,6 +1368,15 @@ class ScriptRunner:
 
         network_egress = _resolve_staging_network_scope(self.owner_home, self.network_enabled, self.network_egress)
         capture = capture if capture is not None else {}
+        if _SCRIPT_STAGING_SCOPE.get() is not None:
+            def recheck_staging_network():
+                current = _resolve_staging_network_scope(self.owner_home, self.network_enabled, self.network_egress)
+                if current != network_egress:
+                    refusal = _network_sandbox_refusal('OWNER_PERMISSIONS_CHANGED')
+                    refusal.next_action = '原 owner 权限在等待期间变化，脚本未启动；请重新发起本次暂存验证。'
+                    raise refusal
+
+            capture['staging_network_check'] = recheck_staging_network
         cred_lease: ScriptCredentialLease | None = getattr(self, '_credential_lease', None)
         timings = capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))
         clock = time.monotonic()

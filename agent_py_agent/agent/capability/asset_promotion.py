@@ -301,6 +301,8 @@ def _dependency_hashes(home, steps):
 @contextmanager
 def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, network_egress=None):
     import logging
+    from copy import deepcopy
+    from threading import Lock
     from uuid import uuid4
 
     from ..common.nofollow_fs import (
@@ -308,9 +310,13 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, 
         open_directory_beneath,
         read_bytes_beneath,
     )
+    from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
     from ..workflows.script_runner import bind_script_staging_scope
     from .skill_learning_publish import SkillLearningGateError
 
+    host = _ACTIVE_PROMOTION_HOST.get()
+    initial_network = deepcopy(network_egress)
+    initial_lock = Lock()
     staging = home / 'data' / 'skill_learning' / ('_stage_' + uuid4().hex)
     with _StageFDStack() as descriptors:
         parent_fd = open_directory_beneath(home, ('data', 'skill_learning'), create=True, require_dir_fd=True)
@@ -340,13 +346,32 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, 
                 _require_stage_identity(home, staging, identity)
                 _write_stage_bytes(stage_fd, parts, raw)
             _require_stage_identity(home, staging, identity)
-            def resolve_network():
-                if network_egress is not None:
-                    return network_egress, ''
+            def resolve_network(runner_network):
+                nonlocal initial_network
                 try:
-                    return _staging_network_args(home)['network_egress'], ''
+                    current = _staging_network_args_for_host(home, host)['network_egress']
                 except SkillLearningGateError as exc:
                     return None, exc.code
+                # 无显式快照的暂存区以首次真实启动的授权为上界。仅快照发表需要锁。
+                with initial_lock:
+                    if initial_network is None:
+                        initial_network = current
+                    initial = initial_network
+                current_policy = NetworkEgressPolicy.from_record(current)
+                initial_policy = NetworkEgressPolicy.from_record(initial)
+                if (initial_policy is None or current_policy is None
+                        or initial.get('owner_id') != current['owner_id']
+                        or (runner_network is not None and runner_network != initial)):
+                    return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
+                grants = initial.get('private_grants', ())
+                if not isinstance(grants, (list, tuple)) or any(not isinstance(grant, str) for grant in grants):
+                    return None, 'OWNER_PERMISSIONS_UNAVAILABLE'
+                initial_grants = frozenset(grants)
+                return {
+                    **cap_network_egress(current_policy, initial_policy).to_record(),
+                    'owner_id': current['owner_id'],
+                    'private_grants': [host for host in current['private_grants'] if host in initial_grants],
+                }, ''
 
             with bind_script_staging_scope(staging, identity, resolve_network=resolve_network):
                 yield (staging, stage_fd) if with_fd else staging
@@ -528,6 +553,10 @@ def _require_stage_identity(home, staging, identity):
 
 def _staging_network_args(owner_home):
     """原目录决定网络授权，临时目录只承载待验证的文件。"""
+    return _staging_network_args_for_host(owner_home, _ACTIVE_PROMOTION_HOST.get())
+
+
+def _staging_network_args_for_host(owner_home, host):
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -535,7 +564,6 @@ def _staging_network_args(owner_home):
     from .skill_learning_publish import SkillLearningGateError
 
     home = Path(owner_home).absolute()
-    host = _ACTIVE_PROMOTION_HOST.get()
     paths = getattr(host, 'home_paths', None)
     ceiling = getattr(host, 'owner_policy', None)
     error = ''
