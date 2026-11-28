@@ -43,7 +43,12 @@ from ..common.cancellation import (
     raise_if_cancelled,
     register_cancellation_callback,
 )
-from ..contracts.gates.network_safety import EgressDecision, NetworkEgressPolicy, egress_decision
+from ..contracts.gates.network_safety import (
+    EgressDecision,
+    NetworkEgressPolicy,
+    cap_network_egress,
+    egress_decision,
+)
 
 _LOGGER = logging.getLogger("agent_py_agent.egress")
 
@@ -236,6 +241,7 @@ class _Listener:
     leases: set[_LeaseRecord] = field(default_factory=set)
     pinned: bool = False
     tunnels: int = 0
+    host_root: Path | None = None
 
 
 # LLM: 上游只认 http:// 代理（SOCKS 等不串联，直接连接）；NO_PROXY 命中的目标直连，与宿主其它 HTTP 客户端一致。
@@ -351,15 +357,16 @@ class EgressBroker:
         self._released: collections.deque[_LeaseRecord] = collections.deque()
         self._closed = False
         self._counters = {"tunnels_total": 0, "allowed_total": 0, "denied_total": 0, "errors_total": 0,
-                          "busy_total": 0, "listener_restarts_total": 0, "routes_retired_total": 0}
+                          "busy_total": 0, "listener_restarts_total": 0, "routes_retired_total": 0,
+                          "audit_write_failures_total": 0}
 
     # LLM: 规划入口用的取路由：与 route_for 同一套复用/监督重建/发布逻辑，但不钉住，而是登记一个租约；租约全部释放且
     #   无在途隧道后路由自动退役。租约在同一次持锁内登记，取到的路由不会在交给调用方之前被退役。
     # 函数用途: 取得（必要时创建）一条正在服务的路由并返回其租约。
     def acquire_route(self, policy: NetworkEgressPolicy, *, owner_id: str = "", kind: str = "tcp",
-                      grants: Iterable[str] = ()) -> RouteLease:
+                      grants: Iterable[str] = (), host_root: Path | None = None) -> RouteLease:
         with self._lock:
-            listener = self._ready_listener_locked(policy, owner_id, kind, grants)
+            listener = self._ready_listener_locked(policy, owner_id, kind, grants, host_root=host_root)
             record = _LeaseRecord(listener)
             listener.leases.add(record)
             return RouteLease(listener.route, record, self._released)
@@ -379,11 +386,14 @@ class EgressBroker:
     #   成功。锁内启动线程不会死锁：Thread.start 只等新线程完成自举，监听线程要到首个空闲周期才取本锁。
     # 函数用途: 返回（必要时创建并发布）一条正在服务的路由监听；调用方须持锁。
     def _ready_listener_locked(self, policy: NetworkEgressPolicy, owner_id: str, kind: str,
-                               grants: Iterable[str]) -> _Listener:
+                               grants: Iterable[str], *, host_root: Path | None = None) -> _Listener:
         if kind not in ("tcp", "uds"):
             raise EgressUnavailable("EGRESS_ROUTE_KIND_INVALID")
         grant_tuple = tuple(dict.fromkeys(item for item in grants if isinstance(item, str) and item))
-        digest = hashlib.sha256(json.dumps([owner_id, list(grant_tuple)]).encode()).hexdigest()[:12]
+        scope = [owner_id, list(grant_tuple)]
+        if host_root is not None:
+            scope.append(str(host_root))
+        digest = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:12]
         key = f"{kind}-{digest}-{policy.fingerprint()}"
         if self._closed:
             raise EgressUnavailable("EGRESS_BROKER_CLOSED")
@@ -403,6 +413,7 @@ class EgressBroker:
             if len(self._routes) >= _EGRESS_BROKER_MAX_ROUTES_COUNT:
                 raise EgressUnavailable("EGRESS_ROUTE_LIMIT")
         listener = self._open_listener(key, policy, owner_id, kind, grant_tuple)
+        listener.host_root = host_root
         listener.pinned = pinned
         thread = threading.Thread(target=self._accept_loop, args=(listener,), daemon=True,
                                   name=f"egress-accept-{key[:20]}")
@@ -669,6 +680,7 @@ class EgressBroker:
                                   "出站代理需要本沙箱注入的代理凭据 [EGRESS_PROXY_AUTH_REQUIRED]；请使用环境变量 "
                                   "HTTP_PROXY/HTTPS_PROXY 中的完整代理地址，不要改写或去掉其中的用户名和令牌。")
             decision = self._decide(listener, request.host, request.port)
+            self._persist_decision(listener, decision)
             audit.update(decision.evidence())
             if not decision.allowed:
                 with self._lock:
@@ -725,10 +737,37 @@ class EgressBroker:
                 _LOGGER.info("egress_tunnel %s", json.dumps(audit, ensure_ascii=False, sort_keys=True, default=str))
         return False
 
-    # 函数用途: 用路由快照策略、宿主私网授权与当前 Gateway 端口事实做一次出站判定。
+    def _persist_decision(self, listener: _Listener, decision: EgressDecision) -> None:
+        if listener.host_root is None:
+            return
+        from .egress_audit import EgressAuditStore, EgressAuditUnavailable
+
+        try:
+            EgressAuditStore(listener.host_root).append_broker_decision(
+                owner_id=listener.route.owner_id, decision="allow" if decision.allowed else "deny",
+                code=decision.code, policy_mode=decision.mode, host=decision.host, port=decision.port,
+            )
+        except (EgressAuditUnavailable, ValueError) as exc:
+            with self._lock:
+                self._counters["audit_write_failures_total"] += 1
+                failures = self._counters["audit_write_failures_total"]
+            # 缺口累计在状态里，按倍数报诊断，避免故障期间每个连接都反复写日志。
+            if failures & (failures - 1) == 0:
+                _LOGGER.warning("egress_audit_gap error_code=EGRESS_AUDIT_UNAVAILABLE error_type=%s failures_total=%d",
+                                type(exc.__cause__ or exc).__name__, failures)
+
+    # 函数用途: 每次裁决重读原 owner 当前网络，以启动时策略为上界。
     def _decide(self, listener: _Listener, host: str, port: int) -> EgressDecision:
+        policy = listener.policy
+        if listener.host_root is not None:
+            from ..user_space.owner_policy import read_owner_network_authority
+
+            live, code = read_owner_network_authority(listener.host_root, listener.route.owner_id)
+            if live is None:
+                return EgressDecision(False, code, host, port, policy.mode)
+            policy = cap_network_egress(live, policy)
         ports, state = self._gateway_endpoint()
-        return egress_decision(host, port, listener.policy, resolver=self._resolver,
+        return egress_decision(host, port, policy, resolver=self._resolver,
                                allowed_private_hosts=listener.grants, gateway_ports=ports,
                                gateway_port_state=state, local_address_probe=self._probe)
 
@@ -1395,8 +1434,14 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
             egress_forwarder_runtime()
         record_map = record if isinstance(record, Mapping) else {}
         grants = record_map.get("private_grants") if isinstance(record_map.get("private_grants"), (list, tuple)) else ()
+        root = record_map.get("host_root")
+        kwargs = {}
+        if root is not None:
+            if not isinstance(root, str) or not Path(root).is_absolute():
+                raise EgressUnavailable("EGRESS_POLICY_INVALID")
+            kwargs["host_root"] = Path(root)
         lease = (broker or default_egress_broker()).acquire_route(
-            policy, owner_id=str(record_map.get("owner_id") or ""), kind=kind, grants=grants)
+            policy, owner_id=str(record_map.get("owner_id") or ""), kind=kind, grants=grants, **kwargs)
     except EgressUnavailable as exc:
         _record_unavailable(exc.reason)
         return SandboxEgressPlan(False, None, f"unavailable:{exc.reason}")
