@@ -28,6 +28,7 @@ from ...conversation.decision_reach_counts import (
 )
 from ...settings.decision_settings import execute_decision_settings_operation
 from ...settings.model_profiles import (
+    _child_model_scope,
     _resolved_profile,
     execute_model_profile_operation,
     model_profile_generation,
@@ -105,10 +106,13 @@ def _candidates(agent: object, *, deadline: float, candidate_profile_ids: tuple[
     public = execute_model_profile_operation(agent, "list", {})
     result = {}
     allowed = set(candidate_profile_ids)
+    data = read_model_profiles(model_profiles_path(agent.home_paths))
+    scope = _child_model_scope(agent, data)
     for row in public["profiles"]:
         if time.monotonic() >= deadline:
             raise TimeoutError("子代理模型候选准备已到期。")
         if (row["id"] == "default" or allowed and row["id"] not in allowed
+                or scope is not None and row["id"] not in scope
                 or not row.get("available") or "agentic" not in row.get("available_for", [])):
             continue
         generation = model_profile_generation(agent, row["id"], initialize=initialize_generation)

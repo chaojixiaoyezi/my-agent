@@ -131,6 +131,7 @@ def ensure_subagent_thread(manager: object, task: object, *, model_advice: Pendi
             "owner_id": owner_id,
             "owner_home": str(getattr(manager, "owner_home_dir", "") or "").strip(),
             "model_profile_id": str((attrs.get("host_model_profile.v1") or {}).get("profile_id") or "default"),
+            "explicit_model": attrs.get("host_model_selection_source") == "explicit",
             "reasoning_effort": child_reasoning_level(attrs),
             "title": title,
             "cwd": cwd,

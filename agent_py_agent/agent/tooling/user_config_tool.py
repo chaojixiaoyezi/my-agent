@@ -73,7 +73,7 @@ _DECISION_GENERAL_DESCRIPTIONS = {
 }
 _DECISION_EXTRA_DESCRIPTIONS = {
     "points.model_selection.cadence": "主会话选模型询问节奏（every_turn 每轮询问，structure_change 仅结构变化时询问）。",
-    "points.subagent_model.candidate_profile_ids": "子代理选模型允许挑选的已保存模型编号非空列表。",
+    "points.subagent_model.candidate_profile_ids": "子代理选模型可用的档案编号。先 decision_read 看本层 overrides，模型只能缩减为已有授权的非空子集；新增或恢复继承需用户在 /model 决策设置中操作。",
     "points.skill_tool.context_policy": "技能与工具裁剪接入点的上下文披露策略（metadata 仅摘要，progressive 渐进展开）。",
     "points.skill_tool.optional_categories": "技能与工具裁剪接入点默认按需收起的可选工具类别名称列表。",
     "points.pre_recall.fragment_material": "预召回接入点交给决策模型的片段材料模式（query_text 仅查询文本，with_new_facts 附预检新增事实）。",
@@ -455,7 +455,7 @@ def _decision(agent: object | None, operation: str, params: dict) -> ToolHandler
     if refusal is not None:
         return refusal
     try:
-        report = execute_decision_settings_operation(agent, operation, payload, thread_id=thread_id)
+        report = execute_decision_settings_operation(agent, operation, payload, thread_id=thread_id, model_origin=True)
     except GroupAuthorizationError as exc:
         return ToolHandlerOutcome("user_config", False, str(exc), error_code=exc.error_code, effect_outcome="not_started")
     except DecisionSettingsConflict as exc:

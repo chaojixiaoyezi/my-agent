@@ -1,3 +1,11 @@
+## 子代理模型授权回归
+
+```text
+agent_py_agent/tests/
+|-- test_r3_subagent_model_dispatch.py # 真实派工入口的模型继承、跨档授权和创建来源
+`-- test_r3_model_config_authority.py  # 模型修改候选名单时的授权上限与原子回执
+```
+
 ## 停止冻结与后台恢复回归
 
 ```text

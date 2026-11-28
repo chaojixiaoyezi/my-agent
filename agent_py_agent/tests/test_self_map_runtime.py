@@ -268,3 +268,20 @@ def test_group_discovery_keeps_credentials_and_monitor_authority_without_queries
     assert ctx.calls == before_calls and ctx.sent == before_cards
     assert 'query_evidence' not in json.dumps(outcome.metadata)
     assert 'cref_' not in outcome.output
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_model_discovery_hides_disabled_rows_but_catalog_can_repair_them(make_agent, kind):
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+    from agent_py_agent.tests.test_model_profiles import add
+
+    agent = make_agent(kind=kind)
+    live, _ = add(agent, model_name="current-endpoint")
+    stale, _ = add(agent, model_name="retired-endpoint")
+    catalog = execute_model_profile_operation(agent, "save_model", {"profile_id": stale, "editing": True,
+                                                                   "profile": {"enabled": False}})
+    assert any(row["id"] == stale and not row["available_for"] for row in catalog["profiles"])
+    projection = _read(agent, "models")
+    assert {"profile:" + live, "current"} <= {row["id"] for row in projection["items"]}
+    assert stale not in json.dumps(projection)
+    assert "retired-endpoint" not in json.dumps(projection)

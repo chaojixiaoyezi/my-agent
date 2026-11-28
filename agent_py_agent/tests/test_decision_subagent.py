@@ -820,6 +820,7 @@ def test_explicit_selection_atomically_retires_pending_even_if_same_profile(prep
     # 子线程现在继承 canonical 父线程选择，配置标签不能替代真实的同模型前置状态。
     parent_id = agent._current_run_params.task_attributes["conversation_thread_id"]
     assert thread_model_profile_id(agent, parent_id, select=b) == b
+    patch(agent, {"points.subagent_model.candidate_profile_ids": [a]}, thread_id=parent_id, scope="thread")
     provider(monkeypatch, prepared, {"0": a})
     task = created(agent, CreateSubagentsTool(agent).execute({"items": [{"goal": "检查材料"}]}))[0]
     store = agent.conversation_store.threads

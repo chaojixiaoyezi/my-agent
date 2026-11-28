@@ -11,6 +11,7 @@ from uuid import UUID
 from .model_provider_schema import ModelProfileError
 
 DECISION_SETTINGS_SCHEMA = "decision_settings.v2"
+CHILD_MODEL_CANDIDATES_KEY = "points.subagent_model.candidate_profile_ids"
 POINT_RUNTIME_SCOPES = MappingProxyType({
     "model_selection": "thread", "subagent_model": "thread", "skill_tool": "thread",
     "pre_recall": "thread", "recall": "thread", "curator": "owner_background", "curator_relation": "owner_background",

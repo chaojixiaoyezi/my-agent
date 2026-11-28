@@ -11,6 +11,7 @@ from ..common.json_io import locked_json_path
 from ..user_space.group_authorization_context import group_capability_guard
 from .decision_settings_projection import decision_profile, decision_settings_projection
 from .decision_settings_schema import (
+    CHILD_MODEL_CANDIDATES_KEY,
     DecisionSettingsAccessError,
     DecisionSettingsConflict,
     DecisionSettingsUnknownFields,
@@ -63,7 +64,7 @@ def _check_revision(payload: dict, owner: dict, thread: dict) -> None:
 
 # LLM: 新写字段使用原范围与模型目录校验；reset/restore 的 unset 可清理旧范围字段，restore 的 set/unset 必须同次提交。
 # 函数用途: 从原事务快照生成下一版覆盖；恢复精确前值时只写一次，拒绝交集或空操作。
-def _patch_settings(context: object, data: dict, current: dict, operation: str, payload: dict, *, scope: str) -> dict:
+def _patch_settings(context: object, data: dict, current: dict, operation: str, payload: dict, *, scope: str, model_origin: bool) -> dict:
     overrides = dict(current["overrides"])
     if operation in {"patch", "restore"}:
         changes = payload.get("changes") if operation == "patch" else payload.get("set")
@@ -92,6 +93,15 @@ def _patch_settings(context: object, data: dict, current: dict, operation: str, 
             if key not in decision_field_scopes():
                 raise ModelProfileError("决策设置包含未登记的字段或接入点。")
             overrides.pop(key, None)
+    if model_origin:
+        previous = current["overrides"].get(CHILD_MODEL_CANDIDATES_KEY)
+        proposed = overrides.get(CHILD_MODEL_CANDIDATES_KEY)
+        # 空列表或 reset 会恢复父级选择；单个运行的有效范围不能给同 owner 其它会话及未来子孙授予权限。
+        if previous != proposed and (not previous or not proposed or not set(proposed).issubset(previous)):
+            raise DecisionSettingsAccessError(
+                f"{scope} 的 {CHILD_MODEL_CANDIDATES_KEY} 只能由模型缩减为本层已有授权的非空子集；本次修改均未保存。"
+                "请用 decision_read 查看本层 overrides，需要新增授权或恢复继承时由用户在 /model 决策设置中操作。"
+            )
     return {**current, "revision": current["revision"] + 1, "overrides": overrides}
 
 
@@ -118,7 +128,7 @@ def _check_thread_owner(context: object, thread: object) -> None:
 
 # LLM: owner 锁持有期间调用原 thread.update_atomic；与原覆盖共用完整 CAS。
 # 函数用途: 原子修改会话设置，保留 Compact、模型选择和其他线程状态。
-def _update_thread(context: object, data: dict, thread_id: str, operation: str, payload: dict) -> dict:
+def _update_thread(context: object, data: dict, thread_id: str, operation: str, payload: dict, *, model_origin: bool) -> dict:
     before = {}
 
     # LLM: 原 thread 锁内核对身份及两层版本。
@@ -128,7 +138,7 @@ def _update_thread(context: object, data: dict, thread_id: str, operation: str, 
         current = validate_decision_settings(migrate_retired_decision_settings(latest.decision_settings))
         _check_revision(payload, data["decision_settings"], current)
         before.update(decision_settings_projection(context, data, latest, scope="thread"))
-        return replace(latest, decision_settings=_patch_settings(context, data, current, operation, payload, scope="thread"))
+        return replace(latest, decision_settings=_patch_settings(context, data, current, operation, payload, scope="thread", model_origin=model_origin))
 
     saved = context.conversation_store.threads.update_atomic(thread_id, update)
     result = decision_settings_projection(context, data, saved, scope="thread")
@@ -137,14 +147,14 @@ def _update_thread(context: object, data: dict, thread_id: str, operation: str, 
 
 # LLM: 原 owner 锁下按 owner 可写字段执行 CAS/保存/读回；restore 的 set/unset 一起提交，携带 thread 时冻结继承版本。
 # 函数用途: 修改或恢复用户长期覆盖后读回正式文件；线程身份不会把本次 owner 写入变成临时覆盖。
-def _owner_operation(context: object, path, data: dict, thread: object, operation: str, payload: dict, scope: str) -> dict:
+def _owner_operation(context: object, path, data: dict, thread: object, operation: str, payload: dict, scope: str, *, model_origin: bool) -> dict:
     before = decision_settings_projection(context, data, thread, scope=scope)
     if operation == "read":
         return before
     temporary = thread.decision_settings if thread is not None else empty_decision_settings()
     _check_revision(payload, data["decision_settings"], temporary)
     updated = deepcopy(data)
-    updated["decision_settings"] = _patch_settings(context, data, data["decision_settings"], operation, payload, scope="owner")
+    updated["decision_settings"] = _patch_settings(context, data, data["decision_settings"], operation, payload, scope="owner", model_origin=model_origin)
     _save_profiles(path, updated)
     return {**decision_settings_projection(context, read_model_profiles(path), thread, scope=scope), "before": before}
 
@@ -153,34 +163,35 @@ def _owner_operation(context: object, path, data: dict, thread: object, operatio
 # 宿主非阻塞读取不取锁：目录与线程文件都经临时文件替换原子写入，单次写事务只改其中一个文件，
 # 读到的总是已提交版本；读者之间不再互相挤成 settings_busy，调用方仍在调用前后复核版本。
 # 函数用途: 执行一次设置文件事务，供公共入口在锁外发布成功提交通知。
-def _execute_transaction(context: object, operation: str, payload: dict, thread_id: str, scope: str, blocking: bool) -> dict:
+def _execute_transaction(context: object, operation: str, payload: dict, thread_id: str, scope: str, blocking: bool, *, model_origin: bool) -> dict:
     path = model_profiles_path(context.home_paths)
     if operation == "read" and not blocking:
         thread = _load_thread(context, thread_id) if thread_id else None
-        return _owner_operation(context, path, read_model_profiles(path), thread, operation, payload, scope)
+        return _owner_operation(context, path, read_model_profiles(path), thread, operation, payload, scope, model_origin=model_origin)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.chmod(0o700)
     with locked_json_path(path, blocking=blocking):
         data = read_model_profiles(path)
         if scope == "thread" and operation != "read":
-            return _update_thread(context, data, thread_id, operation, payload)
+            return _update_thread(context, data, thread_id, operation, payload, model_origin=model_origin)
         if thread_id:
             store = context.conversation_store.threads
             with locked_json_path(store.storage.thread_path(thread_id), blocking=blocking):
                 thread = _load_thread(context, thread_id)
-                return _owner_operation(context, path, data, thread, operation, payload, scope)
-        return _owner_operation(context, path, data, None, operation, payload, scope)
+                return _owner_operation(context, path, data, thread, operation, payload, scope, model_origin=model_origin)
+        return _owner_operation(context, path, data, None, operation, payload, scope, model_origin=model_origin)
 
 
 # LLM: 手动群覆盖先过群配置门并持策略锁到原 CAS 提交；read 保持免新增授权，通知仍在锁外。
 # 函数用途: 共用决策设置事务，保存成功后令旧建议失效。
-def execute_decision_settings_operation(context: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True) -> dict:
+def execute_decision_settings_operation(context: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True,
+                                        model_origin: bool = False) -> dict:
     scope = _validate_request(context, operation, payload, thread_id)
     if type(blocking) is not bool or not blocking and operation != "read":
         raise ModelProfileError("非阻塞选项仅供宿主读取决策设置。")
     guard = group_capability_guard(context, "assistant.configure", thread_id=thread_id) if operation != "read" else nullcontext()
     with guard:
-        result = _execute_transaction(context, operation, payload, thread_id, scope, blocking)
+        result = _execute_transaction(context, operation, payload, thread_id, scope, blocking, model_origin=model_origin)
     return _finalize_settings_operation(context, operation, payload, result)
 
 

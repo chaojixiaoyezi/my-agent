@@ -477,6 +477,8 @@ def _create_item_params(
     goal: str,
 ) -> dict[str, object]:
     merged = dict(raw)
+    if merged.get("model") in (None, ""):
+        merged.pop("model", None)
     merged["_item_allowed_tools_explicit"] = "allowed_tools" in raw
     merged["goal"] = goal
     # 并入 goal 文本扒出的路径之前先记下调用方显式声明的输入，创建前可见性预检只认这一份。

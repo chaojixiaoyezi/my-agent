@@ -109,7 +109,10 @@ def _create_v1(values):
         if (not isinstance(item, dict) or set(item) - _CREATE_V1_FIELDS or not isinstance(item.get("goal"), str)
                 or not item["goal"].strip()):
             raise ValueError("每个item必须自带非空goal且字段合法")
-        output.append({**defaults, **item})
+        merged = {**defaults, **item}
+        if "model" in defaults and item.get("model") in (None, ""):
+            merged["model"] = defaults["model"]
+        output.append(merged)
     summary = values.get("goal")
     return {**({"batch_summary": summary} if summary else {}), "items": output}
 

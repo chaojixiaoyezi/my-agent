@@ -23,7 +23,7 @@ _CREATE_ITEM_PARAMETER_SCHEMA: dict[str, Any] = {
     "description": {"type": "string", "maxLength": 240},
     "role": {"type": "string"},
     "agent_name": {"type": "string"},
-    "model": {"type": "string", "minLength": 1},
+    "model": {"type": ["string", "null"]},
     # 智能程度档位；枚举与 backends/reasoning_control.REASONING_LEVELS 一致，省略则继承当前会话的档位。
     "effort": {"type": "string", "enum": list(REASONING_LEVELS)},
     "tool_preset": {"type": "string", "enum": ["coding", "read_only", "none"]},

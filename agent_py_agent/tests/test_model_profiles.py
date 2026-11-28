@@ -319,14 +319,14 @@ def test_child_can_select_saved_model_without_switching_parent(tmp_path):
     with selected_model_scope(host):
         inherit_model_profile(attrs, host, model="model-B")
         assert host.config.model_name == "model-A"
-    assert attrs == {"host_model_profile.v1": {"profile_id": b}}
+    assert attrs == {"host_model_profile.v1": {"profile_id": b}, "host_model_selection_source": "explicit"}
     assert read_model_profiles(model_profiles_path(host.home_paths))["selected"] == a
     child = Host(tmp_path)
     child.config = inherited_model_config(host, SimpleNamespace(attributes=attrs))
     assert child.config.model_name == "model-B" and child.config.model_context_window_tokens == 262144
     grandchild_attrs = {}
     inherit_model_profile(grandchild_attrs, child)
-    assert grandchild_attrs == attrs
+    assert grandchild_attrs == {"host_model_profile.v1": attrs["host_model_profile.v1"]}
     execute_model_profile_operation(host, "set_default", {"profile_id": "default"})
     assert inherited_model_config(host, SimpleNamespace(attributes=grandchild_attrs)).model_name == "model-B"
 
@@ -337,12 +337,16 @@ def test_explicit_child_model_is_owner_scoped_and_unambiguous(tmp_path):
     host = Host(tmp_path, owner="alice")
     first, _ = add(host, model_name="same-name")
     add(host, model_name="same-name", model_context_window_tokens=100000)
-    for selection in ("same-name", "missing", "", {"api_key": "not-accepted"}):
+    for empty in (None, ""):
+        inherited = {}
+        inherit_model_profile(inherited, host, model=empty)
+        assert inherited == {"host_model_profile.v1": {"profile_id": "default"}}
+    for selection in ("same-name", "missing", "   ", {"api_key": "not-accepted"}):
         with pytest.raises(ModelProfileError):
             inherit_model_profile({}, host, model=selection)
     attrs = {}
     inherit_model_profile(attrs, host, model=first)
-    assert attrs == {"host_model_profile.v1": {"profile_id": first}}
+    assert attrs == {"host_model_profile.v1": {"profile_id": first}, "host_model_selection_source": "explicit"}
     with pytest.raises(ModelProfileError):
         inherit_model_profile({}, Host(tmp_path, owner="bob"), model=first)
 
@@ -392,7 +396,7 @@ def test_root_and_nested_creation_bind_the_same_explicit_model(tmp_path):
     assert [item.params["model"] for item in items] == ["model-B", profile_id]
     props = build_create_subagents_model_spec().input_schema["properties"]
     assert "model" not in props
-    assert props["items"]["items"]["properties"]["model"]["type"] == "string"
+    assert set(props["items"]["items"]["properties"]["model"]["type"]) == {"string", "null"}
 
 
 def test_different_child_models_do_not_share_creation_guard_identity():
@@ -404,6 +408,9 @@ def test_different_child_models_do_not_share_creation_guard_identity():
     first = subagent_intent_identity({"model": "model-A"}, payload)
     second = subagent_intent_identity({"model": "model-B"}, payload)
     assert original != first != second
+    for empty in (None, ""):
+        assert subagent_intent_identity({}, {**payload, "model": empty}) == original
+        assert subagent_intent_identity({"model": "model-A"}, {**payload, "model": empty}) == first
     assert subagent_intent_identity({"model": "model-A"}, {**payload, "model": "model-B"}) == second
 
 

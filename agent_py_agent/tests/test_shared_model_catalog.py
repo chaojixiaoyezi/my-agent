@@ -184,3 +184,48 @@ def test_revoked_legacy_default_can_be_replaced_and_is_not_shown_as_default(tmp_
     # e905 起默认不再落到部署配置：改选默认被接受，但未配置模型如实不可用，不悄悄换模型。
     assert result["ok"] and result["selected"] == "default"
     assert not result["selection_available"] and "尚未配置模型" in result["warning"]
+
+
+@pytest.mark.parametrize("make_host", [admin_host, Host])
+def test_child_model_name_and_error_only_offer_usable_owner_profiles(tmp_path, make_host):
+    from agent_py_agent.agent.settings.model_profiles import resolve_child_model_profile
+
+    host = make_host(tmp_path)
+    live, _ = add(host, model_name="same-name")
+    stale, _ = add(host, model_name="same-name")
+    no_provider, _ = add(host, model_name="provider-off")
+    no_key, _ = add(host, model_name="missing-key")
+    execute_model_profile_operation(host, "save_model", {"profile_id": stale, "editing": True,
+                                                        "profile": {"enabled": False}})
+    execute_model_profile_operation(host, "save_provider", {"provider_id": "provider-" + no_provider,
+                                                           "editing": True, "provider": {"enabled": False}})
+    execute_model_profile_operation(host, "save_provider", {"provider_id": "provider-" + no_key,
+                                                           "editing": True, "clear_key": True, "provider": {}})
+
+    assert resolve_child_model_profile(host, "same-name") == live
+    with pytest.raises(ModelProfileError) as unknown:
+        resolve_child_model_profile(host, "unknown-model")
+    assert live in str(unknown.value)
+    for key, reason in [(stale, "profile_disabled"), (no_provider, "provider_disabled"), (no_key, "credential_missing")]:
+        assert key not in str(unknown.value)
+        with pytest.raises(ModelProfileError) as denied:
+            resolve_child_model_profile(host, key)
+        assert denied.value.reason == reason
+
+
+def test_admin_child_name_uses_authorized_shared_ref_for_own_profile(tmp_path):
+    from agent_py_agent.agent.settings.model_profiles import resolve_child_model_profile
+    from agent_py_agent.tests.test_decision_settings import patch
+
+    host = admin_host(tmp_path)
+    selected, _ = add(host, model_name="same-source")
+    private, _ = add(host, model_name="outside-child-scope")
+    set_shared_profile(host, selected, True)
+    shared_ref = "shared:" + selected
+    patch(host, {"points.subagent_model.candidate_profile_ids": [shared_ref]})
+
+    assert resolve_child_model_profile(host, "same-source") == shared_ref
+    with pytest.raises(ModelProfileError) as denied:
+        resolve_child_model_profile(host, "outside-child-scope")
+    assert private not in str(denied.value)
+    assert shared_ref in str(denied.value)

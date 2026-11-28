@@ -244,7 +244,7 @@ def test_real_child_first_request_capture_matches_actual_provider_payload(tmp_pa
 # LLM: 候选目录、设置、父子 thread 与首轮资格走原存储；只假造服务商返回，不伪造 RUNNING/attempt/空历史或直接改有效 profile。
 # 函数用途: 构造宿主已经保存语义建议的真实 child，供自动验证/采用和失败矩阵使用。
 def _automatic_child(tmp_path, *, backend="anthropic_compatible", model="MiniMax-M3", window=1_000_000,
-                     persist_child=True, timeout_seconds=10, output_limit=4096, profile_values=None):
+                     persist_child=True, timeout_seconds=10, output_limit=4096, profile_values=None, authorize_alternate=True):
     from agent_py_agent.agent.conversation.decision_policy import decision_owner_ref
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
@@ -264,13 +264,16 @@ def _automatic_child(tmp_path, *, backend="anthropic_compatible", model="MiniMax
     )
     key, _ = add(agent, model_backend=backend, model_name=model, api_base=endpoint,
                  model_context_window_tokens=window, **profile_values)
+    if not authorize_alternate:
+        add(agent, model_name="local")
     jev, _ = decision(agent)
     source = agent.conversation_store.threads.get_or_create({"canonical_user_id": agent.home_paths.owner_id,
                                                             "owner_id": agent.home_paths.owner_id})
     # 选模型点位有“不低于 5 秒”的点位默认（已定做法 10），这里把同一期限显式覆盖到点位上，
     # 晚到探测等用例才能真按 timeout_seconds 过期限。
     settings = patch(agent, {"enabled": True, "profile_id": jev, "points.subagent_model.mode": "apply",
-                             "points.subagent_model.candidate_profile_ids": [key], "timeout_seconds": timeout_seconds,
+                             "points.subagent_model.candidate_profile_ids": [key] if authorize_alternate else [],
+                             "timeout_seconds": timeout_seconds,
                              "points.subagent_model.timeout_seconds": timeout_seconds, "stage_timeout_seconds": 10})
     generation = model_profile_generation(agent, key, initialize=True)
     if not persist_child:
@@ -840,3 +843,24 @@ def test_durable_cancellation_during_candidate_probe_prevents_all_business_io(tm
     assert thread.model_profile_id == "default"
     assert thread.metadata[SUBAGENT_FIRST_REQUEST_KEY]["status"] == "preparing"
     assert thread.metadata[SUBAGENT_MODEL_ADVICE_KEY]["status"] == "pending"
+
+
+def test_parent_pin_after_creation_precedes_even_candidate_provider_probe(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+    from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
+
+    agent, task, _ = _automatic_child(tmp_path, authorize_alternate=False)
+    child = agent.conversation_store.threads.require(task.agent_thread_id)
+    source_id = child.metadata[SUBAGENT_MODEL_ADVICE_KEY]["source_thread_id"]
+    catalog = execute_model_profile_operation(agent, "list", {})
+    newly_pinned = next(row["id"] for row in catalog["profiles"] if row["model_name"] == "local")
+    thread_model_profile_id(agent, source_id, select=newly_pinned)
+    material = tmp_path / "input.txt"
+    material.write_text("只读输入。", encoding="utf-8")
+    calls, probes = _install_automatic_provider(monkeypatch, agent, task, material)
+    result = agent.run_subagent(task.id, dry_run=False, probe=False)
+    assert result.ok
+    assert [wire["model"] for wire, _ in calls] == ["inherited", "inherited"]
+    assert {wire["model"] for wire in probes} == {"inherited"}
+    advice = calls[0][1].metadata[SUBAGENT_MODEL_ADVICE_KEY]
+    assert (advice["status"], advice["reason"]) == ("retained", "settings_changed")

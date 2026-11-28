@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any
 from ..capability.subagent_entry_authority import PACKAGE_ENTRY_PURPOSE, SubagentEntryInitialization
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
-from ..settings.thread_model_selection import SUBAGENT_MODEL_ADVICE_KEY, PendingSubagentModelAdvice
+from ..settings.thread_model_selection import (
+    SUBAGENT_MODEL_ADVICE_KEY,
+    PendingSubagentModelAdvice,
+    fill_missing_child_model,
+)
 from .learning_source import thread_source_projection
 from .models import ConversationThread
 from .store_io import now, read_json_object_report, safe_file_stem
@@ -102,8 +106,8 @@ def ensure_agent_thread_record(
             learning_source=thread_source_projection(request.get("learning_source")) or {},
             model_profile_id=str(request.get("model_profile_id") or "default"),
             model_selection_revision=1,
-            model_selection_source="inherited",
-            model_selection_last_explicit_revision=0,
+            model_selection_source="explicit" if request.get("explicit_model") is True else "inherited",
+            model_selection_last_explicit_revision=int(request.get("explicit_model") is True),
             # 子代理档位只在物化新线程时写入一次；已有线程（恢复、重放）保持创建时的档位。
             reasoning_effort=str(request.get("reasoning_effort") or ""),
             title=str(request.get("title") or agent_run_id).strip()[:240],
@@ -182,6 +186,8 @@ def _ensure_existing_agent_thread(
             if value not in {"", None}
         }
     )
+    thread = fill_missing_child_model(thread, str(request.get("model_profile_id") or "default"),
+                                      explicit=request.get("explicit_model") is True)
     updated = replace(
         thread,
         canonical_user_id=(
@@ -190,9 +196,6 @@ def _ensure_existing_agent_thread(
         ),
         owner_id=thread.owner_id or expected_owner,
         owner_home=thread.owner_home or expected_owner_home,
-        model_profile_id=thread.model_profile_id or str(request.get("model_profile_id") or "default"),
-        model_selection_revision=thread.model_selection_revision + (not thread.model_profile_id),
-        model_selection_source=thread.model_selection_source if thread.model_profile_id else "inherited",
         title=thread.title or str(request.get("title") or "").strip()[:240],
         cwd=thread.cwd or requested_cwd,
         runtime_workspace_roots=thread.runtime_workspace_roots or requested_roots,

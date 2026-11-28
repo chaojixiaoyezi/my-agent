@@ -124,7 +124,12 @@ def test_gateway_preflight_binding_supplies_parent_when_task_attrs_absent(family
 
 
 def test_explicit_model_and_detached_creation_keep_existing_resolution(family):
-    host, _, _, default, _ = family
+    from agent_py_agent.tests.test_decision_settings import patch
+
+    host, tid, _, default, _ = family
+    with pytest.raises(ModelProfileError):
+        create_task_attributes({"model": "default"}, host)
+    patch(host, {"points.subagent_model.candidate_profile_ids": [default]}, scope="thread", thread_id=tid)
     attrs = create_task_attributes({"model": "default"}, host)
     assert attrs["host_model_profile.v1"]["profile_id"] == default
     with pytest.raises(ModelProfileError):
@@ -317,8 +322,10 @@ def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_
     )
     from agent_py_agent.agent.scheduler.service import SchedulerService
     from agent_py_agent.agent.settings.model_scope import current_model_selection
+    from agent_py_agent.tests.test_decision_settings import patch
 
     host, origin_id, origin_profile, owner_default, fixed_profile = family
+    patch(host, {"points.subagent_model.candidate_profile_ids": [owner_default]})
     store = host.conversation_store
     repository = SchedulerRepository(tmp_path / "scheduler", owner_provider="local", owner_kind="user", owner_id="alice")
     host.scheduler_repository = repository
@@ -373,3 +380,79 @@ def test_scheduled_main_runparams_inherit_policy_without_initializing_execution_
             assert service.release(claim, now=1001)
         assert host.config is outer_config and current_model_selection(host) is outer_selection
     assert current_model_selection(host) is None
+
+
+def test_grandchild_cannot_expand_root_or_owner_model_scope(family):
+    from agent_py_agent.tests.test_decision_settings import patch
+
+    host, root_id, parent_profile, alternate, third = family
+    parent, thread = child(host, {"conversation_thread_id": root_id,
+        "host_model_profile.v1": {"profile_id": parent_profile}}, "grandchild-parent")
+    host._current_subagent_run_id = parent.id
+    with pytest.raises(ModelProfileError) as denied:
+        create_task_attributes({"model": third}, host)
+    assert denied.value.reason == "child_model_scope_denied"
+    field = "points.subagent_model.candidate_profile_ids"
+    patch(host, {field: [alternate, third]}, scope="thread", thread_id=thread.thread_id)
+    with pytest.raises(ModelProfileError) as denied:
+        create_task_attributes({"model": alternate}, host)
+    assert denied.value.reason == "child_model_scope_denied"
+    patch(host, {field: [alternate]})
+    with pytest.raises(ModelProfileError) as denied:
+        create_task_attributes({"model": third}, host)
+    assert denied.value.reason == "child_model_scope_denied"
+    result = create_task_attributes({"model": alternate}, host)
+    assert result["host_model_profile.v1"]["profile_id"] == alternate
+    assert result["host_model_selection_source"] == "explicit"
+    assert create_task_attributes({}, host)["host_model_profile.v1"]["profile_id"] == parent_profile
+
+
+def test_automatic_advice_cannot_cross_new_parent_pin(request, monkeypatch):
+    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+    from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
+    from agent_py_agent.tests.test_decision_subagent import advice, created, provider
+
+    context = request.getfixturevalue("prepared")
+    host, (local, alternate), _ = context
+    tid = host._current_run_params.task_attributes["conversation_thread_id"]
+    # 在真实决策调用期间固定父模型。此前已发出的建议不能带着旧权限提交。
+    seen = provider(monkeypatch, context, {"0": alternate},
+                    action=lambda: thread_model_profile_id(host, tid, select=local))
+    task, = created(host, CreateSubagentsTool(host).execute({"items": [{"goal": "检查模型作用域"}]}))
+    assert alternate in seen[0][1]["questions"]["0"]["criteria"]
+    assert advice(host, task) is None
+    assert host.conversation_store.threads.require(task.agent_thread_id).model_profile_id == local
+    fresh = provider(monkeypatch, context, {"0": local})
+    next_task, = created(host, CreateSubagentsTool(host).execute({"items": [{"goal": "复核当前模型"}]}))
+    assert fresh[0][1]["state"]["children"]["0"]["candidates"] == [local]
+    assert next_task.attributes["host_model_profile.v1"]["profile_id"] == local
+
+
+@pytest.mark.parametrize("recover_by_materialization", [False, True])
+def test_empty_legacy_child_preserves_explicit_selection_source(family, recover_by_materialization):
+    from agent_py_agent.agent.conversation.models import ConversationThread
+
+    host, _, profile, _, _ = family
+    attrs = create_task_attributes({"model": profile}, host)
+    store = host.conversation_store.threads
+    store.write(ConversationThread("thread-legacy-child", "alice", owner_id="alice"))
+    if recover_by_materialization:
+        task, _ = child(host, attrs, "legacy-child")
+    else:
+        task = SimpleNamespace(attributes=attrs, agent_thread_id="thread-legacy-child")
+        inherited_model_config(host, task)
+    saved = store.require(task.agent_thread_id)
+    assert (saved.model_profile_id, saved.model_selection_source, saved.model_selection_revision,
+            saved.model_selection_last_explicit_revision) == (profile, "explicit", 1, 1)
+
+
+def test_missing_runner_identity_cannot_authorize_alternative(family):
+    from agent_py_agent.tests.test_decision_settings import patch
+
+    host, _, parent, alternate, _ = family
+    patch(host, {"points.subagent_model.candidate_profile_ids": [alternate]})
+    host._current_subagent_run_id = "missing"
+    host.subagents = None
+    assert create_task_attributes({}, host)["host_model_profile.v1"]["profile_id"] == parent
+    with pytest.raises(ModelProfileError, match="规范父线程缺失"):
+        create_task_attributes({"model": alternate}, host)

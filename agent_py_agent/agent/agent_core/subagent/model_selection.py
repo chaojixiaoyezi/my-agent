@@ -393,7 +393,12 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
 
     from ...backends.bounded_call import call_with_deadline
     from ...settings.decision_settings import execute_decision_settings_operation
-    from ...settings.model_profiles import selected_model_config
+    from ...settings.model_profiles import (
+        _child_model_scope,
+        model_profiles_path,
+        read_model_profiles,
+        selected_model_config,
+    )
     from ...settings.model_scope import prepare_model_dependencies
     from ...settings.services.runtime_config_task import project_task_runtime_config_overlay
     from ..orchestration.decision_subagent import SubagentModelInput, _child_fingerprint
@@ -411,7 +416,10 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
     if generation is None:
         return None
     settings = execute_decision_settings_operation(agent, "read", {}, thread_id=advice["source_thread_id"], blocking=False)
-    if not _advice_settings_current(agent, thread, advice, settings):
+    source_id = advice["source_thread_id"]
+    scope = _child_model_scope(agent, read_model_profiles(model_profiles_path(agent.home_paths)), parent_thread_id=source_id)
+    if (scope is not None and generation.profile_id not in scope
+            or not _advice_settings_current(agent, thread, advice, settings)):
         preparation.selection_reason = "settings_changed"
         return None
     seconds = settings["effective"]["points"]["subagent_model"]["max_request_seconds"]
@@ -574,6 +582,7 @@ def _commit_locked_candidate(agent: object, params: object, candidate: _Candidat
 
     from ...settings.decision_settings_projection import decision_settings_projection
     from ...settings.model_profiles import (
+        _child_model_scope,
         model_profiles_path,
         read_model_profiles,
         selected_model_config,
@@ -588,8 +597,11 @@ def _commit_locked_candidate(agent: object, params: object, candidate: _Candidat
     if source is None:
         return "source_thread_missing"
     _require_owner(agent, source)
-    settings = decision_settings_projection(agent, read_model_profiles(model_profiles_path(agent.home_paths)), source)
-    if not _advice_settings_current(agent, candidate.thread, candidate.advice, settings):
+    data = read_model_profiles(model_profiles_path(agent.home_paths))
+    settings = decision_settings_projection(agent, data, source)
+    scope = _child_model_scope(agent, data, parent_thread_id=source.thread_id)
+    if (scope is not None and candidate.generation.profile_id not in scope
+            or not _advice_settings_current(agent, candidate.thread, candidate.advice, settings)):
         return "settings_changed"
     with manager.creation_guard():
         _require_current_attempt(manager, params, params.run_id)

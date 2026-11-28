@@ -167,19 +167,26 @@ def thread_model_profile_id(agent: object, thread_id: str, *, select: str | None
 
 # LLM: 仅宿主从原 child 冻结引用恢复空线程；不是显式切模，已有选择永不覆盖，不接受模型来源标签绕过手动门。
 # 函数用途: 在旧子线程首次恢复时记录 inherited 初始绑定，保留原 owner/CAS 与配置校验。
-def initialize_inherited_thread_model(agent, thread_id: str, profile_id: str):
+def initialize_inherited_thread_model(agent, thread_id: str, profile_id: str, *, explicit: bool = False):
     selected_model_config(agent, profile_id=profile_id)
 
     # LLM: 锁内再次核 owner 与空选择，竞争中已显式选择的最新值优先；初始化只建立一次 inherited 来源。
     # 函数用途: 为未物化线程提交原继承模型，保持其它会话状态。
     def update(latest):
         _require_owner(agent, latest)
-        if latest.model_profile_id:
-            return latest
-        return replace(latest, model_profile_id=profile_id, model_selection_revision=latest.model_selection_revision + 1,
-                       model_selection_source="inherited")
+        return fill_missing_child_model(latest, profile_id, explicit=explicit)
 
     return agent.conversation_store.threads.update_atomic(thread_id, update).model_profile_id
+
+
+def fill_missing_child_model(thread, profile_id: str, *, explicit: bool):
+    """旧空绑定使用宿主冻结的选择来源。已存在的子线程选择优先。"""
+    if thread.model_profile_id:
+        return thread
+    revision = thread.model_selection_revision + 1
+    return replace(thread, model_profile_id=profile_id, model_selection_revision=revision,
+                   model_selection_source="explicit" if explicit else "inherited",
+                   model_selection_last_explicit_revision=revision if explicit else thread.model_selection_last_explicit_revision)
 
 
 # LLM: 读取原 canonical 选择；请求边界由 selection_refresh 采用，不改 owner selected，也不热改在途响应。

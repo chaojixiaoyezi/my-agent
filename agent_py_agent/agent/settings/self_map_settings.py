@@ -64,9 +64,8 @@ def model_projection(context):
     if not all(getattr(context.agent.home_paths, key, "") for key in ("owner_provider", "owner_kind", "owner_id")):
         return _model_counts(SectionProjection((_current_model(context),), "partial", "unavailable", source="owner model catalog", count_known=False))
     view = execute_model_profile_operation(context.agent, "list", {}, thread_id="")
-    rows = view.get("profiles", ())
-    if not context.admin:
-        rows = [row for row in rows if row.get("available_for")]
+    # 发现面只列当前可用的用途；管理面仍能看到停用档案以便修复。
+    rows = [row for row in view.get("profiles", ()) if row.get("available_for")]
     credentials = {row["id"]: bool(row.get("has_key") or row.get("signed_in")) for row in view.get("providers", ())}
     items = [_model_item(row, view.get("default_selected", ""), credentials) for row in rows]
     items.append(_current_model(context))

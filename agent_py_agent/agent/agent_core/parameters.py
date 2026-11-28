@@ -97,7 +97,9 @@ def subagent_intent_identity(payload: dict[str, object], item: dict[str, object]
         key: _subagent_intent_list(payload, item, key)
         for key in ("input_refs", "artifact_refs", "output_files", "output_refs", "covers")
     }
-    model = item.get("model", payload.get("model"))
+    model = item.get("model")
+    if model in (None, ""):
+        model = payload.get("model")
     model_ref = {"model": model.strip()} if isinstance(model, str) and model.strip() else {}
     effort = item.get("effort", payload.get("effort"))
     effort_ref = {"effort": effort.strip().lower()} if isinstance(effort, str) and effort.strip() else {}

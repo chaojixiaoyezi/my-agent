@@ -609,24 +609,38 @@ def resolve_child_model_profile(agent: object, model: object) -> str:
     admin = is_permission_admin(agent.home_paths)
     if shared_profile_key(model) and not admin:
         raise ModelProfileError("普通用户派子代理只能指定自己添加的模型；想用管理员开放的模型，请省略 model（子代理继承当前会话的模型）。")
+    permitted = _child_model_scope(agent, data)
     if model in profiles or shared_profile_key(model):
         _resolved_profile(agent, data, model)
+        _require_child_model_allowed(model, permitted)
         return model
-    available = [{"id": key, "model_name": row["model_name"]} for key, row in profiles.items() if row["capability"] == "agentic"]
+    rows = public_model_profiles(data, agent.config)["profiles"]
     if admin:
-        available.extend({"id": row["id"], "model_name": row["model_name"]} for row in public_shared_profiles(agent.home_paths)
-                         if row.get("capability") == "agentic" and shared_profile_key(row["id"]) not in profiles)
+        rows.extend(public_shared_profiles(agent.home_paths))
+    # 先核授权再按来源去重：只准 shared 引用时，不能用同源私有编号替换它。
+    by_source = {}
+    for row in rows:
+        ref = row["id"]
+        if "agentic" in row["available_for"] and (permitted is None or ref in permitted):
+            by_source.setdefault(shared_profile_key(ref) or ref, {"id": ref, "model_name": row["model_name"]})
+    available = list(by_source.values())
     matches = [row["id"] for row in available if row["model_name"] == model]
     if len(matches) == 1:
         _resolved_profile(agent, data, matches[0])
+        _require_child_model_allowed(matches[0], permitted)
         return matches[0]
-    reason = "模型名称有多个配置，请使用编号。" if matches else "当前用户尚未新增这个模型，请通过 /model 配置。"
+    if matches:
+        reason = "模型名称有多个配置，请使用编号。"
+    elif permitted is not None:
+        reason = "当前父会话允许范围内没有这个可用模型；请省略 model 继承父级。"
+    else:
+        reason = "当前用户尚未新增或启用这个模型，请通过 /model 核实配置，或省略 model 继承父级。"
     raise ModelProfileError(reason + " 可用配置：" + json.dumps(available, ensure_ascii=False))
 
 
 # LLM: 递归 runner 的会话链接仍拥有根工作目录，选模先取已登记直接父线程；主轮和预检才使用会话链接，标签仅作诊断。
 # 函数用途: 返回当前父会话的 canonical 编号；脱离会话或调度固定绑定保留原继承路径。
-def _inheritance_parent_thread_id(agent: object) -> str:
+def _inheritance_parent_thread_id(agent: object, *, require_run_identity: bool = False) -> str:
     from ..conversation.authority import current_conversation_task_attributes
     from ..runtime_context import current_subagent_run_id
     from .model_scope import current_model_selection
@@ -642,6 +656,8 @@ def _inheritance_parent_thread_id(agent: object) -> str:
         thread_id = getattr(task, "agent_thread_id", "")
         if isinstance(thread_id, str) and thread_id.strip():
             return thread_id.strip()
+    if run_id and require_run_identity:
+        raise ModelProfileError("当前子代理的规范父线程缺失，不能核实跨档授权。请省略 model 继承会话选择。")
     # 调度执行线程不是选模来源；固定策略保留片内配置，继承策略只读原会话。
     selection = current_model_selection(agent)
     if selection is not None:
@@ -655,6 +671,61 @@ def _inheritance_parent_thread_id(agent: object) -> str:
         return thread_id.strip()
     # Gateway 预检在生成 RunParams 前已建立同线程的选择快照；只借线程身份，不能借快照中的旧模型编号。
     return selection.thread_id if selection is not None and selection.selection_source == "thread" else ""
+
+
+def _child_model_scope(agent: object, data: dict, *, parent_thread_id: str | None = None) -> frozenset[str] | None:
+    """只看宿主的直接父级、规范谱系和已校验的决策设置。缺失谱系不授予跨档。"""
+    from .decision_settings import _load_thread
+    from .decision_settings_schema import CHILD_MODEL_CANDIDATES_KEY
+    from .model_scope import current_model_selection
+
+    owner_ids = data["decision_settings"]["overrides"].get(CHILD_MODEL_CANDIDATES_KEY)
+    allowed = frozenset(owner_ids) if owner_ids else None
+    parent_profile = ""
+    pinned = False
+    if parent_thread_id is None:
+        parent_thread_id = _inheritance_parent_thread_id(agent, require_run_identity=True)
+        selection = current_model_selection(agent)
+        if not parent_thread_id and selection is not None and selection.selection_source == "scheduler_fixed":
+            pinned, parent_profile = True, selection.profile_id
+            parent_thread_id = selection.thread_id
+    lineage = []
+    seen = set()
+    while parent_thread_id:
+        if parent_thread_id in seen:
+            raise ModelProfileError("子代理的父线程谱系包含循环，无法核实模型授权。请检查父运行绑定。")
+        seen.add(parent_thread_id)
+        thread = _load_thread(agent, parent_thread_id)
+        if not lineage and not pinned:
+            parent_profile = thread.model_profile_id
+        lineage.append(thread)
+        if thread.metadata.get("thread_kind") != "agent":
+            break
+        parent_thread_id = thread.metadata.get("parent_agent_thread_id")
+    # 从根向直接父级缩小范围；下级的新名单不能替一个未授权另选的上级解锁。
+    for thread in reversed(lineage):
+        thread_ids = thread.decision_settings["overrides"].get(CHILD_MODEL_CANDIDATES_KEY)
+        if thread_ids:
+            allowed = frozenset(thread_ids) if allowed is None else allowed.intersection(thread_ids)
+        elif thread.model_selection_source == "explicit" and allowed is None:
+            allowed = frozenset((thread.model_profile_id,))
+    if allowed is None and not pinned:
+        return None
+    # 原父档始终可继承，白名单只授权另选；子孙不能靠再派工放宽祖先约束。
+    return (allowed or frozenset()).union((parent_profile,) if parent_profile else ())
+
+
+class _ChildModelScopeDenied(ModelProfileError):
+    error_code = "TOOL_PERMISSION_DENIED"
+
+
+def _require_child_model_allowed(profile_id: str, allowed: frozenset[str] | None) -> None:
+    if allowed is not None and profile_id not in allowed:
+        raise _ChildModelScopeDenied(
+            f"items[].model 对应的档案 {profile_id} 超出父会话的子代理模型授权。该批尚未创建。"
+            "请省略 model 继承父档；需要另选时，请由用户在决策设置的「子代理执行模型候选」中授权该档案编号。",
+            reason="child_model_scope_denied",
+        )
 
 
 # LLM: 交叉核对仅是宿主预检材料，不是模型引用或去重账；最终初始化前移除，任务持久属性和公开 DTO 不增加字段。
@@ -674,8 +745,10 @@ def emit_model_inheritance_diagnostic(attrs: dict) -> None:
 def inherit_model_profile(attrs: dict, agent: object, *, model: object = None, emit_diagnostic: bool = True) -> None:
     attrs.pop("host_model_profile.v1", None)
     attrs.pop("host_model_inheritance_diagnostic.v1", None)
-    if model is not None:
+    attrs.pop("host_model_selection_source", None)
+    if model is not None and model != "":
         attrs["host_model_profile.v1"] = {"profile_id": resolve_child_model_profile(agent, model)}
+        attrs["host_model_selection_source"] = "explicit"
         return
     sources = getattr(getattr(agent, "config", None), "config_sources", {})
     source = sources.get("model_name", {}) if isinstance(sources, dict) else {}
@@ -708,6 +781,7 @@ def inherited_model_config(agent: object, task: object):
         from .thread_model_selection import initialize_inherited_thread_model, thread_model_config
 
         if not thread.model_profile_id:
-            initialize_inherited_thread_model(agent, thread_id, profile_id)
+            initialize_inherited_thread_model(agent, thread_id, profile_id,
+                                              explicit=attrs.get("host_model_selection_source") == "explicit")
         return thread_model_config(agent, thread_id)
     return selected_model_config(agent, profile_id=profile_id)
