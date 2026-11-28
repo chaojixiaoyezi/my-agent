@@ -618,3 +618,31 @@ def test_b5_synthetic_alias_source_boundaries(tmp_path, name, filename, expected
     if filename is not None:
         alias.__file__ = str(tmp_path / filename) if filename else ""
     assert support._is_test_launch_alias_module(name, alias) is expected
+
+
+def test_b5_alias_scan_survives_a_module_update(monkeypatch):
+    from types import ModuleType
+
+    alias = ModuleType("test_b5_concurrent_alias")
+    original, replacement, independent = object(), object(), object()
+    alias.stable = alias.rebound = original
+    monkeypatch.setattr(support, "sys", SimpleNamespace(modules={alias.__name__: alias}))
+    monkeypatch.setattr(support, "_KNOWN_ALIAS_MODULES", {})
+
+    def update_while_scanning(values):
+        # 在首次读取后模拟另一写者重新绑定并添加属性，之后仍按当前属性身份替换和撤销。
+        first = next(values)
+        alias.rebound = independent
+        alias.added = independent
+        return first or any(values)
+
+    monkeypatch.setattr(support, "any", update_while_scanning, raising=False)
+    state = SimpleNamespace(patch=pytest.MonkeyPatch(), installed={})
+    try:
+        support._patch_test_launch_aliases(state, original, replacement)
+        assert alias.stable is replacement
+        assert state.installed == {(id(alias), "stable"): replacement}
+    finally:
+        support._undo_test_process_capture(state)
+    assert alias.stable is original
+    assert alias.rebound is alias.added is independent

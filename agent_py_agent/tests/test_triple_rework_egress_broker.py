@@ -112,6 +112,14 @@ def _connect_payload(route, port):
     return f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n{_auth(route)}\r\n".encode()
 
 
+def _assert_one_route_retired(broker):
+    # 显式清退与监听线程会竞争同一条路由，两个入口只提交一次退役。
+    assert broker.reap_idle_routes() in (0, 1)
+    snapshot = broker.snapshot()
+    assert snapshot["routes"] == snapshot["route_leases"] == snapshot["active_sockets"] == 0
+    assert snapshot["routes_retired_total"] == 1
+
+
 def _wait_until(predicate, timeout=_WAIT_SECONDS):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -191,7 +199,7 @@ def test_bind_process_keeps_route_until_real_process_exits():
         assert broker.reap_idle_routes() == 0 and broker.snapshot()["route_leases"] == 1  # 规划已丢弃，进程仍持有
         process.communicate(b"", timeout=30)
         assert process.returncode == 0
-        assert broker.reap_idle_routes() == 1 and broker.snapshot()["routes"] == 0
+        _assert_one_route_retired(broker)
     finally:
         broker.close()
 
@@ -207,7 +215,7 @@ def test_bound_handle_garbage_collection_releases_lease():
         assert broker.reap_idle_routes() == 0
         del handle
         gc.collect()
-        assert broker.reap_idle_routes() == 1
+        _assert_one_route_retired(broker)
     finally:
         broker.close()
 
@@ -630,7 +638,7 @@ def test_pty_session_process_keeps_egress_route_after_plan_is_dropped(tmp_path, 
         assert broker.reap_idle_routes() == 0 and broker.snapshot()["route_leases"] == 1
         pty.pty_session_registry.close(session.session_id)
         assert _wait_until(lambda: raw.poll() is not None)  # 会话已清退，测试侧可回收
-        assert broker.reap_idle_routes() == 1
+        _assert_one_route_retired(broker)
     finally:
         if session is not None and not session.closed:
             pty.pty_session_registry.close(session.session_id)
@@ -666,13 +674,13 @@ def test_background_run_command_binds_egress_lease_to_hosted_process(tmp_path, m
         if launch_fails:
             assert outcome.effect_outcome == "not_started"
             assert not hasattr(process, "_my_agent_egress_lease")
-            assert broker.reap_idle_routes() == 1  # 启动失败：规划随调用帧释放
+            _assert_one_route_retired(broker)
             return
         assert outcome.effect_outcome == "unknown"
         assert isinstance(process._my_agent_egress_lease, egress_broker.RouteLease)
         assert broker.reap_idle_routes() == 0  # 规划已丢弃，后台宿主进程仍持有路由
         process.communicate(b"", timeout=30)
-        assert broker.reap_idle_routes() == 1
+        _assert_one_route_retired(broker)
     finally:
         if process.poll() is None:
             process.kill()

@@ -205,7 +205,7 @@ def _patch_test_launch_aliases(state, original, start) -> None:
         mod_dict = getattr(loaded, "__dict__", None)
         if not isinstance(mod_dict, dict):
             continue
-        if mod_id not in known and not any(val is original or val is start for val in mod_dict.values()):
+        if mod_id not in known and not any(val is original or val is start for val in dict.copy(mod_dict).values()):
             continue
         _patch_one_alias_module(state, name, loaded, original, start, known)
 

@@ -201,7 +201,7 @@ def test_store_payload_checks_and_copies_are_outside_instance_lock(tmp_path, mon
 def test_store_payload_hit_invalidated_during_copy_is_discarded(tmp_path, monkeypatch):
     repo = _store(tmp_path)
     repo._load_store_unlocked()
-    old = repo._cached_store_payload
+    old = repo._cached_store_entry[1]
     stamp = module._store_payload_stamp(repo.store_path)
     original_copy = module._thaw_store_payload
     observed = []
@@ -218,7 +218,7 @@ def test_store_payload_hit_invalidated_during_copy_is_discarded(tmp_path, monkey
     monkeypatch.setattr(module, '_thaw_store_payload', copy)
     assert repo._store_payload_cache_hit(stamp) is None
     assert observed == [old]
-    assert repo._cached_store_payload is None
+    assert repo._cached_store_entry is None
 
 
 # LLM: 失效令牌必须在读取前捕获，不能仅在remember开始时取新代次。
@@ -240,7 +240,7 @@ def test_store_payload_invalidation_during_read_prevents_old_publication(tmp_pat
     monkeypatch.setattr(module, 'read_atomic_store_bytes', read)
     assert getattr(repo, entry)()['jobs'] == {}
     assert reads
-    assert repo._cached_store_payload is None
+    assert repo._cached_store_entry is None
 
 
 # LLM: remember的锁外冻结同样受读取前失效代次约束，不能覆盖新代。
@@ -261,7 +261,7 @@ def test_store_payload_invalidation_during_publication_copy_prevents_publish(tmp
     monkeypatch.setattr(module, '_freeze_store_payload', copy)
     assert repo._load_store_unlocked()['jobs'] == {}
     assert copied
-    assert repo._cached_store_payload is None
+    assert repo._cached_store_entry is None
 
 
 # LLM: 检查真实热缓存内部深层容器，调用者不能通过共享引用修改owner或嵌套事实。
@@ -275,7 +275,7 @@ def test_cached_payload_is_deeply_immutable(tmp_path):
     _write_store(repo.store_path, {'srun_selected': row})
     os.utime(repo.store_path, (time.time() - 5, time.time() - 5))
     repo._load_store_unlocked()
-    cached = repo._cached_store_payload
+    cached = repo._cached_store_entry[1]
     with pytest.raises(TypeError):
         cached['owner']['id'] = 'foreign'
     with pytest.raises(TypeError):

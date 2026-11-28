@@ -1,10 +1,10 @@
 """LLM: 三方复审 H01（= Neon P0-1 = GPT-6 Pro P1-03）、H02、Neon P1-1 回归：owner 网络总开关与出站策略管全部宿主出站。
 
 - 通知：owner 关网（含权限文件无效）时配置、测试与投递都在 DNS 解析和发送之前按 NETWORK_DISABLED 拒绝，投递结算 FAILED。
-- 脚本：owner 关网或出站收窄、但平台沙箱没生效时，Python 脚本由断网守卫拦网，shell 脚本拒绝执行；原生/定时入口
+- 脚本：owner 关网或出站收窄、但平台沙箱没生效时，Python 与 shell 脚本都在系统边界缺失时拒绝启动；原生/定时入口
   （无 RunParams）与 V13 原生运行都把 owner 网络总开关传给 runner。
 - 插件：owner 关网时插件按 L1 断网启动；每次实际启动现读 owner 网络段（收窄立即生效、放宽以创建期为上界），
-  本次启动的出站规划由客户端持有到下一次启动替换或永久关闭，之后路由退役。
+  出站租约随物理 transport 代次持有，退出确认后释放。
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.plugin_runtime import PluginMCPClient
 from agent_py_agent.agent.plugin_sandbox import plugin_owner_egress_record
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.tooling.mcp_client import MCPServerConfig
+from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPServerConfig, MCPStdioClient
+from agent_py_agent.agent.tooling.process_registry import ProcessTerminationReceipt
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -138,12 +139,16 @@ except OSError as exc:
     {"network_enabled": False},
     {"network_egress": NetworkEgressPolicy("public_only", source="default").to_record()},
 ])
-def test_python_script_without_platform_sandbox_is_network_guarded(script_case, network):
-    ScriptStore(script_case.owner).save_script(AssetDescriptor("net-probe", "script", "net-probe"),
-                                               _connect_script(script_case.port))
-    result = script_runner.ScriptRunner(script_case.owner, use_sandbox=False, **network).run_script("net-probe")
-    assert result.ok, result.stderr_preview
-    assert result.output_data == {"connected": False, "error": "PermissionError"}
+def test_python_script_without_platform_sandbox_is_refused(script_case, network, monkeypatch):
+    ScriptStore(script_case.owner).save_script(
+        AssetDescriptor("net-probe", "script", "net-probe"), "print('{}')\n",
+    )
+    calls = []
+    monkeypatch.setattr(script_runner, "_execute", lambda *args: calls.append(args))
+    with pytest.raises(SandboxUnavailableError) as caught:
+        script_runner.ScriptRunner(script_case.owner, use_sandbox=False, **network).run_script("net-probe")
+    assert caught.value.effect_outcome == "not_started"
+    assert not calls
 
 
 def test_python_script_without_owner_network_constraint_keeps_legacy_direct_defaults(script_case):
@@ -220,18 +225,32 @@ def fresh_broker():
     egress_broker.shutdown_default_egress_broker()
 
 
-# 函数用途: 构造只含启动刷新与关闭所需状态的插件客户端（不安装真实插件、不启动进程），记录每次启动的沙箱规格。
 def _plugin_client(owner, spec, record, monkeypatch, launches):
+    # 使用真实的插件启动、重连、断开和永久关闭，替换底层物理 transport 的创建。
     monkeypatch.setattr(plugin_runtime, "process_source_configurations", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(plugin_runtime, "sandboxed_plugin_argv",
                         lambda argv, launch: launches.append((launch.network_access, launch.egress_route)) or list(argv))
+
+    def start_transport(client):
+        closed = threading.Event()
+        transport = SimpleNamespace(
+            revoke=closed.set,
+            is_running=lambda: not closed.is_set(),
+            terminate=lambda: ProcessTerminationReceipt("fixture", True, 0, 1),
+        )
+        with client._state_lock:
+            client._transport, client._starting = transport, False
+        return transport
+
+    monkeypatch.setattr(MCPStdioClient, "_start_transport", start_transport)
     client = object.__new__(PluginMCPClient)
-    client._source_sandbox_spec, client._source_raw_argv = spec, ("/bin/echo", "plugin")
-    client._source_egress_record, client._source_egress_plan = record, None
     client.activation_ref = SimpleNamespace(owner=lambda: owner)
-    client.config = MCPServerConfig(name="plugin_demo", command="/bin/echo")
-    client._state_lock, client._closed = threading.RLock(), threading.Event()
-    client._transport, client._starting, client._launch_failure = None, False, None
+    MCPStdioClient.__init__(client, MCPServerConfig(name="plugin_demo", command="/bin/echo"),
+                            activation=client.activation_ref)
+    client.installation = SimpleNamespace(manifest=SimpleNamespace(permissions=object()))
+    client._source_sandbox_spec, client._source_raw_argv = spec, ("/bin/echo", "plugin")
+    client._source_configurations = ()
+    client._source_egress_record, client._source_egress = record, None
     client._credential_session_lock, client._credential_session_bindings = threading.Lock(), {}
     client.lazy = False
     return client
@@ -241,43 +260,48 @@ def test_plugin_relaunch_rereads_owner_network_and_holds_its_route(owners, tmp_p
     launches = []
     record = plugin_owner_egress_record(owners.user)  # 创建期：public_only
     client = _plugin_client(owners.user, _spec(tmp_path), record, monkeypatch, launches)
-    client._refresh_source_launch()
-    network, route = launches[-1]
-    assert network is True and route is not None and route.mode == "public_only"
-    assert client._source_egress_plan is not None and client._source_egress_plan.route == route
     broker = egress_broker.default_egress_broker()
-    # 规划由客户端持有：空闲回收不退役本次启动的路由。
-    assert broker.reap_idle_routes() == 0
-    assert broker.snapshot()["routes"] == 1 and broker.snapshot()["route_leases"] == 1
+    try:
+        first = client.start()
+        network, route = launches[-1]
+        assert network is True and route is not None and route.mode == "public_only"
+        assert broker.reap_idle_routes() == 0 and broker.snapshot()["route_leases"] == 1
 
-    # owner 放宽为开放：本客户端以创建期记录为上界，仍走 public_only 出站层。
-    _set_network(owners.user_paths, {"enabled": True, "egress": {"mode": "open"}})
-    client._refresh_source_launch()
-    assert launches[-1][0] is True and launches[-1][1] is not None and launches[-1][1].mode == "public_only"
-    assert broker.snapshot()["route_leases"] == 1  # 上一份规划已释放，只剩本次
+        # owner 放宽为开放，下一次连接仍以创建期的 public_only 为上界。
+        _set_network(owners.user_paths, {"enabled": True, "egress": {"mode": "open"}})
+        assert client.disconnect(transport=first).confirmed
+        broker.reap_idle_routes()
+        assert broker.snapshot()["routes"] == broker.snapshot()["route_leases"] == 0
+        second = client.reconnect()
+        assert second is not first
+        network, route = launches[-1]
+        assert network is True and route is not None and route.mode == "public_only"
+        assert broker.snapshot()["route_leases"] == 1
 
-    # owner 关网后的下一次实际启动：断网启动，旧路由释放并退役。
-    _set_network(owners.user_paths, {"enabled": False})
-    client._refresh_source_launch()
-    assert launches[-1] == (False, None) and client._source_egress_plan is None
-    broker.reap_idle_routes()
-    assert broker.snapshot()["routes"] == 0 and broker.snapshot()["route_leases"] == 0
+        # owner 关网后的新连接断网启动，旧路由随第二代退出退役。
+        _set_network(owners.user_paths, {"enabled": False})
+        assert client.disconnect(transport=second).confirmed
+        third = client.reconnect()
+        assert third is not second and launches[-1] == (False, None)
+        broker.reap_idle_routes()
+        assert broker.snapshot()["routes"] == broker.snapshot()["route_leases"] == 0
+    finally:
+        client.stop()
 
 
-def test_plugin_stop_releases_the_route_and_late_refresh_does_not_keep_one(owners, tmp_path, monkeypatch,
-                                                                           fresh_broker):
+def test_plugin_stop_releases_the_route_and_rejects_another_start(owners, tmp_path, monkeypatch, fresh_broker):
     launches = []
     client = _plugin_client(owners.user, _spec(tmp_path), plugin_owner_egress_record(owners.user), monkeypatch,
                             launches)
-    client._refresh_source_launch()
     broker = egress_broker.default_egress_broker()
-    assert broker.snapshot()["route_leases"] == 1
-    assert client.stop().method == "not_started"
-    assert client._source_egress_plan is None
+    try:
+        client.start()
+        assert broker.snapshot()["route_leases"] == 1
+    finally:
+        assert client.stop().confirmed
     broker.reap_idle_routes()
-    assert broker.snapshot()["routes"] == 0 and broker.snapshot()["route_leases"] == 0
-    # 与 stop 并发的启动刷新在关闭之后完成：新规划不会被任何进程使用，立即释放。
-    client._refresh_source_launch()
-    assert launches[-1][1] is not None and client._source_egress_plan is None
-    broker.reap_idle_routes()
-    assert broker.snapshot()["routes"] == 0 and broker.snapshot()["route_leases"] == 0
+    assert broker.snapshot()["routes"] == broker.snapshot()["route_leases"] == 0
+    with pytest.raises(MCPError) as stopped:
+        client.start()
+    assert stopped.value.code == "MCP_CONNECTION_CLOSED"
+    assert len(launches) == 1 and broker.snapshot()["route_leases"] == 0

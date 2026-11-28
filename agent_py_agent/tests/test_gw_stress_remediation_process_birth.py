@@ -45,6 +45,7 @@ def probe(monkeypatch):
 
     monkeypatch.setattr(registry, "_IS_WINDOWS", False)
     monkeypatch.setattr(registry, "_native_posix_probe_enabled", lambda: True)
+    monkeypatch.setattr(registry, "_native_host_birth_text", lambda _birth: "")
     monkeypatch.setattr(registry.subprocess, "run", run)
     monkeypatch.setattr(registry, "_PID_BIRTH_TOKEN_CACHE", OrderedDict())
     monkeypatch.setattr(registry, "_LEGACY_BIRTH_EQUIVALENTS", {})

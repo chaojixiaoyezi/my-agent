@@ -31,8 +31,9 @@ def test_natural_exit_cleans_child_after_outer_pipes_close(tmp_path, exit_code, 
     pidfile = tmp_path / "child.pid"
     ready = tmp_path / "child.ready"
     child_program = (
-        "import pathlib, signal, time; "
+        "import os, pathlib, signal, time; "
         + ("signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore_term else "")
+        + f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); "
         + f"pathlib.Path({str(ready)!r}).touch(); time.sleep(30)"
     )
     parent = tmp_path / "parent.py"
@@ -40,7 +41,6 @@ def test_natural_exit_cleans_child_after_outer_pipes_close(tmp_path, exit_code, 
         "import pathlib, subprocess, sys, time\n"
         f"child = subprocess.Popen([sys.executable, '-c', {child_program!r}], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n"
         f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
         "print('parent-result', flush=True)\n"
         f"sys.exit({exit_code})\n",

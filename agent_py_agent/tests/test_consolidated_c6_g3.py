@@ -259,9 +259,24 @@ def test_g4_replay_failure_refuses(tmp_path):
 # 函数用途: 验证发布后原metadata与停用开关保留、允许字段生效。
 def test_g4_success_preserves_disabled_and_metadata(tmp_path, monkeypatch):
     import agent_py_agent.agent.workflows as workflows
+    from agent_py_agent.agent.capability.asset_promotion import bind_promotion_host
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
 
-    monkeypatch.setattr(workflows, 'ScriptRunner', InProcessReplayRunner)
-    store = ScriptStore(tmp_path)
+    owner = ensure_owner_home(tmp_path)
+    paths = home_paths_with_owner(home_paths(tmp_path), owner)
+    host = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))
+
+    def isolated_runner(home, *, use_sandbox, restrict_to_roots, network_enabled, network_egress):
+        assert network_enabled and network_egress['owner_id'] == owner.owner_id
+        return InProcessReplayRunner(home, use_sandbox=use_sandbox, restrict_to_roots=restrict_to_roots)
+
+    monkeypatch.setattr(workflows, 'ScriptRunner', isolated_runner)
+    store = ScriptStore(owner.home_dir)
     old = store.save_script(AssetDescriptor('sample', 'script', 'Original', enabled=False,
         refs=AssetRefs(skills=('keep',)), metadata={'trigger_matchers': {'monitor_ids': ['job48']}}),
         'def main(inputs):\n return {"ok": True}\n')
@@ -272,9 +287,10 @@ def test_g4_success_preserves_disabled_and_metadata(tmp_path, monkeypatch):
     def commit(operation):
         committed.append(True)
         return operation()
-    result = _promote_script_asset(tmp_path, 'sample', 'updated',
-        {'code': 'def main(inputs):\n return {"ok": True}\n# new\n', 'expected_revision': old['revision'],
-         'io_contract': {'outputs': ['ok']}, 'entrypoint': 'updated.py', 'timeout_seconds': 22}, commit=commit)
+    with bind_promotion_host(host):
+        result = _promote_script_asset(owner.home_dir, 'sample', 'updated',
+            {'code': 'def main(inputs):\n return {"ok": True}\n# new\n', 'expected_revision': old['revision'],
+             'io_contract': {'outputs': ['ok']}, 'entrypoint': 'updated.py', 'timeout_seconds': 22}, commit=commit)
     # 停用资产的正式binding不可执行，返回None不代表store未写；字段保存仍须精确可见。
     assert result is None and committed == [True]
     after = store.get_script('sample')

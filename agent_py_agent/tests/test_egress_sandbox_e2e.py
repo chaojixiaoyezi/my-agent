@@ -155,6 +155,7 @@ def test_macos_route_rules_and_env_prefix(root):
 
 
 def test_linux_route_switches_to_private_namespace_with_forwarder(root, monkeypatch):
+    from agent_py_agent.agent.attempt.egress_broker import _EGRESS_ROUTE_MAX_TUNNELS_COUNT
     from agent_py_agent.agent.tooling import sandbox as linux_sandbox
 
     monkeypatch.setattr(linux_sandbox, "_proc_mount_args", lambda: ["--dir", "/proc"])
@@ -170,7 +171,8 @@ def test_linux_route_switches_to_private_namespace_with_forwarder(root, monkeypa
     assert argv[bind - 1] == "--ro-bind" and argv[bind + 1] == str(socket_dir) and bind < argv.index("--chdir")
     command = argv[argv.index("--", argv.index("--chdir")) + 1:]
     assert command[1:4] == ["-I", "-S", "-B"] and command[4].endswith("egress_forwarder.py")
-    assert command[5:8] == ["--uds", route.socket_path, "--"] and command[-1] == "/bin/true"
+    assert command[5:] == ["--uds", route.socket_path, "--max-tunnels",
+                           str(_EGRESS_ROUTE_MAX_TUNNELS_COUNT), "--", "/bin/true"]
     sandbox._platform = "Linux"
     assert sandbox.gateway_isolation_fact() == "applied"  # 独立网络命名空间：宿主回环整体不可达
     with pytest.raises(SandboxUnavailableError):

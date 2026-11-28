@@ -18,6 +18,10 @@ from agent_py_agent.agent.capability.asset_evolution_replay import (
     evolution_descriptor,
     replay_evolution_candidate,
 )
+from agent_py_agent.agent.capability.asset_promotion import bind_promotion_host
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home, home_paths_with_owner
 from agent_py_agent.agent.workflows.models import StepExecutionRecord
 
 
@@ -41,10 +45,18 @@ class InProcessReplayRunner:
             return SimpleNamespace(ok=False, output_data={}, error_code='SCRIPT_OUTPUT_INVALID')
 
 
+@pytest.fixture
+def bound_replay_owner(tmp_path):
+    owner = ensure_owner_home(tmp_path)
+    paths = home_paths_with_owner(home_paths(tmp_path), owner)
+    with bind_promotion_host(SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths))):
+        yield owner.home_dir
+
+
 # LLM: W4尚未并入该分片基线；此fixture模拟它的store hook，历史协议仍调用真实W1，不改产品store。
 # 函数用途: 为独立W7测试装配发布版本记录。
 @pytest.fixture
-def versioned_store(tmp_path, monkeypatch):
+def versioned_store(bound_replay_owner, monkeypatch):
     original = ScriptStore.save_script
 
     # LLM: 显式保留store参数，测试不导入W4私有实现。
@@ -58,7 +70,7 @@ def versioned_store(tmp_path, monkeypatch):
                        storage_revision=result['revision'], execution_definition_ref=result['execution_definition_ref'])
         return result
     monkeypatch.setattr(ScriptStore, 'save_script', save)
-    return ScriptStore(tmp_path), save
+    return ScriptStore(bound_replay_owner), save
 
 
 # LLM: input/output来自同一StepExecutionRecord，含敏感样本仅留临时工作区。
@@ -72,14 +84,14 @@ def replay_sample(value=3):
 # LLM: 非网络脚本必须精确等价，不能只核存在某个输出键。
 # 函数用途: 验证通过与输出变化的失败结论。
 @pytest.mark.parametrize('offset,expected', [(1, 'passed'), (2, 'failed')])
-def test_exact_replay(tmp_path, offset, expected):
+def test_exact_replay(bound_replay_owner, offset, expected):
     descriptor = AssetDescriptor('sample', 'script', 'sample', io_contract=IOContract(outputs=('result',), output_types={'result': 'integer'}))
     code = f'def main(inputs):\n    return {{"result": inputs["x"] + {offset}}}\n'
-    verdict = replay_evolution_candidate(tmp_path, 'sample', code, descriptor, samples=[replay_sample()],
+    verdict = replay_evolution_candidate(bound_replay_owner, 'sample', code, descriptor, samples=[replay_sample()],
                                          has_dependents=True, runner_factory=InProcessReplayRunner)
     assert verdict['verdict'] == expected and verdict['replayed'] == 1
     assert 'sample-input-only' not in json.dumps(verdict)
-    assert not list((tmp_path / 'data' / 'skill_learning').glob('_stage_*'))
+    assert not list((bound_replay_owner / 'data' / 'skill_learning').glob('_stage_*'))
 
 
 # LLM: 网络依赖只做合同检查且保持inconclusive，不能用一份样本签兼容。

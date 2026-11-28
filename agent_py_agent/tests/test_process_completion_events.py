@@ -874,6 +874,7 @@ def native_process_probe(monkeypatch):
     monkeypatch.setattr(module, "_IS_WINDOWS", False)
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr(module, "_DEFAULT_SUBPROCESS_RUN", run, raising=False)
+    monkeypatch.setattr(module, "_native_host_birth_text", lambda _birth: "")
     monkeypatch.setattr(module, "_PID_BIRTH_TOKEN_CACHE", OrderedDict(), raising=False)
     monkeypatch.setattr(module, "_PS_RELATION_CACHE", {}, raising=False)
     monkeypatch.setattr(native, "process_birth", lambda pid: probe.birth)

@@ -11,7 +11,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -202,7 +201,9 @@ def test_real_platform_sandbox_blocks_writes_outside_the_data_dir(tmp_path):
 #   停用后沙箱包装进程与内层解释器进程都不能残留。
 @pytest.mark.skipif(shutil.which("node") is None, reason="本机没有 node")
 @_requires_background_launcher_identity
-def test_node_sample_runs_inside_the_platform_sandbox(tmp_path):
+def test_node_sample_runs_inside_the_platform_sandbox(tmp_path, _background_process_ownership):
+    from agent_py_agent.agent.tooling.process_registry import _process_instance_terminated
+
     if plugin_sandbox_problem(True, tmp_path):
         pytest.skip("本机平台沙箱不可用（Linux 需要可用的 bwrap，macOS 需要 sandbox-exec）")
     project = Path(__file__).parents[2] / "agent_py_agent" / "tests" / "plugin_samples" / "fixtures" / "hello-node"
@@ -230,8 +231,14 @@ def test_node_sample_runs_inside_the_platform_sandbox(tmp_path):
     assert disabled["state"] == "succeeded" and disabled["details"]["released"], disabled
     environments = service.context.owner.plugins_dir / "environments"
     assert not environments.exists() or not any(environments.iterdir())
-    leftovers = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, check=True).stdout
-    assert str(service.context.owner.plugins_dir) not in leftovers
+    entries = [entry for entry in _background_process_ownership.copy().values()
+               if Path(entry["store_root"]).is_relative_to(tmp_path)]
+    assert entries
+    for entry in entries:
+        for prefix in ("", "child_"):
+            pid, birth = entry[prefix + "pid"], entry[prefix + "pid_birth_token"]
+            assert pid > 1 and birth
+            assert _process_instance_terminated(pid, birth), (pid, birth)
 
 
 @pytest.mark.parametrize("sandbox", [True, False])

@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.io import sqlite_pool
 
 
 # LLM: 包装真实读句柄，不改内容、close或异常；C层SQLite页读不混入此Python字节计数。
@@ -176,6 +177,7 @@ def test_invalid_discovery_names_do_not_block_valid_responsibilities(tmp_path, k
             index.refresh(kind, directory)
         except ValueError as exc:
             errors.append(str(exc))
+        sqlite_pool.invalidate(index.path)
         assert _fd_count() == baseline
     assert errors == []
     assert [key for key, _version in index.page(kind)] == ["valid"]
@@ -222,6 +224,7 @@ def test_projection_parent_is_private_before_sqlite_connect(tmp_path, monkeypatc
             assert db.execute("SELECT 1").fetchone() == (1,)
         assert seen_modes == [0o700]
         assert path.stat().st_mode & 0o777 == 0o600
+        sqlite_pool.invalidate(path)
     assert _fd_count() == baseline
 
 

@@ -1,3 +1,33 @@
+## 2026-11-27 60 路 TUI 第二轮修复回归
+
+```text
+agent_py_agent/tests/
+|-- test_r2_http_message_boundary.py                    # 按 HTTP 消息边界转发、上游选择及保持连接
+|-- test_r2_broker_accept_recovery.py                   # 监听短暂故障恢复、连接额度归还
+|-- test_r2_policy_intersection_cost.py                 # 策略交集、旧快照顺序及计算成本
+|-- test_r2_owner_asset_egress.py                       # 资产晋升和回放继承 owner 出站上界
+|-- test_r2_script_network_boundary.py                  # 脚本启动前核验操作系统网络边界
+|-- test_r2_search_upstream.py                          # 受限搜索与抓取按目标选择上游和固定地址
+|-- test_r2_plugin_route_lifetime.py                    # 插件物理运输各代的路由租约及迟到回执
+|-- test_r2_forwarder_admission.py                      # 命名空间转发器准入及线程、文件描述符回收
+|-- test_r2_cancelled_error_disposal.py                 # 取消后处置 HTTP 错误正文、归还额度
+|-- test_stop_authority_closure.py                      # 归档与停止交错时保留中断和子代理冻结
+|-- test_stop_root_exec_lock_proof.py                   # 执行锁与主任务物理退出和容量证明
+|-- test_runner_inflight_gauge.py                       # 全部 worker 入口的在飞计数
+|-- test_tool_outcome_effect_classification.py          # 子代理准备与命令超时的结构化副作用回执
+|-- test_scheduler_readonly_snapshot_contention.py      # 调度只读快照命中、批次可见性和可恢复忙错
+|-- test_compact_summary_ladder.py                      # 压缩修复顺序、独立摘要与预算警告
+|-- test_projection_writer_connection_reuse.py          # 投影写连接的权限复核、复用、失效与退役
+|-- test_run_index_write_hold.py                        # 运行索引写锁外预编码与提交行的一致性
+|-- test_process_birth_token_native.py                  # Darwin 原生进程出生身份和旧身份兼容
+|-- test_spawn_sites_posix_spawn.py                     # 进程启动优化在真实入口及测试替身下的行为
+|-- test_thread_index_lane_progress.py                  # 会话索引跳过受拒根后继续后续目录
+|-- test_live_switch_single_binding_refresh.py          # 维护决策刷新单个配置绑定
+`-- test_credential_provenance_display_deferral.py      # 凭据来源未核实的展示检查点和归档延迟
+```
+
+
+
 ## 2026-11-27 60 路真实模型压测审计修复
 
 ```text

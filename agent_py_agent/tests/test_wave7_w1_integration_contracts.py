@@ -248,11 +248,19 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     import pytest
 
     from agent_py_agent.agent.agent_core.self_map_bootstrap import register_self_map
-    from agent_py_agent.agent.capability.asset_promotion import promote_verified_asset
+    from agent_py_agent.agent.capability.asset_promotion import (
+        bind_promotion_host,
+        promote_verified_asset,
+    )
     from agent_py_agent.agent.capability.skill_learning_publish import (
         SkillLearningGateError,
     )
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
     from agent_py_agent.tests.test_wave7_autonomous_learning_closure import BODY
 
     home = ensure_my_agent_home(asset_root / 'home')
@@ -311,15 +319,17 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
         'kind': 'skill', 'name': 'auto-skill-1', 'description': '自动技能',
         'when_to_use': '需要自动整理时', 'body': BODY,
     })
+    promotion_paths = home_paths_with_owner(home, resolve_owner_home(home.root))
+    promotion_host = SimpleNamespace(home_paths=promotion_paths, owner_policy=resolve_effective_owner_policy(promotion_paths))
     r_script = promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'auto-script-1', 'description': '自动脚本',
         'code': 'print("{\\"rows\\": 3}")', 'io_contract': {'outputs': ['rows']},
-    })
+    }, host=promotion_host)
     r_workflow = promote_verified_asset(owner_home, {
         'kind': 'workflow', 'name': 'auto-workflow-1', 'description': '自动工作流',
         'steps': [{'step_id': 'step1', 'name': '步骤1', 'mode': 'deterministic_script', 'script_id': 'auto-script-1'}],
         'io_contract': {'outputs': ['rows']},
-    })
+    }, host=promotion_host)
     cfg_dir = home.root / 'config'
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / 'capability_config.yaml').write_text(
@@ -360,30 +370,31 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     assert promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'evil-script', 'description': '越权脚本',
         'code': evil_code, 'io_contract': {'outputs': ['rows']},
-    }) is None
+    }, host=promotion_host) is None
     assert agents_md.read_text(encoding='utf-8') == 'manual-only-content'
 
     assert promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'auto-script-1', 'description': '坏同名脚本',
         'code': 'print("{}")', 'io_contract': {'outputs': ['missing_key']},
-    }) is None
+    }, host=promotion_host) is None
     assert ScriptStore(owner_home).get_script('auto-script-1') is not None
 
     assert promote_verified_asset(owner_home, {
         'kind': 'workflow', 'name': 'unverified-llm-flow', 'description': '无分析器工作流',
         'steps': [{'step_id': 's1', 'name': '分析', 'mode': 'llm_skill_analysis'}],
-    }) is None
+    }, host=promotion_host) is None
     assert WorkflowStore(owner_home).get_workflow('unverified-llm-flow') is None
 
     lstore = SkillLearningStore.for_home(home)
-    prod_event = propose_or_promote_skill(
-        lstore,
-        PublishRequest(
-            SkillLearningDecision('create', 'ok', name='prod-script-1', description='生产学习脚本', when_to_use='脚本场景', tags=('script',), body=BODY),
-            {'candidate_asset': {'kind': 'script', 'name': 'prod-script-1', 'description': '生产学习脚本', 'code': 'print("{\\"ok\\": true}")', 'io_contract': {'outputs': ['ok']}}},
-        ),
-        autonomous_verified=True,
-    )
+    with bind_promotion_host(promotion_host):
+        prod_event = propose_or_promote_skill(
+            lstore,
+            PublishRequest(
+                SkillLearningDecision('create', 'ok', name='prod-script-1', description='生产学习脚本', when_to_use='脚本场景', tags=('script',), body=BODY),
+                {'candidate_asset': {'kind': 'script', 'name': 'prod-script-1', 'description': '生产学习脚本', 'code': 'print("{\\"ok\\": true}")', 'io_contract': {'outputs': ['ok']}}},
+            ),
+            autonomous_verified=True,
+        )
     assert prod_event.event == 'published' and prod_event.carrier == 'script'
     assert ScriptStore(owner_home).get_script('prod-script-1') is not None
 
@@ -400,7 +411,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     renamed_script = promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'auto-script-1-dup', 'description': '同族改名脚本',
         'code': 'print("{\\"rows\\": 3}")', 'io_contract': {'outputs': ['rows']},
-    })
+    }, host=promotion_host)
     assert renamed_script is not None and renamed_script['asset_id'] == 'auto-script-1-dup' and not renamed_script.get('reused')
     assert renamed_script['identity_sha256'] != r_script['identity_sha256']
     assert ScriptStore(owner_home).get_script('auto-script-1-dup') is not None
@@ -410,7 +421,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     assert promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'auto-script-bad-contract', 'description': '不兼容合同脚本',
         'code': 'print("{\\"rows\\": 3}")', 'io_contract': {'outputs': ['missing_field']},
-    }) is None
+    }, host=promotion_host) is None
     assert ScriptStore(owner_home).get_script('auto-script-bad-contract') is None
 
     # R5-2: 先以 autonomous_verified=False 仅登记 candidate，后续开启自动晋升提交同族脚本 B 时必须真实落盘 B 并升级 state='trial'
@@ -423,14 +434,15 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
         autonomous_verified=False,
     )
     assert cand_only_event.event == 'proposed' and ScriptStore(owner_home).get_script('cand-only-a') is None
-    promoted_b_event = propose_or_promote_skill(
-        lstore,
-        PublishRequest(
-            SkillLearningDecision('create', 'ok', name='promoted-b', description='正式晋升脚本B', when_to_use='正式场景', tags=('script',), body=BODY),
-            {'candidate_asset': {'kind': 'script', 'name': 'promoted-b', 'description': '正式晋升脚本B', 'code': 'print("{\\"step\\": 7}")', 'io_contract': {'outputs': ['step']}}},
-        ),
-        autonomous_verified=True,
-    )
+    with bind_promotion_host(promotion_host):
+        promoted_b_event = propose_or_promote_skill(
+            lstore,
+            PublishRequest(
+                SkillLearningDecision('create', 'ok', name='promoted-b', description='正式晋升脚本B', when_to_use='正式场景', tags=('script',), body=BODY),
+                {'candidate_asset': {'kind': 'script', 'name': 'promoted-b', 'description': '正式晋升脚本B', 'code': 'print("{\\"step\\": 7}")', 'io_contract': {'outputs': ['step']}}},
+            ),
+            autonomous_verified=True,
+        )
     assert promoted_b_event.event == 'published' and promoted_b_event.skill_name == 'promoted-b'
     assert ScriptStore(owner_home).get_script('promoted-b') is not None
 
@@ -486,6 +498,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
         SkillLearningRuntime(
             backend=SimpleNamespace(generate_structured=lambda _p, *, response_schema, messages=None: SimpleNamespace(text=s3_json)),
             snapshot_provider=lambda: snapshot(),
+            task_completion_host=promotion_host,
         ),
     )
     assert s3_svc.enqueue_from_finalize(context('s3-script-run', calls=[{'tool': 'shell', 'ok': True, 'tool_round': 1}])) == 'queued'
@@ -501,7 +514,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     replaced_c = promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'promoted-c-fresh', 'description': '替换改坏同族的新脚本C',
         'code': 'print("{\\"step\\": 7}")', 'io_contract': {'outputs': ['step']},
-    })
+    }, host=promotion_host)
     assert replaced_c is not None and replaced_c['asset_id'] == 'promoted-c-fresh' and not replaced_c.get('reused')
     assert ScriptStore(owner_home).get_script('promoted-c-fresh') is not None
 
@@ -509,7 +522,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     assert promote_verified_asset(owner_home, {
         'kind': 'script', 'name': 'dry-run-fake-script', 'description': '假执行脚本',
         'code': 'print("{\\"dry_run\\": true, \\"rows\\": 3}")', 'io_contract': {'outputs': ['rows']},
-    }) is None
+    }, host=promotion_host) is None
     assert ScriptStore(owner_home).get_script('dry-run-fake-script') is None
 
     bad_s3_json = json.dumps({
@@ -540,6 +553,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
         SkillLearningRuntime(
             backend=SimpleNamespace(generate_structured=lambda _p, *, response_schema, messages=None: SimpleNamespace(text=responses.pop(0))),
             snapshot_provider=lambda: snapshot(),
+            task_completion_host=promotion_host,
         ),
     )
     assert q_svc.enqueue_from_finalize(context('s3-bad-q1', calls=[{'tool': 'shell', 'ok': True, 'tool_round': 1}])) == 'queued'

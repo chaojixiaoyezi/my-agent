@@ -235,7 +235,7 @@ G2b 强制档打开后，**本机客户端没带凭据**会被 Gateway 拒绝。
 
 | 配置 | 行为 |
 |---|---|
-| `network.enabled: false`（含权限文件无效 `OWNER_PERMISSIONS_INVALID`） | L1 不变：所有工具与沙箱进程断网（Linux `--unshare-net`，macOS `(deny network*)`）。宿主侧出站同样关闭（2026-11-27 三方复审 H01）：`notify` 的配置、测试与投递在 DNS 解析和发送之前按 `NETWORK_DISABLED` 拒绝并结算 FAILED；工作流脚本（模型工具、原生/定时入口、V13 原生运行）以 `network_enabled=False` 断网运行；插件按 L1 断网启动。 |
+| `network.enabled: false`（含 `OWNER_PERMISSIONS_INVALID`） | 宿主在 DNS 解析和发送前以 `NETWORK_DISABLED` 拒绝通知。命令和插件在操作系统断网边界内运行。工作流与资产验证使用原 owner 的有效授权；需要断网的脚本必须能证明本次启动已施加相应的操作系统边界，否则在执行前返回结构化 `not_started`。 |
 | `enabled: true` + `egress.allow` 非空（缺省 `mode` 即 `allowlist`） | 只有白名单目标可达；条目支持 `host`、`*.suffix`、`IP`、`CIDR`、`IP:PORT`、`host:port`、`[IPv6]:port`。 |
 | `enabled: true` + 无 allow / 无 mode（Option B 默认） | 非本机管理员（provider / local user / 群 owner）= `public_only`：公网可达，本机回环、RFC1918、ULA、链路本地、CGNAT 一律拒绝；内部服务须显式写进 `allow`（如 `"127.0.0.1:5432"`）。本机管理员 `local/main`（`owner_access.is_local_admin_owner`）= `open`，argv 与 Seatbelt profile 与旧版逐字节相同。 |
 | 任意 owner 显式 `mode: "open"` 且无 deny | 旧行为。显式 `deny` / `denied_ports` 在任何 mode 下都生效。 |
@@ -244,7 +244,7 @@ G2b 强制档打开后，**本机客户端没带凭据**会被 Gateway 拒绝。
 
 - **默认只按结构化身份推导，不改种子**：`local_user_lifecycle.seed_policies` 把“已存在文件 ≠ 种子”判为 `STORE_UNAVAILABLE`，改种子会让既有用户重种失败；所以默认在解析时由 `is_local_admin_owner(home_paths)` 推导，策略文件保持原样。
 - **严格校验、坏值关网**：`contracts/gates/network_safety.validate_network_egress` 由 `owner_policy` 与 `plugin_host/execution_policy` 两个读取端共用。任何非法字段或条目（未知 mode、URI、含糊数字、`/0`、metadata 进 allow、IPv6 带端口不加方括号、端口越界）都让整份 permissions 记为 `OWNER_PERMISSIONS_INVALID` → 网络关闭；`detail` 写明哪一项坏了。每个列表 512 条的上限只约束 owner 单份文档；宿主由合法文档封顶得到的有效快照（子代理快照、出站规划记录，`deny` 并集可超过 512）经 `NetworkEgressPolicy.from_record` 回读时逐条严格校验但不限条数，不会被误判为损坏而关网（H09）。
-- **父子封顶**（子代理、`cap_network_egress`；Agent 创建期快照 ∩ 实时策略也用它）：更严模式胜出（`open` < `public_only` < `allowlist`），`deny` 与 `denied_ports` 取并集。`allow` 在 `allowlist` 下是可达集合、在 `public_only`/`open` 下是私网授权，两种含义都只取交集：只有一边是“`open` 且无条目”（不施加限制）时取另一边原样，双方条目相同时原样保留，其余逐对求精确交集（H08）——地址维：主机 ∩ 主机须相同，主机 ∩ `*.后缀` 保留属于该后缀的主机，后缀 ∩ 后缀保留更深的后缀，IP/CIDR 取被包含的那一段（同协议族）；端口维：一边不限端口取另一边端口，两边端口不同为空；主机名条目与 IP/CIDR 条目不同维，交集保守舍弃；被另一结果条目严格覆盖的结果去掉。例：`*.lab.example.com` ∩ `*.example.com:443` = `*.lab.example.com:443`（任一侧单独拒绝的目标仍拒绝）。任一边为空即为空；`public_only` × `allowlist` 混合时结果为 `allowlist` + 交集条目（保守，宁少放不多放）。子快照只在收窄时带 `network_egress`；坏记录直接关网。
+- **父子封顶**（子代理、`cap_network_egress`；Agent 创建期快照 ∩ 实时策略也用它）：更严模式胜出（`open` < `public_only` < `allowlist`），`deny` 与 `denied_ports` 取并集。`allow` 在 `allowlist` 下是可达集合、在 `public_only`/`open` 下是私网授权，两种含义都只取交集：只有一边是“`open` 且无条目”（不施加限制）时取另一边原样，双方条目相同时原样保留，其余逐对求精确交集（H08）——地址维：主机 ∩ 主机须相同，主机 ∩ `*.后缀` 保留属于该后缀的主机，后缀 ∩ 后缀保留更深的后缀，IP/CIDR 取被包含的那一段（同协议族）；端口维：一边不限端口取另一边端口，两边端口不同为空；主机名条目与 IP/CIDR 条目不同维，交集保守舍弃；被另一结果条目严格覆盖的结果去掉。例：`*.lab.example.com` ∩ `*.example.com:443` = `*.lab.example.com:443`（任一侧单独拒绝的目标仍拒绝）。任一边为空即为空；`public_only` × `allowlist` 混合时结果为 `allowlist` + 交集条目（保守，宁少放不多放）。子快照只在收窄时带 `network_egress`；坏记录直接关网。 索引按单次计算建立，主机后缀、地址段和端口分别求交集（C6），沿用既有顺序及快照格式。
 - **生效时机**：收窄（含关网、删 allow 条目、改更严 mode）在下一次工具入口立即生效；放宽（新增 allow 条目、改宽 mode）以 Agent 创建期快照为上界，需重建 Agent / 新会话后生效（与 L1 `network.enabled` 相同）。路由按启动时策略快照裁决，已运行进程沿用启动时策略。插件同理：每次实际启动（首启与重连）现读 owner 网络段，收窄在下一次启动生效，放宽以插件客户端创建期记录为上界（H02）。
 
 ### 7.2 统一判定 `egress_decision`
@@ -258,41 +258,41 @@ G2b 强制档打开后，**本机客户端没带凭据**会被 Gateway 拒绝。
 ### 7.3 宿主出站代理（`attempt/egress_broker.py`）
 
 - 只用标准库；运行模型命令的进程按需懒启动一个代理（`default_egress_broker`，`atexit` 关闭）。每个“owner × 策略 × 宿主私网授权”一条路由：macOS 为 `127.0.0.1` 临时端口 + 每路由随机令牌（`HTTP(S)_PROXY=http://egress:<令牌>@127.0.0.1:<端口>`）；Linux 为每路由独占 0700 子目录里的 Unix socket。
-- 支持 HTTP `CONNECT` 与绝对形式 HTTP/1.1（改写为 origin 形式并固定 `Connection: close`，下一请求必须重新判定）。每连接只解析一次 DNS，只连判定给出的固定 IP；串联宿主上游 HTTP 代理（`HTTPS_PROXY` 等，SOCKS 不串联）时也只向上游 `CONNECT` 固定 IP。
+- **C2、C3**。`CONNECT` 将双向隧道绑定到已经裁决的地址，并保留半关闭。明文 HTTP 为每条请求重新授权，按 `Content-Length` 或分块编码及尾字段读取本条正文，拒绝歧义帧，删除逐跳头，从已裁决的目标重建 `Host`。前一条响应完成后才处理下一条请求。受限搜索与抓取逐跳使用同一固定地址连接器；`NO_PROXY` 判断使用原主机名，上游代理只收到连接到固定 IP 的请求，代理认证停留在该跳，目标主机名用于 HTTP Host 和 TLS SNI。
 - 拒绝返回 `403 my-agent egress denied: <CODE> <host:port> mode=<mode>`、`X-My-Agent-Egress: <CODE>` 头与中文正文；令牌缺失或不符返回 407；畸形请求 400；并发满（全局 256、单路由 64，见常数目录）立即 503，不排队。这些短回复之后延迟关闭（先发 FIN，再在回复期限内读掉对端已发出的字节），否则回复后才到的请求字节会让内核回 RST、客户端读不到 403/503。
 - 每条隧道一条结构化审计日志（logger `agent_py_agent.egress`，JSON：route、owner_id、mode、method、code、destination、resolved_ips、pinned_ip、decision、字节数、耗时；不含令牌）。
-- 监督：监听线程异常退出或 socket 文件被删，下一次取路由重建；`close()` 关闭全部监听与在途隧道并删除私有目录。
-- **路由租约与退役**（H05）：`plan_sandbox_egress` 返回的规划携带 `RouteLease`；持有规划（或其租约）即保活，`release()`、规划被回收（`weakref.finalize`）或 `bind_process(句柄)` 绑定的进程 `returncode` 非空都视为释放。释放只往无锁队列追加（不取代理锁），由取路由、快照、`reap_idle_routes()` 与监听线程空闲周期（约 0.5 s）在锁内排空。未钉住、无存活租约、无在途隧道的路由由自己的监听线程在下一个空闲周期退役（关闭监听、删除私有目录），在途隧道结束后才退役；路由数上限只计存活路由（达到上限前先回收）。兼容入口 `route_for` 仍钉住路由（旧语义）。消费方：前台命令由执行帧持有；后台命令在启动成功后绑定到宿主进程句柄；PTY 绑定到原始 Popen（路由随会话退役释放）；工作流脚本在 `_prepare` 退出时（进程组已回收）显式释放；插件客户端持有本次启动的规划，到下一次启动刷新替换或永久关闭时释放。`/status.egress.broker` 增加 `route_leases` 与 `routes_retired_total`。
+- **C8**。可恢复的 `accept` 错误留在原监听端点，描述符耗尽时按已有监听周期等待。单连接设置或工作线程启动失败时只归还该连接的资源。监听器确定失效后由既有取路由入口重建；`close()` 负责收尾端点与在途隧道。
+- **路由租约与退役**（H05）：`plan_sandbox_egress` 返回的规划携带 `RouteLease`；持有规划（或其租约）即保活，`release()`、规划被回收（`weakref.finalize`）或 `bind_process(句柄)` 绑定的进程 `returncode` 非空都视为释放。释放只往无锁队列追加（不取代理锁），由取路由、快照、`reap_idle_routes()` 与监听线程空闲周期（约 0.5 s）在锁内排空。未钉住、无存活租约、无在途隧道的路由由自己的监听线程在下一个空闲周期退役（关闭监听、删除私有目录），在途隧道结束后才退役；路由数上限只计存活路由（达到上限前先回收）。兼容入口 `route_for` 仍钉住路由（旧语义）。消费方：前台命令由执行帧持有；后台命令在启动成功后绑定到宿主进程句柄；PTY 绑定到原始 Popen（路由随会话退役释放）；工作流脚本在 `_prepare` 退出时（进程组已回收）显式释放；插件的实际 transport 代次持有本代规划。进程结束被确认后归还本代租约，清理结果未知时保留。`/status.egress.broker` 增加 `route_leases` 与 `routes_retired_total`。
 - **事务化发布**（H06）：新路由只有在监听线程成功启动后才进入路由表；线程启动失败关闭 socket、删除目录并返回 `unavailable:EGRESS_BROKER_THREAD_UNAVAILABLE`，下一次取路由可正常重建。`close()` 之后才到达的连接或上游 socket 不登记、不计为放行（审计 `code=EGRESS_BROKER_CLOSED`）；监听 bind/listen 失败关闭 socket 并删除本次建的目录。
 - **请求成帧**（H04 / Neon P1-2）：请求行不得含控制字符；头名必须是 RFC 9110 token；头值除 HTAB 外不得含控制字符（裸 CR/LF 一律 400 `EGRESS_REQUEST_INVALID`）；`CONNECT` 目标含 `?` 或 `#` 拒绝；绝对形式请求丢弃客户端全部 `Host` 头，按目标 authority 只发一个 `Host`（紧跟请求行）。可达性仍只由判定给出的固定 IP:端口决定。
 
 ### 7.4 强制路由
 
 - **macOS**（`attempt/sandbox._macos_egress_rules`）：在全部规则最后依次追加 `(deny network-outbound (remote ip "*:*"))`、`(deny network-outbound (remote unix-socket))` 与只放行本次写根内 socket 的规则（宿主数据库 / 守护进程 socket 与本机 DNS 都不可达），最后一条网络规则是 `(allow network-outbound (remote tcp "localhost:<代理端口>"))`（`localhost` 只匹配 `127.0.0.1`/`::1`，实测 `::ffff:127.0.0.1` 被拒）。代理端口放行必须排在最后：实测 unix-socket 拒绝规则对约 1/6 的端口值也命中 TCP connect（按端口值确定、可复现），排在其后会把代理端口盖成 EPERM（回归用例 `test_live_seatbelt_route_port_reachable_for_unix_socket_quirk_ports`）。命令经 `/usr/bin/env -u ALL_PROXY -u all_proxy HTTP_PROXY=… HTTPS_PROXY=… http_proxy=… https_proxy=… NODE_USE_ENV_PROXY=1 NO_PROXY= no_proxy=` 启动，覆盖所有启动路径。`NO_PROXY` 为空：macOS 没有网络命名空间，回环目标也必须经代理得到明确 403——**命令自己起的本机服务同样需要显式 `allow` 条目**（这是没有命名空间的平台事实）。端口隔离由 Seatbelt 按端口放行保证，令牌是纵深防护（同 uid 进程理论上可观察令牌，但 Seatbelt 只放行本路由端口）。
-- **Linux**（`attempt/sandbox._linux_egress_spec` + `tooling/sandbox.build_bwrap_argv`）：改 `--unshare-net`（复用 L1 已验证的命名空间），按原路径 `--ro-bind` 本路由 socket 子目录（connect 不受只读挂载影响；allowlist 读挂载形态在 `--remount-ro /` 之前为该目录及其父目录预建挂载点，Neon P0-3），只读挂入解释器基础前缀与转发器脚本；命令前加 `python -I -S -B egress_forwarder.py --uds <socket> -- <命令>`。转发器（`attempt/egress_forwarder.py`，自包含、只用标准库）在命名空间回环上起代理端口，注入 `HTTP(S)_PROXY`/`http(s)_proxy`、`NODE_USE_ENV_PROXY=1`、`NO_PROXY=localhost,127.0.0.1,::1`（命名空间回环是自己的，宿主回环整体不可达）并清 `ALL_PROXY`，然后 fork：子进程脱离会话、`PR_SET_PDEATHSIG` + 轮询父进程，随命令退出；父进程 `exec` 原命令，PID、退出码、PTY 与信号语义不变。不支持代理的程序在命名空间里连不上任何地址（fail-closed）。转发器的单连接失败（线程启动失败、设置超时失败）只关闭该连接；accept 瞬时错误（EMFILE/ENFILE/ECONNABORTED 等）按父进程轮询间隔退避后继续，只有监听真正关闭或父进程变化才退出（H07）。
+- **Linux**（`attempt/sandbox._linux_egress_spec` + `tooling/sandbox.build_bwrap_argv`）：改 `--unshare-net`（复用 L1 已验证的命名空间），按原路径 `--ro-bind` 本路由 socket 子目录（connect 不受只读挂载影响；allowlist 读挂载形态在 `--remount-ro /` 之前为该目录及其父目录预建挂载点，Neon P0-3），只读挂入解释器基础前缀与转发器脚本；命令前加 `python -I -S -B egress_forwarder.py --uds <socket> --max-tunnels <本路由额度> -- <命令>`。转发器（`attempt/egress_forwarder.py`，自包含、只用标准库）在命名空间回环上起代理端口，注入 `HTTP(S)_PROXY`/`http(s)_proxy`、`NODE_USE_ENV_PROXY=1`、`NO_PROXY=localhost,127.0.0.1,::1`（命名空间回环是自己的，宿主回环整体不可达）并清 `ALL_PROXY`，然后 fork：子进程脱离会话、`PR_SET_PDEATHSIG` + 轮询父进程，随命令退出；父进程 `exec` 原命令，PID、退出码、PTY 与信号语义不变。不支持代理的程序在命名空间里连不上任何地址（fail-closed）。转发器的单连接失败（线程启动失败、设置超时失败）只关闭该连接；accept 瞬时错误（EMFILE/ENFILE/ECONNABORTED 等）按父进程轮询间隔退避后继续，只有监听真正关闭或父进程变化才退出（H07）。 **C5**。启动参数携带本路由的并发额度。命名空间代理先准入，再建工作线程或打开上游描述符；超额仅关闭本次连接，成功、拒绝和故障均按实际所有权回收描述符与名额。 启动器遇到未指定额度的旧路由时读取现有 broker 默认值。独立运行旧格式的转发命令时，以单槽保留有界转发。
 - **C helper**：`scripts/sandbox_helper/sandbox_helper.c` 尚未内置转发器（本机 macOS 无法编译验证），Linux 一律走上面的标准库 Python 转发器；把转发循环移进 helper 是后续项。
 
 ### 7.5 失败关闭与事实
 
 - 统一入口 `egress_broker.plan_sandbox_egress`：无记录或策略不收窄 → 原样（`route=None`，argv 逐字节不变）；记录损坏、平台不支持、转发器缺失、代理关闭或监听失败 → `network_access=False` 断网运行，事实 `egress=unavailable:<原因码>`；只有拿到路由才经代理开网。
-- 事实投影：`run_command` / 后台命令结果信封 `sandbox.egress`，输出末尾 `[sandbox_network] egress=…` 一行；模型自查 `network_self_context.egress`；`/status.egress`（`broker` 状态、计数与最近一次 `last_unavailable`，不含令牌、socket 路径或 owner 列表）。工作流脚本在平台沙箱未生效时同样断网（`egress=unavailable:EGRESS_SANDBOX_NOT_APPLIED`），连断网也无法保证时拒绝执行：owner 关网或出站收窄而平台沙箱未生效（含 `use_sandbox=False` 与嵌套 Seatbelt）时，Python 脚本一律经断网守卫运行，shell 脚本以 `NESTED_SHELL_SANDBOX_UNAVAILABLE` 拒绝执行（Neon P1-1）。
+- 命令结果的 `sandbox.egress`、工具尾部摘要、`network_self_context.egress` 和 `/status.egress` 提供同一裁决的可读投影。工作流脚本在执行前检查操作系统网络边界（R2-08）。需要受限或断网且无法施加本层边界时，只有能够证明同一 owner 和所需策略的宿主继承事实可作为依据；其余情况在进入用户代码前返回已有原因、`not_started` 和下一步。 关网的普通脚本在实际的 Linux 网络命名空间或 macOS Seatbelt 断网档内可运行离线计算。
 - 接线：`agent_core/tool_runtime_ledger._attach_owner_network_scope`（宿主下发 `boundary.network_egress`，含 owner_id 与宿主 `allowed_private_hosts`）→ `tooling/registry_invoke`（命令工具 `_sandbox_network_egress`、宿主工具 `network_egress_policy` 请求副本）→ `tooling/shell`（前台 / 后台 / 携卡）、`tooling/pty_sessions`、`workflows/script_runner`（经 `self_map_bootstrap._script_runtime_options`）、`business_spaces/v13_w7_scripts`、`plugin_sandbox` / `plugin_runtime`。
 
 ### 7.6 插件（Phase A1）
 
 - Linux `network:true` 插件不再无条件拒绝：`plugin_sandbox_problem` 与命令沙箱、`/status` 用同一个 `landlock_net_readiness(spec.bwrap_path)`；就绪才放行，否则仍是 `gateway_port_isolation_unavailable`。启动时 `sandboxed_plugin_argv` 再按 `gateway_isolation_fact()` 复核，有登记端口而事实不是 `applied` 即 `SANDBOX_UNAVAILABLE: PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE` 失败关闭。
 - 联网插件按其 owner 的出站策略走同一代理（`plugin_owner_egress_record`）；插件运行上下文没有宿主全局 `allowed_private_hosts`，只认 owner 自己的 `allow`（更严）。owner 关网时记录为 `{"mode": "disabled"}`，插件按 L1 断网启动（不经代理、不记代理失败）；读不到策略为 `{"mode": "invalid"}`，按 `EGRESS_POLICY_INVALID` 断网启动。
-- 每次实际启动（`_refresh_source_launch`，首启与重连都经过）重读 owner 网络段并以客户端创建期记录为上界（`ceiling`），得到本次启动的规格与规划（`plugin_egress_plan`）；规划由客户端持有，下一次启动替换时或 `stop()` 永久关闭时释放（H02 + H05）。只返回规格的 `plugin_egress_spec` 仅供预检/展示，不能用来启动进程（其规划立即释放）。
+- **C4**。客户端构造和预检计算规格。每个实际开始的运输代次重新读取 owner 权限并受创建期上界约束，独占本代路由租约。启动失败、确认退出或永久关闭时归还一次。清理未确认时保留本代租约；旧代回执按本代身份结算。
 
 ### 7.7 已知边界与后续
 
 - **开放模式按契约不加 Layer 3**（H10 复审结论）：本机管理员 `local/main` 的默认 `open` 与任何 owner 显式 `mode: "open"` 且无 deny，命令沙箱 argv 与 Seatbelt profile 与旧版逐字节相同，沙箱内进程不经出站代理（L1 断网开关、L2 Gateway 端口隔离照旧；宿主工具仍走原网络闸）。需要限制的 owner 显式写 `public_only` 或 `allowlist`。macOS Seatbelt 无 CIDR 级网络过滤、Landlock 只按端口过滤，开放模式下不存在不改变 argv 的私网拦截手段，这是用户选定 Option B 的已知代价，不是缺陷。
-- 绝对形式 HTTP（明文）只校验并改写请求头（单个 `Host`、token 头名、无控制字符），并强制 `Connection: close`；代理不解析请求体边界，客户端在同一连接里流水线追加的字节仍只能到达已判定的固定 IP:端口（是否处理取决于源站是否遵守 `Connection: close`）。按主机名 deny 而同 IP 另有放行主机名的虚拟主机场景，以此为已知边界（HTTPS 经 CONNECT 不受影响）。
+- 明文代理支持的 HTTP 消息边界见 §7.3 C3。收到歧义长度或不支持的帧时，当前连接给出既有的结构化拒绝。
 - 只覆盖 HTTP(S) 代理感知的客户端；`git` 走 https 可用，`ssh://` / SOCKS5 / `GIT_SSH_COMMAND` 辅助未实现（非代理协议在收窄策略下连不上，属 fail-closed）。
-- 资产晋升/演进回放的验证运行（`capability/asset_promotion._promote_script_asset`、`_promote_workflow_asset`、`asset_evolution_replay.replay_evolution_candidate`）在 staging 里以 `use_sandbox=True, restrict_to_roots=True` 直接构造 `ScriptRunner`，未接 owner 网络总开关与出站记录（早于本层的既有边界，三方复审后列为后续项：需要把 owner 网络判定从 owner home 解析并经这三个入口传入）。
+- **C1**。脚本晋升、工作流晋升和演进回放均从原 owner 解析有效网络权限，再与继承上界取交集。staging 只决定验证文件位置。权限无效、关网与不可执行的边界按实际启动合同返回带副作用状态的既有回执；普通 owner 与本机管理员分别沿其授权办理。 新草案的等价校验复用同一原 owner 的暂存绑定。后台学习取得任务宿主后，资产演进调用尚缺这次绑定；缺失时草案验证在启动前拒绝，请保留待办请求并由宿主恢复绑定。
 - Web 终端（`business_spaces/gap158_w9_web_terminal`）的 PTY 不接出站规划，只在宿主 `ShellTool._sandbox_network_access` 为假时断网（既有边界，后续项）。
 - Linux full_access（本机管理员显式收窄时）能看到宿主 `/dev/shm` 下其它路由目录；非 full_access 形态的 `/dev` 是新 tmpfs，只挂本路由目录。
-- Linux 车道待跑的冒烟（本机 macOS 无法验证）：
+- Linux 的外网、Landlock ABI 和完整进程树场景仍以以下原生验收为准。W02 离线边界、W05 命名空间准入/额度归还和 W00 原监听恢复由 P-7 分项核验。
   1. `public_only` owner：`run_command curl -sS https://example.com` 成功；`curl -sS http://127.0.0.1:<本机服务端口>` 得到 403 `EGRESS_PRIVATE_BLOCKED`；`curl --noproxy '*' https://example.com` 失败（命名空间无出口）。
   2. `allowlist` + `"127.0.0.1:<端口>"`：经代理可达；其它端口 403 `EGRESS_NOT_ALLOWLISTED`；`gateway_isolation=applied` 即使 Landlock 不就绪。
   3. 后台命令与 PTY：同上，命令结束后转发子进程退出（`ps --ppid` 无残留）。
