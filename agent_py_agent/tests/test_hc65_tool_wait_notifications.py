@@ -167,6 +167,7 @@ def test_shared_watermark_sweep_wakes_on_lost_hint_only_after_durable_change(tmp
 
 
 def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.request_event_hub import _request_wake_key
     from agent_py_agent.tests.test_gateway_active_input_transport import (
         foreground,
         params_for,
@@ -175,7 +176,7 @@ def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, 
 
     monkeypatch.setattr(tool_wait, "_WATERMARK_INTERVAL", 60)
     monkeypatch.setattr(tool_wait, "_input_watermarks", tool_wait._InputWatermarks())
-    with foreground(tmp_path, monkeypatch) as (agent, _, _, server, claim, thread, _):
+    with foreground(tmp_path, monkeypatch) as (agent, _, paths, server, claim, thread, _):
         request = SimpleNamespace(agent=agent, params=params_for(agent, claim, thread))
         future = Future()
         probes = []
@@ -188,13 +189,26 @@ def test_committed_http_transport_wakes_original_wait_before_fallback(tmp_path, 
             assert probes == [False]
             ready = Event()
             parked.notify_when_ready(ready.set)
+            publish_request_wake(paths, "other-request", "input")
+            publish_request_wake(tmp_path / "other-gateway", claim.request_id, "input")
+            publish_request_wake(paths, claim.request_id, "cancel")
+            assert not ready.is_set()
+            publish_request_wake(paths, claim.request_id, "input")
+            assert ready.wait(_WAIT) and not parked.exited()
+            parked = next(steps)
+            assert probes == [False, False]
+            ready.clear()
+            parked.notify_when_ready(ready.set)
             code, reply = send(server)
             assert code == 202 and reply["input_state"] == "active_pending", reply
             assert reply["target_turn_id"] == claim.request_id
             assert ready.wait(_WAIT) and not parked.exited()
             parked = next(steps)
-            assert probes == [False, True]
+            assert probes == [False, False, True]
             _complete(future, steps, parked)
+            key, subscriptions, lock = _request_wake_key(paths, claim.request_id)
+            with lock:
+                assert key not in subscriptions
         finally:
             if not future.done():
                 future.set_result(None)

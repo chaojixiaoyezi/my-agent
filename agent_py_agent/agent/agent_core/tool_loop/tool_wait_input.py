@@ -264,6 +264,12 @@ def _subscribe_input_sources(stack, request, signals, token):
         interval = (getattr(config, "gateway_event_fallback_poll_seconds", 0)
                     if getattr(config, "gateway_event_hub_ring_events", 0) else 0)
         stack.callback(_input_watermarks.subscribe(paths, signals.hint_input, interval or _WATERMARK_INTERVAL))
+    transition = getattr(request.params, "active_turn_transition_callback", None)
+    subscribe = getattr(transition, "subscribe_input_wake", None)
+    if callable(subscribe) and getattr(request.params, "context_scope", "") != "task_local":
+        unsubscribe = subscribe(request.params.request_id, signals.hint_input)
+        if unsubscribe is not None:
+            stack.callback(unsubscribe)
     register = getattr(token, "register_callback", None)
     if callable(register):
         stack.enter_context(register(signals.set))

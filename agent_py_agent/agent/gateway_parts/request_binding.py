@@ -44,6 +44,7 @@ from .request_errors import (
     ConversationPersistenceError,
     GatewayHistoryRecoveryProofUnavailable,
 )
+from .request_event_hub import subscribe_request_wake
 
 if TYPE_CHECKING:
     from ..path_access_policy import DelegableScope
@@ -407,6 +408,13 @@ class GatewayActiveTurnTransition:
     request_path: Path
     request_id: str
     execution_attempt_id: str
+
+    def subscribe_input_wake(self, request_id: str, wake: Callable[[], None]) -> Callable[[], None] | None:
+        """已提交的输入只提示原请求复读邮箱，提示本身不取得消费权。"""
+        if not request_id or request_id != self.request_id:
+            return None
+        root = self.request_path.parent.parent.parent
+        return subscribe_request_wake(root, request_id, wake, kinds=("input",))
 
     # LLM: Caller supplies only an in-memory mailbox operation. This method owns T, re-reads the
     # exact hot request, and applies phase-specific admission: reserve/submit require open, while
