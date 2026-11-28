@@ -1543,6 +1543,22 @@ def cmd_gateway_uninstall(args) -> int:
     return 0 if success else 1
 
 
+def _refuse_retired_gateway_replacement(paths) -> bool:
+    """换代前只读原状态，保留旧服务的运行权和未结工作。"""
+    from ..agent.gateway_parts.standalone_sources import (
+        StandaloneSourceUnproven,
+        check_standalone_sources,
+    )
+
+    try:
+        check_standalone_sources(paths)
+    except StandaloneSourceUnproven as exc:
+        print(json.dumps({"ok": False, "error_code": exc.error_code, "error": str(exc),
+                          "effect_outcome": "not_started"}, ensure_ascii=False), file=sys.stderr)
+        return True
+    return False
+
+
 # 函数用途: 启动后台 Gateway；--force 时先停掉正在运行的实例再启动新进程，并等待就绪。
 def cmd_gateway_start(args) -> int:
     from .common import frozen_gateway_arguments
@@ -1550,6 +1566,8 @@ def cmd_gateway_start(args) -> int:
     args = frozen_gateway_arguments(args)
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     paths = gateway_paths(agent)
+    if args.force and _refuse_retired_gateway_replacement(paths):
+        return 2
     paths.root.mkdir(parents=True, exist_ok=True)
     pid = get_running_pid(paths.pid)
     if pid and is_pid_alive(pid) and not args.force:
@@ -2266,9 +2284,12 @@ def cmd_gateway_restart(args) -> int:
     from .common import frozen_gateway_arguments
 
     args = frozen_gateway_arguments(args)
+    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    paths = gateway_paths(agent)
+    if _refuse_retired_gateway_replacement(paths):
+        return 2
     if not getattr(args, "force", False):
-        agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-        safe_code = safe_restart_from_cli(agent, gateway_paths(agent))
+        safe_code = safe_restart_from_cli(agent, paths)
         if safe_code is not None:
             return safe_code
     stop_args = argparse.Namespace(

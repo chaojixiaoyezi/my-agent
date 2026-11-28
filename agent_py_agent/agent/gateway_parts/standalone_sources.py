@@ -6,6 +6,7 @@ import re
 
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
+    _supports_dir_fd,
     list_names_beneath,
     read_bytes_beneath,
 )
@@ -26,21 +27,43 @@ class ReverseMigrationUnsupported(StandaloneSourceUnproven):
     error_code = "GATEWAY_REVERSE_MIGRATION_UNSUPPORTED"
 
 
+def is_standalone_process_lease(lease) -> bool:
+    """旧版单进程写者以空分区代次标记本机 Gateway 的进程心跳。"""
+    return (isinstance(lease, dict) and lease.get("worker") == "C" and lease.get("generation") == ""
+            and lease.get("mode") in ("bridge", "process"))
+
+
 def require_standalone_request(payload: dict) -> None:
-    """旧队列的顶层 route 绑定原执行者，不能交给新的单进程重复执行。"""
-    if payload.get("route") is not None:
-        raise ReverseMigrationUnsupported(
-            "请求仍绑定旧版 Gateway 分区。已保留原请求；请先核实原执行结果与取消回执，再决定是否重新提交。"
-        )
+    """核实请求与租约属于单进程，保留旧分区或无法辨认的原始记录。"""
+    metadata = payload.get("metadata")
+    if "route" not in payload and not (isinstance(metadata, dict) and "gateway_admin_binding_version" in metadata):
+        if "lease_process" not in payload or is_standalone_process_lease(payload["lease_process"]):
+            return
+        lease = payload["lease_process"]
+        if isinstance(lease, dict) and isinstance(lease.get("generation"), str) and lease["generation"]:
+            worker = lease.get("worker")
+            if ((worker == "C" and lease.get("mode") in ("bridge", "process"))
+                    or (type(worker) is int and worker >= 0 and lease.get("mode") == "bridge")):
+                raise ReverseMigrationUnsupported("请求的进程租约属于旧版 Gateway 分区。请保留原记录并核实执行结果。")
+        raise StandaloneSourceUnproven("无法核实请求的进程租约。请保留原记录并检查执行者与退出回执。")
+    raise ReverseMigrationUnsupported(
+        "请求仍绑定旧版 Gateway 分区。已保留原请求；请先核实原执行结果与取消回执，再决定是否重新提交。"
+    )
 
 
 # LLM: 仅在原生命周期锁内、Agent/凭据/恢复前调用；坏格式/危险路径不转换为空来源。
 # 函数用途: 容许空根和单进程状态，拒绝旧角色和不可确认的来源。
 def require_standalone_sources(paths, lifecycle) -> None:
     lifecycle.require_held()
+    check_standalone_sources(paths, verify_stable=True)
+    lifecycle.require_held()
+
+
+def check_standalone_sources(paths, *, verify_stable=False) -> None:
+    """换代前读取当前来源；持生命周期锁的启动入口还需复核来源稳定。"""
     try:
         before = _source_snapshot(paths.root)
-        if _source_snapshot(paths.root) != before:
+        if verify_stable and _source_snapshot(paths.root) != before:
             raise StandaloneSourceUnproven("原启动来源在读取期间变化。")
     except StandaloneSourceUnproven:
         raise
@@ -51,14 +74,13 @@ def require_standalone_sources(paths, lifecycle) -> None:
             f"上限 {exc.max_bytes} 字节）。") from exc
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise StandaloneSourceUnproven("原启动来源不可确认；请检查 Gateway 状态、历史记录及目录读权限。") from exc
-    lifecycle.require_held()
 
 
 # LLM: 复用原nofollow列名；portable分支缺目录可抛FileNotFound，仅该准确缺失可作空，危险路径仍上抛。
-# 函数用途: 读取规范目录的完整直接名称，不创建目录或忽略未知叶。
-def _names(root, parts):
+# 函数用途: 只取足以识别非空来源的名字，不遍历历史，也不创建目录。
+def _names(root, parts, *, limit=1):
     try:
-        return list_names_beneath(root, parts)
+        return list_names_beneath(root, parts, limit=limit)
     except FileNotFoundError:
         return []
 
@@ -94,10 +116,11 @@ def _old_record(root, parts, max_bytes):
 
 def _check_old_worker_records(root):
     """旧记录只能使启动遭拒，绝不作为恢复、删除或占有进程的依据。"""
-    names = _names(root, ("workers",))
+    empty_facilities = {"executors", "takeover_evidence", "generations"}
+    names = _names(root, ("workers",), limit=len(empty_facilities) + 1)
     for name in names:
         parts = ("workers", name)
-        if name in {"executors", "takeover_evidence", "generations"}:
+        if name in empty_facilities:
             children = _names(root, parts)
             if not children:
                 continue
@@ -121,7 +144,10 @@ def _check_old_worker_records(root):
 
 
 def _source_snapshot(root):
-    raw = read_bytes_beneath(root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
+    raw = read_bytes_beneath(
+        root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES,
+        snapshot_retries=2 if _supports_dir_fd() else 0,
+    )
     _state(raw)
     journal = read_bytes_beneath(root, ("single_process_migration.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
     if journal is not None:

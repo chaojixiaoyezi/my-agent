@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
 _LAST_APPEND_PRE_STAMP: ContextVar[tuple[int, int, int, int, int] | None] = ContextVar(
@@ -889,22 +890,28 @@ def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> No
 
 # LLM: Recovery discovers operation directories through an already verified directory descriptor;
 # returned names are data only and every later read validates them again as one path component.
-# 函数用途: 安全列出受信根内一个目录的直接子项名称，目录不存在时返回空列表。
-def list_names_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> list[str]:
+# 函数用途: 安全列出直接子项。limit 只取遍历时遇到的前几项并在样本内排序，目录缺失返回空列表。
+def list_names_beneath(root: str | Path, relative_parts: tuple[str, ...], *, limit: int | None = None) -> list[str]:
     _validate_relative_parts(relative_parts, allow_empty=True)
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("managed directory entry limit must be a nonnegative integer")
+
+    def names(directory):
+        with os.scandir(directory) as entries:
+            return sorted(entry.name for entry in islice(entries, limit))
+
     if not _supports_dir_fd():
         try:
             base = _portable_directory(root, relative_parts, create=False)
         except FileNotFoundError:
             return []
-        return sorted(path.name for path in base.iterdir())
+        return names(base)
     try:
         descriptor = open_directory_beneath(root, relative_parts)
     except FileNotFoundError:
         return []
     try:
-        with os.scandir(descriptor) as entries:
-            return sorted(entry.name for entry in entries)
+        return names(descriptor)
     finally:
         os.close(descriptor)
 
