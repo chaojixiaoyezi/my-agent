@@ -172,7 +172,10 @@ def _nonnegative_int(value: object) -> int:
 # LLM: 合并顺序必须保留调用方已有 boundary，再追加宿主账本和当前 run 的精确审批；任何临时批准都不能覆盖原安全范围。
 #   正在运行的安装目录保护最后写入独立键 runtime_install_roots（见 runtime_write_guards），不改原有写入范围。
 # 函数用途: 生成一次工具执行使用的完整结构化边界。
-def write_boundary_with_runtime_ledger(agent: object, params: object, *, for_attachment_lookup: bool = False, for_artifact_reconciliation: bool = False) -> dict[str, object] | None:
+def write_boundary_with_runtime_ledger(
+    agent: object, params: object, *, for_attachment_lookup: bool = False,
+    for_artifact_reconciliation: bool = False, for_tool_dispatch: bool = False,
+) -> dict[str, object] | None:
     boundary = getattr(params, "write_boundary", None)
     merged = dict(boundary) if isinstance(boundary, dict) else {}
     from ..user_space.owner_access import is_foreground_admin_interactive
@@ -233,7 +236,12 @@ def write_boundary_with_runtime_ledger(agent: object, params: object, *, for_att
             if gateway_root is not None:
                 merged["artifact_gateway_root"] = str(gateway_root)
     _attach_effective_owner_scope(merged, agent, params)
-    _attach_owner_network_scope(merged, agent)
+    registry_params = getattr(getattr(agent, "tools", None), "_construction_params", None)
+    if for_tool_dispatch and getattr(registry_params, "network_boundary_check", None) is not None:
+        # 注册表将在真正派发时复核一次；先擦掉输入中自行声明的出站策略。
+        merged.pop("network_egress", None)
+    else:
+        _attach_owner_network_scope(merged, agent, getattr(params, "tool_runtime_snapshot", None))
     _attach_runtime_approved_actions(merged, params)
     _attach_task_workspace_roots(merged, params)
     _attach_tool_output_read_root(merged, agent, params)
@@ -282,9 +290,20 @@ def write_boundary_with_runtime_ledger(agent: object, params: object, *, for_att
 #   Layer 3：同一次复核得到 owner 出站策略，再与 child 快照封顶；只有确实收窄时才写 network_egress（管理员默认 open
 #   的边界逐字节不变），宿主之外传入的同名字段一律先清掉，坏 child 快照按关网处理。
 # 函数用途: 在实际工具入口复核网络撤权与出站策略，主子孙和后台均不能靠旧缓存继续联网；不覆盖持久快照或策略文件。
-def _attach_owner_network_scope(boundary, agent):
-    boundary.pop("network_egress", None)
+def _attach_owner_network_scope(boundary, agent, snapshot=None, *, cap_existing=False):
+    previous = boundary.pop("network_egress", None)
+    if cap_existing and previous is not None:
+        previous = NetworkEgressPolicy.from_record(previous)
+        if previous is None:
+            boundary["network_access_mode"] = "disabled"
+            return
     owner_enabled, egress = owner_network_scope(agent)
+    ceiling = getattr(snapshot, "owner_network_ceiling", None)
+    if ceiling is not None:
+        enabled, frozen = ceiling
+        owner_enabled = owner_enabled and enabled
+        if egress != frozen:
+            egress = cap_network_egress(egress, frozen) if egress is not None else frozen
     permissions = boundary.get("effective_permissions") or {}
     child_enabled = permissions.get("network_enabled", True) if isinstance(permissions, dict) else True
     if not owner_enabled or not child_enabled:
@@ -296,6 +315,8 @@ def _attach_owner_network_scope(boundary, agent):
         boundary["network_access_mode"] = "disabled"
         return
     effective = cap_network_egress(egress, child_egress) if egress is not None else child_egress
+    if cap_existing and previous is not None and effective != previous:
+        effective = cap_network_egress(effective, previous) if effective is not None else previous
     record = owner_egress_record(agent, effective)
     if record is not None:
         boundary["network_egress"] = record

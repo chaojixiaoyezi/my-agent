@@ -17,6 +17,7 @@ from ..gateway_parts.restart_service import (
     submit_restart_request,
 )
 from ..runtime_context import current_subagent_run_id
+from .delegated_scope import is_delegated_read_only
 from .models import (
     ApprovalPolicy,
     BaseTool,
@@ -85,6 +86,7 @@ class RestartGatewayTool(BaseTool):
         resource_scopes=ResourceScopePolicy(mode="declared", static_scopes=("gateway:current",)),
         promotes_task=False,
         mutates_workspace=False,
+        allow_delegated_read_only=False,
     )
 
     # LLM: agent 是路径与身份的唯一来源；测试可传最小兼容对象，生产不接受模型给出的路径。
@@ -97,6 +99,9 @@ class RestartGatewayTool(BaseTool):
     def availability(self) -> ToolAvailability:
         from ..user_space.approval_mode import is_permission_admin
 
+        if is_delegated_read_only():
+            return ToolAvailability.unavailable("受托只读会话不能安排重启，请由管理员在主会话发起。",
+                                                error_code="DELEGATED_SCOPE_DENIED")
         if (not is_permission_admin(getattr(self.agent, "home_paths", None)) or current_subagent_run_id(self.agent)
                 or getattr(getattr(self.agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
             return ToolAvailability.unavailable("gateway restart is scheduled only by the main conversation agent")
@@ -108,6 +113,8 @@ class RestartGatewayTool(BaseTool):
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
         from ..user_space.approval_mode import is_permission_admin
 
+        if is_delegated_read_only():
+            return _refuse("受托只读会话不能安排重启，请由管理员在主会话发起。", "DELEGATED_SCOPE_DENIED")
         if (not is_permission_admin(getattr(self.agent, "home_paths", None)) or current_subagent_run_id(self.agent)
                 or getattr(getattr(self.agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
             return _refuse("只有本机管理员主会话能安排 Gateway 重启。", "TOOL_PERMISSION_DENIED")

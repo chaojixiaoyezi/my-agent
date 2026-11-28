@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import ssl
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -169,12 +169,20 @@ def _json_body(handler):
 
 
 def _dispatch(handler, server, action, *, mutating=False):
-    from .http_service import cooperative_http_read
+    from .http_service import HTTPReadDeadlineExpired, cooperative_http_read
 
     try:
         root, control = _authorize(handler, server)
-        with (nullcontext() if mutating else cooperative_http_read(handler)):
-            result = action(root, handler, control) if mutating else action(root, handler)
+        if mutating:
+            result = action(root, handler, control)
+        else:
+            try:
+                with cooperative_http_read(handler):
+                    result = action(root, handler)
+            except HTTPReadDeadlineExpired as exc:
+                raise service.NetworkEgressAdminError(
+                    503, "GATEWAY_HTTP_READ_DEADLINE_EXPIRED", "只读查询超过请求时限，未提交变更，请重新发起查询。", retry=True,
+                ) from exc
     except service.NetworkEgressAdminError as error:
         body = {"ok": False, "error_code": error.code, "effect_outcome": error.effect,
                 "next_action": error.next_action, "retry": error.retry}

@@ -196,7 +196,7 @@ def canonical_capability_tool_request_fields(
 # LLM: 从Tool Gateway不可变执行快照复制名字和动作令牌，不接受child同名字段伪造；与create_policy和恢复测试同步。
 # 函数用途: 把父代理创建 child 当轮的真实工具上限压成可持久化快照，供跨进程能力裁决复用。
 def creation_tool_authority_snapshot(runtime_snapshot: Any) -> dict[str, object]:
-    return {
+    authority = {
         "schema_version": "direct_parent_tool_authority.v1",
         "parent_run_id": str(getattr(runtime_snapshot, "run_id", "") or ""),
         "available_tool_names": sorted(
@@ -208,6 +208,12 @@ def creation_tool_authority_snapshot(runtime_snapshot: Any) -> dict[str, object]
         "tool_grants": snapshot_tool_grants(runtime_snapshot),
         "owner_type": str(getattr(runtime_snapshot, "owner_type", "") or ""),
     }
+    ceiling = getattr(runtime_snapshot, "owner_network_ceiling", None)
+    if ceiling is not None:
+        enabled, egress = ceiling
+        if not enabled or (egress is not None and egress.restricts):
+            authority["network_ceiling"] = {"enabled": enabled, "egress": egress.to_record() if egress is not None else None}
+    return authority
 
 
 # LLM: The scoped Tool Gateway handler binds creation authority through a ContextVar so concurrent

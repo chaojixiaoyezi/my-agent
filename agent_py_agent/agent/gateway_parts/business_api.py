@@ -1310,7 +1310,7 @@ def native_business_context(handler, server):
                                    '请在已绑定的 TUI 或 Web 会话内用 /team list 查看后台代理。',
                 })
             source = store.threads.get_or_create({**binding, 'canonical_user_id': user_id,
-                'owner_id': home.owner_id, 'owner_home': str(home.owner_home_dir)})
+                'owner_id': home.owner_id, 'owner_home': str(home.owner_home_dir)}, metadata_workspace_unbound=action == 'sessions.space.set')
         if source.owner_id != home.owner_id or source.owner_home != str(home.owner_home_dir):
             raise BusinessError('RESOURCE_NOT_FOUND')
         return HostChannelActor(home.owner_id, source.thread_id, 'business-' + uuid4().hex,

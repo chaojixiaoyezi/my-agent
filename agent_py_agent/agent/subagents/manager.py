@@ -80,7 +80,7 @@ class SubAgentManagerInitParams:
     # 验收机器执行(DONE 绑定)以它为准——effective_permissions.owner_home 是快照
     # 默认值,在无沙箱环境(如 SimpleAgent)也非空,会把验收误判成必须 bwrap。
     owner_scope_root: str = ""
-    owner_policy_snapshot: dict[str, object] | None = None
+    owner_policy_snapshot: dict[str, object] | Callable[[], dict[str, object]] | None = None
 
 # LLM: 服务共享原owner/RuntimeDB/canonical；选择API每次委托新鲜扫描，协调锁仍只包短事务。
 # 类用途: 提供子代理创建、执行和实时列表入口；恢复配置仅引用组合根读口，不复制配置或维护状态快照。
@@ -670,4 +670,5 @@ def _apply_owner_scope(manager: SubAgentManager, params: SubAgentManagerInitPara
     # 空字符串 = 未显式指定，由挂载逻辑按 home 推断。
     manager.execution_mode = str(params.execution_mode or "")
     manager.owner_scope_root = str(params.owner_scope_root or "")
-    manager.owner_policy_snapshot = dict(params.owner_policy_snapshot or {})
+    snapshot = params.owner_policy_snapshot
+    manager.owner_policy_snapshot = snapshot if callable(snapshot) else dict(snapshot or {})

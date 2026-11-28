@@ -1472,7 +1472,7 @@ def _agent_approval_session_scope(agent, scope):
                 or not tool_approval_scope_is_current(agent, scope)):
             return ""
         permissions = {"owner_scope": tools.owner_scope_root, "workspace_roots": tuple(map(str, tools.workspace_roots)),
-                       "disabled_tools": sorted(tools.disabled_tool_names), "permission": read_permission_state(home)}
+                       "disabled_tools": sorted(tools.current_disabled_tool_names()), "permission": read_permission_state(home)}
         if scope.agent_kind == "subagent":
             task = agent.subagents.load(scope.run_id)
             if (task.owner != owner_id or task.agent_thread_id != scope.thread_id

@@ -657,13 +657,18 @@ def test_registered_outbound_tool_forks_own_context(receiver):
 def test_foreign_source_thread_denied_before_sending(receiver):
     _server, agent, _secret, _path = receiver
     assert "remote_agent_push" in agent.tools.tools
-    from dataclasses import replace
     from types import SimpleNamespace
 
     from agent_py_agent.agent.tooling.remote_agent_push_tool import RemoteAgentPushTool
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
 
     source = agent.conversation_store.threads.create(canonical_user_id="local/bob", owner_id="local/bob")
-    scoped = SimpleNamespace(home_paths=replace(agent.home_paths, owner_id="local/alice"),
+    alice = ensure_owner_home(agent.home_paths.root, OwnerIdentity.local_user("alice"))
+    scoped = SimpleNamespace(home_paths=home_paths_with_owner(agent.home_paths, alice),
                              conversation_store=agent.conversation_store)
     result = RemoteAgentPushTool(scoped).execute({"endpoint_url": "https://example.com/remote-agent/push",
         "target_owner": "local/main", "instruction": "复现", "idempotency_key": "foreign",

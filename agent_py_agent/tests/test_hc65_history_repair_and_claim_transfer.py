@@ -17,6 +17,33 @@ from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
 
+@pytest.mark.parametrize("origin", ["verified_empty", "no_coverage", "no_revision", "replaced", "large"])
+def test_first_history_tail_requires_proven_empty_watermark(tmp_path, origin):
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create().thread_id
+    ledger = GatewayHistoryLedger(store)
+    path = store.storage.message_path(thread)
+    if origin == "replaced":
+        store.messages.append({"thread_id": thread, "role": "user", "content": "old"})
+    with ledger.connection() as conn:
+        if origin != "no_coverage":
+            assert ledger.catch_up(conn, thread)
+        if origin == "no_revision":
+            conn.execute("DELETE FROM coverage_revision WHERE thread=?", (thread,))
+    if origin == "replaced":
+        path.rename(path.with_suffix(".old"))
+    store.messages.append({"thread_id": thread, "role": "user",
+                           "content": "x" * (256 * 1024) if origin == "large" else "first",
+                           "metadata": {"gateway_request_id": "first-request"}})
+    with ledger.connection() as conn:
+        ready = ledger.append_index_ready(conn, thread)
+        assert ready == (origin == "verified_empty")
+        assert ledger.matches(conn, thread, role="user", request_id="first-request",
+                              channel_message_id="", assistant_part_id="") == ready
+    if ready:
+        assert request_context._verified_history_progress(store, thread)[0]["index_ready"] is True
+
+
 def test_live_wal_checkpoint_keeps_original_read_snapshot(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path)
     ledger = GatewayHistoryLedger(store)

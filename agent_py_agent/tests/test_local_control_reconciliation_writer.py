@@ -154,3 +154,57 @@ def test_original_local_private_card_does_not_materialize_unready_agent(tmp_path
         assert status == 503 and result['error_code'] == 'COORDINATOR_BUSINESS_NOT_READY', (status, result)
         assert pending['path'].read_bytes() == before
         assert not list((server.paths.root / 'control_operations').glob('*.json'))
+
+
+@pytest.mark.parametrize(('text', 'target_message'), [
+    ('/stop', ''), ('/interrupt', ''), ('/stop', 'original-control-message'), ('/btw 检查', ''),
+])
+def test_original_local_writer_only_attaches_first_unacted_stop_inventory(tmp_path, monkeypatch, text, target_message):
+    from agent_py_agent.agent.gateway_parts.stop_convergence import (
+        STOP_MANIFEST_SCHEMA,
+        STOP_TARGET_KINDS,
+    )
+    from agent_py_agent.agent.runtime_errors import DataCorruptionError
+
+    with delivery_case(tmp_path, monkeypatch, kind='main') as (case, _):
+        agent, paths = case[0], case[5].paths
+        scope = GatewayControlScope(user_id=case[3]['actor_id'], channel='feishu', conversation_id='stop-inventory',
+            metadata={'message_id': 'inventory-test', 'target_control_message_id': target_message},
+            resolved_owner=OwnerIdentity.local_main())
+        operation_id, digest = ops.gateway_control_operation_identity(scope, text)
+        command = parse_conversation_control(text, reject_unknown_slash=True)
+        prepared = ops._new_control_operation_receipt(scope, command.kind, text, operation_id, digest)
+        targets = {kind: [] for kind in STOP_TARGET_KINDS}
+        inventory = {'schema': STOP_MANIFEST_SCHEMA, 'frozen_at': 0, 'complete': True, 'thread_ids': [],
+                     'candidates': {**targets, 'requests': ['original-request']}, 'acted': None,
+                     'stop_attempts': [], 'stop_requests': ['original-request']}
+        draft = replace(prepared, stop_manifest=inventory)
+        path = ops.gateway_control_operation_path(paths, operation_id)
+        with local.local_control_operation_scope(agent, paths, prepared) as source:
+            assert type(source) is local._LocalControlWriteSource
+            source.commit_control_receipt(prepared.to_dict())
+
+            def reject(writer, attempted):
+                before = path.read_bytes()
+                with pytest.raises((ValueError, DataCorruptionError, local.LocalControlCoordinatorUnavailable)):
+                    writer.commit_control_receipt(attempted.to_dict())
+                assert path.read_bytes() == before
+
+            if text != '/stop' or target_message:
+                reject(source, draft)
+                return
+            reject(copy.copy(source), draft)
+            reject(source, replace(draft, updated_at=draft.updated_at + 1))
+            reject(source, replace(draft, conversation_thread_id='foreign-thread'))
+            reject(source, replace(draft, stop_manifest={**inventory, 'acted': targets}))
+            reject(source, replace(draft, stop_manifest={**inventory, 'frozen_at': 1}))
+            reject(source, replace(draft, stop_manifest={**inventory, 'runner_refs': []}))
+            reject(source, replace(draft, stop_manifest={**inventory, 'stop_requests': []}))
+            raw = path.read_bytes()
+            path.write_bytes(raw + b'\n')
+            reject(source, draft)
+            path.write_bytes(raw)
+            source.commit_control_receipt(draft.to_dict())
+            assert ops.read_gateway_control_operation(paths, operation_id, read_only=True) == draft
+            reject(source, draft)
+            reject(source, replace(draft, stop_manifest={**inventory, 'complete': False}))

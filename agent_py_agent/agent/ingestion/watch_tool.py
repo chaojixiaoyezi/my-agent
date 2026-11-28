@@ -36,6 +36,7 @@ from ..tooling.web import (
     _network_safety_error,
 )
 from ..tooling.web_fetch_runtime import FetchRawRequest, PinResult, fetch_raw_response
+from ..user_space.owner_policy import owner_network_scope
 from .config import tuning_from_params
 from .puller import SOURCE_FETCH_TIMEOUT_SECONDS, DrainBudget
 from .source_http import (
@@ -829,12 +830,7 @@ def _source_network_allowed(tool, authority):
     if authority is not None and not authority.network_enabled:
         return False
     agent = authority.agent if authority is not None else tool.agent
-    policy = getattr(agent, 'owner_policy', None)
-    if policy is None:
-        return True
-    from ..user_space.owner_policy import resolve_effective_owner_policy
-
-    return bool(policy.network_enabled and resolve_effective_owner_policy(agent.home_paths).network_enabled)
+    return owner_network_scope(agent)[0]
 
 
 # LLM: Resolve once, validate the entire resolved set, and pin the accepted IP; every redirect

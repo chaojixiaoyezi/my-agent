@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from threading import Barrier, Event, Thread
@@ -189,12 +190,14 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
     listener = {}
     observed = {}
     request_settled = Event()
-    execute = gateway_loops._RequestDispatcher._execute
+    execution_scope = gateway_loops._RequestDispatcher._request_execution_scope
 
+    @contextmanager
     def observe_request_completion(dispatcher, claim, user_key, conversation_key):
-        execute(dispatcher, claim, user_key, conversation_key)
+        with execution_scope(dispatcher, claim, user_key, conversation_key) as resolve_agent:
+            yield resolve_agent
         if claim.request_id == request_id:
-            # 原执行器返回时已经释放准入，烟测可安全发出停止请求。
+            # 同步及续跑两个入口均在此处归还原 claim 的准入。
             request_settled.set()
 
     def bind_ephemeral(agent, actual_paths, port):
@@ -221,7 +224,7 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
 
     monkeypatch.setattr(gateway_process, "_start_gateway_http", bind_ephemeral)
     monkeypatch.setattr(gateway_process, "_run_gateway_service_loop", observe_ready)
-    monkeypatch.setattr(gateway_loops._RequestDispatcher, "_execute", observe_request_completion)
+    monkeypatch.setattr(gateway_loops._RequestDispatcher, "_request_execution_scope", observe_request_completion)
     started_ns = time.perf_counter_ns()
     assert gateway_process.cmd_gateway_run(args) == 0
     receipt = observed["state"]["restart_receipt"]

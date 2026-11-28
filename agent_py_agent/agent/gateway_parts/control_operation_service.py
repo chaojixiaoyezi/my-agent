@@ -861,6 +861,9 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
     if receipt.state in {"completed", "terminal_unknown"}:
         return _reconcile_control_operation_locked(agent, paths, receipt,
             **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
+    if model_transaction is None and command.kind == "stop":
+        return _execute_first_stop_locked(agent, paths, receipt, command, scope,
+            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
     if model_transaction is None:
         receipt = _with_control_conversation_thread(agent, receipt, scope)
     elif receipt.state != "executing":
@@ -883,9 +886,6 @@ def _execute_local_control_operation_locked(agent, paths, receipt, command, scop
             **({} if owner_management_source is None else {"owner_management_source": owner_management_source}),
         )
         return _reconcile_control_operation_locked(agent, paths, uncertain,
-            **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
-    if model_transaction is None and command.kind == "stop":
-        return _execute_first_stop_locked(agent, paths, receipt, command, _receipt_scope(receipt, scope.event_hub),
             **({} if owner_management_source is None else {"owner_management_source": owner_management_source}))
     executing = replace(receipt, state="executing", updated_at=time.time())
     _write_control_operation_json(
@@ -985,7 +985,7 @@ def _stop_receipt_write(paths, receipt, owner_management_source):
 #   锁期限到原样上抛（回执保持 executing，由车道或同 ID 重试按冻结清单重跑）；其他异常同样保留 executing 交给车道，
 #   不再永久写成 terminal_unknown；排队取消已提交但车道清理待确认，沿原 unknown 合同。
 # 函数用途: 执行一次 stop 的首次受理，并在 HTTP 期限内等待收敛。
-def _execute_first_stop_locked(agent, paths, receipt, command, effect_scope, *, owner_management_source=None):
+def _execute_first_stop_locked(agent, paths, receipt, command, scope, *, owner_management_source=None):
     from .stop_convergence import (
         STOP_FIRST_CONVERGENCE_WAIT_SECONDS,
         acted_lists,
@@ -996,6 +996,9 @@ def _execute_first_stop_locked(agent, paths, receipt, command, effect_scope, *, 
         stop_targets_scope,
     )
 
+    # 首次准备草案只附加目标；展示线程随 executing 发布，保留原 prepared 的逐字段见证。
+    execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
+    effect_scope = _receipt_scope(receipt, scope.event_hub)
     wait_until = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
     fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
     manifest = receipt.stop_manifest or freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence)
@@ -1003,7 +1006,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, effect_scope, *, 
         if (manifest.get("stop_attempts") or manifest.get("stop_requests")) and receipt.stop_manifest is None:
             _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest), owner_management_source)
         manifest = publish_stop_manifest(agent, paths, effect_scope, manifest, receipt.operation_id, deadline=wait_until)
-    executing = replace(receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
+    executing = replace(execution_receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
     _stop_receipt_write(paths, executing, owner_management_source)
     note_stop_obligation(paths, executing.operation_id)
     with stop_targets_scope(manifest) as targets:

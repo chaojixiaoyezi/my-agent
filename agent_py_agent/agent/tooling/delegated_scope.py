@@ -39,16 +39,19 @@ def delegated_tool_denial(runtime: object, arguments: object) -> ActionDecision 
             effect = tool_effect_for_runtime_policy(policy, arguments)
         except (KeyError, TypeError, ValueError):
             pass
-        if effect == "read_only" and mutates_workspace is False:
+        if policy.allow_delegated_read_only is not True:
+            reason = "冻结的工具策略禁止在受托只读会话中调用此工具。"
+        elif effect == "read_only" and mutates_workspace is False:
             return None
-        if effect in {"read_only", "mutating", "dangerous"} and type(mutates_workspace) is bool:
+        elif effect in {"read_only", "mutating", "dangerous"} and type(mutates_workspace) is bool:
             reason = f"受托只读范围拒绝本工具效果（effect={effect}, mutates_workspace={mutates_workspace}）。"
-    next_action = "请选择当前快照声明为只读且不修改工作区的工具；需要写入时由原宿主另行授权发起请求。"
+    next_action = "请选择当前快照允许受托使用且不修改工作区的只读工具；如需控制宿主或写入，请由原宿主另行授权发起请求。"
     return ActionDecision("deny", ("DELEGATED_SCOPE_DENIED",), {
         "failure_stage": "authorization",
         "delegated_read_only": True,
         "delegated_effect": effect,
         "mutates_workspace": mutates_workspace,
+        "allow_delegated_read_only": getattr(policy, "allow_delegated_read_only", None),
         "boundary_error": reason + next_action,
         "next_action": next_action,
     })

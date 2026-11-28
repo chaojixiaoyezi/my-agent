@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ..adapter import feishu_provider_facts
 from ..adapter.feishu_provider_facts import FeishuProviderFactError, group_authority_snapshot
-from ..user_space.owner_policy import resolve_effective_owner_policy
+from ..user_space.owner_policy import owner_network_scope
 from ..user_space.owner_resolver import owner_identity_from_config
 from .event_sources import event_rule_views
 
@@ -55,8 +55,7 @@ def personal_source_revalidator(agent, repository, job, rule_id, generation, sou
         current = repository.get_job(job_id)
         if current.get('status') != 'active' or current.get('creator') != {'channel': 'feishu', 'actor_id': actor}:
             raise SourceAuthorityDenied('EVENT_SOURCE_RULE_RETIRED')
-        if (not resolve_effective_owner_policy(agent.home_paths).network_enabled
-                or getattr(getattr(agent, 'owner_policy', None), 'network_enabled', True) is False):
+        if getattr(agent, "home_paths", None) is None or not owner_network_scope(agent)[0]:
             raise SourceAuthorityDenied('EVENT_SOURCE_NETWORK_REVOKED')
         if getattr(agent.config, 'feishu_app_id', None) != source['app_id']:
             raise SourceAuthorityDenied('EVENT_SOURCE_APPLICATION_CHANGED')

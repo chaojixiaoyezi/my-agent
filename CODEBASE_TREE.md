@@ -1,3 +1,18 @@
+## 门户运行时授权与工作区回归
+
+```text
+agent_py_agent/tests/
+|-- test_r2_delegated_restart_gateway_scope.py # 受托范围、嵌套只读调用与真实管理员重启
+|-- test_r3_delegated_native_controls.py       # 权限、记忆、模型、插件四个原生接口的鉴权往返
+|-- test_r3_delegated_plugin_invocation.py     # 宿主核验已安装插件的实际效果与只读帮助
+|-- test_r2_rbac_permission_catalog_effects.py # 权限目录与真实动作效果、HTTP 成功信封
+|-- test_r2_new_session_unbound_successor.py   # 新建空线程首次绑定和已绑定目录继承
+|-- test_r3_admin_egress_deadline.py           # 管理员查询、列表、审计超时的 HTTP 回执
+|-- test_r3_attempt_network_ceiling.py         # 已签发执行轮、命令和子代的网络上限
+|-- test_r3_egress_consumers.py                # 出站策略对四类直接调用方的实时约束
+`-- test_r3_owner_egress_hot_reload.py         # 管理 API 热更新后同一常驻代理的下一轮执行
+```
+
 ## 子代理模型授权回归
 
 ```text

@@ -1195,8 +1195,8 @@ def _execute_gateway_new_session(base_agent, paths, command, scope):
     if current is None:
         current = store.threads.get_or_create({**initial_verbose_settings(getattr(agent, "config", None), scope.metadata, channel=scope.channel), "canonical_user_id": scope.user_id, "channel": scope.channel,
             "channel_user_id": scope.user_id, "channel_conversation_id": scope.conversation_id,
-            "owner_id": getattr(home, "owner_id", ""), "owner_home": str(getattr(home, "owner_home_dir", "")),
-            "cwd": str(getattr(agent, "effective_workspace_root", "") or getattr(home, "owner_home_dir", ""))})
+            "owner_id": getattr(home, "owner_id", ""), "owner_home": str(getattr(home, "owner_home_dir", ""))},
+            metadata_workspace_unbound=True)
     if home is not None and (current.owner_id != home.owner_id or current.owner_home != str(home.owner_home_dir)):
         return ConversationControlResult("new", False, "会话不属于当前用户。", error_code="THREAD_SUCCESSOR_OWNER_MISMATCH")
     binding = _new_session_binding(current, scope)

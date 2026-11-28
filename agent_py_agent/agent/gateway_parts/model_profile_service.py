@@ -36,6 +36,10 @@ from .model_control_cards import _ModelCardDeliveryFailed
 from .multiprocess_global_write import GlobalWriteError
 from .owner_conversation_store import owner_conversation_store
 
+_READ_MODEL_OPERATIONS = frozenset({
+    "list", "auxiliary_list", "embedding_list", "decision_read", "decision_models", "auth_status", "auth_parameters",
+})
+
 
 # LLM: 冷C只消费原G1模型领域source，实际typed先同对象上抛，其它操作仍waiting；Count0原调用保持。
 # LLM: 列表永不回传密钥；只从可信 owner/channel binding 取得会话，冷菜单可创建线程但不进入 owner pool。
@@ -46,6 +50,7 @@ def handle_client_models(handler, server) -> None:
         _gateway_control_scope,
         _http_conversation_id,
         _request_channel,
+        native_control_scope,
         require_trusted_source,
     )
 
@@ -57,33 +62,38 @@ def handle_client_models(handler, server) -> None:
     body: object = {}
     try:
         body = handler._read_json()
-        if not isinstance(body, dict) or not _http_conversation_id(body):
-            raise ModelProfileError("缺少会话编号。")
-        user_id, channel = _request_channel(handler)
-        scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
-        from .model_metadata_transaction import coordinator_model_server
-        if coordinator_model_server(server):
-            from .model_metadata_transaction import (
-                execute_coordinator_model_metadata,
-                model_metadata_supported,
-            )
-            if not model_metadata_supported(handler, body):
-                handler._send_json(503, {"ok": False, "status": "waiting", "error_code": "COORDINATOR_BUSINESS_NOT_READY", "terminal": False})
+        if not isinstance(body, dict):
+            raise ModelProfileError("请求的 JSON 根须为对象。")
+        with native_control_scope(handler, body, lambda: str(body.get("operation") or "") in _READ_MODEL_OPERATIONS) as allowed:
+            if not allowed:
                 return
-            handler._send_json(200, execute_coordinator_model_metadata(handler, server, body))
-            return
-        config_host, thread = _scoped_model_host(server.agent, scope)
-        operation = str(body.get("operation") or "")
-        # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
-        if operation in AUXILIARY_MODEL_OPERATIONS:
-            result = execute_auxiliary_model_operation(config_host, operation, body)
-        elif operation in EMBEDDING_OPERATIONS:
-            result = execute_embedding_operation(config_host, operation, body)
-        else:
-            result = scoped_model_operation(config_host, operation, body, thread.thread_id, scope,
-                                            blocking=operation not in {"list", "select"})
-        if operation == "list":
-            result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
+            if not _http_conversation_id(body):
+                raise ModelProfileError("缺少会话编号。")
+            user_id, channel = _request_channel(handler)
+            scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+            from .model_metadata_transaction import coordinator_model_server
+            if coordinator_model_server(server):
+                from .model_metadata_transaction import (
+                    execute_coordinator_model_metadata,
+                    model_metadata_supported,
+                )
+                if not model_metadata_supported(handler, body):
+                    handler._send_json(503, {"ok": False, "status": "waiting", "error_code": "COORDINATOR_BUSINESS_NOT_READY", "terminal": False})
+                    return
+                handler._send_json(200, execute_coordinator_model_metadata(handler, server, body))
+                return
+            config_host, thread = _scoped_model_host(server.agent, scope)
+            operation = str(body.get("operation") or "")
+            # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
+            if operation in AUXILIARY_MODEL_OPERATIONS:
+                result = execute_auxiliary_model_operation(config_host, operation, body)
+            elif operation in EMBEDDING_OPERATIONS:
+                result = execute_embedding_operation(config_host, operation, body)
+            else:
+                result = scoped_model_operation(config_host, operation, body, thread.thread_id, scope,
+                                                blocking=operation not in {"list", "select"})
+            if operation == "list":
+                result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread.thread_id)
     except (GlobalWriteError, RequestExecutionContextUnavailable, RequestExecutionOutcomeUncertainError,
             BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
         handler._send_json(503, {

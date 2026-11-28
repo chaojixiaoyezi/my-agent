@@ -227,7 +227,8 @@ class NestedToolDispatcher:
         if name == 'tool_program' or runtime is None or name not in self.request.runtime_snapshot.available_tool_names:
             raise ValueError('程序包含不可用工具')
         normalized = normalize_tool_input(arguments, runtime.model_spec.input_schema).value
-        if tool_effect_for_runtime_policy(runtime.runtime_policy, normalized) != 'read_only':
+        policy = runtime.runtime_policy
+        if policy.allow_delegated_read_only is not True or tool_effect_for_runtime_policy(policy, normalized) != 'read_only':
             raise ValueError('程序只允许只读工具动作')
         return ToolCall(call_id=f'{self.parent.call_id}/{key}', tool_name=name, arguments=arguments,
             source_protocol=self.parent.source_protocol, schema_hash=runtime.model_spec.schema_hash,

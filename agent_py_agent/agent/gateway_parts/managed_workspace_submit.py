@@ -74,18 +74,27 @@ def managed_business_ingress_owner(record):
 
 
 def _bound_thread(store, home, scope, policy, workspace, *, requested_thread, goal, recheck_principal,
-                  frozen_workspace=None):
+                  receipt, replay):
     from ..conversation.learning_source import user_dialogue_projection
+    from ..conversation.store_threads import metadata_workspace_is_unbound
     from .workspace_scope import (
         GatewayWorkspaceScopeError,
-        prepare_gateway_workspace_receipt,
+        require_gateway_workspace_thread,
         revalidate_gateway_workspace_receipt,
     )
 
     binding = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
                "channel_user_id": scope.user_id}
     threads = store.threads
-    # 同一个会话绑定使用原短锁；两个首次提交不能先后创建不同工作区的同一线程。
+    changed = False
+
+    def validate_initial(latest):
+        nonlocal changed
+        recheck_principal()
+        revalidate_gateway_workspace_receipt(policy, receipt, managed_personal=True, request={"workspace": workspace})
+        require_gateway_workspace_thread(receipt, latest, allow_metadata_unbound=True)
+        changed = metadata_workspace_is_unbound(latest)
+
     with threads.channel_transition(**binding):
         thread, error = threads.resolve_report(**binding)
         if error:
@@ -94,22 +103,22 @@ def _bound_thread(store, home, scope, policy, workspace, *, requested_thread, go
             raise GatewayWorkspaceScopeError("thread_id 不属于当前认证会话")
         if thread is not None and (thread.owner_id != home.owner_id or thread.owner_home != str(home.owner_home_dir)):
             raise GatewayWorkspaceScopeError("thread_id 不属于当前工作区 owner")
-        declaration = {"workspace": workspace}
-        if frozen_workspace is not None:
-            receipt = revalidate_gateway_workspace_receipt(policy, frozen_workspace,
-                thread=thread, managed_personal=True, request=declaration)
-        else:
-            receipt = prepare_gateway_workspace_receipt(policy, declaration, thread=thread, managed_personal=True)
-        created = thread is None
-        if created:
+        if thread is None:
             recheck_principal()
+            revalidate_gateway_workspace_receipt(policy, receipt, managed_personal=True, request={"workspace": workspace})
             thread = threads._create({
                 **binding, "canonical_user_id": scope.user_id,
                 "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir),
                 "cwd": receipt["workspace_path"], "runtime_workspace_roots": receipt["workspace_roots"],
                 "learning_source": user_dialogue_projection(), "title": goal[:80],
             })
-    return thread.thread_id, receipt, created
+            changed = True
+        elif not replay and metadata_workspace_is_unbound(thread):
+            thread = threads.bind_initial_workspace(thread.thread_id, cwd=receipt["workspace_path"],
+                roots=tuple(receipt["workspace_roots"]), validate=validate_initial)
+        else:
+            require_gateway_workspace_thread(receipt, thread)
+    return thread.thread_id, receipt, changed
 
 
 def submit_managed_workspace(handler, server, base, home, scope, params, *, idempotency_key):
@@ -130,6 +139,7 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
         GATEWAY_WORKSPACE_RECEIPT_KEY,
         GatewayWorkspaceScopeError,
         prepare_gateway_workspace_receipt,
+        revalidate_gateway_workspace_receipt,
     )
 
     owner = scope.resolved_owner
@@ -165,17 +175,19 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
     policy = SimpleNamespace(config=replace(config, access_mode=permission.access_mode), home_paths=home)
     try:
         # 在失败路径不初始化会话存储。重放只核对原线程与原快照，不重新绑定。
-        prepare_gateway_workspace_receipt(policy, {"workspace": params["workspace"]}, managed_personal=True)
-        store = owner_conversation_store_from_config(config, home, initialize=False)
         requested_thread = params.get("thread_id")
-        frozen_workspace = None
         if previous is not None:
             requested_thread = previous.prepared_request["conversation"]["thread_id"]
             frozen_workspace = previous.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
             if not isinstance(frozen_workspace, dict):
                 raise GatewayWorkspaceScopeError("原业务受理回执缺少工作区凭证")
-        thread_id, workspace, created = _bound_thread(store, home, scope, policy, params["workspace"],
-            requested_thread=requested_thread, goal=goal, frozen_workspace=frozen_workspace,
+            frozen_workspace = revalidate_gateway_workspace_receipt(policy, frozen_workspace, managed_personal=True,
+                request={"workspace": params["workspace"]})
+        else:
+            frozen_workspace = prepare_gateway_workspace_receipt(policy, {"workspace": params["workspace"]}, managed_personal=True)
+        store = owner_conversation_store_from_config(config, home, initialize=False)
+        thread_id, workspace, metadata_changed = _bound_thread(store, home, scope, policy, params["workspace"],
+            requested_thread=requested_thread, goal=goal, receipt=frozen_workspace, replay=previous is not None,
             recheck_principal=recheck_principal)
     except GatewayWorkspaceScopeError as exc:
         raise HostAPIError("GATEWAY_WORKSPACE_INVALID", 400, message=str(exc)) from None
@@ -196,11 +208,24 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
         MANAGED_BUSINESS_INGRESS_KEY: {"user_id": scope.user_id, "conversation_id": scope.conversation_id, "thread_id": thread_id},
     }
     try:
+        current, error = store.threads.resolve_report(channel=scope.channel, channel_conversation_id=scope.conversation_id,
+                                                     channel_user_id=scope.user_id)
+        if error:
+            raise HostAPIError("HOST_NOT_READY", 503, message="无法核验当前会话，请稍后用原幂等键重试。")
+        if (current is None or current.thread_id != thread_id or current.owner_id != home.owner_id
+                or current.owner_home != str(home.owner_home_dir)):
+            raise GatewayWorkspaceScopeError("工作区绑定后会话已切换，请核对当前会话再提交。")
+        revalidate_gateway_workspace_receipt(policy, workspace, thread=current, managed_personal=True,
+                                            request={"workspace": params["workspace"]})
         recheck_principal()
+    except GatewayWorkspaceScopeError as drift:
+        effect = "已保存会话绑定元数据，" if metadata_changed else ""
+        raise HostAPIError("GATEWAY_WORKSPACE_INVALID", 400, "committed" if metadata_changed else "not_started",
+            f"{drift}。{effect}输入未入队；请核对工作区和当前会话后重试。") from None
     except HostAPIError as rejected:
-        if created:
+        if metadata_changed:
             raise HostAPIError(rejected.code, rejected.status, "committed",
-                "受理前账号权限变化。已保存会话绑定元数据，未写入聊天或提交模型队列；请核对本人会话和账号状态。") from None
+                f"{rejected.message} 已保存会话绑定元数据，输入未入队；请核对本人会话和账号状态。") from None
         raise
     accepted_scope = replace(scope, metadata=metadata)
     try:
@@ -211,10 +236,10 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
             allow_active_turn=False,
         ))
     except GatewayInboxRefused as error:
-        thread_effect = "已保存原会话绑定元数据；" if created else ""
+        thread_effect = "已保存原会话绑定元数据；" if metadata_changed else ""
         next_action = "稍后用原幂等键重新提交。" if error.retryable else "缩小请求后换用新的幂等键。"
         denied = HostAPIError(error.error_code, 503 if error.retryable else 413,
-            "committed" if created else "not_started", thread_effect + "输入未入队。" + next_action)
+            "committed" if metadata_changed else "not_started", thread_effect + "输入未入队。" + next_action)
         denied.details = {"bound": error.bound, "limit": error.limit, "occupied": error.occupied,
                           "requested": error.requested, "next_action": next_action}
         raise denied from None

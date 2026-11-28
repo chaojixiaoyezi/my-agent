@@ -41,6 +41,7 @@ from ..authorization_gate import (
     OperationRequest,
     authorize_operation,
 )
+from ..capability_scope import DIRECT_PARENT_TOOL_AUTHORITY_ATTR
 from ..effective_permissions import effective_permission_snapshot
 from ..models import SubAgentTask, TaskStatus
 from .inheritance_manifest import build_inheritance_manifest
@@ -763,11 +764,27 @@ def _task_attrs_for_create(manager: Any, params: CreateRunParams) -> dict[str, o
 
 
 def _task_permission_snapshot(manager: Any, params: CreateRunParams, parent_task: Any | None) -> dict[str, object]:
-    return effective_permission_snapshot(
+    snapshot = getattr(manager, "owner_policy_snapshot", {})
+    effective = effective_permission_snapshot(
         parent_task=parent_task,
         parent_access_mode=params.parent_access_mode,
-        owner_policy=getattr(manager, "owner_policy_snapshot", {}),
+        owner_policy=snapshot() if callable(snapshot) else snapshot,
     )
+    authority = (params.attributes or {}).get(DIRECT_PARENT_TOOL_AUTHORITY_ATTR)
+    if isinstance(authority, dict) and "network_ceiling" in authority:
+        from ...contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
+
+        ceiling = authority["network_ceiling"]
+        if not isinstance(ceiling, dict) or ceiling.get("enabled") is not True:
+            effective["network_enabled"] = False
+        elif ceiling.get("egress") is not None:
+            parent = NetworkEgressPolicy.from_record(ceiling["egress"])
+            if parent is None:
+                effective["network_enabled"] = False
+            elif parent.restricts:
+                own = NetworkEgressPolicy.from_record(effective.get("network_egress")) or NetworkEgressPolicy()
+                effective["network_egress"] = cap_network_egress(own, parent).to_record()
+    return effective
 
 
 # LLM: 权威写入成功之后才调用；保存、协作能力登记、调试追踪、本地任务表和父子链接按原顺序执行，不改写任务身份。

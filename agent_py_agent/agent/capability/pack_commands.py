@@ -43,7 +43,7 @@ _ARGUMENT_RANGE = {"install": (1, 1), "revert": (0, 1), "enable": (0, 1)}
 # 函数用途: 执行一条能力包命令。
 def run_pack_command(manager: object, namespace: object, request_id: str = "", revision: str = "") -> dict[str, object]:
     try:
-        action, argument = _parse(namespace.body)
+        action, argument = parse_pack_action(namespace.body)
     except CommandArgumentError as exc:
         return _rejected("INVALID_COMMAND_ARGUMENTS", f"{exc}\n{_USAGE}")
     if not namespace.plugin_id:
@@ -71,7 +71,7 @@ def run_pack_command(manager: object, namespace: object, request_id: str = "", r
 
 # LLM: 第一个词是动作（缺省为查看）；"安装"必须带一个单号，"退回"可带一个版本摘要，其余动作不带参数，多余参数一律拒绝。纯函数。
 # 函数用途: 把命令正文拆成规范动作与参数。
-def _parse(body: str) -> tuple[str, str]:
+def parse_pack_action(body: str) -> tuple[str, str]:
     tokens = [token.value for token in lex_command_arguments(body)]
     if not tokens:
         return "view", ""

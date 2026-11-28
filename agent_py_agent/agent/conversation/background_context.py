@@ -17,6 +17,7 @@ from ..contracts.subagent_completion import (
 from ..memory_archive.tokens import estimate_tokens
 from ..runtime_errors import runtime_error_report
 from ..subagents.role_templates import active_model_subagent_tools
+from ..user_space.owner_policy import owner_policy_for_new_work
 from .background_tool_policy import (
     BackgroundToolPolicyRequest,
     background_allowed_tools,
@@ -975,7 +976,7 @@ def tool_policy_request(
         reason=str(getattr(request, "reason", "") or ""),
         wake_signal=getattr(request, "wake_signal", None),
         config=getattr(agent, "config", None),
-        owner_policy=getattr(agent, "owner_policy", None),
+        owner_policy=owner_policy_for_new_work(agent),
         policy_snapshot=snapshot,
         proactive_delivery_available=proactive_delivery_available,
     )

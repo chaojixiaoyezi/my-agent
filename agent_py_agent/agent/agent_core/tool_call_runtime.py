@@ -234,7 +234,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
     boundary_started_at = time.monotonic()
     try:
         write_boundary = write_boundary_with_runtime_ledger(
-            runtime_request.agent, runtime_request.request.params,
+            runtime_request.agent, runtime_request.request.params, for_tool_dispatch=True,
             for_artifact_reconciliation=not delegated and runtime_request.call.tool_name == "run_command",
             for_attachment_lookup=(not delegated and runtime_request.call.tool_name == "send_message"
                                    and bool(runtime_request.call.arguments.get("attachments"))),

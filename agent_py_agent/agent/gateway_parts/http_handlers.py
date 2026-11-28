@@ -25,7 +25,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -1121,6 +1121,23 @@ def _deny_delegated_http_control(handler) -> None:
     handler._send_json(403, {"ok": False, "error_code": "DELEGATED_SCOPE_DENIED",
                              "effect_outcome": "not_started",
                              "message": "只读委托不能更改会话、任务或控制状态。请使用只读查询。"})
+
+
+@contextmanager
+def native_control_scope(handler, body: dict, permits_read: Callable[[], bool] | None = None):
+    """原生控制先验证请求范围，再将只读约束传入原处理链，退出时还原 worker。"""
+    from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
+
+    read_only = _read_http_delegated_scope(handler, body)
+    if read_only is None:
+        yield False
+        return
+    if permits_read is not None and is_delegated_read_only(read_only) and not permits_read():
+        _deny_delegated_http_control(handler)
+        yield False
+        return
+    with delegated_read_only_scope(read_only):
+        yield True
 
 
 def _deny_scoped_mutation(handler, body: dict) -> bool:
@@ -2936,47 +2953,53 @@ def handle_client_memory(handler, server) -> None:
     except json.JSONDecodeError as exc:
         handler._send_json(400, {"error": f"invalid JSON: {exc}"})
         return
-    user_id, channel = _request_channel(handler)
-    if not _http_conversation_id(body):
-        handler._send_json(400, {"error": "conversation_id is required"})
+    if not isinstance(body, dict):
+        handler._send_json(400, {"ok": False, "message": "记忆请求的 JSON 根须为对象。"})
         return
-    if (getattr(server, "control_plane", None) is not None
-            or getattr(server, "drain_runtime", None) is not None):
-        operation = str(body.get("operation") or "").strip().lower()
-        if (getattr(getattr(server, "control_plane", None), "worker_count", 0) > 0
-                and operation in {"search", "remember"}):
-            from .client_service import GatewayClientMemoryResult
-            from .coordinator_client_memory import execute_coordinator_client_memory
+    with native_control_scope(handler, body, lambda: str(body.get("operation") or "").strip().lower() in {"recent", "search"}) as allowed:
+        if not allowed:
+            return
+        user_id, channel = _request_channel(handler)
+        if not _http_conversation_id(body):
+            handler._send_json(400, {"error": "conversation_id is required"})
+            return
+        if (getattr(server, "control_plane", None) is not None
+                or getattr(server, "drain_runtime", None) is not None):
+            operation = str(body.get("operation") or "").strip().lower()
+            if (getattr(getattr(server, "control_plane", None), "worker_count", 0) > 0
+                    and operation in {"search", "remember"}):
+                from .client_service import GatewayClientMemoryResult
+                from .coordinator_client_memory import execute_coordinator_client_memory
 
-            try:
-                result = execute_coordinator_client_memory(handler, server, body)
-            except GatewayLockDeadlineExpired:
-                raise
-            except Exception as exc:  # noqa: BLE001 已完整退出原source后才沿原HTTP安全错误投影
-                result = GatewayClientMemoryResult(operation, False, error_code=type(exc).__name__)
+                try:
+                    result = execute_coordinator_client_memory(handler, server, body)
+                except GatewayLockDeadlineExpired:
+                    raise
+                except Exception as exc:  # noqa: BLE001 已完整退出原source后才沿原HTTP安全错误投影
+                    result = GatewayClientMemoryResult(operation, False, error_code=type(exc).__name__)
+            else:
+                result = _read_coordinator_client_memory(
+                    server, _gateway_control_scope(handler, body, user_id=user_id, channel=channel),
+                    operation=str(body.get("operation") or ""), limit=_request_limit(body, default=5),
+                    include_status=body.get("include_status") is True,
+                )
         else:
-            result = _read_coordinator_client_memory(
-                server, _gateway_control_scope(handler, body, user_id=user_id, channel=channel),
-                operation=str(body.get("operation") or ""), limit=_request_limit(body, default=5),
+            result = execute_gateway_client_memory(
+                server.agent,
+                scope=_gateway_control_scope(
+                    handler,
+                    body,
+                    user_id=user_id,
+                    channel=channel,
+                ),
+                operation=str(body.get("operation") or ""),
+                query=str(body.get("query") or ""),
+                content=str(body.get("content") or ""),
+                kind=str(body.get("kind") or "fact"),
+                limit=_request_limit(body, default=5),
                 include_status=body.get("include_status") is True,
             )
-    else:
-        result = execute_gateway_client_memory(
-            server.agent,
-            scope=_gateway_control_scope(
-                handler,
-                body,
-                user_id=user_id,
-                channel=channel,
-            ),
-            operation=str(body.get("operation") or ""),
-            query=str(body.get("query") or ""),
-            content=str(body.get("content") or ""),
-            kind=str(body.get("kind") or "fact"),
-            limit=_request_limit(body, default=5),
-            include_status=body.get("include_status") is True,
-        )
-    handler._send_json(200, result.to_dict())
+        handler._send_json(200, result.to_dict())
 
 
 # LLM: 只消费本次原HTTP control/runtime/paths/lease，读前后重核；原scope/owner与memory_path resolver唯一，配置不签权，不建foreign Agent/owner/索引。

@@ -70,6 +70,7 @@ from .runtime_contracts import ToolCall, ToolResult
 from .versioned_input_decoder import dead_business_spaces_redirect, retired_tool_aliases
 
 if TYPE_CHECKING:
+    from ..user_space.owner_policy import EffectiveOwnerPolicy
     from ..user_space.owner_resolver import OwnerHomeResult
 
 _allowed_tool_set = allowed_tool_set
@@ -238,6 +239,8 @@ class ToolRegistryParams:
     )
     artifact_default_read_chars: int = ARTIFACT_DEFAULT_READ_CHARS
     disabled_tools: list[str] = field(default_factory=list)
+    owner_policy_reader: Callable[[], EffectiveOwnerPolicy] | None = field(default=None, repr=False, compare=False)
+    network_boundary_check: Callable[..., None] | None = field(default=None, repr=False, compare=False)
     artifact_root: Path | None = None
     artifact_backup_root: Path | None = None
     runtime_fact_roots: list[Path] | None = None
@@ -1010,6 +1013,9 @@ class ToolRegistry:
             self._live_tool_gate_readers[name] = attrgetter(live_gate)
         self._tool_registry_generation = getattr(self, '_tool_registry_generation', 0) + 1
 
+    def current_disabled_tool_names(self) -> set[str]:
+        return _issued_tool_authority(self)[0]
+
     # LLM: 快照先做硬权限交集，再做无副作用可用性检查；检查异常按不可用 fail-closed。
     #   owner_scope_root 是本 run 的有效 owner 墙（由 path_access_policy.effective_owner_scope_root 算出）；
     #   不传时按注册表自己的墙。它只决定工具说明按哪种读取范围渲染，不改变 schema_hash、snapshot_hash 或任何授权。
@@ -1047,10 +1053,11 @@ class ToolRegistry:
         from .mcp_registration import MCPProxyTool
 
         self.prepare_for_run()
+        disabled = self.current_disabled_tool_names()
         return [
             name
             for name, tool in self.tools.items()
-            if isinstance(tool, MCPProxyTool) and name not in self.disabled_tool_names
+            if isinstance(tool, MCPProxyTool) and name not in disabled
         ]
 
     # LLM: specs 只是 runtime_snapshot 的投影；它不再维护独立的授权或可用性判断。
@@ -1269,6 +1276,9 @@ class ToolRegistry:
             write_boundary,
         )
         boundary = dict(write_boundary) if isinstance(write_boundary, dict) else {}
+        network_check = getattr(self._construction_params, "network_boundary_check", None)
+        if network_check is not None:
+            network_check(boundary, snapshot=runtime_snapshot)
         if "workspace_ref" in boundary and isinstance(call.arguments.get("path"), str):
             boundary["_workspace_requested_path"] = call.arguments["path"]
         effective_owner_scope = effective_owner_scope_root(write_boundary=boundary, registry_scope=self.owner_scope_root)
@@ -1622,6 +1632,15 @@ def _apply_tool_action_narrowing(
     return _narrow_model_spec_for_actions(spec, allowed_actions)
 
 
+def _issued_tool_authority(registry):
+    """同一份 owner 快照同时签发工具目录与网络上界，保留注册表上的显式禁用。"""
+    reader = getattr(registry._construction_params, "owner_policy_reader", None)
+    policy = reader() if reader is not None else None
+    disabled = registry.disabled_tool_names.union(getattr(policy, "disabled_tools", ()))
+    ceiling = (policy.network_enabled, policy.network_egress) if hasattr(policy, "network_egress") else None
+    return disabled, ceiling
+
+
 # LLM: 保留原权限交集/禁用/可用性门；旧目录与业务叶grant归一为规范工具+持久化动作令牌，支持精确动作收窄，不连接客户端。
 # 函数用途: 在独立辅助函数里生成同一份工具事实快照，保持所有目录和执行入口一致。
 def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root):
@@ -1630,12 +1649,11 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
     regime = path_scope_regime(registry.owner_scope_root if owner_scope_root is None else owner_scope_root,
                                registry.path_access_mode)
     # 按当前 live_config 动态收起 workflows.* 业务动作，避免 live_config 热切换时停留在构造期旧状态。
-    effective_disabled = registry.disabled_tool_names
+    effective_disabled, network_ceiling = _issued_tool_authority(registry)
     live_config = getattr(registry._construction_params, "live_config", None)
     if getattr(live_config, "business_spaces_enabled", True) is False:
         from ..workflows.business_scope import WORKFLOW_ACTION_FIELDS
 
-        effective_disabled = set(registry.disabled_tool_names)
         effective_disabled.update(f"workflows:{act}" for act in WORKFLOW_ACTION_FIELDS)
     runtimes: list[ToolRuntime] = []
     unavailable: list[tuple[str, str, str]] = []
@@ -1718,7 +1736,7 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
         run_id=str(run_id or ""), runtimes=tuple(runtimes),
         available_tool_names=frozenset(runtime.model_spec.name for runtime in runtimes),
         unavailable_tools=tuple(unavailable), allowed_tools=frozenset(allowed) if allowed is not None else None,
-        owner_type=registry.owner_type, catalog_specs=tuple(catalog_specs),
+        owner_type=registry.owner_type, catalog_specs=tuple(catalog_specs), owner_network_ceiling=network_ceiling,
         deferred_categories=tuple(sorted(registry.catalog_deferred_categories)),
         default_deferral_enabled=True,
     )

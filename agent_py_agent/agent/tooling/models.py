@@ -16,6 +16,7 @@ from typing import Any
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, slot_setter
 from ..common.log_redaction import redact_sensitive_text
+from ..contracts.gates.network_safety import NetworkEgressPolicy
 from ..retrieval.embedding import EmbeddingProvider, cosine
 from ..retrieval.embedding_usage import counted_as, embedding_input_type
 from ..workspace_read_context import WorkspaceReadContext
@@ -674,10 +675,14 @@ class ToolRuntimePolicy:
     # 声明 False 即豁免执行锁,不再维护手写工具名名单(新写工具在注册处声明)。
     mutates_workspace: bool = False
     promotes_task_when: tuple[ToolParameterCondition, ...] = ()
+    # 宿主生命周期控制可豁免排空计数，但不能作为受托只读操作。
+    allow_delegated_read_only: bool = True
 
     # LLM: 条件必须不可变且均为宿主构造；空集合维持原 promotes_task 开关，不作为真命题自动晋升。
     # 函数用途: 验证条件集合并拒绝同参数的矛盾重复定义。
     def __post_init__(self) -> None:
+        if type(self.allow_delegated_read_only) is not bool:
+            raise ValueError("allow_delegated_read_only must be a boolean")
         conditions = self.promotes_task_when
         if not isinstance(conditions, tuple) or any(not isinstance(item, ToolParameterCondition) for item in conditions):
             raise ValueError("task promotion conditions must be an immutable tuple")
@@ -1340,6 +1345,7 @@ class ToolRuntimeSnapshot:
     catalog_specs: tuple[ToolModelSpec, ...] = ()
     deferred_categories: tuple[str, ...] = ()
     default_deferral_enabled: bool = False
+    owner_network_ceiling: tuple[bool, NetworkEgressPolicy | None] | None = None
     _runtime_by_name: Mapping[str, ToolRuntime] = field(init=False, repr=False, compare=False)
 
     # LLM: 仅校验名称子集、不可变类型与原发现入口；有序加载/预载只是展示事实，不扩权或产生新注册代次。
@@ -1375,7 +1381,13 @@ class ToolRuntimeSnapshot:
                 raise ValueError("deferred tool presentation requires the original available tool_search")
         for runtime in self.runtimes:
             runtime.model_spec.assert_schema_hash()
-        digest = _tool_runtime_snapshot_hash(self.run_id, self.runtimes, self.owner_type)
+        ceiling = self.owner_network_ceiling
+        if ceiling is not None and (
+            type(ceiling) is not tuple or len(ceiling) != 2 or type(ceiling[0]) is not bool
+            or (ceiling[1] is not None and not isinstance(ceiling[1], NetworkEgressPolicy))
+        ):
+            raise ValueError("invalid tool snapshot owner network ceiling")
+        digest = _tool_runtime_snapshot_hash(self.run_id, self.runtimes, self.owner_type, ceiling)
         supplied = str(self.snapshot_hash or "").strip()
         if supplied and supplied != digest:
             raise ValueError("tool runtime snapshot hash mismatch")
@@ -1427,6 +1439,7 @@ class ToolRuntimeSnapshot:
         cloned = object.__new__(ToolRuntimeSnapshot)
         _set_snapshot_run_id(cloned, self.run_id)
         _set_snapshot_runtimes(cloned, self.runtimes)
+        _set_snapshot_owner_network_ceiling(cloned, self.owner_network_ceiling)
         _set_snapshot_available_tool_names(cloned, self.available_tool_names)
         _set_snapshot_unavailable_tools(cloned, self.unavailable_tools)
         _set_snapshot_allowed_tools(cloned, self.allowed_tools)
@@ -1463,6 +1476,7 @@ class ToolRuntimeSnapshot:
 _set_snapshot_snapshot_hash = slot_setter(ToolRuntimeSnapshot, "snapshot_hash")
 _set_snapshot__runtime_by_name = slot_setter(ToolRuntimeSnapshot, "_runtime_by_name")
 _set_snapshot_run_id = slot_setter(ToolRuntimeSnapshot, "run_id")
+_set_snapshot_owner_network_ceiling = slot_setter(ToolRuntimeSnapshot, "owner_network_ceiling")
 _set_snapshot_runtimes = slot_setter(ToolRuntimeSnapshot, "runtimes")
 _set_snapshot_available_tool_names = slot_setter(ToolRuntimeSnapshot, "available_tool_names")
 _set_snapshot_unavailable_tools = slot_setter(ToolRuntimeSnapshot, "unavailable_tools")
@@ -1481,6 +1495,7 @@ def _tool_runtime_snapshot_hash(
     run_id: str,
     runtimes: tuple[ToolRuntime, ...],
     owner_type: str,
+    ceiling: tuple[bool, NetworkEgressPolicy | None] | None = None,
 ) -> str:
     payload = {
         "run_id": str(run_id or ""),
@@ -1495,6 +1510,10 @@ def _tool_runtime_snapshot_hash(
             for runtime in runtimes
         ],
     }
+    if ceiling is not None:
+        enabled, policy = ceiling
+        if not enabled or (policy is not None and policy.restricts):
+            payload["owner_network_ceiling"] = [enabled, policy.to_record() if policy is not None else None]
     return (
         "sha256:"
         + hashlib.sha256(

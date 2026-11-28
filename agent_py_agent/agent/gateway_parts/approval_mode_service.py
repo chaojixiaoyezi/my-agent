@@ -18,6 +18,7 @@ def handle_client_approval_mode(handler, server) -> None:
         _gateway_control_scope,
         _http_conversation_id,
         _request_channel,
+        native_control_scope,
         require_trusted_source,
     )
 
@@ -28,19 +29,24 @@ def handle_client_approval_mode(handler, server) -> None:
         return
     try:
         body = handler._read_json()
-        if not isinstance(body, dict) or not _http_conversation_id(body):
-            raise ApprovalModeError("缺少会话编号。")
-        user_id, channel = _request_channel(handler)
-        scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
-        owner = resolve_gateway_scope_owner(server.agent, scope)
-        base = server.agent.home_paths
-        home = home_paths_with_owner(base, resolve_owner_home(base.root, owner))
-        from .model_profile_service import _scoped_model_host
+        if not isinstance(body, dict):
+            raise ApprovalModeError("请求的 JSON 根须为对象。")
+        with native_control_scope(handler, body, lambda: body.get("operation") == "get") as allowed:
+            if not allowed:
+                return
+            if not _http_conversation_id(body):
+                raise ApprovalModeError("缺少会话编号。")
+            user_id, channel = _request_channel(handler)
+            scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
+            owner = resolve_gateway_scope_owner(server.agent, scope)
+            base = server.agent.home_paths
+            home = home_paths_with_owner(base, resolve_owner_home(base.root, owner))
+            from .model_profile_service import _scoped_model_host
 
-        host = None
-        if home.owner_kind == "group" and body.get("operation") == "set":
-            host, _thread = _scoped_model_host(server.agent, scope)
-        result = execute_approval_mode_operation(home, str(body.get("operation") or ""), body.get("mode"), authorization_host=host)
+            host = None
+            if home.owner_kind == "group" and body.get("operation") == "set":
+                host, _thread = _scoped_model_host(server.agent, scope)
+            result = execute_approval_mode_operation(home, str(body.get("operation") or ""), body.get("mode"), authorization_host=host)
     except (json.JSONDecodeError, ApprovalModeError, GroupAuthorizationError) as exc:
         handler._send_json(400, {"ok": False, "message": str(exc) if isinstance(exc, (ApprovalModeError, GroupAuthorizationError)) else "审批请求格式错误。"})
         return

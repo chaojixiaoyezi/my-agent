@@ -194,49 +194,94 @@ def execute_plugin_control(base, command: ConversationControlCommand, scope, *, 
                                      error_code=str(result.get("error_code") or ""))
 
 
+def _read_only_plugin_command(text: str | None) -> bool:
+    """目录与原生静态管理命令只读。插件业务调用需创建宿主操作记录。"""
+    from ..command_arguments import CommandArgumentError
+    from ..plugin_commands import parse_plugin_command, plugin_namespace
+
+    if text is None:
+        return True
+    namespace = plugin_namespace(text)
+    if namespace is None:
+        return False
+    try:
+        if namespace.kind == "pack":
+            from ..capability.pack_commands import parse_pack_action
+
+            return parse_pack_action(namespace.body)[0] == "view"
+        parsed = parse_plugin_command(text)
+        return bool(parsed and (parsed.help_requested or parsed.action.name in {"list", "info", "status"}))
+    except CommandArgumentError:
+        return False
+
+
 # LLM: 来源检查先于正文读取；交互只接受布尔声明，路径和 owner 由原服务器绑定，命令仍在原 HTTP 线程执行一次。
 # 函数用途: 读取目录或提交命令，按显式客户端能力选择原 JSON 回执或持续审批流。
 def handle_client_plugins(handler, server) -> None:
     from ..plugin_commands import plugin_namespace
-    from .http_handlers import require_trusted_source
+    from ..tooling.delegated_scope import is_delegated_read_only
+    from .http_handlers import (
+        _deny_delegated_http_control,
+        native_control_scope,
+        require_trusted_source,
+    )
 
     if require_trusted_source(handler):
         return
     try:
         body = handler._read_json()
-        if not isinstance(body, dict) or body.get("operation") not in {"catalog", "command"}:
-            raise ValueError("请求操作无效")
-        if "interactive" in body and type(body["interactive"]) is not bool:
-            raise ValueError("交互能力必须是布尔值")
-        if "stream" in body and type(body["stream"]) is not bool:
-            raise ValueError("流式运输能力必须是布尔值")
-        text = body.get("command") if body["operation"] == "command" else None
-        if body["operation"] == "command" and (
-            not isinstance(text, str) or plugin_namespace(text) is None
-        ):
-            raise ValueError("请求必须是插件命令")
-    except (json.JSONDecodeError, TypeError, ValueError):
-        handler._send_json(
-            400,
-            {
-                "ok": False,
-                "error_code": "INVALID_COMMAND_ARGUMENTS",
-                "message": "插件目录请求格式错误。",
-            },
-        )
+        if not isinstance(body, dict):
+            raise ValueError("请求的 JSON 根须为对象")
+    except (TypeError, ValueError):
+        handler._send_json(400, {"ok": False, "error_code": "INVALID_COMMAND_ARGUMENTS", "effect_outcome": "not_started",
+                                 "message": "插件请求须为有效 JSON 对象。请提交 operation=catalog 或 command 的对象。"})
         return
-    if text is not None and (body.get("interactive") is True or body.get("stream") is True):
-        _interactive_command(handler, server, body, text)
-        return
-    result = plugin_http_response(handler, server, body, text=text)
-    handler._send_json(
-        503 if text is None and not result.get('ok') else 200, result
-    )
+    with native_control_scope(handler, body) as valid_scope:
+        if not valid_scope:
+            return
+        try:
+            if body.get("operation") not in ("catalog", "command"):
+                raise ValueError("operation 仅接受 catalog 或 command")
+            if any(key in body and type(body[key]) is not bool for key in ("interactive", "stream")):
+                raise ValueError("interactive 和 stream 必须为布尔值")
+            text = body.get("command") if body["operation"] == "command" else None
+            namespace = plugin_namespace(text) if isinstance(text, str) else None
+            if body["operation"] == "command" and namespace is None:
+                raise ValueError("command 必须是插件命令")
+        except ValueError as error:
+            handler._send_json(400, {"ok": False, "error_code": "INVALID_COMMAND_ARGUMENTS", "effect_outcome": "not_started",
+                                     "message": f"插件命令尚未执行。请修正请求字段：{error}。"})
+            return
+        readonly_reply = manager = None
+        if is_delegated_read_only():
+            if namespace is not None and namespace.kind == "plugin" and namespace.plugin_id:
+                try:
+                    manager = _management(handler, server, body)
+                    readonly_reply = manager.prepare_delegated_invocation(
+                        text, revision=body.get("catalog_revision", ""), request_id=body.get("plugin_request_id", ""),
+                    )
+                except Exception as error:
+                    handler._send_json(503, plugin_catalog_unavailable(error, phase="delegated_preparation"))
+                    return
+                if readonly_reply is None:
+                    _deny_delegated_http_control(handler)
+                    return
+            elif not _read_only_plugin_command(text):
+                _deny_delegated_http_control(handler)
+                return
+        if text is not None and (body.get("interactive") is True or body.get("stream") is True):
+            _interactive_command(handler, server, body, text, manager=manager, readonly_reply=readonly_reply)
+            return
+        if readonly_reply is not None:
+            result = _log_rejection(readonly_reply, text, body.get("plugin_request_id", ""))
+        else:
+            result = plugin_http_response(handler, server, body, text=text)
+        handler._send_json(503 if text is None and not result.get("ok") else 200, result)
 
 
 # LLM: 认证后的 manager 和 server.paths 是唯一身份与地址来源；错误不暴露私有配置，HTTP 不能指定审批路径。
 # 函数用途: 为一次本机命令连接持续运输；只有显式交互才传原审批消费者，不改变授权。
-def _interactive_command(handler, server, body: dict, text: str) -> None:
+def _interactive_command(handler, server, body: dict, text: str, *, manager=None, readonly_reply: dict | None = None) -> None:
     from ..auth.middleware import _handler_peer_ip, _is_loopback_peer
     from ..common.opaque_id import validate_opaque_id
     from .command_stream import serve_command_stream
@@ -250,7 +295,8 @@ def _interactive_command(handler, server, body: dict, text: str) -> None:
         revision = body.get("catalog_revision", "")
         if not isinstance(revision, str):
             raise ValueError("目录版本必须是字符串")
-        manager = _management(handler, server, body)
+        if manager is None:
+            manager = _management(handler, server, body)
         paths = server.paths
     except Exception as error:  # noqa: BLE001 尚未提交命令，保留准备失败原因且不创建旁路执行。
         handler._send_json(400, {**plugin_catalog_unavailable(error, phase='command_preparation'),
@@ -262,6 +308,8 @@ def _interactive_command(handler, server, body: dict, text: str) -> None:
     def execute(request_permission, cancellation_token) -> dict:
         from ..plugin_permissions.host_grants import host_grant_selection
 
+        if readonly_reply is not None:
+            return _log_rejection(readonly_reply, text, request_id)
         try:
             with host_grant_selection(body.get("host_api_selection")):
                 return _log_rejection(manager.command(text, revision=revision, request_id=request_id,

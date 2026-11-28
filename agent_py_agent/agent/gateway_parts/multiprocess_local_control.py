@@ -848,6 +848,24 @@ _STOP_RECEIPT_TRANSITIONS = frozenset({
 })
 
 
+def _initial_stop_inventory(source, current, receipt):
+    """仅允许已核原来源给同一 prepared 回执首次附加未发布、未执行的停止目标。"""
+    if (type(source) is not _LocalControlWriteSource or current is None or current.state != "prepared"
+            or current.command_kind != "stop" or current.target_control_message_id or current.stop_manifest is not None):
+        return False
+    inventory = receipt.stop_manifest
+    required = {"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted", "stop_attempts", "stop_requests"}
+    if (not isinstance(inventory, dict) or not required <= inventory.keys() <= required | {"turn_claims", "fence_errors"}
+            or inventory["frozen_at"] != 0 or inventory["acted"] is not None
+            or not (inventory["stop_requests"] or inventory["stop_attempts"])):
+        return False
+    from ..conversation.control_commands import parse_conversation_control
+
+    command = parse_conversation_control(current.command_text, reject_unknown_slash=True)
+    return (command is not None and command.valid and command.operation != "interrupt"
+            and receipt == replace(current, stop_manifest=inventory))
+
+
 # LLM: 原JSON锁/codec/fullraw状态图与首异常顺序保持；完整controller仍原三增量门，固定ready来源只在原lease短门读回，不形成P2/v2或关闭证明。
 # 函数用途: 沿固定回执路径保存完整状态，lease-only来源不能变成泛writer或恢复许可。
 def _write_original_control_receipt(source, path, payload, *, reconciliation=None):
@@ -900,6 +918,7 @@ def _write_original_control_receipt(source, path, payload, *, reconciliation=Non
                 or reconciliation is None and (previous, receipt.state) not in {(None, 'prepared'), ('prepared', 'executing'),
                     ('executing', 'completed'), ('executing', 'terminal_unknown')}
                 and not (previous == receipt.state == 'completed' and receipt.command_kind == 'steer')
+                and not (previous == receipt.state == 'prepared' and _initial_stop_inventory(source, current, receipt))
                 and not (receipt.command_kind == 'stop' and (previous, receipt.state) in _STOP_RECEIPT_TRANSITIONS)
                 or type(source) is _LocalControlWriteSource and source.http_origin is not None
                 and (source._receipt_raw != before or source._receipt_state != previous)):

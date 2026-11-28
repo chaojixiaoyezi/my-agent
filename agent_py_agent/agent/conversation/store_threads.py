@@ -1419,6 +1419,9 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                     "session_space.v1",
                 }
             }
+            if not (latest.cwd or latest.workspace_root or latest.runtime_workspace_roots):
+                # /new 刚创建的后继还没有消息，首次绑定凭据只签给这个新线程。
+                metadata[_METADATA_WORKSPACE_UNBOUND] = True
             portal = latest.metadata.get("plugin_host_v2", {})
             if isinstance(portal, dict) and portal:
                 metadata["plugin_host_v2"] = {key: copy.deepcopy(value) for key, value in portal.items()

@@ -6,6 +6,8 @@
 
 普通 `/ask` 可携带该字段并查询当前工作区。委托请求单独排队。工具效果以冻结运行策略和补全后的参数为准，只有 `effect=read_only` 且 `mutates_workspace=false` 的工具能进入原审批。委托不授予新的文件或网络访问权。只读控制包括 `/status`、`/help`、模型查看与思考力度查看。写控制、生命周期、任务命令和工具拒绝使用 `DELEGATED_SCOPE_DENIED`，输入标记不合法使用 `DELEGATED_SCOPE_INVALID`。工具拒绝记录 `effect_outcome=not_started` 和 `handler_executed=false`。
 
+受托请求可以查看权限、记忆、模型和插件。对同一接口的写操作，Gateway 在处理前核验委托范围。工具直接调用或嵌套调用 `restart_gateway` 都需要宿主生命周期权限；只读状态查询可使用 `gateway_status`。已安装插件的工具执行沿用宿主的 `dangerous` 分类；查看插件目录、状态和帮助属于不同的只读动作。
+
 ## 受管本地账号提交工作区会话
 
 对已启用的 `local/<uid>`，门户携带受信任 Gateway 客户端凭据以及本人通道/身份，经 `POST /client/business` 提交 `sessions.submit`。使用原凭据头 `X-Gateway-Token`、本人 `X-User-Id`、`X-Channel: local` 和当前门户会话的 `X-Conversation-Id`。受限账号沿本人的执行工厂使用其原有权限。下面的目录是接口示例，部署者应使用该账号已有个人工作区里的绝对目录。
@@ -28,6 +30,8 @@
 
 受理返回 HTTP 202，`data` 包含 `owner_id`、`thread_id`、`request_id`、`workspace_path`、`workspace_roots`。门户应保存确认的目录和线程。原请求重试复用同一幂等键；输入已变时换用新键。显式工作区从受理到线程绑定与执行都复核规范路径和目录身份。同名重建、悬空链接、越过本人工作区或与已绑定线程的工作区不一致，返回 `GATEWAY_WORKSPACE_INVALID`。禁用账号返回 `USER_DISABLED`；正常受管账号走通用 `/ask` 返回 `MANAGED_USER_BUSINESS_SCOPE_REQUIRED`，应改用上述业务动作。
 
+`rbac.permissions.list` 将 `sessions.submit` 列为 `dispatch`。建线程后先查看模型或选择会话空间，门户仍可在同一条尚未绑定工作区的线程上首次提交。若两个不同目录竞争首次绑定，以宿主确认的目录为准，冲突方应核对回执。
+
 ## 管理员查改出站策略
 
 | 方法与路径 | 作用 |
@@ -42,5 +46,7 @@
 四个入口使用原 Gateway 客户端凭据及具名管理员身份。通过受保护的回环连接或 TLS，发送已有的 `X-Gateway-Token`（或部署启用的等效本地凭据）、`X-User-Id`、`X-Channel` 以及本机既有管理员密码头 `X-My-Agent-Admin-Password`。身份、角色、请求来源和管理员密码均由宿主复核。密码不放在 URL、请求体、操作日志或审计事件里。个人账号、群聊、子代理和受托的非管理操作收到 403。
 
 更新返回的 `changed` 和 `audit_recovered` 分别表示写入了新权限、补齐了先前已生效变更的审计。若 503 带 `effect_outcome=committed`，权限已经生效，应保留原请求全部字段和原摘要，照回执原样补记审计。若返回 `unknown`，先读取当前权限和审计记录核对。忽略副作用状态直接用新摘要再次更新可能提交另一项变更。
+
+管理员查询策略、列表或审计时若超过读取期限，Gateway 返回 HTTP 503 和 `GATEWAY_HTTP_READ_DEADLINE_EXPIRED`，可重试同一查询。下一次根代理执行按当前策略生成网络工具列表，显式禁用和子代理已有的授权上限仍然生效。
 
 宿主审计只记录 owner、时间、判定、原因、已验证的主机和端口，策略更新另记操作者及前后权限指纹。审计读取用与筛选范围绑定的游标。Broker 写审计异常时通过本进程的 `audit_write_failures_total` 报告缺口。分页的覆盖范围仅为已落盘事件；该计数的作用域是返回状态的 broker 进程。新请求按当前权限与原路由授权上限重新裁决，已经批准并传输的响应可正常结束。

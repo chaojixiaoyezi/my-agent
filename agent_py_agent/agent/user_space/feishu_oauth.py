@@ -37,7 +37,7 @@ from ..delivery import DeliveryContext
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .admin_channel_identity import find_admin_channel_identity
 from .interaction_refs import interaction_key, sign_interaction_reference
-from .owner_policy import resolve_effective_owner_policy
+from .owner_policy import owner_network_scope
 from .owner_resolver import owner_identity_from_config
 from .task_credentials import _cipher, _credential_mutation, _save_credential_row
 
@@ -120,8 +120,7 @@ def _assert_network(agent, scope=None, *, invocation_mode=None):
     permissions = boundary.get("effective_permissions") or {}
     if (invocation_mode == "disabled" or boundary.get("network_access_mode") == "disabled"
             or (isinstance(permissions, dict) and permissions.get("network_enabled") is False)
-            or not resolve_effective_owner_policy(agent.home_paths).network_enabled
-            or getattr(getattr(agent, "owner_policy", None), "network_enabled", True) is False):
+            or getattr(agent, "home_paths", None) is None or not owner_network_scope(agent)[0]):
         raise FeishuOAuthError("当前任务或用户网络权限不可用。", phase="authorize", reason_code="NETWORK_DISABLED")
     kind = scope.get("agent_kind") if isinstance(scope, dict) else getattr(scope, "agent_kind", "")
     run_id = scope.get("run_id") if isinstance(scope, dict) else getattr(scope, "run_id", "")

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -95,6 +95,9 @@ class EffectiveOwnerPolicy:
     network_egress: NetworkEgressPolicy = field(default_factory=NetworkEgressPolicy)
     # 只标记原根策略的原始网络事实。由继承/替换得到的快照仍充当上界。
     _live_root_network: tuple[bool, NetworkEgressPolicy] | None = field(default=None, repr=False, compare=False)
+
+    # 仅记录网络总闸派生的禁用项；同名显式禁用不能随开网消失。
+    _network_only_disabled: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -189,7 +192,10 @@ def resolve_effective_owner_policy(
     permissions_available = not any(error.get("context") == "owner_policy.permissions" for error in report.load_errors)
     network_enabled = permissions_available and _effective_network_enabled(permissions, parent_policy)
     network_egress = _effective_network_egress(permissions if permissions_available else {}, home, parent_policy)
-    disabled_tools = _effective_disabled_tools(tool_policy, network_enabled, parent_policy)
+    disabled_tools = set(_string_tuple(tool_policy.get("disabled_tools")))
+    if parent_policy is not None:
+        disabled_tools.update(parent_policy.disabled_tools)
+    network_only_disabled = network_disabled_tools(network_enabled) - disabled_tools
     memory_enabled = _effective_memory_enabled(memory_policy, parent_policy)
     skills_enabled = _effective_skills_enabled(skill_policy, parent_policy)
     parent_quota_errors = (
@@ -227,7 +233,7 @@ def resolve_effective_owner_policy(
             parent_policy.max_disk_mb if parent_policy else 0,
             zero_is_unlimited=True,
         ),
-        disabled_tools=tuple(sorted(disabled_tools)),
+        disabled_tools=tuple(sorted(disabled_tools | network_only_disabled)),
         memory_enabled=memory_enabled,
         skills_enabled=skills_enabled,
         enabled_skill_sources=_string_tuple(skill_policy.get("enabled_sources")),
@@ -240,6 +246,7 @@ def resolve_effective_owner_policy(
         active_grants=tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active")),
         network_egress=network_egress,
         _live_root_network=(network_enabled, network_egress) if parent_policy is None else None,
+        _network_only_disabled=network_only_disabled,
     )
 
 
@@ -290,9 +297,7 @@ def owner_network_scope(agent: object) -> tuple[bool, NetworkEgressPolicy | None
     frozen = frozen if isinstance(frozen, NetworkEgressPolicy) else None
     home = getattr(agent, "home_paths", None)
     if home is not None:
-        live_root = (isinstance(policy, EffectiveOwnerPolicy) and policy._live_root_network == (enabled, frozen)
-                     and policy.owner_id == getattr(home, "owner_id", None)
-                     and policy.owner_home == str(getattr(home, "owner_home_dir", "")))
+        live_root = _is_resident_root_policy(policy, home)
         if not enabled and not live_root:
             return False, None
         try:
@@ -402,17 +407,36 @@ def _effective_skills_enabled(
     return enabled if parent_policy is None else bool(enabled and parent_policy.skills_enabled)
 
 
-def _effective_disabled_tools(
-    tool_policy: dict[str, Any],
-    network_enabled: bool,
-    parent_policy: EffectiveOwnerPolicy | None,
-) -> set[str]:
-    disabled_tools = set(_string_tuple(tool_policy.get("disabled_tools")))
-    if not network_enabled:
-        disabled_tools.update(_NETWORK_TOOL_NAMES)
-    if parent_policy:
-        disabled_tools.update(parent_policy.disabled_tools)
-    return disabled_tools
+def network_disabled_tools(network_enabled: bool) -> frozenset[str]:
+    return frozenset() if network_enabled else _NETWORK_TOOL_NAMES
+
+
+def _is_resident_root_policy(policy, home):
+    return (isinstance(policy, EffectiveOwnerPolicy)
+            and policy._live_root_network == (policy.network_enabled, policy.network_egress)
+            and policy.owner_id == getattr(home, "owner_id", None)
+            and policy.owner_home == str(getattr(home, "owner_home_dir", "")))
+
+
+def fixed_owner_disabled_tools(agent: object) -> set[str]:
+    """显式禁用、父级上界始终保留，只有原根策略按网络开关生成的部分可重算。"""
+    policy = getattr(agent, "owner_policy", None)
+    disabled = set(getattr(policy, "disabled_tools", ()))
+    if _is_resident_root_policy(policy, getattr(agent, "home_paths", None)):
+        disabled.difference_update(policy._network_only_disabled)
+    return disabled
+
+
+def owner_policy_for_new_work(agent: object):
+    """仅在新任务签发时取当前网络事实；返回的不可变上界与旧快照均不能再热扩大。"""
+    policy = getattr(agent, "owner_policy", None)
+    if not isinstance(policy, EffectiveOwnerPolicy):
+        return policy
+    enabled, egress = owner_network_scope(agent)
+    disabled = fixed_owner_disabled_tools(agent)
+    disabled.update(network_disabled_tools(enabled))
+    return replace(policy, network_enabled=enabled, network_egress=egress or policy.network_egress,
+                   disabled_tools=tuple(sorted(disabled)), _live_root_network=None)
 
 
 def owner_disk_usage(home: MyAgentHomePaths) -> OwnerDiskUsage:
@@ -911,7 +935,10 @@ __all__ = [
     "cas_update_owner_policy_disabled_list",
     "cas_update_owner_skill_policy_disabled_skills",
     "cas_update_owner_tool_policy_disabled_tools",
+    "fixed_owner_disabled_tools",
+    "network_disabled_tools",
     "owner_policy_document_sha256",
+    "owner_policy_for_new_work",
     "owner_disk_usage",
     "owner_egress_record",
     "owner_network_scope",

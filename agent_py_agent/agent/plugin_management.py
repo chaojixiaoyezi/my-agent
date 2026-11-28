@@ -69,6 +69,7 @@ from .runtime_db.managed_operation_store import ManagedOperationStore
 from .runtime_db.operations import RuntimeConflictError
 from .runtime_db.repository import RuntimeRepository
 from .runtime_db.schema import runtime_db_path
+from .tooling.delegated_scope import is_delegated_read_only
 from .tooling.executor import ToolExecutorRequest
 from .tooling.models import ToolAvailability, ToolExposure, ToolRuntime, ToolRuntimeSnapshot
 from .tooling.runtime_contracts import ToolCall, tool_arguments_hash
@@ -306,6 +307,13 @@ class PluginManagement:
         namespace = plugin_namespace(text)
         if namespace is None:
             raise ValueError("不是插件命令")
+        if namespace.kind == "plugin" and namespace.plugin_id and is_delegated_read_only():
+            prepared = self.prepare_delegated_invocation(text, revision=revision, request_id=request_id)
+            if prepared is None:
+                return {"kind": "plugin_command", "ok": False, "state": "rejected", "request_id": request_id,
+                        "error_code": "DELEGATED_SCOPE_DENIED", "effect_outcome": "not_started",
+                        "message": "已安装插件业务工具由宿主按危险效果执行。受托只读请求可查看该插件的 --help。"}
+            return prepared
         # learnpack（/plugins confirm、/plugins revert、能力包 /plugins#）在类外分流，最终仍经本服务的同一串管理命令执行；
         # 能力包的启用/停用/删除转成宿主命令后回执已经排好，装在 forwarded_reply 里原样取出，不再包一层。
         routed = learnpack_command_payload(self, text, request_id, revision)
@@ -351,6 +359,16 @@ class PluginManagement:
             return self._reply({"ok": True, "message": message})
         return execute_plugin_command(catalog, text, revision=revision)
 
+    def prepare_delegated_invocation(self, text: str, *, revision: str, request_id: str) -> dict | None:
+        """在 HTTP 建立命令流前冻结同一用户的静态回执，不查建线程、操作或审批。"""
+        namespace = plugin_namespace(text)
+        if namespace is None or namespace.kind != "plugin" or not namespace.plugin_id:
+            return None
+        selection = self._business_selection(text, revision, static_only=True)
+        if not isinstance(selection, dict):
+            return None
+        return self._reply(selection, request_id)
+
     # LLM: 先按原身份查冻结请求，再解释当前目录；旧终态不启动新连接，原 pending 只能在原选择仍成立时执行。
     # 函数用途: 让普通授权用户明确调用插件工具，参数与宿主上下文分别登记，管理权限不授予业务执行权。
     def _business(self, text: str, revision: str, request_id: str,
@@ -392,15 +410,18 @@ class PluginManagement:
 
     # LLM: 同次可见快照绑定安装与参数；本人或public可用不授管理权，包自述不降低策略。
     # 函数用途: 在建立运行和连接前处理静态帮助、目录过期、停用、面板动作与策略拒绝，并取实际工具参数。
-    def _business_selection(self, text: str, revision: str) -> PluginInvocation | dict:
+    def _business_selection(self, text: str, revision: str, *, static_only: bool = False) -> PluginInvocation | dict | None:
         entries = _visible_entries(self)
         catalog = self._catalog(entries)
         static = execute_plugin_command(catalog, text, revision=revision)
         if static.get("reason") != "not_implemented":
             return static
+        parsed = parse_plugin_command(text, plugins=catalog.plugins, management_actions=catalog.management_actions)
+        # 安装插件的 MCP 代理统一由宿主按 dangerous 构造，包清单里的 requested_effect 不签发只读权限。
+        if static_only and parsed.action.kind == "tool":
+            return None
         if not self.context.enabled:
             return {"ok": False, "state": "rejected", "error_code": "PLUGIN_DISABLED"}
-        parsed = parse_plugin_command(text, plugins=catalog.plugins, management_actions=catalog.management_actions)
         if not parsed.plugin.enabled:
             return {"ok": False, "state": "rejected", "error_code": "PLUGIN_NOT_ENABLED"}
         if parsed.action.kind == "display":

@@ -149,9 +149,13 @@ class GatewayHistoryLedger:
             if self.covered_revision(conn, thread, row) == json.dumps(revision):
                 return True
             return self.catch_up(conn, thread, progress=progress)
-        if end == 0 or (row is not None and row[0] == identity and 0 <= row[1] < end
-                        and end - row[1] <= 256 * 1024):
+        if end == 0:
             return self.catch_up(conn, thread, progress=progress)
+        if row is not None and type(row[1]) is int and 0 <= row[1] < end and end - row[1] <= 256 * 1024:
+            # 空账本的首条原文才有 inode；用原空修订证明区分首次创建和既有原文被替换。
+            if row[0] == identity or (tuple(row) == ('missing', 0, 'missing')
+                                      and self.covered_revision(conn, thread, row) == json.dumps((None, None))):
+                return self.catch_up(conn, thread, progress=progress)
         return False
 
     def catch_up(self, conn, thread, *, progress=None):

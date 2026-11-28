@@ -24,7 +24,7 @@ from ..gateway_parts.remote_push_service import (
     read_push_json,
     validate_push_payload,
 )
-from ..user_space.owner_policy import resolve_effective_owner_policy
+from ..user_space.owner_policy import owner_network_scope
 from .models import (
     BaseTool,
     EffectResolverPolicy,
@@ -192,8 +192,7 @@ def assert_push_network(agent, context):
         effective = boundary.get("effective_permissions") or {}
         denied = boundary.get("network_access_mode") == "disabled" or (
             isinstance(effective, Mapping) and effective.get("network_enabled") is False)
-    if (denied or getattr(getattr(agent, "owner_policy", None), "network_enabled", True) is False
-            or not resolve_effective_owner_policy(agent.home_paths).network_enabled):
+    if denied or getattr(agent, "home_paths", None) is None or not owner_network_scope(agent)[0]:
         raise RemotePushError("REMOTE_AGENT_PUSH_NETWORK_DISABLED", 403)
 
 

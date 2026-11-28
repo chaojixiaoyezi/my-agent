@@ -54,6 +54,7 @@ from .agent_core.runtime.record_lesson_tool import RecordLessonTool
 from .agent_core.runtime_mixin import SimpleAgentRuntimeMixin
 from .agent_core.subagent_mixin import SimpleAgentSubagentMixin
 from .agent_core.task_progress_tool import TaskProgressTool
+from .agent_core.tool_runtime_ledger import _attach_owner_network_scope
 from .attempt.sandbox import sandbox_hides_host_paths
 from .backends import get_backend
 from .capability import CapabilityRouter, from_tool_model_spec
@@ -155,7 +156,11 @@ from .user_space.owner_access import (
     owner_hidden_host_roots,
     resolve_owner_scope_and_access,
 )
-from .user_space.owner_policy import resolve_effective_owner_policy
+from .user_space.owner_policy import (
+    fixed_owner_disabled_tools,
+    owner_policy_for_new_work,
+    resolve_effective_owner_policy,
+)
 from .user_space.owner_quota import OwnerQuotaEnforcer, OwnerQuotaUnavailable
 from .user_space.owner_resolver import (
     ensure_owner_home,
@@ -1082,7 +1087,7 @@ def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
         # B 切片：配置显式执行模式透传（空 = 挂载逻辑按 home 推断，兼容存量）。
         execution_mode=str(getattr(agent.config, "execution_mode", "") or ""),
         owner_scope_root=child_owner_scope_root,
-        owner_policy_snapshot=agent.owner_policy.to_dict(),
+        owner_policy_snapshot=lambda: owner_policy_for_new_work(agent).to_dict(),
     )
     manager.home_paths = agent.home_paths
     # 保留原构造root及准确覆盖路径，每次恢复读取同一配置权威，不从owner或任务目录猜位置。
@@ -1255,7 +1260,9 @@ def _build_tool_registry(agent: SimpleAgent, config: AgentConfig, *, defer_mcp_c
             file_source_ref_schema=source_ref_schema,
             artifact_read_budget_max_chars=config.tool_artifact_read_budget_max_chars,
             artifact_default_read_chars=ARTIFACT_DEFAULT_READ_CHARS,
-            disabled_tools=list(getattr(agent.owner_policy, "disabled_tools", ())),
+            disabled_tools=sorted(fixed_owner_disabled_tools(agent)),
+            owner_policy_reader=partial(owner_policy_for_new_work, agent),
+            network_boundary_check=partial(_attach_owner_network_scope, agent=agent, cap_existing=True),
             artifact_root=runtime_owner_root(agent),
             artifact_backup_root=agent.home_paths.owner_artifact_backups_dir,
             runtime_guard_policy=getattr(agent, "runtime_guard_policy", None),

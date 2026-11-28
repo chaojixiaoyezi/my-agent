@@ -51,6 +51,118 @@ def _call(portal, action, params=None, *, user="alice", conversation="portal-ali
     return status, json.loads(raw)
 
 
+def _metadata_thread(portal, source="models"):
+    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import managed_owner_config
+    from agent_py_agent.agent.gateway_parts.owner_conversation_store import (
+        owner_conversation_store_from_config,
+    )
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner
+
+    server, base, accounts, _ = portal
+    conversation = "portal-alice"
+    headers = {"X-Channel": "local", "X-Conversation-Id": conversation, "X-Gateway-Token": server._local_client_credential}
+    if source == "models":
+        base.config.gateway_per_user_owner_scoping = True
+        route, body = "/client/models", {"operation": "list", "conversation_id": conversation}
+    else:
+        route, body = "/client/business", {"action": "sessions.space.set", "request_id": "space-init",
+            "idempotency_key": "session-space-before-submit", "expected_revision": 0, "params": {"space_id": None}}
+    status, _, reply = native_request((server, base), "POST", route, body, user="alice", headers=headers)
+    assert status == 200, reply
+    home = home_paths_with_owner(base.home_paths, accounts.owner_home("alice"))
+    config = managed_owner_config(home.root, OwnerIdentity.provider_user("local", "alice"), base.config)
+    threads = owner_conversation_store_from_config(config, home, initialize=False).threads
+    thread = threads.resolve(channel="local", channel_conversation_id=conversation, channel_user_id="alice")
+    assert thread and not thread.cwd
+    return threads, thread
+
+
+@pytest.mark.parametrize(("source", "explicit"), [("models", False), ("models", True), ("space", False), ("space", True)])
+def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, source, explicit):
+    server, _, accounts, _ = portal
+    threads, before = _metadata_thread(portal, source)
+    cwd = _workspace(accounts, "alice")
+    params = {"goal": "请读取项目说明", "workspace": {"cwd": str(cwd)}}
+    if explicit:
+        params["thread_id"] = before.thread_id
+    status, response = _call(portal, "sessions.submit", params)
+    assert status == 202 and response["data"]["thread_id"] == before.thread_id, response
+    bound = threads.require(before.thread_id)
+    assert (bound.cwd, bound.runtime_workspace_roots) == (str(cwd), (str(cwd),))
+    assert bound.revision == before.revision + 1
+    assert (bound.model_profile_id, bound.model_selection_revision) == (before.model_profile_id, before.model_selection_revision)
+    assert before.metadata.get("session_space.v1") == bound.metadata.get("session_space.v1")
+    payload = read_json_file(server.paths.inbox / (response["data"]["request_id"] + ".json"))
+    assert payload["gateway_workspace_receipt"]["workspace_path"] == str(cwd)
+    assert _call(portal, "sessions.submit", params) == (status, response)
+    assert threads.require(before.thread_id).revision == bound.revision
+
+
+def test_competing_managed_first_workspaces_queue_one_scope(portal):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    server, _, accounts, _ = portal
+    threads, before = _metadata_thread(portal)
+    first = _workspace(accounts, "alice")
+    second = first.with_name("different-project")
+    second.mkdir()
+    barrier = Barrier(2)
+
+    def submit(cwd):
+        barrier.wait(timeout=5)
+        return _call(portal, "sessions.submit", {"goal": "请读取项目说明", "workspace": {"cwd": str(cwd)}},
+                     key="first-workspace-" + cwd.name)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, (first, second)))
+    assert sorted(status for status, _ in results) == [202, 400], results
+    winner, = [response["data"] for status, response in results if status == 202]
+    loser, = [response for status, response in results if status == 400]
+    assert loser["error"]["code"] == "GATEWAY_WORKSPACE_INVALID" and loser["effect_outcome"] == "not_started"
+    assert [path.stem for path in server.paths.inbox.glob("*.json")] == [winner["request_id"]]
+    assert threads.require(before.thread_id).cwd == winner["workspace_path"]
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_managed_submit_cannot_first_bind_old_or_used_blank_thread(portal, used):
+    from dataclasses import replace
+
+    server, _, accounts, _ = portal
+    threads, thread = _metadata_thread(portal, "space")
+    if used:
+        threads.record_user_activity(thread.thread_id, request_id="earlier-turn")
+    else:
+        threads.update_atomic(thread.thread_id, lambda latest: replace(latest, metadata={
+            key: value for key, value in latest.metadata.items() if key != "metadata_workspace_unbound"}))
+    before = threads.require(thread.thread_id)
+    status, result = _call(portal, "sessions.submit", {"goal": "读取项目", "workspace": {"cwd": str(_workspace(accounts, "alice"))}})
+    assert status == 400 and result["error"]["code"] == "GATEWAY_WORKSPACE_INVALID"
+    assert result["effect_outcome"] == "not_started" and not list(server.paths.inbox.glob("*.json"))
+    assert threads.require(thread.thread_id) == before
+
+
+def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import managed_workspace_submit
+
+    server, _, accounts, _ = portal
+    threads, before = _metadata_thread(portal, "space")
+    cwd = _workspace(accounts, "alice")
+    bind = managed_workspace_submit._bound_thread
+
+    def replace_after_binding(*args, **kwargs):
+        bound = bind(*args, **kwargs)
+        cwd.rename(cwd.with_name("old-inode"))
+        cwd.mkdir()
+        return bound
+
+    monkeypatch.setattr(managed_workspace_submit, "_bound_thread", replace_after_binding)
+    status, result = _call(portal, "sessions.submit", {"goal": "读取项目", "workspace": {"cwd": str(cwd)}})
+    assert status == 400 and result["error"]["code"] == "GATEWAY_WORKSPACE_INVALID"
+    assert result["effect_outcome"] == "committed" and threads.require(before.thread_id).cwd == str(cwd)
+    assert not list(server.paths.inbox.glob("*.json")) and not list((server.paths.root / "input_receipts").glob("*.json"))
+
+
 @pytest.mark.parametrize("credential,delegated", [("local", False), ("deployment", True)])
 def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(portal, credential, delegated):
     server, base, accounts, _ = portal

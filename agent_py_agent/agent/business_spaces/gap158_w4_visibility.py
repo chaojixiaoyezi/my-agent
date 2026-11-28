@@ -23,9 +23,9 @@ from pathlib import Path
 from ..conversation.business_access import BusinessError
 from ..plugin_host.errors import HostAPIError
 from ..user_space.owner_policy import (
-    _effective_disabled_tools,
     cas_update_owner_skill_policy_disabled_skills,
     cas_update_owner_tool_policy_disabled_tools,
+    network_disabled_tools,
     owner_policy_document_sha256,
     read_owner_policy_bundle,
     resolve_effective_owner_policy,
@@ -238,7 +238,7 @@ def _tool_toggle(call, home, tool_id, visible):
         _require(call)
         policy = resolve_effective_owner_policy(home)
         # 强制限制必须独立于 owner 的名单计算；两层同时禁用时也不能被名单差集抵消。
-        forced = _effective_disabled_tools({}, policy.network_enabled, None)
+        forced = network_disabled_tools(policy.network_enabled)
         if visible and tool_id in forced:
             raise HostAPIError("STATE_CONFLICT", 409, "not_started", "该工具由部署强制停用，owner 不能恢复其可见性。")
         return cas_update_owner_tool_policy_disabled_tools(home, tool_id, visible, expected_sha256=digest)
