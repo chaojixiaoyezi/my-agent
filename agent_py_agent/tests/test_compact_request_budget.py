@@ -758,7 +758,7 @@ def test_strict_truncation_has_one_shared_repair_and_preserves_request(monkeypat
     assert request.messages == original_messages and request.tools == original_tools
     assert calls[1].messages == calls[0].messages
     assert calls[1].system_instruction == calls[0].system_instruction
-    assert calls[1].tools == calls[0].tools and calls[1].tool_choice == calls[0].tool_choice
+    assert calls[1].tools == calls[0].tools and calls[1].tool_choice.mode == "none"
     assert calls[1].agent.backend.max_tokens == 128
     assert str(calls[1].prompt).startswith("固定前缀")
     assert "更精炼" in str(calls[1].prompt) and "不完整正文" not in str(calls[1].prompt)
@@ -773,15 +773,16 @@ def test_handoff_format_exhaustion_keeps_actual_nonempty_attempt(monkeypatch):
         return ModelResponse("非空但格式无效", "fixture")
 
     monkeypatch.setattr(budget_module, "generate_auxiliary_model_response", generate)
-    with pytest.raises(budget_module.CompactAttemptExhausted) as failure:
+    with pytest.raises(ConversationCompactError) as failure:
         budget_module.generate_bounded_compact_response(
             request,
             attempt_budget=budget_module.CompactAttemptBudget(1, {}),
             handoff_validator=lambda _text: (False, "invalid_fields"),
         )
     assert len(sent) == 1
-    assert failure.value.code == "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+    assert failure.value.code == "COMPACT_EMPTY_SUMMARY"
     facts = budget_module.public_compact_attempt_facts(failure.value)
     assert facts["empty_count"] == 0
     assert facts["exhausted_cause"] == "auxiliary"
-    assert facts["consumed_by_stage"] == {"cached": 1}
+    assert facts["consumed_by_stage"] == {"auxiliary": 1}
+    assert sent[0].tools == [] and sent[0].tool_choice.mode == "none"

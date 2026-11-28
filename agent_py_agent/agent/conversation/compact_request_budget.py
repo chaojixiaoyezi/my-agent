@@ -216,8 +216,20 @@ def generate_bounded_compact_response(
             request, message_source, _SurfaceBudget(single_budget, calibration),
             preserve_complete=preserve_complete_fallback,
         )
-        result = (_try_cached_compact_requests(request, replace(attempt, message_source=cached_source.source, budget=single_budget))
-                  if cached_source is not None else None)
+        result = None
+        require_independent = False
+        if cached_source is not None:
+            cached_attempt = replace(
+                attempt, message_source=cached_source.source,
+                reserve_independent=bool(request.tools and handoff_validator is not None and not shared_prefix),
+            )
+            try:
+                result = _try_cached_compact_requests(request, cached_attempt)
+            except _UseIndependentSummary:
+                require_independent = True
+        # 摘要失败不能携带内部切换异常进入降级判定。
+        if require_independent:
+            return _generate_independent_summary(request, attempt, source_progress)
         if result is not None:
             if result.response is not None:
                 return result.response
@@ -352,7 +364,7 @@ def _new_compact_attempt_budget(agent: object) -> CompactAttemptBudget:
 class CompactAttemptExhausted(ConversationCompactError):
     """仅记录已知尝试事实，混合失败不能归因为全空。"""
 
-    def __init__(self, budget: CompactAttemptBudget, stage: str) -> None:
+    def __init__(self, budget: CompactAttemptBudget, stage: str, *, handoff_failure: str = "") -> None:
         self.attempt_facts = {
             "compact_attempt_id": budget.attempt_id,
             "remaining": budget.remaining,
@@ -368,6 +380,10 @@ class CompactAttemptExhausted(ConversationCompactError):
         }
         all_empty = 0 < budget.empty_count == sum(budget.consumed_by_stage.values())
         code = "COMPACT_EMPTY_BUDGET_EXHAUSTED" if all_empty else "COMPACT_ATTEMPT_BUDGET_EXHAUSTED"
+        if handoff_failure:
+            error = compact_handoff_unavailable(handoff_failure)
+            super().__init__(str(error), code=error.code)
+            return
         super().__init__(
             f"摘要尝试结束（{stage}，已观察空回复 {budget.empty_count} 次）。"
             "旧检查点及其覆盖游标保留；请缩小待摘要来源或核查摘要模型后继续。",
@@ -426,10 +442,20 @@ def _finish_label(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value) is not None
 
 
-def _compact_attempt_exhausted(budget: CompactAttemptBudget, cause: str) -> CompactAttemptExhausted:
+def _compact_attempt_exhausted(
+    budget: CompactAttemptBudget, cause: str, *, handoff_failure: str = "",
+) -> ConversationCompactError:
     budget.exhausted_cause = cause
-    error = CompactAttemptExhausted(budget, cause)
-    logging.getLogger(__name__).warning("Compact 摘要尝试结束", extra={"compact_attempt_budget": error.attempt_facts})
+    error = CompactAttemptExhausted(budget, cause, handoff_failure=handoff_failure)
+    logging.getLogger(__name__).warning(
+        "Compact 摘要尝试结束",
+        extra={"compact_error_code": error.code, "compact_attempt_budget": error.attempt_facts},
+    )
+    if error.code == "COMPACT_EMPTY_SUMMARY":
+        # 无效交接沿原局部折叠合同；账本仅作为同码诊断原因透传。
+        failure = compact_handoff_unavailable(handoff_failure)
+        failure.__cause__ = error
+        return failure
     return error
 
 
@@ -455,6 +481,11 @@ class _CompactAttemptContext:
     attempt_budget: CompactAttemptBudget | None = None
     cached_empty: bool = False
     handoff_validator: Callable[[str], tuple[bool, str]] | None = None
+    reserve_independent: bool = False
+
+
+class _UseIndependentSummary(Exception):
+    """在缓存面的下一次发送前保留末次额度，或在缓存纠正用尽后切换。"""
 
 
 # LLM: Result separates usable text response from a rejected structured tool response retained only for old fallback behavior.
@@ -509,7 +540,9 @@ def _generate_cached_summary_response(request, attempt):
         return response
     text, reason, _shape = _compact_summary_response_facts(response, reject_truncated=True)
     handoff_failure = ""
-    if reason in {"EMPTY", "TOOL_CALL"} or (reason == "TRUNCATED" and attempt.preserve_complete_fallback):
+    if reason in {"EMPTY", "TOOL_CALL"} or (
+        reason == "TRUNCATED" and (attempt.preserve_complete_fallback or attempt.reserve_independent)
+    ):
         compact_summary_response_outcome(response, request=request)
     else:
         if attempt.handoff_validator is None:
@@ -523,6 +556,8 @@ def _generate_cached_summary_response(request, attempt):
     retry = _cached_compact_repair_request(request, reason)
     budget = _SurfaceBudget(attempt.budget, attempt.calibration)
     if budget.measure(_request_tokens(retry, attempt.message_source)) > budget.tokens:
+        if attempt.reserve_independent:
+            raise _UseIndependentSummary
         if handoff_failure:
             raise compact_handoff_unavailable(f"{handoff_failure}，纠正请求超过输入预算")
         return response
@@ -531,7 +566,11 @@ def _generate_cached_summary_response(request, attempt):
     repaired = _generate_materialized_response(retry, attempt.message_source, attempt=attempt,
                                                stage="auxiliary", source_range=source_range)
     raise_if_compact_interrupted(attempt.interrupt_check)
-    if handoff_failure:
+    if attempt.reserve_independent:
+        repaired_text, failure, _ = _compact_summary_response_facts(repaired, reject_truncated=True)
+        if failure or not attempt.handoff_validator(repaired_text)[0]:
+            raise _UseIndependentSummary
+    elif handoff_failure:
         _, response_failure = compact_summary_response_outcome(repaired, request=retry)
         if response_failure:
             raise compact_handoff_unavailable(f"{handoff_failure}，纠正响应为 {response_failure}")
@@ -591,15 +630,16 @@ def _response_has_tool_calls(response: object) -> bool:
     )
 
 
-# 保留工具定义、system 和历史，工具响应纠正时显式禁止调用。
+# 保留工具定义、system 和历史，每次缓存面纠正都显式禁止工具调用。
 def _cached_compact_repair_request(request: AuxiliaryModelCallRequest, reason: str) -> AuxiliaryModelCallRequest:
     instruction = _HANDOFF_REPAIR_INSTRUCTION if reason == "INVALID_HANDOFF" else _SEGMENT_REPAIR_INSTRUCTION[reason]
     layout = prompt_cache_layout(request.prompt)
     prompt = (CacheStructuredPrompt(layout.stable_prefix, f'{layout.volatile_suffix}\n\n{instruction}',
                                     stable_user_prefix=layout.stable_user_prefix,
-                                    canonical_user_turn=layout.canonical_user_turn)
+                                    canonical_user_turn=layout.canonical_user_turn,
+                                    stable_components=layout.stable_components)
               if layout is not None else f'{request.prompt}\n\n{instruction}')
-    choice = ToolChoice.none('compact_summary_only') if reason == 'TOOL_CALL' else request.tool_choice
+    choice = ToolChoice.none('compact_summary_only')
     return replace(request, prompt=prompt, tool_choice=choice, token_budget=None)
 
 
@@ -709,6 +749,8 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
     def admit_retry():
         raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
         # 退避阶梯为空时运行器在唯一一次发送前也会询问；按即将发送的阶段判定，片段首发仍可用来源推进的额度。
+        if dispatch.attempt.reserve_independent and budget.remaining == 1:
+            raise _UseIndependentSummary
         if not budget.admits(stage):
             raise _compact_attempt_exhausted(budget, stage)
         return True
@@ -722,6 +764,8 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
 def _send_compact_attempt(request, dispatch, budget, stage):
     raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
     # 兼容无内置传输的后端：执行前预留首次发送，内置传输逐次扣减后续发送。
+    if dispatch.attempt.reserve_independent and budget.remaining == 1:
+        raise _UseIndependentSummary
     if not budget.consume(stage):
         raise _compact_attempt_exhausted(budget, stage)
     attempt_id = None
@@ -732,6 +776,8 @@ def _send_compact_attempt(request, dispatch, budget, stage):
         if attempt_id is not None:
             _record_compact_attempt(request, dispatch, stage, attempt_id)
             attempt_id = None
+            if dispatch.attempt.reserve_independent and budget.remaining == 1:
+                raise _UseIndependentSummary
             if not budget.consume("transient"):
                 raise _compact_attempt_exhausted(budget, "transient")
             stage = "transient"
@@ -743,7 +789,7 @@ def _send_compact_attempt(request, dispatch, budget, stage):
         with provider_attempt_admission(admit):
             response = generate_auxiliary_model_response(request)
     except Exception as exc:
-        if not isinstance(exc, CompactAttemptExhausted):
+        if not isinstance(exc, (CompactAttemptExhausted, _UseIndependentSummary)):
             _record_compact_attempt(request, dispatch, stage, attempt_id, failure=exc)
         if not is_empty_provider_response_error(exc):
             raise
@@ -837,6 +883,42 @@ def _request_tokens(request: AuxiliaryModelCallRequest, source=None) -> int:
     return estimate_compact_payload(material)
 
 
+def _generate_independent_summary(request, attempt, source_progress):
+    """直接摘要完整来源；仍超窗时沿用原连续分段合同。"""
+    independent = _summary_only_request(request)
+    budget = compact_cache_surface_budget(request.agent)
+    source = attempt.message_source
+    if _SurfaceBudget(budget, attempt.calibration).measure(_request_tokens(independent, source)) <= budget:
+        try:
+            response = _generate_materialized_response(independent, source, attempt=replace(attempt, budget=budget),
+                                                       stage="auxiliary")
+        except ProviderContextWindowError:
+            if attempt.attempt_budget.remaining <= 0:
+                raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary") from None
+            budget = max(1, budget // 2)
+        else:
+            raise_if_compact_interrupted(attempt.interrupt_check)
+            text, reason, _ = _compact_summary_response_facts(response, reject_truncated=True)
+            if not reason:
+                valid, reason = attempt.handoff_validator(text)
+                if valid:
+                    return response
+            raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary", handoff_failure=reason)
+    return _summarize_or_return_tool_call(
+        request, replace(attempt, budget=min(budget, compact_summary_budget(request.agent))), source_progress,
+    )
+
+
+def _summary_only_request(request, *, native=True):
+    layout = prompt_cache_layout(request.prompt)
+    instruction = (layout.volatile_suffix if layout is not None else request.prompt
+                   ) if native else "保留用户要求、当前进展、未完成工作和文件引用。"
+    return replace(
+        request, prompt=instruction, tools=[], tool_choice=ToolChoice.none("compact_summary_only"),
+        system_instruction=_SUMMARY_SYSTEM_INSTRUCTION, token_budget=None,
+    )
+
+
 # LLM: Only complete textual source may be serialized into contiguous ranges. A segment may split
 # JSON for summarization only; non-text native blocks cannot gain coverage through their JSON refs.
 # The serialized source is summary_source_message's projection (Responses reasoning ciphertext replaced by a
@@ -865,15 +947,7 @@ def _summarize_segments(
             "分段压缩不能将非文本来源的JSON引用视为完整正文",
             code="COMPACT_SOURCE_NON_TEXT",
         )
-    layout = prompt_cache_layout(request.prompt)
-    instruction = (
-        layout.volatile_suffix if layout is not None else request.prompt
-    ) if native else "保留用户要求、当前进展、未完成工作和文件引用。"
-    base = replace(
-        request, prompt=instruction, tools=[], tool_choice=ToolChoice.none("compact_summary_only"),
-        system_instruction=_SUMMARY_SYSTEM_INSTRUCTION,
-        token_budget=None,
-    )
+    base = _summary_only_request(request, native=native)
     # 编码进摘要文字的来源去掉 Responses 加密思考密文（summary_source_message），两遍读取同一投影，一致校验不变。
     factory = (message_source.projected(summary_source_message).json_parts if message_source is not None else
                (lambda: json.JSONEncoder(ensure_ascii=False).iterencode(
