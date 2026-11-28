@@ -314,6 +314,13 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
     output_record["operation_id"] = record.call.operation_id
     output_record["idempotency_key"] = record.call.idempotency_key
     output_record["execution_states"] = list(record.execution_states)
+    # 缓存的输出或工具返回的键不能覆盖本次宿主观测。
+    for name in ("settled_at", "resumed_at"):
+        observed = getattr(record, name, None)
+        if observed is None:
+            output_record.pop(name, None)
+        else:
+            output_record[name] = observed
     # 发起者是宿主结构化事实（model / decision），决策发起的调用另带决策结果编号；工具账与决策账靠它互查
     output_record["actor"] = str(record.actor or "model")
     output_record["decision_ref"] = str(record.decision_ref or "")

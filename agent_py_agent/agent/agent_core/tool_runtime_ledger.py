@@ -127,6 +127,7 @@ def _append_runtime_event(agent: object, archive_record: dict[str, object]) -> N
         "actor": _text(archive_record.get("actor")) or "model",
         "decision_ref": _text(archive_record.get("decision_ref")),
     }
+    payload.update({key: archive_record[key] for key in ("settled_at", "resumed_at") if key in archive_record})
     envelope = _dict_value(archive_record.get("tool_result_envelope"))
     # 动作工具按候选发送过的事实随同一事件落库：自动执行的幂等与“模型已动作”判定只读它
     action = observation_action_payload_from_envelope(envelope.get("observation_action"),

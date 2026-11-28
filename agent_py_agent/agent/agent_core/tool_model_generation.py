@@ -1616,6 +1616,9 @@ def _generate_through_wall_guard_steps(
 
     def _record_first_request() -> None:
         nonlocal segment
+        mark_started = getattr(getattr(state, "ledger", None), "mark_backend_started", None)
+        if mark_started is not None:
+            mark_started(state.call_id)
         if timing is not None:
             segment = timing.start(request.agent, request.params.request_id)
 
@@ -1659,7 +1662,7 @@ def _generate_through_wall_guard_steps(
 
     try:
         worker = MODEL_CALL_POOL.prepare(_target, context=copy_context(),
-                                         on_start=_record_first_request if timing is not None else None)
+                                         on_start=_record_first_request)
     except BaseException:
         worker_retention.release()
         raise

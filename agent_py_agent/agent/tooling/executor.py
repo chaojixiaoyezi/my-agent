@@ -101,6 +101,8 @@ class ToolExecution:
     decision: ActionDecision
     result: ToolResult
     states: tuple[str, ...]
+    settled_at: float | None = field(default=None, kw_only=True, compare=False)
+    resumed_at: float | None = field(default=None, kw_only=True, compare=False)
 
 
 # LLM: 模型参数与宿主配置分离；审批、事件身份、调用来源和征询回调只由可信调用方设置，来源默认 model，不能从 ToolCall 参数提权。
@@ -502,6 +504,8 @@ def _execute_authorized(
         )
     finally:
         liveness.close()
+    # 原执行回执给出的时间独立于后续脱敏或归档投影，旧回执缺字段时保持未知。
+    settled_at = getattr(outcome, "settled_at", None)
     states.append("succeeded" if outcome.ok else _outcome_state(outcome))
     states.append("reconciled")
     if request.host_output_redaction is not None:
@@ -523,7 +527,7 @@ def _execute_authorized(
         states.append("persistence_failed")
     states.extend(("persisted", "projected"))
     observation.finish(result)
-    return ToolExecution(call, decision, result, tuple(states))
+    return ToolExecution(call, decision, result, tuple(states), settled_at=settled_at)
 
 
 # LLM: 条件参数校验必须在 mutating operation claim 前完成；validator 是 deny-only 纯校验器，
@@ -1076,6 +1080,9 @@ def _invoke_with_operation_policy(
                 operation_managed=decision.resolved_effect != "read_only",
             )
         )
+        # 工具内容不能签发宿主时间。写操作等原账本提交，未执行和副作用不明保留未知。
+        outcome.settled_at = (time.time() if decision.resolved_effect == "read_only"
+                              and outcome.handler_executed and outcome.effect_outcome != "unknown" else None)
         if not outcome.ok and not outcome.handler_executed and not outcome.effect_outcome:
             outcome.effect_outcome = "not_started"
         outcome.duration_ms = max(0, _elapsed_ms(started_at))

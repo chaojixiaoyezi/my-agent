@@ -1179,16 +1179,23 @@ def test_parallel_safe_readers_overlap_but_records_keep_provider_order():
     rendezvous = threading.Barrier(2, timeout=2)
     completion_order: list[int] = []
     records: list[int] = []
-    lock = threading.Lock()
+    clocks = []
+    second_settled = threading.Event()
 
     def execute_one(request):
         slot = int(request.call.arguments["slot"])
         rendezvous.wait()
         if slot == 0:
-            time.sleep(0.03)
-        with lock:
-            completion_order.append(slot)
-        return _success(request, f"read {slot}")
+            assert second_settled.wait(5)
+        execution = replace(_success(request, f"read {slot}"), settled_at=time.time())
+        completion_order.append(slot)
+        if slot == 1:
+            second_settled.set()
+        return execution
+
+    def record_one(record):
+        records.append(int(record.call.arguments["slot"]))
+        clocks.append((record.settled_at, record.resumed_at))
 
     execute_tool_round(
         _round_request(
@@ -1205,12 +1212,14 @@ def test_parallel_safe_readers_overlap_but_records_keep_provider_order():
                 {"tool": "read_probe", "slot": 1},
             ],
             execute_one=execute_one,
-            record_one=lambda record: records.append(int(record.call.arguments["slot"])),
+            record_one=record_one,
         )
     )
 
     assert completion_order == [1, 0], "barrier proves the two read handlers overlapped"
     assert records == [0, 1], "durable ToolResult order follows provider call order"
+    assert clocks[0][1] == clocks[1][1]
+    assert 0 < clocks[1][0] <= clocks[0][0] <= clocks[0][1]
 
 
 @pytest.mark.parametrize(
@@ -2211,3 +2220,74 @@ def test_running_tool_input_error_records_actual_results_before_same_error(monke
         assert row.result.output == 'actual completed result'
     assert records[-1].result.handler_executed is False
     assert records[-1].result.effect_outcome == 'not_started'
+
+
+def test_tool_settlement_precedes_parked_body_resume_and_is_carried_to_event(tmp_path):
+    from agent_py_agent.agent.action_protocol import RunScope
+    from agent_py_agent.agent.agent_core.tool_call_archive_record import archive_tool_call_record
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import persist_tool_runtime_ledger
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
+    from agent_py_agent.tests.test_tool_operation_idempotency import _CountingTool
+
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    tool = _CountingTool(started=entered, release=release)
+    tool.runtime_policy = make_test_runtime_policy("read_only")
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    chain = repo.record_run_creation(owner_id="owner-a", run_id=_ROUND_RUN_ID, goal="g")
+    agent = SimpleNamespace(root=tmp_path, home_paths=SimpleNamespace(owner_home_dir=tmp_path),
+                            config=SimpleNamespace(tool_wait_input_reply_enabled=False),
+                            subagents=SimpleNamespace(runtime_db=repo))
+    rows = []
+
+    def execute_one(work):
+        call = work.call
+        return execute_canonical_test_call(tmp_path, tools={call.tool_name: tool},
+            tool_name=call.tool_name, arguments=call.arguments, call_id=call.call_id,
+            operation_id=call.operation_id, run_id=call.run_id, attempt_id=call.attempt_id)
+
+    def record_one(record):
+        row = archive_tool_call_record(agent, record)
+        rows.append(row)
+        persist_tool_runtime_ledger(agent, row)
+
+    scope = RunScope(request_id="req-clock", run_id=_ROUND_RUN_ID, task_id="task-clock", attempt_id=chain["attempt_id"])
+    request = _round_request(agent=agent, params=SimpleNamespace(tool_context=[], task_attributes={},
+        request_id=scope.request_id, task_id=scope.task_id, run_id=scope.run_id, run_scope=scope),
+        tool_rounds=1, response=ModelResponse(text="", backend="test"),
+        calls=[{"tool": "counting_write", "value": 3}], execute_one=execute_one, record_one=record_one)
+    call = replace(request.calls[0], attempt_id=chain["attempt_id"], operation_id="read-clock")
+    steps = round_module.execute_tool_round_steps(replace(request, calls=[call]))
+    try:
+        parked = next(steps)
+        assert entered.wait(5)
+        parked.notify_when_ready(exited.set)
+        release.set()
+        assert exited.wait(5) and parked.exited()
+        before_resume = time.time()
+        assert not rows
+        with pytest.raises(StopIteration):
+            next(steps)
+    finally:
+        release.set()
+        steps.close()
+    [row] = rows
+    [event] = repo.events_for_agent_run(chain["agent_run_id"], event_type="tool_completed")
+    assert event["payload"]["operation_id"] == call.operation_id
+    assert 0 < row["settled_at"] <= before_resume <= row["resumed_at"]
+    assert (event["payload"]["settled_at"], event["payload"]["resumed_at"]) == (row["settled_at"], row["resumed_at"])
+
+
+def test_cancelled_read_without_handler_has_no_settlement_clock(tmp_path):
+    from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
+    from agent_py_agent.tests.test_tool_operation_idempotency import _CountingTool
+
+    tool = _CountingTool()
+    tool.runtime_policy = make_test_runtime_policy("read_only")
+    token = CancellationToken()
+    token.cancel("stop before handler")
+    execution = execute_canonical_test_call(tmp_path, tools={"counting_write": tool}, tool_name="counting_write",
+                                            arguments={"value": 3}, cancellation_token=token)
+    assert not tool.calls and not execution.result.handler_executed
+    assert execution.result.error_code == "CANCELLED"
+    assert execution.settled_at is None

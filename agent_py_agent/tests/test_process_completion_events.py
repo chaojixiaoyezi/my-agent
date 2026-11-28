@@ -153,6 +153,7 @@ def test_posix_process_probes_force_c_locale(monkeypatch, probe, locale_name):
     monkeypatch.delenv("LC_ALL", raising=False)
     monkeypatch.setenv(locale_name, "zh_CN.UTF-8")
     monkeypatch.setenv("PROCESS_LOCALE_TEST_MARKER", "inherited")
+    monkeypatch.setattr(registry_module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", False)
     original_read_text, original_is_dir = Path.read_text, Path.is_dir
 
@@ -199,25 +200,21 @@ def test_macos_process_birth_matches_kernel_under_non_english_locale(monkeypatch
         monkeypatch.setenv("LC_ALL", lc_all)
     monkeypatch.setenv("LANG", "zh_CN.UTF-8")
     monkeypatch.setenv("LC_TIME", "zh_CN.UTF-8")
-    original_run = registry_module.subprocess.run
-    seen = []
+    expected = registry_module.subprocess.check_output(
+        ["ps", "-o", "lstart=", "-p", str(os.getpid())], env={**os.environ, "LC_ALL": "C"}, text=True).strip()
 
-    def observe_ps(argv, **kwargs):
-        assert argv == ["ps", "-o", "lstart=", "-p", str(os.getpid())]
-        child_env = kwargs.get("env") or {}
-        assert child_env.get("LC_ALL") == "C"
-        assert child_env.get("LANG") == "zh_CN.UTF-8"
-        seen.append(argv)
-        return original_run(argv, **kwargs)
+    def reject_ps(*args, **kwargs):
+        pytest.fail("Darwin 内核观察不应启动 ps")
 
-    monkeypatch.setattr(registry_module.subprocess, "run", observe_ps)
+    monkeypatch.setattr(registry_module.subprocess, "run", reject_ps)
     token = capture_process_birth_token(os.getpid())
-    assert len(seen) == 1
     birth = process_birth(os.getpid())
     assert birth is not None
-    seconds = int(datetime.strptime(token.removeprefix("host:"), "%a %b %d %H:%M:%S %Y").timestamp())
+    c_text, observed_birth = token.removeprefix("host:").split("#kb=")
+    assert c_text == expected and observed_birth == birth
+    seconds = int(datetime.strptime(c_text, "%a %b %d %H:%M:%S %Y").timestamp())
     assert seconds == int(birth.split(":", 1)[0])
-    assert token == store_birth(birth)
+    assert token.split("#kb=")[0] == store_birth(birth)
     assert os.environ.get("LC_ALL") == lc_all
 
 
@@ -240,6 +237,7 @@ def legacy_birth_probe(monkeypatch):
         assert kwargs["timeout"] == 2 and kwargs["check"] is False
         return SimpleNamespace(returncode=0, stdout="  六  10/25 04:12:00 2026\n")
 
+    monkeypatch.setattr(registry_module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", False)
     # 每个旧locale样本独立复核，避免其它用例的成功等价缓存掩盖拒读/复用反例。
     monkeypatch.setattr(registry_module, "_LEGACY_BIRTH_EQUIVALENTS", {}, raising=False)
@@ -871,6 +869,8 @@ def native_process_probe(monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", read)
     monkeypatch.setattr(Path, "is_dir", lambda p: False if p == Path("/proc") else original_dir(p))
+    # 无 proc 且没有 Darwin libproc 的 POSIX 仍从 ps 获取兼容投影。
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(module, "_IS_WINDOWS", False)
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr(module, "_DEFAULT_SUBPROCESS_RUN", run, raising=False)

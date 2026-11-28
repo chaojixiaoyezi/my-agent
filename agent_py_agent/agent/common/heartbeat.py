@@ -13,10 +13,12 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import functools
+import locale
 import math
 import os
 import struct
 import sys
+import time
 
 # macOS 读单个进程信息的 sysctl 名字：CTL_KERN、KERN_PROC、KERN_PROC_PID（<sys/sysctl.h> 固定协议值），末位补 pid。
 _DARWIN_PROC_PID_MIB_PROTOCOL = (1, 14, 1)
@@ -47,6 +49,42 @@ def _darwin_sysctl():
     return sysctl
 
 
+@functools.lru_cache(maxsize=1)
+def _darwin_time_locale_api():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.newlocale.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
+    libc.newlocale.restype = ctypes.c_void_p
+    libc.uselocale.argtypes = (ctypes.c_void_p,)
+    libc.uselocale.restype = ctypes.c_void_p
+    libc.freelocale.argtypes = (ctypes.c_void_p,)
+    libc.freelocale.restype = None
+    return libc
+
+
+def darwin_lstart(birth: str, *, localized: bool = False) -> str:
+    """由内核出生秒复现旧 ps lstart；仅在本线程格式化期间采用调用环境的时间语言。"""
+    try:
+        stamp = time.localtime(int(birth.partition(":")[0]))
+        if not localized:
+            return time.asctime(stamp)
+        libc = _darwin_time_locale_api()
+        handle = libc.newlocale(1 << locale.LC_TIME, b"", None)
+        if not handle:
+            return ""
+        try:
+            previous = libc.uselocale(handle)
+            if not previous:
+                return ""
+            try:
+                return time.strftime("%c", stamp)
+            finally:
+                libc.uselocale(previous)
+        finally:
+            libc.freelocale(handle)
+    except (OSError, ValueError, OverflowError, AttributeError):
+        return ""
+
+
 # LLM: 直接读内核记录的启动时刻（sysctl kern.proc.pid），不起子进程、不受 LANG/LC_*/TZ 影响。
 #   旧实现用 ps -o lstart：输出随调用方语言和时区变化（同一进程在 zh_CN 与 C 下、不同 TZ 下字符串都不同），
 #   录入方与核对方环境不同时会把活进程判成“不同”（唯一死亡证据）；每次还要起一个 ps 子进程。
@@ -64,7 +102,7 @@ def _read_darwin_starttime(pid: int) -> str | None:
     if size.value < struct.calcsize(_DARWIN_TIMEVAL_LAYOUT_PROTOCOL):
         return None
     seconds, micros = struct.unpack_from(_DARWIN_TIMEVAL_LAYOUT_PROTOCOL, buffer.raw, 0)
-    return f"{seconds}.{micros:06d}"
+    return f"{seconds}.{micros:06d}" if seconds > 0 and 0 <= micros < 1000000 else None
 
 
 # LLM: 启动指纹只要求“同一台机器上同一进程前后稳定可比”，不要求跨平台统一格式；读不到一律 None（不可核验），

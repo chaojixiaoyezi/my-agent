@@ -694,10 +694,22 @@ class _SchedulerReservationOperations:
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
     def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None) -> dict[str, object]:
         current = _now(now)
-        with self._target_admission(self.get_job(job_id)), self._mutation_scope(asset_lock=False) as (store, admission):
+        # 目标准入只需调度账本快照，独立资产写者无需阻塞预约；在途批次仍由读口与提交锁内各自检查。
+        candidate = self._require_job(
+            self._store_snapshot(readonly=True, asset_lock=False, include_clock=False), job_id,
+        )
+        if candidate["status"] == "deleted":
+            raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
+        with self._target_admission(candidate), self._mutation_scope(asset_lock=False) as (store, admission):
             job = self._require_job(store, job_id)
             if job["status"] == "deleted":
                 raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
+            if scheduler_job_thread_ids(job) != scheduler_job_thread_ids(candidate):
+                raise SchedulerConflictError(
+                    "预约前调度任务的目标线程已变化，未创建运行。请重新读取任务后再预约。",
+                    error_code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED",
+                    details={"effect_outcome": "not_started"},
+                )
             self._reconcile_history_runs_unlocked(store, job_id=job_id)
             if job.get("rules"):
                 from .monitor_state import manual_rule

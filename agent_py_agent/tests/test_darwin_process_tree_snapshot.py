@@ -244,6 +244,7 @@ def test_event_interleaved_root_reuse_cannot_signal_or_confirm(tree, monkeypatch
     ('41001 41001 Z', 0), ('41001 41001 Z Mon Nov  9 11:00:00 2026\nextra', 0),
     ('41001 41001 Z Mon Nov  9 11:00:00 2026', 1)])
 def test_exact_zombie_probe_never_promotes_unknown_output(monkeypatch, output, code):
+    monkeypatch.setattr(registry, 'sys', SimpleNamespace(platform='freebsd'))
     monkeypatch.setattr(registry.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=code, stdout=output))
     assert registry._darwin_zombie_root_info(ROOT) is None
 
@@ -256,9 +257,20 @@ def test_exact_zombie_probe_preserves_original_date_token_and_never_enumerates_h
         assert kwargs['stdin'] == registry.subprocess.DEVNULL and kwargs['env']['LC_ALL'] == 'C'
         return SimpleNamespace(returncode=0, stdout='41001 41001 Z+ Mon Nov  9 11:00:00 2026\n')
 
+    monkeypatch.setattr(registry, 'sys', SimpleNamespace(platform='freebsd'))
     monkeypatch.setattr(registry.subprocess, 'run', run)
     assert registry._darwin_zombie_root_info(ROOT) == (ROOT, 'host:Mon Nov  9 11:00:00 2026')
     assert calls == [['ps', '-p', str(ROOT), '-o', 'pid=,pgid=,stat=,lstart=']]
+
+
+def test_exact_zombie_probe_never_enumerates_host(monkeypatch):
+    birth = "1794249600:000123"
+    monkeypatch.setattr(registry, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", lambda pid: (ROOT, birth) if pid == ROOT else None)
+    monkeypatch.setattr(registry, "_PID_BIRTH_TOKEN_CACHE", {(ROOT, birth): "host:date#kb=" + birth})
+    monkeypatch.setattr(registry.subprocess, "run", lambda *a, **k: pytest.fail("不应启动 ps"))
+    assert registry._darwin_zombie_root_info(ROOT) == (ROOT, "host:date#kb=" + birth)
+    assert registry._darwin_zombie_root_info(CHILD) is None
 
 
 def test_cached_zombie_identity_uses_fresh_kernel_birth_without_ps(monkeypatch):
@@ -344,7 +356,7 @@ def test_zombie_kernel_unknown_never_borrows_cached_identity(monkeypatch, failur
     monkeypatch.setattr(registry.subprocess, 'run', empty_ps)
     assert registry._darwin_zombie_kernel_identity(ROOT) is None
     assert registry._darwin_zombie_root_info(ROOT) is None
-    assert len(calls) == 1
+    assert not calls
 
 
 @pytest.mark.parametrize('platform', ['linux', 'freebsd', 'win32'])

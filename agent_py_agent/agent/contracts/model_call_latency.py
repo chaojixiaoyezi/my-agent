@@ -28,11 +28,12 @@ def _milliseconds(value: object) -> int | None:
 def model_call_latency_facts(record: object) -> dict[str, int]:
     total = _milliseconds(getattr(record, "total_latency_seconds", None))
     first = _milliseconds(getattr(record, "first_token_latency_seconds", None))
+    dispatch = _milliseconds(getattr(record, "backend_dispatch_wait_seconds", None)) or 0
     split = total is not None and first is not None and first <= total
     return {
         "model_latency_ms": total or 0,
         "first_token_wait_ms": first or 0,
-        "post_first_token_ms": total - first if split else 0,
+        "post_first_token_ms": max(0, total - first - dispatch) if split else 0,
         "timed_model_call_count": int(total is not None),
         "first_token_timed_call_count": int(first is not None),
         "split_latency_call_count": int(split),

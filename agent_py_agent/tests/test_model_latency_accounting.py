@@ -123,3 +123,66 @@ def test_unknown_or_invalid_clock_never_becomes_observed_zero(value):
 def test_zero_latency_is_real_timed_observation():
     facts = model_call_latency_facts(SimpleNamespace(total_latency_seconds=0.0, first_token_latency_seconds=0.0))
     assert facts["timed_model_call_count"] == facts["first_token_timed_call_count"] == facts["split_latency_call_count"] == 1
+
+
+def test_prepared_queue_time_is_separate_from_backend_first_token(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.agent_core import tool_model_generation as generation
+    from agent_py_agent.agent.agent_core.model.call_runtime import record_model_call_first_token
+    from agent_py_agent.agent.gateway_parts import request_continuation
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.observability.task_call_inspector import (
+        TaskCallInspector,
+        bind_model_call_telemetry,
+        record_model_call_telemetry,
+    )
+    from agent_py_agent.tests.test_hc_b13_executor_yield import _claim
+    from agent_py_agent.tests.test_rework_r3_model_worker_cancellation import (
+        _guard_request,
+        _guard_state,
+    )
+
+    ledger, clock = _ledger()
+    ledger.started(ModelCallStartedParams("queued", "test", "model", 100_000, run_id="run"))
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path))
+    bind_model_call_telemetry(ledger, "queued", agent, SimpleNamespace(task_id="ttft", run_id="run"))
+    claim = _claim(tmp_path, "ttft")
+    paths = gateway_paths_from_root(claim.path.parent.parent.parent)
+    with gateway_turn_transition(paths, claim.request_id):
+        pass
+    record_wait = request_continuation._record_model_wait
+
+    def prepared(*args, **kwargs):
+        assert args[2] == "prepared"
+        clock.now += 20.0
+        return record_wait(*args, **kwargs)
+
+    def generate(*args):
+        clock.now += 0.25
+        estimate = SimpleNamespace(prefill_seconds=3.0, first_token_seconds=1.0)
+        record_model_call_first_token(ledger, "queued", "回答", estimate)
+        clock.now += 1.75
+        return "ok"
+
+    monkeypatch.setattr(request_continuation, "_record_model_wait", prepared)
+    monkeypatch.setattr(generation, "_generate_backend_response", generate)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scheduler = request_continuation.GatewayRequestContinuations(pool)
+        def steps():
+            return generation._generate_through_wall_guard_steps(
+                _guard_request(), _guard_state(ledger, "queued"), force_park=True)
+        assert scheduler.submit(claim, steps).result(timeout=5) == "ok"
+        scheduler.drain().result(timeout=5)
+
+    row = ledger.finished(ModelCallFinishParams("queued", output_tokens=1))
+    assert row.first_token_latency_seconds == 0.25
+    assert row.cache_suspected
+    assert row.total_latency_seconds == 22
+    facts = model_call_latency_facts(row)
+    assert (facts["first_token_wait_ms"], facts["post_first_token_ms"]) == (250, 1750)
+    record_model_call_telemetry(ledger, row)
+    info, = TaskCallInspector(tmp_path).get_task_call_detail("ttft")["rounds"]
+    assert info["stages_ms"]["backend_dispatch_wait_ms"] == 20_000
+    assert (info["first_token_wait_ms"], info["duration_ms"]) == (250, 22_000)

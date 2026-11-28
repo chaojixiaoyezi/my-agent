@@ -191,6 +191,8 @@ class ToolCallRecordParams:
     decision_ref: str = ""
     # 宿主明确延后且尚未进入handler，不作为执行失败或停滞观察。
     deferred: bool = False
+    settled_at: float | None = None
+    resumed_at: float | None = None
 
     @property
     def payload(self) -> dict[str, object]:
@@ -500,6 +502,7 @@ def _execute_parallel_step(
         bulkhead=True,
         park=park,
     )
+    resumed_at = time.time()
     transition_index = 0
     for outcome_idx, outcome_call, started_at, execution in outcomes:
         try:
@@ -531,6 +534,7 @@ def _execute_parallel_step(
                 outcome_idx,
                 started_at,
                 execution,
+                resumed_at=resumed_at,
             )
         progress.subagent_output_written |= wrote_output
         if transition and not transition_index:
@@ -1236,6 +1240,8 @@ def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
             execution = future.result()
     if promoted and promoted[-1] is not None:
         request.agent._current_run_task_workspace = promoted[-1]
+    if isinstance(execution, ToolExecution):
+        execution = fast_replace(execution, resumed_at=time.time())
     return execution
 
 
@@ -1449,7 +1455,10 @@ def _record_execution(
     idx: int,
     started_at: float,
     execution: ToolExecution,
+    *,
+    resumed_at: float | None = None,
 ) -> tuple[bool, dict[str, str] | None]:
+    resumed_at = execution.resumed_at or resumed_at or time.time()
     call = execution.call
     result = execution.result
     if result.duration_ms <= 0:
@@ -1480,6 +1489,7 @@ def _record_execution(
                 call,
                 result,
                 execution.states,
+                settled_at=execution.settled_at, resumed_at=resumed_at,
                 model_call=_model_visible_call(request, idx, call),
                 actor=request.actor,
                 decision_ref=request.decision_ref,
@@ -1685,6 +1695,7 @@ def _runtime_transition_after_tool(
 
 def _record_completed_before_input_error(request, outcomes, error):
     """输入失源只打断后续执行；已退出worker的原结果仍按provider顺序配对，不触发新host动作。"""
+    resumed_at = time.time()
     last_idx = 0
     for idx, call, started_at, execution in outcomes:
         last_idx = idx
@@ -1694,6 +1705,7 @@ def _record_completed_before_input_error(request, outcomes, error):
                 _finished_status(result), started_at, result))
             request.record_one(ToolCallRecordParams(request.params, request.tool_rounds, idx, call,
                 result, execution.states, model_call=_model_visible_call(request, idx, call),
+                settled_at=execution.settled_at, resumed_at=resumed_at,
                 actor=request.actor, decision_ref=request.decision_ref))
         except BaseException as recording_error:
             error.add_note(f"completed call receipt {idx}: {type(recording_error).__name__}")

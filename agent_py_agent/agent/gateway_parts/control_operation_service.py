@@ -1051,6 +1051,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
         evidence_stop_targets,
         merge_acted,
         redeliver_stop_interrupts,
+        refresh_stop_runner_freeze,
         settle_marked_queued_stops,
         stop_targets_scope,
     )
@@ -1064,18 +1065,28 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, owner_management_s
         count_stop_outcome("legacy_physical_exit_unconfirmed")
         return unconfirmed
     scope = _receipt_scope(receipt)
+    advanced = manifest
     if manifest.get("pending_database_fence"):
         from .stop_convergence import publish_stop_manifest
 
         advanced = publish_stop_manifest(agent, paths, scope, manifest, receipt.operation_id)
-        if advanced != manifest:
-            manifest = advanced
-            receipt = replace(receipt, stop_manifest=manifest)
+    if advanced.get("pending_runner_freeze") and (advanced is manifest or not advanced["frozen_at"]):
+        advanced = refresh_stop_runner_freeze(agent, scope, advanced)
+    changed = advanced != manifest
+    if changed:
+        manifest = advanced
+        receipt = replace(receipt, stop_manifest=manifest)
+        if receipt.state != "physical_exit_unconfirmed":
             _stop_receipt_write(paths, receipt, owner_management_source)
     if receipt.state == "physical_exit_unconfirmed":
         settle_marked_queued_stops(agent, paths, scope, manifest)
         convergence = evaluate_stop_proofs(agent, paths, scope, manifest)
         if not (convergence["converged"] and _stop_manifest_exact(manifest)):
+            if changed:
+                # 库栅栏可能已提交而子代证据过期；同次写入新的清单和准确的未决事项。
+                result = _stop_convergence_result(manifest, receipt.result, convergence, receipt.state)
+                receipt = replace(receipt, result=result, updated_at=time.time())
+                _stop_receipt_write(paths, receipt, owner_management_source)
             return receipt
         return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0, first=False,
                                      owner_management_source=owner_management_source)
@@ -1116,12 +1127,16 @@ def _stop_deadline_origin(manifest) -> float:
 
 def _stop_needs_drive(receipt) -> bool:
     if receipt.state == "physical_exit_unconfirmed":
-        return bool((receipt.stop_manifest or {}).get("pending_database_fence"))
+        from .stop_convergence import stop_runner_freeze_expired
+
+        manifest = receipt.stop_manifest or {}
+        return bool(manifest.get("pending_database_fence") or
+                    manifest.get("pending_runner_freeze") and not stop_runner_freeze_expired(manifest))
     return receipt.state in _STOP_IN_PROGRESS_STATES
 
 
 def _stop_manifest_exact(manifest) -> bool:
-    return manifest["complete"] and not manifest.get("acted_partial")
+    return manifest["complete"] and not manifest.get("pending_runner_freeze") and not manifest.get("acted_partial")
 
 
 def _redriven_stop_result(receipt, outcome, acted):
@@ -1150,6 +1165,9 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
 
     manifest = receipt.stop_manifest
     scope = _receipt_scope(receipt)
+    # 原车道必须拿到本控制锁才能补采；在首个 POST 内反复核读同一待补快照没有进展。
+    if manifest.get("pending_runner_freeze"):
+        wait_seconds = 0.0
     until = time.monotonic() + max(0.0, wait_seconds)
     convergence = _settle_and_evaluate_stop(agent, paths, scope, manifest)
     yielded = False
@@ -1376,7 +1394,7 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool:
                 return True
             updated = _continue_stop_operation_locked(agent, paths, receipt,
                 **({} if source is None else {"owner_management_source": source}))
-            if updated.state == "physical_exit_unconfirmed" and _stop_needs_drive(updated):
+            if updated.state == "physical_exit_unconfirmed" and updated.stop_manifest.get("pending_database_fence"):
                 # 超过收敛期限的持续写锁也沿原车道的有界失败退避，保留回执供准确重试。
                 code = updated.stop_manifest["fence_errors"]["database_publish"]
                 raise TimeoutError(f"database fence remains pending: {code}")
@@ -1495,10 +1513,11 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id, *, own
             return _legacy_stop_unconfirmed(paths, receipt)
         if (receipt.stop_manifest is not None and receipt.dispatch is None
                 and _stop_needs_drive(receipt)):
-            from .stop_convergence import restore_stop_obligation
+            from .stop_convergence import restore_stop_obligation, stop_runner_freeze_expired
 
-            # 停止义务只是车道的发现入口，不是回执：缺失时补上（一次 stat，登记时间沿用冻结时刻），回执本身仍只读。
-            restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(receipt.stop_manifest))
+            # 已过补采期限的单独 runner 缺口只能只读投影；库栅栏沿原义务继续补交。
+            if receipt.stop_manifest.get("pending_database_fence") or not stop_runner_freeze_expired(receipt.stop_manifest):
+                restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(receipt.stop_manifest))
             return _past_deadline_stop_projection(agent, paths, receipt)
         return receipt
     if receipt.state == "executing":

@@ -353,7 +353,8 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
             extra["stages_ms"] = sub
         points.append(("model_call_started", started, extra))
         if "first_token_wait_ms" in extra:
-            points.append(("first_token", started + extra["first_token_wait_ms"] / 1000.0, dict(identity)))
+            to_token = sub.get("backend_dispatch_wait_ms", 0.0) + extra["first_token_wait_ms"]
+            points.append(("first_token", started + to_token / 1000.0, dict(identity)))
         if "duration_ms" in extra:
             points.append(("model_call_finished", started + extra["duration_ms"] / 1000.0, dict(identity)))
     if isinstance(operations, dict):

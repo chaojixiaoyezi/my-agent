@@ -5,6 +5,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, current_thread
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.concurrency.work_item_pool import ParkedFutureGroup
 from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
@@ -94,6 +96,81 @@ def test_blocked_physical_start_uses_dedicated_probe_and_leaves_other_owner_runn
         assert scheduler.drain().result(_WAIT) is None
     assert len(first.start_threads) == len(second.start_threads) == len(third.start_threads) == 1
     assert all(parked.start_threads[0].startswith("actual-ready") for parked in (first, second, third))
+
+
+
+@pytest.mark.parametrize("claim_change", ["none", "cancel", "replace"])
+@pytest.mark.parametrize("probe_busy", [True, False])
+def test_settled_tool_resumes_without_probe_and_rechecks_claim(tmp_path, monkeypatch, claim_change, probe_busy):
+    from contextvars import copy_context
+
+    from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+    from agent_py_agent.agent.gateway_parts import request_continuation
+
+    held = _HeldStart(Event(), Event())
+    monkeypatch.setattr(request_continuation, "_record_model_wait", lambda *_args, **_kwargs: "recorded")
+    claim = _claim(tmp_path, "tool")
+    release_tool, subscribed, initial_probe = Event(), Event(), Event()
+    reads = []
+    read = request_continuation.read_json_snapshot
+
+    def read_claim(path, **kwargs):
+        result = read(path, **kwargs)
+        if path == claim.path:
+            reads.append(current_thread().name)
+            if current_thread().name.startswith("probe"):
+                initial_probe.set()
+        return result
+
+    monkeypatch.setattr(request_continuation, "read_json_snapshot", read_claim)
+
+    def subscribe(current_claim, parked, wake):
+        if current_claim is claim:
+            subscribed.set()
+
+    def model_steps():
+        yield held
+
+    def read_file():
+        assert release_tool.wait(_WAIT)
+        return claim.path.read_bytes()
+
+    def tool_steps():
+        future = tool_wait_input.submit_wait_item(SimpleNamespace(run=read_file, captured_context=copy_context()))
+        request = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(tool_wait_input_reply_enabled=False)),
+                                  params=SimpleNamespace())
+        [result] = yield from tool_wait_input.await_tool_futures_steps(request, [future])
+        return result, is_interrupted()
+
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="exec") as body,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="probe") as ready):
+        scheduler = GatewayRequestContinuations(body, max_running=1, ready_executor=ready, subscribe_parked=subscribe)
+        model = scheduler.submit(_claim(tmp_path, "model"), model_steps, owner_key="A") if probe_busy else None
+        try:
+            if probe_busy:
+                assert held.entered.wait(_WAIT)
+            tool = scheduler.submit(claim, tool_steps, owner_key="B")
+            assert subscribed.wait(_WAIT)
+            if not probe_busy:
+                assert initial_probe.wait(_WAIT)
+            contents = json.loads(claim.path.read_bytes())
+            if claim_change == "cancel":
+                contents["cancel_requested"] = True
+            elif claim_change == "replace":
+                contents["lease_epoch"] += 1
+            claim.path.write_text(json.dumps(contents))
+            release_tool.set()
+            result, interrupted = tool.result(timeout=_WAIT / 2)
+            assert json.loads(result) == contents
+            assert interrupted is (claim_change != "none")
+            assert [name.split("_")[0] for name in reads] == (["exec"] if probe_busy else ["probe", "exec"])
+            assert model is None or not model.done()
+        finally:
+            release_tool.set()
+            held.release.set()
+            held.worker.set_result(None)
+            scheduler.drain(cancel_active=False).result(_WAIT)
 
 
 def test_obsolete_callback_cannot_requeue_current_park_generation(tmp_path, monkeypatch):

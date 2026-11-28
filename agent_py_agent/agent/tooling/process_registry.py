@@ -57,7 +57,7 @@ _PID_BIRTH_TOKEN_CACHE: OrderedDict[tuple[int, str], str] = OrderedDict()
 # 出生身份投影缓存最多保留2048项，不代表实例仍存活。
 _PID_BIRTH_TOKEN_CACHE_MAX_COUNT = 2048
 # 出生身份投影的同键在途采集（键同缓存）；只在全局锁下登记/移除，跟随者锁外等待领头者完成。
-_PID_BIRTH_TOKEN_FLIGHTS: dict[tuple[int, str], threading.Event] = {}
+_PID_BIRTH_TOKEN_FLIGHTS: dict[tuple[int, str] | tuple[int, str, str], threading.Event] = {}
 _PS_RELATION_CACHE: dict[str, tuple[float, dict[int, int], bool]] = {}
 _PS_RELATION_CACHE_LOCK = threading.Lock()
 # 只读ps关系表最多复用0.25秒；终止选取仍强制新鲜观察。
@@ -1299,13 +1299,14 @@ def _darwin_zombie_kernel_identity(pid: int) -> tuple[int, str] | None:
 
 
 def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
-    """先核同一原生僵尸出生/组；未知仍点查原ps，不枚举主机或复用存活缓存。"""
-    if _native_posix_probe_enabled():
+    """从同一个内核记录核对僵尸的组和微秒出生时刻，观察不到时保持未知。"""
+    if sys.platform == "darwin":
         identity = _darwin_zombie_kernel_identity(pid)
-        if identity is not None:
-            group, birth = identity
-            token = _cached_host_birth_token(pid, birth, observe_birth=_observed_zombie_birth)
-            return (group, token) if token else None
+        if identity is None:
+            return None
+        group, birth = identity
+        token = _cached_host_birth_token(pid, birth, observe_birth=_observed_zombie_birth)
+        return (group, token) if token else None
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "pid=,pgid=,stat=,lstart="],
@@ -1682,13 +1683,15 @@ def _process_is_zombie(pid: int) -> bool:
             return stat.rsplit(")", 1)[1].split()[0] in {"Z", "X"}
         except (OSError, IndexError):
             return False
-    if _native_posix_probe_enabled():
+    if sys.platform == "darwin" or _native_posix_probe_enabled():
         try:
             terminated = _native_kernel_terminated(int(pid))
             if isinstance(terminated, bool):
                 return terminated
         except (ImportError, OSError, TypeError, ValueError, AttributeError):
             pass
+    if sys.platform == "darwin":
+        return _darwin_zombie_kernel_identity(pid) is not None
     try:
         result = subprocess.run(
             ["ps", "-o", "stat=", "-p", str(pid)],
@@ -1727,7 +1730,7 @@ def capture_process_birth_token(pid: int) -> str:
         return f"proc:{stat.rsplit(')', 1)[1].split()[19]}"
     except (IndexError, OSError):
         pass
-    if _native_posix_probe_enabled():
+    if sys.platform == "darwin" or _native_posix_probe_enabled():
         # store_birth在Darwin只投影到秒；必须保留原pbi_start_tvsec:pbi_start_tvusec作为键。
         kernel_birth = _observed_kernel_birth(pid)
         if kernel_birth:
@@ -1921,6 +1924,19 @@ def _cached_host_birth_token(
 # LLM: ps抛OSError或超时/空响应/失败退出时一律保守返回空串，不污染缓存，不制造第二种token格式。
 # 函数用途: 保留原Windows及ps命令和子进程环境；已知内核身份附加微秒后缀，不改父环境。
 def _read_host_birth_token(pid: int, *, kernel_birth: str | None = None) -> str:
+    if sys.platform == "darwin":
+        from ..common.heartbeat import _read_darwin_starttime, darwin_lstart
+
+        observed = _read_darwin_starttime(pid)
+        birth = observed.replace(".", ":") if observed else None
+        if not birth or (kernel_birth and kernel_birth != birth):
+            return ""
+        # sysctl 与 libproc 读取同一内核出生时刻，须投影为旧 Store 在当前 LC_TIME 下的完整指纹。
+        # 仅原投影本身不可用时，沿用历史 LC_ALL=C 的 ps 表示。
+        if kernel_birth is None and (projected := _native_host_birth_text(birth)):
+            return projected
+        text = darwin_lstart(birth)
+        return f"host:{text}#kb={birth}" if text else ""
     if _IS_WINDOWS:
         command = (
             f"(Get-Process -Id {int(pid)} -ErrorAction Stop)."
@@ -1990,24 +2006,48 @@ def _birth_token_matches(pid: int, expected_birth_token: str, current_token: str
             month = months.index(fields[1].lower()) + 1
             time.strptime(f"{month} {fields[2]} {fields[3]} {fields[4]}", "%m %d %H:%M:%S %Y")
         except ValueError:
-            key = (pid, expected_birth_token, current)
-            # 锁只护等价表的查找与发布；原生locale的ps在锁外执行，不让一次慢ps串行化其它PID的身份核对。
-            with _LEGACY_BIRTH_CACHE_LOCK:
-                if key in _LEGACY_BIRTH_EQUIVALENTS:
-                    return True
-            native = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=2, check=False)
-            value = " ".join(native.stdout.split())
-            if native.returncode != 0 or not value:
-                raise OSError("native process birth observation unavailable") from None
-            if value != " ".join(expected_birth_token[5:].split()):
-                return False
-            with _LEGACY_BIRTH_CACHE_LOCK:
-                _LEGACY_BIRTH_EQUIVALENTS[key] = None
-                if len(_LEGACY_BIRTH_EQUIVALENTS) > _LEGACY_BIRTH_CACHE_MAX_COUNT:
-                    _LEGACY_BIRTH_EQUIVALENTS.pop(next(iter(_LEGACY_BIRTH_EQUIVALENTS)))
-            return True
+            if sys.platform == "darwin":
+                from ..common.heartbeat import darwin_lstart
+
+                observed = capture_process_birth_token(pid)
+                if not observed or "#kb=" not in observed or not _birth_tokens_match(current, observed):
+                    raise OSError("native process birth observation unavailable") from None
+                value = darwin_lstart(observed.rsplit("#kb=", 1)[1], localized=True)
+                if not value:
+                    raise OSError("native process birth observation unavailable") from None
+                return value.split() == expected_birth_token[5:].split()
+            return _legacy_locale_birth_matches(pid, expected_birth_token, current)
     return False
+
+
+def _legacy_locale_birth_matches(pid: int, expected: str, current: str) -> bool:
+    """其它 POSIX 平台同一指纹只发起一次在途 ps；异常和不匹配都不会存成成功凭据。"""
+    key = (pid, expected, current)
+    while True:
+        with _LEGACY_BIRTH_CACHE_LOCK:
+            if key in _LEGACY_BIRTH_EQUIVALENTS:
+                return True
+            flight = _PID_BIRTH_TOKEN_FLIGHTS.get(key)
+            if flight is None:
+                flight = _PID_BIRTH_TOKEN_FLIGHTS[key] = threading.Event()
+                break
+        flight.wait()
+    try:
+        observed = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=2, check=False)
+        if observed.returncode or not observed.stdout.strip():
+            raise OSError("native process birth observation unavailable")
+        if observed.stdout.split() != expected[5:].split():
+            return False
+        with _LEGACY_BIRTH_CACHE_LOCK:
+            _LEGACY_BIRTH_EQUIVALENTS[key] = None
+            if len(_LEGACY_BIRTH_EQUIVALENTS) > _LEGACY_BIRTH_CACHE_MAX_COUNT:
+                _LEGACY_BIRTH_EQUIVALENTS.pop(next(iter(_LEGACY_BIRTH_EQUIVALENTS)))
+        return True
+    finally:
+        with _LEGACY_BIRTH_CACHE_LOCK:
+            _PID_BIRTH_TOKEN_FLIGHTS.pop(key, None)
+        flight.set()
 
 
 # LLM: 指纹仍决定发送信号资格；只允许精确或经原生locale复核匹配，未知不能借PID存活升级为同一实例。

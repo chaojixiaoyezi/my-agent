@@ -222,7 +222,7 @@ def test_failed_canonical_commit_leaves_capacity_unavailable(tmp_path, monkeypat
 # LLM: 调度接缝仅用于把手动维护与自动生产接线的观察分开，不跳过任何业务断言。
 # 函数用途: 关闭本测试中竞争的后台线程，让失败状态可以确定性复查。
 def _disable_maintenance(monkeypatch):
-    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda self: None, raising=False)
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda self, *, state=None: None)
 
 
 # LLM: 所有旧格式样例都包含模型必填 thought/plan，避免夹具 TypeError 冒充迁移缺陷。
@@ -538,14 +538,19 @@ def test_index_lookup_apis_keep_system_ordinals_and_cover_ownership(tmp_path, mo
     with monkeypatch.context() as hot:
         hot.setattr(os, "scandir", _unexpected_scan)
         hot.setattr(Path, "glob", _unexpected_scan)
+        sqlite_pool.retire_idle_connections(now=float("inf"))
         before = _fd_count()
+        assert next_index("parent", 1) == 20
+        warm = _fd_count()
         for _ in range(40):
             assert next_index("parent", 1) == 20
             assert next_index("parent", 2) == 30
             assert next_index("missing", 1) == 1
             assert known(["done", "missing", "done", "failed"]) == {"done", "failed"}
             assert children("parent") == ["running", "failed", "blocked"]
-            assert _fd_count() - before == 0
+            assert _fd_count() == warm
+        sqlite_pool.retire_idle_connections(now=float("inf"), path=index.path)
+        assert _database_fd_count(index.path) == 0 and _fd_count() == before
     restarted = SubagentRunIndex(workspace)
     assert restarted.next_system_index("parent", 1) == 20
     assert restarted.known_ids(["other"]) == {"other"}
@@ -645,11 +650,14 @@ def test_prepare_run_index_is_bounded_and_repairs_pending(tmp_path, monkeypatch)
     manager.persistence.run_index.mark_pending(task.id)
     with monkeypatch.context() as hot:
         hot.setattr(os, "scandir", _unexpected_scan)
+        sqlite_pool.retire_idle_connections(now=float("inf"))
         before = _fd_count()
         report = prepare()
         assert report["pending"] == 0
         assert manager.persistence.run_index.active_counts() == (1, 0)
-        assert _fd_count() - before == 0
+        sqlite_pool.retire_idle_connections(now=float("inf"), path=manager.persistence.run_index.path)
+        assert _database_fd_count(manager.persistence.run_index.path) == 0
+        assert _fd_count() == before
 
 
 # LLM: 索引包含 owner 私有的谱系及合约身份，新建权限不得由进程 umask 放宽。M15（C6.1）起首次读取后本线程保留一条
@@ -674,7 +682,9 @@ def test_run_index_file_is_private_and_descriptors_are_closed(tmp_path):
     with index.connect() as db:
         sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + window)
         assert db.execute("SELECT 1").fetchone() == (1,)
-        assert _database_fd_count(index.path) == 1
+        # POSIX SQLite 会为活跃事务保留同 inode 的旧读 FD，避免关闭它时释放其它连接的文件锁。
+        assert sqlite_pool.held_connections_by_db()[str(index.path)] == {"in_use": 1, "idle": 0}
+        assert 1 <= _database_fd_count(index.path) <= 2
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + window)
     assert _database_fd_count(index.path) == 0
     assert _fd_count() == before
@@ -794,9 +804,8 @@ def test_reuse_candidates_keep_earliest_canonical_order(tmp_path, monkeypatch):
     assert [task.id for task in selected] == [older.id, newer.id]
 
 
-# LLM: 调用方一轮 prepare 只允许一个固定 pending 页，剩余未知继续阻止容量；下一轮再精确续修。M15（C6.1）起本库连接
-#   按线程复用，失败的读取也可能结束该连接，所以描述符分两部分核对：除本库外的进程描述符保持 prepare 前的基线，本库至多
-#   保留本线程一条闲置连接；过期回收后整体回到基线。开头先回收闲置连接，基线不含任何本库连接。
+# 一轮 prepare 只处理一页 pending；未决行仍占容量，后续按准确身份续修。该索引区分只读与可写连接。
+#   逐项计入主库及 WAL 侧车的描述符；其余进程描述符和过期回收后的总数必须回到原基线。
 # 函数用途: 验证首存未发表库存超过一页时同步恢复上界为 64，不用目录发现，且不泄漏描述符。
 def test_prepare_pending_recovery_has_fixed_batch_and_zero_fd_delta(tmp_path, monkeypatch):
     _disable_maintenance(monkeypatch)
@@ -814,20 +823,34 @@ def test_prepare_pending_recovery_has_fixed_batch_and_zero_fd_delta(tmp_path, mo
     with monkeypatch.context() as hot:
         hot.setattr(os, "scandir", _unexpected_scan)
         before = _fd_count()
+
+        def assert_fd_budget():
+            # 只读快照与可写恢复分开借用，WAL 连接还可持有日志和进程共享的 SHM。
+            main_fds = _database_fd_count(index.path)
+            assert main_fds <= 2
+            side_fds = 0
+            for suffix in ("-wal", "-shm"):
+                path = Path(str(index.path) + suffix)
+                if path.exists():
+                    count = _database_fd_count(path)
+                    assert count <= 2
+                    side_fds += count
+            assert _fd_count() - main_fds - side_fds == before
+
         report = manager.persistence.prepare_run_index()
         assert report["discarded"] == 64 and report["pending"] == 1
         assert not report["errors"]
-        # 剩余未知占位仍按 active 计入容量，并阻止任何作用域的请求选择，直到下一轮续修。
+        # 已记录完整 scope 的占位只阻断自身谱系；容量继续高估到下次维护。
         assert index.active_counts() == (1, 0)
+        (pending_id, _, _), = index.pending_rows(batch_size=2)
         with pytest.raises(RuntimeError, match="pending"):
-            index.request_ids(("any-root",), "", None)
-        assert _database_fd_count(index.path) <= 1
-        assert _fd_count() - _database_fd_count(index.path) == before
+            index.request_ids((pending_id,), "", None)
+        assert index.request_ids(("unrelated-root",), "", None) == []
+        assert_fd_budget()
         report = manager.persistence.prepare_run_index()
         assert report["discarded"] == 1 and report["pending"] == 0
         assert index.active_counts() == (0, 0)
-        assert _database_fd_count(index.path) <= 1
-        assert _fd_count() - _database_fd_count(index.path) == before
+        assert_fd_budget()
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + window)
     assert _database_fd_count(index.path) == 0
     assert _fd_count() == before
@@ -1050,18 +1073,29 @@ def test_creation_manager_reads_prepare_pending_projection(tmp_path, monkeypatch
         request_scope_runs,
     )
 
-    _disable_maintenance(monkeypatch)
     manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
     task = manager.create_run(goal="已发表但投影中断", parent_id="parent", root_id="parent")
     manager.persistence.run_index.mark_pending(task.id, task=task)
     with monkeypatch.context() as hot:
-        hot.setattr(os, "scandir", _unexpected_scan)
+        reader = threading.get_ident()
+        scandir = os.scandir
+
+        def guard_hot_scan(*args, **kwargs):
+            if threading.get_ident() == reader:
+                return _unexpected_scan(*args, **kwargs)
+            return scandir(*args, **kwargs)
+
+        hot.setattr(os, "scandir", guard_hot_scan)
         if entry == "capacity":
             assert creation_capacity_counts(SimpleNamespace(subagents=manager), "") == (1, 0)
         elif entry == "request":
             assert [item.id for item in request_scope_runs(manager, {"parent"}, "", None)] == [task.id]
         else:
             assert creation_run_index(manager).active_counts() == (1, 0)
+        worker = manager.persistence._run_index_maintenance_thread
+        worker.join(10)
+        assert not worker.is_alive()
+        assert not manager.persistence._run_index_maintenance_report["errors"]
     assert manager.persistence.run_index.coverage()["pending"] == 0
 
 

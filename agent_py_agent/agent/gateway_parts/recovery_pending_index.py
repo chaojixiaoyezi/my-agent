@@ -502,11 +502,17 @@ class RecoveryPendingIndex:
 
     def _refresh_position(self, db, kind):
         names = ("audit", "identity", "cookie", "directory", "pass", "scan_after")
-        return tuple(self._get(db, f"{name}_{kind}") for name in names)
+        keys = tuple(f"{name}_{kind}" for name in names)
+        values = dict(db.execute("SELECT key,value FROM meta WHERE key IN (?,?,?,?,?,?)", keys))
+        return tuple(values.get(key, "") for key in keys)
 
-    def _entry(self, db, kind, key):
-        return db.execute("SELECT version,pending,stamp FROM entries WHERE kind=? AND request_id=?",
-                          (kind, key)).fetchone()
+    def _page_entries(self, db, kind, keys):
+        if not keys:
+            return {}
+        slots = ",".join("?" for _ in keys)
+        rows = db.execute(f"SELECT request_id,version,pending,stamp FROM entries "
+                          f"WHERE kind=? AND request_id IN ({slots})", (kind, *keys))
+        return {key: (version, pending, stamp) for key, version, pending, stamp in rows}
 
     def refresh(self, kind: str, directory: Path, *, force: bool = False) -> tuple[tuple[str, int, int], ...]:
         """锁外扫描一个目录页及一页已知键，用原位置和逐行版本核验后发布。"""
@@ -543,6 +549,11 @@ class RecoveryPendingIndex:
                 names, next_cookie, complete = directory_page(directory, cookie)
                 pass_stamp = pass_stamp if cookie else stamp
 
+        if info is not None and not rows and not after and not scan:
+            # 空页也无待发布的游标；并发进入的新责任由写前登记自身保留。
+            check_io_deadline(self.deadline)
+            return ()
+
         known = {projection_key(row[0]): row[1:] for row in rows}
         discovered = set()
         for name in names:
@@ -555,8 +566,9 @@ class RecoveryPendingIndex:
         if fresh_keys:
             with self._read_connection() as db:
                 sequence = self._get(db, "sequence", "0")
+                existing = self._page_entries(db, kind, fresh_keys)
                 for key in sorted(fresh_keys):
-                    known[key] = self._entry(db, kind, key)
+                    known[key] = existing.get(key)
         observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
         check_io_deadline(self.deadline)
 
@@ -574,8 +586,10 @@ class RecoveryPendingIndex:
                 return ()
             audited = []
             new_row_safe = self._get(db, "sequence", "0") == sequence
+            # 规范写者持同一把独占锁，单条有界 SELECT 即可取得各键的当前版本。
+            current_rows = self._page_entries(db, kind, known)
             for key, original in known.items():
-                current_row = self._entry(db, kind, key)
+                current_row = current_rows.get(key)
                 if original != current_row or (original is None and not new_row_safe):
                     continue
                 if key in fresh_keys and observed[key] in {"missing", "invalid"}:
@@ -583,7 +597,9 @@ class RecoveryPendingIndex:
                 version, pending = self._observe(db, kind, key, observed[key], current_row)
                 if key not in fresh_keys:
                     audited.append((key, version, pending))
-            self._set(db, f"audit_{kind}", rows[-1][0] if rows else "")
+            next_after = rows[-1][0] if rows else ""
+            if after != next_after:
+                self._set(db, f"audit_{kind}", next_after)
             if scan and new_row_safe:
                 if invalid:
                     self._set(db, f"invalid_{kind}", json.dumps(

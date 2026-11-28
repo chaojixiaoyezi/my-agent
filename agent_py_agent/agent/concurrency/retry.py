@@ -4,6 +4,8 @@ from __future__ import annotations
 import random
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from typing import ParamSpec, TypeVar
@@ -12,6 +14,23 @@ from .exceptions import ConcurrencyConflictError
 
 P = ParamSpec("P")
 T = TypeVar("T")
+_RETRY_REMAINING: ContextVar[Callable[[], float | None] | None] = ContextVar("retry_remaining", default=None)
+
+
+@contextmanager
+def bind_retry_remaining(source: Callable[[], float | None]):
+    """把宿主当前预算的读口传进本次调用，由宿主复核线程归属与有效期。"""
+    token = _RETRY_REMAINING.set(source)
+    try:
+        yield
+    finally:
+        _RETRY_REMAINING.reset(token)
+
+
+def retry_remaining_seconds() -> float | None:
+    source = _RETRY_REMAINING.get()
+    return source() if source is not None else None
+
 
 
 def retry_on_conflict(

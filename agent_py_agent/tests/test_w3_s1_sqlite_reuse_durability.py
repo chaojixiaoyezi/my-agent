@@ -107,6 +107,9 @@ def test_managed_tool_call_uses_one_runtime_connection(tmp_path, runtime_connect
     result = execute_tool_operation(_execution_request(store, attempt_id, "op-measured"))
     runtime_connects["active"] = False
     assert result.ok
+    assert result.settled_at == repo.get_operation("op-measured")["settled_at"] > 0
+    replay = execute_tool_operation(_execution_request(store, attempt_id, "op-measured"))
+    assert replay.settled_at is None
     # 基线为 5 条（claim、claim 回读、结算载荷、settle、结算回读各一条短连接）。
     assert len(runtime_connects["connections"]) == 1
     commits = _commits(runtime_connects["connections"][0])
@@ -272,3 +275,12 @@ def test_clean_process_exit_leaves_no_orphan_wal(tmp_path):
     assert child.returncode == 0, child.stderr
     assert not Path(f"{db}-wal").exists() and not Path(f"{db}-shm").exists()
     assert _operation_status(db, "op-child") == "SUCCEEDED"
+
+
+def test_unconfirmed_managed_result_cannot_publish_a_settlement_clock(tmp_path):
+    repo, attempt_id = _chain(tmp_path)
+    outcome = ToolHandlerOutcome("synthetic_write", False, "failed", effect_outcome="unknown",
+                                 handler_executed=True, settled_at=123.0)
+    result = execute_tool_operation(_execution_request(ManagedOperationStore(repo), attempt_id, "op-unknown", lambda: outcome))
+    assert result.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
+    assert result.settled_at is None

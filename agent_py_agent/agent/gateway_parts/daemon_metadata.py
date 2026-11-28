@@ -97,9 +97,13 @@ def _darwin_proc_birth_token(pid: int) -> str | None:
         return None
 
 
-# LLM: ps 仍是旧 lstart 格式唯一 producer；失败/空值不缓存，保留原 subprocess 注入签名。
-# 函数用途: 在没有可复用出生观察时查询一次 ps。
-def _query_ps_start_time(pid: int) -> str | None:
+# macOS 以同一内核时刻生成旧本地化指纹；其它无 proc 的 POSIX 平台保留原查询。
+def _query_legacy_start_time(pid: int) -> str | None:
+    if sys.platform == "darwin":
+        from ..common.heartbeat import _read_darwin_starttime, darwin_lstart
+
+        birth = _read_darwin_starttime(pid)
+        return (darwin_lstart(birth.replace(".", ":"), localized=True) or None) if birth else None
     try:
         completed = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(int(pid))],
@@ -117,7 +121,7 @@ def _darwin_start_time(pid: int) -> str | None:
     key = (pid, "ps_lstart")
     if pid == os.getpid():
         if key not in _SELF_PROCESS_START_TIME:
-            value = _query_ps_start_time(pid)
+            value = _query_legacy_start_time(pid)
             if value:
                 _SELF_PROCESS_START_TIME.clear()
                 _SELF_PROCESS_START_TIME[key] = value
@@ -135,9 +139,9 @@ def _darwin_start_time(pid: int) -> str | None:
     recent = _PROCESS_START_TIME_TTL.get(pid)
     if birth is None and not _FRESH_PROCESS_OBSERVATION.get() and recent and now - recent[0] < 0.25:
         return recent[1]
-    value = _query_ps_start_time(pid)
+    value = _query_legacy_start_time(pid)
     if value and cache_key is not None:
-        # ps 查询跨越 PID 重用时不能把新值记到旧内核代次。
+        # 旧格式投影跨越 PID 重用时不能把新值记到旧内核代次。
         try:
             if _darwin_proc_birth_token(pid) != birth:
                 return None
@@ -163,7 +167,7 @@ def _get_process_start_time(pid: int) -> int | str | None:
     """返回进程出生时间；只用于**同一进程的前后比较**（相等即同代），不是可换算的时间戳。
 
     Linux 走 /proc/<pid>/stat 第 22 字段（clock ticks，整数）；没有 /proc 的平台（macOS 等）
-    走 `ps -o lstart=`，返回稳定字符串。两者都取不到时返回 None，调用方必须退化为"无法证明代际"。
+    返回原 lstart 字符串（macOS 直接读取内核）。无法观测时返回 None。
     """
     if sys.platform == "win32":
         return None
@@ -181,7 +185,7 @@ def _get_process_start_time(pid: int) -> int | str | None:
         return int(fields[19])
     except (FileNotFoundError, IndexError, PermissionError, ValueError, OSError):
         pass
-    return _query_ps_start_time(pid)
+    return _query_legacy_start_time(pid)
 
 
 # LLM: 后台租约只能在“同一进程域且旧 PID 身份已死”时提前接管；machine-id 还要叠加

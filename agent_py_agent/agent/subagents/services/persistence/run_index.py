@@ -74,6 +74,10 @@ class SubagentRunIndexUnavailable(RecoverableRuntimeError):
 
     error_code = "SUBAGENT_RUN_INDEX_UNAVAILABLE"
 
+    def __init__(self, message, *, pending_canonical_commit=False):
+        super().__init__(message)
+        self.pending_canonical_commit = pending_canonical_commit
+
 
 @dataclass(frozen=True, slots=True)
 class CandidatePage:
@@ -647,7 +651,8 @@ class SubagentRunIndex:
     def _require_scope_complete(self, db, scope_ids, request_key) -> None:
         self._require_coverage(db)
         if self._scoped_pending_ids(db, scope_ids, request_key, limit_one=True).fetchone():
-            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits in requested scope")
+            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits in requested scope",
+                                              pending_canonical_commit=True)
 
     def _require_parent_complete(self, db, parent_id) -> None:
         self._require_coverage(db)
@@ -658,7 +663,8 @@ class SubagentRunIndex:
             "OR EXISTS (SELECT 1 FROM run_lookup l WHERE l.run_id=r.run_id AND l.parent_id=?)) LIMIT 1",
             (parent_id, parent_id),
         ).fetchone():
-            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits for requested parent")
+            raise SubagentRunIndexUnavailable("subagent run index has pending canonical commits for requested parent",
+                                              pending_canonical_commit=True)
 
     def readiness(self) -> dict[str, object]:
         """热准入只核固定元数据和 pending 存在性，不统计历史 backfill 库存。"""

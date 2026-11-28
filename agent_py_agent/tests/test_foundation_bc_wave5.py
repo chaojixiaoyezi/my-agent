@@ -28,7 +28,7 @@ def darwin_observer(monkeypatch):
         calls.append(target)
         return f"Mon Oct 26 06:00:00 2026 {len(calls)}"
 
-    monkeypatch.setattr(dm, "_query_ps_start_time", query)
+    monkeypatch.setattr(dm, "_query_legacy_start_time", query)
     yield pid, births, calls
     dm.clear_process_start_time_cache()
 
@@ -44,7 +44,7 @@ def test_b5_self_cache_is_fork_safe_and_only_keeps_success(darwin_observer, monk
     assert dm._get_process_start_time(101) != first
     assert calls == [100, 101]
     dm.clear_process_start_time_cache()
-    monkeypatch.setattr(dm, "_query_ps_start_time", lambda target: None)
+    monkeypatch.setattr(dm, "_query_legacy_start_time", lambda target: None)
     assert dm._get_process_start_time(101) is None
     assert dm._SELF_PROCESS_START_TIME == {}
 

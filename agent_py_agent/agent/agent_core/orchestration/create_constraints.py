@@ -505,12 +505,13 @@ def _normalized_path(value: object) -> str:
 # LLM: 索引仅缩窄候选；先恢复原 ID 升序和稳定时间倒序，再整体逆序，保留原时间平局规则。
 # 函数用途: 共用复用查询入口，索引或规范文件坏账不能伪装成没有可复用任务。
 def _reuse_candidates(manager: Any, params: CreateRunParams, kind: str, identity):
-    from ...subagents.manager import creation_run_index
+    from ...subagents.manager import creation_run_index, read_after_pending_commit
 
     index = creation_run_index(manager)
     if index is None:
         return reversed(_safe_list_runs(manager))
-    report = manager.list_runs_by_ids_report(index.reusable_ids(params, kind, identity))
+    run_ids = read_after_pending_commit(index.reusable_ids, params, kind, identity)
+    report = manager.list_runs_by_ids_report(run_ids)
     if report.load_errors:
         raise RuntimeError("subagent reusable index canonical rows unavailable")
     canonical = sorted(report.runs, key=lambda task: task.id)

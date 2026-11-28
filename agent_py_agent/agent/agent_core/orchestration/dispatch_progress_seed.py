@@ -296,11 +296,12 @@ def _active_direct_cover_owners(agent: object, parent_id: str) -> dict[str, list
     manager = getattr(agent, "subagents", None)
     if manager is None or not parent_id:
         return {}
-    from ...subagents.manager import creation_run_index
+    from ...subagents.manager import creation_run_index, read_after_pending_commit
 
     index = creation_run_index(manager)
     if index is not None:
-        report = manager.list_runs_by_ids_report(index.active_child_ids(parent_id))
+        run_ids = read_after_pending_commit(index.active_child_ids, parent_id)
+        report = manager.list_runs_by_ids_report(run_ids)
         if report.load_errors:
             raise RuntimeError("subagent covers index canonical rows unavailable")
         tasks = report.runs

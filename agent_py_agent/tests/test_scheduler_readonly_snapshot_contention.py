@@ -173,3 +173,36 @@ def test_asset_read_gate_busy_is_recoverable_and_reports_no_side_effect(warm_sto
     assert report["category"] == "recoverable_runtime"
     assert report["recoverable"] is True
     assert isinstance(error, RecoverableRuntimeError)
+
+
+def test_scheduler_tick_retries_asset_read_contention_without_replaying_or_losing_job(warm_store, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation.runtime import _BackgroundSchedulerTickMixin
+
+    repo, job_id, _ = warm_store
+    attempts, completed = [], []
+
+    def enqueue(*, now, limit):
+        attempts.append(now)
+        repo.recover_interrupted_executions(now=now)
+        completed.append(now)
+
+    def locked(_root):
+        raise AssetLockBusy("资产读锁到期")
+
+    tick = _BackgroundSchedulerTickMixin()
+    tick.scheduler_service = SimpleNamespace(reconcile_waiting_runs=lambda **_: None, enqueue_ready_runs=enqueue)
+    with monkeypatch.context() as contention:
+        contention.setattr(workspace_assets, "asset_root_read_gate", locked)
+        tick._enqueue_scheduler_runs(now=100)
+        tick._enqueue_scheduler_runs(now=100.5)
+    wait = tick._scheduler_storage_wait.snapshot()
+    assert attempts == [100] and completed == []
+    assert wait["reason_code"] == "SCHEDULER_STORE_BUSY" and wait["error_type"] == "SchedulerStoreBusyError"
+    warnings = [record for record in caplog.records if "SCHEDULER_ENQUEUE_BACKOFF" in record.getMessage()]
+    assert len(warnings) == 1 and warnings[0].exc_info is None and "Traceback" not in caplog.text
+    tick._enqueue_scheduler_runs(now=wait["next_check_at"])
+    assert completed == [wait["next_check_at"]]
+    assert job_id in repo._store_snapshot()["jobs"]
+    assert tick._scheduler_storage_wait.snapshot()["status"] == "ready"

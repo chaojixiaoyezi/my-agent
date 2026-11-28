@@ -365,6 +365,42 @@ def creation_run_index(manager):
     return manager.persistence.run_index
 
 
+def read_after_pending_commit(read, *args):
+    """请求只重读未结提交的索引快照。持锁、取消、到期或坏账仍交回原调用方。"""
+    deadline = None
+    while True:
+        try:
+            return read(*args)
+        except SubagentRunIndexUnavailable as exc:
+            if not exc.pending_canonical_commit:
+                raise
+            from ..common.cancellation import raise_if_cancelled
+            from ..concurrency.interrupt import wait_interruptibly
+            from ..concurrency.lock_order import held_locks
+            from ..concurrency.retry import retry_remaining_seconds
+            from ..conversation.input_resource_retry import (
+                INPUT_RESOURCE_RETRY_INTERVAL_SECONDS,
+                input_resource_deadline,
+            )
+            from ..io.sqlite_pool import thread_holds_sqlite_transaction
+
+            if held_locks() or thread_holds_sqlite_transaction():
+                raise
+            raise_if_cancelled()
+            if deadline is None:
+                deadline = input_resource_deadline()
+                remaining = retry_remaining_seconds()
+                if remaining is not None:
+                    deadline = min(deadline, time.monotonic() + remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            wait_interruptibly(min(remaining, INPUT_RESOURCE_RETRY_INTERVAL_SECONDS))
+            raise_if_cancelled()
+            if time.monotonic() >= deadline:
+                raise
+
+
 # LLM: 正式 manager 复用唯一 prepare/索引接线；仅非 manager 适配器保留原列表协议。
 # 函数用途: 为请求谱系按索引选择精确记录，并保留旧内存适配器的接口。
 def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
@@ -376,7 +412,7 @@ def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
     request_key = str(request_key or "").strip()
     identity = manager.persistence._run_index_identity()
     index = creation_run_index(manager)
-    run_ids = (index.request_ids(scope_ids, request_key, epoch) if limit is None
+    run_ids = (read_after_pending_commit(index.request_ids, scope_ids, request_key, epoch) if limit is None
                else index.request_ids(scope_ids, request_key, epoch, limit=limit))
     manager.persistence._require_run_index_identity(identity)
     report = manager.list_runs_by_ids_report(run_ids)

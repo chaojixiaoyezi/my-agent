@@ -552,6 +552,9 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
         if isinstance(stages, dict):
             data['stages_ms'] = {key: max(0.0, _number(value)) for key, value in stages.items()
                                  if isinstance(key, str) and type(value) in (int, float)}
+        dispatch_wait = getattr(record, "backend_dispatch_wait_seconds", None)
+        if dispatch_wait is not None:
+            data.setdefault("stages_ms", {})["backend_dispatch_wait_ms"] = round(dispatch_wait * 1000, 3)
         TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"]).append_round(
             scope["task_id"], data, create_if_missing=True, include_rounds=False,
         )

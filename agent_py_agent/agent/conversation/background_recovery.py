@@ -180,6 +180,7 @@ class StorageWaitBackoff:
         self.next_check_at = 0.0
         self.started_at = None
         self.error_type = ""
+        self.reason_code = "owner_quota_unavailable"
 
     # LLM: 使用原tick时钟，不改变持久调度时间。
     # 函数用途: 到下次检查时间才允许再探测存储。
@@ -188,13 +189,14 @@ class StorageWaitBackoff:
 
     # LLM: 只按typed异常记录类型，不解析正文；返回True仅表示首次进入等待。
     # 函数用途: 以1秒起翻倍、30秒封顶，记录累计等待次数。
-    def failed(self, current, error):
+    def failed(self, current, error, *, reason_code="owner_quota_unavailable"):
         first = self.consecutive == 0
         self.wait_count += 1
         self.consecutive += 1
         if first:
             self.started_at = current
         self.error_type = type(error).__name__
+        self.reason_code = reason_code
         self.next_check_at = current + min(30.0, 2.0 ** min(self.consecutive - 1, 5))
         return first
 
@@ -212,4 +214,4 @@ class StorageWaitBackoff:
         return {"status": "storage_wait" if self.consecutive else "ready", "wait_count": self.wait_count,
                 "consecutive_waits": self.consecutive, "started_at": self.started_at,
                 "next_check_at": self.next_check_at if self.consecutive else None,
-                "reason_code": "owner_quota_unavailable", "error_type": self.error_type}
+                "reason_code": self.reason_code, "error_type": self.error_type}

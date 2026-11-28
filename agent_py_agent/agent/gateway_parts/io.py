@@ -47,6 +47,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     split_existing_anchor,
 )
+from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .paths import GatewayPaths
@@ -576,7 +577,8 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
     record = _GatewayRequestDeadline(start + max(0.0, float(seconds)), threading.get_ident(), http, cleanup=cleanup)
     token = _REQUEST_DEADLINE.set(record)
     try:
-        yield record
+        with bind_retry_remaining(gateway_request_remaining_seconds):
+            yield record
     finally:
         _REQUEST_DEADLINE.reset(token)
 

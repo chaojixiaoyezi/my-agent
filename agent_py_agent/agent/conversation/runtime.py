@@ -5037,6 +5037,8 @@ class _BackgroundSchedulerTickMixin:
     def _enqueue_scheduler_runs(self, *, now: float) -> None:
         if self.scheduler_service is None:
             return
+        from ..assets import AssetLockBusy
+        from ..scheduler.repository import SchedulerStoreBusyError
         from ..user_space.owner_quota import OwnerQuotaUnavailable
         from .background_recovery import StorageWaitBackoff
 
@@ -5057,11 +5059,15 @@ class _BackgroundSchedulerTickMixin:
             if agent is not None:
                 from ..business_spaces.gap158_w6_notify import resume_notifications
                 resume_notifications(agent, now=now)
-        except OwnerQuotaUnavailable as exc:
-            if wait.failed(now, exc):
+        except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
+            if isinstance(exc, OwnerQuotaUnavailable):
+                reason = exc.reason_code or "owner_quota_unavailable"
+            else:
+                reason = getattr(exc, "error_code", "SCHEDULER_STORE_BUSY")
+            if wait.failed(now, exc, reason_code=reason):
                 _HEARTBEAT_LOGGER.warning(
                     "SCHEDULER_ENQUEUE_BACKOFF error_type=%s reason_code=%s",
-                    type(exc).__name__, getattr(exc, "reason_code", ""),
+                    type(exc).__name__, reason,
                     extra={"storage_wait": wait.snapshot()},
                 )
         except Exception:

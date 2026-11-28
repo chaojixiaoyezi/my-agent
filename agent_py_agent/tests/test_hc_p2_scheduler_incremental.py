@@ -226,3 +226,24 @@ def test_first_renewal_rolls_back_clock_bootstrap_when_quota_denies(tmp_path, mo
     assert repo.store_path.read_bytes() == prior
     assert repo.due_index.next_due_at(repo.due_owner) == due
     assert repo.get_active_run(run["run_id"])["claim_expires_at"] == now + 30
+
+
+def test_manual_reservation_verifies_targets_again_at_commit(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    job = _job(repo)
+    admit = repo._target_admission
+
+    @contextmanager
+    def retarget(candidate):
+        with admit(candidate):
+            with repo._mutation_scope() as (store, admission):
+                store["jobs"][job["job_id"]]["thread_id"] = "replacement-thread"
+                repo._write_store_unlocked(store, admission)
+            yield
+
+    monkeypatch.setattr(repo, "_target_admission", retarget)
+    with pytest.raises(repository.SchedulerConflictError) as caught:
+        repo.reserve_manual_run(job["job_id"])
+    assert caught.value.error_code == "SCHEDULER_BACKGROUND_TARGET_UNVERIFIED"
+    assert caught.value.details["effect_outcome"] == "not_started"
+    assert repo._store_snapshot()["runs"] == {}

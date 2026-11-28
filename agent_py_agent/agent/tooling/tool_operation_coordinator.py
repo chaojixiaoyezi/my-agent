@@ -408,6 +408,7 @@ def _resolve_claim(
             action="replay",
             replayed=True,
         )
+        # 仅重放历史终态，本轮没有触发或结算原操作。
         _notify_operation_settled(
             request,
             status=claim.record.status,
@@ -576,7 +577,7 @@ def _settle_reconciled_operation(
         source_ref=source_ref,
     )
     try:
-        request.store.finish_tool_operation(
+        settled = request.store.finish_tool_operation(
             ToolOperationCompletionRequest(
                 owner_id=claim.record.owner_id,
                 run_id=claim.record.run_id,
@@ -599,6 +600,7 @@ def _settle_reconciled_operation(
             diagnostic=f"reconciliation_persistence_failed:{type(exc).__name__}",
             source_ref=source_ref,
         )
+    reconciled_result.settled_at = getattr(settled, "completed_at", None) or None
     _notify_operation_settled(
         request,
         status=terminal_status,
@@ -874,6 +876,7 @@ def _execute_claimed_operation(
 ) -> ToolHandlerOutcome:
     with tool_write_claim_scope(request, claim), _operation_dispatch_scope(request, claim) as dispatch:
         result = _invoke_with_lease_renewal(request, claim)
+        result.settled_at = None  # 只有原操作提交回执能确认写入的结算时刻。
     try:
         if not isinstance(getattr(result, "result_envelope", None), dict):
             result.result_envelope = {}
@@ -900,7 +903,7 @@ def _execute_claimed_operation(
             source_ref=claim.reason,
         )
         try:
-            request.store.finish_tool_operation(
+            settled = request.store.finish_tool_operation(
                 ToolOperationCompletionRequest(
                     owner_id=claim.record.owner_id,
                     run_id=claim.record.run_id,
@@ -933,6 +936,8 @@ def _execute_claimed_operation(
                 storage_error=exc,
             )
             return result
+        if operation_status in TOOL_OPERATION_TERMINAL_STATUSES:
+            result.settled_at = getattr(settled, "completed_at", None) or None
         if operation_status in {TOOL_OPERATION_SUCCEEDED, TOOL_OPERATION_FAILED}:
             _notify_operation_settled(
                 request,

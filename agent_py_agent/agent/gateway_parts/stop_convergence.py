@@ -261,7 +261,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         manifest["stop_requests"] = sorted(selected)
         manifest["frozen_at"] = 0
         return manifest
-    return _freeze_stop_runners(agent, scope, manifest)
+    return refresh_stop_runner_freeze(agent, scope, manifest)
 
 
 def _note_fence_failure(manifest, stage, reason):
@@ -425,7 +425,7 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
     else:
         roots = set(map(tuple, prior["roots"]))
     if not roots:
-        return _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
+        return refresh_stop_runner_freeze(agent, scope, {**manifest, "frozen_at": time.time()})
 
     started = manifest.get("stop_started_at") or time.time()
     if deadline is None:
@@ -436,7 +436,7 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
     except Exception as exc:  # 仍投递停止；只有有结构码的锁忙由原车道按原身份重试。
         detail = sqlite_error_details(exc)
         if prior is None:
-            manifest = _freeze_stop_runners(agent, scope, manifest)
+            manifest = refresh_stop_runner_freeze(agent, scope, manifest)
         if detail.get("category") == "busy":
             manifest["pending_database_fence"] = {
                 "inventory_complete": manifest["complete"], "roots": [list(row) for row in sorted(roots)],
@@ -449,28 +449,49 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
     if not published:
         _note_fence_failure(manifest, "database_publish", "target_generation_changed")
         return {**manifest, "stop_started_at": started, "frozen_at": 0}
-    # 在提交之后补收本轮等待期间入场的子执行体；此前尚未退出的准确身份也保留。
-    previous_refs = manifest.get("runner_refs", [])
-    sealed = _freeze_stop_runners(agent, scope, {**manifest, "frozen_at": time.time()})
-    if previous_refs and "runner_refs" in sealed:
-        combined = sorted(set(map(tuple, previous_refs)) | set(map(tuple, sealed["runner_refs"])))
-        if len(combined) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
-            _note_fence_failure(sealed, "runner_limit", "target_limit")
-        sealed["runner_refs"] = [list(ref) for ref in combined[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
-    return sealed
+    return refresh_stop_runner_freeze(agent, scope, {**manifest, "frozen_at": time.time()})
 
 
-def _freeze_stop_runners(agent, scope, manifest):
+def stop_runner_freeze_expired(manifest):
+    """原停止期限也约束 runner 补采，不因数据库栅栏稍后补交而续期。"""
+    return (bool(manifest.get("pending_runner_freeze")) and
+            time.time() >= (manifest.get("stop_started_at") or manifest["frozen_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS)
+
+
+def refresh_stop_runner_freeze(agent, scope, manifest):
+    from ..io.sqlite_connection import sqlite_error_details
+    from ..runtime_errors import RecoverableRuntimeError
     from .control_service import _request_agent_for_scope
 
+    if stop_runner_freeze_expired(manifest):
+        return manifest
     candidates = manifest["candidates"]
+    roots = set(candidates["roots"]) | set(candidates["requests"]) | {ref[1] for ref in manifest.get("turn_claims", {}).values()}
+    result = dict(manifest)
+    retry = result.pop("pending_runner_freeze", False)
+    refs = set(map(tuple, result.get("runner_refs", ())))
+    window = None
+    if retry:
+        started = result.get("stop_started_at") or result["frozen_at"]
+        window = (started, result["frozen_at"] or started)
     try:
-        owner = _request_agent_for_scope(agent, scope)
-        runner_refs = _freeze_descendant_runners(owner, set(candidates["roots"]) | set(candidates["requests"])
-                                                  | {ref[1] for ref in manifest.get("turn_claims", {}).values()})
-    except Exception:  # 规范谱系、执行轮或会话读不全时，不能为整棵树签退出证明。
-        return {**manifest, "complete": False}
-    return {**manifest, "runner_refs": runner_refs}
+        _freeze_descendant_runners(_request_agent_for_scope(agent, scope), roots, refs, window=window)
+    except Exception as exc:
+        # 已知未结提交和 reader 冷开时的 WAL 恢复锁都是暂态；无原生 BUSY 证据的坏索引仍未确认。
+        index_unavailable = isinstance(exc, RecoverableRuntimeError) and getattr(exc, "error_code", "") == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+        if index_unavailable and (getattr(exc, "pending_canonical_commit", False) is True or
+                                  sqlite_error_details(exc.__cause__).get("category") == "busy"):
+            result["pending_runner_freeze"] = True
+        else:
+            # 库写忙可以单独解除，坏的规范身份不能被后来成功发布的 DB fence 覆盖。
+            if pending := result.get("pending_database_fence"):
+                result["pending_database_fence"] = {**pending, "inventory_complete": False}
+            result["fence_errors"] = dict(result.get("fence_errors", {}))
+            _note_fence_failure(result, "runner_freeze", getattr(exc, "error_code", None) or type(exc).__name__)
+    if retry and stop_runner_freeze_expired(manifest):
+        return manifest
+    result["runner_refs"] = [list(ref) for ref in sorted(refs)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
+    return result
 
 
 def _runner_sessions(task):
@@ -482,40 +503,88 @@ def _runner_sessions(task):
 
 def _runner_has_exited(session):
     ended = session.get("ended_at")
-    return (session.get("status") in {"completed", "failed"} and type(ended) in (int, float)
-            and math.isfinite(ended) and ended > 0)
+    if not (session.get("status") in {"completed", "failed"} and type(ended) in (int, float)
+            and math.isfinite(ended) and ended > 0):
+        return False
+    start = session.get("started_at")
+    if type(start) in (int, float) and math.isfinite(start) and ended < start:
+        raise ValueError("停止时的 runner 会话退出早于开始")
+    return True
 
 
-def _freeze_descendant_runners(owner, roots):
+def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     from ..common.subprocess_admission import runner_attempt_occupies_slot
     from ..concurrency.interrupt import is_interruptible_registered
     from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
 
-    refs = set()
     manager = owner.subagents
     remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+    deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS if window else None
     for root in sorted(roots):
+        if deadline is not None and time.time() >= deadline:
+            return
         tasks = owner.subagent_runs_for_request(root, limit=remaining)
         remaining -= len(tasks)
         for task in tasks:
+            if deadline is not None and time.time() >= deadline:
+                return
+            if window and task.created_at > window[1]:
+                continue
             active = task.runner_active_attempt_id
+            if type(task.id) is not str or not task.id or type(active) is not str:
+                raise ValueError("停止清单的子代或执行轮身份损坏")
             sessions = _runner_sessions(task)
+            old_attempt = ""
+            if window and 0 < task.runner_last_attempt_at <= window[1]:
+                cancel = (task.attributes or {}).get("cancel_subagents") or {}
+                old_attempt = active or cancel.get("abandoned_attempt_id", "")
+                if type(old_attempt) is not str:
+                    raise ValueError("停止清单的原执行轮身份损坏")
             for session in sessions:
-                if session.get("run_id") != task.id or not session.get("session_id"):
+                if (not isinstance(session, dict) or session.get("run_id") != task.id or
+                        type(session.get("session_id")) is not str or not session["session_id"] or
+                        type(session.get("attempt_id", "")) is not str):
                     raise ValueError("停止清单缺少原 runner 会话身份")
-                attempt = session.get("attempt_id") or ""
-                if (not _runner_has_exited(session) or runner_attempt_occupies_slot(task.id, attempt)
+                attempt = session.get("attempt_id", "")
+                start = session.get("started_at")
+                has_start = type(start) in (int, float) and math.isfinite(start) and start > 0
+                ended = _runner_has_exited(session)
+                overlap = False
+                if window:
+                    if not has_start:
+                        raise ValueError("停止时的 runner 会话开始时间缺失")
+                    if start > window[1] and (not old_attempt or attempt != old_attempt):
+                        continue
+                    overlap = ended and session["ended_at"] >= window[0]
+                if (overlap or not ended or runner_attempt_occupies_slot(task.id, attempt)
                         or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
                     refs.add((root, task.id, attempt, session["session_id"]))
             # 已激活但会话还没发表的窗口；停止交付后只核此 attempt，不追到后继。
             if not active and not sessions and task.status not in SUBAGENT_ENDED_STATUSES and manager.runtime_db is not None:
                 row = manager.runtime_db.agent_run_for_run_id(task.id)
                 active = row["current_attempt_id"] if row is not None else ""
+                if type(active) is not str:
+                    raise ValueError("数据库子代执行轮身份损坏")
             if active and not any(s.get("attempt_id") == active for s in sessions):
+                if window and active != old_attempt:
+                    row = manager.runtime_db.get_attempt(active) if manager.runtime_db is not None else None
+                    if row is None:
+                        if task.runner_last_attempt_at > window[1]:
+                            continue
+                        raise ValueError("无法核实停止时的子代执行轮")
+                    if row["started_at"] > window[1]:
+                        continue
                 refs.add((root, task.id, active, ""))
+            elif window and old_attempt and not active:
+                # 撤权后即使原会话已从有界历史淘汰，仍须校验原回执的完整 session ID 集。
+                cancel = (task.attributes or {}).get("cancel_subagents") or {}
+                if cancel.get("cancelled_at", 0) >= window[0]:
+                    refs.add((root, task.id, old_attempt, ""))
+            elif (window and not active and not sessions and 0 < task.runner_last_attempt_at <= window[1]
+                  and task.ended_at >= window[0]):
+                raise ValueError("停止范围内的子代已执行，原会话退出记录缺失")
             if len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
                 raise ValueError("停止清单的 runner 会话超过冻结上限")
-    return [list(ref) for ref in sorted(refs)]
 
 
 def _descendant_missing_proofs(owner, refs, acted_roots):
@@ -556,7 +625,7 @@ def _string_list(value: object) -> bool:
 # 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
                                  "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
-                                 "pending_database_fence", "stop_started_at"})
+                                 "pending_database_fence", "stop_started_at", "pending_runner_freeze"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -592,6 +661,8 @@ def validate_stop_manifest(value: object) -> None:
     started = value.get("stop_started_at", frozen_at)
     if type(started) not in (int, float) or not math.isfinite(started) or started < 0:
         raise DataCorruptionError("gateway stop deadline origin is invalid")
+    if "pending_runner_freeze" in value and (value["pending_runner_freeze"] is not True or not started):
+        raise DataCorruptionError("gateway pending runner freeze is invalid")
     waiting = value.get("pending_database_fence")
     if waiting is not None:
         if (type(waiting) is not dict or set(waiting) != {"inventory_complete", "roots"}
@@ -721,7 +792,8 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
     roots = set(acted["roots"]) | set(acted["requests"])
     claims = manifest.get("turn_claims", {})
     roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
-    if roots and "runner_refs" not in manifest:
+    if (manifest.get("pending_runner_freeze") or
+            roots and ("runner_refs" not in manifest or "runner_freeze" in manifest.get("fence_errors", {}))):
         # 旧在途回执没有冻结子代身份，重启后的当前树不能用来证明旧树已退出。
         pending.append(("manifest", "runner_refs", ["physical_exit", "capacity_released"]))
     elif roots and manifest.get("runner_refs"):

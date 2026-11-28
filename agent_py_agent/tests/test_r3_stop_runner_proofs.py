@@ -1,6 +1,8 @@
 """根已终态时，停止回执仍须等待本树原执行轮的宿主退场。"""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from threading import Event
 
 import pytest
@@ -11,8 +13,22 @@ from agent_py_agent.agent.agent_core.runner.session_pool import (
 )
 from agent_py_agent.agent.common import capacity_profile, subprocess_admission
 from agent_py_agent.agent.gateway_parts import stop_convergence
-from agent_py_agent.agent.gateway_parts.control_operation_service import _stop_convergence_state
+from agent_py_agent.agent.gateway_parts.control_operation_service import (
+    _stop_convergence_state,
+    drain_stop_obligations,
+)
+from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
+from agent_py_agent.tests.test_stop_convergence_state_machine import (
+    _obligations,
+    _queued,
+    _receipt_path,
+    _request,
+    _stop,
+    _thread,
+)
+from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
 
 
 def _bind_root(hot, root="task"):
@@ -201,3 +217,254 @@ def test_prepared_runner_distinguishes_no_session_from_unknown_history(hot, brok
     else:
         assert receipt["runner_session_ids"] == []
         assert _stop_convergence_state(manifest, proof) == "completed"
+
+
+def _queued_child(gateway):
+    agent, _, _ = gateway
+    queued = _queued(gateway, _thread(gateway), "request")
+    child = agent.subagents.create_run(goal="等待提交", parent_id="request", root_id="request", depth=1, role="worker")
+    return queued, child
+
+
+@contextmanager
+def _hold_pending_write(manager, child, monkeypatch):
+    """在规范写者持锁时截停提交，后台索引自修复也不能提前抹掉 pending。"""
+    pending, release = Event(), Event()
+    index = manager.persistence.run_index
+    mark = index.mark_pending
+
+    def hold_commit(run_id, **kwargs):
+        mark(run_id, **kwargs)
+        if run_id == child.id and not pending.is_set():
+            pending.set()
+            assert release.wait(10)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(index, "mark_pending", hold_commit)
+        write = pool.submit(manager.mutate, child.id, lambda item: item.attributes.update(progress="working"))
+        def finish():
+            release.set()
+            write.result(5)
+        try:
+            assert pending.wait(5)
+            yield finish
+        finally:
+            finish()
+
+
+def _track_inventory_reads(agent, monkeypatch):
+    reads = []
+    original = agent.subagent_runs_for_request
+    def track(root, *, limit=None):
+        if limit is not None:
+            reads.append(root)
+        return original(root, limit=limit)
+    monkeypatch.setattr(agent, "subagent_runs_for_request", track)
+    return reads
+
+
+def test_stop_lane_freezes_exited_session_after_pending_canonical_commit(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    queued, child = _queued_child(gateway)
+    manager = agent.subagents
+    attempt = manager.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
+    with runner_session_lease(RunnerSessionPoolLease(manager, child.id, attempt_id=attempt)) as session:
+        with _hold_pending_write(manager, child, monkeypatch):
+            code, body = _stop(gateway, "stop-while-committing")
+            assert code == 202 and body["control_state"] == "stop_convergence_pending", body
+            op = body["operation_id"]
+            path = _receipt_path(gateway, op)
+            initial = read_json_file(path)["stop_manifest"]
+            assert initial["pending_runner_freeze"] and initial["complete"]
+            assert initial["acted"]["requests"] == ["request"] and not queued.exists()
+            before = path.read_bytes()
+            code, status = _request(gateway, "GET", f"/control-status/{op}")
+            assert code == 200 and status["control_state"] == "stop_convergence_pending"
+            assert path.read_bytes() == before and _obligations(gateway) == [op]
+    assert manager.load(child.id).attributes["runner_session"]["status"] == "completed"
+    later = manager.create_run(goal="受理后的后继轮次", parent_id="request", root_id="request", depth=1, role="worker")
+    late_attempt = manager.lifecycle.prepare_runner_attempt(later.id).runner_active_attempt_id
+    inventory_reads = _track_inventory_reads(agent, monkeypatch)
+    with runner_session_lease(RunnerSessionPoolLease(manager, later.id, attempt_id=late_attempt)):
+        drain_stop_obligations(agent, paths)
+    sealed = read_json_file(path)["stop_manifest"]
+    assert inventory_reads == ["request"] and all(ref[1] != later.id for ref in sealed["runner_refs"])
+    assert ["request", child.id, attempt, session["session_id"]] in sealed["runner_refs"]
+    assert not sealed.get("pending_runner_freeze") and sealed["complete"]
+    code, status = _request(gateway, "GET", f"/control-status/{op}")
+    assert code == 200 and status["control_state"] == "completed" and not _obligations(gateway)
+
+
+@pytest.mark.parametrize("damage", [
+    "missing_identity", "numeric_session", "numeric_attempt", "reversed_interval", "reversed_on_retry",
+])
+def test_corrupt_canonical_runner_is_not_retryable(gateway, monkeypatch, damage):
+    agent, paths, _ = gateway
+    _, child = _queued_child(gateway)
+    bad = {"run_id": child.id, "session_id": "session", "attempt_id": "attempt",
+           "status": "completed", "started_at": 1000.0, "ended_at": 2000.0}
+    if damage == "missing_identity":
+        bad.pop("run_id")
+    elif damage == "numeric_session":
+        bad["session_id"] = 42
+    elif damage == "numeric_attempt":
+        bad["attempt_id"] = 42
+    else:
+        bad["ended_at"] = 999.0
+    agent.subagents.mutate(child.id, lambda item: item.attributes.update(runner_session_history=[bad]))
+    hold = _hold_pending_write(agent.subagents, child, monkeypatch) if damage == "reversed_on_retry" else nullcontext()
+    # 此用例只注入规范记录损坏。保持正常 WAL 读事务到复核完成，冷开恢复另有真实 BUSY 对照。
+    with closing(sqlite3.connect(agent.subagents.persistence.run_index.path)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT 1 FROM runs WHERE run_id=?", (child.id,)).fetchone()
+        with hold:
+            code, status = _stop(gateway, "stop-corrupt")
+        op = status["operation_id"]
+        path = _receipt_path(gateway, op)
+        frozen = read_json_file(path)["stop_manifest"]
+        assert code in (200, 202)
+        if damage == "reversed_on_retry":
+            assert frozen["complete"] and frozen["pending_runner_freeze"]
+        drain_stop_obligations(agent, paths)
+    sealed = read_json_file(path)["stop_manifest"]
+    assert not sealed["complete"] and not sealed.get("pending_runner_freeze")
+    with pytest.MonkeyPatch.context() as expired:
+        expired.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0.0)
+        code, status = _request(gateway, "GET", f"/control-status/{op}")
+    assert code == 200 and status["control_state"] == "physical_exit_unconfirmed"
+    assert not status["details"]["convergence"]["proofs"]["physical_exit"]
+
+
+@pytest.mark.parametrize("runner_first", [False, True], ids=["database_first", "runner_first"])
+def test_pending_database_and_runner_freeze_remain_independent(hot, monkeypatch, runner_first):
+    assert _publish(hot)
+    manager = hot.agent.subagents
+    child = manager.create_run(goal="未决写入", parent_id="message", root_id="message", depth=1, role="worker")
+    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0)
+    prepared = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope, prepare_fence=True)
+    # 这个交错只测规范记录的提交次序，保留已开库的 WAL reader，将冷读锁竞争独立验证。
+    with closing(sqlite3.connect(manager.persistence.run_index.path)) as anchor, _hold_pending_write(manager, child, monkeypatch) as finish:
+        anchor.execute("SELECT run_id FROM runs LIMIT 1").fetchone()
+        with closing(sqlite3.connect(hot.repo.db_path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            pending = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, hot.control_scope, prepared, "both")
+            assert pending["pending_database_fence"] and pending["pending_runner_freeze"]
+            stop_convergence.validate_stop_manifest(pending)
+            if runner_first:
+                finish()
+                pending = stop_convergence.refresh_stop_runner_freeze(hot.agent, hot.control_scope, pending)
+                assert not pending.get("pending_runner_freeze") and pending["pending_database_fence"]
+                assert not pending["complete"] and pending["frozen_at"] == 0
+        sealed = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, hot.control_scope, pending, "both")
+        assert "pending_database_fence" not in sealed and sealed["frozen_at"] > 0
+        if not runner_first:
+            assert sealed["pending_runner_freeze"] and sealed["complete"]
+            finish()
+            sealed = stop_convergence.refresh_stop_runner_freeze(hot.agent, hot.control_scope, sealed)
+        if sealed.get("pending_runner_freeze"):
+            # 前一步仍报告可重试时，模拟原停止车道的下一次离散推进。
+            assert sealed["complete"] and "fence_errors" not in sealed
+            sealed = stop_convergence.refresh_stop_runner_freeze(hot.agent, hot.control_scope, sealed)
+    assert "pending_runner_freeze" not in sealed and sealed["complete"]
+    stop_convergence.validate_stop_manifest(sealed)
+
+
+@pytest.mark.parametrize("with_database", [False, True], ids=["runner_only", "runner_and_database"])
+def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_database):
+    from agent_py_agent.agent.gateway_parts import control_operation_service
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+
+    agent, paths, _ = gateway
+    queued, child = _queued_child(gateway)
+    repo = agent.subagents.runtime_db
+    with _hold_pending_write(agent.subagents, child, monkeypatch) as finish, monkeypatch.context() as first_post:
+        if with_database:
+            processing = paths.processing / queued.name
+            queued.rename(processing)
+            write_json_file_atomic(processing, {**read_json_file(processing), "status": "processing",
+                                                "turn_phase": "open", "execution_attempt_id": "transport"})
+            run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id="task",
+                                           run_id="main", thread_id=_thread(gateway).thread_id, role="main")
+            assert GatewayTaskBindingWriter(processing, "request", execution_attempt_id="transport").bind_runtime_authority({
+                "invocation_run_id": "request", "task_id": "task", "run_id": "main",
+                "agent_run_id": run["agent_run_id"], "attempt_id": run["attempt_id"],
+            })
+            publish = repo.publish_thread_stop
+            def contended(*args, **kwargs):
+                with closing(sqlite3.connect(repo.db_path)) as competing_writer:
+                    competing_writer.execute("BEGIN IMMEDIATE")
+                    return publish(*args, **kwargs)
+            first_post.setattr(repo, "publish_thread_stop", contended)
+        record = control_operation_service._stop_receipt_write
+        def on_receipt(paths, receipt, source):
+            record(paths, receipt, source)
+            if receipt.state == "executing" and (receipt.stop_manifest or {}).get("pending_runner_freeze"):
+                finish()
+        first_post.setattr(control_operation_service, "_stop_receipt_write", on_receipt)
+        code, status = _stop(gateway, "stop-near-deadline")
+    op = status["operation_id"]
+    path = _receipt_path(gateway, op)
+    manifest = read_json_file(path)["stop_manifest"]
+    assert code == 202 and manifest["pending_runner_freeze"]
+    assert bool(manifest.get("pending_database_fence")) is with_database
+
+    monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0)
+    reads = _track_inventory_reads(agent, monkeypatch)
+    before = path.read_bytes()
+    code, status = _request(gateway, "GET", f"/control-status/{op}")
+    assert code == 200 and status["control_state"] == "physical_exit_unconfirmed"
+    assert path.read_bytes() == before and _obligations(gateway) == [op]
+    if with_database:
+        monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0)
+        monkeypatch.setattr(stop_convergence, "_STOP_CHECK_BASE_SECONDS", 0)
+        with closing(sqlite3.connect(repo.db_path)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            drain_stop_obligations(agent, paths)
+        stalled = read_json_file(path)
+        assert stalled["state"] == "physical_exit_unconfirmed" and _obligations(gateway) == [op]
+        assert any(p["id"] == "database_fence" for p in stalled["result"]["details"]["convergence"]["pending"])
+    drain_stop_obligations(agent, paths)
+    saved = read_json_file(path)
+    assert not reads and not _obligations(gateway) and saved["state"] == "physical_exit_unconfirmed"
+    if with_database:
+        assert not saved["stop_manifest"].get("pending_database_fence")
+        assert all(p["id"] != "database_fence" for p in saved["result"]["details"]["convergence"]["pending"])
+        with closing(sqlite3.connect(repo.db_path)) as conn:
+            row = conn.execute("SELECT stop_id FROM thread_stop_fences WHERE attempt_id=?", (run["attempt_id"],)).fetchone()
+        assert row == (op,)
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["sqlite_busy", "sqlite_notadb"])
+def test_index_read_uses_native_sqlite_error_to_choose_retry(gateway, tmp_path, monkeypatch, busy):
+    agent, paths, _ = gateway
+    _queued(gateway, _thread(gateway), "request")
+    agent.subagents.create_run(goal="已有索引的其它任务", parent_id="other", root_id="other", depth=1, role="worker")
+    probe_path = tmp_path / "index-read.db"
+    if not busy:
+        probe_path.write_bytes(b"not a SQLite database" * 12)
+    errors = []
+    @contextmanager
+    def faulting_reader():
+        with closing(sqlite3.connect(probe_path, timeout=0)) as reader:
+            try:
+                yield reader
+            except sqlite3.Error as exc:
+                errors.append(exc.sqlite_errorcode)
+                raise
+
+    with closing(sqlite3.connect(probe_path)) as blocker, monkeypatch.context() as fault:
+        if busy:
+            blocker.execute("CREATE TABLE seeded (n INTEGER)")
+            blocker.execute("BEGIN EXCLUSIVE")
+        fault.setattr(agent.subagents.persistence.run_index._reader, "_connect_existing", faulting_reader)
+        code, body = _stop(gateway, "stop-index-read")
+    assert code in (200, 202) and errors and set(errors) == {sqlite3.SQLITE_BUSY if busy else sqlite3.SQLITE_NOTADB}
+    op = body["operation_id"]
+    frozen = read_json_file(_receipt_path(gateway, op))["stop_manifest"]
+    assert bool(frozen.get("pending_runner_freeze")) is busy and frozen["complete"] is busy
+    if not busy:
+        monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0)
+    drain_stop_obligations(agent, paths)
+    code, status = _request(gateway, "GET", f"/control-status/{op}")
+    assert code == 200 and status["control_state"] == ("completed" if busy else "physical_exit_unconfirmed")

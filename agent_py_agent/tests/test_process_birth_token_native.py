@@ -130,7 +130,7 @@ def test_concurrent_native_birth_misses_project_once(monkeypatch):
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_unavailable_projection_falls_back_to_ps(monkeypatch, raises):
+def test_unavailable_projection_rebuilds_legacy_text_from_kernel(monkeypatch, raises):
     pid = os.getpid()
     birth = native.process_birth(pid)
     assert birth
@@ -172,3 +172,78 @@ def test_native_birth_revalidation_never_caches_unconfirmed_identity(monkeypatch
     assert registry.capture_process_birth_token(pid) == expected
     assert not registry._PID_BIRTH_TOKEN_CACHE
     assert not registry._PID_BIRTH_TOKEN_FLIGHTS
+
+@pytest.mark.parametrize("language", ["C", "zh_CN.UTF-8", "ja_JP.UTF-8", "fr_FR.UTF-8"])
+def test_native_projections_match_historical_lstart_without_spawning(monkeypatch, language):
+    from agent_py_agent.agent.gateway_parts import daemon_metadata
+
+    monkeypatch.setenv("LC_ALL", language)
+    pid, previous_locale = os.getpid(), locale.setlocale(locale.LC_TIME)
+    expected = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True).strip()
+    monkeypatch.setattr(subprocess, "run", _reject_ps)
+    daemon_metadata.clear_process_start_time_cache()
+    try:
+        current = registry.capture_process_birth_token(pid)
+        assert current.endswith(f"#kb={native.process_birth(pid)}")
+        assert registry._birth_token_matches(pid, "host:" + expected, current)
+        assert daemon_metadata._get_process_start_time(pid) == expected
+        assert locale.setlocale(locale.LC_TIME) == previous_locale
+    finally:
+        daemon_metadata.clear_process_start_time_cache()
+
+
+def test_darwin_live_identity_survives_libproc_denial_via_sysctl(monkeypatch):
+    pid = os.getpid()
+    expected = registry.capture_process_birth_token(pid)
+    assert expected.endswith(f"#kb={native.process_birth(pid)}")
+    monkeypatch.setattr(native, "process_birth", lambda _pid: None)
+    monkeypatch.setattr(subprocess, "run", _reject_ps)
+    assert registry.capture_process_birth_token(pid) == expected
+
+
+def test_darwin_unobservable_identity_never_spawns_or_confirms_exit(monkeypatch):
+    from agent_py_agent.agent.common import heartbeat
+
+    pid = os.getpid()
+    monkeypatch.setattr(native, "process_birth", lambda _pid: None)
+    monkeypatch.setattr(registry, "_darwin_zombie_kernel_identity", lambda _pid: None)
+    monkeypatch.setattr(heartbeat, "_read_darwin_starttime", lambda _pid: None)
+    monkeypatch.setattr(subprocess, "run", _reject_ps)
+    assert not registry.capture_process_birth_token(pid)
+    assert registry._darwin_zombie_root_info(pid) is None
+    assert not registry._same_process(pid, "host:old")
+    assert not registry._process_instance_terminated(pid, "host:old")
+
+
+def test_localized_identity_rechecks_pid_reuse_before_confirmation(monkeypatch):
+    pid = os.getpid()
+    current = registry.capture_process_birth_token(pid)
+    new_generation = current + "1"
+    monkeypatch.setattr(registry, "capture_process_birth_token", lambda _pid: new_generation)
+    monkeypatch.setattr(subprocess, "run", _reject_ps)
+    with pytest.raises(OSError, match="birth observation unavailable"):
+        registry._birth_token_matches(pid, "host:历史本地化身份", current)
+
+def test_explicit_process_locale_preserves_existing_precise_birth_in_both_native_paths():
+    # setlocale 是进程级操作；只在本用例的子进程内复现旧版本实际签发的微秒指纹。
+    program = """
+import locale
+import os
+import time
+from unittest.mock import patch
+from agent_py_agent.agent.gateway_parts import multiprocess_native_host_observation as native
+from agent_py_agent.agent.tooling import process_registry as registry
+
+locale.setlocale(locale.LC_TIME, "fr_FR.UTF-8")
+pid = os.getpid()
+birth = native.process_birth(pid)
+old_text = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(int(birth.split(":")[0])))
+expected = f"host:{old_text}#kb={birth}"
+with patch("subprocess.run", side_effect=AssertionError("native identity tried to spawn")):
+    assert registry.capture_process_birth_token(pid) == expected
+    assert not registry._process_instance_terminated(pid, expected)
+    with patch.object(native, "process_birth", return_value=None):
+        assert registry.capture_process_birth_token(pid) == expected
+        assert not registry._process_instance_terminated(pid, expected)
+"""
+    subprocess.run([sys.executable, "-c", program], check=True, timeout=30)

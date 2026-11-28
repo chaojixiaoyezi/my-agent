@@ -245,6 +245,12 @@ class ModelCallRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
     provider_usage_fields: tuple[str, ...] | None = None
 
+    # 从账本准入到物理工作项开始。早期取消或无需调度的账本可没有这个观测。
+    backend_dispatch_wait_seconds: float | None = None
+
+    def elapsed_to_token(self, observed_at: float) -> float:
+        return max(0.0, observed_at - self.started_at - (self.backend_dispatch_wait_seconds or 0.0))
+
     # LLM: 只投影已有结构化事实；None 与空列表分别表示历史来源未知和本次未报告任何已知 token 字段。
     # 函数用途: 生成可序列化的调用明细，保留按字段用量来源以便诊断部分报告。
     def to_dict(self) -> dict[str, Any]:
@@ -260,6 +266,7 @@ class ModelCallRecord:
             "started_at": self.started_at,
             "last_activity_at": self.last_activity_at,
             "first_token_at": self.first_token_at,
+            "backend_dispatch_wait_seconds": self.backend_dispatch_wait_seconds,
             "finished_at": self.finished_at,
             "timeout_at": self.timeout_at,
             "failure_at": self.failure_at,
@@ -791,6 +798,15 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
             self._append_or_replace(record)
             return record
 
+    def mark_backend_started(self, call_id: str) -> None:
+        """工位首次认领才开始量首包；总时长、超时和停机仍从准入计算。"""
+        with self._lock:
+            record = self._require_record(call_id)
+            if record.backend_dispatch_wait_seconds is not None or record.status != "started":
+                return
+            delay = max(0.0, float(self.context.now()) - record.started_at)
+            self._replace(fast_replace(record, backend_dispatch_wait_seconds=delay), activity_only=True)
+
     # LLM: 首 token 只推进活动调用；超时或失败后的迟到流事件不能把终态重开，也不能改变终态时延。
     # 函数用途: 为尚未终结的调用登记首段输出及延迟，重复或迟到通知直接返回原记录。
     def first_token(self, params: ModelCallFirstTokenParams) -> ModelCallRecord:
@@ -804,7 +820,7 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
                 status="first_token",
                 first_token_at=now,
                 last_activity_at=now,
-                first_token_latency_seconds=max(0.0, now - record.started_at),
+                first_token_latency_seconds=record.elapsed_to_token(now),
                 output_tokens_seen=max(0, int(params.output_tokens_seen)),
                 cache_suspected=record.cache_suspected or params.cache_suspected,
                 events=record.events + ("first_token",),

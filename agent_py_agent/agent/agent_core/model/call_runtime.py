@@ -286,7 +286,7 @@ def record_model_call_first_token(
     record = ledger.record(call_id)
     if record is None:
         return
-    latency = max(0.0, float(ledger.context.now()) - record.started_at)
+    latency = record.elapsed_to_token(float(ledger.context.now()))
     ledger.first_token(
         ModelCallFirstTokenParams(
             call_id=call_id, output_tokens_seen=estimate_tokens(chunk),

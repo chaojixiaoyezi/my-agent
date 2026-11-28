@@ -827,6 +827,8 @@ class ToolHandlerOutcome:
     failure_stage: str = ""
     # End-to-end registry dispatch duration for this attempt, including pre-handler gates.
     duration_ms: int = 0
+    # 宿主确认的结算时刻。只读来自实际 handler 返回，写入来自已提交的原操作回执。
+    settled_at: float | None = field(default=None, kw_only=True, compare=False)
     # 可核实身份与阶段只由实际执行边界提供；保存失败不能清掉已经开始的原操作。
     operation_id: str = field(default="", kw_only=True)
     attempt_id: str = field(default="", kw_only=True)

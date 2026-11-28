@@ -39,11 +39,13 @@
 | 字段 | 含义 |
 | --- | --- |
 | `model_latency_ms` | 已登记总时长的物理调用毫秒之和 |
-| `first_token_wait_ms` | 已观察到首 token 的等首包毫秒之和 |
+| `first_token_wait_ms` | 已观察到首 token 的调用，从模型工位开始执行到收到首 token 的毫秒之和 |
 | `post_first_token_ms` | 总时长和首包都已记录且顺序合法的首包后毫秒之和 |
 | `timed_model_call_count` | 总时长已计时的调用数，含真实零值 |
 | `first_token_timed_call_count` | 已观察首包时钟的调用数 |
 | `split_latency_call_count` | 两阶段均可拆分的调用数 |
+
+新调用明细的 `backend_dispatch_wait_seconds` 记录从准入到账本对应模型工位开始执行的等待。它计入调用总时长，首包等待与首包后耗时分别从工位开始、首包到达时起算。历史调用缺少调度时钟时沿用原记录。
 
 `thread.model_metrics` 沿原白名单保存同名字段加 `request_` 前缀，并附：
 

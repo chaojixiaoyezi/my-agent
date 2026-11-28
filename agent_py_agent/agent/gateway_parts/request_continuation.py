@@ -172,6 +172,9 @@ class _RequestContinuation:
     def _prepare(self, *, may_start: bool) -> bool:
         self.retry_at = 0.0
         if isinstance(self.parked, ParkedFutureGroup):
+            # 探针排队期间可能已结清。恢复业务片时仍会读取当前领取和取消事实。
+            if may_start and self.parked.exited():
+                return True
             return self._prepare_tool_wait()
         if not self.interrupt.cancelled:
             report = read_json_snapshot(self.claim.path, context="gateway.model_continuation")
@@ -423,7 +426,7 @@ class GatewayRequestContinuations:
             if runnable:
                 self._enqueue(continuation, "body", completed=completed)
             elif continuation.signalled:
-                self._enqueue(continuation, "probe")
+                self._enqueue_woken(continuation)
             self._schedule_observer()
 
     def _register_wake(self, continuation, parked) -> None:
@@ -451,9 +454,18 @@ class GatewayRequestContinuations:
                     or continuation.notified_generation != generation):
                 return
             continuation.signalled = True
-            if continuation.enqueued != "body":
-                self._enqueue(continuation, "probe")
+            self._enqueue_woken(continuation)
             self._gate.notify()
+
+    def _enqueue_woken(self, continuation) -> None:
+        if continuation.running or continuation.enqueued == "body":
+            return
+        # 物理 future 和 worker 的退出均已确认时，直接排原 owner 的有界优先队列。
+        # 磁盘领取及取消仍由业务片在消费前复核。输入提示与模型启动仍走探针。
+        if isinstance(continuation.parked, ParkedFutureGroup) and continuation.parked.exited():
+            self._enqueue(continuation, "body", completed=True)
+        else:
+            self._enqueue(continuation, "probe")
 
     def _schedule_observer(self) -> None:
         if self._observer is None:
@@ -527,6 +539,12 @@ class GatewayRequestContinuations:
             if self._owner_probe_eligible(owner):
                 self._ready_eligible.setdefault(owner, None)
         else:
+            if continuation.enqueued == "probe":
+                ready = self._ready[owner]
+                del ready[continuation]
+                if not ready:
+                    del self._ready[owner]
+                    self._ready_eligible.pop(owner, None)
             pending = self._body_by_owner.get(owner)
             if pending is None:
                 pending = self._body_by_owner[owner] = _OwnerBodyQueue()

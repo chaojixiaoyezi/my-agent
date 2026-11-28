@@ -87,6 +87,18 @@ def test_timeline_joins_every_source_in_pipeline_order(tmp_path):
     assert result["origin_stage"] == "adapter_received" and result["stages"][1]["offset_ms"] == 0.0
 
 
+def test_first_token_timestamp_includes_dispatch_wait_before_provider_clock(tmp_path):
+    gateway, owners, home = _seed(tmp_path)
+    rounds = home / "data" / "telemetry" / "task_calls" / f"{_REQUEST}.rounds.jsonl"
+    frames = [json.loads(line) for line in rounds.read_text().splitlines()[:-1]]
+    frames[1]["row"]["stages_ms"]["backend_dispatch_wait_ms"] = 400.0
+    rounds.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+    trace = message_stage_timeline(gateway_root=gateway, owners_dir=owners, request_id=_REQUEST)
+    first = next(stage for stage in trace["stages"] if stage["stage"] == "first_token")
+    started = next(stage for stage in trace["stages"] if stage["stage"] == "model_call_started")
+    assert first["offset_ms"] - started["offset_ms"] == 1400.0
+
+
 def test_provider_clock_ahead_is_reported_not_corrected(tmp_path):
     gateway, owners, _home = _seed(tmp_path, provider_at=_T0 + 27.5)
     result = message_stage_timeline(gateway_root=gateway, owners_dir=owners, request_id=_REQUEST)
