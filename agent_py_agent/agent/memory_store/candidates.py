@@ -40,7 +40,12 @@ from ..common.nofollow_fs import (
     write_text_atomic_beneath,
 )
 from ..common.text_norm import fold_key
-from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange, OwnerQuotaEnforcer
+from ..user_space.owner_quota import (
+    OwnerQuotaAdmission,
+    OwnerQuotaChange,
+    OwnerQuotaEnforcer,
+    OwnerQuotaLockContention,
+)
 from .candidate_commit_lock import candidate_commit_lock, candidate_redaction_lock
 from .candidate_ledger import (
     CandidateIdPositions,
@@ -54,6 +59,7 @@ from .candidate_ledger import (
     iter_candidate_rows,
     manifest_text,
     prepare_candidate_node_shards,
+    read_candidate_by_id,
     read_manifest,
     seal_cleanup,
 )
@@ -80,6 +86,19 @@ from .candidate_models import (
     utc_now_iso,
     versioned_candidate_id,
 )
+from .candidate_page_index import (
+    CandidateIndexUnavailableError,
+    CandidatePage,
+    _counts,
+    advance_legacy_index,
+    candidate_projection_stamp,
+    legacy_projection_path,
+    page_index_progress,
+    prepare_index_window,
+    read_legacy,
+    read_page,
+    retire_legacy_index,
+)
 from .candidate_source_coverage import (
     initial_source_coverage,
     merge_source_coverage,
@@ -87,6 +106,7 @@ from .candidate_source_coverage import (
 )
 from .candidate_target_binding import TargetEvidenceVersionBindings, binding_history
 from .operations import memory_content_hash
+from .retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from .scope_contract import canonical_scope_key
 
 # 保留清理只认合法的未晋升状态；扫描、执行与仓库删除共用同一集合，promoted 永不参与。
@@ -460,6 +480,122 @@ class CandidateService:
         source_rows = borrowed if borrowed is not None else loaded
         records = _candidate_read_slice(source_rows, statuses, limit)
         return deepcopy(records)
+
+    def readonly_page(self, *, statuses=None, limit=50, before=None, project=None) -> CandidatePage:
+        """按创建时间及身份倒序查询，续点排除末条。
+
+        可选 project 逐条转换已核实的正文，避免在分页聚合中保留完整证据。
+        """
+        from ..common.cancellation import raise_if_cancelled
+
+        if type(limit) is not int or not 1 <= limit <= RETENTION_SCAN_SLICE_ENTRIES:
+            raise ValueError(f"candidate page limit must be between 1 and {RETENTION_SCAN_SLICE_ENTRIES}")
+        if before is not None and (not isinstance(before, tuple) or len(before) != 2
+                                   or any(type(part) is not str for part in before)):
+            raise ValueError("candidate page cursor must be a pair of strings")
+        raise_if_cancelled()
+        with self._read_projection() as (index, header, source):
+            if header is not None:
+                return read_page(index, header, statuses=statuses, limit=limit, before=before, project=project)
+            if source is not None:
+                return read_legacy(self.path, source, statuses=statuses, limit=limit, before=before, project=project)
+            return CandidatePage((), None, 0, "empty")
+
+    def readonly_get(self, candidate_id: str) -> MemoryCandidate:
+        """按规范身份查询一条热记录；冷归档详情仍由 get() 读取。"""
+        from ..common.cancellation import raise_if_cancelled
+
+        raise_if_cancelled()
+        with self._read_projection() as (index, header, source):
+            if header is not None:
+                row = read_candidate_by_id(index, header["root"], candidate_id)
+            elif source is not None:
+                row = read_legacy(self.path, source, candidate_id=candidate_id)
+            else:
+                row = None
+        if row is None:
+            raise KeyError(candidate_id)
+        return row
+
+    @contextmanager
+    def _read_projection(self):
+        """读取后验证源代次，阻止旧根在回收交错中冒充当前缺失。"""
+        from ..conversation.store_io import ImmutableJsonIndex
+
+        source = candidate_projection_stamp(self.path)
+        try:
+            header = read_manifest(self.path)
+            yield ImmutableJsonIndex(self.path.parent, (candidate_records_directory(self.path).name,)), header, source
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError, CandidateIndexUnavailableError) as error:
+            if candidate_projection_stamp(self.path) != source:
+                raise CandidateIndexUnavailableError.changed() from error
+            if isinstance(error, (CandidateStoreCorruptError, CandidateIndexUnavailableError)):
+                raise
+            raise CandidateStoreCorruptError("candidate indexed ledger is unreadable") from error
+        if candidate_projection_stamp(self.path) != source:
+            raise CandidateIndexUnavailableError.changed()
+
+    def advance_read_index(self) -> bool:
+        """维护入口只补一片旧排序树。争用时立即返回，继续下一次维护拍。"""
+        import sqlite3
+
+        source = None
+        try:
+            source = candidate_projection_stamp(self.path)
+            manifest = read_manifest(self.path)
+            if candidate_projection_stamp(self.path) != source:
+                return False
+            options = {"birth_commit": _coordinator_candidate_write} if self.coordinator_io else {}
+            build_lock = legacy_projection_path(self.path)
+            if manifest is None:
+                if source is None:
+                    return True
+                # 同一代昂贵正文的准备单飞，并且不占用候选读写/配额锁。
+                with locked_json_path(build_lock, blocking=False, **options):
+                    return advance_legacy_index(self.path, source, commit_projection=self._commit_legacy_projection)
+            rows = CandidateRows(self.path, manifest)
+            start = page_index_progress(rows)
+            if start == len(rows):
+                return self._commit_v2_projection(source, rows)
+            with locked_json_path(build_lock, blocking=False, **options):
+                if candidate_projection_stamp(self.path) != source:
+                    return False
+                prepare_index_window(rows, start)
+                return self._commit_v2_projection(source, rows)
+        except (BlockingIOError, CandidateIndexUnavailableError, OwnerQuotaLockContention):
+            return False
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY):
+                return False
+            raise CandidateStoreCorruptError("candidate legacy index maintenance failed") from error
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            if candidate_projection_stamp(self.path) != source:
+                return False
+            raise CandidateStoreCorruptError("candidate index source is damaged") from error
+
+    def _commit_v2_projection(self, source, rows):
+        with _quota_admission(self.quota_enforcer, blocking=False) as admission, self._locked_candidates(blocking=False):
+            if candidate_projection_stamp(self.path) != source:
+                return False
+            publish = _coordinator_candidate_write if self.coordinator_io else lambda operation: operation()
+            if not retire_legacy_index(self.path, admission=admission, publish=publish):
+                return False
+            if not hasattr(rows, "page_build_end"):
+                return True
+            _write_candidates_unlocked(self.path, rows, admission=admission, coordinator_io=self.coordinator_io)
+            return rows.page_build_end == len(rows)
+
+    def _commit_legacy_projection(self, source, changes, operation):
+        with _quota_admission(self.quota_enforcer, blocking=False) as admission, self._locked_candidates(blocking=False):
+            if candidate_projection_stamp(self.path) != source or read_manifest(self.path) is not None:
+                raise CandidateIndexUnavailableError.changed()
+            admission.check(changes)
+            if self.coordinator_io:
+                _coordinator_candidate_write(operation)
+            else:
+                operation()
 
     # LLM: 只给 /memory candidates 列表做只读兜底：整表严格解析因单条正文读不出（缺失、摘要不符、非 UTF-8）失败时，
     #   逐位读取，读不出的条目只记位置、编号和原因，原字节不动。写入、规划、晋升和策展仍走严格解析，不能拿本结果改写账本。
@@ -946,27 +1082,37 @@ class CandidateService:
         if 'list' in self.__dict__ or getattr(self.list, '__func__', None) is not CandidateService.list:
             candidates: Iterable[MemoryCandidate] = self.list()
         else:
+            standard_load = ('_load_unlocked' not in self.__dict__
+                             and getattr(self._load_unlocked, '__func__', None) is CandidateService._load_unlocked)
+            if standard_load:
+                with self._read_projection() as (index, header, source):
+                    if header is not None:
+                        counts = _counts(index, header['root'], header['count'])
+                    elif source is None:
+                        counts = {'statuses': {}, 'types': {}}
+                    else:
+                        try:
+                            counts = read_legacy(self.path, source)
+                        except CandidateIndexUnavailableError as error:
+                            if error.error_code != "CANDIDATE_INDEX_WARMING":
+                                raise
+                            # 旧的显式全表统计调用仍可处理尚未启用投影的本地账本。
+                            counts = None
+                    if counts is not None:
+                        return {'schema_version': CANDIDATE_SCHEMA_VERSION, 'total': sum(counts['statuses'].values()),
+                                'by_status': dict(sorted(counts['statuses'].items())),
+                                'by_type': dict(sorted(counts['types'].items()))}
             with self._locked_candidates():
-                header = read_manifest(self.path)
-                if (header is not None and '_load_unlocked' not in self.__dict__
-                        and getattr(self._load_unlocked, '__func__', None) is CandidateService._load_unlocked):
-                    rows = CandidateRows(self.path, header)
-                    counts = rows.index.get(rows.root, 'counts') or {'statuses': {}, 'types': {}}
-                    if (set(counts) != {'statuses', 'types'} or any(not isinstance(values, dict)
-                            or any(type(key) is not str or type(value) is not int or value < 0 for key, value in values.items())
-                            or sum(values.values()) != header['count'] for values in counts.values())):
-                        raise CandidateStoreCorruptError('candidate counters are invalid')
-                    return {'schema_version': CANDIDATE_SCHEMA_VERSION, 'total': header['count'],
-                            'by_status': dict(sorted(counts['statuses'].items())),
-                            'by_type': dict(sorted(counts['types'].items()))}
                 borrowed = _borrow_candidate_readonly_rows(self)
                 candidates = borrowed if borrowed is not None else self._load_unlocked()
         return _candidate_stats_from_rows(candidates)
 
     # LLM: 只返回原同path锁，C透传准确FD出生，不缓存活来源或缩短锁内业务；默认调用形状不加False。
     # 函数用途: 给候选原读写算法取得相同双层锁，等待与全文件读取都门外。
-    def _locked_candidates(self):
+    def _locked_candidates(self, *, blocking=True):
         options = {} if not self.coordinator_io else {"birth_commit": _coordinator_candidate_write}
+        if not blocking:
+            options['blocking'] = False
         return locked_json_path(self.path, **options)
 
     # LLM: 热缓存只复制写方所需的独占模型；冷解析直接归写方，不再为了缓存复制整账本。
@@ -1313,9 +1459,9 @@ class _QuotaAdmissionContext:
 
 # LLM: 上下文管理只包 owner quota admission，不吞掉任何配额异常。
 # 函数用途: 获取候选整文件 mutation 的 quota admission。
-def _quota_admission(enforcer: OwnerQuotaEnforcer | None):
+def _quota_admission(enforcer: OwnerQuotaEnforcer | None, *, blocking=True):
     if enforcer is not None:
-        return enforcer.admission()
+        return enforcer.admission(**({} if blocking else {'blocking': False}))
     return _QuotaAdmissionContext()
 
 
@@ -1345,13 +1491,13 @@ def _candidate_state_digest(item: MemoryCandidate) -> str:
 
 # LLM: 每条仅保留当前原行和小摘要；不缓存归一化前的行，坏schema必须在进入缓存前报错。
 # 函数用途: 从单行JSON构造合法模型，并在完全无需改写时保留原行。
-def _parse_candidate_line(raw: str, line_no: int = 0) -> MemoryCandidate:
+def _parse_candidate_line(raw: str, line_no: int = 0, *, preserve_raw: bool = True) -> MemoryCandidate:
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("candidate row must be an object")
     try:
         item = MemoryCandidate.from_record(payload)
-        normalized = item.to_record()
+        normalized = item.to_record() if preserve_raw else None
     except (ValueError, TypeError) as error:
         raise CandidateStoreCorruptError(f"candidate ledger row {line_no} failed schema validation") from error
     if normalized == payload:
@@ -1834,6 +1980,8 @@ __all__ = [
     "CandidateIdentityConflictError",
     "CandidateTransitionError",
     "RETENTION_ELIGIBLE_CANDIDATE_STATUSES",
+    "CandidateIndexUnavailableError",
+    "CandidatePage",
     "merge_candidate_observations",
     "split_identity_conflicts",
 ]
@@ -2276,7 +2424,7 @@ def _write_incremental_candidates(path, candidates, *, admission, coordinator_io
         'reviewer': 'memory-hard-delete', 'now': utc_now_iso()}
     archives = dict(cold_changes or {})
     archives.update(_cold_redaction_plan(path, options, archives))
-    if isinstance(candidates, CandidateRows) and not rows.changed() and not archives and not hasattr(rows, "anchor_build_end"):
+    if isinstance(candidates, CandidateRows) and not rows.changed() and not archives and not hasattr(rows, "anchor_build_end") and not hasattr(rows, "page_build_end"):
         return
     root, writes, cleanup = rows.plan()
     if not isinstance(candidates, CandidateRows) and previous is not None:

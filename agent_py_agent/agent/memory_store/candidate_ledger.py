@@ -69,8 +69,10 @@ def candidate_node_children(node):
     if 'children' in node:
         yield from node['children'].values()
     else:
+        yield from node['entries'].get('page/children', ())
         for key, value in node['entries'].items():
-            if value is not None and (key.startswith(('statusroot/', 'anchorroot/')) or key == 'anchor/groups'):
+            if value is not None and (key.startswith(('statusroot/', 'anchorroot/', 'pageroot/'))
+                                      or key == 'anchor/groups'):
                 yield value
 
 
@@ -115,7 +117,7 @@ def manifest_text(root, count, cleanup=()):
                        'cleanup': cleanup if isinstance(cleanup, dict) else list(cleanup)}, ensure_ascii=False, separators=(',', ':')) + '\n'
 
 
-def _read_candidate_row(index, reference, *, staged=None, loaded=None):
+def _read_candidate_row(index, reference, *, staged=None, loaded=None, preserve_raw=True):
     name = reference['ref']
     digest = reference['sha256']
     if (type(digest) is not str or len(digest) != 64 or any(ch not in '0123456789abcdef' for ch in digest)
@@ -130,7 +132,17 @@ def _read_candidate_row(index, reference, *, staged=None, loaded=None):
     if raw is None or len(raw) != reference['byte_length'] or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError('候选正文缺失或摘要不符')
     from .candidates import _parse_candidate_line
-    return _parse_candidate_line(raw.decode())
+    return _parse_candidate_line(raw.decode()) if preserve_raw else _parse_candidate_line(raw.decode(), preserve_raw=False)
+
+
+def read_candidate_by_id(index, root, identifier):
+    entry = index.get(root, 'row/' + identifier)
+    if entry is None:
+        return None
+    row = _read_candidate_row(index, entry['record'], preserve_raw=False)
+    if row.candidate_id != identifier:
+        raise ValueError('候选身份索引损坏')
+    return row
 
 
 def iter_candidate_rows(path: Path, manifest):
@@ -160,6 +172,9 @@ class PlannedIndex(ImmutableJsonIndex):
     @staticmethod
     def _maximum(values):
         values = list(values)
+        page_range = next((value for value in values if isinstance(value, dict) and 'page_rank' in value), None)
+        if page_range is not None:
+            return page_range
         anchors = [value for value in values if isinstance(value, dict) and 'anchor_rank' in value]
         if anchors:
             return max(anchors, key=lambda value: value['anchor_rank'])
@@ -382,6 +397,8 @@ class CandidateRows(MutableSequence):
         anchor_changes = {position: (position, row, old) for position, row, old in changes}
         for position in getattr(self, 'anchor_build_positions', ()):
             anchor_changes.setdefault(position, (position, self[position], None))
+        from .candidate_page_index import plan_page_index
+        root = plan_page_index(self, root, changes)
         root = plan_anchors(self, root, anchor_changes.values())
         writes, cleanup = self.index.finish(root)
         return root, writes, cleanup
