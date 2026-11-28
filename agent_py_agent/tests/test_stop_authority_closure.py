@@ -1,0 +1,172 @@
+"""用实际请求归档、任务链接与 RuntimeDB 验证停止和新执行轮的交错。"""
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
+from threading import Event
+
+import pytest
+
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_turn_params
+from agent_py_agent.agent.conversation import task_resources
+from agent_py_agent.agent.gateway_parts import control_service, request_worker, stop_convergence
+from agent_py_agent.agent.gateway_parts.control_operation_service import _stop_convergence_state
+from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.request_binding import persist_gateway_request_task_binding
+from agent_py_agent.agent.runtime_db.run_cancellation import (
+    RuntimeCancellationConflict,
+    RuntimeCancellationTarget,
+)
+from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
+from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
+
+
+@pytest.fixture
+def linked_stop(hot):
+    assert _publish(hot)
+    store = hot.agent.conversation_store
+    store.tasks.bind({"task_id": "task", "thread_id": hot.scope.thread_id, "status": "active"})
+    assert persist_gateway_request_task_binding(
+        hot.path, "message", thread_id=hot.scope.thread_id, task_id="task", task_path="",
+    )
+    live = control_service._GatewayRequestRecord(hot.path, read_json_file(hot.path))
+    active = control_service._linked_active_task_record(hot.agent, live, hot.control_scope, "task")
+    assert active is not None
+    manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope)
+    assert manifest["complete"] and "task" in manifest["candidates"]["roots"]
+    return live, active, manifest
+
+
+def _stop(hot, linked, *, live_window=False):
+    live, active, manifest = linked
+    with stop_convergence.stop_targets_scope(manifest) as targets:
+        if live_window:
+            result = control_service._stop_live_window_request(hot.agent, hot.paths, live, hot.control_scope)
+        else:
+            result = control_service._stop_active_task(hot.agent, active, hot.control_scope)
+    manifest.update(acted=stop_convergence.acted_lists(targets), acted_partial=targets.partial)
+    return result, manifest
+
+
+def _commit_terminal(hot):
+    request_worker._finish_claimed_gateway_request(
+        hot.paths, hot.path, "message",
+        {"id": "message", "status": "interrupted", "ok": False, "response": "已中断"},
+        conversation_store=hot.agent.conversation_store, execution_agent=hot.agent,
+    )
+    assert not hot.path.exists()
+    assert (hot.paths.terminal / "message.json").is_file()
+
+
+@pytest.mark.parametrize(("live_window", "reattach"), [(False, False), (True, False), (True, True)])
+def test_terminal_commits_before_binding_read(hot, linked_stop, monkeypatch, live_window, reattach):
+    ready = Event()
+    finished = Event()
+    prepare = control_service._prepare_main_task_stop
+    current = {}
+
+    def scheduled_prepare(*args):
+        # 等待归档时还没有获取创建锁，归档线程可以按原顺序完成。
+        ready.set()
+        assert finished.wait(10), "归档没有完成"
+        return prepare(*args)
+
+    def complete():
+        try:
+            assert ready.wait(5), "停止没有到达 binding 读取"
+            assert read_json_file(hot.path)["cancel_requested"] is True
+            _commit_terminal(hot)
+            if reattach:
+                row = hot.repo.create_attempt(hot.record["agent_run_id"])
+                assert row["attempt_generation"] == 2
+                current.update(dict(row))
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(control_service, "_prepare_main_task_stop", scheduled_prepare)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        finishing = pool.submit(complete)
+        result, manifest = _stop(hot, linked_stop, live_window=live_window)
+        finishing.result(timeout=5)
+
+    assert result.ok, result
+    assert hot.agent.conversation_store.tasks.load("task").status == "interrupted"
+    assert manifest["acted"]["roots"] == ["task"]
+    attempt_id = (current if reattach else hot.record)["attempt_id"]
+    assert hot.repo.get_attempt(attempt_id)["status"] == "cancelled"
+    events = hot.repo.events_for_attempt(attempt_id)
+    assert any(event["event_type"] == "agent_run.completed"
+               and event["payload"].get("runtime_reason") == "conversation_user_stop" for event in events)
+
+
+def test_background_reattach_after_stop_cannot_allocate_attempt(hot, linked_stop, monkeypatch):
+    fresh = control_service._fresh_stop_runtime_binding
+
+    def read_after_commit(record, scope):
+        _commit_terminal(hot)
+        return fresh(record, scope)
+
+    monkeypatch.setattr(control_service, "_fresh_stop_runtime_binding", read_after_commit)
+    result, _ = _stop(hot, linked_stop, live_window=True)
+    run = hot.record["agent_run_id"]
+    with hot.repo.transaction() as connection:
+        before = connection.execute("SELECT COUNT(*) FROM agent_attempts WHERE agent_run_id=?", (run,)).fetchone()[0]
+    started = hot.repo.events_for_agent_run(run, event_type="agent_run.started")
+    with pytest.raises(InterruptedError, match="当前任务已停止，未创建新执行轮"):
+        Context().run(_bind_main_agent_turn_params, hot.agent, "", RunParams(run_id="main", task_id="task"))
+    with hot.repo.transaction() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM agent_attempts WHERE agent_run_id=?", (run,)).fetchone()[0] == before
+    assert hot.repo.events_for_agent_run(run, event_type="agent_run.started") == started
+    assert result.ok
+
+
+def test_authority_close_conflict_still_transitions_link_and_freezes_children(hot, linked_stop, monkeypatch):
+    run = hot.record["agent_run_id"]
+    attempt = hot.repo.create_attempt(run)
+    assert hot.repo.has_active_exec_lock(run)
+    child = hot.agent.subagents.create_run(goal="待执行", parent_id="task", root_id="task", depth=1, role="worker")
+    freeze = hot.agent.prepare_request_subagent_stop
+    calls = []
+    statuses = []
+
+    def reject_close(*args, **kwargs):
+        statuses.append(hot.agent.conversation_store.tasks.load("task").status)
+        raise RuntimeCancellationConflict(
+            RuntimeCancellationTarget("task", "main", run, attempt["attempt_id"]), "test_conflict",
+        )
+
+    def observe_freeze(*args, **kwargs):
+        calls.append(args)
+        return freeze(*args, **kwargs)
+
+    monkeypatch.setattr(task_resources, "close_main_task_authority", reject_close)
+    monkeypatch.setattr(hot.agent, "prepare_request_subagent_stop", observe_freeze)
+    result, manifest = _stop(hot, linked_stop)
+    assert statuses == ["interrupted"]
+    assert hot.agent.conversation_store.tasks.load("task").status == "interrupted"
+    assert calls == [("task",)]
+    assert hot.agent.subagents.load(child.id).status == "CANCELLED"
+    assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert result.message == "本轮已请求中断，但任务资源停止结果尚未确认。"
+    assert result.details is None
+    proof = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
+    assert _stop_convergence_state(manifest, proof) != "completed"
+    assert not proof["proofs"]["physical_exit"] and not proof["proofs"]["capacity_released"]
+
+
+def test_residual_preparation_fault_marks_partial_and_reports_once(hot, linked_stop, monkeypatch, capsys):
+    def unavailable(*args):
+        raise OSError("synthetic guard error")
+
+    monkeypatch.setattr(hot.agent.conversation_store.goals, "transition_guard", unavailable)
+    result, manifest = _stop(hot, linked_stop)
+    assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert hot.agent.conversation_store.tasks.load("task").status == "active"
+    assert manifest["acted_partial"] and manifest["acted"]["roots"] == []
+    reports = [line for line in capsys.readouterr().err.splitlines()
+               if line.startswith("[gateway-side-effect-error] ") and "prepare_main_task_stop" in line]
+    assert len(reports) == 1 and "OSError" in reports[0]
+    # 归档处理请求以验证即使已动作的运输目标全部退出，也不能凭空证明根任务停止。
+    _commit_terminal(hot)
+    proof = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
+    assert proof["converged"]
+    assert _stop_convergence_state(manifest, proof) == "physical_exit_unconfirmed"

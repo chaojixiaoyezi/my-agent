@@ -116,17 +116,7 @@ def run_single_runner(params: SingleRunnerParams) -> SubAgentRunnerResult:
 
 def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[SubAgentRunnerResult, Any]]:
     from ...common.capacity_profile import is_gateway_hosted
-    from ...observability.concurrency_metrics import subagent_runner_inflight
     from .dispatch import _run_subagent_worker
-
-    # §6-A 量化探针:runner 在飞 gauge。channel owner 的 runner 是网关进程内线程,
-    # 这个数直接量出"一个监控编队把守护进程挤成什么样"。
-    def _counted_worker(worker_params):
-        subagent_runner_inflight(1)
-        try:
-            return _run_subagent_worker(worker_params)
-        finally:
-            subagent_runner_inflight(-1)
 
     # Q-03①：Gateway 托管的真启动批次按序逐个放成员：上一个成员拿到 runner 准入名额（或已结束）后才交下一个，
     #   每批至多 1 个成员线程在闸门排队，排队线程数不再是批数 × 批宽。预览与未托管（CLI）不经闸门，照旧一次交齐。
@@ -141,7 +131,7 @@ def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[Su
         for run_id, before, retry_reason in params.pending_jobs:
             admitted = threading.Event() if sequenced else None
             future = executor.submit(
-                _counted_worker,
+                _run_subagent_worker,
                 _runner_worker_params(request=_RunnerWorkerRequest(params, run_id, before, retry_reason),
                                       on_admitted=None if admitted is None else admitted.set),
             )
