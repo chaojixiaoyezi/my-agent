@@ -50,7 +50,7 @@ from ..common.nofollow_fs import (
     regular_file_exists_beneath,
 )
 from ..local_storage.owner_read_index import OwnerReadIndex
-from ..runtime_errors import runtime_error_report
+from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaChange,
@@ -262,6 +262,10 @@ class SchedulerRepositoryError(RuntimeError):
 
 class SchedulerStateError(SchedulerRepositoryError):
     """The owner scheduler ledger cannot be read safely."""
+
+
+class SchedulerStoreBusyError(SchedulerStateError, RecoverableRuntimeError):
+    """资产事务锁暂忙，调度账本尚未读取，可以稍后重试。"""
 
 
 # LLM: 只读快照/投影在根共享锁内仍见资产批量文件=崩溃遗留待恢复；沿用既有恢复码，不在读路径上恢复。
@@ -1135,11 +1139,15 @@ class _SchedulerRunOperations:
     def _runtime_snapshot_summary(self) -> tuple[int, int, int, list[str], list[str]]:
         return self._runtime_summary_from_store(self._store_snapshot(readonly=True))
 
-    # LLM: 原根读锁排除半提交；冷读门在根锁之后取得且不跨owner，重入只用于原有fallback。
+    # 只读热命中经批量标记和文件代次复核后直接返回；冷读仍用根读锁排除半提交。
     # 函数用途: 读取同一代调度账本，热单记录查询只解冻所选记录。
     def _store_snapshot(
         self, *, readonly: bool = False, asset_lock: bool = True, include_clock: bool = True,
     ) -> Mapping[str, Any]:
+        if readonly and asset_lock:
+            warm = self._warm_readonly_snapshot(include_clock=include_clock)
+            if warm is not None:
+                return warm
         scope = self._asset_read_scope() if asset_lock else nullcontext()
         with scope:
             if not asset_lock and self._foreign_asset_batch_visible():
@@ -1148,6 +1156,16 @@ class _SchedulerRunOperations:
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
             return self._with_claim_clock(raw, readonly=readonly) if include_clock else raw
+
+    def _warm_readonly_snapshot(self, *, include_clock: bool) -> Mapping[str, Any] | None:
+        """在未观察到在途批量且文件代次稳定时复用不可变快照。"""
+        if self._foreign_asset_batch_visible():
+            return None
+        stamp = _store_payload_stamp(self.store_path)
+        hit = self._store_payload_cache_hit(stamp, readonly=True)
+        if hit is None or self._foreign_asset_batch_visible() or _store_payload_stamp(self.store_path) != stamp:
+            return None
+        return self._with_claim_clock(hit, readonly=True) if include_clock else hit
 
     def _raw_store_snapshot(self, *, readonly: bool) -> Mapping[str, Any]:
         stamp = _store_payload_stamp(self.store_path)
@@ -1310,11 +1328,12 @@ class _SchedulerStoreSupport:
         if lock is None or stamp is None or not cache_entry_trustworthy(stamp[3]):
             return None
         with lock:
-            payload = self._cached_store_payload
-            cached_stamp = self._cached_store_stamp
-            verified_at = self._store_payload_verified_at
+            entry = self._cached_store_entry
             epoch = self._store_payload_cache_epoch
-        if (payload is None or stamp != cached_stamp or payload['owner'] != self.owner
+        if entry is None:
+            return None
+        cached_stamp, payload, verified_at = entry
+        if (stamp != cached_stamp or payload['owner'] != self.owner
                 or time.monotonic() - verified_at >= _STORE_PAYLOAD_CACHE_RECHECK_SECONDS):
             return None
         try:
@@ -1326,8 +1345,7 @@ class _SchedulerStoreSupport:
         if copied['owner'] != self.owner or _store_payload_stamp(self.store_path) != stamp:
             return None
         with lock:
-            valid = (self._store_payload_cache_epoch == epoch
-                     and self._cached_store_payload is payload and self._cached_store_stamp == stamp)
+            valid = self._store_payload_cache_epoch == epoch and self._cached_store_entry is entry
         return copied if valid else None
 
     # LLM: 深冻结和文件复核均在锁外；只允许读取前同代次发布，不可变旧引用在锁外释放。
@@ -1346,10 +1364,8 @@ class _SchedulerStoreSupport:
         with lock:
             if self._store_payload_cache_epoch != expected_epoch:
                 return
-            discarded = self._cached_store_payload
-            self._cached_store_payload = copied
-            self._cached_store_stamp = stamp
-            self._store_payload_verified_at = verified_at
+            discarded = self._cached_store_entry
+            self._cached_store_entry = (stamp, copied, verified_at)
             self._store_payload_cache_epoch += 1
         del discarded
 
@@ -1359,10 +1375,8 @@ class _SchedulerStoreSupport:
         lock = getattr(self, "_store_payload_cache_lock", None)
         if lock is not None:
             with lock:
-                discarded = self._cached_store_payload
-                self._cached_store_payload = None
-                self._cached_store_stamp = None
-                self._store_payload_verified_at = 0.0
+                discarded = self._cached_store_entry
+                self._cached_store_entry = None
                 self._store_payload_cache_epoch += 1
             del discarded
 
@@ -1394,7 +1408,7 @@ class _SchedulerStoreSupport:
                 with _read_lock(home, ('.asset-batch.lock',)):
                     yield
         except BlockingIOError as exc:
-            raise SchedulerStateError(
+            raise SchedulerStoreBusyError(
                 "资产事务锁繁忙，调度读取暂不可用",
                 error_code="SCHEDULER_STORE_BUSY",
                 details={"error_type": type(exc).__name__, "effect_outcome": "not_started",
@@ -2307,9 +2321,7 @@ class SchedulerRepository(
         self.conversation_store = conversation_store
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
-        self._cached_store_payload: Mapping | None = None
-        self._cached_store_stamp: tuple | None = None
-        self._store_payload_verified_at = 0.0
+        self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
         self._store_payload_cache_epoch = 0
         self._history_read_index: OwnerReadIndex | None = None
         self._history_source_parts: tuple[str, ...] = ()
@@ -3726,6 +3738,7 @@ __all__ = [
     "SchedulerRepositoryError",
     "SchedulerRunFinish",
     "SchedulerStateError",
+    "SchedulerStoreBusyError",
 ]
 
 
