@@ -221,21 +221,33 @@ def _foreground_target(paths: GatewayPaths, claim: dict, thread_id: str, *, bloc
 # LLM: task ID 必须来自同一 running claim 并回查同线程链接；活动 Goal、展示焦点或更新时刻都不能代替。
 # 函数用途: 返回普通后台主任务的执行目标，不把命名 Audit 或别的线程当成当前聊天。
 def _background_target(store: object, claim: dict, thread_id: str) -> GatewayExecutionTarget | None:
-    task_id = str(claim.get("task_id") or "")
-    if not task_id:
-        return None
-    link = store.tasks.load(task_id)
-    if link is None or link.thread_id != thread_id or link.status != "active" or link.work_kind == "audit":
-        return None
+    task_id = claim.get("task_id")
     authority = claim.get("runtime_authority", {})
-    if not isinstance(authority, dict):
+    if not isinstance(task_id, str) or not isinstance(authority, dict):
         return None
     if authority and (
-        not isinstance(authority, dict) or authority.get("schema_version") != "conversation_claim_execution.v1"
-        or authority.get("claim_id") != claim["claim_id"] or authority.get("task_id") != task_id
+        authority.get("schema_version") != "conversation_claim_execution.v1"
+        or authority.get("claim_id") != claim["claim_id"]
         or any(not isinstance(authority.get(key), str) or not authority[key]
-               for key in ("invocation_run_id", "run_id", "agent_run_id", "attempt_id"))
+               for key in ("task_id", "invocation_run_id", "run_id", "agent_run_id", "attempt_id"))
+        or (task_id and authority["task_id"] != task_id)
     ):
+        return None
+    if not task_id:
+        if not authority:
+            return None
+        # 派活领取时没有任务链接；只允许原派活及原回合发布的主链完成晋升。
+        task_id = authority["task_id"]
+        task = store.session_tasks.load(task_id)
+        if (task is None or task.task_id != task_id or task.target_thread_id != thread_id
+                or task.conversation_request_id != authority["invocation_run_id"] or task.status != "accepted"):
+            return None
+        target = store.threads.require(thread_id)
+        sender = store.threads.require(task.sender_thread_id)
+        if not target.owner_id or sender.owner_id != target.owner_id or sender.owner_home != target.owner_home:
+            return None
+    link = store.tasks.load(task_id)
+    if link is None or link.thread_id != thread_id or link.status != "active" or link.work_kind == "audit":
         return None
     return GatewayExecutionTarget(
         thread_id, "task", authority.get("invocation_run_id", task_id), claim["claim_id"],

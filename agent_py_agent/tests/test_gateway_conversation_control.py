@@ -870,7 +870,9 @@ def test_restarted_gateway_request_reports_progress_and_consumes_original_turn_s
         writer.close()
         response = {"id": request_id, "kind": "ask", "ok": ok, "status": "done" if ok else "failed",
                     "response": "任务已完成" if ok else "", "tool_rounds": 340}
-        _finalize_gateway_response({"request_path": path, "started_at": time.time() - 3}, response)
+        _finalize_gateway_response({
+            "request_path": path, "request": request, "request_id": request_id, "started_at": time.time() - 3,
+        }, response)
         _finish_claimed_gateway_request(paths, path, request_id, response,
                                        conversation_store=agent.conversation_store,
                                        expected_execution_attempt_id=request["execution_attempt_id"])
@@ -3554,6 +3556,7 @@ def test_manual_compact_cas_race_does_not_replace_winning_head(tmp_path, monkeyp
 
 def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_path) -> None:
     entered = threading.Event()
+    fixture_cleanup = threading.Event()
     results: list[object] = []
 
     class BlockingSummaryBackend:
@@ -3566,8 +3569,8 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
 
         def generate(self, _prompt: str, **_kwargs) -> ModelResponse:
             entered.set()
-            while not is_interrupted():
-                time.sleep(0.01)
+            while not is_interrupted() and not fixture_cleanup.wait(0.01):
+                pass
             raise InterruptedError("provider connection closed by exact compact stop")
 
     agent = SimpleAgent(
@@ -3606,6 +3609,11 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
         "c-1",
         metadata={"message_id": "compact-control-1"},
     )
+    # 在工作线程的计时前完成真实 owner 初始化，压缩和停止仍走原控制入口。
+    compact_status = execute_gateway_conversation_control(
+        agent, paths, _command("/compact status"), compact_scope,
+    )
+    assert compact_status.ok is True
 
     worker = threading.Thread(
         target=lambda: results.append(
@@ -3618,37 +3626,41 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
         )
     )
     worker.start()
-    assert entered.wait(timeout=2)
+    try:
+        assert entered.wait(timeout=2)
 
-    stop = execute_gateway_conversation_control(
-        agent,
-        paths,
-        _command("/stop"),
-        GatewayControlScope(
-            "u-1",
-            "feishu",
-            "c-1",
-            metadata={
-                "message_id": "compact-stop-1",
-                "target_control_message_id": "compact-control-1",
-            },
-        ),
-    )
-    worker.join(timeout=2)
+        stop = execute_gateway_conversation_control(
+            agent,
+            paths,
+            _command("/stop"),
+            GatewayControlScope(
+                "u-1",
+                "feishu",
+                "c-1",
+                metadata={
+                    "message_id": "compact-stop-1",
+                    "target_control_message_id": "compact-control-1",
+                },
+            ),
+        )
+        worker.join(timeout=2)
 
-    assert stop.ok is True
-    assert stop.delivery_status == "accepted"
-    assert not worker.is_alive()
-    assert len(results) == 1
-    compact_result = results[0]
-    assert compact_result.ok is False
-    assert compact_result.error_code == "COMPACT_INTERRUPTED"
-    unchanged = agent.conversation_store.threads.load(thread.thread_id)
-    assert unchanged is not None
-    assert unchanged.compact_generation == 0
-    assert unchanged.compact_checkpoint_id == ""
-    assert unchanged.compact_consecutive_failures == 0
-    assert len(agent.conversation_store.messages.recent(thread.thread_id, limit=10)) == 2
+        assert stop.ok is True
+        assert stop.delivery_status == "accepted"
+        assert not worker.is_alive()
+        assert len(results) == 1
+        compact_result = results[0]
+        assert compact_result.ok is False
+        assert compact_result.error_code == "COMPACT_INTERRUPTED"
+        unchanged = agent.conversation_store.threads.load(thread.thread_id)
+        assert unchanged is not None
+        assert unchanged.compact_generation == 0
+        assert unchanged.compact_checkpoint_id == ""
+        assert unchanged.compact_consecutive_failures == 0
+        assert len(agent.conversation_store.messages.recent(thread.thread_id, limit=10)) == 2
+    finally:
+        fixture_cleanup.set()
+        worker.join(timeout=2)
 
 
 def test_stop_persists_and_signals_only_matching_request(tmp_path) -> None:

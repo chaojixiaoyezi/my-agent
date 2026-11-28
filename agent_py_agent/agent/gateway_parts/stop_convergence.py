@@ -72,12 +72,14 @@ _NO_CLEANUP = object()
 # 类用途: 一次停止执行期间的候选目标过滤器与实际停止目标的收集器（只在本线程本次执行里有效）；partial 表示有选中的
 #   目标没能计入 acted。
 class _StopTargets:
-    __slots__ = ("candidates", "acted", "partial")
+    __slots__ = ("candidates", "acted", "partial", "turn_claims", "claim_roots")
 
-    def __init__(self, candidates: dict[str, frozenset[str]]) -> None:
+    def __init__(self, candidates: dict[str, frozenset[str]], turn_claims: dict) -> None:
         self.candidates = candidates
         self.acted: dict[str, set[str]] = {kind: set() for kind in STOP_TARGET_KINDS}
         self.partial = False
+        self.turn_claims = turn_claims
+        self.claim_roots = frozenset(ref[1] for ref in turn_claims.values())
 
 
 _ACTIVE_TARGETS: ContextVar[_StopTargets | None] = ContextVar("gateway_stop_targets", default=None)
@@ -93,7 +95,7 @@ def stop_targets_scope(manifest: dict) -> Iterator[_StopTargets]:
         "roots": frozenset(candidates["roots"]),
         "turns": frozenset(turn for _thread_id, turn in candidates["turns"]),
         "processes": frozenset(candidates["processes"]),
-    })
+    }, manifest.get("turn_claims") or {})
     token = _ACTIVE_TARGETS.set(targets)
     try:
         yield targets
@@ -110,6 +112,25 @@ def stop_target_allowed(kind: str, target_id: object) -> bool:
 # 函数用途: 根任务也可以由冻结候选请求晋升而来（同一身份），两者任一命中即放行。
 def stop_root_allowed(task_id: object) -> bool:
     return stop_target_allowed("roots", task_id) or stop_target_allowed("requests", task_id)
+
+
+# 首次受理只冻结原 claim 及其 RuntimeDB 执行轮。
+def stop_claim_allowed(task_id: str, target) -> bool:
+    active = _ACTIVE_TARGETS.get()
+    if active is None:
+        return True
+    if target is not None and target.kind == "task" and target.runtime_authority:
+        return active.turn_claims.get(target.turn_id) == _stop_claim_reference(target, task_id)
+    return task_id not in active.claim_roots
+
+
+def _stop_claim_reference(target, task_id: str) -> list[str]:
+    return [target.claim_id, task_id, target.runtime_authority.get("agent_run_id", ""), target.execution_attempt_id]
+
+
+def stop_turn_has_frozen_claim(turn_id: str) -> bool:
+    active = _ACTIVE_TARGETS.get()
+    return active is not None and turn_id in active.turn_claims
 
 
 # 函数用途: 返回本次停止允许触碰的受管后台进程会话；没有冻结清单时返回 None（不限制）。
@@ -163,13 +184,14 @@ def freeze_stop_manifest(agent: object, paths, scope) -> dict:
         _request_agent_for_scope,
         _steer_expected_turn_id,
     )
-    from .execution_target import GatewayExecutionTarget
+    from .execution_target import GatewayExecutionTarget, _background_target
 
     frozen_at = time.time()
     complete = True
     requests: set[str] = set()
     roots: set[str] = set()
     turns: set[tuple[str, str]] = set()
+    turn_claims = {}
     processes: set[str] = set()
     thread_ids: list[str] = []
     expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
@@ -202,6 +224,9 @@ def freeze_stop_manifest(agent: object, paths, scope) -> dict:
                 turn_id = authority.get("invocation_run_id") if isinstance(authority, dict) else None
                 if isinstance(turn_id, str) and turn_id:
                     turns.add((thread_id, turn_id))
+                    target = _background_target(store, claim, thread_id)
+                    if target is not None and target.turn_id == turn_id:
+                        turn_claims[turn_id] = _stop_claim_reference(target, target.task_id)
         if thread_ids:
             owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
             running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
@@ -217,8 +242,10 @@ def freeze_stop_manifest(agent: object, paths, scope) -> dict:
         if len(values) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             candidates[kind] = values[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]
             complete = False
+    turn_claims = {turn_id: turn_claims[turn_id] for _, turn_id in candidates["turns"] if turn_id in turn_claims}
     return {"schema": STOP_MANIFEST_SCHEMA, "frozen_at": frozen_at, "complete": complete,
-            "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None}
+            "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None,
+            **({"turn_claims": turn_claims} if turn_claims else {})}
 
 
 def _string_list(value: object) -> bool:
@@ -227,7 +254,7 @@ def _string_list(value: object) -> bool:
 
 # 冻结清单的全部字段；acted_partial 表示 acted 不完整：期限过后无法再重跑、只来自耐久证据，或执行时有选中的目标没能计入 acted。
 _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids", "candidates", "acted",
-                                 "acted_partial"})
+                                 "acted_partial", "turn_claims"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -250,6 +277,12 @@ def validate_stop_manifest(value: object) -> None:
                                        or not all(_string_list(acted[kind]) for kind in STOP_TARGET_KINDS)))):
         raise DataCorruptionError("gateway stop manifest is invalid")
 
+    claims = value.get("turn_claims", {})
+    turns = {turn_id for _, turn_id in candidates["turns"]}
+    if (type(claims) is not dict or not set(claims) <= turns
+            or not all(_string_list(ref) and len(ref) == 4 for ref in claims.values())):
+        raise DataCorruptionError("gateway stop claim references are invalid")
+
 
 # LLM: 首次执行中途结束（期限到或进程退出）时 acted 未知：重跑只补上仍在运行的候选；已带停止标记或已有终态的候选
 #   请求、已不再活动的候选根任务，按耐久证据计入 acted，让退出证明覆盖它们。
@@ -271,7 +304,9 @@ def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[s
                     roots.append(task_id)
         except Exception:  # noqa: BLE001 - 读不出的候选不计入，由重跑或期限收口
             roots = []
-    return {"requests": requests, "roots": roots, "turns": [], "processes": []}
+    stopped_roots = set(roots)
+    turns = [turn for turn, ref in manifest.get("turn_claims", {}).items() if ref[1] in stopped_roots]
+    return {"requests": requests, "roots": roots, "turns": turns, "processes": []}
 
 
 def _record_payload(path: Path) -> dict | None:
@@ -294,7 +329,12 @@ def _cancel_marked(paths, request_id: str) -> bool:
 def redeliver_stop_interrupts(paths, manifest: dict) -> None:
     from ..concurrency.interrupt import interrupt_by_name
     from ..conversation.control_commands import conversation_request_interrupt_name
+    from ..conversation.run_claim import conversation_claim_interrupt_name
 
+    claims = manifest.get("turn_claims", {})
+    for turn_id in (manifest.get("acted") or {}).get("turns", ()):
+        if turn_id in claims:
+            interrupt_by_name(conversation_claim_interrupt_name(claims[turn_id][0]))
     for request_id in (manifest.get("acted") or {}).get("requests", ()):
         payload = _record_payload(paths.processing / f"{request_id}.json")
         if payload and payload.get("cancel_requested") is True:
@@ -392,6 +432,8 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
         conversation_request_interrupt_name,
         session_task_interrupt_name,
     )
+    from ..conversation.run_claim import conversation_claim_interrupt_name
+    from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from .background_resource_report import background_store_root, list_running_background_processes
     from .control_service import _bound_background_turn_is_running, _request_agent_for_scope
 
@@ -407,19 +449,36 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
     running_roots = {str(row.get("root_task_id") or "") for row in running}
     running_sessions = {str(row.get("session_id") or "") for row in running}
     pending = []
+    frozen_claims = manifest.get("turn_claims", {})
+    frozen_roots = {frozen_claims[turn][1]: frozen_claims[turn]
+                    for turn in acted["turns"] if turn in frozen_claims}
     for task_id in acted["roots"]:
         missing = []
         try:
             link, error = store.tasks.load_report(task_id)
         except Exception:  # noqa: BLE001 - 任务链接读不出按未证明
             link, error = None, {"error_type": "unreadable"}
-        if error is not None or (link is not None and link.status == "active"):
+        frozen = frozen_roots.get(task_id)
+        if error is not None or (frozen is None and link is not None and link.status == "active"):
             missing += ["cancel_delivered", "terminal_committed"]
         exec_active = False
+        if frozen is not None and repo is None:
+            pending.append(("root", task_id, unknown))
+            continue
         if repo is not None:
             try:
-                row = repo.main_agent_run_for_task(task_id) or repo.agent_run_for_run_id(task_id)
-                exec_active = row is not None and repo.has_active_exec_lock(str(row["agent_run_id"]))
+                if frozen is None:
+                    row = repo.main_agent_run_for_task(task_id) or repo.agent_run_for_run_id(task_id)
+                    exec_active = row is not None and repo.has_active_exec_lock(str(row["agent_run_id"]))
+                else:
+                    _, _, run, attempt_id = frozen
+                    attempt = repo.get_attempt(attempt_id)
+                    lock = repo.get_agent_run_exec_lock(run)
+                    if (attempt is None or attempt["agent_run_id"] != run
+                            or attempt["status"] not in AGENT_RUN_TERMINAL_STATUSES):
+                        if "terminal_committed" not in missing:
+                            missing.append("terminal_committed")
+                    exec_active = lock is not None and lock["attempt_id"] == attempt_id
             except Exception:  # noqa: BLE001 - 执行锁读不出时，根任务的退出证明不完整
                 pending.append(("root", task_id, unknown))
                 continue
@@ -434,10 +493,28 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
         turn_scope = fast_replace(scope, metadata={**scope.metadata, "selected_stop_thread_id": thread_id,
                                                     "target_thread_ids": (thread_id,)})
         missing = []
-        if is_interruptible_registered(session_task_interrupt_name(turn_id)):
-            missing.append("physical_exit")
-        if not thread_id or _bound_background_turn_is_running(agent, turn_scope, turn_id):
-            missing += ["terminal_committed", "capacity_released"]
+        frozen = frozen_claims.get(turn_id)
+        if frozen is not None and thread_id:
+            claim_id = frozen[0]
+            try:
+                claim, error = store.claims.load_report(thread_id)
+            except Exception:  # noqa: BLE001 - 读不到原认领不能签退出证明
+                claim, error = None, True
+            if error or (claim and (
+                    claim.get("schema_version") != "background_run_claim.v1"
+                    or claim.get("thread_id") != thread_id or claim.get("claim_scope_id") != thread_id
+                    or not isinstance(claim.get("claim_id"), str)
+                    or claim.get("status") not in {"running", "finished", "failed", "cancelled"})):
+                missing = unknown
+            elif ((claim and claim.get("claim_id") == claim_id and claim.get("status") == "running")
+                    or is_interruptible_registered(conversation_claim_interrupt_name(claim_id))
+                    or is_interruptible_registered(session_task_interrupt_name(turn_id))):
+                missing = ["physical_exit", "terminal_committed", "capacity_released"]
+        else:
+            if is_interruptible_registered(session_task_interrupt_name(turn_id)):
+                missing.append("physical_exit")
+            if not thread_id or _bound_background_turn_is_running(agent, turn_scope, turn_id):
+                missing += ["terminal_committed", "capacity_released"]
         if missing:
             pending.append(("turn", turn_id, missing))
     for session_id in acted["processes"]:

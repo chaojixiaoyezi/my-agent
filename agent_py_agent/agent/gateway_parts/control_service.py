@@ -17,6 +17,7 @@ from ..conversation.verbose import effective_verbose_level, initial_verbose_sett
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from collections import Counter
@@ -81,7 +82,11 @@ from .execution_control import (
     execution_scope_guard,
     resolve_execution_control,
 )
-from .execution_target import GatewayExecutionTarget, _claim_is_current
+from .execution_target import (
+    GatewayExecutionTarget,
+    _claim_is_current,
+    read_gateway_execution_target,
+)
 from .goal_control_service import GoalControlRequest, execute_goal_control_operation
 from .io import gateway_turn_transition, read_json_file_report, update_json_file_atomic
 from .owner_retention import gateway_terminal_exists
@@ -97,8 +102,10 @@ from .stop_convergence import (
     note_stop_target,
     report_cleanup_escape,
     run_tracked_cleanup,
+    stop_claim_allowed,
     stop_root_allowed,
     stop_target_allowed,
+    stop_turn_has_frozen_claim,
 )
 from .turn_recovery_control import execute_turn_recovery_control
 from .wake_ops_control import execute_wake_ops_control
@@ -1090,13 +1097,16 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
             result = _stop_live_window_request(agent, paths, record, scoped)
             active += int(result.ok)
             pending += int(result.delivery_status == "unknown")
+        target = read_gateway_execution_target(paths, store, thread_id)
+        if target is not None and (target.kind != "task" or not target.runtime_authority):
+            target = None
         claim, claim_error = store.claims.load_report(thread_id)
         if claim_error:
             pending += 1
         if _claim_is_current(claim, thread_id):
             authority = claim.get("runtime_authority")
             turn_id = authority.get("invocation_run_id") if isinstance(authority, dict) else None
-            if turn_id and _bound_background_turn_is_running(agent, scoped, turn_id):
+            if target is None and turn_id and _bound_background_turn_is_running(agent, scoped, turn_id):
                 exact = fast_replace(scoped, metadata={**scoped.metadata, "expected_turn_id": turn_id})
                 result = _stop_bound_background_turn(agent, paths, exact, command)
                 roots += int(result.ok)
@@ -1108,7 +1118,13 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
             ))
             for link in links:
                 record = _conversation_task_control_record(scoped, store.threads.require(thread_id), link)
-                result = _stop_active_task(agent, record, scoped)
+                root_scope = scoped
+                if target is not None and target.task_id == link.task_id:
+                    root_scope = bind_execution_scope(scoped, target)
+                    if root_scope is None:
+                        pending += 1
+                        continue
+                result = _stop_active_task(agent, record, root_scope)
                 roots += int(result.ok)
                 pending += int(result.delivery_status == "unknown")
         result = _stop_session_leftovers(agent, scoped, command, wait_for_cleanup=True)
@@ -1484,8 +1500,9 @@ def _stop_bound_background_turn(
     # 与调用方同一个来源：本次停止请求携带的精确回合号。
     expected_turn_id = _steer_expected_turn_id(scope)
     # S1-4：只停首次受理时冻结的后台回合，之后才出现的回合与已切换的回合同样按“目标已变”拒绝。
-    if stop_target_allowed("turns", expected_turn_id) and _bound_background_turn_is_running(
-            agent, scope, expected_turn_id):
+    if (not stop_turn_has_frozen_claim(expected_turn_id) and stop_target_allowed("turns", expected_turn_id)
+            and _bound_background_turn_is_running(
+            agent, scope, expected_turn_id)):
         if interrupt_by_name(session_task_interrupt_name(expected_turn_id)):
             note_stop_target("turns", expected_turn_id)
             return ConversationControlResult(
@@ -3444,6 +3461,9 @@ def _prepare_main_task_stop(
         active.payload.get("conversation_task_link_status") or "active"
     ).strip().lower()
     thread_id = str(active.payload.get("conversation_thread_id") or "")
+    target = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
+    if not stop_claim_allowed(task_id, target):
+        return _MainTaskStop()
     preparation_errors = []
     with owner_agent.subagents.creation_guard():
         binding = _fresh_stop_runtime_binding(active.linked_request, scope)
@@ -3478,15 +3498,28 @@ def _prepare_main_task_stop(
                             task_id=task_id, thread_id=thread_id,
                             binding=binding,
                         )
-                    except (OSError, RuntimeError, ValueError) as exc:
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                         preparation_errors.append(f"authority_close:{type(exc).__name__}")
+                        if isinstance(exc, sqlite3.Error):
+                            note_stop_acted_partial()
+                            from .logging import _report_gateway_side_effect_error
+
+                            _report_gateway_side_effect_error("close_main_task_authority", task_id, exc)
                         resource_scope = None
-                    interrupt_by_name(conversation_request_interrupt_name(task_id))
+                    if target is not None and target.kind == "task" and target.runtime_authority:
+                        note_stop_target("turns", target.turn_id)
+                        interrupt_by_name(conversation_claim_interrupt_name(target.claim_id))
+                    else:
+                        interrupt_by_name(conversation_request_interrupt_name(task_id))
                     try:
                         from ..conversation.input_dependencies import cancel_task_inputs
                         cancel_task_inputs(owner_agent, task_id)
-                    except (OSError, RuntimeError, ValueError) as exc:
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                         preparation_errors.append(f"task_input_cancel:{type(exc).__name__}")
+                        if isinstance(exc, sqlite3.Error):
+                            from .logging import _report_gateway_side_effect_error
+
+                            _report_gateway_side_effect_error("cancel_task_inputs", task_id, exc)
                     resources = freeze_task_resources(
                         owner_agent, resource_scope, task_id, related_request_ids=(_record_id(active.linked_request),),
                     )
