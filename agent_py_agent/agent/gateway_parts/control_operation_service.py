@@ -893,7 +893,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     # 有选中的目标没能计入 acted 时清单记 acted_partial：退出证明覆盖不到它们，回执不能收为 completed。
     manifest = {**manifest, "acted": acted_lists(targets)}
     if "stop_requests" in manifest:
-        manifest = _classify_stop_first_delivery(paths, manifest, partial=targets.partial)
+        manifest = _classify_stop_first_delivery(agent, paths, effect_scope, manifest, partial=targets.partial)
     elif targets.partial:
         manifest["acted_partial"] = True
     acted = replace(executing, stop_manifest=manifest)
@@ -985,7 +985,7 @@ def _continue_stop_operation_locked(agent, paths, receipt):
         acted = merge_acted(manifest["acted"] or {}, evidence_stop_targets(agent, paths, scope, manifest))
         redrive = time.time() < _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS
         first_delivery = "stop_requests" in manifest or not redrive
-        delivery_manifest = outstanding_stop_scope(paths, manifest, acted) if first_delivery else manifest
+        delivery_manifest = outstanding_stop_scope(agent, paths, scope, manifest, acted) if first_delivery else manifest
         outcome = None
         partial = False
         if not first_delivery or any(delivery_manifest["candidates"].values()):
@@ -1007,7 +1007,7 @@ def _continue_stop_operation_locked(agent, paths, receipt):
             count_stop_outcome("redriven")
         result = _redriven_stop_result(receipt, outcome, acted)
         manifest = {**manifest, "acted": acted}
-        manifest = _classify_stop_first_delivery(paths, manifest, partial=partial)
+        manifest = _classify_stop_first_delivery(agent, paths, scope, manifest, partial=partial)
         receipt = replace(receipt, stop_manifest=manifest)
     else:
         redeliver_stop_interrupts(paths, manifest)
@@ -1020,10 +1020,10 @@ def _stop_deadline_origin(manifest) -> float:
     return float(min(frozen, started) if frozen and started else frozen or started)
 
 
-def _classify_stop_first_delivery(paths, manifest, *, partial):
+def _classify_stop_first_delivery(agent, paths, scope, manifest, *, partial):
     from .stop_convergence import classify_missing_stop_deliveries, expire_first_delivery
 
-    manifest, deliverable, awaiting_original = classify_missing_stop_deliveries(paths, manifest, manifest["acted"])
+    manifest, deliverable, awaiting_original = classify_missing_stop_deliveries(agent, paths, scope, manifest, manifest["acted"])
     if deliverable or awaiting_original:
         manifest["pending_first_delivery"] = True
         if not _pending_first_delivery_open(manifest):

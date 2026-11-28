@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
 from ..observability import health_metrics
-from ..runtime_errors import DataCorruptionError
+from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 
 logger = logging.getLogger(__name__)
 
@@ -961,7 +962,7 @@ def evidence_stop_targets(agent: object, paths, scope, manifest: dict) -> dict[s
     if candidates["processes"]:
         owner = _request_agent_for_scope(agent, scope)
         for session_id in candidates["processes"]:
-            record = _frozen_process_record(owner, manifest, session_id)
+            record, _ = _frozen_process_record(owner, manifest, session_id)
             if record and record.get("stop_requested") is True:
                 processes.append(session_id)
     return {"requests": requests, "roots": roots, "turns": turns, "processes": processes}
@@ -978,8 +979,8 @@ def _frozen_process_record(owner, manifest, session_id):
     if (not report.load_error and record.get("schema") in MANAGED_PROCESS_SESSION_SCHEMAS
             and record.get("session_id") == session_id and scope.get("owner_home") == home
             and scope.get("thread_id") in manifest["thread_ids"] and scope.get("run_id")):
-        return record
-    return None
+        return record, None
+    return None, report.load_error
 
 
 def _record_payload(path: Path) -> dict | None:
@@ -1049,7 +1050,7 @@ def _request_delivery_state(paths, generations, request_id):
     return reason
 
 
-def outstanding_stop_scope(paths, manifest, acted):
+def outstanding_stop_scope(agent, paths, scope, manifest, acted):
     """仍欠首送的原代走原取消入口，最终写入在原回合/任务锁内再验身份。"""
     missing = missing_stop_deliveries(manifest, acted)
     generations = _manifest_request_generations(manifest)
@@ -1060,14 +1061,53 @@ def outstanding_stop_scope(paths, manifest, acted):
     turns = set(missing["turns"]) & claims.keys()
     attempts = {tuple(row[1:]) for row in manifest.get("stop_attempts", ())}
     attempts.update(tuple(claims[turn][2:]) for turn in turns)
-    selected = {**missing, "requests": requests, "roots": missing["roots"] if attempts else [],
+    roots, processes = [], []
+    unavailable = {}
+    waiting = False
+    if missing["roots"] or missing["processes"]:
+        from .control_service import _request_agent_for_scope
+
+        owner = _request_agent_for_scope(agent, scope)
+        repo = getattr(getattr(owner, "subagents", None), "runtime_db", None)
+        for root in missing["roots"]:
+            if attempts and repo is None:
+                waiting = True
+                continue
+            try:
+                row = repo.main_agent_run_for_task(root) if attempts else None
+            except (OSError, sqlite3.Error, RecoverableRuntimeError) as exc:
+                # 此根的数据库暂不可核。兄弟照常投递，同一冻结窗内只重验原代。
+                waiting = True
+                logger.debug("GATEWAY_STOP_ROOT_PROOF_UNAVAILABLE %s", getattr(exc, "sqlite_errorname", None)
+                             or type(exc).__name__, exc_info=True)
+                continue
+            if row and (row["agent_run_id"], row["current_attempt_id"]) in attempts:
+                roots.append(root)
+            else:
+                unavailable["root_delivery"] = "original_identity_unavailable"
+        for session_id in missing["processes"]:
+            record, error = _frozen_process_record(owner, manifest, session_id)
+            if record:
+                processes.append(session_id)
+            elif error and error.get("category") != "data_corruption":
+                # 权威存储暂时读不出时不碰进程；同一冻结窗内重读，与无原件分开。
+                waiting = True
+                logger.debug("GATEWAY_STOP_PROCESS_PROOF_UNAVAILABLE %s", error)
+            else:
+                unavailable["process_delivery"] = "original_identity_unavailable"
+    if set(missing["turns"]) - turns:
+        unavailable["turn_delivery"] = "original_identity_unavailable"
+    selected = {"requests": requests, "roots": roots, "processes": processes,
                 "turns": [pair for pair in manifest["candidates"]["turns"] if pair[1] in turns]}
-    return {**manifest, "candidates": selected, "_delivery_root_attempts": attempts, "_request_delivery_states": states}
+    return {**manifest, "candidates": selected, "_delivery_root_attempts": attempts, "_request_delivery_states": states,
+            "_unavailable_deliveries": unavailable, "_awaiting_delivery_source": waiting}
 
 
-def classify_missing_stop_deliveries(paths, manifest, acted):
+def classify_missing_stop_deliveries(agent, paths, scope, manifest, acted):
     """按原身份区分可投、有限等待和永久不可核验；待核验身份不进入副作用目标。"""
-    delivery = outstanding_stop_scope(paths, manifest, acted)
+    delivery = outstanding_stop_scope(agent, paths, scope, manifest, acted)
+    for stage, reason in delivery["_unavailable_deliveries"].items():
+        manifest = _with_delivery_failure(manifest, stage, reason)
     states = delivery["_request_delivery_states"]
     for state in states.values():
         if state not in {"selected", "acted", "awaiting_original"}:
@@ -1077,7 +1117,7 @@ def classify_missing_stop_deliveries(paths, manifest, acted):
     if settled:
         manifest = {**manifest, "acted": merge_acted(acted, {"requests": settled})}
     deliverable = any(delivery["candidates"].values()) or stop_ptys_await_delivery(manifest)
-    return manifest, deliverable, "awaiting_original" in states.values()
+    return manifest, deliverable, delivery["_awaiting_delivery_source"] or "awaiting_original" in states.values()
 
 
 def _cancel_marked(paths, request_id: str, generations=None) -> bool:
@@ -1153,8 +1193,8 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
     if "pty_refs" not in manifest and manifest.get("candidates", {}).get("processes") and "stop_requests" in manifest:
         pending.append(("manifest", "pty_refs", ["physical_exit", "capacity_released"]))
     generations = _manifest_request_generations(manifest)
-    if (manifest.get("acted") is None or manifest.get("pending_first_delivery") or manifest.get("acted_partial")
-            or {"request_generation", "request_delivery"} & manifest.get("fence_errors", {}).keys()):
+    if ("stop_requests" in manifest or manifest.get("acted") is None or manifest.get("pending_first_delivery")
+            or manifest.get("acted_partial") or {"request_generation", "request_delivery"} & manifest.get("fence_errors", {}).keys()):
         labels = {"requests": "request", "roots": "root", "turns": "turn", "processes": "process"}
         for kind, ids in missing_stop_deliveries(manifest, acted).items():
             pending.extend((labels[kind], target, list(STOP_PROOF_NAMES)) for target in ids)
@@ -1320,7 +1360,7 @@ def _owner_missing_proofs(agent, scope, manifest, acted) -> list[tuple[str, str,
         if missing:
             pending.append(("turn", turn_id, missing))
     for session_id in acted["processes"]:
-        record = _frozen_process_record(owner, manifest, session_id)
+        record, _ = _frozen_process_record(owner, manifest, session_id)
         if not record:
             pending.append(("process", session_id, unknown))
             continue

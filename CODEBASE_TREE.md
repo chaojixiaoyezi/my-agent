@@ -19,6 +19,8 @@ agent_py_agent/
 |-- tests/test_r4_hot_abc_compatibility.py    # 热路径直接处理内置类型，并保留自定义映射和序列的既有行为
 |-- tests/test_r4_stop_prepared_recovery.py    # 首次停止写入中断后的义务重建和请求换代隔离
 |-- tests/test_r4_stop_undeliverable.py        # 原代缺证的有限补送、冷启动后 PTY 身份隔离和回执退役
+|-- tests/test_r4_stop_unidentified_delivery.py # 冻结根或回合缺少身份时的证明与独立目标补送
+|-- tests/test_r4_stop_unidentified_process.py  # 原进程身份缺失与临时读取失败时的停止隔离
 |-- tests/test_r4_stop_overdue_frozen_targets.py  # 证明期限后的后台领取、运行根和受管进程首送
 |-- tests/test_r4_stop_managed_process_identity.py  # 原进程与 PTY 的身份、停止和退出证明保留
 |-- tests/test_r4_stop_pty_cold_proof.py      # 退出回调持久化原 PTY 证明并由新解释器恢复
