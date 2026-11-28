@@ -1849,7 +1849,7 @@ def capture_owned_process_birth(pid: int) -> str:
     return capture_process_birth_token(pid)
 
 
-# LLM: 与取缓存键时同一条libproc读取；未知/读失败返回None。发布前复核时None只表示观察不到（返回ps结果但不入缓存），
+# LLM: 与取缓存键时同一条libproc读取；未知/读失败返回None。发布前复核时None只表示观察不到（返回本次结果但不入缓存），
 #   只有观察到不同出生身份才视为身份已变。
 # 函数用途: 读取PID当前实例的完整内核微秒出生身份。
 def _observed_kernel_birth(pid: int) -> str | None:
@@ -1869,12 +1869,19 @@ def _observed_zombie_birth(pid: int) -> str | None:
     return identity[1] if identity is not None else None
 
 
-# LLM: 全局锁只覆盖命中查找、同键在途登记与发布，ps在锁外执行（一次fork+ps不再拖住其它PID的命中）；同键并发
-#   miss只由领头者跑一次ps，跟随者锁外等该键完成后重查，领头失败时依次接手重采（同原锁内串行语义）。发布前用同一
-#   内核观察复核：观察到不同出生身份（ps期间PID被复用）时不发布、返回空串（未知，不得据此发信号）；观察不到
-#   （实例在ps期间刚退出/被回收）不等于身份改变，按原合同返回ps结果但不入缓存——否则前台进程自然退出时拿不到
-#   身份，原进程组清理会以identity_unavailable放过子进程。完整内核birth同时进入键和返回值，只缓存复核成功的身份。
-# 函数用途: 把内核微秒出生身份投影成兼容旧lstart文本的host token，保留微秒身份供最终信号资格比对。
+def _native_host_birth_text(kernel_birth: str) -> str:
+    """复用 Darwin 的旧 Store 文本投影，保留精确内核身份。"""
+    try:
+        from ..gateway_parts.multiprocess_native_host_observation import store_birth
+
+        text = store_birth(kernel_birth)
+    except Exception:
+        return ""
+    return f"{text}#kb={kernel_birth}" if text else ""
+
+
+# 投影和 ps 均在锁外执行，同键只由领头者采集。复核读到不同身份时拒绝发布；
+# 无法复核时返回本次结果但不入缓存，兼容原实例在采集期间退出的情况。
 def _cached_host_birth_token(
     pid: int, kernel_birth: str, *, observe_birth: Callable[[int], str | None] | None = None,
 ) -> str:
@@ -1890,7 +1897,9 @@ def _cached_host_birth_token(
                 break
         flight.wait()
     try:
-        value = _read_host_birth_token(pid, kernel_birth=kernel_birth)
+        value = _native_host_birth_text(kernel_birth) if sys.platform == "darwin" else ""
+        if not value:
+            value = _read_host_birth_token(pid, kernel_birth=kernel_birth)
         if not value:
             return ""
         observed = observe_birth(int(pid)) if observe_birth is not None else kernel_birth
