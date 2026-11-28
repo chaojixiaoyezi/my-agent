@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from itertools import islice
 
+from ..common.mapping_types import is_structured_mapping
 from ..tooling.runtime_contracts import ToolCall, ToolResult
 
 # 进度卡片执行投影最多保留的步骤数。
@@ -29,13 +29,13 @@ def project_execution_view(events, *, request_id: str, source_revision: int | No
         if index == MAX_EXECUTION_EVENTS:
             events_truncated = True
             break
-        if isinstance(event, Mapping):
+        if is_structured_mapping(event):
             if event.get('kind') in {'subagent_progress', 'session_task_progress'}:
                 if event.get('parent_request_id') != request_id:
                     continue
             elif event.get("request_id", request_id) != request_id:
                 continue
-        if isinstance(event, Mapping) and event.get("kind") in {"request_started", "request_completed", "request_failed"}:
+        if is_structured_mapping(event) and event.get("kind") in {"request_started", "request_completed", "request_failed"}:
             phase = event.get("phase", event.get("status"))
             if isinstance(phase, str) and request_phase not in _TERMINAL_PHASES:
                 request_phase = phase
@@ -103,7 +103,7 @@ def _tool_facts(event: object) -> dict | None:
         return {"call_id": event.call_id, "tool_name": event.tool_name, "phase": event.status,
                 "ok": event.ok, "handler_executed": event.handler_executed,
                 "duration_ms": event.duration_ms, "_terminal": event.status in _CONFIRMED_RESULT_STATUSES}
-    if not isinstance(event, Mapping):
+    if not is_structured_mapping(event):
         return None
     kind = event.get("kind")
     if kind == "tool_progress":
@@ -123,7 +123,7 @@ def _tool_facts(event: object) -> dict | None:
         facts = event
     else:
         return None
-    if not isinstance(facts, Mapping):
+    if not is_structured_mapping(facts):
         return None
     name = facts.get("tool_name", facts.get("tool"))
     if not isinstance(name, str) or not name:
@@ -143,7 +143,7 @@ def _tool_facts(event: object) -> dict | None:
 # 函数用途: 汇总连接器、接口路径与关键子命令，保留旧标签回退。
 def _step_label(facts, previous, *, preserve_host_paths=False):
     display = facts.get('display')
-    if isinstance(display, Mapping):
+    if is_structured_mapping(display):
         values = [step_display_text(display.get(key), max_chars=80, preserve_host_paths=preserve_host_paths)
                   for key in ('connector_id', 'endpoint_path', 'command_name', 'subcommand')]
         if any(values):

@@ -15,11 +15,13 @@ import logging
 import re
 import threading
 from collections import Counter
-from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from types import MappingProxyType
 from typing import Any
+
+from .mapping_types import is_structured_mapping
 
 _REDACTED = "<redacted>"
 _CREDENTIAL_REDACTED = "[REDACTED]"
@@ -30,8 +32,9 @@ _CONFIGURED_REDACTION_DEPTH: ContextVar[int] = ContextVar('configured_redaction_
 _ACTIVE_TURN_LOG_LOCK = threading.Lock()
 _ACTIVE_TURN_LOG_SECRETS: dict[str, tuple[str, ...]] = {}
 _ACTIVE_TURN_LOG_COUNTS: Counter[str] = Counter()
-_ACTIVE_TURN_LOG_PREFIXES: dict[int, dict[str, dict[str, None]]] = {}
-_MATCH_ACTIVE_TURN_LOG_VALUES: ContextVar[bool] = ContextVar('match_active_turn_log_values', default=False)
+_PrefixIndex = MappingProxyType[int, MappingProxyType[str, MappingProxyType[str, None]]]
+_ACTIVE_TURN_LOG_PREFIXES: _PrefixIndex = MappingProxyType({})
+_RECORD_LOG_PREFIXES: ContextVar[_PrefixIndex] = ContextVar('record_log_prefixes', default=_ACTIVE_TURN_LOG_PREFIXES)
 _PROTOCOL_CONTROL_KEYS = frozenset({
     "action", "attempt_id", "call_id", "channel", "cleanup_confirmed", "code",
     "command_succeeded", "complete", "content_status", "coverage", "credential_applied",
@@ -79,7 +82,7 @@ def bind_active_credential_log_values(values: tuple[str, ...]) -> None:
     _CONFIGURED_SECRET_VALUES.set(tuple(dict.fromkeys((*_CONFIGURED_SECRET_VALUES.get(), *extra))))
 
 
-def _update_active_turn_log_value(value: str, change: int) -> None:
+def _update_active_turn_log_value(value: str, change: int, changed: dict[str, dict[str, None]]) -> None:
     previous = _ACTIVE_TURN_LOG_COUNTS[value]
     current = previous + change
     if current:
@@ -89,18 +92,32 @@ def _update_active_turn_log_value(value: str, change: int) -> None:
     # 短前缀只选候选，完整匹配仍核对原值；不为长凭据的每个字符分配节点。
     if not previous or not current:
         prefix = value[:4]
-        width = len(prefix)
+        if prefix not in changed:
+            published = _ACTIVE_TURN_LOG_PREFIXES.get(len(prefix), {}).get(prefix, ())
+            changed[prefix] = dict.fromkeys(published)
         if current:
-            bucket = _ACTIVE_TURN_LOG_PREFIXES.setdefault(width, {}).setdefault(prefix, {})
-            bucket[value] = None
+            changed[prefix][value] = None
         else:
-            prefixes = _ACTIVE_TURN_LOG_PREFIXES[width]
-            bucket = prefixes[prefix]
-            del bucket[value]
-            if not bucket:
-                del prefixes[prefix]
-            if not prefixes:
-                del _ACTIVE_TURN_LOG_PREFIXES[width]
+            del changed[prefix][value]
+
+
+def _publish_active_prefixes(changed: dict[str, dict[str, None]]) -> None:
+    # 同一回合的增删只发表一次。读者可持有旧快照完成整条日志，未变的凭据桶共享。
+    global _ACTIVE_TURN_LOG_PREFIXES
+    index = dict(_ACTIVE_TURN_LOG_PREFIXES)
+    for width in {len(prefix) for prefix in changed}:
+        prefixes = dict(index.get(width, {}))
+        for prefix, values in changed.items():
+            if len(prefix) == width:
+                if values:
+                    prefixes[prefix] = MappingProxyType(values)
+                else:
+                    del prefixes[prefix]
+        if prefixes:
+            index[width] = MappingProxyType(prefixes)
+        else:
+            del index[width]
+    _ACTIVE_TURN_LOG_PREFIXES = MappingProxyType(index)
 
 
 def register_active_turn_log_values(scope_id: str, values: tuple[str, ...]) -> None:
@@ -113,11 +130,14 @@ def register_active_turn_log_values(scope_id: str, values: tuple[str, ...]) -> N
             return
         old = set(previous)
         current = {value for value in values if value}
+        changed = {}
         for value in old - current:
-            _update_active_turn_log_value(value, -1)
+            _update_active_turn_log_value(value, -1, changed)
         for value in dict.fromkeys(values):
             if value and value not in old:
-                _update_active_turn_log_value(value, 1)
+                _update_active_turn_log_value(value, 1, changed)
+        if changed:
+            _publish_active_prefixes(changed)
         if current:
             _ACTIVE_TURN_LOG_SECRETS[scope_id] = values
         else:
@@ -131,26 +151,39 @@ def unregister_active_turn_log_values(scope_id: str) -> None:
 
 def _credential_values_for_text(text: str) -> tuple[str, ...]:
     configured = _CONFIGURED_CREDENTIAL_VALUES.get()
-    if not _MATCH_ACTIVE_TURN_LOG_VALUES.get() or not text:
+    snapshot = _RECORD_LOG_PREFIXES.get()
+    if not snapshot or not text:
         return configured
     candidates = {}
-    with _ACTIVE_TURN_LOG_LOCK:
-        for width, prefixes in _ACTIVE_TURN_LOG_PREFIXES.items():
-            seen = set()
-            for start in range(len(text) - width + 1):
-                prefix = text[start:start + width]
-                if prefix not in seen and (matches := prefixes.get(prefix)):
-                    seen.add(prefix)
-                    candidates.update(matches)
+    for width, prefixes in snapshot.items():
+        seen = set()
+        for start in range(len(text) - width + 1):
+            prefix = text[start:start + width]
+            if prefix not in seen and (matches := prefixes.get(prefix)):
+                seen.add(prefix)
+                candidates.update(matches)
     matched = (value for value in candidates if value in text)
     return tuple(dict.fromkeys((*configured, *matched))) if candidates else configured
 
 
 
 # 结构化输出与内嵌JSON共用同一条有界遍历；只遮蔽过深/循环的子树，不损伤正常同级字段。
-_REDACTION_FRAME = ContextVar('redaction_frame', default=(0, frozenset()))
+_REDACTION_FRAME = ContextVar('redaction_frame', default=(0, frozenset(), None))
 # 结构遍历最多64层；超过时只遮蔽该子树，防止循环或内嵌JSON耗尽解释器栈。
 _MAX_REDACTION_LEVEL_COUNT = 64
+
+
+def _container_kind(value: object) -> type | None:
+    kind = type(value)
+    if kind is dict or kind is list or kind is tuple:
+        return kind
+    if is_structured_mapping(value):
+        return dict
+    if isinstance(value, tuple):
+        return tuple
+    if isinstance(value, list):
+        return list
+    return None
 
 
 def _bounded_structure_redaction(function):
@@ -159,12 +192,12 @@ def _bounded_structure_redaction(function):
     @wraps(function)
     def guarded(value, *, field_name=missing_field, code_file=False, redacted_marker=_REDACTED,
                 redact_assignment_labels=False, redaction_events=None):
-        depth, active = _REDACTION_FRAME.get()
-        container = isinstance(value, (Mapping, list, tuple))
+        depth, active, _ = _REDACTION_FRAME.get()
+        container = _container_kind(value)
         marker = redacted_marker
         if depth >= _MAX_REDACTION_LEVEL_COUNT or container and id(value) in active:
             return marker
-        token = _REDACTION_FRAME.set((depth + 1, active | {id(value)} if container else active))
+        token = _REDACTION_FRAME.set((depth + 1, active | {id(value)} if container else active, container))
         try:
             options = {'code_file': code_file, 'redacted_marker': redacted_marker,
                 'redact_assignment_labels': redact_assignment_labels, 'redaction_events': redaction_events}
@@ -691,7 +724,8 @@ def redact_sensitive_value(
     if isinstance(value, BaseException):
         return redact_sensitive_text(value, code_file=code_file, redacted_marker=redacted_marker,
             redact_assignment_labels=redact_assignment_labels, redaction_events=redaction_events)
-    if isinstance(value, Mapping):
+    container = _REDACTION_FRAME.get()[2]
+    if container is dict:
         host_secrets = _CONFIGURED_SECRET_VALUES.get()
         out = {}
         for key, item in value.items():
@@ -712,13 +746,13 @@ def redact_sensitive_value(
                 redaction_events=redaction_events,
             )
         return out
-    if isinstance(value, tuple):
+    if container is tuple:
         return tuple(
             redact_sensitive_value(item, code_file=code_file, redacted_marker=redacted_marker,
                 redact_assignment_labels=redact_assignment_labels, redaction_events=redaction_events)
             for item in value
         )
-    if isinstance(value, list):
+    if container is list:
         return [
             redact_sensitive_value(item, code_file=code_file, redacted_marker=redacted_marker,
                 redact_assignment_labels=redact_assignment_labels, redaction_events=redaction_events)
@@ -759,9 +793,8 @@ def _field_is_sensitive(name: str) -> bool:
 
 
 def _apply_log_record_redaction(record: logging.LogRecord) -> None:
-    with _ACTIVE_TURN_LOG_LOCK:
-        has_active_turns = bool(_ACTIVE_TURN_LOG_COUNTS)
-    token = _MATCH_ACTIVE_TURN_LOG_VALUES.set(has_active_turns)
+    snapshot = _ACTIVE_TURN_LOG_PREFIXES
+    token = _RECORD_LOG_PREFIXES.set(snapshot)
     try:
         safe_args = redact_sensitive_value(record.args)
         if safe_args and isinstance(record.msg, str):
@@ -776,7 +809,7 @@ def _apply_log_record_redaction(record: logging.LogRecord) -> None:
         else:
             record.msg = redact_sensitive_value(record.msg)
             record.args = safe_args
-        if has_active_turns or _CONFIGURED_SECRET_VALUES.get():
+        if snapshot or _CONFIGURED_SECRET_VALUES.get():
             # 队列处理器可能在调用上下文退出后才格式化；异常正文先脱敏再保留。
             if record.exc_info:
                 record.exc_text = redact_sensitive_text(logging.Formatter().formatException(record.exc_info))
@@ -784,7 +817,7 @@ def _apply_log_record_redaction(record: logging.LogRecord) -> None:
             if record.stack_info:
                 record.stack_info = redact_sensitive_text(record.stack_info)
     finally:
-        _MATCH_ACTIVE_TURN_LOG_VALUES.reset(token)
+        _RECORD_LOG_PREFIXES.reset(token)
 
 
 def install_log_redaction() -> None:
@@ -817,13 +850,11 @@ class RedactingFormatter(logging.Formatter):
     """Defense-in-depth formatter for handlers created by my-agent."""
 
     def format(self, record: logging.LogRecord) -> str:
-        with _ACTIVE_TURN_LOG_LOCK:
-            has_active_turns = bool(_ACTIVE_TURN_LOG_COUNTS)
-        token = _MATCH_ACTIVE_TURN_LOG_VALUES.set(has_active_turns)
+        token = _RECORD_LOG_PREFIXES.set(_ACTIVE_TURN_LOG_PREFIXES)
         try:
             return redact_sensitive_text(super().format(record))
         finally:
-            _MATCH_ACTIVE_TURN_LOG_VALUES.reset(token)
+            _RECORD_LOG_PREFIXES.reset(token)
 
 
 __all__ = [

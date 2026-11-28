@@ -1,3 +1,10 @@
+## 结构化数据类型判断
+
+```text
+agent_py_agent/agent/common/
+`-- mapping_types.py  # 日志脱敏、工具与展示投影共用的 Mapping 判断，保留第三方类型支持
+```
+
 ## 2026-11-28 门户会话与宿主出站管理
 
 ```text

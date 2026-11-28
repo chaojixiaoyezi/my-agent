@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
 
+from ..common.mapping_types import is_structured_mapping
 from ..contracts.tool_input_schema import _branch_is_valid
 from ..tooling.input_schema import validate_tool_input
 from .errors import HostAPIError
@@ -95,28 +95,17 @@ def canonical_json(value) -> str:
 # LLM: MappingProxyType和tuple防止校验后经别名改变参数。
 # 函数用途: 深冻结已验证JSON值。
 def freeze(value):
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         return MappingProxyType({key: freeze(item) for key, item in value.items()})
     if isinstance(value, (tuple, list)):
         return tuple(freeze(item) for item in value)
     return value
 
 
-_THAW_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
-
-
 # LLM: 返回独立可序列化副本，不泄露可变DTO内部引用。
 # 函数用途: 把冻结结构投影为普通JSON类型。
 def thaw(value):
-    # 精确类型先走快路，避免 ABC isinstance 在自由线程下的缓存争用；其余类型仍走原判定，输出不变。
-    kind = type(value)
-    if kind is dict or kind is MappingProxyType:
-        return {key: thaw(item) for key, item in value.items()}
-    if kind is tuple or kind is list:
-        return [thaw(item) for item in value]
-    if kind in _THAW_SCALAR_TYPES:
-        return value
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         return {key: thaw(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
         return [thaw(item) for item in value]

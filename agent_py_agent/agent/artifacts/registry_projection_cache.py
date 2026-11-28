@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType
 
+from ..common.mapping_types import is_structured_mapping
 from ..common.nofollow_fs import (
     _portable_directory,
     _supports_dir_fd,
@@ -81,7 +82,7 @@ def trusted_root_identity(root) -> tuple:
 def _freeze_tree(value):
     if type(value) in (str, int, float, bool) or value is None:
         return value
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         if not value:
             return _EMPTY_PROXY
         return MappingProxyType({key: _freeze_tree(child) for key, child in value.items()})
@@ -97,7 +98,7 @@ def _freeze_tree(value):
 def _thaw_tree(value):
     if type(value) in (str, int, float, bool) or value is None:
         return value
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         return {key: _thaw_tree(child) for key, child in value.items()}
     if isinstance(value, (list, tuple)):
         return [_thaw_tree(child) for child in value]
@@ -114,7 +115,7 @@ def _map_tree(value, *, freeze: bool):
     stack, result = [(value, False)], {}
     while stack:
         current, expanded = stack.pop()
-        mapping = isinstance(current, Mapping)
+        mapping = is_structured_mapping(current)
         sequence = isinstance(current, (list, tuple))
         if not mapping and not sequence:
             result[id(current)] = current
@@ -242,7 +243,7 @@ def _retained_children(current) -> tuple | list:
         if current is _EMPTY_PROXY:
             return ()
         return [ref for ref in gc.get_referents(current) if isinstance(ref, dict)]
-    if isinstance(current, Mapping):
+    if is_structured_mapping(current):
         return (*current.keys(), *current.values())
     if isinstance(current, (tuple, list, set, frozenset)):
         return tuple(current)

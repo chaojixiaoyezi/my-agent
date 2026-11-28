@@ -657,11 +657,18 @@ def test_configured_value_log_context_is_private_and_resets():
 
 def test_configured_value_context_does_not_leak_to_other_threads():
     from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
 
     from agent_py_agent.agent.common.log_redaction import configured_secret_redaction
     secret = 'opaque-private-synthetic-value'
-    with configured_secret_redaction((secret,)), ThreadPoolExecutor(max_workers=1) as pool:
-        assert secret not in redact_sensitive_text(secret)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # 独立 worker 在进入调用帧前启动，自由线程 Python 默认会继承启动者的上下文。
+        assert pool.submit(redact_sensitive_text, secret).result(timeout=5) == secret
+        with configured_secret_redaction((secret,)):
+            assert secret not in redact_sensitive_text(secret)
+            assert pool.submit(redact_sensitive_text, secret).result(timeout=5) == secret
+            copied = copy_context()
+            assert pool.submit(copied.run, redact_sensitive_text, secret).result(timeout=5) == '<redacted>'
         assert pool.submit(redact_sensitive_text, secret).result(timeout=5) == secret
 
 
@@ -680,3 +687,99 @@ def test_configured_exception_is_scrubbed_before_queued_record_retention():
     assert record.exc_info is None
     assert secret not in record.exc_text
     assert 'ValueError' in record.exc_text
+
+
+def test_redaction_recognizes_mapping_registered_after_first_use():
+    from collections.abc import Mapping
+
+    class Pairs(tuple):
+        def items(self):
+            return iter(self)
+
+    payload = Pairs((('password', 'synthetic'), ('status', 200)))
+    assert redact_sensitive_value(payload) == tuple(payload)
+    Mapping.register(Pairs)
+    assert redact_sensitive_value(payload) == {'password': '<redacted>', 'status': 200}
+
+
+def test_logging_uses_published_credentials_during_another_registration():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.common.log_redaction import (
+        RedactingFormatter,
+        register_active_turn_log_values,
+        unregister_active_turn_log_values,
+    )
+
+    registering, release = Event(), Event()
+    secret = 'synthetic-opaque-previously-published'
+
+    class PendingValues(tuple):
+        def __iter__(self):
+            registering.set()
+            assert release.wait(10)
+            return super().__iter__()
+
+    def log_message():
+        record = logging.getLogRecordFactory()('synthetic', logging.INFO, __file__, 1,
+                                               'output %s', (secret,), None)
+        return RedactingFormatter().format(record)
+
+    install_log_redaction()
+    register_active_turn_log_values('published-turn', (secret,))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            writer = workers.submit(register_active_turn_log_values, 'new-turn',
+                                    PendingValues(('synthetic-other',)))
+            try:
+                assert registering.wait(5)
+                assert workers.submit(log_message).result(timeout=5) == 'output [REDACTED]'
+            finally:
+                release.set()
+            writer.result(timeout=5)
+    finally:
+        unregister_active_turn_log_values('new-turn')
+        unregister_active_turn_log_values('published-turn')
+
+
+@pytest.mark.slow
+def test_structured_redaction_throughput_with_eighteen_workers():
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from statistics import median
+    from threading import Barrier
+    from time import perf_counter
+
+    # 每条线程独占请求体。线程创建、预热、回收均在计时外，各组实际清洗相同总量。
+    total_payloads = 360
+
+    def rate(worker_count):
+        ready = Barrier(worker_count)
+
+        def work(worker):
+            payload = {'api_key': 'synthetic', 'status': 'success',
+                       'latency_ms': [1000 + worker + i / 10 for i in range(256)]}
+            safe = redact_sensitive_value(payload)
+            assert safe == {**payload, 'api_key': '<redacted>'}
+            ready.wait(timeout=10)
+            start = perf_counter()
+            for _ in range(total_payloads // worker_count):
+                redact_sensitive_value(payload)
+            return start, perf_counter()
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            spans = list(pool.map(work, range(worker_count)))
+        elapsed = max(end for _, end in spans) - min(start for start, _ in spans)
+        return total_payloads / elapsed
+
+    rates = {1: [], 18: []}
+    for order in ((1, 18), (18, 1), (1, 18)):
+        for workers in order:
+            rates[workers].append(rate(workers))
+    single, parallel = median(rates[1]), median(rates[18])
+    gil = getattr(sys, '_is_gil_enabled', lambda: True)()
+    print(f'log_redaction GIL={gil}, payload/s: 1={single:.1f}, 18={parallel:.1f}, '
+          f'retention={parallel / single:.1%}')
+    if not gil:
+        assert parallel / single >= 0.50, rates

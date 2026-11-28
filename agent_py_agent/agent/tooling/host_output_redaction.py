@@ -29,6 +29,7 @@ from ..common.log_redaction import (
     register_active_turn_log_values,
     unregister_active_turn_log_values,
 )
+from ..common.mapping_types import is_structured_mapping
 from ..settings.secret_ref import HostCredentialSnapshot, configured_credential_snapshot
 
 # 宿主脱敏会处理的结果字段；封记摘要只覆盖这些字段，任何一个变化都会重新脱敏。
@@ -1027,7 +1028,7 @@ def _clean_public_structure(value: Any, secret_values: tuple[str, ...], *, depth
         return redact_host_text(value, secret_values=secret_values, code_file=False)
     if isinstance(value, BaseException):
         return redact_host_text(str(value), secret_values=secret_values, code_file=False)
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         out = {}
         for k, v in value.items():
             safe_k = (

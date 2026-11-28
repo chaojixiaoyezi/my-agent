@@ -46,7 +46,7 @@ import json
 import sys
 import threading
 from collections import Counter, OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass
 from operator import attrgetter
@@ -62,6 +62,7 @@ from ..backends.tool_ir import (
     UserTurn,
 )
 from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.mapping_types import is_structured_mapping
 from ..prompting_parts.cache_layout import CacheStructuredPrompt, prompt_cache_layout
 from ..prompting_parts.runtime_injection import (
     is_runtime_injection_source,
@@ -120,7 +121,7 @@ def _freeze_projection_value(value: object, *, _depth: int = 0, _budget: list[in
             values.append(("round_index", getattr(value, "round_index", getattr(value, "_tool_round", None))))
         frozen = _freeze_projection_value(dict(values), _depth=_depth + 1, _budget=budget)
         return None if frozen is None else (cls.__module__, cls.__qualname__, frozen)
-    if isinstance(value, Mapping):
+    if is_structured_mapping(value):
         pairs = []
         for key, item in value.items():
             ck = _freeze_projection_value(key, _depth=_depth + 1, _budget=budget)
