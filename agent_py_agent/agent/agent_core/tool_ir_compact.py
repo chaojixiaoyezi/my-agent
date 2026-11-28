@@ -34,6 +34,7 @@ tool_result」的孤儿 → Anthropic 直接 HTTP 400。
 """
 
 import hashlib
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -125,8 +126,19 @@ def stub_old_native_tool_results(params: object, *, target_tokens: int, estimate
                 stubs.pop(source)
                 continue
             changed += 1
-        if estimate_tokens() > target_tokens:
-            raise ConversationCompactError("保留当前输入与最近四对工具后仍超过安全预算", code="COMPACT_BUDGET_EXCEEDED")
+        estimated_tokens = estimate_tokens()
+        if estimated_tokens > target_tokens:
+            logging.getLogger(__name__).warning(
+                "工具结果折叠后仍超过安全预算",
+                extra={"compact_attempt_facts": {
+                    "error_code": "COMPACT_BUDGET_EXCEEDED",
+                    "estimated_tokens": estimated_tokens, "target_tokens": target_tokens, "changed": changed,
+                }},
+            )
+            raise ConversationCompactError(
+                "折叠旧工具结果后仍超过安全预算，原投影已保留；请缩小本轮输入或调整可用上下文容量后继续。",
+                code="COMPACT_BUDGET_EXCEEDED",
+            )
         return changed
     except BaseException:
         stubs.clear()
