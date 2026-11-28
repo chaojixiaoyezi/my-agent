@@ -379,7 +379,7 @@ def _usable_thread(store, thread):
 # LLM: C首次模型元数据仅显式blocking=False透传原锁链；删除/坏账只沿原_create绑定新线程，旧可读记录不改。
 # LLM: 仅由同通道事务入口调用；已修复绑定只重读一次，bound/latest均过可用性校验，显式复用健康候选不变。
 # 函数用途: 在短事务内查找、显式复用或创建会话并提交索引，不持有模型执行锁。
-def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True) -> ConversationThread:
+def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, validate_existing=None) -> ConversationThread:
     identity = {key: request.get(key, "") for key in ("channel", "channel_conversation_id", "channel_user_id")}
     existing, binding_error = store.resolve_report(**identity)
     if binding_error is not None:
@@ -390,18 +390,25 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True) 
         existing, binding_error = store.resolve_report(**identity)
         if binding_error is not None:
             raise DataCorruptionError(str(binding_error))
+    bind_options = {} if blocking else {"blocking": False}
+    if validate_existing is not None:
+        bind_options["validate"] = validate_existing
     if existing is not None:
+        if validate_existing is not None:
+            validate_existing(existing)
         if not _usable_thread(store, existing):
             return store._create(request, **({} if blocking else {"blocking": False}))
-        return store._bind_existing(existing.thread_id, request, **({} if blocking else {"blocking": False}))
+        return store._bind_existing(existing.thread_id, request, **bind_options)
     latest = None
     if request.get("reuse_latest_for_user"):
         latest, latest_error = store.latest_for_user_report(request.get("canonical_user_id", ""))
         if latest_error is not None:
             _quarantine_thread_resolution_error(store, latest_error, **({} if blocking else {"blocking": False}))
             latest = None
+    if latest is not None and validate_existing is not None:
+        validate_existing(latest)
     if _usable_thread(store, latest):
-        return store._bind_existing(latest.thread_id, request, **({} if blocking else {"blocking": False}))
+        return store._bind_existing(latest.thread_id, request, **bind_options)
     return store._create(request, **({} if blocking else {"blocking": False}))
 
 
@@ -513,12 +520,17 @@ class ThreadStore:
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 通道绑定的查找与创建共用短事务锁；不能与单文件索引锁同路径，不锁模型执行或串行不同会话。
     # 函数用途: 两个窗口首次同时打开同一 session 时只生成一个 thread，避免之后模型选择和消息各走一份。
-    def get_or_create(self, request: dict, *, blocking: bool = True) -> ConversationThread:
+    def get_or_create(self, request: dict, *, blocking: bool = True,
+                      validate_existing: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+        options = {} if blocking else {"blocking": False}
+        if validate_existing is not None:
+            options["validate_existing"] = validate_existing
         with self.channel_transition(channel=request.get("channel", ""),
                                      channel_conversation_id=request.get("channel_conversation_id", ""),
                                      channel_user_id=request.get("channel_user_id", ""), blocking=blocking):
-            thread = _get_or_create_bound_thread(self, request, **({} if blocking else {"blocking": False}))
-            return self.adopt_verbose_default(thread, request, blocking=blocking)
+            thread = _get_or_create_bound_thread(self, request, **options)
+            validate = {} if validate_existing is None else {"validate": validate_existing}
+            return self.adopt_verbose_default(thread, request, blocking=blocking, **validate)
 
     # LLM: 此适配器保持精简；准确身份的创建及冲突检查属于 agent_thread_store，通道绑定存储不得吸收代理运行时策略。
     # 函数用途: 为一个确定的子代理运行创建或校验独立会话线程，不把它绑定成用户聊天会话。
@@ -580,7 +592,8 @@ class ThreadStore:
     # LLM: 通道绑定更新必须原子合并到最新持久线程，防止迟到的适配请求回退压缩状态、任务索引或固定工作区。
     # initialize_workspace 仅补齐空目录，必须在同一原子更新中判断，不能覆盖并发绑定或既有执行目录。
     # 函数用途: 刷新通道与目录绑定并保留并发状态，只在实际改目录时前进目录修订。
-    def bind_channel(self, request: dict, *, blocking: bool = True) -> ConversationThread:
+    def bind_channel(self, request: dict, *, blocking: bool = True,
+                     validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
         thread_id = str(request.get("thread_id") or "")
         self.require(thread_id)
         current = now(request.get("now"))
@@ -592,9 +605,11 @@ class ThreadStore:
             for item in (raw_runtime_roots if isinstance(raw_runtime_roots, (list, tuple)) else [])
             if str(item or "").strip()
         )
-        updated = self.update_atomic(
-            thread_id,
-            lambda latest: replace(
+        def apply(latest):
+            # /dir 使用线程文件锁而非通道锁，提交前复核该锁内最新目录。
+            if validate is not None:
+                validate(latest)
+            return replace(
                 latest,
                 canonical_user_id=(request.get("canonical_user_id") or latest.canonical_user_id),
                 owner_id=str(request.get("owner_id") or latest.owner_id or ""),
@@ -615,9 +630,9 @@ class ThreadStore:
                     else requested_runtime_roots or latest.runtime_workspace_roots
                 ),
                 updated_at=max(latest.updated_at, current),
-            ),
-            **({} if blocking else {"blocking": False}),
-        )
+            )
+
+        updated = self.update_atomic(thread_id, apply, **({} if blocking else {"blocking": False}))
         self._write_binding_indexes(binding, **({} if blocking else {"blocking": False}))
         return updated
 
@@ -718,12 +733,15 @@ class ThreadStore:
 
     # LLM: 用户活动独立于updated_at；同请求去重，原线程锁内只更新活动字段，不把后台元数据当新输入。
     # 函数用途: 登记真实用户发言时间和单调代次，供闲置压缩提交核验。
-    def record_user_activity(self, thread_id: str, *, request_id: str = "", now: float | None = None) -> ConversationThread:
+    def record_user_activity(self, thread_id: str, *, request_id: str = "", now: float | None = None,
+                             validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
         current = float(time.time() if now is None else now)
 
         # LLM: 同锁合并最新metadata，保留设置、摘要及并发信息；重复请求不重置计时。
         # 函数用途: 为一次新的用户请求递增活动代次。
         def apply(thread):
+            if validate is not None:
+                validate(thread)
             metadata = dict(thread.metadata or {})
             if request_id and metadata.get("last_user_activity_request_id") == request_id:
                 return thread
@@ -972,12 +990,14 @@ class ThreadStore:
 
     # LLM: 详细输出级别是线程本地控制字段，必须只原子更新它本身，不覆盖其它线程状态。
     # 函数用途: 修改当前会话的详细输出级别，不让旧会话快照覆盖其他状态。
-    def adopt_verbose_default(self, thread, settings, *, blocking=True):
+    def adopt_verbose_default(self, thread, settings, *, blocking=True, validate=None):
         """仅按显式飞书默认迁移无来源旧off；锁内最新手动选择永远优先。"""
         if (settings.get('verbose_level_source') != 'feishu_default' or thread.verbose_level != 'off'
                 or thread.metadata.get('verbose_level_source')):
             return thread
         def adopt(latest):
+            if validate is not None:
+                validate(latest)
             if latest.verbose_level != 'off' or latest.metadata.get('verbose_level_source'):
                 return latest
             return replace(latest, verbose_level='stream',
@@ -1130,7 +1150,11 @@ class ThreadStore:
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: store_threads 的持久化合同：把已确认的线程身份带入通道绑定更新，保持原目录更新语义；修改须同步本领域调用方与存储回归。
     # 函数用途: 把已确认的线程身份带入通道绑定更新，保持原目录更新语义。
-    def _bind_existing(self, thread_id: str, kwargs: dict, *, blocking: bool = True) -> ConversationThread:
+    def _bind_existing(self, thread_id: str, kwargs: dict, *, blocking: bool = True,
+                       validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+        options = {} if blocking else {"blocking": False}
+        if validate is not None:
+            options["validate"] = validate
         return self.bind_channel(
             {
                 "thread_id": thread_id,
@@ -1145,7 +1169,7 @@ class ThreadStore:
                 "runtime_workspace_roots": kwargs.get("runtime_workspace_roots", ()),
                 "now": kwargs.get("now"),
             },
-            **({} if blocking else {"blocking": False}),
+            **options,
         )
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。

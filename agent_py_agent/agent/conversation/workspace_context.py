@@ -44,7 +44,7 @@ def existing_workspace_directory(value: str | Path) -> Path:
 # 函数用途: 检查目录边界；区分待创建项目与现存绑定，项目内私有Home仍由工具路径策略逐子树保护。
 def validate_workspace_directory(
     workspace_dir: str | Path, *, owner_home: Path, is_admin: bool, home_root: Path | None = None,
-    initializing: bool = False, allow_home_ancestor: bool = False,
+    initializing: bool = False, allow_home_ancestor: bool = False, personal_workspace_only: bool = False,
 ) -> Path:
     from ..path_access_policy import (
         HOST_STATE_OWNER_DIRS,
@@ -54,6 +54,10 @@ def validate_workspace_directory(
 
     path = normalize_workspace_directory(workspace_dir, must_exist=not initializing)
     home = owner_home.expanduser().resolve(strict=False)
+    if personal_workspace_only:
+        personal_root = home / "workspace"
+        if not path.is_relative_to(personal_root):
+            raise WorkspaceDirectoryError("工作目录必须在本人个人工作区内")
     data_root = home_root or agent_home_root_for_owner(home)
     if data_root is not None:
         data_root = data_root.resolve(strict=False)

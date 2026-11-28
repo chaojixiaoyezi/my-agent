@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+# 只在受理方核验后写入队列，客户端字段无权提供该快照。
+GATEWAY_WORKSPACE_RECEIPT_KEY = "gateway_workspace_receipt"
+
 
 # LLM: 非法目录是客观路径或权限错误；必须在历史写入和模型执行之前返回稳定错误码，不能静默改用 daemon 目录。
 # 类用途: 表示 TUI/CLI 提交的工作目录不存在、格式错误或越过当前 owner 边界。
@@ -16,6 +19,8 @@ class GatewayWorkspaceScopeError(ValueError):
 def gateway_request_workspace_scope(
     agent: object,
     request: dict[str, object],
+    *,
+    managed_personal: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     if "workspace" not in request:
         return "", ()
@@ -37,13 +42,13 @@ def gateway_request_workspace_scope(
         roots.append(cwd)
     if not any(path_is_within(cwd, root) for root in roots):
         raise GatewayWorkspaceScopeError("workspace.cwd 不在声明的 roots 内")
-    _validate_owner_workspace(agent, [cwd, *roots])
+    _validate_owner_workspace(agent, [cwd, *roots], managed_personal=managed_personal)
     return str(cwd), tuple(str(path) for path in roots)
 
 
 # LLM: 远程config先拒绝，管理员须同时符合HomePaths身份；restricted/workspace-only与普通用户不能覆盖家外目录，仅同一Full Access宿主原构造根可包含私有Home。
 # 函数用途: 核对用户及目录边界；保持与CLI客户端一致的WorkspaceWrite外部项目规则，不借客户端路径为其它数据根祖先授权。
-def _validate_owner_workspace(agent: object, roots: list[Path]) -> None:
+def _validate_owner_workspace(agent: object, roots: list[Path], *, managed_personal: bool = False) -> None:
     from ..conversation.workspace_context import validate_workspace_directory
     from ..user_space.owner_access import is_local_admin_owner
 
@@ -60,6 +65,8 @@ def _validate_owner_workspace(agent: object, roots: list[Path]) -> None:
         kind = getattr(config, "my_agent_owner_kind", None)
         is_admin = provider in {"", "local"} and kind in {"", "main"}
         owner_text = getattr(getattr(agent, "tools", None), "owner_scope_root", "")
+    if managed_personal:
+        _require_managed_personal_owner(home, config)
     if not owner_text:
         raise GatewayWorkspaceScopeError("缺少规范的owner home，不能绑定目录")
     access = str(getattr(config, "access_mode", "") or "").strip().lower().replace("_", "-")
@@ -68,7 +75,7 @@ def _validate_owner_workspace(agent: object, roots: list[Path]) -> None:
     try:
         for root in roots:
             validate_workspace_directory(root, owner_home=Path(owner_text), is_admin=is_admin,
-                home_root=getattr(home, "root", None), allow_home_ancestor=bool(
+                home_root=getattr(home, "root", None), personal_workspace_only=managed_personal, allow_home_ancestor=bool(
                     is_admin and access == "full-access" and startup_root
                     and root == Path(startup_root).expanduser().resolve(strict=False)))
     except ValueError as error:
@@ -80,18 +87,111 @@ def _validate_owner_workspace(agent: object, roots: list[Path]) -> None:
 
 
 
+def _require_managed_personal_owner(home: object, config: object) -> None:
+    from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+    owner_id = getattr(home, "owner_id", "")
+    uid = owner_id.removeprefix("local/") if isinstance(owner_id, str) and owner_id.startswith("local/") else ""
+    if (not uid or getattr(home, "owner_provider", "") != "local" or getattr(home, "owner_kind", "") != "user"
+            or getattr(config, "my_agent_owner_provider", "local") != "local"
+            or getattr(config, "my_agent_owner_kind", "user") != "user"):
+        raise GatewayWorkspaceScopeError("个人工作区必须绑定受管的本机普通用户")
+    try:
+        owner = resolve_owner_home(home.root, OwnerIdentity.local_user(uid))
+        home_path = Path(home.owner_home_dir).resolve(strict=True)
+        if (owner.owner_id != owner_id or owner.home_dir != home_path
+                or (home_path / "workspace").resolve(strict=True) != home_path / "workspace"):
+            raise ValueError("owner path changed")
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        raise GatewayWorkspaceScopeError("个人工作区根不存在或与规范用户目录不一致") from error
+
+
+def prepare_gateway_workspace_receipt(
+    agent: object,
+    request: dict[str, object],
+    *,
+    thread: object | None = None,
+    managed_personal: bool = False,
+) -> dict[str, object] | None:
+    """受理时冻结目录身份。调用方先完成 owner 认证和权限核验。"""
+    from ..tooling.registry_workspace import freeze_workspace_ref
+
+    cwd, roots = gateway_request_workspace_scope(agent, request, managed_personal=managed_personal)
+    if not cwd:
+        return None
+    try:
+        reference = freeze_workspace_ref(cwd, roots=roots)
+    except ValueError as error:
+        raise GatewayWorkspaceScopeError("无法确认工作目录身份") from error
+    if reference is None:
+        raise GatewayWorkspaceScopeError("无法确认工作目录身份")
+    record = {"workspace_path": cwd, "workspace_roots": list(roots), "workspace_ref": reference.to_record()}
+    return revalidate_gateway_workspace_receipt(agent, record, thread=thread, managed_personal=managed_personal,
+                                               request=request)
+
+
+def require_gateway_workspace_thread(record: dict[str, object], thread: object) -> None:
+    """在调用方持有线程原锁时核对当前 cwd 和根，不读写线程文件。"""
+    cwd = getattr(thread, "cwd", "")
+    roots = getattr(thread, "runtime_workspace_roots", ())
+    # 旧线程空根的原执行语义是以已记录 cwd 为唯一根。
+    if (cwd != record["workspace_path"] or not isinstance(roots, (tuple, list))
+            or list(roots or (cwd,)) != record["workspace_roots"]):
+        raise GatewayWorkspaceScopeError("线程工作目录已变化或与请求声明不一致")
+
+
+def revalidate_gateway_workspace_receipt(
+    agent: object,
+    record: object,
+    *,
+    thread: object | None = None,
+    managed_personal: bool = False,
+    request: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """重核权限、规范路径和已冻结目录身份；坏记录或漂移一律拒绝。"""
+    from ..tooling.registry_workspace import read_workspace_ref
+
+    if not isinstance(record, dict) or set(record) != {"workspace_path", "workspace_roots", "workspace_ref"}:
+        raise GatewayWorkspaceScopeError("受理工作区快照无效")
+    cwd, roots = record["workspace_path"], record["workspace_roots"]
+    if type(cwd) is not str or not cwd or not isinstance(roots, list) or not roots or any(
+        type(root) is not str or not root for root in roots
+    ):
+        raise GatewayWorkspaceScopeError("受理工作区路径或根快照无效")
+    expected = cwd, tuple(roots)
+    declaration = request if request is not None else {"workspace": {"cwd": cwd, "roots": roots}}
+    if gateway_request_workspace_scope(agent, declaration, managed_personal=managed_personal) != expected:
+        raise GatewayWorkspaceScopeError("工作区路径已偏离受理时的目录")
+    try:
+        reference = read_workspace_ref(record["workspace_ref"])
+    except ValueError as error:
+        raise GatewayWorkspaceScopeError("受理工作区身份快照无效") from error
+    canonical = tuple(dict.fromkeys(Path(path) for path in (cwd, *roots)))
+    if (reference is None or reference.root != canonical[0] or reference.roots != canonical
+            or len(reference.root_identities) != len(canonical)
+            or any(reference.identity_for(path) is None for path in canonical)):
+        raise GatewayWorkspaceScopeError("工作区目录身份已变化或无法核验")
+    if thread is not None:
+        require_gateway_workspace_thread(record, thread)
+    return record
+
+
 # LLM: 将符号链接解析为现存绝对目录；缺失或相对路径不能改用 daemon cwd，以免在别处执行。
 # 函数用途: 将一个客户端目录字段校验为现存绝对目录。
 def _existing_absolute_workspace_dir(value: object, *, field_name: str) -> Path:
-    text = str(value or "").strip()
-    candidate = Path(text).expanduser()
+    text = value.strip() if isinstance(value, str) else ""
+    try:
+        candidate = Path(text).expanduser()
+    except RuntimeError as error:
+        raise GatewayWorkspaceScopeError(f"workspace.{field_name} 目录不存在或不可访问") from error
     if not text or not candidate.is_absolute():
         raise GatewayWorkspaceScopeError(f"workspace.{field_name} 必须是绝对目录")
     try:
         resolved = candidate.resolve(strict=True)
+        is_directory = resolved.is_dir()
     except (OSError, RuntimeError, ValueError) as exc:
         raise GatewayWorkspaceScopeError(f"workspace.{field_name} 目录不存在或不可访问") from exc
-    if not resolved.is_dir():
+    if not is_directory:
         raise GatewayWorkspaceScopeError(f"workspace.{field_name} 不是目录")
     return resolved
 
