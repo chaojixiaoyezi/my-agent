@@ -299,7 +299,7 @@ def _dependency_hashes(home, steps):
 # LLM: parent/stage FD贯穿复制与yield；with_fd只供宿主发布器取固定FD，清理先随机墓碑改名再比原inode，首因显式捕获。
 # 函数用途: 创建有预算的执行区，普通清理异常均登记准确残留并关闭目录FD，不借外层except猜首因。
 @contextmanager
-def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False):
+def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False, network_egress=None):
     import logging
     from uuid import uuid4
 
@@ -308,6 +308,7 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False):
         open_directory_beneath,
         read_bytes_beneath,
     )
+    from ..workflows.script_runner import bind_script_staging_scope
     from .skill_learning_publish import SkillLearningGateError
 
     staging = home / 'data' / 'skill_learning' / ('_stage_' + uuid4().hex)
@@ -339,7 +340,16 @@ def _stage_dir(home, *, dependencies=(), dependency_hashes=None, with_fd=False):
                 _require_stage_identity(home, staging, identity)
                 _write_stage_bytes(stage_fd, parts, raw)
             _require_stage_identity(home, staging, identity)
-            yield (staging, stage_fd) if with_fd else staging
+            def resolve_network():
+                if network_egress is not None:
+                    return network_egress, ''
+                try:
+                    return _staging_network_args(home)['network_egress'], ''
+                except SkillLearningGateError as exc:
+                    return None, exc.code
+
+            with bind_script_staging_scope(staging, identity, resolve_network=resolve_network):
+                yield (staging, stage_fd) if with_fd else staging
             _require_stage_identity(home, staging, identity)
             for name in ('AGENTS.md', 'SOUL.md'):
                 try:
@@ -516,11 +526,59 @@ def _require_stage_identity(home, staging, identity):
         os.close(descriptor)
 
 
+def _staging_network_args(owner_home):
+    """原目录决定网络授权，临时目录只承载待验证的文件。"""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ..user_space.owner_policy import owner_egress_record, resolve_staging_owner_network
+    from .skill_learning_publish import SkillLearningGateError
+
+    home = Path(owner_home).absolute()
+    host = _ACTIVE_PROMOTION_HOST.get()
+    paths = getattr(host, 'home_paths', None)
+    ceiling = getattr(host, 'owner_policy', None)
+    error = ''
+    if paths is None:
+        # 原文件可说明关网或损坏；单凭目录无法证明继承上界。
+        permissions_path = home / 'permissions.json'
+        ceiling = None
+    else:
+        permissions_path = getattr(paths, 'owner_permissions_json', None)
+        owner_root = getattr(paths, 'owner_home_dir', None)
+        if (owner_root is None or Path(owner_root).resolve() != home.resolve()
+                or permissions_path != Path(owner_root) / 'permissions.json'
+                or (ceiling is not None and (getattr(ceiling, 'owner_id', None) != getattr(paths, 'owner_id', None)
+                    or getattr(ceiling, 'owner_home', None) != str(owner_root)))):
+            error = 'OWNER_PERMISSIONS_UNAVAILABLE'
+    if not error:
+        policy, error = resolve_staging_owner_network(paths, permissions_path, ceiling=ceiling)
+    if error:
+        next_action = ('请由原 owner 或父级授权人核对 network.enabled 后再验证。' if error == 'NETWORK_DISABLED'
+                       else '请由宿主核对原 owner 的 permissions.v1 network 字段并绑定同一 owner 的有效权限后再验证。')
+        raise SkillLearningGateError(error, {
+            'error_code': error, 'effect_outcome': 'not_started', 'next_action': next_action,
+        })
+    config = getattr(host, 'config', None)
+    authority = SimpleNamespace(home_paths=paths, config=config)
+    return {'network_enabled': True, 'network_egress': owner_egress_record(authority, policy, include_open=True)}
+
+
+def _staging_sandbox_error(reason, next_action):
+    from .skill_learning_publish import SkillLearningGateError
+
+    return SkillLearningGateError('SANDBOX_UNAVAILABLE', {
+        'error_code': 'SANDBOX_UNAVAILABLE', 'effect_outcome': 'not_started',
+        'reason': reason, 'next_action': next_action,
+    })
+
+
 # LLM: 无损合并五个允许字段，依赖回放和沙箱样本验证都在CAS前；失败保留提案，不改既有版本。
 # 函数用途: 验证并发布脚本，返回准确提交的binding摘要或None。
 def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_gate=None):
     from ..assets.descriptor import AssetDescriptor
     from ..assets.script_store import ScriptStore
+    from ..attempt.sandbox import SandboxUnavailableError
     from ..workflows import ScriptRunner
     from .asset_evolution_replay import merge_evolution_candidate, replay_evolution_candidate
     from .asset_evolution_routes import save_evolution_proposal
@@ -542,9 +600,16 @@ def _promote_script_asset(home, name, desc, candidate, *, commit=None, replay_ga
         save_evolution_proposal(home, name, code, replay=replay, candidate=candidate,
                                 reason='ASSET_DEPENDENT_REPLAY_FAILED', commit=commit)
         return None
-    with _stage_dir(home) as staging:
+    network = _staging_network_args(home)
+    with _stage_dir(home, network_egress=network['network_egress']) as staging:
         ScriptStore(staging).save_script(replace(desc_obj, enabled=True), code, **options)
-        res = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True).run_script(name, candidate.get('sample_inputs', {}))
+        runner = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True, **network)
+        try:
+            res = runner.run_script(name, candidate.get('sample_inputs', {}))
+        except SandboxUnavailableError as exc:
+            if getattr(exc, 'effect_outcome', '') != 'not_started':
+                raise
+            raise _staging_sandbox_error(str(exc), exc.next_action) from exc
         out = getattr(res, 'output_data', None)
         if out is None:
             out = getattr(res, 'parsed_output', None)
@@ -576,11 +641,18 @@ def _promote_workflow_asset(home, name, desc, candidate, *, commit=None):
         'steps': candidate['steps'], 'body_markdown': candidate.get('body_markdown', ''),
     })
     dependencies = _workflow_dependencies(home, candidate['steps'])
-    with _stage_dir(home, dependencies=dependencies, dependency_hashes=candidate['_dependency_hashes']) as staging:
+    network = _staging_network_args(home)
+    with _stage_dir(home, dependencies=dependencies, dependency_hashes=candidate['_dependency_hashes'],
+                    network_egress=network['network_egress']) as staging:
         WorkflowStore(staging).save_workflow(defn)
         eng = WorkflowEngine(staging)
-        eng.runner = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True)
+        eng.runner = ScriptRunner(staging, use_sandbox=True, restrict_to_roots=True, **network)
         run = eng.run_workflow(defn, inputs=candidate.get('sample_inputs', {}))
+        # 工作流引擎将启动异常放入原步骤回执。只有尚无步骤执行时才签发整个验证未开始。
+        for step in run.steps:
+            if step.error_code == 'SANDBOX_UNAVAILABLE' and all(
+                    item is step or item.status == 'pending' for item in run.steps):
+                raise _staging_sandbox_error(step.error_message, '请恢复宿主系统沙箱及所需出站代理后再验证。')
         receipt = {'status': run.status, 'executed': True, 'contract_valid': run.status == 'succeeded',
                    'output': run.final_output if isinstance(run.final_output, dict) else {}}
         if not business_validated(receipt):
@@ -804,7 +876,8 @@ def promote_verified_asset(owner_home, candidate, *, commit=None, host=None):
     if carrier == 'capability_package':
         binding = _promote_package_asset(home, name, desc, candidate, commit=commit, host=host)
     else:
-        binding = handlers[carrier](home, name, desc, candidate, commit=commit)
+        with bind_promotion_host(_ACTIVE_PROMOTION_HOST.get() if host is None else host):
+            binding = handlers[carrier](home, name, desc, candidate, commit=commit)
     if not binding:
         return None
     if not isinstance(binding, str) or _formal_binding(home, carrier, name) != binding:

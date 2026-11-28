@@ -18,6 +18,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
@@ -87,6 +88,9 @@ from .run_artifacts import (
 
 # 原生工作流脚本标准输出与错误流保留的最大字节数。
 MAX_OUTPUT_BYTES = 1024 * 1024
+# 绑定宿主创建的暂存目录与原 owner 权限解析器；纯文件操作不读取权限。
+_SCRIPT_STAGING_SCOPE = ContextVar('_SCRIPT_STAGING_SCOPE', default=None)
+
 # 输入 v2 保留完整 stdin；大 JSON 不进入单个环境变量，避免 E2BIG。
 SCRIPT_INPUT_INLINE_MAX_BYTES = 8192
 SCRIPT_ENVIRONMENT_MAX_BYTES = 65536
@@ -690,6 +694,49 @@ def _can_apply_sandbox(sandbox: AttemptExecutionSandbox, *, strict: bool = False
         return False
     sandbox.require_ready()
     return True
+
+
+@contextmanager
+def bind_script_staging_scope(stage, identity, *, resolve_network):
+    """绑定本次真实暂存目录的原 owner 权限读取入口。"""
+    token = _SCRIPT_STAGING_SCOPE.set((stage.absolute(), identity, resolve_network))
+    try:
+        yield
+    finally:
+        _SCRIPT_STAGING_SCOPE.reset(token)
+
+
+def _resolve_staging_network_scope(owner_home, network_enabled, network_egress):
+    binding = _SCRIPT_STAGING_SCOPE.get()
+    if binding is None:
+        return network_egress
+    stage, identity, resolve_network = binding
+    if owner_home != stage and owner_home.resolve() != stage.resolve():
+        return network_egress
+    reason = 'OWNER_PERMISSIONS_UNAVAILABLE'
+    try:
+        current = owner_home.stat(follow_symlinks=False)
+    except OSError:
+        current = None
+    if network_enabled and current is not None and (current.st_dev, current.st_ino) == identity:
+        expected, error = resolve_network()
+        if expected is not None and (network_egress is None or network_egress == expected):
+            return expected
+        reason = error or reason
+    elif not network_enabled:
+        reason = 'NETWORK_DISABLED'
+    refusal = _network_sandbox_refusal(reason)
+    refusal.next_action = '暂存脚本未启动；请由宿主核对本次验证与原 owner 的有效网络上界。'
+    raise refusal
+
+
+def _network_sandbox_refusal(reason):
+    """只接受系统出站边界；外层 Seatbelt 的存在无法证明外层网络策略。"""
+    refusal = SandboxUnavailableError(f'SANDBOX_UNAVAILABLE: {reason}')
+    refusal.error_code = 'SANDBOX_UNAVAILABLE'
+    refusal.inner_code, refusal.stage, refusal.effect_outcome = reason, 'sandbox_prepare', 'not_started'
+    refusal.next_action = '本次网络策略需要系统隔离，脚本未启动；请恢复宿主沙箱或出站代理后重试。'
+    return refusal
 
 
 # LLM: 分类不授予资源或凭据，显式覆盖及空声明既有行为不变。
@@ -1316,6 +1363,7 @@ class ScriptRunner:
         import platform as _platform
         from contextlib import ExitStack
 
+        network_egress = _resolve_staging_network_scope(self.owner_home, self.network_enabled, self.network_egress)
         capture = capture if capture is not None else {}
         cred_lease: ScriptCredentialLease | None = getattr(self, '_credential_lease', None)
         timings = capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))
@@ -1372,18 +1420,14 @@ class ScriptRunner:
             if history is None:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
                                           metadata['code'], file_mode=0o700)
-            net_allowed = _network_access(metadata, network_access) and self.network_enabled
-            # owner 关网或出站收窄时必须有平台沙箱或断网守卫兜底；不能在规划改写 egress 之后再推导。
-            network_enforced = not self.network_enabled or self.network_egress is not None
-            egress = plan_sandbox_egress(self.network_egress, network_access=net_allowed)
-            if egress.route is not None and not self.use_sandbox:
-                # 出站强制只能在平台沙箱里实现；无沙箱时按无法强制断网，本次不用的路由立即释放。
-                egress.release()
-                egress = SandboxEgressPlan(False, None, 'unavailable:EGRESS_SANDBOX_REQUIRED')
+            requested_network = _network_access(metadata, network_access) and self.network_enabled
+            egress = plan_sandbox_egress(network_egress, network_access=requested_network)
             net_allowed = egress.network_access
             if egress.fact:
                 capture['egress'] = egress.fact
             capture['network_access'] = net_allowed
+            if requested_network and not net_allowed:
+                raise _network_sandbox_refusal(egress.fact.partition(':')[2])
             denied_ports = gateway_bound_ports()
             context = self._work_context(folder)
             target = current_run_out_target(self.owner_home) if self.run_out_quota is not None else None
@@ -1472,15 +1516,11 @@ class ScriptRunner:
                 ))
                 if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or cred_lease is not None):
                     applied_sandbox = True
-            if egress.route is not None and not applied_sandbox:
-                # 平台沙箱未生效（如嵌套 Seatbelt）时出站代理无法强制：按断网处理，由脚本守卫拦网；无守卫时下方拒绝执行。
-                net_allowed = False
-                capture['network_access'] = False
-                capture['egress'] = 'unavailable:EGRESS_SANDBOX_NOT_APPLIED'
+            if (not net_allowed or egress.route is not None) and not applied_sandbox:
+                raise _network_sandbox_refusal('NESTED_SHELL_SANDBOX_UNAVAILABLE')
             enforces_scope = exact_read_scope or self.restrict_to_roots or cred_lease is not None or bool(self.owner_scope_root or hidden_paths or protected_paths
                 or denied_write_roots or host.patterns or host.directory_write_patterns or host.directory_unlink_patterns)
-            # 平台沙箱未生效时，owner 关网/出站收窄同样需要 Python 断网守卫（network_access 已为 False）。
-            guarded = (enforces_scope or (network_enforced and not applied_sandbox)) and interpreter == 'python3'
+            guarded = enforces_scope and interpreter == 'python3'
             if guarded:
                 guard = safe_path(folder, '_sandbox_guard.py')
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, guard.name),
@@ -1510,7 +1550,7 @@ class ScriptRunner:
                     guard_cfg['credential_read_file'] = str(cred_file.env_path)
                 env['MY_AGENT_SCRIPT_GUARD_JSON'] = json.dumps(guard_cfg)
                 command = [executable, '-I', '-B', str(guard), str(entrypoint)]
-            elif (enforces_scope or network_enforced) and not applied_sandbox:
+            elif enforces_scope and not applied_sandbox:
                 refusal = SandboxUnavailableError('SANDBOX_UNAVAILABLE: NESTED_SHELL_SANDBOX_UNAVAILABLE')
                 refusal.inner_code, refusal.stage, refusal.effect_outcome = (
                     'NESTED_SHELL_SANDBOX_UNAVAILABLE', 'sandbox_prepare', 'not_started')
@@ -1642,6 +1682,11 @@ class ScriptRunner:
             execution_error = {'exception_type': type(exc).__name__, 'message': str(exc)}
             teardown = list(capture.get('teardown_errors', ()))
         except (SandboxUnavailableError, SandboxUnavailable, CredentialInputError) as exc:
+            if isinstance(exc, SandboxUnavailable) and not capture.get('started'):
+                exc.error_code = getattr(exc, 'error_code', 'SANDBOX_UNAVAILABLE')
+                exc.stage = getattr(exc, 'stage', 'sandbox_prepare')
+                exc.effect_outcome = getattr(exc, 'effect_outcome', 'not_started')
+                exc.next_action = getattr(exc, 'next_action', '请恢复宿主系统沙箱后重试；脚本未启动。')
             _stamp_launch_id(exc, launch_id)
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
