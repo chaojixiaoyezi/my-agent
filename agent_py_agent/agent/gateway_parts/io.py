@@ -173,7 +173,8 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
     armed = _armed_request_deadline()
     effective = deadline
     if armed is not None:
-        effective = armed.deadline if deadline is None else min(deadline, armed.deadline)
+        armed_deadline = _effective_request_lock_deadline(armed)
+        effective = armed_deadline if deadline is None else min(deadline, armed_deadline)
     try:
         with (pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready),
               processing_active_change(path, payload, blocking=blocking, deadline=effective)):
@@ -214,7 +215,8 @@ def write_json_file_atomic(
 
         armed = _armed_request_deadline() if blocking else None
         if armed is not None and (armed.http or armed.cleanup):
-            projection_deadline = armed.deadline if deadline is None else min(armed.deadline, deadline)
+            armed_deadline = _effective_request_lock_deadline(armed)
+            projection_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
             try:
                 record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
             except BlockingIOError as error:
@@ -553,6 +555,8 @@ class _GatewayRequestDeadline:
     response_committed: bool = False
     cleanup: bool = False
     effect_reference: GatewayHTTPEffectReference | None = None
+    post_action_commit_deadline: float | None = None
+    slow_action_commit_seconds: float | None = None
 
 
 _REQUEST_DEADLINE: ContextVar[_GatewayRequestDeadline | None] = ContextVar("gateway_request_deadline", default=None)
@@ -588,7 +592,28 @@ def gateway_request_remaining_seconds() -> float | None:
     record = _gateway_request_deadline()
     if record is None or (not (record.http or record.cleanup) and record.started):
         return None
+    if record.post_action_commit_deadline is not None:
+        return max(0.0, record.post_action_commit_deadline - time.monotonic())
+    if record.slow_action_commit_seconds is not None:
+        commit_deadline = time.monotonic() + record.slow_action_commit_seconds
+        record.post_action_commit_deadline = commit_deadline
+        return max(0.0, commit_deadline - time.monotonic())
     return max(0.0, record.deadline - time.monotonic())
+
+
+def _resolve_post_action_commit_seconds(
+    seconds: float | None = None,
+    *,
+    config: object | None = None,
+) -> float:
+    raw = seconds if seconds is not None else (
+        getattr(config, "gateway_http_queue_timeout_seconds", None) if config is not None else None
+    )
+    if raw is None:
+        from ..settings.config import AgentConfig
+
+        raw = AgentConfig.__dataclass_fields__["gateway_http_queue_timeout_seconds"].default
+    return max(0.0, float(raw))
 
 
 @contextmanager
@@ -600,6 +625,84 @@ def gateway_terminal_cleanup_scope():
 
     with gateway_request_deadline_scope(2.0, cleanup=True) as record, interrupt_shield():
         yield record
+
+
+@contextmanager
+def gateway_post_action_commit_scope(
+    seconds: float | None = None,
+    *,
+    config: object | None = None,
+):
+    """为后置元数据/检查点/索引提交启用一个独立且严格单调递减的有界短期限。
+
+    进入时若不在慢控制作用域内仍核对初始 HTTP 截止；进入后整个提交段共享同一单调截止时间，
+    退出时同步刷新外层 HTTP 收尾回执期限。"""
+    record = _gateway_request_deadline()
+    if record is None or not record.http:
+        yield record
+        return
+    if record.slow_action_commit_seconds is None and time.monotonic() >= record.deadline:
+        raise GatewayLockDeadlineExpired()
+    budget = _resolve_post_action_commit_seconds(seconds, config=config)
+    commit_deadline = time.monotonic() + budget
+    previous = record.post_action_commit_deadline
+    record.post_action_commit_deadline = commit_deadline
+    try:
+        yield record
+    finally:
+        record.post_action_commit_deadline = previous
+        record.deadline = max(record.deadline, commit_deadline)
+
+
+@contextmanager
+def gateway_slow_control_action_scope(
+    commit_seconds: float | None = None,
+    *,
+    config: object | None = None,
+):
+    """包裹可能超过初始 HTTP 入队期限的慢同步控制动作（如手动 /compact 摘要或插件命令）。
+
+    进入前仍严格核对初始 HTTP 截止；进入后将外层入队截止与后置提交阶段解耦，
+    每次实际提交锁或重试循环均获得基于配置派生的单调递减有界短期限，退出时刷新外层收尾回执期限。"""
+    record = _gateway_request_deadline()
+    if record is None or not record.http:
+        yield record
+        return
+    if time.monotonic() >= record.deadline:
+        raise GatewayLockDeadlineExpired()
+    budget = _resolve_post_action_commit_seconds(commit_seconds, config=config)
+    previous_slow = record.slow_action_commit_seconds
+    previous_deadline = record.post_action_commit_deadline
+    record.slow_action_commit_seconds = budget
+    try:
+        yield record
+    finally:
+        record.slow_action_commit_seconds = previous_slow
+        record.post_action_commit_deadline = previous_deadline
+        record.deadline = max(record.deadline, time.monotonic() + budget)
+
+
+@contextmanager
+def _scoped_commit_deadline(armed: _GatewayRequestDeadline):
+    if armed.post_action_commit_deadline is not None or armed.slow_action_commit_seconds is None:
+        yield armed
+        return
+    commit_deadline = time.monotonic() + armed.slow_action_commit_seconds
+    armed.post_action_commit_deadline = commit_deadline
+    try:
+        yield armed
+    finally:
+        armed.post_action_commit_deadline = None
+
+
+def _effective_request_lock_deadline(armed: _GatewayRequestDeadline) -> float:
+    if armed.post_action_commit_deadline is not None:
+        return armed.post_action_commit_deadline
+    if armed.slow_action_commit_seconds is not None:
+        commit_deadline = time.monotonic() + armed.slow_action_commit_seconds
+        armed.post_action_commit_deadline = commit_deadline
+        return commit_deadline
+    return armed.deadline
 
 
 def gateway_cleanup_deadline() -> float | None:
@@ -666,13 +769,13 @@ def _held_gateway_lock():
 # 每轮都走原线程锁、flock 和 inode 校验，失败时两层锁均已归还。
 @contextmanager
 def _deadline_bounded_transition(path: Path, category, armed: _GatewayRequestDeadline):
-    deadline = armed.deadline
+    deadline = _effective_request_lock_deadline(armed)
     delay = 0.001
     while True:
-        _check_http_lock_deadline(armed)
+        _check_http_lock_deadline(armed, deadline)
         with try_locked_file_transition(path, category=category) as acquired:
             if acquired:
-                _check_http_lock_deadline(armed)
+                _check_http_lock_deadline(armed, deadline)
                 yield
                 return
         remaining = deadline - time.monotonic()
@@ -682,8 +785,9 @@ def _deadline_bounded_transition(path: Path, category, armed: _GatewayRequestDea
         delay = min(delay * 2, 0.016)
 
 
-def _check_http_lock_deadline(armed: _GatewayRequestDeadline) -> None:
-    if armed.http and time.monotonic() >= armed.deadline:
+def _check_http_lock_deadline(armed: _GatewayRequestDeadline, deadline: float | None = None) -> None:
+    limit = armed.deadline if deadline is None else deadline
+    if armed.http and time.monotonic() >= limit:
         raise GatewayLockDeadlineExpired()
 
 
@@ -695,18 +799,20 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
         with locked_private_json_path(path, blocking=blocking), _held_gateway_lock():
             yield
         return
-    _check_http_lock_deadline(armed)
-    with ExitStack() as held:
-        try:
-            held.enter_context(locked_private_json_path(path, blocking=False))
-        except BlockingIOError:
+    with _scoped_commit_deadline(armed):
+        deadline = _effective_request_lock_deadline(armed)
+        _check_http_lock_deadline(armed, deadline)
+        with ExitStack() as held:
             try:
-                held.enter_context(locked_private_json_path(path, deadline_s=armed.deadline))
-            except BlockingIOError as error:
-                raise GatewayLockDeadlineExpired() from error
-        _check_http_lock_deadline(armed)
-        held.enter_context(_held_gateway_lock())
-        yield
+                held.enter_context(locked_private_json_path(path, blocking=False))
+            except BlockingIOError:
+                try:
+                    held.enter_context(locked_private_json_path(path, deadline_s=deadline))
+                except BlockingIOError as error:
+                    raise GatewayLockDeadlineExpired() from error
+            _check_http_lock_deadline(armed, deadline)
+            held.enter_context(_held_gateway_lock())
+            yield
 
 
 # HTTP 内外层阻塞锁共享绝对截止。出错时沿既有 receipt/恢复账本收尾。
@@ -723,11 +829,12 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
     armed = _armed_request_deadline()
     handle = path_thread_lock(path)
     if armed is not None:
-        if armed.http:
-            # 重试型 try-lock 会等待，必须保留原阻塞路径的锁序检查。
-            check_order(category_for_path(path, category), id(handle.lock), try_acquire=False)
-        with _deadline_bounded_transition(path, category, armed):
-            yield
+        with _scoped_commit_deadline(armed):
+            if armed.http:
+                # 重试型 try-lock 会等待，必须保留原阻塞路径的锁序检查。
+                check_order(category_for_path(path, category), id(handle.lock), try_acquire=False)
+            with _deadline_bounded_transition(path, category, armed):
+                yield
         return
     level = category_for_path(path, category)
     with ordered_lock(level, handle.lock):
