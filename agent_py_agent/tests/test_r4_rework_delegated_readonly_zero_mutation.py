@@ -1,7 +1,8 @@
 """G1 受托读只返回原 owner 的视图，同时核验落盘、交互签名和实际投递。"""
 
-import hashlib
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -35,12 +36,34 @@ _COMMANDS = ("/model", "/effort", "/effort help", "/help", "/status")
 
 
 def _files(root):
-    files = {}
-    for path in root.rglob("*"):
-        if path.is_file():
-            with path.open("rb") as source:
-                files[str(path.relative_to(root))] = hashlib.file_digest(source, "sha256").hexdigest()
-    return files
+    # SQLite 的 POSIX 记录锁按进程持有，不能由持锁进程打开并关闭同一文件。
+    snapshot = """
+import hashlib
+import json
+import mmap
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+files = {}
+for path in root.rglob("*"):
+    if path.is_file():
+        with path.open("rb") as source:
+            if sys.platform == "win32" and os.fstat(source.fileno()).st_size:
+                # 只读映射可读取 Windows 锁定的字节，也保留这些字节的原始摘要。
+                with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                    digest = hashlib.sha256(mapped)
+            else:
+                digest = hashlib.file_digest(source, "sha256")
+            files[str(path.relative_to(root))] = digest.hexdigest()
+print(json.dumps(files))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", snapshot, str(root)],
+        check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=30,
+    )
+    return json.loads(result.stdout)
 
 
 @pytest.fixture

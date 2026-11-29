@@ -84,10 +84,10 @@ def test_constructor_preserves_old_active_without_synchronous_rebuild(tmp_path, 
         assert not _aligned(reopened)
 
 
-@pytest.mark.parametrize('coordinator', [False, True])
+@pytest.mark.parametrize('include_global_indexes', [True, False])
 @pytest.mark.parametrize('policy_change', [{'maintenance_enabled': False}, {'maintenance_interval_seconds': 0}])
 @pytest.mark.usefixtures('fts_slice_clock')
-def test_formal_owner_entry_aligns_legacy_despite_disabled_retention(tmp_path, monkeypatch, coordinator, policy_change):
+def test_formal_owner_entry_aligns_legacy_despite_disabled_retention(tmp_path, monkeypatch, include_global_indexes, policy_change):
     home, store, items = _legacy(tmp_path)
     policy = json.loads(home.owner_retention_json.read_text())
     policy.update(policy_change)
@@ -97,10 +97,9 @@ def test_formal_owner_entry_aligns_legacy_despite_disabled_retention(tmp_path, m
     monkeypatch.setattr(LocalStore, 'prune_events_step', forbidden)
     monkeypatch.setattr(LocalStore, 'incremental_vacuum_step', forbidden)
     monkeypatch.setattr(LocalStore, 'rebuild_fts', forbidden)
-    options = {'commit_transition': lambda operation: operation(), 'include_global_indexes': False} if coordinator else {}
     for turn in range(30):
         with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
-            run_owner_retention_if_due(home, now=1000 + turn * 61, **options)
+            run_owner_retention_if_due(home, now=1000 + turn * 61, include_global_indexes=include_global_indexes)
         # 每次重新构造，不能靠进程内缓存维持迁移进度。
         store = LocalStore(store.db_path)
         if _aligned(store):
@@ -175,9 +174,9 @@ def test_source_rejection_preserves_original_identity_and_no_completion(tmp_path
     assert {r.id for r in store._search_fts('searchable', limit=10, source_type=None, visibility=None)} == {r.id for r in items}
 
 
-@pytest.mark.parametrize('coordinator', [False, True])
+@pytest.mark.parametrize('include_global_indexes', [True, False])
 @pytest.mark.usefixtures('fts_slice_clock')
-def test_retired_fts_configuration_cannot_disable_formal_index_upgrade(tmp_path, coordinator):
+def test_retired_fts_configuration_cannot_disable_formal_index_upgrade(tmp_path, include_global_indexes):
     from agent_py_agent.agent.memory_store.owner_resources import build_owner_local_store
 
     home, store, items = _legacy(tmp_path)
@@ -189,10 +188,10 @@ def test_retired_fts_configuration_cannot_disable_formal_index_upgrade(tmp_path,
     formal = build_owner_local_store(config, {'local_store_path': store.db_path,
         'local_store_files_dir': store.files_dir, 'local_store_events_path': store.events_path})
     assert formal.enable_fts and formal.fts_available
-    options = {'commit_transition': lambda operation: operation(), 'include_global_indexes': False} if coordinator else {}
     for turn in range(30):
         with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
-            run_owner_retention_if_due(home, now=1000 + turn * 61, config=config, **options)
+            run_owner_retention_if_due(home, now=1000 + turn * 61, config=config,
+                                       include_global_indexes=include_global_indexes)
         if _aligned(formal):
             break
     assert _aligned(formal)

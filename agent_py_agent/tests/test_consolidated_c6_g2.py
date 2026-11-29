@@ -2,12 +2,10 @@
 import copy
 import ctypes
 import errno
-import hashlib
 import json
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import threading
@@ -1758,35 +1756,193 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
         server.stop()
 
 
-def _cold_plugin_snapshot(root, index_path):
-    snapshot = {}
-    wal_index = index_path.with_name(index_path.name + "-shm")
-    for directory, subdirectories, filenames in os.walk(root):
-        for name in (*subdirectories, *filenames):
-            path = Path(directory) / name
-            info = path.lstat()
-            identity = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size)
-            timestamps = (info.st_mtime_ns, info.st_ctime_ns)
-            digest = None
-            if stat.S_ISREG(info.st_mode):
-                with path.open("rb") as source:
-                    if path == wal_index:
-                        # SQLite WAL-index：104..119 是读标记，120..127 是 Windows 也会锁定的保留区。
-                        # 只容忍原索引 SHM 的读协调变化，保留身份、长度及其余字节。
-                        content = source.read(104)
-                        source.seek(128)
-                        digest = hashlib.sha256(content + source.read()).digest()
-                        timestamps = ()
-                    else:
-                        digest = hashlib.file_digest(source, "sha256").digest()
-            snapshot[path.relative_to(root)] = (identity, timestamps, digest)
-    return snapshot
+_COLD_PLUGIN_OBSERVER = """
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import struct
+import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+root, index_path = map(Path, sys.argv[1:3])
+mode = sys.argv[3]
+wal_index = index_path.with_name(index_path.name + "-shm")
+wal = index_path.with_name(index_path.name + "-wal")
+
+def wal_index_content(path):
+    with path.open("rb", buffering=0) as source:
+        if sys.platform != "win32":
+            return source.read()
+        prefix = source.read(120)
+        # SQLite 的锁保留区 120..127 在 Windows 上可能无法读取。
+        source.seek(128)
+        return prefix + bytes(8) + source.read()
+
+def wal_index_state(content):
+    # SQLite 原生字节序；只拆出能由读者更新的 read-mark[1..4]。
+    digest = hashlib.sha256(content[:104] + content[120:]).hexdigest()
+    return [digest, struct.unpack_from("=I", content, 16)[0], list(struct.unpack_from("=4I", content, 104))]
+
+def file_digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+def lock_owners():
+    import fcntl
+
+    if sys.platform == "darwin":
+        layout = struct.Struct("@qqihh")
+        def request(start, length):
+            return layout.pack(start, length, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        def owner(reply):
+            return reply[3], reply[2]
+    else:
+        layout = struct.Struct("@hhqqi4x")
+        def request(start, length):
+            return layout.pack(fcntl.F_WRLCK, os.SEEK_SET, start, length, 0)
+        def owner(reply):
+            return reply[0], reply[4]
+
+    owners = {}
+    for path, regions in (
+        (index_path, {"main": ((1 << 30) + 2, 510)}),
+        (wal_index, {str(offset): (offset, 1) for offset in (120, 123, 124, 125, 126, 127, 128)}),
+    ):
+        try:
+            source = path.open("rb")
+        except FileNotFoundError:
+            continue
+        with source:
+            for key, (start, length) in regions.items():
+                kind, pid = owner(layout.unpack(fcntl.fcntl(source, fcntl.F_GETLK, request(start, length))))
+                if kind != fcntl.F_UNLCK:
+                    owners[key] = ["write" if kind == fcntl.F_WRLCK else "read", pid]
+    return owners
+
+if mode == "faults":
+    content = wal_index_content(wal_index)
+    offsets = (136, 40, 128) if sys.platform == "win32" else (136, 40, 128, 120)
+    states = []
+    for offset in offsets:
+        damaged = bytearray(content)
+        damaged[offset] ^= 0x80
+        states.append(wal_index_state(damaged))
+    damaged = bytearray(content)
+    struct.pack_into("=I", damaged, 104, struct.unpack_from("=I", content, 16)[0] + 1)
+    states.append(wal_index_state(damaged))
+    print(json.dumps(states))
+    sys.exit(0)
+
+
+if mode == "locks":
+    print(json.dumps(lock_owners()))
+    sys.exit(0)
+
+snapshot = {}
+for directory, subdirectories, filenames in os.walk(root):
+    for name in (*subdirectories, *filenames):
+        path = Path(directory) / name
+        info = path.lstat()
+        identity = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size)
+        coordination = path == wal_index and stat.S_ISREG(info.st_mode)
+        timestamps = () if coordination else (info.st_mtime_ns, info.st_ctime_ns)
+        digest = None
+        if stat.S_ISREG(info.st_mode):
+            digest = wal_index_state(wal_index_content(path)) if coordination else file_digest(path)
+        snapshot[path.relative_to(root).as_posix()] = (identity, timestamps, digest)
+
+oracle = None
+if mode == "cold" and all(path.is_file() for path in (index_path, wal, wal_index)):
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        assert not lock_owners(), "冷读对照要求实际索引没有活动锁"
+    # 新 inode 没有夹具连接遗留的进程锁，可由原生 SELECT 构造精确的冷读对照。
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+        temp = Path(temporary)
+        replica, replica_wal, replica_shm = (temp / path.name for path in (index_path, wal, wal_index))
+        for source, target in ((index_path, replica), (wal, replica_wal)):
+            shutil.copyfile(source, target)
+        replica_shm.write_bytes(wal_index_content(wal_index))
+        sources = (index_path, wal, wal_index)
+        copies = (replica, replica_wal, replica_shm)
+        digests = tuple(snapshot[path.relative_to(root).as_posix()][2] for path in sources)
+        assert (file_digest(replica), file_digest(replica_wal),
+                wal_index_state(wal_index_content(replica_shm))) == digests
+        with closing(sqlite3.connect(replica.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only=ON").close()
+            assert db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() is not None
+        assert set(temp.iterdir()) == set(copies)
+        assert (file_digest(replica), file_digest(replica_wal)) == digests[:2]
+        oracle = wal_index_state(wal_index_content(replica_shm))
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        assert not lock_owners(), "采样期间实际索引重新被持锁"
+print(json.dumps([snapshot, oracle]))
+"""
+
+
+def _observe_cold_plugin_files(root, index_path, mode="snapshot"):
+    from tempfile import TemporaryFile
+
+    # Windows 的 PIPE + timeout 会创建读取线程，影响“禁止启动维护线程”的哨兵。
+    with TemporaryFile(mode="w+t", encoding="utf-8", dir=os.environ.get("TMPDIR")) as output:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", _COLD_PLUGIN_OBSERVER, str(root), str(index_path), mode],
+            stdout=output, stderr=subprocess.STDOUT, timeout=30, check=False,
+        )
+        output.seek(0)
+        report = output.read()
+    assert result.returncode == 0, report
+    return json.loads(report)
+
+
+def _retire_cold_plugin_index(index_path):
+    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
+
+    retire_idle_connections(path=index_path, now=float("inf"))
+
+
+def _cold_plugin_baseline(root, index_path):
+    _retire_cold_plugin_index(index_path)
+    return _observe_cold_plugin_files(root, index_path, "cold")
+
+
+def _assert_cold_plugin_unchanged(before, after, root, index_path):
+    old_files, oracle = before
+    new_files, _ = after
+    wal_index = index_path.with_name(index_path.name + "-shm").relative_to(root).as_posix()
+    assert old_files.keys() == new_files.keys()
+    assert ({key: value for key, value in old_files.items() if key != wal_index}
+            == {key: value for key, value in new_files.items() if key != wal_index})
+    if wal_index in old_files:
+        old_id, old_times, old_content = old_files[wal_index]
+        new_id, new_times, new_content = new_files[wal_index]
+        assert (old_id, old_times) == (new_id, new_times)
+        assert _same_live_wal_index(old_content, new_content) or (oracle is not None and new_content == oracle), (
+            f"WAL-index 变化偏离原文件与 SQLite 冷读对照：{wal_index}, "
+            f"before={old_content}, after={new_content}, oracle={oracle}"
+        )
+
+
+def _same_live_wal_index(before, after):
+    if before == after:
+        return True
+    if before is None or after is None:
+        return False
+    old_digest, old_frame, old_marks = before
+    new_digest, new_frame, new_marks = after
+    return old_digest == new_digest and old_frame == new_frame and all(
+        new in (old, new_frame) for old, new in zip(old_marks, new_marks, strict=True)
+    )
 
 
 def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discovers(case, monkeypatch):
     scans, reads, _copies = _observe(case, monkeypatch)
     index_path = case.manager.persistence.run_index.path
-    before = _cold_plugin_snapshot(case.owner.home_dir, index_path)
+    before = _cold_plugin_baseline(case.owner.home_dir, index_path)
     calls = case.writer.call_count
 
     def forbidden(*args, **kwargs):
@@ -1806,8 +1962,8 @@ def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discover
             plugin.get_subagent(case.context, {**payload, **extra, "subagent_id": case.child.id})
         assert error.value.code == "SUBAGENT_NOT_FOUND"
     assert not scans and set(reads) <= {case.child.id, case.grandchild.id} and case.writer.call_count == calls
-    after = _cold_plugin_snapshot(case.owner.home_dir, index_path)
-    assert before == after
+    after = _observe_cold_plugin_files(case.owner.home_dir, index_path)
+    _assert_cold_plugin_unchanged(before, after, case.owner.home_dir, index_path)
 
 
 def test_plugin_terminal_roster_and_cross_owner_stay_canonical(case):
@@ -1828,6 +1984,7 @@ def test_plugin_terminal_roster_and_cross_owner_stay_canonical(case):
 def test_cold_plugin_missing_coverage_is_unknown_without_writes(case, monkeypatch, damage):
     index = case.manager.persistence.run_index
     index_path = index.path
+    _retire_cold_plugin_index(index_path)
     if damage == "missing":
         index.path.unlink()
     elif damage == "missing-workspace":
@@ -1836,7 +1993,7 @@ def test_cold_plugin_missing_coverage_is_unknown_without_writes(case, monkeypatc
     else:
         with index.connect() as db:
             db.execute("UPDATE meta SET value=0 WHERE key='complete'" if damage == "partial" else "UPDATE runs SET pending=1")
-    before = _cold_plugin_snapshot(case.owner.home_dir, index_path)
+    before = _cold_plugin_baseline(case.owner.home_dir, index_path)
 
     def forbidden(*args, **kwargs):
         pytest.fail("passive query tried to create or repair an index")
@@ -1846,8 +2003,86 @@ def test_cold_plugin_missing_coverage_is_unknown_without_writes(case, monkeypatc
     with pytest.raises(HostAPIError) as error:
         plugin.list_subagents(case.context, {"thread_id": case.thread.thread_id}, store=case.store)
     assert error.value.code == "STORE_UNAVAILABLE" and error.value.status == 503
-    after = _cold_plugin_snapshot(case.owner.home_dir, index_path)
-    assert before == after
+    after = _observe_cold_plugin_files(case.owner.home_dir, index_path)
+    _assert_cold_plugin_unchanged(before, after, case.owner.home_dir, index_path)
+
+
+@pytest.mark.parametrize("reader", ["sqlite", "plugin"])
+def test_cold_plugin_observation_preserves_active_locks_and_durable_state(case, monkeypatch, reader):
+    index = case.manager.persistence.run_index
+    root = case.owner.home_dir
+    observe_locks = sys.platform.startswith("linux") or sys.platform == "darwin"
+
+    def locks():
+        return _observe_cold_plugin_files(root, index.path, "locks") if observe_locks else None
+
+    def read(*, immutable=False):
+        if reader == "sqlite":
+            uri = index.path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute("PRAGMA query_only=ON").close()
+                assert db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (0,)
+        else:
+            with pytest.raises(HostAPIError) as error:
+                plugin.list_subagents(case.context, {"thread_id": case.thread.thread_id}, store=case.store)
+            assert error.value.code == "STORE_UNAVAILABLE" and error.value.status == 503
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("被动读取尝试启动维护或写入本地存储")
+
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", forbidden)
+    monkeypatch.setattr(threading.Thread, "start", forbidden)
+    calls = case.writer.call_count
+    # 提交故障状态，后面的活事务更改它；独立读者必须仍然看到故障状态。
+    _retire_cold_plugin_index(index.path)
+    with index.connect(write=True) as db:
+        db.execute("UPDATE meta SET value=0 WHERE key='complete'").close()
+
+    class RollbackWriter(Exception):
+        pass
+
+    with pytest.raises(RollbackWriter), index.connect(write=True) as db:
+        db.execute("UPDATE meta SET value=1 WHERE key='complete'").close()
+        held = locks()
+        if observe_locks:
+            parent = os.getpid()
+            assert held["main"] == ["read", parent]
+            assert held["120"] == ["write", parent]
+            assert any(held.get(str(offset)) == ["read", parent] for offset in range(123, 128))
+        before = _observe_cold_plugin_files(root, index.path)
+        assert locks() == held and db.in_transaction
+        read()
+        assert locks() == held and db.in_transaction
+        after = _observe_cold_plugin_files(root, index.path)
+        assert locks() == held and db.in_transaction
+        _assert_cold_plugin_unchanged(before, after, root, index.path)
+        raise RollbackWriter
+
+    # 退役所有真实连接后，同一个 owner 走 SQLite 冷读与原生对照。
+    before = _cold_plugin_baseline(root, index.path)
+    assert locks() == ({} if observe_locks else None)
+    wal_index = index.path.with_name(index.path.name + "-shm").relative_to(root).as_posix()
+    wal = index.path.with_name(index.path.name + "-wal").relative_to(root).as_posix()
+    has_sidecars = wal_index in before[0]
+    assert has_sidecars == (wal in before[0])
+    read(immutable=not has_sidecars)
+    after = _observe_cold_plugin_files(root, index.path)
+    assert case.writer.call_count == calls
+    _assert_cold_plugin_unchanged(before, after, root, index.path)
+    if not has_sidecars:
+        # SQLite 的旧 Python 接口不能禁止最后一条连接关闭时的检查点及边车清理。
+        assert not (hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE") and hasattr(sqlite3.Connection, "setconfig"))
+        assert before[1] is None
+        return
+    if before[0][wal_index][2] != after[0][wal_index][2]:
+        assert after[0][wal_index][2] == before[1]
+    # 修改同 inode 的普通映射、头校验和或回填位置，均不能借冷读例外通过。
+    for damaged_state in _observe_cold_plugin_files(root, index.path, "faults"):
+        damaged = dict(after[0])
+        identity, timestamps, _ = damaged[wal_index]
+        damaged[wal_index] = (identity, timestamps, damaged_state)
+        with pytest.raises(AssertionError, match="WAL-index 变化偏离"):
+            _assert_cold_plugin_unchanged(before, (damaged, None), root, index.path)
 
 
 # === test_r7_a_w4.py: 当前义务、精确 Audit 请求和启动终态窗口的真实索引行为回归。 ===

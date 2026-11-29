@@ -2,13 +2,19 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_turn_params
 from agent_py_agent.agent.conversation import task_resources
-from agent_py_agent.agent.gateway_parts import control_service, request_worker, stop_convergence
+from agent_py_agent.agent.gateway_parts import (
+    control_operation_service,
+    control_service,
+    request_worker,
+    stop_convergence,
+)
 from agent_py_agent.agent.gateway_parts.control_operation_service import _stop_convergence_state
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.request_binding import persist_gateway_request_task_binding
@@ -123,11 +129,17 @@ def test_background_reattach_after_stop_cannot_allocate_attempt(hot, linked_stop
     assert result.ok
 
 
-def test_authority_close_conflict_still_transitions_link_and_freezes_children(hot, linked_stop, monkeypatch):
+def test_authority_close_conflict_still_transitions_link_and_freezes_children(hot, monkeypatch):
     run = hot.record["agent_run_id"]
     attempt = hot.repo.create_attempt(run)
     assert hot.repo.has_active_exec_lock(run)
     child = hot.agent.subagents.create_run(goal="待执行", parent_id="task", root_id="task", depth=1, role="worker")
+    # 停止只接受已发布的当前执行轮，先持久化绑定再冻结原目标。
+    assert hot.writer.bind_runtime_authority({
+        "invocation_run_id": "message", "task_id": "task", "run_id": "main",
+        "agent_run_id": run, "attempt_id": attempt["attempt_id"],
+    })
+    linked_stop = _freeze_linked_stop(hot)
     freeze = hot.agent.prepare_request_subagent_stop
     calls = []
     statuses = []
@@ -172,5 +184,14 @@ def test_residual_preparation_fault_marks_partial_and_reports_once(hot, linked_s
     # 归档处理请求以验证即使已动作的运输目标全部退出，也不能凭空证明根任务停止。
     _commit_terminal(hot)
     proof = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
-    assert proof["converged"]
-    assert _stop_convergence_state(manifest, proof) == "physical_exit_unconfirmed"
+    assert not proof["converged"]
+    assert {"kind": "root", "id": "task", "missing": [
+        "cancel_delivered", "physical_exit", "terminal_committed", "capacity_released",
+    ]} in proof["pending"]
+    deadline = manifest["frozen_at"] + stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS
+    now = deadline - 1
+    with monkeypatch.context() as clock:
+        clock.setattr(control_operation_service, "time", SimpleNamespace(time=lambda: now))
+        assert _stop_convergence_state(manifest, proof) == "stop_convergence_pending"
+        now = deadline
+        assert _stop_convergence_state(manifest, proof) == "physical_exit_unconfirmed"
