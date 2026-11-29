@@ -30,13 +30,15 @@ from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
 from ..concurrency.daemon_executor import DeferredCall
 from ..llm_scale.admission import admit_execution_provider, require_execution_authority
-from .errors import ProviderResponseError, ProviderTransientError
+from .errors import ProviderResponseError, ProviderTimeoutError, ProviderTransientError
 from .gateway_helpers import (
+    _POST_TTFT_WALL_CLOCK_STAGE,
     _PROVIDER_ATTEMPT_OBSERVER,
     _RETRYABLE_HTTP_DELAYS_SECONDS,
     _RETRYABLE_HTTP_STATUS_CODES,
     _STREAM_WATCHDOG_CALLS,
     GatewayRequest,
+    PostTtftStreamBudgetExpired,
     _admit_provider_attempt,
     _dump_provider_rejection,
     _emit_provider_attempt,
@@ -49,6 +51,7 @@ from .gateway_helpers import (
     _runtime_http_error,
     _runtime_network_error,
     _should_retry_network_error,
+    _stream_effective_deadline_phase,
     _stream_first_event_timeout,
     _stream_timeout_error,
     current_observer_components_unavailable_reason,
@@ -487,45 +490,90 @@ def _websocket_interrupt_scope(connection):
         owner.release()
 
 
+def _events_deadline_error(
+    request: GatewayRequest,
+    stage: str,
+    *,
+    now: float | None = None,
+    post_ttft_started_at: float | None = None,
+) -> ProviderTimeoutError | PostTtftStreamBudgetExpired:
+    if stage == _POST_TTFT_WALL_CLOCK_STAGE:
+        max_seconds = float(request.post_ttft_max_seconds or 0.0)
+        current = time.monotonic() if now is None else now
+        elapsed = max(0.0, current - post_ttft_started_at) if post_ttft_started_at is not None else max_seconds
+        return PostTtftStreamBudgetExpired(elapsed_seconds=elapsed, max_seconds=max_seconds)
+    return _stream_timeout_error(request, stage)
+
+
 # LLM: 首条事件用首包预算，之后每条有效消息把期限滚动到 request.timeout——信封带绝对期限
-#   （request.deadline，cabfix 起辅助调用会给）时与它取更早者，与 HTTP 路径 _StreamIdleWatchdog 的
-#   hard_deadline 同口径：持续有效事件也不能越过绝对期限；None 时行为与旧版完全一致。
+#   （request.deadline，cabfix 起辅助调用会给）及首包后固定墙钟（request.post_ttft_max_seconds）时与它们取更早者，
+#   与 HTTP 路径 _StreamIdleWatchdog 的 hard_deadline / post_ttft_deadline 同口径：持续有效事件也不能越过绝对期限或首包后固定墙钟；
+#   None 时行为与旧版完全一致。
 #   每秒醒一次检查停止；回复完成前连接断开：用户停止→InterruptedError；否则可恢复的 ProviderTransientError（不当成完整回复），
 #   文本附当前阶段（first_event/stream_idle）、连接后秒数和关闭帧信息，只作诊断，不参与任何判定。
 #   终态事件（completed/incomplete/failed/error）产出后即结束，只读结构化 type 字段判断。
-# 函数用途: 逐条读取服务端事件，处理空闲超时、用户停止和中途断开。
+# 函数用途: 逐条读取服务端事件，处理空闲超时、首包后固定墙钟、用户停止和中途断开。
 def _events(connection, request: GatewayRequest, *, first_event_deadline: float | None = None) -> Iterator[str]:
     from websockets.exceptions import ConnectionClosed
 
     started = time.monotonic()
     deadline = first_event_deadline if first_event_deadline is not None else started + _stream_first_event_timeout(request)
     stage = "first_event"
+    post_ttft_max = request.post_ttft_max_seconds
+    post_ttft_started_at: float | None = None
+    post_ttft_deadline: float | None = None
     while True:
         _raise_if_stopped()
-        cutoff, cutoff_stage = stream_deadline_phase(deadline, request.deadline, stage)
-        remaining = cutoff - time.monotonic()
+        cutoff, cutoff_stage = _stream_effective_deadline_phase(
+            deadline,
+            request.deadline,
+            post_ttft_deadline,
+            stage,
+        )
+        now = time.monotonic()
+        remaining = cutoff - now
         if remaining <= 0:
-            raise _stream_timeout_error(request, cutoff_stage)
+            raise _events_deadline_error(
+                request,
+                cutoff_stage,
+                now=now,
+                post_ttft_started_at=post_ttft_started_at,
+            )
         try:
             message = connection.recv(timeout=min(_STOP_CHECK_SECONDS, remaining))
         except TimeoutError:
             continue
         except ConnectionClosed as exc:
             _raise_if_stopped(exc)
-            if time.monotonic() >= cutoff:
-                raise _stream_timeout_error(request, cutoff_stage) from exc
+            now = time.monotonic()
+            if now >= cutoff:
+                raise _events_deadline_error(
+                    request,
+                    cutoff_stage,
+                    now=now,
+                    post_ttft_started_at=post_ttft_started_at,
+                ) from exc
             raise ProviderTransientError(
                 f"网络请求失败: 模型接口 WebSocket 在回复完成前断开（{request.url}；阶段 {stage}，连接后 "
-                f"{time.monotonic() - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
+                f"{now - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
                 f"底层错误: {type(exc).__name__}") from exc
         _raise_if_stopped()
-        # 即使服务端持续发送数据，也必须在每条事件后复核原截止。
-        if time.monotonic() >= cutoff:
-            raise _stream_timeout_error(request, cutoff_stage)
+        now = time.monotonic()
+        # 即使服务端持续发送数据，也必须在每条事件后复核原截止（含首包后固定墙钟，阻止迟到终态帧越限通过）。
+        if now >= cutoff:
+            raise _events_deadline_error(
+                request,
+                cutoff_stage,
+                now=now,
+                post_ttft_started_at=post_ttft_started_at,
+            )
         text = message if isinstance(message, str) else bytes(message).decode("utf-8", "replace")
         event_kind = _event_type(text)
         if event_kind:
-            deadline = time.monotonic() + max(1.0, float(request.timeout or 0))
+            if post_ttft_started_at is None and post_ttft_max is not None:
+                post_ttft_started_at = now
+                post_ttft_deadline = now + float(post_ttft_max)
+            deadline = now + max(1.0, float(request.timeout or 0))
             stage = "stream_idle"
         yield text
         if event_kind in _TERMINAL_EVENT_TYPES:

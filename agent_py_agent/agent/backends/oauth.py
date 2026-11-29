@@ -122,7 +122,13 @@ class OAuthResponsesBackend(_OAuthMixin, OpenAIResponsesBackend):
             return super().request_stream_iter(path, payload, headers, options=options)
         from .responses_websocket import iter_responses_websocket
 
-        return iter_responses_websocket(
+        request = self._with_post_ttft_limit(
             self._gateway_request(StreamCall(path=path, payload=payload, headers=headers), options=options),
-            provider_id=str(self.auth_ref["provider_id"]), idle_ttl_seconds=self.responses_ws_idle_ttl_seconds,
-            max_idle=self.responses_ws_max_idle_connections)
+        )
+        source = iter_responses_websocket(
+            request,
+            provider_id=str(self.auth_ref["provider_id"]),
+            idle_ttl_seconds=self.responses_ws_idle_ttl_seconds,
+            max_idle=self.responses_ws_max_idle_connections,
+        )
+        return self._iter_post_ttft_guarded_stream(source, path=path)
