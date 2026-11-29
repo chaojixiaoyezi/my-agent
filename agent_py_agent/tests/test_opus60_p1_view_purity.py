@@ -73,7 +73,10 @@ def _eventually(fetch, matches):
 
 def _first_captured_status(server):
     # 监听与采集并行启动。首张实际采集必须仍在故障注入期间发布。
-    return _eventually(lambda: _status(server), lambda result: result[0]["snapshot"]["version"] > 0)
+    return _eventually(
+        lambda: _status(server),
+        lambda result: result[0]["snapshot"]["version"] > 0 and result[0]["snapshot"]["captured_at"] is not None,
+    )
 
 
 class _ReadAudit:

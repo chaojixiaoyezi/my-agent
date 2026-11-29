@@ -18,8 +18,8 @@ def test_partial_store_cursor_only_resumes_partial_pages():
         assert om._partial_store_cursor({"k": value}, "k") is None
 
 
-@pytest.mark.parametrize("transition", [False, True])
-def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, transition):
+@pytest.mark.parametrize("include_global_indexes", [True, False])
+def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, include_global_indexes):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_resolver import (
         OwnerIdentity,
@@ -33,19 +33,17 @@ def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, trans
     monkeypatch.setattr(om, "_retention_deletion_safe", lambda retention: True)
     seen = {}
 
-    def derived_page(owner_home, *, now, commit_transition=None, cursor=None):
+    def derived_page(owner_home, *, now, cursor=None):
         seen["derived"] = cursor
         return {"executed": True, "partial": False}
 
-    def events_page(paths, *, now, commit_transition=None, cursor=None):
+    def events_page(paths, *, now, cursor=None):
         seen["events"] = cursor
         return {"executed": True, "partial": False}
 
     monkeypatch.setattr(om, "_prune_local_store_derived_records", derived_page)
     monkeypatch.setattr(om, "_maintain_local_store_events", events_page)
-    # 多进程协调者沿 commit_transition 走 owner_maintenance_transition 的全量拍，续点规则相同。
-    mode = {"include_global_indexes": False, "commit_transition": lambda execute: execute()} if transition else {}
-    first = om.run_owner_retention_if_due(home, now=1_000_000.0, **mode)
+    first = om.run_owner_retention_if_due(home, now=1_000_000.0, include_global_indexes=include_global_indexes)
     assert first.ran
     state_path = Path(home.owner_home_dir) / "data" / "maintenance.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -56,7 +54,9 @@ def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, trans
                  local_store_events_maintenance={"executed": True, "partial": True, "cursor": events})
     state_path.write_text(json.dumps(state), encoding="utf-8")
     seen.clear()
-    assert om.run_owner_retention_if_due(home, now=1_000_000.0 + 10 * 86400, **mode).ran
+    assert om.run_owner_retention_if_due(
+        home, now=1_000_000.0 + 10 * 86400, include_global_indexes=include_global_indexes,
+    ).ran
     assert seen == {"derived": derived, "events": events}
 
 

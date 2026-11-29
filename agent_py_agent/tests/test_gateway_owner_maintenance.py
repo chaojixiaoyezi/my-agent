@@ -272,43 +272,58 @@ def test_h10_h11_cleanup_failure_isolated_before_retention(tmp_path, monkeypatch
     assert any("cleanup" in item.message.lower() for item in caplog.records)
 
 
-# LLM: 真实runtime库与原cleanup算法，spy只观察原transition是否活跃；安全清理不被retention期限或hold延迟。
-# 函数用途: 验证多进程维护沿原写门清理runtime，未到期仍保留原retention不执行口径。
+# 安全清理随 Gateway 提交门执行，保留期限和 legal hold 只限制到期保留动作。
 @pytest.mark.parametrize("policy_state", ["due", "not_due", "legal_hold"])
-def test_h10_transition_runtime_cleanup_uses_original_commit(tmp_path, monkeypatch, policy_state):
+def test_h10_loaded_runtime_cleanup_uses_gateway_commit(
+    tmp_path, monkeypatch, maintenance_clock, retention_slice_clock, policy_state,
+):
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.tests.test_runtime_db_recover_stale import _selfheal_unknown
 
     home = ensure_my_agent_home(tmp_path)
-    RuntimeRepository(runtime_db_path(home.owner_home_dir))
+    repo = RuntimeRepository(runtime_db_path(home.owner_home_dir))
+    run, attempt, unstarted, executing = _selfheal_unknown(repo)
+    policy = json.loads(home.owner_retention_json.read_text())
+    policy.update(cache_days=1, legal_hold=policy_state == "legal_hold")
+    home.owner_retention_json.write_text(json.dumps(policy))
+    old_cache = home.owner_cache_dir / "old.tmp"
+    old_cache.write_text("expired")
+    os.utime(old_cache, (1, 1))
+    marker = home.owner_data_dir / "maintenance.json"
     if policy_state == "not_due":
-        (home.owner_data_dir / "maintenance.json").write_text(json.dumps({"last_attempt_at": 200_000}))
-    if policy_state == "legal_hold":
-        policy = json.loads(home.owner_retention_json.read_text())
-        policy["legal_hold"] = True
-        home.owner_retention_json.write_text(json.dumps(policy))
-    active, seen = [False], []
-    original = RuntimeRepository.cleanup_stale_runtime
+        marker.write_text(json.dumps({"last_attempt_at": 200_000}))
+        previous = marker.read_bytes()
 
-    def cleanup(repo, **kwargs):
-        result = original(repo, **kwargs)
-        seen.append(active[0])
-        return result
+    controller = _controller_for(home, monkeypatch)
+    control = BackgroundShutdown()
+    controller._shutdown_control = control
+    controller._base_agent.subagents = SimpleNamespace(runtime_db=repo)
+    original = repo.cleanup_stale_runtime
+    seen = []
 
-    def commit(operation):
-        assert not active[0]
-        active[0] = True
-        try:
-            return operation()
-        finally:
-            active[0] = False
+    def cleanup():
+        with control.lock:
+            seen.append(tuple(control._committing.values()))
+        return original()
 
-    monkeypatch.setattr(RuntimeRepository, "cleanup_stale_runtime", cleanup)
-    result = run_owner_retention_if_due(home, now=200_000, include_global_indexes=False, commit_transition=commit)
-    assert seen == [True]
-    assert result.ran is (policy_state != "not_due")
+    monkeypatch.setattr(repo, "cleanup_stale_runtime", cleanup)
+    summary = _tick_after_startup_grace(controller, maintenance_clock)
+    assert seen == [("local/main",)]
+    assert control._committing == {}
+    assert repo.get_attempt(attempt)["status"] == repo.get_agent_run(run)["status"] == "cancelled"
+    assert repo.get_operation(unstarted)["status"] == "CANCELLED"
+    assert repo.get_operation(executing)["status"] == "EXECUTING"
+    assert summary["ran"] == (policy_state != "not_due")
+    assert old_cache.exists() == (policy_state != "due")
+    if policy_state == "not_due":
+        assert marker.read_bytes() == previous
+    else:
+        assert json.loads(marker.read_text())["apply_outcome"] == (
+            "legal_hold" if policy_state == "legal_hold" else "applied"
+        )
 
 
 # LLM: 原状态JSON、DeliveryContext和ReplyEnvelope均真实；只替换管理员发现及外部transport，不发送真实消息。
