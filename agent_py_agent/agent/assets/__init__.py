@@ -157,6 +157,7 @@ _ASSET_LOCK_CONTEXT = threading.local()
 _ASSET_TURNSTILE_PARTS = ('.asset-batch.turnstile.lock',)
 # 根锁文件同时充当跨进程资产代次标记：写者退出前刷新其时间戳，读者只 stat 不取锁。
 _ASSET_GENERATION_MARKER_PARTS = ('.asset-batch.lock',)
+_UTIME_CAN_NOFOLLOW = os.utime in os.supports_follow_symlinks
 _ASSET_GENERATION_LOCK = threading.Lock()
 _ASSET_WRITER_MARKERS = {}
 # 进程内单调序号只在真实提交时分配，淘汰不影响其它根的代次。
@@ -300,10 +301,11 @@ def _bump_asset_generation(home, collections=None):
             _ASSET_ROOT_GENERATIONS.move_to_end((key, collection))
         while len(_ASSET_ROOT_GENERATIONS) > _ASSET_ROOT_GENERATION_MAX_ENTRIES:
             _ASSET_ROOT_GENERATIONS.popitem(last=False)
-    try:
-        os.utime(Path(home).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
-    except (OSError, NotImplementedError):
-        pass
+    if _UTIME_CAN_NOFOLLOW:
+        try:
+            os.utime(Path(home).joinpath(*_ASSET_GENERATION_MARKER_PARTS), follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
 
 
 # LLM: 同线程已在读或写本根时不再穿闸门：嵌套读若在等待中的写者闸门上排队，会与该写者等本线程释放根锁互锁。

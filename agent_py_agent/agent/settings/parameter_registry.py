@@ -674,6 +674,10 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         "真实准入、保留尾部和发送统一使用含当前供应商上限的宿主预留，配置入口无法确认该运行时事实"),
     "model_reasoning_effort": (_reasoning_effect, "按当前模型的思考控制方式换算：不支持调节的模型不发送任何推理参数；"
                                                   "会话里用 /effort 单独设过的以会话为准"),
+    "model_call_max_seconds": (
+        lambda config: max(0, int(getattr(config, "model_call_max_seconds", 0) or 0)),
+        "0 表示关闭；正数秒仅在流式模型调用收到首个事件（TTFT）后起算，到期立即关闭当前流并按可恢复 length 截断收口，不打断首包预填充等待",
+    ),
     "background_process_settled_ttl_seconds": (
         lambda config: max(0, int(getattr(config, "background_process_settled_ttl_seconds", 0) or 0)),
         "0 关闭；正数秒仅在 Gateway 冷启动时执行一次只清理已证实终态且超过该空闲秒数的遗留后台进程，"

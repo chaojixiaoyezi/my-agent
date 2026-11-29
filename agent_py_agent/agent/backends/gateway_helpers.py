@@ -7,6 +7,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import re
 import socket
 import ssl
@@ -171,6 +172,21 @@ _DUMP_SCAN_CHARS = 16_000
 # 本次物理尝试的分段计时器挂在该尝试自己的 urllib Request 上，_gateway_urlopen 的调用形状不变。
 _ATTEMPT_TIMING_ATTR = "_my_agent_attempt_timing"
 _PROVIDER_ATTEMPT_OBSERVER = threading.local()
+_POST_TTFT_WALL_CLOCK_STAGE = "post_ttft_wall_clock"
+
+
+# LLM: 仅表示首条有效 SSE 事件后达到配置的 model_call_max_seconds 墙钟上限；不继承 ProviderTransientError，
+#   绝不触发共享供应商退避/熔断，也不应被外层网络异常兜底吞并；由 HttpBackend 收口成协议标准 length。
+# 类用途: 在传输层与 HTTP 后端之间传递首包后墙钟到期信号，并经中止路径立即释放连接与物理并发名额。
+class PostTtftStreamBudgetExpired(RuntimeError):
+    """Raised when a streaming call exceeds its configured post-TTFT wall-clock limit."""
+
+    def __init__(self, *, elapsed_seconds: float, max_seconds: float) -> None:
+        self.elapsed_seconds = max(0.0, float(elapsed_seconds))
+        self.max_seconds = max(0.0, float(max_seconds))
+        super().__init__(
+            f"模型接口流式首包后墙钟已达上限: elapsed={self.elapsed_seconds:.2f}s max_seconds={self.max_seconds:g}s"
+        )
 
 
 # LLM: 不可变信封独占本请求期限/重试/大小策略；None 保持原生成合同，显式零重试不可被任何传输层重试放大。
@@ -206,12 +222,27 @@ class GatewayRequest:
     # Optional host-owned Responses routing observer; None preserves every other protocol's HTTP behavior and bytes.
     response_headers_observer: Any | None = field(default=None, repr=False, compare=False)
     backoff_profile: str = field(default="", repr=False, compare=False)
+    # 可选的首条有效 SSE 事件后墙钟上限（秒）；None 表示关闭，仅首包后起算且不随后续帧续期。
+    post_ttft_max_seconds: float | None = None
 
     # LLM: 新限制在信封创建时校验，不修改共享 backend 或普通请求默认值；校验失败不产生网络副作用。
     # 许可请求另须零重试、禁止重定向且有绝对期限，由同一校验入口拒绝。
     # 函数用途: 拒绝非法绝对期限、重试计数、响应上限或不完整的发送许可请求。
     def __post_init__(self) -> None:
         validate_request_limits(self)
+        post_ttft = self.post_ttft_max_seconds
+        if post_ttft is not None:
+            try:
+                valid = (
+                    not isinstance(post_ttft, bool)
+                    and isinstance(post_ttft, (int, float))
+                    and math.isfinite(post_ttft)
+                    and float(post_ttft) > 0
+                )
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError("post_ttft_max_seconds 必须是大于 0 的有限数值")
 
     @property
     def url(self) -> str:
@@ -481,7 +512,7 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
     _require_api_key(request.api_key)
     try:
         yield from _stream_with_watchdog(request)
-    except InterruptedError:
+    except (InterruptedError, PostTtftStreamBudgetExpired):
         raise
     except urllib.error.HTTPError as exc:
         _dump_provider_rejection(exc)
@@ -495,6 +526,46 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
         raise _runtime_network_error(exc, request) from exc
 
 
+def _stream_effective_deadline_phase(
+    idle_deadline: float,
+    hard_deadline: float | None,
+    post_ttft_deadline: float | None,
+    idle_phase: str,
+) -> tuple[float, str]:
+    """合并滚动空闲、首包后固定墙钟与调用方总期限，返回最先到期的截止与来源阶段。"""
+    deadline, stage = idle_deadline, idle_phase
+    if post_ttft_deadline is not None and post_ttft_deadline <= deadline:
+        deadline, stage = post_ttft_deadline, _POST_TTFT_WALL_CLOCK_STAGE
+    return stream_deadline_phase(deadline, hard_deadline, stage)
+
+
+def _watchdog_read_timeout_cap(watchdog: object, hard_deadline: float | None) -> float | None:
+    """计算首包后固定墙钟与调用方总期限的剩余秒数上限；都未设时返回 None。"""
+    post_ttft_deadline = getattr(watchdog, "post_ttft_deadline", None)
+    candidates = [
+        deadline
+        for deadline in (post_ttft_deadline, hard_deadline)
+        if isinstance(deadline, (int, float))
+    ]
+    if not candidates:
+        return None
+    return max(0.001, min(candidates) - time.monotonic())
+
+
+def _stream_watchdog_timeout_error(
+    request: GatewayRequest,
+    watchdog: object,
+    stage: str | None = None,
+) -> ProviderTimeoutError | PostTtftStreamBudgetExpired:
+    resolved_stage = stage if stage is not None else str(getattr(watchdog, "timeout_stage", "stream_idle"))
+    if resolved_stage == _POST_TTFT_WALL_CLOCK_STAGE:
+        max_seconds = float(request.post_ttft_max_seconds or 0.0)
+        started_at = getattr(watchdog, "post_ttft_started_at", None)
+        elapsed = max(0.0, time.monotonic() - started_at) if isinstance(started_at, (int, float)) else max_seconds
+        return PostTtftStreamBudgetExpired(elapsed_seconds=elapsed, max_seconds=max_seconds)
+    return _stream_timeout_error(request, resolved_stage)
+
+
 # LLM: Valid SSE data resets rolling idle; teardown IncompleteRead preserves the watchdog's typed phase before outer transport normalization.
 # 函数用途: 读取模型流并及时收回超时连接；因超时关闭产生的断流仍记真实超时阶段。
 def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
@@ -504,8 +575,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                 raise InterruptedError("模型接口流式请求已被用户停止")
             # 会话运行时 对每次 stream.next() 使用 idle timeout：首包可按 prompt
             # 大小给更长预算，首条有效 data 到达后统一回到常规空闲窗口。
-            # 持续有效 data 不得再被整次请求的总墙钟误杀；真正停止由 /stop、
-            # provider 断流或完整空闲窗口负责。
+            # 若配置了首包后墙钟上限（post_ttft_max_seconds），仅在首条有效 data 到达后固定起算。
             initial_deadline = getattr(resp, "_provider_first_event_deadline", None)
             if not isinstance(initial_deadline, (int, float)):
                 initial_deadline = time.monotonic() + _stream_first_event_timeout(request)
@@ -516,6 +586,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                 # LLM: cabfix：只有调用方显式要了总期限（request.deadline）才有硬上限；
                 #   主模型与旧调用方的 deadline 仍是 None，持续有效事件照旧不被总墙钟误杀。
                 hard_deadline=request.deadline,
+                post_ttft_max_seconds=request.post_ttft_max_seconds,
             )
             watchdog.start()
 
@@ -523,10 +594,14 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
 
             # LLM: Only a valid SSE data record transitions the request from prefill budget to steady-state idle.
             #   首条有效 data 同时证明线路已恢复：若本次是半开探针，立即放行同线路其它调用（只调用一次，不进热路径）。
-            # 函数用途: 首条及后续有效 data 到达时同时刷新 watchdog，并把 socket 切回常规空闲超时。
+            # 函数用途: 首条及后续有效 data 到达时同时刷新 watchdog，并把 socket 切回常规空闲/剩余墙钟超时。
             def _touch_data_line() -> None:
                 watchdog.touch()
-                _set_response_read_timeout(resp, request.timeout)
+                _set_response_read_timeout(
+                    resp,
+                    request.timeout,
+                    max_seconds=_watchdog_read_timeout_cap(watchdog, request.deadline),
+                )
                 if confirm_first_event:
                     confirm_first_event.pop()()
 
@@ -538,18 +613,32 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                     on_data_line=_touch_data_line,
                     initial_deadline=initial_deadline,
                     hard_deadline=request.deadline,
+                    post_ttft_max_seconds=request.post_ttft_max_seconds,
                 )
                 # 流结束前先裁决停止：停止关 socket 让读取以正常 EOF 结束时，不能当作完整流静默收尾。
                 if response_guard.settle_completion():
                     raise InterruptedError("模型接口流式请求已被用户停止")
                 if watchdog.timed_out:
-                    raise _stream_timeout_error(request, watchdog.timeout_stage)
+                    raise _stream_watchdog_timeout_error(request, watchdog)
                 remaining_deadline_seconds(request.deadline)
+            except PostTtftStreamBudgetExpired as exc:
+                if _provider_is_interrupted() or response_guard.cancelled:
+                    raise InterruptedError("模型接口流式请求已被用户停止") from exc
+                remaining_deadline_seconds(request.deadline)
+                response_guard.interrupt()
+                raise
             except (*_NETWORK_IO_ERRORS, ValueError) as exc:
                 if _provider_is_interrupted() or response_guard.cancelled:
                     raise InterruptedError("模型接口流式请求已被用户停止") from exc
-                if watchdog.timed_out or _is_timeout_exception(exc):
-                    raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
+                if watchdog.timed_out:
+                    raise _stream_watchdog_timeout_error(request, watchdog) from exc
+                if _is_timeout_exception(exc):
+                    remaining_deadline_seconds(request.deadline)
+                    stage = watchdog.timeout_stage
+                    if stage == _POST_TTFT_WALL_CLOCK_STAGE:
+                        response_guard.interrupt()
+                        raise _stream_watchdog_timeout_error(request, watchdog, stage) from exc
+                    raise _stream_timeout_error(request, stage) from exc
                 remaining_deadline_seconds(request.deadline)
                 raise
             except AttributeError as exc:
@@ -560,10 +649,10 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                 # Reclassify only when the structured cancellation state proves
                 # teardown caused it; a genuine provider/parser AttributeError
                 # must remain visible as a programmer bug.
-                if watchdog.timed_out:
-                    raise _stream_timeout_error(request, watchdog.timeout_stage) from exc
                 if _provider_is_interrupted() or response_guard.cancelled:
                     raise InterruptedError("模型接口流式请求已被用户停止") from exc
+                if watchdog.timed_out:
+                    raise _stream_watchdog_timeout_error(request, watchdog) from exc
                 raise
             finally:
                 watchdog.cancel()
@@ -574,8 +663,8 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
 _STREAM_WATCHDOG_CALLS = SharedDeferredCalls("stream-idle-watchdog", resident=True)
 
 
-# LLM: watchdog 只关闭当前 guard；SSE 有效 data 后滚动续期，严格 JSON 不调用 touch，始终使用原绝对期限。
-# 类用途: 共用网络等待计时器，分别执行流式空闲和显式非流式总期限合同。
+# LLM: watchdog 只关闭当前 guard；SSE 有效 data 后滚动续期 idle，首包后固定墙钟只在首个有效 data 时冻结一次。
+# 类用途: 共用网络等待计时器，分别执行流式空闲、首包后固定墙钟与显式非流式总期限合同。
 class _StreamIdleWatchdog:
     """Close one blocked response only after the active phase's full idle interval."""
 
@@ -588,6 +677,7 @@ class _StreamIdleWatchdog:
         *,
         idle_deadline: float,
         hard_deadline: float | None = None,
+        post_ttft_max_seconds: float | None = None,
     ) -> None:
         self._response_guard = response_guard
         self._timeout = _stream_deadline_offset(timeout)
@@ -596,36 +686,74 @@ class _StreamIdleWatchdog:
         #   事件推迟（健康长流本该如此），hard_deadline 不会——它专门堵住"一直有有效事件
         #   就能无限续期"那条路径。None 保持原语义（主模型与旧调用方不设总时限）。
         self._hard_deadline = hard_deadline
+        self._post_ttft_max_seconds = (
+            float(post_ttft_max_seconds) if post_ttft_max_seconds is not None else None
+        )
+        self._post_ttft_started_at: float | None = None
+        self._post_ttft_deadline: float | None = None
         self._lock = threading.Lock()
         self._timer: DeferredCall | None = None
+        self._scheduled_deadline: float | None = None
+        self._schedule_gen = 0
         self._cancelled = False
         self._timed_out = False
+        self._timeout_stage: str | None = None
         self._seen_data = False
 
     def start(self) -> None:
         with self._lock:
             deadline, _ = self._deadline_phase_locked()
-            self._schedule_locked(deadline - time.monotonic())
+            self._schedule_locked(deadline - time.monotonic(), target_deadline=deadline)
 
     def _deadline_phase_locked(self) -> tuple[float, str]:
         phase = "stream_idle" if self._seen_data else "first_event"
-        return stream_deadline_phase(self._idle_deadline, self._hard_deadline, phase)
+        return _stream_effective_deadline_phase(
+            self._idle_deadline,
+            self._hard_deadline,
+            self._post_ttft_deadline,
+            phase,
+        )
 
     # LLM: A touch is valid only for parsed SSE data and atomically switches the watchdog into rolling-idle phase.
-    # 函数用途: 记录真实模型事件并延长下一事件的空闲截止时间。
+    #   若首条有效事件把最早到期时间提前（例如长首包预算切到更短的首包后墙钟或空闲窗口），仅重排一次定时器。
+    # 函数用途: 记录真实模型事件、首次冻结首包后墙钟截止并延长下一事件的空闲截止时间。
     def touch(self) -> None:
+        old_timer: DeferredCall | None = None
         with self._lock:
-            if not self._cancelled:
+            if self._cancelled:
+                return
+            now = time.monotonic()
+            if not self._seen_data:
                 self._seen_data = True
-                self._idle_deadline = time.monotonic() + self._timeout
+                if self._post_ttft_max_seconds is not None:
+                    self._post_ttft_started_at = now
+                    self._post_ttft_deadline = now + self._post_ttft_max_seconds
+            self._idle_deadline = now + self._timeout
+            deadline, _ = self._deadline_phase_locked()
+            if self._scheduled_deadline is not None and deadline < self._scheduled_deadline:
+                old_timer = self._timer
+                self._schedule_locked(deadline - now, target_deadline=deadline)
+        if old_timer is not None:
+            old_timer.cancel()
 
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
+            self._scheduled_deadline = None
             timer = self._timer
             self._timer = None
         if timer is not None:
             timer.cancel()
+
+    @property
+    def post_ttft_deadline(self) -> float | None:
+        with self._lock:
+            return self._post_ttft_deadline
+
+    @property
+    def post_ttft_started_at(self) -> float | None:
+        with self._lock:
+            return self._post_ttft_started_at
 
     @property
     def timed_out(self) -> bool:
@@ -633,30 +761,38 @@ class _StreamIdleWatchdog:
             return self._timed_out
 
     # LLM: Stage is derived from typed data observation, never from exception text or elapsed-time guesses.
-    # 函数用途: 告诉账本超时发生在首事件前，还是首事件后的流空闲阶段。
+    # 函数用途: 告诉账本超时发生在首事件前、首包后固定墙钟、调用方总期限还是流空闲阶段。
     @property
     def timeout_stage(self) -> str:
         with self._lock:
+            if self._timeout_stage is not None:
+                return self._timeout_stage
             return self._deadline_phase_locked()[1]
 
-    def _check(self) -> None:
+    def _check(self, gen: int | None = None) -> None:
         with self._lock:
-            if self._cancelled:
+            if self._cancelled or (gen is not None and gen != self._schedule_gen):
                 return
-            deadline, _ = self._deadline_phase_locked()
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            deadline, stage = self._deadline_phase_locked()
+            remaining = deadline - now
             if remaining > 0:
-                self._schedule_locked(remaining)
+                self._schedule_locked(remaining, target_deadline=deadline)
                 return
             self._cancelled = True
             self._timed_out = True
+            self._timeout_stage = stage
             self._timer = None
+            self._scheduled_deadline = None
         interrupt = getattr(self._response_guard, "interrupt", self._response_guard.abort)
         interrupt()
 
-    def _schedule_locked(self, delay: float) -> None:
-        timer = DeferredCall(self._check)
+    def _schedule_locked(self, delay: float, *, target_deadline: float) -> None:
+        self._schedule_gen += 1
+        gen = self._schedule_gen
+        timer = DeferredCall(lambda: self._check(gen))
         self._timer = timer
+        self._scheduled_deadline = target_deadline
         _STREAM_WATCHDOG_CALLS.start(timer, max(0.001, delay))
 
 
@@ -1261,14 +1397,22 @@ def _request_initial_read_timeout(request: GatewayRequest) -> float:
     return max(idle_timeout, _stream_deadline_offset(request.first_event_timeout))
 
 
-# LLM: SSE 首个有效 data 后按原 idle 规则更新 socket；读取实际 socket 与严格 JSON 共用唯一 helper，不改变流总时长。
-# 函数用途: 首包到达后把 socket 读取超时切回常规流式空闲窗口。
-def _set_response_read_timeout(response: Any, timeout: int | float) -> None:
+# LLM: SSE 首个有效 data 后按原 idle 与剩余墙钟上限更新 socket；读取实际 socket 与严格 JSON 共用唯一 helper。
+# 函数用途: 首包到达后把 socket 读取超时切回常规流式空闲窗口（有更短墙钟上限时按剩余墙钟收紧）。
+def _set_response_read_timeout(
+    response: Any,
+    timeout: int | float,
+    *,
+    max_seconds: float | None = None,
+) -> None:
     transport = stdlib_response_socket(response)
     if transport is None:
         return
+    effective = _stream_deadline_offset(timeout)
+    if max_seconds is not None:
+        effective = min(effective, max(0.001, float(max_seconds)))
     try:
-        transport.settimeout(_stream_deadline_offset(timeout))
+        transport.settimeout(effective)
     except (OSError, ValueError):
         return
 
@@ -2004,18 +2148,37 @@ def _iter_sse_data_lines(
     on_data_line,
     initial_deadline: float | None = None,
     hard_deadline: float | None = None,
+    post_ttft_max_seconds: float | None = None,
 ) -> Iterator[str]:
     if initial_deadline is None:
         initial_deadline = time.monotonic() + _stream_deadline_offset(timeout)
     idle_deadline = initial_deadline
     seen_data = False
+    post_ttft_started_at: float | None = None
+    post_ttft_deadline: float | None = None
     for raw_line in _iter_sse_raw_lines(response):
         if _provider_is_interrupted():
             raise InterruptedError("模型接口流式请求已被用户停止")
-        deadline, stage = stream_deadline_phase(idle_deadline, hard_deadline, "stream_idle" if seen_data else "first_event")
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        deadline, stage = _stream_effective_deadline_phase(
+            idle_deadline,
+            hard_deadline,
+            post_ttft_deadline,
+            "stream_idle" if seen_data else "first_event",
+        )
+        if now >= deadline:
             if stage == "wall_clock":
                 remaining_deadline_seconds(hard_deadline)
+            if stage == _POST_TTFT_WALL_CLOCK_STAGE:
+                elapsed = (
+                    max(0.0, now - post_ttft_started_at)
+                    if post_ttft_started_at is not None
+                    else float(post_ttft_max_seconds or 0.0)
+                )
+                raise PostTtftStreamBudgetExpired(
+                    elapsed_seconds=elapsed,
+                    max_seconds=float(post_ttft_max_seconds or 0.0),
+                )
             label = "流式响应空闲" if seen_data else "等待首个流式事件"
             raise ProviderTimeoutError(
                 f"模型接口{label}超时: timeout={timeout}s url={url}",
@@ -2025,7 +2188,11 @@ def _iter_sse_data_lines(
         # 用 errors="replace" 兜底,不让单行解码异常崩掉整条流式响应。
         line = raw_line.decode("utf-8", "replace").strip()
         if _is_sse_data_line(line):
-            seen_data = True
+            if not seen_data:
+                seen_data = True
+                if post_ttft_max_seconds is not None:
+                    post_ttft_started_at = now
+                    post_ttft_deadline = now + float(post_ttft_max_seconds)
             on_data_line()
             idle_deadline = _stream_deadline(timeout)
             yield line[5:].strip()

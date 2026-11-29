@@ -94,14 +94,14 @@ def _unpin_generation(key: str) -> None:
             entry[1] -= 1
 
 
-# LLM: 代次 = 本进程代次值 + 锁文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都推进二者，别的进程的
-#   创建、停止与换代也可见。只 stat，不创建锁文件；锁文件缺失记 None（尚无任何事务）。
+# LLM: 代次 = 本进程代次值 + 逻辑代次锚点文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都原子替换
+#   逻辑锚点（绝不替换活跃 .lock），跨进程在 POSIX 与 Windows 上均可观测。只 stat，不创建文件；缺失记 None（尚无提交）。
 # 函数用途: 读取工作区子代理创建事务的当前代次。
 def creation_generation(workspace: str | Path, *, root_id: str = "") -> tuple:
     path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
     with _CREATION_GENERATIONS_LOCK:
         local = _generation_entry_locked(str(path))[0]
-    stamp = _guard_stamp(path if root_id else Path(f"{path}.lock"))
+    stamp = _guard_stamp(path)
     if not root_id:
         return (local, stamp)
     return (local, stamp, _guard_stamp(_guard_path(workspace).with_name(".creation-exclusive-generation.lock")))
@@ -144,12 +144,13 @@ def note_creation_commit(workspace: str | Path) -> None:
         dirty.add(key)
 
 
-# LLM: 仍持锁时调用：先推进本进程代次（取新序列值），再刷新锁文件时间戳给别的进程看；平台不支持不跟随链接的 utime 时只靠本进程代次。
+# LLM: 仍持锁时调用：先在互斥锁内推进本进程单调代次并立即释放互斥锁，再通过私有原子替换发布逻辑代次锚点给其他进程看；
+#   绝不替换或删除活跃 .lock 文件，不调用非便携的 nofollow utime，真实 I/O 异常原样传播。
 # 函数用途: 宣告一次真实提交的创建锁事务已结束，使在此之前的锁外准备在提交时走重新准备。
 def _bump_creation_generation(path: Path) -> None:
     with _CREATION_GENERATIONS_LOCK:
         _generation_entry_locked(str(path))[0] = next(_CREATION_GENERATION_SEQUENCE)
-    os.utime(f"{path}.lock", follow_symlinks=False)
+    write_private_json_file_atomic_unlocked(path, {})
 
 
 # 函数用途: 外层取得创建锁后登记重入并钉住该路径的代次条目。
@@ -236,8 +237,8 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
         finally:
             del roots[workspace_key]
             if _exit_guard(root_key, held, root_path):
-                # 仅在提交后发布根级代次，首次取锁不会使锁外准备失效。
-                write_private_json_file_atomic_unlocked(root_path, {})
+                # _exit_guard 已原子发布 root_path 逻辑代次锚点；这里再发布聚合工作区代次锚点，
+                # 不触碰 .creation-exclusive-generation.lock，避免无关根被连带失效。
                 _bump_creation_generation(workspace_path)
 
 

@@ -784,3 +784,67 @@ def test_zero_wait_slice_uses_original_protocol_limit(tmp_path, monkeypatch):
     result=ProcessSessionTool(owner_scope_root=tmp_path,workspace_root=tmp_path,max_wait_seconds=0).execute({
         'action':'wait','session_id':'bg-synthetic','timeout_seconds':600,'__run_scope':{'owner_id':'owner-a','session_id':'thread-a'}})
     assert result.ok and seen == [600]
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_tool"),
+    [
+        ("status", "list_agents"),
+        ("wait", "list_agents"),
+        ("network_status", "list_agents"),
+        ("stop", "cancel_subagents"),
+    ],
+)
+def test_process_session_rejects_subagent_id_with_wrong_status_surface_before_registry_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, expected_tool: str,
+) -> None:
+    from agent_py_agent.agent.tooling.process_registry import ProcessSessionAuthorityError
+
+    subagent_id = "subagent-1795929849-79697b41"
+
+    def _must_not_touch(*_args, **_kwargs):
+        raise ProcessSessionAuthorityError({"reason": "must_not_touch_process_store"})
+
+    monkeypatch.setattr(process_registry, "status", _must_not_touch)
+    monkeypatch.setattr(process_registry, "wait", _must_not_touch)
+    monkeypatch.setattr(process_registry, "get", _must_not_touch)
+    monkeypatch.setattr(process_registry, "kill", _must_not_touch)
+
+    tool = ProcessSessionTool(owner_scope_root=tmp_path, workspace_root=tmp_path)
+    result = tool.execute({
+        "action": action,
+        "session_id": subagent_id,
+        "__run_scope": {"owner_id": "owner-a", "session_id": "thread-a"},
+    })
+    assert result.ok is False
+    assert result.error_code == "WRONG_STATUS_SURFACE"
+    assert result.effect_outcome == "not_started"
+    body = json.loads(result.output)
+    assert body["error"] == "WRONG_STATUS_SURFACE"
+    assert body["session_id"] == subagent_id
+    assert body["suggested_tool_call"] == {"tool": expected_tool, "run_id": subagent_id}
+    assert result.result_envelope["suggested_tool_call"] == {"tool": expected_tool, "run_id": subagent_id}
+
+
+def test_process_session_exact_state_also_rejects_subagent_id_with_wrong_status_surface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_py_agent.agent.tooling.models import ToolInvocationContext
+
+    subagent_id = "subagent-1795929849-exact"
+    monkeypatch.setattr(process_registry, "exact_state", lambda *_args, **_kwargs: pytest.fail("must not read store"))
+    tool = ProcessSessionTool(owner_scope_root=tmp_path, workspace_root=tmp_path)
+    snapshot = runtime_snapshot_for_tools({tool.model_spec.name: tool}, run_id="run-exact-subagent")
+    ctx = ToolInvocationContext(runtime_snapshot=snapshot, exact_process_state_only=True)
+    result = tool.execute_scoped(
+        {
+            "action": "status",
+            "session_id": subagent_id,
+            "__run_scope": {"owner_id": "owner-a", "session_id": "thread-a"},
+        },
+        ctx,
+    )
+    assert result.ok is False
+    assert result.error_code == "WRONG_STATUS_SURFACE"
+    assert result.effect_outcome == "not_started"
+    assert result.result_envelope["suggested_tool_call"] == {"tool": "list_agents", "run_id": subagent_id}
