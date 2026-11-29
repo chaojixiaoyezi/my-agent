@@ -2998,6 +2998,27 @@ class RuntimeRepository(
                 (attempt_id, run_id),
             ).fetchone()
 
+    def open_subagent_attempt_run_ids(self, *, limit: int | None = None) -> tuple[frozenset[str], bool]:
+        """只从非终态运行/尝试部分索引点查仍未结清的 run_id；不扫描已终态历史行。"""
+        sql = (
+            "SELECT DISTINCT run_id FROM ("
+            "SELECT run_id FROM agent_runs "
+            "WHERE status IN ('', 'created') AND run_id != '' AND current_attempt_id != '' "
+            "UNION "
+            "SELECT r.run_id FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id = a.agent_run_id "
+            "WHERE a.status IN ('created', 'running') AND r.run_id != ''"
+            ") ORDER BY run_id"
+        )
+        params: list[object] = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit) + 1)
+        with self._runtime_connection() as conn:
+            rows = [str(row[0]) for row in conn.execute(sql, params).fetchall() if row and row[0]]
+        if limit is not None and len(rows) > int(limit):
+            return frozenset(rows[: int(limit)]), False
+        return frozenset(rows), True
+
     # LLM: RuntimeDB current 只由 agent_runs.current_attempt_id 的 JOIN 决定，不按时间选择最新 attempt；缺失保持 None。
     # 函数用途: 读取某个逻辑代理当前指向的准确执行轮。
     def current_attempt(self, agent_run_id: str) -> sqlite3.Row | None:

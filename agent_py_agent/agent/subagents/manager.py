@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -249,9 +251,17 @@ class SubAgentManager(SubagentKernelMixin):
     def list_runs_by_ids_report(self, run_ids):
         return self.persistence.list_runs_by_ids_report(run_ids)
 
-    def list_recovery_runs_report(self, *, root_id: str = "") -> SubAgentListRunsReport:
+    def list_recovery_runs_report(
+        self,
+        *,
+        root_id: str = "",
+        tolerate_pending: bool = False,
+    ) -> SubAgentListRunsReport:
         """恢复与当前树查询共用原运行索引，不回退历史全扫。"""
-        return self.persistence.list_recovery_runs_report(root_id=root_id)
+        return self.persistence.list_recovery_runs_report(
+            root_id=root_id,
+            tolerate_pending=tolerate_pending,
+        )
 
     def list_current_runs_report(self, *, statuses: tuple[str, ...] = (), thread_id: str = "",
                                  include_unbound_thread: bool = False,
@@ -313,6 +323,14 @@ class SubAgentManager(SubagentKernelMixin):
 
     def save_hierarchy_links(self, task: SubAgentTask) -> None:
         self.persistence.save(task, preserve_child_links=False)
+
+    def stop_freeze_selection_scope(
+        self,
+        *,
+        window: tuple[float, float] | None = None,
+        extra_run_ids: Iterable[str] = (),
+    ):
+        return stop_freeze_selection_scope(window=window, extra_run_ids=extra_run_ids)
 
     def add_child(self, parent_id: str, child_id: str) -> None:
         try:
@@ -403,6 +421,122 @@ def read_after_pending_commit(read: Callable[[], _ReadResult]) -> _ReadResult:
             raise_if_cancelled()
             if time.monotonic() >= deadline:
                 raise
+
+
+class _StopFreezeSelectionContext:
+    """一次停止冻结扫描期间共享的窗口、宿主活跃执行身份及跨根唯一去重账本。"""
+
+    __slots__ = ("window", "extra_run_ids", "seen_ids", "loaded_cache")
+
+    def __init__(
+        self,
+        *,
+        window: tuple[float, float] | None,
+        extra_run_ids: frozenset[str],
+    ) -> None:
+        self.window = window
+        self.extra_run_ids = extra_run_ids
+        self.seen_ids: set[str] = set()
+        self.loaded_cache: dict[str, SubAgentTask] = {}
+
+
+_STOP_FREEZE_SELECTION: ContextVar[_StopFreezeSelectionContext | None] = ContextVar(
+    "subagent_stop_freeze_selection",
+    default=None,
+)
+
+
+def active_stop_freeze_selection() -> _StopFreezeSelectionContext | None:
+    return _STOP_FREEZE_SELECTION.get()
+
+
+@contextmanager
+def stop_freeze_selection_scope(
+    *,
+    window: tuple[float, float] | None = None,
+    extra_run_ids: Iterable[str] = (),
+) -> Iterator[_StopFreezeSelectionContext]:
+    """在停止冻结期间启用未结执行责任索引选择；退出作用域后完全恢复原有全历史查询语义。"""
+    ctx = _StopFreezeSelectionContext(
+        window=window,
+        extra_run_ids=frozenset(str(item).strip() for item in extra_run_ids if str(item).strip()),
+    )
+    token = _STOP_FREEZE_SELECTION.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _STOP_FREEZE_SELECTION.reset(token)
+
+
+def stop_scope_runs(
+    manager,
+    scope_ids,
+    request_key,
+    epoch,
+    *,
+    window: tuple[float, float] | None,
+    limit: int | None,
+    extra_run_ids: Iterable[str] = (),
+    already_counted: Iterable[str] = (),
+    loaded_cache: dict[str, SubAgentTask] | None = None,
+):
+    """停止冻结专用谱系选择：只读取未结/窗口相交/宿主占槽候选并复用同轮缓存，绝不扫描年积历史。"""
+    if not isinstance(manager, SubAgentManager):
+        return manager.list_runs()
+    from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
+
+    scope_ids = {str(value).strip() for value in scope_ids if str(value).strip()}
+    request_key = str(request_key or "").strip()
+    root_key = request_key or next(iter(sorted(scope_ids)), "")
+    if not root_key:
+        return []
+    identity = manager.persistence._run_index_identity()
+    index = creation_run_index(manager)
+    selection = index.stop_candidate_ids(
+        {root_key: (scope_ids, request_key, epoch)},
+        window=window,
+        limit=limit,
+        extra_run_ids=extra_run_ids,
+        already_counted=already_counted,
+    )
+    manager.persistence._require_run_index_identity(identity)
+    candidate_ids = selection.by_root.get(root_key, ())
+    if not candidate_ids:
+        return []
+    cache = loaded_cache if loaded_cache is not None else {}
+    to_load = [run_id for run_id in candidate_ids if run_id not in cache]
+    if to_load:
+        report = manager.list_runs_by_ids_report(to_load)
+        if report.load_errors:
+            error = SubagentRunIndexUnavailable("subagent request index canonical rows unavailable")
+            error.load_errors = report.load_errors
+            raise error
+        for task in report.runs:
+            cache[task.id] = task
+    runs: list[SubAgentTask] = []
+    for run_id in candidate_ids:
+        task = cache.get(run_id)
+        if task is None:
+            raise SubagentRunIndexUnavailable("subagent request index canonical rows unavailable")
+        attrs = task.attributes if isinstance(task.attributes, dict) else {}
+        lineage = {
+            str(value or "").strip()
+            for value in (task.id, task.root_id, task.parent_id, attrs.get("conversation_task_id"))
+        }
+        try:
+            canonical_epoch = max(0, int(attrs.get("audit_run_epoch") or 0))
+        except (TypeError, ValueError):
+            canonical_epoch = None
+        if (
+            not (
+                lineage & scope_ids
+                or (request_key and str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip() == request_key)
+            )
+            or (epoch is not None and epoch != canonical_epoch)
+        ):
+            raise SubagentRunIndexUnavailable("subagent request index canonical relation changed")
+        runs.append(task)
+    return runs
 
 
 # LLM: 正式 manager 复用唯一 prepare/索引接线；仅非 manager 适配器保留原列表协议。

@@ -65,7 +65,7 @@ def _during_freeze(monkeypatch, modify):
 @contextmanager
 def _one_unreadable_queue_record(monkeypatch, location_path):
     original = location_path.read_bytes()
-    native = control_service.read_json_file_report
+    native = control_service.read_json_snapshot
     faults = []
 
     def real_corruption(path, **kwargs):
@@ -79,7 +79,7 @@ def _one_unreadable_queue_record(monkeypatch, location_path):
         finally:
             path.write_bytes(original)
 
-    with _during_freeze(monkeypatch, lambda patch: patch.setattr(control_service, "read_json_file_report", real_corruption)):
+    with _during_freeze(monkeypatch, lambda patch: patch.setattr(control_service, "read_json_snapshot", real_corruption)):
         yield faults
 
 
@@ -175,7 +175,7 @@ def test_original_queue_move_during_freeze_keeps_complete_and_preserves_generati
         claim = claim_request(paths, moving)
         assert claim is not None
     observed_path = moving if claim is None else claim.path
-    native = control_service.read_json_file_report
+    native = control_service.read_json_snapshot
     entered, resume = Event(), Event()
 
     def hold_target(patch):
@@ -189,7 +189,7 @@ def test_original_queue_move_during_freeze_keeps_complete_and_preserves_generati
                 assert resume.wait(10), "未完成原请求的真实队列迁移"
             return native(path, **kwargs)
 
-        patch.setattr(control_service, "read_json_file_report", wait_at_original)
+        patch.setattr(control_service, "read_json_snapshot", wait_at_original)
 
     with _during_freeze(monkeypatch, hold_target):
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -384,7 +384,7 @@ def test_warm_original_owner_freeze_reads_one_owner_despite_many_foreign_http_re
         return path, owner
 
     foreign = {}
-    original_read = control_service.read_json_file_report
+    original_read = control_service.read_json_snapshot
     measurements = []
     for population in (0, budget * 4 + 1):
         for n in range(population):
@@ -405,7 +405,7 @@ def test_warm_original_owner_freeze_reads_one_owner_despite_many_foreign_http_re
                 opened.append(path)
             return original_read(path, **kwargs)
 
-        with _during_freeze(monkeypatch, lambda patch: patch.setattr(control_service, "read_json_file_report", counted)):
+        with _during_freeze(monkeypatch, lambda patch: patch.setattr(control_service, "read_json_snapshot", counted)):
             code, reply = send("alice", "/control", {"command": "/stop", "metadata": {"message_id": f"stop-{population}"}})
         assert code == 200 and reply["delivery_status"] == "accepted" and reply["control_state"] == "completed", reply
         proofs = reply["details"]["convergence"]
@@ -457,25 +457,48 @@ def test_stop_freeze_returns_with_known_cancelled_while_sibling_json_writer_is_h
             elapsed = monotonic() - started
             record_property("stop_http_ms", round(elapsed * 1000, 1))
             assert code in (200, 202), (code, first, elapsed)
-            assert _settled(gateway, own)
             assert not writer.done() and io.read_json_file_report(sibling, blocking=False).lock_busy
             assert sibling.read_bytes() == before
             op = first["operation_id"]
             foreign = session != "c-1"
             receipt_path = _receipt_path(gateway, op)
             manifest = read_json_file(receipt_path)["stop_manifest"]
-            assert manifest["complete"] is foreign and manifest["acted"]["requests"] == [own.stem]
+            assert manifest["complete"] is True
             saved = receipt_path.read_bytes()
             status, replay = _request(gateway, "GET", f"/control-status/{op}")
             assert status == 200 and receipt_path.read_bytes() == saved
-            for reply in (first, replay):
-                assert reply["operation_id"] == op
-                convergence = reply["details"]["convergence"]
-                assert convergence["manifest_complete"] is foreign
-                assert convergence["proofs"] == (_ALL_PROVEN if foreign else dict.fromkeys(_ALL_PROVEN, False))
-                assert reply["delivery_status"] == ("accepted" if foreign else "unknown")
-                assert (reply["control_state"] == "completed") is foreign
+            if foreign:
+                assert _settled(gateway, own)
+                assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [own.stem]
+                for reply in (first, replay):
+                    assert reply["operation_id"] == op
+                    convergence = reply["details"]["convergence"]
+                    assert convergence["manifest_complete"] is True
+                    assert convergence["proofs"] == _ALL_PROVEN
+                    assert reply["delivery_status"] == "accepted"
+                    assert reply["control_state"] == "completed"
+            else:
+                # F01: 正常写锁短暂占用不能将同会话原件从冻结清单丢弃；发现快照保留完整原代，待释锁后同操作送达。
+                assert sorted(manifest["candidates"]["requests"]) == sorted([own.stem, sibling.stem])
+                assert sorted(manifest["stop_requests"]) == sorted([own.stem, sibling.stem])
+                assert manifest["pending_first_delivery"] is True
+                for reply in (first, replay):
+                    assert reply["operation_id"] == op
+                    assert reply["delivery_status"] == "unknown"
+                    assert reply["control_state"] == "prepared"
         finally:
             release.set()
         writer.result(timeout=4)
-    assert sibling.read_bytes() == before and not read_json_file(sibling).get("cancel_requested")
+    if session != "c-1":
+        assert sibling.read_bytes() == before and not read_json_file(sibling).get("cancel_requested")
+    else:
+        code, after = _post_stop(gateway)
+        assert code in (200, 202) and after["operation_id"] == op, after
+        assert _settled(gateway, own)
+        if processing:
+            assert read_json_file(sibling).get("cancel_requested") is True
+            assert read_json_file(sibling).get("tool_stop_fence") == op
+        else:
+            assert _settled(gateway, sibling)
+            assert after["control_state"] == "completed"
+            assert after["details"]["convergence"]["proofs"] == _ALL_PROVEN

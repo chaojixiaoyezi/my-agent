@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import sqlite3
 import stat
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
@@ -74,9 +76,10 @@ class SubagentRunIndexUnavailable(RecoverableRuntimeError):
 
     error_code = "SUBAGENT_RUN_INDEX_UNAVAILABLE"
 
-    def __init__(self, message, *, pending_canonical_commit=False):
+    def __init__(self, message, *, pending_canonical_commit=False, stop_backfill_pending=False):
         super().__init__(message)
         self.pending_canonical_commit = pending_canonical_commit
+        self.stop_backfill_pending = stop_backfill_pending
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,18 @@ class CandidatePage:
 
 
 @dataclass(frozen=True, slots=True)
+class StopCandidateSelection:
+    """按原作用域归属的未结或时间窗相交停止候选与覆盖事实；唯一执行身份只计数一次。"""
+
+    by_root: dict[str, tuple[str, ...]]
+    unique_run_ids: tuple[str, ...]
+    complete: bool
+    pending_canonical_commit: bool = False
+    pending_stop_backfill: bool = False
+    limit_exceeded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _RunProjection:
     run: tuple
     membership: tuple[tuple[str, str, str], ...]
@@ -97,6 +112,7 @@ class _RunProjection:
     lookup: tuple[str, str, int]
     system_name: tuple[str, str, int, str] | None
     reusable: tuple[tuple, ...]
+    stop_obligations: tuple[tuple[str, str, str, int, float], ...] = ()
 
 
 class _RunIndexConnection(TrackedSQLiteConnection):
@@ -107,6 +123,7 @@ class _RunIndexPool(PooledSqlite):
     def __init__(self, index):
         self.read_only = index.read_only
         self._schema_current = index.schema_current
+        self._check_stop_index = type(index) is SubagentRunIndex and not index.read_only
         self.workspace = index.workspace
         super().__init__(index.path, verify_open=index._open_verified, ensure_schema=index._ensure_schema)
         # 冷读实例之间共用同线程连接，且冷读从不借用可写连接。
@@ -159,7 +176,13 @@ class _RunIndexPool(PooledSqlite):
                 state.file_binding = current, sidecars
 
     def _cached_schema_current(self, db):
-        return self._schema_current(db)
+        if not self._schema_current(db):
+            return False
+        if not self._check_stop_index:
+            return True
+        return db.execute(
+            "SELECT 1 FROM meta WHERE key='stop_index_ready'"
+        ).fetchone() is not None
 
     def _initialize(self, db):
         # 只有实际安装或迁移会推进整个路径的池代次。
@@ -250,6 +273,7 @@ class SubagentRunIndex:
             _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
+        self._ensure_stop_obligation_projection(db)
         if db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() != (4,):
             with os.scandir(self.workspace) as entries:
                 sampled = list(islice(entries, 8))
@@ -257,7 +281,42 @@ class SubagentRunIndex:
                       or len(sampled) == 8 or any(entry.is_dir(follow_symlinks=False) or entry.is_symlink() for entry in sampled))
             db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
                            [("complete", int(not legacy)), ("offset", 0),
-                            ("inventory_ready", int(not legacy)), ("schema", 4)])
+                            ("inventory_ready", int(not legacy)), ("schema", 4),
+                            ("stop_index_ready", int(not legacy))])
+            db.execute("DELETE FROM stop_index_backfill")
+
+    @staticmethod
+    def _ensure_stop_obligation_projection(db) -> bool:
+        """安装停止未结责任表及部分索引；旧库若已有 runs 行则标记待有界回填，绝不伪装就绪。"""
+        had_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_obligations'",
+        ).fetchone() is not None
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS stop_obligations (
+                scope_id TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL,
+                stop_open INTEGER NOT NULL, stop_exit_at REAL NOT NULL,
+                PRIMARY KEY(scope_id, kind, run_id)
+            );
+            CREATE INDEX IF NOT EXISTS stop_obligations_run ON stop_obligations(run_id);
+            CREATE INDEX IF NOT EXISTS stop_obligations_open
+                ON stop_obligations(scope_id, kind, run_id) WHERE stop_open=1;
+            CREATE INDEX IF NOT EXISTS stop_obligations_exit
+                ON stop_obligations(scope_id, kind, stop_exit_at DESC, run_id)
+                WHERE stop_open=0 AND stop_exit_at>0;
+            CREATE TABLE IF NOT EXISTS stop_index_backfill (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                after_run_id TEXT NOT NULL,
+                had_errors INTEGER NOT NULL DEFAULT 0
+            );
+        """)
+        existing = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
+        if existing is None:
+            complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
+            has_runs = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+            ready = int(complete and not has_runs)
+            db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_index_ready',?)", (ready,))
+            return True
+        return not had_table
 
     @staticmethod
     def _ensure_skill_reference_projection(db):
@@ -336,7 +395,8 @@ class SubagentRunIndex:
                 self._ensure_membership_revision(db)
             if "skill_reference_revision" in missing:
                 self._ensure_skill_reference_projection(db)
-            return bool(missing)
+            stop_upgraded = self._ensure_stop_obligation_projection(db)
+            return bool(missing or stop_upgraded)
         self._install(db)
         logger.warning("SQLITE_SCHEMA_REINSTALLED store=subagent_run_index path=%s", self.path)
         return True
@@ -560,10 +620,16 @@ class SubagentRunIndex:
                           _display_identity(task.agent_name), run_id, updated)
                 reusable = [(kind, _identity_key(identity), *common) for kind, identity in identities.items()
                             if identity]
+        stop_open, stop_exit_at = _stop_obligation_state(task)
+        stop_obligations = tuple(
+            (scope_id, kind, run_id, stop_open, stop_exit_at)
+            for scope_id, kind, _rid in rows
+            if kind in ("lineage", "request") and (stop_open == 1 or stop_exit_at > 0.0)
+        )
         return _RunProjection(
             run=(run_id, active, epoch, updated), membership=tuple(rows), current_membership=current_members,
             skill_digest=skill_digest, lookup=(run_id, parent, cover_open), system_name=system_name,
-            reusable=tuple(reusable),
+            reusable=tuple(reusable), stop_obligations=stop_obligations,
         )
 
     def _write_projection(self, db, projection: _RunProjection, *, watch: bool) -> None:
@@ -577,6 +643,9 @@ class SubagentRunIndex:
             "SELECT scope_id,kind,run_id FROM membership WHERE run_id=? AND kind IN ('status','thread','lineage')", (run_id,)))
         db.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
         db.executemany("INSERT INTO membership VALUES (?,?,?)", projection.membership)
+        db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+        if projection.stop_obligations:
+            db.executemany("INSERT INTO stop_obligations VALUES (?,?,?,?,?)", projection.stop_obligations)
         self._write_skill_reference_fingerprint(db, run_id, projection.skill_digest)
         if any(row[1] == "status" and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
             previous_members = set()
@@ -676,6 +745,17 @@ class SubagentRunIndex:
             pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
             return {"complete": complete == (1,), "pending": bool(pending)}
 
+    def stop_readiness(self) -> dict[str, bool]:
+        """核对基础覆盖、未结提交与停止未结责任索引的就绪状态，不改变 readiness() 原字段集。"""
+        with self.committed() as db:
+            meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('complete','stop_index_ready')"))
+            pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
+            return {
+                "complete": meta.get("complete") == 1,
+                "pending": bool(pending),
+                "stop_ready": meta.get("stop_index_ready") == 1,
+            }
+
     # LLM: 同一连接读取覆盖状态，不为观察触发迁移；pending 只提供数量不打印任务正文。
     # 函数用途: 返回显式迁移覆盖及未结提交事实。
     def coverage(self) -> dict[str, object]:
@@ -764,6 +844,117 @@ class SubagentRunIndex:
             pending.extend(row[0] for row in self._scoped_pending_ids(db, scope_ids, request_key))
             return committed, sorted(set(pending))
 
+    def stop_candidate_ids(
+        self,
+        selections,
+        *,
+        window: tuple[float, float] | None = None,
+        limit: int | None = None,
+        extra_run_ids: Iterable[str] = (),
+        already_counted: Iterable[str] = (),
+    ) -> StopCandidateSelection:
+        """按未结执行责任与冻结窗相交精确检索停止候选；唯一执行身份只计数一次，旧库欠账/覆盖不全绝不报空。"""
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("stop candidate limit must be a non-negative integer")
+        normalized = _normalize_stop_selections(selections)
+        if not normalized:
+            return StopCandidateSelection(by_root={}, unique_run_ids=(), complete=True)
+        excluded = frozenset(text_value(item) for item in already_counted if text_value(item))
+        extras = sorted({text_value(item) for item in extra_run_ids if text_value(item)})
+        window_start = None
+        if window is not None:
+            window_start = float(window[0])
+            if not math.isfinite(window_start):
+                raise ValueError("stop candidate window start must be finite")
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            ready = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
+            if ready != (1,):
+                raise SubagentRunIndexUnavailable(
+                    "subagent stop obligation index backfill is pending",
+                    stop_backfill_pending=True,
+                )
+            for _root_key, scope_ids, request_key, _epoch in normalized:
+                self._require_scope_complete(db, scope_ids, request_key)
+
+            unique_ids: set[str] = set()
+            counted_new: set[str] = set()
+            by_root: dict[str, set[str]] = {root_key: set() for root_key, _, _, _ in normalized}
+
+            def note(root_key: str, run_id: str) -> None:
+                by_root[root_key].add(run_id)
+                unique_ids.add(run_id)
+                if run_id not in excluded:
+                    counted_new.add(run_id)
+                    if limit is not None and len(counted_new) > limit:
+                        raise SubagentRunIndexUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
+
+            for root_key, scope_ids, request_key, epoch in normalized:
+                keys = [(scope, "lineage") for scope in sorted(scope_ids)]
+                if request_key:
+                    keys.append((request_key, "request"))
+                for scope, kind in keys:
+                    open_sql = (
+                        "SELECT s.run_id FROM stop_obligations s INDEXED BY stop_obligations_open "
+                        "JOIN runs r ON r.run_id=s.run_id "
+                        "WHERE s.scope_id=? AND s.kind=? AND s.stop_open=1"
+                    )
+                    open_args: list[object] = [scope, kind]
+                    if epoch is not None:
+                        open_sql += " AND r.audit_epoch=?"
+                        open_args.append(epoch)
+                    for (run_id,) in db.execute(open_sql, open_args):
+                        note(root_key, run_id)
+
+                    if window_start is not None:
+                        exit_sql = (
+                            "SELECT s.run_id FROM stop_obligations s INDEXED BY stop_obligations_exit "
+                            "JOIN runs r ON r.run_id=s.run_id "
+                            "WHERE s.scope_id=? AND s.kind=? AND s.stop_open=0 "
+                            "AND s.stop_exit_at>0 AND s.stop_exit_at>=?"
+                        )
+                        exit_args: list[object] = [scope, kind, window_start]
+                        if epoch is not None:
+                            exit_sql += " AND r.audit_epoch=?"
+                            exit_args.append(epoch)
+                        for (run_id,) in db.execute(exit_sql, exit_args):
+                            note(root_key, run_id)
+
+                if extras:
+                    scopes = sorted(scope_ids)
+                    placeholders = ",".join("?" for _ in scopes) if scopes else ""
+                    for run_id in extras:
+                        if run_id in by_root[root_key]:
+                            continue
+                        clauses = []
+                        params: list[object] = [run_id]
+                        if epoch is not None:
+                            params.append(epoch)
+                        if scopes:
+                            clauses.append(f"(m.kind='lineage' AND m.scope_id IN ({placeholders}))")
+                            params.extend(scopes)
+                        if request_key:
+                            clauses.append("(m.kind='request' AND m.scope_id=?)")
+                            params.append(request_key)
+                        if not clauses:
+                            continue
+                        member_sql = (
+                            "SELECT 1 FROM runs r WHERE r.run_id=?"
+                            + (" AND r.audit_epoch=?" if epoch is not None else "")
+                            + " AND EXISTS (SELECT 1 FROM membership m WHERE m.run_id=r.run_id AND ("
+                            + " OR ".join(clauses)
+                            + ")) LIMIT 1"
+                        )
+                        if db.execute(member_sql, params).fetchone():
+                            note(root_key, run_id)
+
+        return StopCandidateSelection(
+            by_root={root_key: tuple(sorted(ids)) for root_key, ids in by_root.items()},
+            unique_run_ids=tuple(sorted(unique_ids)),
+            complete=True,
+        )
+
     def recovery_ids(self, *, after: str = "", limit: int) -> tuple[list[str], str]:
         """只分页读取活跃集与结构化未结交付，终态历史不进入恢复热路。"""
         if type(limit) is not int or limit <= 0:
@@ -780,6 +971,41 @@ class SubagentRunIndex:
                 "WHERE run_id NOT IN (SELECT run_id FROM runs WHERE pending=1) "
                 "ORDER BY run_id LIMIT ?", (after, after, after, after, limit + 1))]
         return rows[:limit], rows[limit - 1] if len(rows) > limit else ""
+
+    def recovery_page(self, *, after: str = "", limit: int, tolerate_pending: bool = True) -> CandidatePage:
+        """同一读快照分页返回恢复候选及显式待提交 run_id，不因单条未结提交阻断同域健康兄弟。"""
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("recovery page limit must be positive")
+        with self.committed() as db:
+            db.execute("BEGIN")
+            if tolerate_pending:
+                self._require_coverage(db)
+            else:
+                self._require_complete(db)
+            selectors = [
+                "SELECT run_id FROM runs WHERE active=1 AND run_id>?",
+                "SELECT run_id FROM membership WHERE scope_id='' AND kind='closeout' AND run_id>?",
+                "SELECT run_id FROM membership WHERE scope_id='' AND kind='source_lifecycle' AND run_id>?",
+                "SELECT run_id FROM membership WHERE scope_id='' AND kind='parent_wait' AND run_id>?",
+            ]
+            params: list[object] = [after, after, after, after]
+            if tolerate_pending:
+                selectors.append("SELECT run_id FROM runs WHERE pending=1 AND run_id>?")
+                params.append(after)
+            sql = " UNION ".join(selectors) + " ORDER BY run_id LIMIT ?"
+            params.append(limit + 1)
+            rows = list(db.execute(
+                f"WITH selected AS ({sql}) SELECT s.run_id,r.pending FROM selected s "
+                "LEFT JOIN runs r ON r.run_id=s.run_id ORDER BY s.run_id", params))
+            generation = self._membership_revision(db)
+        window = rows[:limit]
+        return CandidatePage(
+            run_ids=tuple(run_id for run_id, pending in window if pending == 0),
+            after=window[-1][0] if len(rows) > limit else "",
+            pending_ids=tuple(run_id for run_id, pending in window if pending == 1),
+            complete=True,
+            generation=generation,
+        )
 
     def candidate_ids(self, *, statuses: tuple[str, ...] = (), thread_id: str = "",
                       include_unbound_thread: bool = False, include_open_capabilities: bool = False,
@@ -945,6 +1171,32 @@ class SubagentRunIndex:
                 "WHERE l.parent_id=? AND l.cover_open=1 ORDER BY r.updated DESC,l.run_id",
                 (text_value(parent_id),))]
 
+    def active_child_ids_with_pending(self, parent_id: str) -> tuple[list[str], list[str]]:
+        """同一读快照分离同一父级的已提交未收口直属孩子与未结提交 run_id，不因单条未结提交失败整域。"""
+        parent = text_value(parent_id)
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            committed: list[str] = []
+            pending: list[str] = []
+            for run_id, is_pending in db.execute(
+                "SELECT l.run_id,r.pending FROM run_lookup l JOIN runs r ON r.run_id=l.run_id "
+                "WHERE l.parent_id=? AND l.cover_open=1 ORDER BY r.updated DESC,l.run_id",
+                (parent,),
+            ):
+                (pending if is_pending else committed).append(run_id)
+            pending.extend(
+                row[0]
+                for row in db.execute(
+                    "SELECT r.run_id FROM runs r INDEXED BY runs_pending "
+                    "LEFT JOIN pending_commits p ON p.run_id=r.run_id WHERE r.pending=1 AND ("
+                    f"{self._PENDING_SCOPE_UNKNOWN} OR json_extract(p.recovery,'$.scope.parent_id')=? "
+                    "OR EXISTS (SELECT 1 FROM run_lookup l WHERE l.run_id=r.run_id AND l.parent_id=?))",
+                    (parent, parent),
+                )
+            )
+            return committed, sorted(set(pending))
+
     # LLM: 这里只比较持久化身份等值，不计算或扩大权限；合约解析复用原 helper，最终 _same_* 仍由调用方复核。
     # 函数用途: 精确检索三种复用候选，保留原 reversed(list_runs) 顺序及 root/role wildcard 语义。
     def reusable_ids(self, params, kind, identity) -> list[str]:
@@ -1069,9 +1321,89 @@ class SubagentRunIndex:
                 db.execute("UPDATE meta SET value=? WHERE key='offset'", (offset,))
                 changed = db.execute("UPDATE meta SET value=? WHERE key='complete' AND value!=?",
                                      (int(first_pending is None), int(first_pending is None))).rowcount
+                if first_pending is None:
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                    db.execute("DELETE FROM stop_index_backfill")
                 if changed:
                     db.run_creation_basis_changed = True
             return {**self.coverage(), "loaded": loaded, "errors": errors}
+
+    def backfill_stop_obligations(self, loader, *, batch_size=64) -> dict[str, object]:
+        """旧 schema=4 索引库按有界游标分片回填 stop_obligations，中断或冷重启后从原游标续扫，有错绝不标就绪。"""
+        from .service import _canonical_state_guard_path
+
+        size = min(256, max(1, int(batch_size)))
+        with locked_json_path(self.workspace / ".run-index-maintenance.guard"):
+            with self.connect(write=True) as db:
+                self._ensure_stop_obligation_projection(db)
+                if db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() == (1,):
+                    return {"stop_ready": True, "cursor": "", "processed": 0, "remaining": 0, "errors": []}
+                row = db.execute("SELECT after_run_id, had_errors FROM stop_index_backfill WHERE id=1").fetchone()
+                cursor = str(row[0]) if row is not None else ""
+                had_errors = bool(row[1]) if row is not None else False
+                batch = list(db.execute(
+                    "SELECT run_id, pending FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
+                    (cursor, size),
+                ))
+            processed = 0
+            errors: list[dict[str, str]] = []
+            for run_id, is_pending in batch:
+                if is_pending:
+                    had_errors = True
+                    errors.append({"run_id": run_id, "error_type": "PendingCanonicalCommit"})
+                    continue
+                try:
+                    validate_opaque_id(run_id, kind="run_id")
+                    with locked_json_path(_canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))):
+                        task = loader(run_id)
+                        if task.id != run_id:
+                            raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
+                        projection = self._prepare_projection(task)
+                        with self.connect(write=True) as db:
+                            pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                            if pending_now is not None and pending_now[0] == 1:
+                                had_errors = True
+                                errors.append({"run_id": run_id, "error_type": "PendingCanonicalCommit"})
+                                continue
+                            db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+                            if projection.stop_obligations:
+                                db.executemany(
+                                    "INSERT INTO stop_obligations VALUES (?,?,?,?,?)",
+                                    projection.stop_obligations,
+                                )
+                    processed += 1
+                except Exception as exc:  # noqa: BLE001 单行不可读保持未就绪并留可诊断错误
+                    had_errors = True
+                    errors.append({"run_id": run_id, "error_type": type(exc).__name__})
+            next_cursor = batch[-1][0] if batch else cursor
+            with self.connect(write=True) as db:
+                has_more = db.execute("SELECT 1 FROM runs WHERE run_id>? LIMIT 1", (next_cursor,)).fetchone() is not None
+                if not has_more and not had_errors:
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                    db.execute("DELETE FROM stop_index_backfill")
+                    ready = True
+                    next_cursor = ""
+                elif not has_more:
+                    # 本轮扫完但有未决/坏行：保持 stop_index_ready=0，游标复位待下轮重试。
+                    db.execute("INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
+                    ready = False
+                    next_cursor = ""
+                else:
+                    db.execute(
+                        "INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,?,?)",
+                        (next_cursor, int(had_errors)),
+                    )
+                    ready = False
+                remaining = 0 if ready else db.execute(
+                    "SELECT count(*) FROM runs WHERE run_id>?", (next_cursor,),
+                ).fetchone()[0]
+            return {
+                "stop_ready": ready,
+                "cursor": next_cursor,
+                "processed": processed,
+                "remaining": remaining,
+                "errors": errors,
+            }
 
     def backfill_prepared(self, service, *, batch_size, commit):
         """协调者只在原门内提交稳定的一条规范投影，目录及正文读取均在门外。"""
@@ -1225,6 +1557,8 @@ class SubagentRunIndex:
                 offset = first - 1 if first is not None else db.execute('SELECT coalesce(max(seq),0) FROM inventory').fetchone()[0]
                 db.execute("UPDATE meta SET value=? WHERE key='offset' AND value!=?", (offset, offset))
                 if first is None and db.execute("UPDATE meta SET value=1 WHERE key='complete' AND value!=1").rowcount:
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                    db.execute("DELETE FROM stop_index_backfill")
                     db.run_creation_basis_changed = True
             return int(prepared is not None and projection is not None)
 
@@ -1278,6 +1612,7 @@ class SubagentRunIndex:
             if db.execute("DELETE FROM runs WHERE run_id=? AND pending=1", (run_id,)).rowcount:
                 db.run_creation_basis_changed = True
                 self._record_capacity_change(db, run_id)
+            db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
             db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
 
 
@@ -1416,6 +1751,96 @@ def _display_identity(value) -> str:
     match = re.fullmatch(r"agent-d\d+-([a-z0-9_-]+)-\d+", name)
     generic_roles = {"worker", "general", "researcher", "writer", "tester", "bug-finder", "coordinator", "leaf-worker"}
     return _identity_key(["system"] if match and match[1] in generic_roles else ["name", name])
+
+
+def _stop_obligation_state(task) -> tuple[int, float]:
+    """仅当任务状态、活跃执行轮、全部 runner 会话及取消记录均有正面合法退出证明时才退休（stop_open=0），并保留最高退出水位。"""
+    task_id = getattr(task, "id", None)
+    if type(task_id) is not str or not task_id:
+        return 1, 0.0
+    if not task_status_in(getattr(task, "status", ""), SUBAGENT_ENDED_STATUSES):
+        return 1, 0.0
+    active_attempt = getattr(task, "runner_active_attempt_id", "")
+    if type(active_attempt) is not str or active_attempt:
+        return 1, 0.0
+    attrs = getattr(task, "attributes", None)
+    if attrs is not None and not isinstance(attrs, dict):
+        return 1, 0.0
+    attrs = attrs or {}
+    raw_history = attrs.get("runner_session_history")
+    if raw_history is not None and not isinstance(raw_history, list):
+        return 1, 0.0
+    current = attrs.get("runner_session")
+    sessions = [*(raw_history or []), *([current] if current is not None else [])]
+    max_exit = 0.0
+    for session in sessions:
+        if (not isinstance(session, dict) or session.get("run_id") != task_id
+                or type(session.get("session_id")) is not str or not session["session_id"]
+                or type(session.get("attempt_id", "")) is not str
+                or session.get("status") not in {"completed", "failed"}):
+            return 1, 0.0
+        start = session.get("started_at")
+        ended = session.get("ended_at")
+        if (type(start) not in (int, float) or not math.isfinite(start) or start <= 0
+                or type(ended) not in (int, float) or not math.isfinite(ended) or ended <= 0
+                or ended < start):
+            return 1, 0.0
+        if ended > max_exit:
+            max_exit = float(ended)
+    cancel = attrs.get("cancel_subagents")
+    if cancel is not None and not isinstance(cancel, dict):
+        return 1, 0.0
+    if isinstance(cancel, dict):
+        abandoned = cancel.get("abandoned_attempt_id", "")
+        if type(abandoned) is not str:
+            return 1, 0.0
+        cancelled_at = cancel.get("cancelled_at", 0)
+        if cancelled_at is not None:
+            if type(cancelled_at) not in (int, float) or not math.isfinite(cancelled_at):
+                return 1, 0.0
+            if cancelled_at > max_exit:
+                max_exit = float(cancelled_at)
+    last_attempt = getattr(task, "runner_last_attempt_at", 0.0)
+    task_ended = getattr(task, "ended_at", 0.0)
+    if last_attempt is not None and (type(last_attempt) not in (int, float) or not math.isfinite(last_attempt)):
+        return 1, 0.0
+    if task_ended is not None and (type(task_ended) not in (int, float) or not math.isfinite(task_ended)):
+        return 1, 0.0
+    if task_ended and task_ended > max_exit:
+        max_exit = float(task_ended)
+    if not sessions and last_attempt and last_attempt > 0:
+        if not (task_ended and task_ended > 0):
+            return 1, 0.0
+        if last_attempt > max_exit:
+            max_exit = float(last_attempt)
+    return 0, max_exit
+
+
+def _normalize_stop_selections(selections) -> list[tuple[str, set[str], str, int | None]]:
+    items: list[tuple[str, set[str], str, int | None]] = []
+    if isinstance(selections, Mapping):
+        raw_items = [
+            (str(root_key), entry[0], entry[1], entry[2])
+            for root_key, entry in sorted(selections.items())
+        ]
+    else:
+        raw_items = []
+        for entry in selections:
+            if len(entry) == 4:
+                root_key, scope_ids, request_key, epoch = entry
+            elif len(entry) == 3:
+                scope_ids, request_key, epoch = entry
+                root_key = str(request_key or "")
+            else:
+                raise ValueError("invalid stop selection entry")
+            raw_items.append((str(root_key), scope_ids, request_key, epoch))
+    for root_key, scope_ids, request_key, epoch in raw_items:
+        scopes = {text_value(item) for item in scope_ids if text_value(item)}
+        req = text_value(request_key)
+        if not scopes and not req:
+            continue
+        items.append((root_key or req, scopes, req, epoch))
+    return items
 
 
 # LLM: 唯一宿主请求范围解析器，保留原 request/task/run 关联和原 Audit 纪元读口，不复制权限逻辑。

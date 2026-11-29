@@ -356,12 +356,12 @@ class SubAgentPersistenceService:
     #   锁内点修一批；否则只调度单飞后台维护，未结行由调用方按 pending 报告。覆盖不全仍由选择调用 fail closed。
     # 函数用途: 为容忍 pending 的只读选择准备索引，不在读路径上等待创建锁。
     def prepare_run_index_for_read(self):
-        state = self.run_index.readiness()
+        state = self.run_index.stop_readiness()
         if self.read_only:
             return state
         if state["pending"] and creation_guard_held(self.workspace):
             return self.prepare_run_index(tolerate_pending=True)
-        if not state["complete"] or state["pending"]:
+        if not state["complete"] or state["pending"] or not state["stop_ready"]:
             self._start_run_index_maintenance(state=state)
         return state
 
@@ -391,9 +391,24 @@ class SubAgentPersistenceService:
         with self.manager.creation_guard():
             recovery = self.recover_pending_run_index(batch_size=batch_size)
             if recovery["errors"]:
-                return {**self.run_index.coverage(), **recovery, "loaded": 0}
+                return {**self.run_index.coverage(), **recovery, "loaded": 0, "stop_ready": False, "stop_remaining": 0}
             report = self.run_index.backfill(self.load, batch_size=batch_size)
-            return {**report, "recovered": recovery["recovered"], "discarded": recovery["discarded"]}
+            stop_ready = self.run_index.stop_readiness()["stop_ready"]
+            stop_remaining = 0
+            errors = list(report["errors"])
+            if report["complete"] and not errors and not stop_ready:
+                stop_backfill = self.run_index.backfill_stop_obligations(self.load, batch_size=batch_size)
+                stop_ready = bool(stop_backfill["stop_ready"])
+                stop_remaining = int(stop_backfill["remaining"])
+                errors.extend(stop_backfill["errors"])
+            return {
+                **report,
+                "errors": errors,
+                "recovered": recovery["recovered"],
+                "discarded": recovery["discarded"],
+                "stop_ready": stop_ready,
+                "stop_remaining": stop_remaining,
+            }
 
     # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
@@ -401,8 +416,8 @@ class SubAgentPersistenceService:
         if self.read_only:
             return
         if state is None:
-            state = self.run_index.readiness()
-        if state["complete"] and not state["pending"]:
+            state = self.run_index.stop_readiness()
+        if state["complete"] and not state["pending"] and state.get("stop_ready", True):
             return
         key = self.workspace.absolute()
         with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -437,10 +452,15 @@ class SubAgentPersistenceService:
     def _maintain_run_index(self):
         try:
             report = self.backfill_run_index(batch_size=64)
-            rounds = (int(report["remaining"]) + int(report["pending"]) + 63) // 64 + 1
+            rounds = (
+                int(report["remaining"])
+                + int(report["pending"])
+                + int(report.get("stop_remaining") or 0)
+                + 63
+            ) // 64 + 2
             for _ in range(rounds):
                 self._run_index_maintenance_report = report
-                if report["errors"] or (report["complete"] and not report["pending"]):
+                if report["errors"] or (report["complete"] and not report["pending"] and report.get("stop_ready", True)):
                     break
                 report = self.backfill_run_index(batch_size=64)
             self._run_index_maintenance_report = report
@@ -638,25 +658,58 @@ class SubAgentPersistenceService:
         runs.sort(key=lambda item: item.updated_at or item.created_at, reverse=True)
         return SubAgentListRunsReport(runs=runs, load_errors=load_errors)
 
-    def list_recovery_runs_report(self, *, root_id: str = "") -> SubAgentListRunsReport:
+    def list_recovery_runs_report(
+        self,
+        *,
+        root_id: str = "",
+        tolerate_pending: bool = False,
+    ) -> SubAgentListRunsReport:
         """索引仅选当前身份；逐ID重读规范状态，覆盖未知保持结构化错误。"""
+        pending_ids: list[str] = []
+        generation, complete = "unknown", False
         try:
             identity = self._run_index_identity()
             self.prepare_run_index_for_read()
             if root_id:
-                run_ids = self.run_index.request_ids((root_id,), "", None)
+                if tolerate_pending:
+                    run_ids, pending_ids = self.run_index.request_ids_with_pending((root_id,), "", None)
+                    complete = True
+                else:
+                    run_ids = self.run_index.request_ids((root_id,), "", None)
+                    complete = True
             else:
                 run_ids, after = [], ""
                 while True:
-                    page, after = self.run_index.recovery_ids(after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
-                    run_ids.extend(page)
+                    if tolerate_pending:
+                        page = self.run_index.recovery_page(
+                            after=after,
+                            limit=RETENTION_SCAN_SLICE_ENTRIES,
+                            tolerate_pending=True,
+                        )
+                        run_ids.extend(page.run_ids)
+                        pending_ids.extend(page.pending_ids)
+                        after, generation, complete = page.after, str(page.generation), page.complete
+                    else:
+                        page_ids, after = self.run_index.recovery_ids(after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
+                        run_ids.extend(page_ids)
+                        complete = True
                     if not after:
                         break
             self._require_run_index_identity(identity)
         except Exception as exc:
             return SubAgentListRunsReport(load_errors=[_run_index_error_report(exc, context="subagents.recovery_index")])
         # 当前集合只是缓存的子集；删除淘汰由全量 seen 完成，容量仍沿既有有界 FIFO。
-        return self.list_runs_by_ids_report(run_ids)
+        report = self.list_runs_by_ids_report(run_ids)
+        if not tolerate_pending:
+            return report
+        return SubAgentListRunsReport(
+            report.runs,
+            report.load_errors,
+            pending_ids=list(dict.fromkeys(pending_ids)),
+            coverage="complete" if complete else "partial",
+            generation=generation,
+            complete=complete,
+        )
 
     def list_current_runs_report(self, *, statuses: tuple[str, ...] = (), thread_id: str = "",
                                  include_unbound_thread: bool = False,
