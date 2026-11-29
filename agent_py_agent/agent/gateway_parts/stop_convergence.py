@@ -576,12 +576,29 @@ def _same_request_generation(expected, current, payload):
     return (first_claim or current[:2] == expected[:2]) and (not expected[2] or current[2:] == expected[2:])
 
 
+def _is_background_continuation_attempt(
+    repository, agent_run_id: str, frozen_attempt_ids, current_attempt_id: str
+) -> bool:
+    """仅当从原冻结代次到当前执行轮之间每一代均属后台续跑（中间无用户回合接管）时返回 True（O(1) 走仓库点查）。"""
+    checker = getattr(repository, "is_uninterrupted_background_continuation", None)
+    if not callable(checker):
+        return False
+    return bool(checker(agent_run_id, frozen_attempt_ids, current_attempt_id))
+
+
 def stop_root_generation_allowed(task_id, repository):
     targets = _ACTIVE_TARGETS.get()
     if targets is None or targets.root_attempts is None:
         return True
     row = repository.main_agent_run_for_task(task_id) if repository is not None else None
-    return bool(row and (row["agent_run_id"], row["current_attempt_id"]) in targets.root_attempts)
+    if not row:
+        return False
+    run_id = str(row["agent_run_id"] or "")
+    current_id = str(row["current_attempt_id"] or "")
+    if (run_id, current_id) in targets.root_attempts:
+        return True
+    frozen_for_run = {aid for rid, aid in targets.root_attempts if rid == run_id}
+    return _is_background_continuation_attempt(repository, run_id, frozen_for_run, current_id)
 
 
 def stop_request_generation_allowed(request_id, payload):
@@ -752,7 +769,7 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
                 result["pending_database_fence"] = {**pending, "inventory_complete": False}
             result["fence_errors"] = dict(result.get("fence_errors", {}))
             _note_fence_failure(result, "runner_freeze", getattr(exc, "error_code", None) or type(exc).__name__)
-    if retry and stop_runner_freeze_expired(manifest):
+    if retry and result.get("pending_runner_freeze") and stop_runner_freeze_expired(manifest):
         return manifest
     allowed_identities = set(sorted({ref[1:] for ref in refs})[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
     result["runner_refs"] = [list(ref) for ref in sorted(refs) if ref[1:] in allowed_identities]
@@ -783,6 +800,12 @@ class _StopRunnerFreezeUnavailable(RecoverableRuntimeError):
     error_code = "SUBAGENT_RUN_INDEX_UNAVAILABLE"
 
 
+class _StopRunnerFreezeDeadlineReached(_StopRunnerFreezeUnavailable):
+    """停止冻结扫描在收敛期限内未消费完所有根/任务，须保留 pending 语义继续复核。"""
+
+    pending_canonical_commit = True
+
+
 def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -808,11 +831,13 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     open_attempts_reader = getattr(runtime_db, "open_subagent_attempt_run_ids", None)
     if callable(open_attempts_reader):
         try:
-            db_open, _ = open_attempts_reader()
+            db_open, open_complete = open_attempts_reader()
         except sqlite3.Error as exc:
             raise _StopRunnerFreezeUnavailable(
                 f"subagent open attempt read unavailable: {getattr(exc, 'sqlite_errorname', type(exc).__name__)}"
             ) from exc
+        if not open_complete:
+            raise _StopRunnerFreezeUnavailable("subagent open attempt inventory truncated")
         extra_run_ids.update(db_open)
 
     deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS if window else None
@@ -834,11 +859,11 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     with selection_scope as freeze_ctx:
         for root in sorted_roots:
             if deadline is not None and time.time() >= deadline:
-                return
+                raise _StopRunnerFreezeDeadlineReached("停止冻结扫描在收敛期限内未完成所有根")
             remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS - len(freeze_ctx.seen_ids)
             if remaining < 0:
                 raise _StopRunnerFreezeUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
-            tasks = owner.subagent_runs_for_request(root, limit=remaining)
+            tasks = owner.subagent_runs_for_request(root, limit=_STOP_MANIFEST_TARGET_LIMIT_RECORDS + 1)
             for task in tasks:
                 if type(getattr(task, "id", None)) is str and task.id:
                     freeze_ctx.seen_ids.add(task.id)
@@ -846,7 +871,7 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
                 raise _StopRunnerFreezeUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
             for task in tasks:
                 if deadline is not None and time.time() >= deadline:
-                    return
+                    raise _StopRunnerFreezeDeadlineReached("停止冻结扫描在收敛期限内未完成所有子代理")
                 if window and task.created_at > window[1]:
                     continue
                 active = task.runner_active_attempt_id
@@ -1197,6 +1222,10 @@ def outstanding_stop_scope(agent, paths, scope, manifest, acted):
     turns = set(missing["turns"]) & claims.keys()
     attempts = {tuple(row[1:]) for row in manifest.get("stop_attempts", ())}
     attempts.update(tuple(claims[turn][2:]) for turn in turns)
+    attempts_by_run: dict[str, set[str]] = {}
+    for run_id, att_id in attempts:
+        if run_id and att_id:
+            attempts_by_run.setdefault(str(run_id), set()).add(str(att_id))
     roots, processes = [], []
     unavailable = {}
     waiting = False
@@ -1217,7 +1246,15 @@ def outstanding_stop_scope(agent, paths, scope, manifest, acted):
                 logger.debug("GATEWAY_STOP_ROOT_PROOF_UNAVAILABLE %s", getattr(exc, "sqlite_errorname", None)
                              or type(exc).__name__, exc_info=True)
                 continue
-            if row and (row["agent_run_id"], row["current_attempt_id"]) in attempts:
+            if row and (
+                (row["agent_run_id"], row["current_attempt_id"]) in attempts
+                or _is_background_continuation_attempt(
+                    repo,
+                    str(row["agent_run_id"] or ""),
+                    attempts_by_run.get(str(row["agent_run_id"] or ""), ()),
+                    str(row["current_attempt_id"] or ""),
+                )
+            ):
                 roots.append(root)
             else:
                 unavailable["root_delivery"] = "original_identity_unavailable"
@@ -1264,22 +1301,95 @@ def _cancel_marked(paths, request_id: str, generations=None) -> bool:
     return False
 
 
-# LLM: 同 ID 重试与车道只对 acted 里仍在处理、且原记录仍带停止标记的请求重发中断名；不写任何新停止意图。
+def _verified_stop_attempt_ids(repo, attempts_by_run: dict[str, set[str]], task_id: str) -> tuple[str, ...]:
+    if repo is None or not attempts_by_run or not task_id:
+        return ()
+    row = repo.main_agent_run_for_task(task_id)
+    if not row:
+        return ()
+    run_id = str(row["agent_run_id"] or "")
+    allowed_attempts = attempts_by_run.get(run_id)
+    if not allowed_attempts:
+        return ()
+    attempt_id = str(row["current_attempt_id"] or "")
+    if attempt_id in allowed_attempts:
+        return (attempt_id,)
+    if _is_background_continuation_attempt(repo, run_id, allowed_attempts, attempt_id):
+        return (attempt_id, *sorted(allowed_attempts))
+    return ()
+
+
+def _stop_target_matches_live_run(repo, attempts_by_run: dict[str, set[str]], task_id: str) -> bool:
+    return bool(_verified_stop_attempt_ids(repo, attempts_by_run, task_id))
+
+
+# LLM: 同 ID 重试与车道只对 acted 里仍在处理、且原记录/原代次仍与冻结时一致的目标重发中断名；不写任何新停止意图。
+#   processing 记录已退出的根任务/后台回合，绝不向裸 task_id 重发 conversation_request_interrupt_name，只按精确
+#   claim_id 与冻结 attempt_id 发中断，杜绝 Check-Before-Interrupt 间隙里 Gen-1 误伤 Gen-3 的 TOCTOU 竞态。
 # 函数用途: 幂等补发冻结目标的进程内中断信号。
-def redeliver_stop_interrupts(paths, manifest: dict) -> None:
+def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, scope: object = None) -> None:
+    from ..common.cancellation import conversation_request_attempt_interrupt_name
     from ..concurrency.interrupt import interrupt_by_name
     from ..conversation.control_commands import conversation_request_interrupt_name
     from ..conversation.run_claim import conversation_claim_interrupt_name
 
     claims = manifest.get("turn_claims", {})
-    for turn_id in (manifest.get("acted") or {}).get("turns", ()):
-        if turn_id in claims:
-            interrupt_by_name(conversation_claim_interrupt_name(claims[turn_id][0]))
-    for request_id in (manifest.get("acted") or {}).get("requests", ()):
+    generations = _manifest_request_generations(manifest)
+    acted = manifest.get("acted") or {}
+    acted_requests = set(acted.get("requests", ()))
+    attempts_by_run: dict[str, set[str]] = {}
+    claims_by_root: dict[str, list[str]] = {}
+    for row in manifest.get("stop_attempts", ()):
+        if len(row) == 3 and row[1] and row[2]:
+            attempts_by_run.setdefault(str(row[1]), set()).add(str(row[2]))
+    for claim_ref in claims.values():
+        if len(claim_ref) >= 4 and claim_ref[2] and claim_ref[3]:
+            attempts_by_run.setdefault(str(claim_ref[2]), set()).add(str(claim_ref[3]))
+        if len(claim_ref) >= 2 and claim_ref[0] and claim_ref[1]:
+            claims_by_root.setdefault(str(claim_ref[1]), []).append(str(claim_ref[0]))
+
+    owner = None
+    if agent is not None:
+        if scope is not None:
+            from .control_service import _request_agent_for_scope
+
+            owner = _request_agent_for_scope(agent, scope)
+        else:
+            owner = agent
+    repo = getattr(getattr(owner, "subagents", None), "runtime_db", None)
+
+    for turn_id in acted.get("turns", ()):
+        claim_ref = claims.get(turn_id)
+        if not claim_ref:
+            continue
+        interrupt_by_name(conversation_claim_interrupt_name(claim_ref[0]))
+        if len(claim_ref) >= 4:
+            for aid in _verified_stop_attempt_ids(repo, {str(claim_ref[2]): {str(claim_ref[3])}}, str(claim_ref[1])):
+                if attempt_name := conversation_request_attempt_interrupt_name(claim_ref[1], aid):
+                    interrupt_by_name(attempt_name)
+    for request_id in acted.get("requests", ()):
         payload = _record_payload(paths.processing / f"{request_id}.json")
         if (payload and payload.get("cancel_requested") is True
-                and _request_generation_matches(_manifest_request_generations(manifest), request_id, payload)):
+                and _request_generation_matches(generations, request_id, payload)):
             interrupt_by_name(conversation_request_interrupt_name(request_id))
+    for root_id in acted.get("roots", ()):
+        payload = _record_payload(paths.processing / f"{root_id}.json")
+        if payload is not None:
+            if (root_id not in acted_requests and payload.get("cancel_requested") is True
+                    and _request_generation_matches(generations, root_id, payload)):
+                interrupt_by_name(conversation_request_interrupt_name(root_id))
+            continue
+        inbox_payload = _record_payload(paths.inbox / f"{root_id}.json")
+        if inbox_payload is not None and not _request_generation_matches(generations, root_id, inbox_payload):
+            continue
+        verified_attempts = _verified_stop_attempt_ids(repo, attempts_by_run, root_id)
+        if not verified_attempts:
+            continue
+        for claim_id in claims_by_root.get(root_id, ()):
+            interrupt_by_name(conversation_claim_interrupt_name(claim_id))
+        for aid in verified_attempts:
+            if attempt_name := conversation_request_attempt_interrupt_name(root_id, aid):
+                interrupt_by_name(attempt_name)
 
 
 # LLM: 无路由的排队请求被停止时只在 inbox 写停止标记，原本要等分发车道下一次尝试领取才发表终态（车道满载时可能很久）。

@@ -14,10 +14,11 @@ from functools import partial
 from pathlib import Path
 
 from ....backends.provider_headers import provider_agent_owner_scope
+from ....common.cancellation import cancellation_requested
 from ....common.fast_dataclass import fast_frozen, fast_replace
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
 from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
-from ....concurrency.interrupt import register_interruptible
+from ....concurrency.interrupt import is_interrupted, register_interruptible
 from ....runtime_context import current_subagent_run_id
 from ....runtime_errors import runtime_error_report
 from ....subagents.models import FailureType
@@ -71,6 +72,8 @@ def auto_start_tasks(
 ) -> dict[str, object]:
     skipped_run_ids = [_safe_task_id(task) for task in tasks if _safe_task_id(task)]
     if (refusal := _host_shutdown_refusal(skipped_run_ids)) is not None:
+        return refusal
+    if (refusal := _stop_fenced_refusal(agent, tasks, skipped_run_ids)) is not None:
         return refusal
     dispatchable = dispatchable_tasks(tasks)
     if retry_failed:
@@ -153,6 +156,44 @@ def _host_shutdown_refusal(skipped_run_ids: list[str]) -> dict[str, object] | No
         "error_code": MODEL_CALL_ADMISSION_CLOSED_ERROR_CODE,
         "reason_code": closure.error_code,
     }
+
+
+def _root_stop_fenced(agent: object, root_ids: set[str]) -> bool:
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+    checker = getattr(repo, "main_agent_run_stop_fenced", None)
+    if not callable(checker):
+        return False
+    for root_id in root_ids:
+        try:
+            if root_id and checker(root_id):
+                return True
+        except Exception:  # noqa: BLE001 - 读不到运行库时不提前猜测，交下游启动锁核验。
+            continue
+    return False
+
+
+def _stop_fenced_refusal(agent: object, tasks: list, skipped_run_ids: list[str]) -> dict[str, object] | None:
+    """原请求已被停止或所属根任务已挂起停止围栏时，取消本次子代理自动启动。"""
+    if is_interrupted() or cancellation_requested():
+        reason = "stop_requested"
+    else:
+        roots = {str(getattr(task, "root_id", "") or "").strip() for task in tasks} - {""}
+        if not _root_stop_fenced(agent, roots):
+            return None
+        reason = "stop_fenced"
+    return {
+        "status": "cancelled",
+        "run_ids": [],
+        "skipped_run_ids": skipped_run_ids,
+        "reason": reason,
+    }
+
+
+def _request_stop_fenced(request: _BackgroundDispatchRequest) -> bool:
+    if is_interrupted() or cancellation_requested():
+        return True
+    root_id = str(getattr(request, "root_id", "") or "").strip()
+    return _root_stop_fenced(request.agent, {root_id} if root_id else set())
 
 
 # LLM: 先在原创建锁固定 pending 和 launch，再释放锁启动线程/进程；任一接纳错误都不能交给执行器。
@@ -777,6 +818,11 @@ def _background_dispatch_worker(request: _BackgroundDispatchRequest) -> None:
 #   只把标记成功的成员送去派工；标记失败的成员按原口径记 failed（已关闭或已被接管的会照常拒绝这次写入），全部失败才整批放弃。
 # 函数用途: 执行已接纳的后台派工并保存该次真实结果。
 def _background_dispatch_worker_inner(request: _BackgroundDispatchRequest) -> None:
+    if _request_stop_fenced(request):
+        error = "InterruptedError: background dispatch stopped before start"
+        mark_background_start(request, status="failed", error=error)
+        _remember_background_result(request.agent, request.launch_id, {"ok": False, "error": error})
+        return
     previous_backend_override = getattr(request.agent, "_subagent_worker_backend_override", None)
     previous_present = hasattr(request.agent, "_subagent_worker_backend_override")
     if request.backend_override is not None:

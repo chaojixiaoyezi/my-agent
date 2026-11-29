@@ -108,14 +108,16 @@ SUBAGENT_STOP_REDO_BASE_SECONDS = 0.25
 SUBAGENT_STOP_REDO_MAX_SECONDS = 4.0
 
 
-# LLM: 只有“本次未执行”的准入拒绝（effect_outcome=not_started 且可重试）与运行索引暂不可用才算可重做；
-#   恢复需求、执行身份变化、授权拒绝等一律照原样计入失败。
+# LLM: 只有“本次未执行”的准入拒绝（effect_outcome=not_started 且可重试）、运行索引暂不可用与 Gateway 锁等待预算耗尽
+#   才算可重做；恢复需求、执行身份变化、授权拒绝等一律照原样计入失败。
 # 函数用途: 判断一次停止准备错误能否留给锁外清理线程重做。
 def deferrable_stop_error(exc: BaseException) -> bool:
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from .services.persistence.run_index import SubagentRunIndexUnavailable
 
     if isinstance(exc, SubagentRunIndexUnavailable):
+        return True
+    if getattr(exc, "error_code", None) == "GATEWAY_LOCK_BUSY":
         return True
     return (isinstance(exc, RuntimeDatabaseDeferred) and exc.retryable is True
             and exc.effect_outcome == "not_started")

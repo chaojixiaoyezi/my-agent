@@ -1,0 +1,648 @@
+"""R8 stop convergence regression tests for bg-main fence, lock deadlines, and dispatch guard."""
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.agent_core.orchestration.background import dispatch
+from agent_py_agent.agent.common.cancellation import (
+    CancellationToken,
+    bind_cancellation_token,
+    conversation_request_attempt_interrupt_name,
+)
+from agent_py_agent.agent.concurrency.interrupt import register_interruptible
+from agent_py_agent.agent.conversation.background_claim import (
+    BackgroundClaimDependencies,
+    run_with_heartbeat,
+)
+from agent_py_agent.agent.conversation.control_commands import (
+    conversation_request_interrupt_name,
+    session_task_interrupt_name,
+)
+from agent_py_agent.agent.conversation.models import WakeSignal
+from agent_py_agent.agent.conversation.run_claim import conversation_claim_interrupt_name
+from agent_py_agent.agent.conversation.runtime import _wake_signal_is_stale
+from agent_py_agent.agent.conversation.wake_poison import WAKE_CLAIM_CANCELLED
+from agent_py_agent.agent.gateway_parts import (
+    control_service,
+    stop_convergence,
+)
+from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+from agent_py_agent.agent.gateway_parts.io import (
+    GatewayHTTPEffectReference,
+    GatewayLockDeadlineExpired,
+    bind_gateway_http_effect_reference,
+    gateway_request_deadline_scope,
+)
+from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+from agent_py_agent.agent.gateway_parts.stop_convergence import (
+    STOP_CONVERGENCE_DEADLINE_SECONDS,
+    redeliver_stop_interrupts,
+    refresh_stop_runner_freeze,
+    stop_targets_scope,
+)
+from agent_py_agent.agent.runtime_db.operations import (
+    BackgroundFailedRootAuthorityRequired,
+    RuntimeStopFenced,
+)
+from agent_py_agent.agent.runtime_db.repository import (
+    BACKGROUND_INVOCATION_SOURCES,
+    RuntimeRepository,
+)
+from agent_py_agent.agent.subagents.cancellation import (
+    CancelSubagentTaskRequest,
+    cleanup_subagent_stops,
+    deferrable_stop_error,
+    prepare_subagent_stops_for_cleanup,
+)
+from agent_py_agent.agent.subagents.models import TaskStatus
+from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
+from agent_py_agent.tests.test_stop_convergence_state_machine import (
+    gateway as gateway,  # noqa: F401
+)
+from agent_py_agent.tests.test_stop_tool_claim_fence import hot as hot  # noqa: F401
+
+
+@pytest.mark.parametrize("settled_status", ["cancelled", "done", "failed"])
+@pytest.mark.parametrize("source", sorted(BACKGROUND_INVOCATION_SOURCES))
+def test_create_attempt_blocks_background_sources_on_settled_fenced_attempt(tmp_path: Path, settled_status: str, source: str):
+    repo = RuntimeRepository(tmp_path / "runtime.sqlite3")
+    run = repo.record_run_creation(
+        owner_id="owner-a",
+        conversation_task_id="gwreq-msg-w52",
+        thread_id="thread-w52",
+        run_id="main",
+        role="main",
+    )
+    run_id = run["agent_run_id"]
+    attempt_id = run["attempt_id"]
+    assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=attempt_id, status=settled_status)["settled"]
+    assert repo.publish_thread_stop([["thread-w52", run_id, attempt_id]], "stop-w52")
+    assert repo.main_agent_run_stop_fenced("gwreq-msg-w52") is True
+
+    expected_exc = BackgroundFailedRootAuthorityRequired if settled_status == "failed" else RuntimeStopFenced
+    with pytest.raises(expected_exc) as caught:
+        repo.create_attempt(run_id, invocation_source=source)
+    if settled_status == "failed":
+        assert isinstance(caught.value.__cause__, RuntimeStopFenced)
+    assert len(repo.attempts_for_run(run_id)) == 1
+
+    # Explicit foreground turn remains allowed after a settled stopped run.
+    if settled_status != "failed":
+        next_attempt = repo.create_attempt(run_id, invocation_source="")
+        assert next_attempt["attempt_generation"] == 2
+
+
+def test_wake_signal_is_stale_and_run_with_heartbeat_retire_fenced_bgmain(hot):  # noqa: F811
+    agent = hot.agent
+    store = agent.conversation_store
+    repo = agent.subagents.runtime_db
+    thread_id = hot.scope.thread_id
+    run_id = hot.record["agent_run_id"]
+    attempt_id = hot.record["attempt_id"]
+    store.tasks.bind({
+        "thread_id": thread_id,
+        "task_id": "task",
+        "goal": "keep working",
+        "task_path": "tasks/task.json",
+        "status": "active",
+    })
+    goal = store.goals.create({
+        "thread_id": thread_id,
+        "task_id": "task",
+        "goal_id": "goal-w52",
+        "objective": "keep working",
+        "status": "active",
+    })
+    assert repo.publish_thread_stop([[thread_id, run_id, attempt_id]], "stop-w52")
+
+    for reason in ("thread_goal_continue", "task_ledger_resume", "subagent_runner_finished", "subagent_capability_request_open"):
+        signal = WakeSignal(
+            wake_signal_id=f"sig-{reason}",
+            thread_id=thread_id,
+            reason=reason,
+            source_agent_id="child-1",
+            root_task_id="task",
+            metadata={"goal_id": goal.goal_id},
+        )
+        assert _wake_signal_is_stale(agent, store, signal, reason) is True
+
+    class FakeClaims:
+        def __init__(self) -> None:
+            self.finished: list[dict] = []
+
+        def finish(self, payload: dict) -> dict:
+            self.finished.append(dict(payload))
+            return {"status": payload.get("status", "finished")}
+
+        def renew(self, *args, **kwargs) -> dict:
+            return {"status": "running"}
+
+        def load(self, *args, **kwargs) -> dict:
+            return {"status": "running"}
+
+    attempts_recorded: list[tuple[str, str]] = []
+    poison_recorded: list[dict] = []
+
+    class FakeAttempt:
+        def begin(self, claim_id: str) -> str:
+            return ""
+
+        def settled(self, status: str, admission: str) -> None:
+            attempts_recorded.append((status, admission))
+
+    claims = FakeClaims()
+    deps = BackgroundClaimDependencies(
+        claims=claims,  # type: ignore[arg-type]
+        claim_scope_id=lambda t, k: "",
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "admitted",
+        retire_source=lambda _: None,
+        run_once=lambda _: (_ for _ in ()).throw(RuntimeStopFenced("当前任务已停止")),
+        runtime_facts=lambda: {},
+        record_policy_failure=poison_recorded.append,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        attempt=FakeAttempt(),
+    )
+    report = run_with_heartbeat(deps, "claim-w52", {"thread_id": thread_id, "task_id": "task"})
+    assert report is None
+    assert not poison_recorded
+    assert attempts_recorded == [(WAKE_CLAIM_CANCELLED, "authority_recovery_required")]
+    assert [(item["thread_id"], item["claim_id"], item["status"]) for item in claims.finished] == [
+        (thread_id, "claim-w52", "cancelled")
+    ]
+
+
+def test_deferrable_stop_error_handles_gateway_lock_busy_and_redoes_projection(gateway, monkeypatch):  # noqa: F811
+    agent, _paths, _ = gateway
+    child = agent.subagents.create_run(goal="child work", parent_id="task", root_id="task", depth=1, role="worker")
+
+    with gateway_request_deadline_scope(0.05, http=True):
+        bind_gateway_http_effect_reference(
+            GatewayHTTPEffectReference("control", "op-1", "gateway_control_status_reconcile")
+        )
+        busy_exc = GatewayLockDeadlineExpired("gateway request lock deadline expired")
+    assert busy_exc.error_code == "GATEWAY_LOCK_BUSY"
+    assert busy_exc.effect_outcome == "unknown"
+    assert deferrable_stop_error(busy_exc) is True
+
+    from agent_py_agent.agent.subagents import cancellation as sub_cancel
+
+    orig_close_projection = sub_cancel._close_projection
+    calls = {"count": 0}
+
+    def busy_first_projection(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise busy_exc
+        return orig_close_projection(*args, **kwargs)
+
+    monkeypatch.setattr(sub_cancel, "_close_projection", busy_first_projection)
+    req = CancelSubagentTaskRequest(task=child, reason="stop", kill_process=False, source="gateway")
+    batch = prepare_subagent_stops_for_cleanup(agent, [req])
+    assert batch.deferred and not batch.failed
+
+    report = Context().run(cleanup_subagent_stops, batch, redo_window_seconds=1.5)
+    assert not report["failed"]
+    assert agent.subagents.load(child.id).status == TaskStatus.CANCELLED.value
+
+
+def test_stop_active_task_reraises_lock_deadline_and_handles_bg_rotated_attempt(gateway, monkeypatch):  # noqa: F811
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    task_file = agent.home_paths.owner_home_dir / "workspace" / "tasks" / "message.json"
+    task_file.parent.mkdir(parents=True, exist_ok=True)
+    task_file.write_text("{}", encoding="utf-8")
+    store.tasks.bind({
+        "thread_id": thread.thread_id,
+        "task_id": "message",
+        "goal": "work",
+        "task_path": str(task_file),
+        "status": "active",
+    })
+    record_path = paths.processing / "message.json"
+    base_payload = {
+        "id": "message",
+        "kind": "ask",
+        "status": "processing",
+        "attempts": 1,
+        "lease_epoch": 1,
+        "execution_attempt_id": "transport-1",
+        "user_id": "u-1",
+        "conversation_thread_id": thread.thread_id,
+        "conversation_task_id": "message",
+        "conversation": {
+            "channel": "feishu",
+            "channel_conversation_id": "c-1",
+            "channel_user_id": "u-1",
+            "canonical_user_id": "u-1",
+        },
+    }
+    record = SimpleNamespace(
+        path=record_path,
+        payload=dict(base_payload),
+        linked_request=SimpleNamespace(
+            path=record_path,
+            payload=dict(base_payload),
+        ),
+    )
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+
+    # 1) _stop_active_task must propagate GatewayLockDeadlineExpired rather than swallowing it.
+    with gateway_request_deadline_scope(0.05):
+        bind_gateway_http_effect_reference(
+            GatewayHTTPEffectReference("control", "op-stop", "gateway_control_status_reconcile")
+        )
+        lock_exc = GatewayLockDeadlineExpired("lock busy")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(control_service, "_prepare_main_task_stop", lambda *a, **kw: (_ for _ in ()).throw(lock_exc))
+        with pytest.raises(GatewayLockDeadlineExpired):
+            control_service._stop_active_task(agent, record, scope)
+
+    # 2) Background attempt rotation on the same AgentRun must stay stoppable in _prepare_main_task_stop,
+    #    stop_root_generation_allowed, and outstanding_stop_scope.
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id="message",
+        thread_id=thread.thread_id,
+        run_id="main",
+        role="main",
+    )
+    writer = GatewayTaskBindingWriter(record_path, "message", execution_attempt_id="transport-1")
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+
+    write_json_file_atomic(record_path, record.payload)
+    assert writer.bind_runtime_authority({
+        "invocation_run_id": "message",
+        "task_id": "message",
+        "run_id": "main",
+        "agent_run_id": run["agent_run_id"],
+        "attempt_id": run["attempt_id"],
+    })
+    record.linked_request.payload = read_json_file(record_path)
+    assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"], status="done")["settled"]
+    rotated = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+
+    manifest = {
+        "schema": "gateway_stop_manifest.v1",
+        "candidates": {"turns": [], "requests": ["message"], "roots": ["message"], "processes": []},
+        "stop_attempts": [[thread.thread_id, run["agent_run_id"], run["attempt_id"]]],
+        "turn_claims": {},
+        "stop_request_generations": {"message": ["", 1, "transport-1", run["agent_run_id"], run["attempt_id"]]},
+        "stop_roots": ["message"],
+        "stop_requests": ["message"],
+        "stop_processes": [],
+    }
+    outstanding = stop_convergence.outstanding_stop_scope(
+        agent,
+        paths,
+        scope,
+        manifest,
+        {"turns": [], "requests": [], "roots": [], "processes": []},
+    )
+    assert outstanding["candidates"]["roots"] == ["message"]
+    assert "fence_errors" not in outstanding
+
+    with stop_targets_scope(manifest):
+        assert stop_convergence.stop_root_generation_allowed("message", repo) is True
+        prepared = control_service._prepare_main_task_stop(agent, record, "message", scope)
+    assert prepared.task_link is not None
+    assert prepared.resources is not None
+    assert not prepared.preparation_errors
+    assert repo.get_attempt(rotated["attempt_id"])["status"] == "cancelled"
+
+
+def test_refresh_stop_runner_freeze_keeps_late_success_and_never_drops_pending_on_truncation(gateway, monkeypatch):  # noqa: F811
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id="task-bg",
+        thread_id=thread.thread_id,
+        run_id="main",
+        role="main",
+    )
+    run_id = run["agent_run_id"]
+    attempt_1 = run["attempt_id"]
+    manifest = {
+        "schema": "gateway_stop_manifest.v1",
+        "complete": True,
+        "frozen_at": time.time() - STOP_CONVERGENCE_DEADLINE_SECONDS - 5.0,
+        "stop_started_at": time.time() - STOP_CONVERGENCE_DEADLINE_SECONDS - 5.0,
+        "pending_runner_freeze": True,
+        "candidates": {"turns": [[thread.thread_id, "stask-1"]], "requests": [], "roots": ["task-bg"], "processes": []},
+        "acted": {"turns": ["stask-1"], "requests": [], "roots": ["task-bg"], "processes": []},
+        "turn_claims": {"stask-1": ["claim-1", "task-bg", run_id, attempt_1]},
+        "runner_refs": [],
+        "stop_attempts": [[thread.thread_id, run_id, attempt_1]],
+        "stop_request_generations": {},
+    }
+
+    # 1) Successful late retry preserves newly collected runner_refs and clears pending_runner_freeze.
+    def fake_freeze(_owner, _roots, refs, window=None):
+        refs.add(("task-bg", "sub-1", "att-sub-1", "sess-1"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(stop_convergence, "_freeze_descendant_runners", fake_freeze)
+        now = time.time()
+        almost_expired = {
+            **manifest,
+            "frozen_at": now - STOP_CONVERGENCE_DEADLINE_SECONDS + 0.05,
+            "stop_started_at": now - STOP_CONVERGENCE_DEADLINE_SECONDS + 0.05,
+        }
+        calls = {"n": 0}
+
+        def expire_on_second_check(m):
+            calls["n"] += 1
+            return calls["n"] >= 2 and bool(m.get("pending_runner_freeze"))
+
+        mp.setattr(stop_convergence, "stop_runner_freeze_expired", expire_on_second_check)
+        refreshed = refresh_stop_runner_freeze(agent, scope, almost_expired)
+        assert "pending_runner_freeze" not in refreshed
+        assert refreshed["runner_refs"] == [["task-bg", "sub-1", "att-sub-1", "sess-1"]]
+
+    # 2) Truncated open_subagent_attempt_run_ids keeps complete=False with fence_errors instead of false clean.
+    with monkeypatch.context() as mp:
+        mp.setattr(stop_convergence, "stop_runner_freeze_expired", lambda m: False)
+        mp.setattr(agent, "subagent_runs_for_request", lambda *a, **kw: [])
+        mp.setattr(
+            repo,
+            "open_subagent_attempt_run_ids",
+            lambda *, limit=None: (frozenset(), False),
+        )
+        truncated = refresh_stop_runner_freeze(agent, scope, {**manifest, "pending_runner_freeze": False})
+        assert truncated["complete"] is False
+        assert truncated["fence_errors"]["runner_freeze"] == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+
+    # 3) Bounded deadline truncation in _freeze_descendant_runners must keep pending_runner_freeze=True.
+    past_window = {
+        **manifest,
+        "pending_runner_freeze": True,
+        "frozen_at": time.time(),
+        "stop_started_at": time.time() - STOP_CONVERGENCE_DEADLINE_SECONDS - 5.0,
+    }
+    calls_d = {"n": 0}
+
+    def first_false_then_true(m):
+        calls_d["n"] += 1
+        return calls_d["n"] >= 2 and bool(m.get("pending_runner_freeze"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(stop_convergence, "stop_runner_freeze_expired", first_false_then_true)
+        mp.setattr(agent, "subagent_runs_for_request", lambda *a, **kw: [])
+        truncated_deadline = refresh_stop_runner_freeze(agent, scope, past_window)
+        assert truncated_deadline.get("pending_runner_freeze") is True
+
+    # 4) redeliver_stop_interrupts interrupts gen-1 matching run, and NEVER interrupts a gen-2 foreground run.
+    root_triggered = []
+    turn_triggered = []
+
+    def check_gen1_interrupts():
+        with register_interruptible(conversation_request_attempt_interrupt_name("task-bg", attempt_1)):
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            assert not is_interrupted()
+            redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
+            root_triggered.append(is_interrupted())
+        with register_interruptible(conversation_claim_interrupt_name("claim-1")):
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
+            turn_triggered.append(is_interrupted())
+        # Bare un-scoped legacy names are NOT fired for background/missing-processing roots.
+        bare_triggered = []
+        with (
+            register_interruptible(conversation_request_interrupt_name("task-bg")),
+            register_interruptible(session_task_interrupt_name("stask-1")),
+        ):
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
+            bare_triggered.append(is_interrupted())
+        assert bare_triggered == [False]
+
+    Context().run(check_gen1_interrupts)
+    assert root_triggered == [True]
+    assert turn_triggered == [True]
+
+    # Settle attempt_1 as cancelled and start an explicit foreground gen-2 attempt on task-bg.
+    assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=attempt_1, status="cancelled")["settled"]
+    gen2 = repo.create_attempt(run_id, invocation_source="")
+    assert gen2["attempt_generation"] == 2
+
+    gen2_interrupted = []
+
+    def check_gen2_protected():
+        with (
+            register_interruptible(conversation_request_interrupt_name("task-bg")),
+            register_interruptible(session_task_interrupt_name("stask-1")),
+        ):
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
+            gen2_interrupted.append(is_interrupted())
+
+    Context().run(check_gen2_protected)
+    assert gen2_interrupted == [False]
+
+    # Settle foreground gen-2 and start background gen-3: gen-1 stop MUST NEVER reach post-takeover gen-3.
+    assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=gen2["attempt_id"], status="done")["settled"]
+    gen3 = repo.create_attempt(run_id, invocation_source="background_main_agent")
+    assert gen3["attempt_generation"] == 3
+
+    gen3_interrupted = []
+
+    def check_gen3_protected():
+        with (
+            register_interruptible(conversation_request_interrupt_name("task-bg")),
+            register_interruptible(session_task_interrupt_name("stask-1")),
+        ):
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
+            gen3_interrupted.append(is_interrupted())
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            repo,
+            "attempts_for_run",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("O(N) attempts_for_run must not be called")),
+        )
+        Context().run(check_gen3_protected)
+        assert gen3_interrupted == [False]
+        with stop_targets_scope({**manifest, "_delivery_root_attempts": {(run_id, attempt_1)}}):
+            assert stop_convergence.stop_root_generation_allowed("task-bg", repo) is False
+        post_takeover = stop_convergence.outstanding_stop_scope(
+            agent,
+            paths,
+            scope,
+            manifest,
+            {"turns": [], "requests": [], "roots": [], "processes": []},
+        )
+        assert post_takeover["candidates"]["roots"] == []
+        assert post_takeover["_unavailable_deliveries"]["root_delivery"] == "original_identity_unavailable"
+
+
+def test_redeliver_stop_interrupts_toctou_race_gen1_never_interrupts_gen3(gateway, monkeypatch):  # noqa: F811
+    """TOCTOU 交错验证：Gen-1 在检出匹配后暂停、Gen-2 接管并启动 Gen-3、Gen-1 恢复补发绝不误伤 Gen-3。"""
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id="task-toctou",
+        thread_id=thread.thread_id,
+        run_id="main",
+        role="main",
+    )
+    run_id = run["agent_run_id"]
+    attempt_1 = run["attempt_id"]
+    manifest = {
+        "schema": "gateway_stop_manifest.v1",
+        "complete": True,
+        "candidates": {"turns": [[thread.thread_id, "stask-toctou"]], "requests": [], "roots": ["task-toctou"], "processes": []},
+        "acted": {"turns": ["stask-toctou"], "requests": [], "roots": ["task-toctou"], "processes": []},
+        "turn_claims": {"stask-toctou": ["claim-gen1", "task-toctou", run_id, attempt_1]},
+        "stop_attempts": [[thread.thread_id, run_id, attempt_1]],
+        "stop_request_generations": {},
+    }
+
+    checked_gen1 = threading.Event()
+    gen3_registered = threading.Event()
+    redeliver_finished = threading.Event()
+    orig_verified = stop_convergence._verified_stop_attempt_ids
+
+    def pause_after_check(*args, **kwargs):
+        res = orig_verified(*args, **kwargs)
+        if not checked_gen1.is_set() and res:
+            checked_gen1.set()
+            assert gen3_registered.wait(5), "Gen-3 did not register before Gen-1 resumed"
+        return res
+
+    monkeypatch.setattr(stop_convergence, "_verified_stop_attempt_ids", pause_after_check)
+
+    def run_redeliver():
+        try:
+            Context().run(redeliver_stop_interrupts, paths, manifest, agent=agent, scope=scope)
+        finally:
+            redeliver_finished.set()
+
+    gen3_interrupted: list[bool] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_redeliver = pool.submit(run_redeliver)
+        assert checked_gen1.wait(5), "Gen-1 redeliver did not reach TOCTOU pause window"
+
+        # Gen 1 finishes, Gen 2 runs as explicit foreground takeover, Gen 3 starts as background continuation.
+        assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=attempt_1, status="cancelled")["settled"]
+        gen2 = repo.create_attempt(run_id, invocation_source="")
+        assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=gen2["attempt_id"], status="done")["settled"]
+        gen3 = repo.create_attempt(run_id, invocation_source="background_main_agent")
+
+        def run_gen3_worker():
+            from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+            with (
+                register_interruptible(conversation_request_interrupt_name("task-toctou")),
+                register_interruptible(session_task_interrupt_name("stask-toctou")),
+                register_interruptible(conversation_request_attempt_interrupt_name("task-toctou", gen3["attempt_id"])),
+                register_interruptible(conversation_claim_interrupt_name("claim-gen3")),
+            ):
+                gen3_registered.set()
+                assert redeliver_finished.wait(5), "Gen-1 redeliver did not finish"
+                gen3_interrupted.append(is_interrupted())
+
+        f_gen3 = pool.submit(Context().run, run_gen3_worker)
+        f_redeliver.result(timeout=5)
+        f_gen3.result(timeout=5)
+
+    assert gen3_interrupted == [False]
+
+
+def test_background_dispatch_refuses_stop_fenced_root_and_interrupted_token(tmp_path: Path, monkeypatch):
+    repo = RuntimeRepository(tmp_path / "runtime.sqlite3")
+    run = repo.record_run_creation(
+        owner_id="owner-a",
+        conversation_task_id="task-root",
+        thread_id="thread-root",
+        run_id="main",
+        role="main",
+    )
+    assert repo.publish_thread_stop([["thread-root", run["agent_run_id"], run["attempt_id"]]], "stop-root")
+
+    agent = SimpleNamespace(
+        subagents=SimpleNamespace(runtime_db=repo),
+    )
+    started = []
+    monkeypatch.setattr(dispatch, "_start_background_dispatch", lambda *a, **kw: started.append((a, kw)) or {"status": "started"})
+    fake_task = SimpleNamespace(id="sub-1", root_id="task-root", status="PENDING")
+
+    res = dispatch.auto_start_tasks(agent, [fake_task], {})
+    assert res["status"] == "cancelled"
+    assert res["run_ids"] == []
+    assert res["skipped_run_ids"] == ["sub-1"]
+    assert res["reason"] == "stop_fenced"
+    assert not started
+
+    # Token cancellation also refuses before touching dispatch pool.
+    unfenced_task = SimpleNamespace(id="sub-2", root_id="other-root", status="PENDING")
+    token = CancellationToken()
+    token.cancel("user stop")
+    with bind_cancellation_token(token):
+        res_tok = dispatch.auto_start_tasks(agent, [unfenced_task], {})
+    assert res_tok["status"] == "cancelled"
+    assert res_tok["reason"] == "stop_requested"
+    assert not started
+
+    # Queued worker inner execution aborts before calling dispatch_subagents when root becomes stop-fenced.
+    marked = []
+    remembered = []
+    dispatch_called = []
+    monkeypatch.setattr(dispatch, "mark_background_start", lambda req, **kw: marked.append(kw) or [])
+    monkeypatch.setattr(dispatch, "_remember_background_result", lambda a, lid, res: remembered.append((lid, res)))
+
+    req_agent = SimpleNamespace(
+        subagents=SimpleNamespace(runtime_db=repo),
+        dispatch_subagents=lambda *a, **kw: dispatch_called.append(True),
+    )
+    bg_req = SimpleNamespace(
+        agent=req_agent,
+        launch_id="launch-w52",
+        run_ids=["sub-1"],
+        root_id="task-root",
+        backend_override=None,
+        router=None,
+        cfg=None,
+        params=SimpleNamespace(expected_attempt_ids={"sub-1": "att-sub"}),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(Context().run, dispatch._background_dispatch_worker_inner, bg_req).result(timeout=5)
+    assert not dispatch_called
+    assert marked and marked[0]["status"] == "failed"
+    assert remembered and remembered[0][1]["ok"] is False

@@ -2004,6 +2004,18 @@ def _goal_subagent_phase(agent: object, root_task_id: str) -> tuple[str, str]:
     return "subagents_terminal", ""
 
 
+def _task_stop_fenced(agent: object, task_id: str) -> bool:
+    """只读复核主代理任务当前执行轮是否已挂起持久停止围栏。"""
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+    checker = getattr(repo, "main_agent_run_stop_fenced", None)
+    if not task_id or not callable(checker):
+        return False
+    try:
+        return bool(checker(task_id))
+    except Exception:  # noqa: BLE001 - 运行账读取暂不可用时不提前丢弃，交执行前权威闸核验。
+        return False
+
+
 def _wake_signal_is_stale(
     agent: object,
     store: ConversationStore,
@@ -2028,13 +2040,16 @@ def _wake_signal_is_stale(
             != str(metadata.get("goal_id") or "").strip()
             or str(getattr(goal, "task_id", "") or "").strip() != task_id
             or str(getattr(goal, "status", "") or "").strip().lower() != "active"
+            or _task_stop_fenced(agent, task_id)
         )
     if not task_id:
         return False
     if reason in SCHEDULED_WAKE_REASONS or reason == "task_ledger_resume":
-        return _signal_task_link_is_terminal(agent, store, signal, reason)
+        return _task_stop_fenced(agent, task_id) or _signal_task_link_is_terminal(agent, store, signal, reason)
     if reason not in SUBAGENT_LIFECYCLE_WAKE_REASONS:
         return False
+    if _task_stop_fenced(agent, task_id):
+        return True
     # LLM: 真机复现(2026-09-11, 受控场景)修复"父级已空闲、孩子等裁决"的双向等待：
     # 能力申请类唤醒进到这里时，父代理**自己那一轮已经 done**，于是
     # _signal_task_link_is_terminal 判"父 task terminal"→把唤醒当过期丢弃

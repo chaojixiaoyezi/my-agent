@@ -1082,7 +1082,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
         manifest = _classify_stop_first_delivery(agent, paths, scope, manifest, partial=partial)
         receipt = replace(receipt, stop_manifest=manifest)
     else:
-        redeliver_stop_interrupts(paths, manifest)
+        redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
     return _converge_stop_locked(agent, paths, receipt, result, wait_seconds=0.0, first=first,
                                  automatic=automatic)
 

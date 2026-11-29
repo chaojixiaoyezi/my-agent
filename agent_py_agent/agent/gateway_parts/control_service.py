@@ -3515,10 +3515,12 @@ def _stop_active_task(
         if not (task_interrupted or linked_marked):
             return ConversationControlResult("stop", False, "当前没有执行中的回合，无需中断。", request_id=task_id)
         return _turn_interrupted_result(base_agent, active, scope)
+    from .io import GatewayLockDeadlineExpired
+
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         prepared = _prepare_main_task_stop(owner_agent, active, task_id, scope)
-    except StopRequestLockBusy:
+    except (StopRequestLockBusy, GatewayLockDeadlineExpired):
         raise
     except Exception as exc:
         from .logging import _report_gateway_side_effect_error
@@ -3623,6 +3625,17 @@ def _continue_goal_after_turn_interrupt(
         return True
 
 
+def _is_background_rotated_attempt(
+    repo: object, agent_run_id: str, frozen_attempt_id: str, current_attempt_id: str
+) -> bool:
+    """仅当从原冻结代次到当前执行轮之间每一代均属后台续跑（中间无用户回合接管）时返回 True。"""
+    from .stop_convergence import _is_background_continuation_attempt
+
+    return _is_background_continuation_attempt(
+        repo, agent_run_id, (frozen_attempt_id,), current_attempt_id
+    )
+
+
 # LLM: 先 CG，前台短读 T 冻结绑定并释放，再 Goal→task→claim（MP-00）；内层 CG 重入，后台使用 core 原绑定不回读旧运输 T。
 # 同id晋升且未回填的明确stop收为cancelled（包括索引修复），原中断/其他任务路径保留原合同。
 # 函数用途: 精确关闭主任务并取消其必要输入，再固定原资源清单；输入回收失败保留未确认事实。
@@ -3644,7 +3657,17 @@ def _prepare_main_task_stop(
     with owner_agent.subagents.creation_guard():
         binding = _fresh_stop_runtime_binding(active.linked_request, scope)
         if binding:
-            row = owner_agent.subagents.runtime_db.main_agent_run_for_task(task_id)
+            repo = owner_agent.subagents.runtime_db
+            row = repo.main_agent_run_for_task(task_id)
+            if (row is not None and row["agent_run_id"] == binding["agent_run_id"]
+                    and row["current_attempt_id"] != binding["attempt_id"]
+                    and _is_background_rotated_attempt(
+                        repo,
+                        str(row["agent_run_id"] or ""),
+                        str(binding["attempt_id"] or ""),
+                        str(row["current_attempt_id"] or ""),
+                    )):
+                binding = {**binding, "attempt_id": str(row["current_attempt_id"])}
             if (row is None or row["agent_run_id"] != binding["agent_run_id"]
                     or row["current_attempt_id"] != binding["attempt_id"]):
                 raise ValueError("停止目标的原运行与当前执行代次不一致")
