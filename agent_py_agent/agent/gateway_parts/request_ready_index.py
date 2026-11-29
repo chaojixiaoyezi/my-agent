@@ -186,27 +186,66 @@ def _database(inbox: Path) -> Path:
     return inbox.parent.parent / "request-ready.sqlite3"
 
 
+def _has_backoff_extension(db: sqlite3.Connection) -> bool:
+    """只读探测增量退避列与索引扩展是否已就绪；保持 user_version=3 以兼容旧版回滚。"""
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ready_schema_ext'"
+    ).fetchone() is None:
+        return False
+    return db.execute(
+        "SELECT 1 FROM ready_schema_ext WHERE name='backoff_v2'"
+    ).fetchone() is not None
+
+
+def _install_backoff_extension_unlocked(db: sqlite3.Connection) -> None:
+    """在已开启的写事务内幂等补齐增量退避列、rev 校验列与有界局部索引。"""
+    existing = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+    columns = (
+        ("backoff_key", "TEXT NOT NULL DEFAULT ''"),
+        ("backoff_generation", "INTEGER NOT NULL DEFAULT 0"),
+        ("backoff_deferred", "INTEGER NOT NULL DEFAULT 0"),
+        ("retry_deadline", "REAL NOT NULL DEFAULT 0"),
+        ("backoff_revision", "TEXT NOT NULL DEFAULT ''"),
+    )
+    for col_name, col_def in columns:
+        if col_name not in existing:
+            db.execute(f"ALTER TABLE requests ADD {col_name} {col_def}")
+    db.execute("DROP INDEX IF EXISTS requests_backoff_key")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_plain_due
+                  ON requests(due, rank, queued, name)
+                  WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_backoff_route_due
+                  ON requests(backoff_key, due, rank, queued, name)
+                  WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision""")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_backoff_key
+                  ON requests(backoff_key, retry_deadline, due, name)
+                  WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision""")
+    db.execute("""CREATE INDEX IF NOT EXISTS requests_backoff_deadline
+                  ON requests(retry_deadline, due, rank, queued, name)
+                  WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND retry_deadline>0""")
+    db.execute("CREATE TABLE IF NOT EXISTS ready_schema_ext(name TEXT PRIMARY KEY)")
+    db.execute("INSERT OR IGNORE INTO ready_schema_ext(name) VALUES('backoff_v2')")
+
+
 def _initialize(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA journal_size_limit=1048576")
     version, = db.execute("PRAGMA user_version").fetchone()
-    if version == 4:
+    if version == 3:
+        if _has_backoff_extension(db):
+            return
+        db.execute("BEGIN IMMEDIATE")
+        _install_backoff_extension_unlocked(db)
         return
-    if version in (1, 2, 3):
+    if version in (1, 2):
         db.execute("BEGIN IMMEDIATE")
         if version == 1:
             db.execute("ALTER TABLE requests ADD pin_thread TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE requests ADD pin_attempt TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE requests ADD pin_epoch TEXT NOT NULL DEFAULT '0'")
-        if version in (1, 2):
-            db.execute("ALTER TABLE requests ADD history_wait INTEGER")
-            db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
-        db.execute("ALTER TABLE requests ADD backoff_key TEXT NOT NULL DEFAULT ''")
-        db.execute("ALTER TABLE requests ADD backoff_generation INTEGER NOT NULL DEFAULT 0")
-        db.execute("ALTER TABLE requests ADD backoff_deferred INTEGER NOT NULL DEFAULT 0")
-        db.execute("ALTER TABLE requests ADD retry_deadline REAL NOT NULL DEFAULT 0")
-        db.execute("""CREATE INDEX IF NOT EXISTS requests_backoff_key
-                      ON requests(backoff_key, retry_deadline, due, name) WHERE dirty=0 AND backoff_key<>''""")
-        db.execute("PRAGMA user_version=4")
+        db.execute("ALTER TABLE requests ADD history_wait INTEGER")
+        db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
+        _install_backoff_extension_unlocked(db)
+        db.execute("PRAGMA user_version=3")
         return
     if version != 0:
         raise ValueError(f"unsupported Gateway ready schema version {version}")
@@ -220,7 +259,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         owner TEXT NOT NULL DEFAULT '',
         revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1, history_wait INTEGER,
         backoff_key TEXT NOT NULL DEFAULT '', backoff_generation INTEGER NOT NULL DEFAULT 0,
-        backoff_deferred INTEGER NOT NULL DEFAULT 0, retry_deadline REAL NOT NULL DEFAULT 0)""")
+        backoff_deferred INTEGER NOT NULL DEFAULT 0, retry_deadline REAL NOT NULL DEFAULT 0,
+        backoff_revision TEXT NOT NULL DEFAULT '')""")
     db.execute("CREATE INDEX IF NOT EXISTS requests_due ON requests(due, rank, queued, name) WHERE dirty=0")
     db.execute("""CREATE INDEX IF NOT EXISTS requests_conversation_pin
                   ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1""")
@@ -242,9 +282,8 @@ def _initialize(db: sqlite3.Connection) -> None:
         dirty_after TEXT NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
     db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
-    db.execute("""CREATE INDEX IF NOT EXISTS requests_backoff_key
-                  ON requests(backoff_key, retry_deadline, due, name) WHERE dirty=0 AND backoff_key<>''""")
-    db.execute("PRAGMA user_version=4")
+    _install_backoff_extension_unlocked(db)
+    db.execute("PRAGMA user_version=3")
 
 
 def _inbox_stamp(inbox: Path) -> str:
@@ -373,11 +412,12 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     previous = _owner_lane(db, path.name)
     updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
                     pin_thread=?, pin_attempt=?, pin_epoch=?, owner=?, history_wait=?,
-                    backoff_key=?, backoff_generation=?, backoff_deferred=?, retry_deadline=?, dirty=0
+                    backoff_key=?, backoff_generation=?, backoff_deferred=?, retry_deadline=?,
+                    backoff_revision=?, dirty=0
                     WHERE name=? AND revision=?""",
                (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
                 owner, history_wait, backoff_key, backoff_generation, backoff_deferred, retry_deadline,
-                path.name, revision))
+                revision, path.name, revision))
     if updated.rowcount:
         _refresh_owner_heads(db, (previous, (owner, rank)), batch=batch)
         if batch is None:
@@ -614,7 +654,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
             done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
             audit_row = db.execute("SELECT next_at<=?, next_at FROM audit WHERE id=1", (now,)).fetchone()
             audit_due = audit_row[:1] if audit_row is not None else None
-            current_schema = db.execute("PRAGMA user_version").fetchone() == (4,)
+            current_schema = (
+                db.execute("PRAGMA user_version").fetchone() == (3,)
+                and _has_backoff_extension(db)
+            )
             if (current_schema and not stale_names and not coalesced_names and done and audit_due == (0,)
                     and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None):
                 settled_at = float(audit_row[1])
@@ -642,13 +685,13 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     if names:
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             rows = {row[0]: row[1:] for row in db.execute(
-                f"SELECT name, revision, stamp, dirty, history_wait FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
+                f"SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
         observations = {}
         for name in names:
             path = inbox / projection_key(name)
             row = rows.get(name)
             before = projection_file_stamp(path)
-            if row is not None and not row[2] and row[3] is not None and row[1] == before:
+            if row is not None and not row[2] and row[3] is not None and row[4] == row[0] and row[1] == before:
                 continue
             observed = _observe(inbox, path, before)
             if observed is not None:
@@ -679,7 +722,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                 revision = old[0]
                 # 同一个已登记写者可在两次读取间完成发表而保留 revision，因此比较整行观察。
                 if not db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=?
-                                  AND stamp IS ? AND dirty=? AND history_wait IS ?""", (name, *old)).rowcount:
+                                  AND stamp IS ? AND dirty=? AND history_wait IS ?
+                                  AND backoff_revision IS ?""", (name, *old)).rowcount:
                     continue
             applied[name] = (revision, observed_stamp, terminal)
             if observed_stamp == "missing":
@@ -785,6 +829,127 @@ def _provider_backoff_row_deferred(
     return None
 
 
+def _select_gated_ready_queue_rows(
+    db: sqlite3.Connection,
+    *,
+    current: float,
+    bound: tuple[float, int, float, str],
+    initial: tuple[float, int, float, str],
+    blocked_keys: set[str],
+    half_open_keys: set[str],
+) -> tuple[list[tuple], float | None, bool]:
+    """在存在受控退避/半开线路时按局部索引与跳扫 O(log N + page) 拉取候选，绝不扫过积压阻断行。"""
+    merged: dict[str, tuple] = {}
+    wake_hint: float | None = None
+    route_scan_truncated = False
+
+    # 1) 普通请求、已取消、已终态或旧版 v3 写入（backoff_revision<>revision）走 requests_plain_due 局部索引。
+    for row in db.execute(
+        """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+           FROM requests
+           WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)
+             AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+           ORDER BY due, rank, queued, name LIMIT ?""",
+        (current, *bound, _PAGE + 1),
+    ):
+        merged[row[0]] = row
+
+    # 2) 已到硬截止期的退避请求走 requests_backoff_deadline 局部索引，O(log N + page) 跳过全部未到期阻断行。
+    for row in db.execute(
+        """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+           FROM requests
+           WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+             AND retry_deadline>0 AND retry_deadline<=?
+           ORDER BY retry_deadline, due, rank, queued, name LIMIT ?""",
+        (current, _PAGE + 1),
+    ):
+        if bound == initial or (row[2], row[3], row[4], row[0]) > bound:
+            merged.setdefault(row[0], row)
+
+    # 3) 对非空 backoff_key 做有界松散索引跳扫（每次 B-tree seek 跨过整条线路，与该线路积压行数无关）。
+    route_cursor = ""
+    routes_seen = 0
+    while True:
+        next_key_row = db.execute(
+            """SELECT backoff_key FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
+               ORDER BY backoff_key LIMIT 1""",
+            (route_cursor,),
+        ).fetchone()
+        if next_key_row is None:
+            break
+        route_key = str(next_key_row[0])
+        route_cursor = route_key
+        routes_seen += 1
+        if routes_seen > _PAGE:
+            route_scan_truncated = True
+            break
+        if route_key in blocked_keys:
+            continue
+        if route_key in half_open_keys:
+            probe_rows = db.execute(
+                """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+                   FROM requests
+                   WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                     AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                   ORDER BY due, rank, queued, name LIMIT 2""",
+                (route_key, current, *bound),
+            ).fetchall()
+            if probe_rows:
+                merged.setdefault(probe_rows[0][0], probe_rows[0])
+                if len(probe_rows) > 1:
+                    probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
+                    wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
+            continue
+        for row in db.execute(
+            """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+               FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                 AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+               ORDER BY due, rank, queued, name LIMIT ?""",
+            (route_key, current, *bound, _PAGE + 1),
+        ):
+            merged.setdefault(row[0], row)
+
+    ordered = sorted(merged.values(), key=lambda item: (item[2], item[3], item[4], item[0]))
+    return ordered, wake_hint, route_scan_truncated
+
+
+def _probe_blocked_routes_wake(
+    db: sqlite3.Connection,
+    *,
+    current: float,
+    blocked_open: dict[str, float],
+    blocked_keys: tuple[str, ...],
+) -> float | None:
+    """用 O(log N) 存在性与最早截止索引探针计算被阻断线路的唤醒时刻，不做全量 COUNT/GROUP BY。"""
+    earliest: float | None = None
+    for key in blocked_keys:
+        if db.execute(
+            """SELECT 1 FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                 AND backoff_key=? AND due<=?
+               ORDER BY due, rank, queued, name LIMIT 1""",
+            (key, current),
+        ).fetchone() is None:
+            continue
+        base_wake = blocked_open[key] if key in blocked_open else current + PROVIDER_HALF_OPEN_POLL_SECONDS
+        deadline_row = db.execute(
+            """SELECT retry_deadline FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                 AND backoff_key=? AND retry_deadline>?
+               ORDER BY retry_deadline LIMIT 1""",
+            (key, current),
+        ).fetchone()
+        route_wake = (
+            min(base_wake, float(deadline_row[0]))
+            if deadline_row is not None and float(deadline_row[0]) > 0.0
+            else base_wake
+        )
+        earliest = route_wake if earliest is None else min(earliest, route_wake)
+    return earliest
+
+
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: ReadyCursor | None = None,
                           include_pins: bool = False) -> ReadySelection:
@@ -801,81 +966,102 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     blocked_probing = {
         key for key, state in active_routes.items() if state[0] <= current and state[1]
     }
+    half_open_keys = {
+        key for key, state in active_routes.items() if state[0] <= current and not state[1] and state[2]
+    }
     blocked_keys = tuple(dict.fromkeys((*blocked_open, *blocked_probing)))
+    blocked_key_set = set(blocked_keys)
+    gated_mode = bool(blocked_key_set or half_open_keys)
     rows = []
     heads = []
     priority = []
     blocked = set()
     pins = {}
     has_backoff_cols = False
+    route_scan_truncated = False
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
-        version_row = db.execute("PRAGMA user_version").fetchone()
-        has_backoff_cols = bool(version_row and version_row[0] >= 4)
-        extra_cols = ", backoff_key, retry_deadline" if has_backoff_cols else ""
-        join_extra_cols = ", request.backoff_key, request.retry_deadline" if has_backoff_cols else ""
-        filter_sql = ""
-        join_filter_sql = ""
-        filter_params: tuple[object, ...] = ()
-        if has_backoff_cols and blocked_keys:
-            placeholders = ",".join("?" for _ in blocked_keys)
-            filter_sql = f" AND (backoff_key NOT IN ({placeholders}) OR (retry_deadline>0 AND retry_deadline<=?))"
-            join_filter_sql = (
-                f" AND (request.backoff_key NOT IN ({placeholders})"
-                f" OR (request.retry_deadline>0 AND request.retry_deadline<=?))"
-            )
-            filter_params = (*blocked_keys, current)
-        if bound is not None:
-            rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
-              WHERE dirty=0 AND due<=?{filter_sql} AND (due, rank, queued, name)>(?,?,?,?)
-              ORDER BY due, rank, queued, name LIMIT ?""",
-              (current, *filter_params, *bound, _PAGE + 1)).fetchall()
-        if owner_bound is not None:
-            heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
-            FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-            WHERE head.due<=?{join_filter_sql} AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
-            ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
-            (current, *filter_params, *owner_bound, _PAGE + 1)).fetchall()
-        for rank in (0, 2):
-            priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
-                FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-                WHERE head.rank=? AND head.due<=?{join_filter_sql} ORDER BY head.due, head.queued, head.name LIMIT 1""",
-                (rank, current, *filter_params)))
+        has_backoff_cols = _has_backoff_extension(db)
+        extra_cols = ", backoff_key, retry_deadline, backoff_revision, revision" if has_backoff_cols else ""
+        join_extra_cols = (
+            ", request.backoff_key, request.retry_deadline, request.backoff_revision, request.revision"
+            if has_backoff_cols else ""
+        )
         future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        if has_backoff_cols and blocked_keys:
-            placeholders = ",".join("?" for _ in blocked_keys)
-            for key, min_deadline, count in db.execute(
-                f"""SELECT backoff_key, MIN(CASE WHEN retry_deadline>0 THEN retry_deadline END), COUNT(1)
-                    FROM requests WHERE dirty=0 AND due<=? AND backoff_key IN ({placeholders}) GROUP BY backoff_key""",
-                (current, *blocked_keys),
-            ):
-                if not count:
-                    continue
-                if key in blocked_open:
-                    route_wake = (min(blocked_open[key], min_deadline)
-                                  if min_deadline is not None and min_deadline > 0 else blocked_open[key])
-                else:
-                    probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-                    route_wake = (min(probing_wake, min_deadline)
-                                  if min_deadline is not None and min_deadline > 0 else probing_wake)
-                wake_at = min(wake_at, route_wake)
+        if has_backoff_cols and gated_mode:
+            if bound is not None:
+                rows, half_open_wake, route_scan_truncated = _select_gated_ready_queue_rows(
+                    db,
+                    current=current,
+                    bound=bound,
+                    initial=initial,
+                    blocked_keys=blocked_key_set,
+                    half_open_keys=half_open_keys,
+                )
+                if half_open_wake is not None:
+                    wake_at = min(wake_at, half_open_wake)
+            if owner_bound is not None:
+                # 仅在 owner_heads 上读有界前缀，避免受阻 owner 积压把单次选页拖成全表扫描。
+                heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+                    FROM (SELECT name, due, rank, queued FROM owner_heads
+                          WHERE due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                          ORDER BY due, rank, queued, name LIMIT ?) AS head
+                    JOIN requests AS request ON request.name=head.name""",
+                    (current, *owner_bound, _PAGE + 1)).fetchall()
+            for rank in (0, 2):
+                priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+                    FROM (SELECT name, due, rank, queued FROM owner_heads
+                          WHERE rank=? AND due<=? ORDER BY due, queued, name LIMIT ?) AS head
+                    JOIN requests AS request ON request.name=head.name""",
+                    (rank, current, _PAGE)))
+            if blocked_keys:
+                blocked_wake = _probe_blocked_routes_wake(
+                    db, current=current, blocked_open=blocked_open, blocked_keys=blocked_keys,
+                )
+                if blocked_wake is not None:
+                    wake_at = min(wake_at, blocked_wake)
+        else:
+            if bound is not None:
+                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
+                  WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                  ORDER BY due, rank, queued, name LIMIT ?""",
+                  (current, *bound, _PAGE + 1)).fetchall()
+            if owner_bound is not None:
+                heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+                FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+                WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
+                ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
+                (current, *owner_bound, _PAGE + 1)).fetchall()
+            for rank in (0, 2):
+                priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+                    FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+                    WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
+                    (rank, current)))
         selected_by_name: dict[str, tuple] = {}
         half_open_admitted: set[str] = set()
         if has_backoff_cols and active_routes:
             def _accept_row(row: tuple) -> bool:
                 nonlocal wake_at
+                # 仅当退避投影与当前 revision 一致时才信任（回滚到旧版 v3 改写后的行交由读后正文核验）。
+                projected_key = str(row[5] or "") if row[7] == row[8] else ""
+                projected_deadline = float(row[6] or 0.0) if row[7] == row[8] else 0.0
                 deferred_wake = _provider_backoff_row_deferred(
-                    str(row[5] or ""), float(row[6] or 0.0), current, active_routes, half_open_admitted,
+                    projected_key, projected_deadline, current, active_routes, half_open_admitted,
                 )
                 if deferred_wake is None:
                     return True
                 wake_at = min(wake_at, deferred_wake)
                 return False
 
+            accepted_priority_ranks: set[int] = set()
             for row in priority:
+                rank = row[3]
+                if rank in accepted_priority_ranks:
+                    continue
                 if _accept_row(row):
                     selected_by_name[row[0]] = row
+                    accepted_priority_ranks.add(rank)
             owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2, predicate=_accept_row)
             queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE, predicate=_accept_row)
         else:
@@ -925,7 +1111,15 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                 continue
         candidates.append((path, payload))
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
-    return ReadySelection(tuple(candidates), cursor is not None or bool(stale), wake_at, cursor, tuple(stale), frozenset(blocked), tuple(pins.values()))
+    return ReadySelection(
+        tuple(candidates),
+        cursor is not None or bool(stale) or route_scan_truncated,
+        wake_at,
+        cursor,
+        tuple(stale),
+        frozenset(blocked),
+        tuple(pins.values()),
+    )
 
 
 def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tuple[tuple[tuple[Path, dict], ...], str]:

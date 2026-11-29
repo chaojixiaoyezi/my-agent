@@ -511,3 +511,299 @@ def test_architecture_guardrails_clean_for_r5_backoff_ci_scope_and_digest_contra
         if not item.startswith(peer_owned_prefixes)
     ]
     assert va_offenders == []
+
+
+def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_backoff_revision(tmp_path, monkeypatch):
+    """OPUS-C01：增量退避列不抬升 user_version，且回滚到旧版 v3 写入的行不会被陈旧 backoff_key 永久隐藏。"""
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import projection_file_stamp
+
+    clock = _FakeClock(70_000.0)
+    gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
+    monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
+
+    # 1) 新建库保持 PRAGMA user_version == 3 且已挂载增量退避扩展。
+    paths = _make_paths(tmp_path / "fresh")
+    route_down = pb.provider_backoff_digest(("https://rollback-down.example", "profile-a", ""))
+    _open_circuit(gate, route_down, clock=clock)
+    _write_pending(paths, "backed-off", user_id="u-1", not_before_at=clock.now - 10.0, backoff_key=route_down)
+
+    db_path = request_ready_index._database(paths.inbox)
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone() == (3,)
+        assert request_ready_index._has_backoff_extension(conn)
+    finally:
+        conn.close()
+
+    # 阻断中的行被 SQL 层过滤。
+    sel_blocked = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
+    assert _selected_ids(sel_blocked) == []
+
+    # 2) 模拟回滚后的旧版 v3 SQL：只写原 v3 列，不触碰 backoff_* 列，新行在无关线路阻断时依然可见。
+    base_file = paths.inbox / "base-v3-new.json"
+    base_payload = {
+        "id": "base-v3-new",
+        "kind": "ask",
+        "status": "pending",
+        "user_id": "u-v3",
+        "created_at": 100.0,
+        "not_before_at": 0.0,
+    }
+    base_file.write_text(json.dumps(base_payload), encoding="utf-8")
+    base_stamp = projection_file_stamp(base_file)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO requests(name, revision) VALUES(?, ?)", ("base-v3-new.json", "rev-v3-1"))
+        conn.execute(
+            """UPDATE requests SET stamp=?, due=0.0, rank=1, queued=100.0, conversation='', pin=0,
+               pin_thread='', pin_attempt='', pin_epoch='0', owner='["user","u-v3"]', history_wait=0, dirty=0
+               WHERE name=? AND revision=?""",
+            (base_stamp, "base-v3-new.json", "rev-v3-1"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    sel_base = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
+    assert _selected_ids(sel_base) == ["base-v3-new"]
+
+    # 3) 陈旧 backoff_key 遇到 revision 变化（回滚期间旧版重登记并改写为普通请求）时，不得误过滤该行。
+    reused_file = paths.inbox / "backed-off.json"
+    reused_payload = {
+        "id": "backed-off",
+        "kind": "ask",
+        "status": "pending",
+        "user_id": "u-1",
+        "created_at": 101.0,
+        "not_before_at": 0.0,
+    }
+    reused_file.write_text(json.dumps(reused_payload), encoding="utf-8")
+    reused_stamp = projection_file_stamp(reused_file)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """INSERT INTO requests(name, revision) VALUES(?, ?)
+               ON CONFLICT(name) DO UPDATE SET dirty=1, revision=excluded.revision""",
+            ("backed-off.json", "rev-v3-rewritten"),
+        )
+        conn.execute(
+            """UPDATE requests SET stamp=?, due=0.0, rank=1, queued=101.0, conversation='', pin=0,
+               pin_thread='', pin_attempt='', pin_epoch='0', owner='["user","u-1"]', history_wait=0, dirty=0
+               WHERE name=? AND revision=?""",
+            (reused_stamp, "backed-off.json", "rev-v3-rewritten"),
+        )
+        conn.commit()
+        stale_key, stale_rev, cur_rev = conn.execute(
+            "SELECT backoff_key, backoff_revision, revision FROM requests WHERE name='backed-off.json'"
+        ).fetchone()
+        assert stale_key == route_down and stale_rev != cur_rev
+    finally:
+        conn.close()
+
+    sel_reused = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
+    assert set(_selected_ids(sel_reused)) == {"base-v3-new", "backed-off"}
+
+    # 但若磁盘正文依然携带已开路退避标记，读后正文核验仍准确推迟，不会误放行。
+    still_backed_file = paths.inbox / "still-backed.json"
+    still_backed_payload = {
+        "id": "still-backed",
+        "kind": "ask",
+        "status": "pending",
+        "user_id": "u-2",
+        "created_at": 102.0,
+        "not_before_at": 0.0,
+        "active_turn_recovery": {
+            "schema_version": "gateway_active_turn_recovery.v1",
+            "request_id": "still-backed",
+            "provider_backoff_key": route_down,
+        },
+    }
+    still_backed_file.write_text(json.dumps(still_backed_payload), encoding="utf-8")
+    still_stamp = projection_file_stamp(still_backed_file)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO requests(name, revision) VALUES(?, ?)", ("still-backed.json", "rev-v3-still"))
+        conn.execute(
+            """UPDATE requests SET stamp=?, due=0.0, rank=1, queued=102.0, conversation='', pin=0,
+               pin_thread='', pin_attempt='', pin_epoch='0', owner='["user","u-2"]', history_wait=0, dirty=0
+               WHERE name=? AND revision=?""",
+            (still_stamp, "still-backed.json", "rev-v3-still"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    sel_still = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
+    assert "still-backed" not in _selected_ids(sel_still)
+
+    # 4) 从旧版 v1 / v2 / v3 迁移均成功且最终 PRAGMA user_version 仍保持为 3。
+    for legacy_version in (1, 2, 3):
+        legacy_paths = _make_paths(tmp_path / f"legacy-v{legacy_version}")
+        legacy_db = request_ready_index._database(legacy_paths.inbox)
+        conn = sqlite3.connect(legacy_db)
+        try:
+            extra_cols = ""
+            if legacy_version >= 2:
+                extra_cols += ", pin_thread TEXT NOT NULL DEFAULT '', pin_attempt TEXT NOT NULL DEFAULT '', pin_epoch TEXT NOT NULL DEFAULT '0'"
+            if legacy_version >= 3:
+                extra_cols += ", history_wait INTEGER"
+            conn.execute(
+                f"""CREATE TABLE requests(
+                    name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
+                    rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
+                    conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0{extra_cols},
+                    owner TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1)"""
+            )
+            conn.execute("""CREATE TABLE owner_heads(
+                owner TEXT NOT NULL, rank INTEGER NOT NULL, name TEXT NOT NULL,
+                due REAL NOT NULL, queued REAL NOT NULL, PRIMARY KEY(owner, rank))""")
+            conn.execute("CREATE TABLE sweep(id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, cookie TEXT NOT NULL, complete INTEGER NOT NULL)")
+            conn.execute("INSERT INTO sweep VALUES(1, '', '', 0)")
+            conn.execute("CREATE TABLE audit(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL, dirty_after TEXT NOT NULL)")
+            conn.execute("INSERT INTO audit VALUES(1, '', ?, '')", (clock.now + 30.0,))
+            conn.execute(f"PRAGMA user_version={legacy_version}")
+            conn.commit()
+        finally:
+            conn.close()
+
+        request_ready_index.reconcile_ready_slice(legacy_paths.inbox)
+        conn = sqlite3.connect(legacy_db)
+        try:
+            assert conn.execute("PRAGMA user_version").fetchone() == (3,)
+            assert request_ready_index._has_backoff_extension(conn)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+            assert {"backoff_key", "backoff_generation", "backoff_deferred", "retry_deadline", "backoff_revision"} <= cols
+        finally:
+            conn.close()
+
+
+def test_select_ready_requests_stays_bounded_under_large_outage_backlog(tmp_path, monkeypatch):
+    """ASTRA-A02：20,000 条成熟退避积压下选页与唤醒探针保持 O(log N + page) 有界，健康/取消/到期项立即可见。"""
+    from contextlib import contextmanager
+
+    clock = _FakeClock(80_000.0)
+    gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
+    monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
+
+    route_down = pb.provider_backoff_digest(("https://backlog-down.example", "profile-a", ""))
+    route_ok = pb.provider_backoff_digest(("https://backlog-healthy.example", "profile-b", ""))
+    open_until, gen = _open_circuit(gate, route_down, clock=clock)
+
+    real_connect = request_ready_index.private_projection_connection
+
+    def measure_outage_page(n_blocked: int, *, include_eligible: bool) -> tuple[int, request_ready_index.ReadySelection, object]:
+        paths = _make_paths(tmp_path / f"scale-{n_blocked}-{'mix' if include_eligible else 'pure'}")
+        # 初始化真实 schema（PRAGMA user_version=3 + backoff_v2 扩展）。
+        request_ready_index.reconcile_ready_slice(paths.inbox)
+        db_path = request_ready_index._database(paths.inbox)
+        conn = sqlite3.connect(db_path)
+        try:
+            blocked_rows = [
+                (
+                    f"blocked-{i:06d}.json",
+                    "1:1:1:1",
+                    clock.now - 20.0,
+                    2,
+                    float(i),
+                    "",
+                    0,
+                    "",
+                    "",
+                    "0",
+                    f'["user","owner-{i % 60}"]',
+                    f"rev-{i}",
+                    0,
+                    0,
+                    route_down,
+                    gen,
+                    1,
+                    clock.now + 600.0,
+                    f"rev-{i}",
+                )
+                for i in range(n_blocked)
+            ]
+            conn.executemany(
+                """INSERT INTO requests(
+                    name, stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
+                    owner, revision, dirty, history_wait, backoff_key, backoff_generation,
+                    backoff_deferred, retry_deadline, backoff_revision
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                blocked_rows,
+            )
+            head_rows = [
+                (f'["user","owner-{o}"]', 2, f"blocked-{o:06d}.json", clock.now - 20.0, float(o))
+                for o in range(min(60, n_blocked))
+            ]
+            conn.executemany("INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)", head_rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        if include_eligible:
+            _write_pending(paths, "healthy-item", user_id="u-ok", not_before_at=clock.now - 1.0, backoff_key=route_ok)
+            _write_pending(paths, "plain-item", user_id="u-plain", not_before_at=0.0)
+            _write_pending(
+                paths,
+                "cancelled-item",
+                user_id="u-cancel",
+                not_before_at=clock.now + 120.0,
+                backoff_key=route_down,
+                cancel_requested=True,
+            )
+            _write_pending(
+                paths,
+                "expired-item",
+                user_id="u-exp",
+                not_before_at=clock.now + 120.0,
+                backoff_key=route_down,
+                retry_deadline_at=clock.now - 1.0,
+            )
+
+        vm_ops = [0]
+
+        @contextmanager
+        def instrumented_connect(*args, **kwargs):
+            with real_connect(*args, **kwargs) as db:
+                db.set_progress_handler(lambda: (vm_ops.__setitem__(0, vm_ops[0] + 1), 0)[1], 1)
+                try:
+                    yield db
+                finally:
+                    db.set_progress_handler(None, 0)
+
+        monkeypatch.setattr(request_ready_index, "private_projection_connection", instrumented_connect)
+        try:
+            selection = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
+        finally:
+            monkeypatch.setattr(request_ready_index, "private_projection_connection", real_connect)
+        return vm_ops[0], selection, paths
+
+    # 1) 纯断供积压：500 vs 20,000 条成熟阻断行，SQLite VM 指令数保持有界常量级（绝不随 40x 积压线性膨胀）。
+    ops_500, sel_500, _ = measure_outage_page(500, include_eligible=False)
+    ops_20k, sel_20k, _ = measure_outage_page(20_000, include_eligible=False)
+    assert _selected_ids(sel_500) == [] and sel_500.more is False
+    assert _selected_ids(sel_20k) == [] and sel_20k.more is False
+    assert sel_20k.next_due is not None and abs(sel_20k.next_due - open_until) <= 0.05
+    assert ops_20k < 50_000, f"20k blocked rows scanned too many SQLite VM ops: {ops_20k}"
+    assert ops_20k <= ops_500 * 2.0 + 1000, f"expected O(log N) bounded scan, got ops_500={ops_500}, ops_20k={ops_20k}"
+
+    # 2) 20,000 条阻断积压叠加健康线路、普通请求、取消项与到期项：四类全部在单次有界选页中立即可见。
+    ops_mix, sel_mix, mix_paths = measure_outage_page(20_000, include_eligible=True)
+    assert set(_selected_ids(sel_mix)) == {"healthy-item", "plain-item", "cancelled-item", "expired-item"}
+    assert ops_mix < 80_000, f"mixed 20k outage page scanned too many SQLite VM ops: {ops_mix}"
+
+    # 3) 写入真实阻断文件并推进时钟完成半开探针恢复：线路代次递增后，被阻断项立即重新可见。
+    _write_pending(
+        mix_paths,
+        "recover-me",
+        user_id="u-rec",
+        not_before_at=clock.now - 30.0,
+        backoff_key=route_down,
+        backoff_generation=gen,
+    )
+    assert "recover-me" not in _selected_ids(request_ready_index.select_ready_requests(mix_paths.inbox, now=clock.now))
+    clock.now = open_until + 0.01
+    permit, wait = gate.acquire(route_down)
+    assert permit is not None and permit.probe and wait == 0.0
+    gate.finish(permit, outcome="success")
+    assert gate.route_generation(route_down) > gen
+    sel_after = request_ready_index.select_ready_requests(mix_paths.inbox, now=clock.now)
+    assert "recover-me" in _selected_ids(sel_after)
