@@ -666,9 +666,11 @@ def test_log_unlink_supports_no_dir_fd_platform(domain, monkeypatch):
 
 def test_lock_sweep_catches_up_10000_legacy_specs_in_one_batch(domain):
     home, store = domain
-    store.write(_running(output_file=""))
     directory = store.root / ".launches"
-    directory.mkdir()
+    with store.transaction():
+        directory.mkdir()
+    store.write(_running(output_file=""))
+    assert store.list_projection_current()
     for index in range(10000):
         path = directory / f"bg-{index}.json.lock"
         path.touch()
