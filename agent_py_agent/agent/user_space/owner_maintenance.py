@@ -253,8 +253,9 @@ def _storage_lane_pass_anchor(state: dict[str, Any], now: float) -> tuple[bool, 
 def _partial_continuation_due(marker: dict[str, Any], current: float, last_attempt: float) -> bool:
     if marker.get('maintenance_partial') is not True:
         return False
+    partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
     return (marker.get('maintenance_partial_stalled') is not True
-            or current - last_attempt >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
+            or current - max(last_attempt, partial_attempt) >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
 
 
 # LLM: 只取本轮可观察的推进事实：保留扫描游标、动作数、storage各通道游标/完成集/待续集/本轮计数与三类分页维护回执；
@@ -274,6 +275,14 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
                                                   'local_store_events_maintenance', 'workflow_maintenance')}}
     material = json.dumps(settled(facts), sort_keys=True, default=str, separators=(',', ':'))
     return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _record_partial_progress(retention, payload, previous, current):
+    # 日周期仍以原留存尝试为锚点，重复欠账以实际最近续扫为退避起点。
+    progress = _partial_progress_token(retention, payload) if payload.get('maintenance_partial') is True else ''
+    payload['maintenance_partial_progress'] = progress
+    payload['maintenance_partial_stalled'] = bool(progress) and progress == previous.get('maintenance_partial_progress')
+    payload['maintenance_partial_attempt_at'] = current
 
 
 # LLM: Gateway只依赖owner维护领域入口；可注入操作仍归原维护写者，签名适配不提供准入、重试或新写门。
@@ -558,10 +567,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
         payload['maintenance_partial'] = True
     payload['retention_scan_partial'] = bool(getattr(retention, 'scan_partial', False))
     payload['retention_policy_fingerprint'] = getattr(retention, 'policy_fingerprint', '')
-    # 连续两轮partial推进事实全同即记无进展，到期判断据此改按压力重排间隔续作。
-    progress = _partial_progress_token(retention, payload) if payload.get('maintenance_partial') is True else ''
-    payload['maintenance_partial_progress'] = progress
-    payload['maintenance_partial_stalled'] = bool(progress) and progress == previous.get('maintenance_partial_progress')
+    _record_partial_progress(retention, payload, previous, current)
     write_json_file_atomic_unlocked(state_path, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
@@ -1466,6 +1472,13 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         payload = {**previous, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1,
                    'schema_version': 'owner-maintenance.v1', 'maintenance_partial': continuation,
                    'storage_maintenance': storage, **auxiliary}
+        # 锁争用和实际不可读沿原停滞节拍；可续构建不因游标静止而误判停滞。
+        pin_receipts = [state.get('lane_reports', {}).get('subagents', {})
+                        for state in (storage, previous.get('storage_maintenance', {}))]
+        if any(row.get('deferred_reason') == 'pins_incomplete'
+               and (row.get('errors') or row.get('skipped', {}).get('pin_lock_busy'))
+               for row in pin_receipts):
+            _record_partial_progress(None, payload, previous, current)
         write_json_file_atomic_unlocked(state_path, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。

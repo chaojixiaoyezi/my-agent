@@ -1657,10 +1657,10 @@ def maintain_subagents_lane(request) -> dict:
     )
     home = Path(request.home.owner_home_dir)
     pins = None
-    pin_scan = None
+    pin_errors = []
 
     def pin_snapshot():
-        nonlocal pins, pin_scan
+        nonlocal pins
         if pins is None:
             from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
@@ -1668,15 +1668,29 @@ def maintain_subagents_lane(request) -> dict:
             pin_scan = RetentionScanBudget.default(request.config)
             pin_scan.deadline = min(pin_scan.deadline, budget.deadline)
             pins, _ = current_retention_pins(
-                request.home, (), [], now=datetime.fromtimestamp(request.now, timezone.utc),
+                request.home, (), pin_errors, now=datetime.fromtimestamp(request.now, timezone.utc),
                 scan_budget=pin_scan, config=request.config,
             )
         return pins
 
     def incomplete():
-        pending = pin_scan is not None and pin_scan.exhausted()
-        return {**receipt, "complete": not pending, "deferred_reason": "pins_incomplete",
-                "skipped": {**receipt["skipped"], "pins_incomplete": 1}}
+        paused = {**receipt, "cursor": dict(request.cursor)}
+        if pins.deferred_reason == "legal_hold":
+            return {**paused, "complete": True, "deferred_reason": "legal_hold"}
+        # 快照锁忙或重建可以没有任何预算消耗，仍须保留本轮的待扫位置。
+        for error in pin_errors[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]:
+            detail = {"code": error.error_code, "message": error.message}
+            if error.path:
+                path = Path(error.path)
+                if path.is_absolute() and path.is_relative_to(home):
+                    path = path.relative_to(home)
+                if not path.is_absolute() and ".." not in path.parts:
+                    detail["path"] = str(path)
+            paused["errors"].append(detail)
+        skipped = {**receipt["skipped"], "pins_incomplete": 1}
+        if pins.deferred_reason == "pin_lock_busy":
+            skipped["pin_lock_busy"] = 1
+        return {**paused, "deferred_reason": "pins_incomplete", "skipped": skipped}
 
     def still_eligible(run_id, path):
         try:
@@ -1862,7 +1876,6 @@ def maintain_subagents_lane(request) -> dict:
                 elif status not in AGENT_RUN_TERMINAL_STATUSES or pending or _pending_obligation(state_doc) or _has_active_parent_wake(home, run_id, state_doc, wake_lookup=slice_wake_lookup):
                     reason = "transcript_active_or_pending"
                 elif not pin_snapshot().complete:
-                    cursor["directory"] = previous
                     return incomplete()
                 elif time_expired():
                     cursor["directory"] = previous

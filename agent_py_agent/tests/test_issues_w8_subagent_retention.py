@@ -112,8 +112,12 @@ def test_pinned_projection_and_incomplete_pins_are_kept(tmp_path, monkeypatch):
     reports = _drain(home, now)
     assert run.exists() and any(row["protected"].get("projection") for row in reports)
     pins.complete = False
-    reports = _drain(home, now)
-    assert run.exists() and reports[-1]["deferred_reason"] == "pins_incomplete"
+    cursor = {"phase": "projections", "directory": {}, "cycle_generation": 7}
+    receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(_request(home, now, cursor=cursor)))
+    assert receipt["deferred_reason"] == "pins_incomplete" and receipt["complete"] is False
+    assert receipt["cursor"] == cursor and receipt["cycle_generation"] == 7
+    assert receipt["deleted_items"] == receipt["freed_bytes"] == 0
+    assert run.is_dir() and (run / "state.json").is_file() and (run / "events.jsonl").is_file()
 
 
 def test_projection_page_complete_and_bounded_progress(tmp_path):

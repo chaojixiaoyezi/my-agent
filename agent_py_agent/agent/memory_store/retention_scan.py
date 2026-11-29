@@ -5173,6 +5173,7 @@ class _RetentionPins:
     curator_unresolved: set[str] = field(default_factory=set)
     target_rebuild: Any = field(default=None, repr=False)
     verified_targets: set[Path] = field(default_factory=set, repr=False)
+    deferred_reason: str = ""
 
     def __setattr__(self, name, value):
         if name == "paths" and not isinstance(value, _PinPaths):
@@ -5505,7 +5506,8 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
     if error is not None or policy is None or policy.legal_hold:
         if error is not None:
             errors.append(error)
-        return _RetentionPins(owner, complete=False), False
+        reason = "legal_hold" if policy is not None and policy.legal_hold else ""
+        return _RetentionPins(owner, complete=False, deferred_reason=reason), False
     # 工作区目录发现由投影迭代器推进，不能在每动作固定前奏同步枚举所有workspace。
     roots = tuple(dict.fromkeys((*(Path(root).absolute() for root in roots), owner / "conversations")))
     retired = []
@@ -5531,7 +5533,7 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         old.close()
     # 同owner并发只做非阻塞借用；维护线程不能排队持锁等待别的扫描切片。
     if not snapshot.lock.acquire(blocking=False):
-        return _RetentionPins(owner, complete=False), False
+        return _RetentionPins(owner, complete=False, deferred_reason="pin_lock_busy"), False
     try:
         if snapshot.closed:
             return _RetentionPins(owner, complete=False), False
