@@ -2456,6 +2456,15 @@ def _provider_transient_turn_resume_marker(
     not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
     if deadline_at and max(now, not_before) >= deadline_at:
         return None
+    backoff_key = (plan.backoff_key if plan is not None else "") or str(
+        getattr(failure, "provider_backoff_key", "") or getattr(failure, "key", "") or ""
+    )
+    raw_backoff_gen = (
+        plan.backoff_generation
+        if plan is not None and plan.backoff_generation > 0
+        else getattr(failure, "provider_backoff_generation", 0)
+    )
+    backoff_generation = raw_backoff_gen if type(raw_backoff_gen) is int and raw_backoff_gen > 0 else 0
     marker = {
         "schema_version": "gateway_provider_transient_resume.v1",
         "error_code": error_code or "TRANSIENT_ERROR",
@@ -2470,6 +2479,23 @@ def _provider_transient_turn_resume_marker(
         marker["admission_deferred"] = True
     if not_before:
         marker["not_before_at"] = not_before
+    if backoff_key:
+        marker["backoff_key"] = backoff_key
+        if backoff_generation > 0:
+            marker["backoff_generation"] = backoff_generation
+        from .recovery import remember_provider_backoff_route
+
+        try:
+            lease_epoch = max(0, int(request.get("lease_epoch") or 0))
+        except (TypeError, ValueError):
+            lease_epoch = 0
+        remember_provider_backoff_route(
+            str(context.get("request_id") or request.get("id") or ""),
+            str(request.get("execution_attempt_id") or ""),
+            lease_epoch,
+            backoff_key,
+            backoff_generation,
+        )
     return marker
 
 

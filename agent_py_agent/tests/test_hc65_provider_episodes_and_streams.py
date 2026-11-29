@@ -157,7 +157,7 @@ def test_half_open_waiter_parks_without_repreparing_and_reenters_after_notificat
     gate = backoff.ProviderBackoff()
     monkeypatch.setattr(backoff, "SHARED_PROVIDER_BACKOFF", gate)
     endpoint = "http://127.0.0.1:65534"
-    key = backoff.provider_backoff_digest(endpoint, "", "")
+    key = backoff.provider_backoff_digest((endpoint, "", ""))
     probe, _, _ = gate.reserve(key, resumed=True)
     prepared = []
 
@@ -235,7 +235,7 @@ def test_paused_waiter_cancellation_does_not_release_the_current_probe(monkeypat
     gate = backoff.ProviderBackoff()
     monkeypatch.setattr(backoff, "SHARED_PROVIDER_BACKOFF", gate)
     endpoint = "http://127.0.0.1:65534"
-    key = backoff.provider_backoff_digest(endpoint, "", "")
+    key = backoff.provider_backoff_digest((endpoint, "", ""))
     probe, _, _ = gate.reserve(key, resumed=True)
     prepared = []
 

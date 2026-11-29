@@ -744,6 +744,15 @@ def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, 
         raise RuntimeError("foreground dispatch failed")
 
     monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", ready_busy)
+    # R5-F04：首次预期非阻塞争用记入 deferral 计数，不刷 [gateway-loop-error] 也不污染派发健康。
+    assert dispatcher._ready_index_lane_step(()) > 0
+    first_busy = loop_health.snapshot()
+    assert first_busy["dispatch_tick_errors"] == 0
+    assert first_busy["last_dispatch_tick_error"] == {}
+    assert first_busy["loop_deferral_counts"] == {"ready-index": 1}
+    assert first_busy["loop_error_counts"] == {}
+
+    # 连续争用越过首次推迟阈值后记入 ready-index 循环错误，仍不污染派发计数。
     assert dispatcher._ready_index_lane_step(()) > 0
     ready_only = loop_health.snapshot()
     assert ready_only["dispatch_tick_errors"] == 0

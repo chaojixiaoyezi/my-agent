@@ -12,6 +12,7 @@ import time
 import uuid
 from copy import copy, deepcopy
 from dataclasses import replace
+from functools import partial
 from heapq import heapify, heappop, heappush
 from itertools import count
 from threading import Lock
@@ -718,8 +719,10 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                 local_record._batch_worker = True
                 local_record._defer_step_retry = True
                 local_record._defer_foreach = True
-                fut = submit_workflow_step(engine, local_record, _run_step_worker,
-                    engine, deepcopy(step), spec, dict(outputs), definition, local_record,
+                fut = submit_workflow_step(
+                    engine,
+                    local_record,
+                    partial(_run_step_worker, engine, deepcopy(step), spec, dict(outputs), definition, local_record),
                     coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
                 )
                 active_futures[fut] = step

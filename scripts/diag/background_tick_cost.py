@@ -125,9 +125,14 @@ def _observe_reads(counters: _Counters) -> Iterator[None]:
         with transaction(store, wait_check=wait_check) as current:
             yield current
 
-    def counted_scan(transaction: ProcessSessionTransaction, **budget):
+    def counted_scan(
+        transaction: ProcessSessionTransaction,
+        *,
+        max_entries: int = 100000,
+        max_ms: float | None = None,
+    ):
         counters.process_scans += 1
-        return scan(transaction, **budget)
+        return scan(transaction, max_entries=max_entries, max_ms=max_ms)
 
     scheduler_module._read_store_bytes = counted_read
     ProcessSessionStore.transaction = counted_transaction

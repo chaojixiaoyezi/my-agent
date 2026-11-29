@@ -261,7 +261,7 @@ def test_cancelled_waiter_keeps_active_probe_fenced_until_transport_exits(monkey
     clock = _Clock()
     gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
-    key = pb.provider_backoff_digest(ENDPOINT, "", "")
+    key = pb.provider_backoff_digest((ENDPOINT, "", ""))
     first, _ = gate.acquire(key)
     gate.finish(first, outcome="failed")
     clock.now += pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
@@ -315,7 +315,7 @@ def test_origin_normalization_and_profile_digest_hide_credentials():
     route = pb.provider_backoff_route_identity("https://example.test:443/api/?key=secret")
     same = pb.provider_backoff_route_identity("https://EXAMPLE.test/api?key=secret")
     assert route == same and len(route) == 64 and "secret" not in route
-    assert pb.provider_backoff_digest(route, "profile-a") != pb.provider_backoff_digest(route, "profile-b")
+    assert pb.provider_backoff_digest((route, "profile-a")) != pb.provider_backoff_digest((route, "profile-b"))
 
 
 def test_normal_model_scope_keeps_same_wire_distinct_profiles_isolated(tmp_path):
@@ -401,7 +401,7 @@ def test_deadline_after_physical_admission_prevents_send_and_returns_permit(monk
                 retry.run_with_provider_transient_auto_resume(lambda: http.post_json(request))
 
     assert sends == []
-    key = pb.provider_backoff_digest(ENDPOINT, "profile-a", "")
+    key = pb.provider_backoff_digest((ENDPOINT, "profile-a", ""))
     replacement, wait = gate.acquire(key, resumed=True)
     assert replacement is not None and replacement.probe and wait == 0
     gate.finish(replacement, outcome="success")

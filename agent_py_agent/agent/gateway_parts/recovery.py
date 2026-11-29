@@ -20,6 +20,7 @@ import json
 import math
 import threading
 import time
+from collections import OrderedDict
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -50,7 +51,7 @@ from .loop_health import segment_stage
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
-from .request_ready_index import move_pending_request
+from .request_ready_index import coalesce_ready_notifications, move_pending_request
 from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
 if TYPE_CHECKING:
@@ -228,25 +229,26 @@ def recover_gateway_processing_requests_report(
         planned_restart=bool(startup and planned_restart),
     )
     context = replace(context, process_lease_observations={})
-    for request_path in sorted(paths.processing.glob("*.json")):
-        summary["checked"] += 1
-        payload_report = read_json_file_report(
-            request_path, context="gateway.recovery.processing.read"
-        )
-        if payload_report.load_error is not None:
-            load_errors.append(payload_report.load_error)
-        try:
-            action = _recover_one_processing_request(paths, request_path, context, payload_report)
-        except Exception as exc:
-            committed, report = _recovery_failure_observation(
-                paths, request_path, payload_report.payload, exc
+    with coalesce_ready_notifications(paths.inbox):
+        for request_path in sorted(paths.processing.glob("*.json")):
+            summary["checked"] += 1
+            payload_report = read_json_file_report(
+                request_path, context="gateway.recovery.processing.read"
             )
-            if committed:
-                summary[committed] += 1
-            load_errors.append(report)
-            continue
-        if action in summary:
-            summary[action] += 1
+            if payload_report.load_error is not None:
+                load_errors.append(payload_report.load_error)
+            try:
+                action = _recover_one_processing_request(paths, request_path, context, payload_report)
+            except Exception as exc:
+                committed, report = _recovery_failure_observation(
+                    paths, request_path, payload_report.payload, exc
+                )
+                if committed:
+                    summary[committed] += 1
+                load_errors.append(report)
+                continue
+            if action in summary:
+                summary[action] += 1
     return GatewayProcessingRecoveryReport(summary, load_errors)
 
 
@@ -1704,6 +1706,44 @@ def _requeue_stale_processing(paths, request_path, payload, context) -> str:
         return ""
 
 
+# 同进程内由 request_execution 传递到重排收尾的有界线路提示表上限（条），避免在重排交接间丢掉退避线路身份。
+_PENDING_BACKOFF_ROUTES_LOCK = threading.Lock()
+_PENDING_BACKOFF_ROUTES: OrderedDict[tuple[str, str, int], tuple[str, int]] = OrderedDict()
+
+
+# 函数用途: 暂存一次待重排请求的供应商退避线路及代次，供紧随其后的重排收尾消费，有界 LRU 防止泄漏。
+def remember_provider_backoff_route(
+    request_id: str,
+    execution_attempt_id: str,
+    lease_epoch: int,
+    backoff_key: str,
+    backoff_generation: int = 0,
+) -> None:
+    if not request_id or not backoff_key:
+        return
+    key = (str(request_id), str(execution_attempt_id or ""), max(0, int(lease_epoch or 0)))
+    gen = backoff_generation if type(backoff_generation) is int and backoff_generation > 0 else 0
+    from ..backends.provider_backoff import PROVIDER_BACKOFF_MAX_KEYS_COUNT
+
+    with _PENDING_BACKOFF_ROUTES_LOCK:
+        _PENDING_BACKOFF_ROUTES[key] = (str(backoff_key), gen)
+        _PENDING_BACKOFF_ROUTES.move_to_end(key)
+        while len(_PENDING_BACKOFF_ROUTES) > PROVIDER_BACKOFF_MAX_KEYS_COUNT:
+            _PENDING_BACKOFF_ROUTES.popitem(last=False)
+
+
+# 函数用途: 取出并消费指定执行代次暂存的供应商退避线路提示（无匹配返回空元组）。
+def _consume_provider_backoff_route(
+    request_id: str,
+    execution_attempt_id: str,
+    lease_epoch: int,
+) -> tuple[str, int]:
+    key = (str(request_id), str(execution_attempt_id or ""), max(0, int(lease_epoch or 0)))
+    with _PENDING_BACKOFF_ROUTES_LOCK:
+        entry = _PENDING_BACKOFF_ROUTES.pop(key, None)
+    return entry if entry is not None else ("", 0)
+
+
 # LLM: 供应商故障自动续跑的输入载体：次数、错误码与调用方会话存储收在一起，保持主函数参数不增长
 #   （code-size 参数守卫）；只承载结构化事实，不改任何状态。
 # 类用途: 保存一次供应商故障重排要用的结构化输入。
@@ -1721,6 +1761,8 @@ class ProviderTransientResume:
     logical_call_id: str = ""
     episode_generation: int = 0
     admission_deferred: bool = False
+    backoff_key: str = ""
+    backoff_generation: int = 0
 
 
 # LLM: 供应商临时故障的回合级重排：请求保留同一身份写回 inbox（status=pending、priority=recovery、
@@ -1776,7 +1818,16 @@ def _provider_transient_requeue_locked(
 
     mark_pending_retry_wait(requeued, processing_path)
     write_json_file_atomic(processing_path, requeued)
-    move_pending_request(processing_path, target, requeued)
+    move_pending_request(processing_path, target, requeued, coalesce=True)
+    backoff_key = str(requeued.get("active_turn_recovery", {}).get("provider_backoff_key") or "")
+    if backoff_key or request_id:
+        from ..backends.provider_backoff import (
+            provider_shared_backoff_open_seconds,
+            release_provider_backoff_probe,
+        )
+
+        still_open = bool(backoff_key and provider_shared_backoff_open_seconds(backoff_key) > 0.0)
+        release_provider_backoff_probe(request_id, key=backoff_key, wake=not still_open)
     if isinstance(fresh.get("conversation_claim"), dict):
         from .request_worker import pin_gateway_conversation
 
@@ -1853,7 +1904,8 @@ def acknowledge_provider_retry_episode(paths, processing_path, request_id, *, ex
                 return False
             marker = dict(marker)
             for field in ("provider_logical_call_id", "provider_episode_generation",
-                          "provider_first_failed_at", "provider_retry_deadline_at", "provider_resume_count"):
+                          "provider_first_failed_at", "provider_retry_deadline_at", "provider_resume_count",
+                          "provider_backoff_key", "provider_backoff_generation", "provider_admission_deferred"):
                 marker.pop(field, None)
             write_json_file_atomic(processing_path, dict(current, active_turn_recovery=marker), durability="state")
             return True
@@ -1947,6 +1999,34 @@ def _provider_transient_requeued_payload(
         requeued["active_turn_recovery"].update(
             provider_logical_call_id=identity[0], provider_episode_generation=identity[1],
         )
+    resolved_backoff_key = resume.backoff_key if isinstance(resume.backoff_key, str) else ""
+    resolved_backoff_gen = (
+        resume.backoff_generation
+        if type(resume.backoff_generation) is int and resume.backoff_generation > 0
+        else 0
+    )
+    if not resolved_backoff_key:
+        cached_key, cached_gen = _consume_provider_backoff_route(
+            request_id, dead_attempt_id, _gateway_lease_epoch(fresh),
+        )
+        resolved_backoff_key = cached_key
+        resolved_backoff_gen = cached_gen
+    if not resolved_backoff_key:
+        prior_marker = fresh.get("active_turn_recovery")
+        if (isinstance(prior_marker, dict)
+                and prior_marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA
+                and prior_marker.get("request_id") == request_id):
+            prior_key = prior_marker.get("provider_backoff_key")
+            prior_gen = prior_marker.get("provider_backoff_generation")
+            if isinstance(prior_key, str) and prior_key:
+                resolved_backoff_key = prior_key
+                resolved_backoff_gen = prior_gen if type(prior_gen) is int and prior_gen > 0 else 0
+    if resolved_backoff_key:
+        requeued["active_turn_recovery"]["provider_backoff_key"] = resolved_backoff_key
+        if resolved_backoff_gen > 0:
+            requeued["active_turn_recovery"]["provider_backoff_generation"] = resolved_backoff_gen
+        if resume.admission_deferred:
+            requeued["active_turn_recovery"]["provider_admission_deferred"] = True
     for key in (
         "execution_attempt_id",
         "lease_owner",
@@ -2041,6 +2121,18 @@ def _active_turn_recovery_marker(
                       provider_episode_generation=episode["episode_generation"])
     if pin_identity := _provider_recovery_pin_execution(fresh):
         marker["provider_pin_execution"] = pin_identity
+    prior_marker = fresh.get("active_turn_recovery")
+    if (isinstance(prior_marker, dict)
+            and prior_marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA
+            and prior_marker.get("request_id") == request_id):
+        prior_key = prior_marker.get("provider_backoff_key")
+        if isinstance(prior_key, str) and prior_key:
+            marker["provider_backoff_key"] = prior_key
+            prior_gen = prior_marker.get("provider_backoff_generation")
+            if type(prior_gen) is int and prior_gen > 0:
+                marker["provider_backoff_generation"] = prior_gen
+            if prior_marker.get("provider_admission_deferred") is True:
+                marker["provider_admission_deferred"] = True
     return marker
 
 
@@ -3231,7 +3323,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
 
     mark_pending_retry_wait(requeued, claim.path)
     write_json_file_atomic(claim.path, requeued)
-    move_pending_request(claim.path, target, requeued)
+    move_pending_request(claim.path, target, requeued, coalesce=True)
     from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
 
     # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
@@ -3290,7 +3382,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context):
 
     mark_pending_retry_wait(requeued, request_path)
     write_json_file_atomic(request_path, requeued)
-    move_pending_request(request_path, paths.inbox / request_path.name, requeued)
+    move_pending_request(request_path, paths.inbox / request_path.name, requeued, coalesce=True)
     return "requeued"
 
 

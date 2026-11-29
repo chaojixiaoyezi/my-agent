@@ -370,11 +370,20 @@ def _workflow_script_runtime_options(agent, *, invoke=None):
         invoke = _workflow_host_context(agent, getattr(agent, '_current_run_params', None))
     admit = options['delivery_handler']
 
-    def deliver(**intent):
+    def deliver(*, run_id, task_id, request_key, message, attachments):
         if getattr(agent, '_current_run_params', None) is not None:
-            return admit(**intent)
+            return admit(
+                run_id=run_id, task_id=task_id, request_key=request_key,
+                message=message, attachments=attachments,
+            )
         # 原投递入口仍验证 Gateway 执行生命周期、目标、取消和宿主运行身份。
-        return invoke(lambda: admit(**intent), executor_checks_authority=True)
+        return invoke(
+            lambda: admit(
+                run_id=run_id, task_id=task_id, request_key=request_key,
+                message=message, attachments=attachments,
+            ),
+            executor_checks_authority=True,
+        )
 
     options['delivery_handler'] = deliver
     return options
