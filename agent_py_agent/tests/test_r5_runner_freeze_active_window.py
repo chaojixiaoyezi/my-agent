@@ -92,6 +92,23 @@ def _ended_task(
     )
 
 
+def _sync_seeded_stop_dirty_state(db, run_ids: list[str]) -> None:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_dirty_runs'").fetchone() is None:
+        return
+    for start in range(0, len(run_ids), 400):
+        chunk = run_ids[start:start + 400]
+        marks = ",".join("?" for _ in chunk)
+        db.execute(f"DELETE FROM stop_dirty_runs WHERE run_id IN ({marks})", chunk)
+    if (
+        db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() == (1,)
+        and db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is None
+        and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
+    ):
+        seq_row = db.execute("SELECT value FROM meta WHERE key='stop_dirty_seq'").fetchone()
+        if seq_row is not None:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision', ?)", (seq_row[0],))
+
+
 def _bulk_seed_exited_runs_in_index(
     index: SubagentRunIndex,
     *,
@@ -107,12 +124,14 @@ def _bulk_seed_exited_runs_in_index(
         member_rows = []
         stop_rows = []
         lookup_rows = []
+        seeded_ids = []
         has_stop_table = (
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_obligations'").fetchone()
             is not None
         )
         for i in range(count):
             run_id = f"{prefix}-{i:05d}"
+            seeded_ids.append(run_id)
             runs_rows.append((run_id, 0, 0, ended_at, 0))
             member_rows.append((root_id, "lineage", run_id))
             member_rows.append((run_id, "lineage", run_id))
@@ -134,6 +153,7 @@ def _bulk_seed_exited_runs_in_index(
                 "INSERT OR IGNORE INTO stop_obligations(scope_id,kind,run_id,stop_open,stop_exit_at) VALUES (?,?,?,?,?)",
                 stop_rows,
             )
+            _sync_seeded_stop_dirty_state(db, seeded_ids)
 
 
 @pytest.mark.parametrize("historical_count", [512, 513])
@@ -514,6 +534,7 @@ def test_sixty_roots_with_thirty_thousand_unrelated_host_slots_freezes_bounded(h
             "INSERT OR IGNORE INTO stop_obligations(scope_id,kind,run_id,stop_open,stop_exit_at) VALUES (?,?,?,?,?)",
             stops,
         )
+        _sync_seeded_stop_dirty_state(db, foreign_ids)
 
     # 在当前会话绑定 60 个目标根（其中 target-root-40 为活动命名 Audit run_epoch=2，验证全链纪元排除）。
     target_roots = [f"target-root-{i:02d}" for i in range(60)]

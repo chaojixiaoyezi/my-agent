@@ -183,8 +183,8 @@ class _RunIndexPool(PooledSqlite):
         if not self._check_stop_index:
             return True
         return db.execute(
-            "SELECT 1 FROM meta WHERE key='stop_index_ready'"
-        ).fetchone() is not None
+            "SELECT count(*) FROM meta WHERE key IN ('stop_index_ready','stop_projection_revision')"
+        ).fetchone() == (2,)
 
     def _initialize(self, db):
         # 只有实际安装或迁移会推进整个路径的池代次。
@@ -275,7 +275,6 @@ class SubagentRunIndex:
             _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
-        self._ensure_stop_obligation_projection(db)
         if db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() != (4,):
             with os.scandir(self.workspace) as entries:
                 sampled = list(islice(entries, 8))
@@ -285,42 +284,191 @@ class SubagentRunIndex:
                            [("complete", int(not legacy)), ("offset", 0),
                             ("inventory_ready", int(not legacy)), ("schema", 4),
                             ("stop_index_ready", int(not legacy))])
-            db.execute("DELETE FROM stop_index_backfill")
+            db.execute("DELETE FROM meta WHERE key='stop_projection_revision'")
+        self._ensure_stop_obligation_projection(db)
+
+    _STOP_PROJECTION_DDL = (
+        """CREATE TABLE IF NOT EXISTS stop_obligations (
+            scope_id TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL,
+            stop_open INTEGER NOT NULL, stop_exit_at REAL NOT NULL,
+            PRIMARY KEY(scope_id, kind, run_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS stop_obligations_run ON stop_obligations(run_id)",
+        """CREATE INDEX IF NOT EXISTS stop_obligations_open
+            ON stop_obligations(scope_id, kind, run_id) WHERE stop_open=1""",
+        """CREATE INDEX IF NOT EXISTS stop_obligations_exit
+            ON stop_obligations(scope_id, kind, stop_exit_at DESC, run_id)
+            WHERE stop_open=0 AND stop_exit_at>0""",
+        "CREATE INDEX IF NOT EXISTS membership_run_scope ON membership(run_id, kind, scope_id)",
+        """CREATE TABLE IF NOT EXISTS stop_index_backfill (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            after_run_id TEXT NOT NULL,
+            had_errors INTEGER NOT NULL DEFAULT 0
+        )""",
+        """CREATE TABLE IF NOT EXISTS stop_dirty_runs (
+            run_id TEXT PRIMARY KEY,
+            dirty_rev INTEGER NOT NULL
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_runs_insert
+        AFTER INSERT ON runs
+        WHEN NEW.pending = 0
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (NEW.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_runs_update
+        AFTER UPDATE ON runs
+        WHEN NEW.pending = 0
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (NEW.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_runs_delete
+        AFTER DELETE ON runs
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (OLD.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_membership_insert
+        AFTER INSERT ON membership
+        WHEN NEW.kind IN ('lineage', 'request', 'status')
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (NEW.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_membership_update
+        AFTER UPDATE ON membership
+        WHEN NEW.kind IN ('lineage', 'request', 'status') OR OLD.kind IN ('lineage', 'request', 'status')
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (OLD.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (NEW.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+        """CREATE TRIGGER IF NOT EXISTS stop_dirty_membership_delete
+        AFTER DELETE ON membership
+        WHEN OLD.kind IN ('lineage', 'request', 'status')
+        BEGIN
+            UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
+            INSERT INTO stop_dirty_runs(run_id, dirty_rev)
+            VALUES (OLD.run_id, (SELECT value FROM meta WHERE key = 'stop_dirty_seq'))
+            ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        END""",
+    )
 
     @staticmethod
-    def _ensure_stop_obligation_projection(db) -> bool:
-        """安装停止未结责任表及部分索引；旧库若已有 runs 行则标记待有界回填，绝不伪装就绪。"""
+    def _stop_dirty_seq(db) -> int:
+        row = db.execute("SELECT value FROM meta WHERE key='stop_dirty_seq'").fetchone()
+        if row is None or type(row[0]) is not int or row[0] <= 0:
+            raise SubagentRunIndexUnavailable("stop dirty sequence is unavailable")
+        return row[0]
+
+    @staticmethod
+    def _is_stop_index_ready(db) -> bool:
+        meta = dict(db.execute(
+            "SELECT key, value FROM meta WHERE key IN "
+            "('stop_index_ready', 'stop_dirty_seq', 'stop_projection_revision')",
+        ))
+        if meta.get("stop_index_ready") != 1:
+            return False
+        seq = meta.get("stop_dirty_seq")
+        rev = meta.get("stop_projection_revision")
+        if type(seq) is not int or type(rev) is not int or seq <= 0 or rev <= 0 or seq != rev:
+            return False
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_dirty_runs'",
+        ).fetchone() is None:
+            return False
+        if db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None:
+            return False
+        if db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is not None:
+            return False
+        return True
+
+    @classmethod
+    def _acknowledge_stop_dirty_run(
+        cls, db, run_id: str, *, max_rev: int | None = None, exact_rev: int | None = None,
+    ) -> None:
+        if exact_rev is not None:
+            db.execute("DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?", (run_id, exact_rev))
+        elif max_rev is not None:
+            db.execute("DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev<=?", (run_id, max_rev))
+        if (
+            db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() == (1,)
+            and db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is None
+            and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
+        ):
+            seq = cls._stop_dirty_seq(db)
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision',?)", (seq,))
+
+    @classmethod
+    def _ensure_stop_obligation_projection(cls, db) -> bool:
+        """安装停止未结责任表、部分索引及回退脏跟踪；旧库或未打标库若已有 runs 行则标记待有界回填，绝不伪装就绪。"""
         had_table = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_obligations'",
         ).fetchone() is not None
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS stop_obligations (
-                scope_id TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL,
-                stop_open INTEGER NOT NULL, stop_exit_at REAL NOT NULL,
-                PRIMARY KEY(scope_id, kind, run_id)
-            );
-            CREATE INDEX IF NOT EXISTS stop_obligations_run ON stop_obligations(run_id);
-            CREATE INDEX IF NOT EXISTS stop_obligations_open
-                ON stop_obligations(scope_id, kind, run_id) WHERE stop_open=1;
-            CREATE INDEX IF NOT EXISTS stop_obligations_exit
-                ON stop_obligations(scope_id, kind, stop_exit_at DESC, run_id)
-                WHERE stop_open=0 AND stop_exit_at>0;
-            CREATE INDEX IF NOT EXISTS membership_run_scope
-                ON membership(run_id, kind, scope_id);
-            CREATE TABLE IF NOT EXISTS stop_index_backfill (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                after_run_id TEXT NOT NULL,
-                had_errors INTEGER NOT NULL DEFAULT 0
-            );
-        """)
-        existing = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
-        if existing is None:
-            complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
-            has_runs = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
-            ready = int(complete and not has_runs)
-            db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_index_ready',?)", (ready,))
+        had_dirty_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_dirty_runs'",
+        ).fetchone() is not None
+        had_rev = db.execute(
+            "SELECT value FROM meta WHERE key='stop_projection_revision'",
+        ).fetchone()
+        existing_ready = db.execute(
+            "SELECT value FROM meta WHERE key='stop_index_ready'",
+        ).fetchone()
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_dirty_seq', 1)")
+        for ddl in cls._STOP_PROJECTION_DDL:
+            db.execute(ddl)
+        has_runs = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+        complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
+        dirty_exists = db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None
+        changed = (not had_table) or (not had_dirty_table) or (had_rev is None)
+
+        if had_rev is None:
+            # 首次安装或从无修订号旧版/回退前 HEAD 升级：若库内已有 runs 行，必须经过一次完整核验回填。
+            if has_runs:
+                db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_index_ready', 0)")
+                db.execute("INSERT OR IGNORE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
+                db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_projection_revision', 0)")
+            else:
+                ready = int(complete)
+                db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_index_ready',?)", (ready,))
+                seq = cls._stop_dirty_seq(db)
+                db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_projection_revision', ?)", (seq,))
             return True
-        return not had_table
+
+        if existing_ready is None:
+            if has_runs:
+                db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_index_ready', 0)")
+                db.execute("INSERT OR IGNORE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
+            else:
+                db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_index_ready', ?)", (int(complete),))
+            changed = True
+        elif (
+            existing_ready == (0,)
+            and has_runs
+            and had_rev == (0,)
+            and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
+        ):
+            db.execute("INSERT OR IGNORE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
+            changed = True
+
+        if dirty_exists and db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() != (0,):
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_index_ready', 0)")
+            changed = True
+
+        return changed
 
     @staticmethod
     def _ensure_skill_reference_projection(db):
@@ -650,6 +798,7 @@ class SubagentRunIndex:
         db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
         if projection.stop_obligations:
             db.executemany("INSERT INTO stop_obligations VALUES (?,?,?,?,?)", projection.stop_obligations)
+        self._acknowledge_stop_dirty_run(db, run_id, max_rev=self._stop_dirty_seq(db))
         self._write_skill_reference_fingerprint(db, run_id, projection.skill_digest)
         if any(row[1] == "status" and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
             previous_members = set()
@@ -763,12 +912,14 @@ class SubagentRunIndex:
     def stop_readiness(self) -> dict[str, bool]:
         """核对基础覆盖、未结提交与停止未结责任索引的就绪状态，不改变 readiness() 原字段集。"""
         with self.committed() as db:
-            meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('complete','stop_index_ready')"))
+            db.execute("BEGIN")
+            complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
             pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
+            stop_ready = self._is_stop_index_ready(db)
             return {
-                "complete": meta.get("complete") == 1,
+                "complete": complete == (1,),
                 "pending": bool(pending),
-                "stop_ready": meta.get("stop_index_ready") == 1,
+                "stop_ready": stop_ready,
             }
 
     # LLM: 同一连接读取覆盖状态，不为观察触发迁移；pending 只提供数量不打印任务正文。
@@ -887,8 +1038,7 @@ class SubagentRunIndex:
         with self.committed() as db:
             db.execute("BEGIN")
             self._require_coverage(db)
-            ready = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
-            if ready != (1,):
+            if not self._is_stop_index_ready(db):
                 raise SubagentRunIndexUnavailable(
                     "subagent stop obligation index backfill is pending",
                     stop_backfill_pending=True,
@@ -1350,81 +1500,153 @@ class SubagentRunIndex:
                 changed = db.execute("UPDATE meta SET value=? WHERE key='complete' AND value!=?",
                                      (int(first_pending is None), int(first_pending is None))).rowcount
                 if first_pending is None:
-                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
-                    db.execute("DELETE FROM stop_index_backfill")
+                    has_stop_backfill = db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is not None
+                    has_dirty = db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None
+                    if not has_stop_backfill and not has_dirty:
+                        seq = self._stop_dirty_seq(db)
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision',?)", (seq,))
                 if changed:
                     db.run_creation_basis_changed = True
             return {**self.coverage(), "loaded": loaded, "errors": errors}
 
-    def backfill_stop_obligations(self, loader, *, batch_size=64) -> dict[str, object]:
-        """旧 schema=4 索引库按有界游标分片回填 stop_obligations，中断或冷重启后从原游标续扫，有错绝不标就绪。"""
+    def _repair_stop_obligation_row(self, loader, run_id: str, *, observed_dirty_rev: int | None) -> None:
         from .service import _canonical_state_guard_path
 
+        validate_opaque_id(run_id, kind="run_id")
+        with locked_json_path(_canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))):
+            task = loader(run_id)
+            if task.id != run_id:
+                raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
+            projection = self._prepare_projection(task)
+            with self.connect(write=True) as db:
+                pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if pending_now is None:
+                    db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+                    if observed_dirty_rev is not None:
+                        db.execute(
+                            "DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",
+                            (run_id, observed_dirty_rev),
+                        )
+                    return
+                if pending_now[0] == 1:
+                    raise _PendingStopBackfillCommit("pending canonical commit")
+                db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+                if projection.stop_obligations:
+                    db.executemany(
+                        "INSERT INTO stop_obligations VALUES (?,?,?,?,?)",
+                        projection.stop_obligations,
+                    )
+                if observed_dirty_rev is not None:
+                    db.execute(
+                        "DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",
+                        (run_id, observed_dirty_rev),
+                    )
+
+    def backfill_stop_obligations(self, loader, *, batch_size=64) -> dict[str, object]:
+        """旧 schema=4 索引库或回退脏行按有界游标/脏账本分片回填 stop_obligations，中断或冷重启后继续，有错绝不标就绪。"""
         size = min(256, max(1, int(batch_size)))
         with locked_json_path(self.workspace / ".run-index-maintenance.guard"):
             with self.connect(write=True) as db:
                 self._ensure_stop_obligation_projection(db)
-                if db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() == (1,):
+                if self._is_stop_index_ready(db):
                     return {"stop_ready": True, "cursor": "", "processed": 0, "remaining": 0, "errors": []}
                 row = db.execute("SELECT after_run_id, had_errors FROM stop_index_backfill WHERE id=1").fetchone()
-                cursor = str(row[0]) if row is not None else ""
-                had_errors = bool(row[1]) if row is not None else False
-                batch = list(db.execute(
-                    "SELECT run_id, pending FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
-                    (cursor, size),
-                ))
+                if row is not None:
+                    mode = "full"
+                    cursor = str(row[0])
+                    had_errors = bool(row[1])
+                    batch = list(db.execute(
+                        "SELECT r.run_id, r.pending, d.dirty_rev "
+                        "FROM runs r LEFT JOIN stop_dirty_runs d ON d.run_id=r.run_id "
+                        "WHERE r.run_id>? ORDER BY r.run_id LIMIT ?",
+                        (cursor, size),
+                    ))
+                else:
+                    mode = "dirty"
+                    cursor = ""
+                    had_errors = False
+                    batch = list(db.execute(
+                        "SELECT d.run_id, r.pending, d.dirty_rev "
+                        "FROM stop_dirty_runs d LEFT JOIN runs r ON r.run_id=d.run_id "
+                        "ORDER BY d.run_id LIMIT ?",
+                        (size,),
+                    ))
             processed = 0
             errors: list[dict[str, str]] = []
-            for run_id, is_pending in batch:
+            for run_id, is_pending, observed_dirty_rev in batch:
+                if is_pending is None:
+                    # 原 runs 行已被删除（例如回退期执行过删除），清理陈旧停止责任并核销对应脏版本号。
+                    with self.connect(write=True) as db:
+                        now_row = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                        if now_row is None:
+                            db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+                            if observed_dirty_rev is not None:
+                                db.execute(
+                                    "DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",
+                                    (run_id, observed_dirty_rev),
+                                )
+                            processed += 1
+                        else:
+                            had_errors = True
+                            errors.append({
+                                "run_id": run_id,
+                                "error_type": "PendingCanonicalCommit" if now_row[0] else "ConcurrentRunInsert",
+                            })
+                    continue
                 if is_pending:
                     had_errors = True
                     errors.append({"run_id": run_id, "error_type": "PendingCanonicalCommit"})
                     continue
                 try:
-                    validate_opaque_id(run_id, kind="run_id")
-                    with locked_json_path(_canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))):
-                        task = loader(run_id)
-                        if task.id != run_id:
-                            raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
-                        projection = self._prepare_projection(task)
-                        with self.connect(write=True) as db:
-                            pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                            if pending_now is not None and pending_now[0] == 1:
-                                had_errors = True
-                                errors.append({"run_id": run_id, "error_type": "PendingCanonicalCommit"})
-                                continue
-                            db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
-                            if projection.stop_obligations:
-                                db.executemany(
-                                    "INSERT INTO stop_obligations VALUES (?,?,?,?,?)",
-                                    projection.stop_obligations,
-                                )
+                    self._repair_stop_obligation_row(loader, run_id, observed_dirty_rev=observed_dirty_rev)
                     processed += 1
+                except _PendingStopBackfillCommit:
+                    had_errors = True
+                    errors.append({"run_id": run_id, "error_type": "PendingCanonicalCommit"})
                 except Exception as exc:  # noqa: BLE001 单行不可读保持未就绪并留可诊断错误
                     had_errors = True
                     errors.append({"run_id": run_id, "error_type": type(exc).__name__})
-            next_cursor = batch[-1][0] if batch else cursor
+
             with self.connect(write=True) as db:
-                has_more = db.execute("SELECT 1 FROM runs WHERE run_id>? LIMIT 1", (next_cursor,)).fetchone() is not None
-                if not has_more and not had_errors:
-                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
-                    db.execute("DELETE FROM stop_index_backfill")
-                    ready = True
-                    next_cursor = ""
-                elif not has_more:
-                    # 本轮扫完但有未决/坏行：保持 stop_index_ready=0，游标复位待下轮重试。
-                    db.execute("INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
-                    ready = False
-                    next_cursor = ""
+                if mode == "full":
+                    next_cursor = batch[-1][0] if batch else cursor
+                    has_more = db.execute(
+                        "SELECT 1 FROM runs WHERE run_id>? LIMIT 1", (next_cursor,),
+                    ).fetchone() is not None
+                    if not has_more and not had_errors:
+                        db.execute("DELETE FROM stop_index_backfill")
+                        next_cursor = ""
+                    elif not has_more:
+                        # 本轮扫完但有未决/坏行：保持 stop_index_ready=0，游标复位待下轮重试。
+                        db.execute("INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
+                        next_cursor = ""
+                    else:
+                        db.execute(
+                            "INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,?,?)",
+                            (next_cursor, int(had_errors)),
+                        )
                 else:
-                    db.execute(
-                        "INSERT OR REPLACE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,?,?)",
-                        (next_cursor, int(had_errors)),
-                    )
+                    next_cursor = ""
+
+                has_backfill = db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is not None
+                dirty_remaining = db.execute("SELECT count(*) FROM stop_dirty_runs").fetchone()[0]
+                complete_ok = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
+                if not has_backfill and dirty_remaining == 0 and not had_errors and complete_ok:
+                    seq = self._stop_dirty_seq(db)
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision',?)", (seq,))
+                    ready = True
+                    remaining = 0
+                else:
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',0)")
                     ready = False
-                remaining = 0 if ready else db.execute(
-                    "SELECT count(*) FROM runs WHERE run_id>?", (next_cursor,),
-                ).fetchone()[0]
+                    full_remaining = (
+                        db.execute("SELECT count(*) FROM runs WHERE run_id>?", (next_cursor,)).fetchone()[0]
+                        if has_backfill
+                        else 0
+                    )
+                    remaining = full_remaining + dirty_remaining
             return {
                 "stop_ready": ready,
                 "cursor": next_cursor,
@@ -1585,8 +1807,12 @@ class SubagentRunIndex:
                 offset = first - 1 if first is not None else db.execute('SELECT coalesce(max(seq),0) FROM inventory').fetchone()[0]
                 db.execute("UPDATE meta SET value=? WHERE key='offset' AND value!=?", (offset, offset))
                 if first is None and db.execute("UPDATE meta SET value=1 WHERE key='complete' AND value!=1").rowcount:
-                    db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
-                    db.execute("DELETE FROM stop_index_backfill")
+                    has_stop_backfill = db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is not None
+                    has_dirty = db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None
+                    if not has_stop_backfill and not has_dirty:
+                        seq = self._stop_dirty_seq(db)
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision',?)", (seq,))
                     db.run_creation_basis_changed = True
             return int(prepared is not None and projection is not None)
 
@@ -1642,6 +1868,7 @@ class SubagentRunIndex:
                 self._record_capacity_change(db, run_id)
             db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
             db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
+            self._acknowledge_stop_dirty_run(db, run_id, max_rev=self._stop_dirty_seq(db))
 
 
 def _inventory_has_locator(directory):
@@ -1658,6 +1885,10 @@ def _inventory_has_locator(directory):
 # LLM: 仅迁移循环在 canonical guard 内确认目录或身份已不对应库存行时抛出；按类型归为确定不可用，不凭文案判断。
 # 类用途: 标记一条库存行的规范记录已不属于该 run 身份。
 class InventoryCanonicalMismatch(ValueError):
+    pass
+
+
+class _PendingStopBackfillCommit(RuntimeError):
     pass
 
 

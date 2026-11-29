@@ -297,10 +297,11 @@ def test_redispatch_provider_supply_failures_defers_only_pending_and_supervise_s
     assert any(row["run_id"] == pending.id for row in full.get("pending_deferred") or [])
 
 
-def test_partial_coverage_still_fails_closed_across_all_supervision_selectors(tmp_path):
+def test_partial_coverage_still_fails_closed_across_all_supervision_selectors(tmp_path, monkeypatch):
     agent = _make_agent(tmp_path)
     manager = agent.subagents
     manager.create_run(goal="健康任务", parent_id="root-c", root_id="root-c", depth=1, role="worker")
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     with manager.persistence.run_index.connect(write=True) as db:
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
 

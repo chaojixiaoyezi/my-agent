@@ -452,17 +452,23 @@ class SubAgentPersistenceService:
     def _maintain_run_index(self):
         try:
             report = self.backfill_run_index(batch_size=64)
+            stop_phase_budget_added = bool(report.get("stop_remaining"))
             rounds = (
                 int(report["remaining"])
                 + int(report["pending"])
                 + int(report.get("stop_remaining") or 0)
                 + 63
             ) // 64 + 2
-            for _ in range(rounds):
+            step = 0
+            while step < rounds:
                 self._run_index_maintenance_report = report
                 if report["errors"] or (report["complete"] and not report["pending"] and report.get("stop_ready", True)):
                     break
                 report = self.backfill_run_index(batch_size=64)
+                step += 1
+                if not stop_phase_budget_added and report.get("stop_remaining"):
+                    stop_phase_budget_added = True
+                    rounds = step + (int(report["stop_remaining"]) + 63) // 64 + 2
             self._run_index_maintenance_report = report
         except Exception as exc:  # noqa: BLE001 维护失败保留索引拒绝，不影响 canonical 权威状态
             self._run_index_maintenance_report = {"complete": False, "errors": [{"error_type": type(exc).__name__}]}
