@@ -4,7 +4,11 @@ import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from agent_py_agent.agent.gateway_parts.http_handlers import collect_gateway_status, handle_status
+from agent_py_agent.agent.gateway_parts.http_handlers import (
+    _STATUS_COUNTS_REFRESH_SECONDS,
+    collect_gateway_status,
+    handle_status,
+)
 from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
 
 
@@ -26,7 +30,10 @@ def sample_status_once(handler, server):
 
 @contextmanager
 def running_status_reader(handler, server):
-    publisher = GatewayStatusPublisher(lambda: collect_gateway_status(server), 60)
+    publisher = GatewayStatusPublisher(
+        lambda: collect_gateway_status(server, watch_counts=publisher.watch_refresh),
+        _STATUS_COUNTS_REFRESH_SECONDS,
+    )
     publisher.start()
     try:
         yield publisher.request_refresh, lambda: _read(handler, server, publisher)

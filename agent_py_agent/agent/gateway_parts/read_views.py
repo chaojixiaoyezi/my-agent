@@ -178,6 +178,28 @@ class ReadView:
                 meta["state"] = "stale"
         return snapshot, meta
 
+    def watch_complete_after(
+        self, scope: str, previous: ViewSnapshot | None, wake: Callable[[], None],
+    ) -> Callable[[], None]:
+        """通知原 scope 的较新完整快照，登记后复核以封住发布竞态。"""
+        entry = self._scopes.get(scope)
+        if entry is None:
+            return lambda: None
+
+        def check(_):
+            snapshot = entry.snapshot
+            if (snapshot is None or snapshot.coverage != "complete" or entry.last_error
+                    or snapshot is previous
+                    or previous is not None and snapshot.built_monotonic <= previous.built_monotonic
+                    or self._stale(entry, snapshot)):
+                return
+            if entry.snapshot is snapshot and self._scopes.get(scope) is entry:
+                wake()
+
+        entry.subscribe_published(check)
+        check(None)
+        return lambda: entry.unsubscribe_published(check)
+
     def published_sequence(self, owner: str, reader: str) -> int:
         """写者在确认变更时整项替换元组，读端只取一次已发表的水位。"""
         return self._writers.get((owner, reader), (0, ()))[0]

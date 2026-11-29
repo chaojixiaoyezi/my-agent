@@ -80,6 +80,8 @@ class GatewayStatusPublisher:
         self._closing = threading.Event()
         self._wake = threading.Event()
         self._writer = threading.Lock()
+        self._watch_token = None
+        self._watch_cancel = None
         self._started_at = time.time()
         self._stopping = False
         self._thread: threading.Thread | None = None
@@ -117,13 +119,49 @@ class GatewayStatusPublisher:
     def request_refresh(self):
         self._wake.set()
 
+    def watch_refresh(self, subscribe):
+        """后台采样等待的单个源通知只对当前采样有效。"""
+        token = object()
+        with self._writer:
+            if self._closing.is_set():
+                return
+            self._watch_token = token
+
+        def wake():
+            with self._writer:
+                if self._watch_token is not token or self._closing.is_set():
+                    return
+                self._watch_token = None
+                cancel, self._watch_cancel = self._watch_cancel, None
+                self._wake.set()
+            if cancel is not None:
+                cancel()
+
+        cancel = subscribe(wake)
+        with self._writer:
+            if self._watch_token is token and not self._closing.is_set():
+                self._watch_cancel = cancel
+                return
+        cancel()
+
+    def _cancel_watch(self):
+        with self._writer:
+            cancel, self._watch_cancel = self._watch_cancel, None
+            self._watch_token = None
+        if cancel is not None:
+            cancel()
+
     def _run(self):
         try:
             while not self._closing.is_set():
+                self._cancel_watch()
                 self._wake.clear()
+                if self._closing.is_set():
+                    break
                 self._refresh_once()
                 self._wake.wait(self._interval)
         finally:
+            self._cancel_watch()
             self._collect = None
 
     def _refresh_once(self):
@@ -185,6 +223,7 @@ class GatewayStatusPublisher:
 
     def stop(self):
         self._closing.set()
+        self._cancel_watch()
         self._wake.set()
 
     def join(self, timeout):

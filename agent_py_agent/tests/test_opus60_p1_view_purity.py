@@ -27,6 +27,7 @@ from agent_py_agent.agent.conversation.background_agents import background_agent
 from agent_py_agent.agent.gateway_parts import daemon_control, http_handlers
 from agent_py_agent.agent.gateway_parts.http_lanes import HTTP_REQUEST_DEADLINE_SECONDS
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
+from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, maintain_gateway_read_views
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
@@ -38,7 +39,6 @@ def status_server(tmp_path):
     paths.inbox.mkdir(parents=True)
     paths.processing.mkdir(parents=True)
     server = GatewayHTTPServer(0, paths)
-    server.start()
     try:
         yield server
     finally:
@@ -69,6 +69,11 @@ def _eventually(fetch, matches):
             return value
         assert time.monotonic() < limit, value
         time.sleep(0.025)
+
+
+def _first_captured_status(server):
+    # 监听与采集并行启动。首张实际采集必须仍在故障注入期间发布。
+    return _eventually(lambda: _status(server), lambda result: result[0]["snapshot"]["version"] > 0)
 
 
 class _ReadAudit:
@@ -214,8 +219,9 @@ def test_status_cold_refresh_stop_and_hot_read_stay_pure(status_server, monkeypa
     monkeypatch.setattr(http_handlers, "gateway_request_counts", held_counts)
     audit = _ReadAudit(monkeypatch, paths.root)
     try:
+        server.start()
         with audit.observe():
-            cold, meta = _status(server)
+            cold, meta = _first_captured_status(server)
             assert started.wait(2) and not release.is_set()
             assert cold["status"] == "running"
             assert meta["state"] in {"initializing", "unavailable"}, cold
@@ -229,7 +235,11 @@ def test_status_cold_refresh_stop_and_hot_read_stay_pure(status_server, monkeypa
             assert not release.is_set()
     finally:
         release.set()
-    _eventually(lambda: _status(server), lambda result: result[1]["state"] == "ready")
+    _eventually(
+        lambda: _status(server),
+        lambda result: result[0]["snapshot"]["version"] > stopped["snapshot"]["version"]
+        and result[1]["state"] == "ready",
+    )
     with audit.observe():
         warm, meta = _status(server)
         assert warm["status"] == "stopping"
@@ -248,9 +258,10 @@ def test_status_corrupt_export_missing_source_never_claims_complete(status_serve
     unavailable = paths.processing.with_name("processing-deliberately-unavailable")
     paths.processing.rename(unavailable)
     audit = _ReadAudit(monkeypatch, paths.root)
+    server.start()
 
     with audit.observe():
-        body, meta = _status(server)
+        body, meta = _first_captured_status(server)
         assert meta["state"] != "ready", body
         assert meta["coverage"] != "complete", body
         assert not paths.processing.exists()
@@ -332,7 +343,10 @@ def test_business_roster_and_get_recheck_owner_and_do_not_repair(background_http
 
 def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_server, monkeypatch):
     server = status_server
+    write_gateway_request(server.paths, {"id": "exported-count"})
+    server.start()
     original, meta = _eventually(lambda: _status(server), lambda result: result[1]["state"] == "ready")
+    assert original["requests"]["pending"] == 1
     export_dir = server.paths.root / "read_views" / "status_request_counts"
     assert not export_dir.exists()
     maintain_gateway_read_views(server.paths)
@@ -349,11 +363,11 @@ def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_serve
     monkeypatch.setattr(http_handlers, "gateway_request_counts", held_counts)
     replacement = GatewayHTTPServer(0, server.paths)
     server.stop()
-    replacement.start()
     audit = _ReadAudit(monkeypatch, server.paths.root)
     try:
+        replacement.start()
         with audit.observe():
-            body, reopened = _status(replacement)
+            body, reopened = _first_captured_status(replacement)
             assert reopened["state"] == "stale", body
             assert started.wait(2) and not release.is_set()
             assert reopened["published_at"] == meta["published_at"]

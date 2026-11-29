@@ -131,7 +131,12 @@ from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_sta
 from .owner_retention import GatewayArchiveCoveragePending
 from .paths import GatewayPaths
 from .progress_reader import read_progress_lines
-from .read_views import ReadView, directory_stamp, register_gateway_read_view
+from .read_views import (
+    READ_VIEW_FIRST_WAIT_SECONDS,
+    ReadView,
+    directory_stamp,
+    register_gateway_read_view,
+)
 from .request_client import GatewayAskExecutionOptions
 from .response_renderer import read_gateway_terminal_envelope_report
 from .workspace_scope import GatewayWorkspaceScopeError
@@ -344,7 +349,7 @@ def handle_status(handler, server) -> None:
     handler._send_payload(200, "application/json; charset=utf-8", packet.trusted if trusted else packet.public)
 
 
-def collect_gateway_status(server) -> dict:
+def collect_gateway_status(server, *, watch_counts=None) -> dict:
     """收集单代宿主状态，仅从原状态源读取；采集线程保有可见性分流前的完整数据。"""
     state, state_load_error = _read_state_report(server.paths.state)
     paths = server.paths
@@ -354,13 +359,18 @@ def collect_gateway_status(server) -> dict:
         before = counts_stamp()
         if None in before:
             return {}, "unavailable"
-        counts = gateway_request_counts(paths, include_archives=False)
+        counts = gateway_request_counts(paths, include_archives=False, require_readable=True)
         return counts, "complete" if counts_stamp() == before else "partial"
 
     def counts_stamp():
         return directory_stamp(paths.inbox, paths.processing)
 
-    counts_snapshot, counts_view = view.read(scope, build_counts, stamp=counts_stamp)
+    # 状态发布器与计数视图使用同一节拍。后台采样在既有预算内等待新帧，避免每拍只拿到上一拍的计数。
+    counts_snapshot, counts_view = view.read(
+        scope, build_counts, stamp=counts_stamp, wait_fresh_seconds=READ_VIEW_FIRST_WAIT_SECONDS,
+    )
+    if watch_counts is not None and counts_view["state"] != "ready":
+        watch_counts(lambda wake: view.watch_complete_after(scope, counts_snapshot, wake))
     counts = counts_snapshot.data if counts_snapshot is not None else {}
     phase = state.get("status", "unknown")
     if phase == "running":

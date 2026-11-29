@@ -592,7 +592,10 @@ class GatewayHTTPServer:
         from ..user_space.admin_binding_publication import AdminBindingPublication
         from .status_publication import GatewayStatusPublisher
 
-        self.status_publisher = GatewayStatusPublisher(lambda: collect_gateway_status(self), _STATUS_COUNTS_REFRESH_SECONDS)
+        self.status_publisher = GatewayStatusPublisher(
+            lambda: collect_gateway_status(self, watch_counts=self.status_publisher.watch_refresh),
+            _STATUS_COUNTS_REFRESH_SECONDS,
+        )
         self.plugin_host.start()
         home_root = getattr(getattr(self.agent, "home_paths", None), "root", None)
         if home_root is not None:
