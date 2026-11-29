@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1946,
+  "count": 1947,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6826,6 +6826,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "通知长轮询协议上限：单连接最多等25秒，不是可调业务策略。"
+    },
+    {
+      "name": "_IMMEDIATE_NOTICE_RESPONSE_MARGIN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/http_handlers.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "wait=0 即时通知在 socket 超时前留出的 503 JSON 序列化与回写余量（秒）。"
     },
     {
       "name": "HTTP_CONTROL_PEEK_BYTES",
