@@ -17,6 +17,7 @@ test_thread_interrupt::test_background_main_run_registers_the_durable_task_contr
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -89,10 +90,12 @@ def _deps_for(scheduler):
 
 
 def _patch_heartbeat(monkeypatch, observed) -> None:
-    monkeypatch.setattr(
-        claim_module, "_start_heartbeat",
-        lambda _d, _c, _t, *, claim_scope_id="": _Heartbeat(observed),
-    )
+    def start_heartbeat(dependencies, _c, _t, *, claim_scope_id="", claim_clock=None):
+        observed["claim_clock"] = claim_clock
+        assert claim_clock is (dependencies.claim_clock or time.time)
+        return _Heartbeat(observed)
+
+    monkeypatch.setattr(claim_module, "_start_heartbeat", start_heartbeat)
 
 
 def test_bound_turn_is_settled_cancelled_when_interrupted_after_run_once(monkeypatch) -> None:

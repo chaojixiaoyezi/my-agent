@@ -17,6 +17,7 @@ from agent_py_agent.agent.capability.skill_proposals import PROPOSAL_COMMITTED, 
 from agent_py_agent.agent.command_catalog import match_conversation_command
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationControlCommand,
+    ConversationControlResult,
     parse_conversation_control,
 )
 from agent_py_agent.agent.gateway_parts import skill_control_service as module
@@ -82,9 +83,11 @@ def test_gateway_dispatch_reaches_the_skill_service_not_steer_or_stop(monkeypatc
     seen = []
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
     monkeypatch.setattr(control_service,"resolve_gateway_scope_owner",lambda *_args:OwnerIdentity.local_main())
+    handled = ConversationControlResult(kind="skills", ok=True, message="handled")
     monkeypatch.setattr(module, "execute_skill_control",
-                        lambda agent, command, scope: seen.append(command.operation) or "handled")
-    assert control_service.execute_gateway_conversation_control(None, None, _skills("/skills"), control_service.GatewayControlScope("local-agent","chat","session")) == "handled"
+                        lambda agent, command, scope: seen.append(command.operation) or handled)
+    result = control_service.execute_gateway_conversation_control(None, None, _skills("/skills"), control_service.GatewayControlScope("local-agent","chat","session"))
+    assert result is handled and result.ok is True and result.message == "handled"
     assert seen == ["overview"]
     invalid = control_service.execute_gateway_conversation_control(None, None, _skills("/skills show 01"), control_service.GatewayControlScope("local-agent","chat","session"))
     assert invalid.ok is False and "/skills confirm" in invalid.message and seen == ["overview"]

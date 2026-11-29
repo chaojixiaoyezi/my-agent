@@ -230,6 +230,7 @@ def test_process_model_stats_track_only_active_ledgers_and_stale_trim():
 
 
 def test_public_status_sends_only_numeric_model_inflight_facts(tmp_path):
+    from agent_py_agent.agent.gateway_parts import http_service
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.tests.test_takeover_p1_sealed_progress import _running_http
 
@@ -241,6 +242,16 @@ def test_public_status_sends_only_numeric_model_inflight_facts(tmp_path):
     fields = ("in_flight_model_call_count", "oldest_in_flight_model_call_age_seconds")
 
     def read_status(port):
+        publisher = http_service._server_instance.status_publisher
+        target = publisher.current.version + 2
+        deadline = time.monotonic() + 10.0
+        while publisher.current.version < target:
+            publisher.request_refresh()
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (
+                f"status_publisher 未在 10s 内发布到版本 {target}（当前 {publisher.current.version}）"
+            )
+            time.sleep(min(0.01, remaining))
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as client:
             client.request("GET", "/status")
             with client.getresponse() as response:

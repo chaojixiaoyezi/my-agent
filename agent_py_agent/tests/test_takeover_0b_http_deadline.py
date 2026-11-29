@@ -17,6 +17,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import (
     business_ui_http,
     control_operation_service,
+    http_handlers,
     http_lanes,
     http_service,
 )
@@ -45,6 +46,7 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
 )
 from agent_py_agent.agent.gateway_parts.request_worker import ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
 from agent_py_agent.agent.settings import AgentConfig
 
 
@@ -58,6 +60,12 @@ def server(tmp_path, monkeypatch, request):
     # 控制状态读取只需存在本机宿主，争用发生在读取回执时。
     service.agent = object()
     service.auth_middleware = AuthMiddleware(AuthManager(admin_user_id="admin", auth_enabled=True), auth_token="wire-test")
+    service.status_publisher = GatewayStatusPublisher(
+        lambda: http_handlers.collect_gateway_status(
+            service, watch_counts=service.status_publisher.watch_refresh
+        ),
+        http_handlers._STATUS_COUNTS_REFRESH_SECONDS,
+    )
     monkeypatch.setattr(http_service, "_server_instance", service)
     listener = GatewayBoundedHTTPServer(
         ("127.0.0.1", 0), http_service.GatewayHTTPHandler, control_lane_workers=request.param,

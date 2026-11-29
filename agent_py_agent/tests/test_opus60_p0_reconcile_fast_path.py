@@ -320,6 +320,8 @@ def test_held_maintenance_segment_never_stalls_dispatch_or_other_lanes(tmp_path,
 
 
 def test_lane_start_failure_keeps_segments_inline(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import loop_threads
+
     dispatcher, runs, threads, _release = _lane_dispatcher(tmp_path, monkeypatch, held=())
     dispatcher._redispatch_if_inbox_changed = lambda: 0
 
@@ -332,15 +334,20 @@ def test_lane_start_failure_keeps_segments_inline(tmp_path, monkeypatch):
                 raise RuntimeError("can't start new thread")
             super().start()
 
-    monkeypatch.setattr(gateway_loops, "threading", SimpleNamespace(
-        Thread=_FlakyThread, Event=threading.Event, current_thread=threading.current_thread,
-        get_ident=threading.get_ident, Lock=threading.Lock))
-    assert gateway_loops._start_dispatcher_maintenance_lanes(dispatcher) is None
-    lanes = dispatcher.maintenance_lanes
-    assert lanes.running is False and len(lanes._threads) == 2
-    assert not any(thread.is_alive() for thread in lanes._threads), "已起的车道要撤回"
-    dispatcher._run_maintenance_segments()
-    assert threading.current_thread().name in threads["closing"], "车道没起来时维护段仍在 tick 内联执行"
+    monkeypatch.setattr(loop_threads, "threading", SimpleNamespace(Thread=_FlakyThread))
+    started = gateway_loops._start_dispatcher_maintenance_lanes(dispatcher)
+    try:
+        assert started is None
+        lanes = dispatcher.maintenance_lanes
+        assert lanes.running is False and len(lanes._threads) == 2
+        assert not any(thread.is_alive() for thread in lanes._threads), "已起的车道要撤回"
+        dispatcher._run_maintenance_segments()
+        assert threading.current_thread().name in threads["closing"], "车道没起来时维护段仍在 tick 内联执行"
+    finally:
+        if started is not None:
+            started.stop(5.0)
+        dispatcher.maintenance_lanes.stop(5.0)
+    assert not [thread.name for thread in threading.enumerate() if thread.name.startswith("gateway-lane-")]
 
 
 def test_request_loop_starts_lanes_before_dispatch_and_stops_them_after(tmp_path, monkeypatch):

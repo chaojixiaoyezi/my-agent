@@ -20,7 +20,10 @@ def test_root_requires_original_exec_lock_to_be_released(hot, lookup_by_run):
 
     blocked = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
     assert blocked["pending"] == [{
-        "kind": "root", "id": task_id, "missing": ["physical_exit", "capacity_released"],
+        "kind": "root",
+        "id": task_id,
+        "missing": ["physical_exit", "capacity_released"],
+        "reasons": ["runtime_execution_lock_active"],
     }]
     assert _stop_convergence_state(manifest, blocked) == "stop_convergence_pending"
     assert hot.repo.settle_agent_run(agent_run_id=run_id, attempt_id=attempt["attempt_id"], status="cancelled")["settled"]

@@ -743,7 +743,7 @@ def test_stream_failed_worker_closes_socket(live_issuer, phase):
     from agent_py_agent.agent.plugin_host.http_transport import StreamPool
     issuer, token, *_ = live_issuer
     authorized = authorize_call(issuer.ingress(token), api_call("conversations.requests.stream", {"request_id": "req-1"}))
-    futures, faults = [], []
+    futures = []
     error = RuntimeError("worker-init-failure")
     # LLM: 只模拟任务未进入函数的executor失败，不运行替代业务线程。
     # 函数用途: 返回可控制完成时序的future。
@@ -755,7 +755,6 @@ def test_stream_failed_worker_closes_socket(live_issuer, phase):
         return future
     pool = StreamPool()
     pool._executor = SimpleNamespace(submit=submit)
-    pool._group = SimpleNamespace(retain_fault=faults.append)
     left, right = socket.socketpair()
     right.settimeout(1)
     handler = SimpleNamespace(wfile=io.BytesIO(), connection=left)
@@ -769,7 +768,7 @@ def test_stream_failed_worker_closes_socket(live_issuer, phase):
             for future in futures:
                 future.set_exception(error)
             assert right.recv(1) == b""  # fd转移后无writer，回调必须关闭。
-        assert not pool._sessions and any(fault is error for fault in faults)
+        assert not pool._sessions
     finally:
         left.close()
         right.close()

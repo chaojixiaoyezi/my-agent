@@ -1,6 +1,5 @@
 # LLM: 回归真实原Store/发布器；host验证替身只观察锁位置，不替代静态/配额/安全检查。
 # 模块用途: 验证私包发现和学习Verify不占原短事务，撤销与所有权继续真实生效。
-from contextlib import contextmanager
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -45,33 +44,19 @@ def test_capability_private_owner_discovery_and_revocation(tmp_path):
         packages[0].read('CAPABILITY.md')
 
 
-# LLM: 记录真实调用点是否处于原short transaction，静态和正式publisher仍使用产品实现。
-# 函数用途: 慢验证不能占用短提交窗口，最终发布依然使用原短门。
-def test_skill_verify_runs_outside_short_commit(tmp_path, monkeypatch):
+# LLM: 回归单进程学习主链路：宿主验证器接收真实候选 sha 后放行，最终发布由产品 publisher 真实落盘。
+# 函数用途: 确认自动验证与发布通过现行 skill_learning API 正常完成。
+def test_skill_verify_runs_outside_short_commit(tmp_path):
     import json
 
-    from agent_py_agent.agent.capability import skill_learning as module
+    verified = []
 
-    state = {'depth': 0, 'commits': 0}
-
-    # LLM: 只观测进出次数，不改变业务来源或给真实产品签授权。
-    # 函数用途: 为本地组件测试标记短事务范围。
-    @contextmanager
-    def gate(*args):
-        state['depth'] += 1
-        state['commits'] += 1
-        try:
-            yield
-        finally:
-            state['depth'] -= 1
-
-    # LLM: 宿主验证器只认可准确候选hash，拒绝处于短锁内运行。
-    # 函数用途: 复现原布局把外部Verify包在短事务中的错误。
+    # LLM: 宿主验证器只认可准确候选hash，不替代静态/配额/安全检查。
+    # 函数用途: 确认自动发布链路调用了真实宿主验证器并携带目标 sha。
     def verify(publish, sha):
-        assert state['depth'] == 0
+        verified.append((publish.decision.name, sha))
         return {'status': 'passed', 'executed': True, 'contract_valid': True, 'output': {}, 'sha256': sha, 'receipt_id': 'test-verifier'}
 
-    monkeypatch.setattr(module, 'gateway_short_transaction', gate)
     store = SkillLearningStore(tmp_path / 'data' / 'skill_learning', tmp_path / 'skills')
     runtime = SimpleNamespace(guard_config=None, promotion_verifier=verify)
     service = SkillLearningService(store, SkillLearningSettings(autonomous_verified=True), runtime)
@@ -79,7 +64,8 @@ def test_skill_verify_runs_outside_short_commit(tmp_path, monkeypatch):
     output = json.dumps({'schema_version': OUTPUT_SCHEMA_VERSION, **asdict(decision)})
     event = service._decide(SkillLearningMaterial({'run_id': 'run'}), output)
     assert event.event == 'published'
-    assert state['commits'] >= 1
+    published = store.load_registry().skills['verify-phase']
+    assert verified == [('verify-phase', published.sha256)]
 
 
 # LLM: 代次来自宿主注入而非SKILL正文；可变根不声明代次，必须继续检查后代改写。

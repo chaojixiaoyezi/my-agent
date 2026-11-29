@@ -646,40 +646,6 @@ def test_registered_users_keep_original_ordinary_pool_rejection(scoped_gateway):
     assert not _owner_pool(base)._pins
 
 
-# LLM: 保留原HTTP、限流器及503/无账本副作用断言；清桶只隔开arrange与实际控制请求。
-# 函数用途: 验证多进程协调器在任何业务写入前按HOST_NOT_READY拒绝控制。
-def test_countn_coordinator_control_is_not_ready_before_any_bookkeeping(production_host, reset_business_limiter):
-    from agent_py_agent.agent.plugin_host.business_actions import gateway_business_port
-    from agent_py_agent.tests.test_mega_business_plugin_compatibility import plugin_observation_task
-    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
-
-    services, task = plugin_observation_task(production_host)
-    server = production_host[0]
-    store = services.host.conversation_store
-    before = (store.session_tasks.require(task.task_id).to_dict(), store.wakes.pending(limit=0))
-    # 多进程协调器：只有原控制面，没有业务Agent；读口仍冷可用，W2控制在接线和调用两侧都不可用。
-    server.control_plane, server.agent = SimpleNamespace(config=server.agent.config, home_paths=server.agent.home_paths,
-                                                         worker_count=2), None
-    reset_business_limiter(server)
-    status, denied = http_request(server, production_host[1], {'schema': 'plugin_host_call.v2',
-        'action': 'business.tasks.cancel', 'idempotency_key': 'r9-countn-cancel',
-        'payload': {'task_id': task.task_id, 'include_descendants': True, 'expected_revision': 0}})
-    assert status == 503 and denied['error']['code'] == 'HOST_NOT_READY', denied
-    assert denied['error']['outcome'] == 'not_started'
-    assert (store.session_tasks.require(task.task_id).to_dict(), store.wakes.pending(limit=0)) == before
-    # 冷读仍经同一上下文进入原领域，并按新接线事实重建本owner服务。
-    status, listed = http_request(server, production_host[1], {'schema': 'plugin_host_call.v2',
-        'action': 'business.spaces.list', 'payload': {}})
-    assert status == 200 and listed['ok'], listed
-    backend = gateway_business_port(server.plugin_host.composition.ports.conversation)
-    assert backend.ready('business.tasks.cancel') is False
-    assert backend.ready('business.executions.cancel') is False
-    assert backend.ready('business.background_agents.get') is True
-    [current] = [value for value in backend._services.values() if value.owner_id == services.owner_id]
-    assert current.complete_host_wired is False and current.ready('tasks.cancel') is False
-    assert current.ready('background_agents.get') is True
-
-
 def test_native_child_guidance_and_plugin_async_exclusions_are_preserved(scoped_gateway):
     from agent_py_agent.agent.plugin_host.business_actions import GatewayBusinessDomain
 

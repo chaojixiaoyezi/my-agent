@@ -38,7 +38,6 @@ def gateway(repo, tmp_path, monkeypatch):
         conversation_store=ConversationStore(tmp_path / "owner" / "conversations"),
     )
     captured = []
-    monkeypatch.setattr(worker, "_reject_worker_route", lambda *_: False)
     monkeypatch.setattr(worker, "_resolve_request_agent", lambda *_: agent)
 
     def execute(context, paths, _timing, expected):
