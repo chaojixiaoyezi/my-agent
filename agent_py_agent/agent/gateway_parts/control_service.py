@@ -4027,17 +4027,173 @@ def _status_view_exact_active(paths, scope, thread, claim, confirmed_request_ids
     return None
 
 
+_LIVE_SUBAGENT_EXECUTION_STATUSES = frozenset({
+    "PLANNING",
+    "PENDING",
+    "RUNNING",
+})
+_SUBAGENT_LOCATOR_SCHEMA_VERSIONS = frozenset({
+    "subagent-state-locator.v1",
+    "owner-agent-projection.v1",
+})
+_CANONICAL_STATE_FILENAME = "canonical_state.json"
+
+
+def _bounded_trusted_subpath(raw_path: object, trusted_roots: tuple[Path, ...]) -> tuple[Path, Path] | None:
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    try:
+        resolved = candidate.resolve(strict=False)
+        if len(resolved.parts) <= 1:
+            return None
+        for root in trusted_roots:
+            root_resolved = root.resolve(strict=False)
+            if len(root_resolved.parts) > 1 and resolved.is_relative_to(root_resolved):
+                return resolved, root_resolved
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_live_subagent_canonical_payload(
+    *,
+    task_id: str,
+    thread,
+    subagent_workspace: Path,
+    owner_home_dir: Path | None,
+    owner_id: str,
+) -> dict[str, object] | None:
+    """只读核验子代理 locator -> canonical_state.json，失败或缺证据一律返回 None。"""
+    try:
+        ws_resolved = Path(subagent_workspace).resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    if len(ws_resolved.parts) <= 1:
+        return None
+    roots: list[Path] = [ws_resolved]
+    if owner_home_dir is not None:
+        try:
+            home_resolved = Path(owner_home_dir).resolve(strict=False)
+        except (OSError, ValueError):
+            return None
+        if len(home_resolved.parts) > 1 and home_resolved not in roots:
+            roots.append(home_resolved)
+    trusted_roots = tuple(roots)
+    task_file = ws_resolved / task_id / "task.json"
+    report = read_json_snapshot(
+        task_file,
+        context="gateway.conversation_status.subagent",
+        trusted_root=ws_resolved,
+    )
+    payload = report.payload
+    if report.load_error is not None or not isinstance(payload, dict) or not payload:
+        return None
+    schema_version = str(payload.get("schema_version") or "").strip()
+    is_locator = (
+        schema_version in _SUBAGENT_LOCATOR_SCHEMA_VERSIONS
+        or "canonical_state_ref" in payload
+        or "agent_run_workspace_dir" in payload
+    )
+    if is_locator:
+        if schema_version in _SUBAGENT_LOCATOR_SCHEMA_VERSIONS and payload.get("run_id") != task_id:
+            return None
+        run_match = _bounded_trusted_subpath(payload.get("agent_run_workspace_dir"), trusted_roots)
+        if run_match is None:
+            return None
+        run_ws, run_anchor = run_match
+        raw_task_ws = str(payload.get("task_workspace_dir") or "").strip()
+        if raw_task_ws:
+            task_match = _bounded_trusted_subpath(raw_task_ws, trusted_roots)
+            if task_match is None or not run_ws.is_relative_to(task_match[0]):
+                return None
+        canonical_path = run_ws / _CANONICAL_STATE_FILENAME
+        raw_ref = str(payload.get("canonical_state_ref") or "").strip()
+        if raw_ref:
+            ref_match = _bounded_trusted_subpath(raw_ref, trusted_roots)
+            if ref_match is None or ref_match[0] != canonical_path:
+                return None
+        canon_report = read_json_snapshot(
+            canonical_path,
+            context="gateway.conversation_status.subagent.canonical",
+            trusted_root=run_anchor,
+        )
+        if (
+            canon_report.load_error is not None
+            or not isinstance(canon_report.payload, dict)
+            or not canon_report.payload
+        ):
+            return None
+        payload = canon_report.payload
+    if payload.get("id") != task_id:
+        return None
+    expected_owner = str(owner_id or getattr(thread, "owner_id", "") or "").strip()
+    canonical_owner = str(payload.get("owner") or "").strip()
+    if canonical_owner and expected_owner and canonical_owner != expected_owner:
+        return None
+    attrs = payload.get("attributes")
+    if not isinstance(attrs, dict):
+        return None
+    bound_thread = str(attrs.get("conversation_thread_id") or "").strip()
+    if bound_thread != thread.thread_id:
+        return None
+    sub_status = str(payload.get("status") or "").strip().upper()
+    if sub_status not in _LIVE_SUBAGENT_EXECUTION_STATUSES:
+        return None
+    return payload
+
+
 def _status_view_has_no_live_indexed_tasks(store, thread, *, claimed_task_id: str = "") -> bool:
     # Thread.active_task_ids 可以尚未移除已中断任务。只用原任务记录核清，保留续跑交接的不确定性。
+    settled, live_subagents = _status_view_indexed_tasks(
+        store, thread, claimed_task_id=claimed_task_id, subagent_workspace=None,
+    )
+    return settled and not live_subagents
+
+
+def _status_view_indexed_tasks(
+    store,
+    thread,
+    *,
+    claimed_task_id: str = "",
+    subagent_workspace: Path | None = None,
+    owner_home_dir: Path | None = None,
+    owner_id: str = "",
+) -> tuple[bool, tuple[tuple[object, dict[str, object]], ...]]:
+    """只读核验 Thread.active_task_ids：全部非可复活终态返回 (True, ())；存在运行中子代理返回 (True, live)；否则 (False, ())。"""
+    from ..common.opaque_id import is_opaque_id
+
     if len(thread.active_task_ids) > _STATUS_VIEW_MAX_TASK_LINKS:
-        return False
+        return False, ()
+    active_links = []
+    live_subagents: list[tuple[object, dict[str, object]]] = []
     for task_id in thread.active_task_ids:
         link, error = store.tasks.link_report(thread.thread_id, task_id)
-        if error is not None or link is None or link.status not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
-            return False
-        if task_id == claimed_task_id and link.status == "completed":
-            return False
-    return True
+        if error is not None or link is None:
+            return False, ()
+        if link.status in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
+            if task_id == claimed_task_id and link.status == "completed":
+                return False, ()
+            continue
+        active_links.append(link)
+        if subagent_workspace is not None and is_opaque_id(task_id, kind="run_id"):
+            payload = _read_live_subagent_canonical_payload(
+                task_id=task_id,
+                thread=thread,
+                subagent_workspace=subagent_workspace,
+                owner_home_dir=owner_home_dir,
+                owner_id=owner_id,
+            )
+            if payload is not None:
+                live_subagents.append((link, payload))
+    if live_subagents:
+        return True, tuple(live_subagents)
+    if not active_links:
+        return True, ()
+    return False, ()
 
 
 def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids: tuple[str, ...] = ()):
@@ -4086,6 +4242,7 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
         owner_identity_from_config,
         resolve_owner_home,
     )
+    from ..user_space.runtime_paths import runtime_paths_for_agent
     from .execution_target import _background_target
     from .session_status_roots import collect_status_roots, status_lineage
     from .status_projection import (
@@ -4149,11 +4306,45 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
                 background_turn_id = target.turn_id
                 task_status["state"] = "running"
             else:
-                store_complete = _status_view_has_no_live_indexed_tasks(
-                    store, thread, claimed_task_id=claim.get("task_id", "") if live_claim else "",
+                root_config = config if owner == owner_identity_from_config(config) else None
+                subagent_workspace = Path(
+                    runtime_paths_for_agent(root_config, home.owner_home_dir, home)["subagent_workspace"]
+                )
+                store_complete, live_subagents = _status_view_indexed_tasks(
+                    store,
+                    thread,
+                    claimed_task_id=claim.get("task_id", "") if live_claim else "",
+                    subagent_workspace=subagent_workspace,
+                    owner_home_dir=home.owner_home_dir,
+                    owner_id=home.owner_id or getattr(thread, "owner_id", ""),
                 )
                 if not store_complete:
                     _note_status_gap("STATUS_TASK_LINKS_UNSETTLED")
+                elif live_subagents:
+                    task_status["state"] = "running"
+                    task_status["subagent_running"] = len(live_subagents)
+                    first_link, first_payload = live_subagents[0]
+                    goal_text = str(
+                        getattr(first_link, "effective_user_prompt", "")
+                        or getattr(first_link, "goal", "")
+                        or first_payload.get("goal", "")
+                        or ""
+                    ).strip()
+                    if goal_text:
+                        task_status["task"] = redact_host_absolute_paths(goal_text[:160])
+                    started_candidates = [
+                        value
+                        for value in (
+                            thread_task_run_started_at(
+                                link,
+                                fallback=getattr(link, "created_at", 0.0) or payload.get("created_at", 0.0),
+                            )
+                            for link, payload in live_subagents
+                        )
+                        if isinstance(value, (int, float)) and value > 0 and math.isfinite(value)
+                    ]
+                    if started_candidates:
+                        task_status["elapsed_seconds"] = max(0.0, time.time() - min(started_candidates))
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             store_complete = False
             _note_status_gap("STATUS_STORE_UNAVAILABLE")
@@ -4175,7 +4366,7 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     if queued_complete:
         task_status["queued_count"] = queued_count
     if record is not None:
-        task_status["task"] = redact_host_absolute_paths(_request_prompt(record.payload)[:160])
+        task_status.setdefault("task", redact_host_absolute_paths(_request_prompt(record.payload)[:160]))
 
     base = {"kind": "status", "status": "control", "disposition": "system_command"}
     if not (state := task_status.get("state")):

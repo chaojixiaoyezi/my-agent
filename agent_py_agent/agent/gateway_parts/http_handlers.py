@@ -17,6 +17,7 @@ or queue writes so their syntax never reaches transcript or model execution.
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -77,6 +78,7 @@ from ..conversation.message_stream import NoticeDisplayCapabilities
 from ..conversation.store_usage import unknown_purpose_key_counts
 from ..plugin_host.errors import HostAPIError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..settings.config import AgentConfig
 from .channel_health import adapter_process_facts
 from .client_service import execute_gateway_client_memory, read_gateway_client_history
 from .control_operation_service import (
@@ -106,7 +108,7 @@ from .daemon_control import (
 from .event_points import prompt_queued
 from .execution_target import execution_target_payload
 from .http_input_receipt import gateway_http_input_status_payload
-from .http_lanes import lane_queue_ms
+from .http_lanes import http_enqueued_at, lane_queue_ms
 from .inbox_fairness import GatewayInboxRefused, reserve_gateway_inbox
 from .input_delivery_service import (
     bind_gateway_input_active_locked,
@@ -1987,8 +1989,11 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
     watch = None
     binding = None
     thread = None
-    scope_owner_key, scope_view_key = _scope_key(scope, owner)
-    watermark_before = view.scope_write_watermark(scope_view_key, owner=scope_owner_key) if view is not None else None
+    scope_owner_key, scope_view_key = ("", "")
+    watermark_before = None
+    if watch_enabled and view is not None:
+        scope_owner_key, scope_view_key = _scope_key(scope, owner)
+        watermark_before = view.scope_write_watermark(scope_view_key, owner=scope_owner_key)
     pre_reuse_paths = None
     pre_reuse_stamps = None
 
@@ -2117,6 +2122,7 @@ def handle_client_notices(handler, server) -> None:
     from .conversation_status_view import (
         _view,
         admin_binding_read_view,
+        notice_page_read_view,
         request_admin_binding_refresh,
     )
     from .notice_page_delivery import NoticePage, NoticePageDelivery
@@ -2221,18 +2227,49 @@ def handle_client_notices(handler, server) -> None:
         else:
             owner, owner_key = None, hot_json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
         source_timeout = transport.request_socket_timeout
+        immediate = seconds <= 0
         status_view = _view(server)
+        notice_view = notice_page_read_view(server, immediate=immediate)
+        # wait=0 不订阅事件中心也不共享 status_view/长轮询工位，并按运行时配置与客户端时限对齐。
+        if immediate:
+            server_cfg = getattr(server.agent, "config", None)
+            socket_budget = float(getattr(server_cfg, "gateway_http_socket_timeout_seconds", source_timeout))
+            default_queue_budget = float(
+                getattr(transport, "request_queue_timeout", AgentConfig.gateway_http_queue_timeout_seconds)
+            )
+            queue_budget = float(getattr(server_cfg, "gateway_http_queue_timeout_seconds", default_queue_budget))
+            effective_socket_budget = min(float(source_timeout), socket_budget)
+            raw_client_timeout = body.get("client_timeout_seconds")
+            if isinstance(raw_client_timeout, (int, float)) and not isinstance(raw_client_timeout, bool):
+                candidate = float(raw_client_timeout)
+                if math.isfinite(candidate) and candidate > 0.0:
+                    effective_socket_budget = min(effective_socket_budget, candidate)
+            enqueued_at = http_enqueued_at.get()
+            queued_elapsed = max(0.0, time.monotonic() - enqueued_at) if isinstance(enqueued_at, (int, float)) else 0.0
+            defer_seconds = max(0.0, min(queue_budget, effective_socket_budget) - queued_elapsed)
+            if defer_seconds <= 0.0:
+                handler._send_json(503, {
+                    "ok": False,
+                    "error_code": "GATEWAY_HTTP_RESUME_UNAVAILABLE",
+                    "message": "在本次来源读取期限内未取得通知页，请保留游标重读。",
+                    "effect": "not_started",
+                })
+                return
+            delivery_source_timeout = defer_seconds
+        else:
+            defer_seconds = seconds
+            delivery_source_timeout = source_timeout
         watch = NoticePageDelivery(
             scope=scope, owner_key=owner_key, owner=owner, publication=publication,
             binding_version=binding.version if binding is not None else None,
             resolve_binding=resolve_binding, shared_refresh=partial(request_admin_binding_refresh, server),
-            binding_view=admin_binding_read_view(server) if publication is not None else None, view=status_view,
+            binding_view=admin_binding_read_view(server) if publication is not None else None, view=notice_view,
             build=partial(_build_notice_page, agent, server.paths, scope, options, publication=publication,
-                          watch_enabled=bool(seconds), view=status_view),
-            seconds=seconds, source_timeout=source_timeout, hub=hub,
+                          watch_enabled=not immediate, view=None if immediate else status_view),
+            seconds=seconds, source_timeout=delivery_source_timeout, hub=None if immediate else hub,
         )
         if defer(handler, body, owner_id=owner_key, scope_key=(scope.conversation_id,), watch=watch,
-                 seconds=seconds or source_timeout, hub=hub):
+                 seconds=defer_seconds, hub=None if immediate else hub):
             return
     if dynamic:
         code, result = NoticePageDelivery.binding_denied("当前连接无法取得有界的通知发送工位")
