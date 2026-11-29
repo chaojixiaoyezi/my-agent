@@ -213,10 +213,13 @@ class ProcessSessionTool(BaseTool):
         scope = process_access_scope(params.get('__run_scope'), self.owner_scope_root)
         execution = ProcessExecutionScope.from_run_scope(params.get('__run_scope'), self.owner_scope_root)
         root = process_session_store_root(self.workspace_root, scope.owner_home)
-        identity = str(params.get('session_id') or '')
-        if params.get('action') == 'status':
+        identity = str(params.get('session_id') or '').strip()
+        action = str(params.get('action') or '').strip().lower()
+        if identity.startswith("subagent-"):
+            return self._wrong_status_surface_for_subagent(action or "status", identity)
+        if action == 'status':
             result = process_registry.exact_state(identity, scope, execution, context.workspace_read_context, root)
-        elif params.get('action') == 'wait':
+        elif action == 'wait':
             result = process_registry.wait_exact_state(identity, scope, execution, context.workspace_read_context,
                 root, min(self.max_wait_seconds, self._wait_timeout(params.get('timeout_seconds'))),
                 pending_input_probe=context.pending_input_probe)
@@ -286,6 +289,8 @@ class ProcessSessionTool(BaseTool):
                 "TOOL_INVALID_ARGUMENTS",
                 f"{action} 需要 session_id",
             )
+        if session_id.startswith("subagent-"):
+            return self._wrong_status_surface_for_subagent(action, session_id)
         if action == "status":
             result = process_registry.status(session_id, scope, store_root)
         elif action == "network_status":
@@ -373,6 +378,40 @@ class ProcessSessionTool(BaseTool):
             True,
             json.dumps(payload, ensure_ascii=False),
             result_envelope=envelope,
+        )
+
+    # LLM: subagent-* 属于子代理运行身份，不归后台 shell 进程表；在访问 process_registry 之前拦截并返回
+    #   WRONG_STATUS_SURFACE + suggested_tool_call，避免误撞后台进程权威锁返回模糊的 TOOL_OPERATION_OUTCOME_UNKNOWN。
+    # 函数用途: 当模型把子代理 run_id 传入 process_session 时返回清晰的结构化换路指引。
+    def _wrong_status_surface_for_subagent(self, action: str, session_id: str) -> ToolHandlerOutcome:
+        suggested = (
+            {"tool": "cancel_subagents", "run_id": session_id}
+            if action == "stop"
+            else {"tool": "list_agents", "run_id": session_id}
+        )
+        next_step = (
+            f"请改用 {suggested['tool']}（示例：{json.dumps(suggested, ensure_ascii=False)}）取消该子代理。"
+            if action == "stop"
+            else f"请改用 {suggested['tool']}（示例：{json.dumps(suggested, ensure_ascii=False)}）查看该子代理状态与产物引用，或直接结束本轮等待直属子代理完成事件。"
+        )
+        payload = {
+            "ok": False,
+            "error": "WRONG_STATUS_SURFACE",
+            "action": action,
+            "session_id": session_id,
+            "message": (
+                f"session_id={session_id} 是子代理运行 ID，不是 run_command(run_in_background=true) 启动的后台进程句柄（bg-*）；"
+                f"process_session 不管理子代理，未访问或修改任何后台进程。{next_step}"
+            ),
+            "suggested_tool_call": suggested,
+        }
+        return ToolHandlerOutcome(
+            self.model_spec.name,
+            False,
+            json.dumps(payload, ensure_ascii=False),
+            error_code="WRONG_STATUS_SURFACE",
+            effect_outcome="not_started",
+            result_envelope={"suggested_tool_call": suggested},
         )
 
     # LLM: 错误码是机器判断依据，中文 message 只供模型和用户理解；仅已证明未发出信号的预检/查找失败默认标 not_started。

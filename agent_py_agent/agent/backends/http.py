@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import secrets
 import sys
 import threading
@@ -14,7 +15,7 @@ import time
 import types
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -699,6 +700,107 @@ def stream_call_timeout(default: float, deadline: float | None) -> float:
     return default
 
 
+# LLM: 协议识别优先读取后端冻结 name，仅在自定义/匿名后端时按路径兜底；绝不按模型名猜协议。
+# 函数用途: 决定流式首包后墙钟守卫到期时应合成哪一种协议的 length 终态帧。
+def _stream_protocol_for_backend(backend: object, path: str) -> str:
+    name = str(getattr(backend, "name", "") or "").strip()
+    if name in {"openai_compatible", "anthropic_compatible", "openai_responses"}:
+        return name
+    normalized_path = str(path or "").rstrip("/")
+    if normalized_path.endswith("/messages"):
+        return "anthropic_compatible"
+    if normalized_path.endswith("/responses"):
+        return "openai_responses"
+    return "openai_compatible"
+
+
+def _parse_stream_json_line(line: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(line)
+    except (TypeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+# LLM: 仅识别协议显式终态信号，避免用合成 length 覆盖已经自然完成的响应；热路径先做轻量子串过滤，不逐帧重复解码。
+# 函数用途: 判断当前 SSE 行是否已宣告流自然结束或带回原生 finish_reason/stop_reason（纯函数，无副作用）。
+def _is_natural_stream_terminal_line(protocol: str, line: str) -> bool:
+    if protocol == "openai_compatible":
+        if line == "[DONE]":
+            return True
+        if '"finish_reason"' not in line or '"finish_reason":null' in line or '"finish_reason": null' in line:
+            return False
+        obj = _parse_stream_json_line(line)
+        if obj is None:
+            return False
+        choices = obj.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            return bool(choices[0].get("finish_reason"))
+        return False
+    if protocol == "anthropic_compatible":
+        if '"message_stop"' not in line and '"stop_reason"' not in line:
+            return False
+        obj = _parse_stream_json_line(line)
+        if obj is None:
+            return False
+        event_type = obj.get("type")
+        if event_type == "message_stop":
+            return True
+        if event_type == "message_delta":
+            delta = obj.get("delta")
+            return isinstance(delta, dict) and bool(delta.get("stop_reason"))
+        return False
+    if protocol == "openai_responses":
+        if '"response.' not in line and '"error"' not in line:
+            return False
+        obj = _parse_stream_json_line(line)
+        if obj is None:
+            return False
+        return obj.get("type") in {"response.completed", "response.incomplete", "response.failed", "error"}
+    return False
+
+
+# 函数用途: 仅在已放行交付的 Responses 增量行上记录未封口正文，供到期合成 output_item.done 保留已交付文本。
+def _record_responses_partial_text(protocol: str, line: str, responses_partial_text: list[str]) -> None:
+    if protocol != "openai_responses" or '"response.output_' not in line:
+        return
+    obj = _parse_stream_json_line(line)
+    if obj is None:
+        return
+    kind = obj.get("type")
+    if kind == "response.output_text.delta":
+        delta = obj.get("delta")
+        if isinstance(delta, str) and delta:
+            responses_partial_text.append(delta)
+    elif kind == "response.output_item.done":
+        item = obj.get("item")
+        if isinstance(item, dict) and item.get("type") == "message":
+            responses_partial_text.clear()
+
+
+# LLM: 到期后合成各协议标准 length 族终态帧，交由既有 response_completion.incomplete_response_fields 归一为
+#   MODEL_RESPONSE_TRUNCATED（可恢复），不引入第二套截断状态码，也不执行半截工具调用。
+# 函数用途: 生成与协议匹配的 length/max_tokens/max_output_tokens 收口 SSE 帧。
+def _synthetic_length_terminal_lines(protocol: str, responses_partial_text: list[str]) -> Iterator[str]:
+    if protocol == "anthropic_compatible":
+        yield '{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}'
+        yield '{"type":"message_stop"}'
+        return
+    if protocol == "openai_responses":
+        if responses_partial_text:
+            yield hot_json.dumps({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "".join(responses_partial_text)}],
+                },
+            })
+        yield '{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}'
+        return
+    yield '{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}'
+    yield "[DONE]"
+
+
 # LLM: 所有内置 HTTP backend 都必须把 system_instruction 映射到供应商真实高优先级字段，而非拼回 user prompt。
 # 类用途: 共享真实模型 HTTP、能力探针、连接和 metadata 逻辑，并声明支持独立 system 指令。
 # LLM: HTTP 主链统一应用连接、会话头和冻结物理上限；新协议复用同一传输、取消与超时语义。
@@ -1085,6 +1187,77 @@ class HttpBackend(BaseBackend):
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
 
+    # LLM: 从绑定的配置读取首包后最长持续流式生成秒数；0/未配置表示关闭，绝不在代码里写死魔法上限。
+    # 函数用途: 返回当前后端生效的流式首包后总墙钟保护秒数，关闭时返回 None。
+    def _stream_wall_clock_max_seconds(self) -> float | None:
+        raw = getattr(getattr(self, "config", None), "model_call_max_seconds", 0)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        value = float(raw)
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return value
+
+    # LLM: 仅在首个流式事件到达（TTFT）后起算墙钟预算；到期先关闭底层流归还连接与并发槽，再合成协议标准的
+    #   length 终态帧使上层走既有可恢复截断续跑。真实异常与自然终态原样透传，不被误改写。
+    # 函数用途: 为流式行迭代器应用可配置的首包后墙钟保护。
+    def _iter_post_ttft_guarded_stream(self, lines: Iterator[str], *, path: str) -> Iterator[str]:
+        max_seconds = self._stream_wall_clock_max_seconds()
+        if max_seconds is None:
+            try:
+                yield from lines
+            finally:
+                close = getattr(lines, "close", None)
+                if callable(close):
+                    close()
+            return
+
+        protocol = _stream_protocol_for_backend(self, path)
+        first_event_at: float | None = None
+        post_ttft_deadline: float | None = None
+        responses_partial_text: list[str] = []
+        closed_naturally = False
+        truncated_elapsed: float | None = None
+        try:
+            for line in lines:
+                now = time.monotonic()
+                if first_event_at is None:
+                    first_event_at = now
+                    post_ttft_deadline = now + max_seconds
+                    if _is_natural_stream_terminal_line(protocol, line):
+                        closed_naturally = True
+                    else:
+                        _record_responses_partial_text(protocol, line, responses_partial_text)
+                    yield line
+                    continue
+                if closed_naturally:
+                    yield line
+                    continue
+                if _is_natural_stream_terminal_line(protocol, line):
+                    closed_naturally = True
+                    yield line
+                    continue
+                if post_ttft_deadline is not None and now >= post_ttft_deadline:
+                    truncated_elapsed = max(0.0, now - first_event_at)
+                    break
+                _record_responses_partial_text(protocol, line, responses_partial_text)
+                yield line
+        finally:
+            close = getattr(lines, "close", None)
+            if callable(close):
+                close()
+
+        if truncated_elapsed is not None and not closed_naturally:
+            _logger.warning(
+                "MODEL_STREAM_WALL_CLOCK_TRUNCATED protocol=%s path=%s model=%s elapsed_s=%.2f max_seconds=%g",
+                protocol,
+                path,
+                str(getattr(self, "model_name", "") or ""),
+                truncated_elapsed,
+                max_seconds,
+            )
+            yield from _synthetic_length_terminal_lines(protocol, responses_partial_text)
+
     # LLM: Streaming collection forwards request-local first-event budget without changing backend-wide idle configuration.
     # 函数用途: 发起并完整收集一条流式 provider 请求，供非增量调用方使用。
     def request_stream(
@@ -1097,9 +1270,17 @@ class HttpBackend(BaseBackend):
     ) -> list[str]:
         """Send a streaming request and collect all data lines."""
         try:
-            return post_stream(self._gateway_request(
+            request = self._gateway_request(
                 StreamCall(path=path, payload=payload, headers=headers), options=options,
-            ))
+            )
+            if self._stream_wall_clock_max_seconds() is None:
+                return post_stream(request)
+            source = (
+                post_stream_iter(request)
+                if post_stream is gateway_helpers.post_stream
+                else iter(post_stream(request))
+            )
+            return list(self._iter_post_ttft_guarded_stream(source, path=path))
         except ProviderConfigurationError as exc:
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
@@ -1116,9 +1297,10 @@ class HttpBackend(BaseBackend):
     ):
         """Send a streaming request and yield data lines as they arrive."""
         try:
-            yield from post_stream_iter(self._gateway_request(
+            source = post_stream_iter(self._gateway_request(
                 StreamCall(path=path, payload=payload, headers=headers), options=options,
             ))
+            yield from self._iter_post_ttft_guarded_stream(source, path=path)
         except ProviderConfigurationError as exc:
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
@@ -1131,11 +1313,13 @@ class HttpBackend(BaseBackend):
     def provider_backoff_profile(self) -> str:
         from .provider_backoff import provider_backoff_digest, provider_backoff_route_identity
 
-        return getattr(self, "_provider_backoff_profile", "") or provider_backoff_digest(
-            type(self).__qualname__, getattr(self, "model_name", ""), provider_backoff_route_identity(self.api_base),
+        return getattr(self, "_provider_backoff_profile", "") or provider_backoff_digest((
+            type(self).__qualname__,
+            getattr(self, "model_name", ""),
+            provider_backoff_route_identity(self.api_base),
             _route_header_fingerprint(self),
             _credential_fingerprint(self),
-        )
+        ))
 
     def _gateway_request(
         self,

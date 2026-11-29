@@ -285,6 +285,12 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
         validate=_non_negative_numbers,
         effect=EFFECT_GATEWAY_RESTART,
     ),
+    "model_call_max_seconds": TunableSpec(
+        key="model_call_max_seconds",
+        describe="单次流式模型调用首包到达（TTFT）后的最长持续生成秒数（默认 900，0 表示不限制；到期按可恢复 length 截断收口）",
+        validate=_non_negative_int,
+        effect=EFFECT_GATEWAY_RESTART,
+    ),
     "gateway_http_control_lane_workers": TunableSpec(
         key="gateway_http_control_lane_workers",
         describe="控制请求VIP车道的独立线程数，0关闭独立车道（默认 auto=Gateway 按宿主派生、至少10，范围0~128）",

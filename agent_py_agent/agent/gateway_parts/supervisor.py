@@ -330,7 +330,7 @@ def record_health_load_error(
 
 def _configuration_bytes(supervisor):
     path = Path(supervisor.config_path).expanduser().absolute()
-    content = read_bytes_beneath(path.parent, (path.name,), max_bytes=4 * 1024 * 1024, require_dir_fd=True)
+    content = read_bytes_beneath(path.parent, (path.name,), max_bytes=4 * 1024 * 1024)
     if content is None:
         raise ValueError('supervisor_config_unconfirmed')
     return content

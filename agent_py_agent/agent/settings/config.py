@@ -850,6 +850,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     side_questions_enabled: bool = field(default=False, kw_only=True)
     # 默认退避与现有模型 HTTP 重试常量一致；各实例独立持有列表。
     model_retry_backoff_seconds: list[float] = field(default_factory=lambda: [2.0, 5.0, 15.0], kw_only=True)
+    # 单次流式模型调用首包到达（TTFT）后的最长持续生成秒数；0 表示关闭，正数秒到期按可恢复 length 截断收口。
+    model_call_max_seconds: int = field(default=900, kw_only=True, metadata={"bounds": (0, None), "unit": "秒"})
     # 自定义工具沿本人插件权限；默认关闭，不加载或执行任何新工具。
     custom_tools_enabled: bool = field(default=False, kw_only=True)
     # 通知出站投递默认关闭；不改变原有通知路径或网络授权。
