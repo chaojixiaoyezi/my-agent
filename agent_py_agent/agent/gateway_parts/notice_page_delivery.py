@@ -105,6 +105,11 @@ class NoticePageDelivery:
                                   'message': f'通知读取工作无法启动（{type(exc).__name__}），请保留游标重连。',
                                   'effect': 'not_started'})
         else:
+            if self._future is None:
+                self._result = (503, {'ok': False, 'error_code': 'GATEWAY_HTTP_PARK_UNAVAILABLE',
+                                      'message': '通知读取工作队列暂忙，请保留游标重连。',
+                                      'effect': 'not_started'})
+                return
             self._future.add_done_callback(self._wake)
 
     def cancel_pending(self):
@@ -267,6 +272,11 @@ class NoticePageDelivery:
                                   'message': f'通知读取工作无法启动（{type(exc).__name__}），请保留游标重连。',
                                   'effect': 'not_started'})
         else:
+            if self._future is None:
+                self._result = (503, {'ok': False, 'error_code': 'GATEWAY_HTTP_PARK_UNAVAILABLE',
+                                      'message': '通知读取工作队列暂忙，请保留游标重连。',
+                                      'effect': 'not_started'})
+                return
             self._future.add_done_callback(self._wake)
 
     def _accept_owner(self, snapshot):

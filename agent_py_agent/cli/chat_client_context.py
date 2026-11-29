@@ -17,7 +17,7 @@ from ..agent.gateway_parts.request_client import (
     GatewayAskExecutionOptions,
     gateway_request_workspace_payload,
 )
-from ..agent.settings import load_config
+from ..agent.settings import AgentConfig, load_config
 from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
 from ..agent.user_space.home_layout import home_paths
 from ..agent.user_space.home_root import configured_home_root
@@ -323,7 +323,12 @@ class GatewayChatClientAgent:
         cursor_thread_id: str | None = None,
         wait: float = 0.0,
     ) -> dict[str, object]:
-        # 用户请求的 wait 之外留五秒给入队、二次核权及响应。
+        cfg = getattr(self, "config", None)
+        base_socket_timeout = float(
+            getattr(cfg, "gateway_http_socket_timeout_seconds", AgentConfig.gateway_http_socket_timeout_seconds)
+        )
+        wait_seconds = min(25.0, float(wait)) if wait > 0 else 0.0
+        client_socket_timeout = base_socket_timeout + max(0.0, wait_seconds)
         status, body = self.post_gateway_json(
             "/client/notices",
             {
@@ -331,13 +336,13 @@ class GatewayChatClientAgent:
                 "event_after": max(0, int(event_after or 0)),
                 "event_stream_id": event_stream_id,
                 **({"cursor_thread_id": cursor_thread_id} if cursor_thread_id is not None else {}),
-                **({"wait": min(25.0, float(wait))} if wait > 0 else {}),
+                **({"wait": wait_seconds} if wait > 0 else {"client_timeout_seconds": client_socket_timeout}),
                 "client_capabilities": {"tool_approval": True, "foreground_messages": True, "foreground_transcript": True, "display_checkpoints": True},
                 "user_id": "local-agent",
                 "channel": "chat",
                 "conversation_id": str(session_id or "default"),
             },
-            timeout=5.0 + max(0.0, min(25.0, float(wait))),
+            timeout=client_socket_timeout,
         )
         if status in {401, 403}:
             return {**body, "ok": False, "binding_state": "invalid", "failure_kind": "permission_denied",

@@ -49,6 +49,22 @@ def is_snapshot_conversation_control(command) -> bool:
     return command.valid and (command.kind, command.operation) == ("status", "")
 
 
+def _http_request_workers(server) -> int:
+    """读取当前 Gateway HTTP 请求处理并发预算（与现有配置/容量画像一致，零写死常数）。"""
+    transport = getattr(server, "server", None)
+    workers = getattr(transport, "max_request_workers", None)
+    if type(workers) is int and workers > 0:
+        return workers
+    config = getattr(getattr(server, "agent", None), "config", None)
+    workers = getattr(config, "gateway_http_max_request_workers", None)
+    if type(workers) is int and workers > 0:
+        return workers
+    return int(recorded_capacity_value(
+        "gateway_http_max_request_workers",
+        default=int(capacity_floor("gateway_http_max_request_workers")),
+    ))
+
+
 def _conversation_status_read_workers(server) -> int:
     """从现有 HTTP 容量配置与容量画像派生 conversation_status 并发读工位数（零写死常数）。"""
     transport = getattr(server, "server", None)
@@ -57,22 +73,18 @@ def _conversation_status_read_workers(server) -> int:
     if type(resume_capacity) is int and resume_capacity > 0:
         http_budget = resume_capacity
     else:
-        workers = getattr(transport, "max_request_workers", None)
-        if type(workers) is not int or workers <= 0:
-            config = getattr(getattr(server, "agent", None), "config", None)
-            workers = getattr(config, "gateway_http_max_request_workers", None)
-        if type(workers) is not int or workers <= 0:
-            workers = recorded_capacity_value(
-                "gateway_http_max_request_workers",
-                default=int(capacity_floor("gateway_http_max_request_workers")),
-            )
-        http_budget = max(1, workers // 4)
+        http_budget = max(1, _http_request_workers(server) // 4)
     profile = capacity_profile_status()
     ready_entry = ((profile or {}).get("derived") or {}).get("gateway_ready_workers")
     ready_cap = ready_entry.get("value") if isinstance(ready_entry, dict) else None
     if type(ready_cap) is int and ready_cap > 0:
         return max(1, min(http_budget, ready_cap))
     return http_budget
+
+
+def _notice_page_read_workers(server) -> int:
+    """从现有 HTTP 请求工位容量派生通知页读取并发数，避免被 status 或长轮询风暴饿死。"""
+    return max(1, _http_request_workers(server) // 2)
 
 
 def _view(server):
@@ -87,6 +99,26 @@ def _view(server):
                 max_workers=_conversation_status_read_workers(server),
             ))
             server.conversation_status_read_view = view
+        return view
+
+
+def notice_page_read_view(server, *, immediate: bool = False) -> ReadView:
+    """为 /client/notices 提供独立于 conversation_status 的读取视图，且 wait=0 与长轮询互不阻塞。"""
+    attr = "notice_page_immediate_read_view" if immediate else "notice_page_read_view"
+    name = "notice_page_immediate" if immediate else "notice_page"
+    if (view := getattr(server, attr, None)) is not None:
+        return view
+    with _VIEW_INIT_LOCK:
+        view = getattr(server, attr, None)
+        if view is None:
+            view = ReadView(
+                name,
+                refresh_interval_seconds=_VIEW_INTERVAL_SECONDS,
+                max_workers=_notice_page_read_workers(server),
+            )
+            if getattr(server, "paths", None) is not None:
+                view = register_gateway_read_view(server.paths, view)
+            setattr(server, attr, view)
         return view
 
 
