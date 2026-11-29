@@ -1602,7 +1602,14 @@ def test_n5_subnet_lease_multiprocess_concurrency(tmp_path):
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     procs = [
-        subprocess.Popen([sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        subprocess.Popen(
+            [sys.executable, "-c", worker],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=repo_root,
+        )
         for _ in range(4)
     ]
     deadline = time.monotonic() + 10.0
