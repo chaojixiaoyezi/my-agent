@@ -41,6 +41,7 @@ def test_gateway_close_cancels_queued_private_delivery_before_running_one_finish
 
         code, seed = _end(request())
         assert code == 200 and seed["task_status"]["user_role"] == "管理员"
+        eventually(lambda: _idle(parked))
         monkeypatch.setattr(server.conversation_status_read_view, "refresh_interval_seconds", float("inf"))
         entered, release = threading.Event(), threading.Event()
         registration = threading.Event()

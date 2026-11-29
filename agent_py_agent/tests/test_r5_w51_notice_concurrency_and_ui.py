@@ -13,11 +13,14 @@ from urllib.error import URLError
 import pytest
 
 from agent_py_agent.agent.gateway_parts import conversation_status_view, http_handlers
+from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+from agent_py_agent.agent.gateway_parts.notice_page_delivery import NoticePage, NoticePageDelivery
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
 from agent_py_agent.agent.user_space.admin_channel_identity import (
     bind_admin_channel_identity,
     remove_admin_channel_identity,
 )
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.chat_client_context import post_gateway_json
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
     TuiRenderContext,
@@ -33,6 +36,12 @@ from agent_py_agent.cli.chat_parts.tui_threading import (
 from agent_py_agent.cli.chat_parts.tui_view_model import TuiSyncObservation
 from agent_py_agent.tests import test_architecture_guardrails as guardrails
 from agent_py_agent.tests import test_gateway_delegated_scope_contract as gateway_case
+from agent_py_agent.tests.test_r4_parked_binding_delivery import (
+    _begin as _begin_scoped,
+)
+from agent_py_agent.tests.test_r4_parked_binding_delivery import (
+    _end as _end_scoped,
+)
 from agent_py_agent.tests.test_takeover_p1_notice_wire import (
     append,
     begin,
@@ -305,6 +314,240 @@ def test_notice_page_idle_reuse_still_enforces_private_revocation_on_expiry(tmp_
             code, denied = fut.result(timeout=6)
         assert code == 403 and denied["error_code"] == "NOTICE_WAIT_OWNER_UNAVAILABLE"
         eventually(lambda: server.server._deferred.counts() == (0, 0))
+
+
+def test_notice_page_expiry_reuse_offloads_path_stat_off_source_deadline_caller(tmp_path):
+    """ASTRA-A03 单元回归：source_deadline 严禁在调用线程（停泊 reactor）执行慢路径 stat，须卸载至 ReadView 并发工位。"""
+    probe_file = tmp_path / "thread-probe.json"
+    probe_file.write_text("{}", encoding="utf-8")
+    initial_stamps = http_handlers._capture_notice_path_stamps((probe_file,))
+    assert initial_stamps is not None
+
+    view = ReadView("conversation_status", refresh_interval_seconds=60.0, max_workers=2)
+    scope = GatewayControlScope("alice", "chat", "conv-offload")
+    owner = OwnerIdentity.local_main()
+    options = {"after": 0, "event_after": 0, "event_stream_id": "stream-a"}
+
+    class _FastMatchingWatch:
+        source_key = (str(tmp_path), 1)
+        _before = ((1, 2), ())
+
+        def read_stamp(self):
+            return self._before
+
+        def changed(self, stamp):
+            return stamp != self._before
+
+    check_entered = threading.Event()
+    check_release = threading.Event()
+    check_threads: list[str] = []
+    build_calls = [0]
+    wakes = threading.Semaphore(0)
+
+    def slow_reuse_check() -> bool:
+        check_threads.append(threading.current_thread().name)
+        check_entered.set()
+        assert check_release.wait(5)
+        return http_handlers._capture_notice_path_stamps((probe_file,)) == initial_stamps
+
+    def build_page(_owner, _version):
+        build_calls[0] += 1
+        return NoticePage.freeze(
+            {
+                "ok": True,
+                "binding_state": "confirmed",
+                "thread_id": "thread-a",
+                "cursor": 0,
+                "event_cursor": 0,
+                "event_stream_id": "stream-a",
+                "notices": [],
+                "transcript_events": [],
+            },
+            owner_id="local/main",
+            watch=_FastMatchingWatch(),
+            options=options,
+            binding=None,
+            reuse_check=slow_reuse_check,
+            reuse_binding=("store-marker", "thread-a"),
+            reuse_watermark_check=lambda: True,
+        )
+
+    delivery = NoticePageDelivery(
+        scope=scope,
+        owner_key="local/main",
+        owner=owner,
+        publication=None,
+        binding_version=None,
+        resolve_binding=lambda _snap: (owner, "local/main"),
+        shared_refresh=lambda: None,
+        binding_view=view,
+        view=view,
+        build=build_page,
+        seconds=0.2,
+        source_timeout=2.0,
+        hub=None,
+    )
+    delivery.start(lambda _future: wakes.release())
+    assert wakes.acquire(timeout=3)
+    assert delivery.changed({}) is False
+    assert build_calls[0] == 1
+
+    caller_thread = threading.current_thread().name
+    started = time.monotonic()
+    try:
+        next_deadline = delivery.source_deadline(started)
+        elapsed = time.monotonic() - started
+        assert next_deadline == pytest.approx(started + 2.0)
+        assert elapsed < 0.08, f"source_deadline 不得阻塞在 reactor 线程，实际耗时 {elapsed * 1000:.1f}ms"
+        assert check_entered.wait(3), "慢路径 reuse_check 应在后台 ReadView 工位开始执行"
+        assert check_threads and check_threads[0] != caller_thread
+        assert check_threads[0].startswith("read-view-conversation_status-")
+    finally:
+        check_release.set()
+
+    assert wakes.acquire(timeout=3)
+    assert delivery.changed({}) is True
+    code, page = delivery.response(scope)
+    assert code == 200 and isinstance(page, NoticePage)
+    assert page.thread_id == "thread-a"
+    assert page.binding == ("store-marker", "thread-a")
+    assert build_calls[0] == 1, f"未变空长询复用应保持 1 次构建，实际 {build_calls[0]} 次"
+
+
+def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_owner(tmp_path, monkeypatch):
+    """ASTRA-A03 实连交错回归：owner A 到期路径 stat 慢阻塞期间，健康 owner B 仍按预算送出、复用并回收。"""
+    monkeypatch.setattr(
+        gateway_case,
+        "AgentConfig",
+        partial(
+            gateway_case.AgentConfig,
+            gateway_http_max_request_workers=16,
+            gateway_http_max_outstanding_requests=64,
+            gateway_event_hub_ring_events=8,
+            gateway_http_socket_timeout_seconds=6.0,
+        ),
+    )
+    with gateway_case._gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, _), ExitStack() as stack:
+        home = agent.home_paths.root
+        bind_admin_channel_identity(home, "feishu", "alice")
+        thread_a = agent.conversation_store.threads.get_or_create({
+            "canonical_user_id": "alice",
+            "channel": "feishu",
+            "channel_user_id": "alice",
+            "channel_conversation_id": "conv-a",
+        }).thread_id
+        # 为独立隔离 owner bob 创建真实会话线程（不复用 alice 的 owner_home）。
+        code_new_b, res_new_b = _end_scoped(
+            _begin_scoped(
+                stack,
+                server,
+                agent,
+                "/control",
+                "bob",
+                "feishu",
+                "conv-b",
+                {
+                    "command": "/new",
+                    "conversation_id": "conv-b",
+                    "metadata": {"channel_chat_type": "p2p", "message_id": "new-b-1"},
+                },
+            )
+        )
+        assert code_new_b == 200 and res_new_b["ok"] is True
+
+        base_a = {"conversation_id": "conv-a", "cursor_thread_id": thread_a, "metadata": {"channel_chat_type": "p2p"}}
+        base_b_probe = {"conversation_id": "conv-b", "cursor_thread_id": "", "metadata": {"channel_chat_type": "p2p"}}
+        code_a0, seed_a = _end_scoped(_begin_scoped(stack, server, agent, "/client/notices", "alice", "feishu", "conv-a", base_a))
+        code_b0, probe_b = _end_scoped(_begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", base_b_probe))
+        assert code_a0 == 200 and seed_a["ok"] is True and seed_a["thread_id"] == thread_a
+        assert code_b0 == 200 and probe_b["ok"] is True and probe_b["binding_state"] == "confirmed" and probe_b["thread_id"]
+        thread_b = probe_b["thread_id"]
+        assert thread_b != thread_a
+        # 使用已锚定 thread_b 再次取种，拿到真实 event_stream_id，确保后续 bob 长询真正进入 idle 停泊。
+        base_b = {"conversation_id": "conv-b", "cursor_thread_id": thread_b, "metadata": {"channel_chat_type": "p2p"}}
+        code_b1, seed_b = _end_scoped(_begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", base_b))
+        assert code_b1 == 200 and seed_b["ok"] is True and seed_b["thread_id"] == thread_b and seed_b["event_stream_id"]
+
+        read_calls = {"conv-a": 0, "conv-b": 0}
+        original_read = http_handlers.read_gateway_client_notices
+
+        def counted_read(*args, **kwargs):
+            scope_arg = kwargs.get("scope")
+            conv_id = getattr(scope_arg, "conversation_id", "")
+            if conv_id in read_calls:
+                read_calls[conv_id] += 1
+            return original_read(*args, **kwargs)
+
+        monkeypatch.setattr(http_handlers, "read_gateway_client_notices", counted_read)
+
+        a_stat_count = [0]
+        a_stat_lock = threading.Lock()
+        a_stat_entered = threading.Event()
+        a_stat_release = threading.Event()
+        slow_stat_threads: list[str] = []
+        original_stamp = http_handlers._notice_path_stamp
+
+        def controlled_path_stamp(path):
+            if path is not None and thread_a in str(path):
+                with a_stat_lock:
+                    a_stat_count[0] += 1
+                    hit = a_stat_count[0]
+                # 首读会采集读前/读后两次 stamp，第 3 次起才是到期 reuse_check 路径。
+                if hit == 3:
+                    slow_stat_threads.append(threading.current_thread().name)
+                    a_stat_entered.set()
+                    assert a_stat_release.wait(10)
+            return original_stamp(path)
+
+        monkeypatch.setattr(http_handlers, "_notice_path_stamp", controlled_path_stamp)
+
+        wait_a = {
+            **base_a,
+            "after": seed_a["cursor"],
+            "event_after": seed_a["event_cursor"],
+            "event_stream_id": seed_a["event_stream_id"],
+            "wait": 0.15,
+        }
+        wait_b = {
+            **base_b,
+            "after": seed_b["cursor"],
+            "event_after": seed_b["event_cursor"],
+            "event_stream_id": seed_b["event_stream_id"],
+            "wait": 0.15,
+        }
+        wait_b_long = {**wait_b, "wait": 5.0}
+
+        parked = server.server._deferred
+        conn_a = _begin_scoped(stack, server, agent, "/client/notices", "alice", "feishu", "conv-a", wait_a)
+        try:
+            assert a_stat_entered.wait(5), "owner A 到期复用检查未触发慢路径 stat"
+            assert slow_stat_threads == [slow_stat_threads[0]]
+            assert slow_stat_threads[0].startswith("read-view-conversation_status-"), slow_stat_threads
+            assert "parked" not in slow_stat_threads[0]
+
+            # 在 owner A 慢 stat 仍未返回期间，验证共享停泊 reactor 对健康 owner B 的停泊、断连回收与到期送出均不受阻滞。
+            conn_b_drop = _begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", wait_b_long)
+            eventually(lambda: parked.counts() == (2, 0))
+            conn_b_drop.close()
+            eventually(lambda: parked.counts() == (1, 0))
+
+            before_b_reads = read_calls["conv-b"]
+            started_b = time.monotonic()
+            conn_b = _begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", wait_b)
+            code_b, res_b = _end_scoped(conn_b)
+            elapsed_b = time.monotonic() - started_b
+            assert not a_stat_release.is_set(), "健康 owner B 必须在 owner A 慢 stat 释放前按预算完成"
+            assert code_b == 200 and res_b["ok"] is True and res_b["thread_id"] == thread_b
+            assert read_calls["conv-b"] - before_b_reads == 1, "健康 owner B 也应命中 1 次读取的空长询快照复用"
+            assert 0.10 <= elapsed_b < 1.2, f"owner B 应真实停泊后按预算送出，实际 {elapsed_b:.3f}s"
+            eventually(lambda: parked.counts() == (1, 0))
+        finally:
+            a_stat_release.set()
+
+        code_a, res_a = _end_scoped(conn_a)
+        assert code_a == 200 and res_a["ok"] is True and res_a["thread_id"] == thread_a
+        assert read_calls["conv-a"] == 1, f"owner A 未变到期复用应保持 1 次读取，实际 {read_calls['conv-a']} 次"
+        eventually(lambda: parked.counts() == (0, 0))
 
 
 def test_tui_timeout_error_renders_honest_timeout_label_and_bounded_diagnostics(monkeypatch):

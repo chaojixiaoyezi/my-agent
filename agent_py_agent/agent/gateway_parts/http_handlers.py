@@ -2029,6 +2029,7 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
                                 ("notices", "transcript_events", "agent_permission_requests", "execution_target"))
                             or page.get("agent_activity") not in (None, ConversationAgentActivity().to_dict()))
     reuse_check = None
+    reuse_watermark_check = None
     if (watch is not None and binding is not None and owner_id
             and pre_reuse_paths is not None and pre_reuse_stamps is not None
             and _notice_page_reusable_activity(page, thread)):
@@ -2041,8 +2042,14 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
             expected_stamps = pre_reuse_stamps
             expected_watermark = watermark_before
 
+            def reuse_watermark_check() -> bool:
+                return (
+                    view is None
+                    or view.scope_write_watermark(scope_view_key, owner=scope_owner_key) == expected_watermark
+                )
+
             def reuse_check() -> bool:
-                if view is not None and view.scope_write_watermark(scope_view_key, owner=scope_owner_key) != expected_watermark:
+                if not reuse_watermark_check():
                     return False
                 current_stamps = _capture_notice_path_stamps(expected_paths)
                 return current_stamps is not None and current_stamps == expected_stamps
@@ -2050,7 +2057,8 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
     return NoticePage.freeze(page, owner_id=owner_id, watch=watch, options=read_options,
                              binding=binding if owner_id and contains_scoped_data else None,
                              reuse_check=reuse_check,
-                             reuse_binding=binding if owner_id and reuse_check is not None else None)
+                             reuse_binding=binding if owner_id and reuse_check is not None else None,
+                             reuse_watermark_check=reuse_watermark_check)
 
 
 def handle_client_notices(handler, server) -> None:

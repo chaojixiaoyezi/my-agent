@@ -399,8 +399,10 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             except BaseException:
                 self._deferred_http_done(response)
                 raise
-            future.add_done_callback(lambda completed: self._deferred_http_done(response))
-            self._deferred.track_binding_future(future)
+            try:
+                self._deferred.track_binding_future(future)
+            finally:
+                future.add_done_callback(lambda completed: self._deferred_http_done(response))
             return
         if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
             self._reject_deferred_http(response)
