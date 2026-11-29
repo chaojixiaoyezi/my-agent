@@ -22,7 +22,9 @@ def harness(tmp_path, monkeypatch, run):
     monkeypatch.setattr(target, '_gateway_recovered_active_turn_tool_calls', lambda ctx: [])
     monkeypatch.setattr(target, '_recover_gateway_active_turn_authority', lambda *args: None)
     monkeypatch.setattr(target, '_gateway_run_params', lambda values: SimpleNamespace(
-        carried_archive_tool_calls=list(values.carried_archive_tool_calls)))
+        carried_archive_tool_calls=list(values.carried_archive_tool_calls),
+        delegable_scope=values.delegable_scope,
+        workspace_ref=values.workspace_ref))
     monkeypatch.setattr(target, '_gateway_compact_overflowing_turn', lambda *args, **kwargs: conversation)
     return context, conversation
 

@@ -166,16 +166,33 @@ def test_reader_failure_exposes_stream_error_and_missing_eof(monkeypatch):
     stdout, stderr = os.fdopen(out_r, 'rb'), os.fdopen(err_r, 'rb')
     os.close(out_w)
     os.close(err_w)
+    # ProcessPipePump.start() 会先 os.dup(stdout) 再 close(out_r)，使后续 dup(stderr) 复用 out_r 编号。
+    # 跟踪 stdout 对应的实际读描述符，避免故障注入落到 stderr。
+    fail_fd = out_r
+    stdout_duped = False
+    original_dup = capture_module.os.dup
     original = capture_module.os.read
 
+    def dup(fd):
+        nonlocal fail_fd, stdout_duped
+        duplicated = original_dup(fd)
+        if not stdout_duped and fd == out_r:
+            stdout_duped = True
+            fail_fd = duplicated
+        return duplicated
+
     def read(fd, count):
-        if fd == out_r:
+        if fd == fail_fd:
             raise OSError('synthetic output read failure')
         return original(fd, count)
 
+    monkeypatch.setattr(capture_module.os, 'dup', dup)
     monkeypatch.setattr(capture_module.os, 'read', read)
-    capture = capture_module.ProcessOutputCapture(SimpleNamespace(stdout=stdout, stderr=stderr))
-    capture.finish(1)
+    try:
+        capture = capture_module.ProcessOutputCapture(SimpleNamespace(stdout=stdout, stderr=stderr))
+        capture.finish(1)
+    finally:
+        fail_fd = -1
     out, err, facts = capture.result()
 
     assert out == '' and err == ''
