@@ -11,7 +11,23 @@ from .execution_target import (
     execution_target_matches,
     read_gateway_execution_target,
 )
-from .io import read_json_file_report
+from .io import GatewayJsonReadReport, read_json_file_report
+
+
+def read_control_execution_target(paths, store, thread_id):
+    from .stop_convergence import allowed_stop_request_ids
+
+    frozen = allowed_stop_request_ids()
+    if frozen is None:
+        return read_gateway_execution_target(paths, store, thread_id)
+
+    # 前台 claim 可以在冻结后换人，解析原停止的依据时不得读取后来回合的正文。
+    def read_frozen_request(path, *, context):
+        if path.stem not in frozen:
+            return GatewayJsonReadReport({})
+        return read_json_file_report(path, context=context)
+
+    return read_gateway_execution_target(paths, store, thread_id, _request_reader=read_frozen_request)
 
 
 # LLM: 不创建线程或 owner；无执行权返回空，调用者区分空闲任务控制与活动回合控制。
@@ -30,7 +46,7 @@ def resolve_execution_control(base_agent, paths, scope):
     owner_agent = _request_agent_for_scope(base_agent, scope)
     store = owner_agent.conversation_store
     thread = _control_stop_thread(store, scope)
-    target = read_gateway_execution_target(paths, store, thread.thread_id) if thread else None
+    target = read_control_execution_target(paths, store, thread.thread_id) if thread else None
     if target is None:
         return None, None
     if target.kind == "task":

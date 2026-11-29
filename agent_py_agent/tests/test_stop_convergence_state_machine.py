@@ -125,7 +125,7 @@ def test_frozen_scope_admits_only_first_acceptance_candidates_and_collects_acted
         # 冻结之后才出现的请求与根任务在原停止入口就被拒绝，不写任何取消标记。
         late = control_service._GatewayRequestRecord(None, {"id": "late"})
         marked, message, committed = control_service._mark_request_stopping_locked(late, SimpleNamespace())
-        assert (marked, committed) == (False, {}) and "首次受理之后" in message
+        assert (marked, committed) == (False, {}) and "本次未向它投递取消" in message
         refused = control_service._stop_active_task(object(), late, SimpleNamespace())
         assert not refused.ok and "首次受理之后" in refused.message
         stop_convergence.note_stop_target("requests", "r-1")

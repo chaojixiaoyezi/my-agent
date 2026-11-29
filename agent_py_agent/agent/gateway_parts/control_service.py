@@ -79,12 +79,12 @@ from .execution_control import (
     bind_execution_scope,
     execute_running_stop,
     execution_scope_guard,
+    read_control_execution_target,
     resolve_execution_control,
 )
 from .execution_target import (
     GatewayExecutionTarget,
     _claim_is_current,
-    read_gateway_execution_target,
 )
 from .goal_control_service import GoalControlRequest, execute_goal_control_operation
 from .io import gateway_turn_transition, read_json_file_report, update_json_file_atomic
@@ -1023,7 +1023,7 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
             result = _stop_live_window_request(agent, paths, record, scoped)
             active += int(result.ok)
             pending += unconfirmed(result)
-        target = read_gateway_execution_target(paths, store, thread_id)
+        target = read_control_execution_target(paths, store, thread_id)
         if target is not None and (target.kind != "task" or not target.runtime_authority):
             target = None
         claim, claim_error = store.claims.load_report(thread_id)
@@ -2498,7 +2498,7 @@ def _stop_queue_original(paths, path, scope):
     from .stop_convergence import _request_generation_matches
 
     def read_record(source):
-        report = read_json_file_report(source, context="gateway.control.request.read")
+        report = read_json_file_report(source, context="gateway.control.request.read", blocking=False)
         return report.payload if not report.load_error and report.payload.get("id") == source.stem else None
 
     payload = read_record(path)

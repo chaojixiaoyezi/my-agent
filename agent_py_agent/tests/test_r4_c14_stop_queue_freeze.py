@@ -417,3 +417,65 @@ def test_warm_original_owner_freeze_reads_one_owner_despite_many_foreign_http_re
         assert opened and set(opened) == {wanted}, opened
         measurements.append(len(opened))
     assert measurements[0] == measurements[1], measurements
+
+
+@pytest.mark.parametrize("processing", [False, True], ids=["inbox", "processing"])
+@pytest.mark.parametrize("session", ["c-1", "c-2"], ids=["same-session", "foreign-session"])
+def test_stop_freeze_returns_with_known_cancelled_while_sibling_json_writer_is_held(
+    gateway, monkeypatch, processing, session, record_property,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic
+
+    from agent_py_agent.agent.gateway_parts import http_lanes, io
+
+    _, paths, _ = gateway
+    own = _ask(gateway, "known-stop")
+    sibling = _ask(gateway, "locked-at-freeze", session)
+    if processing:
+        claim = claim_request(paths, sibling)
+        assert claim is not None
+        sibling = claim.path
+    before = sibling.read_bytes()
+    holding, release = Event(), Event()
+
+    def hold_writer(record):
+        holding.set()
+        assert release.wait(8), "停止操作没有在原 HTTP 截止内返回"
+        return record
+
+    # 缩短原 HTTP 截止以测得失败分支，不改变 JSON 锁、冻结和实际取消的运行方式。
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 2.0)
+    with ThreadPoolExecutor(1) as writers:
+        writer = writers.submit(io.update_json_file_atomic, sibling, hold_writer, require_existing=True)
+        try:
+            assert holding.wait(4)
+            assert io.read_json_file_report(sibling, blocking=False).lock_busy
+            started = monotonic()
+            code, first = _post_stop(gateway)
+            elapsed = monotonic() - started
+            record_property("stop_http_ms", round(elapsed * 1000, 1))
+            assert code in (200, 202), (code, first, elapsed)
+            assert _settled(gateway, own)
+            assert not writer.done() and io.read_json_file_report(sibling, blocking=False).lock_busy
+            assert sibling.read_bytes() == before
+            op = first["operation_id"]
+            foreign = session != "c-1"
+            receipt_path = _receipt_path(gateway, op)
+            manifest = read_json_file(receipt_path)["stop_manifest"]
+            assert manifest["complete"] is foreign and manifest["acted"]["requests"] == [own.stem]
+            saved = receipt_path.read_bytes()
+            status, replay = _request(gateway, "GET", f"/control-status/{op}")
+            assert status == 200 and receipt_path.read_bytes() == saved
+            for reply in (first, replay):
+                assert reply["operation_id"] == op
+                convergence = reply["details"]["convergence"]
+                assert convergence["manifest_complete"] is foreign
+                assert convergence["proofs"] == (_ALL_PROVEN if foreign else dict.fromkeys(_ALL_PROVEN, False))
+                assert reply["delivery_status"] == ("accepted" if foreign else "unknown")
+                assert (reply["control_state"] == "completed") is foreign
+        finally:
+            release.set()
+        writer.result(timeout=4)
+    assert sibling.read_bytes() == before and not read_json_file(sibling).get("cancel_requested")
