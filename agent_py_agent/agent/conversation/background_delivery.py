@@ -1296,7 +1296,7 @@ def _channel_declares_proactive(channels: object, channel: str) -> bool:
 def has_publication_provenance(request: object, *, frozen_retry: FrozenOwnerDelivery | None = None) -> bool:
     """执行接收器和最终投递共用凭据来源判据，冻结来源沿既有唤醒信封校验。"""
     wake = getattr(request, "wake_signal", None)
-    metadata = wake.get("metadata") if isinstance(wake, dict) else None
+    metadata = wake.get("metadata") if isinstance(wake, dict) else getattr(wake, "metadata", None)
     if isinstance(metadata, dict) and (
         str(metadata.get("input_provider") or "").strip().lower() == "credential"
         or isinstance(metadata.get("credential_result"), dict)
@@ -1304,7 +1304,7 @@ def has_publication_provenance(request: object, *, frozen_retry: FrozenOwnerDeli
     ):
         return True
 
-    cached = cached_owner_delivery(wake) if isinstance(wake, dict) else None
+    cached = cached_owner_delivery(wake) if wake is not None else None
     cached_metadata = cached.get("message_metadata") if cached is not None else None
     retry_metadata = frozen_retry.message_metadata if frozen_retry is not None else None
     return any(
