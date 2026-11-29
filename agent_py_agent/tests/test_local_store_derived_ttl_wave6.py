@@ -610,33 +610,43 @@ def test_r2_oversized_blob_is_streamed_and_one_blob_makes_progress(tmp_path, mon
 # LLM: 默认保护集必须来自当前owner规范只读pin扫描，不创建home或只信调用方列表。
 # 函数用途: 用真实恢复state引用验证自动保护与显式引用合并。
 @pytest.mark.parametrize("direct_reference", [False, True])
-def test_r2_default_owner_pins_protect_derived_record(tmp_path, direct_reference):
+def test_r2_default_owner_pins_protect_derived_record(tmp_path, direct_reference, reference_scan_clock):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
     home = ensure_my_agent_home(tmp_path / "home")
     store = LocalStore(home.owner_data_dir / "local_store.sqlite3")
     held = record(store, "held-auto", metadata={"status": "done", "conversation_runtime": {"task_id": "active-task"}})
     explicit = record(store, "held-explicit")
+    expired = record(store, "unreferenced")
     state = home.owner_tasks_dir / "2026-10-26" / "active-task" / "work" / "state.json"
     state.parent.mkdir(parents=True)
     state.write_text(json.dumps({"task_id": "active-task", "status": "RUNNING",
                                  "source_refs": [held.id] if direct_reference else []}))
-    prune(store, before=CUTOFF, protected_record_ids=[explicit.id])
+    _complete_reference_projection(SimpleNamespace(home=home))
+    result = prune(store, before=CUTOFF, protected_record_ids=[explicit.id])
+    assert result["deleted_ids"] == [expired.id]
     assert ids(store) == {held.id, explicit.id}
 
 
 # LLM: 仅已有DB且保留主链允许执行时触发，拒绝/法律保留/未到期都不能旁路清理。
 # 函数用途: 验证真正owner维护入口会调用派生TTL且不触及永久来源。
-def test_r2_owner_maintenance_runs_derived_ttl_cleanup(tmp_path):
+def test_r2_owner_maintenance_runs_derived_ttl_cleanup(tmp_path, reference_scan_clock):
+    from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
     home = ensure_my_agent_home(tmp_path / "home")
     store = LocalStore(home.owner_data_dir / "local_store.sqlite3")
     old, permanent = record(store, "maint-old"), record(store, "maint-memory", source="memory")
+    partial = run_owner_retention_if_due(home, now=NOW, config=AgentConfig(retention_scan_slice_entries=1))
+    assert partial.ran
+    marker_path = home.owner_data_dir / "maintenance.json"
+    pending = json.loads(marker_path.read_text())
+    assert pending["retention_scan_partial"] and not pending["derived_records_pruned"]["executed"]
+    assert ids(store) == {old.id, permanent.id} and (store.root / old.content_path).is_file()
     assert run_owner_retention_if_due(home, now=NOW).ran
     assert ids(store) == {permanent.id} and not (store.root / old.content_path).exists()
-    marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
+    marker = json.loads(marker_path.read_text())
     assert marker["derived_records_pruned"]["deleted_ids"] == [old.id]
 
 
@@ -876,7 +886,7 @@ def test_r3_failed_head_rotates_behind_files_outside_count_limit(tmp_path, monke
     assert (store.root / head.content_path).is_file()
 
 
-def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypatch):
+def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypatch, reference_scan_clock):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 

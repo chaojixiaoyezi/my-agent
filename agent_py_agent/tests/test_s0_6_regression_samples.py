@@ -32,6 +32,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.tests.slo.fake_provider import FakeProvider
@@ -262,35 +263,97 @@ def _receipt_path(g, operation):
     return g.paths.root / "control_operations" / f"{operation}.json"
 
 
+def _get_stop(g, headers, conversation, operation, *, timeout=_WAIT):
+    return json_request(g.base, f"/control-status/{operation}",
+                        headers={**headers, "X-Conversation-Id": conversation}, timeout=timeout)
+
+
+def _assert_stop_identity(body, operation):
+    assert operation and body["operation_id"] == body["receipt_id"] == operation, body
+    assert body["kind"] == "stop", body
+
+
+def _completed_stop(g, headers, conversation, operation, status, body):
+    _assert_stop_identity(body, operation)
+    assert status in (200, 202), (status, body)
+    if status == 202:
+        assert body["control_state"] in {"prepared", "executing", "stop_convergence_pending"}, body
+    deadline = time.monotonic() + _WAIT
+    while body["control_state"] != "completed":
+        assert body["control_state"] in {"prepared", "executing", "stop_convergence_pending"}, body
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (operation, body)
+        time.sleep(min(0.05, remaining))
+        code, body = _get_stop(g, headers, conversation, operation, timeout=remaining)
+        assert code == 200, (code, body)
+        _assert_stop_identity(body, operation)
+    facts = body["details"]["convergence"]
+    assert body["delivery_status"] == "accepted" and facts["state"] == "completed", body
+    assert facts["manifest_complete"] is True and facts["pending_count"] == 0 and facts["pending"] == [], facts
+    assert facts["proofs"] == {
+        "cancel_delivered": True, "physical_exit": True, "terminal_committed": True, "capacity_released": True,
+    }, facts
+    return body
+
+
+def _assert_original_stop(g, receipt, operation, original, owner, conversation, message_id):
+    assert receipt["operation_id"] == operation and receipt["state"] == "completed", receipt
+    assert (receipt["owner_provider"], receipt["owner_id"], receipt["user_id"], receipt["conversation_id"],
+            receipt["client_message_id"]) == ("web", owner, owner, conversation, message_id), receipt
+    terminal = json.loads((g.paths.terminal / f"{original}.json").read_text())
+    assert terminal["id"] == terminal["request_id"] == original and terminal["status"] == "interrupted", terminal
+    authority = terminal["runtime_authority"]
+    thread = terminal["conversation_claim"]["thread_id"]
+    generation = [terminal["execution_attempt_id"], terminal["lease_epoch"], authority["agent_run_id"],
+                  authority["attempt_id"]]
+    assert all(generation) and thread == receipt["conversation_thread_id"], (thread, generation, receipt)
+    manifest = receipt["stop_manifest"]
+    assert manifest["complete"] is True and manifest["frozen_at"] > 0, manifest
+    assert manifest["stop_requests"] == [original] and manifest["stop_request_generations"] == {original: generation}
+    assert manifest["stop_attempts"] == [[thread, authority["agent_run_id"], authority["attempt_id"]]], manifest
+    assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [original], manifest
+
+
 def test_sample2_get_and_same_id_retry_do_not_freeze_an_executing_stop(sample_gateway):
     g = sample_gateway
-    headers = g.web("s06-stop")
-    _ask(g, headers, "s06-hold=s2a; fixture held", "s06-stop-a", "s2a-ask")
+    owner, conversation, message_id = "s06-stop", "s06-stop-a", "s2a-stop"
+    headers = g.web(owner)
+    original = _ask(g, headers, "s06-hold=s2a; fixture held", conversation, "s2a-ask")
     _held(g, "s2a")
     try:
-        status, stop = _control(g, headers, "/stop", "s06-stop-a", "s2a-stop")
+        status, stop = _control(g, headers, "/stop", conversation, message_id)
         operation = stop.get("operation_id")
-        assert status == 200 and operation, (status, stop)
+        _completed_stop(g, headers, conversation, operation, status, stop)
         path = _receipt_path(g, operation)
-        # 构造“执行中”的 stop 回执：上一次尝试已越过副作用边界但未完成（HTTP 期限到或进程重启）。
-        payload = json.loads(path.read_text())
-        first_state = payload.get("state")
-        payload["state"] = "executing"
+        # 收齐原操作退出证据后，再模拟已越过副作用边界但尚未发布结果的执行中回执。
+        completed = json.loads(path.read_text())
+        _assert_original_stop(g, completed, operation, original, owner, conversation, message_id)
+        payload = {**completed, "state": "executing", "stop_manifest": {**completed["stop_manifest"], "acted": None}}
         payload.pop("result", None)
         payload.pop("error", None)
-        path.write_text(json.dumps(payload))
-        before = path.read_bytes()
-        get_status, get_body = json_request(g.base, f"/control-status/{operation}",
-                                            headers={**headers, "X-Conversation-Id": "s06-stop-a"}, timeout=_WAIT)
-        mutated_by_get = path.read_bytes() != before
-        after_get = json.loads(path.read_text())
-        path.write_text(json.dumps(payload))
-        retry_status, retry = _control(g, headers, "/stop", "s06-stop-a", "s2a-stop")
+        # GET 可以恢复后台义务。暂缓该操作的后台推进，单独核对 GET 和显式同 ID 重入。
+        pause = g.control / f"pause-stop-maintenance-{operation}"
+        pause.touch()
+        try:
+            write_json_file_atomic(path, payload)
+            before = path.read_bytes()
+            get_status, get_body = _get_stop(g, headers, conversation, operation)
+            mutated_by_get = path.read_bytes() != before
+            after_get = json.loads(path.read_text())
+            assert get_status == 200 and get_body["control_state"] == "executing", (get_status, get_body)
+            _assert_stop_identity(get_body, operation)
+            retry_status, retry = _control(g, headers, "/stop", conversation, message_id)
+        finally:
+            pause.unlink()
+        _completed_stop(g, headers, conversation, operation, retry_status, retry)
         after_retry = json.loads(path.read_text())
+        _assert_original_stop(g, after_retry, operation, original, owner, conversation, message_id)
+        assert after_retry["stop_manifest"] == completed["stop_manifest"], after_retry
     finally:
         g.provider.release_phase("s2a")
     observation = _baseline("2-executing-stop", {
-        "first_stop_state": first_state,
+        "first_stop": {"http": status, "state": stop["control_state"]},
+        "first_stop_state": completed["state"],
         "get": {"http": get_status, "error_code": get_body.get("error_code"), "mutated_receipt": mutated_by_get,
                 "state_after": after_get.get("state"), "error_after": (after_get.get("error") or {}).get("error_code")},
         "retry": {"http": retry_status, "error_code": retry.get("error_code"), "state_after": after_retry.get("state"),
@@ -301,25 +364,41 @@ def test_sample2_get_and_same_id_retry_do_not_freeze_an_executing_stop(sample_ga
 
 def test_sample2_old_stop_retry_never_stops_a_later_task(sample_gateway):
     g = sample_gateway
-    headers = g.web("s06-stop-guard")
-    _ask(g, headers, "s06-hold=s2b1; fixture first", "s06-stop-b", "s2b-first")
+    owner, conversation, message_id = "s06-stop-guard", "s06-stop-b", "s2b-stop"
+    headers = g.web(owner)
+    original = _ask(g, headers, "s06-hold=s2b1; fixture first", conversation, "s2b-first")
     _held(g, "s2b1")
-    status, stop = _control(g, headers, "/stop", "s06-stop-b", "s2b-stop")
-    assert status == 200 and stop.get("operation_id"), (status, stop)
-    g.provider.release_phase("s2b1")
-    later = _ask(g, headers, "s06-hold=s2b2; fixture later", "s06-stop-b", "s2b-later")
+    try:
+        status, stop = _control(g, headers, "/stop", conversation, message_id)
+        operation = stop.get("operation_id")
+        _completed_stop(g, headers, conversation, operation, status, stop)
+        path = _receipt_path(g, operation)
+        completed = json.loads(path.read_text())
+        _assert_original_stop(g, completed, operation, original, owner, conversation, message_id)
+    finally:
+        g.provider.release_phase("s2b1")
+    later = _ask(g, headers, "s06-hold=s2b2; fixture later", conversation, "s2b-later")
+    assert later != original
     _held(g, "s2b2")
-    retry_status, retry = _control(g, headers, "/stop", "s06-stop-b", "s2b-stop")
-    since = time.time()
-    running = _fresh_status(g, headers, "s06-stop-b", "s2b", since)
-    g.provider.release_phase("s2b2")
+    before_retry = path.read_bytes()
+    try:
+        retry_status, retry = _control(g, headers, "/stop", conversation, message_id)
+        _completed_stop(g, headers, conversation, operation, retry_status, retry)
+        assert path.read_bytes() == before_retry, retry
+        since = time.time()
+        running = _fresh_status(g, headers, conversation, "s2b", since)
+    finally:
+        g.provider.release_phase("s2b2")
     terminal = g.paths.terminal / f"{later}.json"
     wait_until(terminal.is_file, _WAIT, 0.05)
-    final = json.loads(terminal.read_text()).get("status")
+    final_record = json.loads(terminal.read_text())
+    assert final_record["request_id"] == later, final_record
+    final = final_record.get("status")
     observation = _baseline("2-later-task", {
-        "retry": {"http": retry_status, "operation_id_same": retry.get("operation_id") == stop.get("operation_id")},
+        "first_stop": {"http": status, "state": stop["control_state"]},
+        "retry": {"http": retry_status, "operation_id_same": retry.get("operation_id") == operation},
         "later_task_state_after_retry": _status_state(running), "later_task_terminal": final})
-    assert retry.get("operation_id") == stop.get("operation_id"), observation
+    assert retry.get("operation_id") == operation, observation
     assert observation["later_task_state_after_retry"] == "running", observation
     assert final != "interrupted", observation
 

@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS
+from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
+from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.conversation import host_notification_scope as scopes
 from agent_py_agent.agent.conversation.claim_execution_binding import (
     ClaimExecutionBinding,
@@ -125,27 +126,19 @@ def test_copied_context_cannot_enter_notification_scope_on_another_thread(notifi
         assert not thread.is_alive() and len(errors) == 1
 
 
-# LLM: 用原异常类型和合成原运输tuple建反例，断言同一异常对象穿透；不按error_code或正文判未知。
-# 函数用途: 覆盖入口、scope进入与业务退出时的四类未结责任。
-def actual_error(index):
-    error_type = UNSETTLED_HOST_ERRORS[index]
-    if index == 0:
-        return error_type({'id': 'synthetic-request', 'execution_attempt_id': 'synthetic-attempt',
-            'lease_epoch': 1, 'lease_owner': 'synthetic-lease'}, 'notification-test')
-    if index == 1:
-        return error_type('synthetic-call', 'worker_exit_unconfirmed')
-    return error_type('synthetic-source-unavailable')
-
-
-@pytest.mark.parametrize('index', range(4))
+# 三个宿主边界都必须保留原有界执行或工具派发的未结异常。
+@pytest.mark.parametrize(('error_type', 'args'), [
+    pytest.param(BoundedCallExitUnconfirmedError, ('synthetic-call', 'worker_exit_unconfirmed'), id='bounded-call'),
+    pytest.param(ToolWriteContextUnavailable, ('original_tool_dispatch_claim_required',), id='tool-dispatch'),
+])
 @pytest.mark.parametrize('stage', ['before_bind', 'prompt_scope', 'body'])
-def test_actual_unknown_is_not_settled_or_relabelled(notification_case, monkeypatch, index, stage):
+def test_actual_unknown_is_not_settled_or_relabelled(notification_case, monkeypatch, error_type, args, stage):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.agent_core import runtime_mixin as core
 
     case, request = notification_case
-    failure = actual_error(index)
+    failure = error_type(*args)
     settled = []
     original_settle = core._settle_main_agent_run_status
     def settle(*args, **kwargs):

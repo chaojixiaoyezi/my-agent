@@ -205,8 +205,24 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
         listener["port"] = server.server.server_address[1]
         return server
 
+    # 从外部夹住计时器构造与回执取样；回执发布和服务循环发生在取样之后。
+    startup_timing = gateway_process.restart_startup_timing
+    startup_snapshot = gateway_restart_handover.restart_startup_snapshot
+
+    @contextmanager
+    def observe_clock_start():
+        observed["start_before_ns"] = time.perf_counter_ns()
+        with startup_timing():
+            observed["start_after_ns"] = time.perf_counter_ns()
+            yield
+
+    def observe_snapshot():
+        observed["snapshot_before_ns"] = time.perf_counter_ns()
+        snapshot = startup_snapshot()
+        observed["snapshot_after_ns"] = time.perf_counter_ns()
+        return snapshot
+
     def observe_ready(context, **_):
-        observed["at_ns"] = time.perf_counter_ns()
         observed["state"] = read_json_file(context.paths.state)
         connection = HTTPConnection("127.0.0.1", listener["port"], timeout=5)
         try:
@@ -224,21 +240,25 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
     monkeypatch.setattr(gateway_process, "_start_gateway_http", bind_ephemeral)
     monkeypatch.setattr(gateway_process, "_run_gateway_service_loop", observe_ready)
     monkeypatch.setattr(gateway_loops._RequestDispatcher, "_request_execution_scope", observe_request_completion)
-    started_ns = time.perf_counter_ns()
+    monkeypatch.setattr(gateway_process, "restart_startup_timing", observe_clock_start)
+    monkeypatch.setattr(gateway_restart_handover, "restart_startup_snapshot", observe_snapshot)
     assert gateway_process.cmd_gateway_run(args) == 0
     receipt = observed["state"]["restart_receipt"]
     assert observed["state"]["restart_request_id"] == marker["request_id"]
     assert receipt["requeued_requests"] == 1
     measured_ms = sum(row["ms"] for row in receipt["phases"])
-    observed_ms = (observed["at_ns"] - started_ns) / 1_000_000
-    assert abs(measured_ms - observed_ms) / observed_ms <= .05
+    wall_ms = receipt["startup_wall_ms"]
+    lower_ms = (observed["snapshot_before_ns"] - observed["start_after_ns"]) / 1_000_000
+    upper_ms = (observed["snapshot_after_ns"] - observed["start_before_ns"]) / 1_000_000
+    assert 0 < lower_ms <= wall_ms <= upper_ms
+    assert measured_ms == pytest.approx(wall_ms, rel=1e-12, abs=0)
     phases = {row["name"]: row for row in receipt["phases"]}
     for name in ("import", "config", "db_open", "index_warm", "listener_ready",
                  "epoch_transfer", "request_continuation"):
         assert phases[name]["status"] == "complete" and phases[name]["ms"] > 0
     assert phases["mcp_spawn"] == {"name": "mcp_spawn", "ms": 0, "status": "deferred"}
     assert receipt["http_capacity"]["max_request_workers"] > 0
-    print(f"private gateway phase sum {measured_ms:.1f} ms, command-to-ready {observed_ms:.1f} ms")
+    print(f"private gateway phase sum {measured_ms:.3f} ms, snapshot interval [{lower_ms:.3f}, {upper_ms:.3f}] ms")
 
 
 @pytest.fixture(autouse=True)

@@ -721,9 +721,14 @@ def test_view_export_busy_stays_dirty_for_next_maintenance(tmp_path, monkeypatch
     from agent_py_agent.agent.common import json_io
 
     view = ReadView("busy-export", refresh_interval_seconds=60.0, export_dir=tmp_path)
-    view.read("first", lambda: ({"state": 1}, "complete"))
+    def build():
+        return {"state": 1}, "complete"
+
+    assert _wait_until(lambda: view.read("first", build, wait_first=False)[1]["state"] == "ready")
+    attempts = []
 
     def busy(path, payload, *, replace_once):
+        attempts.append(path)
         assert replace_once
         raise BlockingIOError("held")
 
@@ -731,6 +736,7 @@ def test_view_export_busy_stays_dirty_for_next_maintenance(tmp_path, monkeypatch
         patcher.setattr(json_io, "write_private_text_file_atomic_unlocked", busy)
         view.maintain(limit=1)
     path = view._export_path("first")
+    assert attempts == [path]
     assert not path.exists()
     view.maintain(limit=1)
     assert json.loads(path.read_text())["data"] == {"state": 1}

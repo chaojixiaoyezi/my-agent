@@ -205,6 +205,7 @@ def test_missing_usage_directories_do_not_enter_write_lane(tmp_path):
 class CountingRepo:
     calls = 0
     pending = True
+    uncertain = False
 
     def __init__(self, *args, **kwargs):
         self.db_path = 'isolated-counting-repository'
@@ -221,6 +222,10 @@ class CountingRepo:
 
     def unsettled_attempt_operations(self, attempt_id):
         return [{'status': 'UNKNOWN', 'operation_id': 'exact-operation'}] if self.pending else []
+
+    def attempt_has_uncertain_operation_effects(self, attempt_id):
+        assert attempt_id == 'attempt'
+        return self.uncertain
 
     def get_agent_run_exec_lock(self, agent_run_id):
         return None
@@ -322,6 +327,12 @@ def test_recheck_exception_keeps_entire_reserved_batch_for_later(monkeypatch):
     assert len(control._finished_rechecks) == len(control.slices) == 17
     monkeypatch.setattr(first, 'blockers', original)
     monkeypatch.setattr(CountingRepo, 'pending', False)
+    monkeypatch.setattr(CountingRepo, 'uncertain', True)
+    blockers = control.blockers()
+    assert {(row['ref'], row['reason']) for row in blockers} == {
+        (f'claim-{index}', 'background_operation_unsettled') for index in range(17)
+    }
+    monkeypatch.setattr(CountingRepo, 'uncertain', False)
     for _ in range(3):
         with control.observe(None):
             pass

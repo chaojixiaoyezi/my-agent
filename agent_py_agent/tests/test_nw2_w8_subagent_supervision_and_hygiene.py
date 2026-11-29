@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -328,15 +330,18 @@ def test_a02_supervision_stays_fail_closed_on_sqlite_index_error(
         owner_id="test/nw2-w8-index-fail",
         owner_home_dir=str(tmp_path / "owner"),
     )
+    index = manager.persistence.run_index
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda: None)
     task = manager.create_run(goal="indexed task", thought="", plan=["run"], depth=1)
     task.status = "RUNNING"
     manager.save(task)
 
-    service, index = manager.persistence, manager.persistence.run_index
-    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda: None)
     if damage == "missing":
         index.path.unlink()
     elif damage == "corrupt":
+        # 落实已提交的 WAL，否则仍可从有效的 WAL 页读取原始索引。
+        with closing(sqlite3.connect(index.path)) as db:
+            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
         index.path.write_bytes(b"not a sqlite database")
     else:
         with index.connect() as db:

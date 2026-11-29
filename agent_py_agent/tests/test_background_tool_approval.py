@@ -108,10 +108,31 @@ def _bind_background_authority(ctx):
     return params
 
 
-# LLM: 接收能力通过真实 notices 入口续租；等待观察 canonical pending，不以 UI 文案代替发布成功。
+def _register_tui_consumer(agent, scope):
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+
+    server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / "gateway"),
+                               params=GatewayHTTPServerParams(agent=agent))
+    server.start()
+    try:
+        client = GatewayChatClientAgent(None, replace(agent.config, gateway_port=server.server.server_port),
+                                        agent.home_paths.root, [], agent.home_paths)
+        receipt = client.renew_agent_approval_consumer(scope.conversation_id)
+        assert receipt.get("ok") is True and receipt.get("state") == "renewed", receipt
+    finally:
+        server.stop()
+
+
+# TUI 先显式续租，独立的 notices 读口只观察待办。
 # 函数用途: 在测试线程用原prompt scope挂宿主已绑定参数，返回TUI精确请求，不伪造实际运行身份。
 def _pending_request(ctx):
     assert callable(getattr(ctx.sink, "request_permission", None))
+    _register_tui_consumer(ctx.agent, ctx.scope)
     read_gateway_client_notices(ctx.agent, scope=ctx.scope, after=0, interactive_approvals=True)
     params = getattr(ctx.agent, "_current_run_params", None)
     ctx.waiter = threading.Thread(target=lambda: _wait_background_approval(ctx, params))
@@ -199,6 +220,7 @@ def test_new_claim_retirement_keeps_exact_obligation_when_transition_is_busy(bac
     from agent_py_agent.agent.conversation import agent_tool_approval as bridge
 
     ctx = background
+    _register_tui_consumer(ctx.agent, ctx.scope)
     read_gateway_client_notices(ctx.agent, scope=ctx.scope, after=0, interactive_approvals=True)
     original_wait = bridge.wait_for_agent_tool_approval
     handles, before, errors, successors = [], [], [], []
@@ -347,7 +369,8 @@ def test_production_child_sink_discovers_live_tui_consumer_and_waits_for_exact_d
     request = _child_approval_request(child.id)
     sink = BackgroundTranscriptSink(agent, thread_id=child.agent_thread_id, task_id=child.id,
         event_writer=lambda *_args, **_kwargs: None)
-    # 生产构造没有显式交互标记；原 notices 入口续租只允许发布，不能产生批准。
+    # 生产构造使用当前 TUI 的真实注册；续租只允许发布，具体调用仍须单独批准。
+    _register_tui_consumer(agent, scope)
     read_gateway_client_notices(agent, scope=scope, after=0, interactive_approvals=True)
     result = {}
     waiter = threading.Thread(target=lambda: result.update(sink.request_permission(request.to_dict())))

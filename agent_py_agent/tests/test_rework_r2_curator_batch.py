@@ -18,11 +18,11 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store import candidates as ledger
 from agent_py_agent.agent.memory_store.candidates import PROMOTION_BATCH_MAX_COUNT
 from agent_py_agent.agent.memory_store.curator import MemoryCuratorService
-from agent_py_agent.agent.retrieval.vector_store import VectorStore
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.tests._hashing_embedder import LocalHashingEmbedder
 from agent_py_agent.tests.test_curator_observation_identity import _Backend, _output
 from agent_py_agent.tests.test_memory_promotion_v2 import _explicit
+from agent_py_agent.tests.test_plan_w3_memory_batch import _observe_vector_publications
 
 _BATCH_OPTIONS = {"reviewer": "memory-promotion-service", "automatic": True, "confirmed": False}
 
@@ -54,9 +54,8 @@ def _curator(agent, rows) -> MemoryCuratorService:
 
 # 函数用途: 观察真实promote_batch调用、批次内候选账本落盘及向量快照；逐条promote一旦被调用即失败。
 def _observe(agent, monkeypatch) -> SimpleNamespace:
-    seen = SimpleNamespace(batches=[], writes=[], snapshots=[], active=[])
+    seen = SimpleNamespace(batches=[], writes=[], active=[])
     write_original = ledger.write_private_text_file_atomic_unlocked
-    snapshot_original = VectorStore._write_snapshot
     batch_original = agent.memory_promotion.promote_batch
 
     def write(target, text, **kwargs):
@@ -64,10 +63,6 @@ def _observe(agent, monkeypatch) -> SimpleNamespace:
         if target == agent.memory_candidates.path and seen.active:
             seen.writes.append(len(seen.batches))
         return result
-
-    def snapshot(store, items, identity, dim):
-        seen.snapshots.append(len(items))
-        return snapshot_original(store, items, identity, dim)
 
     def promote_batch(batch, **kwargs):
         seen.batches.append(([row.candidate_id for row in batch], kwargs))
@@ -82,7 +77,7 @@ def _observe(agent, monkeypatch) -> SimpleNamespace:
 
     monkeypatch.setattr(agent.memory, "_embedder", LocalHashingEmbedder(dim=8))
     monkeypatch.setattr(ledger, "write_private_text_file_atomic_unlocked", write)
-    monkeypatch.setattr(VectorStore, "_write_snapshot", snapshot)
+    seen.snapshots = _observe_vector_publications(monkeypatch, agent.memory)
     monkeypatch.setattr(agent.memory_promotion, "promote_batch", promote_batch)
     monkeypatch.setattr(agent.memory_promotion, "promote", single)
     return seen
@@ -117,7 +112,7 @@ def test_public_curator_run_promotes_backlog_through_one_batch(tmp_path, monkeyp
     assert result.formal_commits == count and f"auto_promoted:{count}" in result.warnings
     # 批准与终态各一次候选账本落盘，全批只发表一次向量快照。
     assert len(seen.writes) == 2
-    assert seen.snapshots == [count]
+    assert seen.snapshots == [{record.entry_id for record in agent.memory.all()}]
     assert [agent.memory_candidates.get(candidate_id).status for candidate_id in ids] == ["promoted"] * count
     assert len(agent.memory.all()) == count
 
@@ -133,7 +128,8 @@ def test_more_than_32_candidates_are_promoted_in_ordered_bounded_chunks(tmp_path
     assert [receipt["candidate_id"] for receipt in receipts] == ids
     assert promoted == len(ids) and warnings == ()
     assert Counter(seen.writes) == {1: 2, 2: 2}
-    assert len(seen.snapshots) == 2
+    assert [len(ids_at_flush) for ids_at_flush in seen.snapshots] == [PROMOTION_BATCH_MAX_COUNT, len(ids)]
+    assert seen.snapshots[0] < seen.snapshots[1] == {record.entry_id for record in agent.memory.all()}
     assert len(agent.memory.all()) == len(ids)
 
 

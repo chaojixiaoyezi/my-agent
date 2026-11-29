@@ -9,7 +9,7 @@ from agent_py_agent.agent.gateway_parts.io import (
     gateway_request_fingerprint,
     write_json_file_atomic,
 )
-from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_owner_binding import (
     REQUEST_OWNER_KEY,
     frozen_request_owner,
@@ -80,6 +80,7 @@ def test_canonical_receipt_owner_corruption_is_not_accepted_as_valid_replay(cont
 
 
 def test_legitimate_receipt_replay_keeps_owner_assertion_and_same_observation(context):
+    ensure_gateway_folders(context.paths)
     first, created = _prepare(context.paths, prepare_request=context.prepare_input)
     assert created
     owner = frozen_request_owner(first.prepared_request)
@@ -96,6 +97,7 @@ def test_legitimate_receipt_replay_keeps_owner_assertion_and_same_observation(co
 
 
 def test_original_no_receipt_path_remains_explicit_without_synthetic_receipt(context):
+    ensure_gateway_folders(context.paths)
     prepared = context.prepare_input(_request())
     # 这是明确旧无receipt输入合同，不声称缺断言的旧pure route证明新C完整身份。
     prepared["metadata"].pop(REQUEST_OWNER_KEY, None)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -25,6 +26,29 @@ def fts_slice_clock(monkeypatch):
     monkeypatch.setattr(fts_upgrade, 'time', proxy)
     monkeypatch.setattr(maintenance, 'time', proxy)
     return clock
+
+
+def deny_fts_transaction_commit(monkeypatch):
+    """让原 FTS 事务执行真实 DDL/DML，随后由 SQLite 在 COMMIT 处拒绝发表。"""
+    original_transaction = maintenance._fts_transaction
+    rejected = []
+
+    def transaction(store, operation):
+        def deny_commit(action, name, _detail, _database, _trigger):
+            if action == sqlite3.SQLITE_TRANSACTION and name == 'COMMIT':
+                rejected.append(store.db_path)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def prepare(conn):
+            result = operation(conn)
+            conn.set_authorizer(deny_commit)
+            return result
+
+        return original_transaction(store, prepare)
+
+    monkeypatch.setattr(maintenance, '_fts_transaction', transaction)
+    return rejected
 
 
 def _legacy(tmp_path):
@@ -138,16 +162,15 @@ def test_large_document_reuses_original_bounded_single_document_cap(tmp_path):
 
 
 @pytest.mark.usefixtures('fts_slice_clock')
-def test_source_rejection_preserves_original_identity_and_no_completion(tmp_path):
+def test_source_rejection_preserves_original_identity_and_no_completion(tmp_path, monkeypatch):
     from agent_py_agent.agent.local_storage.fts_upgrade import advance_upgrade
 
     home, store, items = _legacy(tmp_path)
-    original = PermissionError('original source revoked')
-    def reject(operation):
-        raise original
-    with pytest.raises(PermissionError) as caught:
-        advance_upgrade(home.owner_home_dir, {}, 1000, commit=reject)
-    assert caught.value is original
+    rejected = deny_fts_transaction_commit(monkeypatch)
+    report = advance_upgrade(home.owner_home_dir, {}, 1000)
+    assert (report['status'], report['error_type'], report['complete'], report['progressed']) == (
+        'unknown', 'DatabaseError', False, False)
+    assert rejected == [store.db_path]
     assert not _aligned(store)
     assert {r.id for r in store._search_fts('searchable', limit=10, source_type=None, visibility=None)} == {r.id for r in items}
 

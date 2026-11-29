@@ -286,9 +286,12 @@ def test_strategy_invalid_bounds_never_commit(tmp_path, key, value):
 
 
 # LLM: 开关门禁只接受可静态解析的宿主集合；元数据相等性不能替代字面量约束，集合不能随新增字段自动扩权。
-# 函数用途: 同时锁定宿主键的静态声明、十一键名单和配置元数据一致性。
+# 函数用途: 分别锁定宿主容量键的静态名单和部署诊断键的只读元数据。
 def test_host_capacity_keys_are_static_and_match_schema():
-    from agent_py_agent.agent.settings.parameter_registry import _HOST_CAPACITY_KEYS
+    from agent_py_agent.agent.settings.parameter_registry import (
+        _HOST_CAPACITY_KEYS,
+        DEPLOYMENT_ONLY_KEYS,
+    )
 
     source = Path(__file__).resolve().parents[1] / "agent" / "settings" / "parameter_registry.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
@@ -319,7 +322,9 @@ def test_host_capacity_keys_are_static_and_match_schema():
         "sqlite_connections_per_db",
     }
     assert expected == _HOST_CAPACITY_KEYS
-    assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == _HOST_CAPACITY_KEYS
+    diagnostics = {"gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores"}
+    assert diagnostics <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
+    assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | diagnostics
 
 
 @pytest.mark.parametrize(

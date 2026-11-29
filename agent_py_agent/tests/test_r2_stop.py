@@ -32,8 +32,7 @@ from agent_py_agent.agent.conversation.task_promotion import promote_conversatio
 from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
 from agent_py_agent.agent.gateway_parts.execution_target import read_gateway_execution_target
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
-from agent_py_agent.tests.test_stop_authority_closure import _stop
-from agent_py_agent.tests.test_stop_authority_closure import linked_stop as linked_stop
+from agent_py_agent.tests.test_stop_authority_closure import _freeze_linked_stop, _stop
 from agent_py_agent.tests.test_stop_convergence_state_machine import _request, _thread
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
 
@@ -145,11 +144,18 @@ def test_promoted_original_blank_claim_remains_unproven_while_body_is_held(gatew
                               status="cancelled")
 
 
-def test_real_primary_sqlite_busy_still_delivers_and_freezes(hot, linked_stop, monkeypatch):
+def test_real_primary_sqlite_busy_still_delivers_and_freezes(hot, monkeypatch):
     run_id = hot.record["agent_run_id"]
-    hot.repo.create_attempt(run_id)
-    assert hot.repo.has_active_exec_lock(run_id)
+    attempt = hot.repo.create_attempt(run_id)
+    attempt_id = attempt["attempt_id"]
+    assert attempt["status"] == "running" and hot.repo.has_active_exec_lock(run_id)
     child = hot.agent.subagents.create_run(goal="待取消", parent_id="task", root_id="task", depth=1, role="worker")
+    # 正式 writer 发表当前执行轮，再用同一停止路径冻结原任务及请求。
+    assert hot.writer.bind_runtime_authority({
+        "invocation_run_id": "message", "task_id": "task", "run_id": "main",
+        "agent_run_id": run_id, "attempt_id": attempt_id,
+    })
+    linked_stop = _freeze_linked_stop(hot)
     close = task_resources.close_main_task_authority
     connect = hot.repo._runtime_connect
     sqlite_codes = []
@@ -182,4 +188,7 @@ def test_real_primary_sqlite_busy_still_delivers_and_freezes(hot, linked_stop, m
     assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
     assert cancelled.is_set()
     assert status == "CANCELLED"
+    assert manifest["acted"]["roots"] == ["task"] and manifest["acted_partial"]
+    assert hot.agent.conversation_store.tasks.load("task").status == "interrupted"
+    assert hot.repo.get_attempt(attempt_id)["status"] == "running"
     assert not proof["proofs"]["physical_exit"] and not proof["proofs"]["capacity_released"]

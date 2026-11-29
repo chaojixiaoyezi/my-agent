@@ -64,6 +64,7 @@ from agent_py_agent.agent.capability.skill_learning_publish import (
     publish_learned_skill,
     revert_learned_skill,
 )
+from agent_py_agent.agent.capability.skill_learning_request import lesson_candidate_request
 from agent_py_agent.agent.capability.skill_learning_store import (
     REQUEST_SCHEMA_VERSION,
     SkillLearningStore,
@@ -2694,12 +2695,12 @@ def test_intake_revalidates_canonical_candidate_instead_of_old_snapshot(carrier)
 @pytest.mark.parametrize("legacy_id", [False, True], ids=["candidate-id", "legacy-id"])
 def test_redacted_source_is_rejected_before_model_call(carrier, legacy_id: bool) -> None:
     candidate = _observe(carrier.candidates)
-    assert len(carrier.service.enqueue_lesson_candidates([candidate])["queued"]) == 1
     if legacy_id:
-        path = carrier.store.pending_requests()[0]
-        request = carrier.store.read_request(path)
+        request = lesson_candidate_request(candidate)
         request["source_candidate_id"] = request.pop("candidate_id")
-        carrier.store.rewrite_request(path, request)
+        assert carrier.store.enqueue(request) == "queued"
+    else:
+        assert len(carrier.service.enqueue_lesson_candidates([candidate])["queued"]) == 1
     assert carrier.candidates.redact_content(content_hashes={candidate.content_hash}) == 1
 
     result = carrier.service.run_pending()
@@ -2773,15 +2774,33 @@ def test_unreadable_source_defers_intake_and_preserves_request_until_recovery(ca
 
 def test_candidate_content_hash_is_rechecked_before_model_call(carrier) -> None:
     candidate = _observe(carrier.candidates)
-    assert len(carrier.service.enqueue_lesson_candidates([candidate])["queued"]) == 1
-    path = carrier.store.pending_requests()[0]
-    request = carrier.store.read_request(path)
-    request["candidate_content_hash"] = "0" * 64
-    carrier.store.rewrite_request(path, request)
+    previous = _observe(carrier.candidates, label="previous")
+    assert previous.content_hash != candidate.content_hash
+    stale = replace(candidate, content=previous.content, content_hash=previous.content_hash)
+    assert carrier.store.enqueue(lesson_candidate_request(stale)) == "queued"
 
     result = carrier.service.run_pending()
 
     assert (result.status, result.code) == ("rejected", "SKILL_CARRIER_INELIGIBLE")
+    assert not carrier.backend.prompts
+    assert not carrier.store.pending_requests() and not carrier.store.load_registry().skills
+
+
+@pytest.mark.parametrize("field", ["candidate_id", "candidate_content_hash"])
+def test_source_fields_changed_after_enqueue_are_dropped_before_model_call(carrier, field) -> None:
+    candidate = _observe(carrier.candidates)
+    assert len(carrier.service.enqueue_lesson_candidates([candidate])["queued"]) == 1
+    path = carrier.store.pending_requests()[0]
+    request = carrier.store.read_request(path)
+    if field == "candidate_id":
+        request["source_candidate_id"] = request.pop(field)
+    else:
+        request[field] = "0" * 64
+    assert carrier.store.rewrite_request(path, request)
+
+    result = carrier.service.run_pending()
+
+    assert (result.status, result.code) == ("dropped", "SKILL_LEARNING_REQUEST_CORRUPT")
     assert not carrier.backend.prompts
     assert not carrier.store.pending_requests() and not carrier.store.load_registry().skills
 
@@ -2888,8 +2907,6 @@ def test_shared_builder_is_bounded_and_preserves_recorded_evidence(monkeypatch, 
 
 
 def test_shared_builder_defaults_do_not_invent_tool_activity() -> None:
-    from agent_py_agent.agent.capability.skill_learning_request import lesson_candidate_request
-
     request = lesson_candidate_request(SimpleNamespace(candidate_id="candidate-empty"))
 
     assert request["user_prompt"] == "candidate-empty"

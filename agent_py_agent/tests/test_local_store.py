@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -41,22 +45,40 @@ def test_local_store_records_events_and_searches():
         root = Path(td)
         store = LocalStore(root / "local.db")
 
+        payload = "用户喜欢清晰的表格和可追溯测试证据。" + "正文保留完整内容。" * 100
         record = store.upsert_record(
             source_type="memory",
             source_id="demo-1",
             title="偏好记录",
-            content="用户喜欢清晰的表格和可追溯测试证据。",
+            content=payload,
             metadata={"kind": "preference"},
         )
 
         assert record.id.startswith("rec-")
-        assert (root / "files" / f"{record.id}.txt").exists()
-        hits = store.search("表格", source_type="memory")
+        bucket = hashlib.sha256(record.id.encode("utf-8")).hexdigest()[:2]
+        assert Path(record.content_path) == Path("files") / bucket / f"{record.id}.txt"
+        body_path = root / record.content_path
+        assert body_path.read_bytes() == payload.encode("utf-8")
+        assert record.visibility == "private"
+        if os.name != "nt":
+            assert stat.S_IMODE(body_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(body_path.parent.stat().st_mode) == 0o700
+        hits = store.search("表格", source_type="memory", visibility="private")
+        assert store.search("清晰的表格", source_type="memory", visibility="shared") == []
         assert len(hits) == 1
         assert hits[0].metadata["kind"] == "preference"
-        assert "测试证据" in hits[0].content
+        assert hits[0].id == record.id
+        assert hits[0].content_path == record.content_path
+        assert hits[0].content == payload
+        assert hits[0].visibility == "private"
 
         stats = store.stats()
+        if stats["fts5_enabled"]:
+            with store._connection() as connection:
+                rows = connection.execute(
+                    "SELECT id FROM records_fts WHERE records_fts MATCH ?", ("清晰的",),
+                ).fetchall()
+                assert [row[0] for row in rows] == [record.id]
         assert stats["record_count"] == 1
         assert stats["event_count"] == 1
 
@@ -447,12 +469,20 @@ def test_local_doctor_memory_index_reports_unhealthy_real_coverage(memory_doctor
         before = index.coverage()
         assert before["status"] == "complete"
         if state == "stale":
-            old_index = index.path.read_bytes()
-            agent.memory.replace(saved.entry_id, "同条数但已换代的新正文", expected_version=saved.version)
-            assert index.store.manifest()["generation"] > before["generation"]
-            assert index.coverage()["status"] == "complete"
-            # 模拟只恢复旧派生库的故障，不阻断写入链自身的自动索引维护。
-            index.path.write_bytes(old_index)
+            # 用 SQLite 快照保留旧库完整事务状态，包括仍在 WAL 的页面。
+            with closing(sqlite3.connect(":memory:")) as old_index:
+                with closing(sqlite3.connect(index.path)) as connection:
+                    connection.backup(old_index)
+                agent.memory.replace(saved.entry_id, "同条数但已换代的新正文", expected_version=saved.version)
+                assert index.store.manifest()["generation"] > before["generation"]
+                assert index.coverage()["status"] == "complete"
+                with closing(sqlite3.connect(index.path)) as connection:
+                    old_index.backup(connection)
+            stale = index.coverage(details=True)
+            assert stale["watermark"]["generation"] == before["generation"]
+            assert stale["generation"] > before["generation"]
+            assert stale["indexed_records"] == 0
+            assert stale["total_records"] == before["total_records"] == 1
         elif state == "unavailable":
             with sqlite3.connect(index.path) as connection:
                 connection.execute("UPDATE metadata SET value='invalid-json' WHERE key='watermark'")
@@ -462,7 +492,7 @@ def test_local_doctor_memory_index_reports_unhealthy_real_coverage(memory_doctor
                 watermark = {**json.loads(row[0]), "owner": "another-owner"}
                 connection.execute("UPDATE metadata SET value=? WHERE key='watermark'", (json.dumps(watermark),))
     coverage = index.coverage()
-    assert coverage["status"] == (state if state in {"partial", "unavailable"} else "missing")
+    assert coverage["status"] == ({"stale": "partial", "wrong_owner": "missing"}.get(state, state))
     # 播种历史旧副本，让旧条数恰好相等；它不能为新索引授予健康状态。
     for record in agent.memory.all():
         agent.local_store.upsert_record(source_type="memory", source_id=record.entry_id,

@@ -290,7 +290,7 @@ def test_m2_concurrent_empty_batch_cannot_lose_later_formal_commit_debt(tmp_path
     error = BoundedCallExitUnconfirmedError("bounded-call:fixture", "worker_exit_unconfirmed")
     try:
         with promotion_batch(long_term=service.long_term, candidates=service.candidates):
-            _register_condense_debt(service.long_term, service.candidates, False)
+            _register_condense_debt(service.long_term, service.candidates)
             Context().run(empty_batch)
             assert service.promote(candidate.candidate_id, automatic=True).promoted
             if uncertain:
@@ -333,9 +333,9 @@ def test_m2_same_candidate_root_cannot_silently_mix_two_formal_files(tmp_path, m
     monkeypatch.setattr(service.long_term, "condense", lambda: None)
     other = SimpleNamespace(path=service.long_term.path.with_name("other.jsonl"))
     with promotion_batch(long_term=service.long_term, candidates=service.candidates):
-        _register_condense_debt(service.long_term, service.candidates, False)
+        _register_condense_debt(service.long_term, service.candidates)
         with pytest.raises(RuntimeError, match="FORMAL_MISMATCH"):
-            _register_condense_debt(other, service.candidates, False)
+            _register_condense_debt(other, service.candidates)
 
 
 # LLM: 子进程只写隔离owner；使用真实1GiB配额/候选/正式库，不替换锁，卡住时由父测试有界收回。

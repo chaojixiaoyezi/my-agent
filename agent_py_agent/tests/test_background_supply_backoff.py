@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from agent_py_agent.agent.backends import ModelResponse
@@ -80,6 +82,30 @@ def _no_auto_resume_delays(monkeypatch):
     )
 
 
+@pytest.fixture
+def _two_second_supply_outage(monkeypatch):
+    """让供应守卫和唤醒记账跟随同一个由测试推进的单调时钟。"""
+    from agent_py_agent.agent.conversation import background_supply_backoff, wake_attempt_tracking
+
+    backend = _RateLimitedThenHealthyBackend(fail_times=1)
+    generate = backend.generate
+    elapsed = 0.0
+
+    def generate_with_elapsed_time(*args, **kwargs):
+        nonlocal elapsed
+        try:
+            return generate(*args, **kwargs)
+        except ProviderTransientError:
+            elapsed += 2.0
+            raise
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed)
+    monkeypatch.setattr(backend, "generate", generate_with_elapsed_time)
+    monkeypatch.setattr(background_supply_backoff, "time", clock)
+    monkeypatch.setattr(wake_attempt_tracking, "time", clock)
+    return backend
+
+
 def _scheduler(tmp_path, backend):
     agent = SimpleAgent(AgentConfig(enable_tools=False, memory_path="memory.jsonl"), tmp_path)
     agent.backend = backend
@@ -140,9 +166,11 @@ def test_supply_outage_does_not_break_tick_and_other_threads_still_consume(tmp_p
     assert "ProviderTransientError" in printed
 
 
-def test_supply_backoff_throttles_retry_then_auto_resumes_after_recovery(tmp_path, capsys) -> None:
+def test_supply_backoff_throttles_retry_then_auto_resumes_after_recovery(
+    tmp_path, capsys, _two_second_supply_outage
+) -> None:
     """断供期指数退避(不秒级猛打),供应恢复后到点自动续跑,全程无人肉干预。"""
-    backend = _RateLimitedThenHealthyBackend(fail_times=1)
+    backend = _two_second_supply_outage
     store, scheduler = _scheduler(tmp_path, backend)
     thread_id = _thread_with_wake_signal(store, user="user-a", conversation="conv-a", now=10.0)
 
@@ -153,8 +181,9 @@ def test_supply_backoff_throttles_retry_then_auto_resumes_after_recovery(tmp_pat
     assert backend.calls == 1
     assert store.wakes.pending()  # 信号还在等
 
-    assert scheduler.ready_thread_ids(now=131.0) == (thread_id,)
-    reports = scheduler.tick(now=131.0)  # 到点自动重试;供应已恢复 → 续跑
+    assert scheduler.ready_thread_ids(now=131.0) == ()  # 失败发生于 102，冷却到 132
+    assert scheduler.ready_thread_ids(now=132.0) == (thread_id,)
+    reports = scheduler.tick(now=132.0)  # 到点自动重试;供应已恢复 → 续跑
 
     assert backend.calls == 2
     assert [report.thread_id for report in reports] == [thread_id]
@@ -193,9 +222,11 @@ def test_quota_exhaustion_sends_one_system_fallback_and_does_not_retry_model(
     assert reports[0].thread_id == thread_id
 
 
-def test_due_progress_policy_survives_outage_and_resumes(tmp_path) -> None:
+def test_due_progress_policy_survives_outage_and_resumes(
+    tmp_path, _two_second_supply_outage
+) -> None:
     """盯守判读走 progress policy 路(真机 1.9 冻死的主场景):断供期 policy 留 due,恢复后自动续跑。"""
-    backend = _RateLimitedThenHealthyBackend(fail_times=1)
+    backend = _two_second_supply_outage
     store, scheduler = _scheduler(tmp_path, backend)
     thread = store.threads.get_or_create(
         {
@@ -214,7 +245,9 @@ def test_due_progress_policy_survives_outage_and_resumes(tmp_path) -> None:
     assert scheduler.tick(now=80.0) == []  # 到点判读撞 429:吸收进退避,policy 不推进
     assert backend.calls == 1
 
-    reports = scheduler.tick(now=111.0)  # 退避到点重试,供应已恢复
+    assert scheduler.tick(now=111.0) == []  # 失败发生于 82，冷却到 112
+    assert backend.calls == 1
+    reports = scheduler.tick(now=112.0)  # 退避到点重试,供应已恢复
 
     assert backend.calls == 2
     assert len(reports) == 1

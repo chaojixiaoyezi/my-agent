@@ -22,6 +22,7 @@ import pytest
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams  # noqa: F401
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
 from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
+from agent_py_agent.agent.attempt.egress_broker import default_egress_broker
 from agent_py_agent.agent.capability.channel_message_tool import SendMessageTool
 from agent_py_agent.agent.common.json_io import read_json_object_report
 from agent_py_agent.agent.common.log_redaction import install_log_redaction, redact_sensitive_value
@@ -48,6 +49,7 @@ from agent_py_agent.agent.tooling.host_output_redaction import (
     credential_echo_variants,
     turn_credential_redaction,
 )
+from agent_py_agent.agent.tooling.process_pipe_pump import watch_native_reads
 from agent_py_agent.agent.tooling.sandbox import (
     SandboxSpec,
     SandboxUnavailable,
@@ -258,6 +260,12 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
     tmpdir_path = Path(os.environ.get("TMPDIR") or "/tmp")
     tmpdir_before = set(os.listdir(tmpdir_path))
     ws_before = set(os.listdir(ws_dir))
+    # 计数包含宿主全部 FD。先启动进程共用的管道观察器，并结清已释放的路由租约。
+    if os.name == "posix":
+        ready = watch_native_reads({}, lambda _error: None)
+        assert ready.done.wait(timeout=5)
+    broker = default_egress_broker()
+    broker.reap_idle_routes()
     fd_before = _open_fd_count()
     children_before = _child_pids_of_self()
 
@@ -269,6 +277,8 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
             "credential_ref": ref,
         },
     )
+    # 活租约、在途隧道和受保护的路由会继续占用 FD，仍会触发下面的严格断言。
+    broker.reap_idle_routes()
     fd_after = _open_fd_count()
     children_after = _child_pids_of_self()
     tmpdir_after = set(os.listdir(tmpdir_path))

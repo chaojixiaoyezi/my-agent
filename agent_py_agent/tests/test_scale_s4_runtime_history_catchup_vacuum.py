@@ -129,10 +129,14 @@ def test_catchup_uses_multiple_short_batches_and_reaches_complete(database, monk
     assert sum(result["deleted_llm_records"] for result in results) == 600
 
 
-def test_round_one_preserves_the_even_item_split(database):
+def test_round_one_preserves_the_even_item_split(database, monkeypatch):
     home, _, conn = database
     _fill(home, conn, 10)
-    # 首轮四个类别（瘦身、事件、S2-6 删除合同、模型记录）各分 2 条。
+    # 固定维护时钟，让本例只检验条数分配，避免调度等待先耗尽时间片。
+    clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(retention, "time", clock)
+    monkeypatch.setattr(storage_lanes, "time", clock)
+    # 时间充足时，本拍合计八条，四个有候选记录的类别各处理两条。
     result = retention.maintain_runtime_history_lane(_request(home, items=8))
     assert result["items"] == 8 and not result["complete"]
     assert all(result[key] == 2 for key in ("slimmed", "deleted_events", "deleted_llm_records"))

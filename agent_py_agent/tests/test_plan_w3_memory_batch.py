@@ -163,22 +163,37 @@ def test_batch_never_acquires_quota_under_candidate_lock(tmp_path, monkeypatch):
     assert entered
 
 
+def _observe_vector_publications(monkeypatch, memory):
+    """每次该库确已落盘后，重新打开文件，核对这次发表的向量身份。"""
+    from agent_py_agent.agent.retrieval import vector_store
+
+    target = memory._vector_store_path()
+    publications = []
+
+    def observe(original):
+        def write(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == target:
+                reopened = vector_store.VectorStore(path)
+                hits = reopened.search([0.0] * memory._embedder.dim, top_k=len(reopened))
+                publications.append({hit.id for hit in hits})
+            return result
+        return write
+
+    for name in ("_write_private_snapshot_unlocked", "_append_record_unlocked"):
+        monkeypatch.setattr(vector_store, name, observe(getattr(vector_store, name)))
+    return publications
+
+
 def test_batch_vector_snapshot_is_written_once(tmp_path, monkeypatch):
-    from agent_py_agent.agent.retrieval.vector_store import VectorStore
     from agent_py_agent.tests._hashing_embedder import LocalHashingEmbedder
 
     service, rows = _rows(tmp_path, 8)
     service.long_term._embedder = LocalHashingEmbedder(dim=8)
-    original = VectorStore._write_snapshot
-    snapshots = []
-
-    def write(store, items, identity, dim):
-        snapshots.append(set(items))
-        return original(store, items, identity, dim)
-
-    monkeypatch.setattr(VectorStore, "_write_snapshot", write)
+    snapshots = _observe_vector_publications(monkeypatch, service.long_term)
     assert all(item.promoted for item in service.promote_batch(rows, reviewer="w3", automatic=True))
-    assert len(snapshots) == 1 and len(snapshots[0]) == 8
+    entry_ids = {record.entry_id for record in service.long_term.all()}
+    assert len(entry_ids) == 8 and snapshots == [entry_ids]
 
 
 @pytest.mark.parametrize("status", ["rejected", "withdrawn", "expired", "superseded"])

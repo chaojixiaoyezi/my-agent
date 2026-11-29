@@ -293,8 +293,14 @@ def test_business_stop_optional_creation_guard_precedes_task_guard(monkeypatch, 
     assert events == (["creation", "task"] if guard_available else ["task"])
 
 
-def test_f1_stop_reads_binding_before_entering_goal_guard(monkeypatch):
+def test_f1_stop_reads_binding_before_entering_goal_guard(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import control_service
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    original = repo.record_run_creation(
+        owner_id="owner", conversation_task_id="task", run_id="main", thread_id="thread", role="main",
+    )
 
     held, events = [], []
     stop = ValueError("已进入原 GG，结束锁序探针")
@@ -313,7 +319,10 @@ def test_f1_stop_reads_binding_before_entering_goal_guard(monkeypatch):
         assert record is linked and selected_scope is scope
         assert held == ["CG"]
         events.append("binding")
-        return {"task_id": "task"}
+        return {
+            "task_id": "task", "run_id": "main",
+            "agent_run_id": original["agent_run_id"], "attempt_id": original["attempt_id"],
+        }
 
     fresh = Mock(side_effect=fresh_binding)
 
@@ -325,8 +334,10 @@ def test_f1_stop_reads_binding_before_entering_goal_guard(monkeypatch):
         raise stop
         yield
 
-    agent = SimpleNamespace(subagents=SimpleNamespace(creation_guard=creation_guard),
-        conversation_store=SimpleNamespace(goals=SimpleNamespace(transition_guard=goal_guard)))
+    agent = SimpleNamespace(
+        subagents=SimpleNamespace(creation_guard=creation_guard, runtime_db=repo),
+        conversation_store=SimpleNamespace(goals=SimpleNamespace(transition_guard=goal_guard)),
+    )
     active = SimpleNamespace(payload={"conversation_thread_id": "thread"}, linked_request=linked)
     monkeypatch.setattr(control_service, "_fresh_stop_runtime_binding", fresh)
     with pytest.raises(ValueError) as caught:

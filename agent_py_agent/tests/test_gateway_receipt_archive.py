@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import partial
+from threading import Event
 
 import pytest
 
@@ -13,6 +17,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     _terminal_gateway_request_payload,
     mark_gateway_terminal_projection_complete,
 )
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 
 
 # LLM: 缺失API是明确功能红测，不通过ImportError掩盖无效夹具。
@@ -25,9 +30,12 @@ def _sealer():
 
 # LLM: 终态、投影和结算marker均由原产品builder构造；附带真实旧chunk文件。
 # 函数用途: 在临时目录准备一个已完成并可复核的请求。
-def _settled(paths, key='request-a', *, completed_at=1, pending=False):
+def _settled(paths, key='request-a', *, completed_at=1, pending=False, sealed_chunk_replay=False):
     response = {'id': key, 'ok': True, 'status': 'done', 'ended_at': completed_at, 'output': 'answer'}
-    payload = _terminal_gateway_request_payload(key, {'id': key, 'user_id': 'alice', 'prompt': 'hello'}, response)
+    submitted = {'id': key, 'user_id': 'alice', 'prompt': 'hello'}
+    if sealed_chunk_replay:
+        submitted.update(GatewayAskExecutionOptions(sealed_chunk_replay=True).to_payload())
+    payload = _terminal_gateway_request_payload(key, submitted, response)
     write_json_file_atomic(paths.terminal / f'{key}.json', payload)
     write_json_file_atomic(paths.done / f'{key}.json', payload)
     write_json_file_atomic(paths.responses / f'{key}.json', response)
@@ -37,11 +45,30 @@ def _settled(paths, key='request-a', *, completed_at=1, pending=False):
     return payload, response, chunk
 
 
+@pytest.fixture
+def replayable_receipts():
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    with ExitStack() as leases:
+        def bind(paths):
+            # 原客户端已声明能读封存流，物理清理还需证明上一代写者已经退出。
+            _, identity = _old_birth(True)
+            _write_stop_fact(paths, identity=identity)
+            lifecycle = leases.enter_context(standalone_lifecycle_guard(paths.root))
+            assert leases.enter_context(gateway_lock_retirement_scope(paths, lifecycle))
+            return partial(_settled, paths, sealed_chunk_replay=True)
+
+        yield bind
+
+
 # LLM: 原件删除前须可从同一规范读口准确回读；不允许为每个ID留下locator文件。
 # 函数用途: 验证多文件合段、物理移除和原JSON读取fallback。
-def test_gateway_receipt_archive_seals_and_reads_original_paths(tmp_path):
+def test_gateway_receipt_archive_seals_and_reads_original_paths(tmp_path, replayable_receipts):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
-    payload, response, chunk = _settled(paths)
+    settled = replayable_receipts(paths)
+    payload, response, chunk = settled()
     report = _sealer()(paths, before=100, max_entries=4, max_ms=1000)
     assert report['sealed_requests'] == 1 and report['errors'] == []
     assert not (paths.terminal / 'request-a.json').exists()
@@ -53,6 +80,38 @@ def test_gateway_receipt_archive_seals_and_reads_original_paths(tmp_path):
     rows = [json.loads(line) for line in segments[0].read_text().splitlines()]
     assert len(rows) >= 4
     assert not list((paths.root / 'archive').glob('request-a*'))
+
+
+def test_legacy_chunk_reader_can_reopen_after_seal_and_retirement(tmp_path, replayable_receipts):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    settled = replayable_receipts(paths)
+    _, _, chunk = settled(sealed_chunk_replay=False)
+    first, second = b'{"text":"one"}\n', b'{"text":"two"}\n'
+    chunk.write_bytes(first + second)
+    opened, resume = Event(), Event()
+
+    def read_loose():
+        with chunk.open('rb') as stream:
+            assert stream.readline() == first
+            opened.set()
+            assert resume.wait(5)
+            assert stream.readline() == second
+        return chunk.read_bytes()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(read_loose)
+        try:
+            assert opened.wait(5)
+            report = _sealer()(paths, before=100, max_entries=1, max_ms=1000)
+            assert report['sealed_requests'] == 1 and report['errors'] == []
+            assert [row['reason'] for row in report['deferred_requests']] == ['chunk_reader_drain_unconfirmed']
+            assert not (paths.terminal / 'request-a.json').exists()
+            assert archive.lookup_sealed_receipt(paths, chunk.relative_to(paths.root).as_posix()) == first + second
+            retired = archive.retire_archived_gateway_turn_locks_slice(paths, before=100, max_entries=1, max_ms=1000)
+            assert retired['errors'] == [] and retired['retired_chunks'] == 0
+        finally:
+            resume.set()
+        assert reader.result(timeout=5) == first + second
 
 
 # LLM: 年轻、未结算、活跃processing和明确未知结果不能被终态目录名洗成安全回收对象。
@@ -148,12 +207,42 @@ def test_gateway_receipt_archive_rechecks_active_after_publication(tmp_path, mon
     assert (paths.responses / 'request-a.json').exists()
 
 
+@pytest.fixture
+def isolated_owner_retention_projections(monkeypatch):
+    from agent_py_agent.agent.memory_store import retention_scan
+
+    # 临时 owner 目录留下的未完成投影不能占据本用例的进程级槽位。
+    registries = (retention_scan._PIN_BUILDS, retention_scan._CURRENT_PIN_BUILDS,
+                  retention_scan._PARKED_PIN_BUILDS)
+    names = ('_PIN_BUILDS', '_CURRENT_PIN_BUILDS', '_PARKED_PIN_BUILDS')
+    isolated = [type(registry)() for registry in registries]
+    for name, registry in zip(names, isolated, strict=True):
+        monkeypatch.setattr(retention_scan, name, registry)
+    yield
+    with retention_scan._PIN_BUILDS_LOCK:
+        snapshots = {snapshot for registry in isolated for snapshot in registry.values()}
+        for registry in isolated:
+            registry.clear()
+    for snapshot in snapshots:
+        snapshot.close()
+
+
+def _owner_maintenance_slices(home, now, **budget):
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
+
+    # 先推进原留存证明，再观察目标通道回执，保留原单拍时间预算。
+    for tick in range(len(LANE_BINDINGS)):
+        current = now + tick
+        assert run_owner_retention_if_due(home, now=current, include_global_indexes=False, **budget).ran
+        yield json.loads((home.owner_data_dir / 'maintenance.json').read_text()), current
+
+
 # LLM: 从真实默认owner维护入口观察账本与归档；读口切换已闭合：非legal_hold封存后删除原件，legal_hold不封存也不删除。
 # 函数用途: 验证生产维护调用真实适配器并持久化同一份游标。
 @pytest.mark.parametrize('hold', [False, True])
-def test_default_owner_maintenance_runs_protected_storage_adapters(tmp_path, hold):
+def test_default_owner_maintenance_runs_protected_storage_adapters(tmp_path, hold, isolated_owner_retention_projections):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
     home = ensure_my_agent_home(tmp_path / 'home')
     root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
@@ -162,10 +251,14 @@ def test_default_owner_maintenance_runs_protected_storage_adapters(tmp_path, hol
     policy = json.loads(home.owner_retention_json.read_text())
     policy['legal_hold'] = hold
     home.owner_retention_json.write_text(json.dumps(policy))
-    result = run_owner_retention_if_due(home, now=2_000_000, include_global_indexes=False)
-    assert result.ran
-    marker = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
-    storage = marker.get('storage_maintenance', {})
+    for marker, _ in _owner_maintenance_slices(home, 2_000_000):
+        storage = marker['storage_maintenance']
+        receipt = storage['cursors'].get('gateway_terminal', {})
+        assert not receipt.get('errors')
+        if hold or (receipt.get('complete') and 'cache_tmp_trash' in storage['cursors']):
+            break
+    else:
+        pytest.fail(f'归档与配额未到达预期阶段，待续通道 {storage["pending_kinds"]}')
     if hold:
         # 法律保留只推进无删除投影与配额观察，不能为满足旧游标形状调用封存写者。
         assert storage['retention_deletion_safe'] is False
@@ -186,35 +279,30 @@ def test_default_owner_maintenance_runs_protected_storage_adapters(tmp_path, hol
 
 # LLM: 配额首次扫描用显式有界预算推进，完成后仍核归档幂等和原周期不忙循环。
 # 函数用途: 验证真实维护可收敛且下一周期不会重复发布同一终态副本。
-def test_default_maintenance_archive_is_idempotent_without_busy_partial(tmp_path):
+def test_default_maintenance_archive_is_idempotent_without_busy_partial(tmp_path, isolated_owner_retention_projections):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import (
-        owner_maintenance_due,
-        run_owner_retention_if_due,
-    )
+    from agent_py_agent.agent.user_space.owner_maintenance import owner_maintenance_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
-    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
 
     home = ensure_my_agent_home(tmp_path / 'home')
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
     _settled(paths)
 
     def cycle(start):
-        # 新投影各有扫描/修复阶段；按原注册车道数给有限片数，不把首片或旧八片当完整周期。
-        for tick in range(len(LANE_BINDINGS)):
-            now = start + tick
-            assert run_owner_retention_if_due(home, now=now, include_global_indexes=False,
-                quota_max_ms=1000, quota_max_entries=4096).ran
-            state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+        for state, now in _owner_maintenance_slices(home, start, quota_max_ms=1000, quota_max_entries=4096):
             if not state['maintenance_partial']:
                 return state, now
-        pytest.fail('registered maintenance lanes did not settle within one bounded fixture cycle')
+        pytest.fail(f'留存及投影未收敛，留存待续 {state["retention_scan_partial"]}，'
+                    f'存储待续 {state["storage_maintenance"]["pending_kinds"]}')
 
-    state, _ = cycle(2_000_000)
+    state, first_completed_at = cycle(2_000_000)
     assert state['maintenance_partial'] is False
     assert state['storage_maintenance']['continuation_pending'] is False
-    state, completed_at = cycle(2_086_401)
-    manifest = json.loads((paths.root / 'archive' / 'receipts-manifest.json').read_text())
+    manifest_path = paths.root / 'archive' / 'receipts-manifest.json'
+    assert json.loads(manifest_path.read_text())['segment_count'] == 1
+    policy = json.loads(home.owner_retention_json.read_text())
+    state, completed_at = cycle(first_completed_at + policy['maintenance_interval_seconds'])
+    manifest = json.loads(manifest_path.read_text())
     assert manifest['segment_count'] == 1
     assert state['storage_maintenance']['partial'] is True
     assert state['maintenance_partial'] is False
@@ -243,19 +331,65 @@ def test_storage_maintenance_defers_when_retention_policy_is_damaged(tmp_path, m
     assert not (home.owner_home_dir / '.owner-quota-ledger.json').exists()
 
 
-# LLM: 单片不足必须保留待续责任，不能为幂等测试变绿把真实partial改成完成。
-# 函数用途: 用一项预算确定性触发默认维护配额未完成。
-def test_default_maintenance_small_quota_budget_reports_partial(tmp_path):
+def test_default_maintenance_small_quota_budget_reports_partial(
+    tmp_path, monkeypatch, isolated_owner_retention_projections,
+):
+    from agent_py_agent.agent.user_space import owner_quota
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
     home = ensure_my_agent_home(tmp_path / 'home')
-    assert run_owner_retention_if_due(home, now=2_000_000, include_global_indexes=False,
-        quota_max_entries=1, quota_max_ms=1000).ran
-    state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+    reconcile = owner_quota.reconcile_owner_quota_slice
+    scans = []
+
+    def observe_quota(*args, **kwargs):
+        report = reconcile(*args, **kwargs)
+        scans.append(report['scanned_entries'])
+        return report
+
+    monkeypatch.setattr(owner_quota, 'reconcile_owner_quota_slice', observe_quota)
+    # 续作先推进真实引用证明。必须在可删除的正规车道观察一次对账。
+    scan_count = 0
+    for state, _ in _owner_maintenance_slices(home, 2_000_000, quota_max_entries=1, quota_max_ms=1000):
+        storage = state['storage_maintenance']
+        if storage['retention_deletion_safe'] and 'cache_tmp_trash' in storage['cursors']:
+            assert scans[scan_count:] == [1]
+            break
+        scan_count = len(scans)
+    else:
+        pytest.fail('真实留存证明续拍后仍未进入 cache_tmp_trash 配额通道')
+
     assert state['maintenance_partial'] is True
-    assert state['storage_maintenance']['continuation_pending'] is True
-    assert state['storage_maintenance']['cursors']['cache_tmp_trash']['complete'] is False
+    assert storage['continuation_pending'] is True
+    assert storage['cursors']['cache_tmp_trash']['complete'] is False
+    assert 'cache_tmp_trash' in storage['pending_kinds']
+
+
+def test_default_maintenance_small_quota_budget_reports_preservation_partial(
+    tmp_path, isolated_owner_retention_projections,
+):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
+    _settled(paths)
+    # 冷引用证明只走一条，保持真实删除门且不改变墙钟预算。
+    config = SimpleNamespace(retention_scan_slice_entries=1)
+    assert run_owner_retention_if_due(home, now=2_000_000, include_global_indexes=False,
+        quota_max_entries=1, quota_max_ms=1000, config=config).ran
+    state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+    storage = state['storage_maintenance']
+    assert state['retention_scan_partial'] is True and state['maintenance_partial'] is True
+    assert storage['retention_deletion_safe'] is False and storage['continuation_pending'] is True
+    receipt = storage['quota_reconciliation']
+    assert receipt['complete'] is False and receipt['scanned_entries'] == 1
+    assert not {'cache_tmp_trash', 'gateway_terminal'} & storage['cursors'].keys()
+    assert (paths.terminal / 'request-a.json').is_file()
+    assert (paths.responses / 'request-a.json').is_file()
+    assert not (paths.root / 'archive' / 'receipts-manifest.json').exists()
 
 
 def _write_oversized_chunk(chunk_path, target_bytes: int) -> int:
@@ -266,16 +400,17 @@ def _write_oversized_chunk(chunk_path, target_bytes: int) -> int:
     return chunk_path.stat().st_size
 
 
-def test_gateway_receipt_archive_defers_oversized_chunk_and_seals_followers(tmp_path, monkeypatch):
+def test_gateway_receipt_archive_defers_oversized_chunk_and_seals_followers(tmp_path, monkeypatch, replayable_receipts):
     import os
 
     from agent_py_agent.agent.gateway_parts.io import read_json_file
 
     paths = gateway_paths_from_root(tmp_path / 'gateway')
-    large_payload, large_response, large_chunk = _settled(paths, 'oversize-first')
+    settled = replayable_receipts(paths)
+    large_payload, large_response, large_chunk = settled('oversize-first')
     chunk_bytes = _write_oversized_chunk(large_chunk, 100 * 1024 * 1024)
     assert chunk_bytes > 100 * 1024 * 1024
-    followers = {f'tail-{idx:04d}': _settled(paths, f'tail-{idx:04d}') for idx in range(20)}
+    followers = {f'tail-{idx:04d}': settled(f'tail-{idx:04d}') for idx in range(20)}
 
     def ordered_entries(folder):
         with os.scandir(folder) as stream:
@@ -324,18 +459,19 @@ def test_gateway_receipt_archive_defers_oversized_chunk_and_seals_followers(tmp_
     assert read_json_file(paths.responses / 'oversize-first.json') == large_response
 
 
-def test_gateway_receipt_archive_defers_oversized_bundle_but_pauses_on_small_byte_budget(tmp_path, monkeypatch):
+def test_gateway_receipt_archive_defers_oversized_bundle_but_pauses_on_small_byte_budget(tmp_path, monkeypatch, replayable_receipts):
     import os
 
     paths = gateway_paths_from_root(tmp_path / 'gateway')
-    _settled(paths, 'bundle-big')
+    settled = replayable_receipts(paths)
+    settled('bundle-big')
     payload_chunk = b'{"x":"' + b'y' * (archive._RECEIPT_MAX_FILE_BYTES - 16) + b'"}\n'
     assert len(payload_chunk) <= archive._RECEIPT_MAX_FILE_BYTES
     paths.failed.mkdir(parents=True, exist_ok=True)
     for folder in (paths.done, paths.failed, paths.responses):
         (folder / 'bundle-big.chunks.jsonl').write_bytes(payload_chunk)
     (paths.failed / 'bundle-big.json').write_bytes(payload_chunk)
-    _settled(paths, 'tail-0')
+    settled('tail-0')
 
     def ordered_entries(folder):
         with os.scandir(folder) as stream:
@@ -443,8 +579,9 @@ def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_recei
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
     _, _, large_chunk = _settled(paths, 'oversize-first')
     chunk_size = _write_oversized_chunk(large_chunk, archive._RECEIPT_MAX_FILE_BYTES + 4096)
-    for idx in range(20):
-        _settled(paths, f'tail-{idx:04d}')
+    followers = [f'tail-{idx:04d}' for idx in range(20)]
+    for key in followers:
+        _settled(paths, key)
 
     prepared = {'id': 'input-a', 'kind': 'ask', 'goal': 'bounded input',
                 'metadata': {'client_input_digest': 'digest-input-a'}}
@@ -462,7 +599,8 @@ def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_recei
 
     monkeypatch.setattr(archive, '_receipt_scan_entries', ordered_entries)
     state = {}
-    for tick in range(10):
+    # 每个终态可独占一片，另外留出超大件、两个运行时目录和最终结算各一片。
+    for tick in range(len(followers) + 4):
         result = run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False,
                                             quota_max_entries=4096, quota_max_ms=1000)
         assert result.ran
@@ -475,19 +613,24 @@ def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_recei
     assert state['storage_maintenance']['continuation_pending'] is False
     gt_cursor = state['storage_maintenance']['cursors']['gateway_terminal']
     assert gt_cursor['complete'] is True
-    assert [item['request_id'] for item in gt_cursor['deferred_requests']] == ['oversize-first']
+    # 超大原件须重试，普通旧客户端的 JSON 已封存，流文件仍可按原路径读取。
+    expected = [('oversize-first', 'source_exceeds_read_limit')]
+    expected.extend((key, 'chunk_reader_drain_unconfirmed') for key in followers)
+    assert [(item['request_id'], item['reason']) for item in gt_cursor['deferred_requests']] == expected
+    assert all((paths.done / f'{key}.chunks.jsonl').is_file() for key in followers)
     assert not owner_maintenance_due(home.owner_home_dir, now=2_000_100)
     assert (paths.terminal / 'oversize-first.json').exists() and large_chunk.stat().st_size == chunk_size
-    assert all(not (paths.terminal / f'tail-{idx:04d}.json').exists() for idx in range(20))
-    assert all(archive.gateway_terminal_exists(paths, f'tail-{idx:04d}.json') for idx in range(20))
+    assert all(not (paths.terminal / f'{key}.json').exists() for key in followers)
+    assert all(archive.gateway_terminal_exists(paths, f'{key}.json') for key in followers)
     assert not input_path.exists() and (paths.root / 'archive/input_receipts/197001/input-a.json').is_file()
     assert not outbox_path.exists() and (paths.root / 'archive/client_outbox/197001/empty.json').is_file()
 
 
-def test_owner_maintenance_fatal_publish_error_still_blocks_runtime_phases(tmp_path, monkeypatch):
+def test_owner_maintenance_fatal_publish_error_still_blocks_runtime_phases(
+    tmp_path, monkeypatch, isolated_owner_retention_projections,
+):
     from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 
     home = ensure_my_agent_home(tmp_path / 'home')
@@ -502,10 +645,21 @@ def test_owner_maintenance_fatal_publish_error_still_blocks_runtime_phases(tmp_p
     outbox_path = paths.root / 'client_outbox' / 'empty.json'
     write_json_file_atomic(outbox_path, {'schema_version': 'tui_active_input_outbox.v3', 'entries': {}, 'updated_at': 1})
 
-    monkeypatch.setattr(archive, '_publish_receipt_segment', lambda *a, **kw: (_ for _ in ()).throw(OSError('publish fail')))
-    assert run_owner_retention_if_due(home, now=2_000_000, include_global_indexes=False,
-                                      quota_max_entries=4096, quota_max_ms=1000).ran
-    state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+    publish_attempts = 0
+
+    def fail_publish(*args, **kwargs):
+        nonlocal publish_attempts
+        publish_attempts += 1
+        raise OSError('publish fail')
+
+    monkeypatch.setattr(archive, '_publish_receipt_segment', fail_publish)
+    for state, _ in _owner_maintenance_slices(home, 2_000_000, quota_max_entries=4096, quota_max_ms=1000):
+        assert input_path.exists() and outbox_path.exists()
+        if publish_attempts:
+            break
+    else:
+        pytest.fail('保留证明续拍后仍未到达归档发布口')
+    assert publish_attempts == 1
     gt_cursor = state['storage_maintenance']['cursors']['gateway_terminal']
     assert gt_cursor['complete'] is False
     assert gt_cursor['errors'] and gt_cursor['errors'][0]['error_type'] == 'OSError'

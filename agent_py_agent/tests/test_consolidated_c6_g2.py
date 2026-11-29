@@ -2,10 +2,12 @@
 import copy
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -136,7 +138,19 @@ append_records = tail_seal.append_records
 # === test_r6_w6.py: 隔离真实 SQLite、线程 Event 和子进程证明代次门；不执行在线换库。 ===
 
 @pytest.fixture
-def database(tmp_path):
+def sqlite_cache(monkeypatch):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    # 已借满缓存时，生产会走短连接。验证缓存寿命需要独立且有空位的登记表与容量账。
+    registry = sqlite_pool._Registry()
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", registry)
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+    yield
+    registry.retire_idle(float("inf"))
+
+
+@pytest.fixture
+def database(tmp_path, sqlite_cache):
     path = tmp_path / "runtime.db"
     fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     before = fd_baseline() if os.path.isdir(fd_dir) else None
@@ -1744,20 +1758,35 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
         server.stop()
 
 
+def _cold_plugin_snapshot(root, index_path):
+    snapshot = {}
+    wal_index = index_path.with_name(index_path.name + "-shm")
+    for directory, subdirectories, filenames in os.walk(root):
+        for name in (*subdirectories, *filenames):
+            path = Path(directory) / name
+            info = path.lstat()
+            identity = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size)
+            timestamps = (info.st_mtime_ns, info.st_ctime_ns)
+            digest = None
+            if stat.S_ISREG(info.st_mode):
+                with path.open("rb") as source:
+                    if path == wal_index:
+                        # SQLite WAL-index：104..119 是读标记，120..127 是 Windows 也会锁定的保留区。
+                        # 只容忍原索引 SHM 的读协调变化，保留身份、长度及其余字节。
+                        content = source.read(104)
+                        source.seek(128)
+                        digest = hashlib.sha256(content + source.read()).digest()
+                        timestamps = ()
+                    else:
+                        digest = hashlib.file_digest(source, "sha256").digest()
+            snapshot[path.relative_to(root)] = (identity, timestamps, digest)
+    return snapshot
+
+
 def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discovers(case, monkeypatch):
     scans, reads, _copies = _observe(case, monkeypatch)
-
-    def snapshot_files():
-        snapshot = {}
-        for directory, _subdirectories, filenames in os.walk(case.owner.home_dir):
-            for filename in filenames:
-                path = Path(directory) / filename
-                if path.is_file():
-                    info = path.stat()
-                    snapshot[str(path.relative_to(case.owner.home_dir))] = (info.st_size, info.st_mtime_ns)
-        return snapshot
-
-    before = snapshot_files()
+    index_path = case.manager.persistence.run_index.path
+    before = _cold_plugin_snapshot(case.owner.home_dir, index_path)
     calls = case.writer.call_count
 
     def forbidden(*args, **kwargs):
@@ -1777,7 +1806,7 @@ def test_cold_plugin_scope_is_indexed_existing_only_and_exact_get_never_discover
             plugin.get_subagent(case.context, {**payload, **extra, "subagent_id": case.child.id})
         assert error.value.code == "SUBAGENT_NOT_FOUND"
     assert not scans and set(reads) <= {case.child.id, case.grandchild.id} and case.writer.call_count == calls
-    after = snapshot_files()
+    after = _cold_plugin_snapshot(case.owner.home_dir, index_path)
     assert before == after
 
 
@@ -1798,15 +1827,16 @@ def test_plugin_terminal_roster_and_cross_owner_stay_canonical(case):
 @pytest.mark.parametrize("damage", ["missing", "partial", "pending", "missing-workspace"])
 def test_cold_plugin_missing_coverage_is_unknown_without_writes(case, monkeypatch, damage):
     index = case.manager.persistence.run_index
+    index_path = index.path
     if damage == "missing":
         index.path.unlink()
     elif damage == "missing-workspace":
-        case.manager.workspace.rename(case.manager.workspace.with_name("unavailable-subagents"))
+        moved = case.manager.workspace.rename(case.manager.workspace.with_name("unavailable-subagents"))
+        index_path = moved / index.path.name
     else:
         with index.connect() as db:
             db.execute("UPDATE meta SET value=0 WHERE key='complete'" if damage == "partial" else "UPDATE runs SET pending=1")
-    folder = case.manager.workspace if case.manager.workspace.exists() else case.manager.workspace.parent
-    before = {path.name: (path.stat().st_size, path.stat().st_mtime_ns) for path in folder.iterdir()}
+    before = _cold_plugin_snapshot(case.owner.home_dir, index_path)
 
     def forbidden(*args, **kwargs):
         pytest.fail("passive query tried to create or repair an index")
@@ -1816,7 +1846,7 @@ def test_cold_plugin_missing_coverage_is_unknown_without_writes(case, monkeypatc
     with pytest.raises(HostAPIError) as error:
         plugin.list_subagents(case.context, {"thread_id": case.thread.thread_id}, store=case.store)
     assert error.value.code == "STORE_UNAVAILABLE" and error.value.status == 503
-    after = {path.name: (path.stat().st_size, path.stat().st_mtime_ns) for path in folder.iterdir()}
+    after = _cold_plugin_snapshot(case.owner.home_dir, index_path)
     assert before == after
 
 
@@ -2147,6 +2177,7 @@ def test_unknown_index_is_neither_empty_success_nor_history_fallback(tmp_path, m
         cold_root = tmp_path / "cold-broken-index"
         cold_root.mkdir(mode=0o700)
         index = manager.persistence.run_index = SubagentRunIndex(cold_root, read_only=True)
+        index.path.touch(mode=0o600, exist_ok=False)
         index.path.write_bytes(b"not sqlite")
         before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in cold_root.iterdir()}
     else:

@@ -15,13 +15,37 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def _probe(stage):
     result = subprocess.run(
-        [sys.executable, str(PROBE_PATH), stage], cwd=REPO_ROOT,
+        [sys.executable, "-I", "-B", str(PROBE_PATH), stage], cwd=REPO_ROOT,
         capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout.splitlines()[-1])
+    expected_root = REPO_ROOT / "agent_py_agent"
+    assert Path(observed["source_root"]) == expected_root, (
+        f"子探针包目录不符: expected={expected_root}, actual={observed['source_root']}"
+    )
+    expected_file = expected_root / "__init__.py"
+    assert Path(observed["source_file"]) == expected_file, (
+        f"子探针源码入口不符: expected={expected_file}, actual={observed['source_file']}"
+    )
     assert observed["gil"] == observed["before"]
     return observed
+
+
+def test_probe_rejects_receipt_from_wrong_source_root(monkeypatch, tmp_path):
+    expected_root = REPO_ROOT / "agent_py_agent"
+    wrong_root = tmp_path / "agent_py_agent"
+    output = json.dumps({
+        "before": False, "gil": False,
+        "source_root": str(wrong_root),
+        "source_file": str(expected_root / "__init__.py"),
+    })
+    monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 0, output, ""))
+
+    with pytest.raises(AssertionError, match="子探针包目录不符") as rejected:
+        _probe("image")
+    assert f"expected={expected_root}" in str(rejected.value)
+    assert f"actual={wrong_root}" in str(rejected.value)
 
 
 def test_every_available_production_module_preserves_gil_state():

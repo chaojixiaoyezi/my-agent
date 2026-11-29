@@ -107,15 +107,40 @@ def _new_fd_paths(before, after):
     return sorted(path for fd, path in after.items() if path and path != before.get(fd))
 
 
+def _retire_idle_closeout_pools(case):
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+    from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+    from agent_py_agent.tests.test_v13_w4_capability_request_closeout import (
+        _retire_idle_gateway_fixture_path,
+    )
+
+    _retire_idle_gateway_fixture_path(GatewayHistoryIndex(case.paths).path)
+    guidance = case.agent.conversation_store.guidance.ledger.pending_index().path
+    assert held_connections_by_db().get(str(guidance), {}).get("in_use", 0) == 0
+    assert retire_idle_runtime_connections(guidance)
+    assert str(guidance) not in held_connections_by_db()
+
+
+@contextmanager
+def _release_window_descriptor_balance(case, record_property=None):
+    # 初次终态结算会打开历史和插话投影，两端按同一池生命周期测量整进程的 FD。
+    _retire_idle_closeout_pools(case)
+    before = _fd_count()
+    yield
+    _retire_idle_closeout_pools(case)
+    delta = _fd_count() - before
+    if record_property is not None:
+        record_property("fd_delta", delta)
+    assert delta == 0, ("fd_delta", delta)
+
+
 @pytest.mark.parametrize("status", ["done", "cancelled"])
 def test_release_window_descriptor_balance(tmp_path, monkeypatch, status, record_property):
     with claimed_parent(tmp_path) as case:
         child, request_id = _blocked(case.agent, case.claim.request_id)
-        before = _fd_count()
-        _finish(case, status)
-        delta = _fd_count() - before
-        record_property("fd_delta", delta)
-        assert delta == 0
+        with _release_window_descriptor_balance(case, record_property):
+            _finish(case, status)
         terminal = read_json_file(case.paths.terminal / case.claim.path.name)
         proof = terminal["capability_closeout"]
         assert proof["acknowledged"] is True and proof["requests"] == {child: [request_id]}
@@ -145,11 +170,8 @@ def test_one_child_io_error_reads_canonical_and_retries_in_original_window(tmp_p
             return original(path, payload)
 
         monkeypatch.setattr(service, "write_private_json_file_atomic", write)
-        before = _fd_count()
-        _finish(case)
-        delta = _fd_count() - before
-        record_property("fd_delta", delta)
-        assert delta == 0
+        with _release_window_descriptor_balance(case, record_property):
+            _finish(case)
         assert len(injected) == 1 and calls
         terminal = read_json_file(case.paths.terminal / case.claim.path.name)
         assert terminal["status"] == "done" and terminal["capability_closeout"]["acknowledged"] is True
@@ -168,9 +190,8 @@ def test_child_snapshot_io_failure_keeps_success_and_unconfirmed_proof(tmp_path,
             raise OSError("child snapshot temporarily unreadable")
 
         monkeypatch.setattr(agent_activity, "parent_capability_request_snapshot", unavailable)
-        before = _fd_count()
-        _finish(case)
-        assert _fd_count() - before == 0
+        with _release_window_descriptor_balance(case):
+            _finish(case)
         terminal = read_json_file(case.paths.terminal / case.claim.path.name)
         assert terminal["status"] == "done" and terminal["terminal_response"]["response"] == "original result"
         assert terminal["capability_closeout"]["acknowledged"] is False
@@ -195,9 +216,8 @@ def test_locator_io_failure_retries_even_after_canonical_child_close(tmp_path, m
             return original(path, payload)
 
         monkeypatch.setattr(service, "write_private_json_file_atomic", fault)
-        before = _fd_count()
-        _finish(case)
-        assert _fd_count() - before == 0
+        with _release_window_descriptor_balance(case):
+            _finish(case)
         assert len(locator_writes) > 1
         assert read_json_file(case.paths.terminal / case.claim.path.name)["capability_closeout"]["acknowledged"] is True
 

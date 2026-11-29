@@ -2305,8 +2305,9 @@ def test_w2_independent_idle_lifecycle_observe_mode_and_control_actions(tmp_path
     #    restore 触发 max_skills=1 置换时刷新被换出技能的 archived_at=now，并更新 restored_at 刷新 idle 基准。
     _publish_w2(store, "live-victim")
     _patch_maint(store, "live-victim", baseline_at=100.0, modified_at=100.0, last_used_at=100.0)
-    _publish_w2(store, "to-restore")
-    _patch_maint(store, "to-restore", baseline_at=100.0, modified_at=100.0, last_used_at=100.0)
+    for name in ("to-restore", "user-edited"):
+        _publish_w2(store, name)
+        _patch_maint(store, name, baseline_at=100.0, modified_at=100.0, last_used_at=100.0)
     arch_restore_res = maintain_learning(
         store,
         mode="autonomous",
@@ -2321,20 +2322,26 @@ def test_w2_independent_idle_lifecycle_observe_mode_and_control_actions(tmp_path
     assert arch_restore_res["backlog"] is False
     assert store.load_registry().skills["to-restore"].maintenance["state"] == "archived"
 
-    # 2a. extra file guard in archive dir
-    extra_file = store.archived_skill_path("to-restore").parent / "extra.txt"
+    # 用户修改归档后，该条目永久交还用户；后续正常恢复使用另一份机器归档。
+    record = store.load_registry().skills["user-edited"]
+    archived_file = store.archived_skill_path("user-edited")
+    extra_file = archived_file.parent / "extra.txt"
     extra_file.write_text("manual edit", encoding="utf-8")
-    with pytest.raises(SkillLearningGateError) as mod_exc:
+    with pytest.raises(SkillLearningStoreError) as mod_exc:
         control_learning(
             store,
-            "to-restore",
+            "user-edited",
             operation="restore",
             protection_complete=True,
             now=250.0,
             evict_seconds=500,
         )
     assert mod_exc.value.code == "SKILL_LEARNING_USER_MODIFIED"
-    extra_file.unlink()
+    assert extra_file.read_text(encoding="utf-8") == "manual edit"
+    assert skill_content_sha256(archived_file.read_text(encoding="utf-8")) == record.sha256
+    assert store.load_registry().skills["user-edited"] == replace(
+        record, maintenance={**record.maintenance, "ownership": "user_modified"},
+    )
 
     # 2b. archive grace expired -> SKILL_LEARNING_ARCHIVE_EXPIRED
     with pytest.raises(SkillLearningGateError) as exp_exc:

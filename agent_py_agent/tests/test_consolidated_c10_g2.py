@@ -808,6 +808,35 @@ def _no_resource_growth():
         assert _resource_count() - before == 0, "request operation leaked descriptors/handles"
 
 
+def _retire_idle_projection(path):
+    import time
+
+    from agent_py_agent.agent.io import sqlite_pool
+
+    held = sqlite_pool.held_connections_by_db()
+    assert held.get(str(path), {}).get("in_use", 0) == 0
+    sqlite_pool.retire_idle_connections(
+        path=path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+    )
+    assert str(path) not in sqlite_pool.held_connections_by_db()
+
+
+@contextmanager
+def _no_terminal_resource_growth(lane):
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+    projection_path = RecoveryPendingIndex(lane.paths.root).path
+    history_path = GatewayHistoryIndex(lane.paths).path
+    # 统一前后两个采样点，只退休本次终态写入涉及的两份空闲投影。
+    _retire_idle_projection(projection_path)
+    _retire_idle_projection(history_path)
+    with _no_resource_growth(), ExitStack() as resources:
+        resources.callback(_retire_idle_projection, projection_path)
+        resources.callback(_retire_idle_projection, history_path)
+        yield projection_path
+
+
 def _control_scope(payload):
     conversation = payload["conversation"]
     return control.GatewayControlScope(
@@ -825,12 +854,6 @@ def _stop_entry(lane, record, scope, entry):
 @pytest.mark.parametrize("lane", [4, 0], indirect=True)
 @pytest.mark.parametrize("sealed", [False, True])
 def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monkeypatch, sealed):
-    import time
-
-    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
-    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
-    from agent_py_agent.agent.io import sqlite_pool
-
     enqueue(lane)
     claim, user, key = dispatch(lane)
     if lane.scheduler is not None:
@@ -851,24 +874,7 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
 
     monkeypatch.setattr(recovery, "write_json_file_atomic", write)
     response = {"id": claim.request_id, "status": "done", "ok": True, "output": "original answer"}
-    projection_path = RecoveryPendingIndex(lane.paths.root).path
-    history_path = GatewayHistoryIndex(lane.paths).path
-
-    def retire_projection(path):
-        held = sqlite_pool.held_connections_by_db()
-        assert held.get(str(path), {}).get("in_use", 0) == 0
-        sqlite_pool.retire_idle_connections(
-            path=path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
-        )
-        assert str(path) not in sqlite_pool.held_connections_by_db()
-
-    # 只推进当前夹具投影的空闲退休时钟，原始 FD 数仍完整参与断言。
-    retire_projection(projection_path)
-    retire_projection(history_path)
-    with _no_resource_growth(), ExitStack() as resources:
-        resources.callback(retire_projection, projection_path)
-        # 成功修复还会发布该夹具的历史；在整段结束且租约归还后回收。
-        resources.callback(retire_projection, history_path)
+    with _no_terminal_resource_growth(lane) as projection_path:
         before_failure_resources = _resource_count()
         if sealed:
             original_write(claim.path, recovery._terminal_gateway_request_payload(
@@ -878,7 +884,7 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
             assert first.load_errors
         else:
             finish(lane, claim, response)
-        retire_projection(projection_path)
+        _retire_idle_projection(projection_path)
         assert _resource_count() == before_failure_resources
         assert failures == [True]
         assert exact in worker._CLAIM_EPOCHS
@@ -986,7 +992,7 @@ def test_accepted_stop_publishes_only_after_durable_cancel(lane, monkeypatch, en
     assert claim.request_id in lane.scheduler.sequencer._box(key).stopped
     assert lane.scheduler.sequencer.decide(actor.Admit(user, key, claim.request_id, "later", 7)).action == "rejected"
     assert exact in worker._CLAIM_EPOCHS
-    with _no_resource_growth():
+    with _no_terminal_resource_growth(lane):
         finish(lane, claim, {"id": claim.request_id, "status": "interrupted", "ok": False})
         drain(lane, key)
     assert lane.scheduler.sequencer.snapshot(key)["active"] is None

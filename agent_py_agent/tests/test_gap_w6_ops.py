@@ -334,7 +334,7 @@ def test_gc_selected_real_binding_names_with_budgeted_fake_lanes_and_replay(case
         assert request.home is case.host.home_paths
         assert request.budget.max_items == 7 and request.budget.max_bytes == 2048
         assert 0 < request.budget.remaining_ms() <= 40
-        assert not request.legal_hold and request.coordinator
+        assert not request.legal_hold and request.include_global_indexes
         request.run_write(lambda: writes.append(request.kind))
         return {'cursor': {'after': 'one-slice'}, 'complete': request.kind != 'tool_outputs',
             'items': 3, 'bytes': 16, 'deleted_items': 2, 'freed_bytes': 8}

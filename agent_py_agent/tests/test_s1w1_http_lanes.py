@@ -384,27 +384,60 @@ def test_fallback_worker_uses_the_same_absolute_deadline(server, monkeypatch, bo
     assert server.handled.is_set() is (boundary == 'before')
 
 
-def test_dead_selector_closes_admission_even_if_failure_observer_raises(server, monkeypatch):
-    failures = []
+def test_dead_selector_closes_admission_after_recoverable_worker_failure(server, monkeypatch):
+    router = server._lanes
+    shard = router.shards[0]
+    select = shard._selector.select
+    fail_selector = threading.Event()
+    selector_error = OSError('readiness_selector_unavailable')
+    selector_failures = []
+    submitted = []
+    excepthook = threading.excepthook
 
-    def submit_failure(_fn, _ticket):
+    def submit_failure(_fn, ticket):
+        submitted.append((ticket, server._request_slots._value))
         raise RuntimeError('submit_unavailable')
 
-    def observer_failure(error):
-        failures.append(error)
-        raise RuntimeError('observer_unavailable')
+    def select_with_failure(timeout):
+        if fail_selector.is_set():
+            raise selector_error
+        return select(timeout)
 
-    monkeypatch.setattr(threading, 'excepthook', lambda _args: None)
-    monkeypatch.setattr(server._request_executor, 'submit', submit_failure)
-    server._request_worker_failure = observer_failure
-    with request(server, 'GET', '/ordinary') as client:
-        assert b'GATEWAY_HTTP_BUSY' in response(client)
-    eventually(lambda: not server._lanes.shards[0].thread.is_alive())
+    def record_selector_failure(args):
+        if args.thread is shard.thread:
+            selector_failures.append(args.exc_value)
+        else:
+            excepthook(args)
+
+    monkeypatch.setattr(threading, 'excepthook', record_selector_failure)
+    monkeypatch.setattr(shard._selector, 'select', select_with_failure)
+    with monkeypatch.context() as patch:
+        patch.setattr(server._request_executor, 'submit', submit_failure)
+        with request(server, 'GET', '/ordinary') as client:
+            payload = response(client)
+        assert b'GATEWAY_HTTP_BUSY' in payload
+        assert b'HTTP_WORKER_UNAVAILABLE' in payload
+    [(ticket, slots_at_submit)] = submitted
+    assert slots_at_submit == server.max_outstanding_requests - 1
+    assert server._request_slots._value == server.max_outstanding_requests
+    eventually(lambda: ticket.request.fileno() == -1)
+    assert not server.handled.is_set()
+    assert shard.thread.is_alive() and not router._closing.is_set()
+
+    # 可恢复的提交失败由原车道退票，单独向真实 readiness reactor 投递致命故障。
+    fail_selector.set()
+    shard.wake()
+    eventually(lambda: not shard.thread.is_alive())
+    assert selector_failures == [selector_error]
+    assert router._closing.is_set()
+    assert not shard.incoming and not shard.pending and not shard.queued
+    assert shard.wake_read.fileno() == shard.wake_write.fileno() == -1
     with connect(server) as later:
-        assert b'GATEWAY_HTTP_BUSY' in response(later)
-    assert len(failures) == 1
-    assert server._lanes._closing.is_set()
-    assert not server._lanes.shards[0].incoming
+        payload = response(later)
+    assert b'GATEWAY_HTTP_BUSY' in payload
+    assert b'HTTP_LISTENER_CLOSING' in payload
+    assert server._request_slots._value == server.max_outstanding_requests
+    assert not server.handled.is_set()
 
 
 def test_enqueue_then_thread_creation_failure_never_enters_handler(server, monkeypatch):

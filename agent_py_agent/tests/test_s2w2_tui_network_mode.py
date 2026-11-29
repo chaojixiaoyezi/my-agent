@@ -256,21 +256,32 @@ def startup_gateway(tmp_path, monkeypatch, request):
     monkeypatch.setenv("MY_AGENT_HOME", str(client_home))
     monkeypatch.setenv("MY_AGENT_TUI_NETWORK", "1")
     monkeypatch.setenv("MY_AGENT_GATEWAY_URL", f"http://127.0.0.1:{server.server.server_address[1]}")
-    probe = NetworkGatewayObserver(SimpleNamespace(config=host.config),
-                                   f"http://127.0.0.1:{server.server.server_address[1]}")
-    status, body = probe.request_json("GET", "/status", total_deadline_seconds=1)
-    assert status == 200 and body["status"] == "running"
     monkeypatch.delenv("MY_AGENT_RUNTIME_CONFIG", raising=False)
     monkeypatch.delenv("MY_AGENT_RUNTIME_CONFIG_LAYERS", raising=False)
     config = tmp_path / "network-client.yaml"
     config.write_text(f'gateway_port: 1\ngateway_auth_token: "{token}"\n'
                       'gateway_ready_timeout_seconds: 0.2\ntui_follow_gateway_upgrade: false\n', encoding="utf-8")
     try:
+        _wait_startup_status(server, "running")
         yield SimpleNamespace(server=server, host=host, paths=paths, config=config, client_home=client_home,
                               server_home=server_home, token=token)
     finally:
         server.stop()
         _assert_fd_restored(before_fd, retire_idle_sqlite=True)
+
+
+def _wait_startup_status(server, expected):
+    from agent_py_agent.tests._gateway_status_sampling import wait_status_wire
+
+
+    # 测试端先确认发布者已发表源状态，再开始计量客户端就绪预算。
+    probe = NetworkGatewayObserver(SimpleNamespace(config=server.agent.config),
+                                   f"http://127.0.0.1:{server.server.server_address[1]}")
+    wait_status_wire(
+        lambda: probe.request_json("GET", "/status", total_deadline_seconds=1),
+        lambda reply: reply[0] == 200 and reply[1]["status"] == expected,
+        server.status_publisher,
+    )
 
 
 def _startup_args(gateway, *, plain=False):
@@ -361,6 +372,7 @@ def test_network_readiness_does_not_probe_after_budget(startup_gateway, monkeypa
     from agent_py_agent.cli.chat_parts import gateway_client
 
     write_json_file(startup_gateway.paths.state, {"status": "starting", "started_at": time.time()})
+    _wait_startup_status(startup_gateway.server, "starting")
     client = chat_client_context.make_gateway_chat_client(_startup_args(startup_gateway))
     observer = client.wait_for_gateway_readiness.__self__
     clock = [100.0]
@@ -439,6 +451,7 @@ def test_readiness_uses_real_status_and_original_outcome(startup_gateway, monkey
     from agent_py_agent.cli.chat_client_context import make_gateway_chat_client
 
     write_json_file(startup_gateway.paths.state, {"status": status, "started_at": time.time()})
+    _wait_startup_status(startup_gateway.server, status)
     client = make_gateway_chat_client(_startup_args(startup_gateway))
     observed = prohibit_client_files(monkeypatch, startup_gateway.paths.root)
     before = _fd_count()
@@ -904,10 +917,16 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
                 silent_finish.set()
                 _wait_until(lambda: any(block.text == "关闭流式后完整完成。"
                     for block in runtime.store.snapshot().stable_blocks), timeout=15)
-                _wait_until(lambda: not cfg.is_running_ref[0] and not runtime.store.snapshot().has_active_work)
                 if ordinary:
-                    _wait_until(lambda: not cfg.pending_jobs_ref[0] and not cfg.is_running_ref[0]
-                                and not runtime.store.snapshot().queued_inputs, timeout=20)
+                    # 排队请求可连续接管活动槽，在完整排空后统一核验空闲。
+                    def queue_drained():
+                        snapshot = runtime.store.snapshot()
+                        return (not cfg.pending_jobs_ref[0] and not cfg.is_running_ref[0]
+                                and not snapshot.has_active_work and not snapshot.queued_inputs)
+
+                    _wait_until(queue_drained, timeout=20)
+                else:
+                    _wait_until(lambda: not cfg.is_running_ref[0] and not runtime.store.snapshot().has_active_work)
                 snapshot = runtime.store.snapshot()
                 assert sum(block.text == "关闭流式后完整完成。" for block in snapshot.stable_blocks) == 1
                 assert snapshot.permission is None and not snapshot.pending_steers and not snapshot.queued_inputs

@@ -14,6 +14,8 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -82,18 +84,34 @@ def test_histogram_quantiles_are_bucket_upper_bounds_and_labels_are_capped():
     assert snapshot[hm.OVERFLOW_LABEL]["max_ms"] == 500.0
 
 
-def test_thread_start_counter_is_idempotent_and_counts_births(monkeypatch):
+def _check_thread_start_counter():
     original = threading.Thread.start
-    monkeypatch.setattr(threading.Thread, "start", original)
-    monkeypatch.setitem(hm._THREAD_COUNTER_STATE, "installed", False)
+    assert hm.thread_snapshot()["counter_installed"] is False
     hm.install_thread_start_counter()
+    installed = threading.Thread.start
+    assert installed.__wrapped__ is original
     hm.install_thread_start_counter()
-    assert threading.Thread.start.__wrapped__ is original
-    before = sum(hm.THREAD_STARTS.snapshot().values())
-    _run_threads(3, lambda _index: None)
-    assert sum(hm.THREAD_STARTS.snapshot().values()) - before == 3
+    assert threading.Thread.start is installed
+
+    before = hm.thread_snapshot()["started_total"]
+    born = []
+    _run_threads(3, lambda _index: born.append(threading.current_thread()))
+    assert len(born) == len(set(born)) == 3
+    assert all(thread.native_id is not None for thread in born)
     snapshot = hm.thread_snapshot()
     assert snapshot["counter_installed"] is True and snapshot["live"] >= 1
+    assert snapshot["started_total"] - before == 3
+
+
+def test_thread_start_counter_is_idempotent_and_counts_births():
+    # 在独立解释器验证进程级钩子的首次安装，不重置共享进程的计数器。
+    code = ("from agent_py_agent.tests.test_s0_5_health_metrics import _check_thread_start_counter\n"
+            "_check_thread_start_counter()")
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=_WAIT, check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 class _Watch:
@@ -209,8 +227,11 @@ def test_pool_rows_split_in_use_idle_closing_and_queued(pool, monkeypatch):
     assert (row["in_use"], row["idle"], row["closing"], row["queued"]) == (0, 0, 1, 1)
 
 
-def test_ledger_reservations_cover_connections_outside_the_pool(tmp_path):
-    path = tmp_path / "guarded.sqlite"
+def test_ledger_reservations_cover_connections_outside_the_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+    path = (tmp_path / "guarded.sqlite").resolve()
+    expected = sqlite_pool.sqlite_health_snapshot()["limits"]["per_db"]
     tickets = []
     try:
         while True:
@@ -220,7 +241,7 @@ def test_ledger_reservations_cover_connections_outside_the_pool(tmp_path):
                 assert refusal.reason == "sqlite_connection_capacity_database"
                 break
         row = sqlite_pool.sqlite_health_snapshot()["by_db"][str(path)]
-        assert row["reserved"] == len(tickets) == sqlite_pool.SQLITE_CONNECTIONS_PER_DB_COUNT
+        assert row["reserved"] == len(tickets) == expected
         assert row["reserved_by_lane"] == {"ordinary": len(tickets)} and row["in_use"] == row["idle"] == 0
     finally:
         for ticket in tickets:

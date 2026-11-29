@@ -125,5 +125,28 @@ def _lazy_extension(kind):
     return {"before": before, "gil": _gil_enabled(), "stage": kind, "missing_extra": missing}
 
 
+def _bind_checkout():
+    repo_root = Path(__file__).resolve().parents[3]
+    expected = repo_root / "agent_py_agent" / "__init__.py"
+    assert expected.is_file(), f"探针指定的源码入口不存在: {expected}"
+    # -I 保留当前解释器的第三方依赖。显式置顶被测源码，避免旧 editable 安装接管导入。
+    sys.path.insert(0, str(repo_root))
+    spec = importlib.util.find_spec("agent_py_agent")
+    assert spec is not None and spec.origin is not None and Path(spec.origin).resolve() == expected, (
+        f"探针解析到错误源码: expected={expected}, actual={getattr(spec, 'origin', None)}"
+    )
+    before = _gil_enabled()
+    import agent_py_agent
+
+    source_file = Path(agent_py_agent.__file__).resolve()
+    assert source_file == expected, f"探针已加载错误源码: expected={expected}, actual={source_file}"
+    _assert_unchanged(before, "agent_py_agent")
+    return source_file
+
+
 if __name__ == "__main__":
-    print(json.dumps(_all_modules() if sys.argv[1] == "all" else _lazy_extension(sys.argv[1])))
+    source_file = _bind_checkout()
+    observed = _all_modules() if sys.argv[1] == "all" else _lazy_extension(sys.argv[1])
+    observed["source_root"] = str(source_file.parent)
+    observed["source_file"] = str(source_file)
+    print(json.dumps(observed))

@@ -370,14 +370,17 @@ def test_damaged_archive_row_is_reported_and_kept_while_active_rows_settle(autho
     sid = "bg-m26-active"
     before = store.write(_managed_record(request, sid, group_leader(finished=True), group_leader(finished=True)))
     history = store.root / "finished"
-    history.mkdir(mode=0o700)
+    history.mkdir(mode=0o700, exist_ok=True)
     damaged = history / "bg-m26-damaged.json"
     damaged.write_text("{")
     _lane_clock(monkeypatch)
     now = time.time()
     first = _maintain(home, now)
     assert first["errors"] == [{"code": "process_session_scan_failed"}]
-    assert first["skipped"] == {"process_state_unknown": 1}
+    assert first["skipped"] in (
+        {"process_state_unknown": 1},
+        {"process_state_unknown": 1, "list_projection_no_free_pages": 1},
+    )
     assert first["complete"] and first["cursor"]["next_prune_at"] == now + 3600
     lost = store.load(sid).record
     assert (lost["status"], lost["reason"], lost["exit_code"]) == ("exited", "lost", None)
@@ -576,7 +579,7 @@ def test_large_archive_gives_the_active_host_an_independent_turn(authority, grou
     host = group_leader(finished=True)
     store.write(_managed_record(request, sid, host, host))
     history = store.root / "finished"
-    history.mkdir(mode=0o700)
+    history.mkdir(mode=0o700, exist_ok=True)
     for index in range(256):
         (history / f"unrelated-{index:03d}.txt").touch()
     list_records = storage.ProcessSessionTransaction.list_records

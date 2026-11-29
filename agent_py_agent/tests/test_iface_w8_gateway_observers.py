@@ -286,9 +286,12 @@ def test_ask_keeps_tail_drain_display_counters_and_stream_flag(
 ):
     paths = gateway_paths_from_root(tmp_path)
     chunk = _chunks(paths, {"kind": "model_delta", "text": "私有候选"})
+    initial_offset = chunk.stat().st_size
     _terminal(paths, ok=True, response="最终正文")
     spinner, calls = _spinner(monkeypatch)
     original = ask.read_gateway_terminal_response_file_when_ready
+    clock = SimpleNamespace(time=lambda: 0.0, sleep=lambda _: pytest.fail("已到规范终态，不应继续等待"))
+    monkeypatch.setattr(ask, "time", clock)
     states = []
     flush = ask._flush_stream_chunks
 
@@ -300,6 +303,7 @@ def test_ask_keeps_tail_drain_display_counters_and_stream_flag(
         return response
 
     def track_flush(request, state):
+        assert len(states) < 3, "终态游标已停止，仍在重复读取"
         result = flush(request, state)
         states.append((state.chunks_printed, state.visible_chunks, state.chunk_offset))
         return result
@@ -313,7 +317,9 @@ def test_ask_keeps_tail_drain_display_counters_and_stream_flag(
     assert result.payload["response"] == "最终正文" and result.payload["ok"] is True
     assert result.streamed_text is (stream_output and kind == "assistant_final")
     assert capsys.readouterr().out == ("尾部正文" if stream_output else "")
-    assert states == ([(1, 0, states[0][2]), (2, int(kind == "assistant_final"), chunk.stat().st_size)]
+    # 终态尾读会再次确认原游标不再推进，不能重复显示或累计尾行。
+    tail_state = (2, int(kind == "assistant_final"), chunk.stat().st_size)
+    assert states == ([(1, 0, initial_offset), tail_state, tail_state]
                       if stream_output else [(0, 0, 0), (0, 0, 0)])
     assert calls == (["start", "stop", "stop"] if stream_output else [])
     if mode == "injected":

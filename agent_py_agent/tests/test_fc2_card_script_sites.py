@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
+from agent_py_agent.agent.attempt.egress_broker import default_egress_broker
 from agent_py_agent.agent.common.json_io import read_json_object_report
 from agent_py_agent.agent.common.log_redaction import RedactingFormatter, install_log_redaction
 from agent_py_agent.agent.delivery import (
@@ -578,6 +579,9 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
                 credential_ref=std_ref,
             )
             assert warmup_res.ok, warmup_res.output
+            # 让两个采样点都结清已归还且无在途连接的路由租约。
+            broker = default_egress_broker()
+            broker.reap_idle_routes()
             fd_before_runs = _open_fd_count()
 
             std_res = _invoke_run_command(
@@ -630,6 +634,7 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
                 credential_ref=sm4_ref,
             )
             assert canary_res.ok, canary_res.output
+            broker.reap_idle_routes()
             fd_after_runs = _open_fd_count()
             assert fd_after_runs - fd_before_runs == 0
 

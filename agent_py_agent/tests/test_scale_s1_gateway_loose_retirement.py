@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import sys
+import time
 from functools import partial
 from types import SimpleNamespace
 
@@ -13,10 +14,12 @@ import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
+from agent_py_agent.agent.gateway_parts import inbox_fairness, request_ready_index
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts import queued_steer_expiry as expiry
 from agent_py_agent.agent.gateway_parts import request_worker as worker
+from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
 from agent_py_agent.agent.gateway_parts.http_handlers import (
     _AskRequestContext,
     _build_ask_request,
@@ -41,10 +44,12 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     mark_gateway_terminal_projection_complete,
     terminalize_gateway_request_file,
 )
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import bind_request_owner
 from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_envelope_report,
 )
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -273,6 +278,18 @@ def steer_dispatch(tmp_path, monkeypatch):
     yield state
     assert admission.snapshot()['total'] == 0
     assert all(count <= 1 for count in active_counts)
+    # 临时 Gateway 没有维护循环，在核对全部 FD 前按正常空闲时钟退役这四个库。
+    cutoff = time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+    for database in (
+        inbox_fairness._ledger(paths),
+        request_ready_index._database(paths.inbox),
+        GatewayHistoryIndex(paths).path,
+        RecoveryPendingIndex(paths.root).path,
+    ):
+        held = sqlite_pool.held_connections_by_db().get(str(database), {})
+        assert held.get("in_use", 0) == 0, (database, held)
+        sqlite_pool.retire_idle_connections(path=database, now=cutoff)
+        assert str(database) not in sqlite_pool.held_connections_by_db()
     after = _live_fds()
     if before is not None:
         assert after == before, ('fd_delta', after - before, before - after)

@@ -88,7 +88,10 @@ from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retentio
 from agent_py_agent.tests.test_cpack_w4_import_synthesis import put
 from agent_py_agent.tests.test_cpack_w4_pack_grammar_rollback import make_pack
 from agent_py_agent.tests.test_package_build_tool import _agent
-from agent_py_agent.tests.test_r8_fts_automatic_upgrade import fts_slice_clock  # noqa: F401
+from agent_py_agent.tests.test_r8_fts_automatic_upgrade import (
+    deny_fts_transaction_commit,
+    fts_slice_clock,  # noqa: F401
+)
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_cpack_w4_track2_build_tool.py
@@ -294,7 +297,7 @@ def test_partial_and_replaced_index_never_fall_back_to_owner_history(tmp_path, m
     with index.connect() as db:
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     # 禁止异步回填改变单一故障；测试不替换查询结果。
-    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda: None)
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda *, state=None: None)
     with pytest.raises(SubagentRunIndexUnavailable):
         manager.board.build_board(options=SubAgentBoardOptions(root_id=root.id))
     with index.connect() as db:
@@ -1503,12 +1506,12 @@ def test_hot_hint_cannot_select_other_owner_or_bypass_revoked_commit(tmp_path, m
         opened.append(path)
         return original_connect(path, read_only=read_only, timeout=timeout)
     monkeypatch.setattr(sqlite_scope, 'connect_projection_sqlite', connect)
-    original = PermissionError('maintenance source revoked')
-    def revoked(operation):
-        raise original
-    with pytest.raises(PermissionError) as caught:
-        upgrade.advance_upgrade(first.owner_home_dir, {}, 1000, commit=revoked)
-    assert caught.value is original
+    rejected = deny_fts_transaction_commit(monkeypatch)
+    report = upgrade.advance_upgrade(first.owner_home_dir, {}, 1000)
+    assert (report['selection'], report['store']) == ('hot', local.db_path.relative_to(first.owner_home_dir).as_posix())
+    assert (report['status'], report['error_type'], report['complete'], report['progressed']) == (
+        'unknown', 'DatabaseError', False, False)
+    assert rejected == [local.db_path]
     assert opened and all(path == local.db_path for path in opened)
     for store in (local, foreign):
         with store._connection() as conn:

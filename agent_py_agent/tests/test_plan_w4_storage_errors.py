@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import pytest
 
 from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.local_storage import LocalStore
@@ -386,7 +387,14 @@ def test_local_database_and_live_sidecars_are_private_under_permissive_umask(tmp
         os.umask(previous)
 
 
-def test_unused_tracked_connection_is_clean_and_reusable(tmp_path):
+@pytest.fixture
+def isolated_sqlite_cache(monkeypatch):
+    # 这两个测试需要实际进入普通车道缓存路径，不借用套件遗留的进程级额度。
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+
+
+def test_unused_tracked_connection_is_clean_and_reusable(tmp_path, isolated_sqlite_cache):
     path, opened = tmp_path / "unused.db", []
 
     def connect():
@@ -431,19 +439,25 @@ def test_legacy_local_table_migrates_without_inventing_dispatch_time(tmp_path):
 
 @pytest.mark.parametrize("body_failed", [False, True])
 @pytest.mark.parametrize("code", [11, 26])
-def test_structural_rollback_error_survives_cleanup_without_replacing_body(tmp_path, body_failed, code):
+def test_structural_rollback_error_survives_cleanup_without_replacing_body(
+    tmp_path, body_failed, code, isolated_sqlite_cache,
+):
     path = tmp_path / "rollback.db"
     body, broken, opened = ValueError("business failure"), storage_error(code), []
+
+    cleanup_steps = []
 
     class LaterCloseStop(BaseException):
         pass
 
     class BrokenRollback(TrackedSQLiteConnection):
         def rollback(self):
+            cleanup_steps.append("rollback")
             raise broken
 
         def close(self):
             super().close()
+            cleanup_steps.append("physical_close")
             raise LaterCloseStop("later close interruption")
 
     def connect():
@@ -458,6 +472,9 @@ def test_structural_rollback_error_survives_cleanup_without_replacing_body(tmp_p
             if body_failed:
                 raise body
         assert caught.value is (body if body_failed else broken)
+        assert cleanup_steps == ["rollback", "physical_close"]
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
         diagnostic = sqlite_error_details(caught.value)
         assert diagnostic["category"] == "structural"
         if body_failed:

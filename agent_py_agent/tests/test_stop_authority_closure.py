@@ -23,6 +23,10 @@ from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 @pytest.fixture
 def linked_stop(hot):
     assert _publish(hot)
+    return _freeze_linked_stop(hot)
+
+
+def _freeze_linked_stop(hot):
     store = hot.agent.conversation_store
     store.tasks.bind({"task_id": "task", "thread_id": hot.scope.thread_id, "status": "active"})
     assert persist_gateway_request_task_binding(

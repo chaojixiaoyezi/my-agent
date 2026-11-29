@@ -147,6 +147,7 @@ def test_gateway_compact_wire_preserves_timing_through_real_consumers(tmp_path, 
     from dataclasses import replace
 
     from agent_py_agent.agent.gateway_parts import request_execution
+    from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
     from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
     from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
     from agent_py_agent.cli.chat_parts.tui_runtime import _tui_conversation_compact_progress_payload
@@ -154,6 +155,10 @@ def test_gateway_compact_wire_preserves_timing_through_real_consumers(tmp_path, 
     from agent_py_agent.tests.test_gateway_model_adoption import fake_http
 
     fixture = _history_request(tmp_path, original_window=20000, history_repeat=10000)
+    # 先用同一个去重账覆盖夹具刚写入的两条原文，再测实际 Gateway 压缩和事件投影。
+    ledger = GatewayHistoryLedger(fixture.agent.conversation_store)
+    with ledger.connection() as conn:
+        assert ledger.catch_up(conn, fixture.thread_id)
     fixture.context.request["client_capabilities"] = {"rich_transcript": True}
     fixture.context.request_path.write_text(json.dumps(fixture.context.request))
     fake_http(monkeypatch, fixture)
@@ -424,9 +429,9 @@ def _observe_projection(monkeypatch, failures):
         real = module.index_connection
 
         @contextmanager
-        def observed(owner_home, filename, real=real):
+        def observed(owner_home, filename, *, real=real, **options):
             try:
-                with real(owner_home, filename) as conn:
+                with real(owner_home, filename, **options) as conn:
                     yield conn
             except Exception as exc:
                 failures.append(f'{filename}: {exc!r}')
@@ -742,6 +747,8 @@ def test_reader_sees_only_unhandled_observations_and_new_ack(tmp_path, store_ref
 
 
 def test_legacy_ack_migration_preserves_first_journal_ack(tmp_path):
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+
     _, store, thread = _case(tmp_path)
     for key in ("legacy", "both", "pending"):
         _r4_append(store, thread, key)
@@ -750,15 +757,21 @@ def test_legacy_ack_migration_preserves_first_journal_ack(tmp_path):
     raw = json.dumps(legacy).encode()
     store.storage.observation_handled_path.write_bytes(raw)
     journal = store.observations._index.journal_path.read_bytes()
-    before = _fds()
     index = store.observations._index
-    assert any(index.migrate_legacy() for _ in legacy), "迁移未能在每项一轮内结束"
-    handled = index.handled(("legacy", "both", "journal", "pending"))
-    assert handled == {"legacy": 20, "both": 10, "journal": 10}
-    assert "pending" not in handled
-    assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == ["pending"]
-    assert store.storage.observation_handled_path.read_bytes() == raw
-    assert index.journal_path.read_bytes().startswith(journal)
+    # 在两端关闭同一索引的空闲连接，测量范围覆盖整个迁移及真实查询。
+    assert retire_idle_runtime_connections(index.path), "迁移前观察索引已有连接在用"
+    before = _fds()
+    try:
+        assert any(index.migrate_legacy() for _ in legacy), "迁移未能在每项一轮内结束"
+        handled = index.handled(("legacy", "both", "journal", "pending"))
+        assert handled == {"legacy": 20, "both": 10, "journal": 10}
+        assert "pending" not in handled
+        assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == ["pending"]
+        assert store.storage.observation_handled_path.read_bytes() == raw
+        assert index.journal_path.read_bytes().startswith(journal)
+    finally:
+        retired = retire_idle_runtime_connections(index.path)
+    assert retired, "迁移后观察索引仍有连接在用"
     assert _fds() - before == 0
 
 

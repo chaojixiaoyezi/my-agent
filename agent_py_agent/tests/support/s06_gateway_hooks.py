@@ -103,6 +103,20 @@ def _hold_local_databases(control: Path) -> None:
             release("test")
 
 
+def _allow_test_to_pause_stop_maintenance(control: Path) -> None:
+    from agent_py_agent.agent.gateway_parts import control_operation_service
+
+    advance = control_operation_service._advance_stop_obligation
+
+    def advance_unless_paused(agent, paths, operation_id):
+        # 只暂停指定操作的后台推进，HTTP GET 和同 ID POST 仍走原路由。
+        if (control / f"pause-stop-maintenance-{operation_id}").exists():
+            return False
+        return advance(agent, paths, operation_id)
+
+    control_operation_service._advance_stop_obligation = advance_unless_paused
+
+
 # 函数用途: 安装样例钩子后运行真实 Gateway 入口。
 def main() -> None:
     fillers = _fill_fds(int(os.environ.get("MY_AGENT_S06_FILLER_FDS") or 0))
@@ -112,6 +126,7 @@ def main() -> None:
         CapacityRefusalProbe(os.environ["MY_AGENT_S06_CAPACITY_PROBE"])
     control = os.environ.get("MY_AGENT_S06_CONTROL_DIR")
     if control:
+        _allow_test_to_pause_stop_maintenance(Path(control))
         threading.Thread(target=_hold_local_databases, args=(Path(control),), name="s06-local-db-holder",
                          daemon=True).start()
     try:
