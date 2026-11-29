@@ -280,10 +280,10 @@ class _WorkflowDispatchPool:
         self._executor = None
         self._capacity = 0
 
-    def submit(self, key, fn, *args):
+    def submit(self, key, fn):
         owner, run_id = key
         future = Future()
-        item = copy_context(), partial(fn, *args)
+        item = copy_context(), fn
         with self._lock:
             runs = self._ready.setdefault(owner, OrderedDict())
             runs.setdefault(run_id, OrderedDict())[future] = item
@@ -370,9 +370,9 @@ class _WorkflowDispatchPool:
 _WORKFLOW_DISPATCH = _WorkflowDispatchPool()
 
 
-def submit_workflow_step(engine, run, fn, *args, coordinator=False):
+def submit_workflow_step(engine, run, fn, *, coordinator=False):
     if not coordinator:
-        return _WORKFLOW_DISPATCH.submit((str(engine.owner_home), run.workflow_run_id), fn, *args)
+        return _WORKFLOW_DISPATCH.submit((str(engine.owner_home), run.workflow_run_id), fn)
     future = Future()
     resolved = None
 
@@ -381,7 +381,7 @@ def submit_workflow_step(engine, run, fn, *args, coordinator=False):
         if not future.set_running_or_notify_cancel():
             return
         try:
-            resolved = (True, fn(*args))
+            resolved = (True, fn())
         except BaseException as error:
             resolved = (False, error)
 

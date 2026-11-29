@@ -99,8 +99,8 @@ def test_stream_probe_releases_the_route_on_first_event_while_generation_continu
         released.wait(5)
 
     with _loopback_stream(serve) as request:
-        key = pb.provider_backoff_digest(pb.provider_endpoint_key(request.url), request.backoff_profile,
-                                         "" if request.backoff_profile else request.api_key)
+        key = pb.provider_backoff_digest((pb.provider_endpoint_key(request.url), request.backoff_profile,
+                                          "" if request.backoff_profile else request.api_key))
         gate, _ = _opened_then_expired(key)
         monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
         try:

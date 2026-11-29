@@ -540,6 +540,7 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
 
 def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path, monkeypatch):
     import time
+    from types import SimpleNamespace
 
     import pytest
 
@@ -579,6 +580,9 @@ def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path,
         return moved
 
     monkeypatch.setattr(type(first), "replace", hold_before_rename)
+    monkeypatch.setattr(
+        queue_service, "time", SimpleNamespace(time=lambda: due + 1.0, monotonic=time.monotonic),
+    )
     with ThreadPoolExecutor(1) as pool:
         claiming = pool.submit(queue_service.claim_request, paths, first)
         try:

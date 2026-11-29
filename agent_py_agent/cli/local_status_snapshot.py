@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -39,9 +40,16 @@ _STATUS_TIMELINE_PAYLOAD_BYTES = 8192
 _SCANDIR_BY_FD = os.scandir in os.supports_fd
 
 
-def snapshot_issue(status, error_code, next_action, **facts):
-    return {"status": status, "error_code": error_code, "effect_outcome": "not_started",
-            "next_action": next_action, **facts}
+def snapshot_issue(status, error_code, next_action, *, facts: Mapping[str, object] | None = None):
+    payload = {
+        "status": status,
+        "error_code": error_code,
+        "effect_outcome": "not_started",
+        "next_action": next_action,
+    }
+    if facts:
+        payload.update(facts)
+    return payload
 
 
 def read_status_object(path: Path, context: str) -> tuple[dict, dict | None]:
@@ -62,10 +70,17 @@ def read_status_object(path: Path, context: str) -> tuple[dict, dict | None]:
         return {}, {**runtime_error_report(exc, context=context), "path": str(path)}
 
 
-def _status_load_issue(code, error=None, **facts):
+def _status_load_issue(code, error=None, *, facts: Mapping[str, object] | None = None):
+    merged: dict[str, object] = {}
+    if error:
+        merged["load_error"] = error
+    if facts:
+        merged.update(facts)
     return snapshot_issue(
-        "unavailable", code, "核对该区块所列的快照来源，等待原写入方提交后再查询 status。",
-        **({"load_error": error} if error else {}), **facts,
+        "unavailable",
+        code,
+        "核对该区块所列的快照来源，等待原写入方提交后再查询 status。",
+        facts=merged or None,
     )
 
 
@@ -77,7 +92,8 @@ def _gateway_process(paths, coverage):
         return record, RunningPidReport(None)
     if type(record.get("pid")) is not int:
         coverage["gateway_pid"] = _status_load_issue(
-            "STATUS_GATEWAY_PID_INVALID", reason="pid_must_be_integer", source=str(paths.pid),
+            "STATUS_GATEWAY_PID_INVALID",
+            facts={"reason": "pid_must_be_integer", "source": str(paths.pid)},
         )
         return record, RunningPidReport(None)
     from ..agent.gateway_parts.daemon_control import check_running_pid_record
@@ -126,7 +142,7 @@ def read_gateway_status_counts(paths, coverage, *, active_only=False):
             if partial:
                 errors[key] = snapshot_issue(
                     "partial", "STATUS_QUEUE_ENTRY_BUDGET", "使用 Gateway 队列查询按页核对。",
-                    lower_bound=count, entry_limit=_STATUS_SCAN_ENTRIES,
+                    facts={"lower_bound": count, "entry_limit": _STATUS_SCAN_ENTRIES},
                 )
             counts[key] = None if partial else count
         except (OSError, ValueError) as exc:
@@ -136,7 +152,7 @@ def read_gateway_status_counts(paths, coverage, *, active_only=False):
             ))
     if errors:
         coverage["gateway_queues"] = snapshot_issue(
-            "partial", "STATUS_QUEUE_COUNTS_INCOMPLETE", "按分项原因核查相应队列。", queues=errors,
+            "partial", "STATUS_QUEUE_COUNTS_INCOMPLETE", "按分项原因核查相应队列。", facts={"queues": errors},
         )
     return {key: counts[key] for key in ("pending", "processing")}, ({} if active_only else counts)
 
@@ -216,8 +232,8 @@ def _local_store_status(agent, limit, coverage):
                 connection.rollback()
     except (OSError, sqlite3.Error, ValueError) as exc:
         error = runtime_error_report(exc, context="cli.status.local_store.read")
-        coverage["local_store"] = _status_load_issue("STATUS_LOCAL_STORE_UNAVAILABLE", error, source=str(path))
-        coverage["timeline"] = _status_load_issue("STATUS_TIMELINE_UNAVAILABLE", error, source=str(path))
+        coverage["local_store"] = _status_load_issue("STATUS_LOCAL_STORE_UNAVAILABLE", error, facts={"source": str(path)})
+        coverage["timeline"] = _status_load_issue("STATUS_TIMELINE_UNAVAILABLE", error, facts={"source": str(path)})
         return stats, []
     stats["fts5_enabled"] = fts_enabled
     for key, count in (("record_count", record_count), ("event_count", event_count)):
@@ -227,12 +243,12 @@ def _local_store_status(agent, limit, coverage):
     if unknown_counts:
         coverage["local_store"] = snapshot_issue(
             "partial", "STATUS_LOCAL_STORE_COUNT_BUDGET", "用本地存储诊断命令核对完整计数。",
-            count_lower_bounds=unknown_counts,
+            facts={"count_lower_bounds": unknown_counts},
         )
     if limit and (event_count > _STATUS_SCAN_ENTRIES or timeline_partial):
         coverage["timeline"] = snapshot_issue(
             "partial", "STATUS_TIMELINE_WINDOW_INCOMPLETE", "用 my-agent timeline 核对完整时间线。",
-            scan_limit=_STATUS_SCAN_ENTRIES, payload_byte_limit=_STATUS_TIMELINE_PAYLOAD_BYTES,
+            facts={"scan_limit": _STATUS_SCAN_ENTRIES, "payload_byte_limit": _STATUS_TIMELINE_PAYLOAD_BYTES},
         )
     return stats, timeline
 
@@ -250,19 +266,22 @@ def _subagent_board(agent, limit, coverage):
         coverage["subagents"] = snapshot_issue(
             "unavailable", "STATUS_SUBAGENT_BOARD_OVERSIZED",
             "旧版看板快照超过状态读取上限；运行 my-agent subagents-board 重新生成有界快照后再查询 status。",
-            source=str(path), observed_bytes=error["observed_bytes"], max_bytes=error["max_bytes"],
+            facts={"source": str(path), "observed_bytes": error["observed_bytes"], "max_bytes": error["max_bytes"]},
         )
         return SimpleNamespace(summary={}, hot_list=[], recent=[], shared_progress=[])
     if not valid:
         coverage["subagents"] = _status_load_issue(
-            "STATUS_SUBAGENT_BOARD_UNAVAILABLE", error, source=str(path),
-            reason="invalid_board_shape" if snapshot else "board_snapshot_missing_or_unreadable",
+            "STATUS_SUBAGENT_BOARD_UNAVAILABLE", error,
+            facts={
+                "source": str(path),
+                "reason": "invalid_board_shape" if snapshot else "board_snapshot_missing_or_unreadable",
+            },
         )
         return SimpleNamespace(summary={}, hot_list=[], recent=[], shared_progress=[])
     coverage["subagents"] = snapshot_issue(
         "partial", "STATUS_SUBAGENT_BOARD_HISTORICAL",
         "如需实时状态，在现有会话执行 /status 或显式生成子代理看板。",
-        source=str(path), generated_at=generated, age_seconds=round(max(0.0, time.time() - generated), 1),
+        facts={"source": str(path), "generated_at": generated, "age_seconds": round(max(0.0, time.time() - generated), 1)},
     )
     return SimpleNamespace(
         summary=summary, hot_list=_board_items(hot), recent=_board_items(recent[:limit]), shared_progress=[],
@@ -292,7 +311,7 @@ def _capacity_residual(agent, coverage):
     except (OSError, sqlite3.Error, ValueError) as exc:
         error = runtime_error_report(exc, context="cli.status.capacity_residual.read")
         coverage["capacity_residual_unsupervised"] = _status_load_issue(
-            "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", error, source=str(path),
+            "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", error, facts={"source": str(path)},
         )
         return
     if residual["active_runs"]:
@@ -300,7 +319,7 @@ def _capacity_residual(agent, coverage):
             "partial", "CAPACITY_RESIDUAL_UNSUPERVISED",
             "这些活跃占用没有存活 runner、也无人续写，维护不会自动释放名额；确认对应项目已无进程在用后，"
             "在该项目内取消或接管这些运行。",
-            **residual,
+            facts=residual,
         )
 
 
@@ -366,8 +385,8 @@ def _gateway_published_status(record, running, state, heartbeat, coverage):
             return payload
         if payload:
             coverage[f"gateway_{source}"] = _status_load_issue(
-                "STATUS_GATEWAY_GENERATION_UNVERIFIED", reason="record_not_current",
-                expected_pid=running.pid,
+                "STATUS_GATEWAY_GENERATION_UNVERIFIED",
+                facts={"reason": "record_not_current", "expected_pid": running.pid},
             )
         return {}
 
@@ -378,7 +397,8 @@ def _gateway_published_status(record, running, state, heartbeat, coverage):
     authority = gateway_snapshot_readiness(record, accepted_state, accepted_heartbeat, pid_observation=running)
     if not authority.source:
         coverage["gateway_phase"] = _status_load_issue(
-            "STATUS_GATEWAY_PHASE_UNAVAILABLE", reason="no_current_generation_record", expected_pid=running.pid,
+            "STATUS_GATEWAY_PHASE_UNAVAILABLE",
+            facts={"reason": "no_current_generation_record", "expected_pid": running.pid},
         )
     return authority.status or authority.state, accepted_state, accepted_heartbeat
 
@@ -441,7 +461,7 @@ def cmd_status(args) -> int:
     if requested_limit > _STATUS_ITEM_LIMIT:
         coverage["limit"] = snapshot_issue(
             "partial", "STATUS_ITEM_LIMIT_CAPPED", "使用对应的分页诊断命令查看更多项目。",
-            requested=requested_limit, applied=limit,
+            facts={"requested": requested_limit, "applied": limit},
         )
 
     gateway = read_gateway_status_snapshot(paths)

@@ -117,25 +117,22 @@ _ASSET_LOCK_WAIT_SECONDS = 2.0
 
 # LLM: 60-TUI 实测预约在资产根 LOCK_EX 上排了 41 分钟，后台主循环整段冻结；整拍共用一个单调钟截止点，
 #   前置只读快照与写事务的资产根锁都受约束。只有取锁超时（AssetLockBusy）才跳过本拍，其余异常照旧冒泡；
-#   超时发生在任何账本写入之前，跳过不丢已提交事实。wraps 保留原签名供签名探测。
+#   超时发生在任何账本写入之前，跳过不丢已提交事实。
 # 函数用途: 让调度到期预约在资产根锁繁忙时有界放弃本拍并记录 asset_lock_busy。
-def _skip_tick_when_asset_lock_busy(method):
-    @functools.wraps(method)
-    def bounded(self, *args, **kwargs):
-        from ..assets import AssetLockBusy, bounded_asset_locks
+def _run_bounded_asset_tick(repo, op_name: str, operation: Callable[[], list[Any]]) -> list[Any]:
+    from ..assets import AssetLockBusy, bounded_asset_locks
 
-        try:
-            with bounded_asset_locks(time.monotonic() + _ASSET_LOCK_WAIT_SECONDS):
-                return method(self, *args, **kwargs)
-        except SchedulerStateError as exc:
-            if method.__name__ != "reserve_due_runs" or exc.error_code != "SCHEDULER_ASSET_RECOVERY_REQUIRED":
-                raise
-            return []
-        except AssetLockBusy:
-            _LOGGER.warning("asset_lock_busy op=%s root=%s wait_s=%.1f", method.__name__, self.root,
-                            _ASSET_LOCK_WAIT_SECONDS)
-            return []
-    return bounded
+    try:
+        with bounded_asset_locks(time.monotonic() + _ASSET_LOCK_WAIT_SECONDS):
+            return operation()
+    except SchedulerStateError as exc:
+        if op_name != "reserve_due_runs" or exc.error_code != "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+            raise
+        return []
+    except AssetLockBusy:
+        _LOGGER.warning("asset_lock_busy op=%s root=%s wait_s=%.1f", op_name, repo.root,
+                        _ASSET_LOCK_WAIT_SECONDS)
+        return []
 
 
 # LLM: FD代次只描述已打开的事实来源，不是owner授权或写方CAS。
@@ -729,8 +726,20 @@ class _SchedulerReservationOperations:
 
     # LLM: 空轮排除不读账本；旧副本终态由恢复在预留前对账；退避、规则与活动运行仍在原锁内重核。
     # 函数用途: 清掉历史已完成的旧活动副本后预约到期计划，无变化不重写账本。
-    @_skip_tick_when_asset_lock_busy
     def reserve_due_runs(
+        self,
+        *,
+        now: float | None = None,
+        limit: int = 32,
+        cheap_checks: bool = True,
+    ) -> list[dict[str, object]]:
+        return _run_bounded_asset_tick(
+            self,
+            "reserve_due_runs",
+            lambda: self._reserve_due_runs_bounded(now=now, limit=limit, cheap_checks=cheap_checks),
+        )
+
+    def _reserve_due_runs_bounded(
         self,
         *,
         now: float | None = None,
@@ -1472,9 +1481,12 @@ class _SchedulerStoreSupport:
 
     # LLM: 写口：只给后台调度拍在本拍首个只读快照之前调用；整拍有界等待资产根锁，繁忙本拍跳过下一拍再试。
     # 函数用途: 由调度后台拍恢复崩溃遗留的资产批量，使本拍后续只读快照读到一致账本。
-    @_skip_tick_when_asset_lock_busy
     def recover_pending_asset_batch(self) -> list[bool]:
-        return [True] if self._recover_pending_asset_batch() else []
+        return _run_bounded_asset_tick(
+            self,
+            "recover_pending_asset_batch",
+            lambda: [True] if self._recover_pending_asset_batch() else [],
+        )
 
     # LLM: 规范调度写共享资产root锁，固定quota→root→store序；旧独立scheduler路径仍维持原锁，恢复回调不重入root。
     # 函数用途: 在读取和修改调度账本前先恢复监控事务，保护已确认的普通调度写入。

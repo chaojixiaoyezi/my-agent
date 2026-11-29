@@ -109,9 +109,9 @@ def get_backend(name: str, config: Any | None = None) -> BaseBackend:
     issuer = ()
     if source.get("source") == "owner_model_profile" and profile_id and not profile_id.startswith("shared:"):
         issuer = (getattr(config, "my_agent_owner_provider", ""), getattr(config, "my_agent_owner_id", ""))
-    backend._provider_backoff_profile = provider_backoff_digest(
+    backend._provider_backoff_profile = provider_backoff_digest((
         issuer, profile_id, source.get("catalog_generation"), source.get("shared_generation"),
         name, common.model_name, provider_backoff_route_identity(common.api_base),
         sorted((key.lower(), value) for key, value in common.custom_headers.items()), auth_ref or common.api_key,
-    )
+    ))
     return backend

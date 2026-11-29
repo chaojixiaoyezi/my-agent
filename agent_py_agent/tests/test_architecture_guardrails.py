@@ -63,6 +63,10 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
         "ThreadPoolExecutor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
         "and forwards it unchanged to super().submit; not a product service interface."
     ),
+    "agent_py_agent/agent/concurrency/lease_scheduler.py:submit": (
+        "Executor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
+        "and delegates to explicit try_submit; not a product service interface."
+    ),
     "agent_py_agent/agent/gateway_parts/http_service.py:log_message": (
         "HTTP server logging override accepts formatter arguments; "
         "not a product service parameter entry point."
@@ -122,6 +126,14 @@ BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
     "agent_py_agent/agent/concurrency/daemon_executor.py:submit": (
         "ThreadPoolExecutor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
         "and forwards it unchanged to super().submit; not a product service interface."
+    ),
+    "agent_py_agent/agent/concurrency/lease_scheduler.py:submit": (
+        "Executor.submit override keeps the stdlib submit(fn, /, *args, **kwargs) protocol "
+        "and delegates to explicit try_submit; not a product service interface."
+    ),
+    "agent_py_agent/agent/common/fast_dataclass.py:fast_replace": (
+        "Drop-in stdlib dataclasses.replace(obj, /, **changes) specialization keeps the exact "
+        "stdlib field-update signature; not a product service interface."
     ),
     "agent_py_agent/agent/observability/task_call_inspector.py:list_task_calls": (
         "Strict allowlist-validated query filter entry point (status/trigger_kind/since/until) "

@@ -1027,6 +1027,9 @@ def _bind_main_agent_turn_params(
 # 宿主实验授权钩子只在首个执行片绑定 run/attempt 之后、首次模型调用之前触发一次；Compact 续接不再授权。
 # 核实提示只在成功模型回合保存后确认交接；提前失败保留原恢复审计，不能丢掉下一轮核实要求。
 # 函数用途: 执行完整请求及Compact续接，真正结束并保存后收尾工作区与核实提示交接。
+_UNSET_THROW_ARG = object()
+
+
 class _RuntimeSteps:
     """每次恢复仅在当前调用线程激活本轮身份，离开后归还原线程作用域。"""
 
@@ -1044,7 +1047,13 @@ class _RuntimeSteps:
     def send(self, value):
         return self._resume(self._steps.send, (value,))
 
-    def throw(self, *args):
+    def throw(self, typ, val=_UNSET_THROW_ARG, tb=_UNSET_THROW_ARG):
+        if val is _UNSET_THROW_ARG:
+            args = (typ,)
+        elif tb is _UNSET_THROW_ARG:
+            args = (typ, val)
+        else:
+            args = (typ, val, tb)
         return self._resume(self._steps.throw, args)
 
     def close(self):
@@ -1057,9 +1066,9 @@ class _RuntimeSteps:
     def _resume(self, callback, args):
         from ..io.sqlite_scope import current_connection_scope
 
-        return self._context.run(self._invoke, callback, current_connection_scope(), *args)
+        return self._context.run(self._invoke, callback, current_connection_scope(), args)
 
-    def _invoke(self, callback, connection_scope, *args):
+    def _invoke(self, callback, connection_scope, args):
         from ..io.sqlite_scope import adopt_connection_scope
 
         with adopt_connection_scope(connection_scope):

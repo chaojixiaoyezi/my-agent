@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -1494,8 +1495,10 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             local._batch_worker = True
             local._defer_step_retry = True
             local._defer_foreach = True
-            future = submit_workflow_step(self, local, _run_step_worker,
-                self, deepcopy(step), spec, dict(outputs), definition, local,
+            future = submit_workflow_step(
+                self,
+                local,
+                partial(_run_step_worker, self, deepcopy(step), spec, dict(outputs), definition, local),
                 coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
             )
             try:
@@ -2038,7 +2041,9 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             indices, execute, publish, prepare=prepare, max_parallel=config['max_parallel'],
             fail_fast=config['on_batch_error'] == 'fail_fast', release_unstarted=release_unstarted,
             retain_unresolved=retain_unresolved,
-            submit=lambda fn, index: submit_workflow_step(self, run, fn, index, coordinator=record.mode == 'subworkflow'),
+            submit=lambda fn, index: submit_workflow_step(
+                self, run, partial(fn, index), coordinator=record.mode == 'subworkflow',
+            ),
         )
 
         def finish():

@@ -279,6 +279,7 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
 #   （0.2 秒翻倍封顶 30 秒，成功清零），避免持续出错时每 0.2 秒打一条日志把磁盘再写满。关闭执行池由调用方做。
 # 函数用途: 跑派发主循环直到 stop_event 置位。
 def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.Event) -> None:
+    from ..agent.backends.provider_backoff import register_provider_backoff_recovery_waker
     from ..agent.gateway_parts.request_event_hub import hub_for_paths, subscribe_dispatch_ready
 
     paths = getattr(dispatcher, "paths", None)
@@ -301,6 +302,7 @@ def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.
                 wake()
 
             subscriptions.callback(subscribe_dispatch_ready(paths, published))
+            subscriptions.callback(register_provider_backoff_recovery_waker(published))
             subscribe_stop = getattr(stop_event, "subscribe_dispatch_stop", None)
             if ready is not None and callable(subscribe_stop):
                 subscriptions.callback(subscribe_stop(wake))
@@ -1242,6 +1244,26 @@ def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
     return running, min(limits.user_inflight, running)
 
 
+# 函数用途: 区分就绪索引非阻塞争用（共享线程锁忙 / EBUSY / SQLITE_BUSY / SQLITE_LOCKED）与真实存储故障。
+def _is_ready_index_contention_deferral(exc: BaseException) -> bool:
+    import errno
+    import sqlite3
+
+    from ..agent.gateway_parts.recovery_pending_index import ProjectionReadUnavailableError
+    from ..agent.io.sqlite_connection import sqlite_error_details
+
+    if isinstance(exc, BlockingIOError):
+        return exc.errno in (None, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY)
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", None)
+        if type(code) is int and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return True
+        return sqlite_error_details(exc).get("category") in {"busy", "locked"}
+    if isinstance(exc, ProjectionReadUnavailableError) and exc.__cause__ is not None:
+        return _is_ready_index_contention_deferral(exc.__cause__)
+    return False
+
+
 class _RequestDispatcher:
     """两层限流派发者:admission(request_worker.admission)→ claim → 提交执行池。
 
@@ -1613,14 +1635,20 @@ class _RequestDispatcher:
 
     # LLM: S4-5d：本片由 reconcile_ready_slice 的 on_settled 证明“无脏、无陈旧提示、发现已覆盖当前目录戳、审计未到期”且段没
     #   失败时声明空载，下一笔到期取审计时刻（30 s 审计从不推迟）。写入来源：本进程确认失败/搬运未登记经脏行钩子、派发侧
+    #   R5-F04：首次预期非阻塞争用（共享文件线程锁忙 / EBUSY / SQLITE_BUSY）记入 loop_deferral_counts 并按原轮询节拍
+    #   重试，不刷 [gateway-loop-error]；连续争用或非争用异常仍走 _run_segment 记错与退避。
     # 函数用途: 就绪索引车道的一步：补偿一片就绪索引，证明本域无事时进入空载退避。
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
-        from ..agent.gateway_parts.request_ready_index import reconcile_ready_slice
+        from ..agent.gateway_parts.request_ready_index import (
+            enqueue_coalesced_ready_names,
+            reconcile_ready_slice,
+        )
         from ..agent.gateway_parts.request_worker import record_discovered_ready_retry
 
         backoff = self.__dict__.setdefault("_ready_index_backoff", LoopErrorBackoff())
         incomplete = False
+        deferred_busy = False
         settled: list[float] = []
 
         def mark_published() -> None:
@@ -1630,7 +1658,7 @@ class _RequestDispatcher:
                 hub.publish(("dispatch",), "ready", "", {})
 
         def maintain() -> None:
-            nonlocal incomplete
+            nonlocal incomplete, deferred_busy
             if self.paths.inbox.is_dir():
                 try:
                     incomplete = reconcile_ready_slice(
@@ -1640,12 +1668,25 @@ class _RequestDispatcher:
                         on_settled=settled.append,
                     )
                 except Exception as exc:
+                    streak = int(self.__dict__.get("_ready_index_deferral_streak", 0))
+                    is_contention = _is_ready_index_contention_deferral(exc)
+                    if is_contention and streak == 0 and backoff.consecutive_failures == 0:
+                        self._ready_index_deferral_streak = 1
+                        deferred_busy = True
+                        loop_health.note_loop_deferral(_READY_INDEX_SITE.loop)
+                        if stale_names:
+                            enqueue_coalesced_ready_names(self.paths.inbox, stale_names, wake=False)
+                        return
+                    self._ready_index_deferral_streak = streak + 1 if is_contention else 0
                     # S1-6（V2-W8a）：与历史修复段同样挂上脱敏的存储类、阶段与连续失败次数；分类与退避不变。
                     _annotate_segment_failure(exc, phase="ready_index_reconcile",
                                               attempt=backoff.consecutive_failures + 1)
                     raise
+                self._ready_index_deferral_streak = 0
 
         delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
+        if deferred_busy:
+            return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
         if not delay and settled and not incomplete and not stale_names:
             return LaneIdle(cadence, max(0.0, settled[-1] - time.time()))

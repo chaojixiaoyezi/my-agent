@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_py_agent.agent.core import SimpleAgent
 
+import math
 import sqlite3
 import time
 import uuid
@@ -39,7 +40,7 @@ from .recovery import (
     _gateway_request_attempts,
     terminalize_gateway_request_file,
 )
-from .request_ready_index import move_pending_request
+from .request_ready_index import move_pending_request, payload_provider_backoff_fields
 from .standalone_sources import require_standalone_request
 from .status_rendering import (
     GatewayRunningReport,
@@ -51,6 +52,30 @@ from .status_rendering import (
 
 _CLAIM_MODES = frozenset({"queue_worker", "inline_direct"})
 _PLUGIN_INLINE_EXECUTION_KINDS = frozenset({"tool", "script", "workflow", "workflow_resume"})
+_REAL_TIME_MODULE = time
+
+
+# 函数用途: 取认领资格核对使用的当前墙钟（优先显式参数与被测试替换的时钟，保证与派发扫描同源）。
+def _claim_wall_now(now: float | None = None) -> float:
+    if now is not None:
+        return float(now)
+    if time is not _REAL_TIME_MODULE:
+        return float(time.time())
+    from . import request_worker
+
+    worker_time = getattr(request_worker, "time", _REAL_TIME_MODULE)
+    if worker_time is not _REAL_TIME_MODULE and callable(getattr(worker_time, "time", None)):
+        return float(worker_time.time())
+    return float(_REAL_TIME_MODULE.time())
+
+
+# 函数用途: 安全解析待派发请求的 not_before_at 墙钟时刻，坏值或非正数按 0 处理。
+def _pending_not_before(payload: dict) -> float:
+    try:
+        value = float(payload.get("not_before_at") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return value if math.isfinite(value) and value > 0.0 else 0.0
 
 
 def _is_inline_plugin_execution_record(record: object) -> bool:
@@ -382,12 +407,41 @@ def claim_request(
 
             if history_preparation_waiting(pending_payload):
                 return None
+            claimed_probe_key = ""
+            if pending_payload.get("cancel_requested") is not True:
+                claim_now = _claim_wall_now()
+                backoff_key, _backoff_gen, _backoff_deferred, retry_deadline = payload_provider_backoff_fields(
+                    pending_payload
+                )
+                deadline_expired = bool(retry_deadline > 0.0 and claim_now >= retry_deadline)
+                not_before = _pending_not_before(pending_payload)
+                if not_before > claim_now and not deadline_expired:
+                    return None
+                if backoff_key and not deadline_expired:
+                    from ..backends.provider_backoff import (
+                        provider_backoff_route_state,
+                        try_claim_provider_backoff_probe,
+                    )
+
+                    open_until_wall, _probing, has_failures, _gen, _rec = provider_backoff_route_state(
+                        backoff_key, wall_now=claim_now,
+                    )
+                    if open_until_wall > claim_now:
+                        return None
+                    if has_failures:
+                        if not try_claim_provider_backoff_probe(backoff_key, request_path.stem):
+                            return None
+                        claimed_probe_key = backoff_key
             try:
                 move_pending_request(request_path, processing_path)
                 claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)
             except OSError as exc:
+                if claimed_probe_key:
+                    from ..backends.provider_backoff import release_provider_backoff_probe
+
+                    release_provider_backoff_probe(request_path.stem, key=claimed_probe_key, wake=True)
                 _report_gateway_side_effect_error(
                     "claim_gateway_request",
                     request_path.stem,
@@ -559,7 +613,10 @@ def archive_request(
             expected_lease_epoch=expected_lease_epoch,
             expected_lease_heartbeat_at=expected_lease_heartbeat_at,
         )
+        from ..backends.provider_backoff import release_provider_backoff_probe
         from .request_event_hub import notify_committed
+
+        release_provider_backoff_probe(request_id, wake=True)
         notify_committed(paths, request_id, "terminal", ref={"attempt_id": expected_execution_attempt_id})
         if not already_committed:
             from . import request_timeline

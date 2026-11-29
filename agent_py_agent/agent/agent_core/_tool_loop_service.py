@@ -9,7 +9,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1902,10 +1902,26 @@ def next_tool_loop_model_response_steps(
     from .model.selection_refresh import refresh_selected_model
     from .subagent.model_selection import select_first_request_model
 
-    def request_steps(*args, **kwargs):
+    def request_steps(
+        agent_arg,
+        model_params_arg: ToolLoopExecuteParams,
+        tool_rounds_arg: int,
+        *,
+        first_prompt: str | None = None,
+        timings: Mapping[str, float] | None = None,
+    ):
+        call_kwargs: dict[str, object] = {}
+        if first_prompt is not None:
+            call_kwargs["first_prompt"] = first_prompt
+        if timings:
+            call_kwargs.update(timings)
         if park:
-            return (yield from _request_tool_loop_model_response_steps(*args, **kwargs))
-        return _request_tool_loop_model_response(*args, **kwargs)
+            return (yield from _request_tool_loop_model_response_steps(
+                agent_arg, model_params_arg, tool_rounds_arg, **call_kwargs,
+            ))
+        return _request_tool_loop_model_response(
+            agent_arg, model_params_arg, tool_rounds_arg, **call_kwargs,
+        )
 
     request_prepare_started_at = time.monotonic()
     assembly_duration = 0.0
@@ -1925,7 +1941,7 @@ def next_tool_loop_model_response_steps(
         if model_params is not params:
             prompt, response = yield from request_steps(
                 agent, model_params, tool_rounds,
-                **supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
+                timings=supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
             )
             return ModelTurnRequest(prompt, response, params)
         if tool_rounds == 0:
@@ -1938,7 +1954,7 @@ def next_tool_loop_model_response_steps(
             if model_params is not params:
                 prompt, response = yield from request_steps(
                     agent, model_params, tool_rounds,
-                    **supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
+                    timings=supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
                 )
                 return ModelTurnRequest(prompt, response, params)
             prepare_capability_package_selection(agent, params)
@@ -1955,14 +1971,14 @@ def next_tool_loop_model_response_steps(
                                        request_prepare_started_at=request_prepare_started_at)
     try:
         prompt, response = yield from request_steps(
-            agent, selected, tool_rounds, first_prompt=selected_prompt, **timings,
+            agent, selected, tool_rounds, first_prompt=selected_prompt, timings=timings,
         )
         return ModelTurnRequest(prompt, response, selected)
     except ModelRequestSelectionRejected:
         # 宿主只在候选首次发送前拒绝；撤销候选后沿同一次准备的原参数与原 prompt 执行一次。
         reject_request_selection(agent, selected)
         prompt, response = yield from request_steps(
-            agent, baseline, tool_rounds, first_prompt=baseline_prompt, **timings,
+            agent, baseline, tool_rounds, first_prompt=baseline_prompt, timings=timings,
         )
         return ModelTurnRequest(prompt, response, baseline)
 

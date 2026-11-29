@@ -458,7 +458,10 @@ class StaleReaper(threading.Thread):
             read_age = getattr(self._queue, 'oldest_expired_age_ms', None)
             if callable(read_age):
                 age = read_age()
-                more = self._drain_batches(self._queue.recover_stale, limit=self._limit_for_age(age))
+                more = self._drain_batches(
+                    lambda batch: self._queue.recover_stale(limit=batch),
+                    limit=self._limit_for_age(age),
+                )
                 with self._state_lock:
                     self._state['oldest_expired_ms'] = age
             else:
@@ -475,8 +478,10 @@ class StaleReaper(threading.Thread):
         try:
             read_age = getattr(self._queue, 'oldest_purgeable_age_ms', None)
             age = read_age(retention_ms=self._retention_ms) if callable(read_age) else None
-            more = self._drain_batches(self._queue.purge_old, limit=self._limit_for_age(age),
-                                       retention_ms=self._retention_ms)
+            more = self._drain_batches(
+                lambda batch: self._queue.purge_old(limit=batch, retention_ms=self._retention_ms),
+                limit=self._limit_for_age(age),
+            )
             with self._state_lock:
                 self._state['oldest_purgeable_ms'] = age
         except Exception as exc:
@@ -490,12 +495,12 @@ class StaleReaper(threading.Thread):
         interval_ms = max(1, int(self._interval * 1000))
         return self._batch_size * min(4, 1 + (age or 0) // interval_ms)
 
-    def _drain_batches(self, operation: Callable[..., int], *, limit: int, **kwargs: int) -> bool:
+    def _drain_batches(self, operation: Callable[[int], int], *, limit: int) -> bool:
         deadline = time.monotonic() + self._round_budget
         for _ in range(8):
             if self._stop_event.is_set():
                 return False
-            if operation(limit=limit, **kwargs) < limit:
+            if operation(limit) < limit:
                 return False
             if time.monotonic() >= deadline:
                 break

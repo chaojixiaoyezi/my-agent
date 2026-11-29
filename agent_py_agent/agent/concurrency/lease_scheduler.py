@@ -11,7 +11,7 @@ from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from functools import partial
 from time import monotonic
-from typing import ParamSpec, TypeVar
+from typing import TypeVar
 
 from .daemon_executor import RUNTIME_DEADLINES, DeferredCall
 
@@ -26,8 +26,8 @@ _LEASE_RENEW_SURPLUS_IDLE_SECONDS = 0.25
 LEASE_RENEW_RETRY_LIMIT = 2
 LEASE_RENEW_RETRY_DELAY_SECONDS = 0.03
 
-_P = ParamSpec("_P")
 _T = TypeVar("_T")
+_NO_ARG = object()
 
 
 @dataclass
@@ -36,12 +36,14 @@ class _OwnerWork:
     running: int = 0
 
 
-def _run_renewal_callback(fn, /, *args, **kwargs):
+def _run_renewal_callback(fn: Callable[..., _T], arg: object = _NO_ARG) -> _T:
     from ..io.sqlite_pool import sqlite_capacity_class
 
     # 必须在提交者 Context 已恢复后的 worker 里绑定；外层标记会被 Context.run 覆盖。
     with sqlite_capacity_class("renewal"):
-        return fn(*args, **kwargs)
+        if arg is _NO_ARG:
+            return fn()
+        return fn(arg)
 
 
 class _FairRenewalExecutor(Executor):
@@ -64,9 +66,9 @@ class _FairRenewalExecutor(Executor):
         self._scale_call: DeferredCall | None = None
         self._counts: Counter = Counter()
 
-    def try_submit(self, owner_key, fn, /, *args, **kwargs):
+    def try_submit(self, owner_key, fn, arg=_NO_ARG, /):
         """队列已满返回 None；已接收的作业使用标准 Future。"""
-        call = partial(copy_context().run, _run_renewal_callback, fn, *args, **kwargs)
+        call = partial(copy_context().run, _run_renewal_callback, fn, arg)
         with self._cv:
             if self._closed:
                 raise RuntimeError("lease renewal executor has shut down")
@@ -143,7 +145,8 @@ class _FairRenewalExecutor(Executor):
 
     def submit(self, fn, /, *args, **kwargs):
         """保留原 Executor 调用形状；新调用使用显式 owner 的 try_submit。"""
-        future = self.try_submit(None, fn, *args, **kwargs)
+        call = partial(fn, *args, **kwargs) if args or kwargs else fn
+        future = self.try_submit(None, call)
         if future is None:
             raise RuntimeError("lease renewal queue is full; retry from the deadline scheduler")
         return future
@@ -291,10 +294,10 @@ LEASE_RENEWS = _FairRenewalExecutor(
 
 
 def try_submit_renewal(
-    owner_key: Hashable, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs,
+    owner_key: Hashable, fn: Callable[..., _T], arg: object = _NO_ARG, /,
 ) -> Future[_T] | None:
     """无阻塞提交一次续约，队列满时返回 None 且不启动工作。"""
-    return LEASE_RENEWS.try_submit(owner_key, fn, *args, **kwargs)
+    return LEASE_RENEWS.try_submit(owner_key, fn, arg)
 
 
 def renewal_executor_snapshot():

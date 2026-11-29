@@ -2209,9 +2209,9 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
         liveness.bind_display_waiter(waiter)
     if isinstance(liveness, _CallLiveness) and liveness._stop_fence is not None:
         def fenced(callback):
-            def emit(*args, **kwargs):
+            def emit(value):
                 if liveness.accepting():
-                    return callback(*args, **kwargs)
+                    return callback(value)
                 return None
             return emit
 

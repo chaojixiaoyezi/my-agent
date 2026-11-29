@@ -1193,15 +1193,44 @@ def _release_collected_ticket(ticket) -> None:
     ticket.release()
 
 
-def open_budgeted_sqlite(path, target=None, *, factory=sqlite3.Connection, before_connect=None, **options):
+_UNSET_SQLITE_OPTION = object()
+
+
+def open_budgeted_sqlite(
+    path,
+    target=None,
+    *,
+    factory=sqlite3.Connection,
+    before_connect=None,
+    timeout: float | object = _UNSET_SQLITE_OPTION,
+    detect_types: int | object = _UNSET_SQLITE_OPTION,
+    isolation_level: str | None | object = _UNSET_SQLITE_OPTION,
+    check_same_thread: bool | object = _UNSET_SQLITE_OPTION,
+    cached_statements: int | object = _UNSET_SQLITE_OPTION,
+    uri: bool | object = _UNSET_SQLITE_OPTION,
+):
     """打开独立短连接，延续原 URI/事务选项，关闭时凭原物理对象归还容量。
 
     before_connect（S3 复审 D-P2-1）在准入之后、真正打开之前调用：调用方在这里取"打开前"的快照（例如 FD 表），
     快照与打开之间不再夹着可能长达等待上限的准入等待。
     """
+    options: dict[str, object] = {}
+    if timeout is not _UNSET_SQLITE_OPTION:
+        options["timeout"] = timeout
+    if detect_types is not _UNSET_SQLITE_OPTION:
+        options["detect_types"] = detect_types
+    if isolation_level is not _UNSET_SQLITE_OPTION:
+        options["isolation_level"] = isolation_level
+    if check_same_thread is not _UNSET_SQLITE_OPTION:
+        options["check_same_thread"] = check_same_thread
+    if cached_statements is not _UNSET_SQLITE_OPTION:
+        options["cached_statements"] = cached_statements
+    if uri is not _UNSET_SQLITE_OPTION:
+        options["uri"] = uri
     concrete_factory = _budgeted_factory(factory)
     # S3-4：准入等待不超过调用方给 SQLite 的忙等上限（sqlite3 默认 5 秒；timeout=0 的非阻塞打开不等）。
-    capacity = reserve_sqlite_connection_waiting(path, wait_seconds=options.get("timeout", 5.0))
+    wait_seconds = 5.0 if timeout is _UNSET_SQLITE_OPTION else float(timeout)
+    capacity = reserve_sqlite_connection_waiting(path, wait_seconds=wait_seconds)
     try:
         if before_connect is not None:
             before_connect()

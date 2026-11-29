@@ -181,6 +181,7 @@ class GatewayLoopHealth:
         self._last_tick_dispatched = 0
         self._loop_errors: dict[str, int] = {}
         self._last_loop_errors: dict[str, dict] = {}
+        self._loop_deferrals: dict[str, int] = {}
         self._print_failures = 0
         self._last_print_failure: dict = {}
         self._bg_tick_started_monotonic = 0.0
@@ -294,6 +295,13 @@ class GatewayLoopHealth:
             self._loop_errors[loop] = self._loop_errors.get(loop, 0) + 1
             self._last_loop_errors[loop] = _error_record(context, exc)
 
+    # 函数用途: 记录一次预期的非阻塞争用推迟（不计入 loop_error_counts，也不刷屏错误日志）。
+    def note_loop_deferral(self, loop: str) -> int:
+        with self._lock:
+            count = self._loop_deferrals.get(loop, 0) + 1
+            self._loop_deferrals[loop] = count
+            return count
+
     # LLM: 由 _print_gateway_loop_error 的 except 调用，本方法自己不做任何 IO，磁盘写满时也必须成功。
     # 函数用途: 记录一次"循环错误打印本身失败"（典型是 stderr 所在磁盘写满）。
     def note_print_failure(self, context: str, exc: BaseException) -> None:
@@ -347,6 +355,7 @@ class GatewayLoopHealth:
                 "dispatch_tick_errors": self._loop_errors.get("dispatcher", 0),
                 "last_dispatch_tick_error": dict(self._last_loop_errors.get("dispatcher", {})),
                 "loop_error_counts": dict(self._loop_errors),
+                "loop_deferral_counts": dict(self._loop_deferrals),
                 "last_loop_errors": {loop: dict(record) for loop, record in self._last_loop_errors.items()},
                 "loop_error_print_failures": self._print_failures,
                 "last_loop_error_print_failure": dict(self._last_print_failure),
