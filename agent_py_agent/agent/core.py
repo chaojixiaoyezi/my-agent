@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -801,16 +802,40 @@ class SimpleAgent(
         return list(dict.fromkeys(str(task.id).strip() for task in SimpleAgent.subagent_runs_for_request(self, request_id)))
 
     def subagent_runs_for_request(self, request_id: str, *, limit: int | None = None):
-        """读取本次请求的规范子树；停止清单可在读正文前限制覆盖数。"""
-        from .subagents.manager import request_scope_runs
+        """读取本次请求的规范子树；停止清单作用域下按未结执行责任有界检索，常规调用保留全历史语义。"""
+        from .subagents.manager import (
+            active_stop_freeze_selection,
+            request_scope_runs,
+            stop_scope_runs,
+        )
         from .subagents.services.persistence.run_index import request_selection
 
         request_key = str(request_id or "").strip()
         if not request_key:
             return []
         scope_ids, request_key, current_audit_epoch = request_selection(self, request_key)
+        freeze_ctx = active_stop_freeze_selection()
+        if freeze_ctx is not None:
+            source_runs = stop_scope_runs(
+                self.subagents,
+                scope_ids,
+                request_key,
+                current_audit_epoch,
+                window=freeze_ctx.window,
+                limit=limit,
+                extra_run_ids=freeze_ctx.extra_run_ids,
+                already_counted=freeze_ctx.seen_ids,
+                loaded_cache=freeze_ctx.loaded_cache,
+                preselected=freeze_ctx.preselected,
+                preselected_roots=freeze_ctx.preselected_roots,
+                preselected_identity=freeze_ctx.preselected_identity,
+            )
+        else:
+            source_runs = request_scope_runs(
+                self.subagents, scope_ids, request_key, current_audit_epoch, limit=limit,
+            )
         runs = []
-        for task in request_scope_runs(self.subagents, scope_ids, request_key, current_audit_epoch, limit=limit):
+        for task in source_runs:
             task_id = str(getattr(task, "id", "") or "").strip()
             attrs = getattr(task, "attributes", None)
             linked_request = (
@@ -830,7 +855,50 @@ class SimpleAgent(
                 and _task_matches_audit_run_epoch(task, current_audit_epoch)
             ):
                 runs.append(task)
+        if freeze_ctx is not None:
+            freeze_ctx.seen_ids.update(str(getattr(task, "id", "") or "").strip() for task in runs if getattr(task, "id", ""))
         return runs
+
+    def stop_freeze_selection_scope(
+        self,
+        *,
+        roots: Sequence[str] = (),
+        window: tuple[float, float] | None = None,
+        extra_run_ids: Iterable[str] = (),
+        limit: int | None = None,
+        deadline: float | None = None,
+    ):
+        """在进入停止遍历前对全部目标根做一次批选，彻底消除逐根重扫宿主活跃集。"""
+        from .subagents.manager import (
+            SubAgentManager,
+            creation_run_index,
+            stop_freeze_selection_scope,
+        )
+        from .subagents.services.persistence.run_index import request_selection
+
+        manager = self.subagents
+        normalized_roots = sorted({str(root or "").strip() for root in roots if str(root or "").strip()})
+        if not isinstance(manager, SubAgentManager) or not normalized_roots:
+            return stop_freeze_selection_scope(window=window, extra_run_ids=extra_run_ids)
+        selections = {root: request_selection(self, root) for root in normalized_roots}
+        identity = manager.persistence._run_index_identity()
+        index = creation_run_index(manager)
+        preselected = index.stop_candidate_ids(
+            selections,
+            window=window,
+            limit=limit,
+            extra_run_ids=extra_run_ids,
+            fail_on_overflow=False,
+            deadline=deadline,
+        )
+        manager.persistence._require_run_index_identity(identity)
+        return stop_freeze_selection_scope(
+            window=window,
+            extra_run_ids=extra_run_ids,
+            preselected=preselected,
+            preselected_roots=frozenset(selections),
+            preselected_identity=identity,
+        )
 
     # LLM: 控制调用方已关闭主链；同一 C 内解析原 request/task 谱系并准备固定子树，返回后不再选择后代。
     #   可重试准入拒绝留作批次的 deferred，由锁外异步清理决定是否重做；created_before 只在重做选择时给出，
@@ -847,9 +915,10 @@ class SimpleAgent(
         )
 
         with self.subagents.creation_guard():
+            identities = tuple(identity for identity in dict.fromkeys((request_id, *related_request_ids)) if identity)
             targets = []
-            for identity in dict.fromkeys((request_id, *related_request_ids)):
-                if identity:
+            with _prepare_stop_selection_scope(self, identities):
+                for identity in identities:
                     targets.extend(self.subagent_run_ids_for_request(identity))
             requests = []
             for run_id in dict.fromkeys(targets):
@@ -865,6 +934,65 @@ class SimpleAgent(
                     ), target=target), reason, source="conversation_control",
                 ))
             return prepare_subagent_stops_for_cleanup(self, requests)
+
+
+def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = ()):
+    """停止交付前按未结执行责任+宿主占槽/中断/活进程/活PTY一次批选候选，避免年积历史和逐根重扫拖慢创建锁。"""
+    import sqlite3
+    from contextlib import nullcontext
+
+    from .common.subprocess_admission import occupied_runner_attempt_run_ids
+    from .concurrency.interrupt import registered_runner_attempt_run_ids
+    from .subagents.manager import SubAgentManager
+    from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
+    from .tooling.pty_sessions import pty_session_registry
+
+    manager = getattr(agent, "subagents", None)
+    if not isinstance(manager, SubAgentManager) or not identities:
+        return nullcontext()
+    try:
+        if not manager.persistence.run_index.stop_readiness().get("stop_ready"):
+            return nullcontext()
+    except Exception:  # noqa: BLE001 索引不可用时交回原请求选择路径统一 fail-closed 报告
+        return nullcontext()
+    extra_run_ids: set[str] = set(occupied_runner_attempt_run_ids()) | set(registered_runner_attempt_run_ids())
+    runtime_db = getattr(manager, "runtime_db", None)
+    open_reader = getattr(runtime_db, "open_subagent_attempt_run_ids", None)
+    if callable(open_reader):
+        try:
+            db_open, _ = open_reader()
+        except sqlite3.Error:
+            return nullcontext()
+        extra_run_ids.update(db_open)
+    owner_home_raw = getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
+    if owner_home_raw:
+        owner_home = str(Path(str(owner_home_raw)).expanduser().resolve(strict=False))
+        store_root = process_session_store_root(owner_home, owner_home)
+        if store_root.exists():
+            try:
+                records, errors = ProcessSessionStore(store_root).list_records()
+            except Exception:  # noqa: BLE001 进程表异常时退回完整谱系选择，宁保不漏
+                return nullcontext()
+            if errors:
+                return nullcontext()
+            for record in records:
+                run_id = str(record.get("run_id") or "").strip()
+                if run_id:
+                    extra_run_ids.add(run_id)
+        with pty_session_registry._lock:
+            for launch in pty_session_registry._pending_starts.values():
+                if launch.execution_scope.owner_home == owner_home and launch.execution_scope.run_id:
+                    extra_run_ids.add(launch.execution_scope.run_id)
+            for session in pty_session_registry._sessions.values():
+                if session.execution_scope.owner_home == owner_home and session.execution_scope.run_id:
+                    extra_run_ids.add(session.execution_scope.run_id)
+    scope_factory = getattr(agent, "stop_freeze_selection_scope", None)
+    if not callable(scope_factory):
+        return nullcontext()
+    try:
+        return scope_factory(roots=identities, window=None, extra_run_ids=extra_run_ids, limit=None)
+    except Exception:  # noqa: BLE001 预选遇到未决或索引异常时交回原路径统一上报
+        return nullcontext()
 
 
 # LLM: 仅当task_id对应当前活动命名Audit时返回其run_epoch整数，非Audit返回None，链接损坏返回-1。

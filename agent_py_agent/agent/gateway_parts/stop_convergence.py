@@ -738,10 +738,13 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
     try:
         _freeze_descendant_runners(_request_agent_for_scope(agent, scope), roots, refs, window=window)
     except Exception as exc:
-        # 已知未结提交和 reader 冷开时的 WAL 恢复锁都是暂态；无原生 BUSY 证据的坏索引仍未确认。
+        # 已知未结提交、旧库有界回填待完和 reader 冷开时的 WAL 恢复锁都是暂态；无原生 BUSY 证据的坏索引仍未确认。
         index_unavailable = isinstance(exc, RecoverableRuntimeError) and getattr(exc, "error_code", "") == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
-        if index_unavailable and (getattr(exc, "pending_canonical_commit", False) is True or
-                                  sqlite_error_details(exc.__cause__).get("category") == "busy"):
+        if index_unavailable and (
+            getattr(exc, "pending_canonical_commit", False) is True
+            or getattr(exc, "stop_backfill_pending", False) is True
+            or sqlite_error_details(exc.__cause__).get("category") == "busy"
+        ):
             result["pending_runner_freeze"] = True
         else:
             # 库写忙可以单独解除，坏的规范身份不能被后来成功发布的 DB fence 覆盖。
@@ -751,7 +754,8 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
             _note_fence_failure(result, "runner_freeze", getattr(exc, "error_code", None) or type(exc).__name__)
     if retry and stop_runner_freeze_expired(manifest):
         return manifest
-    result["runner_refs"] = [list(ref) for ref in sorted(refs)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
+    allowed_identities = set(sorted({ref[1:] for ref in refs})[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
+    result["runner_refs"] = [list(ref) for ref in sorted(refs) if ref[1:] in allowed_identities]
     return result
 
 
@@ -773,79 +777,142 @@ def _runner_has_exited(session):
     return True
 
 
+class _StopRunnerFreezeUnavailable(RecoverableRuntimeError):
+    """停止冻结阶段未结候选超限或运行库读取不可用（保持与索引不可用一致的结构化错误码）。"""
+
+    error_code = "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+
+
 def _freeze_descendant_runners(owner, roots, refs, *, window=None):
-    from ..common.subprocess_admission import runner_attempt_occupies_slot
-    from ..concurrency.interrupt import is_interruptible_registered
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ..common.subprocess_admission import (
+        occupied_runner_attempt_run_ids,
+        occupied_runner_attempts_for_run,
+        runner_attempt_occupies_slot,
+    )
+    from ..concurrency.interrupt import (
+        is_interruptible_registered,
+        registered_runner_attempt_run_ids,
+        registered_runner_attempts_for_run,
+    )
     from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
 
+    if not roots:
+        return
     manager = owner.subagents
-    remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+    extra_run_ids: set[str] = set(occupied_runner_attempt_run_ids()) | set(registered_runner_attempt_run_ids())
+    db_open: frozenset[str] = frozenset()
+    runtime_db = getattr(manager, "runtime_db", None)
+    open_attempts_reader = getattr(runtime_db, "open_subagent_attempt_run_ids", None)
+    if callable(open_attempts_reader):
+        try:
+            db_open, _ = open_attempts_reader()
+        except sqlite3.Error as exc:
+            raise _StopRunnerFreezeUnavailable(
+                f"subagent open attempt read unavailable: {getattr(exc, 'sqlite_errorname', type(exc).__name__)}"
+            ) from exc
+        extra_run_ids.update(db_open)
+
     deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS if window else None
-    for root in sorted(roots):
-        if deadline is not None and time.time() >= deadline:
-            return
-        tasks = owner.subagent_runs_for_request(root, limit=remaining)
-        remaining -= len(tasks)
-        for task in tasks:
+    sorted_roots = sorted(roots)
+    owner_scope_factory = getattr(owner, "stop_freeze_selection_scope", None)
+    manager_scope_factory = getattr(manager, "stop_freeze_selection_scope", None)
+    if callable(owner_scope_factory):
+        selection_scope = owner_scope_factory(
+            roots=sorted_roots,
+            window=window,
+            extra_run_ids=extra_run_ids,
+            limit=_STOP_MANIFEST_TARGET_LIMIT_RECORDS,
+            deadline=deadline,
+        )
+    elif callable(manager_scope_factory):
+        selection_scope = manager_scope_factory(window=window, extra_run_ids=extra_run_ids)
+    else:
+        selection_scope = nullcontext(SimpleNamespace(seen_ids=set()))
+    with selection_scope as freeze_ctx:
+        for root in sorted_roots:
             if deadline is not None and time.time() >= deadline:
                 return
-            if window and task.created_at > window[1]:
-                continue
-            active = task.runner_active_attempt_id
-            if type(task.id) is not str or not task.id or type(active) is not str:
-                raise ValueError("停止清单的子代或执行轮身份损坏")
-            sessions = _runner_sessions(task)
-            old_attempt = ""
-            if window and 0 < task.runner_last_attempt_at <= window[1]:
-                cancel = (task.attributes or {}).get("cancel_subagents") or {}
-                old_attempt = active or cancel.get("abandoned_attempt_id", "")
-                if type(old_attempt) is not str:
-                    raise ValueError("停止清单的原执行轮身份损坏")
-            for session in sessions:
-                if (not isinstance(session, dict) or session.get("run_id") != task.id or
-                        type(session.get("session_id")) is not str or not session["session_id"] or
-                        type(session.get("attempt_id", "")) is not str):
-                    raise ValueError("停止清单缺少原 runner 会话身份")
-                attempt = session.get("attempt_id", "")
-                start = session.get("started_at")
-                has_start = type(start) in (int, float) and math.isfinite(start) and start > 0
-                ended = _runner_has_exited(session)
-                overlap = False
-                if window:
-                    if not has_start:
-                        raise ValueError("停止时的 runner 会话开始时间缺失")
-                    if start > window[1] and (not old_attempt or attempt != old_attempt):
-                        continue
-                    overlap = ended and session["ended_at"] >= window[0]
-                if (overlap or not ended or runner_attempt_occupies_slot(task.id, attempt)
-                        or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
-                    refs.add((root, task.id, attempt, session["session_id"]))
-            # 已激活但会话还没发表的窗口；停止交付后只核此 attempt，不追到后继。
-            if not active and not sessions and task.status not in SUBAGENT_ENDED_STATUSES and manager.runtime_db is not None:
-                row = manager.runtime_db.agent_run_for_run_id(task.id)
-                active = row["current_attempt_id"] if row is not None else ""
-                if type(active) is not str:
-                    raise ValueError("数据库子代执行轮身份损坏")
-            if active and not any(s.get("attempt_id") == active for s in sessions):
-                if window and active != old_attempt:
-                    row = manager.runtime_db.get_attempt(active) if manager.runtime_db is not None else None
-                    if row is None:
-                        if task.runner_last_attempt_at > window[1]:
+            remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS - len(freeze_ctx.seen_ids)
+            if remaining < 0:
+                raise _StopRunnerFreezeUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
+            tasks = owner.subagent_runs_for_request(root, limit=remaining)
+            for task in tasks:
+                if type(getattr(task, "id", None)) is str and task.id:
+                    freeze_ctx.seen_ids.add(task.id)
+            if len(freeze_ctx.seen_ids) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+                raise _StopRunnerFreezeUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
+            for task in tasks:
+                if deadline is not None and time.time() >= deadline:
+                    return
+                if window and task.created_at > window[1]:
+                    continue
+                active = task.runner_active_attempt_id
+                if type(task.id) is not str or not task.id or type(active) is not str:
+                    raise ValueError("停止清单的子代或执行轮身份损坏")
+                sessions = _runner_sessions(task)
+                old_attempt = ""
+                if window and 0 < task.runner_last_attempt_at <= window[1]:
+                    cancel = (task.attributes or {}).get("cancel_subagents") or {}
+                    old_attempt = active or cancel.get("abandoned_attempt_id", "")
+                    if type(old_attempt) is not str:
+                        raise ValueError("停止清单的原执行轮身份损坏")
+                for session in sessions:
+                    if (not isinstance(session, dict) or session.get("run_id") != task.id or
+                            type(session.get("session_id")) is not str or not session["session_id"] or
+                            type(session.get("attempt_id", "")) is not str):
+                        raise ValueError("停止清单缺少原 runner 会话身份")
+                    attempt = session.get("attempt_id", "")
+                    start = session.get("started_at")
+                    has_start = type(start) in (int, float) and math.isfinite(start) and start > 0
+                    ended = _runner_has_exited(session)
+                    overlap = False
+                    if window:
+                        if not has_start:
+                            raise ValueError("停止时的 runner 会话开始时间缺失")
+                        if start > window[1] and (not old_attempt or attempt != old_attempt):
                             continue
-                        raise ValueError("无法核实停止时的子代执行轮")
-                    if row["started_at"] > window[1]:
-                        continue
-                refs.add((root, task.id, active, ""))
-            elif window and old_attempt and not active:
-                # 撤权后即使原会话已从有界历史淘汰，仍须校验原回执的完整 session ID 集。
-                cancel = (task.attributes or {}).get("cancel_subagents") or {}
-                if cancel.get("cancelled_at", 0) >= window[0]:
-                    refs.add((root, task.id, old_attempt, ""))
-            elif (window and not active and not sessions and 0 < task.runner_last_attempt_at <= window[1]
-                  and task.ended_at >= window[0]):
-                raise ValueError("停止范围内的子代已执行，原会话退出记录缺失")
-            if len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
-                raise ValueError("停止清单的 runner 会话超过冻结上限")
+                        overlap = ended and session["ended_at"] >= window[0]
+                    if (overlap or not ended or runner_attempt_occupies_slot(task.id, attempt)
+                            or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
+                        refs.add((root, task.id, attempt, session["session_id"]))
+                # 已激活但会话还没发表的窗口；停止交付后只核此 attempt，不追到后继。
+                if (not active and not sessions
+                        and (task.status not in SUBAGENT_ENDED_STATUSES or task.id in db_open)
+                        and manager.runtime_db is not None):
+                    row = manager.runtime_db.agent_run_for_run_id(task.id)
+                    active = row["current_attempt_id"] if row is not None else ""
+                    if type(active) is not str:
+                        raise ValueError("数据库子代执行轮身份损坏")
+                if active and not any(s.get("attempt_id") == active for s in sessions):
+                    if window and active != old_attempt:
+                        row = manager.runtime_db.get_attempt(active) if manager.runtime_db is not None else None
+                        if row is None:
+                            if task.runner_last_attempt_at > window[1]:
+                                continue
+                            raise ValueError("无法核实停止时的子代执行轮")
+                        if row["started_at"] > window[1]:
+                            continue
+                    refs.add((root, task.id, active, ""))
+                elif window and old_attempt and not active:
+                    # 撤权后即使原会话已从有界历史淘汰，仍须校验原回执的完整 session ID 集。
+                    cancel = (task.attributes or {}).get("cancel_subagents") or {}
+                    if cancel.get("cancelled_at", 0) >= window[0]:
+                        refs.add((root, task.id, old_attempt, ""))
+                elif (window and not active and not sessions and 0 < task.runner_last_attempt_at <= window[1]
+                      and task.ended_at >= window[0]):
+                    raise ValueError("停止范围内的子代已执行，原会话退出记录缺失")
+                # 业务已终态且尚无会话但宿主仍占物理槽或仍挂中断名的执行轮同样不得漏冻。
+                session_attempts = {s.get("attempt_id", "") for s in sessions}
+                for live_attempt in sorted(
+                    occupied_runner_attempts_for_run(task.id) | registered_runner_attempts_for_run(task.id)
+                ):
+                    if live_attempt not in session_attempts and live_attempt != active:
+                        refs.add((root, task.id, live_attempt, ""))
+                if len({ref[1:] for ref in refs}) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+                    raise ValueError("停止清单的 runner 会话超过冻结上限")
 
 
 def checkpoint_frozen_runner_exits(agent, scope, manifest):
@@ -998,9 +1065,11 @@ def validate_stop_manifest(value: object) -> None:
         raise DataCorruptionError("gateway stop attempts are invalid")
     refs = value.get("runner_refs", [])
     roots = set(candidates["roots"]) | set(candidates["requests"]) | {ref[1] for ref in claims.values()}
-    if (type(refs) is not list or len(refs) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+    if (type(refs) is not list
             or any(type(ref) is not list or len(ref) != 4 or not all(type(x) is str for x in ref)
-                   or ref[0] not in roots or not ref[1] or not (ref[2] or ref[3]) for ref in refs)):
+                   or ref[0] not in roots or not ref[1] or not (ref[2] or ref[3]) for ref in refs)
+            or len({tuple(ref) for ref in refs}) != len(refs)
+            or len({tuple(ref[1:]) for ref in refs}) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS):
         raise DataCorruptionError("gateway stop runner references are invalid")
 
 

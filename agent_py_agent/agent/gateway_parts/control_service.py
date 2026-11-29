@@ -87,7 +87,12 @@ from .execution_target import (
     _claim_is_current,
 )
 from .goal_control_service import GoalControlRequest, execute_goal_control_operation
-from .io import gateway_turn_transition, read_json_file_report, update_json_file_atomic
+from .io import (
+    gateway_turn_transition,
+    read_json_file_report,
+    read_json_snapshot,
+    update_json_file_atomic,
+)
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .restart_control import execute_restart_control
@@ -2498,7 +2503,7 @@ def _stop_queue_original(paths, path, scope):
     from .stop_convergence import _request_generation_matches
 
     def read_record(source):
-        report = read_json_file_report(source, context="gateway.control.request.read", blocking=False)
+        report = read_json_snapshot(source, context="gateway.control.request.read", trusted_root=paths.root)
         return report.payload if not report.load_error and report.payload.get("id") == source.stem else None
 
     payload = read_record(path)
@@ -2602,7 +2607,11 @@ def _matching_requests(folder: Path, scope: GatewayControlScope) -> list[_Gatewa
     for path in paths:
         if frozen is not None and _spool_folder_absent(path) is True:
             continue
-        report = read_json_file_report(path, context="gateway.control.request.read")
+        report = (
+            read_json_snapshot(path, context="gateway.control.request.read", trusted_root=folder)
+            if frozen is not None
+            else read_json_file_report(path, context="gateway.control.request.read")
+        )
         if report.load_error is not None or not report.payload:
             continue
         payload = dict(report.payload)
@@ -3405,6 +3414,13 @@ def _mark_request_stopping_locked(
         if str(current.get("execution_attempt_id") or "") != str(active.payload.get("execution_attempt_id") or ""):
             return current
         fresh = _GatewayRequestRecord(active.path, dict(current))
+        if "target_thread_ids" in scope.metadata or "stop_scope" in scope.metadata:
+            if not _stop_request_owner_matches(current, scope):
+                return current
+            if "target_thread_ids" in scope.metadata:
+                bound_thread = _stop_request_thread_id(current)
+                if bound_thread and bound_thread not in scope.metadata["target_thread_ids"]:
+                    return current
         if not _request_matches_scope(current, scope) or not _request_accepts_active_input(fresh):
             return current
         now = time.time()
@@ -4287,10 +4303,10 @@ def _session_background_roots(owner, scope, *, include_current=False):
         roots = []
 
         # lineage_complete=False 表示更早的前任已被删除/归档，列出的是仍可核验那一段链上的后台根。
-        def add(thread, kind, started_at, *run_ids):
+        def add(thread, kind, started_at, run_id):
             roots.append({"thread_id": thread.thread_id, "title": thread.title,
                           "kind": kind, "started_at": _background_started_at(started_at),
-                          "run_ids": list(dict.fromkeys(identifier for identifier in run_ids if identifier)),
+                          "run_ids": [run_id] if run_id else [],
                           "lineage_complete": lineage_complete})
 
         for thread in threads:

@@ -616,6 +616,38 @@ def is_interruptible_registered(name: str) -> bool:
         return bool(_named_threads.get(str(name or "")) or _named_continuations.get(str(name or "")))
 
 
+# 函数用途: 只读返回当前仍挂有 subagent-runner-attempt:<run_id>:<attempt_id> 中断名的 run_id 集合，复杂度 O(活跃登记数)。
+def registered_runner_attempt_run_ids() -> frozenset[str]:
+    prefix = "subagent-runner-attempt:"
+    run_ids: set[str] = set()
+    with _lock:
+        for mapping in (_named_threads, _named_continuations):
+            for name, holders in mapping.items():
+                if holders and name.startswith(prefix):
+                    rest = name[len(prefix):]
+                    run_id, sep, _attempt = rest.partition(":")
+                    if sep and run_id:
+                        run_ids.add(run_id)
+    return frozenset(run_ids)
+
+
+# 函数用途: 只读返回指定 run_id 当前仍登记在中断表中的 runner attempt_id 集合。
+def registered_runner_attempts_for_run(run_id: str) -> frozenset[str]:
+    key = str(run_id or "")
+    if not key:
+        return frozenset()
+    prefix = f"subagent-runner-attempt:{key}:"
+    attempts: set[str] = set()
+    with _lock:
+        for mapping in (_named_threads, _named_continuations):
+            for name, holders in mapping.items():
+                if holders and name.startswith(prefix):
+                    attempt_id = name[len(prefix):]
+                    if attempt_id:
+                        attempts.add(attempt_id)
+    return frozenset(attempts)
+
+
 # LLM: 可选句柄必须先绑定并继承早到取消；退出注销精确关联，清理线程未结束的事实仍归原句柄。
 # 函数用途: 登记一次 worker 的名字及可选准确身份，退出清理线程投影以免 ident 复用污染下一任务。
 @contextmanager
@@ -877,6 +909,8 @@ __all__ = [
     "InterruptHandle",
     "interrupt_by_name",
     "is_interruptible_registered",
+    "registered_runner_attempt_run_ids",
+    "registered_runner_attempts_for_run",
     "is_interrupted",
     "close_continuation_interrupt",
     "continuation_interrupt_scope",

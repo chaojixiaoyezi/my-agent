@@ -373,6 +373,20 @@ class SubprocessAdmissionGate:
         with self._cond:
             return (run_id, attempt_id) in self._occupied_attempts
 
+    def occupied_attempt_run_ids(self) -> frozenset[str]:
+        """只读返回当前仍占槽（含未确认退出保留）的子代理 run_id 集合，复杂度 O(活跃占槽数)。"""
+        with self._cond:
+            return frozenset(run_id for run_id, _attempt_id in self._occupied_attempts if run_id)
+
+    def occupied_attempts_for_run(self, run_id: str) -> frozenset[str]:
+        """只读返回指定子代理当前仍占槽（含未确认退出保留）的 attempt_id 集合。"""
+        with self._cond:
+            return frozenset(
+                attempt_id
+                for occupied_run, attempt_id in self._occupied_attempts
+                if occupied_run == run_id and attempt_id
+            )
+
     def _forget_attempt_locked(self, lease):
         if lease._attempt_key is not None:
             self._decrement_map_locked(self._occupied_attempts, lease._attempt_key)
@@ -640,6 +654,18 @@ def runner_attempt_occupies_slot(run_id: str, attempt_id: str) -> bool:
     """只观察既有的 runner 闸门，不为查询创建单例。"""
     gate = _runner_gate
     return gate is not None and gate.attempt_occupies_slot(run_id, attempt_id)
+
+
+def occupied_runner_attempt_run_ids() -> frozenset[str]:
+    """只观察既有 runner 闸门当前仍占槽的 run_id 集合，不为查询创建单例。"""
+    gate = _runner_gate
+    return gate.occupied_attempt_run_ids() if gate is not None else frozenset()
+
+
+def occupied_runner_attempts_for_run(run_id: str) -> frozenset[str]:
+    """只观察既有 runner 闸门中指定 run_id 当前仍占槽的 attempt_id 集合。"""
+    gate = _runner_gate
+    return gate.occupied_attempts_for_run(run_id) if gate is not None else frozenset()
 
 
 # LLM: Q-03②：宿主关门（模型调用准入关闭）不在名额归还路径上；关门后唤醒 runner 闸门全部排队者，让它们在撤回检查里

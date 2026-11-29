@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ....observability import health_metrics
 from ....subagents import runner_completion_wake
 from ....subagents.capability_auto_grant import auto_grant_open_requests
 from ....subagents.manager import (
@@ -46,6 +47,79 @@ from .start_receipt import auto_start_accepted
 
 _LOGGER = logging.getLogger(__name__)
 _SUPERVISION_TLS = threading.local()
+_PENDING_DEFERRAL_LOCK = threading.Lock()
+_PENDING_DEFERRAL_STATE: dict[str, Any] = {
+    "total_events": 0,
+    "total_runs": 0,
+    "by_stage": {},
+    "last_deferred_at": 0.0,
+    "recent_run_ids": [],
+}
+
+
+def supervision_pending_deferral_snapshot() -> dict[str, Any]:
+    """返回监督巡查因待提交规范行而局部推迟的合并计数，供 /status 零 I/O 暴露。"""
+    with _PENDING_DEFERRAL_LOCK:
+        return {
+            "total_events": int(_PENDING_DEFERRAL_STATE["total_events"]),
+            "total_runs": int(_PENDING_DEFERRAL_STATE["total_runs"]),
+            "by_stage": dict(_PENDING_DEFERRAL_STATE["by_stage"]),
+            "last_deferred_at": float(_PENDING_DEFERRAL_STATE["last_deferred_at"]),
+            "recent_run_ids": list(_PENDING_DEFERRAL_STATE["recent_run_ids"]),
+        }
+
+
+health_metrics.register_health_provider(
+    "execution",
+    "supervision_pending_deferrals",
+    supervision_pending_deferral_snapshot,
+)
+
+
+def _split_pending_load_errors(
+    load_errors: Sequence[Any],
+) -> tuple[list[dict[str, Any]], int]:
+    deferred = [
+        err for err in load_errors
+        if isinstance(err, dict) and err.get("reason") == "pending_canonical_commit"
+    ]
+    return deferred, len(load_errors) - len(deferred)
+
+
+def _record_supervision_pending_deferrals(
+    stage: str,
+    deferred: Sequence[dict[str, Any]],
+) -> None:
+    if not deferred:
+        return
+    run_ids = list(dict.fromkeys(
+        str(item.get("run_id") or "").strip()
+        for item in deferred
+        if isinstance(item, dict) and str(item.get("run_id") or "").strip()
+    ))
+    count = len(run_ids) or len(deferred)
+    now = time.time()
+    with _PENDING_DEFERRAL_LOCK:
+        _PENDING_DEFERRAL_STATE["total_events"] = int(_PENDING_DEFERRAL_STATE["total_events"]) + 1
+        _PENDING_DEFERRAL_STATE["total_runs"] = int(_PENDING_DEFERRAL_STATE["total_runs"]) + count
+        by_stage = _PENDING_DEFERRAL_STATE["by_stage"]
+        by_stage[stage] = int(by_stage.get(stage, 0)) + count
+        _PENDING_DEFERRAL_STATE["last_deferred_at"] = now
+        recent = list(_PENDING_DEFERRAL_STATE["recent_run_ids"])
+        for run_id in run_ids:
+            if run_id in recent:
+                recent.remove(run_id)
+            recent.append(run_id)
+        _PENDING_DEFERRAL_STATE["recent_run_ids"] = recent[-16:]
+    collector = getattr(_SUPERVISION_TLS, "pending_deferred", None)
+    if isinstance(collector, list):
+        collector.extend(deferred)
+    _LOGGER.debug(
+        "supervision deferred pending runs (stage=%s, count=%d): %s",
+        stage,
+        len(deferred),
+        ",".join(run_ids),
+    )
 
 
 def _is_index_level_load_error(error: Any) -> bool:
@@ -152,8 +226,8 @@ def _pending_run_receipt(run_id: str, *, stage: str, coverage: str = "unknown",
     }
 
 
-# LLM: SQLite 索引不可用仍 fail-closed 外抛，但单条坏 canonical 行只隔离计数并放行其余健康兄弟 run。
-# 函数用途: 为监督巡查读取可恢复候选列表，避免一条坏 task.json 阻塞整个 owner 监督。
+# LLM: SQLite 索引不可用仍 fail-closed 外抛，但单条坏 canonical 行隔离计数、单条待提交行局部推迟并放行健康兄弟 run。
+# 函数用途: 为监督巡查读取可恢复候选列表，避免单条待提交或坏 task.json 阻塞同域健康兄弟监督。
 def _select_supervision_recovery_runs(
     manager: Any,
     predicate: Callable[[Any], bool] | None = None,
@@ -162,11 +236,30 @@ def _select_supervision_recovery_runs(
 ) -> list[Any]:
     if not isinstance(manager, SubAgentManager):
         return select_recovery_runs(manager, predicate)
-    report = manager.list_recovery_runs_report()
+    if (
+        "list_recovery_runs_report" not in getattr(manager, "__dict__", {})
+        and getattr(type(manager), "list_recovery_runs_report", None) is SubAgentManager.list_recovery_runs_report
+    ):
+        report = manager.list_recovery_runs_report(tolerate_pending=True)
+    else:
+        report = manager.list_recovery_runs_report()
     report_errors = list(getattr(report, "load_errors", ()) or ())
     if report_errors:
         _raise_on_index_errors(report_errors, "subagent recovery index unavailable")
         _record_supervision_canonical_errors("recovery", report_errors, errors_out)
+    deferred = [
+        _pending_run_receipt(
+            run_id,
+            stage="recovery_selection",
+            coverage=str(getattr(report, "coverage", "unknown") or "unknown"),
+            generation=str(getattr(report, "generation", "unknown") or "unknown"),
+        )
+        for run_id in getattr(report, "pending_ids", ())
+    ]
+    if deferred:
+        if errors_out is not None:
+            errors_out.extend(deferred)
+        _record_supervision_pending_deferrals("recovery_selection", deferred)
     runs = list(getattr(report, "runs", ()) or ())
     return [task for task in runs if predicate is None or predicate(task)]
 
@@ -209,7 +302,7 @@ def _select_supervision_current_runs(
     if deferred:
         if errors_out is not None:
             errors_out.extend(deferred)
-        _LOGGER.info("supervision deferred pending runs: %s", deferred)
+        _record_supervision_pending_deferrals("current_selection", deferred)
     runs = list(getattr(report, "runs", ()) or ())
     return [task for task in runs if predicate is None or predicate(task)]
 
@@ -243,6 +336,8 @@ def auto_capability_sweep(agent: Any, signal: Any, *, tolerate_pending: bool = F
     pending = (tolerate_pending and run_id and isinstance(manager, SubAgentManager)
                and manager.persistence.run_index.pending_record(run_id) is not None)
     deferred = [_pending_run_receipt(run_id, stage="pre_wake_exact_run")] if pending else []
+    if deferred:
+        _record_supervision_pending_deferrals("pre_wake_exact_run", deferred)
     if run_id and not pending:
         try:
             grants = auto_grant_open_requests(manager, run_id)
@@ -426,11 +521,16 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     manager = getattr(agent, "subagents", None)
     if manager is None:
         return summary
+    load_errors: list[dict[str, Any]] = []
     tasks = _select_supervision_current_runs(
         manager,
         lambda task: known_failure_type(getattr(task, "failure_type", "")) in PROVIDER_SUPPLY_FAILURE_TYPES,
         statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)),
+        errors_out=load_errors,
     )
+    deferred, _ = _split_pending_load_errors(load_errors)
+    if deferred:
+        summary["pending_deferred"] = deferred
     if not tasks:
         return summary
     policy = RunnerCandidatePolicy(
@@ -721,8 +821,11 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
         "canonical_row_load_errors": 0,
     }
     canonical_errors: list[dict[str, Any]] = []
+    pending_deferred: list[dict[str, Any]] = []
     prev_collector = getattr(_SUPERVISION_TLS, "canonical_errors", None)
+    prev_deferred = getattr(_SUPERVISION_TLS, "pending_deferred", None)
     _SUPERVISION_TLS.canonical_errors = canonical_errors
+    _SUPERVISION_TLS.pending_deferred = pending_deferred
     try:
         try:
             manager = getattr(agent, "subagents", None)
@@ -825,9 +928,15 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
             )
             if error_run_ids:
                 summary["canonical_row_load_error_ids"] = error_run_ids
+        if pending_deferred:
+            summary["pending_deferred"] = pending_deferred
+            summary["pending_deferred_count"] = len(pending_deferred)
+        else:
+            summary.pop("pending_deferred", None)
         return summary
     finally:
         _SUPERVISION_TLS.canonical_errors = prev_collector
+        _SUPERVISION_TLS.pending_deferred = prev_deferred
 
 
 # LLM: 只将既有回收记录投影到当前监督摘要，不读取 manager、不改运行账；逐项写回保持原异常时已算出的诊断。
@@ -887,7 +996,7 @@ def _merge_orphan_revive_summary(
 
 # LLM: 一路等待巡检失败不停止其他监督，但必须留下独立失败计数而非零检查假健康。
 # 函数用途: 调和直属等待账，把成功扫描与读取失败分开计数并记录告警。
-def _reconcile_direct_parent_waits(agent: Any) -> dict[str, int]:
+def _reconcile_direct_parent_waits(agent: Any) -> dict[str, object]:
     load_errors: list[dict[str, Any]] = []
     try:
         from ....subagents.direct_parent_lifecycle import (
@@ -905,23 +1014,41 @@ def _reconcile_direct_parent_waits(agent: Any) -> dict[str, int]:
             if manager is not None
             else []
         )
-        decisions = [_reconcile_parent_wait(manager, str(task.id)) for task in parents]
-        return {
-            "direct_parent_waits_checked": len(parents),
+        deferred, canonical_count = _split_pending_load_errors(load_errors)
+        decisions = []
+        for task in parents:
+            try:
+                decisions.append(_reconcile_parent_wait(manager, str(task.id)))
+            except SubagentRunIndexUnavailable as exc:
+                if getattr(exc, "pending_canonical_commit", False) is True:
+                    receipt = _pending_run_receipt(str(task.id), stage="direct_parent_wait")
+                    deferred.append(receipt)
+                    _record_supervision_pending_deferrals("direct_parent_wait", [receipt])
+                    continue
+                raise
+        result: dict[str, object] = {
+            "direct_parent_waits_checked": len(decisions),
             "direct_parent_waits_released": sum(item.should_resume for item in decisions),
             "direct_parent_waits_errors": 0,
-            "canonical_row_load_errors": len(load_errors),
+            "canonical_row_load_errors": canonical_count,
         }
+        if deferred:
+            result["pending_deferred"] = deferred
+        return result
     except SubagentRunIndexUnavailable:
         raise
     except Exception:
         _LOGGER.warning("supervision direct parent wait reconcile failed", exc_info=True)
-        return {
+        deferred, canonical_count = _split_pending_load_errors(load_errors)
+        result = {
             "direct_parent_waits_checked": 0,
             "direct_parent_waits_released": 0,
             "direct_parent_waits_errors": 1,
-            "canonical_row_load_errors": len(load_errors),
+            "canonical_row_load_errors": canonical_count,
         }
+        if deferred:
+            result["pending_deferred"] = deferred
+        return result
 
 
 # LLM: C4 接替提示开关只读唯一 capability 快照（capability_config_for_agent，缺省值与 YAML 同为关）；读不到配置按关闭处理。
@@ -1473,16 +1600,20 @@ def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, int]:
     tasks = _select_supervision_recovery_runs(
         manager, needs_reconcile, errors_out=load_errors
     )
+    deferred, canonical_count = _split_pending_load_errors(load_errors)
     if acknowledged and isinstance(manager, SubAgentManager):
         manager.persistence.run_index.acknowledge_source_lifecycles(acknowledged)
     if not tasks:
-        return {
+        empty: dict[str, object] = {
             "parent_closed_cancelled": 0,
             "parent_recovery_held": 0,
             "source_workers_completed": 0,
             "source_workers_completion_pending": 0,
-            "canonical_row_load_errors": len(load_errors),
+            "canonical_row_load_errors": canonical_count,
         }
+        if deferred:
+            empty["pending_deferred"] = deferred
+        return empty
     decisions = conversation_lifecycle_decisions(agent, tasks)
     cancelled = 0
     completed = 0
@@ -1506,13 +1637,16 @@ def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, int]:
             continue
         if not decision.should_cancel:
             held += 1
-    return {
+    result: dict[str, object] = {
         "parent_closed_cancelled": cancelled,
         "parent_recovery_held": held,
         "source_workers_completed": completed,
         "source_workers_completion_pending": completion_pending,
-        "canonical_row_load_errors": len(load_errors),
+        "canonical_row_load_errors": canonical_count,
     }
+    if deferred:
+        result["pending_deferred"] = deferred
+    return result
 
 
 # LLM: 父级清理不是新取消指令；只有未结束 child 可进入取消工具，不能把 FAILED 等终态改成 CANCELLED。
@@ -1714,5 +1848,6 @@ __all__ = [
     "auto_start_stalled_orphans",
     "complete_settled_source_worker",
     "supervise_stalled_orphans",
+    "supervision_pending_deferral_snapshot",
     "sweep_applies_to_reason",
 ]
