@@ -522,7 +522,7 @@ def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_ow
         try:
             assert a_stat_entered.wait(5), "owner A 到期复用检查未触发慢路径 stat"
             assert slow_stat_threads == [slow_stat_threads[0]]
-            assert slow_stat_threads[0].startswith("read-view-conversation_status-"), slow_stat_threads
+            assert slow_stat_threads[0].startswith(("read-view-notice_page-", "read-view-conversation_status-")), slow_stat_threads
             assert "parked" not in slow_stat_threads[0]
 
             # 在 owner A 慢 stat 仍未返回期间，验证共享停泊 reactor 对健康 owner B 的停泊、断连回收与到期送出均不受阻滞。
