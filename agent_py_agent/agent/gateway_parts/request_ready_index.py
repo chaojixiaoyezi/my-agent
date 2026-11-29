@@ -781,6 +781,8 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
 class ReadyCursor:
     queue: tuple[float, int, float, str] | None
     owners: tuple[float, int, float, str] | None
+    route_after: tuple[str, float, int, float, str] | None = None
+    deadline_after: tuple[float, float, int, float, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -829,47 +831,105 @@ def _provider_backoff_row_deferred(
     return None
 
 
-def _select_gated_ready_queue_rows(
+def _select_gated_deadline_rows(
     db: sqlite3.Connection,
     *,
     current: float,
-    bound: tuple[float, int, float, str],
-    initial: tuple[float, int, float, str],
-    blocked_keys: set[str],
-    half_open_keys: set[str],
-) -> tuple[list[tuple], float | None, bool]:
-    """在存在受控退避/半开线路时按局部索引与跳扫 O(log N + page) 拉取候选，绝不扫过积压阻断行。"""
-    merged: dict[str, tuple] = {}
-    wake_hint: float | None = None
-    route_scan_truncated = False
-
-    # 1) 普通请求、已取消、已终态或旧版 v3 写入（backoff_revision<>revision）走 requests_plain_due 局部索引。
-    for row in db.execute(
-        """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-           FROM requests
-           WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)
-             AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-           ORDER BY due, rank, queued, name LIMIT ?""",
-        (current, *bound, _PAGE + 1),
-    ):
-        merged[row[0]] = row
-
-    # 2) 已到硬截止期的退避请求走 requests_backoff_deadline 局部索引，O(log N + page) 跳过全部未到期阻断行。
-    for row in db.execute(
+    deadline_bound: tuple[float, float, int, float, str],
+    selected_by_name: dict[str, tuple],
+    capacity: int,
+) -> tuple[float, float, int, float, str] | None:
+    """按 requests_backoff_deadline 键集分页 O(log N + page) 拉取已到硬截止期的退避请求。"""
+    if len(selected_by_name) >= capacity:
+        exists = db.execute(
+            """SELECT 1 FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                 AND retry_deadline>0 AND retry_deadline<=?
+                 AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
+               ORDER BY retry_deadline, due, rank, queued, name LIMIT 1""",
+            (current, *deadline_bound),
+        ).fetchone()
+        return deadline_bound if exists is not None else None
+    fetched = db.execute(
         """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
            FROM requests
            WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
              AND retry_deadline>0 AND retry_deadline<=?
+             AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
            ORDER BY retry_deadline, due, rank, queued, name LIMIT ?""",
-        (current, _PAGE + 1),
-    ):
-        if bound == initial or (row[2], row[3], row[4], row[0]) > bound:
-            merged.setdefault(row[0], row)
+        (current, *deadline_bound, _PAGE + 1),
+    ).fetchall()
+    previous = deadline_bound
+    for row in fetched:
+        if row[0] not in selected_by_name:
+            if len(selected_by_name) >= capacity:
+                return previous
+            selected_by_name[row[0]] = row
+        previous = (float(row[6]), row[2], row[3], row[4], row[0])
+    if len(fetched) > _PAGE:
+        return previous
+    return None
 
-    # 3) 对非空 backoff_key 做有界松散索引跳扫（每次 B-tree seek 跨过整条线路，与该线路积压行数无关）。
-    route_cursor = ""
+
+def _select_gated_route_rows(
+    db: sqlite3.Connection,
+    *,
+    current: float,
+    route_bound: tuple[str, float, int, float, str],
+    blocked_keys: set[str],
+    half_open_keys: set[str],
+    selected_by_name: dict[str, tuple],
+    capacity: int,
+    accept_row: Callable[[tuple], bool],
+) -> tuple[tuple[str, float, int, float, str] | None, float | None]:
+    """按 requests_backoff_route_due 有界松散跳扫并携带独立续扫游标，永不饿死 128 条之后的健康尾线路。"""
+    cur_key, cur_due, cur_rank, cur_queued, cur_name = route_bound
+    wake_hint: float | None = None
+
+    if len(selected_by_name) >= capacity:
+        if cur_key and cur_due < math.inf and cur_key not in blocked_keys and cur_key not in half_open_keys:
+            more_in_route = db.execute(
+                """SELECT 1 FROM requests
+                   WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                     AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                   ORDER BY due, rank, queued, name LIMIT 1""",
+                (cur_key, current, cur_due, cur_rank, cur_queued, cur_name),
+            ).fetchone()
+            if more_in_route is not None:
+                return route_bound, None
+        more_routes = db.execute(
+            """SELECT 1 FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
+               ORDER BY backoff_key LIMIT 1""",
+            (cur_key,),
+        ).fetchone()
+        return ((cur_key, math.inf, 0, math.inf, "") if more_routes is not None else None), None
+
+    # A) 若上一页停在某条健康线路内部，先续完该线路剩余成熟行。
+    if cur_key and cur_due < math.inf and cur_key not in blocked_keys and cur_key not in half_open_keys:
+        fetched = db.execute(
+            """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+               FROM requests
+               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
+                 AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+               ORDER BY due, rank, queued, name LIMIT ?""",
+            (cur_key, current, cur_due, cur_rank, cur_queued, cur_name, _PAGE + 1),
+        ).fetchall()
+        previous = (cur_due, cur_rank, cur_queued, cur_name)
+        for row in fetched:
+            if row[0] not in selected_by_name:
+                if len(selected_by_name) >= capacity:
+                    return (cur_key, *previous), wake_hint
+                if accept_row(row):
+                    selected_by_name[row[0]] = row
+            previous = (row[2], row[3], row[4], row[0])
+        if len(fetched) > _PAGE:
+            return (cur_key, *previous), wake_hint
+
+    # B) 从 cur_key 之后继续按不同 backoff_key 做有界松散跳扫，每步 B-tree seek 跨过整条被阻断线路。
+    route_cursor = cur_key
     routes_seen = 0
-    while True:
+    while routes_seen < _PAGE:
         next_key_row = db.execute(
             """SELECT backoff_key FROM requests
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
@@ -877,42 +937,64 @@ def _select_gated_ready_queue_rows(
             (route_cursor,),
         ).fetchone()
         if next_key_row is None:
-            break
+            return None, wake_hint
         route_key = str(next_key_row[0])
-        route_cursor = route_key
-        routes_seen += 1
-        if routes_seen > _PAGE:
-            route_scan_truncated = True
-            break
         if route_key in blocked_keys:
+            route_cursor = route_key
+            routes_seen += 1
             continue
         if route_key in half_open_keys:
             probe_rows = db.execute(
                 """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
                    FROM requests
                    WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                     AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                     AND backoff_key=? AND due<=?
                    ORDER BY due, rank, queued, name LIMIT 2""",
-                (route_key, current, *bound),
+                (route_key, current),
             ).fetchall()
             if probe_rows:
-                merged.setdefault(probe_rows[0][0], probe_rows[0])
+                row0 = probe_rows[0]
+                if row0[0] not in selected_by_name:
+                    if len(selected_by_name) >= capacity:
+                        return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
+                    if accept_row(row0):
+                        selected_by_name[row0[0]] = row0
                 if len(probe_rows) > 1:
                     probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
                     wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
+            route_cursor = route_key
+            routes_seen += 1
             continue
-        for row in db.execute(
+        if len(selected_by_name) >= capacity:
+            return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
+        fetched = db.execute(
             """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
                FROM requests
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                 AND backoff_key=? AND due<=?
                ORDER BY due, rank, queued, name LIMIT ?""",
-            (route_key, current, *bound, _PAGE + 1),
-        ):
-            merged.setdefault(row[0], row)
+            (route_key, current, _PAGE + 1),
+        ).fetchall()
+        previous = (-math.inf, -1, -math.inf, "")
+        for row in fetched:
+            if row[0] not in selected_by_name:
+                if len(selected_by_name) >= capacity:
+                    return (route_key, *previous), wake_hint
+                if accept_row(row):
+                    selected_by_name[row[0]] = row
+            previous = (row[2], row[3], row[4], row[0])
+        if len(fetched) > _PAGE:
+            return (route_key, *previous), wake_hint
+        route_cursor = route_key
+        routes_seen += 1
 
-    ordered = sorted(merged.values(), key=lambda item: (item[2], item[3], item[4], item[0]))
-    return ordered, wake_hint, route_scan_truncated
+    more_routes = db.execute(
+        """SELECT 1 FROM requests
+           WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
+           ORDER BY backoff_key LIMIT 1""",
+        (route_cursor,),
+    ).fetchone()
+    return ((route_cursor, math.inf, 0, math.inf, "") if more_routes is not None else None), wake_hint
 
 
 def _probe_blocked_routes_wake(
@@ -922,31 +1004,34 @@ def _probe_blocked_routes_wake(
     blocked_open: dict[str, float],
     blocked_keys: tuple[str, ...],
 ) -> float | None:
-    """用 O(log N) 存在性与最早截止索引探针计算被阻断线路的唤醒时刻，不做全量 COUNT/GROUP BY。"""
+    """按最早到期顺序 O(log N) 探测被阻断线路的存在性与全局最早硬截止，避免 256 条线路下重复扫描。"""
+    def _base_wake(key: str) -> float:
+        return blocked_open[key] if key in blocked_open else current + PROVIDER_HALF_OPEN_POLL_SECONDS
+
     earliest: float | None = None
-    for key in blocked_keys:
+    for key in sorted(blocked_keys, key=_base_wake):
         if db.execute(
             """SELECT 1 FROM requests
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND backoff_key=? AND due<=?
                ORDER BY due, rank, queued, name LIMIT 1""",
             (key, current),
-        ).fetchone() is None:
-            continue
-        base_wake = blocked_open[key] if key in blocked_open else current + PROVIDER_HALF_OPEN_POLL_SECONDS
+        ).fetchone() is not None:
+            earliest = _base_wake(key)
+            break
+
+    if earliest is not None:
         deadline_row = db.execute(
             """SELECT retry_deadline FROM requests
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND backoff_key=? AND retry_deadline>?
+                 AND retry_deadline>0 AND retry_deadline>?
                ORDER BY retry_deadline LIMIT 1""",
-            (key, current),
+            (current,),
         ).fetchone()
-        route_wake = (
-            min(base_wake, float(deadline_row[0]))
-            if deadline_row is not None and float(deadline_row[0]) > 0.0
-            else base_wake
-        )
-        earliest = route_wake if earliest is None else min(earliest, route_wake)
+        if deadline_row is not None:
+            dl = float(deadline_row[0])
+            if 0.0 < dl < earliest:
+                earliest = dl
     return earliest
 
 
@@ -956,9 +1041,13 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
     initial = (-math.inf, -1, -math.inf, "")
-    # 某一路游标为 None 表示已读完本轮，等另一条路追齐后才重新从头观察。
+    initial_route = ("", -math.inf, -1, -math.inf, "")
+    initial_deadline = (-math.inf, -math.inf, -1, -math.inf, "")
+    # 某一路游标为 None 表示已读完本轮，等其余路径追齐后才重新从头观察。
     bound = after.queue if after is not None else initial
     owner_bound = after.owners if after is not None else initial
+    route_bound = after.route_after if after is not None else initial_route
+    deadline_bound = after.deadline_after if after is not None else initial_deadline
     active_routes = provider_backoff_active_routes(wall_now=current)
     blocked_open = {
         key: state[0] for key, state in active_routes.items() if state[0] > current
@@ -978,7 +1067,8 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     blocked = set()
     pins = {}
     has_backoff_cols = False
-    route_scan_truncated = False
+    route_next: tuple[str, float, int, float, str] | None = None
+    deadline_next: tuple[float, float, int, float, str] | None = None
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         has_backoff_cols = _has_backoff_extension(db)
         extra_cols = ", backoff_key, retry_deadline, backoff_revision, revision" if has_backoff_cols else ""
@@ -991,16 +1081,12 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         wake_at = audit_at if future is None else min(future, audit_at)
         if has_backoff_cols and gated_mode:
             if bound is not None:
-                rows, half_open_wake, route_scan_truncated = _select_gated_ready_queue_rows(
-                    db,
-                    current=current,
-                    bound=bound,
-                    initial=initial,
-                    blocked_keys=blocked_key_set,
-                    half_open_keys=half_open_keys,
-                )
-                if half_open_wake is not None:
-                    wake_at = min(wake_at, half_open_wake)
+                # 普通请求、已取消、已终态或旧版 v3 写入走 requests_plain_due 局部索引。
+                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
+                    WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)
+                      AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+                    ORDER BY due, rank, queued, name LIMIT ?""",
+                    (current, *bound, _PAGE + 1)).fetchall()
             if owner_bound is not None:
                 # 仅在 owner_heads 上读有界前缀，避免受阻 owner 积压把单次选页拖成全表扫描。
                 heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
@@ -1064,6 +1150,28 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     accepted_priority_ranks.add(rank)
             owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2, predicate=_accept_row)
             queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE, predicate=_accept_row)
+            if gated_mode:
+                if deadline_bound is not None:
+                    deadline_next = _select_gated_deadline_rows(
+                        db,
+                        current=current,
+                        deadline_bound=deadline_bound,
+                        selected_by_name=selected_by_name,
+                        capacity=_PAGE,
+                    )
+                if route_bound is not None:
+                    route_next, half_open_wake = _select_gated_route_rows(
+                        db,
+                        current=current,
+                        route_bound=route_bound,
+                        blocked_keys=blocked_key_set,
+                        half_open_keys=half_open_keys,
+                        selected_by_name=selected_by_name,
+                        capacity=_PAGE,
+                        accept_row=_accept_row,
+                    )
+                    if half_open_wake is not None:
+                        wake_at = min(wake_at, half_open_wake)
         else:
             selected_by_name = {row[0]: row for row in priority}
             owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2)
@@ -1110,10 +1218,16 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                 wake_at = min(wake_at, deferred_wake)
                 continue
         candidates.append((path, payload))
-    cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
+    has_cursor = (
+        queue_next is not None
+        or owners_next is not None
+        or route_next is not None
+        or deadline_next is not None
+    )
+    cursor = ReadyCursor(queue_next, owners_next, route_next, deadline_next) if has_cursor else None
     return ReadySelection(
         tuple(candidates),
-        cursor is not None or bool(stale) or route_scan_truncated,
+        cursor is not None or bool(stale),
         wake_at,
         cursor,
         tuple(stale),

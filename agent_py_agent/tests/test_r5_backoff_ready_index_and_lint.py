@@ -807,3 +807,185 @@ def test_select_ready_requests_stays_bounded_under_large_outage_backlog(tmp_path
     assert gate.route_generation(route_down) > gen
     sel_after = request_ready_index.select_ready_requests(mix_paths.inbox, now=clock.now)
     assert "recover-me" in _selected_ids(sel_after)
+
+
+def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_tail(tmp_path, monkeypatch):
+    """ASTRA-A05：同 owner 下 >=128 条被阻断线路与跨页硬截止必须沿 ReadyCursor 续扫并命中尾部健康线路。"""
+    from contextlib import contextmanager
+
+    clock = _FakeClock(90_000.0)
+    gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
+    monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
+
+    paths = _make_paths(tmp_path / "tail-pagination")
+    request_ready_index.reconcile_ready_slice(paths.inbox)
+    db_path = request_ready_index._database(paths.inbox)
+
+    blocked_route_count = 135
+    blocked_routes = [f"00-blocked-route-{i:04d}" for i in range(blocked_route_count)]
+    healthy_tail_route = "zz-healthy-tail-route"
+    earliest_open = None
+    for route in blocked_routes:
+        open_until, _gen = _open_circuit(gate, route, clock=clock)
+        earliest_open = open_until if earliest_open is None else min(earliest_open, open_until)
+
+    # 单个 owner 在同 rank=2 下挂 135 条断供线路（并额外填充 5,000 条非到期阻断行验证有界跳扫），
+    # owner_head 指向第一条断供项；尾部另挂 1 条健康线路。
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = [
+            (
+                f"blk-{i:04d}.json",
+                "1:1:1:1",
+                clock.now - 50.0,
+                2,
+                float(i),
+                "",
+                0,
+                "",
+                "",
+                "0",
+                '["user","single-owner"]',
+                f"rev-blk-{i}",
+                0,
+                0,
+                blocked_routes[i],
+                1,
+                1,
+                clock.now + 600.0,
+                f"rev-blk-{i}",
+            )
+            for i in range(blocked_route_count)
+        ]
+        # 给第 0 条断供线路塞入 5,000 条非到期阻断积压，验证跳扫与分页绝不线性扫描积压行。
+        rows.extend(
+            (
+                f"bulk-{j:05d}.json",
+                "1:1:1:1",
+                clock.now - 40.0,
+                2,
+                float(1000 + j),
+                "",
+                0,
+                "",
+                "",
+                "0",
+                '["user","single-owner"]',
+                f"rev-bulk-{j}",
+                0,
+                0,
+                blocked_routes[0],
+                1,
+                1,
+                clock.now + 600.0,
+                f"rev-bulk-{j}",
+            )
+            for j in range(5_000)
+        )
+        conn.executemany(
+            """INSERT INTO requests(
+                name, stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
+                owner, revision, dirty, history_wait, backoff_key, backoff_generation,
+                backoff_deferred, retry_deadline, backoff_revision
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)",
+            ('["user","single-owner"]', 2, "blk-0000.json", clock.now - 50.0, 0.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _write_pending(
+        paths,
+        "healthy-tail",
+        user_id="single-owner",
+        not_before_at=clock.now - 10.0,
+        backoff_key=healthy_tail_route,
+    )
+    # 强制把 owner_heads 与全部 135 条断供项放在 healthy-tail 的同一个真实 owner + rank=2 下，
+    # 且 owner_head 指向第一条断供项，精准复现 ASTRA-A05 单 owner head 被阻断场景。
+    conn = sqlite3.connect(db_path)
+    try:
+        (canonical_owner,) = conn.execute(
+            "SELECT owner FROM requests WHERE name='healthy-tail.json'"
+        ).fetchone()
+        conn.execute("UPDATE requests SET owner=? WHERE owner='[\"user\",\"single-owner\"]'", (canonical_owner,))
+        conn.execute("UPDATE requests SET rank=2 WHERE name='healthy-tail.json'")
+        conn.execute("DELETE FROM owner_heads")
+        conn.execute(
+            "INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)",
+            (canonical_owner, 2, "blk-0000.json", clock.now - 50.0, 0.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 第 1 页：扫描前 128 条被阻断线路后截断，必须返回非空 ReadyCursor.route_after（严禁 more=True, cursor=None）。
+    real_connect = request_ready_index.private_projection_connection
+    page_ops: list[int] = []
+
+    def select_measured(after):
+        ops = [0]
+
+        @contextmanager
+        def instrumented(*args, **kwargs):
+            with real_connect(*args, **kwargs) as db:
+                db.set_progress_handler(lambda: (ops.__setitem__(0, ops[0] + 1), 0)[1], 1)
+                try:
+                    yield db
+                finally:
+                    db.set_progress_handler(None, 0)
+
+        monkeypatch.setattr(request_ready_index, "private_projection_connection", instrumented)
+        try:
+            res = request_ready_index.select_ready_requests(paths.inbox, now=clock.now, after=after)
+        finally:
+            monkeypatch.setattr(request_ready_index, "private_projection_connection", real_connect)
+        page_ops.append(ops[0])
+        return res
+
+    page1 = select_measured(None)
+    assert _selected_ids(page1) == []
+    assert page1.more is True and page1.cursor is not None
+    assert page1.cursor.route_after is not None
+    assert page1.next_due is not None and abs(page1.next_due - earliest_open) <= 0.05
+
+    # 第 2 页：从 route_after 续扫，跳过剩余 7 条被阻断线路后立即命中尾部健康线路并干净结束本轮。
+    page2 = select_measured(page1.cursor)
+    assert _selected_ids(page2) == ["healthy-tail"]
+    assert page2.cursor is None and page2.more is False
+    assert page2.next_due is not None and abs(page2.next_due - earliest_open) <= 0.05
+    assert max(page_ops) < 60_000, f"gated route pagination scanned too many SQLite VM ops: {page_ops}"
+
+    # 跨页硬截止期（135 条已到期 retry_deadline > _PAGE=128）：连同尾部健康线路在有界分页内 100% 全部发现。
+    expected_expired = set()
+    for idx in range(135):
+        req_id = f"exp-dl-{idx:03d}"
+        expected_expired.add(req_id)
+        _write_pending(
+            paths,
+            req_id,
+            user_id="single-owner",
+            not_before_at=clock.now + 120.0,
+            backoff_key=blocked_routes[idx % blocked_route_count],
+            retry_deadline_at=clock.now - 10.0 + idx * 0.001,
+        )
+
+    seen_ids: set[str] = set()
+    cursor = None
+    pages = 0
+    while True:
+        pages += 1
+        assert pages <= 6, f"pagination did not terminate cleanly in bounded pages (seen={len(seen_ids)})"
+        page = request_ready_index.select_ready_requests(paths.inbox, now=clock.now, after=cursor)
+        seen_ids.update(_selected_ids(page))
+        if page.more:
+            assert page.cursor is not None or page.stale_names
+        if page.cursor is None:
+            break
+        cursor = page.cursor
+    assert expected_expired <= seen_ids
+    assert "healthy-tail" in seen_ids
