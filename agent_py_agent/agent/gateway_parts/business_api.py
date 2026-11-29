@@ -1594,11 +1594,9 @@ def _business_view_call(services, service, action, params, actor, call):
     index_paths = service.read_view_index_paths()
 
     def stamp():
-        return directory_stamp((
-            storage.threads_dir, storage.session_tasks_dir, storage.background_claims_dir,
-            storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir,
-            *index_paths,
-        ))
+        return directory_stamp(storage.threads_dir, storage.session_tasks_dir, storage.background_claims_dir,
+                               storage.guidance_dir, storage.wake_queue_dir, storage.wake_quarantine_dir,
+                               *index_paths)
 
     spaces = set()
     if action == 'background_agents.list' and (space := params.get('space_id')):
