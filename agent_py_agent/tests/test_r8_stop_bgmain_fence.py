@@ -320,9 +320,10 @@ def test_stop_active_task_reraises_lock_deadline_and_handles_bg_rotated_attempt(
     assert outstanding["candidates"]["roots"] == ["message"]
     assert "fence_errors" not in outstanding
 
-    with stop_targets_scope(manifest):
+    with stop_targets_scope(manifest, stop_id="stop-bg-rotated"):
         assert stop_convergence.stop_root_generation_allowed("message", repo) is True
         prepared = control_service._prepare_main_task_stop(agent, record, "message", scope)
+    assert repo.main_agent_run_stop_fenced("message") is True
     assert prepared.task_link is not None
     assert prepared.resources is not None
     assert not prepared.preparation_errors
@@ -1253,3 +1254,330 @@ def test_named_work_runtime_db_sqlite_row_fallback_and_self_exemption(tmp_path: 
     # Once settled in RuntimeRepository, sqlite3.Row fallback yields ().
     assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"], status="done")["settled"]
     assert active_task_runtime_interrupt_names(minimal_agent, task_id) == ()
+
+
+@pytest.mark.parametrize("scope_kind", ["thread", "session"])
+@pytest.mark.parametrize("a2_state", ["between_slices", "running"])
+@pytest.mark.parametrize("same_id", [False, True])
+def test_turn_stop_fences_rotated_bg_attempt_across_scopes_and_preserves_gen2_gen3(
+    gateway, scope_kind, a2_state, same_id  # noqa: F811
+):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.agent.runtime_db.operations import RuntimeStopFenced
+    from agent_py_agent.agent.runtime_db.repository import BACKGROUND_INVOCATION_SOURCES
+    from agent_py_agent.tests.test_stop_convergence_state_machine import (
+        _queued,
+        _receipt_path,
+        _request,
+        _thread,
+    )
+
+    root_task = "gwreq-msg-r8f1" if same_id else "task-r8f1"
+    request_id = "gwreq-msg-r8f1" if same_id else "req-r8f1"
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    store.tasks.bind({"task_id": root_task, "thread_id": thread.thread_id, "status": "active"})
+    queued = _queued(gateway, thread, request_id)
+    processing = paths.processing / queued.name
+    queued.rename(processing)
+    write_json_file_atomic(
+        processing,
+        {
+            **read_json_file(processing),
+            "status": "processing",
+            "turn_phase": "open",
+            "execution_attempt_id": "transport",
+            "conversation_task_id": root_task,
+        },
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id=root_task,
+        run_id="main",
+        thread_id=thread.thread_id,
+        role="main",
+    )
+    assert GatewayTaskBindingWriter(
+        processing, request_id, execution_attempt_id="transport"
+    ).bind_runtime_authority(
+        {
+            "invocation_run_id": request_id,
+            "task_id": root_task,
+            "run_id": "main",
+            "agent_run_id": run["agent_run_id"],
+            "attempt_id": run["attempt_id"],
+        }
+    )
+    a1 = run["attempt_id"]
+    assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=a1, status="done")["settled"]
+    a2 = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")["attempt_id"]
+    if a2_state == "between_slices":
+        assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=a2, status="done")["settled"]
+
+    body = {"message_id": f"stop-rot-{scope_kind}-{a2_state}-{same_id}", "scope": scope_kind}
+    code, resp = _request(gateway, "POST", "/client/turn-stop", body)
+    assert code == 202
+    op_id = resp["operation_id"]
+    manifest = read_json_file(_receipt_path(gateway, op_id))["stop_manifest"]
+    assert manifest.get("fence_errors") is None
+    assert [thread.thread_id, run["agent_run_id"], a2] in manifest["stop_attempts"]
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        fences = conn.execute("SELECT attempt_id, stop_id FROM thread_stop_fences").fetchall()
+    assert (a2, op_id) in fences
+    assert repo.main_agent_run_stop_fenced(root_task) is True
+
+    for source in sorted(BACKGROUND_INVOCATION_SOURCES):
+        with pytest.raises(RuntimeStopFenced):
+            repo.create_attempt(run["agent_run_id"], invocation_source=source)
+
+    # Even if a previously running A2 had not settled in RuntimeDB before background exit,
+    # once A2 settles, background sources remain fenced while explicit user foreground (Gen 2)
+    # and post-Gen-2 background continuation (Gen 3) remain allowed.
+    if repo.get_attempt(a2)["status"] == "running":
+        assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=a2, status="cancelled")[
+            "settled"
+        ]
+        for source in sorted(BACKGROUND_INVOCATION_SOURCES):
+            with pytest.raises(RuntimeStopFenced):
+                repo.create_attempt(run["agent_run_id"], invocation_source=source)
+
+    gen2 = repo.create_attempt(run["agent_run_id"], invocation_source="")
+    assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=gen2["attempt_id"], status="done")[
+        "settled"
+    ]
+    gen3 = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+    assert gen3["attempt_id"] != a2
+
+
+def test_prepare_main_task_stop_fences_late_rotated_bg_attempt_before_cancel(gateway):  # noqa: F811
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.stop_convergence import stop_targets_scope
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _queued, _thread
+
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    task_id = "task-late-rot"
+    req_id = "req-late-rot"
+    store.tasks.bind({"task_id": task_id, "thread_id": thread.thread_id, "status": "active"})
+    queued = _queued(gateway, thread, req_id)
+    processing = paths.processing / queued.name
+    queued.rename(processing)
+    write_json_file_atomic(
+        processing,
+        {
+            **read_json_file(processing),
+            "status": "processing",
+            "turn_phase": "open",
+            "execution_attempt_id": "exec-late-1",
+            "conversation_task_id": task_id,
+        },
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id=task_id,
+        run_id="main",
+        thread_id=thread.thread_id,
+        role="main",
+    )
+    a1 = run["attempt_id"]
+    assert GatewayTaskBindingWriter(
+        processing, req_id, execution_attempt_id="exec-late-1"
+    ).bind_runtime_authority(
+        {
+            "invocation_run_id": req_id,
+            "task_id": task_id,
+            "run_id": "main",
+            "agent_run_id": run["agent_run_id"],
+            "attempt_id": a1,
+        }
+    )
+    assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=a1, status="done")["settled"]
+    a2 = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")["attempt_id"]
+
+    linked_record = control_service._GatewayRequestRecord(processing, read_json_file(processing))
+    active_record = control_service._GatewayRequestRecord(
+        None,
+        {
+            "id": task_id,
+            "request_id": task_id,
+            "conversation_thread_id": thread.thread_id,
+            "conversation_task_link_status": "active",
+            "conversation_cancellation_scope": "foreground",
+        },
+        "task",
+        linked_request=linked_record,
+    )
+    scope = GatewayControlScope(user_id="u-1", channel="feishu", conversation_id="c-1")
+    manifest_only_a1 = {
+        "schema": "gateway_stop_manifest.v1",
+        "complete": True,
+        "candidates": {"turns": [], "requests": [req_id], "roots": [task_id], "processes": []},
+        "stop_attempts": [[thread.thread_id, run["agent_run_id"], a1]],
+    }
+
+    # Without stop_id in scope, rebind must refuse rather than cancelling unfenced A2.
+    with stop_targets_scope(manifest_only_a1, stop_id=""):
+        with pytest.raises(ValueError, match="补封"):
+            control_service._prepare_main_task_stop(agent, active_record, task_id, scope)
+    link_pending = store.tasks.load(task_id)
+    assert link_pending is not None and link_pending.status == "active"
+
+    # With stop_id, rebind fences A2 under stop_id BEFORE cancelling.
+    with stop_targets_scope(manifest_only_a1, stop_id="stop-late-rebind"):
+        prepared = control_service._prepare_main_task_stop(agent, active_record, task_id, scope)
+    assert prepared.task_link is not None
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        fences = conn.execute("SELECT attempt_id, stop_id FROM thread_stop_fences").fetchall()
+    assert (a2, "stop-late-rebind") in fences
+    assert repo.main_agent_run_stop_fenced(task_id) is True
+
+
+@pytest.mark.parametrize("reason", ["thread_goal_continue", "scheduled_job_due"])
+def test_bg_first_delivery_bare_name_and_prepare_main_task_stop_else_reach_managed_slice(tmp_path: Path, reason: str):
+    from agent_py_agent.agent.concurrency.interrupt import (
+        interrupt_by_name,
+        is_interrupted,
+        is_interruptible_registered,
+    )
+
+    repo = RuntimeRepository(tmp_path / "runtime.sqlite3")
+    task_id = "gwreq-msg-first-delivery"
+    run = repo.record_run_creation(
+        owner_id="owner-a",
+        conversation_task_id=task_id,
+        thread_id="thread-fd",
+        run_id="main",
+        role="main",
+    )
+    started = threading.Event()
+    release = threading.Event()
+    seen: dict[str, object] = {}
+
+    class FakeClaims:
+        def acquire(self, _payload):
+            return {"claim_id": "claim-fd-1"}
+
+        def finish(self, payload):
+            return {"status": payload.get("status", "finished")}
+
+        def renew(self, *args, **kwargs):
+            return {"status": "running"}
+
+        def load(self, *args, **kwargs):
+            return {"status": "running"}
+
+    def run_once(kwargs):
+        seen["bare_registered"] = is_interruptible_registered(conversation_request_interrupt_name(task_id))
+        seen["claim_registered"] = is_interruptible_registered(conversation_claim_interrupt_name("claim-fd-1"))
+        seen["attempt_registered"] = is_interruptible_registered(
+            conversation_request_attempt_interrupt_name(task_id, kwargs.get("attempt_id") or run["attempt_id"])
+        )
+        started.set()
+        assert release.wait(5)
+        seen["interrupted"] = is_interrupted()
+        return None
+
+    deps = BackgroundClaimDependencies(
+        claims=FakeClaims(),  # type: ignore[arg-type]
+        claim_scope_id=lambda _t, _k: "",
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=repo.recovery_claim_scope,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            Context().run,
+            run_claimed,
+            deps,
+            {"thread_id": "thread-fd", "task_id": task_id, "reason": reason},
+        )
+        assert started.wait(5)
+        try:
+            delivered = interrupt_by_name(conversation_request_interrupt_name(task_id))
+        finally:
+            release.set()
+            fut.result(timeout=5)
+
+    assert seen["bare_registered"] is True
+    assert seen["claim_registered"] is True
+    assert seen["attempt_registered"] is True
+    assert delivered is True
+    assert seen["interrupted"] is True
+
+    # Also verify control_service._prepare_main_task_stop else branch (no expected_execution target.runtime_authority)
+    # interrupts a live managed thread_goal_continue slice cleanly.
+    agent, thread, goal, goal_run, scope_id = _prepare_detached_named_goal_agent(tmp_path / "stop_else", name="兜底停止")
+    goal_repo = agent.subagents.runtime_db
+    else_entered = threading.Event()
+    else_release = threading.Event()
+    else_seen: dict[str, object] = {}
+
+    def else_run_once(_kwargs):
+        goal_repo.create_attempt(goal_run["agent_run_id"], invocation_source="background_main_agent")
+        else_entered.set()
+        assert else_release.wait(10)
+        else_seen["interrupted"] = is_interrupted()
+        return {"status": "done"}
+
+    goal_deps = BackgroundClaimDependencies(
+        claims=agent.conversation_store.claims,
+        claim_scope_id=lambda _t, _k: scope_id,
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=else_run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=goal_repo.recovery_claim_scope,
+    )
+    active_record = control_service._GatewayRequestRecord(
+        None,
+        {
+            "id": goal.task_id,
+            "request_id": goal.task_id,
+            "conversation_thread_id": thread.thread_id,
+            "conversation_task_link_status": "active",
+            "conversation_cancellation_scope": "detached",
+        },
+        "task",
+    )
+    scope = GatewayControlScope(user_id="u-1", channel="feishu", conversation_id="c-1")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f_else = pool.submit(
+            Context().run,
+            run_claimed,
+            goal_deps,
+            {"thread_id": thread.thread_id, "task_id": goal.task_id, "reason": "thread_goal_continue"},
+        )
+        assert else_entered.wait(5)
+        try:
+            res = control_service._stop_active_task(agent, active_record, scope, interrupt_only=False)
+        finally:
+            else_release.set()
+            f_else.result(timeout=10)
+
+    assert res.ok is True
+    assert else_seen.get("interrupted") is True

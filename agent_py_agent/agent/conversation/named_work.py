@@ -529,6 +529,7 @@ def _current_turn_interrupt_names(agent: object, thread_id: str) -> tuple[str, .
                     conversation_request_attempt_interrupt_name(auth_task, authority.get("attempt_id")),
                 )
     if claim_task:
+        _append_interrupt_target(targets, seen, conversation_request_interrupt_name(claim_task))
         attempt_id, _attempt_status = _resolve_main_agent_attempt(
             agent,
             claim_task,

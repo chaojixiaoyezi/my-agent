@@ -73,9 +73,27 @@ _NO_CLEANUP = object()
 # 类用途: 一次停止执行期间的候选目标过滤器与实际停止目标的收集器（只在本线程本次执行里有效）；partial 表示有选中的
 #   目标没能计入 acted。
 class _StopTargets:
-    __slots__ = ("candidates", "acted", "partial", "turn_claims", "claim_roots", "request_generations", "root_attempts")
+    __slots__ = (
+        "candidates",
+        "acted",
+        "partial",
+        "turn_claims",
+        "claim_roots",
+        "request_generations",
+        "root_attempts",
+        "stop_attempts",
+        "stop_id",
+    )
 
-    def __init__(self, candidates, turn_claims, request_generations, root_attempts) -> None:
+    def __init__(
+        self,
+        candidates,
+        turn_claims,
+        request_generations,
+        root_attempts,
+        stop_attempts=(),
+        stop_id: str = "",
+    ) -> None:
         self.candidates = candidates
         self.acted: dict[str, set[str]] = {kind: set() for kind in STOP_TARGET_KINDS}
         self.partial = False
@@ -83,6 +101,12 @@ class _StopTargets:
         self.request_generations = request_generations
         self.root_attempts = root_attempts
         self.claim_roots = frozenset(ref[1] for ref in turn_claims.values())
+        self.stop_attempts = frozenset(
+            (str(row[1]), str(row[2]))
+            for row in stop_attempts
+            if isinstance(row, (list, tuple)) and len(row) == 3 and row[1] and row[2]
+        )
+        self.stop_id = str(stop_id or "")
 
 
 _ACTIVE_TARGETS: ContextVar[_StopTargets | None] = ContextVar("gateway_stop_targets", default=None)
@@ -91,19 +115,40 @@ _ACTIVE_TARGETS: ContextVar[_StopTargets | None] = ContextVar("gateway_stop_targ
 # LLM: 冻结清单是停止目标的唯一来源；上下文之外（其他命令、测试直调停止函数）不做任何限制。
 # 函数用途: 在一次停止执行期间安装冻结候选目标的过滤器，并收集实际停止的目标。
 @contextmanager
-def stop_targets_scope(manifest: dict) -> Iterator[_StopTargets]:
+def stop_targets_scope(manifest: dict, *, stop_id: str = "") -> Iterator[_StopTargets]:
     candidates = manifest["candidates"]
-    targets = _StopTargets({
-        "requests": frozenset(candidates["requests"]),
-        "roots": frozenset(candidates["roots"]),
-        "turns": frozenset(turn for _thread_id, turn in candidates["turns"]),
-        "processes": frozenset(candidates["processes"]),
-    }, manifest.get("turn_claims") or {}, _manifest_request_generations(manifest), manifest.get("_delivery_root_attempts"))
+    targets = _StopTargets(
+        {
+            "requests": frozenset(candidates["requests"]),
+            "roots": frozenset(candidates["roots"]),
+            "turns": frozenset(turn for _thread_id, turn in candidates["turns"]),
+            "processes": frozenset(candidates["processes"]),
+        },
+        manifest.get("turn_claims") or {},
+        _manifest_request_generations(manifest),
+        manifest.get("_delivery_root_attempts"),
+        manifest.get("stop_attempts") or (),
+        stop_id,
+    )
     token = _ACTIVE_TARGETS.set(targets)
     try:
         yield targets
     finally:
         _ACTIVE_TARGETS.reset(token)
+
+
+def stop_attempt_in_frozen_scope(agent_run_id: str, attempt_id: str) -> bool | None:
+    """在冻结停止作用域内检查指定运行代次是否已写入 stop_attempts；作用域外返回 None。"""
+    active = _ACTIVE_TARGETS.get()
+    if active is None:
+        return None
+    return (str(agent_run_id or ""), str(attempt_id or "")) in active.stop_attempts
+
+
+def active_stop_operation_id() -> str:
+    """返回当前停止执行作用域绑定的原 stop_id（没有作用域或未传则返回空串）。"""
+    active = _ACTIVE_TARGETS.get()
+    return active.stop_id if active is not None else ""
 
 
 class StopRequestLockBusy(BlockingIOError):
@@ -532,6 +577,50 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
                     roots.add((thread, row["agent_run_id"], row["current_attempt_id"]))
     if not manifest["thread_ids"] and len(by_thread.get("", [])) == 1 and expected_execution is None:
         selected.add(_record_id(by_thread[""][0]))
+    # thread/expected_execution 范围冻结时，请求运行权绑定里可能仍指着已结束的 A1，
+    # 而 bg-main 已在同一 root run 上无用户介入地轮换到 A2；统一把当前后台代一并收入冻结根。
+    with _fence_observation(manifest, "root_lookup"):
+        _normalize_rotated_bg_roots_inplace(repo, roots)
+
+
+def _resolve_rotated_bg_attempt(
+    repo: object, thread: str, run_id: str, attempt_id: str
+) -> tuple[str, str, str]:
+    """若冻结代次已被无前台介入的后台续跑轮换到 current_attempt_id，解析为最新后台代。"""
+    get_run = getattr(repo, "get_agent_run", None)
+    if not callable(get_run) or not run_id or not attempt_id:
+        return (thread, run_id, attempt_id)
+    row = get_run(run_id)
+    if row is None:
+        return (thread, run_id, attempt_id)
+    current_id = str(row["current_attempt_id"] or "")
+    if (
+        current_id
+        and current_id != attempt_id
+        and _is_background_continuation_attempt(repo, run_id, (attempt_id,), current_id)
+    ):
+        return (thread, run_id, current_id)
+    return (thread, run_id, attempt_id)
+
+
+def _normalize_rotated_bg_roots_inplace(repo: object, roots: set[tuple[str, str, str]]) -> None:
+    for thread, run_id, attempt_id in list(roots):
+        resolved = _resolve_rotated_bg_attempt(repo, thread, run_id, attempt_id)
+        if resolved != (thread, run_id, attempt_id):
+            roots.add(resolved)
+
+
+def _normalize_publish_roots(
+    repo: object, roots: set[tuple[str, str, str]]
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+    publish_roots: set[tuple[str, str, str]] = set()
+    rotated_roots: set[tuple[str, str, str]] = set()
+    for thread, run_id, attempt_id in roots:
+        resolved = _resolve_rotated_bg_attempt(repo, thread, run_id, attempt_id)
+        publish_roots.add(resolved)
+        if resolved != (thread, run_id, attempt_id):
+            rotated_roots.add(resolved)
+    return publish_roots, rotated_roots
 
 
 def _manifest_request_generations(manifest):
@@ -704,9 +793,19 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
     started = manifest.get("stop_started_at") or time.time()
     if deadline is None:
         deadline = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
+    publish_roots = set(roots)
     try:
         repo = _request_agent_for_scope(agent, scope).subagents.runtime_db
-        published = repo.publish_thread_stop(sorted(roots), stop_id, deadline=deadline)
+        publish_roots, rotated_roots = _normalize_publish_roots(repo, roots)
+        if rotated_roots and "stop_attempts" in manifest:
+            existing_attempts = [list(row) for row in manifest["stop_attempts"]]
+            seen_attempts = {tuple(row) for row in existing_attempts if len(row) == 3}
+            for row in sorted(rotated_roots):
+                if row not in seen_attempts and len(existing_attempts) < _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+                    existing_attempts.append(list(row))
+                    seen_attempts.add(row)
+            manifest["stop_attempts"] = existing_attempts
+        published = repo.publish_thread_stop(sorted(publish_roots), stop_id, deadline=deadline)
     except Exception as exc:  # 仍投递停止；只有有结构码的锁忙由原车道按原身份重试。
         if request_busy:
             raise StopRequestLockBusy(stop_id) from exc
@@ -715,7 +814,8 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
             manifest = refresh_stop_runner_freeze(agent, scope, manifest)
         if detail.get("category") == "busy":
             manifest["pending_database_fence"] = {
-                "inventory_complete": manifest["complete"], "roots": [list(row) for row in sorted(roots)],
+                "inventory_complete": manifest["complete"],
+                "roots": [list(row) for row in sorted(publish_roots)],
             }
         else:
             manifest.pop("pending_database_fence", None)
@@ -1383,13 +1483,30 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
             if not (payload and payload.get("cancel_requested") is True
                     and _request_generation_matches(generations, request_id, payload)):
                 continue
-            if repo is not None and request_id in acted_roots and attempts_by_run:
-                verified = _verified_stop_attempt_ids(repo, attempts_by_run, request_id)
-                if not verified:
-                    continue
-                for aid in verified:
-                    if attempt_name := conversation_request_attempt_interrupt_name(request_id, aid):
-                        interrupt_by_name(attempt_name)
+            if repo is not None and attempts_by_run:
+                from ..runtime_db.repository import BACKGROUND_INVOCATION_SOURCES
+                from .request_binding import gateway_runtime_authority
+
+                payload_binding = gateway_runtime_authority(payload, request_id)
+                target_task_id = str((payload_binding or {}).get("task_id") or request_id)
+                target_run_id = str((payload_binding or {}).get("agent_run_id") or "")
+                if request_id in acted_roots or (target_run_id and target_run_id in attempts_by_run):
+                    verified = _verified_stop_attempt_ids(repo, attempts_by_run, target_task_id)
+                    if not verified:
+                        continue
+                    for aid in verified:
+                        if attempt_name := conversation_request_attempt_interrupt_name(target_task_id, aid):
+                            interrupt_by_name(attempt_name)
+                    current_attempt = (
+                        repo.get_attempt(verified[0])
+                        if callable(getattr(repo, "get_attempt", None))
+                        else None
+                    )
+                    current_source = str(
+                        (current_attempt["invocation_source"] if current_attempt is not None else "") or ""
+                    )
+                    if current_source in BACKGROUND_INVOCATION_SOURCES:
+                        continue
             interrupt_by_name(conversation_request_interrupt_name(request_id))
     for root_id in acted.get("roots", ()):
         inbox_payload = _record_payload(paths.inbox / f"{root_id}.json")

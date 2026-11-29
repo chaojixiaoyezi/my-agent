@@ -925,7 +925,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     if not keep_prepared:
         note_stop_obligation(paths, executing.operation_id)
     manifest = observe_stop_ptys(agent, effect_scope, executing.stop_manifest, operation_id=executing.operation_id)
-    with stop_targets_scope(manifest) as targets:
+    with stop_targets_scope(manifest, stop_id=executing.operation_id) as targets:
         try:
             result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
         except StopRequestLockBusy:
@@ -1061,7 +1061,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
         if not first_delivery or any(delivery_manifest["candidates"].values()):
             command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
             try:
-                with stop_targets_scope(delivery_manifest) as targets:
+                with stop_targets_scope(delivery_manifest, stop_id=receipt.operation_id) as targets:
                     outcome = execute_gateway_conversation_control(agent, paths, command, scope).to_dict()
             except StopRequestLockBusy:
                 pass  # 本拍已提交的目标仍经 acted/evidence 对账，未获准项由原清单补送。

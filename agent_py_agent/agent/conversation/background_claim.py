@@ -153,16 +153,14 @@ def run_claimed(
     #   这一轮**根本没注册可中断名**，取消永远停不下来（场景 5）。改成用**认领时已写下的会话任务绑定**
     #   （唤醒信封 metadata.session_task_id）作为专用可中断名 `session-task-turn:`，与前台
     #   `conversation-request:` 不同空间；**不挪用 task_id**（它挪用会让整片因 Skill 绑定校验开不出来）。
-    #   受管会话后台续跑（带 recovery_claim_scope 且非定时任务）改为专走 execution attempt/claim 隔离命名，
-    #   避免与曾同 ID 的前台请求重名导致跨代 TOCTOU 误伤；定时与无库单测仍保原名称。
-    reason = str(kwargs.get("reason") or "").strip().lower()
-    scope_isolated_bg = dependencies.recovery_claim_scope is not None and reason != "scheduled_job_due"
+    #   同时在片内登记 bare task_id、execution attempt_id 与 claim_id：首送停止/中断沿用原请求名，
+    #   冻结重投则只按库内验证通过的 attempt/claim 隔离重发，避免跨代 TOCTOU 误伤。
     registration = (
         register_interruptible(session_task_interrupt_name(_host_delivery_bound_turn(kwargs)))
         if _host_delivery_bound_turn(kwargs)
         else (
             register_interruptible(conversation_request_interrupt_name(task_id))
-            if task_id and not scope_isolated_bg
+            if task_id
             else nullcontext()
         )
     )

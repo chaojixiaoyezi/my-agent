@@ -3678,6 +3678,11 @@ def _prepare_main_task_stop(
     with owner_agent.subagents.creation_guard():
         binding = _fresh_stop_runtime_binding(active.linked_request, scope)
         if binding:
+            from .stop_convergence import (
+                active_stop_operation_id,
+                stop_attempt_in_frozen_scope,
+            )
+
             repo = owner_agent.subagents.runtime_db
             row = repo.main_agent_run_for_task(task_id)
             if (row is not None and row["agent_run_id"] == binding["agent_run_id"]
@@ -3688,7 +3693,15 @@ def _prepare_main_task_stop(
                         str(binding["attempt_id"] or ""),
                         str(row["current_attempt_id"] or ""),
                     )):
-                binding = {**binding, "attempt_id": str(row["current_attempt_id"])}
+                rotated_run_id = str(row["agent_run_id"] or "")
+                rotated_attempt_id = str(row["current_attempt_id"] or "")
+                if stop_attempt_in_frozen_scope(rotated_run_id, rotated_attempt_id) is False:
+                    stop_op_id = active_stop_operation_id()
+                    if not stop_op_id or not repo.publish_thread_stop(
+                        [(thread_id, rotated_run_id, rotated_attempt_id)], stop_op_id
+                    ):
+                        raise ValueError("停止目标的原运行在补封时发生代次变化")
+                binding = {**binding, "attempt_id": rotated_attempt_id}
             if (row is None or row["agent_run_id"] != binding["agent_run_id"]
                     or row["current_attempt_id"] != binding["attempt_id"]):
                 raise ValueError("停止目标的原运行与当前执行代次不一致")
@@ -3736,6 +3749,12 @@ def _prepare_main_task_stop(
                         interrupt_by_name(conversation_claim_interrupt_name(target.claim_id))
                     else:
                         interrupt_by_name(conversation_request_interrupt_name(task_id))
+                        from ..conversation.named_work import active_task_runtime_interrupt_names
+
+                        for runtime_target in active_task_runtime_interrupt_names(
+                            owner_agent, task_id, thread_id=thread_id,
+                        ):
+                            interrupt_by_name(runtime_target)
                     try:
                         from ..conversation.input_dependencies import cancel_task_inputs
                         cancel_task_inputs(owner_agent, task_id)
