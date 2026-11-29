@@ -418,11 +418,16 @@ def plugin_egress_plan(spec: AttemptSandboxSpec, egress_record: object) -> tuple
     if egress_record is None or not spec.network_access:
         return spec, None
     if isinstance(egress_record, Mapping) and egress_record.get("mode") == PLUGIN_OWNER_NETWORK_DISABLED_MODE:
-        return replace(spec, network_access=False, egress_route=None), None
+        return replace(spec, network_access=False, egress_route=None, netns_egress_plan=None), None
     from .attempt.egress_broker import plan_sandbox_egress
 
     plan = plan_sandbox_egress(egress_record, network_access=True)
-    return replace(spec, network_access=plan.network_access, egress_route=plan.route), plan
+    return replace(
+        spec,
+        network_access=plan.network_access,
+        egress_route=plan.route,
+        netns_egress_plan=plan.netns_plan if plan.network_access else None,
+    ), plan
 
 
 def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> AttemptSandboxSpec:
@@ -433,7 +438,7 @@ def plugin_egress_spec(spec: AttemptSandboxSpec, egress_record: object) -> Attem
         return spec
     policy = NetworkEgressPolicy.from_record(egress_record)
     if policy is None or policy.restricts:
-        return replace(spec, network_access=False, egress_route=None)
+        return replace(spec, network_access=False, egress_route=None, netns_egress_plan=None)
     return spec
 
 # LLM: 没有宿主来源（未经可信配置的直接构造）时不附加参数，原两参预检调用与客户端工厂参数形状不变；

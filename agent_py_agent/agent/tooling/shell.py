@@ -925,6 +925,7 @@ def _sandbox_exec(
         system_read_roots=system_read_roots_for_platform() if host_policy.exact_read_scope else (),
         network_access=host_policy.network_access,
         egress_route=host_policy.egress_route if host_policy.network_access else None,
+        netns_egress_plan=host_policy.netns_egress_plan if host_policy.network_access else None,
         host_credential_env_names=host_policy.host_credential_env_names,
         # 只在 owner 隔离或携卡私有隔离时生效：普通 Full Access 没有 owner 墙，也就没有私有目录读拒绝。
         private_read_roots=tuple(
@@ -1627,10 +1628,19 @@ class ShellTool(BaseTool):
         *, execution_scope: ProcessExecutionScope | None = None, context: ToolInvocationContext | None = None,
         listen_scope: str = DEFAULT_LISTEN_SCOPE,
     ) -> ToolHandlerOutcome:
+        egress = None
         try:
             execution_scope = execution_scope or ProcessExecutionScope(owner_home=access_scope.owner_home)
             validate_launch_owner_scopes(access_scope, execution_scope)
             egress = _sandbox_network_plan(self)
+            try:
+                egress.provision_netns()
+            except Exception as exc:
+                from ..attempt.netns_egress import NetnsEgressError
+
+                if isinstance(exc, NetnsEgressError):
+                    raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: {exc.code}") from exc
+                raise
             argv = _background_command_argv(command, target, self.path_access_policy.owner_scope_root,
                                             self.protected_persona_root, *sandbox_roots[:2],
                                             SandboxWriteProtection(tuple(sandbox_roots[2] or ()), getattr(self, "_sandbox_forbidden_write_roots", ())),
@@ -1640,7 +1650,8 @@ class ShellTool(BaseTool):
                                                                           host_exclusive_paths=self.host_exclusive_paths,
                                                                           exact_read_scope=getattr(self, "_sandbox_exact_read_scope", False),
                                                                           foreground_admin_full_access=self.path_access_policy.foreground_admin_full_access,
-                                                                          egress_route=egress.route),
+                                                                          egress_route=egress.route,
+                                                                          netns_egress_plan=egress.effective_netns_plan()),
                                             **({"sandbox_factory": self.sandbox_factory} if self.sandbox_factory is not None else {}))
             jobs_dir = self.workspace_root / ".background_jobs"
             ensure_private_dir(jobs_dir)
@@ -1669,11 +1680,19 @@ class ShellTool(BaseTool):
             )
             hosted = start_background_process(request, **({"launcher": self.launcher} if self.launcher is not None else {}))
         except BackgroundLaunchError as exc:
+            if egress is not None:
+                egress.release()
             return _background_launch_failure(self.model_spec.name, exc)
         except (OSError, TypeError, ValueError, SandboxUnavailable) as exc:
+            if egress is not None:
+                egress.release()
             return ToolHandlerOutcome(self.model_spec.name, False, f"后台命令未启动：{type(exc).__name__}",
                                       error_code="SANDBOX_UNAVAILABLE" if isinstance(exc, SandboxUnavailable) else "COMMAND_FAILED",
                                       effect_outcome="not_started")
+        except BaseException:
+            if egress is not None:
+                egress.release()
+            raise
         # Layer 3：出站路由租约交给后台宿主进程句柄，进程结束（或句柄回收）前路由不退役；启动失败时规划随本帧释放。
         egress.bind_process(hosted.process)
         try:
@@ -1984,6 +2003,9 @@ def _sandbox_egress_notice(fact: str) -> str:
     if fact.startswith("unavailable:"):
         return (f"[sandbox_network] egress={fact}；owner 出站策略要求经宿主出站代理，但本机当前无法强制执行，本次命令已断网运行。"
                 "请把原因码告知宿主管理员（检查 /status 的 egress 字段），不要尝试绕过。")
+    if fact.startswith("netns:"):
+        return (f"[sandbox_network] egress={fact}；本次命令的网络经隔离命名空间与 nftables 策略（default-deny inbound）控制。"
+                "被策略拒绝的目标会返回连接拒绝或不可达，原因码记录在出站审计台账中。")
     return (f"[sandbox_network] egress={fact}；本次命令的网络只经宿主出站代理（HTTP(S)_PROXY 已注入）。被策略拒绝的目标会"
             "返回 HTTP 403，原因码在 X-My-Agent-Egress 头与响应正文中；不支持代理的程序无法联网。")
 
@@ -2662,72 +2684,85 @@ def _run_attempt_sandboxed_shell_command(
     owner_key = foreground_admission_owner_key(owner_home)
     cred_runtime: _ShellCredentialRuntime | None = getattr(tool, "_credential_runtime", None)
     egress = _sandbox_network_plan(tool)
-    exec_arg, use_shell = _sandbox_exec(
-        command,
-        target,
-        owner_home,
-        tool.protected_persona_root,
-        sandbox_write_roots,
-        sandbox_read_roots,
-        SandboxWriteProtection(tuple(sandbox_protected_paths or ()), getattr(tool, "_sandbox_forbidden_write_roots", ())),
-        host_policy=SandboxHostPolicy(tool.host_private_roots, egress.network_access, tool.host_credential_env_names,
-                                      full_access_other_owner_homes=getattr(tool, "full_access_other_owner_homes", "read_only"),
-                                      host_exclusive_paths=getattr(tool, 'host_exclusive_paths', ()),
-                                      exact_read_scope=getattr(tool, "_sandbox_exact_read_scope", False),
-                                      foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access,
-                                      egress_route=egress.route),
-        credential_file=cred_runtime.cred_file if cred_runtime is not None else None,
-        **({"sandbox_factory": getattr(tool, "sandbox_factory", None)} if getattr(tool, "sandbox_factory", None) is not None else {}),
-    )
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    completed = None
+    try:
+        egress.provision_netns()
+    except Exception as exc:
+        egress.release()
+        from ..attempt.netns_egress import NetnsEgressError
 
-    def _check_shell_cancelled() -> None:
-        if is_interrupted() or cancellation_requested():
-            raise CommandInterruptedError(command, not_started=True)
+        if isinstance(exc, NetnsEgressError):
+            raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: {exc.code}") from exc
+        raise
+    try:
+        exec_arg, use_shell = _sandbox_exec(
+            command,
+            target,
+            owner_home,
+            tool.protected_persona_root,
+            sandbox_write_roots,
+            sandbox_read_roots,
+            SandboxWriteProtection(tuple(sandbox_protected_paths or ()), getattr(tool, "_sandbox_forbidden_write_roots", ())),
+            host_policy=SandboxHostPolicy(tool.host_private_roots, egress.network_access, tool.host_credential_env_names,
+                                          full_access_other_owner_homes=getattr(tool, "full_access_other_owner_homes", "read_only"),
+                                          host_exclusive_paths=getattr(tool, 'host_exclusive_paths', ()),
+                                          exact_read_scope=getattr(tool, "_sandbox_exact_read_scope", False),
+                                          foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access,
+                                          egress_route=egress.route,
+                                          netns_egress_plan=egress.effective_netns_plan()),
+            credential_file=cred_runtime.cred_file if cred_runtime is not None else None,
+            **({"sandbox_factory": getattr(tool, "sandbox_factory", None)} if getattr(tool, "sandbox_factory", None) is not None else {}),
+        )
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        completed = None
 
-    for attempt in range(4):
-        # 重试只发生在 bwrap 挂载准备失败（命令本身没跑、该次进程已正常退出）之后，所以这里取消时命令都没启动。
-        if is_interrupted() or cancellation_requested():
-            raise CommandInterruptedError(command, not_started=True)
-        if attempt > 0 and cred_runtime is not None:
-            cred_runtime.cred_file.rewind()
-        remaining = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
-        if completed is not None and remaining <= 0:
+        def _check_shell_cancelled() -> None:
+            if is_interrupted() or cancellation_requested():
+                raise CommandInterruptedError(command, not_started=True)
+
+        for attempt in range(4):
+            # 重试只发生在 bwrap 挂载准备失败（命令本身没跑、该次进程已正常退出）之后，所以这里取消时命令都没启动。
+            if is_interrupted() or cancellation_requested():
+                raise CommandInterruptedError(command, not_started=True)
+            if attempt > 0 and cred_runtime is not None:
+                cred_runtime.cred_file.rewind()
+            remaining = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
+            if completed is not None and remaining <= 0:
+                return completed
+            if getattr(tool, "executor", None) is not None:
+                if cred_runtime is not None:
+                    raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_EXECUTOR_UNSUPPORTED")
+                completed = getattr(tool, "executor", None).run(ShellCommandRequest(command, exec_arg, target, remaining,
+                    _subprocess_text_env(owner_home, hidden_roots=tool.host_private_roots, sandboxed=True,
+                                         host_credential_env_names=tool.host_credential_env_names,
+                                             foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access), use_shell))
+            else:
+                with global_subprocess_admission().slot(
+                    owner_key=owner_key,
+                    kind="shell",
+                    timeout_seconds=remaining,
+                    check_cancelled=_check_shell_cancelled,
+                ) as lease:
+                    proc = None
+                    try:
+                        run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                        if lease.state == "active" and remaining > 0 and run_timeout <= 0:
+                            raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                        if cred_runtime is not None:
+                            _recheck_credential_before_launch(cred_runtime)
+                        proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
+                        completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
+                            "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
+                        } if getattr(tool, "demote_after_seconds", 0) else {}))
+                    finally:
+                        _record_foreground_lease_exit(lease, proc)
+            if not use_shell and isinstance(exec_arg, list) and completed.returncode != 0 and not completed.stdout and attempt < 3:
+                pruned = prune_transient_bwrap_sidecar_mounts(exec_arg, completed.stderr or '')
+                if pruned is not None:
+                    exec_arg = pruned
+                    continue
             return completed
-        if getattr(tool, "executor", None) is not None:
-            if cred_runtime is not None:
-                raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_EXECUTOR_UNSUPPORTED")
-            completed = getattr(tool, "executor", None).run(ShellCommandRequest(command, exec_arg, target, remaining,
-                _subprocess_text_env(owner_home, hidden_roots=tool.host_private_roots, sandboxed=True,
-                                     host_credential_env_names=tool.host_credential_env_names,
-                                         foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access), use_shell))
-        else:
-            with global_subprocess_admission().slot(
-                owner_key=owner_key,
-                kind="shell",
-                timeout_seconds=remaining,
-                check_cancelled=_check_shell_cancelled,
-            ) as lease:
-                proc = None
-                try:
-                    run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
-                    if lease.state == "active" and remaining > 0 and run_timeout <= 0:
-                        raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
-                    if cred_runtime is not None:
-                        _recheck_credential_before_launch(cred_runtime)
-                    proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
-                    completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
-                        "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
-                    } if getattr(tool, "demote_after_seconds", 0) else {}))
-                finally:
-                    _record_foreground_lease_exit(lease, proc)
-        if not use_shell and isinstance(exec_arg, list) and completed.returncode != 0 and not completed.stdout and attempt < 3:
-            pruned = prune_transient_bwrap_sidecar_mounts(exec_arg, completed.stderr or '')
-            if pruned is not None:
-                exec_arg = pruned
-                continue
-        return completed
+    finally:
+        egress.release()
 
 
 # LLM: 前台spawn单独采用预建Landlock fd，只传给可信helper并由其exec前关闭；原argv供裁剪重试，保持权限/session/env及错误映射。

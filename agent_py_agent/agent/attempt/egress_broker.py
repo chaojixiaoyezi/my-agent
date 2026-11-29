@@ -38,6 +38,10 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .netns_egress import NetnsEgressHandle, NetnsEgressManager, NetnsEgressPlan
 
 from ..common.cancellation import (
     bind_cancellation_token,
@@ -86,6 +90,7 @@ _TRANSIENT_ACCEPT_ERRORS = frozenset(
 _TOKEN_USER = "egress"
 # bind_process 在进程句柄上挂租约强引用所用的属性名（句柄存活即租约存活）。
 _LEASE_ATTRIBUTE = "_my_agent_egress_lease"
+_NETNS_LEASE_ATTRIBUTE = "_my_agent_netns_lease"
 # RFC 9110 token 字符集：请求头名只能由这些字符组成。
 _HEADER_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
@@ -123,9 +128,24 @@ class EgressRoute:
         return f"socks5h://127.0.0.1:{self.port}"
 
 
-# LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、或无法强制
-#   （network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。经代理时 lease 让路由保活：持有规划
-#   （或其租约）即保活，全部引用丢弃即释放；lease 不参与相等比较与 repr，规划相等语义不变。
+def _teardown_netns_box(box: list[NetnsEgressHandle | None]) -> None:
+    handle = box[0]
+    if handle is None:
+        return
+    report = handle.teardown()
+    if report.ok:
+        box[0] = None
+
+
+class _NetnsProcessGuard:
+    __slots__ = ("_box",)
+
+    def __init__(self, box: list[NetnsEgressHandle | None]) -> None:
+        self._box = box
+
+
+# LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、经 L2 netns（netns_plan 非空）、
+#   或无法强制（network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。经代理或 L2 netns 时规划持有租约/句柄。
 # 类用途: 一次沙箱启动的出站规划结论。
 @dataclass(frozen=True)
 class SandboxEgressPlan:
@@ -133,21 +153,56 @@ class SandboxEgressPlan:
     route: EgressRoute | None = None
     fact: str = ""
     lease: RouteLease | None = field(default=None, compare=False, repr=False)
+    netns_plan: NetnsEgressPlan | None = field(default=None, compare=False, repr=False)
+    netns_manager: NetnsEgressManager | None = field(default=None, compare=False, repr=False)
+    _netns_handle_box: list[NetnsEgressHandle | None] = field(
+        default_factory=lambda: [None], init=False, compare=False, repr=False,
+    )
 
     # 函数用途: 返回 egress=<事实> 文本；没有 owner 出站层时为空串。
     @property
     def fact_text(self) -> str:
         return f"egress={self.fact}" if self.fact else ""
 
-    # 函数用途: 释放本次规划持有的路由租约；没有租约时不做任何事。
+    @property
+    def netns_handle(self) -> NetnsEgressHandle | None:
+        return self._netns_handle_box[0]
+
+    def effective_netns_plan(self) -> NetnsEgressPlan | None:
+        handle = self._netns_handle_box[0]
+        return handle.plan if handle is not None else self.netns_plan
+
+    def provision_netns(self) -> NetnsEgressHandle | None:
+        if self.netns_plan is None or not self.netns_plan.network_access:
+            return None
+        if self._netns_handle_box[0] is not None:
+            return self._netns_handle_box[0]
+        from .netns_egress import default_netns_manager
+
+        mgr = self.netns_manager or default_netns_manager()
+        handle = mgr.provision(self.netns_plan)
+        self._netns_handle_box[0] = handle
+        return handle
+
+    # 函数用途: 释放本次规划持有的 L1 路由租约与 L2 netns 句柄；没有租约时不做任何事。
     def release(self) -> None:
         if self.lease is not None:
             self.lease.release()
+        _teardown_netns_box(self._netns_handle_box)
 
-    # 函数用途: 把路由租约锚定到进程句柄（进程结束或句柄被回收即释放）；没有租约时不做任何事。
+    # 函数用途: 把路由租约与 L2 netns 句柄锚定到进程句柄（进程结束或句柄被回收即释放）。
     def bind_process(self, process: object) -> None:
         if self.lease is not None:
             self.lease.bind_process(process)
+        if self._netns_handle_box[0] is not None:
+            try:
+                setattr(process, _NETNS_LEASE_ATTRIBUTE, _NetnsProcessGuard(self._netns_handle_box))
+            except (AttributeError, TypeError):
+                pass
+            try:
+                weakref.finalize(process, _teardown_netns_box, self._netns_handle_box)
+            except TypeError:
+                pass
 
 
 # LLM: 代理侧的租约账目，不引用租约对象本身（否则租约永远不会被回收）；绑定进程只存弱引用，句柄回收不受阻。
@@ -793,7 +848,7 @@ class EgressBroker:
                 self._counters["socks5_tunnels_total"] += 1
             self._socks5_handshake(listener, conn, reader)
             host, port = self._socks5_read_request(reader)
-            decision = self._decide(listener, host, port)
+            decision = self._decide(listener, host, port, block_loopback=True)
             self._persist_decision(listener, decision, protocol="socks5")
             audit.update(decision.evidence())
             if not decision.allowed:
@@ -936,7 +991,7 @@ class EgressBroker:
                                 type(exc.__cause__ or exc).__name__, failures)
 
     # 函数用途: 每次裁决重读原 owner 当前网络，以启动时策略为上界。
-    def _decide(self, listener: _Listener, host: str, port: int) -> EgressDecision:
+    def _decide(self, listener: _Listener, host: str, port: int, *, block_loopback: bool = False) -> EgressDecision:
         policy = listener.policy
         if listener.host_root is not None:
             from ..user_space.owner_policy import read_owner_network_authority
@@ -948,7 +1003,8 @@ class EgressBroker:
         ports, state = self._gateway_endpoint()
         return egress_decision(host, port, policy, resolver=self._resolver,
                                allowed_private_hosts=listener.grants, gateway_ports=ports,
-                               gateway_port_state=state, local_address_probe=self._probe)
+                               gateway_port_state=state, local_address_probe=self._probe,
+                               block_loopback=block_loopback)
 
     # LLM: 只连判定给出的固定 IP；串联上游时向上游 CONNECT 固定 IP，不把主机名交给上游再解析。
     # 函数用途: 建立到目标（或经上游代理到目标）的 TCP 连接。
@@ -1643,18 +1699,20 @@ def _record_unavailable(reason: str) -> None:
 # LLM: /status 只给状态、计数与最近一次 unavailable 原因，不给令牌、socket 路径或 owner 列表。
 # 函数用途: 返回本进程出站代理的结构化状态。
 def egress_status() -> dict[str, object]:
+    from .netns_egress import netns_status
+
     broker = _DEFAULT_BROKER
     payload: dict[str, object] = {"broker": "not_started"} if broker is None else {"broker": "running", **broker.snapshot()}
     if broker is not None and broker.closed:
         payload["broker"] = "closed"
     reason = _LAST_UNAVAILABLE["reason"]
     payload["last_unavailable"] = f"unavailable:{reason}" if reason else ""
+    payload["netns"] = netns_status()
     return payload
 
 
 # LLM: 单一规划入口：网络已关、无记录或策略不收窄时原样返回（argv 逐字节不变）；记录损坏、平台不支持、转发器缺失或
-#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由才经代理开网。经代理时规划携带路由租约：
-#   调用方须在进程存活期间持有规划，或用 plan.bind_process(进程句柄) 把租约交给进程；全部引用丢弃即释放，路由随后退役。
+#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由或 L2 netns 规划才开网。
 # 函数用途: 根据宿主下发的 owner 出站记录为一次沙箱启动做出站规划。
 def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: str | None = None,
                         broker: EgressBroker | None = None) -> SandboxEgressPlan:
@@ -1664,16 +1722,22 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
     if policy is None:
         _record_unavailable("EGRESS_POLICY_INVALID")
         return SandboxEgressPlan(False, None, "unavailable:EGRESS_POLICY_INVALID")
-    if not policy.restricts:
+    record_map = record if isinstance(record, Mapping) else {}
+    layer_requested = (
+        record_map.get("egress_enforcement") == "netns"
+        or os.environ.get("MY_AGENT_EGRESS_LAYER", "").strip().lower() == "netns"
+    )
+    if not policy.restricts and record_map.get("egress_enforcement") != "netns":
         return SandboxEgressPlan(True)
     system = platform_name or platform.system()
+    if layer_requested:
+        return _plan_l2_netns_sandbox_egress(policy, record_map, system=system, broker=broker)
     kind = {"Darwin": "tcp", "Linux": "uds"}.get(system)
     try:
         if kind is None:
             raise EgressUnavailable("EGRESS_PLATFORM_UNSUPPORTED")
         if kind == "uds":
             egress_forwarder_runtime()
-        record_map = record if isinstance(record, Mapping) else {}
         grants = record_map.get("private_grants") if isinstance(record_map.get("private_grants"), (list, tuple)) else ()
         root = record_map.get("host_root")
         kwargs = {}
@@ -1687,6 +1751,73 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
         _record_unavailable(exc.reason)
         return SandboxEgressPlan(False, None, f"unavailable:{exc.reason}")
     return SandboxEgressPlan(True, lease.route, policy.mode, lease=lease)
+
+
+def _plan_l2_netns_sandbox_egress(
+    policy: NetworkEgressPolicy,
+    record_map: Mapping[str, object],
+    *,
+    system: str,
+    broker: EgressBroker | None,
+) -> SandboxEgressPlan:
+    from .netns_egress import (
+        NetnsEgressConfig,
+        default_netns_manager,
+        plan_netns_egress,
+        plan_owner_netns_egress,
+        probe_netns_egress_readiness,
+    )
+
+    root = record_map.get("host_root")
+    if root is not None and (not isinstance(root, str) or not Path(root).is_absolute()):
+        _record_unavailable("EGRESS_POLICY_INVALID")
+        return SandboxEgressPlan(False, None, "unavailable:EGRESS_POLICY_INVALID")
+    try:
+        cfg = NetnsEgressConfig.from_environment()
+    except ValueError:
+        _record_unavailable("NETNS_CONFIG_INVALID")
+        return SandboxEgressPlan(False, None, "unavailable:NETNS_CONFIG_INVALID")
+    readiness = probe_netns_egress_readiness(platform_name=system, config=cfg)
+    if not readiness.ready:
+        _record_unavailable(readiness.code)
+        return SandboxEgressPlan(False, None, f"unavailable:{readiness.code}")
+
+    owner_id = str(record_map.get("owner_id") or "")
+    attempt_id = str(record_map.get("attempt_id") or "")
+    raw_ips = record_map.get("resolved_ips_by_host")
+    resolved_map = raw_ips if isinstance(raw_ips, Mapping) else None
+    active_broker = broker or default_egress_broker()
+    ports, _state = active_broker._gateway_endpoint()
+    if root and owner_id:
+        netns_plan = plan_owner_netns_egress(
+            Path(root),
+            owner_id,
+            resolved_ips_by_host=resolved_map,
+            gateway_ports=ports,
+            config=cfg,
+            attempt_id=attempt_id,
+        )
+    else:
+        netns_plan = plan_netns_egress(
+            policy,
+            network_enabled=True,
+            owner_id=owner_id,
+            resolved_ips_by_host=resolved_map,
+            gateway_ports=ports,
+            config=cfg,
+            host_root=root or "",
+            attempt_id=attempt_id,
+        )
+    if not netns_plan.network_access:
+        _record_unavailable(netns_plan.code)
+        return SandboxEgressPlan(False, None, f"unavailable:{netns_plan.code}")
+    return SandboxEgressPlan(
+        True,
+        None,
+        f"netns:{policy.mode}",
+        netns_plan=netns_plan,
+        netns_manager=default_netns_manager(),
+    )
 
 
 __all__ = [

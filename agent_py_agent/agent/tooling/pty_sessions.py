@@ -156,6 +156,7 @@ class PtySession:
     owner_id: str = ""
     gateway_stop_requested: bool = field(default=False, init=False, repr=False, compare=False)
     output_sanitizer: object | None = field(default=None, kw_only=True, repr=False, compare=False)
+    egress_plan: object | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def append(self, chunk: bytes) -> None:
         with self.lock:
@@ -497,50 +498,74 @@ class PtySessionRegistry:
             foreground_admin_full_access=sandbox.foreground_admin_full_access,
             host_exclusive_paths=sandbox.host_exclusive_paths,
         )
-        exec_arg, use_shell = _sandbox_exec(
-            command,
-            target,
-            owner_home,
-            sandbox.protected_persona_root,
-            write_roots=sandbox.write_roots,
-            read_roots=sandbox.read_roots,
-            write_protection=SandboxWriteProtection(tuple(sandbox.protected_write_paths or ()), sandbox.write_scope_denied_roots),
-            host_policy=SandboxHostPolicy(sandbox.private_roots,
-                                          sandbox.network_access if sandbox.egress_plan is None
-                                          else sandbox.network_access and sandbox.egress_plan.network_access,
-                                          host_credential_env_names=sandbox.host_credential_env_names if sandbox.foreground_admin_full_access else frozenset(),
-                                          full_access_other_owner_homes=sandbox.full_access_other_owner_homes,
-                                          foreground_admin_full_access=sandbox.foreground_admin_full_access,
-                                          host_exclusive_paths=sandbox.host_exclusive_paths,
-                                          egress_route=None if sandbox.egress_plan is None else sandbox.egress_plan.route),
-        )
-        with self._lock:
-            launch = self._pending_starts[session_id]
-            if launch.cancelled:
-                raise ToolCancelled("PTY 启动已被取消")
-        raise_if_cancelled()
-        master_fd, slave_fd = pty.openpty()
+        egress_plan = sandbox.egress_plan
         try:
-            os.set_blocking(master_fd, False)
-            popen = subprocess.Popen
-            if os.name == "posix" and popen is SpawnPopen.__base__:
-                popen = SpawnPopen
-            process = popen(
-                exec_arg,
-                shell=use_shell,
-                cwd=str(target),
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                start_new_session=True,
-                close_fds=True,
-                env=_subprocess_text_env(owner_home, hidden_roots=tuple(str(root) for root in sandbox.private_roots),
-                                         sandboxed=True, host_credential_env_names=sandbox.host_credential_env_names,
-                                         foreground_admin_full_access=sandbox.foreground_admin_full_access),
+            provision_netns = getattr(egress_plan, "provision_netns", None)
+            if provision_netns is not None and sandbox.network_access:
+                try:
+                    provision_netns()
+                except Exception as exc:
+                    from ..attempt.netns_egress import NetnsEgressError
+
+                    if isinstance(exc, NetnsEgressError):
+                        raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: {exc.code}") from exc
+                    raise
+            effective_netns = getattr(egress_plan, "effective_netns_plan", None)
+            netns_egress_plan = (
+                None
+                if egress_plan is None or not sandbox.network_access
+                else (effective_netns() if effective_netns is not None else getattr(egress_plan, "netns_plan", None))
             )
+            exec_arg, use_shell = _sandbox_exec(
+                command,
+                target,
+                owner_home,
+                sandbox.protected_persona_root,
+                write_roots=sandbox.write_roots,
+                read_roots=sandbox.read_roots,
+                write_protection=SandboxWriteProtection(tuple(sandbox.protected_write_paths or ()), sandbox.write_scope_denied_roots),
+                host_policy=SandboxHostPolicy(sandbox.private_roots,
+                                              sandbox.network_access if sandbox.egress_plan is None
+                                              else sandbox.network_access and sandbox.egress_plan.network_access,
+                                              host_credential_env_names=sandbox.host_credential_env_names if sandbox.foreground_admin_full_access else frozenset(),
+                                              full_access_other_owner_homes=sandbox.full_access_other_owner_homes,
+                                              foreground_admin_full_access=sandbox.foreground_admin_full_access,
+                                              host_exclusive_paths=sandbox.host_exclusive_paths,
+                                              egress_route=None if sandbox.egress_plan is None else sandbox.egress_plan.route,
+                                              netns_egress_plan=netns_egress_plan),
+            )
+            with self._lock:
+                launch = self._pending_starts[session_id]
+                if launch.cancelled:
+                    raise ToolCancelled("PTY 启动已被取消")
+            raise_if_cancelled()
+            master_fd, slave_fd = pty.openpty()
+            try:
+                os.set_blocking(master_fd, False)
+                popen = subprocess.Popen
+                if os.name == "posix" and popen is SpawnPopen.__base__:
+                    popen = SpawnPopen
+                process = popen(
+                    exec_arg,
+                    shell=use_shell,
+                    cwd=str(target),
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    start_new_session=True,
+                    close_fds=True,
+                    env=_subprocess_text_env(owner_home, hidden_roots=tuple(str(root) for root in sandbox.private_roots),
+                                             sandboxed=True, host_credential_env_names=sandbox.host_credential_env_names,
+                                             foreground_admin_full_access=sandbox.foreground_admin_full_access),
+                )
+            except BaseException:
+                os.close(master_fd)
+                os.close(slave_fd)
+                raise
         except BaseException:
-            os.close(master_fd)
-            os.close(slave_fd)
+            release_egress = getattr(egress_plan, "release", None)
+            if release_egress is not None:
+                release_egress()
             raise
         launch.spawned = True
         # Layer 3：出站路由租约锚定到本会话进程句柄；规划随本帧丢弃后，路由仍保活到进程结束（或句柄回收）。
@@ -553,6 +578,7 @@ class PtySessionRegistry:
         sanitizer = HostOutputStreamRedactor(secret_values=redaction.snapshot.secret_values) if redaction is not None else None
         session = PtySession(
             output_sanitizer=sanitizer,
+            egress_plan=sandbox.egress_plan,
             session_id=session_id,
             command=command,
             process=PtyOwnedProcess(process),
@@ -1487,6 +1513,9 @@ def _close_known_session(session):
             session.termination = _retire_session_process(session.process)
         if session.termination.confirmed:
             _finish_session_output(session)
+            release_egress = getattr(getattr(session, "egress_plan", None), "release", None)
+            if release_egress is not None:
+                release_egress()
 
 
 # LLM: 只使用session持有的原句柄；WNOWAIT包装器负责后代清退，旧句柄沿用原终止协议。

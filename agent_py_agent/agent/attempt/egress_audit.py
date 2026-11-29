@@ -46,7 +46,8 @@ _SQLITE_ROW_ID_MAX = 2**63 - 1
 
 _DECISIONS = frozenset({"allow", "deny", "error"})
 _MODES = frozenset({"open", "public_only", "allowlist"})
-_PROTOCOLS = frozenset({"http", "socks5"})
+_PROTOCOLS = frozenset({"http", "socks5", "netns"})
+_DIRECTIONS = frozenset({"inbound", "outbound", "forward"})
 
 
 class EgressAuditCursorError(ValueError):
@@ -218,7 +219,9 @@ class EgressAuditStore:
         )
 
     def append_broker_decision(self, *, owner_id: str, decision: str, code: str, policy_mode: str,
-                               host: str = "", port: int = 0, protocol: str = "") -> None:
+                               host: str = "", port: int = 0, protocol: str = "",
+                               attempt_id: str = "", policy_sha256: str = "",
+                               packets: int | None = None, direction: str = "") -> None:
         # C/W 宿主 broker 只从自己的真实监听及裁决点追加，不能经此入口更新策略或执行维护。
         if decision not in _DECISIONS or policy_mode not in _MODES:
             raise ValueError("不合法的出站判定")
@@ -226,9 +229,25 @@ class EgressAuditStore:
             raise ValueError("不合法的出站协议")
         if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code):
             raise ValueError("不合法的出站判定原因码")
+        if attempt_id and (not isinstance(attempt_id, str) or len(attempt_id) > 128 or not attempt_id.isascii()):
+            raise ValueError("不合法的 attempt_id")
+        if policy_sha256 and (not isinstance(policy_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_sha256)):
+            raise ValueError("不合法的策略摘要")
+        if packets is not None and (type(packets) is not int or packets < 0):
+            raise ValueError("不合法的数据包计数")
+        if direction and (not isinstance(direction, str) or direction not in _DIRECTIONS):
+            raise ValueError("不合法的流量方向")
         payload: dict[str, object] = {"code": code, "policy_mode": policy_mode}
         if protocol:
             payload["protocol"] = protocol
+        if attempt_id:
+            payload["attempt_id"] = attempt_id
+        if policy_sha256:
+            payload["policy_sha256"] = policy_sha256
+        if packets is not None:
+            payload["packets"] = packets
+        if direction:
+            payload["direction"] = direction
         safe_host = _audit_host(host)
         if safe_host and type(port) is int and 1 <= port <= 65535:
             payload.update(host=safe_host, port=port)
@@ -327,9 +346,10 @@ def _event_row(row: tuple) -> dict:
     payload = json.loads(raw)
     if not isinstance(payload, dict) or kind not in {"broker_decision", "policy_update"}:
         raise ValueError("invalid egress audit row")
-    fields = {"code", "policy_mode", "host", "port", "protocol"} if kind == "broker_decision" else {
+    fields = ({"code", "policy_mode", "host", "port", "protocol", "attempt_id", "policy_sha256", "packets", "direction"}
+              if kind == "broker_decision" else {
         "actor_owner_id", "old_sha256", "new_sha256", "network_enabled", "policy_mode",
-    }
+    })
     entry = {field: payload[field] for field in fields if field in payload}
     entry.update(id=row_id, kind=kind, owner_id=owner_id, recorded_at=recorded_at)
     if decision is not None:

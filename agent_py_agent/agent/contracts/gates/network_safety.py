@@ -832,6 +832,13 @@ class EgressDecision:
 #   allowlist 全拒 → public_only 私网拒绝 → 放行。
 #   解析结果必须整组通过，放行时给出第一个地址作为固定连接 IP（调用方只连这个 IP，避免二次解析的重绑定窗口）。
 #   主机名/通配 allow 可放行私网段，但除 localhost 外不能放行回环/未指定地址，与原私网白名单语义一致。
+def _is_always_blocked_loopback_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    literal = _canonical_ip(host)
+    return bool(literal) and _is_loopback_or_unspecified_ip(literal)
+
+
 # 函数用途: 对一个 host:port 目标按 owner 出站策略做纯判定，宿主工具与出站代理共用。
 def egress_decision(
     host: object,
@@ -846,6 +853,7 @@ def egress_decision(
     gateway_ports: Iterable[int] = (),
     gateway_port_state: GatewayPortState = "not_applicable",
     local_address_probe: LocalAddressProbe | None = None,
+    block_loopback: bool = False,
 ) -> EgressDecision:
     name = _normalize_host(host)
     mode = policy.mode if policy.mode in _EGRESS_MODE_RANK else "allowlist"
@@ -867,12 +875,16 @@ def egress_decision(
         return decide(False, "EGRESS_DENYLISTED", matched=hit.text)
     ips = _egress_resolved_ips(name, resolver, resolved_ips)
     if not ips:
+        if block_loopback and _is_always_blocked_loopback_host(name):
+            return decide(False, "EGRESS_LOOPBACK_BLOCKED")
         return decide(False, "EGRESS_DNS_FAILED")
     if any(_is_always_blocked_ip(ip) for ip in ips):
         return decide(False, "EGRESS_METADATA_BLOCKED", ips)
     gateway_code = _egress_gateway_block(target_port, ips, gateway_ports, gateway_port_state, local_address_probe)
     if gateway_code:
         return decide(False, gateway_code, ips)
+    if block_loopback and (_is_always_blocked_loopback_host(name) or any(_is_loopback_or_unspecified_ip(ip) for ip in ips)):
+        return decide(False, "EGRESS_LOOPBACK_BLOCKED", ips)
     hit = next((rule for rule in deny_rules for ip in ips if _ip_rule_matches(rule, ip, target_port, projections=True)),
                None)
     if hit is not None:
@@ -939,6 +951,8 @@ def _egress_next_step(decision: EgressDecision) -> str:
     code = decision.code
     if code == "EGRESS_METADATA_BLOCKED":
         return "云 metadata / 链路本地地址永久禁止访问，任何白名单都不能放行；请改用其它来源。"
+    if code == "EGRESS_LOOPBACK_BLOCKED":
+        return "回环与未指定地址在此出站通道中永久禁止，任何白名单或 open 模式都不能放行；请改用非回环目标。"
     if code in {"EGRESS_GATEWAY_PORT_BLOCKED", "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE"}:
         return "本机 Gateway 端口永久禁止从沙箱和工具访问，白名单不能放行；请改用 Gateway 之外的服务。"
     if code == "EGRESS_PORT_DENIED":

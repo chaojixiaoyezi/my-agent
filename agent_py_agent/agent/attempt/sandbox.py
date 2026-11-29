@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import platform
 import re
@@ -407,7 +408,10 @@ class AttemptExecutionSandbox:
         if self.spec.netns_egress_plan is not None:
             from .netns_egress import probe_netns_egress_readiness
 
-            l2_ready = probe_netns_egress_readiness(platform_name=self._platform)
+            l2_ready = probe_netns_egress_readiness(
+                platform_name=self._platform,
+                config=self.spec.netns_egress_plan.config,
+            )
             if not l2_ready.ready:
                 raise SandboxUnavailableError(
                     f"SANDBOX_UNAVAILABLE: {l2_ready.code}: {l2_ready.detail}"
@@ -487,7 +491,10 @@ class AttemptExecutionSandbox:
             else:
                 from .netns_egress import probe_netns_egress_readiness
 
-                l2_ready = probe_netns_egress_readiness(platform_name=self._platform)
+                l2_ready = probe_netns_egress_readiness(
+                    platform_name=self._platform,
+                    config=netns_plan.config,
+                )
                 if not l2_ready.ready:
                     raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {l2_ready.code}: {l2_ready.detail}")
                 target_ns = netns_name or (netns_plan.topology.netns_name if netns_plan.topology is not None else "")
@@ -564,9 +571,9 @@ class AttemptExecutionSandbox:
                                         _sandbox_process_cwd(self.spec, self._platform), self.spec.host_credential_env_names)
         netns_plan = self.spec.netns_egress_plan
         if netns_plan is not None and netns_plan.network_access and self.spec.network_access and self._platform == "Linux":
-            from .netns_egress import NetnsEgressError, NetnsEgressManager
+            from .netns_egress import NetnsEgressError, default_netns_manager
 
-            manager = NetnsEgressManager(config=netns_plan.config)
+            manager = default_netns_manager()
             try:
                 handle = manager.provision(netns_plan)
             except NetnsEgressError as exc:
@@ -578,7 +585,14 @@ class AttemptExecutionSandbox:
                     return _run_credentialed_sandbox_process(argv, options, self.spec.credential_file)
                 return run_sandbox_process(argv, options)
             finally:
-                handle.teardown()
+                report = handle.teardown()
+                if not report.ok:
+                    logging.getLogger("agent_py_agent.egress.netns").warning(
+                        "netns_teardown_incomplete netns=%s veth=%s errors=%s",
+                        report.netns_name,
+                        report.veth_host,
+                        report.errors,
+                    )
         argv = self.build_argv(command_argv)
         if self.spec.credential_file is not None:
             return _run_credentialed_sandbox_process(argv, options, self.spec.credential_file)
