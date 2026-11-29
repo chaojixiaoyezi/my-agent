@@ -31,7 +31,13 @@ from .errors import (
     ProviderConfigurationError,
     ProviderRecoverableError,
 )
-from .gateway_helpers import GatewayRequest, post_json, post_stream, post_stream_iter
+from .gateway_helpers import (
+    GatewayRequest,
+    PostTtftStreamBudgetExpired,
+    post_json,
+    post_stream,
+    post_stream_iter,
+)
 from .gateway_request_limits import remaining_deadline_seconds
 from .model_metadata import ProviderMetadataOptions, discover_provider_model_metadata
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
@@ -1198,8 +1204,21 @@ class HttpBackend(BaseBackend):
             return None
         return value
 
-    # LLM: 仅在首个流式事件到达（TTFT）后起算墙钟预算；到期先关闭底层流归还连接与并发槽，再合成协议标准的
-    #   length 终态帧使上层走既有可恢复截断续跑。真实异常与自然终态原样透传，不被误改写。
+    # LLM: 只在流式请求信封上附加首包后固定墙钟上限，覆盖所有 HttpBackend/OAuth SSE 子类且不污染非流式信封。
+    # 函数用途: 把配置的首包后墙钟上限写入本次流式 GatewayRequest，交由传输层 watchdog 实时中断阻塞读。
+    def _with_post_ttft_limit(self, request: GatewayRequest) -> GatewayRequest:
+        max_seconds = self._stream_wall_clock_max_seconds()
+        if (
+            max_seconds is None
+            or not isinstance(request, GatewayRequest)
+            or request.post_ttft_max_seconds is not None
+        ):
+            return request
+        return fast_replace(request, post_ttft_max_seconds=max_seconds)
+
+    # LLM: 仅在首个流式事件到达（TTFT）后起算墙钟预算；底层传输 watchdog 到期或行边界过期时立即关闭底层流
+    #   归还连接与并发槽，再合成协议标准的 length 终态帧使上层走既有可恢复截断续跑。过期后晚到的自然 stop 帧
+    #   不得覆盖本次超限，真实异常与期限内自然终态原样透传。
     # 函数用途: 为流式行迭代器应用可配置的首包后墙钟保护。
     def _iter_post_ttft_guarded_stream(self, lines: Iterator[str], *, path: str) -> Iterator[str]:
         max_seconds = self._stream_wall_clock_max_seconds()
@@ -1233,15 +1252,18 @@ class HttpBackend(BaseBackend):
                 if closed_naturally:
                     yield line
                     continue
+                if post_ttft_deadline is not None and now >= post_ttft_deadline:
+                    truncated_elapsed = max(0.0, now - first_event_at)
+                    break
                 if _is_natural_stream_terminal_line(protocol, line):
                     closed_naturally = True
                     yield line
                     continue
-                if post_ttft_deadline is not None and now >= post_ttft_deadline:
-                    truncated_elapsed = max(0.0, now - first_event_at)
-                    break
                 _record_responses_partial_text(protocol, line, responses_partial_text)
                 yield line
+        except PostTtftStreamBudgetExpired as exc:
+            if not closed_naturally:
+                truncated_elapsed = exc.elapsed_seconds
         finally:
             close = getattr(lines, "close", None)
             if callable(close):
@@ -1270,8 +1292,10 @@ class HttpBackend(BaseBackend):
     ) -> list[str]:
         """Send a streaming request and collect all data lines."""
         try:
-            request = self._gateway_request(
-                StreamCall(path=path, payload=payload, headers=headers), options=options,
+            request = self._with_post_ttft_limit(
+                self._gateway_request(
+                    StreamCall(path=path, payload=payload, headers=headers), options=options,
+                )
             )
             if self._stream_wall_clock_max_seconds() is None:
                 return post_stream(request)
@@ -1297,9 +1321,12 @@ class HttpBackend(BaseBackend):
     ):
         """Send a streaming request and yield data lines as they arrive."""
         try:
-            source = post_stream_iter(self._gateway_request(
-                StreamCall(path=path, payload=payload, headers=headers), options=options,
-            ))
+            request = self._with_post_ttft_limit(
+                self._gateway_request(
+                    StreamCall(path=path, payload=payload, headers=headers), options=options,
+                )
+            )
+            source = post_stream_iter(request)
             yield from self._iter_post_ttft_guarded_stream(source, path=path)
         except ProviderConfigurationError as exc:
             self._invalidate_memo_on_http_rejection(exc, payload)
