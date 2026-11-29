@@ -46,6 +46,7 @@ _SQLITE_ROW_ID_MAX = 2**63 - 1
 
 _DECISIONS = frozenset({"allow", "deny", "error"})
 _MODES = frozenset({"open", "public_only", "allowlist"})
+_PROTOCOLS = frozenset({"http", "socks5"})
 
 
 class EgressAuditCursorError(ValueError):
@@ -217,13 +218,17 @@ class EgressAuditStore:
         )
 
     def append_broker_decision(self, *, owner_id: str, decision: str, code: str, policy_mode: str,
-                               host: str = "", port: int = 0) -> None:
+                               host: str = "", port: int = 0, protocol: str = "") -> None:
         # C/W 宿主 broker 只从自己的真实监听及裁决点追加，不能经此入口更新策略或执行维护。
         if decision not in _DECISIONS or policy_mode not in _MODES:
             raise ValueError("不合法的出站判定")
+        if protocol and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
+            raise ValueError("不合法的出站协议")
         if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code):
             raise ValueError("不合法的出站判定原因码")
         payload: dict[str, object] = {"code": code, "policy_mode": policy_mode}
+        if protocol:
+            payload["protocol"] = protocol
         safe_host = _audit_host(host)
         if safe_host and type(port) is int and 1 <= port <= 65535:
             payload.update(host=safe_host, port=port)
@@ -322,7 +327,7 @@ def _event_row(row: tuple) -> dict:
     payload = json.loads(raw)
     if not isinstance(payload, dict) or kind not in {"broker_decision", "policy_update"}:
         raise ValueError("invalid egress audit row")
-    fields = {"code", "policy_mode", "host", "port"} if kind == "broker_decision" else {
+    fields = {"code", "policy_mode", "host", "port", "protocol"} if kind == "broker_decision" else {
         "actor_owner_id", "old_sha256", "new_sha256", "network_enabled", "policy_mode",
     }
     entry = {field: payload[field] for field in fields if field in payload}

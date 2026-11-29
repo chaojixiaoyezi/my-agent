@@ -27,6 +27,7 @@ import secrets
 import selectors
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -109,10 +110,17 @@ class EgressRoute:
     socket_path: str = ""
     token: str = field(default="", repr=False)
     max_tunnels: int = 0
+    protocols: tuple[str, ...] = ("http",)
 
     # 函数用途: 返回带令牌的本机代理 URL（macOS 注入 HTTP(S)_PROXY）。
     def proxy_url(self) -> str:
         return f"http://{_TOKEN_USER}:{self.token}@127.0.0.1:{self.port}"
+
+    # 函数用途: 返回 SOCKS5 代理 URL（启用远端域名解析 socks5h://，供 ALL_PROXY 使用）。
+    def socks5_proxy_url(self) -> str:
+        if self.token:
+            return f"socks5h://{_TOKEN_USER}:{self.token}@127.0.0.1:{self.port}"
+        return f"socks5h://127.0.0.1:{self.port}"
 
 
 # LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、或无法强制
@@ -206,6 +214,39 @@ class _ProxyError(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(code)
         self.status, self.code, self.message = status, code, message
+
+
+class _Socks5:
+    """RFC 1928 / RFC 1929 SOCKS5 协议字节常量。"""
+
+    VERSION = 0x05
+    AUTH_NONE = 0x00
+    AUTH_USERPASS = 0x02
+    AUTH_NO_ACCEPTABLE = 0xFF
+    USERPASS_VERSION = 0x01
+    USERPASS_SUCCESS = 0x00
+    USERPASS_FAILURE = 0x01
+    CMD_CONNECT = 0x01
+    ATYP_IPV4 = 0x01
+    ATYP_DOMAIN = 0x03
+    ATYP_IPV6 = 0x04
+    REP_SUCCEEDED = 0x00
+    REP_GENERAL_FAILURE = 0x01
+    REP_NOT_ALLOWED = 0x02
+    REP_NETWORK_UNREACHABLE = 0x03
+    REP_HOST_UNREACHABLE = 0x04
+    REP_CONNECTION_REFUSED = 0x05
+    REP_TTL_EXPIRED = 0x06
+    REP_COMMAND_NOT_SUPPORTED = 0x07
+    REP_ADDRESS_NOT_SUPPORTED = 0x08
+
+
+class _Socks5Error(Exception):
+    def __init__(self, rep: int, code: str, *, is_denial: bool = False):
+        super().__init__(code)
+        self.rep = rep
+        self.code = code
+        self.is_denial = is_denial
 
 
 # 类用途: 一次已解析的代理请求。
@@ -358,7 +399,7 @@ class EgressBroker:
         self._closed = False
         self._counters = {"tunnels_total": 0, "allowed_total": 0, "denied_total": 0, "errors_total": 0,
                           "busy_total": 0, "listener_restarts_total": 0, "routes_retired_total": 0,
-                          "audit_write_failures_total": 0}
+                          "audit_write_failures_total": 0, "socks5_tunnels_total": 0}
 
     # LLM: 规划入口用的取路由：与 route_for 同一套复用/监督重建/发布逻辑，但不钉住，而是登记一个租约；租约全部释放且
     #   无在途隧道后路由自动退役。租约在同一次持锁内登记，取到的路由不会在交给调用方之前被退役。
@@ -528,7 +569,8 @@ class EgressBroker:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.bind(("127.0.0.1", 0))
                 route = EgressRoute("tcp", key, owner_id, policy.mode, port=sock.getsockname()[1],
-                                    token=secrets.token_hex(16), max_tunnels=self._route_max_tunnels)
+                                    token=secrets.token_hex(16), max_tunnels=self._route_max_tunnels,
+                                    protocols=("http", "socks5"))
             else:
                 # 每条路由独占一个 0700 子目录：沙箱只 bind 该子目录，看不到其它 owner/策略的路由 socket。
                 route_dir = self._socket_directory() / hashlib.sha256(key.encode()).hexdigest()[:20]
@@ -540,7 +582,7 @@ class EgressBroker:
                 sock.bind(str(path))
                 path.chmod(0o600)
                 route = EgressRoute("uds", key, owner_id, policy.mode, socket_path=str(path),
-                                    max_tunnels=self._route_max_tunnels)
+                                    max_tunnels=self._route_max_tunnels, protocols=("http", "socks5"))
             sock.listen(socket.SOMAXCONN)
             sock.settimeout(_EGRESS_ACCEPT_POLL_SECONDS)
         except OSError as exc:
@@ -672,6 +714,9 @@ class EgressBroker:
                 if idle_keepalive:
                     return False
                 raise
+            if not idle_keepalive and reader.buffer[0] == _Socks5.VERSION:
+                upstream = self._serve_socks5(listener, conn, reader, audit)
+                return False
             request = _read_request(reader)
             audit["method"] = request.method
             if listener.route.kind == "tcp" and not _token_matches(request.header("Proxy-Authorization"),
@@ -737,7 +782,140 @@ class EgressBroker:
                 _LOGGER.info("egress_tunnel %s", json.dumps(audit, ensure_ascii=False, sort_keys=True, default=str))
         return False
 
-    def _persist_decision(self, listener: _Listener, decision: EgressDecision) -> None:
+    def _serve_socks5(self, listener: _Listener, conn: socket.socket, reader: _MessageReader,
+                      audit: dict[str, object]) -> socket.socket | None:
+        """处理 RFC 1928 / RFC 1929 SOCKS5 出站握手、鉴权、策略裁决与双向转发。"""
+        audit["method"] = "SOCKS5"
+        audit["protocol"] = "socks5"
+        upstream: socket.socket | None = None
+        try:
+            with self._lock:
+                self._counters["socks5_tunnels_total"] += 1
+            self._socks5_handshake(listener, conn, reader)
+            host, port = self._socks5_read_request(reader)
+            decision = self._decide(listener, host, port)
+            self._persist_decision(listener, decision, protocol="socks5")
+            audit.update(decision.evidence())
+            if not decision.allowed:
+                with self._lock:
+                    self._counters["denied_total"] += 1
+                audit["decision"] = "deny"
+                rep = _Socks5.REP_HOST_UNREACHABLE if decision.code == "EGRESS_DNS_FAILED" else _Socks5.REP_NOT_ALLOWED
+                _send_socks5_reply(conn, rep)
+                _linger_close(conn)
+                return None
+            try:
+                upstream = self._connect(decision)
+            except _ProxyError as exc:
+                with self._lock:
+                    self._counters["errors_total"] += 1
+                audit.update(decision="error", code=exc.error_code if hasattr(exc, "error_code") else exc.code)
+                _send_socks5_reply(conn, _socks5_connect_rep(exc))
+                _linger_close(conn)
+                return None
+            with self._lock:
+                if self._closed:
+                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
+                    return upstream
+                self._active.add(upstream)
+                self._counters["allowed_total"] += 1
+            audit["decision"] = "allow"
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(_socks5_reply_packet(_Socks5.REP_SUCCEEDED, upstream))
+            buffered = reader.take_buffered()
+            if buffered:
+                upstream.sendall(buffered)
+            conn.settimeout(None)
+            upstream.settimeout(None)
+            sent, received = _splice(conn, upstream)
+            audit.update(bytes_up=sent + len(buffered), bytes_down=received)
+            return upstream
+        except _Socks5Error as exc:
+            with self._lock:
+                self._counters["denied_total" if exc.is_denial else "errors_total"] += 1
+            audit.update(decision="deny" if exc.is_denial else "error", code=exc.code)
+            if exc.rep is not None:
+                _send_socks5_reply(conn, exc.rep)
+            _linger_close(conn)
+            return upstream
+        except _ProxyError as exc:
+            with self._lock:
+                self._counters["errors_total"] += 1
+            audit.update(decision="error", code=exc.code)
+            _send_socks5_reply(conn, _Socks5.REP_GENERAL_FAILURE)
+            _linger_close(conn)
+            return upstream
+        except (OSError, ValueError) as exc:
+            with self._lock:
+                self._counters["errors_total"] += 1
+            audit.update(decision=audit.get("decision") or "error", code="EGRESS_TUNNEL_IO_ERROR",
+                         error=type(exc).__name__)
+            return upstream
+
+    def _socks5_handshake(self, listener: _Listener, conn: socket.socket, reader: _MessageReader) -> None:
+        header = reader.read_exact(2)
+        ver, nmethods = header[0], header[1]
+        if ver != _Socks5.VERSION or nmethods < 1:
+            _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+            raise _Socks5Error(None, "EGRESS_REQUEST_INVALID")
+        methods = reader.read_exact(nmethods)
+        require_auth = bool(listener.route.token) or listener.route.kind == "tcp"
+        if require_auth:
+            if _Socks5.AUTH_USERPASS not in methods:
+                _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(bytes((_Socks5.VERSION, _Socks5.AUTH_USERPASS)))
+            conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+            auth_head = reader.read_exact(2)
+            auth_ver, ulen = auth_head[0], auth_head[1]
+            if auth_ver != _Socks5.USERPASS_VERSION:
+                _send_socks5_bytes(conn, bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_FAILURE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            _uname = reader.read_exact(ulen)
+            plen = reader.read_exact(1)[0]
+            passwd = reader.read_exact(plen)
+            if not listener.route.token or not hmac.compare_digest(passwd, listener.route.token.encode("utf-8")):
+                _send_socks5_bytes(conn, bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_FAILURE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_SUCCESS)))
+            conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+            return
+        if _Socks5.AUTH_NONE not in methods:
+            _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+            raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+        conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+        conn.sendall(bytes((_Socks5.VERSION, _Socks5.AUTH_NONE)))
+        conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+
+    def _socks5_read_request(self, reader: _MessageReader) -> tuple[str, int]:
+        ver, cmd, rsv, atyp = reader.read_exact(4)
+        if ver != _Socks5.VERSION or rsv != 0x00:
+            raise _Socks5Error(_Socks5.REP_GENERAL_FAILURE, "EGRESS_REQUEST_INVALID")
+        if atyp == _Socks5.ATYP_IPV4:
+            host = socket.inet_ntop(socket.AF_INET, reader.read_exact(4))
+        elif atyp == _Socks5.ATYP_IPV6:
+            host = socket.inet_ntop(socket.AF_INET6, reader.read_exact(16))
+        elif atyp == _Socks5.ATYP_DOMAIN:
+            dlen = reader.read_exact(1)[0]
+            if dlen < 1:
+                raise _Socks5Error(_Socks5.REP_GENERAL_FAILURE, "EGRESS_DESTINATION_INVALID")
+            raw_host = reader.read_exact(dlen)
+            try:
+                host = raw_host.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise _Socks5Error(_Socks5.REP_ADDRESS_NOT_SUPPORTED, "EGRESS_DESTINATION_INVALID") from exc
+        else:
+            raise _Socks5Error(_Socks5.REP_ADDRESS_NOT_SUPPORTED, "EGRESS_REQUEST_INVALID")
+        port = int.from_bytes(reader.read_exact(2), "big")
+        if cmd != _Socks5.CMD_CONNECT:
+            raise _Socks5Error(_Socks5.REP_COMMAND_NOT_SUPPORTED, "EGRESS_REQUEST_INVALID")
+        if not 1 <= port <= 65535:
+            raise _Socks5Error(_Socks5.REP_NOT_ALLOWED, "EGRESS_DESTINATION_INVALID", is_denial=True)
+        return host, port
+
+    def _persist_decision(self, listener: _Listener, decision: EgressDecision, *, protocol: str = "") -> None:
         if listener.host_root is None:
             return
         from .egress_audit import EgressAuditStore, EgressAuditUnavailable
@@ -746,6 +924,7 @@ class EgressBroker:
             EgressAuditStore(listener.host_root).append_broker_decision(
                 owner_id=listener.route.owner_id, decision="allow" if decision.allowed else "deny",
                 code=decision.code, policy_mode=decision.mode, host=decision.host, port=decision.port,
+                protocol=protocol,
             )
         except (EgressAuditUnavailable, ValueError) as exc:
             with self._lock:
@@ -840,6 +1019,17 @@ class _MessageReader:
             return self._receive(limit)
         data = bytes(self.buffer[:limit])
         del self.buffer[:limit]
+        return data
+
+    def read_exact(self, count: int) -> bytes:
+        while len(self.buffer) < count:
+            chunk = self._receive(max(4096, count - len(self.buffer)))
+            if not chunk:
+                raise _ProxyError(400, "EGRESS_REQUEST_INCOMPLETE",
+                                  "代理消息未收完整 [EGRESS_REQUEST_INCOMPLETE]；请检查长度并完整发送。")
+            self.buffer.extend(chunk)
+        data = bytes(self.buffer[:count])
+        del self.buffer[:count]
         return data
 
     def until(self, delimiter: bytes, limit: int) -> bytes:
@@ -1325,6 +1515,57 @@ def _send_reply(conn: socket.socket, status: int, reason: str, body_text: str,
         conn.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("latin-1") + body)
     except OSError:
         pass
+
+
+def _send_socks5_bytes(conn: socket.socket, payload: bytes) -> None:
+    try:
+        conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+        conn.sendall(payload)
+    except OSError:
+        pass
+
+
+def _send_socks5_reply(conn: socket.socket, rep: int) -> None:
+    _send_socks5_bytes(conn, _socks5_reply_packet(rep))
+
+
+def _socks5_reply_packet(rep: int, bound_sock: socket.socket | None = None) -> bytes:
+    header = bytes((_Socks5.VERSION, rep & 0xFF, 0x00))
+    if bound_sock is not None and rep == _Socks5.REP_SUCCEEDED:
+        try:
+            sockname = bound_sock.getsockname()
+            if isinstance(sockname, tuple) and len(sockname) >= 2:
+                raw_addr, port = str(sockname[0]).split("%", 1)[0], int(sockname[1])
+                if 0 <= port <= 65535:
+                    if bound_sock.family == socket.AF_INET:
+                        return header + bytes((_Socks5.ATYP_IPV4,)) + socket.inet_pton(
+                            socket.AF_INET, raw_addr) + struct.pack("!H", port)
+                    if bound_sock.family == socket.AF_INET6:
+                        return header + bytes((_Socks5.ATYP_IPV6,)) + socket.inet_pton(
+                            socket.AF_INET6, raw_addr) + struct.pack("!H", port)
+        except OSError:
+            pass
+    return header + bytes((_Socks5.ATYP_IPV4, 0, 0, 0, 0, 0, 0))
+
+
+def _socks5_connect_rep(exc: BaseException) -> int:
+    current: BaseException | None = exc
+    while current is not None:
+        if isinstance(current, ConnectionRefusedError):
+            return _Socks5.REP_CONNECTION_REFUSED
+        if isinstance(current, TimeoutError):
+            return _Socks5.REP_TTL_EXPIRED
+        if isinstance(current, OSError) and current.errno is not None:
+            if current.errno == errno.ENETUNREACH:
+                return _Socks5.REP_NETWORK_UNREACHABLE
+            if current.errno == errno.EHOSTUNREACH:
+                return _Socks5.REP_HOST_UNREACHABLE
+            if current.errno == errno.ECONNREFUSED:
+                return _Socks5.REP_CONNECTION_REFUSED
+            if current.errno == errno.ETIMEDOUT:
+                return _Socks5.REP_TTL_EXPIRED
+        current = current.__cause__
+    return _Socks5.REP_GENERAL_FAILURE
 
 
 # LLM: 短响应后的延迟关闭：先 SHUT_WR 发 FIN，再在回复期限内读掉对端已发出的字节（总量以请求头上限为界）后关闭。

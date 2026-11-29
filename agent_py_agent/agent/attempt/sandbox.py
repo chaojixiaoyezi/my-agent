@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 if TYPE_CHECKING:
     from ..user_space.task_credential_material import ChildCredentialFile
     from .egress_broker import EgressRoute
+    from .netns_egress import NetnsEgressPlan
 
 from ..common.cancellation import raise_if_cancelled
 from ..path_access_policy import (
@@ -124,6 +125,8 @@ class SandboxHostPolicy:
     foreground_admin_full_access: bool = field(default=False, kw_only=True)
     # Layer 3：已规划好的 owner 出站路由（plan_sandbox_egress 的结果）；None 表示不经出站代理，规则逐字节不变。
     egress_route: EgressRoute | None = field(default=None, kw_only=True, repr=False)
+    # Layer 2：可选 Linux netns + veth + nftables 出站与入站默认拒绝规划；None 表示不启用 L2，规则逐字节不变。
+    netns_egress_plan: NetnsEgressPlan | None = field(default=None, kw_only=True, repr=False)
 
 
 class SandboxUnavailableError(SandboxUnavailable):
@@ -258,6 +261,8 @@ class AttemptSandboxSpec:
     # Layer 3：owner 出站路由。非 None 且 network_access=True 时强制经宿主出站代理：Linux 改 --unshare-net + 命名空间内
     #   转发器 + bind 代理 Unix socket；macOS 只放行代理端口并注入代理环境。None 时 argv/规则逐字节不变。
     egress_route: EgressRoute | None = field(default=None, kw_only=True, repr=False)
+    # Layer 2：可选 Linux netns + veth + nftables 规划；None 时保持现有 L1 沙箱行为逐字节不变。
+    netns_egress_plan: NetnsEgressPlan | None = field(default=None, kw_only=True, repr=False)
 
 
 class SandboxBackend(Protocol):
@@ -399,6 +404,14 @@ class AttemptExecutionSandbox:
             raise SandboxUnavailableError(
                 f"SANDBOX_UNAVAILABLE: {self._ready.code}: {self._ready.detail}"
             )
+        if self.spec.netns_egress_plan is not None:
+            from .netns_egress import probe_netns_egress_readiness
+
+            l2_ready = probe_netns_egress_readiness(platform_name=self._platform)
+            if not l2_ready.ready:
+                raise SandboxUnavailableError(
+                    f"SANDBOX_UNAVAILABLE: {l2_ready.code}: {l2_ready.detail}"
+                )
         return self._ready
 
     # ---------------------------------------------------------------- 执行
@@ -422,7 +435,7 @@ class AttemptExecutionSandbox:
     # task work 临时根；v8 隐藏根必须仍存在才能挂 tmpfs，缺失要失败关闭；写根顺序保持原合同。
     #   隐藏文件必须由最终目录挂载或精确单文件遮罩保护；校验先于 Landlock 包装与任何业务进程启动。
     # 函数用途: 为 Linux 组装 bwrap 参数，验证文件隔离，并让任务临时区与当前项目目录分离。
-    def _linux_argv(self, command_argv: list[str]) -> list[str]:
+    def _linux_argv(self, command_argv: list[str], *, netns_name: str | None = None) -> list[str]:
         if self.spec.read_mode == "allowlist" and (
             not self.spec.read_only_root or self.spec.full_access or self.spec.implicit_attempt_write_roots
         ):
@@ -466,9 +479,26 @@ class AttemptExecutionSandbox:
         route = self.spec.egress_route if self.spec.network_access else None
         if route is not None:
             spec, command_argv = _linux_egress_spec(spec, route, command_argv)
+        netns_plan = self.spec.netns_egress_plan
+        netns_prefix: list[str] = []
+        if netns_plan is not None and route is None:
+            if not netns_plan.network_access or not self.spec.network_access:
+                spec = replace(spec, network_access=False)
+            else:
+                from .netns_egress import probe_netns_egress_readiness
+
+                l2_ready = probe_netns_egress_readiness(platform_name=self._platform)
+                if not l2_ready.ready:
+                    raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {l2_ready.code}: {l2_ready.detail}")
+                target_ns = netns_name or (netns_plan.topology.netns_name if netns_plan.topology is not None else "")
+                if not target_ns:
+                    raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: NETNS_PLAN_MISSING_TOPOLOGY")
+                netns_prefix = [l2_ready.ip_path, "netns", "exec", target_ns]
+                spec = replace(spec, network_access=True)
         argv = build_bwrap_argv(spec)
         _require_linux_file_isolation(spec.hidden_paths, argv)
-        return self._wrap_with_landlock([*argv, "--", *command_argv])
+        wrapped = self._wrap_with_landlock([*argv, "--", *command_argv])
+        return [*netns_prefix, *wrapped] if netns_prefix else wrapped
 
     # LLM: G5：登记了 Gateway 端口且 Landlock 就绪时，用启动器把 bwrap argv 包一层（exec bwrap 前按端口拒绝）。包不包只看
     #   landlock_net_readiness——它和 gateway_isolation_fact 读同一个探测，所以“包了”必然 applied、“没包”必然 unavailable:<原因>，
@@ -495,9 +525,9 @@ class AttemptExecutionSandbox:
     #   按“平台 + 本 spec 登记的端口 + Landlock 就绪”算，和 /status、_wrap_with_landlock 的包裹决定同一个探测。不依赖副作用。
     # 函数用途: 返回本沙箱这次对 Gateway 端口隔离的结构化事实。
     def gateway_isolation_fact(self) -> str:
-        if (self.spec.egress_route is not None and self.spec.network_access and self.spec.deny_gateway_ports
-                and self._platform == "Linux"):
-            # 出站路由下命令在独立网络命名空间里，宿主回环（含 Gateway 端口）整体不可达。
+        if ((self.spec.egress_route is not None or self.spec.netns_egress_plan is not None)
+                and self.spec.network_access and self.spec.deny_gateway_ports and self._platform == "Linux"):
+            # 出站路由或 L2 netns 下，宿主回环与 Gateway 端口在命名空间/nftables 层不可达。
             return "applied"
         return gateway_isolation_status(self.spec.deny_gateway_ports, bwrap_path=self.spec.bwrap_path)
 
@@ -530,9 +560,26 @@ class AttemptExecutionSandbox:
         """超时返回原 143；取消抛共用 ToolCancelled。脱组后代的写边界仍由平台沙箱保护。"""
         raise_if_cancelled()
         self.require_ready()
-        argv = self.build_argv(command_argv)
         options = SandboxProcessOptions(timeout, grace_seconds, capture_output,
                                         _sandbox_process_cwd(self.spec, self._platform), self.spec.host_credential_env_names)
+        netns_plan = self.spec.netns_egress_plan
+        if netns_plan is not None and netns_plan.network_access and self.spec.network_access and self._platform == "Linux":
+            from .netns_egress import NetnsEgressError, NetnsEgressManager
+
+            manager = NetnsEgressManager(config=netns_plan.config)
+            try:
+                handle = manager.provision(netns_plan)
+            except NetnsEgressError as exc:
+                raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.code}: {exc.detail}") from exc
+            try:
+                ns_name = handle.topology.netns_name if handle.topology is not None else None
+                argv = self._linux_argv(command_argv, netns_name=ns_name)
+                if self.spec.credential_file is not None:
+                    return _run_credentialed_sandbox_process(argv, options, self.spec.credential_file)
+                return run_sandbox_process(argv, options)
+            finally:
+                handle.teardown()
+        argv = self.build_argv(command_argv)
         if self.spec.credential_file is not None:
             return _run_credentialed_sandbox_process(argv, options, self.spec.credential_file)
         return run_sandbox_process(argv, options)
@@ -1338,6 +1385,12 @@ def _macos_egress_env_prefix(route: EgressRoute, command_argv: list[str]) -> lis
     if not command_argv or "=" in str(command_argv[0]):
         raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: EGRESS_COMMAND_ARGV_UNSUPPORTED")
     proxy = route.proxy_url()
+    if "socks5" in getattr(route, "protocols", ("http",)):
+        socks_proxy = route.socks5_proxy_url()
+        return ["/usr/bin/env",
+                *(f"{name}={proxy}" for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")),
+                *(f"{name}={socks_proxy}" for name in ("ALL_PROXY", "all_proxy")),
+                "NODE_USE_ENV_PROXY=1", "NO_PROXY=", "no_proxy="]
     return ["/usr/bin/env", "-u", "ALL_PROXY", "-u", "all_proxy",
             *(f"{name}={proxy}" for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")),
             "NODE_USE_ENV_PROXY=1", "NO_PROXY=", "no_proxy="]
@@ -1364,8 +1417,9 @@ def _linux_egress_spec(spec: SandboxSpec, route: EgressRoute, command_argv: list
     updated = replace(spec, network_access=False, public_ro_roots=tuple(dict.fromkeys((*spec.public_ro_roots, *roots))),
                       egress_socket_dir=socket_dir)
     max_tunnels = route.max_tunnels or _EGRESS_ROUTE_MAX_TUNNELS_COUNT
+    extra = ["--socks5"] if "socks5" in getattr(route, "protocols", ("http",)) else []
     return updated, [python, "-I", "-S", "-B", script, "--uds", route.socket_path,
-                     "--max-tunnels", str(max_tunnels), "--", *command_argv]
+                     "--max-tunnels", str(max_tunnels), *extra, "--", *command_argv]
 
 
 # LLM: G4：进程内登记运行中 Gateway 的实际绑定端口（server_address 的端口），供模型命令沙箱按端口拒绝。
