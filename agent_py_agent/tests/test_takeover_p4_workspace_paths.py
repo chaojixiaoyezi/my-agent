@@ -124,6 +124,40 @@ def test_default_task_cwd_keeps_structural_authority(tmp_path, kind):
     assert result.ok and f"stdout={expected}\n" in result.output, result.output
 
 
+@pytest.mark.parametrize("selection", ["ordinary", "explicit_protected", "promoted_protected", "declared_readonly"])
+def test_archived_run_does_not_grant_a_new_working_directory(tmp_path, selection):
+    registry, agent, params, owner, _ = _workspace(tmp_path)
+    runs = agent.home_paths.owner_runs_dir
+    archive = runs / "day" / "original-run"
+    archive.mkdir(parents=True)
+    params.source = "run"
+    params.task_attributes = {"run_workspace": {"task_root": str(archive)}}
+    if selection == "explicit_protected":
+        params.write_boundary["execution_cwd"] = str(archive)
+    elif selection == "promoted_protected":
+        params.task_attributes.update(conversation_task_id="task", conversation_thread_id="thread")
+    elif selection == "declared_readonly":
+        params.write_boundary["forbidden_write_roots"] = [str(owner)]
+
+    boundary = write_boundary_with_runtime_ledger(agent, params)
+    assert str(runs) in boundary["forbidden_write_roots"]
+    assert boundary["allowed_write_roots"] == [str(owner)]
+
+    def write(path):
+        return _execute(registry, "write_file", {"path": str(path), "content": "进展"}, write_boundary=boundary)
+
+    result = write("scoped-proof.txt")
+    if selection == "ordinary":
+        assert result.ok and (owner / "scoped-proof.txt").read_text() == "进展"
+    else:
+        assert result.error_code == "WRITE_FORBIDDEN" and not result.handler_executed
+        assert not (owner / "scoped-proof.txt").exists()
+    assert not (archive / "scoped-proof.txt").exists()
+    denied = write(archive / "forbidden.txt")
+    assert denied.error_code == "WRITE_FORBIDDEN" and not denied.handler_executed
+    assert not (archive / "forbidden.txt").exists()
+
+
 def test_web_fetch_field_errors_precede_real_loopback_io(tmp_path, server):  # noqa: F811
     registry = _registry(tmp_path)
     url = f"http://127.0.0.1:{server.server_address[1]}/page"

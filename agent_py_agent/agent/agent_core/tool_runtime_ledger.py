@@ -558,6 +558,15 @@ def _attach_default_task_execution_cwd(boundary, agent, params) -> None:
                or getattr(tools, "workspace_root", None)
                or getattr(agent, "effective_workspace_root", getattr(agent, "root", None)))
     if task_cwd := command_default_cwd(boundary, current):
+        runs = getattr(agent.home_paths, "owner_runs_dir", None)
+        # 普通主回合的欠省 cwd 已是获准的 owner 根；宿主私有运行归档不能替换它。
+        if (not original and not getattr(params, "delegable_scope", None)
+                and _text(getattr(params, "context_scope", "default")) == "default"
+                and not (isinstance(attrs, dict) and attrs.get("conversation_task_id"))
+                and runs is not None and task_cwd.is_relative_to(runs)
+                and boundary.get("allowed_write_roots") == [str(current)]
+                and str(runs) in _string_list(boundary.get("forbidden_write_roots"))):
+            return
         boundary["execution_cwd"] = str(task_cwd)
 
 
