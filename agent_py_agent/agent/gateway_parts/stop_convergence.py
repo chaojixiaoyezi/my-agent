@@ -1324,19 +1324,20 @@ def _stop_target_matches_live_run(repo, attempts_by_run: dict[str, set[str]], ta
 
 
 # LLM: 同 ID 重试与车道只对 acted 里仍在处理、且原记录/原代次仍与冻结时一致的目标重发中断名；不写任何新停止意图。
-#   processing 记录已退出的根任务/后台回合，绝不向裸 task_id 重发 conversation_request_interrupt_name，只按精确
-#   claim_id 与冻结 attempt_id 发中断，杜绝 Check-Before-Interrupt 间隙里 Gen-1 误伤 Gen-3 的 TOCTOU 竞态。
+#   acted["roots"] 绝不向裸 task_id 重发 conversation_request_interrupt_name，只按精确 claim_id 与冻结 attempt_id
+#   发中断；acted["requests"] 在非阻塞请求过渡锁与原代校验双重保护下才向仍在 processing 的纯前台请求重发。
 # 函数用途: 幂等补发冻结目标的进程内中断信号。
 def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, scope: object = None) -> None:
     from ..common.cancellation import conversation_request_attempt_interrupt_name
     from ..concurrency.interrupt import interrupt_by_name
     from ..conversation.control_commands import conversation_request_interrupt_name
     from ..conversation.run_claim import conversation_claim_interrupt_name
+    from .io import try_gateway_turn_transition
 
     claims = manifest.get("turn_claims", {})
     generations = _manifest_request_generations(manifest)
     acted = manifest.get("acted") or {}
-    acted_requests = set(acted.get("requests", ()))
+    acted_roots = set(acted.get("roots", ()))
     attempts_by_run: dict[str, set[str]] = {}
     claims_by_root: dict[str, list[str]] = {}
     for row in manifest.get("stop_attempts", ()):
@@ -1368,17 +1369,29 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
                 if attempt_name := conversation_request_attempt_interrupt_name(claim_ref[1], aid):
                     interrupt_by_name(attempt_name)
     for request_id in acted.get("requests", ()):
-        payload = _record_payload(paths.processing / f"{request_id}.json")
-        if (payload and payload.get("cancel_requested") is True
-                and _request_generation_matches(generations, request_id, payload)):
+        if request_id in claims_by_root:
+            for claim_id in claims_by_root[request_id]:
+                interrupt_by_name(conversation_claim_interrupt_name(claim_id))
+            for aid in _verified_stop_attempt_ids(repo, attempts_by_run, request_id):
+                if attempt_name := conversation_request_attempt_interrupt_name(request_id, aid):
+                    interrupt_by_name(attempt_name)
+            continue
+        with try_gateway_turn_transition(paths, request_id) as acquired:
+            if not acquired:
+                continue
+            payload = _record_payload(paths.processing / f"{request_id}.json")
+            if not (payload and payload.get("cancel_requested") is True
+                    and _request_generation_matches(generations, request_id, payload)):
+                continue
+            if repo is not None and request_id in acted_roots and attempts_by_run:
+                verified = _verified_stop_attempt_ids(repo, attempts_by_run, request_id)
+                if not verified:
+                    continue
+                for aid in verified:
+                    if attempt_name := conversation_request_attempt_interrupt_name(request_id, aid):
+                        interrupt_by_name(attempt_name)
             interrupt_by_name(conversation_request_interrupt_name(request_id))
     for root_id in acted.get("roots", ()):
-        payload = _record_payload(paths.processing / f"{root_id}.json")
-        if payload is not None:
-            if (root_id not in acted_requests and payload.get("cancel_requested") is True
-                    and _request_generation_matches(generations, root_id, payload)):
-                interrupt_by_name(conversation_request_interrupt_name(root_id))
-            continue
         inbox_payload = _record_payload(paths.inbox / f"{root_id}.json")
         if inbox_payload is not None and not _request_generation_matches(generations, root_id, inbox_payload):
             continue

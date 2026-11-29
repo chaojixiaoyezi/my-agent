@@ -19,6 +19,7 @@ from agent_py_agent.agent.common.cancellation import (
 from agent_py_agent.agent.concurrency.interrupt import register_interruptible
 from agent_py_agent.agent.conversation.background_claim import (
     BackgroundClaimDependencies,
+    run_claimed,
     run_with_heartbeat,
 )
 from agent_py_agent.agent.conversation.control_commands import (
@@ -579,6 +580,154 @@ def test_redeliver_stop_interrupts_toctou_race_gen1_never_interrupts_gen3(gatewa
                 gen3_interrupted.append(is_interrupted())
 
         f_gen3 = pool.submit(Context().run, run_gen3_worker)
+        f_redeliver.result(timeout=5)
+        f_gen3.result(timeout=5)
+
+    assert gen3_interrupted == [False]
+
+
+def test_redeliver_stop_interrupts_processing_archived_toctou_with_background_claim_gen3(gateway, monkeypatch):  # noqa: F811
+    """Sibling TOCTOU (#861): processing/<task_id>.json 存在时通过检查，之后归档 + Gen2 接管 + Gen3 进 run_claimed，Gen1 恢复发中断绝不误伤 Gen3。"""
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+    repo = agent.subagents.runtime_db
+    task_id = "task-proc-toctou"
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id=task_id,
+        thread_id=thread.thread_id,
+        run_id="main",
+        role="main",
+    )
+    run_id = run["agent_run_id"]
+    attempt_1 = run["attempt_id"]
+    proc_path = paths.processing / f"{task_id}.json"
+    write_json_file_atomic(
+        proc_path,
+        {
+            "id": task_id,
+            "kind": "ask",
+            "status": "processing",
+            "cancel_requested": True,
+            "attempts": 1,
+            "lease_epoch": 1,
+            "execution_attempt_id": "exec-1",
+            "user_id": "u-1",
+            "conversation_thread_id": thread.thread_id,
+            "conversation_task_id": task_id,
+            "conversation": {
+                "channel": "feishu",
+                "channel_conversation_id": "c-1",
+                "channel_user_id": "u-1",
+                "canonical_user_id": "u-1",
+            },
+            "runtime_authority": {
+                "schema_version": "gateway_runtime_authority.v1",
+                "request_id": task_id,
+                "gateway_execution_attempt_id": "exec-1",
+                "invocation_run_id": task_id,
+                "task_id": task_id,
+                "run_id": "main",
+                "agent_run_id": run_id,
+                "attempt_id": attempt_1,
+            },
+        },
+    )
+    gen_snapshot = stop_convergence._request_generation(read_json_file(proc_path), task_id)
+    manifest = {
+        "schema": "gateway_stop_manifest.v1",
+        "complete": True,
+        "candidates": {"turns": [], "requests": [task_id], "roots": [task_id], "processes": []},
+        "acted": {"turns": [], "requests": [task_id], "roots": [task_id], "processes": []},
+        "turn_claims": {},
+        "stop_attempts": [[thread.thread_id, run_id, attempt_1]],
+        "stop_request_generations": {task_id: gen_snapshot},
+    }
+
+    checked_proc = threading.Event()
+    gen3_registered = threading.Event()
+    redeliver_finished = threading.Event()
+    orig_gen_match = stop_convergence._request_generation_matches
+
+    def pause_after_proc_check(generations, req_id, payload):
+        matched = orig_gen_match(generations, req_id, payload)
+        if req_id == task_id and matched and not checked_proc.is_set():
+            checked_proc.set()
+            assert gen3_registered.wait(5), "Gen-3 did not reach run_claimed before resume"
+        return matched
+
+    monkeypatch.setattr(stop_convergence, "_request_generation_matches", pause_after_proc_check)
+
+    def run_redeliver():
+        try:
+            Context().run(redeliver_stop_interrupts, paths, manifest, agent=agent, scope=scope)
+        finally:
+            redeliver_finished.set()
+
+    gen3_interrupted: list[bool] = []
+
+    class FakeClaims:
+        def acquire(self, _payload):
+            return {"claim_id": "claim-gen3-real"}
+
+        def finish(self, payload):
+            return {"status": payload.get("status", "finished")}
+
+        def renew(self, *args, **kwargs):
+            return {"status": "running"}
+
+        def load(self, *args, **kwargs):
+            return {"status": "running"}
+
+    def gen3_run_once(_kwargs):
+        from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+        gen3_registered.set()
+        assert redeliver_finished.wait(5), "Gen-1 redeliver did not finish"
+        gen3_interrupted.append(is_interrupted())
+        return None
+
+    deps = BackgroundClaimDependencies(
+        claims=FakeClaims(),  # type: ignore[arg-type]
+        claim_scope_id=lambda t, k: "",
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=gen3_run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=repo.recovery_claim_scope,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_redeliver = pool.submit(run_redeliver)
+        assert checked_proc.wait(5), "Gen-1 redeliver did not pause after processing generation check"
+
+        # Simulate processing record archived directly while Gen-1 paused, Gen-2 foreground completes,
+        # and Gen-3 enters background_claim.run_claimed.
+        proc_path.unlink()
+        assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=attempt_1, status="cancelled")["settled"]
+        gen2 = repo.create_attempt(run_id, invocation_source="")
+        assert repo.settle_agent_run(agent_run_id=run_id, attempt_id=gen2["attempt_id"], status="done")["settled"]
+        _gen3 = repo.create_attempt(run_id, invocation_source="background_main_agent")
+
+        f_gen3 = pool.submit(
+            Context().run,
+            run_claimed,
+            deps,
+            {"thread_id": thread.thread_id, "task_id": task_id, "reason": "thread_goal_continue"},
+        )
         f_redeliver.result(timeout=5)
         f_gen3.result(timeout=5)
 
