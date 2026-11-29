@@ -57,7 +57,7 @@ class _DeferredHTTPResponse:
     ready: bool = False
     # 本 Gateway 根绑定的事件中心（可为空）：只供停泊 reactor 订阅 owner 唤醒提示，不参与恢复时的认证。
     hub: object = None
-    binding_delivery_view: object = None
+    private_binding_delivery: bool = False
 
 
 # 只在原处理器运行期间接受连接移交，退出后不传播请求 Context。
@@ -83,7 +83,7 @@ def verified_delivery_binding(watch, publication, expected_version):
 def schedule_deferred_binding_delivery(handler, watch, publication, expected_version, deliver):
     """在原请求重验后预约一次送前核验。只接受本 socket 的独立绑定工位。"""
     response = getattr(_deferred_replay, "response", None)
-    if (response is None or response.watch is not watch or response.binding_delivery_view is None
+    if (response is None or response.watch is not watch or not response.private_binding_delivery
             or getattr(watch, "binding_publication", None) is not publication
             or getattr(handler, "_binding_commit", None) is not None):
         return False
@@ -206,6 +206,14 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         )
         self._closing = threading.Event()
         self._deferred = _DeferredHTTPResponses(self)
+        # 逐 socket 最终绑定核验与回写使用独立于普通池的有界并发恢复工位，避免单个慢客户端拖垮其他 owner。
+        self._binding_delivery_executor = DurableDaemonThreadPoolExecutor(
+            max_workers=self._deferred.resume_capacity,
+            thread_name_prefix="gateway-http-binding",
+            account_worker_start=True,
+            idle_timeout_seconds=worker_idle_timeout,
+        )
+        self._binding_delivery_executor._work_queue = CancellableWorkQueue()
         super().__init__(server_address, request_handler_class, bind_and_activate=bind_and_activate)
         independent_workers = max(0, int(control_lane_workers))
         if independent_workers:
@@ -233,6 +241,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         return {
             "parked_http_responses": parked,
             "resuming_http_responses": resuming,
+            "binding_delivery_workers": self._binding_delivery_executor._max_workers,
             "max_request_workers": self._request_executor._max_workers,
             "configured_max_request_workers": self.configured_max_request_workers,
             "max_outstanding_requests": self.max_outstanding_requests,
@@ -378,18 +387,20 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         return True
 
     def _resume_deferred_http(self, response):
-        if getattr(response, "binding_delivery_view", None) is not None:
-            try:
-                future = None if self._closing.is_set() else response.binding_delivery_view.submit_owner_read(
-                    response.owner_id, lambda: self._serve_parked_connection(response), blocking=False,
-                )
-            except (RuntimeError, OSError, ValueError):
-                future = None
-            if future is None:
+        if getattr(response, "private_binding_delivery", False):
+            if self._closing.is_set():
                 self._reject_deferred_http(response)
                 return
-            self._deferred.track_binding_future(future)
+            try:
+                future = self._binding_delivery_executor.submit(self._run_binding_delivery, response)
+            except (RuntimeError, OSError, ValueError):
+                self._reject_deferred_http(response)
+                return
+            except BaseException:
+                self._deferred_http_done(response)
+                raise
             future.add_done_callback(lambda completed: self._deferred_http_done(response))
+            self._deferred.track_binding_future(future)
             return
         if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
             self._reject_deferred_http(response)
@@ -413,6 +424,9 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._deferred.finished(response)
 
     def _run_deferred_http(self, response):
+        self._serve_parked_connection(response)
+
+    def _run_binding_delivery(self, response):
         self._serve_parked_connection(response)
 
     def _serve_parked_connection(self, response):
@@ -443,7 +457,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             response.prefix.clear()
             self.shutdown_request(response.connection)
         finally:
-            if getattr(response, "binding_delivery_view", None) is None:
+            if not getattr(response, "private_binding_delivery", False):
                 self._request_slots.release()
             self._deferred.finished(response)
 
@@ -545,6 +559,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self._reject_drains.clear()
         for request in retiring:
             request.close()
+        self._binding_delivery_executor.shutdown(wait=False, cancel_futures=True)
         self._request_executor.shutdown(wait=False, cancel_futures=True)
         super().server_close()
 

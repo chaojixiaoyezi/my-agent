@@ -621,7 +621,8 @@ def post_gateway_json(
         return _http_error_json(exc)
     except (urllib.error.URLError, OSError) as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-        details = {"transport_error": type(reason).__name__} if read_projection else {}
+        error_name = type(reason).__name__ if isinstance(reason, BaseException) else type(exc).__name__
+        details = {"transport_error": error_name} if read_projection else {}
         if isinstance(reason, PermissionError):
             return 0, {"ok": False, "binding_state": "invalid", "failure_kind": "permission_denied", **details}
         if isinstance(reason, (TimeoutError, ConnectionError)):

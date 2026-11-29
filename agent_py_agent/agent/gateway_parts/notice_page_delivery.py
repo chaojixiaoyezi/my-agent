@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import partial
 
 from ..common import hot_json
@@ -17,16 +18,19 @@ class NoticePage:
     watch: object
     idle: bool
     binding: tuple | None
+    reuse_check: Callable[[], bool] | None = None
+    reuse_binding: tuple | None = None
 
     @classmethod
-    def freeze(cls, page, *, owner_id, watch, options, binding):
+    def freeze(cls, page, *, owner_id, watch, options, binding, reuse_check=None, reuse_binding=None):
         idle = (page.get("ok") and page.get("binding_state") == "confirmed"
                 and page.get("cursor") == options["after"] and page.get("event_cursor") == options["event_after"]
                 and page.get("event_stream_id") == options["event_stream_id"]
                 and not any(page.get(key) for key in ("notices", "transcript_events", "agent_permission_requests",
                                                       "cursor_reset", "events_truncated")))
         return cls(hot_json.dumps(page, ensure_ascii=False).encode("utf-8"), owner_id,
-                   page.get("thread_id", ""), watch, bool(idle), binding)
+                   page.get("thread_id", ""), watch, bool(idle), binding,
+                   reuse_check if idle else None, reuse_binding if idle else None)
 
 
 class NoticePageDelivery:
@@ -136,15 +140,61 @@ class NoticePageDelivery:
             bind_notice_target(page.watch.source_key[0], self._hub, page.owner_id)
             self._watch = page.watch
         if self._watch is not None:
+            key = (self._watch.source_key, self._page.thread_id)
+            if key not in stamps:
+                stamps[key] = self._watch.read_stamp()
             if not self._expired:
-                key = (self._watch.source_key, self._page.thread_id)
-                if key not in stamps:
-                    stamps[key] = self._watch.read_stamp()
                 if not self._watch.changed(stamps[key]):
                     return False
+            elif self._can_reuse_on_expiry(stamps[key]):
+                self._waiting = False
+                self._watch = None
+                reused = replace(
+                    self._page,
+                    binding=self._page.binding or self._page.reuse_binding,
+                    reuse_check=None,
+                    reuse_binding=None,
+                )
+                self._result = (200, reused)
+                return True
             self._waiting = False
             self._start_read(refresh_binding=True)
         return self._result is not None
+
+    def _watch_strictly_unchanged(self, stamp) -> bool:
+        watch = self._watch
+        if watch is None or not isinstance(stamp, tuple) or len(stamp) != 2:
+            return False
+        before = getattr(watch, "_before", None)
+        if not isinstance(before, tuple) or len(before) != 2:
+            return False
+        previous_source, previous_transcript = before
+        source, transcript = stamp
+        if previous_source is None or source is None or previous_transcript is None or transcript is None:
+            return False
+        return source == previous_source and transcript == previous_transcript and not watch.changed(stamp)
+
+    def _can_reuse_on_expiry(self, stamp) -> bool:
+        page = self._page
+        if (page is None or not page.idle or not page.thread_id or not page.owner_id
+                or page.reuse_check is None or self.awaiting_owner or self.owner_identity is None):
+            return False
+        if not self._watch_strictly_unchanged(stamp):
+            return False
+        if self._publication is not None and self._publication.supports_hot_reads:
+            current = self._publication.current()
+            if current is None or current.version != self.binding_version:
+                return False
+            try:
+                resolved_owner = self._resolve_binding(current)[0]
+            except (OSError, TypeError, ValueError, RuntimeError):
+                return False
+            if resolved_owner != self.owner_identity:
+                return False
+        try:
+            return bool(page.reuse_check())
+        except Exception:
+            return False
 
     def _accept_owner(self, snapshot):
         if snapshot is None:
@@ -152,7 +202,7 @@ class NoticePageDelivery:
             return True
         try:
             owner, key = self._resolve_binding(snapshot)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
             self._result = self.binding_denied(type(exc).__name__)
             return True
         if not self.claim_owner(key):

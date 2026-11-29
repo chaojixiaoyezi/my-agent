@@ -191,3 +191,104 @@ def test_disconnected_source_releases_old_response_before_source_returns(gateway
             assert not transport._deferred._read_complete
         finally:
             release.set()
+
+
+def test_client_notices_initial_owner_resolution_error_returns_403_not_socket_drop(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
+
+    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, _paths):
+        status, result = _post(
+            server,
+            agent,
+            '/client/notices',
+            {'conversation_id': 'missing-user-scope'},
+            user='',
+            channel='feishu',
+            conversation='missing-user-scope',
+        )
+        assert status == 403
+        assert result['ok'] is False
+        assert result['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
+        assert result['effect'] == 'not_started'
+        assert 'OwnerScopeUnavailableError' in result['message']
+        eventually(lambda: server.server._deferred.counts() == (0, 0))
+
+
+@pytest.mark.parametrize(
+    'error_factory',
+    [
+        lambda: __import__(
+            'agent_py_agent.agent.user_space.admin_channel_identity', fromlist=['AdminIdentityStoreError']
+        ).AdminIdentityStoreError('identity store unreadable'),
+        lambda: __import__(
+            'agent_py_agent.agent.gateway_parts.request_worker', fromlist=['OwnerScopeUnavailableError']
+        ).OwnerScopeUnavailableError('owner scope unavailable'),
+        lambda: __import__(
+            'agent_py_agent.agent.runtime_errors', fromlist=['DataCorruptionError']
+        ).DataCorruptionError('corrupt binding'),
+        lambda: TypeError('unexpected binding snapshot type'),
+    ],
+    ids=['admin_store_error', 'owner_scope_error', 'data_corruption', 'type_error'],
+)
+def test_client_notices_deferred_deliver_owner_resolution_error_returns_403(tmp_path, monkeypatch, error_factory):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+    from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
+
+    with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, _paths):
+        home = agent.home_paths.root
+        bind_admin_channel_identity(home, 'feishu', 'alice')
+        thread = agent.conversation_store.threads.get_or_create({
+            'canonical_user_id': 'alice',
+            'channel': 'feishu',
+            'channel_user_id': 'alice',
+            'channel_conversation_id': 'deliver-err',
+        }).thread_id
+        secret = append(agent, thread, 'must-never-leak-on-deliver-error')
+        body = {'conversation_id': 'deliver-err', 'cursor_thread_id': thread, 'metadata': {'channel_chat_type': 'p2p'}}
+        original_resolve = request_worker._resolve_request_owner_from_config
+        calls = [0]
+        from agent_py_agent.agent.gateway_parts.bounded_http_server import current_deferred_watch
+
+        def fail_on_resume(*args, **kwargs):
+            calls[0] += 1
+            if current_deferred_watch() is not None:
+                raise error_factory()
+            return original_resolve(*args, **kwargs)
+
+        monkeypatch.setattr(request_worker, '_resolve_request_owner_from_config', fail_on_resume)
+        status, result = _post(server, agent, '/client/notices', body, user='alice', conversation='deliver-err')
+        assert status == 403
+        assert result['ok'] is False
+        assert result['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
+        assert result['effect'] == 'not_started'
+        assert secret.content not in json.dumps(result, ensure_ascii=False)
+        assert secret.message_id not in json.dumps(result)
+        eventually(lambda: server.server._deferred.counts() == (0, 0))
+
+
+def test_notice_page_delivery_accept_owner_catches_type_error():
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.notice_page_delivery import NoticePageDelivery
+
+    delivery = NoticePageDelivery(
+        scope=GatewayControlScope('alice', 'feishu', 'conv'),
+        owner_key='private',
+        owner=None,
+        publication=None,
+        binding_version=None,
+        resolve_binding=lambda _snap: (_ for _ in ()).throw(TypeError('bad snapshot')),
+        shared_refresh=lambda: None,
+        binding_view=None,
+        view=None,
+        build=lambda *_args: None,
+        seconds=0,
+        source_timeout=1.0,
+        hub=None,
+    )
+    assert delivery._accept_owner(object()) is True
+    code, body = delivery.response(delivery.scope)
+    assert code == 403
+    assert body['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
+    assert body['effect'] == 'not_started'
+    assert 'TypeError' in body['message']

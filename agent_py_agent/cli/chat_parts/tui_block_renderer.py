@@ -3390,7 +3390,7 @@ def _background_sync_warning(observation: TuiSyncObservation | None) -> str:
     if observation.source == "http":
         reason = f"HTTP {observation.http_status}"
     elif observation.source == "transport":
-        reason = "连接失败"
+        reason = "响应超时" if "timeout" in observation.reason.lower() else "连接失败"
     elif observation.source == "decode":
         reason = "响应格式错误"
     elif observation.source == "view":

@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from ..command_catalog import COMMAND_INDEX, CommandAccessContext, command_access_error
+from ..common.capacity_profile import (
+    capacity_floor,
+    capacity_profile_status,
+    recorded_capacity_value,
+)
 from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
@@ -44,6 +49,32 @@ def is_snapshot_conversation_control(command) -> bool:
     return command.valid and (command.kind, command.operation) == ("status", "")
 
 
+def _conversation_status_read_workers(server) -> int:
+    """从现有 HTTP 容量配置与容量画像派生 conversation_status 并发读工位数（零写死常数）。"""
+    transport = getattr(server, "server", None)
+    deferred = getattr(transport, "_deferred", None)
+    resume_capacity = getattr(deferred, "resume_capacity", None)
+    if type(resume_capacity) is int and resume_capacity > 0:
+        http_budget = resume_capacity
+    else:
+        workers = getattr(transport, "max_request_workers", None)
+        if type(workers) is not int or workers <= 0:
+            config = getattr(getattr(server, "agent", None), "config", None)
+            workers = getattr(config, "gateway_http_max_request_workers", None)
+        if type(workers) is not int or workers <= 0:
+            workers = recorded_capacity_value(
+                "gateway_http_max_request_workers",
+                default=int(capacity_floor("gateway_http_max_request_workers")),
+            )
+        http_budget = max(1, workers // 4)
+    profile = capacity_profile_status()
+    ready_entry = ((profile or {}).get("derived") or {}).get("gateway_ready_workers")
+    ready_cap = ready_entry.get("value") if isinstance(ready_entry, dict) else None
+    if type(ready_cap) is int and ready_cap > 0:
+        return max(1, min(http_budget, ready_cap))
+    return http_budget
+
+
 def _view(server):
     if (view := getattr(server, "conversation_status_read_view", None)) is not None:
         return view
@@ -51,14 +82,16 @@ def _view(server):
         view = getattr(server, "conversation_status_read_view", None)
         if view is None:
             view = register_gateway_read_view(server.paths, ReadView(
-                "conversation_status", refresh_interval_seconds=_VIEW_INTERVAL_SECONDS,
+                "conversation_status",
+                refresh_interval_seconds=_VIEW_INTERVAL_SECONDS,
+                max_workers=_conversation_status_read_workers(server),
             ))
             server.conversation_status_read_view = view
         return view
 
 
 def admin_binding_read_view(server) -> ReadView:
-    """身份验证独享原有的有界读取车道，不与可能等磁盘的业务页争用工位。"""
+    """仅负责共享绑定快照刷新；逐 socket 终验与回写由 HTTP 并发恢复工位承担。"""
     view = getattr(server, "_admin_binding_refresh_view", None)
     if view is None:
         with _VIEW_INIT_LOCK:
@@ -248,7 +281,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
             page.update(binding_version=observed.version, sampled=time.monotonic(), captured_at=time.time())
         return page, coverage
 
-    stamp = partial(directory_stamp, paths.inbox, paths.processing)
+    stamp = partial(directory_stamp, (paths.inbox, paths.processing))
     entry = view.request_published(key, build, owner=owner_key, stamp=stamp, requested_after=since)
     if (entry is None and previous is None and writer and not needs_writer and not publication.supports_hot_reads
             and now - previous_page["sampled"] < view.refresh_interval_seconds):
@@ -299,10 +332,9 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
                               f"会话状态来源暂不可用（{entry.last_error}），请稍后重新查询同一会话。")
         return {**result, "read_view": _snapshot_meta(None, "unavailable")}
     if previous is None and callable(defer) and not entry.last_error:
-        # 首次原件探测可能把卷判为不可观察；原票据保留通道，恢复时再决定是否需要它。
-        delivery_view = admin_binding_read_view(server) if publication is not None else None
+        # 首次原件探测可能把卷判为不可观察；原票据保留通道，恢复时按并发恢复工位决定是否逐连接重验。
         watch = _StatusWatch(key, entry, since, required, binding.version if binding is not None else None,
-                             publication, delivery_view)
+                             publication)
         wait = READ_VIEW_WRITE_WAIT_SECONDS if required else _FIRST_STATUS_WAIT_SECONDS
         if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait):
             return None
