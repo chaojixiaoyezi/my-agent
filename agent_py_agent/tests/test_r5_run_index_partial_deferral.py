@@ -8,6 +8,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.observability import health_metrics
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents.direct_parent_lifecycle import (
@@ -19,6 +20,12 @@ from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndex,
     SubagentRunIndexUnavailable,
 )
+
+
+@pytest.fixture(autouse=True)
+def _retire_test_sqlite_connections():
+    yield
+    sqlite_pool.retire_idle_connections(now=float("inf"))
 
 
 def _task(run_id: str, root: str, *, parent_id: str = "", status: str = "RUNNING") -> SubAgentTask:
@@ -87,6 +94,7 @@ def test_supervision_partial_scope_defers_only_pending_run_while_healthy_sibling
     manager = agent.subagents
     healthy = manager.create_run(goal="健康孤儿", parent_id="root-1", root_id="root-1", depth=1, role="worker")
     pending = manager.create_run(goal="待提交孤儿", parent_id="root-1", root_id="root-1", depth=1, role="worker")
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     manager.persistence.run_index.mark_pending(pending.id, task=pending)
 
     from agent_py_agent.agent.agent_core.orchestration.background import dispatch as bg_dispatch
@@ -168,6 +176,7 @@ def test_recovery_selection_and_direct_parent_wait_isolate_pending_without_block
                 },
             ),
         )
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     manager.persistence.run_index.mark_pending(sibling_pending.id, task=sibling_pending)
 
     from agent_py_agent.agent.subagents import direct_parent_lifecycle
@@ -215,6 +224,7 @@ def test_reclaim_dead_running_runs_preserves_host_termination_veto_on_pending_si
     running = manager.create_run(goal="运行中", parent_id="root-r", root_id="root-r", depth=1, role="worker")
     manager.mutate(running.id, lambda t: setattr(t, "status", "RUNNING"))
     pending = manager.create_run(goal="未提交兄弟", parent_id="root-r", root_id="root-r", depth=1, role="worker")
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     manager.persistence.run_index.mark_pending(pending.id, task=pending)
 
     host_check_called = []
@@ -251,6 +261,7 @@ def test_redispatch_provider_supply_failures_defers_only_pending_and_supervise_s
         pending.id,
         lambda t: (setattr(t, "status", "FAILED"), setattr(t, "failure_type", FailureType.TRANSIENT_ERROR.value)),
     )
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     manager.persistence.run_index.mark_pending(pending.id, task=pending)
 
     from agent_py_agent.agent.agent_core.orchestration.background import dispatch as bg_dispatch

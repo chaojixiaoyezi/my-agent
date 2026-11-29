@@ -30,6 +30,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     ProviderTransientResume,
     requeue_provider_transient_processing,
 )
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as case
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import post
@@ -43,6 +44,12 @@ from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _stop,
 )
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+@pytest.fixture(autouse=True)
+def _retire_test_sqlite_connections():
+    yield
+    sqlite_pool.retire_idle_connections(now=float("inf"))
 
 try:
     import fcntl

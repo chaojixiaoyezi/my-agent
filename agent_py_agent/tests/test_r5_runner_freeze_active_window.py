@@ -20,6 +20,7 @@ from agent_py_agent.agent.gateway_parts.control_operation_service import (
     drain_stop_obligations,
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.subagents.models import SubAgentTask
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndex,
@@ -39,6 +40,12 @@ from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _stop,
 )
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+@pytest.fixture(autouse=True)
+def _retire_test_sqlite_connections():
+    yield
+    sqlite_pool.retire_idle_connections(now=float("inf"))
 
 
 def _ended_task(
@@ -479,3 +486,176 @@ def test_unpublished_started_attempt_selected_among_historical_subagents(hot, mo
     assert manifest["complete"] is True, manifest
     assert manifest["runner_refs"] == [["task", child.id, attempt, ""]]
     assert canonical_reads == [child.id]
+
+
+def test_sixty_roots_with_thirty_thousand_unrelated_host_slots_freezes_bounded(hot, monkeypatch):
+    """ASTRA-A04 回归：60 根 + 30,000 个无关活跃占槽 + 1 个跨根终态占槽目标，必须有界批查询且亚秒收口。"""
+    manager = hot.agent.subagents
+    index = manager.persistence.run_index
+    # 在同一索引内写入 30,000 条合法但仅属于其它根的活跃成员。
+    foreign_ids = [f"foreign-{i:05d}" for i in range(30_000)]
+    with index.connect(write=True) as db:
+        db.executemany(
+            "INSERT INTO runs(run_id,active,audit_epoch,updated,pending) VALUES (?,?,?,?,?)",
+            [(rid, 1, 0, 100.0, 0) for rid in foreign_ids],
+        )
+        mems = []
+        stops = []
+        for i, rid in enumerate(foreign_ids):
+            froot = f"other-root-{i % 100:03d}"
+            mems.append((froot, "lineage", rid))
+            mems.append((rid, "lineage", rid))
+            mems.append(("RUNNING", "status", rid))
+            mems.append(("", "thread", rid))
+            stops.append((froot, "lineage", rid, 1, 0.0))
+            stops.append((rid, "lineage", rid, 1, 0.0))
+        db.executemany("INSERT OR IGNORE INTO membership(scope_id,kind,run_id) VALUES (?,?,?)", mems)
+        db.executemany(
+            "INSERT OR IGNORE INTO stop_obligations(scope_id,kind,run_id,stop_open,stop_exit_at) VALUES (?,?,?,?,?)",
+            stops,
+        )
+
+    # 在当前会话绑定 60 个目标根（其中 target-root-40 为活动命名 Audit run_epoch=2，验证全链纪元排除）。
+    target_roots = [f"target-root-{i:02d}" for i in range(60)]
+    for root in target_roots:
+        if root == "target-root-40":
+            hot.agent.conversation_store.tasks.bind({
+                "task_id": root,
+                "thread_id": hot.scope.thread_id,
+                "status": "active",
+                "work_kind": "audit",
+                "run_epoch": 2,
+            })
+        else:
+            _bind_root(hot, root)
+
+    # 构造 1 个跨 target-root-30 (lineage) 与 target-root-31 (request) 的终态子代理，
+    # 业务状态已 DONE 且会话已退出（stop_open=0），仅因仍占宿主物理槽而必须被冻结。
+    child = manager.create_run(
+        goal="跨根终态占槽目标",
+        parent_id="target-root-30",
+        root_id="target-root-30",
+        depth=1,
+        role="worker",
+        attributes={CONVERSATION_REQUEST_ID_ATTR: "target-root-31"},
+    )
+    attempt = manager.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
+    with runner_session_lease(RunnerSessionPoolLease(manager, child.id, attempt_id=attempt)) as session:
+        pass
+
+    def finish_child(task):
+        task.status = "DONE"
+        task.runner_active_attempt_id = ""
+        task.ended_at = 200.0
+        task.attributes["runner_session"]["started_at"] = 190.0
+        task.attributes["runner_session"]["ended_at"] = 200.0
+
+    manager.mutate(child.id, finish_child)
+
+    # 另建 1 个不同 audit_epoch 的终态子代理验证批查询不跨纪元误选。
+    wrong_epoch = manager.create_run(
+        goal="旧纪元终态子代理",
+        parent_id="target-root-40",
+        root_id="target-root-40",
+        depth=1,
+        role="worker",
+        attributes={"audit_run_epoch": 1},
+    )
+    manager.mutate(
+        wrong_epoch.id,
+        lambda t: (setattr(t, "status", "DONE"), setattr(t, "runner_active_attempt_id", ""), setattr(t, "ended_at", 120.0)),
+    )
+
+    extra_pool = [*foreign_ids, child.id, wrong_epoch.id]
+    selections = {
+        root: ({root}, root, 2 if root == "target-root-40" else None)
+        for root in target_roots
+    }
+
+    # 路径 1：小目标历史 + 30k 无关占槽（直接调用 stop_candidate_ids）
+    from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
+
+    sql_count = [0]
+    orig_execute = TrackedSQLiteConnection.execute
+
+    def counting_execute(conn, sql, parameters=()):
+        sql_count[0] += 1
+        return orig_execute(conn, sql, parameters)
+
+    monkeypatch.setattr(TrackedSQLiteConnection, "execute", counting_execute)
+
+    t0 = time.perf_counter()
+    sel = index.stop_candidate_ids(selections, window=None, limit=512, extra_run_ids=extra_pool)
+    elapsed_fast = time.perf_counter() - t0
+
+    assert sel.complete is True
+    assert sel.unique_run_ids == (child.id,)
+    assert sel.by_root["target-root-30"] == (child.id,)
+    assert sel.by_root["target-root-31"] == (child.id,)
+    assert sel.by_root["target-root-40"] == ()
+    assert 0 < sql_count[0] < 50, f"expected bounded fast-path SQL count, got {sql_count[0]}"
+    assert elapsed_fast < 1.0, f"expected sub-second fast-path selection, took {elapsed_fast:.3f}s"
+
+    # 路径 2：完整 freeze_stop_manifest + 宿主物理槽 + 释放后四证全真
+    gate = subprocess_admission.SubprocessAdmissionGate(capacity=2)
+    monkeypatch.setattr(subprocess_admission, "_runner_gate", gate)
+    with capacity_profile.gateway_hosted_scope():
+        slot = gate.acquire("owner", kind="runner", timeout_seconds=2)
+    gate.bind_runner_attempt(slot, child.id, attempt)
+    gate.release(slot, exit_confirmed=False)
+    monkeypatch.setattr(
+        subprocess_admission,
+        "occupied_runner_attempt_run_ids",
+        lambda: frozenset(foreign_ids) | frozenset({child.id, wrong_epoch.id}),
+    )
+    canonical_reads = []
+    orig_load = manager.list_runs_by_ids_report
+
+    def track_reads(ids):
+        canonical_reads.extend(ids)
+        return orig_load(ids)
+
+    monkeypatch.setattr(manager, "list_runs_by_ids_report", track_reads)
+    try:
+        sql_count[0] = 0
+        t0 = time.perf_counter()
+        manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope)
+        elapsed_freeze = time.perf_counter() - t0
+        assert manifest["complete"] is True, manifest
+        assert ["target-root-30", child.id, attempt, session["session_id"]] in manifest["runner_refs"]
+        assert ["target-root-31", child.id, attempt, session["session_id"]] in manifest["runner_refs"]
+        assert canonical_reads == [child.id]
+        assert 0 < sql_count[0] < 100, f"expected bounded freeze SQL count, got {sql_count[0]}"
+        assert elapsed_freeze < 1.0, f"expected sub-second freeze, took {elapsed_freeze:.3f}s"
+
+        manifest["acted"] = {"requests": [], "roots": target_roots, "turns": [], "processes": []}
+        for root in target_roots:
+            hot.agent.conversation_store.tasks.update_status({"task_id": root, "status": "interrupted"})
+        assert hot.repo.settle_agent_run(
+            agent_run_id=hot.record["agent_run_id"],
+            attempt_id=hot.record["attempt_id"],
+            status="cancelled",
+        )["settled"]
+        held = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
+        assert held["proofs"]["physical_exit"] is False
+        assert held["proofs"]["capacity_released"] is False
+        gate.confirm_late_exit(slot)
+        done = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
+        assert done["converged"] is True
+        assert done["proofs"] == _ALL_PROVEN
+    finally:
+        gate.confirm_late_exit(slot)
+
+    # 路径 3：大目标历史（600 条旧历史触发回退批查路径）+ 30k 无关占槽，仍必须有界且排除旧纪元。
+    _bulk_seed_exited_runs_in_index(index, root_id="target-root-00", count=600, ended_at=40.0)
+    sql_count[0] = 0
+    t0 = time.perf_counter()
+    sel_large = index.stop_candidate_ids(selections, window=None, limit=512, extra_run_ids=extra_pool)
+    elapsed_large = time.perf_counter() - t0
+    assert sel_large.complete is True
+    assert sel_large.unique_run_ids == (child.id,)
+    assert sel_large.by_root["target-root-30"] == (child.id,)
+    assert sel_large.by_root["target-root-31"] == (child.id,)
+    assert sel_large.by_root["target-root-40"] == ()
+    assert 0 < sql_count[0] < 200, f"expected bounded chunked SQL count with large history, got {sql_count[0]}"
+    assert elapsed_large < 1.0, f"expected sub-second chunked selection with large history, took {elapsed_large:.3f}s"

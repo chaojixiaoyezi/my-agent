@@ -329,8 +329,17 @@ class SubAgentManager(SubagentKernelMixin):
         *,
         window: tuple[float, float] | None = None,
         extra_run_ids: Iterable[str] = (),
+        preselected=None,
+        preselected_roots: Iterable[str] = (),
+        preselected_identity: tuple[int, int] | None = None,
     ):
-        return stop_freeze_selection_scope(window=window, extra_run_ids=extra_run_ids)
+        return stop_freeze_selection_scope(
+            window=window,
+            extra_run_ids=extra_run_ids,
+            preselected=preselected,
+            preselected_roots=preselected_roots,
+            preselected_identity=preselected_identity,
+        )
 
     def add_child(self, parent_id: str, child_id: str) -> None:
         try:
@@ -426,18 +435,32 @@ def read_after_pending_commit(read: Callable[[], _ReadResult]) -> _ReadResult:
 class _StopFreezeSelectionContext:
     """一次停止冻结扫描期间共享的窗口、宿主活跃执行身份及跨根唯一去重账本。"""
 
-    __slots__ = ("window", "extra_run_ids", "seen_ids", "loaded_cache")
+    __slots__ = (
+        "window",
+        "extra_run_ids",
+        "seen_ids",
+        "loaded_cache",
+        "preselected",
+        "preselected_roots",
+        "preselected_identity",
+    )
 
     def __init__(
         self,
         *,
         window: tuple[float, float] | None,
         extra_run_ids: frozenset[str],
+        preselected=None,
+        preselected_roots: frozenset[str] = frozenset(),
+        preselected_identity: tuple[int, int] | None = None,
     ) -> None:
         self.window = window
         self.extra_run_ids = extra_run_ids
         self.seen_ids: set[str] = set()
         self.loaded_cache: dict[str, SubAgentTask] = {}
+        self.preselected = preselected
+        self.preselected_roots = preselected_roots
+        self.preselected_identity = preselected_identity
 
 
 _STOP_FREEZE_SELECTION: ContextVar[_StopFreezeSelectionContext | None] = ContextVar(
@@ -455,11 +478,17 @@ def stop_freeze_selection_scope(
     *,
     window: tuple[float, float] | None = None,
     extra_run_ids: Iterable[str] = (),
+    preselected=None,
+    preselected_roots: Iterable[str] = (),
+    preselected_identity: tuple[int, int] | None = None,
 ) -> Iterator[_StopFreezeSelectionContext]:
     """在停止冻结期间启用未结执行责任索引选择；退出作用域后完全恢复原有全历史查询语义。"""
     ctx = _StopFreezeSelectionContext(
         window=window,
         extra_run_ids=frozenset(str(item).strip() for item in extra_run_ids if str(item).strip()),
+        preselected=preselected,
+        preselected_roots=frozenset(str(item).strip() for item in preselected_roots if str(item).strip()),
+        preselected_identity=preselected_identity,
     )
     token = _STOP_FREEZE_SELECTION.set(ctx)
     try:
@@ -479,8 +508,11 @@ def stop_scope_runs(
     extra_run_ids: Iterable[str] = (),
     already_counted: Iterable[str] = (),
     loaded_cache: dict[str, SubAgentTask] | None = None,
+    preselected=None,
+    preselected_roots: frozenset[str] = frozenset(),
+    preselected_identity: tuple[int, int] | None = None,
 ):
-    """停止冻结专用谱系选择：只读取未结/窗口相交/宿主占槽候选并复用同轮缓存，绝不扫描年积历史。"""
+    """停止冻结专用谱系选择：只读取未结/窗口相交/宿主占槽候选并复用同轮批选与缓存，绝不扫描年积历史或逐根重扫。"""
     if not isinstance(manager, SubAgentManager):
         return manager.list_runs()
     from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
@@ -490,17 +522,24 @@ def stop_scope_runs(
     root_key = request_key or next(iter(sorted(scope_ids)), "")
     if not root_key:
         return []
-    identity = manager.persistence._run_index_identity()
-    index = creation_run_index(manager)
-    selection = index.stop_candidate_ids(
-        {root_key: (scope_ids, request_key, epoch)},
-        window=window,
-        limit=limit,
-        extra_run_ids=extra_run_ids,
-        already_counted=already_counted,
-    )
-    manager.persistence._require_run_index_identity(identity)
-    candidate_ids = selection.by_root.get(root_key, ())
+    if preselected is not None and root_key in preselected_roots:
+        if preselected_identity is not None:
+            manager.persistence._require_run_index_identity(preselected_identity)
+        if root_key in getattr(preselected, "overflow_roots", ()):
+            raise SubagentRunIndexUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
+        candidate_ids = preselected.by_root.get(root_key, ())
+    else:
+        identity = manager.persistence._run_index_identity()
+        index = creation_run_index(manager)
+        selection = index.stop_candidate_ids(
+            {root_key: (scope_ids, request_key, epoch)},
+            window=window,
+            limit=limit,
+            extra_run_ids=extra_run_ids,
+            already_counted=already_counted,
+        )
+        manager.persistence._require_run_index_identity(identity)
+        candidate_ids = selection.by_root.get(root_key, ())
     if not candidate_ids:
         return []
     cache = loaded_cache if loaded_cache is not None else {}

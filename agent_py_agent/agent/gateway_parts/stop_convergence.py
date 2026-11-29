@@ -799,6 +799,8 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     )
     from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
 
+    if not roots:
+        return
     manager = owner.subagents
     extra_run_ids: set[str] = set(occupied_runner_attempt_run_ids()) | set(registered_runner_attempt_run_ids())
     db_open: frozenset[str] = frozenset()
@@ -814,14 +816,23 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
         extra_run_ids.update(db_open)
 
     deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS if window else None
-    scope_factory = getattr(manager, "stop_freeze_selection_scope", None)
-    selection_scope = (
-        scope_factory(window=window, extra_run_ids=extra_run_ids)
-        if callable(scope_factory)
-        else nullcontext(SimpleNamespace(seen_ids=set()))
-    )
+    sorted_roots = sorted(roots)
+    owner_scope_factory = getattr(owner, "stop_freeze_selection_scope", None)
+    manager_scope_factory = getattr(manager, "stop_freeze_selection_scope", None)
+    if callable(owner_scope_factory):
+        selection_scope = owner_scope_factory(
+            roots=sorted_roots,
+            window=window,
+            extra_run_ids=extra_run_ids,
+            limit=_STOP_MANIFEST_TARGET_LIMIT_RECORDS,
+            deadline=deadline,
+        )
+    elif callable(manager_scope_factory):
+        selection_scope = manager_scope_factory(window=window, extra_run_ids=extra_run_ids)
+    else:
+        selection_scope = nullcontext(SimpleNamespace(seen_ids=set()))
     with selection_scope as freeze_ctx:
-        for root in sorted(roots):
+        for root in sorted_roots:
             if deadline is not None and time.time() >= deadline:
                 return
             remaining = _STOP_MANIFEST_TARGET_LIMIT_RECORDS - len(freeze_ctx.seen_ids)
