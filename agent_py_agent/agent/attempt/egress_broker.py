@@ -27,6 +27,7 @@ import secrets
 import selectors
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -37,6 +38,10 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .netns_egress import NetnsEgressHandle, NetnsEgressManager, NetnsEgressPlan
 
 from ..common.cancellation import (
     bind_cancellation_token,
@@ -85,6 +90,7 @@ _TRANSIENT_ACCEPT_ERRORS = frozenset(
 _TOKEN_USER = "egress"
 # bind_process 在进程句柄上挂租约强引用所用的属性名（句柄存活即租约存活）。
 _LEASE_ATTRIBUTE = "_my_agent_egress_lease"
+_NETNS_LEASE_ATTRIBUTE = "_my_agent_netns_lease"
 # RFC 9110 token 字符集：请求头名只能由这些字符组成。
 _HEADER_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
@@ -109,15 +115,37 @@ class EgressRoute:
     socket_path: str = ""
     token: str = field(default="", repr=False)
     max_tunnels: int = 0
+    protocols: tuple[str, ...] = ("http",)
 
     # 函数用途: 返回带令牌的本机代理 URL（macOS 注入 HTTP(S)_PROXY）。
     def proxy_url(self) -> str:
         return f"http://{_TOKEN_USER}:{self.token}@127.0.0.1:{self.port}"
 
+    # 函数用途: 返回 SOCKS5 代理 URL（启用远端域名解析 socks5h://，供 ALL_PROXY 使用）。
+    def socks5_proxy_url(self) -> str:
+        if self.token:
+            return f"socks5h://{_TOKEN_USER}:{self.token}@127.0.0.1:{self.port}"
+        return f"socks5h://127.0.0.1:{self.port}"
 
-# LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、或无法强制
-#   （network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。经代理时 lease 让路由保活：持有规划
-#   （或其租约）即保活，全部引用丢弃即释放；lease 不参与相等比较与 repr，规划相等语义不变。
+
+def _teardown_netns_box(box: list[NetnsEgressHandle | None]) -> None:
+    handle = box[0]
+    if handle is None:
+        return
+    report = handle.teardown()
+    if report.ok:
+        box[0] = None
+
+
+class _NetnsProcessGuard:
+    __slots__ = ("_box",)
+
+    def __init__(self, box: list[NetnsEgressHandle | None]) -> None:
+        self._box = box
+
+
+# LLM: 规划结果三选一：无 owner 出站层（route=None, fact=""，argv 逐字节不变）、经代理（route 非空）、经 L2 netns（netns_plan 非空）、
+#   或无法强制（network_access=False, fact=unavailable:<原因>，命令断网运行并如实上报）。经代理或 L2 netns 时规划持有租约/句柄。
 # 类用途: 一次沙箱启动的出站规划结论。
 @dataclass(frozen=True)
 class SandboxEgressPlan:
@@ -125,21 +153,56 @@ class SandboxEgressPlan:
     route: EgressRoute | None = None
     fact: str = ""
     lease: RouteLease | None = field(default=None, compare=False, repr=False)
+    netns_plan: NetnsEgressPlan | None = field(default=None, compare=False, repr=False)
+    netns_manager: NetnsEgressManager | None = field(default=None, compare=False, repr=False)
+    _netns_handle_box: list[NetnsEgressHandle | None] = field(
+        default_factory=lambda: [None], init=False, compare=False, repr=False,
+    )
 
     # 函数用途: 返回 egress=<事实> 文本；没有 owner 出站层时为空串。
     @property
     def fact_text(self) -> str:
         return f"egress={self.fact}" if self.fact else ""
 
-    # 函数用途: 释放本次规划持有的路由租约；没有租约时不做任何事。
+    @property
+    def netns_handle(self) -> NetnsEgressHandle | None:
+        return self._netns_handle_box[0]
+
+    def effective_netns_plan(self) -> NetnsEgressPlan | None:
+        handle = self._netns_handle_box[0]
+        return handle.plan if handle is not None else self.netns_plan
+
+    def provision_netns(self) -> NetnsEgressHandle | None:
+        if self.netns_plan is None or not self.netns_plan.network_access:
+            return None
+        if self._netns_handle_box[0] is not None:
+            return self._netns_handle_box[0]
+        from .netns_egress import default_netns_manager
+
+        mgr = self.netns_manager or default_netns_manager()
+        handle = mgr.provision(self.netns_plan)
+        self._netns_handle_box[0] = handle
+        return handle
+
+    # 函数用途: 释放本次规划持有的 L1 路由租约与 L2 netns 句柄；没有租约时不做任何事。
     def release(self) -> None:
         if self.lease is not None:
             self.lease.release()
+        _teardown_netns_box(self._netns_handle_box)
 
-    # 函数用途: 把路由租约锚定到进程句柄（进程结束或句柄被回收即释放）；没有租约时不做任何事。
+    # 函数用途: 把路由租约与 L2 netns 句柄锚定到进程句柄（进程结束或句柄被回收即释放）。
     def bind_process(self, process: object) -> None:
         if self.lease is not None:
             self.lease.bind_process(process)
+        if self._netns_handle_box[0] is not None:
+            try:
+                setattr(process, _NETNS_LEASE_ATTRIBUTE, _NetnsProcessGuard(self._netns_handle_box))
+            except (AttributeError, TypeError):
+                pass
+            try:
+                weakref.finalize(process, _teardown_netns_box, self._netns_handle_box)
+            except TypeError:
+                pass
 
 
 # LLM: 代理侧的租约账目，不引用租约对象本身（否则租约永远不会被回收）；绑定进程只存弱引用，句柄回收不受阻。
@@ -206,6 +269,39 @@ class _ProxyError(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(code)
         self.status, self.code, self.message = status, code, message
+
+
+class _Socks5:
+    """RFC 1928 / RFC 1929 SOCKS5 协议字节常量。"""
+
+    VERSION = 0x05
+    AUTH_NONE = 0x00
+    AUTH_USERPASS = 0x02
+    AUTH_NO_ACCEPTABLE = 0xFF
+    USERPASS_VERSION = 0x01
+    USERPASS_SUCCESS = 0x00
+    USERPASS_FAILURE = 0x01
+    CMD_CONNECT = 0x01
+    ATYP_IPV4 = 0x01
+    ATYP_DOMAIN = 0x03
+    ATYP_IPV6 = 0x04
+    REP_SUCCEEDED = 0x00
+    REP_GENERAL_FAILURE = 0x01
+    REP_NOT_ALLOWED = 0x02
+    REP_NETWORK_UNREACHABLE = 0x03
+    REP_HOST_UNREACHABLE = 0x04
+    REP_CONNECTION_REFUSED = 0x05
+    REP_TTL_EXPIRED = 0x06
+    REP_COMMAND_NOT_SUPPORTED = 0x07
+    REP_ADDRESS_NOT_SUPPORTED = 0x08
+
+
+class _Socks5Error(Exception):
+    def __init__(self, rep: int, code: str, *, is_denial: bool = False):
+        super().__init__(code)
+        self.rep = rep
+        self.code = code
+        self.is_denial = is_denial
 
 
 # 类用途: 一次已解析的代理请求。
@@ -358,7 +454,7 @@ class EgressBroker:
         self._closed = False
         self._counters = {"tunnels_total": 0, "allowed_total": 0, "denied_total": 0, "errors_total": 0,
                           "busy_total": 0, "listener_restarts_total": 0, "routes_retired_total": 0,
-                          "audit_write_failures_total": 0}
+                          "audit_write_failures_total": 0, "socks5_tunnels_total": 0}
 
     # LLM: 规划入口用的取路由：与 route_for 同一套复用/监督重建/发布逻辑，但不钉住，而是登记一个租约；租约全部释放且
     #   无在途隧道后路由自动退役。租约在同一次持锁内登记，取到的路由不会在交给调用方之前被退役。
@@ -528,7 +624,8 @@ class EgressBroker:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.bind(("127.0.0.1", 0))
                 route = EgressRoute("tcp", key, owner_id, policy.mode, port=sock.getsockname()[1],
-                                    token=secrets.token_hex(16), max_tunnels=self._route_max_tunnels)
+                                    token=secrets.token_hex(16), max_tunnels=self._route_max_tunnels,
+                                    protocols=("http", "socks5"))
             else:
                 # 每条路由独占一个 0700 子目录：沙箱只 bind 该子目录，看不到其它 owner/策略的路由 socket。
                 route_dir = self._socket_directory() / hashlib.sha256(key.encode()).hexdigest()[:20]
@@ -540,7 +637,7 @@ class EgressBroker:
                 sock.bind(str(path))
                 path.chmod(0o600)
                 route = EgressRoute("uds", key, owner_id, policy.mode, socket_path=str(path),
-                                    max_tunnels=self._route_max_tunnels)
+                                    max_tunnels=self._route_max_tunnels, protocols=("http", "socks5"))
             sock.listen(socket.SOMAXCONN)
             sock.settimeout(_EGRESS_ACCEPT_POLL_SECONDS)
         except OSError as exc:
@@ -672,6 +769,9 @@ class EgressBroker:
                 if idle_keepalive:
                     return False
                 raise
+            if not idle_keepalive and reader.buffer[0] == _Socks5.VERSION:
+                upstream = self._serve_socks5(listener, conn, reader, audit)
+                return False
             request = _read_request(reader)
             audit["method"] = request.method
             if listener.route.kind == "tcp" and not _token_matches(request.header("Proxy-Authorization"),
@@ -737,7 +837,140 @@ class EgressBroker:
                 _LOGGER.info("egress_tunnel %s", json.dumps(audit, ensure_ascii=False, sort_keys=True, default=str))
         return False
 
-    def _persist_decision(self, listener: _Listener, decision: EgressDecision) -> None:
+    def _serve_socks5(self, listener: _Listener, conn: socket.socket, reader: _MessageReader,
+                      audit: dict[str, object]) -> socket.socket | None:
+        """处理 RFC 1928 / RFC 1929 SOCKS5 出站握手、鉴权、策略裁决与双向转发。"""
+        audit["method"] = "SOCKS5"
+        audit["protocol"] = "socks5"
+        upstream: socket.socket | None = None
+        try:
+            with self._lock:
+                self._counters["socks5_tunnels_total"] += 1
+            self._socks5_handshake(listener, conn, reader)
+            host, port = self._socks5_read_request(reader)
+            decision = self._decide(listener, host, port, block_loopback=True)
+            self._persist_decision(listener, decision, protocol="socks5")
+            audit.update(decision.evidence())
+            if not decision.allowed:
+                with self._lock:
+                    self._counters["denied_total"] += 1
+                audit["decision"] = "deny"
+                rep = _Socks5.REP_HOST_UNREACHABLE if decision.code == "EGRESS_DNS_FAILED" else _Socks5.REP_NOT_ALLOWED
+                _send_socks5_reply(conn, rep)
+                _linger_close(conn)
+                return None
+            try:
+                upstream = self._connect(decision)
+            except _ProxyError as exc:
+                with self._lock:
+                    self._counters["errors_total"] += 1
+                audit.update(decision="error", code=exc.error_code if hasattr(exc, "error_code") else exc.code)
+                _send_socks5_reply(conn, _socks5_connect_rep(exc))
+                _linger_close(conn)
+                return None
+            with self._lock:
+                if self._closed:
+                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
+                    return upstream
+                self._active.add(upstream)
+                self._counters["allowed_total"] += 1
+            audit["decision"] = "allow"
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(_socks5_reply_packet(_Socks5.REP_SUCCEEDED, upstream))
+            buffered = reader.take_buffered()
+            if buffered:
+                upstream.sendall(buffered)
+            conn.settimeout(None)
+            upstream.settimeout(None)
+            sent, received = _splice(conn, upstream)
+            audit.update(bytes_up=sent + len(buffered), bytes_down=received)
+            return upstream
+        except _Socks5Error as exc:
+            with self._lock:
+                self._counters["denied_total" if exc.is_denial else "errors_total"] += 1
+            audit.update(decision="deny" if exc.is_denial else "error", code=exc.code)
+            if exc.rep is not None:
+                _send_socks5_reply(conn, exc.rep)
+            _linger_close(conn)
+            return upstream
+        except _ProxyError as exc:
+            with self._lock:
+                self._counters["errors_total"] += 1
+            audit.update(decision="error", code=exc.code)
+            _send_socks5_reply(conn, _Socks5.REP_GENERAL_FAILURE)
+            _linger_close(conn)
+            return upstream
+        except (OSError, ValueError) as exc:
+            with self._lock:
+                self._counters["errors_total"] += 1
+            audit.update(decision=audit.get("decision") or "error", code="EGRESS_TUNNEL_IO_ERROR",
+                         error=type(exc).__name__)
+            return upstream
+
+    def _socks5_handshake(self, listener: _Listener, conn: socket.socket, reader: _MessageReader) -> None:
+        header = reader.read_exact(2)
+        ver, nmethods = header[0], header[1]
+        if ver != _Socks5.VERSION or nmethods < 1:
+            _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+            raise _Socks5Error(None, "EGRESS_REQUEST_INVALID")
+        methods = reader.read_exact(nmethods)
+        require_auth = bool(listener.route.token) or listener.route.kind == "tcp"
+        if require_auth:
+            if _Socks5.AUTH_USERPASS not in methods:
+                _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(bytes((_Socks5.VERSION, _Socks5.AUTH_USERPASS)))
+            conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+            auth_head = reader.read_exact(2)
+            auth_ver, ulen = auth_head[0], auth_head[1]
+            if auth_ver != _Socks5.USERPASS_VERSION:
+                _send_socks5_bytes(conn, bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_FAILURE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            _uname = reader.read_exact(ulen)
+            plen = reader.read_exact(1)[0]
+            passwd = reader.read_exact(plen)
+            if not listener.route.token or not hmac.compare_digest(passwd, listener.route.token.encode("utf-8")):
+                _send_socks5_bytes(conn, bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_FAILURE)))
+                raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+            conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+            conn.sendall(bytes((_Socks5.USERPASS_VERSION, _Socks5.USERPASS_SUCCESS)))
+            conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+            return
+        if _Socks5.AUTH_NONE not in methods:
+            _send_socks5_bytes(conn, bytes((_Socks5.VERSION, _Socks5.AUTH_NO_ACCEPTABLE)))
+            raise _Socks5Error(None, "EGRESS_PROXY_AUTH_REQUIRED")
+        conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+        conn.sendall(bytes((_Socks5.VERSION, _Socks5.AUTH_NONE)))
+        conn.settimeout(_EGRESS_REQUEST_HEADER_TIMEOUT_SECONDS)
+
+    def _socks5_read_request(self, reader: _MessageReader) -> tuple[str, int]:
+        ver, cmd, rsv, atyp = reader.read_exact(4)
+        if ver != _Socks5.VERSION or rsv != 0x00:
+            raise _Socks5Error(_Socks5.REP_GENERAL_FAILURE, "EGRESS_REQUEST_INVALID")
+        if atyp == _Socks5.ATYP_IPV4:
+            host = socket.inet_ntop(socket.AF_INET, reader.read_exact(4))
+        elif atyp == _Socks5.ATYP_IPV6:
+            host = socket.inet_ntop(socket.AF_INET6, reader.read_exact(16))
+        elif atyp == _Socks5.ATYP_DOMAIN:
+            dlen = reader.read_exact(1)[0]
+            if dlen < 1:
+                raise _Socks5Error(_Socks5.REP_GENERAL_FAILURE, "EGRESS_DESTINATION_INVALID")
+            raw_host = reader.read_exact(dlen)
+            try:
+                host = raw_host.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise _Socks5Error(_Socks5.REP_ADDRESS_NOT_SUPPORTED, "EGRESS_DESTINATION_INVALID") from exc
+        else:
+            raise _Socks5Error(_Socks5.REP_ADDRESS_NOT_SUPPORTED, "EGRESS_REQUEST_INVALID")
+        port = int.from_bytes(reader.read_exact(2), "big")
+        if cmd != _Socks5.CMD_CONNECT:
+            raise _Socks5Error(_Socks5.REP_COMMAND_NOT_SUPPORTED, "EGRESS_REQUEST_INVALID")
+        if not 1 <= port <= 65535:
+            raise _Socks5Error(_Socks5.REP_NOT_ALLOWED, "EGRESS_DESTINATION_INVALID", is_denial=True)
+        return host, port
+
+    def _persist_decision(self, listener: _Listener, decision: EgressDecision, *, protocol: str = "") -> None:
         if listener.host_root is None:
             return
         from .egress_audit import EgressAuditStore, EgressAuditUnavailable
@@ -746,6 +979,7 @@ class EgressBroker:
             EgressAuditStore(listener.host_root).append_broker_decision(
                 owner_id=listener.route.owner_id, decision="allow" if decision.allowed else "deny",
                 code=decision.code, policy_mode=decision.mode, host=decision.host, port=decision.port,
+                protocol=protocol,
             )
         except (EgressAuditUnavailable, ValueError) as exc:
             with self._lock:
@@ -757,7 +991,7 @@ class EgressBroker:
                                 type(exc.__cause__ or exc).__name__, failures)
 
     # 函数用途: 每次裁决重读原 owner 当前网络，以启动时策略为上界。
-    def _decide(self, listener: _Listener, host: str, port: int) -> EgressDecision:
+    def _decide(self, listener: _Listener, host: str, port: int, *, block_loopback: bool = False) -> EgressDecision:
         policy = listener.policy
         if listener.host_root is not None:
             from ..user_space.owner_policy import read_owner_network_authority
@@ -769,7 +1003,8 @@ class EgressBroker:
         ports, state = self._gateway_endpoint()
         return egress_decision(host, port, policy, resolver=self._resolver,
                                allowed_private_hosts=listener.grants, gateway_ports=ports,
-                               gateway_port_state=state, local_address_probe=self._probe)
+                               gateway_port_state=state, local_address_probe=self._probe,
+                               block_loopback=block_loopback)
 
     # LLM: 只连判定给出的固定 IP；串联上游时向上游 CONNECT 固定 IP，不把主机名交给上游再解析。
     # 函数用途: 建立到目标（或经上游代理到目标）的 TCP 连接。
@@ -840,6 +1075,17 @@ class _MessageReader:
             return self._receive(limit)
         data = bytes(self.buffer[:limit])
         del self.buffer[:limit]
+        return data
+
+    def read_exact(self, count: int) -> bytes:
+        while len(self.buffer) < count:
+            chunk = self._receive(max(4096, count - len(self.buffer)))
+            if not chunk:
+                raise _ProxyError(400, "EGRESS_REQUEST_INCOMPLETE",
+                                  "代理消息未收完整 [EGRESS_REQUEST_INCOMPLETE]；请检查长度并完整发送。")
+            self.buffer.extend(chunk)
+        data = bytes(self.buffer[:count])
+        del self.buffer[:count]
         return data
 
     def until(self, delimiter: bytes, limit: int) -> bytes:
@@ -1327,6 +1573,57 @@ def _send_reply(conn: socket.socket, status: int, reason: str, body_text: str,
         pass
 
 
+def _send_socks5_bytes(conn: socket.socket, payload: bytes) -> None:
+    try:
+        conn.settimeout(_EGRESS_REPLY_TIMEOUT_SECONDS)
+        conn.sendall(payload)
+    except OSError:
+        pass
+
+
+def _send_socks5_reply(conn: socket.socket, rep: int) -> None:
+    _send_socks5_bytes(conn, _socks5_reply_packet(rep))
+
+
+def _socks5_reply_packet(rep: int, bound_sock: socket.socket | None = None) -> bytes:
+    header = bytes((_Socks5.VERSION, rep & 0xFF, 0x00))
+    if bound_sock is not None and rep == _Socks5.REP_SUCCEEDED:
+        try:
+            sockname = bound_sock.getsockname()
+            if isinstance(sockname, tuple) and len(sockname) >= 2:
+                raw_addr, port = str(sockname[0]).split("%", 1)[0], int(sockname[1])
+                if 0 <= port <= 65535:
+                    if bound_sock.family == socket.AF_INET:
+                        return header + bytes((_Socks5.ATYP_IPV4,)) + socket.inet_pton(
+                            socket.AF_INET, raw_addr) + struct.pack("!H", port)
+                    if bound_sock.family == socket.AF_INET6:
+                        return header + bytes((_Socks5.ATYP_IPV6,)) + socket.inet_pton(
+                            socket.AF_INET6, raw_addr) + struct.pack("!H", port)
+        except OSError:
+            pass
+    return header + bytes((_Socks5.ATYP_IPV4, 0, 0, 0, 0, 0, 0))
+
+
+def _socks5_connect_rep(exc: BaseException) -> int:
+    current: BaseException | None = exc
+    while current is not None:
+        if isinstance(current, ConnectionRefusedError):
+            return _Socks5.REP_CONNECTION_REFUSED
+        if isinstance(current, TimeoutError):
+            return _Socks5.REP_TTL_EXPIRED
+        if isinstance(current, OSError) and current.errno is not None:
+            if current.errno == errno.ENETUNREACH:
+                return _Socks5.REP_NETWORK_UNREACHABLE
+            if current.errno == errno.EHOSTUNREACH:
+                return _Socks5.REP_HOST_UNREACHABLE
+            if current.errno == errno.ECONNREFUSED:
+                return _Socks5.REP_CONNECTION_REFUSED
+            if current.errno == errno.ETIMEDOUT:
+                return _Socks5.REP_TTL_EXPIRED
+        current = current.__cause__
+    return _Socks5.REP_GENERAL_FAILURE
+
+
 # LLM: 短响应后的延迟关闭：先 SHUT_WR 发 FIN，再在回复期限内读掉对端已发出的字节（总量以请求头上限为界）后关闭。
 #   直接关闭仍有未读数据的 socket 会发 RST，客户端可能先收到 RST 而丢掉已到达的 403/503（3.14t 实测 ECONNRESET）；
 #   总时限与字节上限保证慢客户端拖不住监听线程。
@@ -1402,18 +1699,20 @@ def _record_unavailable(reason: str) -> None:
 # LLM: /status 只给状态、计数与最近一次 unavailable 原因，不给令牌、socket 路径或 owner 列表。
 # 函数用途: 返回本进程出站代理的结构化状态。
 def egress_status() -> dict[str, object]:
+    from .netns_egress import netns_status
+
     broker = _DEFAULT_BROKER
     payload: dict[str, object] = {"broker": "not_started"} if broker is None else {"broker": "running", **broker.snapshot()}
     if broker is not None and broker.closed:
         payload["broker"] = "closed"
     reason = _LAST_UNAVAILABLE["reason"]
     payload["last_unavailable"] = f"unavailable:{reason}" if reason else ""
+    payload["netns"] = netns_status()
     return payload
 
 
 # LLM: 单一规划入口：网络已关、无记录或策略不收窄时原样返回（argv 逐字节不变）；记录损坏、平台不支持、转发器缺失或
-#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由才经代理开网。经代理时规划携带路由租约：
-#   调用方须在进程存活期间持有规划，或用 plan.bind_process(进程句柄) 把租约交给进程；全部引用丢弃即释放，路由随后退役。
+#   代理不可用时 network_access=False 并给 unavailable:<原因>；只有拿到路由或 L2 netns 规划才开网。
 # 函数用途: 根据宿主下发的 owner 出站记录为一次沙箱启动做出站规划。
 def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: str | None = None,
                         broker: EgressBroker | None = None) -> SandboxEgressPlan:
@@ -1423,16 +1722,22 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
     if policy is None:
         _record_unavailable("EGRESS_POLICY_INVALID")
         return SandboxEgressPlan(False, None, "unavailable:EGRESS_POLICY_INVALID")
-    if not policy.restricts:
+    record_map = record if isinstance(record, Mapping) else {}
+    layer_requested = (
+        record_map.get("egress_enforcement") == "netns"
+        or os.environ.get("MY_AGENT_EGRESS_LAYER", "").strip().lower() == "netns"
+    )
+    if not policy.restricts and record_map.get("egress_enforcement") != "netns":
         return SandboxEgressPlan(True)
     system = platform_name or platform.system()
+    if layer_requested:
+        return _plan_l2_netns_sandbox_egress(policy, record_map, system=system, broker=broker)
     kind = {"Darwin": "tcp", "Linux": "uds"}.get(system)
     try:
         if kind is None:
             raise EgressUnavailable("EGRESS_PLATFORM_UNSUPPORTED")
         if kind == "uds":
             egress_forwarder_runtime()
-        record_map = record if isinstance(record, Mapping) else {}
         grants = record_map.get("private_grants") if isinstance(record_map.get("private_grants"), (list, tuple)) else ()
         root = record_map.get("host_root")
         kwargs = {}
@@ -1446,6 +1751,73 @@ def plan_sandbox_egress(record: object, *, network_access: bool, platform_name: 
         _record_unavailable(exc.reason)
         return SandboxEgressPlan(False, None, f"unavailable:{exc.reason}")
     return SandboxEgressPlan(True, lease.route, policy.mode, lease=lease)
+
+
+def _plan_l2_netns_sandbox_egress(
+    policy: NetworkEgressPolicy,
+    record_map: Mapping[str, object],
+    *,
+    system: str,
+    broker: EgressBroker | None,
+) -> SandboxEgressPlan:
+    from .netns_egress import (
+        NetnsEgressConfig,
+        default_netns_manager,
+        plan_netns_egress,
+        plan_owner_netns_egress,
+        probe_netns_egress_readiness,
+    )
+
+    root = record_map.get("host_root")
+    if root is not None and (not isinstance(root, str) or not Path(root).is_absolute()):
+        _record_unavailable("EGRESS_POLICY_INVALID")
+        return SandboxEgressPlan(False, None, "unavailable:EGRESS_POLICY_INVALID")
+    try:
+        cfg = NetnsEgressConfig.from_environment()
+    except ValueError:
+        _record_unavailable("NETNS_CONFIG_INVALID")
+        return SandboxEgressPlan(False, None, "unavailable:NETNS_CONFIG_INVALID")
+    readiness = probe_netns_egress_readiness(platform_name=system, config=cfg)
+    if not readiness.ready:
+        _record_unavailable(readiness.code)
+        return SandboxEgressPlan(False, None, f"unavailable:{readiness.code}")
+
+    owner_id = str(record_map.get("owner_id") or "")
+    attempt_id = str(record_map.get("attempt_id") or "")
+    raw_ips = record_map.get("resolved_ips_by_host")
+    resolved_map = raw_ips if isinstance(raw_ips, Mapping) else None
+    active_broker = broker or default_egress_broker()
+    ports, _state = active_broker._gateway_endpoint()
+    if root and owner_id:
+        netns_plan = plan_owner_netns_egress(
+            Path(root),
+            owner_id,
+            resolved_ips_by_host=resolved_map,
+            gateway_ports=ports,
+            config=cfg,
+            attempt_id=attempt_id,
+        )
+    else:
+        netns_plan = plan_netns_egress(
+            policy,
+            network_enabled=True,
+            owner_id=owner_id,
+            resolved_ips_by_host=resolved_map,
+            gateway_ports=ports,
+            config=cfg,
+            host_root=root or "",
+            attempt_id=attempt_id,
+        )
+    if not netns_plan.network_access:
+        _record_unavailable(netns_plan.code)
+        return SandboxEgressPlan(False, None, f"unavailable:{netns_plan.code}")
+    return SandboxEgressPlan(
+        True,
+        None,
+        f"netns:{policy.mode}",
+        netns_plan=netns_plan,
+        netns_manager=default_netns_manager(),
+    )
 
 
 __all__ = [

@@ -23,34 +23,54 @@ _FORWARDER_CHUNK_BYTES = 65536
 # 父进程意外先于死亡信号设置退出时，子进程轮询父进程身份的间隔（秒）；accept 瞬时错误的退避也沿用此间隔。
 _FORWARDER_PARENT_POLL_SECONDS = 1.0
 _PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-_CLEARED_NAMES = ("ALL_PROXY", "all_proxy")
+_ALL_PROXY_NAMES = ("ALL_PROXY", "all_proxy")
+_CLEARED_NAMES = _ALL_PROXY_NAMES
 # 表示监听 socket 本身已关闭/失效的 accept 错误码（协议身份）；其余错误码（EMFILE/ENFILE/ECONNABORTED 等）按瞬时处理。
 _LISTENER_CLOSED_ERRNOS = frozenset({errno.EBADF, errno.EINVAL, errno.ENOTSOCK})
 
 
-def _parse(argv: list[str]) -> tuple[str, list[str], int | None]:
-    usage = "usage: egress_forwarder --uds <socket> [--max-tunnels <positive int>] -- <command...>"
+def _parse_options(argv: list[str]) -> tuple[str, list[str], int | None, tuple[str, ...]]:
+    usage = "usage: egress_forwarder --uds <socket> [--max-tunnels <positive int>] [--socks5] -- <command...>"
     if len(argv) < 4 or argv[0] != "--uds" or not argv[1]:
         raise ValueError(usage)
     socket_path, tail = argv[1], argv[2:]
     max_tunnels = None
-    if len(tail) >= 2 and tail[0] == "--max-tunnels":
-        try:
-            max_tunnels = int(tail[1])
-        except ValueError:
-            raise ValueError(usage) from None
-        tail = tail[2:]
+    protocols: tuple[str, ...] = ("http",)
+    while tail and tail[0] != "--":
+        if tail[0] == "--max-tunnels":
+            if len(tail) < 2 or max_tunnels is not None:
+                raise ValueError(usage)
+            try:
+                max_tunnels = int(tail[1])
+            except ValueError:
+                raise ValueError(usage) from None
+            tail = tail[2:]
+        elif tail[0] == "--socks5":
+            protocols = ("http", "socks5")
+            tail = tail[1:]
+        else:
+            raise ValueError(usage)
     if len(tail) < 2 or tail[0] != "--" or (max_tunnels is not None and max_tunnels <= 0):
         raise ValueError(usage)
-    return socket_path, tail[1:], max_tunnels
+    return socket_path, tail[1:], max_tunnels, protocols
 
 
-# LLM: 代理地址只指向命名空间自己的回环；NO_PROXY 只放行命名空间内回环（与宿主隔离），清掉可能指向宿主 SOCKS 的 ALL_PROXY。
+def _parse(argv: list[str]) -> tuple[str, list[str], int | None]:
+    socket_path, command, max_tunnels, _protocols = _parse_options(argv)
+    return socket_path, command, max_tunnels
+
+
+# LLM: 代理地址只指向命名空间自己的回环；NO_PROXY 只放行命名空间内回环（与宿主隔离），启用 socks5 时同步注入 ALL_PROXY。
 # 函数用途: 生成注入原命令的代理环境。
-def _proxy_environment(port: int) -> dict[str, str]:
+def _proxy_environment(port: int, *, protocols: tuple[str, ...] = ("http",)) -> dict[str, str]:
     env = dict(os.environ)
-    for name in _CLEARED_NAMES:
-        env.pop(name, None)
+    if "socks5" in protocols:
+        socks_proxy = f"socks5h://127.0.0.1:{port}"
+        for name in _ALL_PROXY_NAMES:
+            env[name] = socks_proxy
+    else:
+        for name in _CLEARED_NAMES:
+            env.pop(name, None)
     proxy = f"http://127.0.0.1:{port}"
     for name in _PROXY_NAMES:
         env[name] = proxy
@@ -173,14 +193,14 @@ def _accept_loop(
 # 函数用途: 入口：绑定回环端口、fork 出转发子进程，再用注入代理环境的原命令替换当前进程。
 def main(argv: list[str]) -> int:
     try:
-        socket_path, command, max_tunnels = _parse(argv)
+        socket_path, command, max_tunnels, protocols = _parse_options(argv)
     except ValueError as exc:
         print(f"egress forwarder: {exc}", file=sys.stderr)
         return 2
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(socket.SOMAXCONN)
-    env = _proxy_environment(listener.getsockname()[1])
+    env = _proxy_environment(listener.getsockname()[1], protocols=protocols)
     parent = os.getpid()
     child = os.fork()
     if child == 0:

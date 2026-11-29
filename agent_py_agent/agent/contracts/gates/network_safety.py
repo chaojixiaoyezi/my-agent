@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -30,6 +31,15 @@ _ALWAYS_BLOCKED_NETWORKS = (
     ipaddress.ip_network("100.100.100.200/32"),
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
+PERMANENT_BLOCKED_HOSTS = _ALWAYS_BLOCKED_HOSTS
+PERMANENT_BLOCKED_NETWORKS = _ALWAYS_BLOCKED_NETWORKS
+PERMANENT_LOOPBACK_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::ffff:127.0.0.0/104"),
+)
+DEFAULT_PROTECTED_GATEWAY_PORT = _DEFAULT_PROTECTED_GATEWAY_PORT
+_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 PrivateAllowlistEntry = str | ipaddress.IPv4Network | ipaddress.IPv6Network
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _RFC2544_BENCHMARK_NETWORK = ipaddress.ip_network("198.18.0.0/15")
@@ -110,7 +120,7 @@ def _evaluate_baseline_network_safety_gate(facts: NetworkSafetyFacts) -> GateDec
     host = _normalize_host(parsed.hostname)
     if not host:
         return _deny("NETWORK_HOST_REQUIRED", {"scheme": scheme})
-    if host in _ALWAYS_BLOCKED_HOSTS:
+    if _is_always_blocked_hostname(host):
         return _deny("NETWORK_ALWAYS_BLOCKED_HOST", {"host": host})
 
     allowed_private_hosts = _parse_private_allowlist(facts.allowed_private_hosts)
@@ -509,10 +519,16 @@ def _private_allowlist_network(entry: str) -> ipaddress.IPv4Network | ipaddress.
 
 # LLM: 通配符只能位于开头 *.，后缀至少两级；URI 分隔符和 *.local 等不能产生域名授权。
 # 函数用途: 校验精确域名与严格子域通配符格式，永久禁止域名不产生授权。
+def _is_always_blocked_hostname(host: str) -> bool:
+    return host in _ALWAYS_BLOCKED_HOSTS or any(
+        host.endswith(f".{blocked}") for blocked in _ALWAYS_BLOCKED_HOSTS
+    )
+
+
 def _valid_allowlist_hostname(entry: str) -> bool:
     suffix = entry[2:] if entry.startswith("*.") else entry
     return bool(suffix and not any(char.isspace() or char in ":/*@?#\\[]" for char in suffix)
-                and all(suffix.split(".")) and suffix not in _ALWAYS_BLOCKED_HOSTS
+                and all(suffix.split(".")) and not _is_always_blocked_hostname(suffix)
                 and (not entry.startswith("*.") or "." in suffix))
 
 
@@ -551,25 +567,36 @@ def private_host_or_ip_is_allowlisted(host: str, allowlist: object) -> bool:
     ))
 
 
-def _numeric_ipv4_host(host: str) -> str:
-    if not host.isdigit():
-        return ""
+def _parse_ipv4_part(part: str) -> int | None:
+    if not _IPV4_PART_RE.match(part):
+        return None
     try:
-        value = int(host)
+        if part.startswith(("0x", "0X")):
+            return int(part, 16)
+        if part.startswith("0") and len(part) > 1:
+            return int(part, 8)
+        return int(part, 10)
     except ValueError:
-        return ""
-    if not 0 <= value <= 0xFFFFFFFF:
+        return None
+
+
+def _numeric_ipv4_host(host: str) -> str:
+    value = _parse_ipv4_part(host)
+    if value is None or not 0 <= value <= 0xFFFFFFFF:
         return ""
     return ".".join(str((value >> shift) & 0xFF) for shift in (24, 16, 8, 0))
 
 
 def _shorthand_ipv4_host(host: str) -> str:
     parts = host.split(".")
-    if not 1 < len(parts) < 4 or not all(part.isdigit() for part in parts):
+    if not 1 < len(parts) <= 4:
         return ""
-    nums = [int(part) for part in parts]
-    if any(num < 0 or num > 255 for num in nums):
-        return ""
+    nums: list[int] = []
+    for part in parts:
+        parsed = _parse_ipv4_part(part)
+        if parsed is None or not 0 <= parsed <= 255:
+            return ""
+        nums.append(parsed)
     if len(nums) == 2:
         nums = [nums[0], 0, 0, nums[1]]
     elif len(nums) == 3:
@@ -603,7 +630,7 @@ def always_blocked_host(host: object) -> bool:
     这类端点即使进入 allowed_private_hosts 也不放行——写进闸内也无效,
     早拒绝比落一条永远无效的授权诚实。"""
     normalized = _normalize_host(host)
-    if normalized in _ALWAYS_BLOCKED_HOSTS:
+    if _is_always_blocked_hostname(normalized):
         return True
     ip = _canonical_ip(normalized)
     return bool(ip) and _is_always_blocked_ip(ip)
@@ -615,7 +642,7 @@ def is_private_host_or_ip(host: object) -> bool:
     normalized = _normalize_host(host)
     if not normalized:
         return False
-    if _is_private_hostname(normalized) or normalized in _ALWAYS_BLOCKED_HOSTS:
+    if _is_private_hostname(normalized) or _is_always_blocked_hostname(normalized):
         return True
     ip = _canonical_ip(normalized)
     return bool(ip) and (_is_private_ip(ip) or _is_always_blocked_ip(ip))
@@ -805,6 +832,13 @@ class EgressDecision:
 #   allowlist 全拒 → public_only 私网拒绝 → 放行。
 #   解析结果必须整组通过，放行时给出第一个地址作为固定连接 IP（调用方只连这个 IP，避免二次解析的重绑定窗口）。
 #   主机名/通配 allow 可放行私网段，但除 localhost 外不能放行回环/未指定地址，与原私网白名单语义一致。
+def _is_always_blocked_loopback_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    literal = _canonical_ip(host)
+    return bool(literal) and _is_loopback_or_unspecified_ip(literal)
+
+
 # 函数用途: 对一个 host:port 目标按 owner 出站策略做纯判定，宿主工具与出站代理共用。
 def egress_decision(
     host: object,
@@ -819,6 +853,7 @@ def egress_decision(
     gateway_ports: Iterable[int] = (),
     gateway_port_state: GatewayPortState = "not_applicable",
     local_address_probe: LocalAddressProbe | None = None,
+    block_loopback: bool = False,
 ) -> EgressDecision:
     name = _normalize_host(host)
     mode = policy.mode if policy.mode in _EGRESS_MODE_RANK else "allowlist"
@@ -830,7 +865,7 @@ def egress_decision(
 
     if not valid_port or not _valid_egress_destination_host(name):
         return decide(False, "EGRESS_DESTINATION_INVALID")
-    if name in _ALWAYS_BLOCKED_HOSTS:
+    if _is_always_blocked_hostname(name):
         return decide(False, "EGRESS_METADATA_BLOCKED")
     if target_port in policy.denied_ports:
         return decide(False, "EGRESS_PORT_DENIED", matched=str(target_port))
@@ -840,12 +875,16 @@ def egress_decision(
         return decide(False, "EGRESS_DENYLISTED", matched=hit.text)
     ips = _egress_resolved_ips(name, resolver, resolved_ips)
     if not ips:
+        if block_loopback and _is_always_blocked_loopback_host(name):
+            return decide(False, "EGRESS_LOOPBACK_BLOCKED")
         return decide(False, "EGRESS_DNS_FAILED")
     if any(_is_always_blocked_ip(ip) for ip in ips):
         return decide(False, "EGRESS_METADATA_BLOCKED", ips)
     gateway_code = _egress_gateway_block(target_port, ips, gateway_ports, gateway_port_state, local_address_probe)
     if gateway_code:
         return decide(False, gateway_code, ips)
+    if block_loopback and (_is_always_blocked_loopback_host(name) or any(_is_loopback_or_unspecified_ip(ip) for ip in ips)):
+        return decide(False, "EGRESS_LOOPBACK_BLOCKED", ips)
     hit = next((rule for rule in deny_rules for ip in ips if _ip_rule_matches(rule, ip, target_port, projections=True)),
                None)
     if hit is not None:
@@ -912,6 +951,8 @@ def _egress_next_step(decision: EgressDecision) -> str:
     code = decision.code
     if code == "EGRESS_METADATA_BLOCKED":
         return "云 metadata / 链路本地地址永久禁止访问，任何白名单都不能放行；请改用其它来源。"
+    if code == "EGRESS_LOOPBACK_BLOCKED":
+        return "回环与未指定地址在此出站通道中永久禁止，任何白名单或 open 模式都不能放行；请改用非回环目标。"
     if code in {"EGRESS_GATEWAY_PORT_BLOCKED", "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE"}:
         return "本机 Gateway 端口永久禁止从沙箱和工具访问，白名单不能放行；请改用 Gateway 之外的服务。"
     if code == "EGRESS_PORT_DENIED":
@@ -1031,9 +1072,9 @@ def _egress_network(body: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network 
 # 函数用途: 判断 allow 规则是否落在永久禁止范围（metadata 主机或完全位于永久禁止网段内）。
 def _rule_targets_always_blocked(rule: _EgressRule) -> bool:
     if rule.host:
-        return rule.host in _ALWAYS_BLOCKED_HOSTS
+        return _is_always_blocked_hostname(rule.host)
     if rule.suffix:
-        return rule.suffix in _ALWAYS_BLOCKED_HOSTS
+        return _is_always_blocked_hostname(rule.suffix)
     network = rule.network
     return network is not None and any(
         network.version == blocked.version and network.subnet_of(blocked) for blocked in _ALWAYS_BLOCKED_NETWORKS
@@ -1045,6 +1086,13 @@ def _rule_targets_always_blocked(rule: _EgressRule) -> bool:
 @lru_cache(maxsize=256)
 def _parsed_egress_rules(texts: tuple[str, ...]) -> tuple[_EgressRule, ...]:
     return tuple(_parse_egress_rule(text) for text in texts)
+
+
+EgressRule = _EgressRule
+parsed_egress_rules = _parsed_egress_rules
+is_always_blocked_hostname = _is_always_blocked_hostname
+is_always_blocked_ip = _is_always_blocked_ip
+is_loopback_or_unspecified_ip = _is_loopback_or_unspecified_ip
 
 
 # 函数用途: 判断主机名级规则（精确或子域通配）是否命中目标主机与端口。
@@ -1325,19 +1373,28 @@ def _string_items(values: object) -> tuple[str, ...]:
 
 
 __all__ = [
+    "DEFAULT_PROTECTED_GATEWAY_PORT",
     "EGRESS_MODES",
     "EgressDecision",
+    "EgressRule",
     "GatewayEndpointConfig",
     "NetworkEgressInvalid",
     "NetworkEgressPolicy",
     "NetworkResolver",
     "NetworkSafetyFacts",
     "NetworkSafetySettings",
+    "PERMANENT_BLOCKED_HOSTS",
+    "PERMANENT_BLOCKED_NETWORKS",
+    "PERMANENT_LOOPBACK_NETWORKS",
     "always_blocked_host",
     "cap_network_egress",
     "egress_decision",
     "evaluate_network_safety_gate",
+    "is_always_blocked_hostname",
+    "is_always_blocked_ip",
+    "is_loopback_or_unspecified_ip",
     "is_private_host_or_ip",
+    "parsed_egress_rules",
     "private_host_or_ip_is_allowlisted",
     "resolve_network_egress_policy",
     "validate_network_egress",
