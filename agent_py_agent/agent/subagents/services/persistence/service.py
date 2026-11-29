@@ -393,22 +393,22 @@ class SubAgentPersistenceService:
             if recovery["errors"]:
                 return {**self.run_index.coverage(), **recovery, "loaded": 0, "stop_ready": False, "stop_remaining": 0}
             report = self.run_index.backfill(self.load, batch_size=batch_size)
-            stop_ready = self.run_index.stop_readiness()["stop_ready"]
-            stop_remaining = 0
-            errors = list(report["errors"])
-            if report["complete"] and not errors and not stop_ready:
-                stop_backfill = self.run_index.backfill_stop_obligations(self.load, batch_size=batch_size)
-                stop_ready = bool(stop_backfill["stop_ready"])
-                stop_remaining = int(stop_backfill["remaining"])
-                errors.extend(stop_backfill["errors"])
-            return {
-                **report,
-                "errors": errors,
-                "recovered": recovery["recovered"],
-                "discarded": recovery["discarded"],
-                "stop_ready": stop_ready,
-                "stop_remaining": stop_remaining,
-            }
+        stop_ready = self.run_index.stop_readiness()["stop_ready"]
+        stop_remaining = 0
+        errors = list(report["errors"])
+        if report["complete"] and not errors and not stop_ready:
+            stop_backfill = self.run_index.backfill_stop_obligations(self.load, batch_size=batch_size)
+            stop_ready = bool(stop_backfill["stop_ready"])
+            stop_remaining = int(stop_backfill["remaining"])
+            errors.extend(stop_backfill["errors"])
+        return {
+            **report,
+            "errors": errors,
+            "recovered": recovery["recovered"],
+            "discarded": recovery["discarded"],
+            "stop_ready": stop_ready,
+            "stop_remaining": stop_remaining,
+        }
 
     # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
@@ -450,6 +450,9 @@ class SubAgentPersistenceService:
     # LLM: 首批建立耐久库存后，后续轮数按真实 remaining/pending 计算固定上界；坏记录不自动清除。
     # 函数用途: 在后台逐批收敛存量覆盖，留下可复核的末次结构化维护结果。
     def _maintain_run_index(self):
+        transient_errors = frozenset({
+            "PendingCanonicalCommit", "ConcurrentRunInsert", "BlockingIOError", "SubagentCreationGuardBusy",
+        })
         try:
             report = self.backfill_run_index(batch_size=64)
             stop_phase_budget_added = bool(report.get("stop_remaining"))
@@ -460,10 +463,20 @@ class SubAgentPersistenceService:
                 + 63
             ) // 64 + 2
             step = 0
+            transient_retries = 0
             while step < rounds:
                 self._run_index_maintenance_report = report
-                if report["errors"] or (report["complete"] and not report["pending"] and report.get("stop_ready", True)):
+                errors = report["errors"]
+                if errors:
+                    is_transient = all(item.get("error_type") in transient_errors for item in errors)
+                    if not is_transient or transient_retries >= 4:
+                        break
+                    transient_retries += 1
+                    time.sleep(0.02)
+                elif report["complete"] and not report["pending"] and report.get("stop_ready", True):
                     break
+                else:
+                    transient_retries = 0
                 report = self.backfill_run_index(batch_size=64)
                 step += 1
                 if not stop_phase_budget_added and report.get("stop_remaining"):
@@ -1137,11 +1150,37 @@ def _pending_locator_updates(service, task, *, observe=None):
 
 # LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。
 # 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
+def _bounded_canonical_guard(guard_path: Path):
+    from contextlib import contextmanager
+
+    from ....concurrency.retry import retry_remaining_seconds
+
+    @contextmanager
+    def _guard():
+        remaining = retry_remaining_seconds()
+        with ExitStack() as resources:
+            if remaining is None:
+                resources.enter_context(locked_json_path(guard_path))
+            else:
+                while True:
+                    try:
+                        resources.enter_context(locked_json_path(guard_path, blocking=False))
+                        break
+                    except BlockingIOError:
+                        rem = retry_remaining_seconds()
+                        if rem is None or rem <= 0:
+                            raise
+                        time.sleep(min(0.02, rem))
+            yield
+
+    return _guard()
+
+
 def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *, selection=None) -> SubAgentTask:
     run_id = validate_opaque_id(run_id, kind="run_id")
     locator_path = Path(workspace) / run_id / "task.json"
     initial = load_subagent_task(workspace, run_id)
-    with locked_json_path(_canonical_state_guard_path(Path(workspace), initial)):
+    with _bounded_canonical_guard(_canonical_state_guard_path(Path(workspace), initial)):
         payload = _read_state_payload(locator_path)
         task = task_from_payload(copy.deepcopy(payload))
         if task.id != run_id:
@@ -1156,6 +1195,7 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
         changed = {key for key in before if before[key] != after[key]}
         if changed - allowed:
             raise ValueError("existing child metadata reducer changed unrelated fields")
+        index = None
         if changed:
             for key in changed - {"capability_requests"}:
                 payload[key] = copy.deepcopy(after[key])
@@ -1185,7 +1225,7 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
                 updated = dict(locator, status_mirror=task.status, updated_at=task.updated_at)
                 if updated != locator:
                     write_private_json_file_atomic(path, updated)
-        SubagentRunIndex(Path(workspace)).upsert(task_from_payload(payload))
+        (index if index is not None else SubagentRunIndex(Path(workspace))).upsert(task_from_payload(payload))
         return task_from_payload(payload)
 
 
@@ -1446,6 +1486,17 @@ def _directory_id_for_task(service: SubAgentPersistenceService, task: SubAgentTa
     return directory_id_for_opaque(task.id, kind="run_id")
 
 
+def _write_private_locator_if_changed(path: Path, locator_payload: dict[str, Any]) -> None:
+    # 心跳与进度保存时 locator 内容几乎不变，先无随访安全核对同字节等价再决定是否重落盘 fsync。
+    try:
+        raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=65536)
+        if raw is not None and json.loads(raw) == locator_payload:
+            return
+    except (OSError, ValueError, TypeError):
+        pass
+    write_private_json_file_atomic(path, locator_payload)
+
+
 # LLM: 详细状态只写原canonical；未来字段仅补充已知schema之外的键，不允许覆盖权限或身份字段。
 # 函数用途: 沿原事务准备并保存完整状态、未知字段及派生定位记录。
 def _prepare_and_write_state(
@@ -1488,16 +1539,19 @@ def _prepare_and_write_state(
         state.payload.update(copy.deepcopy({key: value for key, value in extra.items() if key not in state.payload}))
     service.run_index.mark_pending(task.id, task=task)
     write_agent_run_state(state)
-    from ...capability_updates import observe_capability_updates
-    observe_capability_updates(service.manager, task)
     locator_payload = build_agent_state_locator(task, state)
     locator_dir = service.workspace / _directory_id_for_task(service, task)
-    # locator 目录缺失时由首次私有写按 0700 建；已存在的目录一律不动。
-    write_private_json_file_atomic(locator_dir / "task.json", locator_payload)
-    write_private_json_file_atomic(locator_dir / "run.json", locator_payload)
-    write_private_json_file_atomic(task_dir / "task.json", locator_payload)
-    write_private_json_file_atomic(task_dir / "run.json", locator_payload)
+    # locator 目录缺失时由首次私有写按 0700 建；已存在的目录一律不动；同目录路径去重且未变更时跳过冗余 fsync。
+    for target_path in dict.fromkeys((
+        locator_dir / "task.json",
+        locator_dir / "run.json",
+        task_dir / "task.json",
+        task_dir / "run.json",
+    )):
+        _write_private_locator_if_changed(target_path, locator_payload)
     service.run_index.upsert(task)
+    from ...capability_updates import observe_capability_updates
+    observe_capability_updates(service.manager, task)
     return task_dir, build_owner_agent_projection(task, state)
 
 

@@ -14,7 +14,7 @@ import stat
 import time
 from collections import deque
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from itertools import groupby
@@ -57,14 +57,36 @@ class _HistoryWriter:
         self.pending: deque[_Append] = deque()
         self.active = False
 
-    def submit(self, index: GatewayHistoryIndex, item: _Append) -> bool:
+    def submit(self, index: GatewayHistoryIndex, item: _Append, *, deadline: float | None = None) -> bool:
         with self.ready:
-            self.ready.wait_for(lambda: len(self.pending) < _BATCH_LIMIT)
+            if deadline is None:
+                self.ready.wait_for(lambda: len(self.pending) < _BATCH_LIMIT)
+            else:
+                while len(self.pending) >= _BATCH_LIMIT:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self.ready.wait_for(
+                        lambda: len(self.pending) < _BATCH_LIMIT, timeout=remaining,
+                    ):
+                        raise BlockingIOError("gateway history writer queue busy")
             self.pending.append(item)
             self.ready.notify_all()
-            self.ready.wait_for(
-                lambda: item.result.done() or (not self.active and self.pending[0] is item)
-            )
+            if deadline is None:
+                self.ready.wait_for(
+                    lambda: item.result.done() or (not self.active and self.pending[0] is item)
+                )
+            else:
+                def _turn_ready() -> bool:
+                    return item.result.done() or (not self.active and self.pending[0] is item)
+
+                while not _turn_ready():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self.ready.wait_for(_turn_ready, timeout=remaining):
+                        if item in self.pending:
+                            self.pending.remove(item)
+                            raise BlockingIOError("gateway history writer busy")
+                        if not item.result.done():
+                            raise BlockingIOError("gateway history writer busy")
+                        break
             if item.result.done():
                 return item.result.result()
             self.active = True
@@ -85,7 +107,7 @@ class _HistoryWriter:
                     remaining -= 1
                     return self._take_batch(admitted)
 
-            with index._writer_connection() as conn:
+            with index._writer_connection(deadline=deadline) as conn:
                 index._write_appends(conn, batch, take_next, settled)
         except BaseException as exc:
             # 同批记录可能已留下耐久导出责任，未清完的一律由原入口恢复。
@@ -154,9 +176,26 @@ class GatewayHistoryIndex:
         self.transition = paths.root / "history_transitions" / "history.transition"
 
     @contextmanager
-    def _writer_connection(self):
+    def _writer_connection(self, *, deadline: float | None = None):
         from .io import locked_file_transition
-        with locked_file_transition(self.transition), private_projection_connection(self.path) as conn:
+        with ExitStack() as resources:
+            if deadline is None:
+                resources.enter_context(locked_file_transition(self.transition))
+            else:
+                while True:
+                    try:
+                        resources.enter_context(locked_file_transition(self.transition, blocking=False))
+                        break
+                    except BlockingIOError:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        time.sleep(min(0.01, remaining))
+            conn = resources.enter_context(
+                private_projection_connection(self.path)
+                if deadline is None
+                else private_projection_connection(self.path, blocking=False, deadline=deadline)
+            )
             conn.row_factory = sqlite3.Row
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in {0, _SCHEMA_VERSION}:
@@ -275,7 +314,7 @@ class GatewayHistoryIndex:
     def _upgrade_upper(self, conn):
         return int(self._meta(conn, "publish_legacy_upper")) if self._meta(conn, "publish_upgrade_done") != "1" else 0
 
-    def append(self, payload: dict) -> bool:
+    def append(self, payload: dict, *, deadline: float | None = None) -> bool:
         request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
         if not request_id:
             raise ValueError("gateway history projection requires request_id")
@@ -283,7 +322,11 @@ class GatewayHistoryIndex:
         encoded = body.encode("utf-8")
         entry = _Append(request_id, payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
         del encoded
-        return _history_writer(self.path).submit(self, entry)
+        if deadline is None:
+            from .io import gateway_cleanup_deadline
+
+            deadline = gateway_cleanup_deadline()
+        return _history_writer(self.path).submit(self, entry, deadline=deadline)
 
     def _write_appends(self, conn, batch, take_next, settled):
         previous = []

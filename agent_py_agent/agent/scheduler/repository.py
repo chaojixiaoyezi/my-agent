@@ -2554,9 +2554,22 @@ def _read_store_bytes(path: Path) -> bytes | None:
     try:
         return read_atomic_store_bytes(path)
     except OSError as exc:
-        code = "SCHEDULER_STORE_BUSY" if isinstance(exc, BlockingIOError) else "SCHEDULER_STORE_UNREADABLE"
-        raise SchedulerStateError("owner scheduler snapshot could not be read", error_code=code,
-            details={"error_type": type(exc).__name__, "errno": exc.errno}) from exc
+        if isinstance(exc, BlockingIOError):
+            raise SchedulerStoreBusyError(
+                "owner scheduler snapshot could not be read",
+                error_code="SCHEDULER_STORE_BUSY",
+                details={
+                    "error_type": type(exc).__name__,
+                    "errno": exc.errno,
+                    "effect_outcome": "not_started",
+                    "next_action": "等待当前调度账本写入结束后重试读取",
+                },
+            ) from exc
+        raise SchedulerStateError(
+            "owner scheduler snapshot could not be read",
+            error_code="SCHEDULER_STORE_UNREADABLE",
+            details={"error_type": type(exc).__name__, "errno": exc.errno},
+        ) from exc
 
 
 def _store_bytes_digest(data: bytes) -> str:
