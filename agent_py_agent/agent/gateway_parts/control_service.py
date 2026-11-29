@@ -2087,7 +2087,7 @@ def _execute_registered_compact_control(
     command: ConversationControlCommand,
     scope: GatewayControlScope,
 ) -> ConversationControlResult:
-    from .io import GatewayLockDeadlineExpired, gateway_post_action_commit_scope
+    from .io import GatewayLockDeadlineExpired, gateway_slow_control_action_scope
 
     if _live_window_request(paths, scope) is not None:
         return ConversationControlResult(
@@ -2112,7 +2112,7 @@ def _execute_registered_compact_control(
         from ..settings.model_scope import selected_model_scope
 
         with (
-            gateway_post_action_commit_scope(),
+            gateway_slow_control_action_scope(config=getattr(owner_agent, "config", None)),
             _manual_compact_lane(owner_agent, store, thread.thread_id),
             selected_model_scope(owner_agent, thread_id=thread.thread_id),
             provider_runtime_scope(owner_agent, SimpleNamespace(thread_id=thread.thread_id)),

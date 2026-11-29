@@ -34,7 +34,6 @@ from agent_py_agent.agent.gateway_parts import (
     http_service,
     plugin_command_service,
 )
-from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from agent_py_agent.agent.gateway_parts.io import (
     locked_file_transition,
@@ -398,14 +397,8 @@ def test_issue196_contended_post_llm_commit_lock_still_bounds_with_lock_busy(tmp
             post_llm_started.append(time.monotonic())
             return ModelResponse(text="摘要正文", backend=self.name)
 
-    orig_scope = gateway_io.gateway_post_action_commit_scope
-    monkeypatch.setattr(
-        gateway_io,
-        "gateway_post_action_commit_scope",
-        lambda seconds=0.2: orig_scope(0.2),
-    )
-
     with _running_gateway(tmp_path, monkeypatch, request_deadline_seconds=0.25) as (addr, agent, _paths):
+        agent.config.gateway_http_queue_timeout_seconds = 0.2
         agent.backend = SlowSummaryBackend()
         thread_id = _bind_thread_and_messages(agent)
         thread_path = agent.conversation_store.storage.thread_path(thread_id)
@@ -527,3 +520,73 @@ def test_issue196_auto_compact_outside_http_unchanged(tmp_path) -> None:
     )
     assert result.compacted is True
     assert result.thread.compact_generation == 1
+
+
+def test_issue196_post_action_commit_scope_counts_down_and_aborts_contended_run_index_lock(tmp_path) -> None:
+    """`gateway_post_action_commit_scope(2.0)` must expose strictly decreasing remaining time
+    to `0.0` via `gateway_request_remaining_seconds()` / `retry_remaining_seconds()`, aborting a
+    3.3s contended `SubagentRunIndex` write lock in ~2.0s with `BlockingIOError`.
+    """
+    from agent_py_agent.agent.concurrency.retry import retry_remaining_seconds
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_post_action_commit_scope,
+        gateway_request_deadline_scope,
+        gateway_request_remaining_seconds,
+    )
+    from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+
+    # 1. Verify default budget comes from AgentConfig.gateway_http_queue_timeout_seconds and counts down
+    with gateway_request_deadline_scope(10.0, http=True):
+        with gateway_post_action_commit_scope():
+            first = gateway_request_remaining_seconds()
+            first_retry = retry_remaining_seconds()
+            assert first is not None and first_retry is not None
+            expected_default = AgentConfig().gateway_http_queue_timeout_seconds
+            assert 0.0 < first <= expected_default
+            time.sleep(0.08)
+            second = gateway_request_remaining_seconds()
+            second_retry = retry_remaining_seconds()
+            assert second is not None and second_retry is not None
+            assert second < first - 0.03
+            assert second_retry < first_retry - 0.03
+
+    # 2. Verify a 3.3s contended run_index write lock aborts in ~2.0s with BlockingIOError
+    from agent_py_agent.agent.io.sqlite_pool import nonblocking_sqlite_checkout
+
+    workspace = tmp_path / "run-index-ws"
+    workspace.mkdir(parents=True, exist_ok=True)
+    index = SubagentRunIndex(workspace)
+
+    held, release = threading.Event(), threading.Event()
+
+    def hold_writer() -> None:
+        with index.connect(write=True):
+            held.set()
+            release.wait(3.3)
+
+    holder = threading.Thread(target=hold_writer, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(2.0)
+        started = time.monotonic()
+        with gateway_request_deadline_scope(10.0, http=True):
+            with gateway_post_action_commit_scope(2.0):
+                with pytest.raises(BlockingIOError):
+                    while True:
+                        remaining = retry_remaining_seconds()
+                        if remaining is not None and remaining <= 0.0:
+                            raise BlockingIOError("post-action commit retry budget expired")
+                        try:
+                            with nonblocking_sqlite_checkout(), index.connect(write=True):
+                                pass
+                            break
+                        except Exception as exc:  # sqlite3.OperationalError / BlockingIOError when busy
+                            if "locked" not in str(exc).lower() and not isinstance(exc, BlockingIOError):
+                                raise
+                            time.sleep(min(0.05, max(0.0, remaining if remaining is not None else 0.05)))
+        elapsed = time.monotonic() - started
+        assert 1.7 <= elapsed < 2.8, f"expected ~2.0s abort on 3.3s lock, got {elapsed:.2f}s"
+    finally:
+        release.set()
+        holder.join(5.0)
+        assert not holder.is_alive()
