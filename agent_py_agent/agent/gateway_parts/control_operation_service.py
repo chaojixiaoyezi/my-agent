@@ -777,6 +777,12 @@ def _has_frozen_stop_targets(manifest):
     return bool(manifest.get("stop_attempts") or manifest.get("pty_refs") or any(frozen_stop_delivery_targets(manifest).values()))
 
 
+def _has_incomplete_stop_inventory(manifest):
+    # 原范围可能有漏项，即使已知目标为空，也要持久保留首次受理的边界。
+    return (manifest["complete"] is False and manifest.get("stop_started_at", 0) > 0
+            and "stop_request_generations" in manifest)
+
+
 @dataclass(frozen=True)
 class _StopPtyProofConsumer:
     paths: GatewayPaths
@@ -907,7 +913,8 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
     manifest = receipt.stop_manifest or freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence)
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
-    if has_fence_targets:
+    keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
+    if keep_prepared:
         if receipt.stop_manifest is None:
             _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
@@ -915,7 +922,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
                                    deadline=wait_until)
     if executing.state != "executing":
         return executing
-    if not has_fence_targets:
+    if not keep_prepared:
         note_stop_obligation(paths, executing.operation_id)
     manifest = observe_stop_ptys(agent, effect_scope, executing.stop_manifest, operation_id=executing.operation_id)
     with stop_targets_scope(manifest) as targets:
@@ -1981,7 +1988,7 @@ def _validate_control_operation_receipt(receipt: GatewayControlOperationReceipt)
         if receipt.state == "prepared" and (
             receipt.target_control_message_id or parsed.operation == "interrupt" or manifest["frozen_at"]
             or not {"acted", "stop_requests", "stop_attempts"} <= manifest.keys() or manifest["acted"] is not None
-            or not _has_frozen_stop_targets(manifest)
+            or not (_has_frozen_stop_targets(manifest) or _has_incomplete_stop_inventory(manifest))
             or set(manifest.get("pty_acted", ())) != set(manifest.get("pty_exited", ()))
             or {"runner_refs", "acted_partial", "pending_runner_freeze", "pending_database_fence"}
             & manifest.keys()

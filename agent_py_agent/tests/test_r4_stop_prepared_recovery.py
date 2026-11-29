@@ -421,3 +421,55 @@ def test_expired_runner_inventory_keeps_missing_stop_obligation_discoverable(gat
     assert read_json_file(claim.path)["cancel_requested"] and driven["stop_manifest"]["acted"]["requests"] == [claim.request_id]
     assert driven["state"] == "physical_exit_unconfirmed" and driven["stop_manifest"]["pending_runner_freeze"]
     assert not driven["result"]["details"]["convergence"]["proofs"]["physical_exit"] and reads == []
+
+
+def test_truncated_empty_freeze_recovers_without_stopping_later_input(gateway, monkeypatch):
+    from agent_py_agent.agent.runtime_errors import DataCorruptionError
+    from agent_py_agent.tests.test_r4_c14_stop_queue_freeze import _ask
+
+    agent, paths, _ = gateway
+    _thread(gateway)
+    others = [_ask(gateway, f"other-queue-{i}", f"other-session-{i}") for i in range(2)]
+    original_write = operations._stop_receipt_write
+    failed = []
+
+    def interrupt_executing(paths, receipt):
+        if receipt.state == "executing" and not failed:
+            failed.append(receipt.operation_id)
+            raise OSError(errno.EIO, "interrupted before executing receipt publication")
+        return original_write(paths, receipt)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(stop_convergence, "_STOP_MANIFEST_TARGET_LIMIT_RECORDS", 1)
+        fault.setattr(operations, "_stop_receipt_write", interrupt_executing)
+        assert _stop(gateway, "empty-truncated-stop")[0] == 500
+
+    operation_id, = failed
+    receipt_path = _receipt_path(gateway, operation_id)
+    prepared = read_json_file(receipt_path)
+    assert prepared["state"] == "prepared"
+    original_scope = prepared["stop_manifest"]
+    assert original_scope["complete"] is False and not any(original_scope["candidates"].values())
+    assert original_scope["acted"] is None and original_scope["stop_requests"] == []
+    assert _obligations(gateway) == [operation_id]
+
+    for witness in ("stop_started_at", "stop_request_generations"):
+        forged = {**original_scope}
+        del forged[witness]
+        with pytest.raises(DataCorruptionError):
+            operations.GatewayControlOperationReceipt.from_dict({**prepared, "stop_manifest": forged})
+
+    later = _ask(gateway, "later-after-empty-stop")
+    preserved = {path: path.read_bytes() for path in [*others, later]}
+    code, replay = _stop(gateway, "empty-truncated-stop")
+    assert code == 202 and replay["operation_id"] == operation_id
+    assert replay["control_state"] == "physical_exit_unconfirmed"
+    code, replay = _request(gateway, "GET", f"/control-status/{operation_id}")
+    assert code == 200 and replay["operation_id"] == operation_id
+    assert replay["control_state"] == "physical_exit_unconfirmed" and replay["delivery_status"] == "unknown"
+    facts = replay["details"]["convergence"]
+    assert facts["manifest_complete"] is False and facts["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+    operations.drain_stop_obligations(agent, paths)
+    assert not _obligations(gateway)
+    assert read_json_file(receipt_path)["stop_manifest"]["candidates"] == original_scope["candidates"]
+    assert all(path.read_bytes() == before for path, before in preserved.items())

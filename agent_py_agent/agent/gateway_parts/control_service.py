@@ -96,6 +96,7 @@ from .stop_convergence import (
     STOP_REDO_PENDING_DETAIL,
     StopRequestLockBusy,
     allowed_stop_process_ids,
+    allowed_stop_request_ids,
     frozen_stop_request_delivery,
     note_cleanup_abandoned,
     note_cleanup_started,
@@ -844,7 +845,7 @@ def _stop_queued_turns(
     cancelled = 0
     for row in pending:
         request_id = _record_id(row)
-        if row.path is None or not request_id or row.path.stem != request_id:
+        if row.path is None or not request_id or row.path.stem != request_id or not stop_target_allowed("requests", request_id):
             continue
         with _stop_request_transition(paths, request_id):
             if gateway_terminal_exists(paths, row.path.name):
@@ -2456,19 +2457,157 @@ def _linked_conversation_task_id(record: _GatewayRequestRecord | None) -> str:
     return str(runtime.get("task_id") or "").strip()
 
 
+def _stop_spool_stamps(folders):
+    stamps = []
+    for folder in folders:
+        try:
+            info = folder.stat()
+            stamps.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        except FileNotFoundError:
+            stamps.append(None)
+        except OSError:
+            return None
+    return tuple(stamps)
+
+
+def _stop_spool_inventory(folders, limit):
+    """名称只从两份热目录取一页；连同非 JSON 目录项也受枚举预算约束。"""
+    names, complete = {}, True
+    before = _stop_spool_stamps(folders)
+    for folder in folders:
+        try:
+            with os.scandir(folder) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= limit:
+                        complete = False
+                        break
+                    if entry.name.endswith(".json"):
+                        names.setdefault(entry.name, folder / entry.name)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            complete = False
+    stable = before is not None and before == _stop_spool_stamps(folders)
+    return names, complete, stable
+
+
+def _stop_queue_original(paths, path, scope):
+    from .input_delivery_service import read_gateway_input_receipt
+    from .recovery import _same_gateway_request_identity
+    from .response_renderer import read_gateway_terminal_envelope_report
+    from .stop_convergence import _request_generation_matches
+
+    def read_record(source):
+        report = read_json_file_report(source, context="gateway.control.request.read")
+        return report.payload if not report.load_error and report.payload.get("id") == source.stem else None
+
+    payload = read_record(path)
+    if payload is not None:
+        matched = _stop_queue_scope_matches(payload, scope)
+        if matched is not None:
+            return _GatewayRequestRecord(path, payload) if matched else None, True
+
+    # 按规范 ID 点读原入站回执。只用经校验的归属排除他人，不准用副本取消读坏的原件。
+    receipt = read_gateway_input_receipt(paths, path.stem, snapshot_only=True)
+    if receipt is None:
+        return None, False
+    original = receipt.prepared_request
+    scope_match = _stop_queue_scope_matches(original, scope)
+    if scope_match is not True:
+        return None, scope_match is False
+    if _spool_folder_absent(path) is not True:
+        return None, False
+
+    # 首次入队与首次领取可共用同一原输入。曾重领的请求不能用入站回执替代执行代次。
+    def same_original(row):
+        return (_same_gateway_request_identity(original, row, request_id=path.stem) and
+                _request_generation_matches({path.stem: ["", 0, "", ""]}, path.stem, row))
+
+    other = (paths.processing if path.parent == paths.inbox else paths.inbox) / path.name
+    moved = read_record(other)
+    if moved is not None:
+        return (_GatewayRequestRecord(other, moved), True) if same_original(moved) else (None, False)
+    if _spool_folder_absent(other) is not True:
+        return None, False
+    terminal = read_gateway_terminal_envelope_report(paths.terminal / path.name, request_id=path.stem, include_sealed=True)
+    settled = not terminal.load_error and not terminal.durability_pending and same_original(terminal.payload)
+    return None, settled
+
+
+def _stop_queue_report(paths, scope, limit):
+    from .recovery_pending_index import projection_key
+    from .request_active_index import read_active_frontiers, read_active_shards, status_scope_shards
+
+    folders = (paths.inbox, paths.processing)
+    shards = status_scope_shards(scope) if scope.resolved_owner is not None else None
+    if shards:
+        # 旧正文与尚未能归属的坏原件都必须包括；分片缺行只有在已证覆盖下才有意义。
+        shards = (*shards, "unreadable:", "corrupt:")
+    index = read_active_shards(paths.inbox, shards, limit=limit) if shards else None
+    if index is not None and not index.gap:
+        complete = len(index.names) <= limit
+        names = {}
+        for name in index.names[:limit]:
+            try:
+                projection_key(name)
+            except ValueError:
+                complete = False
+                continue
+            if not name.endswith(".json"):
+                complete = False
+                continue
+            pending = paths.inbox / name
+            names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
+    else:
+        names, complete, stable = _stop_spool_inventory(folders, limit)
+        if not stable and complete:
+            # 只核对最初的名字集合。两目录之间重排队若漏了一个名字，不能在第二轮补签新目标。
+            verified, covered, stable = _stop_spool_inventory(folders, limit)
+            complete = covered and stable and verified.keys() <= names.keys()
+    records = []
+    for path in names.values():
+        try:
+            record, certain = _stop_queue_original(paths, path, scope)
+        except (OSError, ValueError, DataCorruptionError):
+            certain, record = False, None
+        if record is not None:
+            records.append(record)
+        complete = complete and certain
+    if complete and index is not None and not index.gap:
+        complete = read_active_frontiers(paths.inbox, shards) == (index.generation, index.committed)
+    return records, complete
+
+
 # LLM: 损坏请求记录不能证明归属，必须按失败关闭原则排除。
 # 函数用途:读取目录中属于当前用户会话的请求记录。
 def _matching_requests(folder: Path, scope: GatewayControlScope) -> list[_GatewayRequestRecord]:
+    from .recovery_pending_index import projection_key
+
     records: list[_GatewayRequestRecord] = []
-    try:
-        paths = list(folder.glob("*.json"))
-    except OSError:
-        return records
+    frozen = allowed_stop_request_ids()
+    if frozen is None:
+        try:
+            paths = list(folder.glob("*.json"))
+        except OSError:
+            return records
+    else:
+        paths = []
+        for request_id in sorted(frozen):
+            try:
+                leaf = projection_key(request_id)
+            except ValueError:
+                note_stop_acted_partial()
+                continue
+            paths.append(folder / f"{leaf}.json")
     for path in paths:
+        if frozen is not None and _spool_folder_absent(path) is True:
+            continue
         report = read_json_file_report(path, context="gateway.control.request.read")
         if report.load_error is not None or not report.payload:
             continue
         payload = dict(report.payload)
+        if frozen is not None and (payload.get("id") != path.stem or not stop_request_generation_allowed(path.stem, payload)):
+            continue
         if _request_matches_scope(payload, scope):
             records.append(_GatewayRequestRecord(path, payload))
     return records
@@ -2476,7 +2615,7 @@ def _matching_requests(folder: Path, scope: GatewayControlScope) -> list[_Gatewa
 
 # LLM: 即使管理员也按会话作用域选择，除非调用方明确省略用户事实。
 # 函数用途:比较请求里的结构化渠道、会话和用户身份。
-def _request_matches_scope(payload: dict[str, object], scope: GatewayControlScope) -> bool:
+def _request_scope_parts(payload):
     conversation = payload.get("conversation")
     conversation = conversation if isinstance(conversation, dict) else {}
     metadata = payload.get("metadata")
@@ -2490,6 +2629,29 @@ def _request_matches_scope(payload: dict[str, object], scope: GatewayControlScop
         or metadata.get("user_id")
         or ""
     ).strip()
+    return request_channel, request_conversation, request_user
+
+
+def _stop_queue_scope_matches(payload, scope):
+    from .request_owner_binding import frozen_request_owner
+
+    try:
+        owner = frozen_request_owner(payload)
+    except DataCorruptionError:
+        return None
+    if owner is not None and owner != scope.resolved_owner:
+        return None if scope.resolved_owner is None else False
+    expected = (scope.channel, scope.conversation_id, scope.user_id)
+    pairs = tuple(zip(expected, _request_scope_parts(payload)))
+    if any(want and actual and want != actual for want, actual in pairs):
+        return False
+    if any(want and not actual for want, actual in pairs):
+        return None
+    return bool(scope.conversation_id or (scope.all_user_access and scope.user_id))
+
+
+def _request_matches_scope(payload: dict[str, object], scope: GatewayControlScope) -> bool:
+    request_channel, request_conversation, request_user = _request_scope_parts(payload)
     if scope.channel and request_channel != scope.channel:
         return False
     if scope.conversation_id and request_conversation != scope.conversation_id:
@@ -3056,6 +3218,8 @@ def _stop_live_window_request(
     interrupt_only: bool = False,
 ) -> ConversationControlResult:
     request_id = _record_id(live_request)
+    if not stop_target_allowed("requests", request_id):
+        return ConversationControlResult("stop", False, "首次受理的停止清单未包含该回合，本次未向它投递取消。请用 /status 核实。", request_id=request_id)
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         store = owner_agent.conversation_store
@@ -3208,6 +3372,8 @@ def _mark_request_stopping(
     request_root = processing_dir.parent
     root = request_root.parent if request_root.name == "requests" else request_root
     paths = gateway_paths_from_root(root)
+    if not stop_target_allowed("requests", _record_id(active)):
+        return False, "首次受理的停止清单未包含该回合，本次未向它投递取消。请用 /status 核实。"
     decision = _control_command_decision(paths, scope, "stop", _record_id(active))
     with _stop_request_transition(paths, _record_id(active)):
         if not _control_decision_current(decision):
@@ -3228,7 +3394,7 @@ def _mark_request_stopping_locked(
     updated_ref = [False]
     # S1-4：所有请求停止都经过这里；冻结清单之外（首次受理之后才出现）的请求不写取消标记。
     if not stop_target_allowed("requests", request_id):
-        return False, "该回合在本次停止首次受理之后才出现，不在停止范围内。", {}
+        return False, "首次受理的停止清单未包含该回合，本次未向它投递取消。请用 /status 核实。", {}
 
     # LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
     # 函数用途: 在原取消事务里标记请求取消，保留目标身份与并发检查。

@@ -110,6 +110,12 @@ class StopRequestLockBusy(BlockingIOError):
     """原代已冻结，尚未获准在请求锁内提交；由原操作在期限内重验。"""
 
 
+def allowed_stop_request_ids() -> frozenset[str] | None:
+    """冻结期间只点读候选；空集与未进入停止作用域分别处理。"""
+    active = _ACTIVE_TARGETS.get()
+    return None if active is None else active.candidates["requests"]
+
+
 def frozen_stop_request_delivery() -> bool:
     active = _ACTIVE_TARGETS.get()
     return active is not None and active.request_generations is not None
@@ -203,10 +209,10 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         _claim_is_current,
         _conversation_thread_for_scope,
         _linked_conversation_task_id,
-        _matching_requests,
         _record_id,
         _request_agent_for_scope,
         _steer_expected_turn_id,
+        _stop_queue_report,
     )
     from .execution_target import GatewayExecutionTarget, _background_target
 
@@ -215,7 +221,6 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     except AttributeError:
         window = default_config_int("gateway_stop_late_proof_window_seconds")
     frozen_at = time.time()
-    complete = True
     requests: set[str] = set()
     roots: set[str] = set()
     turns: set[tuple[str, str]] = set()
@@ -227,16 +232,13 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     for turn_id in (_steer_expected_turn_id(scope), expected.turn_id if expected is not None else ""):
         if turn_id:
             requests.add(turn_id)
-    records = []
-    for folder in (paths.inbox, paths.processing):
-        for record in _matching_requests(folder, scope):
-            if prepare_fence:
-                records.append(record)
-            if request_id := _record_id(record):
-                requests.add(request_id)
-            # 处理中请求所连的持久任务与请求同属一次执行，一并计入候选根任务。
-            if linked := _linked_conversation_task_id(record):
-                roots.add(linked)
+    records, complete = _stop_queue_report(paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
+    for record in records:
+        if request_id := _record_id(record):
+            requests.add(request_id)
+        # 处理中请求所连的持久任务与请求同属一次执行，一并计入候选根任务。
+        if linked := _linked_conversation_task_id(record):
+            roots.add(linked)
     try:
         owner = _request_agent_for_scope(agent, scope)
         store = getattr(owner, "conversation_store", None)
@@ -285,7 +287,8 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         manifest["stop_roots"] = []
         with _fence_observation(manifest, "resolve_owner"):
             owner = _request_agent_for_scope(agent, scope)
-            _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
+            with stop_targets_scope(manifest):
+                _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
         if len(roots) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             _note_fence_failure(manifest, "root_limit", "target_limit")
         # 同一请求可在维护重排后再次领取，首次受理所见的 transport 和 runtime 两个代次都须保留。
