@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextvars import Context
 from dataclasses import dataclass, field
@@ -99,7 +99,7 @@ class _Scope:
                 _LOGGER.warning("read view publication callback failed: %s", type(exc).__name__)
 
 
-# LLM: 一个 ReadView 管一类读取的多个 scope；刷新在单个守护线程里串行执行，同一 scope 同时最多一个后台构建。
+# LLM: 一个 ReadView 管一类读取的多个 scope；按配置的并发工位上限执行，同一 scope 同时最多一个后台构建。
 #   build 返回 (data, coverage)；后台构建抛异常时保留旧快照并记 last_error（读元数据带 error，调用方可改为内联构建以暴露真实错误）。
 # 类用途: 管理某一类只读数据的快照发布、刷新调度、读己之写与导出。
 @dataclass(eq=False)
@@ -117,25 +117,63 @@ class _CurrentRead:
                 self.future.set_result(result)
 
 
+@dataclass
+class _OwnerQueue:
+    client: deque[_Scope | _CurrentRead] = field(default_factory=deque)
+    background: deque[_Scope | _CurrentRead] = field(default_factory=deque)
+
+    def append(self, item: _Scope | _CurrentRead, *, background: bool = False) -> None:
+        (self.background if background else self.client).append(item)
+
+    def pop_next(self) -> _Scope | _CurrentRead:
+        return self.client.popleft() if self.client else self.background.popleft()
+
+    def remove_future(self, future: Future) -> bool:
+        for entry in self.client:
+            if isinstance(entry, _CurrentRead) and entry.future is future:
+                self.client.remove(entry)
+                return True
+        return False
+
+    def __bool__(self) -> bool:
+        return bool(self.client or self.background)
+
+
 class ReadView:
-    def __init__(self, name: str, *, refresh_interval_seconds: float, export_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        refresh_interval_seconds: float,
+        export_dir: Path | None = None,
+        max_workers: int = 1,
+    ) -> None:
         self.name = name
         self.refresh_interval_seconds = float(refresh_interval_seconds)
         self.export_dir = Path(export_dir) / name if export_dir is not None else None
+        self._max_workers = max(1, int(max_workers))
         self._dirty: OrderedDict[str, None] = OrderedDict()
         self._exporting: set[str] = set()
         self._maintenance: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
+        self._work = threading.Condition(self._lock)
         self._scopes: OrderedDict[str, _Scope] = OrderedDict()
-        self._queue: OrderedDict[str, deque[_Scope | _CurrentRead]] = OrderedDict()
+        self._queue: OrderedDict[str, _OwnerQueue] = OrderedDict()
+        self._pending_jobs = 0
         self._owner_bytes: dict[str, int] = {}
         self._total_bytes = 0
-        self._wake = threading.Event()
+        self._workers: set[threading.Thread] = set()
+        self._busy_workers = 0
+        self._worker_seq = 0
         self._thread: threading.Thread | None = None
         self._generation = 0
         self._seq = 0
         self._writers: OrderedDict[tuple[str, str], tuple[int, tuple[str, ...]]] = OrderedDict()
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
 
     # LLM: 读者入口：只拿当前快照引用；过期就踢刷新线程并在很短上限内等新发布。reader 是读者身份（例如来源会话），
     #   仅用于读己之写；None 表示不需要读己之写。
@@ -204,6 +242,13 @@ class ReadView:
         """写者在确认变更时整项替换元组，读端只取一次已发表的水位。"""
         return self._writers.get((owner, reader), (0, ()))[0]
 
+    def scope_write_watermark(self, scope: str, *, owner: str = "") -> int:
+        """返回该 scope 当前已知最高写序号，供长询到期复核写水位是否未推进。"""
+        entry = self._scopes.get(scope)
+        entry_seq = entry.write_seq if entry is not None else 0
+        writer_seq = self._writers.get((owner, scope), (0, ()))[0] if owner else 0
+        return max(entry_seq, writer_seq)
+
     def peek_published(self, scope: str) -> ViewSnapshot | None:
         entry = self._scopes.get(scope)
         return entry.snapshot if entry is not None else None
@@ -235,25 +280,30 @@ class ReadView:
         if not self._lock.acquire(blocking=blocking):
             return None
         try:
-            self._ensure_worker_locked()
-            self._queue.setdefault(owner, deque()).append(job)
+            self._enqueue_locked(owner, job, background=False)
+            try:
+                self._ensure_worker_locked()
+            except BaseException:
+                owner_queue = self._queue.get(owner)
+                if owner_queue is not None and owner_queue.remove_future(future):
+                    self._pending_jobs -= 1
+                    if not owner_queue:
+                        del self._queue[owner]
+                raise
+            self._work.notify()
         finally:
             self._lock.release()
 
         def discard(cancelled):
             if cancelled.cancelled():
                 with self._lock:
-                    queue = self._queue.get(owner)
-                    if queue:
-                        for entry in queue:
-                            if isinstance(entry, _CurrentRead) and entry.future is cancelled:
-                                queue.remove(entry)
-                                break
-                        if not queue:
+                    owner_queue = self._queue.get(owner)
+                    if owner_queue is not None and owner_queue.remove_future(cancelled):
+                        self._pending_jobs -= 1
+                        if not owner_queue:
                             del self._queue[owner]
 
         future.add_done_callback(discard)
-        self._wake.set()
         return future
 
     def generation(self, scope: str) -> int | None:
@@ -368,8 +418,15 @@ class ReadView:
         for key in [key for key, entry in self._scopes.items() if not (entry.building or entry.queued)][:excess]:
             self._drop_scope_locked(key)
 
+    def _enqueue_locked(self, owner: str, item: _Scope | _CurrentRead, *, background: bool = False) -> None:
+        queue = self._queue.get(owner)
+        if queue is None:
+            queue = self._queue[owner] = _OwnerQueue()
+        queue.append(item, background=background)
+        self._pending_jobs += 1
+
     # 函数用途: 把 scope 排进刷新队列（已在构建或已排队则忽略），必要时启动刷新线程。
-    def _kick(self, entry: _Scope, *, build=None, requested_after=_NEVER, blocking=True) -> bool:
+    def _kick(self, entry: _Scope, *, build=None, requested_after=_NEVER, blocking=True, background: bool = False) -> bool:
         if not self._lock.acquire(blocking=blocking):
             return False
         try:
@@ -381,57 +438,105 @@ class ReadView:
             if entry.building or entry.queued:
                 return True
             entry.queued = True
-            self._queue.setdefault(entry.owner, deque()).append(entry)
-            self._ensure_worker_locked()
+            self._enqueue_locked(entry.owner, entry, background=background)
+            try:
+                self._ensure_worker_locked()
+            except BaseException:
+                entry.queued = False
+                owner_queue = self._queue.get(entry.owner)
+                if owner_queue is not None:
+                    target = owner_queue.background if background else owner_queue.client
+                    try:
+                        target.remove(entry)
+                        self._pending_jobs -= 1
+                    except ValueError:
+                        pass
+                    if not owner_queue:
+                        del self._queue[entry.owner]
+                raise
+            self._work.notify()
         finally:
             self._lock.release()
-        self._wake.set()
         return True
 
-    def _ensure_worker_locked(self):
-        if self._thread is None or not self._thread.is_alive():
+    def _ensure_worker_locked(self) -> None:
+        dead = [worker for worker in self._workers if not worker.is_alive()]
+        for worker in dead:
+            self._workers.discard(worker)
+        available = len(self._workers) - self._busy_workers
+        needed = min(self._pending_jobs - available, self._max_workers - len(self._workers))
+        for _ in range(max(0, needed)):
+            self._worker_seq += 1
+            name = (f"read-view-{self.name}"
+                    if self._max_workers == 1
+                    else f"read-view-{self.name}-{self._worker_seq}")
             # 3.14t 默认继承调用者 Context；后台视图不能继承发起请求的截止、授权或运输票据。
-            self._thread = threading.Thread(target=self._run, name=f"read-view-{self.name}", daemon=True)
-            Context().run(self._thread.start)
+            thread = threading.Thread(target=self._run, name=name, daemon=True)
+            self._workers.add(thread)
+            self._thread = thread
+            try:
+                Context().run(thread.start)
+            except BaseException:
+                self._workers.discard(thread)
+                self._thread = next(iter(self._workers), None)
+                if not self._workers:
+                    raise
+                _LOGGER.debug("read view worker scale-up failed view=%s", self.name)
+                break
 
     # LLM: 构建期间又有写入时（写序号前进）自动再排一次，保证读己之写最终收敛，不依赖下一次读取。
-    # 函数用途: 刷新线程主循环：逐个 scope 单飞重建并发布。
+    # 函数用途: 刷新线程主循环：按 owner 轮转调度，同一 scope 严格单飞重建并发布。
     def _run(self) -> None:
-        while True:
-            signaled = self._wake.wait(READ_VIEW_IDLE_WAKE_SECONDS)
-            self._wake.clear()
-            with self._lock:
-                if not signaled and not self._queue:
-                    self._thread = None
-                    return
+        current = threading.current_thread()
+        try:
             while True:
-                with self._lock:
+                with self._work:
                     if not self._queue:
-                        break
+                        deadline = time.monotonic() + READ_VIEW_IDLE_WAKE_SECONDS
+                        while not self._queue:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                self._workers.discard(current)
+                                self._thread = next(iter(self._workers), None)
+                                return
+                            self._work.wait(remaining)
                     owner, waiting = self._queue.popitem(last=False)
-                    entry = waiting.popleft()
+                    entry = waiting.pop_next()
+                    self._pending_jobs -= 1
                     if waiting:
                         self._queue[owner] = waiting
                     if isinstance(entry, _Scope):
                         entry.queued = False
                         entry.building = True
-                if isinstance(entry, _CurrentRead):
-                    entry.run()
-                    del entry
-                    continue
-                snapshot = None
+                    self._busy_workers += 1
                 try:
-                    snapshot = self._build_and_publish(entry, raise_errors=False, export=True)
+                    if isinstance(entry, _CurrentRead):
+                        entry.run()
+                    else:
+                        snapshot = None
+                        try:
+                            snapshot = self._build_and_publish(entry, raise_errors=False, export=True)
+                        finally:
+                            with self._work:
+                                entry.building = False
+                                again = snapshot is not None and not entry.queued and (
+                                    entry.write_seq > snapshot.applied_seq
+                                    or entry.requested_after > snapshot.built_monotonic
+                                )
+                                if again:
+                                    entry.queued = True
+                                    self._enqueue_locked(entry.owner, entry, background=False)
+                                    self._work.notify()
+                                self._evict_locked()
                 finally:
-                    with self._lock:
-                        entry.building = False
-                        again = snapshot is not None and not entry.queued and (
-                            entry.write_seq > snapshot.applied_seq or entry.requested_after > snapshot.built_monotonic
-                        )
-                        if again:
-                            entry.queued = True
-                            self._queue.setdefault(entry.owner, deque()).append(entry)
-                        self._evict_locked()
+                    entry = None
+                    with self._work:
+                        self._busy_workers -= 1
+        except BaseException:
+            with self._work:
+                self._workers.discard(current)
+                self._thread = next(iter(self._workers), None)
+            raise
 
     # LLM: 构建在锁外执行；applied_seq、stamp 与时间都取构建开始前的值，构建期间的写会让新快照立即被视为 stale。
     #   发布只是一处引用赋值，且只接受比当前快照更晚开始的构建（后台与内联构建交错时不回退）。
@@ -533,7 +638,7 @@ class ReadView:
                     self._exporting.add(key)
         for entry in due:
             if entry.snapshot is None or self._stale(entry, entry.snapshot):
-                self._kick(entry)
+                self._kick(entry, background=True)
         for key, snapshot in exports:
             completed = False
             try:
@@ -669,9 +774,10 @@ def _safe_stamp(stamp: Callable[[], object]) -> object:
 
 # LLM: 只 stat 目录本身（条目增删与原子替换都会改目录 mtime/size），不列目录、不打开文件、不取锁。
 # 函数用途: 计算一组目录的廉价源 stamp。
-def directory_stamp(*folders) -> tuple:
+def directory_stamp(folders: Sequence[Path | str] | Path | str) -> tuple:
+    targets = (folders,) if isinstance(folders, (str, bytes, os.PathLike)) else folders
     stamps = []
-    for folder in folders:
+    for folder in targets:
         try:
             info = os.stat(folder)
         except (OSError, TypeError, ValueError):

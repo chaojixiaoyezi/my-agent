@@ -17,6 +17,7 @@ or queue writes so their syntax never reaches transcript or model execution.
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -363,7 +364,7 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
         return counts, "complete" if counts_stamp() == before else "partial"
 
     def counts_stamp():
-        return directory_stamp(paths.inbox, paths.processing)
+        return directory_stamp((paths.inbox, paths.processing))
 
     # 状态发布器与计数视图使用同一节拍。后台采样在既有预算内等待新帧，避免每拍只拿到上一拍的计数。
     counts_snapshot, counts_view = view.read(
@@ -1906,20 +1907,101 @@ def _read_client_notices_with_wait(
     return reader(agent, **kwargs)
 
 
+def _notice_path_stamp(path: Path | None) -> tuple | None:
+    """只做单次 os.stat（不打开 fd，不破坏 SQLite POSIX fcntl 锁）；未知错误返回 None 强制回退全读。"""
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return ("missing",)
+    except (OSError, TypeError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
+def _capture_notice_path_stamps(paths: tuple[Path, ...]) -> tuple[tuple, ...] | None:
+    stamps = []
+    for path in paths:
+        stamp = _notice_path_stamp(path)
+        if stamp is None:
+            return None
+        stamps.append(stamp)
+    return tuple(stamps)
+
+
+def _notice_reuse_paths(store: object, thread_id: str, paths: GatewayPaths | None) -> tuple[Path, ...] | None:
+    storage = getattr(store, "storage", None)
+    if storage is None or not thread_id:
+        return None
+    try:
+        candidates: list[Path] = [
+            storage.bindings_path,
+            storage.thread_path(thread_id),
+            storage.tasks_dir,
+            storage.session_tasks_dir,
+            storage.goals_dir,
+            storage.background_claims_dir,
+        ]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if paths is not None:
+        candidates.extend((paths.inbox, paths.processing))
+    return tuple(candidates)
+
+
+def _notice_page_reusable_activity(page: dict[str, object], thread: object) -> bool:
+    if (page.get("ok") is not True or page.get("snapshot_ok", True) is not True
+            or page.get("binding_state") != "confirmed" or page.get("view_errors")
+            or page.get("active_task_count", 0) != 0 or page.get("execution_target") is not None):
+        return False
+    # 存在残留 workspace_task_id 时可能关联外部任务/审批/子代理目录，保守回退完整读取。
+    if str(getattr(thread, "workspace_task_id", "") or "").strip():
+        return False
+    activity = page.get("agent_activity")
+    if not isinstance(activity, dict):
+        return False
+    if (activity.get("active_task_count", 0) != 0 or activity.get("main_activity")
+            or activity.get("subagents") or activity.get("task_progress_items")):
+        return False
+    return not any(
+        activity.get(field) is False
+        for field in (
+            "active_task_projection_ok",
+            "goal_projection_ok",
+            "subagent_projection_ok",
+            "task_progress_projection_ok",
+            "context_usage_projection_ok",
+        )
+    )
+
+
 # LLM: Same authenticated notices and ownership projection; wait is optional and bounded, never a completion fact.
 # 函数用途: 返回原用户通知，可选等待提示后重读，不改变原请求与游标。
-def _build_notice_page(agent, paths, scope, read_options, owner, version, *, publication, watch_enabled):
+def _build_notice_page(agent, paths, scope, read_options, owner, version, *, publication, watch_enabled, view=None):
     from ..user_space.owner_resolver import _owner_id
+    from .conversation_status_view import _scope_key
     from .idle_notice_page import capture_notice_watch
     from .notice_page_delivery import NoticePage
 
     watch = None
     binding = None
+    thread = None
+    scope_owner_key, scope_view_key = _scope_key(scope, owner)
+    watermark_before = view.scope_write_watermark(scope_view_key, owner=scope_owner_key) if view is not None else None
+    pre_reuse_paths = None
+    pre_reuse_stamps = None
 
-    def capture(store, thread_id, owner):
-        nonlocal binding, watch
+    def capture(store, thread_id, owner_agent):
+        nonlocal binding, watch, pre_reuse_paths, pre_reuse_stamps
         binding = (store, thread_id)
-        watch = capture_notice_watch(store, thread_id, owner) if watch_enabled else None
+        watch = capture_notice_watch(store, thread_id, owner_agent) if watch_enabled else None
+        if watch is not None:
+            candidate_paths = _notice_reuse_paths(store, thread_id, paths)
+            if candidate_paths is not None:
+                stamped = _capture_notice_path_stamps(candidate_paths)
+                if stamped is not None:
+                    pre_reuse_paths, pre_reuse_stamps = candidate_paths, stamped
         return watch
 
     try:
@@ -1946,8 +2028,37 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
     contains_scoped_data = (any(page.get(key) for key in
                                 ("notices", "transcript_events", "agent_permission_requests", "execution_target"))
                             or page.get("agent_activity") not in (None, ConversationAgentActivity().to_dict()))
+    reuse_check = None
+    reuse_watermark_check = None
+    if (watch is not None and binding is not None and owner_id
+            and pre_reuse_paths is not None and pre_reuse_stamps is not None
+            and _notice_page_reusable_activity(page, thread)):
+        after_stamps = _capture_notice_path_stamps(pre_reuse_paths)
+        watermark_unchanged = (
+            view is None or view.scope_write_watermark(scope_view_key, owner=scope_owner_key) == watermark_before
+        )
+        if after_stamps == pre_reuse_stamps and watermark_unchanged:
+            expected_paths = pre_reuse_paths
+            expected_stamps = pre_reuse_stamps
+            expected_watermark = watermark_before
+
+            def reuse_watermark_check() -> bool:
+                return (
+                    view is None
+                    or view.scope_write_watermark(scope_view_key, owner=scope_owner_key) == expected_watermark
+                )
+
+            def reuse_check() -> bool:
+                if not reuse_watermark_check():
+                    return False
+                current_stamps = _capture_notice_path_stamps(expected_paths)
+                return current_stamps is not None and current_stamps == expected_stamps
+
     return NoticePage.freeze(page, owner_id=owner_id, watch=watch, options=read_options,
-                             binding=binding if owner_id and contains_scoped_data else None)
+                             binding=binding if owner_id and contains_scoped_data else None,
+                             reuse_check=reuse_check,
+                             reuse_binding=binding if owner_id and reuse_check is not None else None,
+                             reuse_watermark_check=reuse_watermark_check)
 
 
 def handle_client_notices(handler, server) -> None:
@@ -2040,11 +2151,21 @@ def handle_client_notices(handler, server) -> None:
         def deliver(actual):
             if previous.binding_publication is not publication or (publication is not None and (
                     server.admin_binding_publication is not publication or actual is None
-                    or actual.version != previous.binding_version
-                    or resolve_binding(actual)[0] != previous.owner_identity)):
+                    or actual.version != previous.binding_version)):
                 denied, result = NoticePageDelivery.binding_denied()
                 handler._send_json(denied, result)
                 return
+            if publication is not None:
+                try:
+                    resolved_owner = resolve_binding(actual)[0]
+                except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError) as exc:
+                    denied, result = NoticePageDelivery.binding_denied(type(exc).__name__)
+                    handler._send_json(denied, result)
+                    return
+                if resolved_owner != previous.owner_identity:
+                    denied, result = NoticePageDelivery.binding_denied()
+                    handler._send_json(denied, result)
+                    return
             if page.binding is not None:
                 store, original_thread = page.binding
                 try:
@@ -2058,7 +2179,7 @@ def handle_client_notices(handler, server) -> None:
                         "message": "发送前无法核实原线程索引或线程标识。请检查会话绑定后用原游标重读 /client/notices。",
                         "effect": "not_started"})
                     return
-                except (OSError, ValueError, RuntimeError, DataCorruptionError) as exc:
+                except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError) as exc:
                     handler._send_json(403, {"ok": False, "error_code": "NOTICE_WAIT_OWNER_UNAVAILABLE",
                         "message": f"发送前会话绑定无法核验（{type(exc).__name__}），请保留游标重新连接。", "effect": "not_started"})
                     return
@@ -2091,17 +2212,23 @@ def handle_client_notices(handler, server) -> None:
         hub = getattr(server, "request_event_hub", None)
         binding = publication.current() if publication is not None else None
         if publication is None or binding is not None:
-            owner, owner_key = resolve_binding(binding)
+            try:
+                owner, owner_key = resolve_binding(binding)
+            except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError) as exc:
+                code, result = NoticePageDelivery.binding_denied(type(exc).__name__)
+                handler._send_json(code, result)
+                return
         else:
             owner, owner_key = None, hot_json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
         source_timeout = transport.request_socket_timeout
+        status_view = _view(server)
         watch = NoticePageDelivery(
             scope=scope, owner_key=owner_key, owner=owner, publication=publication,
             binding_version=binding.version if binding is not None else None,
             resolve_binding=resolve_binding, shared_refresh=partial(request_admin_binding_refresh, server),
-            binding_view=admin_binding_read_view(server) if publication is not None else None, view=_view(server),
+            binding_view=admin_binding_read_view(server) if publication is not None else None, view=status_view,
             build=partial(_build_notice_page, agent, server.paths, scope, options, publication=publication,
-                          watch_enabled=bool(seconds)),
+                          watch_enabled=bool(seconds), view=status_view),
             seconds=seconds, source_timeout=source_timeout, hub=hub,
         )
         if defer(handler, body, owner_id=owner_key, scope_key=(scope.conversation_id,), watch=watch,

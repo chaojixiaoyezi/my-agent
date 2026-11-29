@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from functools import partial
 
 from ..common import hot_json
 from .request_event_hub import bind_notice_target
+
+_REUSE_NEEDS_BINDING_RECHECK = object()
+_REUSE_BINDING_DENIED = object()
 
 
 @dataclass(frozen=True)
@@ -17,16 +21,32 @@ class NoticePage:
     watch: object
     idle: bool
     binding: tuple | None
+    reuse_check: Callable[[], bool] | None = None
+    reuse_binding: tuple | None = None
+    reuse_watermark_check: Callable[[], bool] | None = None
 
     @classmethod
-    def freeze(cls, page, *, owner_id, watch, options, binding):
+    def freeze(
+        cls,
+        page,
+        *,
+        owner_id,
+        watch,
+        options,
+        binding,
+        reuse_check=None,
+        reuse_binding=None,
+        reuse_watermark_check=None,
+    ):
         idle = (page.get("ok") and page.get("binding_state") == "confirmed"
                 and page.get("cursor") == options["after"] and page.get("event_cursor") == options["event_after"]
                 and page.get("event_stream_id") == options["event_stream_id"]
                 and not any(page.get(key) for key in ("notices", "transcript_events", "agent_permission_requests",
                                                       "cursor_reset", "events_truncated")))
         return cls(hot_json.dumps(page, ensure_ascii=False).encode("utf-8"), owner_id,
-                   page.get("thread_id", ""), watch, bool(idle), binding)
+                   page.get("thread_id", ""), watch, bool(idle), binding,
+                   reuse_check if idle else None, reuse_binding if idle else None,
+                   reuse_watermark_check if idle else None)
 
 
 class NoticePageDelivery:
@@ -128,9 +148,15 @@ class NoticePageDelivery:
                     return True
                 self._start_read()
                 return self._result is not None
+            if value is _REUSE_BINDING_DENIED:
+                self._result = self.binding_denied()
+                return True
+            if value is _REUSE_NEEDS_BINDING_RECHECK:
+                self._start_read(refresh_binding=True)
+                return self._result is not None
             page = value
             self._page = page
-            if not (self._waiting and page.idle and page.watch is not None):
+            if not (self._waiting and not self._expired and page.idle and page.watch is not None):
                 self._result = (200, page)
                 return True
             bind_notice_target(page.watch.source_key[0], self._hub, page.owner_id)
@@ -142,9 +168,106 @@ class NoticePageDelivery:
                     stamps[key] = self._watch.read_stamp()
                 if not self._watch.changed(stamps[key]):
                     return False
+                self._waiting = False
+                self._start_read(refresh_binding=True)
+                return self._result is not None
+            # 到期路径在共享停泊 reactor 上严禁做任何阻塞 os.stat：仅做纯内存水位/热绑定预筛，
+            # 路径 stamp 核验与条件回退全读一律提交到已有并发 ReadView("conversation_status") 工位。
             self._waiting = False
-            self._start_read(refresh_binding=True)
+            if self._can_attempt_reuse_in_memory():
+                self._start_expiry_reuse_or_rebuild()
+            else:
+                self._start_read(refresh_binding=True)
         return self._result is not None
+
+    @staticmethod
+    def _watch_strictly_unchanged(watch, stamp) -> bool:
+        if watch is None or not isinstance(stamp, tuple) or len(stamp) != 2:
+            return False
+        before = getattr(watch, "_before", None)
+        if not isinstance(before, tuple) or len(before) != 2:
+            return False
+        previous_source, previous_transcript = before
+        source, transcript = stamp
+        if previous_source is None or source is None or previous_transcript is None or transcript is None:
+            return False
+        return source == previous_source and transcript == previous_transcript and not watch.changed(stamp)
+
+    def _can_attempt_reuse_in_memory(self) -> bool:
+        """仅检查纯内存状态（零文件系统 syscall），避免在共享停泊 reactor 上阻塞其他 owner。"""
+        page = self._page
+        if (page is None or not page.idle or not page.thread_id or not page.owner_id
+                or page.reuse_check is None or self.awaiting_owner or self.owner_identity is None
+                or self._view is None or self._build is None):
+            return False
+        if self._publication is not None and self._publication.supports_hot_reads:
+            current = self._publication.current()
+            if current is None or current.version != self.binding_version:
+                return False
+        if page.reuse_watermark_check is not None:
+            try:
+                if not page.reuse_watermark_check():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _start_expiry_reuse_or_rebuild(self) -> None:
+        watch = self._watch
+        page = self._page
+        build = self._build
+        owner_identity = self.owner_identity
+        binding_version = self.binding_version
+        publication = self._publication
+        resolve_binding = self._resolve_binding
+        self._watch = None
+        self._rechecking_binding = False
+
+        def verify_or_rebuild():
+            unchanged = False
+            try:
+                stamp = watch.read_stamp()
+                unchanged = self._watch_strictly_unchanged(watch, stamp)
+            except Exception:
+                unchanged = False
+            if unchanged and publication is not None and publication.supports_hot_reads:
+                current = publication.current()
+                if current is None or current.version != binding_version:
+                    return _REUSE_BINDING_DENIED
+                try:
+                    if resolve_binding(current)[0] != owner_identity:
+                        return _REUSE_BINDING_DENIED
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    return _REUSE_BINDING_DENIED
+            if unchanged:
+                try:
+                    unchanged = bool(page.reuse_check())
+                except Exception:
+                    unchanged = False
+            if unchanged:
+                return replace(
+                    page,
+                    binding=page.binding or page.reuse_binding,
+                    reuse_check=None,
+                    reuse_binding=None,
+                    reuse_watermark_check=None,
+                )
+            if publication is not None:
+                if not publication.supports_hot_reads:
+                    return _REUSE_NEEDS_BINDING_RECHECK
+                current = publication.current()
+                if current is None or current.version != binding_version:
+                    return _REUSE_BINDING_DENIED
+            return build(owner_identity, binding_version)
+
+        try:
+            self._future = self._view.submit_owner_read(self._owner, verify_or_rebuild)
+        except (RuntimeError, OSError) as exc:
+            self._result = (503, {'ok': False, 'error_code': 'GATEWAY_HTTP_PARK_UNAVAILABLE',
+                                  'message': f'通知读取工作无法启动（{type(exc).__name__}），请保留游标重连。',
+                                  'effect': 'not_started'})
+        else:
+            self._future.add_done_callback(self._wake)
 
     def _accept_owner(self, snapshot):
         if snapshot is None:
@@ -152,7 +275,7 @@ class NoticePageDelivery:
             return True
         try:
             owner, key = self._resolve_binding(snapshot)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
             self._result = self.binding_denied(type(exc).__name__)
             return True
         if not self.claim_owner(key):

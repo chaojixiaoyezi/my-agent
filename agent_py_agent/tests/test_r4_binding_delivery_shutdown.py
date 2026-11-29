@@ -27,6 +27,9 @@ def test_gateway_close_cancels_queued_private_delivery_before_running_one_finish
         transport, store = server.server, server.admin_binding_publication
         parked = transport._deferred
         assert parked.resume_capacity >= 2
+        assert transport.effective_capacity()["binding_delivery_workers"] == parked.resume_capacity
+        # 单独把恢复执行器缩到 1 个工位，以确定性构造“1 条在跑 + 1 条尚在排队”的关停取消竞态。
+        monkeypatch.setattr(transport._binding_delivery_executor, "_max_workers", 1)
         monkeypatch.setattr(store, "_can_observe", False)
         monkeypatch.setattr(store, "_observable", False)
         bind_admin_channel_identity(agent.home_paths.root, "feishu", "alice")
@@ -38,6 +41,7 @@ def test_gateway_close_cancels_queued_private_delivery_before_running_one_finish
 
         code, seed = _end(request())
         assert code == 200 and seed["task_status"]["user_role"] == "管理员"
+        eventually(lambda: _idle(parked))
         monkeypatch.setattr(server.conversation_status_read_view, "refresh_interval_seconds", float("inf"))
         entered, release = threading.Event(), threading.Event()
         registration = threading.Event()

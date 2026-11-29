@@ -1249,10 +1249,9 @@ class _DeferredHTTPResponses:
         response.ready = True
         publication = getattr(response.watch, "binding_publication", None)
         if publication is not None and not publication.supports_hot_reads:
-            response.binding_delivery_view = response.watch.binding_delivery_view
-            if response.binding_delivery_view is not None:
-                # 两个容量域独立轮转；普通队首满载不能堵住已有独立工位的私页，反之亦然。
-                ready = self._binding_ready
+            response.private_binding_delivery = True
+            # 两个容量域独立轮转；普通队首满载不能堵住已有独立并发恢复工位的私页，反之亦然。
+            ready = self._binding_ready
         ready.setdefault(response.owner_id, deque()).append(response)
 
     # LLM: 只有选中本连接的一方能关闭它；注销总在关闭之前。
@@ -1380,7 +1379,7 @@ class _DeferredHTTPResponses:
                 self.server._resume_deferred_http(response)
 
     def _take(self, response, *, running):
-        binding = getattr(response, "binding_delivery_view", None) is not None
+        binding = getattr(response, "private_binding_delivery", False)
         with self._lock:
             if self._closing or self._waiting.get(response.connection) is not response:
                 return False
@@ -1399,7 +1398,7 @@ class _DeferredHTTPResponses:
     # 函数用途: 记录一次恢复结束并归还名额。
     def finished(self, response):
         with self._lock:
-            if getattr(response, "binding_delivery_view", None) is None:
+            if not getattr(response, "private_binding_delivery", False):
                 self._running -= 1
             else:
                 self._binding_running -= 1
