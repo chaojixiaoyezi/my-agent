@@ -1497,14 +1497,14 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
                     for aid in verified:
                         if attempt_name := conversation_request_attempt_interrupt_name(target_task_id, aid):
                             interrupt_by_name(attempt_name)
-                    current_attempt = (
-                        repo.get_attempt(verified[0])
-                        if callable(getattr(repo, "get_attempt", None))
-                        else None
-                    )
-                    current_source = str(
-                        (current_attempt["invocation_source"] if current_attempt is not None else "") or ""
-                    )
+                    if callable(getattr(repo, "attempt_invocation_source", None)):
+                        current_source = str(repo.attempt_invocation_source(verified[0]) or "")
+                    elif callable(getattr(repo, "get_attempt", None)):
+                        from ..runtime_db.repository import attempt_row_invocation_source
+
+                        current_source = attempt_row_invocation_source(repo.get_attempt(verified[0]))
+                    else:
+                        current_source = ""
                     if current_source in BACKGROUND_INVOCATION_SOURCES:
                         continue
             interrupt_by_name(conversation_request_interrupt_name(request_id))

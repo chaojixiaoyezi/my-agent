@@ -450,6 +450,25 @@ def _attempt_effect_blocker(conn, agent_run_id, attempt_id, generation) -> tuple
 BACKGROUND_INVOCATION_SOURCES: frozenset[str] = frozenset({"background_main_agent", "background_user_action_notice", "scheduler_tool"})
 
 
+def attempt_row_invocation_source(row: object) -> str:
+    """从 agent_attempts 行（sqlite3.Row 或映射）提取 invocation_source（metadata_json 权威）。"""
+    if row is None:
+        return ""
+    try:
+        direct = row["invocation_source"]  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        direct = None
+    if isinstance(direct, str) and direct:
+        return direct
+    try:
+        raw_meta = row["metadata_json"]  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    meta = raw_meta if isinstance(raw_meta, dict) else _json_object(raw_meta)
+    source = meta.get("invocation_source")
+    return source if isinstance(source, str) else ""
+
+
 def _failed_attempt_background_resumable(conn, attempt_id: str, *, require_origin: bool = True) -> bool:
     row = conn.execute(
         "SELECT metadata_json FROM agent_attempts a WHERE a.attempt_id=? "
@@ -3027,6 +3046,12 @@ class RuntimeRepository(
             return conn.execute(
                 "SELECT * FROM agent_attempts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
+
+    def attempt_invocation_source(self, attempt_id: str) -> str:
+        """点查 attempt_id 的规范 invocation_source（从 agent_attempts.metadata_json 解码）。"""
+        if not attempt_id:
+            return ""
+        return attempt_row_invocation_source(self.get_attempt(attempt_id))
 
     @staticmethod
     def _runner_exit_event_id(run_id: str, attempt_id: str, session_id: str) -> str:
