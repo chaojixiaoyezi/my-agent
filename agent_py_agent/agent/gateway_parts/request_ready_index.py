@@ -810,24 +810,22 @@ def _provider_backoff_row_deferred(
     retry_deadline: float,
     current: float,
     active_routes: dict[str, tuple[float, bool, bool, int, bool]],
-    half_open_admitted: set[str],
 ) -> float | None:
-    """判断一行是否应由实时供应商共享退避推迟；不推迟返回 None，推迟返回其唤醒时刻。"""
+    """判断一行是否应由实时供应商共享退避推迟；不推迟返回 None，推迟返回其唤醒时刻。
+
+    只读就绪枚举不预留半开探针席位：当线路半开且尚无已认领探针时，所有成熟候选均可参与
+    Gateway 每 owner 准入筛选；真正唯一探针互斥由 claim_request -> try_claim_dispatch_probe 原子持有。
+    """
     if not backoff_key or backoff_key not in active_routes:
         return None
     if retry_deadline > 0 and current >= retry_deadline:
         return None
-    open_until_wall, probing_or_claimed, has_failures, _gen, _recovered = active_routes[backoff_key]
+    open_until_wall, probing_or_claimed, _has_failures, _gen, _recovered = active_routes[backoff_key]
     if open_until_wall > current:
         return min(open_until_wall, retry_deadline) if retry_deadline > 0 else open_until_wall
     if probing_or_claimed:
         probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
         return min(probing_wake, retry_deadline) if retry_deadline > 0 else probing_wake
-    if has_failures:
-        if backoff_key in half_open_admitted:
-            probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-            return min(probing_wake, retry_deadline) if retry_deadline > 0 else probing_wake
-        half_open_admitted.add(backoff_key)
     return None
 
 
@@ -887,7 +885,7 @@ def _select_gated_route_rows(
     wake_hint: float | None = None
 
     if len(selected_by_name) >= capacity:
-        if cur_key and cur_due < math.inf and cur_key not in blocked_keys and cur_key not in half_open_keys:
+        if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
             more_in_route = db.execute(
                 """SELECT 1 FROM requests
                    WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
@@ -896,7 +894,9 @@ def _select_gated_route_rows(
                 (cur_key, current, cur_due, cur_rank, cur_queued, cur_name),
             ).fetchone()
             if more_in_route is not None:
-                return route_bound, None
+                if cur_key in half_open_keys:
+                    wake_hint = current + PROVIDER_HALF_OPEN_POLL_SECONDS
+                return route_bound, wake_hint
         more_routes = db.execute(
             """SELECT 1 FROM requests
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
@@ -905,8 +905,8 @@ def _select_gated_route_rows(
         ).fetchone()
         return ((cur_key, math.inf, 0, math.inf, "") if more_routes is not None else None), None
 
-    # A) 若上一页停在某条健康线路内部，先续完该线路剩余成熟行。
-    if cur_key and cur_due < math.inf and cur_key not in blocked_keys and cur_key not in half_open_keys:
+    # A) 若上一页停在某条可用线路（健康或半开待枚举）内部，先续完该线路剩余成熟行。
+    if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
         fetched = db.execute(
             """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
                FROM requests
@@ -915,6 +915,9 @@ def _select_gated_route_rows(
                ORDER BY due, rank, queued, name LIMIT ?""",
             (cur_key, current, cur_due, cur_rank, cur_queued, cur_name, _PAGE + 1),
         ).fetchall()
+        if cur_key in half_open_keys and fetched:
+            probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
+            wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
         previous = (cur_due, cur_rank, cur_queued, cur_name)
         for row in fetched:
             if row[0] not in selected_by_name:
@@ -926,7 +929,8 @@ def _select_gated_route_rows(
         if len(fetched) > _PAGE:
             return (cur_key, *previous), wake_hint
 
-    # B) 从 cur_key 之后继续按不同 backoff_key 做有界松散跳扫，每步 B-tree seek 跨过整条被阻断线路。
+    # B) 从 cur_key 之后继续按不同 backoff_key 做有界松散跳扫，每步 B-tree seek 跨过整条被阻断线路；
+    #    半开且无已认领探针的线路同样按有界页枚举候选，使头部被每 owner 准入拦住时能继续推进到后续 owner。
     route_cursor = cur_key
     routes_seen = 0
     while routes_seen < _PAGE:
@@ -943,28 +947,6 @@ def _select_gated_route_rows(
             route_cursor = route_key
             routes_seen += 1
             continue
-        if route_key in half_open_keys:
-            probe_rows = db.execute(
-                """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-                   FROM requests
-                   WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                     AND backoff_key=? AND due<=?
-                   ORDER BY due, rank, queued, name LIMIT 2""",
-                (route_key, current),
-            ).fetchall()
-            if probe_rows:
-                row0 = probe_rows[0]
-                if row0[0] not in selected_by_name:
-                    if len(selected_by_name) >= capacity:
-                        return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
-                    if accept_row(row0):
-                        selected_by_name[row0[0]] = row0
-                if len(probe_rows) > 1:
-                    probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-                    wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
-            route_cursor = route_key
-            routes_seen += 1
-            continue
         if len(selected_by_name) >= capacity:
             return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
         fetched = db.execute(
@@ -975,6 +957,9 @@ def _select_gated_route_rows(
                ORDER BY due, rank, queued, name LIMIT ?""",
             (route_key, current, _PAGE + 1),
         ).fetchall()
+        if route_key in half_open_keys and len(fetched) > 1:
+            probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
+            wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
         previous = (-math.inf, -1, -math.inf, "")
         for row in fetched:
             if row[0] not in selected_by_name:
@@ -1125,7 +1110,6 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
                     (rank, current)))
         selected_by_name: dict[str, tuple] = {}
-        half_open_admitted: set[str] = set()
         if has_backoff_cols and active_routes:
             def _accept_row(row: tuple) -> bool:
                 nonlocal wake_at
@@ -1133,7 +1117,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                 projected_key = str(row[5] or "") if row[7] == row[8] else ""
                 projected_deadline = float(row[6] or 0.0) if row[7] == row[8] else 0.0
                 deferred_wake = _provider_backoff_row_deferred(
-                    projected_key, projected_deadline, current, active_routes, half_open_admitted,
+                    projected_key, projected_deadline, current, active_routes,
                 )
                 if deferred_wake is None:
                     return True
@@ -1192,7 +1176,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     pins[conversation] = ReadyConversationPin(conversation, path.stem, thread, attempt, int(epoch))
     candidates = []
     stale = []
-    post_observe_half_open: set[str] = set()
+    seen_half_open_routes: set[str] = set()
     for row in sorted(selected, key=lambda item: (item[3], item[4], item[0])):
         name, stamp = row[0], row[1]
         path = inbox / projection_key(name)
@@ -1212,11 +1196,16 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         if active_routes and terminal_missing and payload.get("cancel_requested") is not True:
             p_key, _p_gen, _p_def, p_deadline = payload_provider_backoff_fields(payload)
             deferred_wake = _provider_backoff_row_deferred(
-                p_key, p_deadline, current, active_routes, post_observe_half_open,
+                p_key, p_deadline, current, active_routes,
             )
             if deferred_wake is not None:
                 wake_at = min(wake_at, deferred_wake)
                 continue
+            if p_key in half_open_keys:
+                if p_key in seen_half_open_routes:
+                    wake_at = min(wake_at, current + PROVIDER_HALF_OPEN_POLL_SECONDS)
+                else:
+                    seen_half_open_routes.add(p_key)
         candidates.append((path, payload))
     has_cursor = (
         queue_next is not None
