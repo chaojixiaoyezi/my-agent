@@ -144,6 +144,9 @@ from .request_client import GatewayAskExecutionOptions
 from .response_renderer import read_gateway_terminal_envelope_report
 from .workspace_scope import GatewayWorkspaceScopeError
 
+# wait=0 即时通知在 socket 超时前留出的 503 JSON 序列化与回写余量（秒）。
+_IMMEDIATE_NOTICE_RESPONSE_MARGIN_SECONDS = 0.25
+
 
 # LLM: 结果读取只携认证所得用户与原权限对象，冻结容器不创建授权；修改同步结果ACL测试。
 # 类用途: 保存一次结果请求的精确身份和权限，避免多个读取出口各自猜测范围。
@@ -2230,7 +2233,7 @@ def handle_client_notices(handler, server) -> None:
         immediate = seconds <= 0
         status_view = _view(server)
         notice_view = notice_page_read_view(server, immediate=immediate)
-        # wait=0 不订阅事件中心也不共享 status_view/长轮询工位，并按运行时配置与客户端时限对齐。
+        # wait=0 不订阅事件中心也不共享 status_view/长轮询工位，并按运行时配置与客户端时限预留回写余量。
         if immediate:
             server_cfg = getattr(server.agent, "config", None)
             socket_budget = float(getattr(server_cfg, "gateway_http_socket_timeout_seconds", source_timeout))
@@ -2245,8 +2248,11 @@ def handle_client_notices(handler, server) -> None:
                 if math.isfinite(candidate) and candidate > 0.0:
                     effective_socket_budget = min(effective_socket_budget, candidate)
             enqueued_at = http_enqueued_at.get()
-            queued_elapsed = max(0.0, time.monotonic() - enqueued_at) if isinstance(enqueued_at, (int, float)) else 0.0
-            defer_seconds = max(0.0, min(queue_budget, effective_socket_budget) - queued_elapsed)
+            now = time.monotonic()
+            start_at = enqueued_at if isinstance(enqueued_at, (int, float)) else now
+            max_read_budget = max(0.0, effective_socket_budget - _IMMEDIATE_NOTICE_RESPONSE_MARGIN_SECONDS)
+            read_deadline = start_at + min(queue_budget, max_read_budget)
+            defer_seconds = max(0.0, read_deadline - now)
             if defer_seconds <= 0.0:
                 handler._send_json(503, {
                     "ok": False,

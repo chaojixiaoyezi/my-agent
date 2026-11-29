@@ -8,6 +8,8 @@ import time
 from contextlib import ExitStack, closing
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import conversation_status_view, http_handlers
 from agent_py_agent.agent.gateway_parts.control_service import (
@@ -255,7 +257,7 @@ def test_wait0_notices_respects_runtime_socket_and_queue_timeout_config_and_fail
         assert entered.is_set()
         assert result["http_status"] == 503 and result["error_code"] == "GATEWAY_HTTP_RESUME_UNAVAILABLE"
         assert observed_defers and observed_defers[0][1] == 1.8
-        assert 0.0 < observed_defers[0][0] <= 0.45
+        assert 0.0 < observed_defers[0][0] <= 0.45 + 1e-4
         assert elapsed < 1.5
 
         # 2. 若排队耗时已耗尽预算，直接快速返回结构化 503 而不进入 defer
@@ -276,6 +278,90 @@ def test_wait0_notices_respects_runtime_socket_and_queue_timeout_config_and_fail
         assert fast_fail["error_code"] == "GATEWAY_HTTP_RESUME_UNAVAILABLE"
         assert fast_fail["effect"] == "not_started"
         assert not observed_defers
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    ("socket_timeout", "queue_timeout", "client_timeout", "omit_client_timeout"),
+    [
+        (5.0, 2.0, 5.0, False),
+        (5.0, 5.0, 5.0, False),
+        (5.0, 8.0, 5.0, False),
+        (10.0, 8.0, 2.5, False),
+        (5.0, 8.0, 5.0, True),
+    ],
+    ids=[
+        "default_5_2_5",
+        "equal_5_5_5",
+        "queue_gt_socket_5_8_5",
+        "client_tighter_10_8_2p5",
+        "legacy_omit_client_timeout_5_8_5",
+    ],
+)
+def test_wait0_notices_reserves_writeback_margin_below_socket_timeout_across_queue_configs(
+    tmp_path,
+    monkeypatch,
+    socket_timeout,
+    queue_timeout,
+    client_timeout,
+    omit_client_timeout,
+):
+    server, agent, client, _paths = _start_gateway(
+        tmp_path, workers=4, socket_timeout=socket_timeout, queue_timeout=queue_timeout,
+    )
+    try:
+        thread = bind(agent, "session-s1-margin")
+        client.config.gateway_http_socket_timeout_seconds = client_timeout
+        entered, release = threading.Event(), threading.Event()
+        orig_read = http_handlers.read_gateway_client_notices
+
+        def hung_read(*args, **kwargs):
+            entered.set()
+            release.wait(12)
+            return orig_read(*args, **kwargs)
+
+        monkeypatch.setattr(http_handlers, "read_gateway_client_notices", hung_read)
+        started = time.monotonic()
+        try:
+            if omit_client_timeout:
+                with closing(http.client.HTTPConnection(*server.server.server_address, timeout=client_timeout)) as conn:
+                    body = json.dumps({
+                        "conversation_id": "session-s1-margin",
+                        "cursor_thread_id": thread,
+                        "after": 0,
+                    })
+                    headers = {
+                        "Content-Type": "application/json",
+                        "X-Gateway-Token": server._local_client_credential,
+                        "X-User-Id": "local-agent",
+                        "X-Channel": "chat",
+                    }
+                    conn.request("POST", "/client/notices", body, headers)
+                    assert entered.wait(2)
+                    response = conn.getresponse()
+                    elapsed = time.monotonic() - started
+                    status = response.status
+                    payload = json.loads(response.read())
+            else:
+                result = client.request_background_notices(
+                    "session-s1-margin",
+                    after=0,
+                    cursor_thread_id=thread,
+                    wait=0.0,
+                )
+                elapsed = time.monotonic() - started
+                status = result["http_status"]
+                payload = result
+        finally:
+            release.set()
+
+        assert entered.is_set()
+        assert status == 503, payload
+        assert payload["error_code"] == "GATEWAY_HTTP_RESUME_UNAVAILABLE", payload
+        assert elapsed < client_timeout, (
+            f"wait=0 hung past client timeout ({elapsed:.3f}s >= {client_timeout:.3f}s)"
+        )
     finally:
         server.stop()
 
