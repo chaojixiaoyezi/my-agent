@@ -65,7 +65,17 @@ def listener(tmp_path, monkeypatch):
         server.stop()
 
 
-def _observations(port):
+def _observations(server, port):
+    publisher = server.status_publisher
+    target = publisher.current.version + 2
+    deadline = time.monotonic() + 10.0
+    while publisher.current.version < target:
+        publisher.request_refresh()
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (
+            f"status_publisher 未在 10s 内发布到版本 {target}（当前 {publisher.current.version}）"
+        )
+        time.sleep(min(0.01, remaining))
     status, body = _request(port, "GET", "/status")
     assert status == 200
     assert isinstance(body.get("uncredentialed_loopback_by_endpoint"), dict)
@@ -83,7 +93,7 @@ def test_uncredentialed_loopback_is_rejected_and_counts_only_template(listener):
         assert "identity" not in body
     assert server.fixture_reached_handlers == []
 
-    facts = _observations(port)
+    facts = _observations(server, port)
     assert set(facts) == {"/ask", "/result/*", "/sessions/*/bind"}
     assert facts["/result/*"]["count"] == 2 and facts["/ask"]["count"] == 1
     for row in facts.values():
@@ -102,7 +112,7 @@ def test_credentialed_identity_is_honored_even_remote_and_not_counted(listener, 
     headers = {"x-gateway-token": token, "X-User-Id": "fixture-user", "X-Channel": "feishu"}
     assert server.auth_middleware.extract_identity(headers, "192.0.2.1") == ("fixture-user", "feishu")
     assert _request(port, "POST", "/ask", headers) == (200, {"identity": ["fixture-user", "feishu"]})
-    assert _observations(port) == {}
+    assert _observations(server, port) == {}
 
 
 def test_public_and_plugin_token_routes_are_not_counted(listener):
@@ -112,7 +122,7 @@ def test_public_and_plugin_token_routes_are_not_counted(listener):
     # 插件令牌档不参与归零，连无效令牌拒绝也不能创建计数键。
     assert _request(port, "POST", "/plugin-host/query")[0] == 403
     assert _request(port, "GET", "/unknown/fixture-id")[0] == 404
-    assert _observations(port) == {}
+    assert _observations(server, port) == {}
 
 
 def test_valid_activation_token_alone_reaches_plugin_route_without_count(listener, monkeypatch):
@@ -125,7 +135,7 @@ def test_valid_activation_token_alone_reaches_plugin_route_without_count(listene
     monkeypatch.setattr(api, "query_host", lambda *args, **kwargs: {"fixture": True})
     status, body = _request(port, "POST", "/plugin-host/query", {"X-Plugin-Host-Token": env[api.HOST_API_TOKEN_ENV]})
     assert status == 200 and body == {"ok": True, "fixture": True}
-    assert _observations(port) == {}
+    assert _observations(server, port) == {}
     assert load_local_client_credential(root) != env[api.HOST_API_TOKEN_ENV]
 
 
@@ -135,7 +145,7 @@ def test_counter_thread_safety_and_bounded_schema(listener):
         replies = list(pool.map(lambda index: _request(port, "GET", f"/result/fixture-request-{index}"), range(24)))
     assert all(status == 403 and body["error_code"] == "LOCAL_CREDENTIAL_REQUIRED" for status, body in replies)
     assert server.fixture_reached_handlers == []
-    facts = _observations(port)
+    facts = _observations(server, port)
     assert set(facts) == {"/result/*"}
     assert facts["/result/*"]["count"] == 24
 
@@ -149,7 +159,7 @@ def test_uncredentialed_remote_and_unknown_peer_are_never_trusted(listener):
     # 未知来源和已知远程均不能借无凭据字段取得管理员身份。
     assert mw.extract_identity({}, None) == ("anonymous", "external")
     assert not mw.check_trusted({}, None)
-    assert _observations(port) == {}
+    assert _observations(server, port) == {}
 
 
 def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypatch):
@@ -160,7 +170,7 @@ def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypa
     try:
         port = server.server.server_address[1]
         assert _request(port, "POST", "/ask", {"X-User-Id": "fixture-user", "X-Channel": "feishu"}) == (200, {"identity": ["admin", "chat"]})
-        assert _observations(port) == {}
+        assert _observations(server, port) == {}
     finally:
         server.stop()
 

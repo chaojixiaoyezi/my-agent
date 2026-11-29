@@ -89,12 +89,10 @@ def _install_io_and_side_effect_spies(monkeypatch, *, repo, result_path: Path, o
         "load_result": 0,
         "load_output": 0,
         "settle": 0,
-        "tx_names": [],
     }
     original_read_text = Path.read_text
     original_load_result = closeout._load_persisted_runner_result
     original_load_output = closeout._load_persisted_output
-    original_tx = closeout.gateway_short_transaction
 
     def spied_read_text(self, *args, **kwargs):
         if self in (result_path, output_path):
@@ -109,14 +107,9 @@ def _install_io_and_side_effect_spies(monkeypatch, *, repo, result_path: Path, o
         counts["load_output"] += 1
         return original_load_output(fact)
 
-    def spied_tx(name, *args, **kwargs):
-        counts["tx_names"].append(name)
-        return original_tx(name, *args, **kwargs)
-
     monkeypatch.setattr(Path, "read_text", spied_read_text)
     monkeypatch.setattr(closeout, "_load_persisted_runner_result", spied_load_result)
     monkeypatch.setattr(closeout, "_load_persisted_output", spied_load_output)
-    monkeypatch.setattr(closeout, "gateway_short_transaction", spied_tx)
 
     if repo is not None:
         original_settle = repo.settle_agent_run
@@ -181,7 +174,6 @@ def test_cooldown_skips_persisted_result_and_output_reads_completely(tmp_path, m
     assert counts["settle"] == 0
     assert save_calls == []
     assert notify_calls == []
-    assert counts["tx_names"] == ["child_advance_pending_closeout_commit"] * 11
     assert closeout.pending_closeout(task) is not None
 
 

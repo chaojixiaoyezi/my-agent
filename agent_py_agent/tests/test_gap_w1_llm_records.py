@@ -380,7 +380,7 @@ def test_core_sink_tracks_live_switch_without_replacing_ledger(tmp_path, monkeyp
     path.write_text(f'llm_call_records_enabled: {str(enabled).lower()}\n', encoding='utf-8')
     config = replace(load_config(path), my_agent_home=str(tmp_path))
     agent = _host(tmp_path)
-    core._initialize_agent_construction(agent, config, tmp_path, None, None)
+    core._initialize_agent_construction(agent, config, tmp_path)
     live.register_live_config(agent.config)
     ledger = agent._model_call_ledger
     assert ledger.options.record_sink is not None

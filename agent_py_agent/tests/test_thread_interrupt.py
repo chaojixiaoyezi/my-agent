@@ -264,10 +264,12 @@ def test_background_main_run_registers_the_durable_task_control_name(monkeypatch
         session_tasks = None
 
     scheduler = BackgroundMainAgentScheduler({"runtime": Runtime(), "store": Store()})
-    monkeypatch.setattr(
-        claim_module, "_start_heartbeat",
-        lambda _dependencies, _claim, _thread, *, claim_scope_id="": Heartbeat(),
-    )
+
+    def start_heartbeat(dependencies, _claim, _thread, *, claim_scope_id="", claim_clock=None):
+        assert claim_clock is (dependencies.claim_clock or time.time)
+        return Heartbeat()
+
+    monkeypatch.setattr(claim_module, "_start_heartbeat", start_heartbeat)
     scheduler._runtime_facts = lambda: {}
 
     dependencies = replace(
@@ -315,10 +317,12 @@ def test_background_main_user_interrupt_closes_claim_without_runtime_failure(mon
         session_tasks = None
 
     scheduler = BackgroundMainAgentScheduler({"runtime": Runtime(), "store": Store()})
-    monkeypatch.setattr(
-        claim_module, "_start_heartbeat",
-        lambda _dependencies, _claim, _thread, *, claim_scope_id="": Heartbeat(),
-    )
+
+    def start_heartbeat(dependencies, _claim, _thread, *, claim_scope_id="", claim_clock=None):
+        assert claim_clock is (dependencies.claim_clock or time.time)
+        return Heartbeat()
+
+    monkeypatch.setattr(claim_module, "_start_heartbeat", start_heartbeat)
     scheduler._runtime_facts = lambda: {}
 
     result = claim_module.run_with_heartbeat(

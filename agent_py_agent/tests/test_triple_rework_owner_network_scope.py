@@ -87,7 +87,6 @@ def test_notify_delivery_with_closed_owner_network_settles_failed_without_sendin
     _set_network(owners.user_paths, {"enabled": False})
     sent, settled, resolved = [], [], []
     monkeypatch.setattr(notify, "_send_webhook", lambda *args, **kwargs: sent.append(args) or 200)
-    monkeypatch.setattr(notify, "background_short_operation", lambda _name, operation: operation())
     monkeypatch.setattr(notify, "_default_network_resolver", lambda name: resolved.append(name) or ("93.184.216.34",))
     repo = SimpleNamespace(settle_outbox_for_claim=lambda **kwargs: settled.append(kwargs) or "settled")
     owner_id = owners.user_paths.owner_id

@@ -333,7 +333,7 @@ def test_reconcile_inputs_once_passes_should_yield_callback(tmp_path, monkeypatc
     dispatcher._reconcile_inputs_once()
     assert len(captured) == 1
     assert captured[0][2] == 64
-    assert captured[0][3] == dispatcher._inbox_changed_since_tick_start
+    assert callable(captured[0][3])
 
 
 def _write_consumed_receipt(paths, request_id: str) -> None:

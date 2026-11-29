@@ -66,16 +66,24 @@ class _FakeStop:
         self.left = 0
 
 
-def _lane_waits(results, *, site=gateway_loops._CLOSING_SITE, wake=None, woken_at=()):
-    lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=None))
+def _lane_waits(results, *, site=gateway_loops._CLOSING_SITE, wake=None, woken_at=(), paths=None):
+    lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=paths))
     stop = _FakeStop(len(results))
     lanes._stop = stop
     main = []
-    if wake is not None:
+    wake_attr = (
+        "_stop_proof_wake" if site is gateway_loops._CLOSING_SITE
+        else "_ready_wake" if (wake is not None or site is gateway_loops._READY_INDEX_SITE)
+        else None
+    )
+    if wake_attr is not None:
         calls = []
 
         class _Wake:
             def clear(self):
+                pass
+
+            def set(self):
                 pass
 
             def wait(self, timeout):
@@ -83,7 +91,7 @@ def _lane_waits(results, *, site=gateway_loops._CLOSING_SITE, wake=None, woken_a
                 calls.append(timeout)
                 return len(calls) - 1 in woken_at
 
-        lanes._ready_wake = _Wake()
+        setattr(lanes, wake_attr, _Wake())
     feed = iter(results)
 
     def step(*_args):
@@ -91,13 +99,14 @@ def _lane_waits(results, *, site=gateway_loops._CLOSING_SITE, wake=None, woken_a
         return next(feed)
 
     lanes._run(site, step)
-    if wake is None:
+    if wake_attr is None:
         main = stop.waits[0::2]
     return main
 
 
-def test_lane_backs_off_on_idle_and_returns_to_cadence_on_work():
-    waits = _lane_waits([LaneIdle(POLL)] * 6 + [0.0] + [LaneIdle(POLL)] * 2)
+def test_lane_backs_off_on_idle_and_returns_to_cadence_on_work(tmp_path):
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    waits = _lane_waits([LaneIdle(POLL)] * 6 + [0.0] + [LaneIdle(POLL)] * 2, paths=paths)
     assert waits[0] == POLL
     assert waits[5] >= min(GATEWAY_IDLE_BACKOFF_CAP_SECONDS, POLL * 32) * LOW - 1e-9
     assert all(later >= earlier for earlier, later in zip(waits[1:5], waits[2:6]))
@@ -105,8 +114,9 @@ def test_lane_backs_off_on_idle_and_returns_to_cadence_on_work():
     assert waits[7] == POLL, "有活之后空载从平常节拍重新倍增"
 
 
-def test_lane_continue_keeps_the_idle_streak():
-    waits = _lane_waits([LaneIdle(POLL), LaneIdle(POLL), LaneContinue(POLL), LaneContinue(POLL), LaneIdle(POLL)])
+def test_lane_continue_keeps_the_idle_streak(tmp_path):
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    waits = _lane_waits([LaneIdle(POLL), LaneIdle(POLL), LaneContinue(POLL), LaneContinue(POLL), LaneIdle(POLL)], paths=paths)
     assert waits[2] == POLL and waits[3] == POLL, "续扫按节拍尽快推进"
     assert waits[4] >= POLL * 4 * LOW - 1e-9, "续扫不清空空载档位：第三次空载按 4 倍节拍"
 
@@ -211,8 +221,9 @@ def test_lane_step_failure_is_not_idle(tmp_path, step):
     assert not isinstance(result, LaneIdle) and result > 0
 
 
-def test_lane_runner_thread_exits_with_idle_steps():
-    lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=None))
+def test_lane_runner_thread_exits_with_idle_steps(tmp_path):
+    paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
+    lanes = gateway_loops._DispatcherMaintenanceLanes(SimpleNamespace(paths=paths))
     calls = threading.Event()
 
     def step():

@@ -25,6 +25,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.settings.config import AgentConfig
 
 LOCAL = "127.0.0.1"
 
@@ -40,7 +41,10 @@ def _middleware(credential: str = "") -> AuthMiddleware:
 
 # 函数用途: 构造带数据根与 owner home 的假 Agent，推导出的数据根与 root 一致（G1 合同）。
 def _agent_with_root(root):
-    return SimpleNamespace(home_paths=SimpleNamespace(root=root, owner_home_dir=root / "owners" / "local" / "main"))
+    return SimpleNamespace(
+        config=AgentConfig(),
+        home_paths=SimpleNamespace(root=root, owner_home_dir=root / "owners" / "local" / "main"),
+    )
 
 
 # 函数用途: 用随机端口发一次请求，返回 (状态码, JSON 或文本)。

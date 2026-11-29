@@ -4,9 +4,18 @@ import sqlite3
 
 import pytest
 
-from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_cache_room(tmp_path):
+    sqlite_pool.retire_idle_connections(now=float("inf"))
+    assert sqlite_pool.sqlite_cache_has_room(tmp_path / "close-0.db"), (
+        sqlite_pool.capacity_class(),
+        sqlite_pool._CAPACITY.cache_total,
+    )
 
 
 class CleanupStop(BaseException):

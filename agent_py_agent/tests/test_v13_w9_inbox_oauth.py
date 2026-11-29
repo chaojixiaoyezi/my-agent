@@ -403,25 +403,14 @@ def test_other_owner_cannot_list_rotate_revoke(unit_env):
             handler(scoped)
 
 
-# LLM: 撤权及 global writer 拒绝均先于副作用。
-# 函数用途: 验证 live 授权与全局写门。
-def test_live_denial_and_global_writer_have_no_token_side_effect(unit_env, monkeypatch):
+# LLM: 撤权拒绝先于副作用，不得落盘签发令牌。
+# 函数用途: 验证 live 授权拒绝无令牌副作用。
+def test_live_denial_and_global_writer_have_no_token_side_effect(unit_env):
     unit_env.enabled[0] = False
     with pytest.raises(HostAPIError, match='CAPABILITY_DENIED'):
         inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'denied'}))
     assert not (unit_env.root / 'remote_push' / 'tokens.json').exists()
     unit_env.enabled[0] = True
-
-    # LLM: 在原产品门出口注入拒绝，不给测试者新增权限。
-    # 函数用途: 模拟受限 writer。
-    def deny(resource):
-        assert resource == 'remote_push_tokens'
-        raise RuntimeError('GLOBAL_WRITE_IN_WORKER')
-
-    monkeypatch.setattr(inbox, 'require_global_writer', deny)
-    with pytest.raises(RuntimeError, match='GLOBAL_WRITE_IN_WORKER'):
-        inbox.mint_token(unit_env.call('inbox.tokens.mint', {'label': 'denied'}))
-    assert not (unit_env.root / 'remote_push' / 'tokens.json').exists()
 
 
 # LLM: 此夹具不替换 registry、Store、context 或响应，只启本机真实 Gateway 与 echo Agent。

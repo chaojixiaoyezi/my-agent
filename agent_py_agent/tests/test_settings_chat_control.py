@@ -13,6 +13,7 @@ import pytest
 from agent_py_agent.agent.command_catalog import match_conversation_command
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationControlCommand,
+    ConversationControlResult,
     parse_conversation_control,
 )
 from agent_py_agent.agent.gateway_parts import settings_control_service as module
@@ -89,13 +90,15 @@ def test_gateway_dispatch_reaches_the_settings_service(monkeypatch):
     from agent_py_agent.agent.gateway_parts import control_service
 
     seen = []
+    handled = ConversationControlResult(kind="settings", ok=True, message="handled")
     monkeypatch.setattr(module, "execute_settings_control",
-                        lambda agent, command, scope: seen.append(command.operation) or "handled")
+                        lambda agent, command, scope: seen.append(command.operation) or handled)
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
     scope = control_service.GatewayControlScope("main", "chat", "settings-dispatch",
                                                resolved_owner=OwnerIdentity.local_main())
-    assert control_service.execute_gateway_conversation_control(None, None, _settings("/settings"), scope) == "handled"
+    result = control_service.execute_gateway_conversation_control(None, None, _settings("/settings"), scope)
+    assert result is handled and result.ok is True and result.message == "handled"
     assert seen == ["overview"]
 
 

@@ -302,7 +302,7 @@ def test_pending_condense_control_update_keeps_payload_quota_baseline(tmp_path):
     marker = tmp_path / 'memory/curator/pending_condense.json'
     payload = {'schema': 'memory.pending_condense.v1', 'formal': 'long_term/memory.jsonl',
                'pending': False, 'generation': 'a' * 32, 'through': None}
-    _write_condense_marker(marker, payload, False)
+    _write_condense_marker(marker, payload)
     for number in range(160):
         (tmp_path / f'payload-{number}').write_bytes(b'x')
     for _ in range(16):
@@ -310,7 +310,7 @@ def test_pending_condense_control_update_keeps_payload_quota_baseline(tmp_path):
         if report['complete']:
             break
     assert report['complete'] and quota._read_quota_ledger(tmp_path)['usage_authoritative'] is True
-    _write_condense_marker(marker, {**payload, 'pending': True, 'generation': 'b' * 32}, False)
+    _write_condense_marker(marker, {**payload, 'pending': True, 'generation': 'b' * 32})
     target = tmp_path / 'memory/allowed.md'
     with quota.OwnerQuotaEnforcer(tmp_path, max_bytes=1024 * 1024).reserve([quota.OwnerQuotaChange(target, 1)]):
         target.write_bytes(b'x')

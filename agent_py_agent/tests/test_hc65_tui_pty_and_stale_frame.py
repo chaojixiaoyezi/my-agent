@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import select
 import signal
@@ -128,15 +129,15 @@ def test_tui_signal_reattaches_terminal_without_leaking_mouse_bytes(tmp_path, ph
 
             owner = request.getfixturevalue("isolated_gateway")
             port = owner.config.gateway_port
-            send_json = GatewayHTTPHandler._send_json
+            send_payload = GatewayHTTPHandler._send_payload
 
-            def hold_notices(handler, status, payload):
+            def hold_notices(handler, status, content_type, body):
                 if handler.path == "/client/notices" and status == 200:
                     waiting.set()
                     release.wait(10)
-                return send_json(handler, status, payload)
+                return send_payload(handler, status, content_type, body)
 
-            monkeypatch.setattr(GatewayHTTPHandler, "_send_json", hold_notices)
+            monkeypatch.setattr(GatewayHTTPHandler, "_send_payload", hold_notices)
 
         termios.tcsetwinsize(slave, (35, 120))
         original = termios.tcgetattr(slave)
@@ -229,11 +230,11 @@ def test_authenticated_poll_provenance_retains_cursors_until_recovery(isolated_g
     client.home_paths = agent.home_paths
     runtime = TuiRuntime(session)
     fault = [""]
-    original = GatewayHTTPHandler._send_json
+    original = GatewayHTTPHandler._send_payload
     saw_request = threading.Event()
     release_response = threading.Event()
 
-    def send(handler, status, payload):
+    def send(handler, status, content_type, body):
         if handler.path == "/client/notices" and status == 200:
             if fault[0] == "timeout":
                 saw_request.set()
@@ -241,11 +242,12 @@ def test_authenticated_poll_provenance_retains_cursors_until_recovery(isolated_g
             if fault[0] == "busy":
                 return http_handlers.send_gateway_lock_busy(handler)
             if fault[0] == "view":
-                payload = {**payload, "view_errors": [{"view": "subagents",
-                    "error_code": "SUBAGENT_VIEW_UNAVAILABLE"}]}
-        return original(handler, status, payload)
+                payload = json.loads(body.decode("utf-8"))
+                payload["view_errors"] = [{"view": "subagents", "error_code": "SUBAGENT_VIEW_UNAVAILABLE"}]
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return original(handler, status, content_type, body)
 
-    monkeypatch.setattr(GatewayHTTPHandler, "_send_json", send)
+    monkeypatch.setattr(GatewayHTTPHandler, "_send_payload", send)
     reports = []
     cursors = [0]
     seen = set()

@@ -166,12 +166,11 @@ def asset_case(asset_root, monkeypatch):
         next(fixture, None)
 
 
-# LLM: 只在真实 Gateway 对象上切换可信配置端口；agent 存在时 control_plane 故意提供空配置来检查优先级。
-# 函数用途: 选择任务要求覆盖的两种生产配置来源。
-def _configure(case, origin):
-    server = case.host[0]
-    server.agent = SimpleNamespace(config=case.config) if origin == "agent" else None
-    server.control_plane = SimpleNamespace(config=None if origin == "agent" else case.config)
+# LLM: 只在真实 Gateway 对象上挂载可信 agent 配置端口（单进程形态无独立 control_plane）。
+# 函数用途: 配置生产 agent 来源。
+def _configure(case, origin="agent"):
+    assert origin == "agent"
+    case.host[0].agent = SimpleNamespace(config=case.config)
 
 
 # LLM: 终态和断点均从原队列/运行账本读取；resume 真正重跑暂停步骤，不伪造 run record。
@@ -213,7 +212,7 @@ def _execute_asset(case, action):
 
 # LLM: 只固定已有非strict外层Seatbelt选择器；执行、环境擦洗、路径spec和Python守卫保持生产实现。
 # 函数用途: 验证三种插件资产动作在两个可信配置入口都不泄露来源且正常业务仍可用。
-@pytest.mark.parametrize("origin", ["agent", "control_plane"])
+@pytest.mark.parametrize("origin", ["agent"])
 @pytest.mark.parametrize("action", _ACTIONS)
 def test_real_asset_child_hides_configured_sources(asset_case, monkeypatch, origin, action):
     case = asset_case
@@ -229,7 +228,7 @@ def test_real_asset_child_hides_configured_sources(asset_case, monkeypatch, orig
 # LLM: 只替换平台/就绪事实和最终进程启动点；真实 runner 生成 env、spec、Python guard 与原生 argv，不执行替代命令。
 # 函数用途: 即使本机无法启动原生沙箱，也检查三种资产动作交到原生启动边界的完整保护。
 @pytest.mark.parametrize("system", ["Linux", "Darwin"])
-@pytest.mark.parametrize("origin", ["agent", "control_plane"])
+@pytest.mark.parametrize("origin", ["agent"])
 @pytest.mark.parametrize("action", _ACTIONS)
 def test_native_launch_boundary_keeps_environment_and_path_projection(asset_case, monkeypatch, system, origin, action):
     case = asset_case
@@ -320,9 +319,8 @@ def test_asset_executor_requires_explicit_host_protection():
 
 
 # LLM: 最小宿主没有配置时仍投影规范布局；payload 中的伪造空保护完全不参与权威计算。
-# 函数用途: 覆盖缺少 agent/control_plane/config 属性的独立宿主兼容行为。
-@pytest.mark.parametrize("server", [SimpleNamespace(), SimpleNamespace(agent=SimpleNamespace()),
-                                    SimpleNamespace(agent=None, control_plane=SimpleNamespace())])
+# 函数用途: 覆盖缺少 agent/config 属性的独立宿主兼容行为。
+@pytest.mark.parametrize("server", [SimpleNamespace(), SimpleNamespace(agent=SimpleNamespace())])
 def test_minimal_host_projects_canonical_layout(tmp_path, monkeypatch, server):
     home = tmp_path / "owners/local/alice"
     context = SimpleNamespace(owner_home=SimpleNamespace(home_dir=home))
@@ -343,7 +341,7 @@ def test_minimal_host_projects_canonical_layout(tmp_path, monkeypatch, server):
 
 # LLM: 配置投影出错必须在资产调用前传播，绝不降为空保护；只替换最后资产端口以证明未调用。
 # 函数用途: 回归真实配置中非法来源路径的失败即关闭行为。
-@pytest.mark.parametrize("origin", ["agent", "control_plane"])
+@pytest.mark.parametrize("origin", ["agent"])
 def test_configured_projection_error_never_launches_asset(asset_case, monkeypatch, origin):
     case = asset_case
     case.config.host_exclusive_path_roots = ["relative-source"]

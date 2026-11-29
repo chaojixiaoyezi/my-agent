@@ -159,7 +159,6 @@ def test_claim_path_activates_before_stamping_and_reuses_on_cache_reload(repo, g
     agent = SimpleNamespace(config=config, subagents=SimpleNamespace(runtime_db=repo),
                             conversation_store=ConversationStore(tmp_path / "conversations"))
     captured = []
-    monkeypatch.setattr(worker, "_reject_worker_route", lambda *_: False)
     monkeypatch.setattr(worker, "_resolve_request_agent", lambda *_: agent)
     monkeypatch.setattr(worker, "_execute_claimed_gateway_request",
                         lambda context, *_: captured.append(context.owner_epoch) or True)
