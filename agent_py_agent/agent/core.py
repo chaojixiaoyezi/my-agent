@@ -944,6 +944,11 @@ def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = (
     from .common.subprocess_admission import occupied_runner_attempt_run_ids
     from .concurrency.interrupt import registered_runner_attempt_run_ids
     from .subagents.manager import SubAgentManager
+    from .tooling.process_scope import ProcessExecutionScope
+    from .tooling.process_session_records import (
+        MANAGED_PROCESS_SESSION_SCHEMAS,
+        PROCESS_TERMINAL_STATUSES,
+    )
     from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
     from .tooling.pty_sessions import pty_session_registry
 
@@ -976,8 +981,27 @@ def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = (
             if errors:
                 return nullcontext()
             for record in records:
-                run_id = str(record.get("run_id") or "").strip()
-                if run_id:
+                status = record.get("status") if isinstance(record, dict) else None
+                if (
+                    not isinstance(record, dict)
+                    or record.get("schema") not in MANAGED_PROCESS_SESSION_SCHEMAS
+                    or record.get("activation_scope") is not None
+                    or not isinstance(status, str)
+                    or not status
+                    or status in PROCESS_TERMINAL_STATUSES
+                ):
+                    continue
+                raw_scope = record.get("execution_scope")
+                if not isinstance(raw_scope, dict):
+                    continue
+                try:
+                    exec_scope = ProcessExecutionScope(**raw_scope)
+                except TypeError:
+                    continue
+                if not isinstance(exec_scope.owner_home, str) or not isinstance(exec_scope.run_id, str):
+                    continue
+                run_id = exec_scope.run_id.strip()
+                if run_id and exec_scope.matches(ProcessExecutionScope(owner_home=owner_home, run_id=run_id)):
                     extra_run_ids.add(run_id)
         with pty_session_registry._lock:
             for launch in pty_session_registry._pending_starts.values():

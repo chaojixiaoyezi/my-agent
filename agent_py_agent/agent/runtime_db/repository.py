@@ -3006,10 +3006,10 @@ class RuntimeRepository(
             "WHERE status IN ('', 'created') AND run_id != '' AND current_attempt_id != '' "
             "UNION "
             "SELECT r.run_id FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id = a.agent_run_id "
-            "WHERE a.status IN ('created', 'running') AND r.run_id != ''"
+            "WHERE a.status IN ('created', ?, 'running') AND r.run_id != ''"
             ") ORDER BY run_id"
         )
-        params: list[object] = []
+        params: list[object] = [ATTEMPT_STATUS_PENDING]
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit) + 1)
