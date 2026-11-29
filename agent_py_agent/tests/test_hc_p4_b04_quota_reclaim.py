@@ -5,8 +5,6 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
-import pytest
-
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.memory_store.jsonl import MemoryRecord
 from agent_py_agent.agent.retrieval.text_vector_cache import (
@@ -31,8 +29,7 @@ def _make_owner(root):
     return home, memory, cache, live, orphan
 
 
-@pytest.mark.parametrize("coordinator", [False, True])
-def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path, coordinator):
+def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path):
     home, memory, cache, live, orphan = _make_owner(tmp_path / "a")
     other_home, _, other_cache, other_live, _ = _make_owner(tmp_path / "b")
     quota = owner_quota_enforcer_from_policy(home.owner_home_dir)
@@ -42,21 +39,15 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
     before = cache_path.stat()
     cache_bytes = cache_path.read_bytes()
     entered, release = Event(), Event()
-    commits = []
 
     def hold():
         with quota.admission():
             entered.set()
             assert release.wait(20)
 
-    def commit(operation):
-        commits.append(True)
-        return operation()
-
     def reclaim(target):
-        options = {"commit_transition": commit} if coordinator else {}
         with locked_json_path(target.owner_data_dir / "maintenance.json"):
-            return _reclaim_text_vector_cache_orphans(target, **options)
+            return _reclaim_text_vector_cache_orphans(target)
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         holder = executor.submit(hold)
@@ -69,7 +60,6 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
             after = cache_path.stat()
             assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
             assert cache_path.read_bytes() == cache_bytes
-            assert len(commits) == (1 if coordinator else 0)
             assert executor.submit(reclaim, other_home).result(10) == (1, "")
             assert set(other_cache.keys()) == {other_live}
         finally:
@@ -77,4 +67,3 @@ def test_checked_owner_reclaim_leaves_busy_cache_unchanged_then_retries(tmp_path
         holder.result(10)
     assert reclaim(home) == (1, "")
     assert set(cache.keys()) == {live} and memory.read_bytes() == data
-    assert bool(commits) == coordinator

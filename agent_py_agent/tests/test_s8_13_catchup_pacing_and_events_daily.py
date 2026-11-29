@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent import local_storage
+from agent_py_agent.agent.local_storage import maintenance as local_maintenance
 from agent_py_agent.agent.local_storage.event_segment_proofs import (
     events_daily_has_segments,
     expire_legacy_event_segments_without_db,
@@ -225,7 +226,7 @@ def test_policy_vetoes_row_and_segment_deletion_before_discovery(old_workspace, 
         assert [row[0] for row in conn.execute("SELECT event_id FROM events")] == ["row-held"]
 
 
-# 函数用途: 验证损坏尾窗的隔离与正常段删除都通过提交窗口，已有隔离段按龄处理。
+# 函数用途: 验证损坏段隔离与按龄删除沿现行策略写门执行，两拍分别保留和清理隔离证据。
 def test_db_less_cleanup_gates_every_mutation_and_isolates_corruption(old_workspace, monkeypatch):
     home, directory, segments, now, old = old_workspace
     bad = segments / "2026-06-23.jsonl"
@@ -239,16 +240,24 @@ def test_db_less_cleanup_gates_every_mutation_and_isolates_corruption(old_worksp
     real_unlink = Path.unlink
     real_unlink_leaf = os.unlink
     real_rename = os.rename
+    build_policy_gate = local_maintenance.build_local_events_policy_gate
 
-    # 函数用途: 只在实际原门回调执行时打开观察窗口。
-    def commit(operation):
-        nonlocal inside
-        assert not inside
-        inside = True
-        try:
-            return operation()
-        finally:
-            inside = False
+    def observe_policy_gate(*args, **kwargs):
+        policy_gate = build_policy_gate(*args, **kwargs)
+
+        def gate(operation):
+            def checked_operation():
+                nonlocal inside
+                assert not inside
+                inside = True
+                try:
+                    return operation()
+                finally:
+                    inside = False
+
+            return policy_gate(checked_operation)
+
+        return gate
 
     # 函数用途: 核对同一隔离目录文件的路径式删除发生在门内。
     def unlink(path, *args, **kwargs):
@@ -262,16 +271,17 @@ def test_db_less_cleanup_gates_every_mutation_and_isolates_corruption(old_worksp
             assert inside
         return real_rename(source, target, *args, **kwargs)
 
-    # 函数用途: 核对目录描述符方式删除段和 manifest 也只发生在门内。
+    # 目录描述符方式删普通段、manifest 和隔离段时也必须经过同一策略写门。
     def unlink_leaf(path, *args, **kwargs):
-        if Path(path).name in {good.name, event_segment_manifest_path(good).name}:
+        if Path(path).name in {good.name, event_segment_manifest_path(good).name, already_quarantined.name, bad.name}:
             assert inside
         return real_unlink_leaf(path, *args, **kwargs)
 
+    monkeypatch.setattr(local_maintenance, "build_local_events_policy_gate", observe_policy_gate)
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(os, "unlink", unlink_leaf)
     monkeypatch.setattr(os, "rename", rename)
-    summary = owner_maintenance._maintain_local_store_events(home, now=now, commit_transition=commit)
+    summary = owner_maintenance._maintain_local_store_events(home, now=now)
     assert summary["quarantined_segments"] == 1
     assert summary["removed_segments"] == summary["expired_by_age"] == 2
     assert summary["errors"][0]["code"] == "event_segment_quarantined"
@@ -281,7 +291,7 @@ def test_db_less_cleanup_gates_every_mutation_and_isolates_corruption(old_worksp
 
     # 只有隔离段时仍能发现工作区，后续独立一片才清理本次隔离的证据。
     assert events_daily_has_segments(segments)
-    resumed = owner_maintenance._maintain_local_store_events(home, now=now, commit_transition=commit)
+    resumed = owner_maintenance._maintain_local_store_events(home, now=now)
     assert resumed["removed_segments"] == 1
     assert not events_daily_has_segments(segments)
 

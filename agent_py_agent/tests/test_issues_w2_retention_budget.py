@@ -282,30 +282,36 @@ def test_default_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, mon
     assert all(path.exists() for path in paths)
 
 
-# LLM: 游标损坏只触发安全重扫；callback写游标必须经过真实提交门，不能门外偷写。
-# 函数用途: 验证坏游标恢复以及协调器对游标写入的可观察提交。
-def test_cursor_recovery_and_callback_commit(tmp_path, monkeypatch):
+# 公开维护入口可从坏游标续扫；服务接收提交回调时，游标须在回调内持久化。
+@pytest.mark.parametrize("use_service_callback", [False, True], ids=["public-owner", "service-callback"])
+def test_cursor_recovery_and_callback_commit(tmp_path, monkeypatch, use_service_callback):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    home, _service = _runtime(tmp_path)
+    home, service = _runtime(tmp_path)
     cursor = Path(home.owner_data_dir) / "retention_scan_cursor.json"
     cursor.write_text("{")
     assert budgets.load_scan_cursor(home) == {}
     for index in range(5):
         _thread(home, f"thread-{index:04d}")
-    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(2, 1000000, float("inf"))))
+    scan_budgets = []
+
+    def small_slice(cls, config=None):
+        budget = cls(2, 1000000, float("inf"))
+        scan_budgets.append(budget)
+        return budget
+
+    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(small_slice))
     inside, saved = [], []
     original = budgets.save_scan_cursor
 
     # LLM: 观察游标的真实原子写入，断言它处于记录提交的动态范围。
     # 函数用途: 给游标写入标记门内事实。
     def saving(home, payload):
-        assert inside
+        assert bool(inside) is use_service_callback
         original(home, payload)
         saved.append(json.loads(cursor.read_text()))
 
-    # LLM: 同步执行原operation，不伪造授权或返回结果。
-    # 函数用途: 模拟协调器既有同步短提交门。
+    # 记录服务回调的动态范围，并实际执行写入。
     def commit(operation):
         inside.append(True)
         try:
@@ -314,8 +320,13 @@ def test_cursor_recovery_and_callback_commit(tmp_path, monkeypatch):
             inside.pop()
 
     monkeypatch.setattr(budgets, "save_scan_cursor", saving)
-    report = apply_owner_retention(home, now=NOW, scan_budget=True, commit_transition=commit)
+    if use_service_callback:
+        report = service.apply(now=NOW, scan_budget=True, commit_transition=commit)
+    else:
+        report = apply_owner_retention(home, now=NOW, scan_budget=True)
     assert report.scan_partial and saved == [report.scan_cursor]
+    assert budgets.load_scan_cursor(home) == report.scan_cursor
+    assert scan_budgets and all(budget.entries <= 2 and budget.size <= 1000000 for budget in scan_budgets)
 
 
 # LLM: 原输入游标及磁盘逐字节不变；返回值可续扫但不能暗中推进调用方共享对象。
