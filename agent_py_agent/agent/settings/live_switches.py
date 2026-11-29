@@ -580,7 +580,7 @@ def refresh_live_config(config) -> bool:
         source = binding.source
     _usable_snapshot(source, frozenset(), force=True)
     with _LOCK:
-        if config._live_switch_binding is not binding or config.config_path != binding.raw_path:
+        if getattr(config, "_live_switch_binding", None) is not binding or config.config_path != binding.raw_path:
             return False
         # 等锁期间可能已发布更新的代次，只采用当前快照。
         snapshot = source.snapshot

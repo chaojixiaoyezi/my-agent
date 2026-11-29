@@ -4366,7 +4366,9 @@ def _uncurated_thread_check(context: _RetentionScanContext, root: Path,
 def conversation_extraction_proof_current(home, config, action, root, thread, *, budget=None, pins=None) -> bool:
     """在原消息锁内重新确认计划代次、整理游标及可学习消息尾部。"""
     from ..conversation.store import ConversationStore
+    from ..settings.live_switches import refresh_live_config
 
+    refresh_live_config(config)
     current = read_live_extraction_switch(home, config)
     previous = action.curator_switch
     if pins is not None and (thread.thread_id in pins.curator_threads
@@ -4387,7 +4389,10 @@ def conversation_extraction_proof_current(home, config, action, root, thread, *,
     tail = _learnable_tail(store, thread.thread_id, cursor, scan_budget)
     if tail == "partial" and retention_scan_budget.time.monotonic() >= scan_budget.deadline:
         raise reference_pins.ReferencePinScanPending()
-    return tail == "curated" and read_live_extraction_switch(home, config) == current
+    if tail != "curated":
+        return False
+    refresh_live_config(config)
+    return read_live_extraction_switch(home, config) == current
 
 
 # LLM: 用与后台整理同一个有界续读口 after_slice_report，从整理游标（不透明消息 ID，只作续读起点，不比大小）往后读，
