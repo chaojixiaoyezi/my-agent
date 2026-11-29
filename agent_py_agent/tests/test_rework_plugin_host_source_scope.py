@@ -210,14 +210,22 @@ def _execute_asset(case, action):
     return accepted
 
 
-# LLM: 只固定已有非strict外层Seatbelt选择器；执行、环境擦洗、路径spec和Python守卫保持生产实现。
+# LLM: 不替换外层 Seatbelt、执行、环境擦洗、路径 spec 或 Python 守卫；仅在平台缺乏原生沙箱能力时按设计 skip。
 # 函数用途: 验证三种插件资产动作在两个可信配置入口都不泄露来源且正常业务仍可用。
 @pytest.mark.parametrize("origin", ["agent"])
 @pytest.mark.parametrize("action", _ACTIONS)
-def test_real_asset_child_hides_configured_sources(asset_case, monkeypatch, origin, action):
+def test_real_asset_child_hides_configured_sources(asset_case, origin, action):
+    if script_runner._outer_seatbelt_active():
+        pytest.skip("真实探针确认外层 Seatbelt 禁止嵌套 sandbox_apply；未验证内层原生执行")
     case = asset_case
     _configure(case, origin)
-    monkeypatch.setattr(script_runner, "_outer_seatbelt_active", lambda: True)
+    sandbox = attempt.AttemptExecutionSandbox(attempt.AttemptSandboxSpec(
+        attempt_view=case.workspace, staging_root=case.workspace, shared_workspace=case.workspace,
+        owner_home=case.home, network_access=False))
+    try:
+        sandbox.require_ready()
+    except attempt.SandboxUnavailableError as exc:
+        pytest.skip(f"真实沙箱未就绪：{exc}")
     _execute_asset(case, action)
     observed = json.loads(case.report.read_text())
     assert observed == _EXPECTED, observed

@@ -57,8 +57,22 @@ def _restart(paths, agent, *, planned: bool = False):
     return {"requeued": report.summary["requeued"], "failed": report.summary["failed"]}, report.load_errors
 
 
-# 函数用途: 用真实认领把 inbox 里的请求取回 processing（整条记录原样保留，换新的执行编号和进程身份）。
-def _claim(paths, request_id: str = _REQUEST):
+# 函数用途: 推进 queue_service.time 越过未计划重启的 10s 退避门控后再真实认领 pending 请求。
+def _claim(paths, monkeypatch=None, request_id: str = _REQUEST):
+    if monkeypatch is not None:
+        from agent_py_agent.agent.gateway_parts import queue_service
+
+        payload = read_json_file(paths.inbox / f"{request_id}.json")
+        due = float(payload.get("not_before_at") or 0.0)
+        claim_now = max(time.time(), due + 0.01)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                queue_service,
+                "time",
+                SimpleNamespace(time=lambda now=claim_now: now, monotonic=time.monotonic),
+            )
+            assert claim_request(paths, paths.inbox / f"{request_id}.json") is not None
+        return
     assert claim_request(paths, paths.inbox / f"{request_id}.json") is not None
 
 
@@ -79,7 +93,7 @@ def test_unplanned_restarts_resume_up_to_the_limit_then_stop(tmp_path, monkeypat
     for expected in range(1, MAX_UNPLANNED_RESUME_COUNT + 1):
         assert _restart(paths, agent) == ({"requeued": 1, "failed": 0}, [])
         assert _pending_marker(paths)["unplanned_resume_count"] == expected, "计数跨重启累计"
-        _claim(paths)
+        _claim(paths, monkeypatch)
     assert _restart(paths, agent) == ({"requeued": 0, "failed": 1}, []), "第 4 次被打断：不再续跑"
 
     response = _terminal_response(paths)
@@ -191,7 +205,7 @@ def test_real_chain_user_continue_after_the_limit_is_a_new_turn(tmp_path, monkey
     owner = agent.home_paths.owner_id
     conversation = {"canonical_user_id": owner, "channel": "chat", "channel_conversation_id": "rl-session",
                     "channel_user_id": owner}
-    path = _processing(paths, _REQUEST, prompt="RL-WORK 看一下当前目录", conversation=conversation)
+    path = _processing(paths, _REQUEST, prompt="RL-WORK 看一下当前目录", conversation=conversation, lease_epoch=1)
 
     for resumes in range(MAX_UNPLANNED_RESUME_COUNT + 1):
         response = request_execution._handle_gateway_request(agent, path)
@@ -200,7 +214,7 @@ def test_real_chain_user_continue_after_the_limit_is_a_new_turn(tmp_path, monkey
         agent, (summary, errors) = _restart_process(monkeypatch, tmp_path, paths)
         if resumes < MAX_UNPLANNED_RESUME_COUNT:
             assert (summary, errors) == ({"requeued": 1, "failed": 0}, [])
-            _claim(paths)
+            _claim(paths, monkeypatch)
     assert (summary, errors) == ({"requeued": 0, "failed": 1}, []), "续跑 3 次后第 4 次被打断：停止自动续跑"
     assert _terminal_response(paths)["user_error"] == TURN_RESUME_LIMIT_NOTICE
     assert wire.main_calls == MAX_UNPLANNED_RESUME_COUNT + 1, "每一代只发出一次主调用，下一次都被准入拒绝"

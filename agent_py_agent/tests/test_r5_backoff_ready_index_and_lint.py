@@ -166,11 +166,12 @@ def test_half_open_single_probe_and_timely_recovery_wakeup_without_tool_replay(t
             tool_outputs=saved_tools,
         )
 
-    # 退避到期：每条线路最多只允许放行 1 个半开探针，避免惊群重排。
+    # 退避到期：只读选页仅枚举可用半开候选（不提前预留，防首 owner 准入满额时饿死后续 owner），
+    # 真正唯一半开探针互斥由 claim_request -> try_claim_dispatch_probe 原子持有。
     clock.now = open_until + 0.01
     selection = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
     ids = _selected_ids(selection)
-    assert len(ids) == 1
+    assert set(ids) == {f"req-{idx}" for idx in range(4)}
     probe_id = ids[0]
 
     claimed_probe = queue_service.claim_request(paths, paths.inbox / f"{probe_id}.json")
