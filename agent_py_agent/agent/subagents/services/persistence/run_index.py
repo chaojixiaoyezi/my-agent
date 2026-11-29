@@ -125,7 +125,8 @@ class _RunIndexPool(PooledSqlite):
     def __init__(self, index):
         self.read_only = index.read_only
         self._schema_current = index.schema_current
-        self._check_stop_index = type(index) is SubagentRunIndex and not index.read_only
+        self._check_meta = type(index) is SubagentRunIndex
+        self._check_stop_index = self._check_meta and not index.read_only
         self.workspace = index.workspace
         super().__init__(index.path, verify_open=index._open_verified, ensure_schema=index._ensure_schema)
         # 冷读实例之间共用同线程连接，且冷读从不借用可写连接。
@@ -180,10 +181,15 @@ class _RunIndexPool(PooledSqlite):
     def _cached_schema_current(self, db):
         if not self._schema_current(db):
             return False
-        if not self._check_stop_index:
+        if not self._check_meta:
             return True
+        if self._check_stop_index:
+            return db.execute(
+                "SELECT count(*) FROM meta WHERE key IN "
+                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision')"
+            ).fetchone() == (4,)
         return db.execute(
-            "SELECT count(*) FROM meta WHERE key IN ('stop_index_ready','stop_projection_revision')"
+            "SELECT count(*) FROM meta WHERE key IN ('current_membership_revision','skill_reference_revision')"
         ).fetchone() == (2,)
 
     def _initialize(self, db):
