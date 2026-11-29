@@ -16,9 +16,10 @@ from ..backends.errors import (
     is_provider_environment_fault,
     is_provider_transient_error,
 )
+from ..common.cancellation import conversation_request_attempt_interrupt_name
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted, register_interruptible
-from ..runtime_db.operations import BackgroundFailedRootAuthorityRequired
+from ..runtime_db.operations import BackgroundFailedRootAuthorityRequired, RuntimeStopFenced
 from ..settings.thread_model_selection import is_model_configuration_unavailable
 from .background_execution import (
     BackgroundCapacityDeferred,
@@ -152,11 +153,16 @@ def run_claimed(
     #   这一轮**根本没注册可中断名**，取消永远停不下来（场景 5）。改成用**认领时已写下的会话任务绑定**
     #   （唤醒信封 metadata.session_task_id）作为专用可中断名 `session-task-turn:`，与前台
     #   `conversation-request:` 不同空间；**不挪用 task_id**（它挪用会让整片因 Skill 绑定校验开不出来）。
-    #   其它唤醒来源逐字保持原逻辑，行为不变。
+    #   同时在片内登记 bare task_id、execution attempt_id 与 claim_id：首送停止/中断沿用原请求名，
+    #   冻结重投则只按库内验证通过的 attempt/claim 隔离重发，避免跨代 TOCTOU 误伤。
     registration = (
         register_interruptible(session_task_interrupt_name(_host_delivery_bound_turn(kwargs)))
         if _host_delivery_bound_turn(kwargs)
-        else (register_interruptible(conversation_request_interrupt_name(task_id)) if task_id else nullcontext())
+        else (
+            register_interruptible(conversation_request_interrupt_name(task_id))
+            if task_id
+            else nullcontext()
+        )
     )
     with registration:
         if dependencies.child_owns_task(kwargs.get("task_id")):
@@ -172,6 +178,13 @@ def run_claimed(
         with scope as eligibility:
             if eligibility is not None and not eligibility["eligible"]:
                 return None
+            eligibility_attempt_id = (
+                str(eligibility.get("attempt_id") or "").strip()
+                if isinstance(eligibility, dict)
+                else ""
+            ) or str(kwargs.get("attempt_id") or "").strip()
+            if eligibility_attempt_id and not kwargs.get("attempt_id"):
+                kwargs = {**kwargs, "attempt_id": eligibility_attempt_id}
             current = dependencies.claim_clock() if dependencies.claim_clock else kwargs.get("now")
             if dependencies.claim_clock is None and current is not None:
                 dependencies = replace(dependencies, claim_clock=_clock_from_scheduler_tick(now(current)))
@@ -187,6 +200,31 @@ def run_claimed(
             )
         if claim is None:
             return None
+        attempt_interrupt_name = conversation_request_attempt_interrupt_name(
+            task_id,
+            kwargs.get("attempt_id"),
+        )
+        attempt_registration = (
+            register_interruptible(attempt_interrupt_name) if attempt_interrupt_name else nullcontext()
+        )
+        with attempt_registration:
+            return _run_acquired_claim(
+                dependencies,
+                kwargs,
+                claim=claim,
+                claim_scope_id=claim_scope_id,
+                eligibility=eligibility,
+            )
+
+
+def _run_acquired_claim(
+    dependencies: BackgroundClaimDependencies,
+    kwargs: dict,
+    *,
+    claim: dict,
+    claim_scope_id: str,
+    eligibility: object,
+) -> BackgroundMainAgentReport | None:
         if not _attempt_started(dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=str(claim.get("claim_id") or "")):
             return None
         if is_interrupted():
@@ -281,9 +319,16 @@ def run_with_heartbeat(
     error: BaseException | None = None
     admission = ""
     unsettled = False
+    attempt_interrupt_name = conversation_request_attempt_interrupt_name(
+        kwargs.get("task_id"),
+        kwargs.get("attempt_id"),
+    )
+    attempt_registration = (
+        register_interruptible(attempt_interrupt_name) if attempt_interrupt_name else nullcontext()
+    )
     with bind_claim_execution(ClaimExecutionBinding(dependencies.claims, kwargs["thread_id"], claim_id, claim_scope_id, clock)):
         try:
-            with register_interruptible(conversation_claim_interrupt_name(claim_id)):
+            with register_interruptible(conversation_claim_interrupt_name(claim_id)), attempt_registration:
                 from .background_shutdown import observe_background_claim
                 from .claim_execution_binding import current_claim_execution
 
@@ -310,6 +355,9 @@ def run_with_heartbeat(
             # 收回本片执行权，保留原唤醒。异常交给原有界失败账和车道退避，策略本身没有执行。
             attempt_status = WAKE_CLAIM_YIELDED
             raise
+        except RuntimeStopFenced:
+            status, attempt_status, admission = "cancelled", WAKE_CLAIM_CANCELLED, "authority_recovery_required"
+            return None
         except BackgroundFailedRootAuthorityRequired:
             attempt_status, admission = WAKE_CLAIM_NOT_EXECUTED, "authority_recovery_required"
             return None

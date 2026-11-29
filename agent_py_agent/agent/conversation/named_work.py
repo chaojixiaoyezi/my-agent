@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..common.cancellation import conversation_request_attempt_interrupt_name
 from ..concurrency.interrupt import interrupt_by_name
 from ..tooling.models import (
     BaseTool,
@@ -18,8 +20,10 @@ from ..tooling.models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
+from .claim_execution_binding import current_claim_execution
 from .control_commands import conversation_request_interrupt_name
 from .models import THREAD_TASK_LINK_INACTIVE_STATUSES
+from .run_claim import conversation_claim_interrupt_name, detached_task_claim_scope_id
 
 
 @dataclass(frozen=True)
@@ -93,14 +97,16 @@ class StopNamedWorkTool(BaseTool):
             )
         # 本轮自己的可中断名：在目标自己的后台轮内停止它时，正在生成的这条回复不能被自身打断。
         current_request = str(getattr(run_params, "request_id", "") or "").strip()
+        request_spare = (
+            conversation_request_interrupt_name(current_request) if current_request else ""
+        )
         stopped = stop_named_conversation_work(
             self.agent,
             thread_id=thread_id,
             kind=kind,
             name=name,
-            spare_interrupt_name=(
-                conversation_request_interrupt_name(current_request) if current_request else ""
-            ),
+            spare_interrupt_name=request_spare,
+            spare_interrupt_names=_current_turn_interrupt_names(self.agent, thread_id),
         )
         return _tool_result(
             stopped.ok,
@@ -117,6 +123,7 @@ def stop_named_conversation_work(
     kind: str,
     name: str,
     spare_interrupt_name: str = "",
+    spare_interrupt_names: Iterable[str] = (),
 ) -> NamedWorkStopResult:
     """Stop one owner/thread-scoped work item selected by exact structured fields."""
     selected_kind = str(kind or "").strip().lower()
@@ -174,6 +181,7 @@ def stop_named_conversation_work(
                 task_id=task_id,
                 kind=selected_kind,
                 spare_interrupt_name=spare_interrupt_name,
+                spare_interrupt_names=spare_interrupt_names,
             )
         return NamedWorkStopResult(True, selected_kind, selected_name, task_id=task_id)
     except Exception:
@@ -385,6 +393,234 @@ def _audit_worker_can_stop_after_clear(
     )
 
 
+def _append_interrupt_target(targets: list[str], seen: set[str], raw_name: object) -> None:
+    name = str(raw_name or "").strip()
+    if name and name not in seen:
+        seen.add(name)
+        targets.append(name)
+
+
+def _read_claim_snapshot(claims: object, thread_id: str, claim_scope_id: str) -> dict[str, Any] | None:
+    try:
+        if callable(getattr(claims, "load_report", None)):
+            claim, load_error = claims.load_report(thread_id, claim_scope_id=claim_scope_id)
+            if load_error is not None:
+                return None
+        elif callable(getattr(claims, "load", None)):
+            claim = claims.load(thread_id, claim_scope_id=claim_scope_id)
+        else:
+            return None
+    except Exception:
+        return None
+    if not isinstance(claim, dict) or claim.get("load_error"):
+        return None
+    return claim
+
+
+def _row_field(row: object, key: str) -> str:
+    if row is None:
+        return ""
+    if isinstance(row, Mapping):
+        return str(row.get(key) or "").strip()
+    keys_fn = getattr(row, "keys", None)
+    if callable(keys_fn):
+        try:
+            keys = set(keys_fn())
+        except Exception:
+            return ""
+        if key not in keys:
+            return ""
+        try:
+            return str(row[key] or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _resolve_main_agent_attempt(
+    agent: object,
+    task_id: str,
+    *,
+    thread_id: str = "",
+) -> tuple[str, str]:
+    """读取主链运行行与当前代次状态；兼容真实 sqlite3.Row（无 task_id/thread_id 列）及映射替身。"""
+    runtime_db = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+    if runtime_db is None or not callable(getattr(runtime_db, "main_agent_run_for_task", None)):
+        return "", ""
+    try:
+        row = runtime_db.main_agent_run_for_task(task_id)
+    except Exception:
+        return "", ""
+    if row is None:
+        return "", ""
+    row_task = _row_field(row, "task_id")
+    if row_task and row_task != task_id:
+        return "", ""
+    row_thread = _row_field(row, "thread_id")
+    if thread_id and row_thread and row_thread != thread_id:
+        return "", ""
+    attempt_id = _row_field(row, "current_attempt_id")
+    if not attempt_id:
+        return "", ""
+    attempt_status = ""
+    if callable(getattr(runtime_db, "get_attempt", None)):
+        try:
+            attempt = runtime_db.get_attempt(attempt_id)
+        except Exception:
+            attempt = None
+        attempt_status = _row_field(attempt, "status").lower()
+    return attempt_id, attempt_status
+
+
+def _current_turn_interrupt_names(agent: object, thread_id: str) -> tuple[str, ...]:
+    """收集当前执行回合自持的中断注册名，防止目标在自身后台轮调用 stop_named_work 时误伤自己。"""
+    targets: list[str] = []
+    seen: set[str] = set()
+    run_params = getattr(agent, "_current_run_params", None)
+    attrs = getattr(run_params, "task_attributes", None)
+    current_request = str(getattr(run_params, "request_id", "") or "").strip()
+    if current_request:
+        _append_interrupt_target(targets, seen, conversation_request_interrupt_name(current_request))
+    current_task = str(
+        getattr(run_params, "task_id", "")
+        or (attrs.get("conversation_task_id") if isinstance(attrs, dict) else "")
+        or ""
+    ).strip()
+    current_attempt = str(getattr(run_params, "attempt_id", "") or "").strip()
+    if current_task and current_attempt:
+        _append_interrupt_target(
+            targets, seen, conversation_request_attempt_interrupt_name(current_task, current_attempt),
+        )
+    claim_binding = current_claim_execution()
+    if claim_binding is None:
+        return tuple(targets)
+    binding_thread = str(getattr(claim_binding, "thread_id", "") or "").strip()
+    claim_id = str(getattr(claim_binding, "claim_id", "") or "").strip()
+    if binding_thread and thread_id and binding_thread != thread_id:
+        return tuple(targets)
+    if claim_id:
+        _append_interrupt_target(targets, seen, conversation_claim_interrupt_name(claim_id))
+    claims = getattr(claim_binding, "claims", None)
+    claim_record = (
+        _read_claim_snapshot(
+            claims,
+            binding_thread or thread_id,
+            str(getattr(claim_binding, "claim_scope_id", "") or "").strip(),
+        )
+        if claims is not None and (binding_thread or thread_id)
+        else None
+    )
+    claim_task = current_task
+    if isinstance(claim_record, dict) and str(claim_record.get("claim_id") or "").strip() == claim_id:
+        claim_task = str(claim_record.get("task_id") or "").strip() or claim_task
+        if claim_task:
+            _append_interrupt_target(
+                targets,
+                seen,
+                conversation_request_attempt_interrupt_name(claim_task, claim_record.get("attempt_id")),
+            )
+        authority = claim_record.get("runtime_authority")
+        if isinstance(authority, dict):
+            auth_task = str(authority.get("task_id") or "").strip() or claim_task
+            if auth_task:
+                _append_interrupt_target(
+                    targets,
+                    seen,
+                    conversation_request_attempt_interrupt_name(auth_task, authority.get("attempt_id")),
+                )
+    if claim_task:
+        _append_interrupt_target(targets, seen, conversation_request_interrupt_name(claim_task))
+        attempt_id, _attempt_status = _resolve_main_agent_attempt(
+            agent,
+            claim_task,
+            thread_id=binding_thread or thread_id,
+        )
+        if attempt_id:
+            _append_interrupt_target(
+                targets,
+                seen,
+                conversation_request_attempt_interrupt_name(claim_task, attempt_id),
+            )
+    return tuple(targets)
+
+
+# 函数用途: 解析当前任务在 scope_isolated_bg 模式下真实登记的活 claim 与活跃 attempt 中断名，严格隔离跨线程和已结束代次。
+def active_task_runtime_interrupt_names(
+    agent: object,
+    task_id: str,
+    *,
+    thread_id: str = "",
+) -> tuple[str, ...]:
+    selected_task = str(task_id or "").strip()
+    selected_thread = str(thread_id or "").strip()
+    if not selected_task:
+        return ()
+    targets: list[str] = []
+    seen: set[str] = set()
+    store = getattr(agent, "conversation_store", None)
+    tasks = getattr(store, "tasks", None) if store is not None else None
+    if tasks is not None and callable(getattr(tasks, "load", None)):
+        try:
+            link = tasks.load(selected_task)
+        except Exception:
+            link = None
+        if link is not None:
+            link_thread = str(getattr(link, "thread_id", "") or "").strip()
+            if selected_thread and link_thread and link_thread != selected_thread:
+                return ()
+            if not selected_thread:
+                selected_thread = link_thread
+    running_claim_without_authority = False
+    claims = getattr(store, "claims", None) if store is not None else None
+    if selected_thread and claims is not None:
+        detached_scope = detached_task_claim_scope_id(selected_thread, selected_task)
+        candidate_scopes = ("", detached_scope) if detached_scope else ("",)
+        for scope_id in candidate_scopes:
+            claim = _read_claim_snapshot(claims, selected_thread, scope_id)
+            if not isinstance(claim, dict):
+                continue
+            if str(claim.get("status") or "").strip().lower() != "running":
+                continue
+            claim_thread = str(claim.get("thread_id") or "").strip()
+            if claim_thread and claim_thread != selected_thread:
+                continue
+            claim_task = str(claim.get("task_id") or "").strip()
+            authority = claim.get("runtime_authority")
+            auth_task = str(authority.get("task_id") or "").strip() if isinstance(authority, dict) else ""
+            if claim_task:
+                if claim_task != selected_task or (auth_task and auth_task != selected_task):
+                    continue
+            elif auth_task != selected_task:
+                continue
+            if claim_id := str(claim.get("claim_id") or "").strip():
+                _append_interrupt_target(targets, seen, conversation_claim_interrupt_name(claim_id))
+            if isinstance(authority, dict) and auth_task in {"", selected_task}:
+                _append_interrupt_target(
+                    targets,
+                    seen,
+                    conversation_request_attempt_interrupt_name(selected_task, authority.get("attempt_id")),
+                )
+            else:
+                running_claim_without_authority = True
+            _append_interrupt_target(
+                targets,
+                seen,
+                conversation_request_attempt_interrupt_name(selected_task, claim.get("attempt_id")),
+            )
+    attempt_id, attempt_status = _resolve_main_agent_attempt(
+        agent,
+        selected_task,
+        thread_id=selected_thread,
+    )
+    if attempt_id and (attempt_status in {"pending", "running"} or running_claim_without_authority):
+        _append_interrupt_target(
+            targets,
+            seen,
+            conversation_request_attempt_interrupt_name(selected_task, attempt_id),
+        )
+    return tuple(targets)
+
+
 # LLM: This is the single runtime-stop path for one already-resolved durable
 # work id. Audit watches are closed before descendant discovery, preventing a
 # concurrent source-worker ensure from escaping the cancellation snapshot.
@@ -395,14 +631,27 @@ def stop_named_work_runtime(
     task_id: str,
     kind: str,
     spare_interrupt_name: str = "",
+    spare_interrupt_names: Iterable[str] = (),
 ) -> tuple[str, ...]:
     selected_task = str(task_id or "").strip()
     selected_kind = str(kind or "").strip().lower()
     if not selected_task or selected_kind not in {"audit", "goal"}:
         return ()
-    target = conversation_request_interrupt_name(selected_task)
-    # 工具在目标自己的回合内调用时跳过本轮自身；/stop控制路径不传该名，照常中断。
-    if target != spare_interrupt_name:
+    spared = {
+        clean
+        for raw in (spare_interrupt_name, *spare_interrupt_names)
+        if (clean := str(raw or "").strip())
+    }
+    targets = [
+        conversation_request_interrupt_name(selected_task),
+        *active_task_runtime_interrupt_names(agent, selected_task),
+    ]
+    seen: set[str] = set()
+    # 工具在目标自己的回合内调用时跳过本轮自身（含 request/claim/attempt 隔离注册名）；/stop控制路径不传该名，照常中断。
+    for target in targets:
+        if not target or target in seen or target in spared:
+            continue
+        seen.add(target)
         interrupt_by_name(target)
     _interrupt_registry(agent, selected_task)
     closed_watches = (
@@ -469,6 +718,7 @@ def _tool_result(
 __all__ = [
     "NamedWorkStopResult",
     "StopNamedWorkTool",
+    "active_task_runtime_interrupt_names",
     "close_named_audit_watches",
     "stop_named_work_runtime",
     "stop_named_conversation_work",

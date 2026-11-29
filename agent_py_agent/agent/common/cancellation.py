@@ -147,11 +147,21 @@ def register_cancellation_callback(
         yield
 
 
+def conversation_request_attempt_interrupt_name(task_id: object, attempt_id: object) -> str:
+    """构造按单次执行轮隔离的主代理请求中断名，避免跨代误伤后继请求。"""
+    task_key = str(task_id or "").strip()
+    attempt_key = str(attempt_id or "").strip()
+    if not task_key or not attempt_key:
+        return ""
+    return f"conversation-request-attempt:{task_key}:{attempt_key}"
+
+
 __all__ = [
     "CancellationToken",
     "ToolCancelled",
     "bind_cancellation_token",
     "cancellation_requested",
+    "conversation_request_attempt_interrupt_name",
     "current_cancellation_token",
     "raise_if_cancelled",
     "register_cancellation_callback",

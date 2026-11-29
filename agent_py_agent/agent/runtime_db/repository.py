@@ -450,6 +450,25 @@ def _attempt_effect_blocker(conn, agent_run_id, attempt_id, generation) -> tuple
 BACKGROUND_INVOCATION_SOURCES: frozenset[str] = frozenset({"background_main_agent", "background_user_action_notice", "scheduler_tool"})
 
 
+def attempt_row_invocation_source(row: object) -> str:
+    """从 agent_attempts 行（sqlite3.Row 或映射）提取 invocation_source（metadata_json 权威）。"""
+    if row is None:
+        return ""
+    try:
+        direct = row["invocation_source"]  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        direct = None
+    if isinstance(direct, str) and direct:
+        return direct
+    try:
+        raw_meta = row["metadata_json"]  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    meta = raw_meta if isinstance(raw_meta, dict) else _json_object(raw_meta)
+    source = meta.get("invocation_source")
+    return source if isinstance(source, str) else ""
+
+
 def _failed_attempt_background_resumable(conn, attempt_id: str, *, require_origin: bool = True) -> bool:
     row = conn.execute(
         "SELECT metadata_json FROM agent_attempts a WHERE a.attempt_id=? "
@@ -1024,6 +1043,7 @@ class RuntimeRepository(
                         **(_runner_identity_metadata() if normalized_attempt_status == "running"
                            else {"lifecycle": ATTEMPT_STATUS_PENDING}),
                         **({"invocation_source": invocation_source} if invocation_source else {}),
+                        "takeover_generation": 1,
                     },
                 ),
                 now=time.time(),
@@ -2008,6 +2028,65 @@ class RuntimeRepository(
         ).fetchall()
 
     # LLM: ref绑定原事件集合、线程及结构化版本；不含自然语言内容、不签发独立权限。
+    def main_agent_run_stop_fenced(self, task_id: str) -> bool:
+        """返回任务主代理根节点的当前执行轮是否已挂起停止围栏。"""
+        row = self.main_agent_run_for_task(task_id)
+        attempt_id = str(row["current_attempt_id"] or "") if row is not None else ""
+        if not attempt_id:
+            return False
+        with self._runtime_connection() as conn:
+            try:
+                require_unfenced_attempt(conn, attempt_id)
+            except RuntimeStopFenced:
+                return True
+        return False
+
+    def is_uninterrupted_background_continuation(
+        self,
+        agent_run_id: str,
+        frozen_attempt_ids: set[str] | tuple[str, ...] | list[str],
+        current_attempt_id: str,
+    ) -> bool:
+        """O(1) 核验从冻结代次到当前代次之间是否存在显式用户接管（仅允许连续后台续跑链）。"""
+        frozen_list = [str(item) for item in frozen_attempt_ids if item]
+        if not agent_run_id or not current_attempt_id or not frozen_list:
+            return False
+        with self._runtime_connection() as conn:
+            placeholders = ",".join("?" for _ in frozen_list)
+            frozen_row = conn.execute(
+                f"SELECT MAX(attempt_generation) AS max_gen FROM agent_attempts "
+                f"WHERE agent_run_id = ? AND attempt_id IN ({placeholders})",
+                (agent_run_id, *frozen_list),
+            ).fetchone()
+            current_row = conn.execute(
+                "SELECT attempt_generation, metadata_json FROM agent_attempts "
+                "WHERE agent_run_id = ? AND attempt_id = ?",
+                (agent_run_id, current_attempt_id),
+            ).fetchone()
+            if frozen_row is None or frozen_row["max_gen"] is None or current_row is None:
+                return False
+            frozen_gen = int(frozen_row["max_gen"])
+            current_gen = int(current_row["attempt_generation"])
+            if current_gen <= frozen_gen:
+                return False
+            meta = _json_object(current_row["metadata_json"])
+            source = meta.get("invocation_source")
+            if not isinstance(source, str) or source not in BACKGROUND_INVOCATION_SOURCES:
+                return False
+            takeover_gen = meta.get("takeover_generation")
+            if type(takeover_gen) is int and takeover_gen > 0:
+                return takeover_gen <= frozen_gen
+            bg_sources = sorted(BACKGROUND_INVOCATION_SOURCES)
+            bg_placeholders = ",".join("?" for _ in bg_sources)
+            intervened = conn.execute(
+                f"SELECT 1 FROM agent_attempts "
+                f"WHERE agent_run_id = ? AND attempt_generation > ? AND attempt_generation <= ? "
+                f"AND COALESCE(json_extract(metadata_json, '$.invocation_source'), '') NOT IN ({bg_placeholders}) "
+                f"LIMIT 1",
+                (agent_run_id, frozen_gen, current_gen, *bg_sources),
+            ).fetchone()
+            return intervened is None
+
     # 函数用途: 为前台接手边界构造可跨Compact传递的恢复交接引用。
     @staticmethod
     def _foreground_handoff_ref(events, thread_id):
@@ -2110,9 +2189,15 @@ class RuntimeRepository(
                 f"pending attempt 已存在执行权锁，拒绝重复启动: {scope}"
             )
         metadata = _runner_identity_metadata(attempt_id=attempt_id)
-        source = _json_object(attempt["metadata_json"]).get("invocation_source")
+        prior_meta = _json_object(attempt["metadata_json"])
+        source = prior_meta.get("invocation_source")
         if isinstance(source, str) and source:
             metadata["invocation_source"] = source
+        takeover_gen = prior_meta.get("takeover_generation")
+        if type(takeover_gen) is int and takeover_gen > 0:
+            metadata["takeover_generation"] = takeover_gen
+        else:
+            metadata["takeover_generation"] = generation
         metadata_json = json.dumps(metadata, ensure_ascii=False)
         updated_attempt = conn.execute(
             "UPDATE agent_attempts SET status = 'running', started_at = ?, metadata_json = ? "
@@ -2515,7 +2600,11 @@ class RuntimeRepository(
                 ATTEMPT_STATUS_PENDING,
                 now,
                 json.dumps(
-                    {"lifecycle": ATTEMPT_STATUS_PENDING, "source": source},
+                    {
+                        "lifecycle": ATTEMPT_STATUS_PENDING,
+                        "source": source,
+                        "takeover_generation": generation,
+                    },
                     ensure_ascii=False,
                 ),
             ),
@@ -2661,8 +2750,11 @@ class RuntimeRepository(
                 str(latest_attempt["status"] or "") if latest_attempt is not None else ""
             )
             if (latest_attempt is not None and latest_attempt["attempt_id"] == run["current_attempt_id"]
-                    and latest_attempt_status in {ATTEMPT_STATUS_PENDING, "running"}):
+                    and (latest_attempt_status in {ATTEMPT_STATUS_PENDING, "running"}
+                         or invocation_source in BACKGROUND_INVOCATION_SOURCES)):
                 require_unfenced_attempt(conn, latest_attempt["attempt_id"])
+            if invocation_source in BACKGROUND_INVOCATION_SOURCES and run["current_attempt_id"]:
+                require_unfenced_attempt(conn, str(run["current_attempt_id"]))
             if expected_pending_attempt_id is not None and (
                 latest_attempt is None
                 or str(run["current_attempt_id"] or "") != expected_pending_attempt_id
@@ -2778,6 +2870,12 @@ class RuntimeRepository(
             meta = _runner_identity_metadata(attempt_id=attempt_id)
             if invocation_source:
                 meta["invocation_source"] = invocation_source
+            if invocation_source in BACKGROUND_INVOCATION_SOURCES and latest_attempt is not None:
+                prev_takeover = _json_object(latest_attempt["metadata_json"]).get("takeover_generation")
+                if type(prev_takeover) is int and prev_takeover > 0:
+                    meta["takeover_generation"] = prev_takeover
+            else:
+                meta["takeover_generation"] = generation
             if recovered_from:
                 meta["recovered_from_attempt_id"] = recovered_from
             meta_json = json.dumps(meta, ensure_ascii=False)
@@ -2948,6 +3046,12 @@ class RuntimeRepository(
             return conn.execute(
                 "SELECT * FROM agent_attempts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
+
+    def attempt_invocation_source(self, attempt_id: str) -> str:
+        """点查 attempt_id 的规范 invocation_source（从 agent_attempts.metadata_json 解码）。"""
+        if not attempt_id:
+            return ""
+        return attempt_row_invocation_source(self.get_attempt(attempt_id))
 
     @staticmethod
     def _runner_exit_event_id(run_id: str, attempt_id: str, session_id: str) -> str:
