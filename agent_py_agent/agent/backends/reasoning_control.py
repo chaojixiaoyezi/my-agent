@@ -375,8 +375,126 @@ def describe_config_reasoning_effect(level: str, config: object) -> str:
     return describe_reasoning_effect(level, control, protocol=protocol, levels=levels)
 
 
+_EMPTY_THINK_OPEN = "<think>"
+_EMPTY_THINK_CLOSE = "</think>"
+
+
+# LLM: 非思考模式（如 Qwen3.6 nothink）偶发在正文最开头输出空的 <think>\n\n</think> 标记。
+#   流式（逐 chunk 边界）与非流式共用这一确定性状态机，缓冲严格有界（O(1) + O(chunk)），
+#   绝不剥离非空 <think>...</think>、正文中段出现的标签或未闭合残缺标签。
+# 类用途: 增量剥离响应开头仅含空白的空 <think>...</think> 前缀及其紧随空白。
+class EmptyThinkPrefixStripper:
+    """增量剥离响应开头的空 ``<think>\\s*</think>``（含可选前后空白）。"""
+
+    _STATE_LEADING_WS = 0
+    _STATE_MATCH_OPEN = 1
+    _STATE_INSIDE_WS = 2
+    _STATE_MATCH_CLOSE = 3
+    _STATE_TRAILING_WS = 4
+    _STATE_PASSTHROUGH = 5
+    # 固定前瞻缓冲上限（字符数），防止超长前导空白导致无界内存增长。
+    _MAX_BUFFER_CHARS = 4096
+
+    def __init__(self) -> None:
+        self._state = self._STATE_LEADING_WS
+        self._buf = ""
+        self._tag_pos = 0
+
+    def _flush_passthrough(self, tail: str) -> str:
+        emitted = self._buf + tail
+        self._buf = ""
+        self._state = self._STATE_PASSTHROUGH
+        return emitted
+
+    def _consume_ws_before(self, chunk: str, pos: int, n: int, next_state: int) -> tuple[str | None, int]:
+        start = pos
+        while pos < n and chunk[pos].isspace():
+            pos += 1
+        ws = chunk[start:pos]
+        if len(self._buf) + len(ws) > self._MAX_BUFFER_CHARS:
+            return self._flush_passthrough(chunk[start:]), pos
+        self._buf += ws
+        if pos >= n:
+            return "", pos
+        if chunk[pos] != "<":
+            return self._flush_passthrough(chunk[pos:]), pos
+        self._state = next_state
+        self._tag_pos = 0
+        return None, pos
+
+    def _consume_tag(self, chunk: str, pos: int, n: int, tag: str, next_state: int) -> tuple[str | None, int]:
+        need = len(tag) - self._tag_pos
+        take = min(need, n - pos)
+        seg = chunk[pos : pos + take]
+        if seg != tag[self._tag_pos : self._tag_pos + take]:
+            return self._flush_passthrough(chunk[pos:]), pos
+        if len(self._buf) + take > self._MAX_BUFFER_CHARS:
+            return self._flush_passthrough(chunk[pos:]), pos
+        self._buf += seg
+        self._tag_pos += take
+        pos += take
+        if self._tag_pos == len(tag):
+            if next_state == self._STATE_TRAILING_WS:
+                self._buf = ""
+            self._state = next_state
+        return None, pos
+
+    def feed(self, chunk: str) -> str:
+        """喂入一段增量文本，返回当前可安全对外输出的文本切片。"""
+        if not chunk:
+            return ""
+        if self._state == self._STATE_PASSTHROUGH:
+            return chunk
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            state = self._state
+            if state == self._STATE_PASSTHROUGH:
+                return chunk[pos:]
+            if state == self._STATE_TRAILING_WS:
+                while pos < n and chunk[pos].isspace():
+                    pos += 1
+                if pos >= n:
+                    return ""
+                self._state = self._STATE_PASSTHROUGH
+                return chunk[pos:]
+            if state == self._STATE_LEADING_WS:
+                out, pos = self._consume_ws_before(chunk, pos, n, self._STATE_MATCH_OPEN)
+            elif state == self._STATE_MATCH_OPEN:
+                out, pos = self._consume_tag(chunk, pos, n, _EMPTY_THINK_OPEN, self._STATE_INSIDE_WS)
+            elif state == self._STATE_INSIDE_WS:
+                out, pos = self._consume_ws_before(chunk, pos, n, self._STATE_MATCH_CLOSE)
+            else:
+                out, pos = self._consume_tag(chunk, pos, n, _EMPTY_THINK_CLOSE, self._STATE_TRAILING_WS)
+            if out is not None:
+                return out
+        return ""
+
+    def finish(self) -> str:
+        """在流结束时刷新尚未闭合或未配对的保留前缀。"""
+        if self._state in (
+            self._STATE_LEADING_WS,
+            self._STATE_MATCH_OPEN,
+            self._STATE_INSIDE_WS,
+            self._STATE_MATCH_CLOSE,
+        ):
+            return self._flush_passthrough("")
+        return ""
+
+
+# LLM: 与流式 EmptyThinkPrefixStripper 共享完全相同的判定边界，避免流式与非流式口径漂移。
+# 函数用途: 剥离完整文本开头的空 <think>\s*</think> 前缀，其余文本原样保留。
+def strip_empty_think_prefix(text: str) -> str:
+    """剥离完整回复开头的空 ``<think>\\s*</think>``（含可选前后空白），其余文本原样保留。"""
+    if not text or _EMPTY_THINK_OPEN not in text[: EmptyThinkPrefixStripper._MAX_BUFFER_CHARS]:
+        return text
+    stripper = EmptyThinkPrefixStripper()
+    return stripper.feed(text) + stripper.finish()
+
+
 __all__ = [
     "CONTROL_LABELS",
+    "EmptyThinkPrefixStripper",
     "LEVEL_LABELS",
     "REASONING_CONTROLS",
     "REASONING_LEVELS",
@@ -392,4 +510,5 @@ __all__ = [
     "reasoning_request_values",
     "resolved_reasoning_control",
     "responses_reasoning_field",
+    "strip_empty_think_prefix",
 ]
