@@ -99,6 +99,19 @@ def test_missing_membership_generation_is_unknown_until_original_writer_installs
     assert installed.current_membership_revision() > 0
 
 
+def test_missing_skill_reference_generation_is_unknown_until_writer_installs_it(tmp_path):
+    workspace, index, _, _, _ = _current_set(tmp_path, 1)
+    cold = SubagentRunIndex(workspace, read_only=True)
+    assert cold.skill_reference_generation()[1] > 0
+    with index.connect() as db:
+        db.execute("DELETE FROM meta WHERE key='skill_reference_revision'")
+    with pytest.raises(SubagentRunIndexUnavailable):
+        cold.skill_reference_generation()
+    installed = SubagentRunIndex(workspace)
+    assert installed.skill_reference_generation()[1] > 0
+    assert SubagentRunIndex(workspace, read_only=True).skill_reference_generation()[1] > 0
+
+
 def _approval_tree(tmp_path):
     agent, _, child = _bound_agent_tree(tmp_path)
     handle = approvals.publish_agent_tool_approval(agent, run_id=child.id, thread_id=child.agent_thread_id,
