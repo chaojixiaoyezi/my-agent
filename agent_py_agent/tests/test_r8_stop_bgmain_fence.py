@@ -795,3 +795,461 @@ def test_background_dispatch_refuses_stop_fenced_root_and_interrupted_token(tmp_
     assert not dispatch_called
     assert marked and marked[0]["status"] == "failed"
     assert remembered and remembered[0][1]["ok"] is False
+
+
+def _prepare_detached_named_goal_agent(tmp_path: Path, name: str = "周报整理"):
+    from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(
+        AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False),
+        tmp_path,
+    )
+    thread = agent.conversation_store.threads.get_or_create(
+        {
+            "canonical_user_id": "u-1",
+            "channel": "feishu",
+            "channel_conversation_id": "c-1",
+            "channel_user_id": "u-1",
+        }
+    )
+    goal = agent.conversation_store.goals.create(
+        {"thread_id": thread.thread_id, "objective": f"持续执行{name}", "name": name}
+    )
+    agent.conversation_store.tasks.bind(
+        {
+            "thread_id": thread.thread_id,
+            "task_id": goal.task_id,
+            "goal": goal.objective,
+            "status": "active",
+            "work_kind": "goal",
+            "work_name": goal.name,
+            "cancellation_scope": "detached",
+        }
+    )
+    run = agent.subagents.runtime_db.record_run_creation(
+        owner_id="u-1",
+        conversation_task_id=goal.task_id,
+        thread_id=thread.thread_id,
+        run_id="main",
+        role="main",
+        invocation_source="background_main_agent",
+    )
+    scope_id = detached_task_claim_scope_id(thread.thread_id, goal.task_id)
+    return agent, thread, goal, run, scope_id
+
+
+def test_stop_named_work_interrupts_scope_isolated_bg_goal_claim_and_attempt(tmp_path: Path):
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+    agent, thread, goal, run, scope_id = _prepare_detached_named_goal_agent(tmp_path)
+    repo = agent.subagents.runtime_db
+    entered = threading.Event()
+    release = threading.Event()
+    observed: dict[str, object] = {}
+
+    def bg_run_once(_kwargs):
+        attempt = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+        observed["attempt_id"] = attempt["attempt_id"]
+        entered.set()
+        assert release.wait(10), "stop_named_work did not complete in time"
+        observed["interrupted"] = is_interrupted()
+        return {"status": "done"}
+
+    deps = BackgroundClaimDependencies(
+        claims=agent.conversation_store.claims,
+        claim_scope_id=lambda _t, _k: scope_id,
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=bg_run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=repo.recovery_claim_scope,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            Context().run,
+            run_claimed,
+            deps,
+            {
+                "thread_id": thread.thread_id,
+                "task_id": goal.task_id,
+                "reason": "thread_goal_continue",
+            },
+        )
+        assert entered.wait(5)
+        agent._current_run_params = RunParams(
+            request_id="foreground-req-1",
+            task_attributes={
+                "conversation_thread_id": thread.thread_id,
+                "conversation_task_id": "foreground-ordinary",
+            },
+        )
+        try:
+            result = agent.tools.tools["stop_named_work"].execute({"kind": "goal", "name": "周报整理"})
+        finally:
+            release.set()
+            future.result(timeout=10)
+
+    assert result.ok is True
+    assert observed.get("interrupted") is True
+    assert agent.conversation_store.goals.list(thread.thread_id) == []
+    link = agent.conversation_store.tasks.load(goal.task_id)
+    assert link is not None and link.status == "cancelled"
+
+
+def test_stop_named_work_self_stop_in_scope_isolated_bg_spares_own_claim_and_attempt(tmp_path: Path):
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+    agent, thread, goal, run, scope_id = _prepare_detached_named_goal_agent(tmp_path, name="日报总结")
+    repo = agent.subagents.runtime_db
+
+    sibling_task_id = "audit-sibling-1"
+    agent.conversation_store.tasks.bind(
+        {
+            "thread_id": thread.thread_id,
+            "task_id": sibling_task_id,
+            "goal": "同步审计周报",
+            "status": "active",
+            "work_kind": "audit",
+            "work_name": "周报整理",
+            "cancellation_scope": "detached",
+        }
+    )
+    sibling_entered = threading.Event()
+    sibling_release = threading.Event()
+    sibling_observed: dict[str, object] = {}
+
+    def sibling_worker():
+        from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
+
+        sib_scope = detached_task_claim_scope_id(thread.thread_id, sibling_task_id)
+        sib_claim = agent.conversation_store.claims.acquire(
+            {
+                "thread_id": thread.thread_id,
+                "claim_scope_id": sib_scope,
+                "task_id": sibling_task_id,
+                "reason": "thread_goal_continue",
+                "lease_seconds": 30,
+            }
+        )
+        assert sib_claim is not None
+        with register_interruptible(conversation_claim_interrupt_name(sib_claim["claim_id"])):
+            sibling_entered.set()
+            assert sibling_release.wait(10)
+            sibling_observed["interrupted"] = is_interrupted()
+
+    self_observed: dict[str, object] = {}
+
+    def self_run_once(_kwargs):
+        _att = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+        # Deliberately omit attempt_id from RunParams and use a different request_id to test self-exemption via claim/runtime_db.
+        agent._current_run_params = RunParams(
+            request_id="wake-slice-req",
+            task_id=goal.task_id,
+            task_attributes={
+                "conversation_thread_id": thread.thread_id,
+                "conversation_task_id": goal.task_id,
+            },
+        )
+        self_observed["self_stop"] = agent.tools.tools["stop_named_work"].execute({"kind": "goal", "name": "日报总结"})
+        self_observed["self_interrupted_after_self_stop"] = is_interrupted()
+        self_observed["sibling_stop"] = agent.tools.tools["stop_named_work"].execute({"kind": "audit", "name": "周报整理"})
+        self_observed["self_interrupted_after_sibling_stop"] = is_interrupted()
+        return {"status": "done"}
+
+    deps = BackgroundClaimDependencies(
+        claims=agent.conversation_store.claims,
+        claim_scope_id=lambda _t, _k: scope_id,
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=self_run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=repo.recovery_claim_scope,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_sib = pool.submit(Context().run, sibling_worker)
+        assert sibling_entered.wait(5)
+        try:
+            f_self = pool.submit(
+                Context().run,
+                run_claimed,
+                deps,
+                {
+                    "thread_id": thread.thread_id,
+                    "task_id": goal.task_id,
+                    "reason": "thread_goal_continue",
+                },
+            )
+            f_self.result(timeout=10)
+        finally:
+            sibling_release.set()
+            f_sib.result(timeout=10)
+
+    assert self_observed["self_stop"].ok is True
+    assert self_observed["self_interrupted_after_self_stop"] is False
+    assert self_observed["sibling_stop"].ok is True
+    assert self_observed["self_interrupted_after_sibling_stop"] is False
+    assert sibling_observed.get("interrupted") is True
+
+
+def test_stop_named_work_and_interrupt_only_isolate_settled_and_foreign_generations(tmp_path: Path):
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+    from agent_py_agent.agent.conversation.named_work import active_task_runtime_interrupt_names
+
+    agent, thread, goal, run, _scope_id = _prepare_detached_named_goal_agent(tmp_path, name="已结束代次")
+    repo = agent.subagents.runtime_db
+    settled_attempt_id = run["attempt_id"]
+    assert repo.settle_agent_run(
+        agent_run_id=run["agent_run_id"],
+        attempt_id=settled_attempt_id,
+        status="done",
+    )["settled"]
+
+    # Foreign live task running on the same thread must NOT be resolved or interrupted when targeting goal.task_id.
+    foreign_task_id = "audit-foreign-1"
+    agent.conversation_store.tasks.bind(
+        {
+            "thread_id": thread.thread_id,
+            "task_id": foreign_task_id,
+            "goal": "并行任务",
+            "status": "active",
+            "work_kind": "audit",
+            "work_name": "并行任务",
+        }
+    )
+    foreign_claim = agent.conversation_store.claims.acquire(
+        {
+            "thread_id": thread.thread_id,
+            "claim_scope_id": "",
+            "task_id": foreign_task_id,
+            "reason": "thread_goal_continue",
+            "lease_seconds": 30,
+        }
+    )
+    assert foreign_claim is not None
+
+    assert active_task_runtime_interrupt_names(agent, goal.task_id, thread_id=thread.thread_id) == ()
+    # Even a wrong-thread caller cannot inspect targets across threads.
+    assert active_task_runtime_interrupt_names(agent, foreign_task_id, thread_id="wrong-thread") == ()
+
+    foreign_entered = threading.Event()
+    foreign_release = threading.Event()
+    stale_attempt_entered = threading.Event()
+    stale_attempt_release = threading.Event()
+    observed: dict[str, object] = {}
+
+    def foreign_worker():
+        with register_interruptible(conversation_claim_interrupt_name(foreign_claim["claim_id"])):
+            foreign_entered.set()
+            assert foreign_release.wait(10)
+            observed["foreign_interrupted"] = is_interrupted()
+
+    def stale_attempt_worker():
+        with register_interruptible(conversation_request_attempt_interrupt_name(goal.task_id, settled_attempt_id)):
+            stale_attempt_entered.set()
+            assert stale_attempt_release.wait(10)
+            observed["stale_attempt_interrupted"] = is_interrupted()
+
+    active_record = control_service._GatewayRequestRecord(
+        None,
+        {
+            "id": goal.task_id,
+            "request_id": goal.task_id,
+            "conversation_thread_id": thread.thread_id,
+            "conversation_task_link_status": "active",
+            "conversation_cancellation_scope": "detached",
+        },
+        "task",
+    )
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_foreign = pool.submit(Context().run, foreign_worker)
+        f_stale = pool.submit(Context().run, stale_attempt_worker)
+        assert foreign_entered.wait(5)
+        assert stale_attempt_entered.wait(5)
+        try:
+            res = control_service._stop_active_task(agent, active_record, scope, interrupt_only=True)
+        finally:
+            foreign_release.set()
+            stale_attempt_release.set()
+            f_foreign.result(timeout=10)
+            f_stale.result(timeout=10)
+
+    assert res.ok is False
+    assert observed.get("foreign_interrupted") is False
+    assert observed.get("stale_attempt_interrupted") is False
+
+
+def test_control_service_interrupt_only_without_expected_interrupts_scope_isolated_bg(tmp_path: Path):
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+
+    agent, thread, goal, run, scope_id = _prepare_detached_named_goal_agent(tmp_path, name="无快照中断目标")
+    repo = agent.subagents.runtime_db
+    entered = threading.Event()
+    release = threading.Event()
+    observed: dict[str, object] = {}
+
+    def bg_run_once(_kwargs):
+        attempt = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+        observed["attempt_id"] = attempt["attempt_id"]
+        entered.set()
+        assert release.wait(10), "interrupt_only did not fire in time"
+        observed["interrupted"] = is_interrupted()
+        return {"status": "done"}
+
+    deps = BackgroundClaimDependencies(
+        claims=agent.conversation_store.claims,
+        claim_scope_id=lambda _t, _k: scope_id,
+        child_owns_task=lambda _: False,
+        terminal_task=lambda _: False,
+        recovery_block=lambda _: None,
+        source_admission=lambda _: "",
+        retire_source=lambda _: None,
+        run_once=bg_run_once,
+        runtime_facts=lambda: {},
+        record_policy_failure=lambda _: None,
+        lease_seconds=30,
+        heartbeat_interval_seconds=10.0,
+        recovery_claim_scope=repo.recovery_claim_scope,
+    )
+    active_record = control_service._GatewayRequestRecord(
+        None,
+        {
+            "id": goal.task_id,
+            "request_id": goal.task_id,
+            "conversation_thread_id": thread.thread_id,
+            "conversation_task_link_status": "active",
+            "conversation_cancellation_scope": "detached",
+        },
+        "task",
+    )
+    scope = GatewayControlScope(
+        user_id="u-1",
+        channel="feishu",
+        conversation_id="c-1",
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f_bg = pool.submit(
+            Context().run,
+            run_claimed,
+            deps,
+            {
+                "thread_id": thread.thread_id,
+                "task_id": goal.task_id,
+                "reason": "thread_goal_continue",
+            },
+        )
+        assert entered.wait(5)
+        try:
+            res = control_service._stop_active_task(agent, active_record, scope, interrupt_only=True)
+        finally:
+            release.set()
+            f_bg.result(timeout=10)
+
+    assert res.ok is True
+    assert observed.get("interrupted") is True
+
+
+def test_named_work_runtime_db_sqlite_row_fallback_and_self_exemption(tmp_path: Path):
+    import sqlite3
+
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted
+    from agent_py_agent.agent.conversation.claim_execution_binding import (
+        ClaimExecutionBinding,
+        bind_claim_execution,
+    )
+    from agent_py_agent.agent.conversation.named_work import (
+        _current_turn_interrupt_names,
+        active_task_runtime_interrupt_names,
+        stop_named_work_runtime,
+    )
+
+    repo = RuntimeRepository(tmp_path / "runtime.sqlite3")
+    task_id = "task-sqlite-row-1"
+    run = repo.record_run_creation(
+        owner_id="u-1",
+        conversation_task_id=task_id,
+        thread_id="thread-row-1",
+        run_id="main",
+        role="main",
+        invocation_source="background_main_agent",
+    )
+    row = repo.main_agent_run_for_task(task_id)
+    assert isinstance(row, sqlite3.Row)
+    attempt = repo.get_attempt(run["attempt_id"])
+    assert isinstance(attempt, sqlite3.Row)
+
+    # Agent with runtime_db ONLY (conversation_store=None) exercises pure sqlite3.Row fallback path.
+    minimal_agent = SimpleNamespace(
+        subagents=SimpleNamespace(runtime_db=repo),
+        conversation_store=None,
+        _current_run_params=RunParams(
+            request_id="wake-row-req",
+            task_id=task_id,
+            task_attributes={"conversation_thread_id": "thread-row-1", "conversation_task_id": task_id},
+        ),
+    )
+    expected_attempt_name = conversation_request_attempt_interrupt_name(task_id, run["attempt_id"])
+    assert active_task_runtime_interrupt_names(minimal_agent, task_id) == (expected_attempt_name,)
+
+    # Simulate stop_named_work_runtime interrupting purely via RuntimeRepository sqlite3.Row fallback.
+    observed: dict[str, object] = {}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        with register_interruptible(expected_attempt_name):
+            entered.set()
+            assert release.wait(10)
+            observed["interrupted"] = is_interrupted()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(Context().run, worker)
+        assert entered.wait(5)
+        try:
+            stop_named_work_runtime(minimal_agent, task_id=task_id, kind="goal")
+        finally:
+            release.set()
+            fut.result(timeout=10)
+    assert observed.get("interrupted") is True
+
+    # Simulate _current_turn_interrupt_names inside ClaimExecutionBinding without attempt_id on RunParams or claim JSON.
+    dummy_claims = SimpleNamespace(load_report=lambda *_a, **_kw: ({}, None))
+    binding = ClaimExecutionBinding(
+        claims=dummy_claims,
+        thread_id="thread-row-1",
+        claim_id="claim-row-1",
+        claim_scope_id="",
+    )
+    with bind_claim_execution(binding):
+        spared = _current_turn_interrupt_names(minimal_agent, "thread-row-1")
+    assert expected_attempt_name in spared
+    assert conversation_claim_interrupt_name("claim-row-1") in spared
+
+    # Once settled in RuntimeRepository, sqlite3.Row fallback yields ().
+    assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"], status="done")["settled"]
+    assert active_task_runtime_interrupt_names(minimal_agent, task_id) == ()

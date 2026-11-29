@@ -3501,6 +3501,9 @@ def _stop_active_task(
     else:
         linked_request_id, linked_marked = _stop_linked_live_request(active, scope)
     if interrupt_only:
+        from ..common.cancellation import conversation_request_attempt_interrupt_name
+        from ..conversation.named_work import active_task_runtime_interrupt_names
+
         expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
         if expected is not None:
             owner = _request_agent_for_scope(base_agent, scope)
@@ -3508,8 +3511,26 @@ def _stop_active_task(
                 if not matches:
                     return _execution_changed_result("stop", expected.turn_id)
                 task_interrupted = interrupt_by_name(conversation_claim_interrupt_name(expected.claim_id))
+                expected_attempt = str(
+                    expected.execution_attempt_id
+                    or (
+                        expected.runtime_authority.get("attempt_id")
+                        if isinstance(expected.runtime_authority, dict)
+                        else ""
+                    )
+                    or ""
+                ).strip()
+                if expected_attempt:
+                    if attempt_name := conversation_request_attempt_interrupt_name(task_id, expected_attempt):
+                        task_interrupted = interrupt_by_name(attempt_name) or task_interrupted
         else:
             task_interrupted = interrupt_by_name(conversation_request_interrupt_name(task_id))
+            owner = _request_agent_for_scope(base_agent, scope)
+            active_thread_id = str(active.payload.get("conversation_thread_id") or "").strip()
+            for runtime_target in active_task_runtime_interrupt_names(
+                owner, task_id, thread_id=active_thread_id,
+            ):
+                task_interrupted = interrupt_by_name(runtime_target) or task_interrupted
         if linked_request_id and expected is None:
             interrupt_by_name(conversation_request_interrupt_name(linked_request_id))
         if not (task_interrupted or linked_marked):
