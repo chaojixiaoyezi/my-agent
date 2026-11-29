@@ -42,6 +42,7 @@ _PROCESS_COMPLETION_RETENTION_SECONDS = 86400.0
 _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT = 256
 _PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, float] = OrderedDict()
 _PROCESS_COMPLETION_PRUNE_LOCK = threading.Lock()
+_PROCESS_SCAN_INCOMPLETE_STREAK: OrderedDict[str, int] = OrderedDict()
 
 
 # LLM: 固定report读口存在时直接调用，内部异常原样传播；旧替身沿原二元组接口，不靠TypeError猜版本。
@@ -157,6 +158,28 @@ def reconcile_process_completions(agent: object) -> int:
         return 0
     report = _pending_completion_report(authority)
     records, errors = report.records, report.load_errors
+    if errors and all(
+        isinstance(err, dict) and err.get("error_code") == "PROCESS_SESSION_LIST_INCOMPLETE"
+        for err in errors
+    ):
+        report = _pending_completion_report(authority)
+        records, errors = report.records, report.load_errors
+    root_key = str(root)
+    suppress_transient_warning = False
+    if errors and all(
+        isinstance(err, dict) and err.get("error_code") == "PROCESS_SESSION_LIST_INCOMPLETE"
+        for err in errors
+    ):
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            streak = _PROCESS_SCAN_INCOMPLETE_STREAK.get(root_key, 0) + 1
+            _PROCESS_SCAN_INCOMPLETE_STREAK[root_key] = streak
+            _PROCESS_SCAN_INCOMPLETE_STREAK.move_to_end(root_key)
+            while len(_PROCESS_SCAN_INCOMPLETE_STREAK) > _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT:
+                _PROCESS_SCAN_INCOMPLETE_STREAK.popitem(last=False)
+            suppress_transient_warning = streak < 2
+    else:
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            _PROCESS_SCAN_INCOMPLETE_STREAK.pop(root_key, None)
     if errors:
         # 只投影原报告的安全字段，不能因诊断丢掉类型/ref，也不能借读失败判原命令未执行。
         details = []
@@ -177,8 +200,12 @@ def reconcile_process_completions(agent: object) -> int:
             if len(json.dumps([*details, item], ensure_ascii=False).encode("utf-8")) > DIAGNOSTIC_DETAILS_MAX_BYTES:
                 break
             details.append(item)
-        _LOG.warning("PROCESS_COMPLETION_STORE_ERRORS count=%s shown=%s omitted=%s details=%s",
-                     len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
+        if suppress_transient_warning:
+            _LOG.debug("PROCESS_COMPLETION_SCAN_DEFERRED count=%s shown=%s omitted=%s details=%s",
+                       len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
+        else:
+            _LOG.warning("PROCESS_COMPLETION_STORE_ERRORS count=%s shown=%s omitted=%s details=%s",
+                         len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
     sent = 0
     for payload in records:
         if payload.get("activation_scope") is not None or payload.get("status") == "unknown":

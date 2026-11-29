@@ -31,7 +31,7 @@ from ....common.nofollow_fs import (
 from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import text_value
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
-from ....io.sqlite_connection import TrackedSQLiteConnection
+from ....io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from ....io.sqlite_pool import PooledSqlite, sqlite_checkout_may_wait
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
@@ -569,7 +569,36 @@ class SubagentRunIndex:
 
     @contextmanager
     def _tracked_transaction(self, *, immediate):
-        with self._pool.checkout(write=immediate) as db:
+        from ....concurrency.retry import retry_remaining_seconds
+        from ....io.sqlite_pool import nonblocking_sqlite_checkout
+
+        remaining = retry_remaining_seconds()
+        with ExitStack() as resources:
+            if remaining is None:
+                db = resources.enter_context(self._pool.checkout(write=immediate))
+            else:
+                if remaining <= 0:
+                    raise BlockingIOError("subagent run index checkout deadline expired")
+                while True:
+                    try:
+                        with nonblocking_sqlite_checkout():
+                            db = resources.enter_context(self._pool.checkout(write=immediate))
+                        break
+                    except (BlockingIOError, sqlite3.OperationalError) as exc:
+                        if isinstance(exc, sqlite3.OperationalError):
+                            code = getattr(exc, "sqlite_errorcode", None)
+                            busy_codes = tuple(
+                                c for c in (getattr(sqlite3, "SQLITE_BUSY", None), getattr(sqlite3, "SQLITE_LOCKED", None))
+                                if c is not None
+                            )
+                            if code not in busy_codes and "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                                raise
+                        rem = retry_remaining_seconds()
+                        if rem is None or rem <= 0:
+                            if isinstance(exc, BlockingIOError):
+                                raise
+                            raise BlockingIOError("subagent run index checkout deadline expired") from exc
+                        time.sleep(min(0.02, rem))
             db.run_creation_basis_changed = False
             db.owner_capacity_changes = {}
             yield db
@@ -649,9 +678,12 @@ class SubagentRunIndex:
                     persist_sidecars = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
                     if persist_sidecars is not None and hasattr(db, "setconfig"):
                         db.setconfig(persist_sidecars, True)
-                    # 2.1：写者改用 WAL，读者不再被提交中的写事务挡住；持久设置，并发连接占用时留待下次打开再试。
+                    # 2.1：写者保持 WAL + 默认 FULL 同步以守住持久性，并沿用全局规范 WAL 体积上限防止无界膨胀。
                     try:
-                        db.execute("PRAGMA journal_mode=WAL").close()
+                        mode_row = db.execute("PRAGMA journal_mode").fetchone()
+                        if mode_row is None or str(mode_row[0]).lower() != "wal":
+                            db.execute("PRAGMA journal_mode=WAL").close()
+                        db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}").close()
                     except sqlite3.OperationalError:
                         pass
                     if not may_wait:
@@ -797,13 +829,24 @@ class SubagentRunIndex:
         db.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
                    "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0",
                    projection.run)
-        previous_members = set(db.execute(
-            "SELECT scope_id,kind,run_id FROM membership WHERE run_id=? AND kind IN ('status','thread','lineage')", (run_id,)))
-        db.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
-        db.executemany("INSERT INTO membership VALUES (?,?,?)", projection.membership)
-        db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
-        if projection.stop_obligations:
-            db.executemany("INSERT INTO stop_obligations VALUES (?,?,?,?,?)", projection.stop_obligations)
+        existing_members = db.execute(
+            "SELECT scope_id,kind,run_id FROM membership WHERE run_id=?", (run_id,),
+        ).fetchall()
+        existing_members_set = set(existing_members)
+        previous_members = {row for row in existing_members_set if row[1] in ("status", "thread", "lineage")}
+        desired_members_set = set(projection.membership)
+        if existing_members_set != desired_members_set or len(existing_members) != len(desired_members_set):
+            db.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
+            if projection.membership:
+                db.executemany("INSERT INTO membership VALUES (?,?,?)", projection.membership)
+        existing_stop = db.execute(
+            "SELECT scope_id,kind,run_id,stop_open,stop_exit_at FROM stop_obligations WHERE run_id=?", (run_id,),
+        ).fetchall()
+        desired_stop_set = set(projection.stop_obligations)
+        if set(existing_stop) != desired_stop_set or len(existing_stop) != len(desired_stop_set):
+            db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+            if projection.stop_obligations:
+                db.executemany("INSERT INTO stop_obligations VALUES (?,?,?,?,?)", projection.stop_obligations)
         self._acknowledge_stop_dirty_run(db, run_id, max_rev=self._stop_dirty_seq(db))
         self._write_skill_reference_fingerprint(db, run_id, projection.skill_digest)
         if any(row[1] == "status" and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
@@ -813,12 +856,22 @@ class SubagentRunIndex:
             db.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
         db.execute("INSERT INTO run_lookup VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
                    "parent_id=excluded.parent_id,cover_open=excluded.cover_open", projection.lookup)
-        db.execute("DELETE FROM system_names WHERE run_id=?", (run_id,))
-        if projection.system_name is not None:
-            db.execute("INSERT INTO system_names VALUES (?,?,?,?)", projection.system_name)
-        db.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
-        if projection.reusable:
-            db.executemany("INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?)", projection.reusable)
+        existing_system_name = db.execute(
+            "SELECT run_id,parent_id,depth,ordinal FROM system_names WHERE run_id=?", (run_id,),
+        ).fetchone()
+        if existing_system_name != projection.system_name:
+            db.execute("DELETE FROM system_names WHERE run_id=?", (run_id,))
+            if projection.system_name is not None:
+                db.execute("INSERT INTO system_names VALUES (?,?,?,?)", projection.system_name)
+        existing_reusable = db.execute(
+            "SELECT kind,identity,parent_id,root_id,role,write_roots,display_identity,run_id,updated "
+            "FROM reusable WHERE run_id=?", (run_id,),
+        ).fetchall()
+        desired_reusable_set = set(projection.reusable)
+        if set(existing_reusable) != desired_reusable_set or len(existing_reusable) != len(desired_reusable_set):
+            db.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
+            if projection.reusable:
+                db.executemany("INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?)", projection.reusable)
         db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
         if previous_active != (active,):
             self._record_capacity_change(db, run_id)
@@ -1409,8 +1462,9 @@ class SubagentRunIndex:
     # LLM: 库存取旧 SQL 身份与目录发现并集；缺 locator 的已知身份不能消失。UNIQUE 保留中断前 seq。
     # 函数用途: 在后台维护车道建立耐久 SQL 库存，内存和每次 SQL 写入均为固定页。
     def _inventory(self) -> None:
-        if self.coverage()["inventory_ready"]:
-            return
+        with self.committed() as db:
+            if db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone() == (1,):
+                return
         with self.connect(write=True) as db:
             db.execute("UPDATE inventory SET done=0,error_type=''")
         after = ""
@@ -1459,8 +1513,8 @@ class SubagentRunIndex:
             state = self.coverage()
             if state["complete"]:
                 return {**state, "loaded": 0, "errors": []}
-            self._pool.bump_generation()
-            self._inventory()
+            if not state["inventory_ready"]:
+                self._inventory()
             with self.connect() as db:
                 batch = list(db.execute("SELECT seq,run_id FROM inventory WHERE done=0 ORDER BY seq LIMIT ?", (size,)))
             loaded, errors = 0, []
@@ -1552,6 +1606,14 @@ class SubagentRunIndex:
     def backfill_stop_obligations(self, loader, *, batch_size=64) -> dict[str, object]:
         """旧 schema=4 索引库或回退脏行按有界游标/脏账本分片回填 stop_obligations，中断或冷重启后继续，有错绝不标就绪。"""
         size = min(256, max(1, int(batch_size)))
+        with self.committed() as db:
+            db.execute("BEGIN")
+            if (
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_dirty_runs'").fetchone() is not None
+                and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stop_obligations'").fetchone() is not None
+                and self._is_stop_index_ready(db)
+            ):
+                return {"stop_ready": True, "cursor": "", "processed": 0, "remaining": 0, "errors": []}
         with locked_json_path(self.workspace / ".run-index-maintenance.guard"):
             with self.connect(write=True) as db:
                 self._ensure_stop_obligation_projection(db)

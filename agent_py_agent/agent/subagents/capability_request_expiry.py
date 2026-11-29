@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack, contextmanager
 
+from ..concurrency.retry import retry_remaining_seconds
 from .coordination import subagent_creation_guard
 from .model_capabilities import capability_request_counts_as_open
 from .models import FailureType, TaskStatus, task_has_ended_status
@@ -187,9 +189,29 @@ def _close_waiting_run(store, run_id, parent_task_id, reason, replacement, chang
 
 # LLM: workspace由宿主原路径校验给出；只消费同一证明的精确集合及边界，不扫描历史或建manager。
 # 函数用途: 在恢复窗口按精确孩子和申请集合补交同一个收口动作。
-def close_existing_capability_requests(workspace, parent_task_id, reason, request_ids, *, selection_metadata=None):
+@contextmanager
+def _bounded_creation_guard(workspace, *, blocking: bool | None = None):
+    remaining = retry_remaining_seconds()
+    use_blocking = (remaining is None) if blocking is None else blocking
+    with ExitStack() as resources:
+        if use_blocking:
+            resources.enter_context(subagent_creation_guard(workspace))
+        else:
+            while True:
+                try:
+                    resources.enter_context(subagent_creation_guard(workspace, blocking=False))
+                    break
+                except BlockingIOError:
+                    rem = retry_remaining_seconds()
+                    if rem is None or rem <= 0:
+                        raise
+                    time.sleep(min(0.02, rem))
+        yield
+
+
+def close_existing_capability_requests(workspace, parent_task_id, reason, request_ids, *, selection_metadata=None, blocking: bool | None = None):
     _validate_closeout(parent_task_id, reason)
-    with subagent_creation_guard(workspace):
+    with _bounded_creation_guard(workspace, blocking=blocking):
         for run_id, selected in request_ids.items():
             expected_root, forwarded = _prepare_closeout_selection(
                 parent_task_id, None if selection_metadata is None else selection_metadata[run_id])

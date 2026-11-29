@@ -722,6 +722,8 @@ def _reconcile_capability_closeout(workspace, proof, *, close=None, publish=None
             return False
         if proof["requests"] != {run_id: list(ids) for run_id, ids in observed.items()}:
             return False
+    from ..concurrency.retry import retry_remaining_seconds
+
     selected = {run_id: tuple(ids) for run_id, ids in proof["requests"].items()}
     for attempt in range(2):
         write_confirmed = False
@@ -743,6 +745,9 @@ def _reconcile_capability_closeout(workspace, proof, *, close=None, publish=None
                 return True
         except (OSError, ValueError, TypeError):
             pass
+        remaining = retry_remaining_seconds()
+        if remaining is not None and remaining <= 0:
+            break
     return False
 
 
@@ -1368,6 +1373,8 @@ def repair_gateway_terminal_projections(
     slice_ms: int | None = None,
 ) -> tuple[int, list[dict]]:
     deadline = None if slice_ms is None else time.monotonic() + slice_ms / 1000
+    # 与 gateway_terminal_cleanup_scope 单项收尾期限一致，防止连续未投影 settle 累计跨越整片预算。
+    settle_deadline = None if deadline is None else deadline + 2.0
     index = RecoveryPendingIndex(paths.root, blocking=deadline is None)
     projected = 0
     errors: list[dict] = []
@@ -1398,10 +1405,16 @@ def repair_gateway_terminal_projections(
         )
     versions = dict(_terminal_page_versions.get())
     settlement_pending = False
+    entered_settle = False
     last_name = ""
     for canonical in selected:
         # 只有重结算跨业务边界；纯确认页按原有界条数非阻塞排空，保留健康积压吞吐。
-        if (projected or errors) and deadline is not None and time.monotonic() >= deadline:
+        # 若跳过忙条目（outcome == ""）耗时极短仍继续尝试后续健康条目；一旦未投影 settle 耗尽收尾上限立即停止。
+        now_mono = time.monotonic()
+        if deadline is not None and (
+            ((projected or errors) and now_mono >= deadline)
+            or (entered_settle and settle_deadline is not None and now_mono >= settle_deadline)
+        ):
             break
         last_name = canonical.name
         version = versions[canonical.stem]
@@ -1429,6 +1442,7 @@ def repair_gateway_terminal_projections(
                     f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
                 )
             context = _RecoveryContext(time.time(), 1, 1, False, agent, None, wait_for_terminal_turn=deadline is None)
+            entered_settle = True
             with segment_stage("settle"):
                 outcome = _recover_and_release_actor(
                     paths, canonical, report.payload, context, _settle_committed_terminal,

@@ -1175,7 +1175,15 @@ class _DispatcherMaintenanceLanes:
                 wait = max(poll, float(wait))
                 if site is _READY_INDEX_SITE:
                     wait = self._ready_wait_after_step(wait, cadence, poll, idle)
-                if wake is not None:
+                deferred_ready = (
+                    site is _READY_INDEX_SITE
+                    and getattr(self._dispatcher, "_ready_index_deferral_streak", 0) > 0
+                )
+                if deferred_ready:
+                    # 争用推迟后必须真正等完短暂退避窗口，避免 _ready_wake 立刻零毫秒唤醒再次撞锁。
+                    woken = False
+                    self._stop.wait(wait)
+                elif wake is not None:
                     woken = wake.wait(wait)
                 elif signal is not None:
                     woken = signal.wait(wait, self._stop)
@@ -1809,6 +1817,8 @@ class _RequestDispatcher:
 
     # 满页表示仍有待核积压，启动完整核对后沿原游标继续扫描。
     def _project_terminals_once(self) -> None:
+        from ..agent.io.readonly_sqlite import ProjectionReadUnavailableError
+
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
         limit, self._projection_page_full = 16, True
         page: dict = {}
@@ -1818,11 +1828,25 @@ class _RequestDispatcher:
                 page_report=page,
                 slice_ms=getattr(self.bootstrap_agent.config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
             )
+            self._projection_busy_deferral_streak = 0
         except BlockingIOError:
             # 忙时不覆盖游标、不占用写者；下一拍仍沿原责任处理。
             self._terminal_projection_startup = startup
             self._projection_progress = None
+            self._projection_busy_deferral_streak = 0
             return
+        except ProjectionReadUnavailableError as exc:
+            streak = int(self.__dict__.get("_projection_busy_deferral_streak", 0))
+            if getattr(exc, "retryable", False) and streak < 2:
+                self._projection_busy_deferral_streak = streak + 1
+                self._terminal_projection_startup = startup
+                self._projection_progress = None
+                return
+            self._projection_busy_deferral_streak = 0
+            backoff = self.__dict__.get("_projection_backoff")
+            _annotate_segment_failure(exc, phase="terminal_projection",
+                                      attempt=(backoff.consecutive_failures if backoff is not None else 0) + 1)
+            raise
         except Exception as exc:
             # S1-6（V2-W8a）：终态投影段的异常同样挂上脱敏诊断字段后原样上抛。
             backoff = self.__dict__.get("_projection_backoff")
@@ -3069,6 +3093,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
 
         from ..agent.conversation.compact_guard import ConversationCompactError
         from ..agent.runtime_db.operations import RuntimeRecoveryRequiredError
+        from ..agent.scheduler.repository import SchedulerStoreBusyError
         from ..agent.user_space.owner_quota import OwnerQuotaUnavailable
 
         is_headless = str(thread_id or "").startswith("thread-bg-")
@@ -3080,7 +3105,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             kwargs["compact_fingerprint"] = compact_retry_fingerprint
         self._lane_retry.failed(label, thread_id, exc, **kwargs)
 
-        if isinstance(exc, (OwnerQuotaUnavailable, RuntimeRecoveryRequiredError, ConversationCompactError)):
+        if isinstance(exc, (
+            OwnerQuotaUnavailable, RuntimeRecoveryRequiredError, ConversationCompactError, SchedulerStoreBusyError,
+        )) or getattr(exc, "error_code", "") == "SCHEDULER_STORE_BUSY":
             return
         _print_gateway_loop_error(
             "gateway_background_main.iteration", f"background-main:{label}:{thread_id}", exc,
