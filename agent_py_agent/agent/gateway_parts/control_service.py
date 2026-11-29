@@ -581,6 +581,264 @@ def _dispatch_gateway_conversation_control(
         return _execute_gateway_new_session(agent, paths, command, scope)
     if command.kind in {"dir", "fork"}:
         return _execute_gateway_workspace_control(agent, command, scope, is_admin=access.is_admin)
+    if command.kind in {"space", "team"}:
+        import json as _json
+        import shlex as _shlex
+        import uuid as _uuid
+
+        from ..conversation.business_access import BusinessError
+        from ..conversation.host_actor import HostChannelActor
+        from ..plugin_host.errors import HostAPIError
+        from .business_api import (
+            _local_business_services,
+            bind_business_context,
+            business_command_request,
+            dispatch_business_action,
+            resolve_business_action_spec,
+        )
+        from .business_api_v13_session_space import session_space_operation
+
+        def _dispatch_business_control() -> ConversationControlResult:
+            usage_hint = spec.usage if spec is not None else f"/{command.kind}"
+            try:
+                owner_agent = _request_agent_for_scope(agent, scope)
+            except Exception as exc:  # noqa: BLE001 - owner resolution failure must not fall through to /stop.
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    f"当前宿主尚未就绪，无法执行 {usage_hint}（{type(exc).__name__}）。请稍后重试。",
+                    error_code="HOST_NOT_READY",
+                )
+            home = getattr(owner_agent, "home_paths", None)
+            if home is None or getattr(owner_agent, "config", None) is None:
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    f"当前宿主尚未初始化业务空间能力，无法执行 {usage_hint}；请改用 `/client/business`。",
+                    error_code="HOST_NOT_READY",
+                )
+            raw_text = str(command.value or "").strip()
+            try:
+                tokens = _shlex.split(raw_text)
+            except ValueError as exc:
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    f"命令参数格式无效：{exc}。\n用法：{usage_hint}",
+                    error_code="INVALID_ARGUMENTS",
+                )
+            operation = tokens[0].lower() if tokens else "list"
+            if operation == "show":
+                operation = "get"
+            owner_id = home.owner_id
+            owner_home = str(home.owner_home_dir)
+
+            def _authorize(action: str, facts: dict) -> bool:
+                if resolve_business_action_spec(action).human_authorization_required:
+                    return False
+                return facts.get("owner_id", owner_id) == owner_id
+
+            def _actor_factory(action: str):
+                store = getattr(owner_agent, "conversation_store", None)
+                if store is None:
+                    raise HostAPIError("HOST_NOT_READY", 503)
+                binding = {
+                    "channel": scope.channel,
+                    "channel_conversation_id": scope.conversation_id,
+                    "channel_user_id": scope.user_id,
+                }
+                source, load_error = store.threads.resolve_report(**binding)
+                if load_error:
+                    raise HostAPIError("HOST_NOT_READY", 503)
+                if source is None:
+                    if resolve_business_action_spec(action).metadata["effect"] == "read":
+                        raise BusinessError(
+                            "ACTOR_REQUIRED",
+                            details={
+                                "reason": "conversation_thread_not_bound",
+                                "side_effect_state": "not_started",
+                                "next_action": "当前通道会话尚未绑定对话线程，本次未读取也未创建任何内容；"
+                                "请先发送一条消息或在已绑定的 TUI/Web 会话中查看后台团队。",
+                            },
+                        )
+                    source = store.threads.get_or_create(
+                        {
+                            **binding,
+                            "canonical_user_id": scope.user_id,
+                            "owner_id": owner_id,
+                            "owner_home": owner_home,
+                        },
+                        metadata_workspace_unbound=(action == "sessions.space.set"),
+                    )
+                if source.owner_id != owner_id or source.owner_home != owner_home:
+                    raise BusinessError("RESOURCE_NOT_FOUND")
+                return HostChannelActor(
+                    owner_id,
+                    source.thread_id,
+                    f"control-{_uuid.uuid4().hex}",
+                    scope.channel,
+                    scope.conversation_id,
+                    scope.user_id,
+                )
+
+            context = bind_business_context(
+                owner_agent,
+                authorize=_authorize,
+                subject_id=scope.user_id,
+                actor_factory=_actor_factory,
+            )
+            services = _local_business_services(owner_agent)
+
+            if command.kind == "space" and operation in {"use", "clear"}:
+                if operation == "use" and len(tokens) != 2:
+                    return ConversationControlResult(
+                        "space", False, "用法：/space use <空间ID>", error_code="INVALID_ARGUMENTS"
+                    )
+                if operation == "clear" and len(tokens) != 1:
+                    return ConversationControlResult(
+                        "space", False, "用法：/space clear（不带参数）", error_code="INVALID_ARGUMENTS"
+                    )
+                store = getattr(owner_agent, "conversation_store", None)
+                if store is None:
+                    return ConversationControlResult(
+                        "space", False, "当前宿主会话存储尚未就绪，未修改空间选择。", error_code="HOST_NOT_READY"
+                    )
+                try:
+                    context.check("sessions.space.set", {"owner_id": owner_id})
+                    if not services.ready("sessions.space.set"):
+                        raise HostAPIError("HOST_NOT_READY", 503)
+                    binding = {
+                        "channel": scope.channel,
+                        "channel_conversation_id": scope.conversation_id,
+                        "channel_user_id": scope.user_id,
+                        "canonical_user_id": scope.user_id,
+                        "owner_id": owner_id,
+                        "owner_home": owner_home,
+                    }
+                    thread = store.threads.get_or_create(binding, metadata_workspace_unbound=True)
+                    current = session_space_operation(
+                        home,
+                        store.threads,
+                        thread,
+                        actor_id=scope.user_id,
+                        action="sessions.space.get",
+                        params={},
+                        services=services,
+                        context=context,
+                    )
+                    target_space_id = None if operation == "clear" else tokens[1]
+                    updated = session_space_operation(
+                        home,
+                        store.threads,
+                        thread,
+                        actor_id=scope.user_id,
+                        action="sessions.space.set",
+                        params={"space_id": target_space_id},
+                        services=services,
+                        context=context,
+                        expected_revision=current["revision"],
+                        idempotency_key=f"control-{_uuid.uuid4().hex}",
+                    )
+                except (HostAPIError, BusinessError) as exc:
+                    err_code = getattr(exc, "code", None) or getattr(exc, "error_code", None) or "BUSINESS_ACTION_FAILED"
+                    err_msg = str(getattr(exc, "message", "") or exc or err_code)
+                    return ConversationControlResult(
+                        "space", False, err_msg, error_code=str(err_code)
+                    )
+                selected = updated.get("space_id")
+                msg = "当前会话空间：默认" if selected is None else f"当前会话空间：{selected}"
+                return ConversationControlResult(
+                    "space",
+                    True,
+                    msg,
+                    details={"business": {"ok": True, "state": "completed", "data": updated}},
+                )
+
+            normalized_text = raw_text
+            if tokens and tokens[0].lower() == "show":
+                normalized_text = "get" + raw_text[len(tokens[0]):]
+            elif command.kind == "space" and operation == "create":
+                create_name = " ".join(tokens[1:]).strip()
+                if create_name:
+                    normalized_text = f"create {_shlex.quote(create_name)}"
+            try:
+                request = business_command_request(command.kind, normalized_text)
+            except HostAPIError as exc:
+                if exc.code == "UNSUPPORTED_ACTION":
+                    return ConversationControlResult(
+                        command.kind,
+                        False,
+                        f"当前控制入口暂不支持 `/{command.kind} {operation}`。\n用法：{usage_hint}；完整管理操作请使用 `/client/business`。",
+                        error_code="UNSUPPORTED_BUSINESS_COMMAND",
+                    )
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    f"命令参数无效。\n用法：{usage_hint}",
+                    error_code=exc.code or "INVALID_ARGUMENTS",
+                )
+            except (ValueError, TypeError) as exc:
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    f"命令参数解析失败：{exc}。\n用法：{usage_hint}",
+                    error_code="INVALID_ARGUMENTS",
+                )
+            envelope = dispatch_business_action(request, authenticated_context=context, services=services)
+            err = envelope.get("error")
+            if err is not None or envelope.get("state") == "failed":
+                err_obj = err if isinstance(err, dict) else {}
+                err_code = str(err_obj.get("code") or "BUSINESS_ACTION_FAILED")
+                err_msg = str(err_obj.get("message") or err_code)
+                err_details = err_obj.get("details")
+                if isinstance(err_details, list):
+                    next_action = next(
+                        (str(item.get("value") or "") for item in err_details if isinstance(item, dict) and item.get("key") == "next_action"),
+                        "",
+                    )
+                    if next_action and next_action not in err_msg:
+                        err_msg = f"{err_msg}（{next_action}）"
+                return ConversationControlResult(
+                    command.kind,
+                    False,
+                    err_msg,
+                    error_code=err_code,
+                    details={"business": envelope},
+                )
+            data = envelope.get("data") or {}
+            action = str(request.get("action") or "")
+            if action == "spaces.list":
+                items = data.get("items") or []
+                if not items:
+                    rendered = "当前没有业务空间。"
+                else:
+                    lines = [f"- {item.get('name', '')} ({item.get('space_id', '')}) [{item.get('state', '')}]" for item in items]
+                    rendered = "业务空间列表：\n" + "\n".join(lines)
+            elif action == "spaces.get":
+                space_obj = data.get("space") or {}
+                rendered = f"业务空间：{space_obj.get('name', '')} ({space_obj.get('space_id', '')}) · 状态：{space_obj.get('state', '')}"
+            elif action == "spaces.create":
+                rendered = f"已创建业务空间：{data.get('name', '')} ({data.get('space_id', '')})"
+            elif action == "background_agents.list":
+                items = data.get("items") or []
+                if not items:
+                    rendered = "当前没有后台团队代理。"
+                else:
+                    lines = [f"- {item.get('name', '')} ({item.get('agent_id', '')}) [{item.get('state', '')}]" for item in items]
+                    rendered = "后台团队列表：\n" + "\n".join(lines)
+            elif action == "background_agents.get":
+                ag = data.get("agent") or {}
+                rendered = f"后台代理：{ag.get('name', '')} ({ag.get('agent_id', '')}) · 状态：{ag.get('state', '')}"
+            else:
+                rendered = _json.dumps(data, ensure_ascii=False)
+            return ConversationControlResult(
+                command.kind,
+                True,
+                rendered,
+                details={"business": envelope},
+            )
+
+        return _dispatch_business_control()
     steer_receipt: _SteerReceiptState | None = None
     if command.kind == "steer":
         try:
@@ -1829,6 +2087,8 @@ def _execute_registered_compact_control(
     command: ConversationControlCommand,
     scope: GatewayControlScope,
 ) -> ConversationControlResult:
+    from .io import GatewayLockDeadlineExpired, gateway_post_action_commit_scope
+
     if _live_window_request(paths, scope) is not None:
         return ConversationControlResult(
             "compact",
@@ -1852,6 +2112,7 @@ def _execute_registered_compact_control(
         from ..settings.model_scope import selected_model_scope
 
         with (
+            gateway_post_action_commit_scope(),
             _manual_compact_lane(owner_agent, store, thread.thread_id),
             selected_model_scope(owner_agent, thread_id=thread.thread_id),
             provider_runtime_scope(owner_agent, SimpleNamespace(thread_id=thread.thread_id)),
@@ -1896,6 +2157,8 @@ def _execute_registered_compact_control(
                 compact_generation=compacted.thread.compact_generation,
             ),
         )
+    except GatewayLockDeadlineExpired:
+        raise
     except InterruptedError:
         if is_interrupted():
             return ConversationControlResult(

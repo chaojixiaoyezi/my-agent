@@ -19,6 +19,7 @@ from ..plugin_management import PluginManagement, plugin_management_context
 from ..user_space.owner_access import is_complete_local_admin_owner
 from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
 from .control_service import resolve_gateway_scope_owner, resolve_loaded_gateway_scope_agent
+from .io import GatewayLockDeadlineExpired, gateway_post_action_commit_scope
 from .owner_conversation_store import owner_conversation_store
 
 
@@ -53,9 +54,11 @@ def plugin_http_response(handler, server, body: dict, *, text: str | None = None
             raise ValueError("目录版本必须是字符串")
         from ..plugin_permissions.host_grants import host_grant_selection
 
-        with host_grant_selection(body.get("host_api_selection")):
+        with host_grant_selection(body.get("host_api_selection")), gateway_post_action_commit_scope():
             result = manager.command(text, revision=revision, request_id=request_id)
         return _log_rejection(result, text, request_id)
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception as error:  # noqa: BLE001 命令提交后仍保留未知，目录只读故障保留具体结构原因。
         return _plugin_failure(error, text, request_id)
 
@@ -184,8 +187,11 @@ def execute_plugin_control(base, command: ConversationControlCommand, scope, *, 
         # 只有 dataclass 实例才能 replace；否则原样交给管理服务（3a 10-05：此前 replace(None) 抛 TypeError，
         #   被下面的兜底吞成 OUTCOME_UNKNOWN，管理员看到“未能确认插件请求结果”而不是真实回执）。
         scoped = replace(scope, event_hub=hub) if is_dataclass(scope) and not isinstance(scope, type) else scope
-        manager = _scope_management(base, scoped)
-        result = manager.command(command.value, revision=manager.catalog().revision, request_id=request_id)
+        with gateway_post_action_commit_scope():
+            manager = _scope_management(base, scoped)
+            result = manager.command(command.value, revision=manager.catalog().revision, request_id=request_id)
+    except GatewayLockDeadlineExpired:
+        raise
     except Exception:  # noqa: BLE001 副作用可能已发生；不泄露内部路径，不自动重试。
         result = plugin_command_unknown(request_id)
     result = _log_rejection(result, command.value, request_id)
