@@ -664,6 +664,19 @@ class BusinessServices:
             return True  # 显式宿主注入的端口保留自身合同。
         if action not in OBSERVATION_ACTIONS:
             return False
+        source = {'tool_calls.list': 'tool_calls', 'artifacts.list': 'artifacts',
+            'approvals.list': 'approvals'}.get(action, action)
+        if (self._default_projection and self._native_observation_readers_ready
+                and projection.runtime is not None and not callable(projection.readers.get(source))
+                and source in ('tool_calls', 'tool_calls.get', 'operations.get', 'permissions.get',
+                               'logs.read', 'artifacts')):
+            # 冷盘初次没有运行库，原生端口仍可在同一 owner 首次写入后装配。热端口继续使用原绑定。
+            try:
+                runtime_exists = projection.runtime.db_path.is_file()
+            except OSError:
+                runtime_exists = False
+            if runtime_exists:
+                self.refresh_observation_readers()
         if callable(projection.readers.get(action)):
             return True
         if action in {'tasks.list', 'tasks.get', 'messages.list'}:
@@ -672,11 +685,9 @@ class BusinessServices:
             return projection.runtime is not None
         if action in {'events.list', 'agent_tree.get'}:
             return projection.store is not None or projection.runtime is not None
-        source = {'tool_calls.list': 'tool_calls', 'artifacts.list': 'artifacts',
-            'approvals.list': 'approvals'}.get(action)
         if action == 'usage.get':
             return any(callable(projection.readers.get(name)) for name in ('usage', 'resource_usage'))
-        return source is not None and callable(projection.readers.get(source))
+        return callable(projection.readers.get(source))
 
     # LLM: 关闭功能先拒绝；成本除了公共usage还必须具备内部单窗分组来源，不能虚报能力。
     # 函数用途: 在不读取观察正文的前提下核实准确业务动作接线。
