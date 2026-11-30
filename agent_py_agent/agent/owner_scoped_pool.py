@@ -256,12 +256,13 @@ def _maybe_seed_feishu_call_name(base_config: Any, owner: Any, agent: Any) -> No
         app_id = resolve_secret_ref(getattr(base_config, "feishu_app_id", "") or "")
         app_secret = resolve_secret_ref(getattr(base_config, "feishu_app_secret", "") or "")
         open_id = str(getattr(owner, "owner_id", ""))
+        observed_at_ms = time.time_ns() // 1_000_000
         name = fetch_feishu_display_name(app_id, app_secret, open_id)
         if name:
             if getattr(owner, "owner_kind", "") == "user":
                 from .user_space.identity_store import remember_feishu_display_name
 
-                remember_feishu_display_name(home, open_id=open_id, display_name=name)
+                remember_feishu_display_name(home, open_id=open_id, display_name=name, observed_at_ms=observed_at_ms)
             seed_call_name(
                 user_md,
                 name,

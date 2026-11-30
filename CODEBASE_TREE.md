@@ -3012,6 +3012,11 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/tests/test_r9_m5_owner_identity.py # 四类管理标识、全局重名和旧库只读回归
 |-- agent_py_agent/tests/test_r9_m5_network_identity.py # 真实网关出站策略的目标解析与原 CAS 回执
 |-- agent_py_agent/tests/test_r9_m5_feishu_identity_capture.py # 可信飞书身份显示名的入站持久化
+|-- agent_py_agent/agent/user_space/provider_identity_projection.py # 身份账本代次核验、增量读取与只读索引
+|-- agent_py_agent/tests/test_r9_m5_provider_identity_projection.py # 身份账本稳定读、追加续读、代次替换与损坏边界
+|-- agent_py_agent/tests/test_r9_m5_identity_writer.py # 真实身份追加、原记录与租户字段保留
+|-- agent_py_agent/tests/test_r9_m5_identity_scale_wire.py # 5,000 主体增长与 4,999 次刷新后的 Gateway 登录和网络策略
+|-- agent_py_agent/tests/test_r9_m5_feishu_display_retry.py # 姓名账本繁忙时的原事件重投、一次派发和过期更新保护
 |-- agent_py_agent/tests/test_plugin_tool_gate_logic.py # B5 第一段七组合、严格回复、安全参数投影与稳定最严合并；未替代执行链验收
 |-- agent_py_agent/tests/test_plugin_tool_gate_execution.py # B5 执行器/共用池、预算和引用到Gateway审批隔离联测；不启用真实插件
 |-- agent_py_agent/tests/test_plugin_gate_approval.py # B5 消费端四审批入口与自主提供者反绕过；隔离标记请求，不代替完整执行链

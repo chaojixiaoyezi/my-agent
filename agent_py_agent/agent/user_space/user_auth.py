@@ -17,7 +17,6 @@ from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..common.json_io import jsonl_lines
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -35,6 +34,10 @@ from .local_user_lifecycle import LocalUserLifecycle
 from .local_user_store import LocalUserStore
 from .owner_admin_controls import read_owner_admin_controls
 from .owner_resolver import OwnerIdentity, resolve_owner_home
+from .provider_identity_projection import (
+    provider_identity_row_to_dict,
+    read_provider_identity_projection,
+)
 
 _SECRET_PARTS = ("local_users", ".auth_session_secret")
 _TOKEN_FIELDS = frozenset({"schema", "principal_id", "account_source", "owner_provider", "owner_kind", "owner_id",
@@ -200,22 +203,19 @@ def _require_live_owner(root, owner):
 # 函数用途: 读取原飞书索引的最新准确主体，坏行或跨owner歧义失败关闭，不按显示名关联。
 def _feishu_record(root, uid, tenant):
     try:
-        data = read_bytes_beneath(root, ("identity", "provider_identity", "feishu.jsonl"),
-                                  max_bytes=2097152, require_dir_fd=True)
-        rows = {}
-        for line in jsonl_lines(data.decode("utf-8") if data is not None else ""):
-            if not line.strip():
-                continue
-            row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
-            if type(row) is not dict:
-                raise ValueError("invalid identity")
-            if row.get("provider_subject_id") == uid:
-                key = row.get("tenant_or_app_key", "")
-                if type(key) is not str:
-                    raise ValueError("invalid tenant")
-                rows[key] = row
-    except (OSError, ValueError, TypeError, RecursionError):
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+        projection = read_provider_identity_projection(root, "feishu")
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        raise HostAPIError(
+            "STORE_UNAVAILABLE", 503,
+            message=f"无法读取飞书身份索引（{type(exc).__name__}）。请联系管理员检查身份索引后重试。",
+        ) from None
+    if projection.errors:
+        error = projection.errors[0]
+        raise HostAPIError(
+            "STORE_UNAVAILABLE", 503,
+            message=f"无法核验飞书身份索引（{error['code']}，第 {error['line_number']} 行）。请联系管理员修复身份索引后重试。",
+        )
+    rows = projection.tenant_rows(uid)
     bindings = {(record.provider, record.owner_kind, record.owner_id)
                 for value in rows.values() for record in (ProviderIdentityRecord.from_dict(value),)}
     if len(bindings) > 1:
@@ -223,10 +223,11 @@ def _feishu_record(root, uid, tenant):
     if tenant:
         if tenant not in rows:
             raise HostAPIError("IDENTITY_NOT_FOUND", 404)
-        return rows[tenant]
+        return provider_identity_row_to_dict(rows[tenant])
     if len(rows) > 1:
         raise HostAPIError("IDENTITY_AMBIGUOUS", 409)
-    return next(iter(rows.values()), None)
+    row = next(iter(rows.values()), None)
+    return provider_identity_row_to_dict(row) if row is not None else None
 
 
 # LLM: provider身份为绑定权威，旧local/user绑定也必须先过纯Web门；管理员仍拒普通登录。

@@ -129,10 +129,12 @@ def extract_card_action(data: Any) -> dict[str, Any] | None:
         option_str = str(getattr(action, "option", "") or "") if action is not None else ""
         header = getattr(data, "header", None)
         event_id = str(getattr(header, "event_id", "") or "") if header is not None else ""
+        observed_at = getattr(header, "create_time", None)
         return {
             "value": value,
             "operator_open_id": operator_open_id,
             "form_value": form_value,
+            **({"operator_name_observed_at": observed_at} if observed_at else {}),
             **(identity if any(identity.values()) else {}),
             **({"option": option_str} if option_str else {}),
             **({"event_id": event_id} if event_id and value.get("kind") == "my_agent_panel_action" else {}),
@@ -167,6 +169,7 @@ def extract_webhook_card_action(payload: object) -> dict[str, Any] | None:
     option_str = str(action.get("option") or "")
     header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
     event_id = str(header.get("event_id") or "")
+    observed_at = header.get("create_time")
     display_name = None
     if operator.get("open_id") or operator_id.get("open_id"):
         from ..user_space.identity_store import feishu_actor_display_name
@@ -177,6 +180,7 @@ def extract_webhook_card_action(payload: object) -> dict[str, Any] | None:
         "operator_open_id": operator_open_id,
         "form_value": form_value,
         **({"operator_display_name": display_name} if display_name else {}),
+        **({"operator_name_observed_at": observed_at} if observed_at else {}),
         **(identity if any(identity.values()) else {}),
         **({"option": option_str} if option_str else {}),
         **({"event_id": event_id} if event_id and value.get("kind") == "my_agent_panel_action" else {}),

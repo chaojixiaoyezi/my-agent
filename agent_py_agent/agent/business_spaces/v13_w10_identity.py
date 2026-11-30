@@ -580,20 +580,30 @@ def effective_permissions(call):
 # 函数用途: 列出指定本地主体的本地和飞书绑定。
 def provider_links(call, user_id):
     from ..common.json_io import read_jsonl_objects_report
-    from ..user_space.identity_store import _provider_index_path
+    from ..user_space.provider_identity_projection import read_provider_identity_projection
+
     home = call.context.host.home_paths
-    reports = [read_jsonl_objects_report(_provider_index_path(home, 'feishu')),
-        read_jsonl_objects_report(home.linked_identities_jsonl)]
+    report = read_jsonl_objects_report(home.linked_identities_jsonl)
     links = [{'provider': 'local', 'linked': True, 'subject': user_id}]
-    latest, partial = {}, False
-    for report in reports:
-        for row in report.records:
-            provider, subject = row.get('provider'), row.get('provider_subject_id')
-            if provider not in ('local', 'feishu') or type(subject) is not str or not 1 <= len(subject) <= 256:
-                partial = True
-                continue
-            # 先解析最新关联再筛owner，防止已迁走/撤销的旧行被复活；canonical账优先。
-            latest[(provider, subject)] = row
+    latest, partial = {}, bool(report.load_errors)
+    try:
+        projection = read_provider_identity_projection(home.root, 'feishu')
+        subjects = set(projection.subjects_for_owner_id('local/' + user_id))
+        subjects.update(projection.subjects_for_owner_id(user_id))
+        partial |= bool(projection.errors)
+        for subject in subjects:
+            row = projection.latest(subject)
+            if row and row.get('provider') in ('local', 'feishu'):
+                latest[(row['provider'], subject)] = row
+    except (OSError, ValueError, TypeError, RecursionError):
+        partial = True
+    for row in report.records:
+        provider, subject = row.get('provider'), row.get('provider_subject_id')
+        if provider not in ('local', 'feishu') or type(subject) is not str or not 1 <= len(subject) <= 256:
+            partial = True
+            continue
+        # canonical 账优先，旧关联被撤销或移走后不会从展示索引复活。
+        latest[(provider, subject)] = row
     for (provider, subject), row in sorted(latest.items()):
         owner_matches = row.get('owner_id') == 'local/' + user_id or (
             provider == 'local' and row.get('owner_id') == user_id)
@@ -603,4 +613,4 @@ def provider_links(call, user_id):
                 links.append(link)
     if len(links) > 10:
         return links[:10], 'partial'
-    return links, 'partial' if partial or any(report.load_errors for report in reports) else 'complete'
+    return links, 'partial' if partial else 'complete'

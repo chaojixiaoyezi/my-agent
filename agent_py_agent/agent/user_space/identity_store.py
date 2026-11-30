@@ -14,19 +14,27 @@ from typing import TYPE_CHECKING, Any
 
 from ..common.json_io import (
     append_private_jsonl_records,
+    append_private_jsonl_records_unlocked,
+    append_private_text_unlocked,
     jsonl_lines,
     locked_json_path,
-    read_jsonl_objects_report,
+    runtime_error_report,
     write_private_text_file_atomic,
-    write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.path_segments import safe_path_segment
 from .home_layout import MyAgentHomePaths
 from .local_user_channel_policy import require_local_user_channel
+from .provider_identity_projection import (
+    PROVIDER_IDENTITY_MAX_RECORD_BYTES,
+    provider_identity_row_to_dict,
+    read_provider_identity_projection,
+    validate_provider_identity_row,
+)
 
 if TYPE_CHECKING:
     from .owner_resolver import OwnerHomeResult
+    from .provider_identity_projection import ProviderIdentityProjection
 
 
 @dataclass(frozen=True)
@@ -63,7 +71,7 @@ class ProviderIdentityRecord:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> ProviderIdentityRecord:
+    def from_dict(cls, payload: Mapping[str, Any]) -> ProviderIdentityRecord:
         return cls(
             provider=str(payload.get("provider") or ""),
             provider_subject_id=str(payload.get("provider_subject_id") or ""),
@@ -150,13 +158,22 @@ def link_provider_identity(home: MyAgentHomePaths, record: ProviderIdentityRecor
     require_local_user_channel(record, "im")
     path = _provider_index_path(home, record.provider)
     # 私有追加：0600/0700，存量宽权限身份索引下次写入即收紧；内容逐字节不变。
-    append_private_jsonl_records(path, [record.to_dict(home.root)], sort_keys=True)
+    payload = record.to_dict(home.root)
+    _validate_provider_identity_for_append(payload, payload["provider"])
+    append_private_jsonl_records(path, [payload], sort_keys=True)
     return path
 
 
 # LLM: 调用方已核provider和主体来源；姓名不决定owner，既有关联及扩展字段保留；原锁忙明确报错不阻塞授权，空名/未变化零写入。
 # 函数用途: 在原索引非阻塞锁内追加变化展示快照，坏索引不重建、不创建owner目录或执行网络/授权。
-def remember_provider_display_names(home: MyAgentHomePaths, *, provider: str, names: dict[str, str]) -> int:
+def remember_provider_display_names(
+    home: MyAgentHomePaths, *, provider: str, names: dict[str, str], observed_at_ms: int | None = None,
+) -> int:
+    """按已认证来源的毫秒观察时间推进姓名水位；未提供时间时沿用原调用行为。"""
+    if observed_at_ms is not None and (type(observed_at_ms) is not int or observed_at_ms < 0):
+        raise ValueError(
+            "PROVIDER_DISPLAY_OBSERVATION_INVALID。姓名未写入，observed_at_ms 应为非负整数毫秒。"
+        )
     if not isinstance(provider, str) or not provider or safe_path_segment(provider) != provider or not isinstance(names, dict):
         raise ValueError('provider display identity is invalid')
     wanted = {}
@@ -169,18 +186,19 @@ def remember_provider_display_names(home: MyAgentHomePaths, *, provider: str, na
         return 0
     path = _provider_index_path(home, provider)
     with locked_json_path(path, blocking=False):
-        try:
-            prefix = path.read_bytes().decode('utf-8')
-        except FileNotFoundError:
-            prefix = ''
-        rows = [json.loads(line) for line in jsonl_lines(prefix) if line.strip()]
-        if any(not isinstance(row, dict) for row in rows):
-            raise ValueError('provider display index is invalid')
-        latest = {row.get('provider_subject_id'): row for row in rows if row.get('provider_subject_id') in wanted}
-        changed = _display_name_rows(home, provider, wanted, latest)
+        snapshot = read_provider_identity_projection(home.root, provider)
+        if snapshot.errors:
+            error = snapshot.errors[0]
+            raise ValueError(
+                f"PROVIDER_IDENTITY_INDEX_INVALID ({error['code']}，第 {error['line_number']} 行)。"
+                "姓名未写入，请检查原身份账本后重试。"
+            )
+        changed = _display_name_rows(home, provider, wanted, snapshot, observed_at_ms)
         if changed:
-            suffix = ''.join(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n' for row in changed)
-            write_private_text_file_atomic_unlocked(path, prefix + ('\n' if prefix and not prefix.endswith('\n') else '') + suffix)
+            if snapshot.unterminated_blank_tail:
+                # 通用追加器会隔离不完整对象。旧账尾的纯空白是合法分隔，应保留原字节。
+                append_private_text_unlocked(path, "\n")
+            append_private_jsonl_records_unlocked(path, changed)
         return len(changed)
 
 
@@ -202,36 +220,83 @@ def feishu_actor_display_name(actor: object) -> str | None:
     return None
 
 
-def remember_feishu_display_name(home: MyAgentHomePaths, *, open_id: str, display_name: object) -> bool:
-    """把已认证飞书用户的姓名写入原索引。姓名缺失或索引不可写时继续受理原事件。"""
+def remember_feishu_display_name(
+    home: MyAgentHomePaths, *, open_id: str, display_name: object,
+    observed_at_ms: int | None = None, raise_on_busy: bool = False,
+) -> bool:
+    """记录认证飞书姓名；需要保留重试责任的调用方可接收原锁繁忙异常。"""
     name = _bounded_feishu_display_name(display_name)
     if name is None or not isinstance(open_id, str) or not 3 < len(open_id) <= 128:
         return False
     if not open_id.startswith("ou_") or safe_path_segment(open_id) != open_id:
         return False
     try:
-        return bool(remember_provider_display_names(home, provider="feishu", names={open_id: name}))
+        return bool(remember_provider_display_names(
+            home, provider="feishu", names={open_id: name}, observed_at_ms=observed_at_ms,
+        ))
+    except BlockingIOError:
+        if raise_on_busy:
+            raise
+        return False
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
-# LLM: 既有身份只改display_name/updated_at；缺索引的展示行仅等价原provider默认user解析，名称不生成管理员或canonical关联。
-# 函数用途: 构造确实变化的展示行供同一索引事务保存，不做IO或姓名授权判断。
-def _display_name_rows(home, provider, wanted, latest):
+# 只更新展示字段和观察时间。没有原映射时仅创建 provider 默认个人展示记录。
+def _display_name_rows(
+    home: MyAgentHomePaths, provider: str, wanted: dict[str, str],
+    snapshot: ProviderIdentityProjection, observed_at_ms: int | None,
+) -> list[dict[str, object]]:
     changed = []
     for subject, name in wanted.items():
-        original = latest.get(subject)
+        original = snapshot.latest(subject)
         if original is not None:
-            if original.get('provider') != provider:
-                raise ValueError('provider display record conflicts')
-            if original.get('display_name') == name:
+            if original.get("provider") != provider:
+                raise ValueError(
+                    "PROVIDER_IDENTITY_BINDING_CONFLICT。姓名未写入，请核对主体的原身份绑定。"
+                )
+            if observed_at_ms is None:
+                if original.get("display_name") == name:
+                    continue
+            elif not _newer_display_observation(original, observed_at_ms):
                 continue
-            updated = {**original, 'display_name': name, 'updated_at': _now_iso()}
+            updated = provider_identity_row_to_dict(original)
+            updated.update(display_name=name, updated_at=_now_iso())
         else:
             updated = ProviderIdentityRecord(provider=provider, provider_subject_id=subject,
                 owner_kind='user', owner_id=subject, display_name=name).to_dict(home.root)
+        if observed_at_ms is not None:
+            updated["display_name_observed_at_ms"] = observed_at_ms
+        _validate_provider_identity_for_append(updated, provider)
         changed.append(updated)
     return changed
+
+
+def _newer_display_observation(original: Mapping[str, object], observed_at_ms: int) -> bool:
+    field = "display_name_observed_at_ms"
+    if field not in original:
+        return True
+    previous = original[field]
+    if type(previous) is not int or previous < 0:
+        raise ValueError(
+            "PROVIDER_DISPLAY_WATERMARK_INVALID。姓名未写入，请检查原身份账本的观察时间字段。"
+        )
+    return observed_at_ms > previous
+
+
+def _validate_provider_identity_for_append(row: dict[str, object], provider: str) -> None:
+    try:
+        validate_provider_identity_row(row, provider)
+        raw = json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"PROVIDER_IDENTITY_RECORD_INVALID ({type(exc).__name__})。"
+            "身份记录未写入，请检查字段类型、文本编码及扩展值后重试。"
+        ) from exc
+    if len(raw) > PROVIDER_IDENTITY_MAX_RECORD_BYTES:
+        raise ValueError(
+            "PROVIDER_IDENTITY_RECORD_TOO_LARGE。身份记录未写入，请缩减扩展字段后重试。"
+        )
 
 
 def lookup_provider_identity(
@@ -251,14 +316,22 @@ def lookup_provider_identity_report(
     provider: str,
     provider_subject_id: str,
 ) -> ProviderIdentityLookupReport:
-    wanted = safe_path_segment(provider_subject_id)
-    latest: ProviderIdentityRecord | None = None
-    path = _provider_index_path(home, provider)
-    report = read_jsonl_objects_report(path, context="identity_store.provider_identity")
-    for payload in report.records:
-        if safe_path_segment(payload.get("provider_subject_id")) == wanted:
-            latest = ProviderIdentityRecord.from_dict(payload)
-    return ProviderIdentityLookupReport(latest, report.load_errors)
+    context = "identity_store.provider_identity"
+    path = str(_provider_index_path(home, provider))
+    try:
+        snapshot = read_provider_identity_projection(home.root, safe_path_segment(provider))
+    except OSError as exc:
+        error = runtime_error_report(exc, context=context)
+        return ProviderIdentityLookupReport(None, [{**error, "path": path}])
+    payload = snapshot.latest(provider_subject_id)
+    load_errors = []
+    for error in snapshot.errors:
+        item = {**error, "context": context, "path": path}
+        if error["line_number"]:
+            item["line"] = error["line_number"]
+        load_errors.append(item)
+    record = ProviderIdentityRecord.from_dict(payload) if payload is not None else None
+    return ProviderIdentityLookupReport(record, load_errors)
 
 
 # LLM: 规范用户档案目录缺失按 0700 新建（pdp）；档案 JSON 走私有写（0600），已存在不覆盖。

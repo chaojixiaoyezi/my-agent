@@ -1,6 +1,7 @@
 """飞书外部门户走原 Gateway 与原 SQLite 凭据，校验别名和会话撤销。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -86,6 +87,32 @@ def test_display_name_refresh_does_not_revoke_named_user_session(tmp_path):
         output.write(json.dumps({**row, "owner_id": "ou_other"}) + "\n")
     with pytest.raises(HostAPIError, match="SESSION_REVOKED"):
         user_auth.verify_user_session(tmp_path, session.session_token)
+
+
+def test_identity_projection_preserves_legacy_revision_and_detects_ledger_replacement(tmp_path):
+    _, store, row = feishu_user(tmp_path, tenant="app-a")
+    row["metadata"] = {"names": ["旧姓名", {"source": "display"}]}
+    index = tmp_path / "identity/provider_identity/feishu.jsonl"
+    canonical = (json.dumps(row) + "\n").encode()
+    index.write_bytes(canonical)
+    # 沿原版本口径独立计算，确认共享投影未改变已签发的修订值。
+    password_fingerprint = hashlib.sha256(store.password_hash("ou_first").encode()).hexdigest()
+    binding = json.dumps([row, 0, password_fingerprint], sort_keys=True, separators=(",", ":"))
+    legacy_revision = int.from_bytes(hashlib.sha256(binding.encode()).digest()[:8], "big") & (2**63 - 1)
+    session = user_auth.authenticate_user(tmp_path, account_source="feishu", user_id="ou_first",
+                                         password=PASSWORD, tenant_or_app_key="app-a")
+    assert session.revision == (legacy_revision or 1)
+
+    replacement = index.with_suffix(".replacing")
+    replacement.write_bytes(canonical + b'{"provider_subject_id":\n')
+    replacement.replace(index)
+    with pytest.raises(HostAPIError, match="STORE_UNAVAILABLE") as corrupt:
+        user_auth.verify_user_session(tmp_path, session.session_token)
+    assert corrupt.value.status == 503 and "第 2 行" in corrupt.value.message
+
+    replacement.write_bytes(canonical)
+    replacement.replace(index)
+    assert user_auth.verify_user_session(tmp_path, session.session_token) == session
 
 
 def test_feishu_alias_denials_retain_specific_protected_account_states(tmp_path):

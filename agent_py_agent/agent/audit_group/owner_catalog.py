@@ -2,13 +2,11 @@
 # 模块用途: 列出可观察owner并为每个来源保留读取错误。
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from ..common.nofollow_fs import read_bytes_beneath
 from ..plugin_host.errors import HostAPIError
-from ..plugin_host.owner_context import reject_constant, unique_object
 from ..user_space.local_user_store import LocalUserStore
+from ..user_space.provider_identity_projection import read_provider_identity_projection
 from .access_policy import owner_identity
 from .readonly_store import ReadonlyAssetStore
 from .safe_projection import safe_text
@@ -20,21 +18,15 @@ def source_error(owner, source):
     return {"owner_id": owner, "source": source, "code": "SOURCE_UNAVAILABLE"}
 
 
-# LLM: 读现有provider JSONL，最后一条准确主体记录生效；坏行不能悄悄丢弃。
-# 函数用途: 仅枚举已登记的飞书原生个人owner。
+# 同一租户和主体取最新行。多个绑定指向同一 owner 时，沿用绑定首次出现顺序合并。
+# 账本损坏时报整来源不可用，避免把部分枚举当作完整登记。
 def feishu_owners(root):
-    raw = read_bytes_beneath(root, ("identity", "provider_identity", "feishu.jsonl"),
-                             max_bytes=4 * 1024 * 1024, require_dir_fd=True)
-    latest = {}
-    for line in (raw or b"").decode("utf-8").split("\n"):
-        if not line.strip():
-            continue
-        row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
-        if type(row) is not dict or not row.get("provider_subject_id"):
-            raise ValueError("invalid provider index")
-        latest[(row.get("tenant_or_app_key", ""), row["provider_subject_id"])] = row
+    projection = read_provider_identity_projection(root, "feishu")
+    if projection.errors:
+        error = projection.errors[0]
+        raise ValueError(f"飞书身份账本第 {error['line_number']} 行无法核验（{error['code']}）")
     result = {}
-    for row in latest.values():
+    for row in projection.tenant_rows_in_ledger_order():
         if row.get("provider") != "feishu" or row.get("owner_kind") != "user":
             continue
         owner = "providers/feishu/users/" + row["owner_id"]

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1951,
+  "count": 1957,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13985,7 +13985,7 @@
       "value": 16777216,
       "unit": "字节",
       "category": "上限预算",
-      "description": "检查本地用户通道绑定时最多读取的累计字节数。"
+      "description": "规范身份链接账仍使用原有界快照。"
     },
     {
       "name": "_MAX_BINDING_FILES",
@@ -14002,14 +14002,6 @@
       "unit": "个",
       "category": "其它",
       "description": "单个旧线程每拍最多复制16个物理历史位置，原max_ms同时限制墙钟。"
-    },
-    {
-      "name": "_FEISHU_INDEX_MAX_BYTES",
-      "file": "agent_py_agent/agent/user_space/managed_owner_identity.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "与飞书登录使用的原身份索引读预算一致。"
     },
     {
       "name": "_LOCAL_LOOKUP_MAX_ENTRIES",
@@ -14250,6 +14242,62 @@
       "unit": "条",
       "category": "其它",
       "description": "核验一个目录时每层nofollow打开按这么多次lstat计入额度；打开比单项lstat贵一个数量级。"
+    },
+    {
+      "name": "PROVIDER_IDENTITY_MAX_RECORD_BYTES",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 2097152,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_ANCHOR_BYTES",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 256,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_ERROR_LIMIT",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 64,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MEMBERSHIP_SHARDS",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_READ_BYTES",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_SCOPE_LIMIT",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 16,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_SHARD_COUNT",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "OWNER_RETENTION_OVERRIDE_MAX_DAYS",

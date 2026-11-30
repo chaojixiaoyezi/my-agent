@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from agent_py_agent.agent.adapter.feishu_crypto import (
@@ -11,9 +13,11 @@ from agent_py_agent.agent.adapter.feishu_crypto import (
     compute_signature,
     decrypt_event,
     encrypt_event_for_test,
+    release_webhook_replay,
     verify_and_decode_webhook,
     verify_signature,
 )
+from agent_py_agent.agent.adapter.feishu_replay_guard import FeishuReplayGuard
 
 
 def test_signature_deterministic() -> None:
@@ -67,3 +71,41 @@ def test_webhook_decode_validates_v2_body_token() -> None:
         )
         is None
     )
+
+
+def _claimed_webhook(guard: FeishuReplayGuard, nonce: str = 'nonce') -> FeishuWebhookDecodeRequest:
+    parts = FeishuSignParts('1000', nonce, 'key', b'{"event":{}}')
+    return FeishuWebhookDecodeRequest(
+        raw_body=parts.raw_body, encrypt_key=parts.encrypt_key, timestamp=parts.timestamp,
+        nonce=parts.nonce, signature=compute_signature(parts), now=1000,
+        replay_guard=guard, replay_claim=object(),
+    )
+
+
+def test_signed_webhook_retry_releases_only_the_recorded_claim() -> None:
+    request = _claimed_webhook(FeishuReplayGuard())
+    retry = replace(request, replay_claim=object())
+    assert verify_and_decode_webhook(request) == {'event': {}}
+    assert verify_and_decode_webhook(retry) is None
+    assert not release_webhook_replay(retry)
+    assert not release_webhook_replay(replace(request, replay_claim=None))
+    assert not release_webhook_replay(replace(request, nonce='other'))
+    assert not release_webhook_replay(replace(request, signature='\ud800'))
+    assert not release_webhook_replay(replace(request, encrypt_key=''))
+    assert release_webhook_replay(request)
+    assert not release_webhook_replay(request)
+    assert verify_and_decode_webhook(retry) == {'event': {}}
+    assert not release_webhook_replay(request)
+    assert verify_and_decode_webhook(request) is None
+
+
+def test_signed_webhook_evicted_claim_cannot_release_a_new_record() -> None:
+    guard = FeishuReplayGuard(max_entries=1)
+    request = _claimed_webhook(guard)
+    retry = replace(request, replay_claim=object())
+    assert verify_and_decode_webhook(request) == {'event': {}}
+    assert verify_and_decode_webhook(_claimed_webhook(guard, nonce='other')) == {'event': {}}
+    assert verify_and_decode_webhook(retry) == {'event': {}}
+    assert not release_webhook_replay(request)
+    assert verify_and_decode_webhook(request) is None
+    assert release_webhook_replay(retry)

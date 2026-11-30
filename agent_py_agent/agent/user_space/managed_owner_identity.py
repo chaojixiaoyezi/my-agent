@@ -2,33 +2,28 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
 
-from ..common.json_io import jsonl_lines
-from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
+from ..common.nofollow_fs import open_directory_beneath
 from ..common.path_segments import safe_path_segment
 from ..plugin_host.errors import HostAPIError
-from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
+from ..plugin_host.owner_context import validate_local_user_id
 from ..session_lock.store import (
     MAX_LOGIN_USERNAME_LOOKUP,
     CredentialUpdateError,
     SessionLockStore,
     normalize_login_username,
 )
-from .home_layout import home_paths
-from .identity_store import ProviderIdentityRecord, lookup_provider_identity
+from .identity_store import ProviderIdentityRecord
 from .local_user_store import LocalUserStore
 from .owner_resolver import owner_identity_from_owner_id
+from .provider_identity_projection import read_provider_identity_projection
 
 _FEISHU_PREFIX = "providers/feishu/users/"
-_FEISHU_INDEX_PARTS = ("identity", "provider_identity", "feishu.jsonl")
-# 与飞书登录使用的原身份索引读预算一致。
-_FEISHU_INDEX_MAX_BYTES = 2 * 1024 * 1024
 # 全局显示名解析必须核完账号登记目录。超过预算时用明确的 owner_id 继续操作。
 _LOCAL_LOOKUP_MAX_ENTRIES = 10_000
 _EXPLICIT_TARGET = "请使用规范 owner_id（如 providers/feishu/users/ou_example 或 local/alice）指定目标。"
@@ -118,48 +113,45 @@ class ManagedOwnerIdentitySnapshot:
         except OSError as exc:
             return _unavailable("session_lock", type(exc).__name__)
 
-    @property
-    def _feishu_records(self) -> dict[str, ProviderIdentityRecord]:
-        result = self._feishu_records_result
-        if isinstance(result, ManagedOwnerIdentityError):
-            raise result
-        return result
-
     @cached_property
-    def _feishu_records_result(self) -> dict[str, ProviderIdentityRecord] | ManagedOwnerIdentityError:
-        # 使用相同 v1 记录与最新行语义。全局唯一性判定需要完整且未损坏的快照。
+    def _feishu_projection(self):
         try:
-            try:
-                descriptor = open_directory_beneath(self.root, _FEISHU_INDEX_PARTS[:-1], require_dir_fd=True)
-            except FileNotFoundError:
-                return {}
-            os.close(descriptor)
-            data = read_bytes_beneath(
-                self.root, _FEISHU_INDEX_PARTS, max_bytes=_FEISHU_INDEX_MAX_BYTES,
-                require_dir_fd=True, snapshot_retries=2,
-            )
-            rows = {}
-            for line in jsonl_lines(data.decode("utf-8") if data is not None else ""):
-                if not line.strip():
-                    continue
-                row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
-                if type(row) is not dict or type(row.get("display_name", "")) is not str:
-                    raise ValueError("invalid identity record")
-                record = ProviderIdentityRecord.from_dict(row)
-                subject = record.provider_subject_id
-                if (type(row.get("provider")) is not str or not record.provider
-                        or safe_path_segment(record.provider) != record.provider
-                        or record.owner_kind not in {"user", "group", "main"}
-                        or not subject or safe_path_segment(subject) != subject
-                        or type(row.get("provider_subject_id")) is not str or not record.owner_id
-                        or type(row.get("owner_id")) is not str
-                        or safe_path_segment(record.owner_id) != record.owner_id):
-                    raise ValueError("invalid identity binding")
-                rows[subject] = record
-            return {subject: row for subject, row in rows.items()
-                    if row.provider == "feishu" and row.owner_kind == "user" and row.owner_id == subject}
-        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            return read_provider_identity_projection(self.root, "feishu")
+        except (OSError, ValueError, RecursionError) as exc:
             return _unavailable("provider_identity/feishu", type(exc).__name__)
+
+    def _require_feishu_projection(self):
+        projection = self._feishu_projection
+        if isinstance(projection, ManagedOwnerIdentityError):
+            raise projection
+        if projection.errors:
+            # 底层取证包含账本诊断，公开管理回执只传脱敏原因。
+            cause = projection.errors[0].get("error_type") or "identity_projection_incomplete"
+            raise _unavailable("provider_identity/feishu", cause)
+        return projection
+
+    def _feishu_record(self, open_id: str) -> ProviderIdentityRecord | None:
+        projection = self._require_feishu_projection()
+        row = projection.latest(open_id)
+        if row is None:
+            return None
+        if len(projection.tenant_rows(open_id)) > 1:
+            raise _unavailable("provider_identity/feishu", "tenant_identity_ambiguous")
+        if (row.get("provider") == "feishu" and row.get("owner_kind", "user") == "user"
+                and row.get("owner_id") == open_id):
+            return ProviderIdentityRecord.from_dict(row)
+        return None
+
+    def _feishu_display_subjects(self, display_name: str):
+        projection = self._require_feishu_projection()
+        return (
+            uid for uid in projection.subjects_for_display_name(display_name)
+            if (record := self._feishu_record(uid)) is not None and record.display_name == display_name
+        )
+
+    def _feishu_normalized_subjects(self, subject: str):
+        projection = self._require_feishu_projection()
+        return (uid for uid in projection.subjects_for_normalized_id(subject) if self._feishu_record(uid))
 
     def _local_user(self, uid):
         try:
@@ -183,9 +175,11 @@ class ManagedOwnerIdentitySnapshot:
                 return None
             if type(uid) is not str or not uid or safe_path_segment(uid) != uid:
                 raise ValueError("invalid Feishu lock subject")
-            return _FEISHU_PREFIX + uid
         except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
             raise _unavailable("session_lock", type(exc).__name__) from None
+        # SQLite 的别名仍按主体存储，不能替多个租户选择其中一个绑定。
+        self._feishu_record(uid)
+        return _FEISHU_PREFIX + uid
 
     def _feishu_username(self, uid: str) -> str | None:
         store = self._lock_store
@@ -257,15 +251,6 @@ class ManagedOwnerIdentitySnapshot:
             view["identity_load_errors"] = errors
         return view
 
-    def _feishu_record(self, open_id):
-        return lookup_provider_identity(
-            self._provider_home, provider="feishu", provider_subject_id=open_id, snapshot=self._feishu_records,
-        )
-
-    @cached_property
-    def _provider_home(self):
-        return home_paths(self.root)
-
 
 def _projection_value(read, subject, errors):
     try:
@@ -325,8 +310,7 @@ def _login_matches(catalog, selector):
 
 
 def _display_matches(catalog, display_name):
-    owners = {_FEISHU_PREFIX + uid for uid, record in catalog._feishu_records.items()
-              if record.display_name == display_name}
+    owners = {_FEISHU_PREFIX + uid for uid in catalog._feishu_display_subjects(display_name)}
     return owners | catalog._local_display_matches(display_name)
 
 
@@ -360,7 +344,7 @@ def resolve_managed_owner_target(root: str | Path, target: str) -> str:
         # 原始 open_id 区分大小写。别名有命中时，同时核对其与已有飞书 ID 的大小写冲突。
         alias_matches = bool(owners)
         if selector.lower().startswith("ou_") and (alias_matches or _valid_open_id(selector)):
-            known = [uid for uid in catalog._feishu_records if uid.lower() == selector.lower()]
+            known = list(catalog._feishu_normalized_subjects(selector))
             open_ids = [*known, selector, selector.lower()] if alias_matches else [*known, selector]
             directories = set()
             for uid in dict.fromkeys(open_ids):

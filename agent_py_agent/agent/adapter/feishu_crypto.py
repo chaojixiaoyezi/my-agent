@@ -54,6 +54,7 @@ class FeishuWebhookDecodeRequest:
     replay_guard: object | None = None
     defer_replay_commit: bool = False
     allow_known_replay: bool = False
+    replay_claim: object | None = None
 
 
 def compute_signature(parts: FeishuSignParts) -> str:
@@ -105,7 +106,8 @@ def _signed_replay_is_fresh(request: FeishuWebhookDecodeRequest, *, record: bool
         return _reject_webhook('FEISHU_REPLAY_GUARD_INVALID')
     try:
         accepted = request.replay_guard.check_and_record(request.timestamp, request.nonce,
-            request.signature, now=now, valid_until=timestamp + tolerance, record=record)
+            request.signature, now=now, valid_until=timestamp + tolerance, record=record,
+            claim=request.replay_claim)
     except FeishuReplayClockRollbackError:
         return _reject_webhook('FEISHU_CLOCK_ROLLBACK')
     except (TypeError, ValueError, OverflowError):
@@ -142,6 +144,16 @@ def is_committed_webhook_replay(request: FeishuWebhookDecodeRequest) -> bool | N
         return None
     fresh = _signed_replay_is_fresh(request, record=False)
     return None if fresh is None else not fresh
+
+
+def release_webhook_replay(request: FeishuWebhookDecodeRequest) -> bool:
+    """供验签成功且确定未派发的调用方释放自己持有的回放记录。"""
+    from .feishu_replay_guard import FeishuReplayGuard
+
+    if not request.encrypt_key or not isinstance(request.replay_guard, FeishuReplayGuard):
+        return False
+    return request.replay_guard.release(request.timestamp, request.nonce, request.signature,
+                                        claim=request.replay_claim)
 
 
 # LLM: 单参公共入口兼容旧调用；token-only没有签名时间戳，防重放沿已有event_id准入而非伪造时间窗。

@@ -40,11 +40,13 @@ def private_chat(tmp_path, monkeypatch):
     return adapter, config, cards, messages, delivered, resumed
 
 
-def send_message(adapter, message_id, content, *, chat_type="p2p", display_name=None):
+def send_message(adapter, message_id, content, *, chat_type="p2p", display_name=None, observed_at=None):
     payload = event(message_id, chat_type=chat_type)
     payload["event"]["message"]["content"] = json.dumps({"text": content})
     if display_name is not None:
         payload["event"]["sender"]["display_name"] = display_name
+    if observed_at is not None:
+        payload["event"]["message"]["create_time"] = str(observed_at)
     return adapter._handle_feishu_event(payload)
 
 
@@ -53,11 +55,13 @@ def fields(card):
     return {element["name"]: element for element in form["elements"] if element["tag"] == "input"}
 
 
-def submit(adapter, card, *, operator_display_name=None, **form_value):
+def submit(adapter, card, *, operator_display_name=None, operator_name_observed_at=None, **form_value):
     form = next(element for element in card[0]["elements"] if element["tag"] == "form")
     button = next(element for element in form["elements"] if element.get("action_type") == "form_submit")
     return adapter._handle_card_action({"operator_open_id": ACTOR, "value": button["value"],
-                                       "operator_display_name": operator_display_name, "form_value": form_value, **card[1]})
+                                       "operator_display_name": operator_display_name,
+                                       "operator_name_observed_at": operator_name_observed_at,
+                                       "form_value": form_value, **card[1]})
 
 
 @pytest.mark.parametrize("locked", [False, True])
@@ -150,7 +154,7 @@ def test_provider_names_join_alias_and_open_id_without_trusting_form(private_cha
     adapter, _, cards, _, delivered, resumed = private_chat
     home = home_paths(tmp_path)
     store = adapter._unlock.store
-    assert send_message(adapter, "first", "开始使用", display_name="  张三 ").status == "accepted"
+    assert send_message(adapter, "first", "开始使用", display_name="  张三 ", observed_at=100).status == "accepted"
     assert lookup_provider_identity(home, provider="feishu", provider_subject_id=ACTOR).display_name == "张三"
     outcome = submit(adapter, cards[0], pwd=PASSWORD, login_username="zhangsan", display_name="伪造名字")
     assert outcome["toast"]["type"] == "success"
@@ -160,7 +164,8 @@ def test_provider_names_join_alias_and_open_id_without_trusting_form(private_cha
     assert store.user_id_for_login_username("ZHANGSAN") == ACTOR
 
     assert send_message(adapter, "rename", "/account set").status == "accepted"
-    outcome = submit(adapter, cards[-1], old_pwd=PASSWORD, login_username="zhangsan", operator_display_name="张三新名")
+    outcome = submit(adapter, cards[-1], old_pwd=PASSWORD, login_username="zhangsan",
+                     operator_display_name="张三新名", operator_name_observed_at=200)
     assert outcome["toast"]["type"] == "success"
     assert lookup_provider_identity(home, provider="feishu", provider_subject_id=ACTOR).display_name == "张三新名"
     assert not list((tmp_path / "local_users").glob("*.json"))

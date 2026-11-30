@@ -7,6 +7,7 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.session_lock.store import SessionLockStore
+from agent_py_agent.agent.user_space import managed_owner_identity as managed
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import remember_provider_display_names
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
@@ -16,6 +17,9 @@ from agent_py_agent.agent.user_space.managed_owner_identity import (
     ManagedOwnerIdentitySnapshot,
     managed_owner_identity_view,
     resolve_managed_owner_target,
+)
+from agent_py_agent.agent.user_space.provider_identity_projection import (
+    read_provider_identity_projection,
 )
 
 _FEISHU = "providers/feishu/users/ou_test"
@@ -107,13 +111,17 @@ def test_snapshot_reuses_feishu_index_and_latest_display_name(tmp_path):
     assert managed_owner_identity_view(tmp_path, "providers/feishu/users/ou_other", snapshot=snapshot)["display_name"] == "王五"
 
 
-@pytest.mark.parametrize("broken_source", ["feishu_index", "local_registry", "sqlite"])
+@pytest.mark.parametrize("broken_source", ["feishu_index", "feishu_symlink", "local_registry", "sqlite"])
 def test_missing_catalog_coverage_fails_closed_and_explicit_id_stays_valid(tmp_path, broken_source):
     _feishu(tmp_path)
     _local(tmp_path, name="张三")
     if broken_source == "feishu_index":
         with (tmp_path / _INDEX).open("a") as handle:
             handle.write(json.dumps({"display_name": "隐藏同名"}) + "\n")
+    elif broken_source == "feishu_symlink":
+        ledger = tmp_path / _INDEX
+        renamed = ledger.rename(tmp_path / "noncanonical-identity-ledger.jsonl")
+        ledger.symlink_to(renamed)
     elif broken_source == "local_registry":
         (tmp_path / "local_users/localname.json").write_text("{", encoding="utf-8")
     else:
@@ -213,3 +221,63 @@ def test_main_display_name_targets_ordinary_user(tmp_path):
     assert {candidate["owner_id"] for candidate in caught.value.details["candidates"]} == {
         "local/localname", _FEISHU,
     }
+
+
+def test_large_identity_ledger_supports_point_page_and_indexed_selector(tmp_path, monkeypatch):
+    _feishu(tmp_path, uid="ou_Test")
+    _feishu(tmp_path, uid="ou_other", username="bob", display="王五")
+    with closing(sqlite3.connect(tmp_path / _DB)) as conn, conn:
+        conn.execute("UPDATE private_chat_locks SET login_username = 'ou_test' WHERE user_id = 'ou_other'")
+    names = {f"ou_historical_projection_owner_{index:05}": f"Historical identity verification number {index}"
+             for index in range(5_000)}
+    assert remember_provider_display_names(home_paths(tmp_path), provider="feishu", names=names) == len(names)
+    path = tmp_path / _INDEX
+    assert path.stat().st_size > 2 * 1024 * 1024
+
+    def full_iteration(*args, **kwargs):
+        pytest.fail("管理员点读和分页不得遍历飞书账本投影")
+
+    projection = read_provider_identity_projection(tmp_path, "feishu")
+    assert not projection.errors
+    monkeypatch.setattr(type(projection), "latest_rows", full_iteration)
+    loads = []
+
+    def load(root, provider):
+        loads.append((root, provider))
+        return read_provider_identity_projection(root, provider)
+
+    monkeypatch.setattr(managed, "read_provider_identity_projection", load)
+    owner_id = "providers/feishu/users/ou_Test"
+    other_id = "providers/feishu/users/ou_other"
+    snapshot = ManagedOwnerIdentitySnapshot(tmp_path)
+    snapshot.prefetch([owner_id, other_id])
+    point = managed_owner_identity_view(tmp_path, owner_id, snapshot=snapshot)
+    assert point == {"open_id": "ou_Test", "login_username": "alice.one", "display_name": "张三"}
+    assert managed_owner_identity_view(tmp_path, other_id, snapshot=snapshot)["display_name"] == "王五"
+    assert loads == [(tmp_path, "feishu")]
+    assert resolve_managed_owner_target(tmp_path, "display_name:张三") == owner_id
+    with pytest.raises(ManagedOwnerIdentityError, match="OWNER_IDENTITY_AMBIGUOUS") as caught:
+        resolve_managed_owner_target(tmp_path, "OU_TEST")
+    assert {item["owner_id"] for item in caught.value.details["candidates"]} == {owner_id, other_id}
+
+
+def test_conflicting_provider_tenant_rows_fail_closed_and_redact_binding(tmp_path):
+    _feishu(tmp_path)
+    with (tmp_path / _INDEX).open("a", encoding="utf-8") as ledger:
+        ledger.write(json.dumps({
+            "schema_version": "provider-identity.v1",
+            "provider": "feishu", "provider_subject_id": "ou_test",
+            "owner_kind": "user", "owner_id": "ou_test",
+            "tenant_or_app_key": "private-tenant-key",
+            "display_name": "张三", "owner_home": str(tmp_path / "private-binding"),
+        }) + "\n")
+    for target in ("display_name:张三", "login_username:alice.one"):
+        with pytest.raises(ManagedOwnerIdentityError, match="OWNER_IDENTITY_STORE_UNAVAILABLE") as denied:
+            resolve_managed_owner_target(tmp_path, target)
+        assert denied.value.details["cause"] == "tenant_identity_ambiguous"
+        assert denied.value.details["effect_outcome"] == "not_started"
+    assert resolve_managed_owner_target(tmp_path, _FEISHU) == _FEISHU
+    view = managed_owner_identity_view(tmp_path, _FEISHU)
+    assert view["display_name"] is None
+    assert view["login_username"] == "alice.one"
+    assert "private-" not in repr(view) and str(tmp_path) not in repr(view)

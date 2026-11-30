@@ -199,13 +199,75 @@ def test_t2_membership_im_index_budget_is_fail_closed(tmp_path, monkeypatch, lim
     from agent_py_agent.agent.user_space import local_user_channel_policy as module
 
     service = account(tmp_path)
-    path = tmp_path / "identity/provider_identity/feishu.jsonl"
+    if limit == "files":
+        path = tmp_path / "identity/provider_identity/feishu.jsonl"
+        row = ProviderIdentityRecord("feishu", "ou_native", "user", "ou_native").to_dict()
+    else:
+        path = tmp_path / "identity/linked_identities.jsonl"
+        row = {"provider": "feishu", "provider_subject_id": "ou_native",
+               "canonical_user_id": "canonical_native", "owner_id": "local/native"}
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps(ProviderIdentityRecord("feishu", "ou_native", "user", "ou_native").to_dict()) + "\n")
+    path.write_text(json.dumps(row) + "\n")
     monkeypatch.setattr(module, "_MAX_BINDING_FILES" if limit == "files" else "_MAX_BINDING_BYTES", 0)
     with pytest.raises(HostAPIError) as denied:
         service.set_audit_group_membership("alice", in_audit_group=True)
     assert (denied.value.code, denied.value.status) == ("STORE_UNAVAILABLE", 503)
+
+
+def test_t2_large_provider_index_preserves_binding_until_rebound(tmp_path):
+    import hashlib
+
+    from agent_py_agent.agent.user_space import local_user_channel_policy as module
+
+    service = account(tmp_path)
+    path = tmp_path / "identity/provider_identity/feishu.jsonl"
+    path.parent.mkdir(parents=True)
+    binding = ProviderIdentityRecord("local", "ou_legacy", "user", "alice").to_dict()
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(binding) + "\n")
+        for index in range(4200):
+            subject = f"ou_native_{index}"
+            row = {"provider": "feishu", "provider_subject_id": subject, "owner_id": subject,
+                   "extension": "x" * 4096}
+            handle.write(json.dumps(row) + "\n")
+    assert path.stat().st_size > module._MAX_BINDING_BYTES
+    before_source = hashlib.sha256(path.read_bytes()).hexdigest()
+    before_user = service.store.read_record("alice")
+    with pytest.raises(HostAPIError) as denied:
+        service.set_audit_group_membership("alice", in_audit_group=True)
+    assert (denied.value.code, denied.value.status) == ("MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED", 409)
+    assert service.store.read_record("alice") == before_user
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_source
+
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(binding | {"status": "revoked"}) + "\n")
+    with pytest.raises(HostAPIError, match="MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED"):
+        service.set_audit_group_membership("alice", in_audit_group=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(binding | {"provider": "feishu"}) + "\n")
+    before_source = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert service.set_audit_group_membership("alice", in_audit_group=True)["in_audit_group"] is True
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_source
+
+
+def test_t2_discovered_provider_index_disappearance_fails_closed(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space import local_user_channel_policy as module
+
+    service = account(tmp_path)
+    path = tmp_path / "identity/provider_identity/feishu.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    read = module.read_provider_identity_projection
+
+    def disappear_after_listing(root, provider):
+        path.unlink()
+        return read(root, provider)
+
+    monkeypatch.setattr(module, "read_provider_identity_projection", disappear_after_listing)
+    before = service.store.read_record("alice")
+    with pytest.raises(HostAPIError, match="STORE_UNAVAILABLE"):
+        service.set_audit_group_membership("alice", in_audit_group=True)
+    assert service.store.read_record("alice") == before
 
 
 def test_t2_membership_native_provider_same_name_does_not_block(tmp_path):

@@ -60,6 +60,7 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
 
 
 @dataclass
@@ -513,7 +514,10 @@ def _reply_after_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
     - persona 人设确认卡:落写/取消后另发一条确认消息给发起人,返回 None(不走就地替换)。
     - 工具审批卡:只提交 SDK actor/消息/聊天和签名引用，Gateway 核对原审批后原地返回回执。
     fail-open,绝不抛回长连。"""
-    _remember_feishu_actor_name(adapter, norm.get("operator_open_id"), norm.get("operator_display_name"))
+    if not _remember_feishu_actor_name(adapter, norm.get("operator_open_id"), norm.get("operator_display_name"),
+                                      norm.get("operator_name_observed_at")):
+        return {"status": "retryable", "error_code": _FEISHU_IDENTITY_NAME_WRITE_BUSY,
+                "toast": {"type": "warning", "content": "姓名索引正在写入，卡片操作尚未执行。请稍后重试原卡。"}}
     value = norm.get("value") or {}
     password_matched, password_result = _password_card_action(adapter, norm, value)
     if password_matched:
@@ -778,16 +782,26 @@ def _feishu_event_message(payload: object) -> dict[str, Any]:
     return message if isinstance(message, dict) else {}
 
 
-def _remember_feishu_actor_name(adapter: Any, open_id: object, display_name: object) -> None:
+def _feishu_observation_millis(value: object) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 19:
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2 ** 63 else 0
+
+
+def _remember_feishu_actor_name(adapter: Any, open_id: object, display_name: object, observed_at: object) -> bool:
     root = getattr(adapter, "my_agent_home", None)
     if not root or not isinstance(open_id, str) or not isinstance(display_name, str) or not display_name.strip():
-        return
+        return True
     from ..user_space.identity_store import remember_feishu_display_name
 
     try:
-        remember_feishu_display_name(home_paths(root), open_id=open_id, display_name=display_name)
+        remember_feishu_display_name(home_paths(root), open_id=open_id, display_name=display_name,
+                                     observed_at_ms=_feishu_observation_millis(observed_at), raise_on_busy=True)
+    except BlockingIOError:
+        return False
     except (OSError, RuntimeError, ValueError) as exc:
         logger.warning("飞书显示名暂未写入身份索引 error_type=%s", type(exc).__name__)
+    return True
 
 
 # LLM: 此处只接原解析、认证、派发入口；受理以 callback 正常返回为准，显式 False 必须允许供应商重投。
@@ -816,7 +830,10 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
     if isinstance(sender_id, dict) and (sender.get("display_name") or sender.get("name")):
         from ..user_space.identity_store import feishu_actor_display_name
 
-        _remember_feishu_actor_name(adapter, sender_id.get("open_id"), feishu_actor_display_name(sender))
+        header = payload.get("header")
+        observed_at = message.get("create_time") or (header.get("create_time") if isinstance(header, dict) else None)
+        if not _remember_feishu_actor_name(adapter, sender_id.get("open_id"), feishu_actor_display_name(sender), observed_at):
+            return FeishuEventDisposition("retryable", _FEISHU_IDENTITY_NAME_WRITE_BUSY)
     if message.get('chat_type') == 'group' and adapter.group_require_bot_mention:
         decision = bot_mention_decision(message, bot)
         facts.update(mention_gate='matched' if decision.allowed else 'unmatched' if decision.verified else 'unverified',
@@ -1660,19 +1677,23 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
         if len(raw_body) != content_length:
             self._write_json(400, {"error": "incomplete request body"})
             return
-        from .feishu_crypto import FeishuWebhookDecodeRequest, verify_and_decode_webhook
-
-        payload = verify_and_decode_webhook(
-            FeishuWebhookDecodeRequest(
-                raw_body=raw_body,
-                encrypt_key=adapter.encrypt_key,
-                verification_token=adapter.verification_token,
-                timestamp=self.headers.get("X-Lark-Request-Timestamp", ""),
-                nonce=self.headers.get("X-Lark-Request-Nonce", ""),
-                signature=self.headers.get("X-Lark-Signature", ""),
-                replay_guard=adapter._replay_guard,
-            )
+        from .feishu_crypto import (
+            FeishuWebhookDecodeRequest,
+            release_webhook_replay,
+            verify_and_decode_webhook,
         )
+
+        decode = FeishuWebhookDecodeRequest(
+            raw_body=raw_body,
+            encrypt_key=adapter.encrypt_key,
+            verification_token=adapter.verification_token,
+            timestamp=self.headers.get("X-Lark-Request-Timestamp", ""),
+            nonce=self.headers.get("X-Lark-Request-Nonce", ""),
+            signature=self.headers.get("X-Lark-Signature", ""),
+            replay_guard=adapter._replay_guard,
+            replay_claim=object(),
+        )
+        payload = verify_and_decode_webhook(decode)
         if payload is None:
             self._write_json(403, {"error": "signature mismatch"})
             return
@@ -1686,10 +1707,16 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
         card_action = extract_webhook_card_action(payload)
         if card_action is not None:
             result = adapter._handle_card_action(card_action) if adapter.my_agent_home else None
+            if isinstance(result, dict) and result.get("error_code") == _FEISHU_IDENTITY_NAME_WRITE_BUSY:
+                release_webhook_replay(decode)
+                self._write_json(503, result)
+                return
             self._write_json(200, result if isinstance(result, dict) else {"code": 0})
             return
 
         result = adapter._handle_feishu_event(payload)
+        if result.status == 'retryable' and result.reason_code == _FEISHU_IDENTITY_NAME_WRITE_BUSY:
+            release_webhook_replay(decode)
         self._write_json(503 if result.status == 'retryable' else 200,
                          {'status': result.status, 'reason_code': result.reason_code})
 
