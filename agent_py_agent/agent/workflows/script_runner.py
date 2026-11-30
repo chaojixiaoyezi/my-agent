@@ -110,7 +110,9 @@ _NESTED_SHELL_NEXT_ACTION = (
 _PYTHON_GUARD_CODE = """# LLM: Python守卫只作OS沙箱的补充，冻结路径与端口；用户代码执行前安装，不冒称内核隔离。
 # 函数用途: 初始化脚本的文件metadata与网络出口检查。
 def _init_guard():
-    import errno, ipaddress, json, os, re, socket, sys, threading, types
+    import errno, ipaddress, json, os, re, socket, stat, sys, threading, types
+    from contextlib import contextmanager
+    from operator import index
     from pathlib import Path
     from urllib.parse import unquote
     cfg = json.loads(os.environ.pop("MY_AGENT_SCRIPT_GUARD_JSON", "{}"))
@@ -321,6 +323,89 @@ def _init_guard():
             _guard_tls.active = False
 
     original_stat, original_lstat, original_access, original_open = os.stat, os.lstat, os.access, os.open
+    original_close = os.close
+    linux_without_proc = sys.platform == "linux" and not os.path.isdir("/proc/self/fd")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = getattr(os, "O_DIRECTORY", 0) | nofollow
+    readonly_flags = directory_flags | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    directory_fds = {}
+
+    def _native_open(path, flags, mode=0o777, *, dir_fd=None):
+        previous = getattr(_guard_tls, "active", False)
+        _guard_tls.active = True
+        try:
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+        finally:
+            _guard_tls.active = previous
+
+    def _directory_identity(info):
+        return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+
+    def _remember_directory(fd, path, flags):
+        if not linux_without_proc:
+            return
+        directory_fds.pop(fd, None)
+        if flags & directory_flags != directory_flags or flags & ~readonly_flags:
+            return
+        path = Path(os.path.abspath(path))
+        try:
+            if _resolve(path) == path:
+                identity = _directory_identity(os.fstat(fd))
+                if identity and identity == _directory_identity(original_lstat(path)):
+                    directory_fds[fd] = (path, identity)
+        except (OSError, RuntimeError, ValueError):
+            # 原绝对打开仍有效，但不能据此签发相对读能力。
+            pass
+
+    def _guarded_close(fd):
+        fd = index(fd)
+        directory_fds.pop(fd, None)
+        return original_close(fd)
+
+    def _named_directory(path):
+        descriptor = _native_open(path.anchor, directory_flags)
+        try:
+            for part in path.parts[1:]:
+                child = _native_open(part, directory_flags, dir_fd=descriptor)
+                parent, descriptor = descriptor, child
+                original_close(parent)
+            return descriptor
+        except BaseException:
+            original_close(descriptor)
+            raise
+
+    def _uses_relative_fd(path, dir_fd):
+        return (linux_without_proc and not getattr(_guard_tls, "active", False)
+                and type(dir_fd) is int and dir_fd >= 0 and not os.path.isabs(path))
+
+    @contextmanager
+    def _relative_read_parent(raw, dir_fd):
+        name = fsdecode(raw)
+        proof = directory_fds.get(dir_fd)
+        if not proof or name in ("", ".", "..") or os.sep in name:
+            raise perm_err(eacces, "script dir_fd access denied")
+        path, expected = proof
+        # 只对守卫自己核准打开的目录补证，实际读使用重新逐段打开的同名句柄。
+        descriptor = _named_directory(path)
+        try:
+            if (_directory_identity(os.fstat(descriptor)) != expected
+                    or _directory_identity(os.fstat(dir_fd)) != expected):
+                raise perm_err(eacces, "script dir_fd access denied")
+            yield path / name, descriptor
+            verified = _named_directory(path)
+            try:
+                if _directory_identity(os.fstat(verified)) != expected:
+                    raise perm_err(eacces, "script dir_fd access denied")
+            finally:
+                original_close(verified)
+        finally:
+            original_close(descriptor)
+
+    def _check_open_path(path, flags):
+        if flags & w_flags:
+            _check_write(path)
+        elif not ((flags & getattr(os, "O_DIRECTORY", 0)) and _resolve(path) in read_ancestors):
+            _check_read(path)
 
     # LLM: 还原dir_fd相对路径；只读O_DIRECTORY允许沿read_ancestors逐层打开nofollow目录句柄，其余读写仍按冻结根裁决。
     # 函数用途: 包装os.open以支持SDK严格nofollow目录链并阻断dir_fd越界打开。
@@ -329,26 +414,41 @@ def _init_guard():
             raise perm_err(eacces, "script dir_fd access denied")
         raw = os.fspath(path)
         flags, mode = int(flags), int(mode)
-        if not getattr(_guard_tls, "active", False):
-            text = fsdecode(raw)
-            if dir_fd is not None and dir_fd != getattr(os, "AT_FDCWD", None) and not Path(text).is_absolute():
-                text = str(_fd_path(dir_fd) / text)
-            if flags & w_flags:
-                _check_write(text)
-            elif not ((flags & getattr(os, "O_DIRECTORY", 0)) and _resolve(text) in read_ancestors):
-                _check_read(text)
-        previous = getattr(_guard_tls, "active", False)
-        _guard_tls.active = True
+        if getattr(_guard_tls, "active", False):
+            return _native_open(raw, flags, mode, dir_fd=dir_fd)
+        if _uses_relative_fd(raw, dir_fd) and flags & nofollow and not flags & ~readonly_flags:
+            descriptor = None
+            try:
+                with _relative_read_parent(raw, dir_fd) as (absolute, parent):
+                    _check_open_path(absolute, flags)
+                    descriptor = _native_open(raw, flags, mode, dir_fd=parent)
+                _remember_directory(descriptor, absolute, flags)
+                return descriptor
+            except BaseException:
+                if descriptor is not None:
+                    _guarded_close(descriptor)
+                raise
+        text = fsdecode(raw)
+        if dir_fd is not None and dir_fd != getattr(os, "AT_FDCWD", None) and not Path(text).is_absolute():
+            text = str(_fd_path(dir_fd) / text)
+        _check_open_path(text, flags)
+        descriptor = _native_open(raw, flags, mode, dir_fd=dir_fd)
         try:
-            return original_open(raw, flags, mode, dir_fd=dir_fd)
-        finally:
-            _guard_tls.active = previous
+            _remember_directory(descriptor, text, flags)
+        except BaseException:
+            _guarded_close(descriptor)
+            raise
+        return descriptor
 
     # LLM: PathLike只转换一次，传入内核的路径与验证路径相同；保留FD与不跟随叶链接语义。
     # 函数用途: 包装stat并保留原返回值和关键字参数。
     def _guarded_stat(path, *, dir_fd=None, follow_symlinks=True):
         raw = path if type(path) is int else os.fspath(path)
         follow_symlinks = bool(follow_symlinks)
+        if not follow_symlinks and type(raw) is not int and _uses_relative_fd(raw, dir_fd):
+            with _relative_read_parent(raw, dir_fd) as (absolute, parent):
+                _check_stat(absolute, follow_symlinks=False)
+                return original_stat(raw, dir_fd=parent, follow_symlinks=False)
         _check_stat(raw, dir_fd, follow_symlinks=follow_symlinks)
         return original_stat(raw, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
@@ -356,6 +456,8 @@ def _init_guard():
     # 函数用途: 包装lstat并拒绝dir_fd旁路。
     def _guarded_lstat(path, *, dir_fd=None):
         raw = path if type(path) is int else os.fspath(path)
+        if type(raw) is not int and _uses_relative_fd(raw, dir_fd):
+            return _guarded_stat(raw, dir_fd=dir_fd, follow_symlinks=False)
         _check_stat(raw, dir_fd, follow_symlinks=False)
         return original_lstat(raw, dir_fd=dir_fd)
 
@@ -478,6 +580,8 @@ def _init_guard():
     for module in (os, sys.modules.get("posix")):
         if module is not None:
             module.stat, module.lstat, module.access, module.open = _guarded_stat, _guarded_lstat, _guarded_access, _guarded_open
+            if linux_without_proc:
+                module.close = _guarded_close
     # 能力集合也含可直接调用的原生别名；替换而非追加，保留能力探测但不遗留未守卫入口。
     replacements = ((original_stat, _guarded_stat), (original_lstat, _guarded_lstat), (original_access, _guarded_access), (original_open, _guarded_open))
     for name in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks", "supports_effective_ids"):

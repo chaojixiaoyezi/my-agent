@@ -393,3 +393,69 @@ print(json.dumps({"version":1,"access":current_datasource_bindings()["events-a"]
     assert value.ok, value.stderr_preview
     assert value.output_data == {'version': 1, 'access': 'read'}
     assert value.source_check['pin_resolution']['mode'] == 'history'
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux bwrap directory FD contract')
+def test_linux_sandbox_sdk_reads_only_current_verified_directory_handles(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
+
+    database = tmp_path / 'orders.sqlite'
+    with closing(sqlite3.connect(database)) as connection:
+        connection.executescript("CREATE TABLE orders(value TEXT); INSERT INTO orders VALUES('real-row');")
+    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'orders', 'kind': 'sqlite', 'title': '订单',
+        'database_path': str(database), 'allowed_tables': ['orders']})
+    descriptor = AssetDescriptor('probe', 'script', '签名授权只读查询',
+        access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
+        data_sources=(DataSourceSpec('orders', 'sqlite', query_scope={'access': 'read'}),))
+    code = '''import json, os
+from pathlib import Path
+from agent_py_agent.runtime_sdk import get_datasource, query_sql
+
+def refuses(operation):
+    try:
+        operation()
+    except OSError:
+        return True
+    return False
+
+out = {'read_only': get_datasource('orders').read_only,
+       'rows': query_sql('orders', 'SELECT value FROM orders')}
+if not Path('/proc/self/fd').is_dir():
+    directory = Path('test-directory')
+    directory.mkdir()
+    (directory / 'regular').write_text('old')
+    (directory / 'linked').symlink_to('regular')
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    unknown = os.dup(fd)
+    try:
+        read = lambda item, parent: os.stat(item, dir_fd=parent, follow_symlinks=False)
+        assert read('regular', fd).st_size == 3
+        assert refuses(lambda: read('regular', unknown))
+        assert refuses(lambda: read('../test-directory/regular', fd))
+        assert refuses(lambda: os.open('linked', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd))
+        assert refuses(lambda: os.open('regular', os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd))
+        directory.rename('original-directory')
+        directory.mkdir()
+        (directory / 'regular').write_text('replacement')
+        slot = os.open(directory / 'regular', os.O_RDONLY)
+        os.close(slot)
+        for _ in range(3):
+            assert refuses(lambda: read('regular', fd))
+        reopened = os.open(directory / 'regular', os.O_RDONLY)
+        try:
+            assert reopened == slot
+        finally:
+            os.close(reopened)
+    finally:
+        os.close(unknown)
+        os.close(fd)
+print(json.dumps(out))
+'''
+    _, first, _ = versions(tmp_path, old=descriptor, code=code)
+    runner = script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True)
+    value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first), runner=runner)
+    assert value.ok, (value.error_code, value.stderr_preview)
+    assert value.output_data == {'read_only': True, 'rows': [{'value': 'real-row'}]}
