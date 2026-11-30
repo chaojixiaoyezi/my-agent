@@ -219,6 +219,20 @@ def test_owner_verification_refuses_foreign_and_unprivileged_access(runtime):
     assert not blocked.ok and blocked.details["reason"] == "admin_required"
 
 
+@pytest.fixture
+def pending_query_fd_capacity(request):
+    from agent_py_agent.agent.common.capacity_profile import raise_nofile_soft_limit
+
+    try:
+        import resource
+    except ImportError:
+        return
+    saved = resource.getrlimit(resource.RLIMIT_NOFILE)
+    request.addfinalizer(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, saved))
+    raise_nofile_soft_limit()
+
+
+@pytest.mark.usefixtures("pending_query_fd_capacity")
 def test_c128_pending_query(runtime, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
