@@ -23,14 +23,22 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
+from ..io import sqlite_scope
 from ..io.readonly_sqlite import readonly_sqlite_connection
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_probe import _opened_sqlite_header
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
+    owns_connection_scope,
+    retire_borrowed_connection,
     scoped_connection,
     scoped_guarded_connection,
 )
-from ..runtime_db.recovery_guard import guarded_runtime_connect
+from ..runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    guarded_runtime_connect,
+    runtime_db_recovery_pending,
+)
 from ..user_space.directory_paging import directory_page
 from .observation_index import _close_failed_factory
 
@@ -45,9 +53,88 @@ _LIST_PAGE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 _LIST_PROJECTION_DDL_MEMO_ENTRIES = 4096
 _LIST_PROJECTION_DDL_MEMO: OrderedDict[tuple[str, int, int, str], int] = OrderedDict()
 _LIST_PROJECTION_DDL_LOCK = threading.Lock()
+# 稳态只读探针的进程内滚动游标（LRU 有界），避免每次只读页向 SQLite 写入 probe_after。
+_PROBE_AFTER_MEMO_ENTRIES = 4096
+_PROBE_AFTER_MEMO: OrderedDict[Path, str] = OrderedDict()
+_PROBE_AFTER_LOCK = threading.Lock()
 # S4-5c：本进程定位投影发布失败（规范写入已落盘、投影没跟上）时的唤醒钩子；Gateway 读视图维护据此退出空载退避。
 _PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
 _PUBLISH_FAILURE_WAKERS_LOCK = threading.Lock()
+
+
+class _ListProjectionNeedsMigration(Exception):
+    """只读路径发现投影库仍处于旧日志模式或身份已切换，需退回写路径一次性迁移/重建。"""
+
+
+class _ListProjectionReadFallback(Exception):
+    """只读快路在校验阶段发现投影缺失、未追平或陈旧，需退出只读连接后走写路径。"""
+
+
+def _probe_key(path: Path) -> Path:
+    return Path(os.path.abspath(path))
+
+
+def _get_probe_after(path: Path, loader: Callable[[], str]) -> str:
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        cached = _PROBE_AFTER_MEMO.get(key)
+        if cached is not None:
+            _PROBE_AFTER_MEMO.move_to_end(key)
+            return cached
+    value = loader()
+    with _PROBE_AFTER_LOCK:
+        existing = _PROBE_AFTER_MEMO.get(key)
+        if existing is not None:
+            _PROBE_AFTER_MEMO.move_to_end(key)
+            return existing
+        _PROBE_AFTER_MEMO[key] = value
+        _PROBE_AFTER_MEMO.move_to_end(key)
+        while len(_PROBE_AFTER_MEMO) > _PROBE_AFTER_MEMO_ENTRIES:
+            _PROBE_AFTER_MEMO.popitem(last=False)
+        return value
+
+
+def _set_probe_after(path: Path, value: str) -> None:
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        _PROBE_AFTER_MEMO[key] = value
+        _PROBE_AFTER_MEMO.move_to_end(key)
+        while len(_PROBE_AFTER_MEMO) > _PROBE_AFTER_MEMO_ENTRIES:
+            _PROBE_AFTER_MEMO.popitem(last=False)
+
+
+def _clear_probe_after(path: Path) -> None:
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        _PROBE_AFTER_MEMO.pop(key, None)
+
+
+def _ensure_wal_journal_mode(conn: sqlite3.Connection, *, timeout: float) -> None:
+    """将列表投影切到 WAL 模式；旧 DELETE 库迁移遇到瞬态忙时按有界退避重试。"""
+    deadline = time.monotonic() + min(max(0.0, float(timeout)), 0.5)
+    delay = 0.005
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            break
+        except sqlite3.OperationalError as exc:
+            if (sqlite_error_details(exc).get("category") != "busy"
+                    or timeout <= 0 or time.monotonic() >= deadline):
+                raise
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2, 0.05)
+    if str(mode).lower() != "wal":
+        raise sqlite3.OperationalError("list projection journal mode did not change")
+
+
+def _is_readonly_fallback_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
+    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "no such table" in msg or "no such column" in msg
+    return False
 
 
 # LLM: 只省去已提交且 schema_version 未变的幂等建表；换 inode、删库重建或他处改表都重新走原 DDL。
@@ -111,91 +198,235 @@ class SessionListIndex:
         self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
 
     @contextmanager
-    def _connection(self, *, blocking=True, lock_held=False, projection_page=False):
+    def _connection(self, *, blocking=True, lock_held=False, projection_page=False, read_only=False):
+        if read_only:
+            with self._read_connection(blocking=blocking) as conn:
+                yield conn
+            return
         ensure_private_dir(self.path.parent)
-        guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=blocking)
-        with guard:
-            if not self.path.exists():
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                os.close(fd)
-            _stamp(self.path)
-            info = self.path.lstat()
-            if info.st_nlink != 1:
-                raise ValueError("list projection hardlink rejected")
-            if projection_page:
-                # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
-                connect = partial(self._open_projection, timeout=0, projection_page=True)
-                guarded = partial(guarded_runtime_connect, self.path, connect, admission_wait_seconds=0.0)
-                scope = scoped_guarded_connection(self.path, False, guarded)
-            else:
-                connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
-                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
-                                          admission_wait_seconds=None if blocking else 0.0)
-            with scope as conn:
-                try:
-                    yield conn
+        if not self.path.exists():
+            guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=blocking)
+            with guard:
+                if not self.path.exists():
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    os.close(fd)
+        _stamp(self.path)
+        info = self.path.lstat()
+        if info.st_nlink != 1:
+            raise ValueError("list projection hardlink rejected")
+        if projection_page:
+            # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
+            connect = partial(self._open_projection, timeout=0, projection_page=True)
+            guarded = partial(guarded_runtime_connect, self.path, connect, admission_wait_seconds=0.0)
+            scope = scoped_guarded_connection(self.path, False, guarded)
+        else:
+            connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
+            scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
+                                      admission_wait_seconds=None if blocking else 0.0)
+        with scope as conn:
+            try:
+                yield conn
+                if conn.in_transaction:
                     conn.commit()
-                except BaseException:
+            except BaseException:
+                if conn.in_transaction:
                     conn.rollback()
+                raise
+
+    @contextmanager
+    def _read_connection(self, *, blocking=True):
+        """无锁 WAL 只读快路：不持 locked_json_path、不写 PRAGMA（复用时）、不调用 commit。"""
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            yield None
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size == 0:
+            yield None
+            return
+        if runtime_db_recovery_pending(self.path):
+            yield None
+            return
+        identity = (info.st_dev, info.st_ino)
+        timeout_s = 5.0 if blocking else 0.0
+        target_ms = 5000 if blocking else 0
+
+        def connect():
+            raw = sqlite_scope.connect_projection_sqlite(self.path, read_only=True, timeout=timeout_s, reusable=True)
+            try:
+                raw.row_factory = sqlite3.Row
+                mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
+                if str(mode).lower() != "wal":
+                    raise _ListProjectionNeedsMigration(str(mode))
+                raw.execute("PRAGMA query_only=ON").close()
+                raw.execute("PRAGMA cache_size=-1024").close()
+                if hasattr(raw, "__dict__"):
+                    raw._b2_busy_timeout_ms = target_ms
+                return raw
+            except BaseException as error:
+                _close_failed_factory(raw, error)
+                raise
+
+        def prepare(conn):
+            if hasattr(conn, "__dict__") and getattr(conn, "_b2_busy_timeout_ms", target_ms) != target_ms:
+                conn.execute(f"PRAGMA busy_timeout={target_ms}").close()
+                conn._b2_busy_timeout_ms = target_ms
+            conn.execute("BEGIN").close()
+
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            conn = None
+            try:
+                conn = stack.enter_context(
+                    scoped_connection(
+                        self.path,
+                        True,
+                        connect,
+                        admission_wait_seconds=timeout_s,
+                        shared=None,
+                        prepare=prepare,
+                    )
+                )
+                current = self.path.lstat()
+                if (current.st_dev, current.st_ino) != identity:
+                    retire_borrowed_connection(conn, _ListProjectionNeedsMigration("replaced"))
+                    stack.close()
+                    conn = None
+            except (_ListProjectionNeedsMigration, FileNotFoundError, RuntimeDatabaseDeferred):
+                stack.close()
+                conn = None
+            except sqlite3.DatabaseError as exc:
+                stack.close()
+                if _is_readonly_fallback_sqlite_error(exc):
+                    conn = None
+                else:
                     raise
+            try:
+                yield conn
+            finally:
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
+
+    @contextmanager
+    def _scoped_write_connection(self, *, lock_held=False):
+        """在活跃 sqlite_connection_scope 内复用本线程可写连接，减少同回合多次 publish 的开关开销。"""
+        ensure_private_dir(self.path.parent)
+        if not self.path.exists():
+            guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=True)
+            with guard:
+                if not self.path.exists():
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    os.close(fd)
+        _stamp(self.path)
+        info = self.path.lstat()
+        if info.st_nlink != 1:
+            raise ValueError("list projection hardlink rejected")
+
+        def connect():
+            raw = sqlite_scope.connect_projection_sqlite(self.path, timeout=5.0, reusable=True)
+            raw.row_factory = sqlite3.Row
+            try:
+                raw.execute("PRAGMA busy_timeout=5000")
+                _ensure_wal_journal_mode(raw, timeout=5.0)
+                raw.execute("PRAGMA synchronous=NORMAL")
+                raw.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+                raw.execute("PRAGMA cache_size=-1024")
+                return raw
+            except BaseException as error:
+                _close_failed_factory(raw, error)
+                raise
+
+        def prepare(conn):
+            try:
+                stat_info = self.path.lstat()
+                key = (str(self.path), stat_info.st_dev, stat_info.st_ino, self.kind)
+            except OSError:
+                key = None
+            installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
+            if not installed:
+                self._install_projection_schema(conn, key)
+            if conn.execute("SELECT 1 FROM meta WHERE key='revision'").fetchone() is None:
+                conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
+                conn.commit()
+
+        with scoped_connection(
+            self.path,
+            False,
+            connect,
+            rebuild_projection=self._projection_rebuild_proof,
+            prepare=prepare,
+        ) as conn:
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
     def _projection_rebuild_proof(self):
         return _stamp(self.root) if self.root.is_dir() else None
 
+    def _install_projection_schema(self, conn: sqlite3.Connection, key: tuple[str, int, int, str] | None) -> None:
+        # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
+        #   _close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS entries (path TEXT PRIMARY KEY, sort_at REAL, filter_key TEXT, stamp TEXT, generation INTEGER)")
+        conn.execute("CREATE INDEX IF NOT EXISTS list_order ON entries(filter_key, sort_at DESC, path DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS list_order_all ON entries(sort_at DESC, path DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS list_generation ON entries(generation,path)")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        if self.kind == 'session_task':
+            conn.execute('CREATE TABLE IF NOT EXISTS artifact_refs (artifact_id TEXT, task_path TEXT, PRIMARY KEY(artifact_id,task_path))')
+            conn.execute('CREATE INDEX IF NOT EXISTS artifact_refs_task ON artifact_refs(task_path)')
+            conn.execute('CREATE TABLE IF NOT EXISTS artifact_errors (task_path TEXT PRIMARY KEY)')
+            conn.execute('CREATE TRIGGER IF NOT EXISTS artifact_entry_deleted AFTER DELETE ON entries BEGIN '
+                         'DELETE FROM artifact_refs WHERE task_path=OLD.path; '
+                         'DELETE FROM artifact_errors WHERE task_path=OLD.path; END')
+        if self._tracks_task_changes:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_changes'").fetchone() is None:
+                conn.execute("CREATE TABLE task_changes "
+                             "(path TEXT PRIMARY KEY, position INTEGER NOT NULL UNIQUE)")
+                conn.execute("DELETE FROM meta WHERE key IN ('task_change_epoch','task_change_source')")
+            conn.execute("CREATE TABLE IF NOT EXISTS task_list_publications "
+                         "(path TEXT PRIMARY KEY, position INTEGER NOT NULL, birth INTEGER NOT NULL, "
+                         "deleted INTEGER NOT NULL, published_at REAL NOT NULL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS task_list_tombstones "
+                         "ON task_list_publications(published_at,path) WHERE deleted=1")
+            conn.execute("CREATE TRIGGER IF NOT EXISTS task_change_entry_deleted AFTER DELETE ON entries BEGIN "
+                         "DELETE FROM task_changes WHERE path=OLD.path; END")
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        conn.commit()
+        _remember_projection_ddl(key, version)
+
     # LLM: 两个排序索引分别服务过滤和无过滤 keyset 查询，按原建库路径幂等升级。
     #   同一 inode 建表已提交且 schema_version 未变时只跳过全部 CREATE；WAL 设置与 revision 种子写仍每次执行，
-    #   保持“打开即进入写事务、首条语句即发现 meta/表结构损坏”的原合同。
+    #   保持“首条语句即发现 meta/表结构损坏”的原合同；若 revision 已存在则不留挂起写事务。
     # 函数用途: 打开私有列表投影并补齐有界分页所需索引。
     def _open_projection(self, *, timeout=5.0, projection_page=False):
         conn = connect_projection_sqlite(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            conn.execute(f"PRAGMA busy_timeout={int(max(0.0, float(timeout)) * 1000)}")
             try:
                 info = self.path.lstat()
                 key = (str(self.path), info.st_dev, info.st_ino, self.kind)
             except OSError:
                 key = None
             installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
-            # 只读 SQLite 打开活跃 WAL 可能创建 -wal/-shm；写者迁移展示库，
-            # 只读页在首条 SQL 前验证当前文件头。pending 专用子类保留 WAL。
-            mode = "DELETE" if projection_page or self._projection_header()[18:20] == b"\x01\x01" else "WAL"
-            if conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0].lower() != mode.lower():
-                raise sqlite3.OperationalError("list projection journal mode did not change")
+            # 统一使用 WAL + synchronous=NORMAL + 仓内标准 journal_size_limit；旧 DELETE 库在可写打开时平滑迁移到 WAL。
+            _ensure_wal_journal_mode(conn, timeout=timeout)
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA cache_size=-1024")
             if not installed:
-                # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
-                #   _close_failed_factory 关连接回滚、不记 memo；WAL 等 PRAGMA 已在事务外执行。
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("CREATE TABLE IF NOT EXISTS entries (path TEXT PRIMARY KEY, sort_at REAL, filter_key TEXT, stamp TEXT, generation INTEGER)")
-                conn.execute("CREATE INDEX IF NOT EXISTS list_order ON entries(filter_key, sort_at DESC, path DESC)")
-                conn.execute("CREATE INDEX IF NOT EXISTS list_order_all ON entries(sort_at DESC, path DESC)")
-                conn.execute("CREATE INDEX IF NOT EXISTS list_generation ON entries(generation,path)")
-                conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
-                if self.kind == 'session_task':
-                    conn.execute('CREATE TABLE IF NOT EXISTS artifact_refs (artifact_id TEXT, task_path TEXT, PRIMARY KEY(artifact_id,task_path))')
-                    conn.execute('CREATE INDEX IF NOT EXISTS artifact_refs_task ON artifact_refs(task_path)')
-                    conn.execute('CREATE TABLE IF NOT EXISTS artifact_errors (task_path TEXT PRIMARY KEY)')
-                    conn.execute('CREATE TRIGGER IF NOT EXISTS artifact_entry_deleted AFTER DELETE ON entries BEGIN '
-                                 'DELETE FROM artifact_refs WHERE task_path=OLD.path; '
-                                 'DELETE FROM artifact_errors WHERE task_path=OLD.path; END')
-                if self._tracks_task_changes:
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_changes'").fetchone() is None:
-                        conn.execute("CREATE TABLE task_changes "
-                                     "(path TEXT PRIMARY KEY, position INTEGER NOT NULL UNIQUE)")
-                        conn.execute("DELETE FROM meta WHERE key IN ('task_change_epoch','task_change_source')")
-                    conn.execute("CREATE TABLE IF NOT EXISTS task_list_publications "
-                                 "(path TEXT PRIMARY KEY, position INTEGER NOT NULL, birth INTEGER NOT NULL, "
-                                 "deleted INTEGER NOT NULL, published_at REAL NOT NULL)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS task_list_tombstones "
-                                 "ON task_list_publications(published_at,path) WHERE deleted=1")
-                    conn.execute("CREATE TRIGGER IF NOT EXISTS task_change_entry_deleted AFTER DELETE ON entries BEGIN "
-                                 "DELETE FROM task_changes WHERE path=OLD.path; END")
-                version = conn.execute("PRAGMA schema_version").fetchone()[0]
-                conn.commit()
-                _remember_projection_ddl(key, version)
+                self._install_projection_schema(conn, key)
+            before_changes = conn.total_changes
             conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
+            if conn.total_changes == before_changes and conn.in_transaction:
+                conn.rollback()
             return conn
         except BaseException as error:
             _close_failed_factory(conn, error)
@@ -285,10 +516,90 @@ class SessionListIndex:
                 waker()
             raise
 
-    # LLM: 原 publish 事务体原样搬入，语义不变；只能经 publish 调用，失败唤醒由 publish 负责。
-    # 函数用途: publish 的原事务体：写入定位记录、推进版本与任务变更水位。
-    def _publish_projection(self, path: Path, *, source_before=None, lock_held=False) -> None:
+    @contextmanager
+    def _publish_connection(self, *, lock_held=False):
+        if owns_connection_scope():
+            with self._scoped_write_connection(lock_held=lock_held) as conn:
+                yield conn
+            return
         with self._connection(lock_held=lock_held) as conn:
+            yield conn
+
+    # LLM: 原 publish 事务体，WAL 下不持外层 locked_json_path；先在锁外读取文件与计算排序键，
+    #   若行印记与索引列未变则零提交跳过；若仅 stamp 变化（updated_at/filter_key 未变）则仅更新 stamp，不推进 revision。
+    # 函数用途: publish 的事务体：写入定位记录、推进版本与任务变更水位。
+    def _publish_projection(self, path: Path, *, source_before=None, lock_held=False) -> None:
+        can_fast_publish = (
+            not self._tracks_task_changes
+            and type(self)._record is SessionListIndex._record
+        )
+        if can_fast_publish:
+            relative = str(path.relative_to(self.root))
+            pre_exists = path.exists()
+            pre_stamp = _stamp(path) if pre_exists else "missing"
+            pre_sort_at, pre_filter_key = 0.0, ""
+            if pre_exists:
+                payload, error = self.reader(path)
+                if error is None:
+                    pre_sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
+                    pre_filter_key = str(payload.get(self._filter_field()) or "")
+            with self._publish_connection(lock_held=lock_held) as conn:
+                generation = int(self._meta(conn, "generation", "0"))
+                if not pre_exists:
+                    existing = conn.execute("SELECT 1 FROM entries WHERE path=?", (relative,)).fetchone()
+                    if existing is None:
+                        return
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    if path.exists():
+                        self._record(conn, path, generation)
+                        self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+                        return
+                    deleted = conn.execute("DELETE FROM entries WHERE path=?", (relative,)).rowcount
+                    if deleted:
+                        self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+                    return
+                existing = conn.execute(
+                    "SELECT sort_at,filter_key,stamp,generation FROM entries WHERE path=?",
+                    (relative,),
+                ).fetchone()
+                if existing is not None and tuple(existing) == (pre_sort_at, pre_filter_key, pre_stamp, generation):
+                    return
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                generation = int(self._meta(conn, "generation", "0"))
+                # 进入写事务后复核文件 stamp；未再变化则复用已算好的索引列，否则重读规范文件。
+                current_stamp = _stamp(path) if path.exists() else "missing"
+                if current_stamp != pre_stamp:
+                    self._record(conn, path, generation)
+                    self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+                    return
+                existing = conn.execute(
+                    "SELECT sort_at,filter_key,stamp,generation FROM entries WHERE path=?",
+                    (relative,),
+                ).fetchone()
+                if existing is not None and tuple(existing) == (pre_sort_at, pre_filter_key, pre_stamp, generation):
+                    if conn.in_transaction:
+                        conn.rollback()
+                    return
+                if existing is not None and (existing[0], existing[1]) == (pre_sort_at, pre_filter_key):
+                    conn.execute(
+                        "UPDATE entries SET stamp=?, generation=? WHERE path=?",
+                        (pre_stamp, generation, relative),
+                    )
+                    return
+                conn.execute(
+                    "INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                    "sort_at=excluded.sort_at,filter_key=excluded.filter_key,stamp=excluded.stamp,"
+                    "generation=excluded.generation",
+                    (relative, pre_sort_at, pre_filter_key, pre_stamp, generation),
+                )
+                self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+            return
+
+        with self._publish_connection(lock_held=lock_held) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             generation = int(self._meta(conn, "generation", "0"))
             known = self._tracks_task_changes and conn.execute(
                 "SELECT 1 FROM entries WHERE path=?", (path.name,)
@@ -315,7 +626,28 @@ class SessionListIndex:
         A projection created, rebuilt or separated from the source by an
         unaccounted write starts a new epoch. Readers then need a canonical walk.
         """
+        source = _stamp(self.root)
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                try:
+                    current = self._meta(conn, "task_change_epoch")
+                    task_source = self._meta(conn, "task_change_source")
+                    if current and task_source == source:
+                        head = int(self._meta(conn, "task_change_position", "0"))
+                        if epoch != current or after > head:
+                            return current, head, []
+                        rows = conn.execute(
+                            "SELECT position,path FROM task_changes WHERE position>? AND position<=? ORDER BY position LIMIT ?",
+                            (after, head, limit),
+                        )
+                        return current, head, [(row["position"], row["path"]) for row in rows]
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+
         with self._connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             source = _stamp(self.root)
             current = self._meta(conn, "task_change_epoch")
             head = int(self._meta(conn, "task_change_position", "0"))
@@ -366,6 +698,7 @@ class SessionListIndex:
     _continues_pass = False
 
     def _start_pass(self, conn, directory):
+        _clear_probe_after(self.path)
         self._put_meta(conn, "directory", directory)
         self._put_meta(conn, "directory_cursor", "{}")
         self._put_meta(conn, "offset", 0)
@@ -379,6 +712,20 @@ class SessionListIndex:
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
     def _refresh(self, conn, *, budget=None, ensure_progress=False) -> bool:
         current = _stamp(self.root)
+        if self._meta(conn, "directory") == current and self._meta(conn, "complete", "0") == "1":
+            if ensure_progress:
+                return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
+            return not (self._probe_file_identities(conn) if budget is None
+                        else self._probe_file_identities(conn, budget=budget))
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            current = _stamp(self.root)
+            if self._meta(conn, "directory") == current and self._meta(conn, "complete", "0") == "1":
+                conn.rollback()
+                if ensure_progress:
+                    return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
+                return not (self._probe_file_identities(conn) if budget is None
+                            else self._probe_file_identities(conn, budget=budget))
         if self._meta(conn, "directory") != current:
             if (self._continues_pass and self._meta(conn, "complete", "0") != "1"
                     and self._meta(conn, "directory_cursor") not in ("", "{}")):
@@ -501,10 +848,45 @@ class SessionListIndex:
             pass
         return None, 0
 
+    def _probe_identities_readonly(self, conn) -> list[str]:
+        """只读快路探测 2 条文件身份；用进程内游标推进，未发现变化时零写入，发现变化则保留游标供写路径修复。"""
+        use_refs = type(self)._probe_file_identities is not SessionListIndex._probe_file_identities
+        table = "task_references" if use_refs else "entries"
+        meta_key = "reference_probe_after" if use_refs else "probe_after"
+        after = _get_probe_after(self.path, lambda: self._meta(conn, meta_key))
+        rows = conn.execute(f"SELECT path,stamp FROM {table} WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
+        if not rows:
+            rows = conn.execute(f"SELECT path,stamp FROM {table} ORDER BY path LIMIT 2").fetchall()
+        changed = [row["path"] for row in rows if _stamp(self.root / row["path"]) != row["stamp"]]
+        if not changed:
+            _set_probe_after(self.path, rows[-1]["path"] if rows else "")
+        return changed
+
+    def _sync_probed_changes(self, conn, changed_paths: list[str]) -> bool:
+        if not changed_paths:
+            return False
+        use_refs = type(self)._probe_file_identities is not SessionListIndex._probe_file_identities
+        table = "task_references" if use_refs else "entries"
+        synced = False
+        for rel in changed_paths:
+            path = self.root / rel
+            row = conn.execute(f"SELECT stamp FROM {table} WHERE path=?", (rel,)).fetchone()
+            current_stamp = _stamp(path)
+            if row is None or row[0] != current_stamp:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if self._tracks_task_changes and current_stamp == "missing":
+                    self._task_publication(conn, rel, deleted=True)
+                self._record(conn, path, int(self._meta(conn, "generation", "0")))
+                synced = True
+        if synced:
+            self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+        return synced
+
     def _probe_file_identities(self, conn, *, budget=None, ensure_progress=False):
-        # 老写者可原位改正文而不改变目录mtime。每页只stat两个引用，循环游标落原投影；
-        # 发现变化才读正文修位置。稳定页不全目录遍历、不把未抽中的可变对象当权限依据。
-        after = self._meta(conn, "probe_after")
+        # 老写者可原位改正文而不改变目录mtime。每页只stat两个引用，循环游标落进程内/原投影；
+        # 仅发现变化时写入 SQLite，避免稳态读触发写事务。
+        after = _get_probe_after(self.path, lambda: self._meta(conn, "probe_after"))
         rows = conn.execute("SELECT path,stamp FROM entries WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
         if not rows:
             rows = conn.execute("SELECT path,stamp FROM entries ORDER BY path LIMIT 2").fetchall()
@@ -522,15 +904,32 @@ class SessionListIndex:
             if budget is not None:
                 budget.charge(entries=1, size=record_bytes)
             if version != row["stamp"]:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 if self._tracks_task_changes and _stamp(path) == "missing":
                     self._task_publication(conn, row["path"], deleted=True)
                 self._record(conn, path, int(self._meta(conn, "generation", "0")))
                 changed = True
+        next_after = checked[-1]["path"] if checked else ""
         if checked or not rows:
-            self._put_meta(conn, "probe_after", checked[-1]["path"] if checked else "")
+            _set_probe_after(self.path, next_after)
         if changed:
+            self._put_meta(conn, "probe_after", next_after)
             self._put_meta(conn, "revision", int(self._meta(conn, "revision")) + 1)
         return changed
+
+    def _readonly_index_ready(self, conn) -> tuple[bool, list[str]]:
+        if "_refresh" in self.__dict__ or "_probe_file_identities" in self.__dict__:
+            return False, []
+        if self._meta(conn, "directory") != _stamp(self.root):
+            return False, []
+        if self._meta(conn, "complete", "0") != "1":
+            return False, []
+        if type(self)._open_projection is not SessionListIndex._open_projection:
+            if self._meta(conn, "references_schema") != "2":
+                return False, []
+        changed = self._probe_identities_readonly(conn)
+        return not changed, changed
 
     def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None,
              projection_only: bool = False) -> dict:
@@ -538,8 +937,62 @@ class SessionListIndex:
             raise ValueError("list limit must be 1..100")
         if projection_only:
             return self._published_pages([filter_key], limit=limit, cursor=cursor)[filter_key]
+
+        fast_rows = None
+        fast_revision = "0"
+        probed_changes: list[str] = []
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                try:
+                    ready, probed_changes = self._readonly_index_ready(conn)
+                    if ready:
+                        fast_revision = self._meta(conn, "revision", "0")
+                        after = None
+                        if cursor:
+                            try:
+                                value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                                if value[:3] != [self.scope, fast_revision, filter_key]:
+                                    return {"items": [], "next_cursor": None, "coverage": "expired", "load_errors": []}
+                                after = (float(value[3]), str(value[4]))
+                            except (ValueError, TypeError, IndexError):
+                                raise ValueError("invalid list cursor") from None
+                        where, args = [], []
+                        if filter_key is not None:
+                            where.append("(filter_key=? OR filter_key='')")
+                            args.append(filter_key)
+                        if after is not None:
+                            where.append("(sort_at,path)<(?,?)")
+                            args.extend(after)
+                        sql = "SELECT * FROM entries" + (" WHERE " + " AND ".join(where) if where else "")
+                        fast_rows = conn.execute(
+                            sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit + 1)
+                        ).fetchall()
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+                    fast_rows = None
+
+        if fast_rows is not None:
+            if all(_stamp(self.root / row["path"]) == row["stamp"] for row in fast_rows[:limit]):
+                result, errors = [], []
+                for row in fast_rows[:limit]:
+                    path = self.root / row["path"]
+                    if not path.exists():
+                        continue
+                    payload, error = self.reader(path)
+                    if error:
+                        errors.append(error)
+                    elif filter_key is None or str(payload.get(self._filter_field()) or "") == filter_key:
+                        result.append(payload)
+                last = fast_rows[min(limit, len(fast_rows)) - 1] if fast_rows else None
+                next_cursor = base64.urlsafe_b64encode(json.dumps([
+                    self.scope, fast_revision, filter_key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode() if last and len(fast_rows) > limit else None
+                return {"items": result, "next_cursor": next_cursor, "coverage": "complete", "load_errors": errors}
+
         with self._connection() as conn:
             complete = self._refresh(conn)
+            if self._sync_probed_changes(conn, probed_changes):
+                complete = False
             revision = self._meta(conn, "revision", "0")
             after = None
             if cursor:
@@ -564,6 +1017,8 @@ class SessionListIndex:
             for row in rows[:limit]:
                 path = self.root / row["path"]
                 if _stamp(path) != row["stamp"]:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
                     self._record(conn, path, int(self._meta(conn, "generation", "0")))
                     changed = True
                 if not path.exists():
@@ -597,8 +1052,82 @@ class SessionListIndex:
             if len(keys) > _LIST_PAGE_MAX_KEYS:
                 raise ValueError("list page accepts at most 100 filter keys")
             return self._published_pages(keys, limit=limit)
+
+        fast_keyed: dict[str, list] | None = None
+        fast_shared: list = []
+        fast_revision = "0"
+        probed_changes: list[str] = []
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                try:
+                    ready, probed_changes = self._readonly_index_ready(conn)
+                    if ready:
+                        fast_revision = self._meta(conn, "revision", "0")
+                        keyed_buf: dict[str, list] = {key: [] for key in keys}
+                        query_keys = [key for key in keys if key]
+                        for start in range(0, len(query_keys), 500):
+                            chunk = query_keys[start:start + 500]
+                            marks = ",".join("?" * len(chunk))
+                            for row in conn.execute(
+                                    "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY filter_key "
+                                    "ORDER BY sort_at DESC, path DESC) AS rank_in_key FROM entries "
+                                    f"WHERE filter_key IN ({marks})) WHERE rank_in_key<=?", (*chunk, limit + 1)):
+                                keyed_buf[row["filter_key"]].append(row)
+                        fast_shared = conn.execute(
+                            "SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
+                            (limit + 1,),
+                        ).fetchall()
+                        fast_keyed = keyed_buf
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+                    fast_keyed = None
+
+        if fast_keyed is not None:
+            merged_by_key = {
+                key: sorted([*fast_keyed[key], *fast_shared], key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit + 1]
+                for key in keys
+            }
+            checked_stamps: set[str] = set()
+            stale = False
+            for rows in merged_by_key.values():
+                for row in rows[:limit]:
+                    rel = row["path"]
+                    if rel not in checked_stamps:
+                        checked_stamps.add(rel)
+                        if _stamp(self.root / rel) != row["stamp"]:
+                            stale = True
+                            break
+                if stale:
+                    break
+            if not stale:
+                payloads, pages = {}, {}
+                for key in keys:
+                    rows = merged_by_key[key]
+                    result, errors = [], []
+                    for row in rows[:limit]:
+                        path = self.root / row["path"]
+                        if not path.exists():
+                            continue
+                        if row["path"] not in payloads:
+                            payloads[row["path"]] = self.reader(path)
+                        payload, error = payloads[row["path"]]
+                        if error:
+                            errors.append(error)
+                        elif str(payload.get(self._filter_field()) or "") == key:
+                            result.append(payload)
+                    last = rows[min(limit, len(rows)) - 1] if rows else None
+                    next_cursor = base64.urlsafe_b64encode(json.dumps([
+                        self.scope, fast_revision, key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode(
+                    ) if last and len(rows) > limit else None
+                    pages[key] = {"items": result, "next_cursor": next_cursor,
+                                  "coverage": "complete", "load_errors": errors}
+                return pages
+
         with self._connection() as conn:
             complete = self._refresh(conn)
+            if self._sync_probed_changes(conn, probed_changes):
+                complete = False
             revision = self._meta(conn, "revision", "0")
             keyed: dict[str, list] = {key: [] for key in keys}
             query_keys = [key for key in keys if key]
@@ -620,6 +1149,8 @@ class SessionListIndex:
                 for row in rows[:limit]:
                     path = self.root / row["path"]
                     if row["path"] not in restamped and _stamp(path) != row["stamp"]:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
                         self._record(conn, path, generation)
                         restamped.add(row["path"])
                     changed = changed or row["path"] in restamped
@@ -817,9 +1348,51 @@ class SessionListIndex:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""
         if self.kind != 'session_task' or type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError('invalid artifact task lookup')
+
+        fast_candidates = None
+        fast_has_errors = False
+        probed_changes: list[str] = []
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                try:
+                    ready, probed_changes = self._readonly_index_ready(conn)
+                    if ready and self._meta(conn, 'artifact_backfill_complete') == '1':
+                        fast_candidates = conn.execute(
+                            'SELECT e.path,e.stamp FROM artifact_refs a JOIN entries e ON e.path=a.task_path '
+                            'WHERE a.artifact_id=? ORDER BY e.path LIMIT ?', (artifact_id, limit + 1)
+                        ).fetchall()
+                        fast_has_errors = conn.execute('SELECT 1 FROM artifact_errors LIMIT 1').fetchone() is not None
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+                    fast_candidates = None
+
+        if fast_candidates is not None:
+            complete = len(fast_candidates) <= limit and not fast_has_errors
+            items, errors, needs_repair = [], [], False
+            for row in fast_candidates[:limit]:
+                path = self.root / row['path']
+                payload, error = self.reader(path)
+                if error is not None:
+                    errors.append('ARTIFACT_TASK_SOURCE_UNREADABLE')
+                    complete = False
+                    continue
+                refs = payload.get('metadata', {}).get('result_artifacts', [])
+                if not any(isinstance(item, dict) and item.get('artifact_id') == artifact_id for item in refs):
+                    needs_repair = True
+                    break
+                items.append(payload)
+            if not needs_repair:
+                return {'items': items, 'coverage': 'complete' if complete else 'partial', 'load_errors': errors,
+                        'truncated': len(fast_candidates) > limit}
+
         with self._connection() as conn:
             complete = self._refresh(conn)
+            if self._sync_probed_changes(conn, probed_changes):
+                complete = False
             if self._meta(conn, 'artifact_backfill_complete') != '1':
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 after = self._meta(conn, 'artifact_backfill_after')
                 rows = conn.execute('SELECT path FROM entries WHERE path>? ORDER BY path LIMIT 33', (after,)).fetchall()
                 for row in rows[:32]:
@@ -844,6 +1417,8 @@ class SessionListIndex:
                 # 索引只定位，当前原记录必须仍宣称同一ID；失效行通过原发布路径修复。
                 refs = payload.get('metadata', {}).get('result_artifacts', [])
                 if not any(isinstance(item, dict) and item.get('artifact_id') == artifact_id for item in refs):
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
                     self._record(conn, path, int(self._meta(conn, 'generation', '0')))
                     complete = False
                     continue
