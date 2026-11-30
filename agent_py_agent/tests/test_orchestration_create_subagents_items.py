@@ -111,6 +111,7 @@ class TestCreateSubagentsItemsMode:
         from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 
         mock_agent = _agent()
+        mock_agent.subagents.runtime_db.main_agent_run_stop_fenced.return_value = False
         mock_agent.subagents.create_run.side_effect = _create_run_sequence(mock_agent)
         # 本用例只验创建参数；真实接纳使用 test_runner_start_admission 的临时账本。
         monkeypatch.setattr(
