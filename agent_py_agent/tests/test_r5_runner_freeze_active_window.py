@@ -33,6 +33,9 @@ from agent_py_agent.tests.test_r3_stop_runner_proofs import (
     _queued_child,
     _settle_root,
 )
+from agent_py_agent.tests.test_r3_stop_runner_proofs import (
+    _isolated_cleanup_tracking as _isolated_cleanup_tracking,
+)
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
     _receipt_path,
