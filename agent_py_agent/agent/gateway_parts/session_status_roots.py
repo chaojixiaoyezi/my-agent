@@ -41,7 +41,8 @@ def status_lineage(threads, scope, home):
     head = None
     lineage = {}
     while thread_id:
-        if time.monotonic() >= deadline:
+        # 当前绑定至少核验一次点读；历史预算只截断额外的继任和前驱。
+        if observed and time.monotonic() >= deadline:
             return tuple(lineage.values()), "STATUS_ROOTS_LINEAGE_BUDGET"
         verified_head = (head,) if head is not None else ()
         row = observed.get(thread_id)

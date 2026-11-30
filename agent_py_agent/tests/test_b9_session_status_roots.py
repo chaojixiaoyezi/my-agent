@@ -1,3 +1,5 @@
+import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -82,6 +84,15 @@ def test_old_binding_index_resolves_same_chain():
         (threads.head, threads.middle, threads.old), "",
     )
     assert threads.reads == ["old", "middle", "head"]
+
+
+def test_elapsed_lineage_budget_never_follows_unverified_successor(monkeypatch):
+    threads = _Threads()
+    threads.binding_head = "old"
+    ticks = iter((0, (session_status_roots.STORAGE_LANE_SLICE_MS + 1) / 1_000))
+    monkeypatch.setattr(session_status_roots, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    assert session_status_roots.status_lineage(threads, SCOPE, HOME) == ((), "STATUS_ROOTS_LINEAGE_BUDGET")
+    assert threads.reads == ["old"]
 
 
 def test_roots_match_only_proven_threads_and_typed_claims(monkeypatch):
@@ -199,3 +210,56 @@ def test_status_current_head_survives_bad_predecessor(m21_gateway):
     assert status["background_roots"] == []
     assert status["background_roots_coverage"] == "partial"
     assert status["background_roots_gap"] == "STATUS_ROOTS_SCOPE_CONFLICT"
+
+
+@pytest.mark.parametrize("scope_conflict", [False, True])
+def test_post_stop_status_checks_bound_head_after_lineage_deadline(m21_gateway, monkeypatch, scope_conflict):
+    from agent_py_agent.agent.conversation.store_threads import ThreadStore
+    from agent_py_agent.agent.gateway_parts import control_service
+
+    agent, paths, _ = m21_gateway
+    thread = m21._thread(m21_gateway)
+    m21._queued(m21_gateway, thread, "lineage-deadline")
+    code, stopped = m21._post(m21_gateway, "/client/turn-stop", {
+        "scope": "session", "message_id": "lineage-deadline-stop",
+    })
+    m21._assert_settled_stop(code, stopped)
+    assert (paths.terminal / "lineage-deadline.json").is_file()
+    if scope_conflict:
+        agent.conversation_store.threads.update_atomic(
+            thread.thread_id, lambda row: replace(row, channel_bindings=()),
+        )
+
+    clock = threading.local()
+    read_binding = ThreadStore._read_binding_report
+    read_lineage = control_service.status_lineage
+    reasons = []
+
+    def binding(store, key):
+        result = read_binding(store, key)
+        if result == (thread.thread_id, None):
+            clock.skew = (session_status_roots.STORAGE_LANE_SLICE_MS + 1) / 1_000
+        return result
+
+    def lineage(store, request_scope, home):
+        clock.skew = 0
+        rows, reason = read_lineage(store, request_scope, home)
+        reasons.append(reason)
+        return rows, reason
+
+    monkeypatch.setattr(ThreadStore, "_read_binding_report", binding)
+    monkeypatch.setattr(control_service, "status_lineage", lineage)
+    monkeypatch.setattr(session_status_roots, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() + getattr(clock, "skew", 0), time=time.time,
+    ))
+    code, result = m21._control(m21_gateway, "/status", "lineage-deadline-status")
+    assert code == 200
+    if scope_conflict:
+        assert reasons == ["STATUS_ROOTS_SCOPE_CONFLICT"]
+        assert result["error_code"] == "CONVERSATION_STATUS_COVERAGE_UNKNOWN"
+        assert result["coverage_gaps"] == ["STATUS_THREAD_UNRESOLVED"]
+    else:
+        assert reasons == [""]
+        assert result["ok"] and result["task_status"]["state"] == "idle", result
+        assert result["task_status"]["background_roots_coverage"] == "known"
+        assert result["read_view"]["coverage"] == "partial"
