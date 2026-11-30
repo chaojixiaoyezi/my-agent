@@ -33,7 +33,12 @@ from ....common.value_parsing import text_value
 from ....concurrency.retry import retry_remaining_seconds
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from ....io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
-from ....io.sqlite_pool import PooledSqlite, nonblocking_sqlite_checkout, sqlite_checkout_may_wait
+from ....io.sqlite_pool import (
+    PooledSqlite,
+    nonblocking_sqlite_checkout,
+    retire_idle_connections,
+    sqlite_checkout_may_wait,
+)
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
@@ -183,6 +188,12 @@ class _RunIndexPool(PooledSqlite):
                     )
             if checked_main is not None:
                 state.file_binding = current, sidecars
+
+    def _bind_born_main(self, main):
+        # 只由原写者门内的新库出生路径调用。旧侧车 inode 可被新一代重新分配。
+        _, state = self._state()
+        with state.lock:
+            state.file_binding = (main.st_dev, main.st_ino), {}
 
     def _cached_schema_current(self, db):
         if not self._schema_current(db):
@@ -663,15 +674,7 @@ class SubagentRunIndex:
             return True
         if not isinstance(error.__cause__, FileNotFoundError):
             return False
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            try:
-                Path(f"{self.path}{suffix}").lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-            return False
-        return True
+        return _sqlite_family_absent(self.path)
 
     def _open_verified(self) -> sqlite3.Connection:
         """冷开复核目录和边车文件，不开关可能持有记录锁的数据库 FD。"""
@@ -683,11 +686,18 @@ class SubagentRunIndex:
                 root = os.fstat(parent_fd)
             else:
                 root = nofollow_fs._portable_directory(self.workspace, (), create=False).lstat()
+            born_without_family = False
             if not self.read_only:
-                ensure_private_sqlite_birth(self.path, parent_fd=parent_fd)
+                family_absent = _sqlite_family_absent(self.path)
+                born_without_family = ensure_private_sqlite_birth(self.path, parent_fd=parent_fd) and family_absent
             files = _sqlite_file_infos(self.path, tighten=not self.read_only)
-            _verify_sqlite_files(self.workspace, self.path, root, files)
+            verified = _verify_sqlite_files(self.workspace, self.path, root, files)
             self._pool._check_file_binding(files)
+            if born_without_family:
+                _require_empty_sqlite_birth(self.path, verified)
+                # 必须在 SQLite 建立本代 WAL 前关闭旧空闲者，避免旧关闭操作碰到新侧车。
+                retire_idle_connections(path=self.path, now=float("inf"))
+                _require_empty_sqlite_birth(self.path, _verify_sqlite_files(self.workspace, self.path, root, files))
 
             uri = self.path.absolute().as_uri() + ("?mode=ro" if self.read_only else "?mode=rw")
             if self.read_only:
@@ -701,7 +711,9 @@ class SubagentRunIndex:
             db = sqlite3.connect(uri, uri=True, timeout=0 if self.read_only or not may_wait else 5,
                                  check_same_thread=False, cached_statements=0, factory=_RunIndexConnection)
             try:
-                _verify_sqlite_files(self.workspace, self.path, root, files)
+                verified = _verify_sqlite_files(self.workspace, self.path, root, files)
+                if born_without_family:
+                    self._pool._bind_born_main(_require_empty_sqlite_birth(self.path, verified))
                 if self.read_only:
                     db.execute("PRAGMA query_only=ON").close()
                 else:
@@ -2088,15 +2100,39 @@ def _sqlite_file_infos(path: Path, *, main=None, tighten=False) -> dict:
     return files
 
 
-def _verify_sqlite_files(workspace: Path, path: Path, root, pinned: dict) -> None:
+def _sqlite_family_absent(path: Path) -> bool:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            Path(f"{path}{suffix}").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _require_empty_sqlite_birth(path: Path, files: dict) -> os.stat_result:
+    main = files[path]
+    if len(files) != 1 or main.st_size != 0:
+        raise SubagentRunIndexUnavailable(
+            "subagent run index birth no longer has an empty main without sidecars; "
+            "effect_outcome=database_birth_published; next_action=verify the database family before retrying"
+        )
+    return main
+
+
+def _verify_sqlite_files(workspace: Path, path: Path, root, pinned: dict) -> dict:
     current = workspace.lstat()
     if (not stat.S_ISDIR(current.st_mode) or _reparse_point(current)
             or (current.st_dev, current.st_ino) != (root.st_dev, root.st_ino)):
         raise OSError("private SQLite directory identity changed")
-    for candidate, info in _sqlite_file_infos(path).items():
+    files = _sqlite_file_infos(path)
+    for candidate, info in files.items():
         opened = pinned.get(candidate)
         if opened is not None and (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
             raise OSError("private SQLite file identity changed")
+    return files
 
 
 # LLM: 身份序列化不计算权限，仅使共享 helper 产生的元组和路径等值可被 SQL 精确比较。

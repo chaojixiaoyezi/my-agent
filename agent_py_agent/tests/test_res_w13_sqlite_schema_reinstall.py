@@ -309,6 +309,48 @@ def test_run_projection_does_not_create_main_with_retained_sidecar(tmp_path):
     assert not index.path.exists() and retained.stat() == before
 
 
+@pytest.mark.parametrize("portable", [False, True])
+def test_run_projection_rebuilds_after_deleted_sidecar_inode_reuse(tmp_path, monkeypatch, portable):
+    if portable:
+        _portable(monkeypatch)
+    manager = SubAgentManager(tmp_path / "subagents", workspace_root=tmp_path)
+    first = manager.create_run(goal="canonical fixture")
+    index = manager.persistence.run_index
+    _, state = index._pool._state()
+    old_main, old_sidecars = state.file_binding
+    wal = Path(f"{index.path}-wal")
+    original_install = index._pool._ensure_schema
+    reused = []
+
+    def install(db):
+        migrated = original_install(db)
+        if migrated:
+            main, sidecar = index.path.lstat(), wal.lstat()
+            assert (main.st_dev, main.st_ino) != old_main
+            # 文件与 SQL 都走真实路径，只确定性模拟内核将旧侧车的 inode 交给新 WAL。
+            with state.lock:
+                old_sidecars[wal] = (sidecar.st_dev, sidecar.st_ino)
+            reused.append(True)
+        return migrated
+
+    invalidate(index.path)
+    index.path.replace(tmp_path / "previous-main.sqlite3")
+    _family(index.path)
+    assert all(not Path(f"{index.path}{suffix}").exists() for suffix in ("", "-wal", "-shm", "-journal"))
+    monkeypatch.setattr(index._pool, "_ensure_schema", install)
+    with pytest.raises(SubagentRunIndexUnavailable, match="FileNotFoundError"):
+        manager.persistence.prepare_run_index_for_read()
+    worker = manager.persistence._run_index_maintenance_thread
+    assert worker is not None
+    worker.join(timeout=8)
+    assert not worker.is_alive()
+    report = manager.persistence._run_index_maintenance_report
+    assert reused == [True]
+    assert report["complete"] and not report["errors"], report
+    assert index.known_ids((first.id,)) == {first.id}
+    assert manager.create_run(goal="next fixture").id != first.id
+
+
 @pytest.mark.parametrize('portable', [False, True])
 def test_collaboration_rebuild_preserves_canonical_case_and_legacy_roster(tmp_path, monkeypatch, portable):
     if portable:
