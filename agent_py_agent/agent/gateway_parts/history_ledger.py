@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
+from ..concurrency.retry import jittered_backoff
 from ..conversation.message_scan import (
     TRANSCRIPT_MAX_SEGMENT_BYTES,
     TranscriptReader,
@@ -113,6 +114,17 @@ def _prepare_history_schema(conn, *, empty_birth):
     ''')
 
 
+def _is_transient_sqlite_lock_error(exc: BaseException) -> bool:
+    """只匹配瞬时 SQLITE_BUSY / SQLITE_LOCKED，绝不掩盖损坏或结构异常。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", 0)
+    if code:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
 class GatewayHistoryLedger:
     def __init__(self, store):
         self.store = store
@@ -129,7 +141,12 @@ class GatewayHistoryLedger:
                 s_info = Path(str(abs_path) + suffix).lstat()
             except FileNotFoundError:
                 return None
-            if not stat.S_ISREG(s_info.st_mode) or s_info.st_nlink != 1:
+            if not stat.S_ISREG(s_info.st_mode):
+                raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+            # SQLite 关闭最后一条连接摘除 WAL/SHM 时，lstat 可能短暂看到 st_nlink==0 的过渡态；按不存在处理。
+            if s_info.st_nlink == 0 and suffix in ("-wal", "-shm"):
+                return None
+            if s_info.st_nlink != 1:
                 raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
             return s_info
 
@@ -372,21 +389,49 @@ class GatewayHistoryLedger:
                         post_version = conn.execute('PRAGMA schema_version').fetchone()[0]
                         _remember_ledger_schema(abs_path, post_info, post_version)
 
-            with scoped_connection(self.path, False, connect, admission_wait_seconds=sqlite_timeout,
-                                   prepare=prepare) as conn:
+            max_retries = 3 if (blocking and float(sqlite_timeout) > 0) else 0
+            retry_attempt = 0
+            while True:
+                cm = scoped_connection(
+                    self.path, False, connect, admission_wait_seconds=sqlite_timeout,
+                    prepare=prepare,
+                )
+                conn = None
+                entered = False
                 try:
+                    conn = cm.__enter__()
+                    entered = True
                     current = self.path.lstat()
                     if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
                         raise DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: index transaction not_started")
                     conn.execute('BEGIN' if repair_thread is not None else 'BEGIN IMMEDIATE')
-                    yield conn
-                    current = self.path.lstat()
-                    if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
-                        raise DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: inspect original effects before retry")
-                    conn.commit()
-                except BaseException:
-                    conn.rollback()
+                except BaseException as exc:
+                    if entered:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                        finally:
+                            cm.__exit__(type(exc), exc, exc.__traceback__)
+                    if retry_attempt < max_retries and _is_transient_sqlite_lock_error(exc):
+                        retry_attempt += 1
+                        time.sleep(jittered_backoff(retry_attempt, base_delay=0.01, max_delay=0.08))
+                        continue
                     raise
+                break
+            try:
+                yield conn
+                current = self.path.lstat()
+                if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+                    raise DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: inspect original effects before retry")
+                conn.commit()
+            except BaseException as exc:
+                try:
+                    conn.rollback()
+                finally:
+                    cm.__exit__(type(exc), exc, exc.__traceback__)
+                raise
+            else:
+                cm.__exit__(None, None, None)
 
     def _snapshot(self, thread):
         path = self.store.storage.message_path(thread)
@@ -408,7 +453,7 @@ class GatewayHistoryLedger:
             return None
         return json.dumps(proof.get("revision"))
 
-    def append_index_ready(self, conn, thread, *, progress=None):
+    def append_index_ready(self, conn, thread, *, progress=None, read_only: bool = False):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
         identity, end, stamp = self._snapshot(thread)
         row = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
@@ -416,7 +461,9 @@ class GatewayHistoryLedger:
             revision = self.store.messages.history_revision(thread)
             if self.covered_revision(conn, thread, row) == json.dumps(revision):
                 return True
-            return self.catch_up(conn, thread, progress=progress)
+            return False if read_only else self.catch_up(conn, thread, progress=progress)
+        if read_only:
+            return False
         if end == 0:
             return self.catch_up(conn, thread, progress=progress)
         if row is not None and type(row[1]) is int and 0 <= row[1] < end and end - row[1] <= 256 * 1024:

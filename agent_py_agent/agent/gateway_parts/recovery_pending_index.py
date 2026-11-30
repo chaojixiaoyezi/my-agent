@@ -46,6 +46,110 @@ _INPROC_AUDIT_CURSORS_LOCK = threading.Lock()
 _INPROC_AUDIT_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], str] = OrderedDict()
 _INPROC_AUDIT_CURSORS_MAX = 512
 
+# 进程内有界目录扫描游标缓存，未完成目录页且无写变更时免除每页 SQLite 写事务。
+_INPROC_SCAN_CURSORS_LOCK = threading.Lock()
+_INPROC_SCAN_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], tuple[str, str, str]] = OrderedDict()
+_INPROC_SCAN_DB_MARKERS: dict[tuple[str, tuple[int, int] | None, str], tuple[str, ...]] = {}
+_INPROC_SCAN_CURSORS_MAX = 4096
+
+
+def _resolved_db_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path.absolute())
+
+
+def _clear_inproc_scan_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str) -> None:
+    resolved = _resolved_db_key(path)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        for existing_key in [
+            k for k in _INPROC_SCAN_CURSORS
+            if k[0] == resolved and k[2] == kind
+        ]:
+            _INPROC_SCAN_CURSORS.pop(existing_key, None)
+            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
+
+
+def _get_inproc_scan_cursor(
+    path: Path,
+    db_identity: tuple[int, int] | None,
+    kind: str,
+    directory_identity: str,
+    db_marker: tuple[str, ...],
+) -> tuple[str, str, str] | None:
+    if db_identity is None:
+        return None
+    resolved = _resolved_db_key(path)
+    key = (resolved, db_identity, kind)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        for existing_key in [
+            k for k in _INPROC_SCAN_CURSORS
+            if k[0] == resolved and k[2] == kind and k[1] != db_identity
+        ]:
+            _INPROC_SCAN_CURSORS.pop(existing_key, None)
+            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
+        entry = _INPROC_SCAN_CURSORS.get(key)
+        marker = _INPROC_SCAN_DB_MARKERS.get(key)
+        if entry is None:
+            return None
+        if entry[0] != directory_identity or marker != db_marker:
+            _INPROC_SCAN_CURSORS.pop(key, None)
+            _INPROC_SCAN_DB_MARKERS.pop(key, None)
+            return None
+        _INPROC_SCAN_CURSORS.move_to_end(key)
+        return entry
+
+
+def _set_inproc_scan_cursor(
+    path: Path,
+    db_identity: tuple[int, int] | None,
+    kind: str,
+    directory_identity: str,
+    cookie: str,
+    pass_stamp: str,
+    db_marker: tuple[str, ...],
+) -> None:
+    if db_identity is None:
+        return
+    resolved = _resolved_db_key(path)
+    key = (resolved, db_identity, kind)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        for existing_key in [
+            k for k in _INPROC_SCAN_CURSORS
+            if k[0] == resolved and k[2] == kind and k[1] != db_identity
+        ]:
+            _INPROC_SCAN_CURSORS.pop(existing_key, None)
+            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
+        _INPROC_SCAN_CURSORS[key] = (directory_identity, cookie, pass_stamp)
+        _INPROC_SCAN_DB_MARKERS[key] = db_marker
+        _INPROC_SCAN_CURSORS.move_to_end(key)
+        while len(_INPROC_SCAN_CURSORS) > _INPROC_SCAN_CURSORS_MAX:
+            evicted_key, _ = _INPROC_SCAN_CURSORS.popitem(last=False)
+            _INPROC_SCAN_DB_MARKERS.pop(evicted_key, None)
+
+
+def _has_active_inproc_scan_cursor(
+    path: Path,
+    db_identity: tuple[int, int] | None,
+    kind: str,
+    db_marker: tuple[str, ...],
+) -> bool:
+    if db_identity is None:
+        return False
+    resolved = _resolved_db_key(path)
+    key = (resolved, db_identity, kind)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        entry = _INPROC_SCAN_CURSORS.get(key)
+        marker = _INPROC_SCAN_DB_MARKERS.get(key)
+        if entry is None:
+            return False
+        if marker != db_marker:
+            _INPROC_SCAN_CURSORS.pop(key, None)
+            _INPROC_SCAN_DB_MARKERS.pop(key, None)
+            return False
+        return bool(entry[1])
+
 
 def _get_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str, fallback: str) -> str:
     if db_identity is None:
@@ -612,7 +716,9 @@ class RecoveryPendingIndex:
             raise ValueError("invalid recovery projection kind")
         directory = Path(directory)
         database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
-        db_after, previous_identity, cookie, directory_stamp, pass_stamp, scan_after = position
+        snapshot_sequence, snapshot_progress = sequence, progress
+        db_after, previous_identity, db_cookie, directory_stamp, db_pass_stamp, scan_after = position
+        db_marker = position[1:]
 
         try:
             info = directory.lstat()
@@ -623,15 +729,29 @@ class RecoveryPendingIndex:
         identity = (info.st_dev, info.st_ino) if info else None
         names, invalid = [], []
         scan = False
+        complete = False
+        next_cookie = ""
+        directory_identity = ""
+        pass_stamp = db_pass_stamp
         if info is not None:
             directory_identity = f"{info.st_dev}:{info.st_ino}"
             stamp = f"{directory_identity}:{info.st_mtime_ns}:{info.st_ctime_ns}"
             if previous_identity != directory_identity:
-                cookie = ""
+                db_cookie = ""
+            cached_scan = _get_inproc_scan_cursor(
+                self.path, database_identity, kind, directory_identity, db_marker,
+            )
+            if cached_scan is not None:
+                cookie, pass_stamp = cached_scan[1], cached_scan[2]
+            else:
+                cookie = db_cookie
+                pass_stamp = db_pass_stamp if cookie else stamp
             scan = bool(cookie or force or stamp != directory_stamp or time.time() >= float(scan_after or 0))
             if scan:
                 names, next_cookie, complete = directory_page(directory, cookie)
                 pass_stamp = pass_stamp if cookie else stamp
+        else:
+            _clear_inproc_scan_cursor(self.path, database_identity, kind)
 
         if info is not None and not rows and not after and not scan:
             # 空页也无待发布的游标；并发进入的新责任由写前登记自身保留。
@@ -671,31 +791,41 @@ class RecoveryPendingIndex:
 
         entries_need_write = any(_needs_observe(key, original) for key, original in known.items())
         next_after = rows[-1][0] if rows else ""
-        if not entries_need_write and not scan:
+        if not entries_need_write and (not scan or (not force and not invalid and not complete)):
             current_rows = None
             if rows:
                 with self._read_connection() as db:
-                    if (self._get(db, "sequence", "0"), self._get(db, f"progress_{kind}", "0")) != (sequence, progress):
+                    if (self._get(db, "sequence", "0"), self._get(db, f"progress_{kind}", "0")) != (
+                        snapshot_sequence, snapshot_progress
+                    ):
                         current_rows = self._page_entries(db, kind, row_known)
             audited = []
             for key, original in row_known.items():
                 if current_rows is not None and current_rows.get(key) != original:
                     continue
                 audited.append((key, original[0], original[1]))
+            # 仅在全页无新增/变更/异常且未到 EOF 时推进内存游标，免除每页 SQLite 写事务。
+            if scan:
+                _set_inproc_scan_cursor(
+                    self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
+                )
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
         with self.connect() as db:
             # 先复核原目录及游标，避免重建或并发读页回退维护水位。
             if _regular_identity(self.path) != database_identity or self._refresh_position(db, kind) != position:
+                _clear_inproc_scan_cursor(self.path, database_identity, kind)
                 return ()
             try:
                 current = directory.lstat()
             except FileNotFoundError:
                 current = None
             if current is not None and not stat.S_ISDIR(current.st_mode):
+                _clear_inproc_scan_cursor(self.path, database_identity, kind)
                 return ()
             if identity != ((current.st_dev, current.st_ino) if current else None):
+                _clear_inproc_scan_cursor(self.path, database_identity, kind)
                 return ()
             audited = []
             new_row_safe = self._get(db, "sequence", "0") == sequence
@@ -725,6 +855,8 @@ class RecoveryPendingIndex:
                 if complete:
                     self._set(db, f"directory_{kind}", pass_stamp)
                     self._set(db, f"scan_after_{kind}", time.time() + 3600)
+        if scan:
+            _clear_inproc_scan_cursor(self.path, database_identity, kind)
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
@@ -868,8 +1000,12 @@ class RecoveryPendingIndex:
             return self._caught_up(db, kind)
 
     def _caught_up(self, db, kind: str) -> bool:
-        return (not self._get(db, f"cookie_{kind}")
-                and db.execute("SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,)).fetchone() is None)
+        if self._get(db, f"cookie_{kind}"):
+            return False
+        position = self._refresh_position(db, kind)
+        if _has_active_inproc_scan_cursor(self.path, _regular_identity(self.path), kind, position[1:]):
+            return False
+        return db.execute("SELECT 1 FROM entries WHERE kind=? AND pending=1 LIMIT 1", (kind,)).fetchone() is None
 
 
 # LLM: 只认识Gateway既有两种canonical布局；不追逐marker/答复/state等派生JSON，也不扩大原写者权限。

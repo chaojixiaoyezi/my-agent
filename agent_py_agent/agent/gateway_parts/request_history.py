@@ -10,13 +10,16 @@ import logging
 import math
 import sqlite3
 import stat
+import threading
 import time
+import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..backends.reply_diagnostics import public_user_reply_diagnostic
+from ..concurrency.retry import jittered_backoff
 from ..conversation.channels import (
     LOCAL_CHAT_CHANNEL,
     LOCAL_CHAT_SOURCE,
@@ -53,6 +56,7 @@ from .history_ledger import (
     GatewayHistoryLedger,
     HistoryIndexPending,
     HistoryLedgerChanged,
+    _is_transient_sqlite_lock_error,
     acknowledge_legacy_repair_page,
     legacy_repair_page,
 )
@@ -71,6 +75,46 @@ if TYPE_CHECKING:
     from . import request_context
 
 logger = logging.getLogger(__name__)
+
+
+class _ThreadAppendLock:
+    """按线程持有强引用锁包装器，确保在锁等待/持有期间不会被 WeakValueDictionary 提前回收。"""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+    def __enter__(self) -> threading.Lock:
+        self.lock.acquire()
+        return self.lock
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.lock.release()
+
+
+_THREAD_APPEND_LOCKS_GUARD = threading.Lock()
+_THREAD_APPEND_LOCKS: weakref.WeakValueDictionary[tuple[str, str], _ThreadAppendLock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _thread_append_lock(store: object, thread_id: str) -> _ThreadAppendLock:
+    root = getattr(getattr(store, "storage", None), "root", None)
+    if root is None:
+        resolved_root = ""
+    else:
+        try:
+            resolved_root = str(Path(root).resolve())
+        except OSError:
+            resolved_root = str(Path(root).absolute())
+    key = (resolved_root, str(thread_id))
+    with _THREAD_APPEND_LOCKS_GUARD:
+        holder = _THREAD_APPEND_LOCKS.get(key)
+        if holder is None:
+            holder = _ThreadAppendLock()
+            _THREAD_APPEND_LOCKS[key] = holder
+        return holder
 
 
 # LLM: Context-only failures use Gateway's warning channel; ordinary list callers retain their error contract.
@@ -603,6 +647,14 @@ def prepare_gateway_history_index(agent, request, conversation):
 
     store = agent.conversation_store
     ledger = GatewayHistoryLedger(store)
+    try:
+        with ledger.read_connection() as ro_conn:
+            if ro_conn is not None and ledger.append_index_ready(
+                ro_conn, conversation.thread_id, read_only=True
+            ):
+                return
+    except HistoryLedgerChanged:
+        pass
     with ledger.connection() as conn:
         if ledger.append_index_ready(conn, conversation.thread_id):
             return
@@ -619,6 +671,40 @@ def prepare_gateway_history_index(agent, request, conversation):
 # 本地队列来源决定展示通道，owner provider 仍只负责身份；实时和重放不得使用不同的路径策略。
 # 仅热尾窗口的无身份坏JSON可跳过；模型解析、I/O及不完整轮转窗口仍拒绝去重判定。
 # 函数用途: 幂等追加 Gateway 消息；空正文停止、截断或错误也落 final 元数据，保留工具历史但不生成替代正文。
+def _validate_first_user_append_preflight(
+    conn: object,
+    store: object,
+    request: dict,
+    conversation: object,
+    *,
+    revision: object,
+    needs_revision: bool,
+    source_progress: dict,
+    repair_dir: Path,
+) -> None:
+    from . import request_context
+    from .request_errors import GatewayHistoryPreparationPending
+
+    if needs_revision and store.messages.history_revision(conversation.thread_id) != revision:
+        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+            **source_progress, "preflight_reason": "canonical_history_changed",
+        })
+    remaining = conn.execute(
+        "SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,),
+    ).fetchone()
+    stamp = _legacy_source_stamp(repair_dir)
+    legacy_changed = (
+        source_progress.get("legacy_source_stamp") != stamp if needs_revision else
+        stamp is not None and request_context._legacy_repairs_present(repair_dir) is not False
+    )
+    if remaining or legacy_changed:
+        if request_context._schedule_history_repair(store, conversation.thread_id):
+            raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                **source_progress, "preflight_reason": "background_repair_pending",
+            })
+        raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
+
+
 def append_gateway_conversation_message(
     agent: SimpleAgent,
     request: dict,
@@ -654,94 +740,120 @@ def append_gateway_conversation_message(
         revision = getattr(conversation, "history_revision", None)
         is_first = role == "user" and defer_index_pending
         needs_revision = is_first and revision is not None
-        with ledger.connection() as ledger_conn:
-            if is_first:
-                source_progress = getattr(conversation, "history_repair_progress", {})
-                if needs_revision and store.messages.history_revision(conversation.thread_id) != revision:
-                    raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                        **source_progress, "preflight_reason": "canonical_history_changed",
-                    })
-                remaining = ledger_conn.execute(
-                    "SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (conversation.thread_id,),
-                ).fetchone()
-                repair_dir = Path(store.storage.root) / "message_repairs"
-                stamp = _legacy_source_stamp(repair_dir)
-                legacy_changed = (source_progress.get("legacy_source_stamp") != stamp if needs_revision else
-                                  stamp is not None and request_context._legacy_repairs_present(repair_dir) is not False)
-                if remaining or legacy_changed:
-                    if request_context._schedule_history_repair(store, conversation.thread_id):
-                        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                            **source_progress, "preflight_reason": "background_repair_pending",
-                        })
-                    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
-                if needs_revision:
-                    ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
-                else:
-                    ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
-                if not ready and needs_revision:
-                    if request_context._schedule_history_repair(store, conversation.thread_id):
-                        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                            **source_progress, "preflight_reason": "background_repair_pending",
-                        })
-                    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
-            else:
-                ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
-            if ready:
-                normalized_part_id = (
-                    str(assistant_part_id or "final").strip() or "final" if role == "assistant" else ""
+        normalized_part_id = (
+            str(assistant_part_id or "final").strip() or "final" if role == "assistant" else ""
+        )
+        execution_attempt_id = str(request.get("execution_attempt_id") or "")
+        turn_end_reason = assistant_turn.end_reason if assistant_turn else ""
+        source_progress = getattr(conversation, "history_repair_progress", {}) if is_first else {}
+        repair_dir = Path(store.storage.root) / "message_repairs"
+
+        with _thread_append_lock(store, conversation.thread_id):
+            ready = False
+            already_matched = False
+            ro_verified = False
+            # 先走无锁只读快照检查；稳态已追平线程无需对 .gateway-history.sqlite3 加写锁。
+            try:
+                with ledger.read_connection() as ro_conn:
+                    if ro_conn is not None:
+                        if is_first:
+                            _validate_first_user_append_preflight(
+                                ro_conn, store, request, conversation,
+                                revision=revision, needs_revision=needs_revision,
+                                source_progress=source_progress, repair_dir=repair_dir,
+                            )
+                        if ledger.append_index_ready(ro_conn, conversation.thread_id, read_only=True):
+                            ro_verified = True
+                            ready = True
+                            already_matched = ledger.matches(
+                                ro_conn, conversation.thread_id, role=role, request_id=request_id,
+                                channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
+                                execution_attempt_id=execution_attempt_id,
+                                turn_end_reason=turn_end_reason,
+                            )
+            except HistoryLedgerChanged:
+                ro_verified = False
+                ready = False
+                already_matched = False
+
+            if not ro_verified:
+                with ledger.connection() as ledger_conn:
+                    if is_first:
+                        _validate_first_user_append_preflight(
+                            ledger_conn, store, request, conversation,
+                            revision=revision, needs_revision=needs_revision,
+                            source_progress=source_progress, repair_dir=repair_dir,
+                        )
+                        if needs_revision:
+                            ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
+                        else:
+                            ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
+                        if not ready and needs_revision:
+                            if request_context._schedule_history_repair(store, conversation.thread_id):
+                                raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                                    **source_progress, "preflight_reason": "background_repair_pending",
+                                })
+                            raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
+                    else:
+                        ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
+                    if ready:
+                        already_matched = ledger.matches(
+                            ledger_conn, conversation.thread_id, role=role, request_id=request_id,
+                            channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
+                            execution_attempt_id=execution_attempt_id,
+                            turn_end_reason=turn_end_reason,
+                        )
+
+            if not ready:
+                # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
+                if defer_index_pending and role == 'user':
+                    pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
+                    if pending.progressed:
+                        raise pending
+                    raise HistoryIndexPending('GATEWAY_HISTORY_INDEX_STALLED: no proven progress; no append or automatic replay')
+                logger.warning('GATEWAY_HISTORY_INDEX_PENDING thread=%s; append not_started, retry repair', conversation.thread_id)
+                return False
+
+            if already_matched:
+                return True
+
+            entry_metadata: dict[str, object] = {
+                "conversation_request_id": request_id,
+                "gateway_request_id": request_id,
+                "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
+            }
+            entry_metadata.update(request_binding.gateway_message_work_scope(request))
+            if role == "user":
+                # 当前用户消息的消息级来源=回合冻结事实（显式不可学原样保留）；旧线程上下文无来源时
+                # 只给本条补用户对话来源，不追认历史；后台/派活唤醒不经过本入口。
+                frozen = thread_source_projection(getattr(conversation, "learning_source", None))
+                entry_metadata[LEARNING_SOURCE_KEY] = frozen or user_dialogue_projection()
+            if role == "assistant":
+                entry_metadata["assistant_part_id"] = normalized_part_id
+                if request.get("execution_attempt_id"):
+                    entry_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
+            if role == "assistant" and operation_verification is not None:
+                entry_metadata["operation_verification"] = public_operation_verification(
+                    operation_verification
                 )
-                if ledger.matches(
-                    ledger_conn, conversation.thread_id, role=role, request_id=request_id,
-                    channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
-                    execution_attempt_id=str(request.get("execution_attempt_id") or ""),
-                    turn_end_reason=assistant_turn.end_reason if assistant_turn else "",
-                ):
-                    return True
-                entry_metadata: dict[str, object] = {
-                    "conversation_request_id": request_id,
-                    "gateway_request_id": request_id,
-                    "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
-                }
-                entry_metadata.update(request_binding.gateway_message_work_scope(request))
-                if role == "user":
-                    # 当前用户消息的消息级来源=回合冻结事实（显式不可学原样保留）；旧线程上下文无来源时
-                    # 只给本条补用户对话来源，不追认历史；后台/派活唤醒不经过本入口。
-                    frozen = thread_source_projection(getattr(conversation, "learning_source", None))
-                    entry_metadata[LEARNING_SOURCE_KEY] = frozen or user_dialogue_projection()
-                if role == "assistant":
-                    entry_metadata["assistant_part_id"] = normalized_part_id
-                    if request.get("execution_attempt_id"):
-                        entry_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
-                if role == "assistant" and operation_verification is not None:
-                    entry_metadata["operation_verification"] = public_operation_verification(
-                        operation_verification
-                    )
-                if role == "assistant" and isinstance(terminal_tool_fold, dict):
-                    fold = dict(terminal_tool_fold)
-                    if fold:
-                        entry_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
-                if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
-                    entry_metadata.update(assistant_turn.metadata())
-                entry = store.messages.append(
-                    {
-                        "thread_id": conversation.thread_id,
-                        "role": role,
-                        "content": content,
-                        "channel": gateway_request_channel(request) or thread_channel(store, conversation.thread_id),
-                        "channel_message_id": channel_message_id,
-                        "metadata": entry_metadata,
-                    },
-                    **({"expected_history_revision": revision} if needs_revision else {}),
-                )
-        if not ready:
-            # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
-            if defer_index_pending and role == 'user':
-                pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
-                if pending.progressed:
-                    raise pending
-                raise HistoryIndexPending('GATEWAY_HISTORY_INDEX_STALLED: no proven progress; no append or automatic replay')
-            logger.warning('GATEWAY_HISTORY_INDEX_PENDING thread=%s; append not_started, retry repair', conversation.thread_id)
-            return False
+            if role == "assistant" and isinstance(terminal_tool_fold, dict):
+                fold = dict(terminal_tool_fold)
+                if fold:
+                    entry_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
+            if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
+                entry_metadata.update(assistant_turn.metadata())
+            # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O。
+            entry = store.messages.append(
+                {
+                    "thread_id": conversation.thread_id,
+                    "role": role,
+                    "content": content,
+                    "channel": gateway_request_channel(request) or thread_channel(store, conversation.thread_id),
+                    "channel_message_id": channel_message_id,
+                    "metadata": entry_metadata,
+                },
+                **({"expected_history_revision": revision} if needs_revision else {}),
+            )
         try:
             index_conversation_message(agent, store, entry)
         except Exception as exc:
@@ -854,9 +966,9 @@ def _queue_gateway_conversation_repair(
     try:
         from .io import write_json_file_atomic
 
-        # message_repairs 含消息正文，落盘走已私有的原子写（目录 0700、文件出生 0600）。
-        with GatewayHistoryLedger(store).connection():
-            write_json_file_atomic(path, payload)
+        # message_repairs 含消息正文，落盘走已私有的原子写（目录 0700、文件出生 0600）；
+        # 无需持 .gateway-history.sqlite3 写锁，由 _legacy_source_stamp 侦测新文件。
+        write_json_file_atomic(path, payload)
         indexed = getattr(agent, "_conversation_indexed_threads", set())
         indexed.discard(conversation.thread_id)
     except Exception as exc:
@@ -871,6 +983,23 @@ def repair_gateway_conversation_messages(
 ) -> None:
     _repair_gateway_conversation_messages(store, thread_id, load_errors, progress=progress,
         limit=limit, max_bytes=max_bytes, deadline=deadline, migrate_only=migrate_only)
+
+
+def _rebegin_ledger_transaction(conn: object, *, immediate: bool, blocking: bool) -> None:
+    if getattr(conn, "in_transaction", False):
+        return
+    sql = "BEGIN IMMEDIATE" if immediate else "BEGIN"
+    max_retries = 3 if blocking else 0
+    attempt = 0
+    while True:
+        try:
+            conn.execute(sql)
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt >= max_retries or not _is_transient_sqlite_lock_error(exc):
+                raise
+            attempt += 1
+            time.sleep(jittered_backoff(attempt, base_delay=0.01, max_delay=0.08))
 
 
 def _repair_gateway_conversation_messages(
@@ -1002,8 +1131,12 @@ def _repair_gateway_conversation_messages(
                     turn_end_reason=str(metadata.get("turn_end_reason") or ""),
                 ):
                     append_attempted = True
+                    # 先提交并释放 SQLite 写锁，避免在最多 100 条补交的 transcript I/O 期间长持写锁。
+                    if getattr(conn, "in_transaction", False):
+                        conn.commit()
                     store.messages.append(payload)
                     report["transcript_appended"] += 1
+                    _rebegin_ledger_transaction(conn, immediate=(connection is None), blocking=blocking)
                     if not ledger.catch_up(conn, thread_id):
                         raise HistoryIndexPending("GATEWAY_HISTORY_INDEX_PENDING: append committed, indexing pending; retry safely")
                 conn.execute("DELETE FROM repairs WHERE id=?", (repair_id,))
