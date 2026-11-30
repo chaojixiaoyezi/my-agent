@@ -568,6 +568,7 @@ def execute_create_subagents_service(
             and isinstance(exc, sqlite3.OperationalError)
             and classify_sqlite_operational_error(exc) == "bounded_backoff"
             and getattr(exc, "_run_authority_not_committed", False) is True
+            and getattr(exc, "_thread_rollback_failed", False) is not True
         )
         index_preflight = not materialization_started and isinstance(exc, SubagentRunIndexUnavailable)
         if not index_preflight and not pre_commit_db_busy:

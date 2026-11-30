@@ -118,7 +118,7 @@ def sqlite_attempt_busy_timeout(conn: Any, timeout_ms: int):
     try:
         yield
     finally:
-        if previous is not None and not getattr(conn, "in_transaction", False):
+        if previous is not None:
             try:
                 conn.execute(f"PRAGMA busy_timeout={previous}")
             except Exception:
@@ -131,6 +131,8 @@ def is_transient_sqlite_busy_error(exc: BaseException) -> bool:
     from ..concurrency.interrupt import is_interrupted
 
     if cancellation_requested() or is_interrupted():
+        return False
+    if getattr(exc, "_busy_retry_exhausted", False):
         return False
     if isinstance(exc, RuntimeDatabaseDeferred):
         return (

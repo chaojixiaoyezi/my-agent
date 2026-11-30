@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_py_agent.agent.subagents.model_task import TakeoverRecord
 
+import os
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
@@ -479,7 +480,7 @@ class SubAgentBaseService:
         """Register a subagent role card."""
         self.manager.cards[card.name] = card
 
-    # LLM: 原创建锁串行线程/DB/canonical 发布但不提供跨存储回滚；同一对象的建议和包首资格只初始化新 thread，锁内复核权限。
+    # LLM: 原创建锁串行线程/DB/canonical 发布，权威未提交失败时回滚本次新建的孤立子线程与目标，绝不删复用旧线程。
     # 函数用途: 创建孩子及独立会话，传递宿主首次准备材料；复用准备时拒绝输入、父代次、权限或对象漂移。
     def create_run(
         self,
@@ -495,9 +496,25 @@ class SubAgentBaseService:
                 else self._validated_prepared_run(params, prepared)
             )
             task = prepared.task
-            self._materialize_agent_thread(task, model_advice=prepared.model_advice,
-                                           package_entry_initialization=prepared.package_entry_initialization)
-            write_create_run_authority(self.manager, task, prepared.params)
+            had_existing_thread, had_existing_goal = self._existing_thread_and_goal_flags(task)
+            materialized = False
+            try:
+                self._materialize_agent_thread(
+                    task,
+                    model_advice=prepared.model_advice,
+                    package_entry_initialization=prepared.package_entry_initialization,
+                )
+                materialized = True
+                write_create_run_authority(self.manager, task, prepared.params)
+            except BaseException as exc:
+                if (not materialized) or getattr(exc, "_run_authority_not_committed", False) is True:
+                    self._rollback_uncommitted_thread_and_goal(
+                        task,
+                        exc=exc,
+                        had_existing_thread=had_existing_thread,
+                        had_existing_goal=had_existing_goal,
+                    )
+                raise
             _finalize_created_task(self.manager, task, prepared.params.parent_id)
             return task
 
@@ -591,6 +608,130 @@ class SubAgentBaseService:
         from ...conversation.goal_delegation import seed_delegated_goal
 
         seed_delegated_goal(self.manager, task)
+
+    def _existing_thread_and_goal_flags(self, task: SubAgentTask) -> tuple[bool, bool]:
+        """Inspect whether the target thread or goal file already existed before materialization."""
+        store = getattr(self.manager, "conversation_store", None)
+        thread_id = str(getattr(task, "agent_thread_id", "") or "").strip()
+        if store is None or not thread_id:
+            return False, False
+        threads = getattr(store, "threads", None)
+        thread_storage = getattr(threads, "storage", None)
+        thread_path = (
+            thread_storage.thread_path(thread_id)
+            if callable(getattr(thread_storage, "thread_path", None))
+            else None
+        )
+        if isinstance(thread_path, Path):
+            had_thread = os.path.lexists(thread_path)
+        elif callable(getattr(threads, "load", None)):
+            had_thread = threads.load(thread_id) is not None
+        else:
+            had_thread = False
+        goals = getattr(store, "goals", None)
+        goal_storage = getattr(goals, "storage", None)
+        goal_path = (
+            goal_storage.goal_path(thread_id)
+            if callable(getattr(goal_storage, "goal_path", None))
+            else None
+        )
+        had_goal = isinstance(goal_path, Path) and os.path.lexists(goal_path)
+        return had_thread, had_goal
+
+    def _rollback_uncommitted_thread_and_goal(
+        self,
+        task: SubAgentTask,
+        *,
+        exc: BaseException,
+        had_existing_thread: bool,
+        had_existing_goal: bool,
+    ) -> None:
+        """Delete freshly-materialized thread/goal files when authority write never committed."""
+        try:
+            self._delete_new_agent_thread_and_goal(
+                task,
+                had_existing_thread=had_existing_thread,
+                had_existing_goal=had_existing_goal,
+            )
+        except BaseException as rollback_exc:
+            try:
+                exc._run_authority_not_committed = False
+                exc._thread_rollback_failed = True
+                exc._thread_rollback_error = rollback_exc
+            except Exception as attr_exc:
+                raise RuntimeError("subagent thread rollback failed") from rollback_exc
+
+    def _delete_new_agent_thread_and_goal(
+        self,
+        task: SubAgentTask,
+        *,
+        had_existing_thread: bool,
+        had_existing_goal: bool,
+    ) -> None:
+        store = getattr(self.manager, "conversation_store", None)
+        thread_id = str(getattr(task, "agent_thread_id", "") or "").strip()
+        run_id = str(getattr(task, "id", "") or "").strip()
+        if store is None or not thread_id:
+            return
+        threads = getattr(store, "threads", None)
+        thread_storage = getattr(threads, "storage", None)
+        thread_path = (
+            thread_storage.thread_path(thread_id)
+            if callable(getattr(thread_storage, "thread_path", None))
+            else None
+        )
+        threads_dir = getattr(thread_storage, "threads_dir", None)
+        goals = getattr(store, "goals", None)
+        goal_storage = getattr(goals, "storage", None)
+        goal_path = (
+            goal_storage.goal_path(thread_id)
+            if callable(getattr(goal_storage, "goal_path", None))
+            else None
+        )
+        goals_dir = getattr(goal_storage, "goals_dir", None)
+
+        if not had_existing_goal and isinstance(goal_path, Path) and isinstance(goals_dir, Path):
+            if os.path.lexists(goal_path):
+                from ...common.json_io import locked_json_path
+                from ...common.nofollow_fs import unlink_file_beneath
+
+                with locked_json_path(goal_path):
+                    if os.path.lexists(goal_path):
+                        unlink_file_beneath(goals_dir, (goal_path.name,))
+                clock = getattr(goals, "clock", None)
+                if callable(getattr(clock, "clear", None)):
+                    clock.clear(thread_id)
+
+        if not had_existing_thread and isinstance(thread_path, Path) and isinstance(threads_dir, Path):
+            from ...common.json_io import locked_json_path
+            from ...common.nofollow_fs import unlink_file_beneath
+            from ...conversation.store_io import read_json_object_report
+            from ...conversation.store_threads import _drop_cached_thread
+            from ...conversation.thread_read_index import publish_thread
+
+            transition = thread_path.with_name(f".{thread_path.name}.agent-thread")
+            with locked_json_path(transition), locked_json_path(thread_path):
+                if os.path.lexists(thread_path):
+                    payload, read_error = read_json_object_report(
+                        thread_path,
+                        context="conversation.agent_thread.rollback",
+                    )
+                    if read_error is not None:
+                        raise OSError(f"cannot verify newly created thread before rollback: {read_error}")
+                    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+                    record_run_id = (
+                        str(metadata.get("agent_run_id") or "").strip()
+                        if isinstance(metadata, dict)
+                        else ""
+                    )
+                    has_bindings = bool(payload.get("channel_bindings")) if isinstance(payload, dict) else False
+                    if payload and (has_bindings or (run_id and record_run_id != run_id)):
+                        raise RuntimeError(
+                            f"refusing to rollback thread {thread_id}: unexpected owner/binding state"
+                        )
+                    unlink_file_beneath(threads_dir, (thread_path.name,))
+            _drop_cached_thread(thread_path)
+            publish_thread(threads, thread_path)
 
     # LLM: 路径来自原 manager 算法，父状态只读一次；复核只使用原准备身份和时间，不调用 ID 生成或物化工作区。
     # 函数用途: 计算一个新任务或原准备对象的创建材料，不写文件、线程或权威数据库。

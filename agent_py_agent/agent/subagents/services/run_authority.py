@@ -10,10 +10,7 @@ import logging
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
-from ...runtime_db.recovery_guard import (
-    is_transient_sqlite_busy_error,
-    retry_transient_sqlite_busy,
-)
+from ...runtime_db.recovery_guard import retry_transient_sqlite_busy
 from ..authorization_gate import AuthorizationError
 from ..models import SubAgentTask
 
@@ -41,10 +38,15 @@ def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateR
         from ...runtime_db.execution_mode import expects_managed_authority
 
         if expects_managed_authority(manager):
-            raise AuthorizationError(
+            err = AuthorizationError(
                 f"create_run: 权威库不可用（ExecutionMode.MANAGED 但 "
                 f"runtime.db 未挂载，run={task.id} 拒绝创建）"
             )
+            try:
+                err._run_authority_not_committed = True
+            except Exception:
+                pass
+            raise err
         return  # LOCAL_UNMANAGED（纯文件层/投影）→ 只走投影（显式选择）
     attrs = params.attributes if isinstance(params.attributes, dict) else {}
     task_attrs = getattr(task, "attributes", None)
@@ -59,41 +61,34 @@ def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateR
     if not owner_id:
         owner_id = str(getattr(manager, "owner_id", "") or "").strip()
     try:
-        parent = params.host_parent_execution
-        context = params.business_context
-        if context is not None and context.owner_id != owner_id:
-            raise ValueError("business child owner mismatch")
-        if context is not None and parent is None and params.parent_id:
-            raise ValueError("business child requires verified host parent execution")
-        metadata = ({"business_context": context.to_dict(), "session_task_ref": context.task_id}
-                    if context is not None and parent is None else None)
-        call_kwargs: dict[str, Any] = {
-            "owner_id": owner_id,
-            "goal": str(task.goal or "").strip(),
-            "conversation_task_id": str(attrs.get("conversation_task_id") or "").strip(),
-            "thread_id": str(attrs.get("conversation_thread_id") or "").strip(),
-            "run_id": str(task.id or "").strip(),
-            "role": str(task.role or "").strip(),
-            "parent_run_id": parent.run_id if parent is not None else str(params.parent_id or "").strip(),
-            "attempt_status": "pending",
-            **({"host_parent_execution": parent} if parent is not None else {}),
-            **({"task_run_metadata": metadata} if metadata is not None else {}),
-            **({"delegation_scope": constraints_data} if constraints_data is not None else {}),
-        }
-
-        def _write_once():
-            try:
-                return repo.record_run_creation(**call_kwargs)
-            except Exception as err:
-                # Avoid double-stacking retry budgets when repo.record_run_creation already retried.
-                if getattr(err, "_busy_retry_exhausted", False):
-                    raise
-                if is_transient_sqlite_busy_error(err):
-                    raise
-                raise
-
         try:
-            record = retry_transient_sqlite_busy(_write_once)
+            parent = params.host_parent_execution
+            context = params.business_context
+            if context is not None and context.owner_id != owner_id:
+                raise ValueError("business child owner mismatch")
+            if context is not None and parent is None and params.parent_id:
+                raise ValueError("business child requires verified host parent execution")
+            metadata = ({"business_context": context.to_dict(), "session_task_ref": context.task_id}
+                        if context is not None and parent is None else None)
+            call_kwargs: dict[str, Any] = {
+                "owner_id": owner_id,
+                "goal": str(task.goal or "").strip(),
+                "conversation_task_id": str(attrs.get("conversation_task_id") or "").strip(),
+                "thread_id": str(attrs.get("conversation_thread_id") or "").strip(),
+                "run_id": str(task.id or "").strip(),
+                "role": str(task.role or "").strip(),
+                "parent_run_id": parent.run_id if parent is not None else str(params.parent_id or "").strip(),
+                "attempt_status": "pending",
+                **({"host_parent_execution": parent} if parent is not None else {}),
+                **({"task_run_metadata": metadata} if metadata is not None else {}),
+                **({"delegation_scope": constraints_data} if constraints_data is not None else {}),
+            }
+
+            caller_budget = 0.0 if getattr(repo, "existing_only", False) else None
+            record = retry_transient_sqlite_busy(
+                lambda: repo.record_run_creation(**call_kwargs),
+                budget_seconds=caller_budget,
+            )
         except Exception as err:
             if not getattr(err, "_after_commit", False):
                 try:

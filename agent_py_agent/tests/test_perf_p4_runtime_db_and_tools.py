@@ -30,11 +30,14 @@ from agent_py_agent.agent.local_storage.tool_operations import (
 )
 from agent_py_agent.agent.runtime_db import managed_operation_store as managed
 from agent_py_agent.agent.runtime_db import recovery_guard
+from agent_py_agent.agent.runtime_db import repository as runtime_repository
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 from agent_py_agent.agent.subagents.manager import SubAgentManager
+from agent_py_agent.agent.subagents.services import base as subagent_base_service
+from agent_py_agent.agent.subagents.services.run_authority import write_create_run_authority
 from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.tool_operation_coordinator import (
@@ -58,6 +61,17 @@ def _sqlite_busy_error(message: str = "database is locked") -> sqlite3.Operation
     err.sqlite_errorcode = sqlite3.SQLITE_BUSY
     err.sqlite_errorname = "SQLITE_BUSY"
     return err
+
+
+def _persisted_child_thread_stems(agent) -> set[str]:
+    threads_dir = agent.conversation_store.storage.threads_dir
+    stems: set[str] = set()
+    for path in threads_dir.glob("*.json"):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        metadata = payload.get("metadata") if isinstance(payload, dict) else None
+        if (isinstance(metadata, dict) and metadata.get("agent_run_id")) or "agent" in path.stem:
+            stems.add(path.stem)
+    return stems
 
 
 def _make_orchestration_agent(tmp_path):
@@ -299,6 +313,7 @@ def test_create_subagents_item0_persistent_sqlite_busy_returns_not_started_and_i
 
     monkeypatch.setattr(repo, "record_run_creation", maybe_busy)
 
+    before_threads = _persisted_child_thread_stems(agent)
     params = {
         "items": [
             {
@@ -318,6 +333,7 @@ def test_create_subagents_item0_persistent_sqlite_busy_returns_not_started_and_i
     assert first.result_envelope["retryable"] is True
     assert first.result_envelope["failure_stage"] == "materialization_pre_commit"
     assert manager.list_runs() == []
+    assert _persisted_child_thread_stems(agent) - before_threads == set()
 
     # Lock clears -> retry succeeds cleanly with exactly 1 child created, idempotent on second call
     fail_busy["active"] = False
@@ -325,10 +341,12 @@ def test_create_subagents_item0_persistent_sqlite_busy_returns_not_started_and_i
     assert second.ok is True, second.output
     runs_after_second = manager.list_runs()
     assert len(runs_after_second) == 1
+    assert len(_persisted_child_thread_stems(agent) - before_threads) == 1
 
     third = orchestration_tools.execute_create_subagents_service(agent, params)
     assert third.ok is True, third.output
     assert [r.id for r in manager.list_runs()] == [runs_after_second[0].id]
+    assert len(_persisted_child_thread_stems(agent) - before_threads) == 1
 
 
 def test_create_subagents_item1_failure_still_reports_partial_creation_possible(tmp_path, monkeypatch):
@@ -346,6 +364,7 @@ def test_create_subagents_item1_failure_still_reports_partial_creation_possible(
         return real_record(*args, **kwargs)
 
     monkeypatch.setattr(repo, "record_run_creation", fail_on_second)
+    before_threads = _persisted_child_thread_stems(agent)
 
     outcome = orchestration_tools.execute_create_subagents_service(
         agent,
@@ -360,6 +379,226 @@ def test_create_subagents_item1_failure_still_reports_partial_creation_possible(
     assert outcome.effect_outcome == "unknown"
     assert outcome.result_envelope["partial_creation_possible"] is True
     assert len(manager.list_runs()) == 1
+    assert len(_persisted_child_thread_stems(agent) - before_threads) == 1
+
+
+def test_create_subagents_item0_real_begin_immediate_lock_leaves_zero_orphan_threads_and_retries_cleanly(
+    tmp_path, monkeypatch,
+):
+    agent, manager, repo, _owner_id = _make_orchestration_agent(tmp_path)
+
+    monkeypatch.setattr(recovery_guard, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_BUSY_TIMEOUT_MS", 5)
+
+    before_threads = _persisted_child_thread_stems(agent)
+    params = {
+        "items": [
+            {
+                "goal": "inspect module cleanly",
+                "thought": "t",
+                "plan": ["p"],
+                "allowed_tools": ["read_file", "get_goal", "update_goal"],
+                "attributes": {
+                    "work_scope_key": "real-busy-item-0",
+                    "persistent_goal": "finish inspection",
+                },
+            }
+        ]
+    }
+    blocker = sqlite3.connect(repo.db_path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        first = orchestration_tools.execute_create_subagents_service(agent, params)
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert first.ok is False
+    assert first.error_code == "RUNTIME_DB_RECOVERY_DEFERRED"
+    assert first.effect_outcome == "not_started"
+    assert first.result_envelope["partial_creation_possible"] is False
+    assert _persisted_child_thread_stems(agent) - before_threads == set()
+    assert list(agent.conversation_store.storage.goals_dir.glob("*.json")) == []
+    assert manager.list_runs() == []
+    with repo._runtime_connection() as conn:
+        delegation_count = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
+    assert delegation_count == 0
+
+    monkeypatch.setattr(
+        orchestration_tools,
+        "publish_created_subagents",
+        lambda req: SimpleNamespace(auto_start={"status": "not_attempted"}, conversation_bind_errors=[]),
+    )
+    second = orchestration_tools.execute_create_subagents_service(agent, params)
+    assert second.ok is True, second.output
+    new_threads = _persisted_child_thread_stems(agent) - before_threads
+    assert len(new_threads) == 1
+    assert len(list(agent.conversation_store.storage.goals_dir.glob("*.json"))) == 1
+    runs = manager.list_runs()
+    assert len(runs) == 1
+    assert runs[0].agent_thread_id in new_threads
+    with repo._runtime_connection() as conn:
+        delegation_count = conn.execute("SELECT COUNT(*) FROM delegations").fetchone()[0]
+    assert delegation_count == 1
+
+
+def test_create_subagents_item0_thread_rollback_failure_never_reports_not_started(
+    tmp_path, monkeypatch,
+):
+    agent, manager, repo, _owner_id = _make_orchestration_agent(tmp_path)
+    monkeypatch.setattr(recovery_guard, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_BUSY_TIMEOUT_MS", 5)
+
+    def broken_rollback(*args, **kwargs):
+        raise OSError("simulated thread unlink failure")
+
+    monkeypatch.setattr(
+        subagent_base_service.SubAgentBaseService,
+        "_delete_new_agent_thread_and_goal",
+        broken_rollback,
+    )
+
+    blocker = sqlite3.connect(repo.db_path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        outcome = orchestration_tools.execute_create_subagents_service(
+            agent,
+            {
+                "items": [
+                    {
+                        "goal": "inspect rollback failure",
+                        "thought": "t",
+                        "plan": ["p"],
+                        "attributes": {"work_scope_key": "rollback-fail"},
+                    }
+                ]
+            },
+        )
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert outcome.ok is False
+    assert outcome.effect_outcome == "unknown"
+    assert outcome.result_envelope["partial_creation_possible"] is True
+    assert manager.list_runs() == []
+
+
+def test_create_run_pre_existing_thread_not_deleted_on_sqlite_busy(tmp_path, monkeypatch):
+    agent, manager, repo, _owner_id = _make_orchestration_agent(tmp_path)
+    monkeypatch.setattr(recovery_guard, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_BUSY_TIMEOUT_MS", 5)
+
+    prepared = manager.base_service.prepare_run(
+        params=subagent_base_service.CreateRunParams(
+            goal="reused thread test",
+            thought="t",
+            plan=["p"],
+            owner=agent.home_paths.owner_id,
+        )
+    )
+    pre_existing = agent.conversation_store.threads.ensure_agent(
+        {
+            "thread_id": prepared.task.agent_thread_id,
+            "agent_run_id": prepared.task.id,
+            "canonical_user_id": agent.home_paths.owner_id,
+            "owner_id": agent.home_paths.owner_id,
+        }
+    )
+    thread_path = agent.conversation_store.storage.thread_path(pre_existing.thread_id)
+    assert thread_path.exists()
+
+    blocker = sqlite3.connect(repo.db_path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            manager.create_run(params=prepared.params, prepared=prepared)
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert thread_path.exists()
+    assert manager.list_runs() == []
+
+
+def test_sqlite_attempt_busy_timeout_restores_timeout_inside_active_transaction(tmp_path):
+    db_path = tmp_path / "timeout_probe.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("CREATE TABLE IF NOT EXISTS probe(x INTEGER)")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        assert conn.in_transaction is True
+        with pytest.raises(RuntimeError, match="abort inside tx"):
+            with recovery_guard.sqlite_attempt_busy_timeout(conn, 2500):
+                assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 2500
+                raise RuntimeError("abort inside tx")
+        assert conn.in_transaction is True
+        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 30000
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+        conn.close()
+
+
+def test_run_authority_does_not_stack_retry_after_exhausted_or_existing_only(tmp_path, monkeypatch):
+    busy_exhausted = _sqlite_busy_error("already exhausted")
+    busy_exhausted._busy_retry_exhausted = True
+    assert recovery_guard.is_transient_sqlite_busy_error(busy_exhausted) is False
+
+    agent, manager, repo, owner_id = _make_orchestration_agent(tmp_path)
+    monkeypatch.setattr(recovery_guard, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(runtime_repository, "RUNTIME_WRITE_BUSY_TIMEOUT_MS", 5)
+
+    sleeps = []
+    monkeypatch.setattr(recovery_guard.time, "sleep", lambda s: sleeps.append(s))
+
+    real_record = repo.record_run_creation
+    authority_calls = {"n": 0}
+
+    def counted_record(*args, **kwargs):
+        authority_calls["n"] += 1
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "record_run_creation", counted_record)
+
+    prepared = manager.base_service.prepare_run(
+        params=subagent_base_service.CreateRunParams(
+            goal="no stacked retry",
+            thought="t",
+            plan=["p"],
+            owner=owner_id,
+        )
+    )
+    blocker = sqlite3.connect(repo.db_path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError) as exc_info:
+            write_create_run_authority(manager, prepared.task, prepared.params)
+        assert getattr(exc_info.value, "_busy_retry_exhausted", False) is True
+        assert getattr(exc_info.value, "_run_authority_not_committed", False) is True
+        # Outer retry_transient_sqlite_busy in write_create_run_authority must not invoke repo.record_run_creation a second time.
+        assert authority_calls["n"] == 1
+
+        existing_only_repo = RuntimeRepository(repo.db_path, existing_only=True)
+        ro_manager = SimpleNamespace(runtime_db=existing_only_repo, owner_id=owner_id)
+        monkeypatch.setattr(recovery_guard, "RUNTIME_WRITE_RETRY_BUDGET_SECONDS", 10.0)
+        sleeps.clear()
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError) as ro_exc:
+            write_create_run_authority(ro_manager, prepared.task, prepared.params)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert sleeps == []
+        assert getattr(ro_exc.value, "_run_authority_not_committed", False) is True
+    finally:
+        blocker.rollback()
+        blocker.close()
 
 
 # ---------------------------------------------------------------------------
