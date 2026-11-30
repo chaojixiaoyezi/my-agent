@@ -11,7 +11,7 @@
 [![Lint](https://github.com/chaojixiaoyezi/my-agent/actions/workflows/lint.yml/badge.svg)](https://github.com/chaojixiaoyezi/my-agent/actions/workflows/lint.yml)
 [![License: Proprietary](https://img.shields.io/badge/license-Proprietary%20(All%20Rights%20Reserved)-red.svg)](LICENSE)
 
-- 主链路只用 Python 标准库，Python 3.10+，macOS / Linux / Windows 都能装。
+- 宿主运行需要 Python 3.14 或更新版本。当前维护的两种构建是标准 CPython 3.14 和关闭 GIL 的 CPython 3.14t，支持 macOS、Linux 和 Windows 安装。
 - 模型、密钥、权限都在 TUI 里配置，或者直接对代理说一句让它自己配；软件不预选任何模型。
 - 面向“把任务交给它、过一会儿回来看结果”的使用方式，而不是一问一答的聊天窗口。
 
@@ -307,7 +307,7 @@ python3 -m pytest agent_py_agent/tests/test_architecture_guardrails.py -q # 架�
 ```
 
 - 1,100 多个测试文件、两万余项用例，覆盖合同单测、fake tool / fake LLM、回放和少量真实环境验收；真实 TUI 验收单独记录在 [TESTS.md](TESTS.md)。
-- CI 在 Python 3.10 / 3.11 / 3.12 上运行 fast suite，`run_command` 用例在 runner 上真实使用 bubblewrap 沙箱；Full Tests 工作流每日定时运行，也可手动触发。
+- Test 使用标准 Python 3.14 的 12 个分片，`run_command` 用例在 runner 上真实使用 bubblewrap。Cross-platform guard 使用标准 3.14，独立的 3.14t 工作流覆盖自由线程运行时。Full Tests 每日定时运行，也可手动触发。
 - 测试分层与规范见 [TESTING_POLICY.md](TESTING_POLICY.md)，提交前的严格 gate 见 [开发规则](docs/development/DEVELOPMENT_RULES.md)。
 
 ## 参与开发

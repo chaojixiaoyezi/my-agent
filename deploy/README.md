@@ -45,6 +45,9 @@
 生产执行节点要求：
 
 - Linux 容器；镜像通过系统包内置 bubblewrap，wheel 里的 vendor binary 仅作同架构离线兜底。
+- 镜像默认使用标准 Python 3.14。构建时传入 `--build-arg PYTHON_FREE_THREADED=1` 可选用 3.14t，构建阶段会用 C 编译器安装 PyCryptodome。
+- 默认固定的 Watchman 发行资产适用于 Linux amd64。其它架构须提供匹配的官方资产 URL 和 SHA256。
+- 两种 ABI 都使用纯 Python psycopg 和系统 `libpq5`。直接安装 Linux 离线发行包时需预装 `libpq5`；使用桌面 OCR 时还需 `tesseract-ocr`、`tesseract-ocr-eng`、`tesseract-ocr-chi-sim` 和 `tesseract-ocr-chi-tra`。容器镜像已内置上述系统依赖。
 - Kubernetes 1.36+，节点/文件系统/CRI 支持 Pod user namespace；worker 使用 `hostUsers:false`。
 - bwrap probe 必须真实验证 namespace、owner 写入和隔离外文件不可见。失败 Pod 不 ready，worker 自身也在领取消息前退出。
 - 不允许为通过 probe 打开 `privileged` 或宿主级 `SYS_ADMIN`；不能满足时应更换支持的节点/runtime。
@@ -53,7 +56,8 @@
 
 ```bash
 # .dockerignore 只把生产源码和依赖清单送入 builder，本地 data/memory/logs 不进入 context。
-docker build -f deploy/Dockerfile --build-arg MY_AGENT_GIT_SHA="$(git rev-parse --verify HEAD)" -t my-agent:latest .
+docker build --platform linux/amd64 -f deploy/Dockerfile \
+  --build-arg MY_AGENT_GIT_SHA="$(git rev-parse --verify HEAD)" -t my-agent:latest .
 # 在最终 runtime/security context 中验 bwrap；必须退出 0。
 docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m \
   --cap-drop=ALL --security-opt=no-new-privileges \

@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import sysconfig
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,9 +24,9 @@ import pytest
 from scripts.private_release import build, configure, installer
 
 
-# LLM: 只生成临时发行清单和配置；不启动解释器或服务，默认保留旧3.11样本。
+# LLM: 只生成临时发行清单和配置；不启动解释器或服务，旧运行时须由升级用例显式指定。
 # 函数用途: 为新旧Python目录布局构造可校验的离线包。
-def _bundle(root: Path, version="test.1", *, python_dir="python3.11") -> Path:
+def _bundle(root: Path, version="test.1", *, python_dir="python3.14") -> Path:
     package = root / "runtime/lib" / python_dir / "site-packages/agent_py_agent/config"
     package.mkdir(parents=True)
     (package / "agent_config.yaml").write_text('workspace_root: ""\ngateway_port: 8420\n', encoding="utf-8")
@@ -37,11 +38,11 @@ def _bundle(root: Path, version="test.1", *, python_dir="python3.11") -> Path:
 
 # LLM: 仅观察临时prefix的真实os.replace；配置和工作区使用原字节比较，不替代安装逻辑。
 # 函数用途: 验证3.11旧安装升级到新解释器布局时，current一次原子切换且数据不丢。
-@pytest.mark.parametrize("python_dir", ["python3.12", "python3.14", "python3.14t"])
+@pytest.mark.parametrize("python_dir", ["python3.14", "python3.14t"])
 def test_cross_python_upgrade_preserves_data_and_switches_current_atomically(tmp_path, monkeypatch, python_dir):
     monkeypatch.setattr(installer, "active_processes", lambda _: [])
     prefix = tmp_path / "installed"
-    installer.install(_bundle(tmp_path / "old", "old.311"), prefix)
+    installer.install(_bundle(tmp_path / "old", "old.311", python_dir="python3.11"), prefix)
     old = (prefix / "current").resolve()
     config = prefix / "data/config/agent_config.yaml"
     config.write_bytes(b'gateway_port: 19420\nmodel_name: "private choice"\nworkspace_root: ""\n')
@@ -80,7 +81,7 @@ def test_cross_python_upgrade_preserves_data_and_switches_current_atomically(tmp
 def test_python314_upgrade_failed_switch_keeps_old_current_and_data(tmp_path, monkeypatch):
     monkeypatch.setattr(installer, "active_processes", lambda _: [])
     prefix = tmp_path / "installed"
-    installer.install(_bundle(tmp_path / "old", "old.311"), prefix)
+    installer.install(_bundle(tmp_path / "old", "old.311", python_dir="python3.11"), prefix)
     old = (prefix / "current").resolve()
     config = prefix / "data/config/agent_config.yaml"
     work = installer.workspace_path(prefix) / "keep.txt"
@@ -141,7 +142,7 @@ def test_bad_payload_does_not_switch_installed_release(tmp_path, monkeypatch):
     prefix = tmp_path / "install"
     installer.install(_bundle(tmp_path / "first"), prefix)
     damaged = _bundle(tmp_path / "second", "test.2")
-    (damaged / "runtime/lib/python3.11/site-packages/agent_py_agent/config/agent_config.yaml").write_text("corrupted")
+    (damaged / "runtime/lib/python3.14/site-packages/agent_py_agent/config/agent_config.yaml").write_text("corrupted")
     with pytest.raises(ValueError, match="校验失败"):
         installer.install(damaged, prefix)
     assert (prefix / "current").resolve().name == "test.1"
@@ -741,10 +742,13 @@ def test_installer_maintenance_pauses_real_supervisor_health_entry(update_instal
 @pytest.fixture
 def c4_build_case(tmp_path, monkeypatch):
     root, helpers, output = tmp_path / 'bundle', tmp_path / 'helpers', tmp_path / 'output'
-    package = root / 'runtime/lib/python3.11/site-packages/agent_py_agent'
+    python_layout = "python3.14t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "python3.14"
+    package = root / "runtime/lib" / python_layout / "site-packages/agent_py_agent"
     for path in (root / 'runtime/bin', root / 'native/lib', package / 'vendor/bin', package / 'vendor/bubblewrap', package / 'config', helpers):
         path.mkdir(parents=True, exist_ok=True)
-    (root / 'runtime/bin/python3').write_bytes(b'synthetic runtime')
+    python = root / "runtime/bin/python3"
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
     (root / 'native/bwrap').write_bytes(b'synthetic bwrap')
     (root / 'native/lib/libfixture.so').write_bytes(b'synthetic library')
     (root / 'native/PROVENANCE.txt').write_text('synthetic provenance')
@@ -862,9 +866,9 @@ def test_c4_build_refuses_missing_cli_backend_before_publishing(c4_build_case, m
 
 
 # LLM: 仅改合成构建样本的Python目录并补齐原生资源；不把ELF样本当作可运行后端。
-# 函数用途: 复用原构建入口测试3.12、3.14与free-threaded布局。
+# 函数用途: 复用原构建入口测试标准与 free-threaded 布局。
 def _prepare_python_build(case, python_dir):
-    current = case.root / "runtime/lib/python3.11"
+    current = case.package.parent.parent
     if python_dir != current.name:
         current.rename(current.with_name(python_dir))
     package = case.root / "runtime/lib" / python_dir / "site-packages/agent_py_agent"
@@ -877,14 +881,16 @@ def _prepare_python_build(case, python_dir):
 
 
 # LLM: 真实调用构建/清单核验/安装；解释器与原生资源是合成文件，未证明Linux运行时可启动。
-# 函数用途: 验证新旧运行时布局都能构建归档、首装并升级既有安装。
+# 函数用途: 验证两个受支持布局都能构建归档、首装并升级旧安装。
 @pytest.mark.parametrize("python_dir,version", [
-    ("python3.11", "3.11.15"), ("python3.12", "3.12"),
     ("python3.14", "3.14.4"), ("python3.14t", "3.14.4"),
 ])
 def test_python_runtime_bundle_builds_verifies_installs_and_upgrades(c4_build_case, tmp_path, monkeypatch, python_dir, version):
     case = c4_build_case
     package = _prepare_python_build(case, python_dir)
+    abi = "t" if python_dir.endswith("t") else "-"
+    python = case.root / "runtime/bin/python3"
+    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} {abi}\n")
     assert build.main() == 0
     manifest = json.loads((case.root / "release.json").read_text())
     assert manifest["python"] == version
@@ -901,7 +907,7 @@ def test_python_runtime_bundle_builds_verifies_installs_and_upgrades(c4_build_ca
     for existing in (False, True):
         prefix = tmp_path / ("upgraded" if existing else "fresh")
         if existing:
-            installer.install(_bundle(tmp_path / "old", "old.311"), prefix)
+            installer.install(_bundle(tmp_path / "old", "old.311", python_dir="python3.11"), prefix)
             config = prefix / "data/config/agent_config.yaml"
             config.write_bytes(b'gateway_port: 19420\nmodel_name: "preserve me"\n')
             work = installer.workspace_path(prefix) / "user.txt"
@@ -920,7 +926,7 @@ def test_python_runtime_bundle_builds_verifies_installs_and_upgrades(c4_build_ca
 # 函数用途: 证明清单采用可执行bundled解释器的实际版本而不是目录或构建机猜值。
 def test_bundle_manifest_uses_executable_interpreter_version(c4_build_case):
     case = c4_build_case
-    _prepare_python_build(case, "python3.11")
+    _prepare_python_build(case, case.package.parent.parent.name)
     python = case.root / "runtime/bin/python3"
     python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
     python.chmod(0o755)
@@ -951,7 +957,7 @@ def test_bundle_refuses_failed_or_invalid_interpreter_probe(c4_build_case, body,
 
 
 # LLM: 所有候选包均在临时发行目录，不执行系统Python；安装器独立运行，不能依赖build模块。
-# 函数用途: 验证标准3.14优先于3.14t，再按旧目录倒序选择，且保留两入口各自缺省路径。
+# 函数用途: 验证标准3.14优先于3.14t，再按旧目录倒序选择，以及旧清单缺少布局字段时的默认路径。
 @pytest.mark.parametrize("names,selected", [
     ((), "python3.14"),
     (("python3.11",), "python3.11"),
@@ -965,23 +971,24 @@ def test_bundled_package_priority_and_missing_defaults(tmp_path, names, selected
         config = root / "runtime/lib" / name / "site-packages/agent_py_agent/config"
         config.mkdir(parents=True)
         (config / "agent_config.yaml").write_text(f"gateway_port: 8420\nfixture_runtime: {name}\n")
-    assert build._resolve_bundled_package_dir(root) == root / "runtime/lib" / selected / "site-packages/agent_py_agent"
     prefix = tmp_path / "installed"
     if not names:
-        with pytest.raises(FileNotFoundError, match=r"python3\.11"):
+        with pytest.raises(FileNotFoundError, match=r"python3\.14"):
             installer.initialize_data(prefix, root)
     else:
         installer.initialize_data(prefix, root)
         assert f"fixture_runtime: {selected}\n" in (prefix / "data/config/agent_config.yaml").read_text()
 
 
-# LLM: 目录中无可执行解释器，不给未知的3.11发行补出并不存在的补丁号。
-# 函数用途: 保证3.11.15只用于唯一3.11目录的旧合成样本。
-def test_legacy_patch_version_is_not_inferred_for_mixed_runtime_directories(tmp_path):
-    package = tmp_path / "runtime/lib/python3.11/site-packages/agent_py_agent"
-    package.mkdir(parents=True)
-    (tmp_path / "runtime/lib/python3.12").mkdir()
-    assert build._bundled_python_version(tmp_path, package) == "3.11"
+@pytest.mark.parametrize("version", ["3.11.15", "3.12.10", "3.13.4"])
+def test_build_rejects_old_interpreter_without_compiling(c4_build_case, version):
+    case = c4_build_case
+    python = case.root / "runtime/bin/python3"
+    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} -\n")
+    with pytest.raises(ValueError, match="Python ≥3.14"):
+        build.main()
+    assert not case.output.exists()
+    assert (case.package / "__init__.py").is_file()
 
 
 # LLM: pip调用用成功退出的临时脚本代替，只验证原shell脚本移除发行副本标记且不改源运行时。

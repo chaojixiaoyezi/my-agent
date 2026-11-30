@@ -40,7 +40,7 @@ from .screen_observation import (
     rect_contains,
 )
 from .screen_observation_store import UiFacts, WindowGeometry
-from .screen_ocr import RapidOcrReader
+from .screen_ocr import macos_vision_ocr
 from .screen_region_digest import PixelBuffer
 from .screen_ui_candidates import UiScan
 
@@ -111,7 +111,6 @@ class MacBackend:
 
     def __init__(self, frameworks: MacFrameworks | None = None) -> None:
         self._frameworks = frameworks
-        self._ocr = RapidOcrReader()
 
     # LLM: 权限预检后用 OptionAll 保留所有窗口身份；它的枚举顺序不可信，必须另查 OnScreenOnly 并按前→后结果整理。
     #   输出契约仍为底→顶；OnScreenOnly 未列到的最小化 / 其它桌面窗口保留在末尾，不参与当前可见目标排序。
@@ -160,9 +159,9 @@ class MacBackend:
                 reason = fallback.reason
         return ScreenCapture(_screen_region(frameworks, info), SCREEN_REGION_CAPTURE, reason)
 
-    # 函数用途: 截图里的文字区域（与 X11 共用的 RapidOCR 识别器）。
+    # 函数用途: 用 macOS Vision 提取截图里的文字与像素外框。
     def ocr(self, buffer: PixelBuffer) -> list[TextRegion]:
-        return self._ocr.read(buffer)
+        return macos_vision_ocr(buffer)
 
     # 函数用途: 在全局点坐标点一下（复核通过后立刻调用，中间不做别的 I/O）。
     def click(self, x: int, y: int) -> None:

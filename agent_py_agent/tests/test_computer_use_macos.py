@@ -256,7 +256,7 @@ def _setup(*, kit="default", version=(15, 1), trusted=True):
     ax = None if trusted is ImportError else FakeAx(trusted=trusted)
     backend = MacBackend(MacFrameworks(quartz, kit, lambda: _Grabber(grabs), lambda x, y: clicks.append((x, y)), version, ax,
                                        lambda text: clicks.append(("type", text))))
-    backend._ocr = SimpleNamespace(read=_ocr)
+    backend.ocr = _ocr
     observer = ScreenObserver(backend, registry=WindowInstanceRegistry(boot="mac0"), clock=lambda: 1790000000.5)
     return observer, quartz, kit, grabs, clicks
 

@@ -1,3 +1,7 @@
+## R9 宿主 Python 版本
+
+当前宿主最低需要 Python 3.14。开发与验收使用标准 CPython 3.14 和关闭 GIL 的 CPython 3.14t。升级时按原安装器合同读取旧发行目录，在新运行时中继续使用原用户数据。见[开发规则](docs/development/DEVELOPMENT_RULES.md#1-python-version--python-版本)。
+
 ## 2026-11-21 X 高并发集成候选
 
 开发涉及 Gateway、运行池、队列或存储时，先核对[A/B 合同](DESIGN_LEDGER.md#2026-11-21-x-高并发集成合同)、[Gateway 运行边界](docs/modules/gateway/02-progress.md#2026-11-21-x-高并发集成候选)和[已验证范围](TESTS.md#2026-11-21-x-高并发集成验收)。本地 Gateway、编排与存储和可选分布式运行各有自己的权威记录。改读取、控制或恢复入口时，按真实 owner、请求、线程、尝试及领取代次验证权限与副作用。按同一候选区分组件、真实进程、带外部依赖的集成及真实模型验收。

@@ -205,7 +205,7 @@ class _KeyQuartz(_Quartz):
 def _observer(ax):
     quartz, kit, typed = _KeyQuartz(), _Kit(), []
     backend = MacBackend(MacFrameworks(quartz, kit, lambda: _Grabber([]), lambda x, y: typed.append(("click", x, y)), (15, 1), ax, typed.append))
-    backend._ocr = type("_Ocr", (), {"read": staticmethod(_ocr)})()
+    backend.ocr = _ocr
     return ScreenObserver(backend, registry=WindowInstanceRegistry(boot="mac0"), clock=lambda: 1790000000.5), quartz, kit, typed
 
 

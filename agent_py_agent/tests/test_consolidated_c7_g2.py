@@ -29,6 +29,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from contextlib import contextmanager
@@ -1856,7 +1857,8 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts/private_release"
 @pytest.fixture
 def portable_build_case(tmp_path, monkeypatch):
     root, output = tmp_path / "bundle with spaces", tmp_path / "output"
-    package = root / f"runtime/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages/agent_py_agent"
+    suffix = "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""
+    package = root / f"runtime/lib/python3.14{suffix}/site-packages/agent_py_agent"
     for path in (root / "runtime/bin", root / "native/lib", root / "native/lark_cli",
                  package / "vendor/bin", package / "vendor/bubblewrap", package / "config"):
         path.mkdir(parents=True)
@@ -1904,7 +1906,7 @@ def test_magic_mismatch_refuses_before_any_bundle_mutation(portable_build_case):
 def test_invalid_magic_probe_cannot_publish(portable_build_case, magic):
     case = portable_build_case
     version = ".".join(map(str, sys.version_info[:3]))
-    case.python.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(version)} {shlex.quote(magic)}\n")
+    case.python.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(version)} {shlex.quote(magic)} -\n")
     before = _file_snapshot(case.root)
     with pytest.raises(ValueError):
         build.main()
@@ -1918,6 +1920,14 @@ def test_same_interpreter_run_reaches_real_installer_help(portable_build_case, t
     assert not (case.package / "__init__.py").exists()
     assert (case.package / "__init__.pyc").read_bytes()[:4] == importlib.util.MAGIC_NUMBER
     assert (case.root / "installer.pyc").read_bytes()[:4] == importlib.util.MAGIC_NUMBER
+    loaded = subprocess.run(
+        [str(case.python), "-I", "-B", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); import agent_py_agent; "
+         "assert agent_py_agent.VALUE == 1; print(agent_py_agent.__file__)",
+         str(case.package.parent)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    assert Path(loaded.stdout.strip()) == case.package / "__init__.pyc"
     # 只替代外层架构观察；实际解包、哈希校验、解释器和原installer.pyc均真实执行。
     # 这是本机启动回归，不声称合成原生文件或Linux x86_64运行时已获验收。
     commands = tmp_path / "commands"
@@ -1943,32 +1953,23 @@ def prepare_case(tmp_path):
     for name in ("bin", "lib", "include", "share"):
         (root / name).mkdir(parents=True)
     driver = tmp_path / "interpreter.py"
-    driver.write_text('''import builtins, importlib.metadata, json, os, sys, sysconfig, types
+    driver.write_text('''import builtins, json, os, sys, types
 from pathlib import Path
 args = sys.argv[1:]
+if args[0] == "-I":
+    args = args[1:]
 with open(os.environ["R5_LOG"], "a") as stream:
     stream.write(json.dumps(args) + "\\n")
 if args[:2] == ["-m", "pip"]:
-    binary = any(arg.startswith(("psycopg-binary==", "psycopg[binary]==")) for arg in args)
-    if binary and os.environ.get("R5_PIP_FAIL"):
+    if args[2:] == ["check"] and os.environ.get("R5_PIP_FAIL"):
         raise SystemExit(17)
     raise SystemExit(0)
 assert args[0] == "-c", args
 sys.version_info = (*json.loads(os.environ["R5_VERSION"]), 4, "final", 0)
-original_config = sysconfig.get_config_var
-sysconfig.get_config_var = lambda name: int(os.environ["R5_GIL"]) if name == "Py_GIL_DISABLED" else original_config(name)
-original_version = importlib.metadata.version
-def version(name):
-    if name != "psycopg":
-        return original_version(name)
-    if os.environ.get("R5_METADATA_FAIL"):
-        raise importlib.metadata.PackageNotFoundError(name)
-    return os.environ["R5_RESOLVED"]
-importlib.metadata.version = version
-for name in ("agent_py_agent", "psycopg", "psycopg_binary"):
+for name in ("agent_py_agent", "psycopg"):
     module = types.ModuleType(name)
     module.__version__ = os.environ["R5_RESOLVED"]
-    module.pq = types.SimpleNamespace(__impl__="binary")
+    module.pq = types.SimpleNamespace(__impl__=os.environ.get("PSYCOPG_IMPL"))
     sys.modules[name] = module
 manifest = types.ModuleType("agent_py_agent.agent.common.runtime_manifest")
 manifest.runtime_manifest = lambda: {
@@ -1990,11 +1991,11 @@ exec(args[1])
     python.chmod(0o755)
     log = tmp_path / "calls.jsonl"
 
-    def run(version=(3, 14), gil=0, resolved="3.2.9", **flags):
+    def run(version=(3, 14), **flags):
         result = subprocess.run(
             ["bash", str(SCRIPTS / "prepare_runtime.sh"), str(root), str(tmp_path / "source")],
             env={**os.environ, "R5_LOG": str(log), "R5_VERSION": json.dumps(version),
-                 "R5_GIL": str(gil), "R5_RESOLVED": resolved, **flags},
+                 "R5_RESOLVED": "3.3.1", **flags},
             capture_output=True, text=True, timeout=30,
         )
         calls = [json.loads(line) for line in log.read_text().splitlines()]
@@ -2003,34 +2004,29 @@ exec(args[1])
     return run
 
 
-@pytest.mark.parametrize("resolved", ["3.2.9", "3.3.1"])
-def test_normal_314_installs_resolved_binary_wheel_then_imports(prepare_case, resolved):
-    result, calls = prepare_case(resolved=resolved)
-    assert result.returncode == 0, result.stderr
-    installs = [call for call in calls if call[:3] == ["-m", "pip", "install"]]
-    assert len(installs) == 3
-    assert "--force-reinstall" in installs[0] and "--no-deps" in installs[0]
-    assert installs[0][-1].endswith(".whl") and installs[1][-1] == installs[0][-1] + "[scale,secrets]"
-    assert installs[2][-1] in {f"psycopg-binary=={resolved}", f"psycopg[binary]=={resolved}"}
-    assert "--only-binary=:all:" in installs[2]
-    imports = [call for call in calls if call[0] == "-c" and "import psycopg" in call[1]]
-    assert imports
-    assert calls.index(imports[0]) > calls.index(installs[2])
-
-
-@pytest.mark.parametrize("version,gil", [((3, 14), 1), ((3, 11), 0), ((3, 12), 0), ((3, 15), 0)])
-def test_free_threaded_and_legacy_prepare_do_not_add_cp314_binary(prepare_case, version, gil):
-    result, calls = prepare_case(version=version, gil=gil)
+def test_prepare_checks_dependencies_then_loads_pure_psycopg(prepare_case):
+    result, calls = prepare_case()
     assert result.returncode == 0, result.stderr
     installs = [call for call in calls if call[:3] == ["-m", "pip", "install"]]
     assert len(installs) == 2
     assert "--force-reinstall" in installs[0] and "--no-deps" in installs[0]
     assert installs[0][-1].endswith(".whl") and installs[1][-1] == installs[0][-1] + "[scale,secrets]"
-    assert all("psycopg-binary==" not in arg and "psycopg[binary]==" not in arg for call in calls for arg in call)
+    assert not any("psycopg-binary" in arg for call in calls for arg in call)
+    imports = [call for call in calls if call[0] == "-c" and "import psycopg" in call[1]]
+    assert calls.index(installs[-1]) < calls.index(["-m", "pip", "check"]) < calls.index(imports[0])
+    assert "psycopg 3.3.1 python" in result.stdout
 
 
-@pytest.mark.parametrize("flag,returncode", [("R5_PIP_FAIL", 17), ("R5_IMPORT_FAIL", 1), ("R5_METADATA_FAIL", 1)])
-def test_normal_314_prepare_fails_closed_on_dependency_error(prepare_case, flag, returncode):
+@pytest.mark.parametrize("version", [(3, 11), (3, 12), (3, 13)])
+def test_prepare_rejects_old_interpreter_before_pip(prepare_case, version):
+    result, calls = prepare_case(version=version)
+    assert result.returncode == 1
+    assert "Python ≥3.14" in result.stderr
+    assert len(calls) == 1 and "sys.version_info" in calls[0][1]
+
+
+@pytest.mark.parametrize("flag,returncode", [("R5_PIP_FAIL", 17), ("R5_IMPORT_FAIL", 1)])
+def test_prepare_fails_closed_on_dependency_error(prepare_case, flag, returncode):
     result, calls = prepare_case(**{flag: "1"})
     assert result.returncode == returncode, (result.stdout, result.stderr)
     assert not any("import agent_py_agent, ssl, sqlite3" in arg for call in calls for arg in call)

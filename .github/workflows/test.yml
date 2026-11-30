@@ -11,19 +11,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # 完整 fast suite 会真实覆盖 secrets/scale extras；较慢 runner 的 3.10/3.12
-    # 在 10 分钟总预算下已连续通过到 97% 后被平台取消。单测仍保留 60 秒超时。
-    # fast suite 在 GitHub 托管 runner 上约需 30 分钟（2026-09-25 实测 15 分钟只跑到 52%），预算按此放宽。
-    # 放开 userns 后 run_command 用例真的在 bwrap 里跑，单个 job 实测 40–45 分钟，45 分钟预算被顶满而整体取消（2026-09-25 13:24Z），再放到 60。
-    # 2026-10-07：用例增多后单个 job 实测 53–60 分钟，10-07 两次推送的三个版本都在 60 分钟整被平台按超时取消（不是用例失败），放到 90。
+    # GitHub 托管 runner 曾在 60 分钟上限中止 fast suite。
+    # 作业上限留出依赖安装和真实沙箱测试时间，单用例仍限 60 秒。
     timeout-minutes: 90
 
     strategy:
       fail-fast: false
       matrix:
         python-version:
-          - "3.11"
-          - "3.12"
           - "3.14"
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
@@ -38,22 +33,22 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
 
+      - name: Install native test dependencies
+        # 文件发现/搜索的原生回归（test_opt_filesystem_cursor_context.py）必须执行真实 rg；ubuntu runner
+        # 不预装 ripgrep（2026-10-31 CI 实测 shutil.which('rg') 为 None），按声明安装，不在测试里跳过。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep libpq5 tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra
+          rg --version
+
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
           # 默认 fast suite 覆盖 secrets 与 scale 正式能力；测试环境必须按声明
           # 安装这些 feature extras，不能依赖 runner 预装，也不能在测试里临时跳过。
           python3 -m pip install -e ".[dev,secrets,scale]"
-          # 3.14仍安装完整scale（含按ABI选择的psycopg-binary），不跳过正式能力依赖。
           python3 -m pip check
-
-      - name: Install ripgrep for native search regressions
-        # 文件发现/搜索的原生回归（test_opt_filesystem_cursor_context.py）必须执行真实 rg；ubuntu runner
-        # 不预装 ripgrep（2026-10-31 CI 实测 shutil.which('rg') 为 None），按声明安装，不在测试里跳过。
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
-          rg --version
+          python3 -c 'from psycopg import pq; assert pq.__impl__ == "python"; print(pq.version())'
 
       - name: Prepare bubblewrap sandbox on the runner
         # ubuntu-24.04 runner 预装 bwrap，但 AppArmor 默认禁止非特权用户命名空间，sandbox 自检会以

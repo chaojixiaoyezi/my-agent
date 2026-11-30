@@ -1,4 +1,4 @@
-# LLM: J16 片 B 的 Linux X11 真后端：只用 python-xlib（pywinctl 带入）、mss、RapidOCR、pyautogui 的公开接口，给
+# LLM: J16 片 B 的 Linux X11 真后端：只用 python-xlib（pywinctl 带入）、mss、Tesseract、pyautogui 的公开接口，给
 #   screen_observation.ScreenObserver 提供"窗口列表（按叠放底→顶）、上层矩形、窗口截图、OCR 文字区域、点击"五个事实；不切焦点、
 #   不激活、不移动鼠标（click 除外）。所有桌面库都在用到时才 import：没有 DISPLAY 的进程也能构造后端，错误在调用时变成
 #   ObservationError。打开 X 连接、截屏、点击这三个真碰桌面的库只经 load_real_x11_libraries() 一个入口拿（与 macOS 后端同一套），
@@ -7,7 +7,7 @@
 #   控件候选（片 G）：Linux AT-SPI 只做评估、不进默认依赖，X11 后端不给控件候选（ui_candidates_supported=False，ui_scan 返回空、
 #   不带原因，免得在 Linux 上制造噪音），适配器也就不注册 type_into_candidate。坐标：X11 全局坐标就是像素，缩放固定 1；几何取客户区（translate_coords 到根窗口），遮挡矩形加 _NET_FRAME_EXTENTS 边框。
 #   截图是 mss 按区域截屏：压在上面的窗口也会被拍进去，所以如实报 capture="screen_region"（片 E 起由后端报，核心不再写死）。
-#   OCR 用与 macOS 后端共用的 screen_ocr.RapidOcrReader。
+#   OCR 由 screen_ocr.linux_tesseract_ocr 调用本机 Tesseract。
 #   不调上游 computer_control_mcp 的内部对象。真实验证只在 Linux 车道容器（Xvfb + openbox）做，Mac 上只用假后端。
 # 模块用途: 把 X11 桌面变成观察核心能理解的几个事实，自己不做任何判定。
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any
 
 from .screen_observation import SCREEN_REGION_CAPTURE, ScreenCapture, TextRegion, WindowInfo
 from .screen_observation_store import WindowGeometry
-from .screen_ocr import RapidOcrReader
+from .screen_ocr import linux_tesseract_ocr
 from .screen_region_digest import PixelBuffer
 from .screen_ui_candidates import UiScan
 
@@ -53,7 +53,6 @@ class X11Backend:
     def __init__(self, display: Any | None = None, libraries: X11Libraries | None = None) -> None:
         self._display = display
         self._libraries = libraries
-        self._ocr = RapidOcrReader()
 
     # 函数用途: 按 _NET_CLIENT_LIST_STACKING 底→顶列出客户端窗口及其当下事实。
     def list_windows(self) -> list[WindowInfo]:
@@ -85,9 +84,9 @@ class X11Backend:
             shot = grabber.grab({"left": int(origin[0]), "top": int(origin[1]), "width": int(size[0]), "height": int(size[1])})
         return ScreenCapture(PixelBuffer(int(shot.width), int(shot.height), bytes(shot.rgb)), SCREEN_REGION_CAPTURE)
 
-    # 函数用途: 截图里的文字区域（共用的 RapidOCR 识别器）。
+    # 函数用途: 用 Linux 宿主 Tesseract 提取截图里的文字与像素外框。
     def ocr(self, buffer: PixelBuffer) -> list[TextRegion]:
-        return self._ocr.read(buffer)
+        return linux_tesseract_ocr(buffer)
 
     # 函数用途: 在全局像素坐标点一下（复核通过后立刻调用，中间不做别的 I/O）。
     def click(self, x: int, y: int) -> None:

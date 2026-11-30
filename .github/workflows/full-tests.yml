@@ -15,7 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         python-version:
-          - "3.12"
           - "3.14"
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, acceptance]
 
@@ -30,22 +29,22 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
 
+      - name: Install native test dependencies
+        # 文件发现/搜索的原生回归（test_opt_filesystem_cursor_context.py）必须执行真实 rg；ubuntu runner
+        # 不预装 ripgrep（2026-10-31 CI 实测 shutil.which('rg') 为 None），按声明安装，不在测试里跳过。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep libpq5 tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra
+          rg --version
+
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
           # Full suite 覆盖加密、队列/存储、Tracing 等正式 feature；依赖合同必须与 push Test
           # 一致，不能靠 runner 预装，也不能因为缺 optional extra 而把真实测试变成环境失败。
           python3 -m pip install -e ".[dev,secrets,scale]"
-          # 与push套件保持相同extras和依赖完整性检查，覆盖3.12与3.14。
           python3 -m pip check
-
-      - name: Install ripgrep for native search regressions
-        # 文件发现/搜索的原生回归（test_opt_filesystem_cursor_context.py）必须执行真实 rg；ubuntu runner
-        # 不预装 ripgrep（2026-10-31 CI 实测 shutil.which('rg') 为 None），按声明安装，不在测试里跳过。
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
-          rg --version
+          python3 -c 'from psycopg import pq; assert pq.__impl__ == "python"; print(pq.version())'
 
       - name: Prepare bubblewrap sandbox on the runner
         id: sandbox_ready

@@ -1,7 +1,6 @@
 """独立解释器的导入/延迟扩展探针；只能由测试显式执行，无网络请求。"""
 from __future__ import annotations
 
-import ctypes.util
 import importlib
 import importlib.util
 import io
@@ -15,8 +14,7 @@ from pathlib import Path
 OPTIONAL_IMPORT_ROOTS = frozenset({
     "sqlalchemy", "psycopg", "fastapi", "uvicorn", "redis", "boto3", "botocore",
     "opentelemetry", "cryptography", "mcp", "Quartz", "AppKit", "Foundation",
-    "ScreenCaptureKit", "ApplicationServices", "objc", "mss", "rapidocr_onnxruntime",
-    "Xlib", "onnxruntime",
+    "ScreenCaptureKit", "ApplicationServices", "objc", "mss", "Vision", "Xlib",
 })
 
 
@@ -82,6 +80,23 @@ def _lazy_extension(kind):
         from agent_py_agent.agent.conversation.input_media_images import inspect_input_image
 
         assert inspect_input_image(_png_bytes()) == "image/png"
+    elif kind == "vision_ocr":
+        from concurrent.futures import ThreadPoolExecutor
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        from agent_py_agent.agent.tooling.screen_ocr import macos_vision_ocr
+        from agent_py_agent.agent.tooling.screen_region_digest import PixelBuffer
+
+        image = Image.new("RGB", (640, 160), "white")
+        ImageDraw.Draw(image).text((30, 40), "HELLO OCR WORLD", fill="black", font=ImageFont.load_default(size=48))
+        buffer = PixelBuffer(image.width, image.height, image.tobytes())
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            regions = worker.submit(macos_vision_ocr, buffer).result()
+        matching = next((region for region in regions if region.text == "HELLO OCR WORLD"), None)
+        assert matching is not None, regions
+        x, y, width, height = matching.region
+        assert 20 <= x <= 55 and 30 <= y <= 80 and 200 <= width <= 600 and 20 <= height <= 80, matching
     elif kind == "sqlalchemy":
         missing = "sqlalchemy"
         if importlib.util.find_spec(missing) is not None:
@@ -95,13 +110,11 @@ def _lazy_extension(kind):
             missing = None
     elif kind == "psycopg":
         missing = "psycopg"
-        if importlib.util.find_spec(missing) is not None and ctypes.util.find_library("pq"):
+        if importlib.util.find_spec(missing) is not None:
             import psycopg
 
-            assert psycopg.pq.version() > 0
+            assert psycopg.pq.__impl__ == "python" and psycopg.pq.version() > 0
             missing = None
-        elif importlib.util.find_spec(missing) is not None:
-            missing = "OS libpq absent (pure psycopg)"
     elif kind == "tui":
         importlib.import_module("agent_py_agent.cli.chat_parts.tui")
         importlib.import_module("agent_py_agent.cli.chat_parts.renderer")

@@ -31,10 +31,9 @@
 - **新边界**（用户放宽为“别等上游”）：适配器可以自己实现观察，但只用操作系统和库的公开接口。
   - 不调上游 `computer_control_mcp` 的内部对象（`upstream.gw`、`_mss_screenshot`、`engine` 等）；
   - 不改上游包，也不调私有 API。
-- **不新增第三方依赖**：
-  - 上游依赖 `pywinctl==0.4.1`：在 macOS 上会带 `pyobjc`（含 Quartz、ScreenCaptureKit、ApplicationServices），在 Linux 上会带 `python-xlib` 和 `ewmhlib`；
-  - 上游直接依赖 `mss`、`rapidocr-onnxruntime`、`pillow`。
-  - 实施时把用到的这几个写进 `computer-use` extra，显式钉版本。
+- **观察运行依赖**
+  - Python 侧按平台在 `computer-use-observe` 声明 `mss`、`pillow` 与实际使用的系统绑定。macOS 使用 Quartz、ScreenCaptureKit、ApplicationServices 和 Vision。Linux X11 使用 `python-xlib`。
+  - Linux 的 Tesseract 由发行版提供。适配器经标准输入与 TSV 调用 CLI，两个 Python ABI 共用宿主引擎和语言包。[Tesseract 许可证（Apache-2.0）](https://github.com/tesseract-ocr/tesseract/blob/main/LICENSE)
 - 上游原有的 16 个工具保持不变（开关、effect、审批都不变），新工具与它们并列。
 - **属主范围**：和现有 Computer Use 完全一样，必须同时满足结构化 `local/main`、最终裁决为 Full Access、`computer_use_enabled`，再加第 7 节的新开关。
   - 普通用户是隔离 owner，不能看到宿主屏幕：他们的工具目录里没有这些工具，按名字直接调也会被拒。
@@ -88,7 +87,7 @@
   - Linux X11：用 EWMH 的 `_NET_CLIENT_LIST_STACKING`（需要窗口管理器，测试用 openbox）列窗口，`translate_coords` 换算到根窗口坐标，用 `mss` 按区域截图；再按叠放次序算有没有上层窗口压在这块区域上（`occluded`）。
   - macOS：用 `CGWindowListCopyWindowInfo` 列窗口，用 ScreenCaptureKit 的单窗口截图（macOS 14 以上的公开接口）；拿不到时退回 `mss` 区域截图，同样算遮挡。主路径不用已废弃的 `CGWindowListCreateImage`（回退用的 mss 内部用它，见 3.2 第 5 条已知限制）。片 E 实施细节见 3.2 第 5 条。
 - **候选**：
-  - 片 B 起：RapidOCR 公开调用 `RapidOCR()(image)` 的文字区域。`role` 固定为 `ocr_text`，`actions` 只有 `click_candidate`；label 去控制字符，截到 120 字，只作外部数据（external_data）。
+  - OCR 候选来自 macOS 原生 Vision 或 Linux 宿主 Tesseract 的文本和像素外框。Linux 通过标准输入 / 输出发送截图和接收 TSV，需装 `tesseract-ocr` 和 `eng`、`chi_sim`、`chi_tra` 语言包。`role` 固定为 `ocr_text`，`actions` 只有 `click_candidate`；label 去控制字符，截到 120 字，只作外部数据（external_data）。
   - 片 G 起：无障碍树里的控件（见第 6 节），role 取自系统的结构化角色，可编辑控件才有 `type_into_candidate`。控件和 OCR 合并去重后，
     key 带来源前缀 `ax:<n>` / `ocr:<n>`（片 B 的 `t<n>` 改成 `ocr:<n>`，按留下的 OCR 区域连续编号），先控件后 OCR，合计不超过 64。
 - **失败**：MCP `isError` 加 `structuredContent.my_agent_observation_error{code}`，code 取 `window_not_found | not_viewable | capture_failed | ocr_failed | occluded | cancelled | screen_recording_not_permitted | screen_locked | accessibility_not_permitted | focus_not_acquired | clear_unsupported | clear_failed | type_failed`（片 C：宿主已取消；片 E：macOS 没有屏幕录制权限、点击前没有辅助功能权限；vho：macOS 屏幕已锁定；片 G：输入相关，见第 6 节）等。点击之后才发生的失败（输入时拿不到焦点、全选失败、点完被取消、打字中途失败）在错误对象里另带 `clicked: true`，如实说明“已点击、未输入”。码集合是开放的：宿主只把 `stale` / `not_found` 提升为宿主错误码，其它码原样透传，新增码不用改宿主。没有候选时不凭空造候选。
@@ -309,7 +308,7 @@ YAML 中文注释、dataclass 默认值、参数中心和设置白名单同步�
    - 候选少于 2 个时零决策请求；
    - 自动执行幂等；主模型已动作时宿主不执行；
    - 两个可执行动作不执行；ask 审批带 actor=decision、拒绝只记一次；中断不执行；动作工具没有只凭候选编号的绑定不执行；两本账都带 actor 与决策结果编号。
-3. **Xvfb 集成**（真适配器、真 python-xlib/mss/RapidOCR、真点击）：
+3. **Xvfb 集成**（真适配器、真 python-xlib/mss/Tesseract、真点击）：
    - 观察 → 点击 → 再观察，确认状态行变了；
    - 移动窗口、关掉再开、改内容后，动作得到 `OBSERVATION_STALE`，测试窗口没收到点击；（片 B/C 已验证）
    - `/stop` 能中断慢 OCR。（片 C 已验证：宿主 0.16 s 拿到 CANCELLED；随后的观察排在被丢弃的 OCR 之后完成，证据记 after_stop_observe_seconds）

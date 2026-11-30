@@ -384,13 +384,23 @@ def test_x11_backend_capture_ocr_and_click_use_the_public_library_calls(monkeypa
             grabs.append(monitor)
             return SimpleNamespace(width=monitor["width"], height=monitor["height"], rgb=bytes(monitor["width"] * monitor["height"] * 3))
 
-    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(uint8="u8", frombuffer=lambda data, dtype: SimpleNamespace(reshape=lambda h, w, c: _Arr()),
-                                                              ascontiguousarray=lambda a: a))
-    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", SimpleNamespace(RapidOCR=lambda: (lambda image: ([[[[10, 20], [70, 20], [70, 38], [10, 38]], "提交", 0.9]], 0.1))))
+    from agent_py_agent.agent.tooling import screen_ocr
 
-    class _Arr:
-        def __getitem__(self, item):
-            return self
+    commands = []
+
+    def fake_run(command, *, input, **kwargs):
+        commands.append((command, input))
+        if command[-1] == "--list-langs":
+            return SimpleNamespace(returncode=0, stdout=b"Languages:\nchi_sim\nchi_tra\neng\n")
+        return SimpleNamespace(returncode=0, stdout=(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t10\t20\t60\t18\t90\t提交\n"
+            "5\t1\t1\t1\t2\t1\t10\t40\t30\t18\t90\tSave\n"
+            "5\t1\t1\t1\t2\t2\t45\t42\t30\t18\t90\tAs\n"
+        ).encode())
+
+    monkeypatch.setattr(screen_ocr.shutil, "which", lambda command: "/usr/bin/tesseract")
+    monkeypatch.setattr(screen_ocr.subprocess, "run", fake_run)
 
     libraries = X11Libraries(open_display=lambda: None, grabber=_Grabber, click=lambda x, y: clicks.append((x, y)))
     backend = X11Backend(_Display(_Win(0x1, (0, 0, 10, 10)), {}), libraries)
@@ -400,10 +410,41 @@ def test_x11_backend_capture_ocr_and_click_use_the_public_library_calls(monkeypa
     assert grabs == [{"left": 100, "top": 50, "width": 320, "height": 200}] and (buffer.width, buffer.height) == (320, 200)
     assert (capture.kind, capture.fallback_reason) == ("screen_region", None), "mss 按区域截屏，如实报 screen_region"
     regions = backend.ocr(buffer)
-    assert [(r.text, r.region) for r in regions] == [("提交", (10, 20, 60, 18))]
+    assert [(r.text, r.region) for r in regions] == [("提交", (10, 20, 60, 18)), ("Save As", (10, 40, 65, 20))]
+    assert commands == [
+        (["/usr/bin/tesseract", "--list-langs"], None),
+        (["/usr/bin/tesseract", "stdin", "stdout", "--psm", "11", "-l", "chi_sim+chi_tra+eng", "tsv"],
+         b"P6\n320 200\n255\n" + buffer.rgb),
+    ]
     backend.ensure_click_permitted()
     backend.click(150, 89)
     assert clicks == [(150, 89)], "X11 注入点击不需要额外授权"
+
+
+@pytest.mark.parametrize("available", [None, "Languages:\neng\n"])
+def test_missing_linux_ocr_requirements_return_concrete_reason(monkeypatch, available):
+    from agent_py_agent.agent.tooling import screen_ocr
+    from agent_py_agent.agent.tooling.screen_observation import ObservationError
+    from agent_py_agent.agent.tooling.screen_region_digest import PixelBuffer
+
+    monkeypatch.setattr(screen_ocr.shutil, "which", lambda command: "/usr/bin/tesseract" if available else None)
+
+    def list_langs(command, *, input, **kwargs):
+        assert command[-1] == "--list-langs"
+        return SimpleNamespace(returncode=0, stdout=available.encode("utf-8"))
+
+    monkeypatch.setattr(screen_ocr.subprocess, "run", list_langs)
+    with pytest.raises(ObservationError, match="tesseract-ocr-chi-sim") as exc_info:
+        screen_ocr.linux_tesseract_ocr(PixelBuffer(1, 1, b"\x00\x00\x00"))
+    error = exc_info.value
+    assert error.code == "ocr_failed"
+    assert not error.clicked
+    if available:
+        assert error.details == {
+            "ocr_reason": "tesseract_languages_missing", "missing_languages": ["chi_sim", "chi_tra"],
+        }
+    else:
+        assert error.details == {"ocr_reason": "tesseract_missing"}
 
 
 def test_lowlevel_handler_runs_observations_off_the_event_loop_one_at_a_time(monkeypatch):

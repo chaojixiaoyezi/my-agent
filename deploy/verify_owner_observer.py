@@ -56,7 +56,7 @@ os.chmod(r/'mode',0o400)
 def verify_parent_death():
     program = """import json,sys
 from pathlib import Path
-from owner_change_journal import OwnerChangeJournal
+from agent_py_agent.agent.owner_change_journal import OwnerChangeJournal
 observer=OwnerChangeJournal()
 initial=observer.query(Path(sys.argv[1]))
 assert initial.clock,initial
@@ -65,8 +65,7 @@ sys.stdin.read()
 """
     with tempfile.TemporaryDirectory(prefix='observer-parent-fixture-') as directory:
         worker = subprocess.Popen([sys.executable, '-c', program, str(Path(directory) / 'tree')],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  env={**os.environ, 'PYTHONPATH': str(Path(__file__).parent)})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         descriptor = None
         payload = None
         try:
@@ -93,7 +92,7 @@ sys.stdin.read()
 
 
 if __name__ == '__main__':
-    from owner_change_journal import OwnerChangeJournal
+    from agent_py_agent.agent.owner_change_journal import OwnerChangeJournal
 
     observer = OwnerChangeJournal()
     try:

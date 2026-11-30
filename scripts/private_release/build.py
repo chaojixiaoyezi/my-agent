@@ -25,42 +25,38 @@ SCHEMA = "my-agent.private-release.v1"
 HELPER_ARCHES = ("x86_64", "aarch64")
 
 
-# LLM: 只检查发行副本目录；优先正式3.14，其次free-threaded，最后兼容旧运行时，不读宿主site-packages。
-# 函数用途: 找到随包agent_py_agent的真实安装目录，缺省采用3.14布局。
-def _resolve_bundled_package_dir(root: Path) -> Path:
-    lib = root / "runtime/lib"
-    for name in ("python3.14", "python3.14t"):
-        candidate = lib / name / "site-packages/agent_py_agent"
-        if candidate.is_dir():
-            return candidate
-    candidates = sorted((path for path in lib.glob("python3.*/site-packages/agent_py_agent") if path.is_dir()), reverse=True)
-    return candidates[0] if candidates else lib / "python3.14/site-packages/agent_py_agent"
-
-
-# LLM: 执行随包解释器读取版本与magic；不兼容时在任何发行副本写入前拒绝，只有不可执行的合成样本才按目录推断。
-# 函数用途: 校验构建字节码可由随包Python加载，并为清单记录实际版本，保留旧合成样本。
-def _bundled_python_version(root: Path, package: Path) -> str:
+# 校验字节码格式，并按随包解释器的版本和 ABI 定位已经安装的业务包。
+def _bundled_runtime(root: Path) -> tuple[str, Path]:
     interpreter = root / "runtime/bin/python3"
-    if interpreter.is_file() and os.access(interpreter, os.X_OK):
-        version, _, magic = subprocess.check_output(
-            [str(interpreter), "-I", "-c", "import importlib.util, platform; print(platform.python_version()); print(importlib.util.MAGIC_NUMBER.hex())"],
-            text=True, timeout=10,
-        ).strip().partition("\n")
-        if not re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?\+?", version):
-            raise ValueError("随包Python解释器未返回有效版本号")
-        if magic != importlib.util.MAGIC_NUMBER.hex():
-            raise ValueError(
-                f"随包Python与构建解释器的 MAGIC_NUMBER 不匹配（{magic!r} != {importlib.util.MAGIC_NUMBER.hex()!r}）；"
-                "请使用随包解释器执行同一构建命令：" + shlex.join([str(interpreter), *sys.argv])
-            )
-        return version
-    name = package.parent.parent.name
-    if name in {"python3.14", "python3.14t"}:
-        return "3.14.4"
-    runtime_dirs = [path.name for path in (root / "runtime/lib").glob("python3.*") if path.is_dir()]
-    if runtime_dirs == ["python3.11"]:
-        return "3.11.15"
-    return name.removeprefix("python").removesuffix("t")
+    if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
+        raise ValueError(f"缺少可执行的随包 Python：{interpreter}。请先准备 3.14 或 3.14t 运行时。")
+    probe = (
+        "import importlib.util, platform, sysconfig; "
+        "print(platform.python_version()); print(importlib.util.MAGIC_NUMBER.hex()); "
+        "print('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else '-')"
+    )
+    fields = subprocess.check_output(
+        [str(interpreter), "-I", "-c", probe], text=True, timeout=10,
+    ).splitlines()
+    if len(fields) != 3 or fields[2] not in {"t", "-"}:
+        raise ValueError("随包 Python 解释器未返回版本号、字节码格式及 ABI。请检查 runtime/bin/python3。")
+    version, magic, abi = fields
+    parsed = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:(?:a|b|rc)\d+)?\+?", version)
+    if parsed is None:
+        raise ValueError("随包 Python 解释器未返回有效版本号。请检查 runtime/bin/python3。")
+    if tuple(map(int, parsed.groups())) < (3, 14):
+        raise ValueError(f"离线发行需要 Python ≥3.14（当前 {version}）。请重新准备 3.14 或 3.14t 运行时。")
+    if magic != importlib.util.MAGIC_NUMBER.hex():
+        raise ValueError(
+            f"随包Python与构建解释器的 MAGIC_NUMBER 不匹配（{magic!r} != {importlib.util.MAGIC_NUMBER.hex()!r}）；"
+            "请使用随包解释器执行同一构建命令：" + shlex.join([str(interpreter), *sys.argv])
+        )
+    major, minor = parsed.groups()
+    runtime_dir = f"python{major}.{minor}{abi.removesuffix('-')}"
+    package = root / "runtime/lib" / runtime_dir / "site-packages/agent_py_agent"
+    if not package.is_dir():
+        raise ValueError(f"随包 Python {version} 的安装目录不存在：{package}。请在对应 ABI 中重新安装 wheel。")
+    return version, package
 
 
 # LLM: 构建阶段显式编译，文件名写相对路径；删除源码前要求对应字节码成功生成，不读取用户目录。
@@ -243,8 +239,7 @@ def main() -> int:
     parser.add_argument("--source-sha256", required=True)
     args = parser.parse_args()
     root = args.bundle.resolve()
-    package = _resolve_bundled_package_dir(root)
-    python_version = _bundled_python_version(root, package)
+    python_version, package = _bundled_runtime(root)
     commit = write_release_identity(root, package, args.commit)
     relocate_console_scripts(root / "runtime")
     copy_native_assets(root, package)
@@ -268,6 +263,7 @@ def main() -> int:
     manifest = {
         "schema": SCHEMA, "version": args.version, "architecture": "x86_64",
         "ubuntu": ["20.04", "22.04", "24.04"], "python": python_version,
+        "python_layout": package.parent.parent.name,
         "base_commit": args.base_commit, "source_sha256": args.source_sha256, "commit": commit,
         "format": "portable-cpython-sourceless", "compiled_modules": count,
         "protocols": {"offline_update": "drain.v1"},

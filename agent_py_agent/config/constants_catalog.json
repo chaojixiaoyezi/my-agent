@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1957,
+  "count": 1959,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13458,6 +13458,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "同时跟踪的窗口实例上限，超过按最近一次采样淘汰"
+    },
+    {
+      "name": "_TESSERACT_LANG_CHECK_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/tooling/screen_ocr.py",
+      "value": 3,
+      "unit": "秒",
+      "category": "超时",
+      "description": "语言包查询只读本机 OCR 数据目录，超时后结束查询并回报失败。"
+    },
+    {
+      "name": "_TESSERACT_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/tooling/screen_ocr.py",
+      "value": 20,
+      "unit": "秒",
+      "category": "超时",
+      "description": "屏幕观察在工作线程执行。限制单次子进程等待，避免故障引擎长期占用观察工位。"
     },
     {
       "name": "DIGEST_CHANGED_CELLS_MAX_COUNT",

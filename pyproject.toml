@@ -7,7 +7,7 @@ name = "my-agent"
 version = "0.3.0"
 description = "A small Python CLI agent with memory, tools, and auditable subagent workflows."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 license = { file = "LICENSE" }
 authors = [{ name = "超级小叶子 (chaojixiaoyezi)" }]
 dependencies = [
@@ -30,7 +30,6 @@ dependencies = [
   "pyobjc-framework-ApplicationServices>=12.2.2; sys_platform == 'darwin'",  # macOS 无障碍控件树读取底座
   "pyobjc-framework-Vision>=12.2.2; sys_platform == 'darwin'",  # macOS 原生 Vision OCR 底座（兼容 Python 3.14t）
   "python-xlib>=0.33; sys_platform == 'linux'",  # Linux X11 窗口几何与栈序观察底座
-  "rapidocr-onnxruntime==1.2.3; (sys_platform == 'darwin' or sys_platform == 'linux') and python_version < '3.13'",  # Python 3.11/3.12 跨平台离线 OCR
 ]
 
 [project.urls]
@@ -61,14 +60,13 @@ computer-use-observe = [
   "pyobjc-framework-Quartz==12.2.2; sys_platform == 'darwin'",
   "pyobjc-framework-ScreenCaptureKit==12.2.2; sys_platform == 'darwin'",
   "pyobjc-framework-ApplicationServices==12.2.2; sys_platform == 'darwin'",
+  "pyobjc-framework-Vision==12.2.2; sys_platform == 'darwin'",
   "mss==10.2.0; sys_platform == 'darwin'",
-  "rapidocr-onnxruntime==1.2.3; sys_platform == 'darwin'",
   "pillow==13.0.0; sys_platform == 'darwin'",
-  # Linux：python-xlib 拿窗口与几何、mss 截图、rapidocr 出文字，和车道镜像里的版本一致。
+  # Linux 截图用 mss，窗口几何用 python-xlib，OCR 由宿主 tesseract-ocr 及 eng/chi_sim/chi_tra 语言包提供。
   "python-xlib==0.33; sys_platform == 'linux'",
   "mcp==1.30.0; sys_platform == 'linux'",
   "mss==10.2.0; sys_platform == 'linux'",
-  "rapidocr-onnxruntime==1.2.3; sys_platform == 'linux'",
   "pillow==13.0.0; sys_platform == 'linux'",
 ]
 # 飞书/企业微信加密事件回调需要的密码学原语（stdlib 无 AES、密码学不能自建）。
@@ -80,8 +78,7 @@ secrets = [
 # psycopg 是 PostgreSQL 驱动(不能自建)。不装则用现有 raw-sqlite3 local_storage,本扩展不影响现状。
 scale = [
   "sqlalchemy>=2.0",
-  "psycopg[binary]>=3.1; python_version < '3.14'",  # 旧解释器继续使用现有二进制驱动，不改变 3.12 的安装行为。
-  "psycopg>=3.1; python_version >= '3.14'",  # cp314t 无 binary wheel；普通 3.14 与自由线程构建均加载系统 libpq。
+  "psycopg>=3.1",  # 普通 3.14 与自由线程构建均使用纯 Python 驱动，运行主机需提供系统 libpq。
   "fastapi>=0.115",   # Tier 0.2 异步两层架构接入层(ASGI 路由/校验,研究建议借库,自研高危)
   "uvicorn>=0.30",    # ASGI 服务器(asyncio,扛 10 万并发连接;asyncio 是 stdlib,生产服务器借库)
   "redis>=5.2",       # 跨副本一致限流/token+USD 预算/全局并发租约；Redis 协议客户端不自建

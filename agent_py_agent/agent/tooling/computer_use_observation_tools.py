@@ -152,6 +152,9 @@ _PRE_CLICK_OBSERVATION_NEXT_ACTIONS: dict[str, str] = {
     "accessibility_not_permitted": (
         "缺少系统辅助功能权限（未触发任何桌面操作）；请提示用户在系统隐私设置中授予辅助功能权限后再试，禁止循环重试。"
     ),
+    "ocr_failed": (
+        "本次 OCR 未触发桌面修改。请按错误详情检查本机 OCR 引擎或语言包，修复后再调用 observe_window。"
+    ),
     "cancelled": (
         "本次观察调用在执行副作用前已取消（未触发任何桌面操作）；请先核对当前任务控制状态，不要自动盲目重放。"
     ),

@@ -302,16 +302,15 @@ def test_computer_use_observe_extra_pins_platform_dependencies() -> None:
         "pyobjc-framework-Quartz": "12.2.2",
         "pyobjc-framework-ScreenCaptureKit": "12.2.2",
         "pyobjc-framework-ApplicationServices": "12.2.2",
+        "pyobjc-framework-Vision": "12.2.2",
         "mss": "10.2.0",
-        "rapidocr-onnxruntime": "1.2.3",
         "pillow": "13.0.0",
     }
-    # Linux 和 Mac 的 MCP/Pillow 均使用已修复版本，其余平台依赖保留原观察清单。
+    # Linux OCR 由宿主 Tesseract 提供，不进入 Python wheel 的依赖。
     assert parsed["sys_platform == 'linux'"] == {
         "mcp": "1.30.0",
         "python-xlib": "0.33",
         "mss": "10.2.0",
-        "rapidocr-onnxruntime": "1.2.3",
         "pillow": "13.0.0",
     }
 
@@ -332,6 +331,7 @@ OBSERVE_ONLY_ADAPTER_MODULES = (
     "agent_py_agent/agent/tooling/computer_use_macos.py",
     "agent_py_agent/agent/tooling/computer_use_macos_ax.py",
     "agent_py_agent/agent/tooling/computer_use_x11.py",
+    "agent_py_agent/agent/tooling/screen_ocr.py",
 )
 # 只看档会走到的第三方 import 名 → 清单里的分布名（首段不同时在这里映射）。
 _IMPORT_TO_REQUIREMENT = {
@@ -341,10 +341,9 @@ _IMPORT_TO_REQUIREMENT = {
     "ScreenCaptureKit": "pyobjc-framework-ScreenCaptureKit",
     "ApplicationServices": "pyobjc-framework-ApplicationServices",
     "mss": "mss",
-    "rapidocr_onnxruntime": "rapidocr-onnxruntime",
+    "Vision": "pyobjc-framework-Vision",
     "PIL": "pillow",
     "Xlib": "python-xlib",
-    "numpy": "rapidocr-onnxruntime",
 }
 
 

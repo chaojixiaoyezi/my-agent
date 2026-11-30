@@ -826,10 +826,10 @@ def test_script_runner_mounts_portable_python_runtime_roots(api, tmp_path, monke
 
     releases_rt = tmp_path / 'releases' / 'v7' / 'runtime'
     (releases_rt / 'bin').mkdir(parents=True)
-    real_bin = releases_rt / 'bin' / 'python3.11'
+    real_bin = releases_rt / 'bin' / 'python3.14'
     real_bin.write_text('#!/bin/sh\n')
     real_bin.chmod(0o755)
-    (releases_rt / 'bin' / 'python3').symlink_to('python3.11')
+    (releases_rt / 'bin' / 'python3').symlink_to('python3.14')
     current_link = tmp_path / 'current'
     current_link.symlink_to(tmp_path / 'releases' / 'v7')
 

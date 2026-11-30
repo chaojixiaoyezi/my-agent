@@ -152,18 +152,9 @@ before changing code.
 
 ## 1. Python Version / Python 版本
 
-- **Target**: Python 3.11–3.14 (`requires-python = ">=3.11"` in pyproject.toml).
-- Do **not** use backslashes inside f-string expressions (PEP 701, only valid in 3.12+).
-  Use temporary variables or parenthesised sub-expressions instead.
-- For `tomllib`: use an import guard for `tomli` on Python < 3.11:
-  ```python
-  try:
-      import tomllib
-  except ModuleNotFoundError:
-      import tomli as tomllib  # type: ignore[no-redef]
-  ```
-- Do not use `match` statements with guards that rely on 3.10+ structural pattern
-  matching edge cases — keep patterns simple.
+- 宿主软件包的最低解释器版本为 Python 3.14，`pyproject.toml` 声明 `requires-python = ">=3.14"`。
+- 定向验收使用标准 CPython 3.14 和 CPython 3.14t。自由线程验收需要实际确认 `sys._is_gil_enabled()` 为 `False`。
+- 安装器升级时可读取存量发行目录与旧数据布局。旧目录名可在迁移测试中作为输入使用。
 
 ---
 

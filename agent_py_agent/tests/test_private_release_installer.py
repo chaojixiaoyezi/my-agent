@@ -53,7 +53,7 @@ custom_unknown_key: "keep-me"
 
 # LLM: 只在临时prefix造既有配置与本次发行模板，不启动安装或服务。
 # 函数用途: 准备真实initialize_data升级分支的输入。
-def _prepare(tmp_path, config_text=_OLD_CONFIG, template=_TEMPLATE, *, python_dir="python3.11"):
+def _prepare(tmp_path, config_text=_OLD_CONFIG, template=_TEMPLATE, *, python_dir="python3.14"):
     prefix = tmp_path / "app"
     config_dir = prefix / "data/config"
     config_dir.mkdir(parents=True)

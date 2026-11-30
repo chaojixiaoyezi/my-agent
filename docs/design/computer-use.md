@@ -8,13 +8,14 @@ Computer Use 是可选能力，headless Gateway 默认不装。按你要用的�
   ```bash
   pip install -e ".[computer-use-observe]"
   ```
-  它按平台只钉观察链路真正用到的库（macOS：pyobjc 的 Quartz / ScreenCaptureKit / ApplicationServices、mss、rapidocr-onnxruntime、pillow；Linux：python-xlib、mss、rapidocr-onnxruntime、pillow），
+  它按平台只钉观察链路真正用到的 Python 库（macOS：pyobjc 的 Quartz / ScreenCaptureKit / ApplicationServices / Vision、mss、pillow；Linux：python-xlib、mss、pillow），
   版本见 `pyproject.toml`。**它不带自动执行的点击**，也不需要上游执行器。
+  Linux X11 的离线 OCR 需要宿主提供 Tesseract。Debian/Ubuntu 安装 `tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra`。截图仅经标准输入交给引擎。
 - **完整执行档**（上游那 16 个鼠标、键盘、拖拽工具）自 #172 起不随包提供。
   上游 0.3.13–0.3.16 仍钉死 Pillow 11.3.0 和 MCP 1.13.0，与底座 `pillow>=13.0.0` 冲突，不能在同一环境中安装。
   原执行器标识与延迟导入保持不变，但不再提供 `computer-use` extra，也不在锁文件中保留上游执行器。
   待上游放开版本约束后重新评估；不要把独立安装上游执行器视为当前底座的受支持安装方式。
-  **只看档 `computer-use-observe` 不受影响**，其依赖版本与默认关闭的执行开关保持不变。
+  **只看档 `computer-use-observe` 不受影响**，执行开关保持默认关闭。
 
 装完还要在系统里给权限，否则 macOS 上的截图和点击会被系统悄悄丢掉：
 
@@ -48,7 +49,7 @@ Computer Use 是可选能力，headless Gateway 默认不装。按你要用的�
   绑 FastMCP 的公开协程；只有观察两个工具由 `computer_use_observation_tools` 的接管层处理（读 `_meta` 的宿主观察上下文、自己编码
   `isError` + `structuredContent`），因为固定的 MCP 1.13 不能把 `CallToolResult` 原样返回。不碰 FastMCP 私有属性。
 - 观察核心 `screen_observation.py`（来源无关）+ `screen_observation_store.py`（实例登记、每窗 4 代快照）+ `screen_region_digest.py`
-  （区域像素摘要）+ `computer_use_x11.py`（python-xlib / mss / RapidOCR / pyautogui 的公开接口）。动作前五项复核与已知限制见设计稿 3.2 节。
+  （区域像素摘要）+ `computer_use_x11.py`（python-xlib / mss / Tesseract / pyautogui 的公开接口）。动作前五项复核与已知限制见设计稿 3.2 节。
 - `type_into_candidate` 随片 G。
 - 片 C：观察处理器把采样 + OCR 放到工作线程并加锁，宿主 `/stop` 的取消通知能被底层 Server 处理：宿主马上拿到 `CANCELLED`（车道用例 0.16 s），被丢弃的 OCR 在线程里跑完，取消后的下一次观察要排在它之后；不被堵的是取消通知和其他工具。已取消的调用拿到锁后不碰观察核心，点击在复核完、真正点之前再看一次取消标记，不会多点一下。
   Linux 车道的桌面层镜像定义 `Dockerfile.desktop` 与运行脚本 `xvfb_lane.sh` 在证据目录 harness/（正式位置由 3a 定），只在显式指定时构建；

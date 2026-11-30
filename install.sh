@@ -15,7 +15,9 @@ REPO="${MYAGENT_REPO:-https://github.com/chaojixiaoyezi/my-agent.git}"
 BRANCH="${MYAGENT_BRANCH:-main}"
 HOME_DIR="${MYAGENT_HOME_DIR:-$HOME/.my-agent}"        # 纯数据目录(不含源码/venv,学 参考实现)
 SRC_DIR="${MYAGENT_SRC_DIR:-$HOME/my-agent-src}"        # 安装目录:源码 + venv,与数据目录分离
-VENV_DIR=""                                             # 在 obtain_source 定下 SRC_DIR 后设为 $SRC_DIR/.venv
+VENV_DIR=""                                            # 按解释器版本与 ABI 选择宿主虚拟环境
+PYTHON_BIN=""
+PYTHON_LAYOUT=""
 EXTRAS="${MYAGENT_EXTRAS:-scale,secrets}"
 LOCAL_SRC="${MYAGENT_SRC:-}"
 BIN_DIR="${MYAGENT_BIN_DIR:-$HOME/.local/bin}"
@@ -48,14 +50,26 @@ pkg_install() {
 }
 
 ensure_python() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    log "未发现 python3,尝试安装…"; pkg_install python3 || die "python3 安装失败,请手动安装 ≥3.10。"
-  fi
-  local ver; ver="$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')"
-  log "Python 版本: $ver"
-  python3 -c 'import sys;sys.exit(0 if sys.version_info>=(3,10) else 1)' \
-    || die "需要 Python ≥3.10(当前 $ver)。请升级后重试。"
-  python3 -c 'import venv' 2>/dev/null || pkg_install python3-venv || true
+  local name candidate layout rejected=""
+  for name in python3.14 python3.14t python3; do
+    candidate="$(command -v "$name")" || continue
+    if ! layout="$("$candidate" -I -c 'import sys, sysconfig; print("%d.%d" % sys.version_info[:2] + ("t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""))' 2>/dev/null)" \
+        || ! [[ "$layout" =~ ^([0-9]+)\.([0-9]+)t?$ ]]; then
+      rejected+=" $name(探测失败)"
+      continue
+    fi
+    if (( BASH_REMATCH[1] < 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] < 14) )); then
+      rejected+=" $name($layout)"
+      continue
+    fi
+    PYTHON_BIN="$candidate"
+    PYTHON_LAYOUT="$layout"
+    log "Python 版本: $PYTHON_LAYOUT ($PYTHON_BIN)"
+    "$PYTHON_BIN" -I -c 'import venv, ensurepip' \
+      || die "当前 Python 缺少 venv 或 ensurepip。请为 $PYTHON_BIN 安装对应的虚拟环境支持后重试。"
+    return
+  done
+  die "宿主安装需要 Python ≥3.14（探测结果：${rejected:-未找到解释器}）。请安装 Python 3.14 或 3.14t 并加入 PATH 后重试。"
 }
 
 # LLM: 获取安装源码不得删除非本安装器管理的目录；拉取失败保持已有内容，来源与版本写入安装输出。
@@ -209,17 +223,20 @@ EOF
 }
 
 install_host() {
-  ensure_python
-  VENV_DIR="$SRC_DIR/.venv"   # venv 放源码目录旁,与数据目录(HOME_DIR)彻底分离——家目录从此纯数据
+  # 旧版及其它 ABI 的环境保留在原址，避免升级时混用 bin 链接与 site-packages。
+  VENV_DIR="$SRC_DIR/.venv-$PYTHON_LAYOUT"
   log "创建 venv: $VENV_DIR"
-  python3 -m venv "$VENV_DIR"
+  "$PYTHON_BIN" -m venv "$VENV_DIR"
   log "安装 my-agent(editable + 依赖 extras=$EXTRAS,自带依赖一并装)…"
   "$VENV_DIR/bin/pip" install --quiet --upgrade pip
-  "$VENV_DIR/bin/pip" install -e "$SRC_DIR[$EXTRAS]" || "$VENV_DIR/bin/pip" install -e "$SRC_DIR"
+  "$VENV_DIR/bin/pip" install -e "$SRC_DIR[$EXTRAS]"
+  "$VENV_DIR/bin/pip" check
+  "$VENV_DIR/bin/my-agent" --help >/dev/null 2>&1 \
+    || die "新环境的 my-agent --help 启动失败。请运行 $VENV_DIR/bin/my-agent --help 查看错误后重试。"
   mkdir -p "$BIN_DIR"
   ln -sf "$VENV_DIR/bin/my-agent" "$BIN_DIR/my-agent"
   log "已暴露 CLI: $BIN_DIR/my-agent"
-  "$VENV_DIR/bin/my-agent" --help >/dev/null 2>&1 && log "✅ my-agent 宿主开发模式安装成功" || die "安装后 my-agent 不可用。"
+  log "✅ my-agent 宿主开发模式安装成功"
   cat <<EOF
 
 宿主开发模式已安装。注意：owner-scoped run_command 在非 Linux/bwrap 不可用时会安全拒绝，
@@ -231,6 +248,9 @@ main() {
   parse_args "$@"
   log "目标目录: $HOME_DIR"
   log "安装模式: $INSTALL_MODE"
+  if [ "$INSTALL_MODE" = host ]; then
+    ensure_python
+  fi
   ensure_source_tools
   obtain_source
   case "$INSTALL_MODE" in

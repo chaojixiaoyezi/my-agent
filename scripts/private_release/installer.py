@@ -40,6 +40,9 @@ def verify(root: Path) -> dict:
         raise ValueError("不支持的发行包格式或版本")
     if os.uname().machine != manifest["architecture"]:
         raise ValueError("安装包 CPU 架构与本机不匹配")
+    layout = manifest.get("python_layout")
+    if layout is not None and (not isinstance(layout, str) or not re.fullmatch(r"python3\.\d+t?", layout)):
+        raise ValueError("发行清单 python_layout 无效，请重新取得完整安装包")
     actual = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() or path.is_symlink()}
     if actual != set(manifest["files"]) | {"release.json"}:
         raise ValueError("发行成员清单不完整或包含额外文件")
@@ -566,18 +569,21 @@ def migrate_feishu_history_default(prefix: Path, release: Path, package: Path) -
 
 # LLM: 首装保留原owner目录权威；模板优先随包3.14/3.14t并兼容旧目录，更新不覆盖用户模型、凭据或路径。
 # 函数用途: 初始化空白数据，已有配置通过受限的升级迁移入口更新。
-def initialize_data(prefix: Path, release: Path) -> None:
+def initialize_data(prefix: Path, release: Path, python_layout: str | None = None) -> None:
     config = prefix / "data" / "config" / "agent_config.yaml"
     config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     (prefix / "data/tmp").mkdir(exist_ok=True, mode=0o700)
     (prefix / "data/cache").mkdir(exist_ok=True, mode=0o700)
     workspace_path(prefix).mkdir(parents=True, exist_ok=True)
     lib = release / "runtime/lib"
-    preferred = [lib / name / "site-packages/agent_py_agent" for name in ("python3.14", "python3.14t")]
-    candidates = [path for path in preferred if path.is_dir()]
-    if not candidates:
-        candidates = sorted((path for path in lib.glob("python3.*/site-packages/agent_py_agent") if path.is_dir()), reverse=True)
-    package = candidates[0] if candidates else lib / "python3.11/site-packages/agent_py_agent"
+    if python_layout is not None:
+        package = lib / python_layout / "site-packages/agent_py_agent"
+    else:
+        preferred = [lib / name / "site-packages/agent_py_agent" for name in ("python3.14", "python3.14t")]
+        candidates = [path for path in preferred if path.is_dir()]
+        if not candidates:
+            candidates = sorted((path for path in lib.glob("python3.*/site-packages/agent_py_agent") if path.is_dir()), reverse=True)
+        package = candidates[0] if candidates else lib / "python3.14/site-packages/agent_py_agent"
     content = (package / "config" / "agent_config.yaml").read_text(encoding="utf-8")
     migrate_feishu_oauth_defaults(prefix, release, package)
     migrate_feishu_history_default(prefix, release, package)
@@ -636,7 +642,7 @@ def install(bundle: Path, prefix: Path) -> dict:
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
-        initialize_data(prefix, target)
+        initialize_data(prefix, target, manifest.get("python_layout"))
         record = json.loads(marker.read_text(encoding="utf-8"))
         (prefix / "bin").mkdir(exist_ok=True)
         launcher = prefix / "bin" / "my-agent-preview"

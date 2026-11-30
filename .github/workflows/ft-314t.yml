@@ -13,7 +13,9 @@ permissions:
 jobs:
   ubuntu:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 两个平台实测均在 30 分钟时被中止。156 个串行 G1 用例各允许子进程运行
+    # 50 秒，约 130 分钟。180 分钟为安装及其余测试留余量，单用例仍限 60 秒。
+    timeout-minutes: 180
     env:
       PYTHONPATH: .:agent_py_agent
       PYTHONDONTWRITEBYTECODE: "1"
@@ -29,15 +31,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/my-agent-ft-home"
           echo "HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
           echo "MY_AGENT_HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
-      - name: Install dependencies without psycopg-binary
+      - name: Install dependencies and system libpq
         run: |
           python -m pip install --upgrade pip
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpq5
-          # 正式 scale extra 的版本标记选择纯 Python psycopg，不绕开依赖声明。
+          # 正式 scale extra 使用纯 Python psycopg，运行时加载系统 libpq。
           python -m pip install ".[dev,secrets,scale]"
+          python -m pip check
       - name: Verify free-threaded runtime
-        run: python -c "import sys; assert not sys._is_gil_enabled(); print(sys.version)"
+        run: |
+          python -c 'import sys; assert not sys._is_gil_enabled(); from psycopg import pq; assert pq.__impl__ == "python"; assert not sys._is_gil_enabled(); print(sys.version, pq.version())'
       - name: Run runtime probes and core gateway tests from the fast suite
         run: |
           python -m pytest -o addopts='' -q --tb=short -p no:cacheprovider --timeout=60 -m "not slow and not e2e" \
@@ -50,7 +54,9 @@ jobs:
 
   macos:
     runs-on: macos-latest
-    timeout-minutes: 30
+    # 两个平台实测均在 30 分钟时被中止。156 个串行 G1 用例各允许子进程运行
+    # 50 秒，约 130 分钟。180 分钟为安装及其余测试留余量，单用例仍限 60 秒。
+    timeout-minutes: 180
     env:
       PYTHONPATH: .:agent_py_agent
       PYTHONDONTWRITEBYTECODE: "1"
@@ -65,14 +71,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/my-agent-ft-home"
           echo "HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
           echo "MY_AGENT_HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
-      - name: Install dependencies without psycopg-binary
+      - name: Install dependencies and system libpq
         run: |
           python -m pip install --upgrade pip
           brew list libpq >/dev/null 2>&1 || brew install libpq
           echo "DYLD_LIBRARY_PATH=$(brew --prefix libpq)/lib" >> "$GITHUB_ENV"
           python -m pip install ".[dev,secrets,scale]"
+          python -m pip check
       - name: Verify free-threaded runtime
-        run: python -c "import sys; assert not sys._is_gil_enabled(); print(sys.version)"
+        run: |
+          python -c 'import sys; assert not sys._is_gil_enabled(); from psycopg import pq; assert pq.__impl__ == "python"; assert not sys._is_gil_enabled(); print(sys.version, pq.version())'
       - name: Run runtime probes and core gateway tests from the fast suite
         run: |
           python -m pytest -o addopts='' -q --tb=short -p no:cacheprovider --timeout=60 -m "not slow and not e2e" \

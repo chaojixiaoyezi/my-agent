@@ -338,8 +338,10 @@ class ScreenObserver:
     def _ocr_rows(self, buffer: PixelBuffer) -> list[tuple[str, tuple[int, int, int, int]]]:
         try:
             regions = list(self.backend.ocr(buffer))
+        except ObservationError:
+            raise
         except Exception as exc:  # noqa: BLE001 同上，OCR 库异常只能变成结构化失败
-            raise ObservationError("ocr_failed", f"OCR 失败：{type(exc).__name__}") from exc
+            raise ObservationError("ocr_failed", f"OCR 失败（{type(exc).__name__}）。未触发桌面修改，请检查本机 OCR 环境后重新观察窗口。") from exc
         rows = [(sanitize_label(item.text), _clip_region(item.region, buffer)) for item in regions]
         return [(label, region) for label, region in rows if label and region is not None]
 

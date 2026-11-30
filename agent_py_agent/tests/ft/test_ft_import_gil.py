@@ -64,6 +64,13 @@ def test_first_lazy_extension_call_preserves_gil_state(stage):
     assert observed["stage"] == stage
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Vision 是 macOS 原生 OCR")
+def test_first_vision_ocr_preserves_gil_state_and_pixel_coordinates():
+    observed = _probe("vision_ocr")
+    assert observed["stage"] == "vision_ocr"
+    assert observed["missing_extra"] is None
+
+
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="仅无 GIL 解释器断言")
 def test_free_threaded_interpreter_still_has_gil_disabled_after_lazy_calls():
     for stage in ("crypto", "image", "sqlalchemy", "psycopg", "tui", "yaml", "lark"):
