@@ -393,6 +393,36 @@ def test_live_http_owner_activity_and_cached_projection_never_borrow_base_owner(
     assert provider()['active_model_calls'] == 0
 
 
+def test_repeated_missing_usage_sources_do_not_reprobe_unrelated_readers(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.business_api_v13_readers import _OwnerReaders
+
+    alice = _agent(tmp_path / 'home')
+    server = GatewayHTTPServer(0, gateway_paths_from_root(alice.home_paths.root / 'gateway'),
+        params=GatewayHTTPServerParams(agent=alice))
+    server.start()
+    try:
+        assert v13_call(server, 'usage.get', {}, user='business-alice')[0] == 200
+        assert v13_call(server, 'usage.get', {}, user='business-bob')[0] == 503
+        index = alice.conversation_store.model_usage._source_index()
+        assert not index.path.exists()
+        probes = []
+
+        def record_probe(*args):
+            probes.append(args)
+            return False
+
+        monkeypatch.setattr(_OwnerReaders, 'opens_table', record_probe)
+        monkeypatch.setattr(_OwnerReaders, 'usage_exists', record_probe)
+        for _ in range(3):
+            status, partial = v13_call(server, 'usage.get', {}, user='business-alice')
+            assert status == 200 and 'usage_source_unavailable' in partial['data']['unknown'], partial
+            status, missing = v13_call(server, 'usage.get', {}, user='business-bob')
+            assert status == 503 and missing['error']['code'] == 'HOST_NOT_READY', missing
+        assert probes == [] and not index.path.exists()
+    finally:
+        server.stop()
+
+
 # LLM: 辅助入口实际阻塞生成，成功和异常都由同一物理栈平衡。
 # 函数用途: 验证辅助生成的owner活动接线。
 @pytest.mark.parametrize('failure', [False, True])

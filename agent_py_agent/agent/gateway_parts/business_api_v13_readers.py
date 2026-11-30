@@ -549,9 +549,20 @@ def business_operation_receipt(home: Path, owner: str, store: Any, repo: Any, op
 
 
 # LLM: 注册只核schema与来源存在性，不能读取历史正文或计算资源快照；坏源在实际读取时保持unknown。
+def indexed_usage_source_exists(store):
+    """只检查原用量索引的固定路径，迟到接线不重新扫描历史目录。"""
+    if store is None:
+        return False
+    try:
+        path = store.model_usage._source_index().path
+        return path.is_file() and not path.is_symlink()
+    except OSError:
+        return False
+
+
 # 函数用途: 廉价装配同owner默认reader，不接受请求选择owner或文件路径。
 def default_observation_readers(owner_home, owner_id, store, runtime, *, resource_provider=None,
-                                workspace_task_path_template=None) -> dict:
+                                workspace_task_path_template=None, usage_only=False) -> dict:
     home = Path(owner_home).resolve()
     if store is not None and not Path(store.storage.root).resolve().is_relative_to(home):
         return {}
@@ -559,9 +570,16 @@ def default_observation_readers(owner_home, owner_id, store, runtime, *, resourc
     if runtime is not None and Path(runtime.db_path).resolve().is_relative_to(home):
         repo = RuntimeRepository(runtime.db_path, read_only=True)
     source = _OwnerReaders(home, owner_id, store, repo, resource_provider=resource_provider,
-        workspace_task_path_template=workspace_task_path_template)
+        workspace_task_path_template=workspace_task_path_template, probe_runtime_artifacts=not usage_only)
     readers = {}
-    resource_available = source.resource_exists()
+    if source.resource_exists():
+        readers['resource_usage'] = source.resources
+        usage_available = indexed_usage_source_exists(store) if usage_only else source.usage_exists()
+        if usage_available:
+            readers['usage'] = source.usage
+            readers['usage.batch'] = source.usage_batch
+    if usage_only:
+        return readers
     if source.opens_table('tool_operations'):
         readers.update({
             'tool_calls': source.tool_calls,
@@ -587,11 +605,6 @@ def default_observation_readers(owner_home, owner_id, store, runtime, *, resourc
                 pass
             else:
                 readers['logs.read'] = source.logs
-        if resource_available and source.usage_exists():
-            readers['usage'] = source.usage
-            readers['usage.batch'] = source.usage_batch
-    if resource_available:
-        readers['resource_usage'] = source.resources
     return readers
 
 
@@ -690,14 +703,15 @@ class _OwnerReaders:
     _cursor_secret = os.urandom(32)
 
     # 函数用途: 绑定来源并派生隔离的日志游标签名，不创建执行器或持久账本。
-    def __init__(self, home, owner, store, repo, *, resource_provider=None, workspace_task_path_template=None):
+    def __init__(self, home, owner, store, repo, *, resource_provider=None, workspace_task_path_template=None,
+                 probe_runtime_artifacts=True):
         self.home, self.owner, self.store, self.repo = home, owner, store, repo
         self.resource_provider = resource_provider
         self.workspace_task_path_template = workspace_task_path_template
         namespace = (str(Path(store.storage.root)) if store is not None else '', str(home), owner)
         self.key = hmac.digest(self._cursor_secret,
             json.dumps(namespace, ensure_ascii=False, separators=(',', ':')).encode(), 'sha256')
-        self.runtime_artifacts = self.opens_table('artifact_records')
+        self.runtime_artifacts = probe_runtime_artifacts and self.opens_table('artifact_records')
 
     # LLM: 来源不存在或无法打开时保持未就绪。
     # 函数用途: 检查规范表及owner关联链可读取。

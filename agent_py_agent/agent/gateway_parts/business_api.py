@@ -656,6 +656,25 @@ class BusinessServices:
         self._refresh_native_observation_if_needed()
         return self.projection
 
+    def _refresh_native_usage_readers(self, projection):
+        from ..observability.concurrency_metrics import owner_model_activity_provider
+        from .business_api_v13_readers import (
+            default_observation_readers,
+            indexed_usage_source_exists,
+        )
+
+        if (callable(projection.readers.get('resource_usage'))
+                and not indexed_usage_source_exists(projection.store)):
+            return
+        provider = getattr(self.host, '_business_model_activity_provider', None)
+        if provider is None:
+            provider = owner_model_activity_provider(self.owner_home, self.owner_id)
+        if provider is None:
+            return
+        readers = default_observation_readers(self.owner_home, self.owner_id, projection.store,
+            projection.runtime, resource_provider=provider, usage_only=True)
+        projection.readers.update(readers)
+
     def _observation_ready(self, action):
         projection = self.projection
         if not callable(getattr(projection, 'query', None)):
@@ -686,6 +705,9 @@ class BusinessServices:
         if action in {'events.list', 'agent_tree.get'}:
             return projection.store is not None or projection.runtime is not None
         if action == 'usage.get':
+            if (self._default_projection and self._native_observation_readers_ready
+                    and not callable(projection.readers.get('usage'))):
+                self._refresh_native_usage_readers(projection)
             return any(callable(projection.readers.get(name)) for name in ('usage', 'resource_usage'))
         return callable(projection.readers.get(source))
 
