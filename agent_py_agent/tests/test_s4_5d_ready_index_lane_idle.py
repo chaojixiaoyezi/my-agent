@@ -25,6 +25,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import request_ready_index, request_worker
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
 from agent_py_agent.agent.gateway_parts.request_ready_index import (
     pending_ready_change,
     reconcile_ready_slice,
@@ -87,6 +88,48 @@ def test_reconcile_reports_settled_only_with_a_domain_proof(tmp_path):
     _set_audit(paths, time.time() - 1)
     remaining, seen = _settled(paths.inbox)
     assert not seen and remaining is True, "审计到期且有审计页：有活"
+
+
+@pytest.mark.parametrize("visible_sweep", [False, True], ids=["sweep-uncommitted", "audit-uncommitted"])
+def test_ready_index_schema_not_visible_until_first_writer_commits(tmp_path, visible_sweep):
+    paths = _paths(tmp_path)
+    db_path = paths.root / "request-ready.sqlite3"
+    _write(paths.inbox / "legacy.json", _payload("legacy"))
+    with private_projection_connection(db_path) as writer:
+        if visible_sweep:
+            writer.execute("CREATE TABLE sweep(id INTEGER PRIMARY KEY, stamp TEXT, cookie TEXT, complete INTEGER)")
+            writer.commit()
+        writer.execute("BEGIN IMMEDIATE")
+        request_ready_index._initialize(writer)
+        assert db_path.is_file()
+        assert writer.execute("PRAGMA user_version").fetchone() == (3,)
+        with private_projection_connection(db_path, read_only=True) as reader:
+            assert reader.execute("PRAGMA user_version").fetchone() == (0,)
+            tables = reader.execute("SELECT name FROM sqlite_schema WHERE name IN ('sweep','audit')").fetchall()
+            assert tables == ([('sweep',)] if visible_sweep else [])
+        assert _settled(paths.inbox, stale_names=("legacy.json",)) == (True, [])
+        assert request_ready_index._peek_coalesced_ready_names(paths.inbox) == ("legacy.json",)
+
+    dispatcher = _dispatcher(paths)
+    for _ in range(5):
+        if isinstance(dispatcher._ready_index_lane_step(()), LaneIdle):
+            break
+    else:
+        pytest.fail("已提交的 schema 未能经原维护车道发现待派发请求并追平")
+    with private_projection_connection(db_path, read_only=True) as reader:
+        assert reader.execute("SELECT name, dirty FROM requests").fetchall() == [("legacy.json", 0)]
+    assert not request_ready_index._peek_coalesced_ready_names(paths.inbox)
+
+
+@pytest.mark.parametrize("table", ["sweep", "audit"])
+def test_current_ready_schema_missing_table_is_a_real_failure(tmp_path, table):
+    paths = _paths(tmp_path)
+    db_path = paths.root / "request-ready.sqlite3"
+    with private_projection_connection(db_path) as writer:
+        request_ready_index._initialize(writer)
+        writer.execute(f"DROP TABLE {table}")
+    with pytest.raises(sqlite3.OperationalError, match=f"no such table: {table}"):
+        _settled(paths.inbox)
 
 
 def test_audit_due_on_an_empty_index_settles_with_the_next_audit(tmp_path):

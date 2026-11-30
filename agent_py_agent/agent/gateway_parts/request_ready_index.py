@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -556,30 +557,38 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     if db_path.exists():
         settled_at = None
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
-            done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
-            audit_row = db.execute("SELECT next_at<=?, next_at FROM audit WHERE id=1", (now,)).fetchone()
-            audit_due = audit_row[:1] if audit_row is not None else None
+            # 主文件出生早于 schema 提交。只从已提交的版本读取就绪表。
             current_schema = (
                 db.execute("PRAGMA user_version").fetchone() == (3,)
                 and _has_backoff_extension(db)
             )
-            if (current_schema and not stale_names and not coalesced_names and done and audit_due == (0,)
-                    and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None):
-                settled_at = float(audit_row[1])
+            if current_schema and not stale_names and not coalesced_names:
+                done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
+                audit_row = db.execute("SELECT next_at<=?, next_at FROM audit WHERE id=1", (now,)).fetchone()
+                if (done and audit_row is not None and audit_row[0] == 0
+                        and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None):
+                    settled_at = float(audit_row[1])
         if settled_at is not None:
             if on_settled is not None:
                 on_settled(settled_at)
             return False
-    with private_projection_connection(db_path, blocking=False, read_only=current_schema) as db:
-        if not current_schema:
-            _initialize(db)
-        sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
-        audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
-        dirty = db.execute("SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?",
-                           (audit[2], _PAGE)).fetchall()
-        dirty_remain = bool(dirty or audit[2])
-        audit_names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
-                                 (audit[0], _PAGE)).fetchall() if audit[1] <= now else []
+    try:
+        with private_projection_connection(db_path, blocking=False, read_only=current_schema) as db:
+            if not current_schema:
+                _initialize(db)
+            sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
+            audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
+            dirty = db.execute("SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?",
+                               (audit[2], _PAGE)).fetchall()
+            dirty_remain = bool(dirty or audit[2])
+            audit_names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
+                                     (audit[0], _PAGE)).fetchall() if audit[1] <= now else []
+    except BlockingIOError as error:
+        if current_schema or error.errno not in (None, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY):
+            raise
+        if stale_names:
+            enqueue_coalesced_ready_names(inbox, stale_names, wake=False)
+        return True
     stamp, cookie, complete = sweep
     if (complete and stamp != current) or not stamp:
         stamp, cookie, complete = current, "", False
