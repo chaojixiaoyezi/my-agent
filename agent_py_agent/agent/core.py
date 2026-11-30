@@ -321,7 +321,9 @@ def _wire_memory_authorities(
         build_owner_persona,
     )
 
-    agent.local_store = build_owner_local_store(config, paths)
+    agent.local_store = build_owner_local_store(
+        config, agent.runtime_path_resolution, owner_home_dir=agent.home_paths.owner_home_dir,
+    )
     agent.memory_candidates = build_owner_candidates(agent.home_paths, agent.owner_quota)
     semantic_status: dict[str, str] = {}
     embedder, vector_identity = _memory_semantic_channel(agent, semantic_status)

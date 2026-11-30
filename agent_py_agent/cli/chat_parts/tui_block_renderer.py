@@ -3386,7 +3386,7 @@ def _background_sync_warning(observation: TuiSyncObservation | None) -> str:
     }.get(observation.view, "状态")
     if observation.reason == "PROJECTION_PERMISSION_REPAIR_REQUIRED":
         # 重读无效：目录权限须由属主写端收紧，提示修复动作而不是“正在重试”。
-        return f"  {target}读取被拒：本地存储目录权限需修复为 0700（重启 Gateway 自动收紧）"
+        return f"  {target}读取被拒：默认存储目录可重启 Gateway 修复；自定义路径请使用 0700 专用目录后刷新。"
     if observation.source == "http":
         reason = f"HTTP {observation.http_status}"
     elif observation.source == "transport":

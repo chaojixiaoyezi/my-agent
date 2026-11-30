@@ -48,6 +48,7 @@ class LocalStore(
         events_path: str | Path | None = None,
         enable_fts: bool = True,
         scan_slice_ms: int = 25,
+        _managed_owner_root: str | Path | None = None,
     ):
         self.db_path = Path(db_path)
         self.root = self.db_path.parent
@@ -57,7 +58,7 @@ class LocalStore(
         self.scan_slice_ms = normalize_scan_slice_ms(scan_slice_ms)
         self._fts_available = False
         self._connection_local = local()
-        self._init_schema()
+        self._init_schema(managed_owner_root=_managed_owner_root)
         self.task_registry = TaskRegistry(self)
 
     @property

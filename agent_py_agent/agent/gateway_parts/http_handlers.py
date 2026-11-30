@@ -2699,7 +2699,7 @@ def _notice_view_error(view, activity):
             "view": view,
             "error_code": "PROJECTION_PERMISSION_REPAIR_REQUIRED",
             "effect_outcome": "not_started",
-            "next_action": "本地存储目录对组或其他用户开放；重启 Gateway（写端打开时自动收紧为 0700）后再刷新，修复前子代理列表保持未知。",
+            "next_action": "本地存储目录权限过宽。默认目录可重启 Gateway 修复；自定义路径请使用权限为 0700 的专用目录，然后刷新。修复前子代理列表保持未知。",
         }
     if isinstance(warnings, list) and PROJECTION_TRANSIENT_WARNING in warnings:
         # S1-6（V2-W5）：可重试的瞬态读失败单独分型，带结构化原因；下一步仍是用上次有效游标重读。

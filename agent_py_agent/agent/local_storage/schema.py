@@ -39,12 +39,10 @@ from .events import (
 
 logger = logging.getLogger(__name__)
 
-# LLM: ensure_private_dir 不改已存在目录，而 LocalStore 的被动只读门要求根目录 0700；存量 0755 根会让 TUI/CLI 的
-#   子代理树与时间线读取永久被拒。写端每次打开只收紧本人拥有的根（no-follow、不放松），失败只记日志不阻断原写入。
-# 函数用途: 把 LocalStore 根目录的存量宽权限收敛为 0700，并留下可核对的结构化日志。
-def _converge_store_root_permissions(root) -> None:
+# 默认库的存量宽权限会挡住被动读取。只收紧 owner 规范根内的专用存储目录，显式路径保留原权限。
+def _converge_store_root_permissions(root: Path, owner_root: str | Path) -> None:
     try:
-        previous = tighten_private_dir(root)
+        previous = tighten_private_dir(root, canonical_root=owner_root)
     except OSError as exc:
         logger.warning("LOCAL_STORE_PERMISSION_UNCONVERGED error_type=%s next_action=以本地存储属主身份把根目录权限改为 0700",
                        type(exc).__name__)
@@ -428,9 +426,10 @@ class LocalStoreSchemaMixin:
     # LLM: 建目录/建表会写盘，摘要命中时只读取 FTS 状态；原正文回填仍在 schema 事务外执行。
     # LLM: C分支只保存IO策略，实际出生/DDL依当前原scope；默认分支及完整schema guard不变。
     # 函数用途: 首次或变化时按原schema迁移，C的扫描回填另在事务外准备。
-    def _init_schema(self) -> None:
+    def _init_schema(self, *, managed_owner_root: str | Path | None = None) -> None:
         ensure_private_dir(self.root)
-        _converge_store_root_permissions(self.root)
+        if managed_owner_root is not None:
+            _converge_store_root_permissions(self.root, managed_owner_root)
         ensure_private_dir(self.files_dir)
         ensure_private_dir(self.events_path.parent)
         # 结构指纹只证明 DDL 完成；回填标记独立持久化，失败重开仍会重试。

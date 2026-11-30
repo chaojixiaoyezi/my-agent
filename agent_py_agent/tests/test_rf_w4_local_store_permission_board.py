@@ -21,10 +21,11 @@ from agent_py_agent.agent.io.readonly_sqlite import (
     ProjectionReadUnavailableError,
     readonly_sqlite_connection,
 )
-from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage import schema as local_schema
+from agent_py_agent.agent.memory_store.owner_resources import build_owner_local_store
 from agent_py_agent.agent.subagents.reports import SubAgentBoard, SubAgentBoardItem
 from agent_py_agent.agent.subagents.services.board import service as board_service
+from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
 from agent_py_agent.cli import local_status_snapshot
 from agent_py_agent.cli.chat_parts.tui_block_renderer import _background_sync_warning
 from agent_py_agent.cli.chat_parts.tui_threading import (
@@ -45,6 +46,16 @@ def _wide_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, 0o755)
     return path
+
+
+@pytest.fixture
+def managed_local_store(tmp_path):
+    owner = tmp_path / "owner"
+    config = SimpleNamespace()
+    resolution = resolve_runtime_paths_for_agent(config, tmp_path, SimpleNamespace(owner_home_dir=owner))
+    return resolution.paths["local_store_path"].parent, lambda: build_owner_local_store(
+        config, resolution, owner_home_dir=owner,
+    )
 
 
 def test_t4_1_tighten_converges_owned_wide_directory_and_never_loosens(tmp_path):
@@ -92,31 +103,48 @@ def test_t4_1_tighten_without_dir_fd_support_uses_portable_no_follow_branch(tmp_
     assert _mode(target) == 0o755
 
 
-def test_t4_1_local_store_open_converges_legacy_root_and_logs(tmp_path, caplog):
-    root = _wide_dir(tmp_path / "local_store")
+@pytest.mark.parametrize("portable", [False, True])
+def test_t4_1_tighten_canonical_root_rejects_linked_intermediate(tmp_path, monkeypatch, portable):
+    if portable:
+        monkeypatch.setattr(nofollow_fs, "_supports_dir_fd", lambda: False)
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    external = _wide_dir(tmp_path / "external" / "local_store")
+    linked_parent = owner / "workspace"
+    linked_parent.symlink_to(external.parent, target_is_directory=True)
+    with pytest.raises(NoFollowPathError):
+        tighten_private_dir(linked_parent / "local_store", canonical_root=owner)
+    assert _mode(external) == 0o755
+
+
+def test_t4_1_local_store_open_converges_legacy_root_and_logs(managed_local_store, caplog):
+    root, open_store = managed_local_store
+    _wide_dir(root)
     with caplog.at_level(logging.WARNING, logger=_SCHEMA_LOGGER):
-        LocalStore(root / "local.db")
+        open_store()
     assert _mode(root) == 0o700
     assert any("LOCAL_STORE_PERMISSION_CONVERGED old_mode=0o755" in record.getMessage() for record in caplog.records)
 
 
-def test_t4_1_local_store_open_survives_unconvergeable_root(tmp_path, caplog, monkeypatch):
-    root = tmp_path / "local_store"
-    root.mkdir(mode=0o700)
+def test_t4_1_local_store_open_survives_unconvergeable_root(managed_local_store, caplog, monkeypatch):
+    root, open_store = managed_local_store
+    root.mkdir(parents=True, mode=0o700)
 
-    def refuse(_directory):
+    def refuse(_directory, *, canonical_root):
+        assert canonical_root in root.parents
         raise PermissionError("private directory belongs to another identity")
 
     monkeypatch.setattr(local_schema, "tighten_private_dir", refuse)
     with caplog.at_level(logging.WARNING, logger=_SCHEMA_LOGGER):
-        store = LocalStore(root / "local.db")
+        store = open_store()
     assert store.db_path.exists()
     assert any("LOCAL_STORE_PERMISSION_UNCONVERGED error_type=PermissionError" in record.getMessage()
                for record in caplog.records)
 
 
-def test_t4_2_passive_read_on_wide_root_reports_typed_repair_reason(tmp_path):
-    store = LocalStore(tmp_path / "local_store" / "local.db")
+def test_t4_2_passive_read_on_wide_root_reports_typed_repair_reason(managed_local_store):
+    _, open_store = managed_local_store
+    store = open_store()
     os.chmod(store.root, 0o755)
     with pytest.raises(ProjectionPermissionRepairRequired):
         store.list_agent_tree("task-1")
@@ -126,9 +154,10 @@ def test_t4_2_passive_read_on_wide_root_reports_typed_repair_reason(tmp_path):
     assert caught.value.reason == "projection_permission_repair_required"
     assert caught.value.retryable is False
     assert str(store.root) not in str(caught.value)
-    assert "tightens the directory to 0700" in str(caught.value)
+    assert "repair the default directory" in str(caught.value)
+    assert "dedicated directory with mode 0700" in str(caught.value)
     # 写端再次打开后被动读恢复。
-    LocalStore(store.db_path)
+    open_store()
     assert store.list_agent_tree("task-1") is not None
 
 
@@ -162,13 +191,14 @@ def test_t4_2_gateway_view_error_round_trips_to_actionable_tui_footer():
         "effect_outcome": "not_started",
         "next_action": errors[0]["next_action"],
     }]
-    assert "0700" in errors[0]["next_action"]
+    assert "默认目录可重启 Gateway" in errors[0]["next_action"]
+    assert "自定义路径请使用权限为 0700 的专用目录" in errors[0]["next_action"]
     payload = {"ok": False, "view_errors": errors}
     error = _first_notice_view_error(payload)
     report = _BackgroundPollReport(context=("", None, "session", 0))
     report.observe({**payload, "error_code": error["error_code"]}, view=error["view"])
     footer = _background_sync_warning(report.observation())
-    assert "子代理列表读取被拒" in footer and "0700" in footer
+    assert "子代理列表读取被拒" in footer and "自定义路径请使用 0700 专用目录" in footer
     assert "正在重试" not in footer
     # 普通视图失败保持原通用回执与重试提示。
     generic = _notice_view_errors(True, {"subagent_projection_ok": False,

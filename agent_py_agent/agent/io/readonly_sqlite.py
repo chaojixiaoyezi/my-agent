@@ -286,8 +286,8 @@ def _read_failure(exc, path, stage):
     action = ("retry existing projection after backoff" if retryable
               else "retain unknown and inspect projection read diagnostics")
     if reason == ProjectionPermissionRepairRequired.reason:
-        action = ("retain unknown; the owner's writer open tightens the directory to 0700 "
-                  "(restart the gateway or run a my-agent write command), then read again")
+        action = ("retain unknown; restart the gateway to repair the default directory, or place a configured "
+                  "database in a dedicated directory with mode 0700, then read again")
     return ProjectionReadUnavailableError(
         f"PROJECTION_READ_UNAVAILABLE: {reason}: {type(exc).__name__}: {detail}; "
         f"effect_scope=projection_read; effect_outcome={stage}; next_action={action}",

@@ -712,11 +712,23 @@ def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | No
 #   只对属于本人的普通目录 fchmod 收紧、绝不放松；属主不符抛 PermissionError 交调用方决定降级。
 #   Windows 的 POSIX 组/其他位不表达 ACL，与 open_private_lock_beneath_tightened 一样直接跳过。
 # 函数用途: 把已存在的私有目录收紧到 0700，返回收紧前的权限位；已私有或平台不适用时返回 None。
-def tighten_private_dir(directory: str | Path) -> int | None:
+def tighten_private_dir(directory: str | Path, *, canonical_root: str | Path | None = None) -> int | None:
     if os.name == "nt" or not hasattr(os, "fchmod"):
         return None
     target = Path(os.path.abspath(directory))
-    if _supports_dir_fd():
+    supports_dir_fd = _supports_dir_fd()
+    if canonical_root is not None:
+        root = Path(os.path.abspath(canonical_root))
+        try:
+            parts = target.relative_to(root).parts
+        except ValueError as exc:
+            raise NoFollowPathError("managed directory escapes canonical root") from exc
+        if supports_dir_fd:
+            descriptor = open_directory_beneath(root, parts)
+        else:
+            checked = _portable_directory(root, parts, create=False)
+            descriptor = _open_portable_directory_leaf(checked)
+    elif supports_dir_fd:
         descriptor = open_directory_beneath(resolve_existing_symlink_anchor(target.parent), (target.name,))
     else:
         descriptor = _open_portable_directory_leaf(target)

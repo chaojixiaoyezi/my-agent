@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,12 +27,18 @@ from agent_py_agent.agent.common.nofollow_fs import (
     split_existing_anchor,
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file
+from agent_py_agent.agent.gateway_parts.request_client import GatewayClientContext
+from agent_py_agent.agent.io.readonly_sqlite import ProjectionPermissionRepairRequired
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.daily import DailyMemoryStore
 from agent_py_agent.agent.memory_store.lessons import HotRuleRepository, LessonRepository
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 from agent_py_agent.agent.subagents.task_trash import ensure_task_trash
+from agent_py_agent.agent.user_space.runtime_paths import (
+    apply_runtime_paths_to_config,
+    resolve_runtime_paths_for_agent,
+)
 
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX 权限位语义")
 
@@ -275,6 +282,41 @@ def test_local_store_events_in_existing_wide_dir_keeps_dir(tmp_path: Path) -> No
     assert _mode(data_dir) == 0o755, "已存在的数据目录一位都不许动"
     assert _mode(store.events_path) == 0o600
     assert _mode(store.files_dir) == 0o700, "缺失的子目录仍按 0700 新建"
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("absolute", [False, True])
+def test_configured_local_store_preserves_existing_directory(tmp_path: Path, absolute: bool) -> None:
+    workspace = tmp_path / "workspace"
+    relative_db = Path("shared") / "local.db"
+    database = (tmp_path if absolute else workspace) / relative_db
+    shared = database.parent
+    shared.mkdir(parents=True, mode=0o755)
+    sibling = shared / "notes.txt"
+    sibling.write_bytes(b"user data")
+    config = SimpleNamespace(local_store_path=str(database if absolute else relative_db))
+    home = SimpleNamespace(owner_home_dir=tmp_path / "owner")
+    resolution = resolve_runtime_paths_for_agent(config, workspace, home)
+    apply_runtime_paths_to_config(config, resolution)
+    client = GatewayClientContext(config, workspace, [workspace], home, workspace, resolution)
+
+    store = client.local_store
+    store.record_event(event_type="demo", payload={"k": 1})
+
+    assert store.db_path == database
+    assert _mode(shared) == 0o755
+    assert _mode(sibling) == 0o644 and sibling.read_bytes() == b"user data"
+    assert _mode(database) == _mode(store.events_path) == 0o600
+    assert _mode(store.files_dir) == 0o700
+    with pytest.raises(ProjectionPermissionRepairRequired):
+        store.list_agent_tree("task")
+
+
+@_POSIX_ONLY
+def test_local_store_creates_missing_parent_privately(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "missing" / "nested" / "local.db")
+    assert _mode(store.root.parent) == _mode(store.root) == _mode(store.files_dir) == 0o700
+    assert _mode(store.db_path) == 0o600
 
 
 # ---- 3. 建目录点：umask 0o022 下缺失目录按 0700 新建 ----

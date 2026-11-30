@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from ..capability.persona_repository import PersonaRepository
 from ..local_storage import LocalStore
 from ..user_space.owner_quota import OwnerQuotaEnforcer
+from ..user_space.runtime_paths import RuntimePathResolution
 from .candidates import CandidateService
 from .jsonl import JsonlMemory
 from .lessons import HotRuleRepository, LessonRepository
@@ -51,13 +53,21 @@ def build_owner_memory_quota(home_paths: object, owner_policy: object) -> OwnerQ
 # LLM: 原LocalStore构造含目录和schema副作用，调用方仍负责原初始化权限与时点；此叶不改连接/timeout。
 # 函数用途: 按原runtime paths构造当前owner的真实本地索引。
 # 函数用途: 创建真实本地索引，不另建冷服务替身。
-def build_owner_local_store(config: object, paths: dict[str, object]) -> LocalStore:
+def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePathResolution, *,
+                            owner_home_dir: Path | None = None) -> LocalStore:
     raw_slice_ms = getattr(config, "retention_scan_slice_ms", 25)
+    # 普通路径映射不携带配置来源，不能据此收紧已存在目录。
+    managed_owner_root = None
+    if isinstance(paths, RuntimePathResolution):
+        if "local_store_path" not in paths.explicit_overrides:
+            managed_owner_root = owner_home_dir
+        paths = paths.paths
     return LocalStore(
         paths["local_store_path"],
         files_dir=paths["local_store_files_dir"],
         events_path=paths["local_store_events_path"],
         scan_slice_ms=raw_slice_ms,
+        _managed_owner_root=managed_owner_root,
     )
 
 

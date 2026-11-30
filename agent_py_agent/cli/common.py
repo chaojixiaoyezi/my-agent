@@ -129,7 +129,7 @@ def make_lightweight_cli_agent_context(args, *, factory=None):
     workspace = Path(scope).expanduser().resolve(strict=False) if scope else root.parent if package_entry else root
     resolution = resolve_runtime_paths_for_agent(config, workspace, scoped)
     apply_runtime_paths_to_config(config, resolution)
-    return GatewayClientContext(config, root, roots, scoped, workspace, resolution.paths)
+    return GatewayClientContext(config, root, roots, scoped, workspace, resolution)
 
 
 

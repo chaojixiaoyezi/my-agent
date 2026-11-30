@@ -21,6 +21,7 @@ from .paths import GatewayPaths
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
+    from ..user_space.runtime_paths import RuntimePathResolution
 
 
 # LLM: 构造时仅承载配置/owner/路径，无模型、工具、记忆及凭据预检；原CLI日志首次使用才缓存派生索引，workspace为原有效工作区。
@@ -32,7 +33,11 @@ class GatewayClientContext:
     workspace_roots: list[Path]
     home_paths: object
     workspace: Path
-    runtime_paths: dict[str, Path]
+    runtime_path_resolution: RuntimePathResolution
+
+    @property
+    def runtime_paths(self) -> dict[str, Path]:
+        return self.runtime_path_resolution.paths
 
     # LLM: 沿原路径函数派生服务地址，不创建目录或以路径授予执行权限。
     # 函数用途: 返回管理上下文对应的规范Gateway路径。
@@ -48,7 +53,9 @@ class GatewayClientContext:
     def local_store(self):
         from ..memory_store.owner_resources import build_owner_local_store
 
-        return build_owner_local_store(self.config, self.runtime_paths)
+        return build_owner_local_store(
+            self.config, self.runtime_path_resolution, owner_home_dir=self.home_paths.owner_home_dir,
+        )
 
 
 _SEALED_CHUNK_REPLAY_PROTOCOL = "sealed_v1"
