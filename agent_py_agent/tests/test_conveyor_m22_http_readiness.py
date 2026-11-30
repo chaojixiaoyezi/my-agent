@@ -255,13 +255,14 @@ def test_loopback_request_delays_are_isolated_and_first_receipt_wins(tmp_path, m
     def check_setup(handler):
         original_setup(handler)
         readers.append((handler.rbufsize, type(handler.rfile.raw)))
+        # 两个处理器在领取票据之后相遇，避免测试屏障本身推进仍在排队的票据到期。
+        if lane_queue_ms.get() in (17, 348):
+            asks_entered.wait(timeout=2)
 
     def run(ticket):
         ticket._ready.wait()
         wire = bytes(ticket.request._prefix)
         delay_ms = next((delay for delay in (17, 348, 701) if f"X-Fixture: {delay}\r\n".encode() in wire), 0)
-        if delay_ms in (17, 348):
-            asks_entered.wait(timeout=2)
         token = injection_time.set(ticket.enqueued_at + (delay_ms + 0.1) / 1000)
         try:
             original_run(ticket)
@@ -286,7 +287,7 @@ def test_loopback_request_delays_are_isolated_and_first_receipt_wins(tmp_path, m
             for poll in polls:
                 status, payload = poll.result()
                 assert status == 200 and "lane_queue_ms" not in payload
-        assert {code for code, _ in records} == {202}
+        assert {code for code, _ in records} == {202}, records
         stored = {}
         for expected, (_, receipt) in zip((17, 348), records, strict=True):
             request_id = receipt["request_id"]

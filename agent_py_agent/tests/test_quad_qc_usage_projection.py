@@ -18,6 +18,8 @@ def test_q08_retirement_without_its_own_ledger_defers_before_touching_the_projec
     try:
         usage.append_once(_request(sibling, 1))
         index = _make_legacy(usage, orphan)
+        # 构造旧库时触发的窗口维护可能仍持原账锁，先等它完成再删除原账。
+        assert usage.wait_window_sources(10)
         index.source.unlink()
         assert index._projection_rebuild_proof() == {"siblings": True}
         prepared = []
