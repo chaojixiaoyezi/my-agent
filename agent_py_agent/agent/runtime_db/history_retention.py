@@ -610,14 +610,17 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         raise
 
 
-# LLM: S2-5：与结算事务的“确认 blob 仍在”互斥，必须持写锁删文件；cutoff 不用，宽限期由 tool_result_blobs 定。
-# 函数用途: 在写事务里回收一批没有引用、过了宽限期的工具结果 blob。
+# LLM: S2-5：候选扫描与文件删除放在 BEGIN IMMEDIATE 写锁外执行，由 tool_result_blobs 的分片跨进程锁与复用路径互斥；
+#   仅在游标推进时开短写事务保存游标；cutoff 不用，宽限期由 tool_result_blobs 定。
+# 函数用途: 在写锁外完成目录扫描与过期 blob 删除，仅用短写事务持久化游标与孤儿队列变更。
 def sweep_tool_result_blobs_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None) -> dict:
-    with _history_transaction(conn):
-        cursor, complete, items, deleted, released = sweep_tool_result_blobs(
-            conn, owner_home, cursor=_history_cursor(conn, "tool_result_blobs"), max_files=max_rows,
-            now=time.time() if now is None else float(now))
-        _save_history_cursor(conn, "tool_result_blobs", cursor)
+    initial_cursor = _history_cursor(conn, "tool_result_blobs")
+    cursor, complete, items, deleted, released = sweep_tool_result_blobs(
+        conn, owner_home, cursor=initial_cursor, max_files=max_rows,
+        now=time.time() if now is None else float(now))
+    if cursor != initial_cursor:
+        with _history_transaction(conn):
+            _save_history_cursor(conn, "tool_result_blobs", cursor)
     return {"cursor": cursor, "complete": complete, "items": items, "bytes": released, "deleted_result_blobs": deleted}
 
 

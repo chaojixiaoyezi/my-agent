@@ -1,10 +1,9 @@
 # LLM: S2-5：tool_operations 结果里的大字段（output、result_envelope、redacted_input）超过阈值时外置成不可变 blob。
 #   blob 按内容 sha256 命名，写入并 fsync 之后，结算事务才提交只带回执（引用、长度、摘录）的小结果，并在同一事务登记
-#   引用行（tool_operation_result_blobs）；结算事务持写锁时再确认一次 blob 仍在（清扫也只在持写锁时删），所以已提交的
-#   回执不会指向被清扫掉的文件。读方按回执还原并核对长度与哈希；blob 缺失或不符时返回结构化占位，成败、副作用与重放判定
-#   所需字段都不变。瘦身、删除行或人工核对改写结果时在同一事务撤掉引用并把 blob 记入待回收队列；runtime_history 车道
-#   按每拍上限先清队列、再轮转检查一个目录分片，只删无引用且过了宽限期的 blob。引用表与队列随 schema 用
-#   CREATE IF NOT EXISTS 补上，存量行没有外置结果，不需要回填。
+#   引用行（tool_operation_result_blobs）；复用/补写（write_tool_result_blob、commit_tool_result_blob）与清扫删除
+#   （sweep_tool_result_blobs）通过同一按分片跨进程锁（_blob_shard_lock）串行化，清扫目录扫描与文件删除不持 runtime.db
+#   BEGIN IMMEDIATE 写锁。所有同时触及两层锁的路径严格遵循单一锁序（SQLite 写事务 -> 分片文件锁），清扫持分片锁期间
+#   只执行只读 SELECT 复查引用与 lstat/unlink，释放分片锁后再开短写事务更新孤儿队列。
 # 模块用途: 外置、写入、还原与清扫工具操作结果 blob。
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
 from ..settings.defaults import default_config_int
 
@@ -49,6 +49,11 @@ def tool_result_blob_root(owner_home: str | Path) -> Path:
 
 def _parts(digest: str) -> tuple[str, ...]:
     return (*_DIRECTORY, digest[:2], digest + ".json")
+
+
+def _blob_shard_lock(owner_home: Path, shard: str):
+    """同一分片（256 桶）共用一把跨进程文件锁；与写事务共用时严格遵守 SQLite 写锁 -> 分片锁，绝不反向。"""
+    return locked_private_directory(owner_home, lock_name=f"{shard}.lock", relative_parts=(*_DIRECTORY, ".locks"))
 
 
 def _placeholder(key: str) -> Any:
@@ -86,41 +91,44 @@ def _blob_matches(owner_home: Path, blob: ToolResultBlob) -> bool:
     return data is not None and len(data) == len(blob.data) and hashlib.sha256(data).hexdigest() == blob.digest
 
 
-# LLM: 同内容已在且校验相符时只续宽限期（mtime），不重写；否则私有原子写并刷文件与父目录。调用方在结算写事务之外调用。
+# LLM: 同内容已在且校验相符时只续宽限期（mtime），不重写；否则私有原子写并刷文件与父目录。调用方在结算写事务之外调用，
+#   经分片跨进程锁与清扫的 lstat/unlink 互斥。
 # 函数用途: 写入（或复用）一份外置正文，返回时它已落盘。
 def write_tool_result_blob(owner_home: str | Path, blob: ToolResultBlob) -> None:
     home = Path(owner_home)
-    if _blob_matches(home, blob):
-        try:
-            os.utime(home.joinpath(*_parts(blob.digest)))
-            return
-        except FileNotFoundError:
-            pass
-    write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
+    with _blob_shard_lock(home, blob.digest[:2]):
+        if _blob_matches(home, blob):
+            try:
+                os.utime(home.joinpath(*_parts(blob.digest)))
+                return
+            except FileNotFoundError:
+                pass
+        write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
 
 
-# LLM: 只在持 runtime.db 写锁的结算事务里、终态 CAS 成功之后调用：清扫也只在持写锁时删文件，此刻看到的就是提交时的
-#   事实；缺失（被清扫或被外部删掉）时在锁内补写，宁可多一次写也不提交悬空引用。引用行与 outcome_json 同事务提交。
-# 函数用途: 结算提交前确认回执引用的 blob 仍在，并登记该操作的引用。
+# LLM: 只在持 runtime.db 写锁的结算事务里调用：先执行引用行写（保证先占 SQLite 写锁，维持全仓唯一锁序 SQLite -> 分片锁），
+#   再在分片锁内确认正文仍在并续期（缺失则补写）。异常上抛时由调用方事务回滚引用行，不提交悬空引用。
+# 函数用途: 结算提交前登记该操作的引用，并在分片锁内确认回执引用的 blob 仍在。
 def commit_tool_result_blob(conn, owner_home: str | Path, operation_id: str, blob: ToolResultBlob) -> None:
     home = Path(owner_home)
     blob_path = home.joinpath(*_parts(blob.digest))
-    try:
-        present = os.stat(blob_path).st_size == len(blob.data)
-    except FileNotFoundError:
-        present = False
-    if present:
-        try:
-            os.utime(blob_path)
-        except OSError:
-            pass
-    else:
-        write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
     conn.execute(
         "INSERT INTO tool_operation_result_blobs(operation_id, blob_ref, bytes) VALUES (?, ?, ?) "
         "ON CONFLICT(operation_id) DO UPDATE SET blob_ref=excluded.blob_ref, bytes=excluded.bytes",
         (operation_id, blob.ref, len(blob.data)),
     )
+    with _blob_shard_lock(home, blob.digest[:2]):
+        try:
+            present = os.stat(blob_path).st_size == len(blob.data)
+        except FileNotFoundError:
+            present = False
+        if present:
+            try:
+                os.utime(blob_path)
+            except OSError:
+                pass
+        else:
+            write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
 
 
 def _restore(result: dict, receipt: dict, owner_home: Path) -> str:
@@ -233,9 +241,29 @@ def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, fl
     return True, info.st_size, None
 
 
-# LLM: 把候选查询与活跃引用读取放在短读查询中，文件系统 listdir / lstat / unlink 全部放在 BEGIN IMMEDIATE
-#   写锁之外，最后仅对确认要更新或出队的孤儿行开启亚毫秒级 BEGIN IMMEDIATE 提交（若调用方已在外部显式开启写事务，
-#   则保持原事务边界不提前 commit）。引用表缺失时一个都不删。游标=轮次*256+分片，只随分片检查前进。
+def _select_shard_candidates(directory: Path, shard: int, cursor: int, budget: int) -> list[str]:
+    """不排序整目录；按游标偏移环绕采样至多 budget 个合法分片文件名。"""
+    try:
+        raw_names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    if not raw_names:
+        return []
+    prefix = f"{shard:02x}"
+    start = (cursor // 256 * budget) % len(raw_names)
+    ordered = raw_names[start:] + raw_names[:start] if start else raw_names
+    selected: list[str] = []
+    for name in ordered:
+        if name.endswith(".json") and name.startswith(prefix) and _DIGEST.fullmatch(name[:-5]):
+            selected.append(name)
+            if len(selected) >= budget:
+                break
+    return selected
+
+
+# LLM: 候选查询、分片目录枚举、分片跨进程锁下的引用复查与 lstat/unlink 均在 BEGIN IMMEDIATE 写锁之外执行；
+#   分片锁内绝不发起 BEGIN IMMEDIATE（只做只读 SELECT 复查，维持单一锁序），释放分片锁后再开亚毫秒级写事务更新
+#   或出队孤儿行（若调用方已在外部开启写事务，则保持原事务边界）。引用表缺失时一个都不删。游标=轮次*256+分片。
 # 函数用途: 回收一批无引用的过期 blob，返回 (游标, 待回收队列是否已清空, 检查数, 删除数, 释放字节)。
 def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_files: int,
                             now: float) -> tuple[int, bool, int, int, int]:
@@ -249,37 +277,47 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
     referenced = _referenced(conn, queue)
     refreshed_updates: list[tuple[float, str]] = []
     queue_deletes: list[tuple[str]] = []
+    root_exists = tool_result_blob_root(home).is_dir()
+    queued_by_shard: dict[str, list[tuple[str, str]]] = {}
     for ref in queue:
         items += 1
         digest = ref[7:] if ref.startswith("sha256:") else ""
-        if ref not in referenced and _DIGEST.fullmatch(digest):
-            removed, size, refreshed = _unlink_stale(home, digest, cutoff)
-            if refreshed is not None:
-                # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
-                #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
-                refreshed_updates.append((min(refreshed, now), ref))
-                continue
-            deleted, released = deleted + removed, released + size
-        queue_deletes.append((ref,))
+        if ref in referenced or not _DIGEST.fullmatch(digest) or not root_exists:
+            queue_deletes.append((ref,))
+        else:
+            queued_by_shard.setdefault(digest[:2], []).append((ref, digest))
+    for shard_hex, entries in queued_by_shard.items():
+        with _blob_shard_lock(home, shard_hex):
+            live_refs = _referenced(conn, [ref for ref, _ in entries])
+            for ref, digest in entries:
+                if ref in live_refs:
+                    queue_deletes.append((ref,))
+                    continue
+                removed, size, refreshed = _unlink_stale(home, digest, cutoff)
+                if refreshed is not None:
+                    # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
+                    #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
+                    refreshed_updates.append((min(refreshed, now), ref))
+                    continue
+                deleted, released = deleted + removed, released + size
+                queue_deletes.append((ref,))
     budget = max_files - items
     if budget > 0:
         shard = cursor % 256
         directory = tool_result_blob_root(home) / f"{shard:02x}"
-        try:
-            names = sorted(name for name in os.listdir(directory)
-                           if name.endswith(".json") and _DIGEST.fullmatch(name[:-5]) and name.startswith(f"{shard:02x}"))
-        except FileNotFoundError:
-            names = []
+        names = _select_shard_candidates(directory, shard, cursor, budget)
+        items += len(names)
         if names:
-            start = (cursor // 256 * budget) % len(names)
-            names = (names[start:] + names[:start])[:budget]
-        referenced = _referenced(conn, ["sha256:" + name[:-5] for name in names])
-        for name in names:
-            items += 1
-            if "sha256:" + name[:-5] in referenced:
-                continue
-            removed, size, _refreshed = _unlink_stale(home, name[:-5], cutoff)
-            deleted, released = deleted + removed, released + size
+            referenced = _referenced(conn, ["sha256:" + name[:-5] for name in names])
+            candidates = [name[:-5] for name in names if "sha256:" + name[:-5] not in referenced]
+            if candidates:
+                with _blob_shard_lock(home, f"{shard:02x}"):
+                    live_refs = _referenced(conn, ["sha256:" + digest for digest in candidates])
+                    for digest in candidates:
+                        if "sha256:" + digest in live_refs:
+                            continue
+                        removed, size, _refreshed = _unlink_stale(home, digest, cutoff)
+                        deleted, released = deleted + removed, released + size
         cursor += 1
     if refreshed_updates or queue_deletes:
         owns_tx = not getattr(conn, "in_transaction", False)
