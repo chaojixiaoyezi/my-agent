@@ -460,6 +460,99 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.stop()
 
 
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeypatch, reclaimed):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
+
+    agent, paths, _ = gateway
+    original = _ask(gateway, "queued-before-first-claim")
+    ready, bound = Event(), Event()
+    freeze = stop_convergence.freeze_stop_manifest
+
+    def pause(*args, **kwargs):
+        draft = freeze(*args, **kwargs)
+        assert draft["thread_ids"] == []
+        assert draft["stop_request_generations"] == {original.stem: ["", 0, "", ""]}
+        ready.set()
+        assert bound.wait(10)
+        return draft
+
+    monkeypatch.setattr(stop_convergence, "freeze_stop_manifest", pause)
+    with ThreadPoolExecutor(1) as worker:
+        operation = worker.submit(_request, gateway, "POST", "/client/turn-stop", {
+            "scope": "session", "message_id": "stop-while-unbound",
+        })
+        try:
+            assert ready.wait(6)
+            current = claim_request(paths, original)
+            assert current is not None and current.lease_epoch == 1
+            if reclaimed:
+                resume = ProviderTransientResume(
+                    0, "PROVIDER_RETRY_BLOCKED", agent.conversation_store, not_before_at=time.time(),
+                    expected_execution_attempt_id=current.execution_attempt_id,
+                    expected_lease_epoch=current.lease_epoch, admission_deferred=True,
+                )
+                assert requeue_provider_transient_processing(paths, current.path, current.request_id, resume)
+                current = claim_request(paths, original)
+                assert current is not None and current.lease_epoch == 2
+            thread = _thread(gateway)
+            writer = GatewayTaskBindingWriter(current.path, original.stem, execution_attempt_id=current.execution_attempt_id)
+            assert writer.bind_conversation_claim(thread.thread_id)
+            claim = agent.conversation_store.claims.acquire({
+                "thread_id": thread.thread_id, "task_id": f"gateway:{original.stem}", "reason": "gateway_foreground_turn",
+            })
+            repo = agent.subagents.runtime_db
+            run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=original.stem,
+                                           run_id=original.stem, thread_id=thread.thread_id, role="main")
+            assert writer.bind_runtime_authority({"invocation_run_id": original.stem, "task_id": original.stem,
+                                                  "run_id": original.stem, "agent_run_id": run["agent_run_id"],
+                                                  "attempt_id": run["attempt_id"]})
+            before = current.path.read_bytes()
+        finally:
+            bound.set()
+        code, response = operation.result(timeout=10)
+    assert code in (200, 202), response
+    op = response["operation_id"]
+    receipt = _receipt_path(gateway, op)
+    stored = read_json_file(receipt)
+    assert stored["stop_manifest"]["thread_ids"] == []
+    if reclaimed:
+        operations.drain_stop_obligations(agent, paths)
+        assert current.path.read_bytes() == before and repo.get_attempt(run["attempt_id"])["status"] == "running"
+        assert read_json_file(receipt)["result"]["delivery_status"] == "unknown"
+        return
+
+    deadline = time.monotonic() + 8
+    while not read_json_file(current.path).get("cancel_requested") and time.monotonic() < deadline:
+        delay = operations.drain_stop_obligations(agent, paths)
+        if delay:
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    assert read_json_file(current.path)["cancel_requested"]
+    assert repo.get_attempt(run["attempt_id"])["status"] == "cancelled"
+    stored = read_json_file(receipt)
+    activated = stored["stop_manifest"]["activated_first_claims"]
+    assert activated[original.stem][:5] == [
+        thread.thread_id, current.execution_attempt_id, claim["claim_id"], run["agent_run_id"], run["attempt_id"],
+    ]
+    assert not stored["result"]["details"]["convergence"]["proofs"]["physical_exit"]
+    request_worker._finish_claimed_gateway_request(
+        paths, current.path, current.request_id, {"id": current.request_id, "status": "interrupted", "ok": False},
+        conversation_store=agent.conversation_store, execution_agent=agent,
+        expected_execution_attempt_id=current.execution_attempt_id, expected_lease_epoch=current.lease_epoch,
+    )
+    agent.conversation_store.claims.finish({
+        "thread_id": thread.thread_id, "claim_id": claim["claim_id"], "status": "cancelled",
+    })
+    _, final = _request(gateway, "POST", "/client/turn-stop", {"scope": "session", "message_id": "stop-while-unbound"})
+    assert final["operation_id"] == op and final["control_state"] == "completed", final
+    assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
+    manifest = read_json_file(receipt)["stop_manifest"]
+    assert manifest["thread_ids"] == [] and manifest["candidates"]["roots"] == []
+    assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [original.stem]
+
+
 def test_generation_changed_after_snapshot_discovery_protects_successor(gateway):
     """快照发现冻结原代后若原请求被重领换代，同 operation 释放锁重驱必须拒绝取消后继代。"""
     if fcntl is None:

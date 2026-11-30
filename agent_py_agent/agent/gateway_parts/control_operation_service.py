@@ -987,6 +987,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
         acknowledge_stop_pty_proofs,
         acted_lists,
         count_stop_outcome,
+        deliver_late_first_claims,
         evaluate_stop_proofs,
         evidence_stop_targets,
         expire_first_delivery,
@@ -1071,11 +1072,16 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
     result = dict(receipt.result)
     if first_delivery_due:
         acted = merge_acted(manifest["acted"] or {}, evidence_stop_targets(agent, paths, scope, manifest))
+
+        def persist_claim_witness(witness):
+            _stop_receipt_write(paths, replace(receipt, stop_manifest=witness))
+
+        manifest, acted, outcome, partial = deliver_late_first_claims(
+            agent, paths, scope, manifest, receipt.operation_id, acted, persist=persist_claim_witness,
+        )
         redrive = time.time() < _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS
         first_delivery = "stop_requests" in manifest or not redrive
         delivery_manifest = outstanding_stop_scope(agent, paths, scope, manifest, acted) if first_delivery else manifest
-        outcome = None
-        partial = False
         if not first_delivery or any(delivery_manifest["candidates"].values()):
             command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
             try:
@@ -1093,7 +1099,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
                     raise
                 return receipt
             acted = merge_acted(acted_lists(targets), acted)
-            partial = targets.partial
+            partial = partial or targets.partial
             manifest = merge_stop_input_cleanup(manifest, targets)
             count_stop_outcome("redriven")
         result = _redriven_stop_result(receipt, outcome, acted)

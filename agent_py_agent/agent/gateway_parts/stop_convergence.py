@@ -669,7 +669,10 @@ def _normalize_publish_roots(
 
 def _manifest_request_generations(manifest):
     # 冻结停止有正式目标但缺少代次见证时，不能把同名继任的终态或中断通道当成原件。
-    return manifest.get("stop_request_generations", {} if "stop_requests" in manifest else None)
+    generations = manifest.get("stop_request_generations", {} if "stop_requests" in manifest else None)
+    if claims := manifest.get("activated_first_claims"):
+        return {**generations, **{request_id: [ref[1], 1, ref[3], ref[4]] for request_id, ref in claims.items()}}
+    return generations
 
 
 def _request_generation(payload, request_id):
@@ -958,16 +961,19 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
     result = dict(manifest)
     retry = result.pop("pending_runner_freeze", False)
     refs = set(map(tuple, result.get("runner_refs", ())))
-    window = None
-    if retry:
-        started = result.get("stop_started_at") or result["frozen_at"]
-        window = (started, result["frozen_at"] or started)
+    started = result.get("stop_started_at") or result["frozen_at"]
+    window = (started, result["frozen_at"] or started) if retry else None
     try:
         with nonblocking_sqlite_checkout():
+            owner = _request_agent_for_scope(agent, scope)
+            first_claims = result.get("activated_first_claims", {})
+            deadline = stop_runner_freeze_deadline(manifest)
             _freeze_descendant_runners(
-                _request_agent_for_scope(agent, scope), roots, refs, window=window,
-                deadline=stop_runner_freeze_deadline(manifest),
+                owner, roots - first_claims.keys(), refs, window=window, deadline=deadline,
             )
+            for request_id, ref in first_claims.items():
+                # 入队原件首领后到围栏提交前衍生的 runner 仍须保有独立退出证据。
+                _freeze_descendant_runners(owner, {request_id}, refs, window=(started, ref[5]), deadline=deadline)
     except Exception as exc:
         # 已知未结提交、旧库有界回填待完和 reader 冷开时的 WAL 恢复锁都是暂态；无原生 BUSY 证据的坏索引仍未确认。
         index_unavailable = isinstance(exc, RecoverableRuntimeError) and getattr(exc, "error_code", "") == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
@@ -986,7 +992,10 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
             _note_fence_failure(result, "runner_freeze", getattr(exc, "error_code", None) or type(exc).__name__)
     if retry and result.get("pending_runner_freeze") and stop_runner_freeze_expired(manifest):
         return manifest
-    allowed_identities = set(sorted({ref[1:] for ref in refs})[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
+    identities = {ref[1:] for ref in refs}
+    if result.get("activated_first_claims") and len(identities) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+        result = _with_delivery_failure(result, "runner_freeze", "target_limit")
+    allowed_identities = set(sorted(identities)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
     result["runner_refs"] = [list(ref) for ref in sorted(refs) if ref[1:] in allowed_identities]
     return result
 
@@ -1208,7 +1217,8 @@ _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids"
                                  "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
                                  "pending_database_fence", "stop_started_at", "pending_runner_freeze", "stop_request_generations",
                                  "stop_roots", "pending_first_delivery", "stop_processes", "pty_refs", "pty_acted", "pty_exited",
-                                 "late_proof_window_seconds", "pending_queue_coverage", "pending_input_cleanup"})
+                                 "late_proof_window_seconds", "pending_queue_coverage", "pending_input_cleanup",
+                                 "activated_first_claims"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -1305,6 +1315,16 @@ def validate_stop_manifest(value: object) -> None:
     if (type(attempts) is not list or len(attempts) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS
             or any(not _string_list(row) or len(row) != 3 or row[0] not in value["thread_ids"] for row in attempts)):
         raise DataCorruptionError("gateway stop attempts are invalid")
+    if "activated_first_claims" in value:
+        activations = value["activated_first_claims"]
+        generations = value.get("stop_request_generations", {})
+        if (value["thread_ids"] or not requests or type(activations) is not dict or not activations
+                or not activations.keys() <= set(requests)
+                or any(generations.get(key) != ["", 0, "", ""] or type(ref) is not list or len(ref) != 6
+                       or not _string_list(ref[:5]) or type(ref[5]) not in (int, float)
+                       or not math.isfinite(ref[5]) or not 0 < started <= ref[5]
+                       for key, ref in activations.items())):
+            raise DataCorruptionError("gateway stop first live claim is invalid")
     refs = value.get("runner_refs", [])
     roots = set(candidates["roots"]) | set(candidates["requests"]) | {ref[1] for ref in claims.values()}
     if (type(refs) is not list
@@ -1510,6 +1530,91 @@ def classify_missing_stop_deliveries(agent, paths, scope, manifest, acted):
     return manifest, deliverable, delivery["_awaiting_delivery_source"] or "awaiting_original" in states.values()
 
 
+def deliver_late_first_claims(agent, paths, scope, manifest, stop_id, acted, *, persist):
+    """仅点投首次受理时已入队的原请求，不把后绑定的会话加入停止范围。"""
+    from ..common.fast_dataclass import fast_replace
+    from .control_operation_service import _first_stop_wait_seconds
+    from .control_service import (
+        _GatewayRequestRecord,
+        _request_agent_for_scope,
+        _stop_live_window_request,
+        _stop_queue_scope_matches,
+        _stop_request_thread_id,
+    )
+    from .execution_control import bind_execution_scope
+    from .execution_target import read_gateway_execution_target
+    from .input_delivery_service import read_gateway_input_receipt
+    from .recovery import _same_gateway_request_identity
+    from .recovery_pending_index import projection_key
+    from .request_binding import gateway_runtime_authority
+    from .request_errors import ConversationPersistenceError
+
+    outcome, partial = None, False
+    if manifest["thread_ids"] or "stop_requests" not in manifest:
+        return manifest, acted, outcome, partial
+    generations = manifest.get("stop_request_generations", {})
+    for request_id in missing_stop_deliveries(manifest, acted)["requests"]:
+        if generations.get(request_id) != ["", 0, "", ""]:
+            continue
+        try:
+            path = paths.processing / f"{projection_key(request_id)}.json"
+            payload = _record_payload(path)
+            if (not payload or payload.get("id") != request_id or payload.get("lease_epoch") != 1
+                    or payload.get("attempts") != 1 or _stop_queue_scope_matches(payload, scope) is not True):
+                continue
+            receipt = read_gateway_input_receipt(paths, request_id, snapshot_only=True)
+            if (receipt is None or _stop_queue_scope_matches(receipt.prepared_request, scope) is not True
+                    or not _same_gateway_request_identity(receipt.prepared_request, payload, request_id=request_id)):
+                continue
+            owner = _request_agent_for_scope(agent, scope)
+            thread = _stop_request_thread_id(payload)
+            if not thread:
+                continue
+            target = read_gateway_execution_target(paths, owner.conversation_store, thread, blocking=False)
+            binding = gateway_runtime_authority(payload, request_id)
+            if (target is None or target.kind != "request" or target.turn_id != request_id
+                    or target.execution_attempt_id != payload["execution_attempt_id"]
+                    or not binding or binding != target.runtime_authority or binding["task_id"] != request_id):
+                continue
+            local = bind_execution_scope(fast_replace(scope, metadata={
+                **scope.metadata, "target_thread_ids": (thread,), "selected_stop_thread_id": thread,
+            }), target)
+            if local is None:
+                continue
+            root = (thread, binding["agent_run_id"], binding["attempt_id"])
+            ref = [thread, target.execution_attempt_id, target.claim_id, *root[1:]]
+            previous = manifest.get("activated_first_claims", {}).get(request_id)
+            if not _string_list(ref) or previous is not None and previous[:5] != ref:
+                continue
+            selected = {kind: [] for kind in STOP_TARGET_KINDS}
+            selected["requests"] = [request_id]
+            local_manifest = {**manifest, "candidates": selected, "thread_ids": [thread],
+                              "stop_attempts": [list(root)], "fence_errors": dict(manifest.get("fence_errors", {})),
+                              "stop_request_generations": {request_id: [ref[1], 1, ref[3], ref[4]]}}
+            if previous is None:
+                roots = set()
+                with try_frozen_stop_request(paths, request_id):
+                    _publish_request_fence(paths, local, local_manifest, stop_id, request_id, roots)
+                if roots != {root} or not owner.subagents.runtime_db.publish_thread_stop(
+                        [root], stop_id, deadline=time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)):
+                    continue
+                updated = {**manifest, "pending_runner_freeze": True, "activated_first_claims": {
+                    **manifest.get("activated_first_claims", {}), request_id: [*ref, time.time()],
+                }}
+                persist(updated)
+                manifest = refresh_stop_runner_freeze(agent, scope, updated)
+            with stop_targets_scope(local_manifest, stop_id=stop_id) as targets:
+                result = _stop_live_window_request(agent, paths, _GatewayRequestRecord(path, payload), local)
+            acted = merge_acted(acted, acted_lists(targets))
+            partial = partial or targets.partial or bool(result.error_code and not (result.details or {}).get(STOP_REDO_PENDING_DETAIL))
+            manifest = merge_stop_input_cleanup(manifest, targets)
+            outcome = result.to_dict()
+        except (OSError, sqlite3.Error, RecoverableRuntimeError, ConversationPersistenceError, DataCorruptionError, ValueError):
+            # 原传输、claim 或库暂不可核时保留本次原首送义务，仍不触碰继任。
+            continue
+    return manifest, acted, outcome, partial
+
+
 def _cancel_marked(paths, request_id: str, generations=None) -> bool:
     for folder in (paths.processing, paths.inbox):
         payload = _record_payload(folder / f"{request_id}.json")
@@ -1552,6 +1657,7 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
     from .io import try_gateway_turn_transition
 
     claims = manifest.get("turn_claims", {})
+    activated = manifest.get("activated_first_claims", {})
     generations = _manifest_request_generations(manifest)
     acted = manifest.get("acted") or {}
     acted_roots = set(acted.get("roots", ()))
@@ -1565,6 +1671,9 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
             attempts_by_run.setdefault(str(claim_ref[2]), set()).add(str(claim_ref[3]))
         if len(claim_ref) >= 2 and claim_ref[0] and claim_ref[1]:
             claims_by_root.setdefault(str(claim_ref[1]), []).append(str(claim_ref[0]))
+    for request_id, ref in activated.items():
+        attempts_by_run.setdefault(ref[3], set()).add(ref[4])
+        claims_by_root.setdefault(request_id, []).append(ref[2])
 
     owner = None
     if agent is not None:
@@ -1717,7 +1826,7 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
             pending.append(("request", request_id, missing))
             if observed_reasons and len(pending) <= _STOP_PENDING_DETAIL_RECORDS:
                 causes["request", request_id] = observed_reasons
-    if acted["roots"] or acted["turns"] or acted["processes"]:
+    if acted["roots"] or acted["turns"] or acted["processes"] or manifest.get("activated_first_claims"):
         pending.extend(_owner_missing_proofs(agent, scope, manifest, acted, causes))
     roots = set(acted["roots"]) | set(acted["requests"])
     claims = manifest.get("turn_claims", {})
@@ -1812,6 +1921,9 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
     from .control_service import _bound_background_turn_is_running, _request_agent_for_scope
 
     unknown = ["cancel_delivered", "physical_exit", "terminal_committed", "capacity_released"]
+    activated = manifest.get("activated_first_claims", {})
+    late_roots = set(acted["requests"]) & activated.keys()
+    roots = sorted(set(acted["roots"]) | late_roots)
     try:
         owner = _request_agent_for_scope(agent, scope)
         store = owner.conversation_store
@@ -1819,21 +1931,25 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
         owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
         running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
     except Exception:  # noqa: BLE001 - owner 或登记表读不出：全部按未证明
-        for task_id in acted["roots"][:_STOP_PENDING_DETAIL_RECORDS - len(causes)]:
+        for task_id in roots[:_STOP_PENDING_DETAIL_RECORDS - len(causes)]:
             causes["root", task_id] = ["owner_resource_inventory_unavailable"]
-        return [(kind[:-1], target_id, unknown) for kind in ("roots", "turns", "processes") for target_id in acted[kind]]
+        return ([("root", task_id, unknown) for task_id in roots]
+                + [(kind[:-1], target_id, unknown) for kind in ("turns", "processes") for target_id in acted[kind]])
     running_roots = {str(row.get("root_task_id") or "") for row in running}
     running_sessions = {str(row.get("session_id") or "") for row in running}
     pending = []
     frozen_claims = manifest.get("turn_claims", {})
     frozen_roots = {frozen_claims[turn][1]: frozen_claims[turn]
                     for turn in acted["turns"] if turn in frozen_claims}
+    for request_id in late_roots:
+        ref = activated[request_id]
+        frozen_roots[request_id] = [ref[2], request_id, *ref[3:5]]
     def note_root_gap(task_id, missing, observations):
         pending.append(("root", task_id, missing))
         if observations and len(causes) < _STOP_PENDING_DETAIL_RECORDS:
             causes["root", task_id] = observations
 
-    for task_id in acted["roots"]:
+    for task_id in roots:
         missing = []
         observations = []
         try:
@@ -1870,6 +1986,20 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
                 note_root_gap(task_id, unknown, observations)
                 continue
         blockers = _local_exit_blockers(task_id)
+        if task_id in activated:
+            ref = activated[task_id]
+            try:
+                claim, error = store.claims.load_report(ref[0])
+            except (OSError, DataCorruptionError):
+                claim, error = None, True
+            if error or (claim and (claim.get("schema_version") != "background_run_claim.v1"
+                    or claim.get("thread_id") != ref[0] or claim.get("claim_scope_id") != ref[0]
+                    or not isinstance(claim.get("claim_id"), str)
+                    or claim.get("status") not in {"running", "finished", "failed", "cancelled"}
+                    or claim.get("claim_id") == ref[2] and claim["status"] == "running")):
+                blockers.append("original_claim_release_unverified")
+            if is_interruptible_registered(conversation_claim_interrupt_name(ref[2])):
+                blockers.append("original_claim_interrupt_target_registered")
         if exec_active:
             blockers.append("runtime_execution_lock_active")
         if errors:
