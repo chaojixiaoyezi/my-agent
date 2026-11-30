@@ -464,9 +464,12 @@ class FeishuWsClient:
                 resp = self.on_card_action(norm) if self.on_card_action is not None else None
                 stage = card_response_stage(resp) if self.on_card_action is not None else 'handler_missing'
                 log_card_stage(self._client, stage, message_id=norm.get('message_id'))
-                # 只有成功的 typed 回执才消费按键；未解锁、运输错误和无效来源可在原卡重试。
-                typed = bool(value.get("kind"))
-                committed = (isinstance(resp, dict) and (resp.get("toast") or {}).get("type") == "success") if typed else True
+                # 业务尚未执行的退回也释放旧人设卡的稳定键，允许同一按钮重按。
+                retryable = (isinstance(resp, dict) and resp.get("status") == "retryable"
+                             and resp.get("effect_outcome") == "not_started")
+                committed = not retryable and (
+                    not value.get("kind") or (isinstance(resp, dict) and (resp.get("toast") or {}).get("type") == "success")
+                )
                 if key and committed and isinstance(resp, dict):
                     self._cache_card_response(key, resp)
                 if key:

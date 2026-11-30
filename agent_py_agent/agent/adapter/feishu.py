@@ -516,7 +516,7 @@ def _reply_after_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
     fail-open,绝不抛回长连。"""
     if not _remember_feishu_actor_name(adapter, norm.get("operator_open_id"), norm.get("operator_display_name"),
                                       norm.get("operator_name_observed_at")):
-        return {"status": "retryable", "error_code": _FEISHU_IDENTITY_NAME_WRITE_BUSY,
+        return {"status": "retryable", "effect_outcome": "not_started", "error_code": _FEISHU_IDENTITY_NAME_WRITE_BUSY,
                 "toast": {"type": "warning", "content": "姓名索引正在写入，卡片操作尚未执行。请稍后重试原卡。"}}
     value = norm.get("value") or {}
     password_matched, password_result = _password_card_action(adapter, norm, value)

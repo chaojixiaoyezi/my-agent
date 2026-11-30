@@ -13,8 +13,9 @@ import pytest
 
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.feishu_crypto import FeishuSignParts, compute_signature
-from agent_py_agent.agent.adapter.feishu_ws import FeishuWsClient
+from agent_py_agent.agent.adapter.feishu_ws import FeishuWsClient, _install_ws_actor_name_capture
 from agent_py_agent.agent.adapter.protocol import FeishuRetryableEventError
+from agent_py_agent.agent.capability import persona_pending
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.user_space import identity_store
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -124,3 +125,50 @@ def test_exact_signed_webhook_is_retryable_only_before_dispatch(tmp_path):
         assert resolve_managed_owner_target(tmp_path, "签名重投") == f"providers/feishu/users/{actor}"
     finally:
         adapter.stop()
+
+
+def test_legacy_persona_card_can_be_retried_after_name_write_contention(tmp_path, monkeypatch):
+    import lark_oapi
+
+    actor = "ou_persona_retry"
+    adapter = FeishuAdapter({"my_agent_home": str(tmp_path), "feishu_session_lock_enabled": False})
+    monkeypatch.setattr(adapter, "_get_tenant_access_token", lambda: None)
+    client = FeishuWsClient(app_id="synthetic-app", app_secret="synthetic-secret", on_payload=adapter._handle_feishu_event)
+    responses = []
+
+    def dispatch_card(norm):
+        response = adapter._handle_card_action(norm)
+        responses.append(response)
+        return response
+
+    client.on_card_action = dispatch_card
+    dispatcher = lark_oapi.EventDispatcherHandler.builder("", "").register_p2_card_action_trigger(
+        client._handle_card_action,
+    ).build()
+    _install_ws_actor_name_capture(dispatcher)
+    token = persona_pending.add(tmp_path, ("feishu", "user", actor), "soul", "合成人设")
+    path = home_paths(tmp_path).provider_identity_dir / "feishu.jsonl"
+
+    def click(event_id):
+        payload = {
+            "schema": "2.0",
+            "header": {"event_type": "card.action.trigger", "event_id": event_id, "create_time": "401"},
+            "event": {
+                "operator": {"open_id": actor, "display_name": "原卡点击者"},
+                "action": {"value": {"token": token, "choice": "decline"}},
+                "context": {"open_message_id": "om_persona_card", "open_chat_id": "oc_persona_card"},
+            },
+        }
+        return dispatcher._do_without_validation(json.dumps(payload, ensure_ascii=False).encode())
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(str).result(timeout=6)
+        with locked_json_path(path):
+            assert worker.submit(click, "first").result(timeout=6).toast.type == "warning"
+            assert persona_pending.load(tmp_path, token) is not None
+    click("second")
+    assert persona_pending.load(tmp_path, token) is None
+    click("third")
+    assert len(responses) == 2
+    assert responses[0]["effect_outcome"] == "not_started"
+    assert resolve_managed_owner_target(tmp_path, "原卡点击者") == f"providers/feishu/users/{actor}"
