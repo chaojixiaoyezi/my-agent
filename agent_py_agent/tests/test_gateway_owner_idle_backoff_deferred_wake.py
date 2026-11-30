@@ -255,6 +255,16 @@ def test_waiting_input_dependency_retains_exponential_idle_backoff(
         )
         arm_input_dependency(case.agent, "input-wait-1")
 
+        # 先在预热拍收完真实发现；首次补排输入期限会写 WAL，尚有这次写入时不能断言规划已进入稳态。
+        submit_discovery = case.scheduler._submit_wake_reconcile_discovery
+
+        def finish_discovery():
+            job = submit_discovery()
+            assert job is not None
+            job.future.result(timeout=5)
+            return job
+
+        monkeypatch.setattr(case.scheduler, "_submit_wake_reconcile_discovery", finish_discovery)
         assert case.scheduler.ready_thread_ids(now=case.wall[0]) == ()
         assert (
             case.supervisor._owner_plan_idle_delay(
