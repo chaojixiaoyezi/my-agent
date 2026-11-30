@@ -15,10 +15,13 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import Collection
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +30,7 @@ from typing import Any
 
 from ..common.json_io import (
     locked_json_path,
+    shared_json_file_lock,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
@@ -153,6 +157,20 @@ class LocalRecordLogInput:
     event_type: str = "local_record_logged"
     # S2-7：调用方给出的精简事件载荷；None 时沿用 source_type/source_id/title 加全部 metadata。
     event_payload: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _RecordCpuPrep:
+    """在锁与 SQLite 写事务外完成纯 CPU 规范化与哈希计算。"""
+
+    record_id: Any
+    source_type: str
+    source_id: str
+    title: str
+    metadata: dict[str, Any]
+    metadata_json: str
+    visibility: str
+    content_hash: str
 
 
 @dataclass(frozen=True)
@@ -337,19 +355,39 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         else:
             unlink_file_beneath(self.files_dir, parts)
 
-    # LLM: 默认write_content=True保原先写body时点；C仅将原字段计算提前，在固定叶写同body，不改hash/ID。
-    # 函数用途: 准备原记录参数，默认同时原子写正文，C明确分开准备与落盘。
-    def _prepare_record(
-        self, params: LocalRecordInput, conn: sqlite3.Connection, *, write_content: bool = True,
-    ) -> _PreparedRecord:
+    def _prepare_record_cpu(self, params: LocalRecordInput) -> _RecordCpuPrep:
+        """在进入派生锁和 SQLite 事务前完成纯 CPU 字段规范化与哈希计算。"""
         clean_source_type = params.source_type.strip() or "unknown"
         clean_source_id = params.source_id.strip() or str(uuid.uuid4())
         clean_title = params.title.strip() or clean_source_id
         clean_record_id = params.record_id or self.make_record_id(clean_source_type, clean_source_id)
-        content_path = self._content_file(clean_record_id)
-        legacy_path = self._legacy_content_file(clean_record_id)
+        metadata = params.metadata or {}
+        return _RecordCpuPrep(
+            record_id=clean_record_id,
+            source_type=clean_source_type,
+            source_id=clean_source_id,
+            title=clean_title,
+            metadata=metadata,
+            metadata_json=json.dumps(metadata, ensure_ascii=False, sort_keys=True),
+            visibility=str(params.visibility),
+            content_hash=hashlib.sha256(params.content.encode("utf-8")).hexdigest(),
+        )
+
+    # LLM: 默认write_content=True保原先写body时点；C仅将原字段计算提前，在固定叶写同body，不改hash/ID。
+    # 函数用途: 准备原记录参数，默认同时原子写正文，C明确分开准备与落盘。
+    def _prepare_record(
+        self,
+        params: LocalRecordInput,
+        conn: sqlite3.Connection,
+        *,
+        write_content: bool = True,
+        _cpu_prep: _RecordCpuPrep | None = None,
+    ) -> _PreparedRecord:
+        cpu = _cpu_prep if _cpu_prep is not None else self._prepare_record_cpu(params)
+        content_path = self._content_file(cpu.record_id)
+        legacy_path = self._legacy_content_file(cpu.record_id)
         old = conn.execute(
-            "SELECT created_at, content_path FROM records WHERE id=?", (clean_record_id,),
+            "SELECT created_at, content_path FROM records WHERE id=?", (cpu.record_id,),
         ).fetchone()
         migrate_legacy = old is not None and self._resolve_content_path(old["content_path"]) == legacy_path
         # 原子写:blob 内容半写即损坏(体检实锤),统一走私有原子文本写：目录缺失按 0700 建、文件 0600。
@@ -360,17 +398,16 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             if migrate_legacy:
                 self._sync_migrated_bucket()
         now = time.time()
-        metadata = params.metadata or {}
         return _PreparedRecord(
-            record_id=clean_record_id,
-            source_type=clean_source_type,
-            source_id=clean_source_id,
-            title=clean_title,
+            record_id=cpu.record_id,
+            source_type=cpu.source_type,
+            source_id=cpu.source_id,
+            title=cpu.title,
             content=params.content,
-            metadata=metadata,
-            metadata_json=json.dumps(metadata, ensure_ascii=False, sort_keys=True),
-            visibility=str(params.visibility),
-            content_hash=hashlib.sha256(params.content.encode("utf-8")).hexdigest(),
+            metadata=cpu.metadata,
+            metadata_json=cpu.metadata_json,
+            visibility=cpu.visibility,
+            content_hash=cpu.content_hash,
             stored_path=self._stored_path(content_path),
             legacy_path=legacy_path if migrate_legacy else None,
             created_at=float(old["created_at"]) if old else now,
@@ -735,20 +772,130 @@ class _DerivedFileCleanupState:
     remaining_bytes: int
 
 
-# 函数用途: 串行化同库派生记录正文写入、删除与TTL清理，防止并发正文截断或误删。
+# 由 _upsert_record_serialized 在进入派生锁前设为 True；其余删除与清理默认走排他锁，不改单参签名。
+_derived_mutation_shared: ContextVar[bool] = ContextVar("_derived_mutation_shared", default=False)
+
+
+class _DerivedMutationRWLock:
+    """写者优先的进程内读写锁，避免并发 upsert 互相阻塞同时防止删除/清理饥饿。"""
+
+    __slots__ = ("_cond", "_readers", "_writers_waiting", "_writer_active", "__weakref__")
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writers_waiting = 0
+        self._writer_active = False
+
+    @contextmanager
+    def shared(self):
+        with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        acquired = False
+        with self._cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    self._cond.wait()
+                self._writer_active = True
+                acquired = True
+            finally:
+                self._writers_waiting -= 1
+                if not acquired and self._writers_waiting == 0 and not self._writer_active:
+                    self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
+
+
+class _RecordIdLock:
+    """支持弱引用回收的单记录互斥锁包装，串行化同 record_id 的正文写与 SQL 提交。"""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_DERIVED_RW_LOCKS_GUARD = threading.Lock()
+_DERIVED_RW_LOCKS: weakref.WeakValueDictionary[Path, _DerivedMutationRWLock] = weakref.WeakValueDictionary()
+_RECORD_ID_LOCKS_GUARD = threading.Lock()
+_RECORD_ID_LOCKS: weakref.WeakValueDictionary[tuple[Path, str], _RecordIdLock] = weakref.WeakValueDictionary()
+
+
+def _weak_lock_for(guard: threading.Lock, table: weakref.WeakValueDictionary, key: Any, factory):
+    """在守护锁内获取或创建弱引用锁对象，调用方须在临界区持有返回值强引用。"""
+    with guard:
+        holder = table.get(key)
+        if holder is None:
+            holder = factory()
+            table[key] = holder
+        return holder
+
+
+# 函数用途: 串行化同库派生记录正文写入、删除与TTL清理；upsert 走共享锁，删除与清理走排他锁。
+@contextmanager
 def _derived_mutation_lock(store):
-    return locked_json_path(store.db_path.with_name(store.db_path.name + ".derived-records"))
+    lock_path = store.db_path.with_name(store.db_path.name + ".derived-records")
+    rw_lock = _weak_lock_for(_DERIVED_RW_LOCKS_GUARD, _DERIVED_RW_LOCKS, lock_path.resolve(), _DerivedMutationRWLock)
+    if _derived_mutation_shared.get():
+        with rw_lock.shared():
+            with shared_json_file_lock(lock_path):
+                yield
+    else:
+        with rw_lock.exclusive():
+            with locked_json_path(lock_path):
+                yield
 
 
 # LLM: 保持原body→records/FTS/event→commit算法和C固定事务，只额外与TTL清理互斥，不复制写入权威。
-# 函数用途: 在正文发表全程保护同一命名空间，防止并发文件丢失。
+# 函数用途: 在共享派生锁与同 record_id 互斥锁下并发发表不同记录正文，保证同 ID 正文与 SQL 顺序一致。
 def _upsert_record_serialized(store, params):
+    cpu = store._prepare_record_cpu(params)
     with ExitStack() as locks:
-        with local_store_stage("local_store_derived_lock_acquire_ms"):
-            locks.enter_context(_derived_mutation_lock(store))
+        token = _derived_mutation_shared.set(True)
+        try:
+            with local_store_stage("local_store_derived_lock_acquire_ms"):
+                locks.enter_context(_derived_mutation_lock(store))
+        finally:
+            _derived_mutation_shared.reset(token)
+        record_lock = _weak_lock_for(
+            _RECORD_ID_LOCKS_GUARD,
+            _RECORD_ID_LOCKS,
+            (Path(store.db_path).resolve(), str(cpu.record_id)),
+            _RecordIdLock,
+        )
+        locks.enter_context(record_lock.lock)
         with store._connection() as conn:
             with local_store_stage("local_store_body_write_ms"):
-                prepared = store._prepare_record(params, conn)
+                if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
+                    prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
+                else:
+                    normalized = LocalRecordInput(
+                        source_type=cpu.source_type,
+                        source_id=cpu.source_id,
+                        title=cpu.title,
+                        content=params.content,
+                        metadata=cpu.metadata,
+                        visibility=params.visibility,
+                        record_id=cpu.record_id,
+                    )
+                    prepared = store._prepare_record(normalized, conn)
             with local_store_stage("local_store_record_sql_ms"):
                 store._upsert_record_row(conn, prepared)
             with local_store_stage("local_store_fts_ms"):

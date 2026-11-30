@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import date
@@ -30,6 +31,10 @@ from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SL
 from .diagnostics import local_store_stage
 from .models import LocalStoreEvent, LocalTimelineItem
 
+# 同日事件流触发轮转的字节上限（64 MiB，沿用分段上限并避免跨层导入会话模块）。
+EVENT_JSONL_SAME_DAY_ROTATE_BYTES = STORAGE_LANE_SLICE_BYTES * 8
+# 保护首行日期缓存的并发读写，适配 3.14t 无 GIL 线程调度。
+_EVENT_FIRST_DAY_CACHE_LOCK = threading.Lock()
 # 只保留最近一个文件身份；多 Store 交错时整份替换，避免热路径缓存随历史增长。
 _event_first_day_cache: dict[tuple[int, int], str] = {}
 # S2-1：本库事件身份在 metadata 表中的键；封存段 manifest 记下它，按量删除只认同一身份。
@@ -86,6 +91,20 @@ def _event_line_day(line: bytes) -> str | None:
     return _event_line_facts(line)[0]
 
 
+def _tail_complete_line(handle, size: int) -> bytes | None:
+    """只在尾部 64 KiB 窗口内找最后一个完整行；被窗口截断的行返回 None。"""
+    offset = max(0, size - 64 * 1024)
+    handle.seek(offset)
+    tail = handle.read(64 * 1024)
+    end = tail.rfind(b"\n")
+    if end < 0:
+        return None
+    start = tail.rfind(b"\n", 0, end) + 1
+    if start == 0 and offset > 0:
+        return None
+    return tail[start:end]
+
+
 # LLM: S2-1：调用方持原 JSONL 锁、刚 rename 完；只读新封存段的首行与尾窗（各至多 64KiB）。失败只少一份按量证明
 #   （该段只走按龄规则），绝不让事件写入失败。整段行数与校验和不在这里算：那要在事件写路径里多读一遍整段；
 #   按量证明由维护通道逐行读一次，核对这里记下的身份、字节数、mtime 和首尾 event_id。
@@ -97,14 +116,10 @@ def write_event_segment_manifest_unlocked(segment: Path, identity: str) -> None:
         info = os.stat(segment, follow_symlinks=False)
         with segment.open("rb") as handle:
             first_day, first_event_id = _event_line_facts(handle.readline(64 * 1024))
-            offset = max(0, info.st_size - 64 * 1024)
-            handle.seek(offset)
-            tail = handle.read(64 * 1024)
-        end = tail.rfind(b"\n")
-        start = tail.rfind(b"\n", 0, end) + 1
-        if end < 0 or (start == 0 and offset > 0):
+            tail_line = _tail_complete_line(handle, info.st_size)
+        if tail_line is None:
             return
-        last_day, last_event_id = _event_line_facts(tail[start:end])
+        last_day, last_event_id = _event_line_facts(tail_line)
         if first_day is None or last_day is None or not first_event_id or not last_event_id:
             return
         write_private_json_file_atomic_unlocked(event_segment_manifest_path(segment), {
@@ -126,28 +141,25 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
     if info.st_size < STORAGE_LANE_SLICE_BYTES:
         return None
     identity = (info.st_dev, info.st_ino)
-    first_day = _event_first_day_cache.get(identity)
+    same_day_due = info.st_size >= EVENT_JSONL_SAME_DAY_ROTATE_BYTES
     today = date.today().isoformat()
-    if first_day == today:
+    with _EVENT_FIRST_DAY_CACHE_LOCK:
+        first_day = _event_first_day_cache.get(identity)
+    if not same_day_due and first_day == today:
         return None
     with events_path.open("rb") as handle:
-        if first_day is None:
-            first_line = handle.readline(64 * 1024)
-            first_day = _event_line_day(first_line) if first_line.endswith(b"\n") else None
+        if not same_day_due:
             if first_day is None:
+                first_line = handle.readline(64 * 1024)
+                first_day = _event_line_day(first_line) if first_line.endswith(b"\n") else None
+                if first_day is None:
+                    return None
+                with _EVENT_FIRST_DAY_CACHE_LOCK:
+                    _event_first_day_cache = {identity: first_day}
+            if first_day == today:
                 return None
-            _event_first_day_cache = {identity: first_day}
-        if first_day == today:
-            return None
-        # 只在尾部窗口内找最后一个完整行；窗口截断的行不能充当封存日期。
-        offset = max(0, info.st_size - 64 * 1024)
-        handle.seek(offset)
-        tail = handle.read(64 * 1024)
-        end = tail.rfind(b"\n")
-        start = tail.rfind(b"\n", 0, end) + 1
-        if end < 0 or (start == 0 and offset > 0):
-            return None
-        last_day = _event_line_day(tail[start:end])
+        tail_line = _tail_complete_line(handle, info.st_size)
+        last_day = _event_line_day(tail_line) if tail_line is not None else None
     if last_day is None:
         return None
     segment_dir = event_segments_dir(events_path)
@@ -160,7 +172,10 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
             # 沿用原追加的权限收紧，避免宽权限旧流被 rename 后跳过这一步。
             _tighten_private_file(events_path)
             os.rename(events_path, target)
-            _event_first_day_cache = {}
+            with _EVENT_FIRST_DAY_CACHE_LOCK:
+                _event_first_day_cache = {
+                    key: value for key, value in _event_first_day_cache.items() if key != identity
+                }
             return target
     return None
 
