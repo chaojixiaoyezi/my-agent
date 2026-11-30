@@ -1483,6 +1483,8 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
             if not (payload and payload.get("cancel_requested") is True
                     and _request_generation_matches(generations, request_id, payload)):
                 continue
+            verified_for_bare: frozenset[str] | None = None
+            bare_attempt_prefix = ""
             if repo is not None and attempts_by_run:
                 from ..runtime_db.repository import BACKGROUND_INVOCATION_SOURCES
                 from .request_binding import gateway_runtime_authority
@@ -1494,6 +1496,8 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
                     verified = _verified_stop_attempt_ids(repo, attempts_by_run, target_task_id)
                     if not verified:
                         continue
+                    verified_for_bare = frozenset(str(aid) for aid in verified if str(aid))
+                    bare_attempt_prefix = f"conversation-request-attempt:{target_task_id}:"
                     for aid in verified:
                         if attempt_name := conversation_request_attempt_interrupt_name(target_task_id, aid):
                             interrupt_by_name(attempt_name)
@@ -1507,7 +1511,12 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
                         current_source = ""
                     if current_source in BACKGROUND_INVOCATION_SOURCES:
                         continue
-            interrupt_by_name(conversation_request_interrupt_name(request_id))
+            interrupt_by_name(
+                conversation_request_interrupt_name(request_id),
+                expected_identities=verified_for_bare,
+                exclude_background=True,
+                attempt_name_prefix=bare_attempt_prefix,
+            )
     for root_id in acted.get("roots", ()):
         inbox_payload = _record_payload(paths.inbox / f"{root_id}.json")
         if inbox_payload is not None and not _request_generation_matches(generations, root_id, inbox_payload):
@@ -2137,8 +2146,16 @@ def stop_watermark() -> dict:
         records = [record for index in _INDEXES.values() for record in index.records.values()]
     now = time.time()
     counts = health_metrics.STOP_CONVERGENCE.snapshot()
-    watermark = {"instrumented": True, "counts": counts, "stop_late_promotions": counts.get("late_promotions", 0),
-                 "stop_unconfirmed_open": None, "open_obligations": None, "oldest_open_seconds": None, "next_check_seconds": None}
+    watermark = {
+        "instrumented": True,
+        "counts": counts,
+        "stop_late_promotions": counts.get("late_promotions", 0),
+        "drain_stop_obligation_errors": counts.get("drain_stop_obligation_error", 0),
+        "stop_unconfirmed_open": None,
+        "open_obligations": None,
+        "oldest_open_seconds": None,
+        "next_check_seconds": None,
+    }
     if loaded:
         if all("late_deadline" in record for record in records):
             watermark["stop_unconfirmed_open"] = sum(record["late_deadline"] > now for record in records)

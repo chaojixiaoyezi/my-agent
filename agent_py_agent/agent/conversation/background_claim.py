@@ -159,7 +159,11 @@ def run_claimed(
         register_interruptible(session_task_interrupt_name(_host_delivery_bound_turn(kwargs)))
         if _host_delivery_bound_turn(kwargs)
         else (
-            register_interruptible(conversation_request_interrupt_name(task_id))
+            register_interruptible(
+                conversation_request_interrupt_name(task_id),
+                identity=str(kwargs.get("attempt_id") or "").strip(),
+                background=True,
+            )
             if task_id
             else nullcontext()
         )

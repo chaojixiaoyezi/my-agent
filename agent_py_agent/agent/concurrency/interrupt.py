@@ -26,11 +26,20 @@ from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Protocol
 
+
+@dataclass(frozen=True)
+class _NamedRegistration:
+    identity: str = ""
+    background: bool = False
+
+
 _lock = threading.Lock()
 # ident → 立旗时仍存活的那个线程对象（弱引用）；只按 ident 记会把旧停止误投给复用该 ident 的新线程。
 _interrupted_threads: dict[int, weakref.ReferenceType[threading.Thread]] = {}
 _named_threads: dict[str, set[int]] = {}
+_named_thread_entries: dict[str, dict[int, list[_NamedRegistration]]] = {}
 _named_continuations: dict[str, dict[InterruptHandle, int]] = {}
+_named_continuation_entries: dict[str, dict[InterruptHandle, list[_NamedRegistration]]] = {}
 _CONTINUATION_INTERRUPT: ContextVar[InterruptHandle | None] = ContextVar("continuation_interrupt", default=None)
 # 收尾取消域：值是进入屏蔽的线程 ident，只在该线程生效。3.14t 的新线程默认继承上下文，不能把屏蔽带进别的线程。
 _INTERRUPT_SHIELD: ContextVar[int | None] = ContextVar("interrupt_shield", default=None)
@@ -582,14 +591,107 @@ def wait_interruptibly(timeout_seconds: float) -> None:
             raise InterruptedError("当前任务已被用户停止")
 
 
+def _recipient_matches_locked(
+    entries: list[_NamedRegistration],
+    holder: object,
+    named_map: dict,
+    *,
+    expected_identities: frozenset[str] | None,
+    exclude_background: bool,
+    attempt_name_prefix: str,
+) -> bool:
+    if not any(
+        (not exclude_background or not item.background)
+        and (expected_identities is None or not item.identity or item.identity in expected_identities)
+        for item in entries
+    ):
+        return False
+    if exclude_background:
+        for other_name, holders in named_map.items():
+            if holders and other_name.startswith("conversation-claim:") and holder in holders:
+                return False
+    if attempt_name_prefix and expected_identities is not None:
+        prefix_len = len(attempt_name_prefix)
+        for other_name, holders in named_map.items():
+            if (
+                holders
+                and other_name.startswith(attempt_name_prefix)
+                and holder in holders
+                and other_name[prefix_len:] not in expected_identities
+            ):
+                return False
+    return True
+
+
+def _pop_named_registration(by_holder: dict, name: str, holder: object, entry: _NamedRegistration | None) -> bool:
+    """移除指定登记条目，返回该 holder 在此 name 下是否仍有其它活动登记。"""
+    holder_map = by_holder.get(name)
+    if holder_map is None:
+        return False
+    entries = holder_map.get(holder)
+    if entries:
+        if entry is not None:
+            for idx in range(len(entries) - 1, -1, -1):
+                if entries[idx] == entry:
+                    entries.pop(idx)
+                    break
+            else:
+                entries.pop()
+        else:
+            entries.pop()
+    remaining = bool(entries)
+    if not remaining:
+        holder_map.pop(holder, None)
+        if not holder_map:
+            by_holder.pop(name, None)
+    return remaining
+
+
 # LLM: 命名控制仍覆盖全部匹配线程，精确句柄仅转交自身；锁外调度关闭，重复控制不新增句柄清理作业。
 # 函数用途: 按任务名停止所有匹配的执行线程，并收回它们正在等待的模型连接。
-def interrupt_by_name(name: str) -> bool:
+def interrupt_by_name(
+    name: str,
+    *,
+    expected_identities: frozenset[str] | None = None,
+    exclude_background: bool = False,
+    attempt_name_prefix: str = "",
+) -> bool:
     callbacks: list[Callable[[], object]] = []
     handles: set[InterruptHandle] = set()
+    filtering = expected_identities is not None or exclude_background or bool(attempt_name_prefix)
     with _lock:
-        tids = tuple(_named_threads.get(name) or ())
-        handles.update(_named_continuations.get(name, ()))
+        raw_tids = tuple(_named_threads.get(name) or ())
+        raw_handles = tuple(_named_continuations.get(name, ()))
+        if not raw_tids and not raw_handles:
+            return False
+        if filtering:
+            thread_entries_by_tid = _named_thread_entries.get(name, {})
+            tids = tuple(
+                tid
+                for tid in raw_tids
+                if _recipient_matches_locked(
+                    thread_entries_by_tid.get(tid, ()),
+                    tid,
+                    _named_threads,
+                    expected_identities=expected_identities,
+                    exclude_background=exclude_background,
+                    attempt_name_prefix=attempt_name_prefix,
+                )
+            )
+            cont_entries_by_handle = _named_continuation_entries.get(name, {})
+            for cont in raw_handles:
+                if _recipient_matches_locked(
+                    cont_entries_by_handle.get(cont, ()),
+                    cont,
+                    _named_continuations,
+                    expected_identities=expected_identities,
+                    exclude_background=exclude_background,
+                    attempt_name_prefix=attempt_name_prefix,
+                ):
+                    handles.add(cont)
+        else:
+            tids = raw_tids
+            handles.update(raw_handles)
         if not tids and not handles:
             return False
         for tid in tids:
@@ -651,16 +753,25 @@ def registered_runner_attempts_for_run(run_id: str) -> frozenset[str]:
 # LLM: 可选句柄必须先绑定并继承早到取消；退出注销精确关联，清理线程未结束的事实仍归原句柄。
 # 函数用途: 登记一次 worker 的名字及可选准确身份，退出清理线程投影以免 ident 复用污染下一任务。
 @contextmanager
-def register_interruptible(name: str, *, handle: InterruptHandle | None = None) -> Iterator[None]:
+def register_interruptible(
+    name: str,
+    *,
+    handle: InterruptHandle | None = None,
+    identity: str = "",
+    background: bool = False,
+) -> Iterator[None]:
+    entry = _NamedRegistration(identity=str(identity or ""), background=bool(background))
     continuation = _CONTINUATION_INTERRUPT.get() if handle is None else None
     if continuation is not None:
         with _lock:
             active = _named_continuations.setdefault(name, {})
             active[continuation] = active.get(continuation, 0) + 1
+            _named_continuation_entries.setdefault(name, {}).setdefault(continuation, []).append(entry)
         try:
             yield
         finally:
             with _lock:
+                _pop_named_registration(_named_continuation_entries, name, continuation, entry)
                 active[continuation] -= 1
                 if not active[continuation]:
                     del active[continuation]
@@ -668,11 +779,11 @@ def register_interruptible(name: str, *, handle: InterruptHandle | None = None) 
                     del _named_continuations[name]
         return
     tid = threading.current_thread().ident
-    _register_named(name, tid, handle)
+    _register_named(name, tid, handle, entry=entry)
     try:
         yield
     finally:
-        _unregister_named(name, tid, handle)
+        _unregister_named(name, tid, handle, entry=entry)
 
 
 # LLM: 等待唤醒只置 Event，不排在慢清理后；普通清旗不能覆盖句柄取消，显式句柄不改变父线程停止旗。
@@ -835,9 +946,16 @@ def _run_interrupt_callbacks_bounded(callbacks: tuple[Callable[[], object], ...]
 
 # LLM: 名字与精确句柄在同一锁下绑定；句柄不可二次注册，既有取消事实必须投影到新 worker。
 # 函数用途: 登记当前线程，同时封住取消早于线程启动的竞态。
-def _register_named(name: str, tid: int | None, handle: InterruptHandle | None = None) -> None:
+def _register_named(
+    name: str,
+    tid: int | None,
+    handle: InterruptHandle | None = None,
+    *,
+    entry: _NamedRegistration | None = None,
+) -> None:
     if tid is None:
         return
+    reg = _NamedRegistration() if entry is None else entry
     with _lock:
         if handle is not None:
             if handle._bound or handle._closed or tid in _thread_handles:
@@ -848,11 +966,18 @@ def _register_named(name: str, tid: int | None, handle: InterruptHandle | None =
             if handle.cancelled:
                 _flag_locked(tid)
         _named_threads.setdefault(name, set()).add(tid)
+        _named_thread_entries.setdefault(name, {}).setdefault(tid, []).append(reg)
 
 
 # LLM: 精确句柄在 worker 注册结束时关闭，清理队列和句柄仍保留；线程投影与普通嵌套名称按原规则清理。
 # 函数用途: 注销当前执行并关闭其句柄让清理收尾，避免线程 ID 重用导致误取消。
-def _unregister_named(name: str, tid: int | None, handle: InterruptHandle | None = None) -> None:
+def _unregister_named(
+    name: str,
+    tid: int | None,
+    handle: InterruptHandle | None = None,
+    *,
+    entry: _NamedRegistration | None = None,
+) -> None:
     if tid is None:
         return
     with _lock:
@@ -860,8 +985,9 @@ def _unregister_named(name: str, tid: int | None, handle: InterruptHandle | None
             _thread_handles.pop(tid, None)
             handle._tid = None
             handle._mark_closed_locked()
+        remaining = _pop_named_registration(_named_thread_entries, name, tid, entry)
         tids = _named_threads.get(name)
-        if tids is not None:
+        if tids is not None and not remaining:
             tids.discard(tid)
             if not tids:
                 _named_threads.pop(name, None)
