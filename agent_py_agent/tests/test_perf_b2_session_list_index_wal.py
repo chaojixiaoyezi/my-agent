@@ -211,20 +211,27 @@ def test_publish_noop_and_display_sync_skip_redundant_revision_bump(
         index.publish(path)
     assert commits == []
 
-    # 2) Display-only metadata update (updated_at & workspace_root preserved, file stamp changed):
-    #    updates stamp without bumping revision, and subsequent read stays complete.
+    # 2) Display-only metadata update (updated_at & workspace_root preserved, healthy, file stamp changed):
+    #    skips SQLite write transactions/DML completely (even under concurrent BEGIN IMMEDIATE),
+    #    keeps revision unchanged, and subsequent read stays accurate.
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["metadata"] = {"context_usage": {"tokens": 42}}
     path.write_text(json.dumps(raw), encoding="utf-8")
-    index.publish(path)
+    with closing(real_connect(index.path, timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            index.publish(path)
+        finally:
+            writer.rollback()
+    assert commits == []
 
+    monkeypatch.undo()
     with index._connection() as conn:
         rev1 = int(index._meta(conn, "revision", "0"))
         stamp1 = conn.execute("SELECT stamp FROM entries WHERE path=?", (path.name,)).fetchone()[0]
 
     assert rev1 == rev0
-    assert stamp1 != stamp0
-    monkeypatch.undo()
+    assert stamp1 == stamp0
     report_rows, report_errors = index.report(limit=10)
     assert not report_errors
     assert [row.thread_id for row in report_rows] == ["thread-display"]
@@ -316,3 +323,73 @@ def test_delete_and_corrupt_db_auto_heals_with_wal(tmp_path: Path) -> None:
     assert len(healed["items"]) == 5
     with closing(sqlite3.connect(index.path)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
+def test_public_list_report_and_noop_publish_unblocked_by_writer(tmp_path: Path) -> None:
+    threads = ThreadStore(ConversationStorage(tmp_path / "conversations"))
+    t1 = threads.create(canonical_user_id="u1", title="one")
+    t2 = threads.create(canonical_user_id="u1", title="two")
+    index = ThreadReadIndex(threads)
+    assert index.page(limit=10)["coverage"] == "complete"
+    path = threads.storage.thread_path(t2.thread_id)
+
+    with closing(sqlite3.connect(index.path, timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            listed, errors = threads.list_report(limit=10)
+            assert not errors
+            assert [row.thread_id for row in listed] == [t1.thread_id, t2.thread_id]
+            # Out-of-scope exact no-op publish must succeed without SQLITE_BUSY.
+            index.publish(path)
+        finally:
+            writer.rollback()
+
+
+def test_display_only_probe_skips_healthy_metadata_change_but_detects_sort_and_corrupt(tmp_path: Path) -> None:
+    threads = ThreadStore(ConversationStorage(tmp_path / "conversations"))
+    t1 = threads.create(canonical_user_id="u1", title="one")
+    t2 = threads.create(canonical_user_id="u1", title="two")
+    index = ThreadReadIndex(threads)
+    assert index.page(limit=10)["coverage"] == "complete"
+    p1 = threads.storage.thread_path(t1.thread_id)
+    p2 = threads.storage.thread_path(t2.thread_id)
+
+    # In-place display-only edit (directory mtime unchanged) on healthy non-zero updated_at thread.
+    raw1 = json.loads(p1.read_text(encoding="utf-8"))
+    raw1["model_context_usage"] = {"current_tokens": 999}
+    with p1.open("r+", encoding="utf-8") as handle:
+        json.dump(raw1, handle)
+        handle.truncate()
+
+    raw2 = json.loads(p2.read_text(encoding="utf-8"))
+    raw2["model_context_usage"] = {"current_tokens": 888}
+    with p2.open("r+", encoding="utf-8") as handle:
+        json.dump(raw2, handle)
+        handle.truncate()
+
+    with index._connection(read_only=True) as ro_conn:
+        assert ro_conn is not None
+        ready, changed = index._readonly_index_ready(ro_conn)
+        assert ready is True
+        assert changed == []
+
+    # In-place sort-key edit must still be detected by _probe_identities_readonly.
+    raw1["updated_at"] = float(raw1["updated_at"]) + 100.0
+    with p1.open("r+", encoding="utf-8") as handle:
+        json.dump(raw1, handle)
+        handle.truncate()
+    raw2["updated_at"] = float(raw2["updated_at"]) + 100.0
+    with p2.open("r+", encoding="utf-8") as handle:
+        json.dump(raw2, handle)
+        handle.truncate()
+
+    with index._connection(read_only=True) as ro_conn:
+        assert ro_conn is not None
+        ready, changed = index._readonly_index_ready(ro_conn)
+        assert ready is False
+        assert set(changed) == {p1.name, p2.name}
+
+    # Corrupt edit must never be skipped.
+    p1.write_text("{corrupt", encoding="utf-8")
+    _, errors = threads.list_report(limit=10)
+    assert any(err.get("thread_id") == t1.thread_id for err in errors)

@@ -197,6 +197,37 @@ class SessionListIndex:
         self._resolved_root = self.root.resolve()
         self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
 
+    def _ddl_cache_key(self) -> tuple[str, int, int, str] | None:
+        try:
+            info = self.path.lstat()
+            return (str(self.path), info.st_dev, info.st_ino, f"{self.kind}:{type(self).__qualname__}")
+        except OSError:
+            return None
+
+    def _install_subclass_schema(self, conn: sqlite3.Connection) -> None:
+        """子类覆写以在同一建表写事务内安装额外表结构与版本迁移。"""
+        return
+
+    def _ensure_projection_state(self, conn: sqlite3.Connection) -> None:
+        """子类覆写以在 DDL 缓存命中时仍复核非结构化的元信息迁移状态。"""
+        return
+
+    def _readonly_subclass_ready(self, conn: sqlite3.Connection) -> bool:
+        """子类覆写以声明只读快路所需的额外元信息就绪条件。"""
+        return True
+
+    def _ensure_projection_ready(self, conn: sqlite3.Connection, *, seed_revision: bool) -> None:
+        key = self._ddl_cache_key()
+        installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
+        if not installed:
+            self._install_projection_schema(conn, key)
+        self._ensure_projection_state(conn)
+        if seed_revision:
+            before_changes = conn.total_changes
+            conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
+            if conn.total_changes == before_changes and conn.in_transaction:
+                conn.rollback()
+
     @contextmanager
     def _connection(self, *, blocking=True, lock_held=False, projection_page=False, read_only=False):
         if read_only:
@@ -204,34 +235,41 @@ class SessionListIndex:
                 yield conn
             return
         ensure_private_dir(self.path.parent)
-        if not self.path.exists():
-            guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=blocking)
-            with guard:
-                if not self.path.exists():
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                    os.close(fd)
-        _stamp(self.path)
-        info = self.path.lstat()
-        if info.st_nlink != 1:
-            raise ValueError("list projection hardlink rejected")
-        if projection_page:
-            # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
-            connect = partial(self._open_projection, timeout=0, projection_page=True)
-            guarded = partial(guarded_runtime_connect, self.path, connect, admission_wait_seconds=0.0)
-            scope = scoped_guarded_connection(self.path, False, guarded)
-        else:
-            connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
-            scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
-                                      admission_wait_seconds=None if blocking else 0.0)
-        with scope as conn:
-            try:
-                yield conn
-                if conn.in_transaction:
-                    conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+        tracked = self._tracks_task_changes
+        guard = nullcontext() if (lock_held or not tracked) else locked_json_path(self.path, blocking=blocking)
+        with guard:
+            if not self.path.exists():
+                birth_guard = (
+                    nullcontext()
+                    if (lock_held or tracked)
+                    else locked_json_path(self.path, blocking=blocking)
+                )
+                with birth_guard:
+                    if not self.path.exists():
+                        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        os.close(fd)
+            _stamp(self.path)
+            info = self.path.lstat()
+            if info.st_nlink != 1:
+                raise ValueError("list projection hardlink rejected")
+            if projection_page:
+                # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
+                connect = partial(self._open_projection, timeout=0, projection_page=True)
+                guarded = partial(guarded_runtime_connect, self.path, connect, admission_wait_seconds=0.0)
+                scope = scoped_guarded_connection(self.path, False, guarded)
+            else:
+                connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
+                scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
+                                          admission_wait_seconds=None if blocking else 0.0)
+            with scope as conn:
+                try:
+                    yield conn
+                    if conn.in_transaction:
+                        conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
 
     @contextmanager
     def _read_connection(self, *, blocking=True):
@@ -312,59 +350,59 @@ class SessionListIndex:
     def _scoped_write_connection(self, *, lock_held=False):
         """在活跃 sqlite_connection_scope 内复用本线程可写连接，减少同回合多次 publish 的开关开销。"""
         ensure_private_dir(self.path.parent)
-        if not self.path.exists():
-            guard = nullcontext() if lock_held else locked_json_path(self.path, blocking=True)
-            with guard:
-                if not self.path.exists():
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                    os.close(fd)
-        _stamp(self.path)
-        info = self.path.lstat()
-        if info.st_nlink != 1:
-            raise ValueError("list projection hardlink rejected")
+        tracked = self._tracks_task_changes
+        guard = nullcontext() if (lock_held or not tracked) else locked_json_path(self.path, blocking=True)
+        with guard:
+            if not self.path.exists():
+                birth_guard = (
+                    nullcontext()
+                    if (lock_held or tracked)
+                    else locked_json_path(self.path, blocking=True)
+                )
+                with birth_guard:
+                    if not self.path.exists():
+                        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        os.close(fd)
+            _stamp(self.path)
+            info = self.path.lstat()
+            if info.st_nlink != 1:
+                raise ValueError("list projection hardlink rejected")
 
-        def connect():
-            raw = sqlite_scope.connect_projection_sqlite(self.path, timeout=5.0, reusable=True)
-            raw.row_factory = sqlite3.Row
-            try:
-                raw.execute("PRAGMA busy_timeout=5000")
-                _ensure_wal_journal_mode(raw, timeout=5.0)
-                raw.execute("PRAGMA synchronous=NORMAL")
-                raw.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-                raw.execute("PRAGMA cache_size=-1024")
-                return raw
-            except BaseException as error:
-                _close_failed_factory(raw, error)
-                raise
+            def connect():
+                raw = sqlite_scope.connect_projection_sqlite(self.path, timeout=5.0, reusable=True)
+                raw.row_factory = sqlite3.Row
+                try:
+                    raw.execute("PRAGMA busy_timeout=5000")
+                    _ensure_wal_journal_mode(raw, timeout=5.0)
+                    raw.execute("PRAGMA synchronous=NORMAL")
+                    raw.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+                    raw.execute("PRAGMA cache_size=-1024")
+                    return raw
+                except BaseException as error:
+                    _close_failed_factory(raw, error)
+                    raise
 
-        def prepare(conn):
-            try:
-                stat_info = self.path.lstat()
-                key = (str(self.path), stat_info.st_dev, stat_info.st_ino, self.kind)
-            except OSError:
-                key = None
-            installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
-            if not installed:
-                self._install_projection_schema(conn, key)
-            if conn.execute("SELECT 1 FROM meta WHERE key='revision'").fetchone() is None:
-                conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
-                conn.commit()
-
-        with scoped_connection(
-            self.path,
-            False,
-            connect,
-            rebuild_projection=self._projection_rebuild_proof,
-            prepare=prepare,
-        ) as conn:
-            try:
-                yield conn
-                if conn.in_transaction:
+            def prepare(conn):
+                self._ensure_projection_ready(conn, seed_revision=False)
+                if conn.execute("SELECT 1 FROM meta WHERE key='revision'").fetchone() is None:
+                    conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
                     conn.commit()
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+
+            with scoped_connection(
+                self.path,
+                False,
+                connect,
+                rebuild_projection=self._projection_rebuild_proof,
+                prepare=prepare,
+            ) as conn:
+                try:
+                    yield conn
+                    if conn.in_transaction:
+                        conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
 
     def _projection_rebuild_proof(self):
         return _stamp(self.root) if self.root.is_dir() else None
@@ -397,6 +435,7 @@ class SessionListIndex:
                          "ON task_list_publications(published_at,path) WHERE deleted=1")
             conn.execute("CREATE TRIGGER IF NOT EXISTS task_change_entry_deleted AFTER DELETE ON entries BEGIN "
                          "DELETE FROM task_changes WHERE path=OLD.path; END")
+        self._install_subclass_schema(conn)
         version = conn.execute("PRAGMA schema_version").fetchone()[0]
         conn.commit()
         _remember_projection_ddl(key, version)
@@ -410,23 +449,12 @@ class SessionListIndex:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={int(max(0.0, float(timeout)) * 1000)}")
-            try:
-                info = self.path.lstat()
-                key = (str(self.path), info.st_dev, info.st_ino, self.kind)
-            except OSError:
-                key = None
-            installed = _projection_ddl_current(key, conn.execute("PRAGMA schema_version").fetchone()[0])
             # 统一使用 WAL + synchronous=NORMAL + 仓内标准 journal_size_limit；旧 DELETE 库在可写打开时平滑迁移到 WAL。
             _ensure_wal_journal_mode(conn, timeout=timeout)
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             conn.execute("PRAGMA cache_size=-1024")
-            if not installed:
-                self._install_projection_schema(conn, key)
-            before_changes = conn.total_changes
-            conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
-            if conn.total_changes == before_changes and conn.in_transaction:
-                conn.rollback()
+            self._ensure_projection_ready(conn, seed_revision=True)
             return conn
         except BaseException as error:
             _close_failed_factory(conn, error)
@@ -525,8 +553,32 @@ class SessionListIndex:
         with self._connection(lock_held=lock_held) as conn:
             yield conn
 
+    @staticmethod
+    def _fast_publish_matches(
+        existing,
+        *,
+        pre_exists: bool,
+        pre_sort_at: float,
+        pre_filter_key: str,
+        pre_stamp: str,
+        pre_error: object,
+        generation: int,
+    ) -> bool:
+        if not pre_exists:
+            return existing is None
+        if existing is None:
+            return False
+        if tuple(existing) == (pre_sort_at, pre_filter_key, pre_stamp, generation):
+            return True
+        return (
+            pre_error is None
+            and (existing[0], existing[1]) == (pre_sort_at, pre_filter_key)
+            and existing[3] == generation
+            and (existing[0] != 0.0 or existing[1] != "")
+        )
+
     # LLM: 原 publish 事务体，WAL 下不持外层 locked_json_path；先在锁外读取文件与计算排序键，
-    #   若行印记与索引列未变则零提交跳过；若仅 stamp 变化（updated_at/filter_key 未变）则仅更新 stamp，不推进 revision。
+    #   并先走无锁只读连接核对：若行印记、索引列与健康状态未变（或已删除条目本就不在库内），零写锁零 DML 直接返回。
     # 函数用途: publish 的事务体：写入定位记录、推进版本与任务变更水位。
     def _publish_projection(self, path: Path, *, source_before=None, lock_held=False) -> None:
         can_fast_publish = (
@@ -537,12 +589,37 @@ class SessionListIndex:
             relative = str(path.relative_to(self.root))
             pre_exists = path.exists()
             pre_stamp = _stamp(path) if pre_exists else "missing"
-            pre_sort_at, pre_filter_key = 0.0, ""
+            pre_sort_at, pre_filter_key, pre_error = 0.0, "", None
             if pre_exists:
-                payload, error = self.reader(path)
-                if error is None:
+                payload, pre_error = self.reader(path)
+                if pre_error is None:
                     pre_sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
                     pre_filter_key = str(payload.get(self._filter_field()) or "")
+            fast_skip = False
+            with self._connection(read_only=True) as ro_conn:
+                if ro_conn is not None:
+                    try:
+                        schema_ver = ro_conn.execute("PRAGMA schema_version").fetchone()[0]
+                        if _projection_ddl_current(self._ddl_cache_key(), schema_ver):
+                            generation = int(self._meta(ro_conn, "generation", "0"))
+                            existing = ro_conn.execute(
+                                "SELECT sort_at,filter_key,stamp,generation FROM entries WHERE path=?",
+                                (relative,),
+                            ).fetchone()
+                            fast_skip = self._fast_publish_matches(
+                                existing,
+                                pre_exists=pre_exists,
+                                pre_sort_at=pre_sort_at,
+                                pre_filter_key=pre_filter_key,
+                                pre_stamp=pre_stamp,
+                                pre_error=pre_error,
+                                generation=generation,
+                            )
+                    except sqlite3.DatabaseError as exc:
+                        if not _is_readonly_fallback_sqlite_error(exc):
+                            raise
+            if fast_skip:
+                return
             with self._publish_connection(lock_held=lock_held) as conn:
                 generation = int(self._meta(conn, "generation", "0"))
                 if not pre_exists:
@@ -563,7 +640,15 @@ class SessionListIndex:
                     "SELECT sort_at,filter_key,stamp,generation FROM entries WHERE path=?",
                     (relative,),
                 ).fetchone()
-                if existing is not None and tuple(existing) == (pre_sort_at, pre_filter_key, pre_stamp, generation):
+                if self._fast_publish_matches(
+                    existing,
+                    pre_exists=True,
+                    pre_sort_at=pre_sort_at,
+                    pre_filter_key=pre_filter_key,
+                    pre_stamp=pre_stamp,
+                    pre_error=pre_error,
+                    generation=generation,
+                ):
                     return
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
@@ -578,11 +663,23 @@ class SessionListIndex:
                     "SELECT sort_at,filter_key,stamp,generation FROM entries WHERE path=?",
                     (relative,),
                 ).fetchone()
-                if existing is not None and tuple(existing) == (pre_sort_at, pre_filter_key, pre_stamp, generation):
+                if self._fast_publish_matches(
+                    existing,
+                    pre_exists=True,
+                    pre_sort_at=pre_sort_at,
+                    pre_filter_key=pre_filter_key,
+                    pre_stamp=pre_stamp,
+                    pre_error=pre_error,
+                    generation=generation,
+                ):
                     if conn.in_transaction:
                         conn.rollback()
                     return
-                if existing is not None and (existing[0], existing[1]) == (pre_sort_at, pre_filter_key):
+                if (
+                    pre_error is None
+                    and existing is not None
+                    and (existing[0], existing[1]) == (pre_sort_at, pre_filter_key)
+                ):
                     conn.execute(
                         "UPDATE entries SET stamp=?, generation=? WHERE path=?",
                         (pre_stamp, generation, relative),
@@ -853,11 +950,34 @@ class SessionListIndex:
         use_refs = type(self)._probe_file_identities is not SessionListIndex._probe_file_identities
         table = "task_references" if use_refs else "entries"
         meta_key = "reference_probe_after" if use_refs else "probe_after"
+        cols = "path,stamp" if use_refs else "path,stamp,sort_at,filter_key"
         after = _get_probe_after(self.path, lambda: self._meta(conn, meta_key))
-        rows = conn.execute(f"SELECT path,stamp FROM {table} WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
+        rows = conn.execute(f"SELECT {cols} FROM {table} WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
         if not rows:
-            rows = conn.execute(f"SELECT path,stamp FROM {table} ORDER BY path LIMIT 2").fetchall()
-        changed = [row["path"] for row in rows if _stamp(self.root / row["path"]) != row["stamp"]]
+            rows = conn.execute(f"SELECT {cols} FROM {table} ORDER BY path LIMIT 2").fetchall()
+        allow_display_skip = (
+            not use_refs
+            and not self._tracks_task_changes
+            and type(self)._record is SessionListIndex._record
+        )
+        changed: list[str] = []
+        for row in rows:
+            candidate = self.root / row["path"]
+            current_stamp = _stamp(candidate)
+            if current_stamp == row["stamp"]:
+                continue
+            if (
+                allow_display_skip
+                and current_stamp != "missing"
+                and (row["sort_at"] != 0.0 or row["filter_key"] != "")
+            ):
+                payload, error = self.reader(candidate)
+                if error is None:
+                    sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
+                    filter_key = str(payload.get(self._filter_field()) or "")
+                    if (sort_at, filter_key) == (row["sort_at"], row["filter_key"]):
+                        continue
+            changed.append(row["path"])
         if not changed:
             _set_probe_after(self.path, rows[-1]["path"] if rows else "")
         return changed
@@ -918,6 +1038,22 @@ class SessionListIndex:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision")) + 1)
         return changed
 
+    def _fast_row_still_matches_source(self, row, path: Path) -> bool:
+        if _stamp(path) == row["stamp"]:
+            return True
+        if self._tracks_task_changes or type(self)._record is not SessionListIndex._record:
+            return False
+        if row["sort_at"] == 0.0 and row["filter_key"] == "":
+            return False
+        if not path.exists():
+            return False
+        payload, error = self.reader(path)
+        if error is not None:
+            return False
+        sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
+        filter_key = str(payload.get(self._filter_field()) or "")
+        return (sort_at, filter_key) == (row["sort_at"], row["filter_key"])
+
     def _readonly_index_ready(self, conn) -> tuple[bool, list[str]]:
         if "_refresh" in self.__dict__ or "_probe_file_identities" in self.__dict__:
             return False, []
@@ -925,9 +1061,8 @@ class SessionListIndex:
             return False, []
         if self._meta(conn, "complete", "0") != "1":
             return False, []
-        if type(self)._open_projection is not SessionListIndex._open_projection:
-            if self._meta(conn, "references_schema") != "2":
-                return False, []
+        if not self._readonly_subclass_ready(conn):
+            return False, []
         changed = self._probe_identities_readonly(conn)
         return not changed, changed
 
@@ -973,7 +1108,7 @@ class SessionListIndex:
                     fast_rows = None
 
         if fast_rows is not None:
-            if all(_stamp(self.root / row["path"]) == row["stamp"] for row in fast_rows[:limit]):
+            if all(self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_rows[:limit]):
                 result, errors = [], []
                 for row in fast_rows[:limit]:
                     path = self.root / row["path"]
@@ -1095,7 +1230,7 @@ class SessionListIndex:
                     rel = row["path"]
                     if rel not in checked_stamps:
                         checked_stamps.add(rel)
-                        if _stamp(self.root / rel) != row["stamp"]:
+                        if not self._fast_row_still_matches_source(row, self.root / rel):
                             stale = True
                             break
                 if stale:

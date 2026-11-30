@@ -52,24 +52,34 @@ class SessionTaskPendingIndex(SessionListIndex):
         self.path = self.root.parent / f".{self.root.name}-learning-pending.sqlite3"
         self.scope = hashlib.sha256(str(self.path.resolve()).encode()).hexdigest()[:24]
 
-    # LLM: 旧库没有非 owed 定位；同一原索引锁内幂等升级，重开有界回填而非宣称完整。
+    # LLM: 旧库没有非 owed 定位；同一原索引锁与建表写事务内幂等升级，重开有界回填而非宣称完整。
     # 函数用途: 建立只含路径、文件身份和代次的引用表，兼容既有待办数据库。
-    def _open_projection(self):
-        conn = super()._open_projection()
-        try:
-            conn.execute("CREATE TABLE IF NOT EXISTS task_references "
-                         "(path TEXT PRIMARY KEY, stamp TEXT, generation INTEGER)")
-            # v2沿原有界回填重验学习字段，找回旧版曾将False/None等坏标量当作无债务的记录。
-            if self._meta(conn, "references_schema") != "2":
-                self._put_meta(conn, "references_schema", 2)
-                self._put_meta(conn, "directory", "")
-                self._put_meta(conn, "complete", 0)
-                self._put_meta(conn, "offset", 0)
-                self._put_meta(conn, "reference_probe_after", "")
-            return conn
-        except BaseException:
-            conn.close()
-            raise
+    def _migrate_references_schema(self, conn) -> None:
+        # v2沿原有界回填重验学习字段，找回旧版曾将False/None等坏标量当作无债务的记录。
+        if self._meta(conn, "references_schema") != "2":
+            self._put_meta(conn, "references_schema", 2)
+            self._put_meta(conn, "directory", "")
+            self._put_meta(conn, "complete", 0)
+            self._put_meta(conn, "offset", 0)
+            self._put_meta(conn, "reference_probe_after", "")
+
+    def _install_subclass_schema(self, conn) -> None:
+        conn.execute("CREATE TABLE IF NOT EXISTS task_references "
+                     "(path TEXT PRIMARY KEY, stamp TEXT, generation INTEGER)")
+        self._migrate_references_schema(conn)
+
+    def _ensure_projection_state(self, conn) -> None:
+        if self._meta(conn, "references_schema") != "2":
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._migrate_references_schema(conn)
+            conn.commit()
+
+    def _readonly_subclass_ready(self, conn) -> bool:
+        return self._meta(conn, "references_schema") == "2"
+
+    def _open_projection(self, *, timeout=5.0, projection_page=False):
+        return super()._open_projection(timeout=timeout, projection_page=projection_page)
 
     # LLM: 仍用原目录 stamp 和分批枚举；仅在一轮完整回填结束时清理失效定位，不给热页加全表扫描。
     # 函数用途: 随原回填代次清理全量引用表中已经删除的任务。

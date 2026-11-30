@@ -1,9 +1,10 @@
 """线程列表的可重建定位投影；原 JSON 和继任发表条件始终是唯一事实源。"""
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
-from .session_list_index import SessionListIndex, _stamp
+from .session_list_index import SessionListIndex, _is_readonly_fallback_sqlite_error, _stamp
 
 
 def _workspace(value):
@@ -53,21 +54,62 @@ class ThreadReadIndex(SessionListIndex):
         return "workspace_root"
 
     def report(self, *, limit, workspace_dir=None):
-        """一次最多回填128目录项和读取limit个候选；未追平显式返回partial。"""
+        """一次最多回填128目录项和读取limit个候选；优先走无锁只读快路，未追平显式返回partial。"""
         from .store_threads import _clone_cached_thread
 
         key = _workspace(workspace_dir) if workspace_dir is not None else None
+        probed_changes: list[str] = []
+        fast_candidates = None
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                try:
+                    ready, probed_changes = self._readonly_index_ready(conn)
+                    if ready:
+                        where, args = ("", ()) if key is None else (" WHERE filter_key=?", (key,))
+                        fast_candidates = conn.execute(
+                            "SELECT path,stamp,sort_at,filter_key FROM entries"
+                            + where
+                            + " ORDER BY sort_at DESC,path DESC LIMIT ?",
+                            (*args, limit),
+                        ).fetchall()
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+                    fast_candidates = None
+
+        if fast_candidates is not None:
+            if all(self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_candidates):
+                result, errors = [], []
+                for row in fast_candidates:
+                    path = self.root / row["path"]
+                    error = self._oversize(path)
+                    thread = None
+                    if error is None:
+                        thread, error = self.threads._load_path_report(path, clone=False)
+                    if error:
+                        errors.append(error)
+                    elif thread is not None and (key is None or _workspace(thread.workspace_root) == key):
+                        result.append(_clone_cached_thread(thread))
+                result.sort(key=lambda item: (item.updated_at, item.thread_id))
+                return result, errors
+
         with self._connection() as conn:
             complete = self._refresh(conn)
+            if self._sync_probed_changes(conn, probed_changes):
+                complete = False
             where, args = ("", ()) if key is None else (" WHERE filter_key=?", (key,))
             candidates = conn.execute("SELECT path,stamp FROM entries" + where
                 + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit)).fetchall()
             result, errors = [], []
+            changed = False
             for row in candidates:
                 path = self.root / row["path"]
                 if _stamp(path) != row["stamp"]:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
                     self._record(conn, path, int(self._meta(conn, "generation", "0")))
                     complete = False
+                    changed = True
                 error = self._oversize(path)
                 thread = None
                 if error is None:
@@ -76,6 +118,8 @@ class ThreadReadIndex(SessionListIndex):
                     errors.append(error)
                 elif thread is not None and (key is None or _workspace(thread.workspace_root) == key):
                     result.append(_clone_cached_thread(thread))
+            if changed:
+                self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
             if not complete:
                 errors.append({"error_code": "THREAD_INDEX_PARTIAL", "context": "conversation.thread.list",
                     "side_effects": "projection_only", "retryable": True,

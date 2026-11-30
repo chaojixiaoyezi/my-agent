@@ -336,7 +336,8 @@ def test_schema_change_between_ddl_and_cookie_read_is_never_memoized(tmp_path, m
     opens_after_rebuild = len(opened)
     assert [item["owner_id"] for item in index.page(limit=10)["items"]] == ["u1"]
     assert len(opened) == opens_after_rebuild
-    index.publish(record)
+    with index._connection():
+        pass
     assert not _ddl(opened[-1])
 
 

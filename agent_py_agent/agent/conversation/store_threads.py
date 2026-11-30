@@ -422,12 +422,47 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
     return store._create(request, **options)
 
 
+def _normalized_workspace_key(value: str) -> str:
+    return str(Path(value).expanduser().resolve(strict=False)) if value else ""
+
+
+def _thread_index_keys_preserved(previous: ConversationThread, updated: ConversationThread) -> bool:
+    if _thread_predecessor(previous) is not None or _thread_predecessor(updated) is not None:
+        return False
+    if float(previous.updated_at or 0) != float(updated.updated_at or 0):
+        return False
+    return _normalized_workspace_key(previous.workspace_root) == _normalized_workspace_key(updated.workspace_root)
+
+
+def _is_display_only_thread_change(previous: ConversationThread, updated: ConversationThread) -> bool:
+    stripped = replace(
+        updated,
+        model_context_usage=previous.model_context_usage,
+        model_metrics=previous.model_metrics,
+        provider_context_observation=previous.provider_context_observation,
+    )
+    if stripped == previous:
+        return True
+    if _METADATA_WORKSPACE_UNBOUND in previous.metadata and _METADATA_WORKSPACE_UNBOUND not in stripped.metadata:
+        meta_without_marker = dict(previous.metadata)
+        meta_without_marker.pop(_METADATA_WORKSPACE_UNBOUND, None)
+        return stripped == replace(previous, metadata=meta_without_marker)
+    return False
+
+
 # LLM: 原文件事务内校验身份与选择版本；omit_empty 的已知字段清空时移除旧键，未知扩展仍保持原样。
 #   由 ThreadStore.update_atomic 在原锁内调用；不读写独立状态，不让扩展合并复活已移除的会话方法。联测 store/commands。
 # 函数用途: 校验并合并线程更新；拒绝迟到目录版本，模型选择时间仅随原选择版本提交。
 # LLM: updater与B1公共修订/原回执合并同在canonical文件锁内；未接入插件的线程不增加元数据或改变旧写入规则。
 # 函数用途: 合并原子线程更新并保住既有宿主CAS与插件幂等字段。
-def _apply_thread_update(payload: dict, thread_id: str, updater: Callable) -> dict:
+def _apply_thread_update(
+    payload: dict,
+    thread_id: str,
+    updater: Callable,
+    *,
+    publish_index: bool = True,
+    on_publish_decision: Callable[[bool], None] | None = None,
+) -> dict:
     thread = ConversationThread.from_dict(payload)
     if not thread.thread_id:
         raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
@@ -439,10 +474,17 @@ def _apply_thread_update(payload: dict, thread_id: str, updater: Callable) -> di
         raise DataCorruptionError(f"conversation thread updater changed identity: {thread_id}")
     _validate_model_selection_update(thread, updated)
     updated = _validate_workspace_update(thread, updated)
+    is_display_only = _is_display_only_thread_change(thread, updated)
     updated = replace(updated, model_selection_selected_at=(
         now() if updated.model_selection_revision != thread.model_selection_revision else thread.model_selection_selected_at
     ))
     updated = _preserve_plugin_thread_state(before, updated)
+    if on_publish_decision is not None:
+        noop = updated == thread
+        skip_publish = noop or (
+            _thread_index_keys_preserved(thread, updated) and (not publish_index or is_display_only)
+        )
+        on_publish_decision(not skip_publish)
     serialized = updated.to_dict()
     omitted = {item.name for item in fields(updated) if item.metadata.get("omit_empty") and item.name not in serialized}
     return {**{key: value for key, value in payload.items() if key not in omitted}, **serialized}
@@ -1143,25 +1185,63 @@ class ThreadStore:
         from .thread_read_index import publish_thread
         publish_thread(self, path)
 
+    def _update_atomic_impl(
+        self,
+        thread_id: str,
+        updater: Callable[[ConversationThread], ConversationThread],
+        *,
+        blocking: bool = True,
+        publish_index: bool = True,
+    ) -> ConversationThread:
+        path = self.storage.thread_path(thread_id)
+        needs_publish = True
+
+        def record_decision(value: bool) -> None:
+            nonlocal needs_publish
+            needs_publish = value
+
+        try:
+            payload = update_json_file_atomic(
+                path,
+                lambda value: _apply_thread_update(
+                    value,
+                    thread_id,
+                    updater,
+                    publish_index=publish_index,
+                    on_publish_decision=record_decision,
+                ),
+                require_existing=True,
+                **({} if blocking else {"blocking": False}),
+            )
+        finally:
+            _drop_cached_thread(path)
+        if needs_publish:
+            from .thread_read_index import publish_thread
+            publish_thread(self, path)
+        thread = ConversationThread.from_dict(payload)
+        return _clone_cached_thread(thread)
+
     # LLM: Compact/设置/选择沿原锁与CAS，C显式非阻塞不变；锁已在writer返回时释放，只失效缓存避免并发旧值配新指纹。
-    # 函数用途: 原子更新线程，返回独立对象；下一次读取重新缓存真实文件。
+    # 函数用途: 原子更新线程，返回独立对象；纯展示/无实质变更时跳过同步列表索引写入，下一次读取重新缓存真实文件。
     def update_atomic(
         self,
         thread_id: str,
         updater: Callable[[ConversationThread], ConversationThread],
         *, blocking: bool = True,
     ) -> ConversationThread:
-        path = self.storage.thread_path(thread_id)
+        return self._update_atomic_impl(thread_id, updater, blocking=blocking, publish_index=True)
 
-        try:
-            payload = update_json_file_atomic(path, lambda value: _apply_thread_update(value, thread_id, updater),
-                                              require_existing=True, **({} if blocking else {"blocking": False}))
-        finally:
-            _drop_cached_thread(path)
-        from .thread_read_index import publish_thread
-        publish_thread(self, path)
-        thread = ConversationThread.from_dict(payload)
-        return _clone_cached_thread(thread)
+    # LLM: 供模型遥测与上下文展示调用；保留完整规范文件与代次 CAS，仅在排序键/过滤键/健康状态未变时省去列表投影同步写。
+    # 函数用途: 原子更新纯展示遥测字段并在索引键未变时跳过列表索引写锁。
+    def update_display_atomic(
+        self,
+        thread_id: str,
+        updater: Callable[[ConversationThread], ConversationThread],
+        *, blocking: bool = True,
+    ) -> ConversationThread:
+        if type(self).update_atomic is ThreadStore.update_atomic and "update_atomic" not in self.__dict__:
+            return self._update_atomic_impl(thread_id, updater, blocking=blocking, publish_index=False)
+        return self.update_atomic(thread_id, updater, blocking=blocking)
 
     def bound_threads_report(self):
         """只读当前绑定所指的精确线程；历史孤立线程不参与通知目录。"""

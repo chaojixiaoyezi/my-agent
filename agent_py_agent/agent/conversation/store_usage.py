@@ -344,10 +344,14 @@ class ModelUsageStore:
         update_thread_atomic: Callable[
             [str, Callable[[ConversationThread], ConversationThread]], ConversationThread
         ],
+        update_thread_display_atomic: Callable[
+            [str, Callable[[ConversationThread], ConversationThread]], ConversationThread
+        ] | None = None,
     ) -> None:
         self._directory = directory
         self._require_thread = require_thread
         self._update_thread_atomic = update_thread_atomic
+        self._update_thread_display_atomic = update_thread_display_atomic or update_thread_atomic
         self._usage_combiner: UsageProjectionCombiner | None = None
 
     # LLM: 文件名仍来自精确 thread_id 的既有映射；路径不从提示词、cwd 或模型回复推导。
@@ -377,7 +381,7 @@ class ModelUsageStore:
         def apply(thread: ConversationThread) -> ConversationThread:
             return replace(thread, model_metrics=newer_model_metrics(thread.model_metrics, metrics))
 
-        return self._update_thread_atomic(thread_id, apply)
+        return self._update_thread_display_atomic(thread_id, apply)
 
     # LLM: 显示快照只接受原公开协议；compact及模型选择代次防止旧数回写；代次存在原字段中，不另建状态或改活跃时间。
     # 函数用途: 原子保存当前主/子代理的上下文估算及选择绑定，失败或旧代不覆盖当前值。
@@ -404,7 +408,7 @@ class ModelUsageStore:
                 "model_selection_revision": revision,
             })
 
-        return self._update_thread_atomic(thread_id, apply)
+        return self._update_thread_display_atomic(thread_id, apply)
 
     # LLM: 新投影逐ID去重；迁移未完成只对本线程沿原精确路径，原追加锁覆盖整个判定和提交。
     # 函数用途: 幂等追加精确用量，不在正常热路扫描历史。

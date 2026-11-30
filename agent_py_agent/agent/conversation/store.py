@@ -91,6 +91,7 @@ class ConversationStore:
             self.storage.model_usage_dir,
             require_thread=self.threads.require,
             update_thread_atomic=self.threads.update_atomic,
+            update_thread_display_atomic=self.threads.update_display_atomic,
         )
 
     # LLM: 跨域维护只在原调度周期调用，策略与 claim 使用同一时间与保留期，保持策略后 claim 的顺序；

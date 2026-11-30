@@ -88,3 +88,64 @@ def test_previous_false_scalar_omission_is_rebuilt_without_source_change(tmp_pat
     assert path.read_bytes() == before
     with reopened._learning_index()._connection() as conn:
         assert conn.execute("SELECT 1 FROM entries WHERE path='old-false.json'").fetchone()
+
+
+def test_advance_inside_owned_scope_installs_task_references_and_persists_status(tmp_path):
+    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+
+    store = ConversationStore(tmp_path / 'conversations')
+    tasks = store.session_tasks
+    tid1 = store.threads.create().thread_id
+    tid2 = store.threads.create().thread_id
+    with sqlite_connection_scope(True):
+        task = tasks.create(SessionTaskDraft(tid1, tid2, 'learn task'))
+        accepted = tasks.advance(task.task_id, SessionTaskUpdate('accepted'))
+        assert accepted.status == 'accepted'
+        assert tasks.load(task.task_id).status == 'accepted'
+        done = tasks.advance(task.task_id, SessionTaskUpdate('done'))
+        assert done.status == 'done'
+        assert tasks.load(task.task_id).status == 'done'
+    learning = tasks._learning_index()
+    with learning._connection() as conn:
+        assert learning._meta(conn, 'references_schema') == '2'
+        row = conn.execute('SELECT path FROM task_references WHERE path=?', (f'{task.task_id}.json',)).fetchone()
+        assert row is not None
+    assert tasks.pending_learning_page()['coverage'] == 'complete'
+
+
+def test_pending_index_inside_owned_scope_recovers_v1_and_dropped_table(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+
+    tasks = ConversationStore(tmp_path / 'conversations').session_tasks
+    task = SessionTask('legacy-v1', 'a', 'b', 'method', status='done', created_at=5.0,
+                       metadata={'task_learning_enqueue': {'status': 'pending'}})
+    path = tasks._path(task.task_id)
+    path.write_text(json.dumps(task.to_dict()))
+    pending = tasks._learning_index()
+
+    # Pre-create legacy v1 DB with base schema only (no task_references, no references_schema).
+    base = SessionListIndex(tasks._dir(), kind='session_task', reader=pending.reader)
+    base.path = pending.path
+    with base._connection() as conn:
+        base._put_meta(conn, 'complete', 1)
+
+    with sqlite_connection_scope(True):
+        pending.publish(path)
+
+    with closing(sqlite3.connect(pending.path)) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key='references_schema'").fetchone()[0] == '2'
+        assert conn.execute('SELECT path FROM task_references WHERE path=?', (path.name,)).fetchone() is not None
+
+    # Drop task_references externally and verify in-scope publish rebuilds it before _record writes.
+    with closing(sqlite3.connect(pending.path)) as conn:
+        conn.execute('DROP TABLE task_references')
+        conn.commit()
+    with sqlite_connection_scope(True):
+        pending.publish(path)
+    with closing(sqlite3.connect(pending.path)) as conn:
+        assert conn.execute('SELECT path FROM task_references WHERE path=?', (path.name,)).fetchone() is not None
