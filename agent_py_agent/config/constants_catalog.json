@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1967,
+  "count": 1969,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5802,6 +5802,14 @@
       "unit": "条",
       "category": "其它",
       "description": "列表投影建表结论缓存上限；键为 (路径, dev, ino, kind)，值为建表提交后的 schema_version，超出按 LRU 淘汰。"
+    },
+    {
+      "name": "_PROBE_AFTER_MEMO_ENTRIES",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "其它",
+      "description": "稳态只读探针的进程内滚动游标（LRU 有界），避免每次只读页向 SQLite 写入 probe_after。"
     },
     {
       "name": "_REBUILD_BATCH",
@@ -12330,6 +12338,14 @@
       "unit": "条",
       "category": "其它",
       "description": "一次所有者容量回收检查处理的过期预约数量上限。"
+    },
+    {
+      "name": "_TOMBSTONE_RETENTION_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 300.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已删除占位的版本墓碑保留期：超过该窗口且确认无在途维护快照与未决 outbox 时才分批清理。"
     },
     {
       "name": "MAX_PROJECTION_LEDGER_LINE_COUNT",
