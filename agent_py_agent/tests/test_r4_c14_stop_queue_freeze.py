@@ -5,7 +5,11 @@ from http.client import HTTPConnection
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
+from agent_py_agent.agent.gateway_parts import (
+    control_service,
+    request_active_index,
+    stop_convergence,
+)
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
 from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
 from agent_py_agent.agent.gateway_parts.io import read_json_file
@@ -241,6 +245,8 @@ def test_unavailable_processing_directory_cannot_certify_or_refreeze_scope(gatew
     claim = claim_request(paths, hidden)
     assert claim is not None and claim.path.parent == paths.processing
     old = claim.path.read_bytes()
+    # 模拟已有队列在冷进程中重开，首个原生接单的本进程空库证明不得跨重启沿用。
+    monkeypatch.setattr(request_active_index, "_PASSES", {})
     native = os.scandir
     failed = []
 
@@ -285,6 +291,83 @@ def test_unavailable_processing_directory_cannot_certify_or_refreeze_scope(gatew
     verify(replay)
     assert read_json_file(receipt)["stop_manifest"]["candidates"] == manifest["candidates"]
     assert claim.path.read_bytes() == old and late.read_bytes() == late_bytes
+
+
+def test_preexisting_unreadable_processing_prevents_empty_index_birth_proof(gateway):
+    _, paths, _ = gateway
+    legacy = paths.processing / "existing-legacy-row.json"
+    legacy.write_bytes(b"{truncated")
+    known = _ask(gateway, "native-after-legacy-processing")
+    code, reply = _post_stop(gateway)
+    assert code in (200, 202) and _settled(gateway, known), reply
+    assert reply["control_state"] != "completed" and reply["delivery_status"] == "unknown", reply
+    convergence = reply["details"]["convergence"]
+    assert not convergence["manifest_complete"] and convergence["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+    receipt = read_json_file(_receipt_path(gateway, reply["operation_id"]))["stop_manifest"]
+    assert receipt["candidates"]["requests"] == receipt["acted"]["requests"] == [known.stem]
+    assert legacy.read_bytes() == b"{truncated"
+
+
+def test_cold_queue_cannot_use_later_subset_after_processing_move(gateway, monkeypatch):
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        ProviderTransientResume,
+        requeue_provider_transient_processing,
+    )
+
+    agent, paths, _ = gateway
+    known = _ask(gateway, "known-in-cold-inbox")
+    moving = _ask(gateway, "processing-before-cold-freeze")
+    original = claim_request(paths, moving)
+    assert original is not None
+    monkeypatch.setattr(request_active_index, "_PASSES", {})
+    scanned_inbox, continue_scan = Event(), Event()
+    native_scan = os.scandir
+
+    def hold_processing_scan(patch):
+        freeze_thread = get_ident()
+
+        def pause(path):
+            if get_ident() == freeze_thread and path == paths.processing and not scanned_inbox.is_set():
+                scanned_inbox.set()
+                assert continue_scan.wait(10)
+            return native_scan(path)
+
+        patch.setattr(os, "scandir", pause)
+
+    with _during_freeze(monkeypatch, hold_processing_scan), ThreadPoolExecutor(1) as workers:
+        stop = workers.submit(_post_stop, gateway)
+        try:
+            assert scanned_inbox.wait(5)
+            resume = ProviderTransientResume(
+                0, "PROVIDER_RETRY_BLOCKED", agent.conversation_store, not_before_at=time.time(),
+                expected_execution_attempt_id=original.execution_attempt_id, expected_lease_epoch=original.lease_epoch,
+                admission_deferred=True,
+            )
+            assert requeue_provider_transient_processing(paths, original.path, original.request_id, resume)
+            successor = claim_request(paths, moving)
+            assert successor is not None and successor.lease_epoch > original.lease_epoch
+            request_worker._finish_claimed_gateway_request(
+                paths, successor.path, successor.request_id, {"id": successor.request_id, "status": "done", "ok": True},
+                conversation_store=agent.conversation_store, execution_agent=agent,
+                expected_execution_attempt_id=successor.execution_attempt_id, expected_lease_epoch=successor.lease_epoch,
+            )
+            terminal = paths.terminal / moving.name
+            terminal_bytes = terminal.read_bytes()
+        finally:
+            continue_scan.set()
+        code, reply = stop.result(timeout=10)
+    assert code in (200, 202) and _settled(gateway, known), reply
+    assert reply["control_state"] != "completed" and reply["delivery_status"] == "unknown", reply
+    manifest = read_json_file(_receipt_path(gateway, reply["operation_id"]))["stop_manifest"]
+    assert manifest["complete"] is False and "pending_queue_coverage" not in manifest
+    assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [known.stem]
+    assert terminal.read_bytes() == terminal_bytes
 
 
 def test_later_same_scope_request_lock_is_never_borrowed_by_original_stop(gateway, monkeypatch):

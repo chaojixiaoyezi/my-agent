@@ -364,6 +364,24 @@ def test_pending_queue_coverage_retains_original_watermark_until_late_review(gat
         assert final["result"]["details"]["convergence"]["late_proof_at"] == clock.now
 
 
+@pytest.mark.parametrize("ready_schema_was_created", [False, True])
+def test_first_native_admission_certifies_empty_index_without_maintenance(gateway, ready_schema_was_created):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
+    from agent_py_agent.agent.gateway_parts.request_ready_schema import ready_index_database
+
+    _, paths, _ = gateway
+    if ready_schema_was_created:
+        with private_projection_connection(ready_index_database(paths.inbox)) as db:
+            request_active_index.adopt_active_requests(db, ())
+    original = _ask(gateway, "first-native-request")
+    scope = control_service.GatewayControlScope("u-1", "feishu", "c-1", resolved_owner=OwnerIdentity.local_main())
+    shards = request_active_index.status_scope_shards(scope)
+    view = request_active_index.read_active_shards(paths.inbox, shards, limit=8, include_pending=True)
+    assert not view.gap and view.generation and view.names == (original.name,), view
+
+
 @pytest.mark.slow
 def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_path, monkeypatch):
     home = tmp_path / "eighty-sessions"
@@ -420,7 +438,7 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.start()
         with ThreadPoolExecutor(8) as admission:
             originals = list(admission.map(admit, range(count)))
-        _drain(paths)
+        # 停机到来前没有状态读或人工预热。所有原候选由真实 HTTP 接单的写前登记覆盖。
         with ThreadPoolExecutor(count + 1) as workers:
             maintenance = workers.submit(maintain)
             stops = [workers.submit(stop, original) for original in originals]

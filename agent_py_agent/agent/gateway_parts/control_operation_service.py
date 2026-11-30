@@ -900,6 +900,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         StopRequestLockBusy,
         acted_lists,
         freeze_stop_manifest,
+        merge_stop_input_cleanup,
         note_stop_obligation,
         observe_stop_ptys,
         settle_stop_obligation,
@@ -945,7 +946,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
             _report_gateway_side_effect_error("execute_gateway_stop", executing.operation_id, exc)
             return executing
     # 有选中的目标没能计入 acted 时清单记 acted_partial：退出证明覆盖不到它们，回执不能收为 completed。
-    manifest = {**manifest, "acted": acted_lists(targets)}
+    manifest = merge_stop_input_cleanup({**manifest, "acted": acted_lists(targets)}, targets)
     if "stop_requests" in manifest:
         manifest = _classify_stop_first_delivery(agent, paths, effect_scope, manifest, partial=targets.partial)
     elif targets.partial:
@@ -990,9 +991,11 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
         evidence_stop_targets,
         expire_first_delivery,
         merge_acted,
+        merge_stop_input_cleanup,
         observe_stop_ptys,
         outstanding_stop_scope,
         redeliver_stop_interrupts,
+        refresh_stop_input_cleanup,
         refresh_stop_queue_coverage,
         refresh_stop_runner_freeze,
         settle_marked_queued_stops,
@@ -1038,6 +1041,10 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
             advanced = {**advanced, "complete": False, "fence_errors": {
                 **advanced.get("fence_errors", {}), "queue_coverage": "original_targets_unproven",
             }}
+    if advanced.get("pending_input_cleanup"):
+        advanced = refresh_stop_input_cleanup(
+            agent, scope, advanced, expired=time.time() >= _stop_first_delivery_deadline(advanced),
+        )
     first_delivery_due = advanced["acted"] is None or _pending_first_delivery_open(advanced)
     if advanced.get("pending_first_delivery") and not first_delivery_due:
         advanced = expire_first_delivery(advanced)
@@ -1087,6 +1094,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
                 return receipt
             acted = merge_acted(acted_lists(targets), acted)
             partial = targets.partial
+            manifest = merge_stop_input_cleanup(manifest, targets)
             count_stop_outcome("redriven")
         result = _redriven_stop_result(receipt, outcome, acted)
         manifest = {**manifest, "acted": acted}
@@ -1148,7 +1156,7 @@ def _late_stop_proof_deadline(manifest) -> float:
 
     if manifest.get("late_proof_window_seconds", 0) <= STOP_CONVERGENCE_DEADLINE_SECONDS:
         return 0.0
-    if _has_late_stop_witnesses(manifest) or manifest.get("pending_queue_coverage"):
+    if _has_late_stop_witnesses(manifest) or manifest.get("pending_queue_coverage") or manifest.get("pending_input_cleanup"):
         return _stop_first_delivery_deadline(manifest)
     if manifest.get("pending_runner_freeze"):
         deadline = stop_runner_freeze_deadline(manifest)
@@ -1166,14 +1174,16 @@ def _stop_needs_drive(receipt) -> bool:
         manifest = receipt.stop_manifest or {}
         return bool(time.time() < _late_stop_proof_deadline(manifest) or
                     _pending_first_delivery_open(manifest) or manifest.get("pending_database_fence") or
-                    manifest.get("pending_queue_coverage") and time.time() < _stop_first_delivery_deadline(manifest) or
+                    (manifest.get("pending_queue_coverage") or manifest.get("pending_input_cleanup"))
+                    and time.time() < _stop_first_delivery_deadline(manifest) or
                     manifest.get("pending_runner_freeze") and not stop_runner_freeze_expired(manifest))
     return receipt.state in _STOP_IN_PROGRESS_STATES
 
 
 def _stop_manifest_exact(manifest) -> bool:
     return (manifest["complete"] and not manifest.get("pending_runner_freeze") and not manifest.get("acted_partial")
-            and not manifest.get("pending_first_delivery") and not manifest.get("pending_queue_coverage"))
+            and not manifest.get("pending_first_delivery") and not manifest.get("pending_queue_coverage")
+            and not manifest.get("pending_input_cleanup"))
 
 
 def _redriven_stop_result(receipt, outcome, acted):
@@ -1205,7 +1215,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     manifest = receipt.stop_manifest
     scope = _receipt_scope(receipt)
     # 原车道必须拿到本控制锁才能补采；在首个 POST 内反复核读同一待补快照没有进展。
-    if manifest.get("pending_runner_freeze") or manifest.get("pending_queue_coverage"):
+    if manifest.get("pending_runner_freeze") or manifest.get("pending_queue_coverage") or manifest.get("pending_input_cleanup"):
         wait_seconds = 0.0
     until = time.monotonic() + max(0.0, wait_seconds)
     convergence = observed if observed is not None else _settle_and_evaluate_stop(agent, paths, scope, manifest)
@@ -1287,7 +1297,7 @@ def _stop_delivery_status(result, manifest, proofs) -> str:
     # 空集的 all() 以及根已收取消、子代仍待补送，都不是冻结范围已送达的证据。
     has_targets = any((manifest.get("acted") or {}).values()) or manifest.get("pty_acted") or manifest.get("pty_exited")
     if (not manifest["complete"] or not has_targets or manifest.get("acted_partial") or manifest.get("pending_first_delivery")
-            or manifest.get("pending_queue_coverage")
+            or manifest.get("pending_queue_coverage") or manifest.get("pending_input_cleanup")
             or (result.get("details") or {}).get(STOP_REDO_PENDING_DETAIL)):
         return "unknown"
     return "accepted" if isinstance(proofs, dict) and proofs.get("cancel_delivered") is True else "unknown"
@@ -1508,7 +1518,8 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool:
             return False
         # 已登记的义务到期后还要结清一次耐久的首送标志。GET 和保留扫描不会重新登记它。
         return (_stop_needs_drive(receipt) or receipt.state == "physical_exit_unconfirmed"
-                and (receipt.stop_manifest.get("pending_first_delivery") or receipt.stop_manifest.get("pending_queue_coverage")))
+                and (receipt.stop_manifest.get("pending_first_delivery") or receipt.stop_manifest.get("pending_queue_coverage")
+                     or receipt.stop_manifest.get("pending_input_cleanup")))
 
     try:
         observed = read_gateway_control_operation(paths, operation_id)
@@ -2011,14 +2022,14 @@ def _validate_control_operation_receipt(receipt: GatewayControlOperationReceipt)
             raise DataCorruptionError("gateway stop manifest belongs only to stop receipts")
         manifest = receipt.stop_manifest
         validate_stop_manifest(manifest)
-        if receipt.state == "completed" and manifest.get("pending_queue_coverage"):
-            raise DataCorruptionError("completed gateway stop still has pending queue coverage")
+        if receipt.state == "completed" and (manifest.get("pending_queue_coverage") or manifest.get("pending_input_cleanup")):
+            raise DataCorruptionError("completed gateway stop still has pending source proofs")
         if receipt.state == "prepared" and (
             receipt.target_control_message_id or parsed.operation == "interrupt" or manifest["frozen_at"]
             or not {"acted", "stop_requests", "stop_attempts"} <= manifest.keys() or manifest["acted"] is not None
             or not (_has_frozen_stop_targets(manifest) or _has_incomplete_stop_inventory(manifest))
             or set(manifest.get("pty_acted", ())) != set(manifest.get("pty_exited", ()))
-            or {"runner_refs", "acted_partial", "pending_runner_freeze", "pending_database_fence"}
+            or {"runner_refs", "acted_partial", "pending_runner_freeze", "pending_database_fence", "pending_input_cleanup"}
             & manifest.keys()
         ):
             raise DataCorruptionError("gateway prepared stop has no recoverable original fence targets")

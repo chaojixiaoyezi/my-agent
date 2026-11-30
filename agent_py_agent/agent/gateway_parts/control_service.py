@@ -128,6 +128,7 @@ from .stop_convergence import (
     StopRequestLockBusy,
     allowed_stop_process_ids,
     allowed_stop_request_ids,
+    defer_stop_empty_task_input_cleanup,
     frozen_stop_request_delivery,
     note_cleanup_abandoned,
     note_cleanup_started,
@@ -1673,6 +1674,10 @@ def _stop_session_leftovers(
     if command.operation == "interrupt":
         return ConversationControlResult("stop", False, "当前没有执行中的回合，无需中断。")
     nothing = ConversationControlResult("stop", False, "当前没有运行中的内容，无需停止。")
+    allowed_processes = allowed_stop_process_ids()
+    if allowed_processes is not None and not allowed_processes:
+        # 原冻结已确定没有受管会话，PTY 另由原清单验证；无需重新扫描任务保护集。
+        return nothing
     try:
         owner_agent = _request_agent_for_scope(agent, scope)
         store = owner_agent.conversation_store
@@ -1682,7 +1687,7 @@ def _stop_session_leftovers(
         owner_home = str(Path(str(owner_agent.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
         frozen = freeze_session_leftover_processes(
             owner_home, thread.thread_id, _session_protected_task_ids(store, thread.thread_id),
-            task_link_report=store.tasks.load_report, allowed_session_ids=allowed_stop_process_ids(),
+            task_link_report=store.tasks.load_report, allowed_session_ids=allowed_processes,
         )
         for row in frozen.processes:
             if row.get("run_id"):
@@ -2832,8 +2837,8 @@ def _stop_queue_report(paths, scope, limit):
 
     folders = (paths.inbox, paths.processing)
     shards = _stop_queue_shards(scope)
-    index = read_active_shards(paths.inbox, shards, limit=limit) if shards else None
-    stable, pending_coverage = True, None
+    index = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True) if shards else None
+    pending_coverage = None
     if index is not None and not index.gap:
         complete = len(index.names) <= limit
         names = {}
@@ -2849,7 +2854,9 @@ def _stop_queue_report(paths, scope, limit):
             pending = paths.inbox / name
             names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
     else:
-        names, complete, stable = _stop_spool_inventory(folders, limit)
+        names, covered, stable = _stop_spool_inventory(folders, limit)
+        # 没有原索引水位时，后来的队列子集不能证明首扫时没跨目录漏掉原目标。
+        complete = covered and stable
     records = []
     for path in names.values():
         try:
@@ -2859,17 +2866,13 @@ def _stop_queue_report(paths, scope, limit):
         if record is not None:
             records.append(record)
         complete = complete and certain
-    if complete:
-        if index is not None and not index.gap:
-            witness = {"generation": index.generation, "frontiers": list(index.committed), "names": sorted(names)}
-            verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
-            if verified is None:
-                pending_coverage = witness
-            else:
-                complete = verified
-        elif not stable:
-            # 冷读无初始水位，不能跨请求重验。原件核读后只用另一个有界视图确认原名字集合。
-            complete = _stop_queue_members_covered(paths, scope, shards, names, limit) is True
+    if complete and index is not None and not index.gap:
+        witness = {"generation": index.generation, "frontiers": list(index.committed), "names": sorted(names)}
+        verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
+        if verified is None:
+            pending_coverage = witness
+        else:
+            complete = verified
     return records, complete, pending_coverage
 
 
@@ -2896,16 +2899,16 @@ def verify_frozen_stop_queue_coverage(paths, scope, witness, limit):
                                        generation=witness["generation"])
 
 
-def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, generation=None):
+def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, generation):
     from .recovery_pending_index import projection_key
     from .request_active_index import read_active_shards
 
     original_names = frozenset(original_names)
-    current = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True) if shards else None
-    if generation and current is not None and current.gap == "STATUS_ACTIVE_INDEX_REBUILDING":
-        # 冷重启后的索引尚未完成本进程启动核对。原冻结水位仍归原回执，等后台恢复覆盖。
+    current = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True)
+    if current.gap in {"STATUS_ACTIVE_INDEX_REBUILDING", "STATUS_ACTIVE_INDEX_FRONTIER_GAP"}:
+        # 重启重建与暂未结算的写前登记不撤销原冻结范围；仍须等原代恢复覆盖。
         return None
-    if current is None or current.gap == "STATUS_ACTIVE_INDEX_UNREADABLE" or (current.gap and not generation):
+    if current.gap == "STATUS_ACTIVE_INDEX_UNREADABLE":
         # 连接槽忙时由一次受限的原目录快照复核，不能根据过期索引判空。
         names, covered, stable = _stop_spool_inventory((paths.inbox, paths.processing), limit)
         if not covered:
@@ -2914,7 +2917,7 @@ def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, 
             return None
         records = ((name, path) for name, path in names.items() if name not in original_names)
     else:
-        if current.gap or (generation and current.generation != generation) or len(current.names) > limit:
+        if current.gap or current.generation != generation or len(current.names) > limit:
             return False
         records = ((name, paths.inbox / name) for name in current.names if name not in original_names)
     for name, path in records:
@@ -4108,7 +4111,14 @@ def _prepare_main_task_stop(
                         from ..conversation.input_dependencies import cancel_task_inputs
                         cancel_task_inputs(owner_agent, task_id)
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-                        preparation_errors.append(f"task_input_cancel:{type(exc).__name__}")
+                        from ..io.sqlite_connection import sqlite_error_details
+
+                        # 无输入 refs 时剩下的只是原任务期限索引清理；已关闭的精确运行可留给停止车道。
+                        deferred = (resource_scope is not None and not current.input_dependency_refs
+                                    and sqlite_error_details(exc).get("category") == "busy"
+                                    and defer_stop_empty_task_input_cleanup(task_id, thread_id, resource_scope.run_id))
+                        if not deferred:
+                            preparation_errors.append(f"task_input_cancel:{type(exc).__name__}")
                         if isinstance(exc, sqlite3.Error):
                             from .logging import _report_gateway_side_effect_error
 

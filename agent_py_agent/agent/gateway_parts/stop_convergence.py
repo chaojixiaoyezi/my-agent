@@ -96,6 +96,7 @@ class _StopTargets:
         "request_generations",
         "root_attempts",
         "stop_attempts",
+        "pending_input_cleanup",
         "stop_id",
     )
 
@@ -120,6 +121,7 @@ class _StopTargets:
             for row in stop_attempts
             if isinstance(row, (list, tuple)) and len(row) == 3 and row[1] and row[2]
         )
+        self.pending_input_cleanup: set[tuple[str, str, str]] = set()
         self.stop_id = str(stop_id or "")
 
 
@@ -242,6 +244,24 @@ def note_stop_acted_partial() -> None:
         targets.partial = True
 
 
+def defer_stop_empty_task_input_cleanup(task_id, thread_id, run_id) -> bool:
+    targets = _ACTIVE_TARGETS.get()
+    if (targets is None or not targets.stop_attempts or task_id not in targets.candidates["roots"]
+            or not thread_id or not run_id):
+        return False
+    targets.pending_input_cleanup.add((task_id, thread_id, run_id))
+    return True
+
+
+def merge_stop_input_cleanup(manifest, targets):
+    if not targets.pending_input_cleanup:
+        return manifest
+    merged = {tuple(row) for row in manifest.get("pending_input_cleanup", ())} | targets.pending_input_cleanup
+    if len(merged) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+        return _with_delivery_failure(manifest, "input_cleanup", "target_limit")
+    return {**manifest, "pending_input_cleanup": [list(row) for row in sorted(merged)]}
+
+
 # 函数用途: 把收集到的 acted 目标转成可落盘的有序列表。
 def acted_lists(targets: _StopTargets) -> dict[str, list[str]]:
     return {kind: sorted(targets.acted[kind]) for kind in STOP_TARGET_KINDS}
@@ -292,6 +312,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         if turn_id:
             requests.add(turn_id)
     records, complete, queue_pending = _stop_queue_report(paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
+    inventory_errors = {} if complete else {"queue_inventory": "original_scope_unverified"}
     for record in records:
         if request_id := _record_id(record):
             requests.add(request_id)
@@ -309,9 +330,13 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         for thread_id in thread_ids:
             links, errors = store.tasks.active_report(thread_id)
             complete = complete and not errors
+            if errors:
+                inventory_errors["task_inventory"] = "incomplete_links"
             roots.update(link.task_id for link in links if link.task_id)
             claim, error = store.claims.load_report(thread_id)
             complete = complete and not error
+            if error:
+                inventory_errors["claim_inventory"] = "original_claim_unreadable"
             if _claim_is_current(claim, thread_id):
                 authority = claim.get("runtime_authority")
                 turn_id = authority.get("invocation_run_id") if isinstance(authority, dict) else None
@@ -324,11 +349,14 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
             owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
             running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
             complete = complete and not errors
+            if errors:
+                inventory_errors["process_inventory"] = "original_processes_unreadable"
             for thread_id in thread_ids:
                 processes.update(session_id for row in session_background_processes(running, thread_id)
                                  if (session_id := str(row.get("session_id") or "")))
-    except Exception:  # noqa: BLE001 - 冻结读错只让清单不完整，不能阻止停止本身
+    except Exception as exc:  # noqa: BLE001 - 冻结读错只让清单不完整，不能阻止停止本身
         complete = False
+        inventory_errors["original_inventory"] = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
     candidates = {"requests": sorted(requests), "roots": sorted(roots),
                   "turns": sorted([thread_id, turn_id] for thread_id, turn_id in turns), "processes": sorted(processes)}
     for kind, values in candidates.items():
@@ -339,7 +367,8 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     manifest = {"schema": STOP_MANIFEST_SCHEMA, "frozen_at": frozen_at, "complete": complete,
                 "late_proof_window_seconds": window,
                 "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None,
-                **({"turn_claims": turn_claims} if turn_claims else {})}
+                **({"turn_claims": turn_claims} if turn_claims else {}),
+                **({"fence_errors": inventory_errors} if inventory_errors else {})}
     if prepare_fence and complete and queue_pending is not None:
         manifest["pending_queue_coverage"] = queue_pending
     elif queue_pending is not None:
@@ -552,6 +581,7 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
     for thread in manifest["thread_ids"]:
         scoped = replace(scope, metadata={**scope.metadata, "selected_stop_thread_id": thread})
         target = active = None
+        bound_tasks = set()
         with _fence_observation(manifest, "execution_lookup"):
             target, active = resolve_execution_control(agent, paths, scoped)
         if target and active and (bind_execution_scope(scoped, target) or rebind_stop_to_original_request(scoped, target)):
@@ -560,6 +590,8 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
             binding = target.runtime_authority
             if binding and (target.turn_id in requests or [thread, target.turn_id] in candidates["turns"]):
                 roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+                if target.task_id:
+                    bound_tasks.add(target.task_id)
         if "expected_execution" in scope.metadata or (target and active and not wide):
             continue
         live = by_thread.get(thread, [])
@@ -570,6 +602,7 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
                     binding = gateway_runtime_authority(record.payload, _record_id(record))
                     if binding:
                         roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
+                        bound_tasks.add(binding["task_id"])
                         if binding["task_id"] in candidates["roots"]:
                             manifest["stop_roots"].append(binding["task_id"])
         if expected:
@@ -589,16 +622,16 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
             tasks = []
         for task_id in set(tasks).intersection(candidates["roots"]):
             manifest["stop_roots"].append(task_id)
+            # 原运输/认领已给出精确根代次；同一行的重复反查暂忙不能让完整清单失效。
+            if task_id in bound_tasks:
+                continue
             with _fence_observation(manifest, "root_lookup"):
                 row = repo.main_agent_run_for_task(task_id)
                 if row is not None and row["current_attempt_id"]:
                     roots.add((thread, row["agent_run_id"], row["current_attempt_id"]))
     if not manifest["thread_ids"] and len(by_thread.get("", [])) == 1 and expected_execution is None:
         selected.add(_record_id(by_thread[""][0]))
-    # thread/expected_execution 范围冻结时，请求运行权绑定里可能仍指着已结束的 A1，
-    # 而 bg-main 已在同一 root run 上无用户介入地轮换到 A2；统一把当前后台代一并收入冻结根。
-    with _fence_observation(manifest, "root_lookup"):
-        _normalize_rotated_bg_roots_inplace(repo, roots)
+    # 背景无用户接管的代次续跑由发表围栏阶段从这些原 run 验证，并沿其已有的暂忙重试。
 
 
 def _resolve_rotated_bg_attempt(
@@ -619,13 +652,6 @@ def _resolve_rotated_bg_attempt(
     ):
         return (thread, run_id, current_id)
     return (thread, run_id, attempt_id)
-
-
-def _normalize_rotated_bg_roots_inplace(repo: object, roots: set[tuple[str, str, str]]) -> None:
-    for thread, run_id, attempt_id in list(roots):
-        resolved = _resolve_rotated_bg_attempt(repo, thread, run_id, attempt_id)
-        if resolved != (thread, run_id, attempt_id):
-            roots.add(resolved)
 
 
 def _normalize_publish_roots(
@@ -876,6 +902,50 @@ def refresh_stop_queue_coverage(paths, scope, manifest, *, expired):
     if not verified:
         return _with_delivery_failure(result, "queue_coverage", "window_expired" if expired else "original_scope_unverified")
     return result
+
+
+def refresh_stop_input_cleanup(agent, scope, manifest, *, expired):
+    from ..conversation.input_dependencies import input_dependency_access
+    from .control_service import _request_agent_for_scope
+
+    failed = None
+    pending = []
+    attempts = set(map(tuple, manifest["stop_attempts"]))
+    if expired:
+        failed = "window_expired"
+    else:
+        owner = _request_agent_for_scope(agent, scope)
+        store, repo = owner.conversation_store, owner.subagents.runtime_db
+        for ref in manifest["pending_input_cleanup"]:
+            task_id, thread_id, run_id = ref
+            try:
+                with store.tasks.transition_guard(task_id):
+                    link, error = store.tasks.load_report(task_id)
+                    row = repo.main_agent_run_for_task(task_id)
+                    if (error or link is None or link.thread_id != thread_id
+                            or link.status not in {"cancelled", "interrupted"} or link.input_dependency_refs
+                            or row is None or row["run_id"] != run_id
+                            or (thread_id, row["agent_run_id"], row["current_attempt_id"]) not in attempts):
+                        failed = "original_input_cleanup_scope_unverified"
+                        continue
+                    input_dependency_access(owner).schedule(task_id)
+                    if repo.input_deadline_wakes(task_id):
+                        pending.append(ref)
+            except Exception as exc:  # 只有原清理的暂忙可续核，不能忽略其他故障。
+                detail = sqlite_error_details(exc)
+                if isinstance(exc, BlockingIOError) or detail.get("category") == "busy":
+                    pending.append(ref)
+                else:
+                    failed = detail.get("sqlite_errorname") or type(exc).__name__
+                    logger.warning("GATEWAY_STOP_INPUT_CLEANUP_UNVERIFIED task_id=%s reason=%s", task_id, failed)
+    if pending == manifest["pending_input_cleanup"]:
+        return manifest
+    result = dict(manifest)
+    if pending:
+        result["pending_input_cleanup"] = pending
+    else:
+        result.pop("pending_input_cleanup")
+    return _with_delivery_failure(result, "input_cleanup", failed) if failed else result
 
 
 def refresh_stop_runner_freeze(agent, scope, manifest):
@@ -1138,7 +1208,7 @@ _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids"
                                  "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
                                  "pending_database_fence", "stop_started_at", "pending_runner_freeze", "stop_request_generations",
                                  "stop_roots", "pending_first_delivery", "stop_processes", "pty_refs", "pty_acted", "pty_exited",
-                                 "late_proof_window_seconds", "pending_queue_coverage"})
+                                 "late_proof_window_seconds", "pending_queue_coverage", "pending_input_cleanup"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -1187,6 +1257,13 @@ def validate_stop_manifest(value: object) -> None:
                 or not all(type(counter) is int and counter >= 0 for counter in queue["frontiers"])
                 or not _string_list(queue["names"]) or len(queue["names"]) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS):
             raise DataCorruptionError("gateway pending queue coverage is invalid")
+    if "pending_input_cleanup" in value:
+        inputs = value["pending_input_cleanup"]
+        if (not started or "stop_attempts" not in value or type(inputs) is not list
+                or not 0 < len(inputs) <= _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+                or not all(_string_list(ref) and len(ref) == 3 and ref[0] in candidates["roots"]
+                           and ref[1] in value["thread_ids"] for ref in inputs)):
+            raise DataCorruptionError("gateway pending input cleanup is invalid")
     waiting = value.get("pending_database_fence")
     if waiting is not None:
         if (type(waiting) is not dict or set(waiting) != {"inventory_complete", "roots"}
@@ -1661,6 +1738,8 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
         pending.append(("manifest", "database_fence", ["physical_exit", "capacity_released"]))
     if manifest.get("pending_queue_coverage"):
         pending.append(("manifest", "queue_coverage", list(STOP_PROOF_NAMES)))
+    for task_id, _, _ in manifest.get("pending_input_cleanup", ()):
+        pending.append(("root", task_id, ["terminal_committed", "capacity_released"]))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
     details = []
     for kind, target_id, missing in pending[:_STOP_PENDING_DETAIL_RECORDS]:

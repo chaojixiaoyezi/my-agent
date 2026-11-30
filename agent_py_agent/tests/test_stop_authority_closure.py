@@ -1,6 +1,8 @@
 """用实际请求归档、任务链接与 RuntimeDB 验证停止和新执行轮的交错。"""
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
@@ -8,7 +10,8 @@ import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_turn_params
-from agent_py_agent.agent.conversation import task_resources
+from agent_py_agent.agent.conversation import input_dependencies, task_resources
+from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.gateway_parts import (
     control_operation_service,
     control_service,
@@ -18,6 +21,7 @@ from agent_py_agent.agent.gateway_parts import (
 from agent_py_agent.agent.gateway_parts.control_operation_service import _stop_convergence_state
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.request_binding import persist_gateway_request_task_binding
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.run_cancellation import (
     RuntimeCancellationConflict,
     RuntimeCancellationTarget,
@@ -195,3 +199,74 @@ def test_residual_preparation_fault_marks_partial_and_reports_once(hot, linked_s
         assert _stop_convergence_state(manifest, proof) == "stop_convergence_pending"
         now = deadline
         assert _stop_convergence_state(manifest, proof) == "physical_exit_unconfirmed"
+
+
+def test_exact_root_binding_survives_redundant_lookup_contention(hot, linked_stop, monkeypatch):
+    scope = replace(hot.control_scope, metadata={
+        "stop_scope": "session", "target_thread_ids": [hot.scope.thread_id],
+    })
+
+    def busy(*_args):
+        raise RuntimeDatabaseDeferred("sqlite_connection_capacity_database")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hot.repo, "main_agent_run_for_task", busy)
+        patch.setattr(hot.repo, "get_agent_run", busy)
+        manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, scope, prepare_fence=True)
+    assert manifest["complete"] and "fence_errors" not in manifest, manifest
+    assert manifest["stop_attempts"] == [[hot.scope.thread_id, hot.record["agent_run_id"], hot.record["attempt_id"]]]
+    published = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, scope, manifest, "root-busy-test")
+    assert published["frozen_at"] and published["complete"], published
+
+
+def test_empty_frozen_process_set_skips_unnecessary_protection_read(hot, monkeypatch):
+    def busy(*_args):
+        raise RuntimeDatabaseDeferred("sqlite_connection_capacity_database")
+
+    monkeypatch.setattr(control_service, "_session_protected_task_ids", busy)
+    command = parse_conversation_control("/stop")
+    candidates = {kind: [] for kind in stop_convergence.STOP_TARGET_KINDS}
+    with stop_convergence.stop_targets_scope({"candidates": candidates}):
+        response = control_service._stop_session_leftovers(hot.agent, hot.control_scope, command)
+    assert not response.error_code and response.delivery_status != "unknown"
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_stopped_exact_root_retries_only_original_empty_input_deadline(hot, linked_stop, monkeypatch, successor):
+    _, active, _ = linked_stop
+    hot.repo.upsert_wake(root_task_id="task", root_thread_id=hot.scope.thread_id,
+                        kind="task_input_deadline", next_due_at=time.time() + 60)
+    original_deadlines = hot.repo.input_deadline_wakes("task")
+    assert len(original_deadlines) == 1
+    manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope, prepare_fence=True)
+    manifest = stop_convergence.publish_stop_manifest(hot.agent, hot.paths, hot.control_scope, manifest, "input-busy-test")
+    schedule = input_dependencies.InputDependencyAccess.schedule
+    attempted = []
+
+    def busy_once(access, task_id):
+        attempted.append(task_id)
+        if len(attempted) == 1:
+            raise RuntimeDatabaseDeferred("sqlite_connection_capacity_database")
+        return schedule(access, task_id)
+
+    monkeypatch.setattr(input_dependencies.InputDependencyAccess, "schedule", busy_once)
+    with stop_convergence.stop_targets_scope(manifest) as targets:
+        outcome = control_service._stop_active_task(hot.agent, active, hot.control_scope)
+    manifest = stop_convergence.merge_stop_input_cleanup({**manifest, "acted": stop_convergence.acted_lists(targets)}, targets)
+    assert outcome.ok and not targets.partial and attempted == ["task"]
+    assert manifest["pending_input_cleanup"] == [["task", hot.scope.thread_id, "main"]]
+    assert hot.agent.conversation_store.tasks.load("task").status == "interrupted"
+    _commit_terminal(hot)
+    proof = stop_convergence.evaluate_stop_proofs(hot.agent, hot.paths, hot.control_scope, manifest)
+    assert not proof["converged"] and not proof["proofs"]["terminal_committed"]
+    if successor:
+        next_attempt = hot.repo.create_attempt(hot.record["agent_run_id"])
+    updated = stop_convergence.refresh_stop_input_cleanup(hot.agent, hot.control_scope, manifest, expired=False)
+    assert "pending_input_cleanup" not in updated
+    if successor:
+        assert not updated["complete"] and attempted == ["task"]
+        assert hot.repo.get_attempt(next_attempt["attempt_id"])["status"] == "running"
+        assert hot.repo.input_deadline_wakes("task") == original_deadlines
+    else:
+        assert updated["complete"] and attempted == ["task", "task"]
+        assert hot.repo.input_deadline_wakes("task") == []

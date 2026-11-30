@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -52,7 +54,7 @@ _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS = 0.2
 # 终态摘成员撞上写者提交或后台步占锁时，有界阻塞重试一次的等待上限（秒，B5B）；仍忙才交后台清理并唤醒它。
 _ACTIVE_INDEX_FORGET_WAIT_SECONDS = 0.05
 _STATE_LOCK = threading.Lock()
-# 本进程各库的启动全量核对进度与后台线程；进程重启必须重新核对一轮，读者才认覆盖。
+# 本进程各库的启动核对进度与后台线程；已有库在重启后必须重新核对，读者才认覆盖。
 _PASSES: dict[str, _Pass] = {}
 _LANES: dict[str, threading.Thread] = {}
 _LANES_AGAIN: set[str] = set()
@@ -60,13 +62,15 @@ _LANES_AGAIN: set[str] = set()
 
 # 类用途: 记录本进程对一个库的启动核对游标（代次、目录序号、目录游标）与成员清理游标。
 class _Pass:
-    __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock", "covered")
+    __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock", "covered",
+                 "empty_birth", "birth_checked")
 
     def __init__(self) -> None:
         self.generation, self.folder, self.cookie, self.done, self.clean_after = "", 0, "", False, ""
         # B5A：读者只看这一项——本进程已完成启动核对的代次（空串为未完成）。单次赋值发布、读者单次读取，
         #   3.14t 下也不会读到“新代次 + 旧完成标记”的半更新；其余游标只由持步锁的维护方读写。
         self.covered = ""
+        self.empty_birth = self.birth_checked = ""
         self.step_lock = threading.Lock()
 
 
@@ -139,11 +143,13 @@ def _present_tables(db: sqlite3.Connection) -> set[str]:
 
 # LLM: 四张表成组出现；缺任何一张（库被删、表被清）都整组重建，覆盖标记归零并换新代次，读者据此回到未覆盖。
 # 函数用途: 在调用方已打开的写连接里确保活动索引表存在，返回当前代次。
-def _active_schema(db: sqlite3.Connection) -> str:
+def _active_schema(db: sqlite3.Connection, *, creating_request: Path | None = None) -> str:
     present = _present_tables(db)
     if len(present) == len(_TABLES):
-        row = db.execute("SELECT generation FROM active_coverage WHERE id=1").fetchone()
+        row = db.execute("SELECT generation, complete FROM active_coverage WHERE id=1").fetchone()
         if row is not None:
+            if creating_request is not None and not row[1]:
+                _certify_empty_birth(db, creating_request, row[0])
             return row[0]
     for name in sorted(present):
         db.execute(f"DROP TABLE {name}")
@@ -158,7 +164,48 @@ def _active_schema(db: sqlite3.Connection) -> str:
                   complete INTEGER NOT NULL, generation TEXT NOT NULL)""")
     generation = uuid.uuid4().hex
     db.execute("INSERT INTO active_coverage VALUES(1, 0, ?)", (generation,))
+    if creating_request is not None:
+        _certify_empty_birth(db, creating_request, generation)
     return generation
+
+
+def _certify_empty_birth(db, request: Path, generation: str) -> None:
+    state = _pass_state(_database(request.parent))
+    if state.birth_checked == generation:
+        return
+    state.birth_checked = generation
+    # 就绪维护可先建表；只有未登记过任何成员且原目录确实为空时，首个写者才能发表初始覆盖。
+    if (db.execute("SELECT 1 FROM active_members LIMIT 1").fetchone() is not None
+            or db.execute("SELECT 1 FROM active_intents LIMIT 1").fetchone() is not None
+            or not _empty_hot_spool_at_birth(request.parent.parent)):
+        return
+    db.execute("UPDATE active_coverage SET complete=1 WHERE id=1 AND generation=?", (generation,))
+    # 读者只认 SQLite 中可见的同代记录；内存标记不代替写事务提交。
+    state.empty_birth = generation
+
+
+def _empty_hot_spool_at_birth(spool: Path) -> bool:
+    """仅在首个写前登记事务中证明两个热目录没有待核对的旧件。"""
+    folders = tuple(spool / name for name in _FOLDERS)
+
+    def stamps():
+        observed = tuple(folder.lstat() for folder in folders)
+        if not all(stat.S_ISDIR(info.st_mode) for info in observed):
+            return None
+        return tuple((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) for info in observed)
+
+    try:
+        before = stamps()
+        if before is None:
+            return False
+        for folder in folders:
+            with os.scandir(folder) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or entry.name.endswith(".json"):
+                        return False
+        return stamps() == before
+    except OSError:
+        return False
 
 
 # LLM: 本模块可能先于就绪索引建库（重建、直接新建 processing 记录），必须先按就绪索引自己的口径建好它的表，
@@ -203,7 +250,7 @@ def _adopt(db: sqlite3.Connection, name: str, shard: str) -> None:
 #   B5A：票据带登记时的索引代次，确认时据此认出“表已重建、本意图已随旧表消失”。
 # 函数用途: 为一次可能让请求名加入 owner 分片的写入登记意图，返回 (分片, 序号, 代次)。
 def register_active_intent(db: sqlite3.Connection, path: Path, payload: dict) -> tuple[str, int, str]:
-    generation = _active_schema(db)
+    generation = _active_schema(db, creating_request=path)
     shard = active_request_shard(payload)
     seq = _next_seq(db, shard)
     db.execute("INSERT INTO active_intents VALUES(?,?,?)", (shard, seq, path.name))
@@ -332,7 +379,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
                 complete, generation = db.execute(
                     "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
-                if not complete or _pass_state(db_path).covered != generation:
+                state = _pass_state(db_path)
+                if not complete or generation not in (state.covered, state.empty_birth):
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
                 frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
                     f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
