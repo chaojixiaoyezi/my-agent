@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -142,12 +142,15 @@ def test_unusable_reference_and_owner_default_is_a_typed_failure_with_id(host, t
         backend.generate_structured("synthetic input", response_schema={})
     assert getattr(caught.value, "profile_id", None) == reference
     assert getattr(caught.value, "profile_reason", None) == reason
-    store, _, _ = _conversation(tmp_path / "curator", 2)
+    # 用本地正午及同一时钟下的消息，避免前一日日终优先拿走本次 session_close。
+    now = datetime(2026, 9, 24, 12).astimezone()
+    store, _, _ = _conversation(tmp_path / "curator", 2, started_at=now.timestamp() - 10)
     service = _service(tmp_path / "curator", backend, store, config)
     service.request("session_close")
-    # 种子消息固定在纪元第 11、12 秒，首次启用窗口应覆盖该批输入。
-    failed = service.run_if_due(now=datetime.fromtimestamp(20, timezone.utc))
-    assert failed.failure_code == "CURATOR_MODEL_NOT_CONFIGURED"
+    failed = service.run_if_due(now=now)
+    assert (failed.status, failed.reason, failed.failure_code) == (
+        "failed", "session_close", "CURATOR_MODEL_NOT_CONFIGURED",
+    )
     [record] = service.run_log.list()
     [warning] = [item for item in record.warnings if item.startswith("failure_diagnostic=")]
     assert len(warning) <= 300

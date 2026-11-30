@@ -101,7 +101,7 @@ def _write_audit(tmp_path: Path, thread_id: str, count: int) -> list[str]:
 
 
 # 函数用途: 造一个真实 ConversationStore 线程和若干条用户消息。
-def _conversation(tmp_path: Path, count: int):
+def _conversation(tmp_path: Path, count: int, *, started_at: float = 10.0):
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.get_or_create(
         {
@@ -109,7 +109,7 @@ def _conversation(tmp_path: Path, count: int):
             "channel": "internal",
             "channel_conversation_id": "chat-1",
             "channel_user_id": "user-1",
-            "now": 10.0,
+            "now": started_at,
         }
     )
     messages = [
@@ -120,7 +120,7 @@ def _conversation(tmp_path: Path, count: int):
                 "content": f"第{index + 1}条：我的个人电脑使用 macOS。",
                 "channel": "internal",
                 "metadata": {"request_id": f"request-{index + 1}"},
-                "now": 11.0 + index,
+                "now": started_at + 1 + index,
             }
         )
         for index in range(count)
