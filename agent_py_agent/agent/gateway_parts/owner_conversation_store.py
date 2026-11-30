@@ -5,6 +5,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from ..conversation.store import ConversationStore
+from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
+
 
 # LLM: 冷 owner 沿原 canonical 地址组装 Store；initialize=False 不建目录，模型配置与插件管理均不初始化 Agent。
 # 函数用途: 取得当前 owner 的原线程存储，避免轻量管理入口借用基础 owner 的路径。
@@ -62,9 +65,6 @@ def cold_owner_read_store(base_agent: object, scope: object):
 #   initialize=False保留原只读语义；model_default只沿原wrapper注入，历史读取不能创建线程或触发该回调。
 # 函数用途: 从显式配置与规范owner home打开原会话库，供无业务Agent的C读取已有历史。
 def owner_conversation_store_from_config(config, scoped_home, *, initialize=False, model_default=None):
-    from ..conversation.store import ConversationStore
-    from ..user_space.runtime_paths import resolve_runtime_paths_for_agent
-
     paths = resolve_runtime_paths_for_agent(config, scoped_home.owner_home_dir, scoped_home).paths
     return ConversationStore(paths["conversation_workspace"], initialize=initialize, model_default=model_default)
 

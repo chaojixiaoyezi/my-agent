@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 from ..common import hot_json
-from .request_event_hub import bind_notice_target
+from .request_event_hub import bind_notice_target, notice_hint_source
 
 _REUSE_NEEDS_BINDING_RECHECK = object()
 _REUSE_BINDING_DENIED = object()
@@ -71,6 +71,7 @@ class NoticePageDelivery:
         self._hub = hub
         self._page = None
         self.source_key = ('notice_page', scope.channel, scope.user_id, scope.conversation_id)
+        self.notice_source = None
         self._watch = None
         self._wake = None
         self._future = None
@@ -164,7 +165,10 @@ class NoticePageDelivery:
             if not (self._waiting and not self._expired and page.idle and page.watch is not None):
                 self._result = (200, page)
                 return True
-            bind_notice_target(page.watch.source_key[0], self._hub, page.owner_id)
+            root = page.watch.source_key[0]
+            bind_notice_target(root, self._hub, page.owner_id)
+            if page.thread_id:
+                self.notice_source = notice_hint_source(root, page.thread_id)
             self._watch = page.watch
         if self._watch is not None:
             if not self._expired:

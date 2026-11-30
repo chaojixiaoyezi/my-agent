@@ -384,12 +384,12 @@ _DEFAULT_RUN_LIST_READERS = (
 
 # LLM: 真实 manager 的热读先有界点修 pending；partial/错误仍向上传递，不降级为全历史扫描。
 # 函数用途: 让派工调用方取得唯一运行索引，旧内存适配器仍使用其原协议。
-def creation_run_index(manager):
+def creation_run_index(manager, *, repair_under_creation_guard=True):
     if not isinstance(manager, SubAgentManager):
         return None
     # 根锁下只读取已提交快照。其它根可以正常落盘，维护不能在此反入项目排他锁。
     if not active_creation_root(manager.workspace):
-        manager.persistence.prepare_run_index_for_read()
+        manager.persistence.prepare_run_index_for_read(repair_under_creation_guard=repair_under_creation_guard)
     return manager.persistence.run_index
 
 
@@ -530,7 +530,7 @@ def stop_scope_runs(
         candidate_ids = preselected.by_root.get(root_key, ())
     else:
         identity = manager.persistence._run_index_identity()
-        index = creation_run_index(manager)
+        index = creation_run_index(manager, repair_under_creation_guard=False)
         selection = index.stop_candidate_ids(
             {root_key: (scope_ids, request_key, epoch)},
             window=window,

@@ -26,6 +26,29 @@ def _installed_commit() -> str:
     # 只认本进程模块所在的安装树，不追current、cwd或其它安装；旧包缺VCS字段保持unknown。
     if not _MODULE_ORIGIN.is_relative_to(_RUNTIME_PREFIX):
         return ""
+    try:
+        site = _MODULE_ORIGIN.parents[3]
+        distributions = importlib.metadata.distributions(name="my-agent", path=[str(site)])
+        distribution = next(iter(distributions), None)
+        if distribution is not None and Path(distribution.locate_file("")).resolve() == site:
+            build = distribution.read_text("my-agent-release.json")
+            # 新 wheel 的构建事实优先于运行时目录上一次安装留下的清单。
+            if build is not None and len(build) <= 65536:
+                row = json.loads(build)
+                sha = _commit(row.get("commit")) if isinstance(row, dict) else ""
+                if sha and sha == _commit(row.get("git_sha")):
+                    return sha
+            text = distribution.read_text("direct_url.json") or ""
+            if len(text) <= 65536:
+                row = json.loads(text)
+                vcs = row.get("vcs_info", {}) if isinstance(row, dict) else {}
+                if isinstance(vcs, dict) and vcs.get("vcs") == "git" and (sha := _commit(vcs.get("commit_id"))):
+                    return sha
+            if build is not None:
+                return ""
+    except (OSError, ValueError):
+        # 损坏的本次构建元数据无法证明旧前缀清单仍然有效。
+        return ""
     manifests = [(_RUNTIME_PREFIX / "my-agent-release.json", "commit", None)]
     if _RUNTIME_PREFIX.name == "runtime":
         manifests.append((_RUNTIME_PREFIX.parent / "release.json", "commit", "my-agent.private-release.v1"))
@@ -39,17 +62,6 @@ def _installed_commit() -> str:
                     return sha
         except (OSError, ValueError):
             continue
-    try:
-        distribution = importlib.metadata.distribution("my-agent")
-        if Path(distribution.locate_file("")).resolve().is_relative_to(_RUNTIME_PREFIX):
-            text = distribution.read_text("direct_url.json") or ""
-            if len(text) <= 65536:
-                row = json.loads(text)
-                vcs = row.get("vcs_info", {}) if isinstance(row, dict) else {}
-                if isinstance(vcs, dict) and vcs.get("vcs") == "git":
-                    return _commit(vcs.get("commit_id"))
-    except (OSError, ValueError, importlib.metadata.PackageNotFoundError):
-        pass
     return ""
 
 

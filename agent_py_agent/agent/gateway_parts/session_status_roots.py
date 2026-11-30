@@ -21,6 +21,7 @@ from ..tooling.process_session_store import process_session_store_root
 from ..user_space.runtime_paths import runtime_paths_for_agent
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from .execution_target import _claim_is_current
+from .status_projection import background_started_at
 
 
 def status_lineage(threads, scope, home):
@@ -92,8 +93,6 @@ def _is_edge(prior, following, binding):
 
 
 def collect_status_roots(store, scope, home, config, lineage, *, lineage_gap, max_task_links):
-    from .control_service import _background_started_at
-
     deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
     threads = {row.thread_id: row for row in lineage[1:]}
     if not threads:
@@ -106,7 +105,7 @@ def collect_status_roots(store, scope, home, config, lineage, *, lineage_gap, ma
     def add(thread, kind, started_at, identifier):
         if isinstance(identifier, str) and identifier:
             roots.append({"thread_id": thread.thread_id, "title": redact_host_absolute_paths(thread.title), "kind": kind,
-                          "started_at": _background_started_at(started_at), "run_ids": [identifier],
+                          "started_at": background_started_at(started_at), "run_ids": [identifier],
                           "lineage_complete": not lineage_gap})
 
     for thread in threads.values():

@@ -30,7 +30,9 @@ from ..common.nofollow_fs import (
 )
 from ..memory_archive._storage_dates import _date_key as _day_key
 from .gateway_history_restore import history_restore_supported
+from .io import gateway_cleanup_deadline, locked_file_transition
 from .recovery_pending_index import maintain_private_projection, private_projection_connection
+from .request_audit_records import _outcome_entry, _record_owner
 
 _SCHEMA_VERSION = 1
 _BATCH_LIMIT = 32
@@ -83,6 +85,7 @@ class _HistoryWriter:
                     if remaining <= 0 or not self.ready.wait_for(_turn_ready, timeout=remaining):
                         if item in self.pending:
                             self.pending.remove(item)
+                            self.ready.notify_all()
                             raise BlockingIOError("gateway history writer busy")
                         if not item.result.done():
                             raise BlockingIOError("gateway history writer busy")
@@ -92,37 +95,48 @@ class _HistoryWriter:
             self.active = True
 
         admitted = []
-        settled = []
+        settled_count = 0
+
+        def settle(entries):
+            nonlocal settled_count
+            if not entries:
+                return
+            with self.ready:
+                for entry, changed in entries:
+                    entry.result.set_result(changed)
+                settled_count += len(entries)
+                self.ready.notify_all()
+
         try:
             with self.ready:
-                self.ready.wait_for(lambda: len(self.pending) == _BATCH_LIMIT, timeout=_BATCH_WAIT)
+                batch_wait = _BATCH_WAIT if deadline is None else min(_BATCH_WAIT, deadline - time.monotonic())
+                if batch_wait > 0:
+                    self.ready.wait_for(lambda: len(self.pending) == _BATCH_LIMIT, timeout=batch_wait)
                 batch = self._take_batch(admitted)
             remaining = _BURST_GROUPS - 1
 
             def take_next():
                 nonlocal remaining
                 with self.ready:
-                    if not remaining or not self.pending:
+                    if not remaining or not self.pending or (deadline is not None and time.monotonic() >= deadline):
                         return []
                     remaining -= 1
                     return self._take_batch(admitted)
 
             with index._writer_connection(deadline=deadline) as conn:
-                index._write_appends(conn, batch, take_next, settled)
+                index._write_appends(conn, batch, take_next, settle)
         except BaseException as exc:
             # 同批记录可能已留下耐久导出责任，未清完的一律由原入口恢复。
             if not admitted:
                 with self.ready:
                     self.pending.popleft()
                 raise
-            for entry in admitted[len(settled):]:
+            for entry in admitted[settled_count:]:
                 entry.result.set_exception(exc)
             if not isinstance(exc, Exception):
                 raise
         finally:
             with self.ready:
-                for entry, changed in settled:
-                    entry.result.set_result(changed)
                 self.active = False
                 self.ready.notify_all()
         return item.result.result()
@@ -177,7 +191,6 @@ class GatewayHistoryIndex:
 
     @contextmanager
     def _writer_connection(self, *, deadline: float | None = None):
-        from .io import locked_file_transition
         with ExitStack() as resources:
             if deadline is None:
                 resources.enter_context(locked_file_transition(self.transition))
@@ -323,12 +336,10 @@ class GatewayHistoryIndex:
         entry = _Append(request_id, payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
         del encoded
         if deadline is None:
-            from .io import gateway_cleanup_deadline
-
             deadline = gateway_cleanup_deadline()
         return _history_writer(self.path).submit(self, entry, deadline=deadline)
 
-    def _write_appends(self, conn, batch, take_next, settled):
+    def _write_appends(self, conn, batch, take_next, settle):
         previous = []
         while batch or previous:
             staged = []
@@ -346,9 +357,10 @@ class GatewayHistoryIndex:
                     # 下一批失败会回滚合并事务。单独结算前批已发表的导出，再报告新批失败。
                     with self._transaction(conn):
                         self._flush_pending(conn)
-                    settled.extend(previous)
+                    settle(previous)
                 raise
-            settled.extend(previous)
+            # 本批导出与确认已提交，即可唤醒调用方；其他请求的后续批不占住这些工位。
+            settle(previous)
             previous = []
             if not staged:
                 break
@@ -356,7 +368,7 @@ class GatewayHistoryIndex:
             if any(changed for _, changed in staged):
                 previous = staged
             else:
-                settled.extend(staged)
+                settle(staged)
                 if not batch:
                     batch = take_next()
 
@@ -712,8 +724,8 @@ class GatewayHistoryIndex:
 
     def _audit_key(self, conn, request_id, payload):
         """白名单键与原历史同事务更新；不形成第二终态权威。"""
-        from .request_audit_records import _outcome_entry, _record_owner
-        entry = _outcome_entry(payload, 0, _record_owner(payload, {}))
+        owner = _record_owner(payload, {})
+        entry = _outcome_entry(payload, 0, owner)
         terminal = payload.get("terminal_response") if isinstance(payload.get("terminal_response"), dict) else {}
         stamp = terminal.get("ended_at", payload.get("ended_at", payload.get("created_at", 0)))
         try:
@@ -722,7 +734,7 @@ class GatewayHistoryIndex:
             stamp = 0
         claim = payload.get("conversation_claim") if isinstance(payload.get("conversation_claim"), dict) else {}
         conn.execute("INSERT OR REPLACE INTO audit_keys VALUES (?,?,?,?,?,?,?)",
-                     (request_id, _record_owner(payload, {}), str(claim.get("thread_id") or payload.get("thread_id") or ""),
+                     (request_id, owner, str(claim.get("thread_id") or payload.get("thread_id") or ""),
                       stamp, entry["status"], entry["error_code"], entry["channel"]))
 
     def backfill_audit_step(self, *, limit=1):

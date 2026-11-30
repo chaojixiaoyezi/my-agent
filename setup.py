@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import runpy
 import shutil
+import subprocess
 from pathlib import Path
 
 from setuptools import setup
+from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
 from setuptools.command.build_py import build_py as _build_py
 
 _ROOT = Path(__file__).resolve().parent
@@ -170,5 +173,41 @@ class ProductionBuildPy(_build_py):
         ]
 
 
+def release_commit(root: Path) -> str:
+    """从构建源码的 Git 工作树读取 HEAD，归档构建可明确提供提交。"""
+    override = os.environ.get("MY_AGENT_GIT_SHA", "").strip()
+    if override:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", override):
+            raise ValueError("MY_AGENT_GIT_SHA 必须是完整 Git 提交 SHA")
+        return override.lower()
+    git_dir = root / ".git"
+    if git_dir.is_symlink() or not git_dir.exists():
+        return ""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", f"--git-dir={git_dir}", f"--work-tree={root}",
+         "rev-parse", "--verify", "HEAD^{commit}"],
+        cwd=root, env=env, text=True, timeout=2.0,
+    ).strip()
+
+
+class ProductionWheel(_bdist_wheel):
+    """把本次构建身份写进 wheel 本身及安装前缀的发行清单。"""
+
+    def write_wheelfile(self, wheelfile_base, generator=None) -> None:
+        if generator is None:
+            super().write_wheelfile(wheelfile_base)
+        else:
+            super().write_wheelfile(wheelfile_base, generator)
+        commit = release_commit(_ROOT)
+        manifest = json.dumps({"commit": commit, "git_sha": commit}, sort_keys=True) + "\n"
+        root = Path(wheelfile_base).parent
+        data = root / self.data_dir / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        for directory in (Path(wheelfile_base), data):
+            (directory / "my-agent-release.json").write_text(manifest, encoding="utf-8")
+
+
 if __name__ != "_manifest_only":
-    setup(cmdclass={"build_py": ProductionBuildPy})
+    setup(cmdclass={"build_py": ProductionBuildPy, "bdist_wheel": ProductionWheel})

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .nofollow_fs import open_private_lock_beneath, split_existing_anchor
 
 try:
@@ -50,23 +51,34 @@ def locked_private_directory(
     if fcntl is None and msvcrt is None:
         raise RuntimeError("authority store requires an OS file lock")
     root = Path(os.path.abspath(root))
-    key = str(root.joinpath(*relative_parts, lock_name))
+    path = root.joinpath(*relative_parts, lock_name)
+    key = str(path)
     with _MUTEX_GUARD:
         mutex = _MUTEXES.get(key)
         if mutex is None:
             mutex = _StoreMutex()
             _MUTEXES[key] = mutex
-    with _acquire_mutex(mutex.lock, wait_check):
-        anchor, parts = _existing_anchor(root, relative_parts)
-        descriptor = open_private_lock_beneath(anchor, (*parts, lock_name))
-        try:
-            _acquire_file_lock(descriptor, wait_check)
+    wait = mark_wait("directory_thread_lock", path=path, context_manager=True)
+    try:
+        with _acquire_mutex(mutex.lock, wait_check):
+            restore_wait(wait)
+            wait = None
+            anchor, parts = _existing_anchor(root, relative_parts)
+            descriptor = open_private_lock_beneath(anchor, (*parts, lock_name))
             try:
-                yield
+                file_wait = mark_wait("directory_file_lock", path=path, context_manager=True)
+                try:
+                    _acquire_file_lock(descriptor, wait_check)
+                finally:
+                    restore_wait(file_wait)
+                try:
+                    yield
+                finally:
+                    _release_file_lock(descriptor)
             finally:
-                _release_file_lock(descriptor)
-        finally:
-            os.close(descriptor)
+                os.close(descriptor)
+    finally:
+        restore_wait(wait)
 
 
 # LLM: 默认调用仍阻塞；有控制回调时仅轮询同一锁，异常前后都不会留下已取得但未释放的线程锁。

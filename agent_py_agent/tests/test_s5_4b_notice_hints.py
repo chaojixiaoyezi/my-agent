@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import gc
+import threading
 import time
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -37,8 +38,10 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_event_hub import (
     bind_notice_target,
     hub_for_paths,
+    notice_hint_source,
     publish_notice_hint,
 )
+from agent_py_agent.agent.observability import health_metrics
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.tests.test_s5_4_parked_reactor import (
@@ -93,6 +96,7 @@ def test_each_message_writer_publishes_one_hint_after_the_write(bound_store):
     publish = hub.publish
 
     def observing(topic, kind, request_id, ref):
+        assert ref == {"notice_source": notice_hint_source(store.storage.root, thread_id)}
         lines_at_publish.append(path.read_bytes().count(b"\n"))
         return publish(topic, kind, request_id, ref)
 
@@ -145,6 +149,7 @@ def test_transcript_hint_is_published_after_the_display_lock_is_released(bound_s
     publish = hub.publish
 
     def observing(topic, kind, request_id, ref):
+        assert ref == {"notice_source": notice_hint_source(store.storage.root, thread_id)}
         lock = getattr(agent, background_transcript._TRANSCRIPT_LOCK_ATTR)
         seen.append((topic, kind, lock.locked(), peek_background_transcript_stamp(agent, thread_id)))
         return publish(topic, kind, request_id, ref)
@@ -193,6 +198,81 @@ def test_request_chunk_events_no_longer_recheck_parked_notice_sources(harness, m
     hub.publish(("notice", "owner-a"), "transcript", "", {})
     _until(lambda: calls.count(lambda row: row[0] == "src-ta") == 2)
     assert server.resumed.count() == 0 and deferred.parked_count() == 2
+
+
+def test_thread_hint_rechecks_only_its_canonical_source_under_80_session_load(harness, monkeypatch):
+    # 此处只驱动事件中心，补查定时器由其他用例覆盖。
+    monkeypatch.setattr(http_lanes._DeferredHTTPResponses, "_reschedule", lambda *_args: None)
+    hub = _hub()
+    server, deferred = harness.build()
+    calls = _Calls()
+    owner_id = "local-main"
+    root = "/roots/one"
+    other_root = "/roots/two"
+    bind_notice_target(root, hub, owner_id)
+    bind_notice_target(other_root, hub, owner_id)
+    responses = []
+    clients = []
+    for index in range(80):
+        thread_id = f"thread-{index}"
+        connection, client = _pair(harness)
+        response = _response(connection, owner=owner_id, thread=f"session-{index}", calls=calls, hub=hub)
+        canonical = notice_hint_source(root, thread_id)
+        response.watch.notice_source = canonical
+        responses.append(_park(deferred, response))
+        clients.append(client)
+
+    connection, _client = _pair(harness)
+    coincident = _response(connection, owner=owner_id, thread="same-thread-other-root", calls=calls, hub=hub)
+    coincident.watch.notice_source = notice_hint_source(other_root, "thread-37")
+    responses.append(_park(deferred, coincident))
+    connection, _client = _pair(harness)
+    broad = _park(deferred, _response(connection, owner=owner_id, thread="older-watch", calls=calls, hub=hub))
+    responses.append(broad)
+    _until(lambda: calls.count() == len(responses))
+    owner = deferred._hub_owners[id(hub), owner_id]
+    _until(lambda: len(owner.notice_connections) == len(responses))
+
+    before = health_metrics.PARKED_NOTICE_HINTS.snapshot()
+    publish_notice_hint(root, "message", thread_id="thread-37")
+    _until(lambda: calls.count() >= len(responses) + 2)
+    assert {source for source, _ in calls.snapshot()[len(responses):]} == {"src-session-37", "src-older-watch"}
+    assert calls.count() == len(responses) + 2
+    assert health_metrics.PARKED_NOTICE_HINTS.snapshot()["thread_batches"] == before.get("thread_batches", 0) + 1
+    assert server.resumed.count() == 0
+
+    # 旧写方不携带线程时仍复查同 owner 的全部来源。
+    publish_notice_hint(root, "message")
+    _until(lambda: calls.count() >= 2 * len(responses) + 2)
+    assert calls.count() == 2 * len(responses) + 2
+    assert health_metrics.PARKED_NOTICE_HINTS.snapshot()["owner_batches"] == before.get("owner_batches", 0) + 1
+
+    # 写者在消费者继续前超过有限环长度，真实 overflow Gap 必须走 owner 补查。
+    reading, release = threading.Event(), threading.Event()
+    read = owner.subscription.read
+
+    def read_after_overflow():
+        reading.set()
+        assert release.wait(5)
+        return read()
+
+    monkeypatch.setattr(owner.subscription, "read", read_after_overflow)
+    publish_notice_hint(root, "message", thread_id="thread-37")
+    try:
+        assert reading.wait(5)
+        for _ in range(hub.ring_events + 1):
+            publish_notice_hint(root, "message", thread_id="thread-37")
+    finally:
+        release.set()
+    _until(lambda: calls.count() >= 3 * len(responses) + 2)
+    assert calls.count() == 3 * len(responses) + 2
+    assert health_metrics.PARKED_NOTICE_HINTS.snapshot()["owner_batches"] == before.get("owner_batches", 0) + 2
+
+    clients[37].close()
+    _until(lambda: notice_hint_source(root, "thread-37") not in owner.notice_connections)
+    assert notice_hint_source(other_root, "thread-37") in owner.notice_connections
+    deferred.close()
+    assert deferred.parked_count() == 0 and deferred._hub_owners == {}
 
 
 @pytest.fixture

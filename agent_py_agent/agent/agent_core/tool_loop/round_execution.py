@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -81,6 +82,7 @@ from ...backends import ModelResponse
 from ...common import hot_json
 from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_frozen, fast_replace
+from ...common.log_redaction import redact_sensitive_value
 from ...concurrency.interrupt import is_interrupted, register_interrupt_callback
 from ...contracts.model_call_ledger import (
     MODEL_CALL_ADMISSION_CLOSED_ERROR_CODE,
@@ -97,8 +99,17 @@ from ...contracts.tool_approval import (
     operation_grant_key,
 )
 from ...conversation.authority import conversation_transcript_is_authoritative
+from ...conversation.channels import INTERNAL_SIGNAL_PREFIXES, project_user_reply
 from ...io.sqlite_scope import release_idle_scope_connections
 from ...memory_archive import estimate_tokens
+from ...runtime_context import (
+    ThreadLocalAgentAttribute,
+    current_subagent_attempt_id,
+    current_subagent_run_id,
+    current_task_attributes,
+    restore_current_subagent_context,
+    set_current_subagent_context,
+)
 from ...tooling.action_policy import ActionDecision
 from ...tooling.concurrency import ToolConcurrencyDescriptor, describe_tool_concurrency
 from ...tooling.executor import ToolExecution
@@ -115,6 +126,7 @@ from ...tooling.plugin_gate_policy import (
     plugin_gate_approval_unavailable,
     plugin_gate_rejection_message,
 )
+from ...tooling.result_display import short_tool_invocation, tool_invocation_summary
 from ...tooling.runtime_contracts import (
     AppliedToolApproval,
     ToolCall,
@@ -128,6 +140,7 @@ from ...tooling.segment_planning import (
 )
 from .._runtime_params import ToolLoopExecuteParams
 from ..model.context_pressure import should_compact_before_more_tool_output
+from ..native_tool_protocol import native_tool_use_active
 from ..runtime.context_compactor import runtime_compact_policy
 from ..runtime.live_archive import archive_assistant_tool_round_if_enabled
 from ..tool_context.call_reducer import (
@@ -135,6 +148,8 @@ from ..tool_context.call_reducer import (
     render_assistant_tool_round_context,
 )
 from ..tool_context.decision_action_execute import HostAction, record_auto_execution
+from ..tool_ir_history import native_tool_ir_history, open_assistant_turn_ir, record_tool_call_ir
+from .display_archive import archive_tool_display, command_display_incomplete
 
 # 无动作闸只由执行轮消费和计数；收口层读取原halt事实，不另设阈值副本。
 # 无动作闸门停止的次数阈值。
@@ -862,10 +877,6 @@ def _approval_description(
 ) -> str:
     event = ToolProgressEvent(request, idx, call, "started", "等待审批")
     if require_human:
-        import hashlib
-
-        from ...common.log_redaction import redact_sensitive_value
-
         # 目标身份独立置顶；不让某个自由文本值的内部标记或长正文遮住实际批准对象。
         identities = []
 
@@ -1266,8 +1277,6 @@ def run_with_parallel_thread_context(agent, context, invoke):
     restore_values = _install_parallel_thread_context(agent, context)
     previous_runner: dict[str, object] | None = None
     if context.subagent_run_id:
-        from ...runtime_context import set_current_subagent_context
-
         previous_runner = set_current_subagent_context(
             agent,
             run_id=context.subagent_run_id,
@@ -1278,8 +1287,6 @@ def run_with_parallel_thread_context(agent, context, invoke):
         return invoke()
     finally:
         if previous_runner is not None:
-            from ...runtime_context import restore_current_subagent_context
-
             restore_current_subagent_context(agent, previous_runner)
         _restore_parallel_thread_context(agent, restore_values)
 
@@ -1312,12 +1319,6 @@ def _read_parallel_thread_attribute(
 # LLM: 并行工具只继承本线程显式依赖与 runner 身份，不能读取其它会话的模型连接；接收线程必须对称恢复。
 # 函数用途: 冻结派工等工具需要的临时上下文，保留显式替身注入但不共享跨线程可变字段。
 def _capture_parallel_thread_context(agent: object) -> _ParallelThreadContext:
-    from ...runtime_context import (
-        ThreadLocalAgentAttribute,
-        current_subagent_attempt_id,
-        current_subagent_run_id,
-        current_task_attributes,
-    )
 
     values: list[tuple[str, object]] = []
     agent_type = type(agent)
@@ -1386,7 +1387,6 @@ def _ensure_minimal_tool_context_pairing(
             )
     if request.actor == "model":
         try:
-            from ..tool_ir_history import native_tool_ir_history, record_tool_call_ir
             history = native_tool_ir_history(request.params)
             already_in_ir = any(getattr(item, "call_id", None) == call_id for item in history)
             if not already_in_ir:
@@ -1897,8 +1897,6 @@ def _append_assistant_tool_round_context(request: ToolRoundExecutionRequest) -> 
 # LLM: 原生工具轮必须把 ModelResponse 的可见 text 与内部有序 content blocks 一起写入 IR；content blocks 不得进入 tool_context 展示文本。
 # 函数用途: 在 native 模式下为当前模型轮建立完整的 assistant 历史，供下一轮模型请求续接。
 def _open_assistant_turn_ir_if_native(request: ToolRoundExecutionRequest) -> None:
-    from ..native_tool_protocol import native_tool_use_active
-    from ..tool_ir_history import open_assistant_turn_ir
 
     if not native_tool_use_active(request.params):
         return
@@ -2188,8 +2186,6 @@ def _structured_tool_progress(
     if call_id:
         payload["call_id"] = call_id
     if detail:
-        from ...tooling.result_display import short_tool_invocation
-
         payload["detail"] = short_tool_invocation(_public_progress_text(event, detail, max_chars=None), limit=100)
     inputs, truncated = _tool_progress_input(event, max_input_chars=max_input_chars)
     if inputs:
@@ -2217,7 +2213,6 @@ def _structured_tool_progress(
         if display:
             payload["display"] = display
         if event.phase == "finished":
-            from .display_archive import archive_tool_display, command_display_incomplete
             reference = archive_tool_display(event, raw_display)
             if reference:
                 payload["display_archive_ref"] = reference
@@ -2244,7 +2239,6 @@ def _structured_tool_progress(
 # LLM: 只投影 detail 使用的参数键；脱敏先于单字段截断，writer 再按本轮 full 档位决定是否公开。
 # 函数用途: 保存完整安全执行输入，不把其它参数或完整输出塞进进度。
 def _tool_progress_input(event: ToolProgressEvent, *, max_input_chars: int = 16384) -> tuple[dict[str, str], bool]:
-    from ...common.log_redaction import redact_sensitive_value
 
     arguments = getattr(event.call, "arguments", None)
     if not is_mapping(arguments):
@@ -2323,7 +2317,6 @@ def _public_progress_text(
     *,
     max_chars: int | None,
 ) -> str:
-    from ...conversation.channels import INTERNAL_SIGNAL_PREFIXES, project_user_reply
     from ...tooling.mcp_client import sanitize_credentials
 
     text = sanitize_credentials(str(value or ""))
@@ -2453,7 +2446,6 @@ def _finished_status(result: ToolResult) -> str:
 # LLM: 工具卡首选模型原始公共参数做摘要，不能从输出正文或宿主补全字段反推；新增工具只加无敏感值的显式参数。
 # 函数用途: 从常见工具参数中挑一个短描述，让执行中和完成后的卡片都说明正在操作什么。
 def _payload_progress_detail(call: ToolCall) -> str:
-    from ...tooling.result_display import tool_invocation_summary
 
     return tool_invocation_summary(getattr(call, "tool_name", None) or getattr(call, "name", None),
                                    getattr(call, "arguments", None))

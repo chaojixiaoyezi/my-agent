@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,11 @@ from ..io.sqlite_scope import (
 )
 from ..local_storage import RuntimeGateLedgerRecord
 from ..path_access_policy import effective_owner_scope_root, inheritable_declared_work_roots
+from ..plugin_events.decision_ledger import (
+    GateEventTarget,
+    append_plugin_gate_decision,
+    plugin_gate_decisions_from_archive,
+)
 from ..plugin_observation import (
     observation_action_payload_from_envelope,
     observation_event_payload_from_envelope,
@@ -63,11 +69,6 @@ def persist_tool_runtime_ledger(agent: object, archive_record: dict[str, object]
 #   不伪造空事件。每门一条、字段由 decision_ledger 收紧到设计第 9 节白名单；写失败不打断工具循环。
 # 函数用途: 把本次调用的插件门决定逐条追加进 owner 权威 runtime_events。
 def _append_plugin_gate_decisions(agent: object, archive_record: dict[str, object]) -> None:
-    from ..plugin_events.decision_ledger import (
-        GateEventTarget,
-        append_plugin_gate_decision,
-        plugin_gate_decisions_from_archive,
-    )
 
     decisions = plugin_gate_decisions_from_archive(archive_record)
     if not decisions:
@@ -1075,7 +1076,6 @@ def _merge_rate_limit_row_pair(
     tool: str,
     args_hash: str,
 ) -> dict[str, object]:
-    from collections import Counter
 
     first_counts = Counter(_rate_limit_timestamps(first.get("attempt_timestamps")))
     second_counts = Counter(_rate_limit_timestamps(second.get("attempt_timestamps")))

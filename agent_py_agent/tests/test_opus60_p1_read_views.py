@@ -29,6 +29,42 @@ from agent_py_agent.tests.test_gateway_admission_wait import _paths
 fcntl = pytest.importorskip("fcntl")
 
 
+def test_view_publication_can_advance_during_worker_start(tmp_path, monkeypatch):
+    view = ReadView("start-handshake", refresh_interval_seconds=2)
+    start_entered = threading.Event()
+    finish_start = threading.Event()
+    published = threading.Event()
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name == "read-view-start-handshake":
+            start_entered.set()
+            assert finish_start.wait(5)
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    receipts = []
+    submit = threading.Thread(target=lambda: receipts.append(view.submit_owner_read("owner", lambda: "ready")))
+
+    def publish():
+        view.note_scope_write("scope", owner="owner", reference="accepted")
+        published.set()
+
+    writer = threading.Thread(target=publish)
+    submit.start()
+    try:
+        assert start_entered.wait(2)
+        writer.start()
+        assert published.wait(2)
+        assert view.write_references("owner", "scope")[1] == ("accepted",)
+    finally:
+        finish_start.set()
+        submit.join(5)
+        if writer.ident is not None:
+            writer.join(5)
+    assert receipts[0].result(timeout=2) == "ready"
+
+
 # 类用途: 读纯度拦截器——只记录调用线程上的写打开、改名/删除/建目录、独占 flock 与 SQLite 打开。
 class PurityRecorder:
     _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND

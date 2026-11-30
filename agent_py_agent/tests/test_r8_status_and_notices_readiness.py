@@ -1,10 +1,12 @@
 """R8 回归：分离 status/notice/wait=0 读视图、wait=0 非阻塞收口与运行中子代理状态覆盖。"""
 from __future__ import annotations
 
+import builtins
 import http.client
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -44,7 +46,7 @@ def _start_gateway(tmp_path, *, workers=4, socket_timeout=5.0, queue_timeout=2.0
         gateway_per_user_owner_scoping=False,
         gateway_http_control_lane_workers=2,
         gateway_http_max_request_workers=workers,
-        gateway_http_max_outstanding_requests=64,
+        gateway_http_max_outstanding_requests=max(workers, 64),
         gateway_http_socket_timeout_seconds=socket_timeout,
         gateway_http_queue_timeout_seconds=queue_timeout,
     )
@@ -57,6 +59,40 @@ def _start_gateway(tmp_path, *, workers=4, socket_timeout=5.0, queue_timeout=2.0
     client.home_paths = agent.home_paths
     config.gateway_port = server.server.server_port
     return server, agent, client, paths
+
+
+def test_notice_reads_share_the_ready_budget_and_do_not_reimport_the_read_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(conversation_status_view, "capacity_profile_status", lambda: {
+        "derived": {"gateway_ready_workers": {"value": 4}},
+    })
+    server, agent, client, _paths = _start_gateway(tmp_path, workers=128)
+    try:
+        thread = bind(agent, "notice-pressure")
+        append(agent, thread, "notice")
+        long_view = conversation_status_view.notice_page_read_view(server)
+        immediate = conversation_status_view.notice_page_read_view(server, immediate=True)
+        assert long_view is not immediate
+        assert long_view.max_workers == immediate.max_workers == 4
+        imports = []
+        read_modules = {http_handlers.__name__, conversation_status_view.__name__,
+                        "agent_py_agent.agent.gateway_parts.idle_notice_page"}
+        real_import = builtins.__import__
+
+        def record_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if globals and globals.get("__name__") in read_modules:
+                imports.append(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        def read(wait):
+            return client.request_background_notices("notice-pressure", after=0, cursor_thread_id=thread, wait=wait)
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=16) as workers:
+            patch.setattr(builtins, "__import__", record_import)
+            results = list(workers.map(read, [0, 25] * 8))
+        assert all(item["ok"] and item["thread_id"] == thread and len(item["notices"]) == 1 for item in results)
+        assert imports == []
+    finally:
+        server.stop()
 
 
 def test_wait0_notices_stay_fast_under_status_lock_and_wait25_reader_pressure(tmp_path, monkeypatch):

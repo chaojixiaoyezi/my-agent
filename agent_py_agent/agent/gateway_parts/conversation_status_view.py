@@ -18,6 +18,7 @@ from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
 from ..user_space.owner_resolver import OwnerIdentity
+from . import bounded_http_server, request_worker
 from .control_service import (
     GatewayControlScope,
     _scope_request_payload,
@@ -31,11 +32,7 @@ from .read_views import (
     register_gateway_read_view,
 )
 from .request_owner_binding import frozen_request_owner
-from .request_worker import (
-    _admin_channel_identity_enabled_for_config,
-    _resolve_request_owner_from_config,
-    private_channel_identity,
-)
+from .request_worker import _admin_channel_identity_enabled_for_config, private_channel_identity
 
 _VIEW_INIT_LOCK = threading.Lock()
 _VIEW_INTERVAL_SECONDS = 2.0
@@ -74,6 +71,10 @@ def _conversation_status_read_workers(server) -> int:
         http_budget = resume_capacity
     else:
         http_budget = max(1, _http_request_workers(server) // 4)
+    return _ready_read_worker_cap(http_budget)
+
+
+def _ready_read_worker_cap(http_budget: int) -> int:
     profile = capacity_profile_status()
     ready_entry = ((profile or {}).get("derived") or {}).get("gateway_ready_workers")
     ready_cap = ready_entry.get("value") if isinstance(ready_entry, dict) else None
@@ -83,8 +84,8 @@ def _conversation_status_read_workers(server) -> int:
 
 
 def _notice_page_read_workers(server) -> int:
-    """从现有 HTTP 请求工位容量派生通知页读取并发数，避免被 status 或长轮询风暴饿死。"""
-    return max(1, _http_request_workers(server) // 2)
+    """每个通知视图独享工位，上界取 HTTP 分配和服务启动时的读取容量画像。"""
+    return _ready_read_worker_cap(max(1, _http_request_workers(server) // 2))
 
 
 def _view(server):
@@ -227,7 +228,6 @@ class _StatusWatch:
 
 def read_snapshot_conversation_control(server, scope, *, handler=None, body=None) -> dict | None:
     """热读只返回该身份已发表快照；冷读可让原连接等待后台首次采集。"""
-    from .bounded_http_server import current_deferred_watch, verified_delivery_binding
 
     if not (scope.user_id and scope.channel and scope.conversation_id):
         return _unavailable("CONVERSATION_STATUS_SCOPE_REQUIRED", "请使用已认证的当前会话编号重新查询。")
@@ -251,11 +251,11 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
         key = json.dumps((owner_key, scope.conversation_id), ensure_ascii=False)
     else:
         try:
-            owner = _resolve_request_owner_from_config(config, payload, home_root)
+            owner = request_worker._resolve_request_owner_from_config(config, payload, home_root)
         except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
             return _scope_unavailable()
         owner_key, key = _scope_key(scope, owner)
-    previous = current_deferred_watch()
+    previous = bounded_http_server.current_deferred_watch()
     if previous is not None and (not isinstance(previous, _StatusWatch) or previous.key != key):
         return _scope_unavailable()
     if previous is not None and previous.binding_version is not None and publication is not None:
@@ -283,7 +283,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
             if observed is None:
                 return {"result": _scope_unavailable()}, "unknown"
         try:
-            actual = owner or _resolve_request_owner_from_config(config, payload, home_root, binding_snapshot=observed)
+            actual = owner or request_worker._resolve_request_owner_from_config(config, payload, home_root, binding_snapshot=observed)
         except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError):
             return {"result": _scope_unavailable()}, "unknown"
         access = CommandAccessContext(
@@ -342,18 +342,17 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
             if dynamic and writer:
                 expected = data["binding_version"]
                 if not publication.supports_hot_reads:
-                    from .bounded_http_server import schedule_deferred_binding_delivery
 
                     def deliver(binding):
                         accepted = binding is not None and binding.version == expected
                         handler._send_json(200, result if accepted else _scope_unavailable())
 
-                    if previous is not None and schedule_deferred_binding_delivery(
+                    if previous is not None and bounded_http_server.schedule_deferred_binding_delivery(
                         handler, previous, publication, expected, deliver,
                     ):
                         return None
                     return _scope_unavailable()
-                valid = (verified_delivery_binding(previous, publication, expected)
+                valid = (bounded_http_server.verified_delivery_binding(previous, publication, expected)
                          if previous is not None else publication.current())
                 if valid is None or valid.version != expected:
                     return _scope_unavailable()

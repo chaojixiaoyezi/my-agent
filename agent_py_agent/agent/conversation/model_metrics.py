@@ -8,6 +8,11 @@ import math
 import time
 from collections.abc import Mapping
 
+from ..backends.cache_diagnostics import (
+    COMPONENT_COMPARABLE_CALLS_CODE,
+    change_count_codes,
+    public_cache_diagnostic,
+)
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,8 +42,6 @@ _REQUEST_LATENCY_COUNTS = tuple(f"request_{name}" for name in MODEL_LATENCY_FIEL
 #   “修复之后有没有回退”。累计对着原因码逐个加，未出现过的不写 0（缺失即从未发生）。
 # 函数用途: 把新一次比较的原因码累加进已有的累计计数。
 def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, int]:
-    from ..backends.cache_diagnostics import COMPONENT_COMPARABLE_CALLS_CODE, change_count_codes
-
     allowed = change_count_codes()
     # previous 可能是 None（首次发布、或上一份显示副本被清掉），此时从零开始累计，不能对 None 取 items。
     counts = {key: int(value) for key, value in (previous.items() if isinstance(previous, Mapping) else ())
@@ -66,8 +69,6 @@ def _add_cache_change_counts(previous: object, diagnostic: object) -> dict[str, 
 #   旧记录没有这个键时返回空字典，不补全 0，也不让缺字段变成读取失败。
 # 函数用途: 清洗持久化的 cache_change_counts，只保留已知原因码的正整数计数。
 def public_cache_change_counts(value: object) -> dict[str, object]:
-    from ..backends.cache_diagnostics import change_count_codes
-
     if not isinstance(value, Mapping):
         return {}
     allowed = change_count_codes()
@@ -131,8 +132,6 @@ def _number(value: object) -> float | None:
 #   缓存累计与不可逆去重身份一起清洗，原线程保存及通道投影不得只保留其中一半。
 # 函数用途: 清洗统计条、当前请求耗时及缓存诊断，拒绝未知 schema 和任意嵌套正文；旧快照不补未知耗时。
 def public_model_metrics(value: object) -> dict[str, object]:
-    from ..backends.cache_diagnostics import public_cache_diagnostic
-
     if not isinstance(value, Mapping) or value.get("schema") != _SCHEMA:
         return {}
     diagnostic = public_cache_diagnostic(value.get("cache_diagnostic"))

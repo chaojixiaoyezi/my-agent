@@ -324,7 +324,10 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
     from agent_py_agent.agent.gateway_parts.control_service import authenticated_control_store
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.queue_service import claim_request
-    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+    from agent_py_agent.agent.gateway_parts.request_context import (
+        gateway_history_repair_due_seconds,
+        maintain_gateway_history_repairs,
+    )
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
     from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
@@ -364,8 +367,16 @@ def test_history_wait_sweep_requires_actual_cold_owner_coverage(tmp_path):
 
     assert maintain_gateway_history_repairs() >= 1
     # 新实例没有前一轮的 cursor、通知或内存请求。覆盖证明和停放请求均由原盘恢复。
-    gateway_loops._GatewayHistoryWaitSweep().step(paths, agent)
-    episode = read_json_file(pending)["history_preparation_episode"]
+    # 领取到一个维护作业只表示运行了一片。冷库初始化耗尽该片时继续按真实到期时间推进。
+    deadline = time.monotonic() + 5
+    while True:
+        gateway_loops._GatewayHistoryWaitSweep().step(paths, agent)
+        episode = read_json_file(pending)["history_preparation_episode"]
+        if episode["status"] != "waiting" or time.monotonic() >= deadline:
+            break
+        due = gateway_history_repair_due_seconds()
+        time.sleep(min(0.1, due if due and due > 0 else 0.01))
+        maintain_gateway_history_repairs()
     assert episode["status"] == "active" and episode["wait_generation"] == 1
     assert episode["last_observation"] == {"status": "ready", "covered_revision": revision, "wait_generation": 1}
     assert select_ready_requests(paths.inbox).candidates[0][0] == pending

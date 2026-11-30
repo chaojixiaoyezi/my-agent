@@ -13,8 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common import directory_lock
 from agent_py_agent.agent.gateway_parts import hang_diagnostics
 from agent_py_agent.agent.observability import gateway_exec_stall as stall
+from agent_py_agent.agent.observability.telemetry_ledger import ToolTelemetryLedger
 from agent_py_agent.agent.settings import config as settings
 from agent_py_agent.agent.settings.parameter_registry import parameter_registry, running_value
 
@@ -249,3 +251,42 @@ def test_dispatcher_lock_wait_reaches_private_log_and_public_status(tmp_path, mo
     finally:
         dispatcher.shutdown()
         gateway_loops._record_request_loop_exit(ctx, "test.gw_exec", None)
+
+
+
+def test_tool_commit_reports_the_owner_directory_wait(tmp_path, monkeypatch):
+    parts = ("data", "telemetry")
+    directory = tmp_path.joinpath(*parts)
+    directory.mkdir(parents=True, mode=0o700)
+    lock_name = ".telemetry.lock"
+    about_to_acquire = threading.Event()
+    watch = stall.ExecStallWatch(cap=1, seconds=60, cpu_cores=0.5)
+    original_acquire = directory_lock._acquire_mutex
+
+    def observe_acquire(*args, **kwargs):
+        about_to_acquire.set()
+        return original_acquire(*args, **kwargs)
+
+    def append():
+        with watch.worker():
+            return ToolTelemetryLedger(tmp_path).record_tool_call(
+                {"call_id": "tool-read", "tool_name": "read_file"},
+            )
+
+    with ThreadPoolExecutor(1) as workers:
+        with directory_lock.locked_private_directory(tmp_path, relative_parts=parts, lock_name=lock_name):
+            monkeypatch.setattr(directory_lock, "_acquire_mutex", observe_acquire)
+            pending = workers.submit(append)
+            assert about_to_acquire.wait(timeout=5)
+            origin = time.monotonic()
+            assert watch.sample(origin, lambda _: 0) is None
+            stalled = watch.sample(origin + 61, lambda _: 0)
+            assert stalled is not None
+            worker, = stalled["workers"]
+            assert worker["kind"] == "directory_thread_lock"
+            assert worker["owner_code_site"][1] == "record_tool_call"
+            assert worker["path_digest"]
+            assert str(tmp_path) not in json.dumps(stalled)
+            assert not (directory / "tool_calls.jsonl").exists()
+        assert pending.result(timeout=5).call_id == "tool-read"
+    assert len((directory / "tool_calls.jsonl").read_text().splitlines()) == 1

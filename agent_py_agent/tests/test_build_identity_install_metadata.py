@@ -1,5 +1,10 @@
 """构建身份来自本进程安装树的VCS字段，不能追活动指针或把包hash当commit。"""
 import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -83,15 +88,39 @@ def test_portable_base_commit_is_not_exact_build_commit(tmp_path, monkeypatch):
         build.get_build_identity.cache_clear()
 
 
-def test_pip_vcs_metadata_is_bound_to_this_install(runtime, monkeypatch):
+@pytest.fixture
+def distribution_info(runtime, monkeypatch):
     site = runtime / 'lib/site-packages'
     info = site / 'my_agent-0.3.0.dist-info'
     info.mkdir(parents=True)
     (info / 'METADATA').write_text('Name: my-agent\nVersion: 0.3.0\n')
+    monkeypatch.syspath_prepend(str(site))
+    return info
+
+
+def test_pip_vcs_metadata_is_bound_to_this_install(distribution_info):
+    info = distribution_info
     (info / 'direct_url.json').write_text(json.dumps({
         'url': 'file:///synthetic-source', 'vcs_info': {'vcs': 'git', 'commit_id': 'D'*40}}))
-    monkeypatch.syspath_prepend(str(site))
     assert build.get_build_identity()['git_sha'] == 'd'*40
+
+
+@pytest.mark.parametrize('stamp,expected', [
+    (json.dumps({'commit': 'b'*40, 'git_sha': 'b'*40}), 'b'*40),
+    (json.dumps({'commit': '', 'git_sha': ''}), ''),
+    (json.dumps({'commit': 'b'*40, 'git_sha': 'a'*40}), ''),
+    ('{broken', ''),
+])
+def test_wheel_stamp_supersedes_previous_prefix_manifest(runtime, distribution_info, tmp_path, monkeypatch,
+                                                        stamp, expected):
+    (runtime / 'my-agent-release.json').write_text(json.dumps({'commit': 'a'*40}))
+    (distribution_info / 'my-agent-release.json').write_text(stamp)
+    other = tmp_path / 'foreign/my_agent-0.3.0.dist-info'
+    other.mkdir(parents=True)
+    (other / 'METADATA').write_text('Name: my-agent\nVersion: 0.3.0\n')
+    (other / 'my-agent-release.json').write_text(json.dumps({'commit': 'f'*40, 'git_sha': 'f'*40}))
+    monkeypatch.syspath_prepend(str(other.parent))
+    assert build.get_build_identity()['git_sha'] == expected
 
 
 @pytest.mark.parametrize('mode', ['current', 'legacy', 'wrong_pid', 'wrong_birth'])
@@ -125,9 +154,6 @@ def test_status_cli_reads_committed_gateway_build_identity(mode):
 
 
 def _source_checkout(tmp_path, name):
-    import os
-    import subprocess
-
     root = tmp_path / name
     root.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
@@ -177,8 +203,6 @@ def test_nested_source_without_own_git_never_claims_ancestor(runtime, tmp_path, 
 
 
 def test_source_git_symlink_and_non_commit_head_remain_unknown(runtime, tmp_path, monkeypatch):
-    import shutil
-
     source, module, _ = _source_checkout(tmp_path, 'source')
     foreign, _, _ = _source_checkout(tmp_path, 'foreign')
     monkeypatch.setattr(build, '_MODULE_ORIGIN', module)
@@ -200,9 +224,6 @@ def test_explicit_build_identity_contract_keeps_precedence(runtime, tmp_path, mo
 
 
 def test_legitimate_linked_source_worktree_keeps_its_own_commit(runtime, tmp_path, monkeypatch):
-    import os
-    import subprocess
-
     source, _, sha = _source_checkout(tmp_path, 'source')
     worktree = tmp_path / 'linked'
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
@@ -216,3 +237,46 @@ def test_legitimate_linked_source_worktree_keeps_its_own_commit(runtime, tmp_pat
     monkeypatch.setattr(build, '_MODULE_ORIGIN', module)
     monkeypatch.setenv('GIT_DIR', str(source / '.git'))
     assert build.get_build_identity()['git_sha'] == sha
+
+
+def test_production_wheel_stamps_worktree_head_and_archive_override(tmp_path):
+    origin = Path(__file__).resolve().parents[2]
+    source, _, initial = _source_checkout(tmp_path, 'source')
+    linked = tmp_path / 'linked'
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith('GIT_') and k != 'MY_AGENT_GIT_SHA'}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(linked), initial], cwd=source,
+                   check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '--allow-empty', '-m', 'next'], cwd=linked,
+                   check=True, capture_output=True, env=env)
+    git_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=linked, text=True, env=env).strip()
+    assert git_sha != initial
+    for filename in ('setup.py', 'package_boundary_policy.py'):
+        shutil.copyfile(origin / filename, linked / filename)
+    config = linked / 'agent_py_agent/config'
+    config.mkdir(parents=True)
+    shutil.copyfile(origin / 'agent_py_agent/config/builtin_browser_lite_manifest.json',
+                    config / 'builtin_browser_lite_manifest.json')
+    (linked / 'agent_py_agent/__init__.py').write_text('')
+    (linked / 'pyproject.toml').write_text(
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "my-agent"\nversion = "0.3.0"\n'
+        '[tool.setuptools.package-data]\nagent_py_agent = ["config/*.json"]\n')
+
+    def assert_wheel(expected, environment):
+        out = linked / 'dist'
+        subprocess.run([sys.executable, str(linked / 'setup.py'), 'bdist_wheel'], cwd=linked,
+                       check=True, capture_output=True, env=environment, timeout=45)
+        wheel, = out.glob('*.whl')
+        with zipfile.ZipFile(wheel) as members:
+            manifest = {'commit': expected, 'git_sha': expected}
+            for suffix in ('.dist-info', '.data/data'):
+                assert json.loads(members.read(f'my_agent-0.3.0{suffix}/my-agent-release.json')) == manifest
+        wheel.unlink()
+
+    assert_wheel(git_sha, dict(env, GIT_DIR=str(source / '.git')))
+    (linked / '.git').unlink()
+    assert_wheel('', env)
+    assert_wheel('d'*40, dict(env, MY_AGENT_GIT_SHA='D'*40))

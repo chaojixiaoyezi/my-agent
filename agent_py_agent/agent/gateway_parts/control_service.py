@@ -15,6 +15,7 @@ from ..conversation.verbose import effective_verbose_level, initial_verbose_sett
 """
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -28,12 +29,15 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 from ..common.fast_dataclass import fast_replace
+from ..common.opaque_id import is_opaque_id
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..concurrency.interrupt import (
     interrupt_by_name,
     is_interrupted,
     register_interruptible,
 )
+from ..contracts.protocol_status import SUBAGENT_RECOVERY_CLOSED_STATUSES
+from ..conversation.channels import redact_host_absolute_paths
 from ..conversation.compact import (
     ConversationCompactOptions,
     inspect_conversation_context,
@@ -71,7 +75,17 @@ from ..memory_store.lifecycle import (
     request_memory_curator_for_session,
 )
 from ..runtime_errors import DataCorruptionError
-from ..user_space.owner_resolver import OwnerIdentity
+from ..user_space.approval_mode import read_permission_state
+from ..user_space.home_layout import home_paths
+from ..user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    owner_identity_from_config,
+    resolve_owner_home,
+)
+from ..user_space.runtime_paths import runtime_paths_for_agent
+from . import io as gateway_io
+from . import request_active_index as active_index
 from .audit_control_service import AuditControlRequest, execute_audit_control_operation
 from .end_task_control import execute_end_task_control
 from .execution_control import (
@@ -84,6 +98,7 @@ from .execution_control import (
 )
 from .execution_target import (
     GatewayExecutionTarget,
+    _background_target,
     _claim_is_current,
 )
 from .goal_control_service import GoalControlRequest, execute_goal_control_operation
@@ -93,9 +108,20 @@ from .io import (
     read_json_snapshot,
     update_json_file_atomic,
 )
+from .owner_conversation_store import owner_conversation_store_from_config
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
+from .recovery_pending_index import projection_file_stamp
+from .request_owner_binding import frozen_request_owner
 from .restart_control import execute_restart_control
+from .session_status_roots import collect_status_roots, status_lineage
+from .status_projection import (
+    background_started_at,
+    context_usage_from_thread,
+    public_model_metrics,
+    public_model_timing,
+)
+from .status_rendering import render_background_roots
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
@@ -1052,8 +1078,6 @@ def _stop_request_thread_id(payload):
 
 
 def _stop_request_owner_matches(payload, scope):
-    from .request_owner_binding import frozen_request_owner
-
     try:
         owner = frozen_request_owner(payload)
     except DataCorruptionError:
@@ -4193,9 +4217,7 @@ def _note_status_gap(code: str) -> None:
 #   再改写 claimed 正文，processing 里仍是 pending 状态的记录同样在途，按运行中计，不能落成空闲。
 # 函数用途: 核读一份请求原文件并判断它是否为本会话的运行中（processing）或排队（pending）候选。
 def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
-    from .io import read_json_snapshot
-
-    report = read_json_snapshot(path, context="gateway.conversation_status.request")
+    report = gateway_io.read_json_snapshot(path, context="gateway.conversation_status.request")
     payload = report.payload
     if report.load_error is not None or not payload or payload.get("id") != path.stem:
         return None, False
@@ -4243,10 +4265,6 @@ def _spool_folder_absent(path) -> bool | None:
 #   清理已结束成员（B5A：否则无人清理时该 owner 的状态会一直未知）。
 # 函数用途: 用活动请求索引核出本会话的运行中/排队记录，返回 (运行中, 计数, 完整, 排队, 计数, 完整)。
 def _snapshot_status_index(paths, scope, *, thread_id=""):
-    import sqlite3
-
-    from . import request_active_index as active_index
-
     unknown = (None, 0, False, None, 0, False)
     absent = (_spool_folder_absent(paths.inbox), _spool_folder_absent(paths.processing))
     if None in absent:
@@ -4296,8 +4314,6 @@ def _snapshot_status_index(paths, scope, *, thread_id=""):
 #   反向重排队夹在 lstat 与读正文之间同样在第三次看到。
 # 函数用途: 逐个核读分片成员名对应的本 owner 原文件，返回 (六元组, 缺口码列表, 无热文件的成员数)。
 def _verify_status_members(paths, scope, names, thread_id):
-    from .recovery_pending_index import projection_file_stamp
-
     found = {False: [None, 0, True], True: [None, 0, True]}
     gaps, stale = [], 0
     for name in names:
@@ -4329,9 +4345,6 @@ def _verify_status_members(paths, scope, names, thread_id):
 
 def _status_view_exact_active(paths, scope, thread, claim, confirmed_request_ids):
     """已确认输入只定位持有当前前台租约的规范文件，不能证明其它记录为空。"""
-    from ..common.opaque_id import is_opaque_id
-    from .request_owner_binding import frozen_request_owner
-
     if not _claim_is_current(claim, thread.thread_id) or claim.get("reason") != "gateway_foreground_turn":
         return None
     for request_id in confirmed_request_ids:
@@ -4385,7 +4398,7 @@ def _bounded_trusted_subpath(raw_path: object, trusted_roots: tuple[Path, ...]) 
     return None
 
 
-def _read_live_subagent_canonical_payload(
+def _read_status_subagent_canonical_payload(
     *,
     task_id: str,
     thread,
@@ -4393,7 +4406,7 @@ def _read_live_subagent_canonical_payload(
     owner_home_dir: Path | None,
     owner_id: str,
 ) -> dict[str, object] | None:
-    """只读核验子代理 locator -> canonical_state.json，失败或缺证据一律返回 None。"""
+    """读取已核对身份的子代理规范状态，保留工作区和原任务范围。"""
     try:
         ws_resolved = Path(subagent_workspace).resolve(strict=False)
     except (OSError, ValueError):
@@ -4466,9 +4479,6 @@ def _read_live_subagent_canonical_payload(
     bound_thread = str(attrs.get("conversation_thread_id") or "").strip()
     if bound_thread != thread.thread_id:
         return None
-    sub_status = str(payload.get("status") or "").strip().upper()
-    if sub_status not in _LIVE_SUBAGENT_EXECUTION_STATUSES:
-        return None
     return payload
 
 
@@ -4489,13 +4499,12 @@ def _status_view_indexed_tasks(
     owner_home_dir: Path | None = None,
     owner_id: str = "",
 ) -> tuple[bool, tuple[tuple[object, dict[str, object]], ...]]:
-    """只读核验 Thread.active_task_ids：全部非可复活终态返回 (True, ())；存在运行中子代理返回 (True, live)；否则 (False, ())。"""
-    from ..common.opaque_id import is_opaque_id
-
+    """读取活动链接，使用已核实的子代源状态消解终态发表与关联更新之间的时间差。"""
     if len(thread.active_task_ids) > _STATUS_VIEW_MAX_TASK_LINKS:
         return False, ()
-    active_links = []
+    unsettled = False
     live_subagents: list[tuple[object, dict[str, object]]] = []
+    expected_owner = owner_id or getattr(thread, "owner_id", "")
     for task_id in thread.active_task_ids:
         link, error = store.tasks.link_report(thread.thread_id, task_id)
         if error is not None or link is None:
@@ -4504,9 +4513,8 @@ def _status_view_indexed_tasks(
             if task_id == claimed_task_id and link.status == "completed":
                 return False, ()
             continue
-        active_links.append(link)
         if subagent_workspace is not None and is_opaque_id(task_id, kind="run_id"):
-            payload = _read_live_subagent_canonical_payload(
+            payload = _read_status_subagent_canonical_payload(
                 task_id=task_id,
                 thread=thread,
                 subagent_workspace=subagent_workspace,
@@ -4514,12 +4522,17 @@ def _status_view_indexed_tasks(
                 owner_id=owner_id,
             )
             if payload is not None:
-                live_subagents.append((link, payload))
-    if live_subagents:
-        return True, tuple(live_subagents)
-    if not active_links:
-        return True, ()
-    return False, ()
+                status = str(payload.get("status") or "").strip().upper()
+                if status in _LIVE_SUBAGENT_EXECUTION_STATUSES:
+                    live_subagents.append((link, payload))
+                    continue
+                # 取消和完成先发布规范状态，再更新会话链接。仅以同 owner 的已关闭原代作展示判断。
+                if (status in SUBAGENT_RECOVERY_CLOSED_STATUSES and task_id != claimed_task_id
+                        and expected_owner and payload.get("owner") == expected_owner
+                        and payload.get("runner_active_attempt_id") == ""):
+                    continue
+        unsettled = True
+    return bool(live_subagents) or not unsettled, tuple(live_subagents)
 
 
 def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids: tuple[str, ...] = ()):
@@ -4542,14 +4555,6 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
 def authenticated_control_store(config, home_root, owner):
     """按已认证的 owner 打开规范会话库，外部 owner 不继承宿主的私有目录覆盖。"""
 
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-    from .owner_conversation_store import owner_conversation_store_from_config
-
     home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
     # 只有宿主本人沿用其路径覆盖；其他 owner 的会话库由同一解析器从各自的 home 计算。
     path_config = config if owner == owner_identity_from_config(config) else None
@@ -4557,27 +4562,6 @@ def authenticated_control_store(config, home_root, owner):
 
 
 def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids):
-    import math
-
-    from ..conversation.channels import redact_host_absolute_paths
-    from ..user_space.approval_mode import read_permission_state
-    from ..user_space.home_layout import home_paths
-    from ..user_space.owner_resolver import (
-        OwnerIdentity,
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-    from ..user_space.runtime_paths import runtime_paths_for_agent
-    from .execution_target import _background_target
-    from .session_status_roots import collect_status_roots, status_lineage
-    from .status_projection import (
-        context_usage_from_thread,
-        public_model_metrics,
-        public_model_timing,
-    )
-    from .status_rendering import render_background_roots
-
     scoped = fast_replace(scope, resolved_owner=owner)
     active, thread, claim = None, None, None
     task_status = {}
@@ -4822,7 +4806,7 @@ def _session_background_roots(owner, scope, *, include_current=False):
         # lineage_complete=False 表示更早的前任已被删除/归档，列出的是仍可核验那一段链上的后台根。
         def add(thread, kind, started_at, run_id):
             roots.append({"thread_id": thread.thread_id, "title": thread.title,
-                          "kind": kind, "started_at": _background_started_at(started_at),
+                          "kind": kind, "started_at": background_started_at(started_at),
                           "run_ids": [run_id] if run_id else [],
                           "lineage_complete": lineage_complete})
 
@@ -4851,19 +4835,6 @@ def _session_background_roots(owner, scope, *, include_current=False):
         return roots
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return []
-
-
-def _background_started_at(value):
-    if isinstance(value, (float, int)):
-        return float(value)
-    if isinstance(value, str):
-        from datetime import datetime
-
-        try:
-            return datetime.fromisoformat(value).timestamp()
-        except ValueError:
-            pass
-    return 0.0
 
 
 # LLM: 只数本 owner 结案目录里的文件（store.wakes.attempts.quarantined_count，不读内容、不含归档）；读不到会话存储时按 0，

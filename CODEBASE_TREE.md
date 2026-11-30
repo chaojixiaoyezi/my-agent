@@ -50,6 +50,7 @@ agent_py_agent/
 |   |-- loop_threads.py  # 统一创建 Gateway 冷启动循环与状态发布线程
 |   |-- request_continuation.py  # 独立发表模型等待记录，在送出前再核领取、租约和停止事实
 |   |-- request_ready_index.py  # 批量更新同一轮就绪索引，并在写锁外复核来源版本
+|   |-- request_ready_schema.py # 活动与就绪请求共享的索引文件和表迁移
 |   `-- hang_diagnostics.py  # 将执行工位等待位置与线程栈写入宿主私有诊断日志
 |-- agent/user_space/
 |   `-- admin_binding_publication.py  # 读取受保护的管理员 IM 绑定，核验私密页放行时的绑定版本
@@ -330,6 +331,7 @@ agent_py_agent/agent/
 |   |-- read_views.py                                        # 组装 Gateway 公开读取视图
 |   |-- request_continuation.py                              # 保留领取身份、让还物理执行槽并恢复请求
 |   |-- request_ready_index.py                              # 待派发请求的可重建索引和分批修复入口
+|   |-- request_ready_schema.py                             # 活动与就绪索引共用路径，维护就绪表版本
 |   |-- request_timeline.py                                  # 记录请求阶段和排队时间
 |   `-- terminal_closeout_intent.py                          # 保存并核对原请求的终态收尾意图
 |-- memory_archive/artifact/offset_index.py                  # 产物历史定位的偏移索引

@@ -32,6 +32,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Any
 
 from ..common import cache_capacity, hot_json
@@ -40,9 +41,16 @@ from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.memory_headroom import memory_gate_for_new_work, refresh_memory_admission_gate
 from ..concurrency.interrupt import register_interruptible
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, TOOL_WAIT_POOL
+from ..conversation import agent_tool_approval
+from ..conversation.agent_tool_approval import (
+    ApprovalRetirementUnconfirmedError,
+    approval_retirement_request_observation,
+)
 from ..conversation.control_commands import (
     conversation_request_interrupt_name,
 )
+from ..conversation.conversation_actor import Admit, TurnFinished
+from ..conversation.run_claim import ConversationLaneDeferred
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -51,7 +59,12 @@ from ..observability.concurrency_metrics import (
     record_gateway_queue_wait,
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
-from ..runtime_errors import DataCorruptionError
+from ..runtime_db.repository import request_stage_timing_scope
+from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space.owner_epoch import request_epoch_scope, require_current
+from ..user_space.owner_resolver import OwnerIdentity, owner_identity_from_config
+from . import logging as side_effect_logging
+from . import queued_steer_expiry
 from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
     GatewayJsonReadReport,
@@ -59,6 +72,7 @@ from .io import (
     append_gateway_history_once,
     gateway_cleanup_deadline,
     gateway_request_deadline_scope,
+    gateway_request_fingerprint,
     gateway_response_path,
     read_json_file,
     read_json_file_report,
@@ -80,17 +94,27 @@ from .recovery import (
     _recovery_first_eligible_at,
     gateway_terminal_projection_folder,
 )
-from .request_binding import gateway_turn_transition
+from .request_binding import gateway_turn_transition, record_gateway_request_stage
 from .request_client import GatewayAskParams, submit_gateway_ask
+from .request_context import MANAGED_BUSINESS_INGRESS_KEY
 from .request_errors import (
+    GatewayHistoryPreparationPending,
+    GatewayHistoryRecoveryProofUnavailable,
     gateway_owner_scope_error_response,
     gateway_request_identity_error_response,
     gateway_request_load_error_response,
     gateway_request_processing_state_error_response,
     gateway_unhandled_worker_error_response,
 )
-from .request_execution import _handle_gateway_request, _handle_gateway_request_steps
-from .request_owner_binding import REQUEST_OWNER_KEY
+from .request_execution import (
+    GatewayProjectionReadDeferred,
+    _apply_cancelled_gateway_response,
+    _build_gateway_response_base,
+    _GatewayResponseBaseContext,
+    _handle_gateway_request,
+    _handle_gateway_request_steps,
+)
+from .request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
 from .request_ready_index import (
     ReadyConversationPin,
     move_pending_request,
@@ -907,14 +931,9 @@ def _admit_and_submit(
     limits, submit = lane
     user_key = request_user_key(request.payload)
     conversation_key = request_conversation_key(request.payload)
-    from .queued_steer_expiry import (
-        expire_queued_steer_locked,
-        project_expired_steer,
-        queued_steer_pre_acquire,
-    )
 
     # L02：结束目标/封存终态等记录事实在准入互斥之外读（受候选截止约束，锁忙按 target_turn_unavailable 排队）。
-    blocked_reason = queued_steer_pre_acquire(paths, request.payload)
+    blocked_reason = queued_steer_expiry.queued_steer_pre_acquire(paths, request.payload)
     if not blocked_reason:
         execution_identity = gateway_conversation_execution_identity(request.payload)
         overflow_workers = 0
@@ -937,7 +956,7 @@ def _admit_and_submit(
         if not blocked_reason and _steer_targets_turn(request.payload):
             # 目标回合可能在锁外读之后、占到会话名额之前结束；持名额复核一次，结束则归还名额走原过期收口。
             try:
-                blocked_reason = queued_steer_pre_acquire(paths, request.payload)
+                blocked_reason = queued_steer_expiry.queued_steer_pre_acquire(paths, request.payload)
             except BaseException:
                 admission.release(user_key, conversation_key=conversation_key)
                 raise
@@ -946,9 +965,9 @@ def _admit_and_submit(
     if blocked_reason == "expired_target_turn":
         try:
             with gateway_turn_transition(paths, request.path.stem):
-                expired = expire_queued_steer_locked(paths, request.path, request.payload, retain_inbox=True, blocking=False)
+                expired = queued_steer_expiry.expire_queued_steer_locked(paths, request.path, request.payload, retain_inbox=True, blocking=False)
             if expired is not None:
-                return "expired" if project_expired_steer(paths, request.path.stem) else "blocked"
+                return "expired" if queued_steer_expiry.project_expired_steer(paths, request.path.stem) else "blocked"
             return "raced"
         except (OSError, ValueError, RuntimeError, DataCorruptionError):
             # 原提交器的投影冲突也是单条欠账；保留inbox和冲突文件，让扫描继续。
@@ -962,7 +981,6 @@ def _admit_and_submit(
     try:
         scheduler = gateway_conversation_scheduler(paths)
         if scheduler is not None:
-            from ..conversation.conversation_actor import Admit
 
             candidate = Admit(user_key, conversation_key or request.path.stem, request.path.stem)
             if scheduler.sequencer.decide(candidate).action != "admit":
@@ -979,7 +997,6 @@ def _admit_and_submit(
             # 移交前任何出口都归还名额。已认领请求由原恢复流程继续负责。
             admission.release(user_key, conversation_key=conversation_key)
             if reserved is not None:
-                from ..conversation.conversation_actor import TurnFinished
 
                 scheduler.post(TurnFinished(reserved.owner_key, reserved.conversation_key, reserved.request_id))
     return "claimed"
@@ -1181,7 +1198,6 @@ def record_discovered_ready_retry(paths: GatewayPaths, path: Path, payload: dict
 
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
                          include_pins: bool = False) -> tuple[list[_PendingGatewayRequest], bool, tuple[ReadyConversationPin, ...]]:
-    from sqlite3 import Error as SQLiteError
 
     background = scan_gate is not None and scan_gate.ready_reconcile_in_background
     notify_stale = scan_gate.note_ready_stale if background else None
@@ -1229,7 +1245,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
 def _report_unsupported_request(path, error):
     from .logging import _report_gateway_side_effect_error
 
-    _report_gateway_side_effect_error("request_admission", path.stem, error)
+    side_effect_logging._report_gateway_side_effect_error("request_admission", path.stem, error)
 
 
 def _iter_pending_request_paths(paths: GatewayPaths) -> list[Path]:
@@ -1477,8 +1493,6 @@ def _resolve_request_owner_identity(agent, request_payload: dict):
 # LLM: 首次认证入口与原C控制面共用当前main规则；冻结owner优先，C可传同次原安全读快照，默认查询不新增读取。
 # 函数用途: 用可信配置和数据根解析owner，不创建业务Agent、用户目录或会话。
 def _resolve_request_owner_from_config(config, request_payload: dict, home_root=None, *, binding_snapshot=None):
-    from ..user_space.owner_resolver import owner_identity_from_config
-    from .request_owner_binding import frozen_request_owner
 
     fixed = frozen_request_owner(request_payload)
     if fixed is not None:
@@ -1503,7 +1517,6 @@ def _resolve_request_owner_from_config(config, request_payload: dict, home_root=
 # LLM: Persisted owner identity remains authoritative; only pre-business pool capacity keeps its exact transient type, while other construction errors fail closed.
 # 函数用途: 取得唯一owner实例，可将原子租用交给调用方栈；容量不足不是永久身份错误。
 def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None = None):
-    from ..user_space.owner_resolver import owner_identity_from_config
 
     base_owner = owner_identity_from_config(getattr(agent, "config", None))
     if owner == base_owner:
@@ -1526,7 +1539,6 @@ def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None
 # continue through _resolve_request_agent_for_owner so security state is loaded.
 # 函数用途: 给空闲状态查询复用已加载的用户 Agent；冷用户直接返回空，不触发完整初始化。
 def _resolve_loaded_request_agent_for_owner(agent, owner):
-    from ..user_space.owner_resolver import owner_identity_from_config
 
     base_owner = owner_identity_from_config(getattr(agent, "config", None))
     if owner == base_owner:
@@ -1583,7 +1595,6 @@ def _owner_from_request(agent, request_payload: dict):
         normalized_channel != "local" or user_id.casefold() in _LOCAL_MAIN_USER_IDS
     ):
         return None
-    from ..user_space.owner_resolver import OwnerIdentity
 
     chat_type = str(meta.get("channel_chat_type") or "").strip().lower()
     chat_id = str(meta.get("channel_chat_id") or "").strip()
@@ -1863,8 +1874,6 @@ def _process_claimed_gateway_request_path_steps(
             expected_lease_epoch=expected_lease_epoch,
         )
         return True
-    from .request_binding import record_gateway_request_stage
-    from .request_context import MANAGED_BUSINESS_INGRESS_KEY
 
     timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
         at=float(request_payload.get("lease_started_at") or time.time()))
@@ -1884,8 +1893,6 @@ def _process_claimed_gateway_request_path_steps(
                 expected_lease_epoch=expected_lease_epoch,
             )
             return True
-        from ..conversation.conversation_actor import Admit
-        from ..user_space.owner_epoch import request_epoch_scope, require_current
 
         epoch_binding = _stamp_claim_owner_epoch(request_agent, processing_path, request_payload, expected_attempt_id)
         captured_epoch = epoch_binding[1] if epoch_binding is not None else 0
@@ -1895,7 +1902,6 @@ def _process_claimed_gateway_request_path_steps(
             decision = scheduler.sequencer.decide(Admit(request_user_key(request_payload), conversation_key,
                 request_id, expected_attempt_id, captured_epoch))
             if decision.action != "admit":
-                from ..conversation.conversation_actor import TurnFinished
 
                 active = scheduler.sequencer.snapshot(conversation_key)["active"]
                 if active == (request_id, "", 0):
@@ -1909,14 +1915,12 @@ def _process_claimed_gateway_request_path_steps(
                     require_current(epoch_binding[0], captured_epoch)
         except BaseException:
             if scheduler is not None:
-                from ..conversation.conversation_actor import TurnFinished
 
                 scheduler.post(TurnFinished(request_user_key(request_payload), conversation_key,
                     request_id, expected_attempt_id, captured_epoch))
             raise
         if not admitted:
             if scheduler is not None:
-                from ..conversation.conversation_actor import TurnFinished
 
                 scheduler.post(TurnFinished(request_user_key(request_payload), conversation_key,
                     request_id, expected_attempt_id, captured_epoch))
@@ -1987,7 +1991,7 @@ def _register_deferred_history_wait(paths, claim, store, thread_id):
     try:
         register_waiting_history_repair(store, thread_id, required_revision=episode.get("required_revision"))
     except Exception as error:  # noqa: BLE001 原请求已在等待，通知失败由后台从该记录重建。
-        _report_gateway_side_effect_error("register_gateway_history_wait", claim.request_id, error)
+        side_effect_logging._report_gateway_side_effect_error("register_gateway_history_wait", claim.request_id, error)
 
 
 def _requeue_projection_read(context, paths, pending):
@@ -2122,25 +2126,11 @@ def _history_preparation_failure_response(context, code):
 
 
 def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
-    from ..conversation.run_claim import ConversationLaneDeferred
-    from .request_binding import record_gateway_request_stage
-    from .request_errors import (
-        GatewayHistoryPreparationPending,
-        GatewayHistoryRecoveryProofUnavailable,
-    )
-    from .request_execution import GatewayProjectionReadDeferred
 
     request_agent, processing_path = context.agent, context.processing_path
     request_payload, request_id = context.request_payload, context.request_id
     expected_attempt_id, expected_lease_epoch = expected
     timing.update(record_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
-    from ..conversation.agent_tool_approval import (
-        ApprovalRetirementUnconfirmedError,
-        accept_approval_retirement_terminal,
-        approval_retirement_request_observation,
-    )
-    from ..runtime_db.repository import request_stage_timing_scope
-    from .io import gateway_request_fingerprint
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
           (nullcontext() if park else sqlite_connection_scope(True)),
@@ -2168,10 +2158,6 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                     context, pending.progress.get("error_code") or "GATEWAY_HISTORY_REPAIR_FAILED",
                 )
             except GatewayHistoryRecoveryProofUnavailable as error:
-                from .request_execution import (
-                    _build_gateway_response_base,
-                    _GatewayResponseBaseContext,
-                )
 
                 now = time.time()
                 response = _build_gateway_response_base(_GatewayResponseBaseContext(
@@ -2187,11 +2173,6 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                         or any(fresh.get(key) != request_payload.get(key)
                                for key in ('id', 'execution_attempt_id', 'lease_epoch', 'lease_owner'))):
                     raise
-                from .request_execution import (
-                    _apply_cancelled_gateway_response,
-                    _build_gateway_response_base,
-                    _GatewayResponseBaseContext,
-                )
                 now = time.time()
                 response = _build_gateway_response_base(_GatewayResponseBaseContext(
                     request_payload, processing_path, request_id, request_payload["kind"], now))
@@ -2214,7 +2195,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
                 expected_execution_attempt_id=expected_attempt_id,
                 expected_lease_epoch=expected_lease_epoch,
             )
-            accept_approval_retirement_terminal(retirement_observation, response, request_agent.conversation_store)
+            agent_tool_approval.accept_approval_retirement_terminal(retirement_observation, response, request_agent.conversation_store)
             # finish与严格读回全部成功才可核收；新的outer仍携原native，交同一Future，不重放旧业务。
             raise
         else:
@@ -2256,8 +2237,6 @@ def _process_claimed_gateway_request(context: _ClaimedGatewayRequestContext) -> 
 
 
 def _process_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, *, park=True):
-    from ..runtime_errors import runtime_error_report
-    from .logging import _report_gateway_side_effect_error
 
     def run_handler():
         if park:
@@ -2289,7 +2268,7 @@ def _process_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
         context.request_payload.clear()
         context.request_payload.update(updated)
     except OSError as exc:
-        _report_gateway_side_effect_error("prepare_gateway_request_lease", context.request_id, exc)
+        side_effect_logging._report_gateway_side_effect_error("prepare_gateway_request_lease", context.request_id, exc)
         return gateway_request_processing_state_error_response(
             context.processing_path,
             runtime_error_report(exc, context="gateway.worker.processing_state.write"),
@@ -2415,7 +2394,7 @@ def _settle_missing_provider_guidance(
             if not (path.exists() or (paths.inbox / path.name).exists() or gateway_terminal_exists(paths, path.name)):
                 _settle_turn_guidance(store, request_id, response)
     except Exception as error:  # noqa: BLE001 原答复的归档仍须尝试，单独保留插话结算异常。
-        _report_gateway_side_effect_error("settle_missing_provider_guidance", request_id, error)
+        side_effect_logging._report_gateway_side_effect_error("settle_missing_provider_guidance", request_id, error)
 
 
 # LLM: 仅重试 CG 竞争；operation 异常已展开原短门，退避不持锁，30 秒后原异常上抛，不把 IO/来源失败洗成重试。
@@ -2768,7 +2747,7 @@ def _retain_and_publish_claimed_terminal(
                     health_metrics.TERMINAL_CLOSEOUT.add("settled_in_scope")
                     return
         except Exception as error:  # noqa: BLE001 已落盘的原结果由周期恢复补交，不能改成新的业务终答。
-            _report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
+            side_effect_logging._report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
         # S1-3：意图已留存但期限内没结清（抛错，或发布返回时终态尚未提交）。登记 due 账并即时唤醒恢复车道；
         #   登记本身不抛，失败时仍由全量恢复扫描兜底。
         from .terminal_closeout_due import note_deferred_terminal_closeout
@@ -2840,7 +2819,7 @@ def _publish_claimed_gateway_terminal(
     except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
         from .logging import _report_gateway_side_effect_error
 
-        _report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
+        side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
         return
     try:
         append_gateway_history_once(paths, response)
@@ -2849,7 +2828,7 @@ def _publish_claimed_gateway_terminal(
         # 抛 DatabaseError，打断本轮队列扫描。现在只报副作用错误，并且不写完成标记，让后台 projector 之后补这一行。
         from .logging import _report_gateway_side_effect_error
 
-        _report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
+        side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
         return
     try:
         mark_gateway_terminal_projection_complete(paths, request_id, response)
@@ -2858,7 +2837,7 @@ def _publish_claimed_gateway_terminal(
         # 标记写失败反过来把成功回合改成失败。后台 projector 会继续补齐。
         from .logging import _report_gateway_side_effect_error
 
-        _report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
+        side_effect_logging._report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
 
 
 # LLM: 普通异常沿main终态；精确typed/Call/心跳/runner出处保processing，退出后仅既存观察或保守未结，不授重放。
@@ -2922,7 +2901,7 @@ def terminalize_unhandled_claimed_gateway_request(
             from .logging import _report_gateway_side_effect_error
 
             # 来源已失效或未能原位观察时仅保守未结；不从旧Call/心跳或相同错误码补事件、终态或释放许可。
-            _report_gateway_side_effect_error("unattributed_resource_execution_unknown", request_id, error)
+            side_effect_logging._report_gateway_side_effect_error("unattributed_resource_execution_unknown", request_id, error)
             return
         response = gateway_unhandled_worker_error_response(
             processing_path,

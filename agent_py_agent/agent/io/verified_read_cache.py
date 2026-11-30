@@ -15,6 +15,11 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
 # 已核读结果缓存的条目上限（进程内 LRU，所有 owner 共用这一份额度）
@@ -39,9 +44,7 @@ _RESOLVED: OrderedDict[str, tuple[Path, tuple[int, int], bytes]] = OrderedDict()
 # LLM: 只认内核给出的打开目录当前真实路径；平台不提供时返回 None，调用方据此整段关闭复用（等价于原行为）。
 # 函数用途: 返回已打开目录 FD 当前所在的真实路径（macOS F_GETPATH、Linux /proc/self/fd），不可得为 None。
 def _directory_real_path(descriptor: int) -> bytes | None:
-    try:
-        import fcntl
-    except ImportError:
+    if fcntl is None:
         return None
     getpath = getattr(fcntl, "F_GETPATH", None)
     try:

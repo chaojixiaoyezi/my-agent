@@ -30,12 +30,14 @@ from ....common.nofollow_fs import (
 )
 from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import text_value
+from ....concurrency.retry import retry_remaining_seconds
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from ....io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
-from ....io.sqlite_pool import PooledSqlite, sqlite_checkout_may_wait
+from ....io.sqlite_pool import PooledSqlite, nonblocking_sqlite_checkout, sqlite_checkout_may_wait
 from ....io.sqlite_scope import ensure_private_sqlite_birth
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
+from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     SUBAGENT_ENDED_STATUSES,
@@ -416,7 +418,10 @@ class SubagentRunIndex:
             and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
         ):
             seq = cls._stop_dirty_seq(db)
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision',?)", (seq,))
+            db.execute(
+                "INSERT INTO meta VALUES ('stop_projection_revision',?) ON CONFLICT(key) DO UPDATE "
+                "SET value=excluded.value WHERE meta.value IS NOT excluded.value", (seq,),
+            )
 
     @classmethod
     def _ensure_stop_obligation_projection(cls, db) -> bool:
@@ -569,9 +574,6 @@ class SubagentRunIndex:
 
     @contextmanager
     def _tracked_transaction(self, *, immediate):
-        from ....concurrency.retry import retry_remaining_seconds
-        from ....io.sqlite_pool import nonblocking_sqlite_checkout
-
         remaining = retry_remaining_seconds()
         with ExitStack() as resources:
             if remaining is None:
@@ -727,10 +729,12 @@ class SubagentRunIndex:
                     "(SELECT 1 FROM run_lookup l WHERE l.run_id=r.run_id) OR NOT EXISTS "
                     "(SELECT 1 FROM pending_commits p WHERE p.run_id=r.run_id))", (run_id,)).fetchone())
                 db.execute("INSERT INTO pending_commits VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
-                           "recovery=excluded.recovery,was_published=max(was_published,excluded.was_published)",
+                           "recovery=excluded.recovery,was_published=max(was_published,excluded.was_published) "
+                           "WHERE pending_commits.recovery IS NOT excluded.recovery "
+                           "OR pending_commits.was_published<excluded.was_published",
                            (run_id, recovery_json, int(published)))
             db.execute("INSERT INTO runs(run_id,active,audit_epoch,updated,pending) VALUES (?,1,NULL,0,1) "
-                       "ON CONFLICT(run_id) DO UPDATE SET pending=1", (run_id,))
+                       "ON CONFLICT(run_id) DO UPDATE SET pending=1 WHERE runs.pending=0", (run_id,))
             reactivation = prior is not None and not prior[0] and can_reactivate
             if reactivation:
                 db.execute("UPDATE runs SET active=1 WHERE run_id=?", (run_id,))
@@ -777,7 +781,6 @@ class SubagentRunIndex:
         rows.append((_current_thread_id(task), "thread", run_id))
         if any(capability_request_requires_parent_resolution(request.status) for request in task.capability_requests):
             rows.append(("", "capability", run_id))
-        from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
         from ..runtime_closeout import pending_closeout
 
         if pending_closeout(task) is not None:
@@ -827,18 +830,19 @@ class SubagentRunIndex:
         before = self._creation_basis(db, run_id) if watch and not db.run_creation_basis_changed else None
         previous_active = db.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
         db.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
-                   "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0",
+                   "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0 "
+                   "WHERE (runs.active,runs.audit_epoch,runs.updated,runs.pending) IS NOT "
+                   "(excluded.active,excluded.audit_epoch,excluded.updated,excluded.pending)",
                    projection.run)
-        existing_members = db.execute(
+        existing_members = set(db.execute(
             "SELECT scope_id,kind,run_id FROM membership WHERE run_id=?", (run_id,),
-        ).fetchall()
-        existing_members_set = set(existing_members)
-        previous_members = {row for row in existing_members_set if row[1] in ("status", "thread", "lineage")}
-        desired_members_set = set(projection.membership)
-        if existing_members_set != desired_members_set or len(existing_members) != len(desired_members_set):
-            db.execute("DELETE FROM membership WHERE run_id=?", (run_id,))
-            if projection.membership:
-                db.executemany("INSERT INTO membership VALUES (?,?,?)", projection.membership)
+        ))
+        previous_members = {row for row in existing_members if row[1] in ("status", "thread", "lineage")}
+        desired_members = set(projection.membership)
+        if removed_members := existing_members - desired_members:
+            db.executemany("DELETE FROM membership WHERE scope_id=? AND kind=? AND run_id=?", sorted(removed_members))
+        if added_members := desired_members - existing_members:
+            db.executemany("INSERT INTO membership VALUES (?,?,?)", sorted(added_members))
         existing_stop = db.execute(
             "SELECT scope_id,kind,run_id,stop_open,stop_exit_at FROM stop_obligations WHERE run_id=?", (run_id,),
         ).fetchall()
@@ -855,7 +859,9 @@ class SubagentRunIndex:
             self._ensure_membership_revision(db)
             db.execute("UPDATE meta SET value=value+1 WHERE key='current_membership_revision'")
         db.execute("INSERT INTO run_lookup VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
-                   "parent_id=excluded.parent_id,cover_open=excluded.cover_open", projection.lookup)
+                   "parent_id=excluded.parent_id,cover_open=excluded.cover_open "
+                   "WHERE (run_lookup.parent_id,run_lookup.cover_open) IS NOT "
+                   "(excluded.parent_id,excluded.cover_open)", projection.lookup)
         existing_system_name = db.execute(
             "SELECT run_id,parent_id,depth,ordinal FROM system_names WHERE run_id=?", (run_id,),
         ).fetchone()

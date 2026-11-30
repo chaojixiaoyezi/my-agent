@@ -51,8 +51,15 @@ from ..conversation.authority import (
     CONVERSATION_WORKSPACE_TASK_ID_ATTR,
     CONVERSATION_WORKSPACE_TASK_STATUS_ATTR,
 )
-from ..conversation.compact_carry import compact_overflow_carry
+from ..conversation.bot_tool_policy import BotExecutionGuard, bot_execution_scope
+from ..conversation.compact_carry import compact_overflow_carry, native_compact_carry_from_result
+from ..conversation.compact_guard import (
+    ConversationCompactCircuitOpenError,
+    ConversationCompactError,
+    local_compact_recovery_exhausted,
+)
 from ..conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
+from ..conversation.compact_tool_identity import compact_tool_ref_key
 from ..conversation.control_commands import conversation_task_attributes
 from ..conversation.goal_progress_fuse import reset_goal_progress_fuse
 from ..conversation.host_notices import (
@@ -67,9 +74,15 @@ from ..conversation.host_notices import (
 from ..conversation.learning_source import LEARNING_SOURCE_KEY, thread_source_projection
 from ..conversation.turn_resume_notice import PROVIDER_RESUME_LIMIT_NOTICE, turn_resumed_notice_text
 from ..gateway_compact_context import build_gateway_compact_load_request
+from ..gateway_model_observation import GatewayModelObservation
 from ..local_storage.diagnostics import local_store_stage_timing_scope
+from ..memory_archive.compact_tool_output_refs import CARRIED_RUNTIME_ONLY_FIELD
+from ..runtime_db.recovery_guard import is_retryable_projection_read
 from ..runtime_errors import DataCorruptionError, fallback_error_code
+from ..settings.model_profiles import capture_selected_model_read
+from ..settings.model_scope import selected_model_scope
 from ..settings.runtime_guard_config import runtime_guard_data
+from ..tooling.delegated_scope import delegated_read_only_scope
 from ..tooling.mcp_client import sanitize_credentials
 from ..tooling.operation_verification import public_operation_verification
 from . import (
@@ -89,15 +102,19 @@ from .audit_service import (
     audit_request_processing,
 )
 from .event_points import turn_ended, turn_started
+from .foreground_transcript import GatewayForegroundTranscriptSink
+from .input_delivery_service import validate_steer_closeout_replay
 from .io import (
     gateway_response_path,
     read_json_file_report,
     read_json_snapshot,
 )
 from .lease_service import refresh_processing_lease, start_lease_heartbeat
+from .main_activity import GatewayMainActivitySink
 from .paths import (
     claimed_request_chunk_path,
     gateway_paths,
+    gateway_paths_from_root,
 )
 from .recovery import (
     _gateway_request_attempts,
@@ -482,7 +499,6 @@ def _gateway_preparation_read(context):
     try:
         yield
     except Exception as error:
-        from ..runtime_db.recovery_guard import is_retryable_projection_read
 
         if is_retryable_projection_read(error):
             raise GatewayProjectionReadDeferred(context, reason=error.reason) from error
@@ -490,8 +506,6 @@ def _gateway_preparation_read(context):
 
 
 def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, park=True):
-    from ..settings.model_profiles import capture_selected_model_read
-    from ..settings.model_scope import selected_model_scope
 
     prompt = str(context.request.get("prompt") or context.request.get("goal") or "").strip()
     with _gateway_preparation_read(context):
@@ -514,7 +528,6 @@ def _run_gateway_ask_with_model(context: request_context.GatewayAskRunContext, *
 
 
 def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunContext, *, captured=None, park=True):
-    from ..gateway_model_observation import GatewayModelObservation
 
     request = context.request
     prompt = str(request.get("prompt") or request.get("goal") or "").strip()
@@ -573,8 +586,6 @@ def _configure_gateway_main_activity(context: request_context.GatewayAskRunConte
     writer = context.on_chunk
     if not isinstance(writer, BufferedChunkStreamWriter) or not writer.rich_transcript or not conversation.thread_id:
         return
-    from .foreground_transcript import GatewayForegroundTranscriptSink
-    from .main_activity import GatewayMainActivitySink
 
     progress_writer = None
     request_path = getattr(context, "request_path", None)
@@ -918,7 +929,6 @@ def _run_gateway_turn_with_conversation_compact_steps(
             if park:
                 return (yield from context.agent.run_steps(prompt, params=run_params))
             return context.agent.run(prompt, params=run_params)
-        from ..tooling.delegated_scope import delegated_read_only_scope
 
         with delegated_read_only_scope(True):
             if park:
@@ -947,8 +957,6 @@ def _run_gateway_turn_with_conversation_compact_steps(
         run_params.capability_presentation = value
         run_params.capability_presentation_evaluated = True
 
-    from ..conversation.compact_tool_identity import compact_tool_ref_key
-    from ..memory_archive.compact_tool_output_refs import CARRIED_RUNTIME_ONLY_FIELD
 
     baseline = [row for row in carried_archive_tool_calls if not row.get(CARRIED_RUNTIME_ONLY_FIELD)]
     progress = _GatewayCompactProgressCursor(len(baseline), compact_tool_ref_key(baseline[-1]) if baseline else None)
@@ -978,12 +986,10 @@ def _run_gateway_turn_with_conversation_compact_steps(
         run_params.capability_presentation_callback = retain_presentation
         run_params.capability_presentation_observer = partial(
             request_binding.record_capability_presentation_observation, context)
-        from ..conversation.bot_tool_policy import BotExecutionGuard, bot_execution_scope
 
         if isinstance(run_params, _BotGatewayRunParams) and bot_guard is None:
             bot_guard = BotExecutionGuard(run_params.bot_execution_policy, carried_archive_tool_calls)
         _run_started = time.monotonic()
-        from ..conversation.compact_guard import ConversationCompactCircuitOpenError
 
         if stage_timing is not None:
             stage_timing.bind(context.agent, run_params.stages, request_id=run_params.request_id)
@@ -993,7 +999,6 @@ def _run_gateway_turn_with_conversation_compact_steps(
         except ConversationCompactCircuitOpenError as circuit_err:
             trigger = str(getattr(run_params, "compact_trigger_source", "") or "")
             if trigger in ("", COMPACT_TRIGGER_PREFLIGHT):
-                import logging
                 logging.getLogger(__name__).warning("Preflight compact circuit open, proceeding with degrade_without_compact: %s", circuit_err)
                 if observer is not None:
                     observer.compact_recovery = None
@@ -1009,13 +1014,11 @@ def _run_gateway_turn_with_conversation_compact_steps(
             return result, current
         recovery = getattr(observer, 'compact_recovery', None) if observer is not None else None
         if recovery is not None and getattr(recovery, 'degraded', False):
-            from ..conversation.compact_guard import local_compact_recovery_exhausted
             raise local_compact_recovery_exhausted(
                 capacity=recovery.degraded_capacity, recovery_facts=recovery.degraded_recovery_facts)
         made_progress = progress.advance(getattr(result, 'archive_tool_calls', None),
             authority=request_binding.gateway_runtime_authority(context.request, context.request_id),
             request_id=context.request_id)
-        from ..conversation.compact_carry import native_compact_carry_from_result
 
         native_compact_carry = native_compact_carry_from_result(result)
         released_input_ids = native_compact_carry.released_input_ids if native_compact_carry is not None else ()
@@ -1041,12 +1044,10 @@ def _run_gateway_turn_with_conversation_compact_steps(
             )
         except ConversationCompactCircuitOpenError as circuit_err:
             if run_params.compact_trigger_source == COMPACT_TRIGGER_PREFLIGHT:
-                import logging
                 logging.getLogger(__name__).warning("Preflight compact circuit open during overflow, proceeding with degrade_without_compact: %s", circuit_err)
                 return result, current
             raise
         consecutive_no_progress = 0 if made_progress else consecutive_no_progress + 1
-    from ..conversation.compact_guard import ConversationCompactError
 
     raise ConversationCompactError(
         f"同一请求连续{consecutive_no_progress}次上下文恢复没有确认的新工具执行进展，仍无法安全继续；"
@@ -1816,8 +1817,6 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
     kind = str(response.get("kind") or "").strip()
     ask_request = context["request"]
     if kind == "steer_closeout_replay":
-        from .input_delivery_service import validate_steer_closeout_replay
-        from .paths import gateway_paths_from_root
 
         # 重放回执属于已认领队列所在的 Gateway，不能从执行 owner 工作区推导。
         original_root = context["request_path"].parent.parent.parent

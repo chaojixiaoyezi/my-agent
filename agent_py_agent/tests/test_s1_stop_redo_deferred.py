@@ -92,6 +92,22 @@ def test_only_not_started_admission_refusals_and_index_gaps_are_deferrable():
     assert not deferrable_stop_error(OSError("controlled failure"))
 
 
+def test_child_replacement_does_not_abort_an_independent_frozen_stop(main_task, monkeypatch):
+    agent, _link, _record, scope, _store = main_task
+    manager = agent.subagents
+    original, sibling = _child(agent, scope), _child(agent, scope)
+    _record_cleanups(monkeypatch)
+    assert cleanup_subagent_stops(prepare_subagent_stops(agent, [_request(original)]))["ok"]
+    successor = manager.lifecycle.prepare_runner_attempt(original.id)
+    assert successor.runner_active_attempt_id != original.runner_active_attempt_id
+    batch = prepare_subagent_stops_for_cleanup(agent, [_request(original), _request(sibling)])
+    result = cleanup_subagent_stops(batch)
+    assert not result["ok"] and [row["run_id"] for row in result["failed"]] == [original.id]
+    assert [row["run_id"] for row in result["cancelled"]] == [sibling.id]
+    assert manager.load(sibling.id).status == "CANCELLED"
+    assert manager.load(original.id).runner_active_attempt_id == successor.runner_active_attempt_id
+
+
 def test_deferred_authority_refusal_is_redone_and_the_whole_tree_converges(main_task, monkeypatch):
     agent, _link, _record, scope, store = main_task
     child = _child(agent, scope)

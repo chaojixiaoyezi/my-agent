@@ -12,6 +12,8 @@ python_bin="$root/bundle/runtime/bin/python3"
 export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 "$python_bin" -m pip wheel --no-deps --no-build-isolation "$source_dir" --wheel-dir "$root/wheels"
 wheel="$root/wheels/my_agent-0.3.0-py3-none-any.whl"
+# 复用同版本运行时也要安装本次生成的 wheel，依赖仍按原 extra 增量解析。
+"$python_bin" -m pip install --no-compile --no-deps --force-reinstall "$wheel"
 "$python_bin" -m pip install --no-compile "$wheel[scale,secrets]"
 # 只给普通3.14补同版binary wheel；3.14t不能使用cp314轮子，旧解释器仍沿原extra安装。
 normal_314="$("$python_bin" -c 'import sys, sysconfig; print(sys.version_info[:2] == (3, 14) and not sysconfig.get_config_var("Py_GIL_DISABLED"))')"

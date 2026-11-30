@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -100,6 +101,60 @@ def _write_processing_request(paths, request_id: str, attempts: int, prompt: str
         },
     )
     return request_path
+
+
+def test_periodic_recovery_cursor_defers_busy_record_and_visits_neighbors(tmp_path):
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        ProcessingRecoveryScan,
+        _RecoveryContext,
+        recover_gateway_processing_slice,
+    )
+
+    agent = _make_recovery_agent(tmp_path)
+    paths = gateway_paths(agent)
+    _ensure_gateway_dirs(paths)
+    busy = _write_processing_request(paths, "gwreq-r9-busy", 1, "写入中")
+    others = [
+        _write_processing_request(paths, f"gwreq-r9-{i}", 1, "健康请求")
+        for i in range(4)
+    ]
+    scan = ProcessingRecoveryScan()
+    context = _RecoveryContext(time.time(), 2, 1, False, agent, None)
+
+    def page():
+        return recover_gateway_processing_slice(paths, scan, context, limit=2, slice_ms=1_000)
+
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_busy():
+        with locked_json_path(busy):
+            locked.set()
+            assert release.wait(timeout=15)
+
+    writer = threading.Thread(target=hold_busy)
+    writer.start()
+    try:
+        assert locked.wait(timeout=5)
+        for _ in range(20):
+            report = page()
+            assert report.summary["checked"] <= 2
+            if not scan.more:
+                break
+        assert not scan.more and busy.exists()
+        assert all((paths.inbox / item.name).exists() for item in others)
+        release.set()
+        writer.join(timeout=5)
+        assert not writer.is_alive()
+        for _ in range(20):
+            page()
+            if not scan.more:
+                break
+        assert not busy.exists() and (paths.inbox / busy.name).exists()
+    finally:
+        release.set()
+        writer.join(timeout=5)
+        scan.close()
 
 
 def test_gateway_processing_recovery_requeues_then_fails_after_attempt_limit():

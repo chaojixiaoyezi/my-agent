@@ -18,6 +18,8 @@ from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..runtime_errors import DataCorruptionError
+from .io import read_json_snapshot
 from .recovery_pending_index import (
     ProjectionReadUnavailableError,
     directory_page,
@@ -25,6 +27,9 @@ from .recovery_pending_index import (
     projection_file_stamp,
     projection_key,
 )
+from .request_owner_binding import frozen_request_owner
+from .request_ready_schema import initialize_ready_index
+from .request_ready_schema import ready_index_database as _database
 
 _log = logging.getLogger(__name__)
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
@@ -74,19 +79,15 @@ class ActiveShardRead:
     generation: str = ""
 
 
-# LLM: 只拼路径，不建库；与就绪索引共用同一个文件，库锁与提交也共用。
-# 函数用途: 活动索引与就绪索引同库，按待派发目录求库路径。
-def _database(inbox: Path) -> Path:
-    from .request_ready_index import _database as ready_database
-
-    return ready_database(inbox)
-
-
 # LLM: 状态只在本进程内有效；键是库路径字面，不同拼写各算一份（只会多核对一轮，不会误判覆盖）。
 # 函数用途: 取得（必要时登记）本进程对该库的启动核对状态。
 def _pass_state(db_path: Path) -> _Pass:
     with _STATE_LOCK:
-        return _PASSES.setdefault(str(db_path), _Pass())
+        key = str(db_path)
+        state = _PASSES.get(key)
+        if state is None:
+            state = _PASSES[key] = _Pass()
+        return state
 
 
 # LLM: 分片键必须是状态范围匹配的“粗化”：凡 _stop_request_owner_matches(payload, scope) 为真的记录，
@@ -95,9 +96,6 @@ def _pass_state(db_path: Path) -> _Pass:
 #   永远匹配不到任何会话，落到不会被状态读取的分片。
 # 函数用途: 由请求正文求它所属的 owner 分片键。
 def active_request_shard(payload: dict) -> str:
-    from ..runtime_errors import DataCorruptionError
-    from .request_owner_binding import frozen_request_owner
-
     if not isinstance(payload, dict) or not payload:
         return "unreadable:"
     try:
@@ -167,9 +165,7 @@ def _active_schema(db: sqlite3.Connection) -> str:
 #   否则就绪维护车道的只读快路径会撞上缺表。
 # 函数用途: 在新开的写连接上确保就绪索引与活动索引两组表都存在，返回活动索引代次。
 def _ensure_schemas(db: sqlite3.Connection) -> str:
-    from .request_ready_index import _initialize
-
-    _initialize(db)
+    initialize_ready_index(db)
     return _active_schema(db)
 
 
@@ -400,8 +396,6 @@ def _valid_leaf(name: str) -> bool:
 #   正文损坏、权限与路径校验失败仍按原样记为不可读。
 # 函数用途: 推进本进程启动核对的一段，返回 (新目录序号, 新游标, 是否到尾, {名字: 分片})。
 def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, str, bool, dict[str, str]]:
-    from .io import read_json_snapshot
-
     folder, cookie = state.folder, state.cookie
     observed: dict[str, str] = {}
     with private_projection_connection(db_path, blocking=False, read_only=True) as db:

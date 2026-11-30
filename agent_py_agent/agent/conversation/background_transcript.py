@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
+from ..gateway_parts import request_event_hub
+from ..gateway_parts.stream_events import committed_model_events, workflow_step_event
+from . import display_archive
 from .agent_tool_approval import AgentToolApprovalSinkMixin
 from .background_history import BackgroundTurnHistory
 from .background_im_progress import close_background_progress, make_background_progress
@@ -35,6 +38,7 @@ from .channels import (
     thread_channel,
 )
 from .compact_progress import normalize_conversation_compact_progress
+from .display_archive import validate_display_archive_reference
 from .display_checkpoint import DisplayCheckpointWriter
 from .tool_input_progress import ToolInputProgressSinkMixin
 
@@ -98,7 +102,6 @@ BACKGROUND_TRANSCRIPT_EVENT_PHASES = frozenset(
 
 def public_workflow_step_display(event: object) -> dict[str, object] | None:
     """复用步骤流白名单生成公开显示；不信任旁带text、工具输入或任意元数据。"""
-    from ..gateway_parts.stream_events import workflow_step_event
 
     public = workflow_step_event(event)
     if not public:
@@ -833,10 +836,9 @@ class BackgroundTranscriptSink(AgentToolApprovalSinkMixin, ToolInputProgressSink
         self.publication_gate.write("history", PublicationWrite(record, self._write_event, withhold_record))
 
     def _archive_rows(self, rows, *, withhold_record: bool = False):
-        from .display_archive import archive_display_rows
 
         return self.publication_gate.publish("archive", PublicationWrite(
-            rows, lambda value: archive_display_rows(self.agent, thread_id=self.thread_id, rows=value),
+            rows, lambda value: display_archive.archive_display_rows(self.agent, thread_id=self.thread_id, rows=value),
             withhold_record,
         ))
 
@@ -1198,7 +1200,6 @@ def _bounded_display_payload(payload, thread_id):
                     result[key] = value[:BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS // 4 if key == "text" else 128]
             reference = payload.get("display_archive_ref")
             if type(reference) is dict and len(reference) <= 6:
-                from .display_archive import validate_display_archive_reference
 
                 try:
                     ref, _ = _copy_display_payload(reference, 2048)
@@ -1236,19 +1237,17 @@ def append_background_transcript_event(
     seq = _append_background_transcript_event(agent, source=source, kind=kind, phase=phase, block_id=block_id,
                                               payload=payload)
     if seq:
-        _publish_transcript_notice_hint(agent)
+        _publish_transcript_notice_hint(agent, str(source.thread_id).strip())
     return seq
 
 
 # LLM: 键取本 Agent 会话存储根，与通知水位同一来源；Agent 没有会话存储时不发。只发可丢的唤醒提示。
 # 函数用途: 告诉停泊在本 Agent 会话上的通知长轮询：有新的过程事件。
-def _publish_transcript_notice_hint(agent: object) -> None:
+def _publish_transcript_notice_hint(agent: object, thread_id: str) -> None:
     storage = getattr(getattr(agent, "conversation_store", None), "storage", None)
     root = getattr(storage, "root", None)
     if root is not None:
-        from ..gateway_parts.request_event_hub import publish_notice_hint
-
-        publish_notice_hint(root, "transcript")
+        request_event_hub.publish_notice_hint(root, "transcript", thread_id=thread_id)
 
 
 # 函数用途: 在展示锁内把一条后台过程事件放进本线程事件环，返回其序号（参数不合法时为 0）。
@@ -1418,9 +1417,8 @@ def _thinking_archive_payload(sink: object | None, text: str) -> dict:
                 return {"history_incomplete": True}
             reference = sink._archive_rows(rows)
         else:
-            from .display_archive import archive_display_rows
 
-            reference = archive_display_rows(sink.agent, thread_id=sink.thread_id, rows=rows)
+            reference = display_archive.archive_display_rows(sink.agent, thread_id=sink.thread_id, rows=rows)
         return {"display_archive_ref": reference}
     except Exception:  # noqa: BLE001 - 展示失败仍应保留原有的有界预览。
         return {"history_incomplete": True}
@@ -1503,7 +1501,6 @@ def _scrub_turn_payload(turn_red: object, payload: Mapping[str, object]) -> dict
 # LLM: 只由原sink方法调用，同一实例状态保存原call幂等和显示档位；拆出以保持类尺寸，不新增账或入口。
 # 函数用途: 将已净化的完整响应提交到原后台详情页，丢弃旧候选并复用原通道净化。
 def _commit_model_response(sink: BackgroundTranscriptSink, payload: dict) -> None:
-    from ..gateway_parts.stream_events import committed_model_events
 
     if isinstance(payload, dict) and sink._redaction_active():
         rows = payload.get("messages")

@@ -8,12 +8,13 @@ import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import io
+from agent_py_agent.agent.gateway_parts import gateway_history_index, io
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
@@ -28,7 +29,7 @@ def test_history_append_has_fixed_read_decode_and_lock_budget(tmp_path, monkeypa
             handle.write(json.dumps({"id": f"old-{number}", "content": "x" * 512}) + "\n")
     decoded, read_bytes, lock_seconds = [], [], []
     original_loads, original_open = json.loads, Path.open
-    original_transition = io.locked_file_transition
+    original_transition = gateway_history_index.locked_file_transition
 
     def loads(value, *args, **kwargs):
         decoded.append(1)
@@ -70,7 +71,7 @@ def test_history_append_has_fixed_read_decode_and_lock_budget(tmp_path, monkeypa
 
     monkeypatch.setattr(json, "loads", loads)
     monkeypatch.setattr(Path, "open", observed_open)
-    monkeypatch.setattr(io, "locked_file_transition", transition)
+    monkeypatch.setattr(gateway_history_index, "locked_file_transition", transition)
     payload = {"id": "fresh", "status": "done", "content": "finished"}
     assert io.append_gateway_history_once(paths, payload) is True
     assert io.append_gateway_history_once(paths, payload) is False
@@ -102,6 +103,49 @@ def test_history_replay_conflict_and_restart_are_point_updates(tmp_path):
     assert _index(paths).get("b") == second
     assert len(index.page(after="", limit=128)) == len(before) == 2
     assert io.append_gateway_history_once(paths, corrected) is False
+
+
+def test_settled_history_follower_returns_while_later_export_is_paused(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path)
+    index = _index(paths)
+    writer = gateway_history_index._HistoryWriter()
+    monkeypatch.setattr(gateway_history_index, "_history_writer", lambda _path: writer)
+    monkeypatch.setattr(gateway_history_index, "_BATCH_LIMIT", 2)
+    monkeypatch.setattr(gateway_history_index, "_BATCH_WAIT", 5)
+    stage, flush = index._stage_appends, index._flush_pending
+    first, admit_later = threading.Event(), threading.Event()
+    later, release_later = threading.Event(), threading.Event()
+
+    def stage_appends(db, batch):
+        if {entry.request_id for entry in batch} == {"first", "second"}:
+            first.set()
+            assert admit_later.wait(5)
+        return stage(db, batch)
+
+    def flush_pending(db):
+        if db.execute("SELECT 1 FROM history WHERE request_id='third' AND export_pending=1").fetchone():
+            later.set()
+            assert release_later.wait(5)
+        return flush(db)
+
+    monkeypatch.setattr(index, "_stage_appends", stage_appends)
+    monkeypatch.setattr(index, "_flush_pending", flush_pending)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        two = [pool.submit(index.append, {"id": name}) for name in ("first", "second")]
+        try:
+            assert first.wait(5)
+            third = pool.submit(index.append, {"id": "third"})
+            with writer.ready:
+                assert writer.ready.wait_for(lambda: len(writer.pending) == 1, timeout=5)
+            admit_later.set()
+            assert later.wait(5)
+            done, _ = wait(two, timeout=1, return_when=FIRST_COMPLETED)
+            assert len(done) == 1 and next(iter(done)).result() is True
+            assert not third.done()
+        finally:
+            admit_later.set()
+            release_later.set()
+        assert all(future.result(timeout=5) for future in (*two, third))
 
 
 def test_history_concurrent_completions_and_replay_commit_once(tmp_path):

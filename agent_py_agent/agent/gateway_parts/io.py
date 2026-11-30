@@ -51,7 +51,7 @@ from ..common.nofollow_fs import (
 from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
 from ..runtime_errors import DataCorruptionError, runtime_error_report
-from .paths import GatewayPaths
+from .paths import GatewayPaths, gateway_paths_from_root
 
 try:
     import fcntl
@@ -377,13 +377,12 @@ def _gateway_receipt_root(path: Path) -> Path | None:
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
 # 函数用途: 对已封存的规范文件路径提供精确字节读口。
 def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True) -> bytes | None:
-    from .owner_retention import lookup_sealed_receipt
-    from .paths import gateway_paths_from_root
-
     path = Path(path)
     root = _gateway_receipt_root(path)
     if root is None:
         return None
+    from .owner_retention import lookup_sealed_receipt
+
     return lookup_sealed_receipt(gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair)
 
 

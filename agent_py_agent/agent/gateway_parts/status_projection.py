@@ -2,10 +2,24 @@
 # 模块用途: 将同源会话领域事实投影为 Gateway/本地状态页，展示可信角色、权限和上下文，未知不补零。
 from __future__ import annotations
 
+from datetime import datetime
+
 from ..conversation.context_usage import context_usage_from_thread
 from ..conversation.im_task_status import im_task_status_facts
 from ..conversation.model_metrics import public_model_metrics
 from ..tooling.self_context import permission_self_context
+
+
+def background_started_at(value: object) -> float:
+    """将后台工作的已记录开始时间投影为秒。"""
+    if isinstance(value, (float, int)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except ValueError:
+            pass
+    return 0.0
 
 
 # LLM: 身份只认可信 home；上下文和最近请求计时均取原线程投影，未计时不补零或冒充回合墙钟。

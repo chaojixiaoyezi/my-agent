@@ -53,7 +53,7 @@
 
 ```bash
 # .dockerignore 只把生产源码和依赖清单送入 builder，本地 data/memory/logs 不进入 context。
-docker build -f deploy/Dockerfile -t my-agent:latest .
+docker build -f deploy/Dockerfile --build-arg MY_AGENT_GIT_SHA="$(git rev-parse --verify HEAD)" -t my-agent:latest .
 # 在最终 runtime/security context 中验 bwrap；必须退出 0。
 docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m \
   --cap-drop=ALL --security-opt=no-new-privileges \

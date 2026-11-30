@@ -6,14 +6,16 @@ import os
 import stat
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..conversation import background_transcript
 from ..conversation.message_stream import read_background_response_page
 from ..conversation.store import ConversationStore
-from ..conversation.store_messages import MessageStore
+from ..conversation.store_messages import MessageStore, _transcript_revision
 
 # 进程内只保存空页和源版本，不保存通知正文；独立事件中心容量，默认ring=0同样生效。
 _EMPTY_PAGE_CAPACITY_COUNT = 512
@@ -59,7 +61,6 @@ def _plain_message_source_stamp(store, thread_id):
 def _segmented_message_stamp(store, thread_id):
     if type(store) is not ConversationStore or type(store.messages) is not MessageStore or store.messages.storage is not store.storage:
         return None
-    from ..conversation.store_messages import _transcript_revision
 
     try:
         revision = _transcript_revision(store.storage.message_path(thread_id))
@@ -197,7 +198,6 @@ class _NoticeWatch:
     # LLM: S4-5n：初始水位取本次读取的读前观测（不晚于原构造时刻），之后的探针一律重新观测。
     # 函数用途: 绑定线程与 owner 弱引用，并记录唤醒判断的初始水位。
     def __init__(self, store, thread_id, owner_agent):
-        import weakref
 
         self._store = store
         self._thread_id = thread_id
@@ -212,7 +212,6 @@ class _NoticeWatch:
     #   停泊探针按默认值每次重新观测：S5-4c 先走 lstat 快路径，它给不出结论时才做完整观测。
     # 函数用途: 读取本线程消息源与后台过程流的唤醒水位。
     def read_stamp(self, *, pre_read=False):
-        from ..conversation.background_transcript import peek_background_transcript_stamp
 
         try:
             source = None if pre_read else _unchanged_plain_source(self._store, self._thread_id, self._before[0])
@@ -229,7 +228,7 @@ class _NoticeWatch:
         except (OSError, ValueError, TypeError, AttributeError):
             source = None
         agent = self._owner_agent() if self._owner_agent is not None else None
-        transcript = peek_background_transcript_stamp(agent, self._thread_id) if agent is not None else ()
+        transcript = background_transcript.peek_background_transcript_stamp(agent, self._thread_id) if agent is not None else ()
         return source, transcript
 
     def anchor_transcript(self, stamp):

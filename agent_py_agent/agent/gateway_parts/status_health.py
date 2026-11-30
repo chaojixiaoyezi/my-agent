@@ -190,6 +190,7 @@ def status_health(server) -> dict:
         "http": {
             "parked": deferred.parked_count() if deferred is not None else None,
             "parked_wakes": _wake_summary(),
+            "parked_notice_hints": health_metrics.PARKED_NOTICE_HINTS.snapshot(),
             "sse_active": stream_pool.active_count if stream_pool is not None else None,
             # S5-5：各车道工作线程、当前排队数、最近窗口排队等待 p50/p95/max 与累计过期/拒绝数。
             "lanes": http_lane_status(getattr(server, "server", None)),

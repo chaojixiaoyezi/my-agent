@@ -804,6 +804,46 @@ def test_c4_build_includes_cli_backend_and_lark_resources(c4_build_case, source)
     assert (case.output / 'my-agent-test.cli-linux-x86_64.run').stat().st_mode & 0o777 == 0o755
 
 
+@pytest.mark.parametrize('wheel_commit,explicit,expected', [
+    ('b'*40, None, 'b'*40), ('', 'C'*40, 'c'*40), ('', None, ''),
+])
+def test_private_bundle_replaces_previous_release_identity(c4_build_case, monkeypatch, wheel_commit, explicit, expected):
+    case = c4_build_case
+    (case.root / 'native/feishu-cli-host.linux-x86_64').write_bytes(b'native backend')
+    lark = case.root / 'native/lark_cli'
+    lark.mkdir()
+    (lark / 'release.json').write_text('{}')
+    previous = case.root / 'runtime/my-agent-release.json'
+    previous.write_text(json.dumps({'commit': 'a'*40, 'git_sha': 'a'*40}))
+    info = case.package.parent / 'my_agent-0.3.0.dist-info'
+    info.mkdir()
+    (info / 'my-agent-release.json').write_text(json.dumps({'commit': wheel_commit}))
+    if explicit:
+        monkeypatch.setattr(sys, 'argv', [*sys.argv, '--commit', explicit])
+
+    assert build.main() == 0
+    manifest = json.loads((case.root / 'release.json').read_text())
+    assert manifest['commit'] == expected
+    with tarfile.open(case.output / 'my-agent-test.cli-linux-x86_64.tar.gz') as archive:
+        for stamp in (previous, info / previous.name):
+            path = stamp.relative_to(case.root).as_posix()
+            raw = archive.extractfile('bundle/' + path).read()
+            assert json.loads(raw) == {'commit': expected, 'git_sha': expected}
+            assert manifest['files'][path]['sha256'] == hashlib.sha256(raw).hexdigest()
+
+
+def test_private_bundle_rejects_conflicting_explicit_build_identity(c4_build_case):
+    case = c4_build_case
+    previous = case.root / 'runtime/my-agent-release.json'
+    previous.write_text(json.dumps({'commit': 'a'*40}))
+    info = case.package.parent / 'my_agent-0.3.0.dist-info'
+    info.mkdir()
+    (info / 'my-agent-release.json').write_text(json.dumps({'commit': 'b'*40}))
+    with pytest.raises(ValueError, match='--commit 与本次 wheel 的构建提交不一致'):
+        build.write_release_identity(case.root, case.package, 'c'*40)
+    assert json.loads(previous.read_text()) == {'commit': 'a'*40}
+
+
 @pytest.mark.parametrize('missing', ['backend', 'lark_cli'])
 def test_c4_build_refuses_missing_cli_backend_before_publishing(c4_build_case, missing):
     case = c4_build_case
@@ -951,7 +991,7 @@ def test_prepare_runtime_removes_all_python3_managed_markers_only_from_copy(tmp_
     for name in ("bin", "lib", "include", "share"):
         (root / name).mkdir(parents=True)
     python = root / "bin/python3"
-    python.write_text("#!/bin/sh\nexit 0\n")
+    python.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RELEASE_TEST_CALLS\"\n")
     python.chmod(0o755)
     versions = ("python3.11", "python3.12", "python3.14", "python3.14t")
     for version in versions:
@@ -959,7 +999,11 @@ def test_prepare_runtime_removes_all_python3_managed_markers_only_from_copy(tmp_
         marker.parent.mkdir()
         marker.write_text("managed source runtime")
     script = Path(__file__).resolve().parents[2] / "scripts/private_release/prepare_runtime.sh"
-    subprocess.run(["bash", str(script), str(root), str(tmp_path / "source")], check=True, capture_output=True)
+    calls = tmp_path / "calls"
+    subprocess.run(["bash", str(script), str(root), str(tmp_path / "source")], check=True, capture_output=True,
+                   env=dict(os.environ, RELEASE_TEST_CALLS=str(calls)))
+    expected = f"-m pip install --no-compile --no-deps --force-reinstall {root}/wheels/my_agent-0.3.0-py3-none-any.whl"
+    assert expected in calls.read_text().splitlines()
     for version in versions:
         assert not (root / "bundle/runtime/lib" / version / "EXTERNALLY-MANAGED").exists()
         assert (root / "lib" / version / "EXTERNALLY-MANAGED").read_text() == "managed source runtime"

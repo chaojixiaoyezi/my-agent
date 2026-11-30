@@ -19,13 +19,16 @@ from threading import Event, Lock, local
 
 from ..backends import ModelResponse, ProviderRequestOptions
 from ..backends.errors import ProviderTimeoutError
+from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
+from ..backends.reply_diagnostics import remember_model_call
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..capability import runtime_config_reload
 from ..capability.config import CapabilityConfig
 from ..common.cancellation import raise_if_cancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..common.managed_owner_generation import require_agent_managed_owner_generation
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import (
     continuation_interrupt_scope,
@@ -34,16 +37,32 @@ from ..concurrency.interrupt import (
     register_interrupt_wakeup,
 )
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, register_item_local_reset
+from ..conversation import background_shutdown
 from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
 from ..io.sqlite_scope import release_idle_scope_connections
+from ..llm_scale import hot_path
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
+from ..model_request_selection import before_model_request_send
+from ..observability.concurrency_metrics import llm_inflight, owner_model_activity_scope
 from ..prompting_parts.cache_layout import prompt_cache_layout
-from ..runtime_context import ThreadLocalAgentAttribute
+from ..runtime_context import (
+    ThreadLocalAgentAttribute,
+    current_subagent_attempt_id,
+    current_subagent_run_id,
+)
+from ..scheduler.effect_scope import scheduler_effect_scope
+from ..settings.reasoning_effort import (
+    clear_next_call_reasoning_level,
+    next_call_override_owned,
+    request_reasoning_options,
+)
+from ..subagents import runner_control
 from ..tooling.content_transport_policy import MAX_INLINE_WRITE_CONTENT_CHARS
 from ..tooling.runtime_contracts import ToolChoice
 from ._runtime_params import ToolLoopExecuteParams
+from .model import llm_metrics, response_provenance
 from .model.call_runtime import (
     ModelCallTimeoutFacts,
     logical_model_call_id,
@@ -70,6 +89,7 @@ from .model.context_pressure import (
     record_provider_context_observation,
     request_budget_failure_response,
 )
+from .model.im_wait_activity import model_wait_activity
 from .native_tool_protocol import (
     model_turn_tool_choice,
     native_tool_use_active,
@@ -87,6 +107,7 @@ from .runner.stage_trace import (
 )
 from .runtime.guidance import (
     active_turn_input_has_unconfirmed_delivery,
+    mark_injected_turn_input_submitted,
     restore_turn_input_after_failed_provider_call,
 )
 from .tool_ir_guidance import unforwarded_runtime_guidance
@@ -420,7 +441,6 @@ def _record_run_cost(request: ModelGenerateParams, response: object) -> None:
 
     model 优先取 backend.model_name,缺则回退 config.model_name(部分后端不暴露 model_name 但 config 有)。
     """
-    from .model.llm_metrics import cost_ledger_for_agent, record_run_cost
 
     config = getattr(request.agent, "config", None)
     owner = str(getattr(config, "my_agent_owner_id", "") or "")
@@ -428,7 +448,7 @@ def _record_run_cost(request: ModelGenerateParams, response: object) -> None:
     backend = getattr(request.agent, "backend", None)
     backend_model = getattr(backend, "model_name", "")
     model = str(backend_model or getattr(config, "model_name", "") or "")
-    record_run_cost(owner, run_id, model, response, ledger=cost_ledger_for_agent(request.agent),
+    llm_metrics.record_run_cost(owner, run_id, model, response, ledger=llm_metrics.cost_ledger_for_agent(request.agent),
                     api_base=str(getattr(backend, "api_base", "") or ""))
 
 
@@ -850,8 +870,6 @@ def _provider_timeout_record(
 
 def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
     """从运行线程认领本轮身份；工作池和重试始终核对原宿主的同一执行轮。"""
-    from ..runtime_context import current_subagent_attempt_id, current_subagent_run_id
-    from ..subagents.runner_control import runner_attempt_cancelled
 
     run_id = current_subagent_run_id(agent)
     if not run_id or not (attempt_id := current_subagent_attempt_id(agent)):
@@ -859,7 +877,7 @@ def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
     manager = agent.subagents
 
     def require_current_attempt() -> None:
-        if runner_attempt_cancelled(manager, run_id, attempt_id):
+        if runner_control.runner_attempt_cancelled(manager, run_id, attempt_id):
             raise _RunnerModelStoppedBeforeSend(f"子代理执行轮已停止，模型请求未发送（run={run_id}, attempt={attempt_id}）。")
 
     return require_current_attempt
@@ -1148,9 +1166,8 @@ def _finish_model_generation(request: ModelGenerateParams, state: _ModelGenerati
     # 结清后本调用不再算在途：同一 owner 账本上别的会话一开新调用就可能把明细裁掉，签发来源和统计读完前须保留。
     with state.ledger.retain_call(state.call_id):
         record_model_call_finished(state.ledger, state.call_id, response)
-        from .model.response_provenance import stamp_response_provenance
 
-        stamp_response_provenance(request.params, state.ledger, state.call_id, response)
+        response_provenance.stamp_response_provenance(request.params, state.ledger, state.call_id, response)
         from ._finalization_service import FinalizationService
 
         FinalizationService(request.agent).checkpoint_model_usage(request.params)
@@ -1666,7 +1683,6 @@ def _generate_through_wall_guard_steps(
             if segment is not None:
                 timing.finish(segment)
 
-    from ..conversation.background_shutdown import start_background_model_work_item
 
     results: _GenerationResultQueue = _GenerationResultQueue()
     agent = request.agent
@@ -1716,7 +1732,7 @@ def _generate_through_wall_guard_steps(
             def start_worker():
                 if is_interrupted():
                     _interrupt_worker()
-                start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
+                background_shutdown.start_background_model_work_item(worker, on_proven_not_started=worker_retention.release)
 
             parked = _ParkedModelCall(
                 request, state, results, worker, timeout, wake, start_worker,
@@ -1856,10 +1872,6 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     # LLM 热路径 RED + token + USD 成本埋点(审计 #19):计时 + 成败 + token + cost 发到默认
     # registry,/metrics 暴露。record_llm_call/record_llm_cost 内部异常隔离,绝不影响下面真实调用。
     # llm_inflight(§6-A2):在飞 LLM 并发 gauge——"1000 用户扇出成多少并发模型调用"的实测值。
-    from ..backends.gateway_helpers import provider_attempt_observer
-    from ..llm_scale.hot_path import global_llm_admission_slot
-    from ..observability.concurrency_metrics import llm_inflight, owner_model_activity_scope
-    from .model.llm_metrics import is_pre_send_rejection, record_llm_call, record_llm_cost
 
     start = time.monotonic()
     label = type(backend).__name__
@@ -1891,7 +1903,7 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
         admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
-        with global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent):
+        with hot_path.global_llm_admission_slot(**admission_options), owner_model_activity_scope(state.agent):
             llm_inflight(1)
             try:
                 _workflow_request_limits(backend, state.params)
@@ -1905,15 +1917,15 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
                 if isinstance(exc, _RunnerModelStoppedBeforeSend):
                     state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
                 not_sent = not transport_attempted[0] and (
-                    state.liveness.runner_admission_failed or is_pre_send_rejection(exc)
+                    state.liveness.runner_admission_failed or llm_metrics.is_pre_send_rejection(exc)
                 )
-                record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
+                llm_metrics.record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
                 raise
             finally:
                 llm_inflight(-1)
-    record_llm_call(label, time.monotonic() - start, response, ok=True)
+    llm_metrics.record_llm_call(label, time.monotonic() - start, response, ok=True)
     # 真实 USD 成本按 model 累计(审计 #19 残余)；自部署端点上没配单价的模型不记保守默认价。
-    record_llm_cost(model, response, api_base=str(getattr(backend, "api_base", "") or ""))
+    llm_metrics.record_llm_cost(model, response, api_base=str(getattr(backend, "api_base", "") or ""))
     return response
 
 
@@ -1995,9 +2007,6 @@ def _register_call_before_send(backend, prompt: str, state: _ModelGenerationStat
 #   失败即 provider I/O 未开始；只在 _CallLiveness 复核通过时被调用。
 # 函数用途: 在真正发出请求前完成本次调用的登记与插话提交。
 def _mark_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
-    from ..common.managed_owner_generation import require_agent_managed_owner_generation
-    from ..model_request_selection import before_model_request_send
-    from .runtime.guidance import mark_injected_turn_input_submitted
     from .subagent.model_selection import mark_subagent_business_request_submitted
 
     # 受管原代次在任何登记/插话提交前复核；失效时provider I/O未开始。
@@ -2116,7 +2125,6 @@ def _provider_request_options(backend, state: _ModelGenerationState, *, forced: 
     remaining, output_limit = _workflow_request_limits(backend, getattr(state, "params", None))
     if not bool(getattr(backend, "supports_provider_request_options", False)):
         return None
-    from ..settings.reasoning_effort import request_reasoning_options
 
     system_instruction = str(getattr(state, "system_instruction", "") or "")
     first_event_timeout = (
@@ -2149,7 +2157,6 @@ def _provider_request_options(backend, state: _ModelGenerationState, *, forced: 
 #   下一次调用恢复用户配置的强度。惰性导入避免模块级循环依赖；伪 params / 缺失 params 时为无操作。
 # 函数用途: 清除挂在 params 上的「紧邻下一次调用」档位覆盖。
 def _clear_next_call_reasoning_override(params: object) -> None:
-    from ..settings.reasoning_effort import clear_next_call_reasoning_level
 
     clear_next_call_reasoning_level(params)
 
@@ -2159,7 +2166,6 @@ def _clear_next_call_reasoning_override(params: object) -> None:
 #   是则在调用结束时清。这样同一次续跑的超时重试保持降档、下一次逻辑调用自然恢复。
 # 函数用途: 判断本次逻辑调用是否负责清除「紧邻下一次调用」的档位覆盖。
 def _owns_next_call_override(params: object) -> bool:
-    from ..settings.reasoning_effort import next_call_override_owned
 
     return next_call_override_owned(params)
 
@@ -2200,8 +2206,6 @@ def _generate_with_request_options(backend, prompt: str, state: _ModelGeneration
 # LLM: 两条组装路径共用的唯一发送点；诊断只读记录形状（tools 数、输出条目类型/长度），不改载荷、结果或重试。
 # 函数用途: 发出一次模型请求，在原活性守卫内观察等待，结束后保存只读形状证据。
 def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, kwargs: dict[str, object]):
-    from ..backends.reply_diagnostics import remember_model_call
-    from .model.im_wait_activity import model_wait_activity
 
     waiter = model_wait_activity(state)
     liveness = getattr(state, 'liveness', None)
@@ -2242,15 +2246,12 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
 #   （见 generate_model_response 的逻辑调用级归属判定）。事件根须在原begin CAS获准后才进入backend，不持原store锁跨请求。
 # 函数用途: 组装一次模型请求参数，取得当前事件操作资格后调用模型后端；普通任务不写scheduler。
 def _do_backend_generate(backend, prompt: str, state: _ModelGenerationState):
-    from ..scheduler.effect_scope import scheduler_effect_scope
 
     _generate_started = time.monotonic()
     with scheduler_effect_scope(state.agent, getattr(state.params, 'task_id', ''), state.call_id, kind='model'):
         result = _generate_with_request_options(backend, prompt, state)
     if os.environ.get("MY_AGENT_STAGE_DEBUG") == "1":
         # 诊断行走 stderr（gateway 的 nohup 2>&1 已并入日志文件）。
-        import sys
-
         print(
             "gateway run stage request_id=%s run_id=%s stage=model_generate"
             " elapsed_ms=%s"

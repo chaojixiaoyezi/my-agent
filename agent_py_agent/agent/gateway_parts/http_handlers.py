@@ -15,6 +15,7 @@ typed slash commands. System commands must resolve before active-turn steering
 or queue writes so their syntax never reaches transcript or model execution.
 """
 
+import errno
 import hashlib
 import json
 import math
@@ -26,10 +27,13 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from ..attempt import sandbox as attempt_sandbox
+from ..attempt.egress_broker import egress_status
 from ..auth.middleware import (
     LOCAL_CREDENTIAL_REQUIRED,
     _handler_peer_ip,
@@ -46,6 +50,7 @@ from ..common.log_redaction import redact_sensitive_value
 from ..common.memory_headroom import memory_admission_status
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..common.runtime_manifest import runtime_manifest_status
+from ..conversation import agent_tool_approval
 from ..conversation.agent_activity import (
     PROJECTION_REASON_PREFIX,
     PROJECTION_TRANSIENT_WARNING,
@@ -75,10 +80,16 @@ from ..conversation.control_commands import (
     parse_conversation_task_command,
 )
 from ..conversation.message_stream import NoticeDisplayCapabilities
+from ..conversation.store import ConversationStore
 from ..conversation.store_usage import unknown_purpose_key_counts
+from ..owner_wake_discovery import existing_conversation_store_roots
 from ..plugin_host.errors import HostAPIError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.config import AgentConfig
+from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
+from ..user_space.owner_resolver import _owner_id, resolve_owner_home
+from . import bounded_http_server, control_service, request_worker
+from . import status_health as status_health_module
 from .channel_health import adapter_process_facts
 from .client_service import execute_gateway_client_memory, read_gateway_client_history
 from .control_operation_service import (
@@ -91,6 +102,8 @@ from .control_operation_service import (
 )
 from .control_service import (
     GatewayControlScope,
+    TurnStopTargetUnavailable,
+    _scope_request_payload,
     active_turn_guidance_dedupe_key,
     bind_gateway_control_scope_owner,
     execute_gateway_conversation_control,
@@ -99,6 +112,15 @@ from .control_service import (
     resolve_gateway_scope_owner,
     resolve_loaded_gateway_scope_agent,
     steer_active_conversation_if_running,
+)
+from .conversation_status_view import (
+    _scope_key,
+    _view,
+    admin_binding_read_view,
+    is_snapshot_conversation_control,
+    notice_page_read_view,
+    read_snapshot_conversation_control,
+    request_admin_binding_refresh,
 )
 from .daemon_control import (
     get_running_pid,
@@ -109,6 +131,13 @@ from .event_points import prompt_queued
 from .execution_target import execution_target_payload
 from .http_input_receipt import gateway_http_input_status_payload
 from .http_lanes import http_enqueued_at, lane_queue_ms
+from .idle_notice_page import (
+    capture_notice_watch,
+    notice_cursor_reset,
+    notice_pre_read_stamps,
+    read_idle_message_page,
+)
+from .im_dispatch_policy import IM_DISPATCH_KEY, capture_gateway_input_context
 from .inbox_fairness import GatewayInboxRefused, reserve_gateway_inbox
 from .input_delivery_service import (
     bind_gateway_input_active_locked,
@@ -131,6 +160,7 @@ from .io import (
     write_json_file_atomic,
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
+from .notice_page_delivery import NoticePage, NoticePageDelivery
 from .owner_retention import GatewayArchiveCoveragePending
 from .paths import GatewayPaths
 from .progress_reader import read_progress_lines
@@ -141,7 +171,16 @@ from .read_views import (
     register_gateway_read_view,
 )
 from .request_client import GatewayAskExecutionOptions
+from .request_context import GatewayDelegatedScopeError, gateway_delegated_read_only
+from .request_owner_binding import bind_request_owner, frozen_request_owner
+from .request_space import REQUEST_SPACE_KEY
+from .request_worker import (
+    _admin_channel_identity_enabled_for_config,
+    admin_private_host_paths,
+    private_channel_identity,
+)
 from .response_renderer import read_gateway_terminal_envelope_report
+from .status_model_summary import status_model_summary
 from .workspace_scope import GatewayWorkspaceScopeError
 
 # wait=0 即时通知在 socket 超时前留出的 503 JSON 序列化与回写余量（秒）。
@@ -412,16 +451,13 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     # 用量账两项进程内诊断计数同样直接读内存：没绑记账范围的探测次数、用量账里读到的未知用途键。
     response["usage_accounting"] = _usage_accounting_diagnostics()
     # G4/G5：模型命令沙箱对本机 Gateway 端口的隔离事实（applied / unavailable:<原因> / not_applicable），与沙箱对象同一来源。
-    from ..attempt.sandbox import gateway_bound_ports, gateway_isolation_status
 
-    response["gateway_isolation"] = gateway_isolation_status(gateway_bound_ports())
+    response["gateway_isolation"] = attempt_sandbox.gateway_isolation_status(attempt_sandbox.gateway_bound_ports())
     # Layer 3：owner 出站代理状态（not_started / running / closed、计数与最近一次 egress=unavailable:<原因>）；
     #   不含令牌、socket 路径或 owner 列表。
-    from ..attempt.egress_broker import egress_status
 
     response["egress"] = egress_status()
     middleware = getattr(server, "auth_middleware", None)
-    from .status_model_summary import status_model_summary
 
     response.update(status_model_summary(server, trusted=True))
     response["uncredentialed_loopback_by_endpoint"] = middleware.uncredentialed_loopback_snapshot() if middleware else {}
@@ -434,9 +470,8 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
         response["adapter_facts_error"] = runtime_error_report(exc, context="gateway.status.adapter_facts")
     # S0-5：常开的轻量健康观测；读取失败只记错误码，状态页本身不能因此 500。
     try:
-        from .status_health import status_health
 
-        response["health"] = status_health(server)
+        response["health"] = status_health_module.status_health(server)
     except Exception as exc:  # noqa: BLE001 - 健康观测失败不影响状态页
         response["health_error"] = runtime_error_report(exc, context="gateway.status.health")
     if state_load_error:
@@ -1107,8 +1142,6 @@ def _payload_load_error(path, exc: BaseException, context: str) -> dict[str, Any
 # LLM: 原认证/HostActor/media/receipt-first不变；delivery_intent只选原auto/queue分派，坏值零准备，queue两Count禁活动追加且纳入digest。任务只由原goal/prompt解析，客户端system_task不授信。
 # 函数用途: 接受一次原消息或命令，经宿主准备冻结owner后提交；明确新排队不误投已有回合，未指定仍沿原auto语义。
 def _read_http_delegated_scope(handler, body: dict) -> bool | None:
-    from ..tooling.delegated_scope import is_delegated_read_only
-    from .request_context import GatewayDelegatedScopeError, gateway_delegated_read_only
 
     try:
         return is_delegated_read_only(gateway_delegated_read_only(body))
@@ -1529,10 +1562,6 @@ def _freeze_http_ask_workspace(agent, prepared):
 
 
 def _prepare_http_gateway_input(server, scope, payload):
-    from .im_dispatch_policy import IM_DISPATCH_KEY, capture_gateway_input_context
-    from .request_owner_binding import bind_request_owner, frozen_request_owner
-    from .request_space import REQUEST_SPACE_KEY
-    from .request_worker import admin_private_host_paths
 
     if REQUEST_SPACE_KEY in payload:
         raise ValueError("客户端不能指定宿主受理空间快照")
@@ -1643,7 +1672,6 @@ def _authenticated_control_capacity(handler, *, enabled=True):
 def handle_client_turn_stop(handler, server) -> None:
     if require_trusted_source(handler):
         return
-    from .control_service import TurnStopTargetUnavailable, execute_client_turn_stop
 
     if server is None:
         handler._send_json(500, {"ok": False, "error_code": "CONTROL_SERVICE_UNAVAILABLE",
@@ -1654,7 +1682,7 @@ def handle_client_turn_stop(handler, server) -> None:
         if _deny_scoped_mutation(handler, body):
             return
         with _authenticated_control_capacity(handler):
-            result = execute_client_turn_stop((handler, server), body)
+            result = control_service.execute_client_turn_stop((handler, server), body)
     except GatewayLockDeadlineExpired as error:
         send_gateway_lock_busy(handler, error)
         return
@@ -1729,7 +1757,6 @@ def handle_control(handler, server) -> None:
 
 
 def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, *, read_only):
-    from ..tooling.delegated_scope import delegated_read_only_scope
 
     if server.agent is None:
         handler._send_json(500, {'error': 'server control service not initialized'})
@@ -1737,10 +1764,6 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
     with delegated_read_only_scope(read_only):
         if command.kind == "status":
-            from .conversation_status_view import (
-                is_snapshot_conversation_control,
-                read_snapshot_conversation_control,
-            )
 
             if is_snapshot_conversation_control(command):
                 if not _http_conversation_id(body):
@@ -1984,10 +2007,6 @@ def _notice_page_reusable_activity(page: dict[str, object], thread: object) -> b
 # LLM: Same authenticated notices and ownership projection; wait is optional and bounded, never a completion fact.
 # 函数用途: 返回原用户通知，可选等待提示后重读，不改变原请求与游标。
 def _build_notice_page(agent, paths, scope, read_options, owner, version, *, publication, watch_enabled, view=None):
-    from ..user_space.owner_resolver import _owner_id
-    from .conversation_status_view import _scope_key
-    from .idle_notice_page import capture_notice_watch
-    from .notice_page_delivery import NoticePage
 
     watch = None
     binding = None
@@ -2113,27 +2132,7 @@ def handle_client_notices(handler, server) -> None:
         seconds = min(NOTICES_MAX_WAIT_SECONDS, wait) if wait > 0 else 0
     except (TypeError, ValueError, OverflowError):
         seconds = 0
-    from functools import partial
 
-    from ..user_space.owner_resolver import _owner_id
-    from .bounded_http_server import (
-        current_deferred_watch,
-        schedule_deferred_binding_delivery,
-        verified_delivery_binding,
-    )
-    from .control_service import _scope_request_payload
-    from .conversation_status_view import (
-        _view,
-        admin_binding_read_view,
-        notice_page_read_view,
-        request_admin_binding_refresh,
-    )
-    from .notice_page_delivery import NoticePage, NoticePageDelivery
-    from .request_worker import (
-        _admin_channel_identity_enabled_for_config,
-        _resolve_request_owner_from_config,
-        private_channel_identity,
-    )
 
     agent = server.agent
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
@@ -2143,10 +2142,10 @@ def handle_client_notices(handler, server) -> None:
     publication = getattr(server, "admin_binding_publication", None) if dynamic else None
 
     def resolve_binding(snapshot):
-        owner = _resolve_request_owner_from_config(agent.config, payload, agent.home_paths.root, binding_snapshot=snapshot)
+        owner = request_worker._resolve_request_owner_from_config(agent.config, payload, agent.home_paths.root, binding_snapshot=snapshot)
         return owner, _owner_id(owner)
 
-    previous = current_deferred_watch()
+    previous = bounded_http_server.current_deferred_watch()
     if dynamic and publication is None:
         code, result = NoticePageDelivery.binding_denied("身份来源尚未就绪")
         handler._send_json(code, result)
@@ -2193,18 +2192,18 @@ def handle_client_notices(handler, server) -> None:
                         "message": f"发送前会话绑定无法核验（{type(exc).__name__}），请保留游标重新连接。", "effect": "not_started"})
                     return
             if (page.binding is not None and publication is not None and publication.supports_hot_reads
-                    and verified_delivery_binding(previous, publication, previous.binding_version) is None):
+                    and bounded_http_server.verified_delivery_binding(previous, publication, previous.binding_version) is None):
                 denied, result = NoticePageDelivery.binding_denied()
                 handler._send_json(denied, result)
                 return
             handler._send_payload(code, "application/json; charset=utf-8", page.payload)
 
         if publication is not None and not publication.supports_hot_reads:
-            if not schedule_deferred_binding_delivery(handler, previous, publication, previous.binding_version, deliver):
+            if not bounded_http_server.schedule_deferred_binding_delivery(handler, previous, publication, previous.binding_version, deliver):
                 denied, result = NoticePageDelivery.binding_denied("当前连接未取得私聊通知的最终授权工位")
                 handler._send_json(denied, result)
         else:
-            actual = verified_delivery_binding(previous, publication, previous.binding_version) if publication else None
+            actual = bounded_http_server.verified_delivery_binding(previous, publication, previous.binding_version) if publication else None
             deliver(actual)
         return
     options = dict(
@@ -2614,7 +2613,6 @@ def _send_agent_control_error(handler, error: AgentControlError) -> None:
 # LLM: 热/冷共用原异常/结构化错误分类，不解析正文；只有明确权限或owner码可升级为安全拒绝。
 # 函数用途: 为通知产生点保留机器可判定的失败种类，未知错误保持原调用阶段的保守分类。
 def _gateway_notice_failure_kind(error, default="corrupt_or_unknown"):
-    import errno
 
     if isinstance(error, Mapping):
         values = [error.get("error_code"), error.get("reason_code")]
@@ -2717,7 +2715,6 @@ def read_gateway_client_notices(
     notice_watch=None,
 ) -> dict[str, object]:
     """返回当前 thread 的活动投影、后台过程事件与 after 之后的通知。"""
-    from ..conversation.store import ConversationStore
 
     display = display if display is not None else NoticeDisplayCapabilities()
     conversation_id = str(getattr(scope, "conversation_id", "") or "").strip()
@@ -2774,7 +2771,6 @@ def read_gateway_client_notices(
             agent_activity=ConversationAgentActivity().to_dict(),
         )
     thread_id = str(getattr(thread, "thread_id", "") or "")
-    from .idle_notice_page import notice_pre_read_stamps
 
     # S4-5n：游标重置判定与等待水位共用同一次读前消息源观测（只在本次读取内有效）。
     with notice_pre_read_stamps():
@@ -2795,7 +2791,6 @@ def read_gateway_client_notices(
     )
     activity = conversation_agent_activity(owner_agent, store, thread_id, display_thread=thread)
     activity_payload = activity.to_dict()
-    from .idle_notice_page import read_idle_message_page
 
     notices, cursor, notices_ok = read_idle_message_page(
         owner_agent, store, thread_id, scope=scope, after=after, display=display,
@@ -2838,9 +2833,6 @@ def _read_cold_owner_notice_projection(
     cursor_thread_id: str | None = None,
     notice_watch=None,
 ) -> dict[str, object]:
-    from ..conversation.store import ConversationStore
-    from ..owner_wake_discovery import existing_conversation_store_roots
-    from ..user_space.owner_resolver import resolve_owner_home
 
     idle_activity = ConversationAgentActivity().to_dict()
     payload = _empty_gateway_notice_response(
@@ -2901,7 +2893,6 @@ def _read_cold_owner_notice_projection(
 
     _updated_at, _root_key, store, thread = max(candidates, key=lambda item: item[:2])
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
-    from .idle_notice_page import notice_pre_read_stamps
 
     # S4-5n：与热 owner 路径相同，游标重置判定与等待水位共用一次读前消息源观测。
     with notice_pre_read_stamps():
@@ -2911,7 +2902,6 @@ def _read_cold_owner_notice_projection(
             notice_watch(store, thread_id, None)
     payload["thread_id"] = thread_id
     payload["binding_state"] = "confirmed"
-    from .idle_notice_page import read_idle_message_page
 
     notices, cursor, notices_ok = read_idle_message_page(
         base_agent, store, thread_id, scope=scope, after=after, display=display,
@@ -2931,7 +2921,6 @@ def _read_cold_owner_notice_projection(
 # LLM: 游标重置只在已鉴权线程与已核实消息源尺寸之上判定，返回稳定的重置响应形状。
 # 函数用途: 需要重置游标时返回重置响应，否则返回 None。
 def _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
-    from .idle_notice_page import notice_cursor_reset
 
     reason = notice_cursor_reset(store, thread_id, cursor_thread_id, after)
     if not reason:
@@ -2993,10 +2982,9 @@ def _gateway_agent_permission_requests(
     root_task_id = str(getattr(thread, "workspace_task_id", "") or "").strip()
     if not root_task_id:
         return []
-    from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals
 
     try:
-        return list_pending_agent_tool_approvals(
+        return agent_tool_approval.list_pending_agent_tool_approvals(
             agent,
             root_task_id=root_task_id,
         )

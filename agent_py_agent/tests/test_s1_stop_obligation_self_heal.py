@@ -6,7 +6,7 @@ import json
 import time
 
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
-from agent_py_agent.agent.gateway_parts import stop_convergence
+from agent_py_agent.agent.gateway_parts import io, stop_convergence
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.stop_convergence import STOP_PROOF_NAMES
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
@@ -55,6 +55,34 @@ def _pending_stop(gateway, monkeypatch, request_id, message_id):
     code, body = _stop(gateway, message_id)
     assert code == 202 and body["control_state"] == "stop_convergence_pending", body
     return path, release, body["operation_id"]
+
+
+def test_stop_maintenance_page_shares_one_budget_after_side_effects(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    clock = _Clock()
+    monkeypatch.setattr(clock, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(io, "time", clock)
+    operation_ids = [f"gwctl-msg-{number:032x}" for number in range(3)]
+    for operation_id in operation_ids:
+        stop_convergence.note_stop_obligation(paths, operation_id)
+
+    attempts = []
+
+    def advance(_agent, _paths, operation_id):
+        current = io.gateway_request_remaining_seconds()
+        io._mark_gateway_request_started()
+        assert io.gateway_request_remaining_seconds() == current
+        attempts.append((operation_id, current))
+        clock.now += operations._STOP_LANE_STEP_SECONDS * 0.6
+        return True
+
+    monkeypatch.setattr(operations, "_advance_stop_obligation", advance)
+    assert operations.drain_stop_obligations(agent, paths) == 0.0
+    assert [operation_id for operation_id, _ in attempts] == operation_ids[:2]
+    assert 0 < attempts[1][1] < attempts[0][1]
+    assert _obligations(gateway) == [operation_ids[2]]
+    assert operations.drain_stop_obligations(agent, paths) is None
+    assert attempts[-1][0] == operation_ids[2]
 
 
 def _fail_first_obligation_write(monkeypatch):

@@ -140,3 +140,25 @@ def test_only_proven_unpublished_is_discarded(tmp_path, monkeypatch):
     }
     assert index.pending_record(interrupted[0]) is None
     assert index.pending_record("legacy-unknown") is not None
+
+
+def test_pending_locator_repair_does_not_hold_index_writer(pending, monkeypatch):
+    from agent_py_agent.agent.subagents.services.persistence import service as persistence
+
+    service, task = pending
+    locator = service.workspace / task.id / "task.json"
+    locator.unlink()
+    write = persistence.write_private_json_file_atomic_unlocked
+    repaired = []
+
+    def verify_while_writing(path, payload):
+        # 原 SQLite 写者在此仍可用，且原 pending 尚未被清除。
+        with service.run_index.connect(write=True) as db:
+            assert db.execute("SELECT pending FROM runs WHERE run_id=?", (task.id,)).fetchone() == (1,)
+        write(path, payload)
+        repaired.append(path)
+
+    monkeypatch.setattr(persistence, "write_private_json_file_atomic_unlocked", verify_while_writing)
+    report = service.recover_pending_run_index(commit=lambda op: op())
+    assert report["recovered"] == 1 and locator in repaired
+    assert service.run_index.pending_record(task.id) is None

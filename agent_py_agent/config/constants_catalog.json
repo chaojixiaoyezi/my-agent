@@ -6633,7 +6633,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "其它",
-      "description": "S1-4：后台收敛车道推进一条停止义务时，锁等待共用的期限（秒）。"
+      "description": "S1-4：后台收敛车道推进一页停止义务时，锁等待共用的期限（秒）。"
     },
     {
       "name": "_STOP_RESPONSE_MARGIN_SECONDS",

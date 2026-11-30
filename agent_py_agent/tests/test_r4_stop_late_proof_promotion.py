@@ -1,6 +1,8 @@
 """原代 runner 四证在冻结的延窗内到齐时才自动晋升，回执和数量皆幂等。"""
 
 import errno
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -11,7 +13,7 @@ from agent_py_agent.agent.agent_core.runner.session_pool import (
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import stop_convergence as stop
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
-from agent_py_agent.tests.test_r3_stop_runner_proofs import _queued_child
+from agent_py_agent.tests.test_r3_stop_runner_proofs import _hold_pending_write, _queued_child
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
@@ -24,6 +26,83 @@ from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _thread,
 )
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+def test_pending_runner_inventory_recovers_inside_original_late_window(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    clock = _Clock()
+    monkeypatch.setattr(stop, "time", clock)
+    monkeypatch.setattr(operations, "time", clock)
+    _, child = _queued_child(gateway)
+    manager = agent.subagents
+    attempt = manager.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
+    with runner_session_lease(RunnerSessionPoolLease(manager, child.id, attempt_id=attempt)) as session:
+        clock.now = time.time()
+        with _hold_pending_write(manager, child, monkeypatch):
+            code, body = _stop(gateway, "pending-runner-late-proof")
+            assert code == 202
+            operation_id = body["operation_id"]
+            receipt_path = _receipt_path(gateway, operation_id)
+            draft = read_json_file(receipt_path)["stop_manifest"]
+            assert draft["pending_runner_freeze"] and draft["runner_refs"] == []
+            clock.now = draft["stop_started_at"] + stop.STOP_CONVERGENCE_DEADLINE_SECONDS + 1
+            operations.drain_stop_obligations(agent, paths)
+            interim = read_json_file(receipt_path)
+            assert interim["state"] == "physical_exit_unconfirmed"
+            assert not interim["result"]["details"]["convergence"]["proofs"]["physical_exit"]
+            assert _obligations(gateway) == [operation_id]
+    clock.now += 3
+    operations.drain_stop_obligations(agent, paths)
+    result = read_json_file(receipt_path)
+    assert result["state"] == "completed" and not _obligations(gateway)
+    proof = result["result"]["details"]["convergence"]
+    assert proof["proofs"] == _ALL_PROVEN and proof["late_proof_at"] == clock.now
+    assert result["stop_manifest"]["runner_refs"] == [["request", child.id, attempt, session["session_id"]]]
+
+
+def test_concurrent_session_stops_collect_all_original_proofs(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    cases = []
+    for index in range(8):
+        session, request_id = f"session-{index}", f"request-{index}"
+        thread = agent.conversation_store.threads.get_or_create({
+            "channel": "feishu", "channel_conversation_id": session, "channel_user_id": "u-1",
+            "canonical_user_id": "u-1", "owner_id": agent.home_paths.owner_id,
+            "owner_home": str(agent.home_paths.owner_home_dir),
+        })
+        path = _queued(gateway, thread, request_id)
+        payload = read_json_file(path)
+        payload["conversation"]["channel_conversation_id"] = session
+        write_json_file_atomic(path, payload)
+        cases.append((session, request_id))
+
+    release = _hold_queued_settlement(monkeypatch)
+
+    def send(case):
+        session, request_id = case
+        return _request(gateway, "POST", "/client/turn-stop", {
+            "conversation_id": session, "message_id": f"stop-{request_id}", "scope": "session",
+        })
+    with ThreadPoolExecutor(4) as workers:
+        submitted = list(workers.map(send, cases))
+    for (_, request_id), (status, body) in zip(cases, submitted, strict=True):
+        assert status == 202 and body["control_state"] in {
+            "prepared", "executing", "stop_convergence_pending",
+        }, body
+        stored = read_json_file(_receipt_path(gateway, body["operation_id"]))
+        assert stored["stop_manifest"]["candidates"]["requests"] == [request_id]
+    release()
+    deadline = time.monotonic() + 8
+    while _obligations(gateway) and time.monotonic() < deadline:
+        delay = operations.drain_stop_obligations(agent, paths)
+        if delay:
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    assert _obligations(gateway) == []
+    for (_, request_id), (_, body) in zip(cases, submitted, strict=True):
+        stored = read_json_file(_receipt_path(gateway, body["operation_id"]))
+        assert stored["state"] == "completed"
+        assert stored["result"]["details"]["convergence"]["proofs"] == _ALL_PROVEN
+        assert read_json_file(paths.terminal / f"{request_id}.json")["terminal_response"]["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("window,finishes_in_time", [

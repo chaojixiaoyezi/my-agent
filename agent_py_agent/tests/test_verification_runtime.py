@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 from agent_py_agent.agent.tooling.runtime_contracts import (
@@ -230,3 +232,44 @@ def test_whole_quoted_or_escaped_separators_are_not_outer_operators(tmp_path: Pa
     piped = _call("run_command", {"command": "pytest --junitxml ';' -q | tail -3", "working_dir": str(project)})
     details = record_tool_verification(agent, piped, _success(piped, "ok", exited)).metadata["handler_details"]
     assert details["verification_skipped"]["canonical_commands"] == ["pytest"]
+
+
+
+def test_tool_verification_can_commit_for_another_owner_during_a_slow_transaction(tmp_path, monkeypatch):
+    first, first_project, first_home = _agent(tmp_path, owner="slow")
+    other, other_project, other_home = _agent(tmp_path, owner="independent")
+    slow_opened = Event()
+    release = Event()
+    original_connect = VerificationEvidenceRepository._connect
+
+    def slow_connect(repository):
+        connection = original_connect(repository)
+        if repository.owner_root == first_home.resolve():
+            slow_opened.set()
+            if not release.wait(timeout=10):
+                connection.close()
+                raise AssertionError("test did not release the slow evidence connection")
+        return connection
+
+    def verify(agent, project):
+        call = _call("run_command", {"command": "pytest -q", "working_dir": str(project)})
+        result = _success(call, "24 passed", {"process": {"status": "exited", "return_code": 0,
+                                                          "command_succeeded": True}})
+        return record_tool_verification(agent, call, result).metadata["handler_details"]["verification_evidence"]
+
+    monkeypatch.setattr(VerificationEvidenceRepository, "_connect", slow_connect)
+    with ThreadPoolExecutor(2) as workers:
+        pending = workers.submit(verify, first, first_project)
+        try:
+            assert slow_opened.wait(timeout=5)
+            separate = workers.submit(verify, other, other_project)
+            assert separate.result(timeout=5)["status"] == "passed"
+            assert not pending.done()
+        finally:
+            release.set()
+        assert pending.result(timeout=5)["status"] == "passed"
+
+    assert VerificationEvidenceRepository(other_home).status(
+        VerificationContext("providers/feishu/users/independent", "thread-1", "root-task"),
+        root=other_project,
+    )["status"] == "passed"

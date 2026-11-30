@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import math
 import os
@@ -62,7 +63,7 @@ def _safe_ref(ref: object) -> dict[str, object]:
     ref_type = type(ref)
     if ref_type is not dict and ref_type is not MappingProxyType and not isinstance(ref, Mapping):
         return result
-    for key in ("cursor", "offset", "version", "attempt_id", "kind"):
+    for key in ("cursor", "offset", "version", "attempt_id", "kind", "notice_source"):
         try:
             value = ref.get(key)
         except Exception:
@@ -560,19 +561,26 @@ def bind_notice_target(storage_root, hub: RequestEventHub | None, owner_id: str)
             del _notice_targets[next(iter(_notice_targets))]
 
 
-# LLM: S5-4b：进程内写者要在写入对读者可见、并且已经放开写锁之后再调用。如果在锁内发提示，reactor 的非阻塞水位读会撞上这把锁，这次提示就白白读空。
-#   以下情况都静默返回：未登记、事件中心已被回收、事件中心已关闭。提示本身可丢，由分桶补查兜底；本函数不做 I/O，也不抛错。
-#   T5A-04：没有订阅者（此刻没人停泊）时不发：发布会新建主题并让它闲置保留一段时间，白占共享主题预算。
-#   停泊准入“先订阅、再复核”兜住订阅之前的写入。
-# 函数用途: 按会话存储根，向 ("notice", owner_id) 发一条通知提示。
-def publish_notice_hint(storage_root, kind: str) -> None:
+def notice_hint_source(storage_root, thread_id: str) -> str:
+    """用规范会话来源生成提示键，事件中只保留摘要。"""
+    root = os.fsencode(storage_root)
+    return hashlib.blake2b(root + b"\0" + os.fsencode(thread_id), digest_size=16).hexdigest()
+
+
+def publish_notice_hint(storage_root, kind: str, *, thread_id: str = "") -> None:
+    """放开写锁后发提示，等待者仍以正本水位复核。
+
+    只有已订阅的主题会收到提示。断开、超限、外部写入由原分桶补查覆盖。
+    """
     try:
         target = _notice_targets.get(str(storage_root))
         if target is None:
             return
         hub = target[0]()
-        if hub is not None and hub.has_subscribers(("notice", target[1])):
-            hub.publish(("notice", target[1]), kind, "", {})
+        topic = ("notice", target[1])
+        if hub is not None and hub.has_subscribers(topic):
+            metadata = {"notice_source": notice_hint_source(storage_root, thread_id)} if thread_id else {}
+            hub.publish(topic, kind, "", metadata)
     except Exception:
         return
 

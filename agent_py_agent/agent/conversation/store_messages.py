@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
 from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
+from ..gateway_parts import request_event_hub
 from ..gateway_parts.io import (
     locked_file_transition,
 )
@@ -484,14 +485,6 @@ def _transcript_revision(path: Path) -> tuple:
     return identity(path.with_suffix(".manifest.json")), identity(path)
 
 
-# LLM: S5-4b：消息落盘、放开写锁之后调用；只发可丢的唤醒提示，失败不影响已写入的消息。
-# 函数用途: 告诉停泊在本会话存储上的通知长轮询：有新消息。
-def _publish_notice_hint(storage_root) -> None:
-    from ..gateway_parts.request_event_hub import publish_notice_hint
-
-    publish_notice_hint(storage_root, "message")
-
-
 class MessageStore:
     def history_revision(self, thread_id: str) -> tuple:
         """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。"""
@@ -541,7 +534,7 @@ class MessageStore:
             recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             entry = self._append_unlocked(request)
-        _publish_notice_hint(self.storage.root)
+        request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
     # LLM: Gateway turn-start repair uses the same writer lock; missing files remain absent, thread state is untouched.
@@ -609,7 +602,7 @@ class MessageStore:
             recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
-        _publish_notice_hint(self.storage.root)
+        request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
     # LLM: 原幂等锁内先恢复布局并封口，再核完整历史、dedupe_key与内容；完整行损坏仍拒绝，不放宽身份核对。
@@ -647,7 +640,7 @@ class MessageStore:
                 },
             }
             entry = self._append_unlocked(request)
-        _publish_notice_hint(self.storage.root)
+        request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
     # LLM: store_messages 的持久化合同：读取最近真实对话，需要坏行报告时使用 recent_report，展示块不占消息数；修改须同步本领域调用方与存储回归。

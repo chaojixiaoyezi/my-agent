@@ -200,6 +200,36 @@ def copy_native_assets(root: Path, package: Path) -> None:
     copy_sandbox_helpers(root, package)
 
 
+def write_release_identity(root: Path, package: Path, override: str | None) -> str:
+    """使用本次 wheel 的提交或冻结源码显式提交，清除旧运行时的发行身份。"""
+    distributions = sorted(package.parent.glob("my_agent-*.dist-info"))
+    if len(distributions) > 1:
+        raise ValueError("发行副本包含多个 my-agent wheel 元数据目录，请清理后重建")
+    stamp = distributions[0] / "my-agent-release.json" if distributions else None
+    if stamp is not None and not stamp.resolve().is_relative_to(root):
+        raise ValueError("发行身份清单不在构建副本内")
+    recorded = ""
+    if stamp is not None and stamp.is_file():
+        identity = json.loads(stamp.read_text(encoding="utf-8"))
+        if not isinstance(identity, dict):
+            raise ValueError("wheel 发行身份必须是 JSON 对象")
+        recorded = identity.get("commit", "")
+        if identity.get("git_sha", recorded) != recorded or not isinstance(recorded, str):
+            raise ValueError("wheel 的 commit 与 git_sha 必须是相同的提交")
+    for value in (override, recorded):
+        if value and not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
+            raise ValueError("发行提交必须是完整 Git SHA")
+    if override and recorded and override.lower() != recorded.lower():
+        raise ValueError("--commit 与本次 wheel 的构建提交不一致，请重新构建")
+    commit = (override or recorded).lower()
+    manifest = json.dumps({"commit": commit, "git_sha": commit}, sort_keys=True) + "\n"
+    for path in (root / "runtime/my-agent-release.json", stamp):
+        if path is not None:
+            path.unlink(missing_ok=True)
+            path.write_text(manifest, encoding="utf-8")
+    return commit
+
+
 # LLM: 只接收一次冻结后的payload；先读随包Python版本并核原生后端完整，再编译归档，重打须用新version。
 # 函数用途: 校验保留运行资源，编译业务模块，写构建清单和离线安装器。
 def main() -> int:
@@ -209,11 +239,13 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--base-commit", required=True)
+    parser.add_argument("--commit", help="冻结源码的完整 Git SHA，须与 wheel 已知提交一致")
     parser.add_argument("--source-sha256", required=True)
     args = parser.parse_args()
     root = args.bundle.resolve()
     package = _resolve_bundled_package_dir(root)
     python_version = _bundled_python_version(root, package)
+    commit = write_release_identity(root, package, args.commit)
     relocate_console_scripts(root / "runtime")
     copy_native_assets(root, package)
     snapshot = {"schema": "my-agent.parameter-readers.v1", "readers": field_readers()}
@@ -236,7 +268,7 @@ def main() -> int:
     manifest = {
         "schema": SCHEMA, "version": args.version, "architecture": "x86_64",
         "ubuntu": ["20.04", "22.04", "24.04"], "python": python_version,
-        "base_commit": args.base_commit, "source_sha256": args.source_sha256,
+        "base_commit": args.base_commit, "source_sha256": args.source_sha256, "commit": commit,
         "format": "portable-cpython-sourceless", "compiled_modules": count,
         "protocols": {"offline_update": "drain.v1"},
         "dependencies": sorted({f"{item.metadata['Name']}=={item.version}" for item in importlib.metadata.distributions()}),

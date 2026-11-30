@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
+from ..contracts.protocol_status import (
+    SUBAGENT_ENDED_STATUSES,
+    SUBAGENT_HANDLED_TERMINAL_STATUSES,
+    SUBAGENT_RECOVERY_CLOSED_STATUSES,
+)
 from .execution.executor import TestExecutor
 from .execution.records import TestExecutionRecord
 from .model_capabilities import (
@@ -203,20 +207,8 @@ SUBAGENT_DEAD_STATUSES = frozenset({
     TaskStatus.CHANNEL_ERROR.value,
     TaskStatus.TIMEOUT.value,
 })
-SUBAGENT_HANDLED_TERMINAL_STATUSES = frozenset({
-    # "主代理已处理的终态":ABANDONED(崩溃调和)、CANCELLED(主代理主动取消收尾)、TAKEN_OVER(被接管)。
-    # CANCELLED 在此 → 自动进 RECOVERY_CLOSED(=DONE|HANDLED):被取消的子代理不再被 recovery 捡、
-    # compaction 不续传、不能当协作目标、takeover 跳过——与旧 ABANDONED 行为等价,只是状态名不再误导。
-    TaskStatus.ABANDONED.value,
-    TaskStatus.CANCELLED.value,
-    TaskStatus.TAKEN_OVER.value,
-})
 SUBAGENT_RESOLVED_TERMINAL_STATUSES = frozenset({
     TaskStatus.CANCELLED.value,
-    *SUBAGENT_HANDLED_TERMINAL_STATUSES,
-})
-SUBAGENT_RECOVERY_CLOSED_STATUSES = frozenset({
-    TaskStatus.DONE.value,
     *SUBAGENT_HANDLED_TERMINAL_STATUSES,
 })
 SUBAGENT_REUSABLE_STATUSES = frozenset({

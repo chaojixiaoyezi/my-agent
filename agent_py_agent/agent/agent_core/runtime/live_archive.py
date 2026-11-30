@@ -20,6 +20,7 @@ from ...memory_archive.runtime_fact_source import (
 )
 from ...prompting_parts.runtime_injection import runtime_injection_texts
 from ...runtime_errors import runtime_error_report
+from .minimal_tool_audit import archive_minimal_tool_audit
 from .owner_roots import runtime_archive_roots
 
 _LOGGER = logging.getLogger(__name__)
@@ -124,7 +125,6 @@ def archive_tool_call_if_enabled(
     tool_index: int,
 ) -> None:
     if not _live_archive_enabled(agent, params):
-        from .minimal_tool_audit import archive_minimal_tool_audit
         archive_minimal_tool_audit(agent, params, archive_record)
         return
     try:

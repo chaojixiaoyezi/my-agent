@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakValueDictionary
 
+from ..common import json_io
 from ..common.nofollow_fs import read_bytes_beneath
+from .io import gateway_request_remaining_seconds
 
 # 首次读取（无快照也无导出）时最多等待首个发布的秒数，超过即返回 initializing。
 READ_VIEW_FIRST_WAIT_SECONDS = 0.05
@@ -280,19 +282,12 @@ class ReadView:
         if not self._lock.acquire(blocking=blocking):
             return None
         try:
+            launch = self._reserve_worker_locked()
             self._enqueue_locked(owner, job, background=False)
-            try:
-                self._ensure_worker_locked()
-            except BaseException:
-                owner_queue = self._queue.get(owner)
-                if owner_queue is not None and owner_queue.remove_future(future):
-                    self._pending_jobs -= 1
-                    if not owner_queue:
-                        del self._queue[owner]
-                raise
             self._work.notify()
         finally:
             self._lock.release()
+        self._start_reserved_worker(launch)
 
         def discard(cancelled):
             if cancelled.cancelled():
@@ -372,7 +367,6 @@ class ReadView:
 
     # 函数用途: 踢刷新线程并在上限内等待满足 done 的发布（或一次失败的构建），返回当时的快照。
     def _kick_and_wait(self, entry: _Scope, done: Callable[[ViewSnapshot], bool], timeout: float):
-        from .io import gateway_request_remaining_seconds
 
         remaining = gateway_request_remaining_seconds()
         if remaining is not None:
@@ -437,52 +431,69 @@ class ReadView:
             entry.requested_after = max(entry.requested_after, requested_after)
             if entry.building or entry.queued:
                 return True
+            launch = self._reserve_worker_locked()
             entry.queued = True
             self._enqueue_locked(entry.owner, entry, background=background)
-            try:
-                self._ensure_worker_locked()
-            except BaseException:
-                entry.queued = False
-                owner_queue = self._queue.get(entry.owner)
-                if owner_queue is not None:
-                    target = owner_queue.background if background else owner_queue.client
-                    try:
-                        target.remove(entry)
-                        self._pending_jobs -= 1
-                    except ValueError:
-                        pass
-                    if not owner_queue:
-                        del self._queue[entry.owner]
-                raise
             self._work.notify()
         finally:
             self._lock.release()
+        self._start_reserved_worker(launch)
         return True
 
-    def _ensure_worker_locked(self) -> None:
-        dead = [worker for worker in self._workers if not worker.is_alive()]
-        for worker in dead:
-            self._workers.discard(worker)
-        available = len(self._workers) - self._busy_workers
-        needed = min(self._pending_jobs - available, self._max_workers - len(self._workers))
-        for _ in range(max(0, needed)):
-            self._worker_seq += 1
-            name = (f"read-view-{self.name}"
-                    if self._max_workers == 1
-                    else f"read-view-{self.name}-{self._worker_seq}")
-            # 3.14t 默认继承调用者 Context；后台视图不能继承发起请求的截止、授权或运输票据。
-            thread = threading.Thread(target=self._run, name=name, daemon=True)
-            self._workers.add(thread)
-            self._thread = thread
-            try:
-                Context().run(thread.start)
-            except BaseException:
-                self._workers.discard(thread)
-                self._thread = next(iter(self._workers), None)
-                if not self._workers:
+    def _reserve_worker_locked(self) -> threading.Thread | None:
+        # 尚未启动的工位也占容量。空闲退出和异常退出均由工位自身注销。
+        count = len(self._workers)
+        if count >= self._max_workers or self._pending_jobs < count - self._busy_workers:
+            return None
+        self._worker_seq += 1
+        name = (f"read-view-{self.name}"
+                if self._max_workers == 1 else f"read-view-{self.name}-{self._worker_seq}")
+        thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._workers.add(thread)
+        self._thread = thread
+        return thread
+
+    def _start_reserved_worker(self, thread: threading.Thread | None) -> None:
+        if thread is None:
+            return
+        try:
+            # Thread.start 等待新线程完成启动握手。握手期间写者和已启动读者仍可推进。
+            # 3.14t 后台视图不继承提交方的截止、授权或运输票据。
+            Context().run(thread.start)
+        except BaseException as exc:
+            abandoned = self._remove_unstarted_worker(thread, exc)
+            if abandoned is None:
+                if not isinstance(exc, Exception):
                     raise
                 _LOGGER.debug("read view worker scale-up failed view=%s", self.name)
-                break
+                return
+            for job in abandoned:
+                if isinstance(job, _CurrentRead) and job.future.set_running_or_notify_cancel():
+                    job.future.set_exception(exc)
+                elif isinstance(job, _Scope):
+                    job.notify_published()
+            raise
+
+    def _remove_unstarted_worker(
+        self, thread: threading.Thread, exc: BaseException,
+    ) -> list[_Scope | _CurrentRead] | None:
+        with self._published:
+            self._workers.discard(thread)
+            self._thread = next(iter(self._workers), None)
+            if self._workers:
+                return None
+            abandoned = []
+            for queue in self._queue.values():
+                for job in (*queue.background, *queue.client):
+                    abandoned.append(job)
+                    if isinstance(job, _Scope):
+                        job.queued = False
+                        job.last_error = type(exc).__name__
+                        job.attempts += 1
+            self._queue.clear()
+            self._pending_jobs = 0
+            self._published.notify_all()
+            return abandoned
 
     # LLM: 构建期间又有写入时（写序号前进）自动再排一次，保证读己之写最终收敛，不依赖下一次读取。
     # 函数用途: 刷新线程主循环：按 owner 轮转调度，同一 scope 严格单飞重建并发布。
@@ -668,7 +679,6 @@ class ReadView:
         path = self._export_path(scope, owner=snapshot.owner)
         if path is None:
             return True
-        from ..common.json_io import write_private_text_file_atomic_unlocked
 
         try:
             payload = {"view": self.name, "scope": scope, **snapshot.meta("ready"), "data": snapshot.data}
@@ -678,7 +688,7 @@ class ReadView:
                 return True  # 当前内存视图完整，超过持久投影预算时保留上一份更旧的种子。
             # 维护发布由本进程 per-scope 单飞负责；跨进程读只接受原子替换的完整文件。
             # 普通持久状态锁与本投影无关，不制造随 scope 数量增长的锁侧车。
-            write_private_text_file_atomic_unlocked(path, content, replace_once=True)
+            json_io.write_private_text_file_atomic_unlocked(path, content, replace_once=True)
             with os.scandir(path.parent) as entries:
                 others = []
                 for item in entries:

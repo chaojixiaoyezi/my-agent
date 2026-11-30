@@ -17,6 +17,7 @@ from pathlib import Path
 _LOGGER = logging.getLogger(__name__)
 
 from ..common import hot_json
+from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..tooling.delegated_scope import delegated_tool_denial, is_delegated_read_only
 from ..tooling.models import (
@@ -26,6 +27,8 @@ from ..tooling.models import (
     tool_promotes_task,
 )
 from ..tooling.runtime_contracts import ToolCall, ToolResult
+from ..verification import runtime as verification_runtime
+from . import tool_call_archive_record
 from .audit_dispatch import audit_privileged_tool_call
 from .parameters import (
     _one_shot_tool_call_is_duplicate,
@@ -405,10 +408,8 @@ def _tool_liveness_context(runtime_request: ToolCallRuntimeRequest) -> dict[str,
 # LLM: 所有输出按实际子调用参数与父链路沿原归档入口保存；观察回调只读原始正文，不改变模型投影或持久账，失败仍归入原执行器归档错误。
 # 函数用途: 为宿主结构化检查提供完整输出，防止预览截断或展示脱敏掩盖数据变化。
 def _archive_runtime_tool_output(runtime_request, call, outcome):
-    from .tool_call_archive_record import archive_tool_output_projection
 
     if call.tool_name == "business_assets_versions_accept" and outcome.ok:
-        from ..common.cancellation import cancellation_requested
         from .tool_loop.deliverable_closeout import adopted_delivery_receipts
 
         adoption = call.arguments.get("params")
@@ -422,7 +423,7 @@ def _archive_runtime_tool_output(runtime_request, call, outcome):
         outcome = fast_replace(outcome, result_envelope={**outcome.result_envelope,
             'tool_program_lineage':{'parent_call_id':parent.call_id,
                 'step_key':call.call_id.removeprefix(parent.call_id + '/')}})
-    projection = archive_tool_output_projection(runtime_request.agent, runtime_request.request.params,
+    projection = tool_call_archive_record.archive_tool_output_projection(runtime_request.agent, runtime_request.request.params,
         call, outcome, model_call=call if nested else runtime_request.model_call)
     if runtime_request.output_observer is not None:
         runtime_request.output_observer(str(outcome.output or ""))
@@ -500,15 +501,10 @@ def _record_passive_verification(
     call: ToolCall,
     result: ToolResult,
 ) -> ToolResult:
-    """Record advisory verification facts at the one shared tool seam.
+    """Record advisory verification facts at the one shared tool seam."""
 
-    The local import keeps the generic tool runtime independent from the
-    owner-scoped persistence package during module initialization.
-    """
 
-    from ..verification.runtime import record_tool_verification
-
-    return record_tool_verification(agent, call, result)
+    return verification_runtime.record_tool_verification(agent, call, result)
 
 
 # LLM: 局部导入，和 _record_passive_verification 一样让通用工具运行时不在模块初始化时依赖能力包子系统。
@@ -556,7 +552,6 @@ def _promote_conversation_task_for_work_tool(
         if isinstance(attrs, dict)
         else ""
     )
-    from ..common.cancellation import ToolCancelled
     from ..conversation.task_promotion import promote_conversation_task_for_run
     from ..runtime_db.recovery_guard import (
         classify_sqlite_operational_error,

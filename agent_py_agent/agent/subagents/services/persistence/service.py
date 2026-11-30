@@ -37,6 +37,7 @@ from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import sequence_strings
 from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.exceptions import ConcurrencyConflictError
+from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_errors import runtime_error_report
@@ -355,11 +356,11 @@ class SubAgentPersistenceService:
     # LLM: 2.1 热读入口（根列表、引导/组提示、逐轮能力清扫）绝不新取创建锁：当前线程已持该锁（收口短事务）时照旧
     #   锁内点修一批；否则只调度单飞后台维护，未结行由调用方按 pending 报告。覆盖不全仍由选择调用 fail closed。
     # 函数用途: 为容忍 pending 的只读选择准备索引，不在读路径上等待创建锁。
-    def prepare_run_index_for_read(self):
+    def prepare_run_index_for_read(self, *, repair_under_creation_guard: bool = True):
         state = self.run_index.stop_readiness()
         if self.read_only:
             return state
-        if state["pending"] and creation_guard_held(self.workspace):
+        if state["pending"] and repair_under_creation_guard and creation_guard_held(self.workspace):
             return self.prepare_run_index(tolerate_pending=True)
         if not state["complete"] or state["pending"] or not state["stop_ready"]:
             self._start_run_index_maintenance(state=state)
@@ -454,7 +455,7 @@ class SubAgentPersistenceService:
             "PendingCanonicalCommit", "ConcurrentRunInsert", "BlockingIOError", "SubagentCreationGuardBusy",
         })
         try:
-            report = self.backfill_run_index(batch_size=64)
+            report = self._maintain_run_index_page()
             stop_phase_budget_added = bool(report.get("stop_remaining"))
             rounds = (
                 int(report["remaining"])
@@ -477,7 +478,7 @@ class SubAgentPersistenceService:
                     break
                 else:
                     transient_retries = 0
-                report = self.backfill_run_index(batch_size=64)
+                report = self._maintain_run_index_page()
                 step += 1
                 if not stop_phase_budget_added and report.get("stop_remaining"):
                     stop_phase_budget_added = True
@@ -485,6 +486,16 @@ class SubAgentPersistenceService:
             self._run_index_maintenance_report = report
         except Exception as exc:  # noqa: BLE001 维护失败保留索引拒绝，不影响 canonical 权威状态
             self._run_index_maintenance_report = {"complete": False, "errors": [{"error_type": type(exc).__name__}]}
+
+    def _maintain_run_index_page(self):
+        state = self.run_index.stop_readiness()
+        if not state["complete"] or not state["pending"]:
+            return self.backfill_run_index(batch_size=64)
+        # 正常写者刚发 pending 时不在创建门内等待它的文件锁。
+        # 已稳定的兄弟行仍可恢复，真正未结行继续由原持久责任保护。
+        recovery = self._recover_prepared_pending(64, lambda publish: publish(), defer_busy=True)
+        return {**self.run_index.coverage(), **recovery, "loaded": 0,
+                "stop_ready": self.run_index.stop_readiness()["stop_ready"]}
 
     # LLM: 同创建锁和原 canonical guard 内按精确 ID 重读 pending；首写未发表须由定位证据和缺失事实共同证明。
     # 函数用途: 固定一批恢复中断提交，不枚举历史、不重放 canonical 写入或推进业务版本。
@@ -513,9 +524,7 @@ class SubAgentPersistenceService:
                     errors.append({"run_id": run_id, "error_type": type(exc).__name__})
         return {"recovered": recovered, "discarded": discarded, "errors": errors}
 
-    def _recover_prepared_pending(self, batch_size, commit):
-        from ....io.sqlite_pool import nonblocking_sqlite_checkout
-
+    def _recover_prepared_pending(self, batch_size, commit, *, defer_busy=False):
         identity = self._run_index_identity()
         report = {"recovered": 0, "discarded": 0, "errors": []}
         for record in self.run_index.pending_rows(batch_size=batch_size):
@@ -524,9 +533,14 @@ class SubAgentPersistenceService:
             except Exception as exc:  # noqa: BLE001 坏行仍保留，其他准确 ID 可继续
                 report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
                 continue
-            # 原发行来源失效或锁忙必须离开当前维护片，不能误报已恢复。
-            with nonblocking_sqlite_checkout():
-                result = commit(lambda: self._commit_pending(identity, record, prepared))
+            try:
+                with nonblocking_sqlite_checkout():
+                    result = commit(lambda: self._commit_pending(identity, record, prepared))
+            except BlockingIOError as exc:
+                if not defer_busy:
+                    raise
+                report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
+                continue
             if result is not None:
                 report[result] += 1
         return report
@@ -567,9 +581,12 @@ class SubAgentPersistenceService:
                 if projection is None:
                     self.run_index.discard_unpublished(run_id)
                     return "discarded"
+                # locator 先在原 guard 内恢复。若随后的索引事务未能提交，
+                # 已存在的 pending 行仍负责重放，不必持有 SQLite 写锁等待文件落盘。
+                for path, locator in repairs:
+                    write_private_json_file_atomic_unlocked(path, locator)
+                self._require_run_index_identity(identity)
                 with self.run_index.connect(write=True) as db:
-                    for path, locator in repairs:
-                        write_private_json_file_atomic_unlocked(path, locator)
                     self.run_index._write_projection(db, projection, watch=True)
                 return "recovered"
 

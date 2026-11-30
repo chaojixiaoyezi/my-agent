@@ -760,7 +760,7 @@ def _write_control_operation_json(path, payload):
 
 # S1-4：首次 POST 等待收敛时给回执落盘与 HTTP 应答留出的余量（秒）。
 _STOP_RESPONSE_MARGIN_SECONDS = 1.0
-# S1-4：后台收敛车道推进一条停止义务时，锁等待共用的期限（秒）。
+# S1-4：后台收敛车道推进一页停止义务时，锁等待共用的期限（秒）。
 _STOP_LANE_STEP_SECONDS = 10.0
 
 
@@ -1133,11 +1133,17 @@ def _has_late_stop_witnesses(manifest) -> bool:
 
 def _late_stop_proof_deadline(manifest) -> float:
     """只对本次接单时已冻结延期且准确记下投递对象的回执自动补证。"""
-    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS, stop_runner_freeze_deadline
 
     if manifest.get("late_proof_window_seconds", 0) <= STOP_CONVERGENCE_DEADLINE_SECONDS:
         return 0.0
-    return _stop_first_delivery_deadline(manifest) if _has_late_stop_witnesses(manifest) else 0.0
+    if _has_late_stop_witnesses(manifest):
+        return _stop_first_delivery_deadline(manifest)
+    if manifest.get("pending_runner_freeze"):
+        deadline = stop_runner_freeze_deadline(manifest)
+        if deadline > _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS:
+            return deadline
+    return 0.0
 
 
 def _stop_needs_drive(receipt) -> bool:
@@ -1443,7 +1449,7 @@ def _legacy_stop_unconfirmed(paths, receipt):
 #   义务除外（不会"放弃→补登记"无界循环）。
 # 函数用途: 推进一页到期的停止义务，返回距下一条到期义务的秒数（账空时 None）。
 def drain_stop_obligations(agent, paths) -> float | None:
-    from .io import gateway_request_deadline_scope
+    from .io import gateway_request_deadline_scope, gateway_request_remaining_seconds
     from .logging import _report_gateway_side_effect_error
     from .stop_convergence import (
         abandon_stop_obligation,
@@ -1454,28 +1460,31 @@ def drain_stop_obligations(agent, paths) -> float | None:
         settle_stop_obligation,
     )
 
-    page, _wait = due_stop_obligations(paths)
-    for operation_id in page:
-        error = None
-        try:
-            with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS):
+    # 整拍共用收尾期限。已提交副作用仍有耐久回执，未处理的项保留原到期顺序。
+    with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS, cleanup=True):
+        page, _wait = due_stop_obligations(paths)
+        for operation_id in page:
+            if not gateway_request_remaining_seconds():
+                break
+            error = None
+            try:
                 settled = _advance_stop_obligation(agent, paths, operation_id)
-        except GatewayLockDeadlineExpired:
-            settled = False
-        except Exception as exc:  # noqa: BLE001 - 单条失败只推迟，不影响其他义务
-            error, settled = exc, False
-        if settled:
-            settle_stop_obligation(paths, operation_id)
-            continue
-        failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None)
-        if error is not None:
-            count_stop_outcome("drain_stop_obligation_error")
-        if failures == 1:
-            _report_gateway_side_effect_error("drain_stop_obligation", operation_id, error)
-        if abandon:
-            abandon_stop_obligation(paths, operation_id)
-            count_stop_outcome("obligation_abandoned")
-            _report_gateway_side_effect_error("abandon_stop_obligation", operation_id, error)
+            except GatewayLockDeadlineExpired:
+                settled = False
+            except Exception as exc:  # noqa: BLE001 - 单条失败只推迟，不影响其他义务
+                error, settled = exc, False
+            if settled:
+                settle_stop_obligation(paths, operation_id)
+                continue
+            failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None)
+            if error is not None:
+                count_stop_outcome("drain_stop_obligation_error")
+            if failures == 1:
+                _report_gateway_side_effect_error("drain_stop_obligation", operation_id, error)
+            if abandon:
+                abandon_stop_obligation(paths, operation_id)
+                count_stop_outcome("obligation_abandoned")
+                _report_gateway_side_effect_error("abandon_stop_obligation", operation_id, error)
     return next_stop_obligation_seconds(paths)
 
 

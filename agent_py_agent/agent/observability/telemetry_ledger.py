@@ -36,6 +36,7 @@ from agent_py_agent.agent.common.nofollow_fs import (
 from ..common.log_redaction import redact_sensitive_value
 from ..local_storage.owner_read_index import (
     _APPEND_WITNESS_FULL_PREFIX_BYTES,
+    _OWNER_INDEX_MAX_PAGE_ROWS,
     _OWNER_INDEX_MAX_ROW_BYTES,
     OwnerReadIndex,
     note_owner_append,
@@ -531,7 +532,6 @@ class ToolTelemetryLedger:
             tool_name=tool_name, status=status, error_code=error_code, min_duration_ms=min_duration_ms,
             since=since, until=until))
         binding = hashlib.sha256(_encode([str(self._home), self._owner_id, filters, scan_limit]).encode()).hexdigest()
-        from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_PAGE_ROWS
         from ..user_space.directory_paging import directory_page
 
         mode = _OWNER_INDEX_MAX_PAGE_ROWS if scan_limit is None else scan_limit

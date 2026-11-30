@@ -18,6 +18,8 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from ..assets.asset_metadata import normalize_member_of
+from ..assets.mutation_ledger import AssetMutationLedger, evolution_receipt
 from ..backends import ModelResponse
 from ..backends.errors import (
     ProviderResponseError,
@@ -29,6 +31,8 @@ from ..contracts.gates.tool_guardrail import (
     consecutive_same_failure_count,
     failure_class_of_result,
 )
+from ..contracts.required_actions import settle_required_action
+from ..conversation import task_rejected_actions, tool_discovery
 from ..conversation.compact_guard import raise_if_compact_interrupted
 from ..conversation.compact_progress import (
     COMPACT_AUTHORITY_CONVERSATION,
@@ -37,7 +41,14 @@ from ..conversation.compact_progress import (
     COMPACT_SOURCE_TURN_LOCAL,
     CONVERSATION_COMPACT_PROGRESS_SCHEMA,
 )
+from ..conversation.input_tool_boundary import (
+    input_wait_expression_failure,
+    prepare_input_wait_reply,
+    reconcile_input_wait_reply,
+    record_input_wait,
+)
 from ..conversation.tool_context_window import window_tool_context_params
+from ..conversation.tool_discovery import discovery_cache_pinned
 from ..prompting_parts.builder import project_runtime_workspace_context
 from ..prompting_parts.runtime_injection import (
     RUNTIME_DELIVERY_CONTRACT_SOURCE,
@@ -2080,7 +2091,6 @@ def _natural_user_reply_step(
     if response.runtime_status in {'cancelled', 'aborted'}:
         discard_pending_natural_user_reply(params)
         return 'finish', response
-    from ..conversation.input_tool_boundary import reconcile_input_wait_reply
 
     input_verdict, response = reconcile_input_wait_reply(agent, params, response)
     if input_verdict == 'finish':
@@ -2271,7 +2281,6 @@ def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult
 
 
 def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool = True):
-    from ..conversation.task_rejected_actions import sync_task_rejected_actions
     initial_params = params
     final_prompt, final_response = "", None
     tool_rounds = params.tool_rounds
@@ -2280,7 +2289,7 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
 
     try:
         # T6-18：入口同步拒绝记录也放在 try 里，入口中断或坏账上抛同样走下面的收尾与 memo 释放。
-        sync_task_rejected_actions(agent, params)
+        task_rejected_actions.sync_task_rejected_actions(agent, params)
         while True:
             if is_interrupted():
                 final_response = _interrupted_conversation_response(agent)
@@ -2599,7 +2608,6 @@ def _model_turn_or_retry_steps(
             if _clear_first_turn_empty_repair(loop_params) is not None:
                 provider_response_repairs = 0
             return _ModelTurnOutcome("", None, False, True, provider_response_repairs, loop_params)
-        from ..conversation.input_tool_boundary import input_wait_expression_failure
 
         if (waiting_response := input_wait_expression_failure(agent, loop_params, exc)) is not None:
             return _ModelTurnOutcome('', waiting_response, True, False, provider_response_repairs, loop_params)
@@ -2781,7 +2789,6 @@ def _run_tool_round_steps(agent, request: ToolRoundExecutionRequest, *, park):
     append_tool_guardrail_action_block_hint(request)
     # 检索完备性软引导(R5b/R6c 实锤):同一工具系统失败达阈值即提醒枚举未试渠道。
     append_tool_failure_channel_hint(request)
-    from ..conversation.input_tool_boundary import prepare_input_wait_reply
     if prepare_input_wait_reply(agent, request.params):
         return request.tool_rounds, None
     final_response = completion_response_after_tool_round(
@@ -3308,7 +3315,6 @@ def _record_successful_tool(loop_params, result) -> None:
 #   收起的工具被盲调且参数校验失败时，reload_schema_after_blind_call 把它加进下一次请求的临时可见名单并附一行提示。
 # 函数用途: 记录一次工具调用、更新运行事实，并把安全结果及可忽略的可选建议续入下一轮模型上下文。
 def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
-    from ..contracts.required_actions import settle_required_action
 
     payload = record.payload
     settle_required_action(
@@ -3354,10 +3360,8 @@ def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
     # 灰度双轨：native 下同时把这次「调用+结果」记进结构化 IR 历史（与上面的文本
     # tool_context 共存），供出站翻成原生 messages；text 协议下完全不走这里。
     _record_tool_post_archive(agent, record, archive_record, result_rendered)
-    from ..conversation.input_tool_boundary import record_input_wait
     record_input_wait(agent, record.params, record.result)
-    from ..conversation.task_rejected_actions import sync_task_rejected_actions
-    sync_task_rejected_actions(agent, record.params)
+    task_rejected_actions.sync_task_rejected_actions(agent, record.params)
     if guardrail_hint:
         record.params.tool_context.append(f"[tool-loop-guardrail-hint]\n{guardrail_hint}")
     append_long_content_recovery_context(record)
@@ -3372,10 +3376,9 @@ def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
 # LLM: 搜索展示事实后写，存储失败显式上抛；调用点必须在原工具归档及IR追加之后。
 # 函数用途: 保存线程加载名而不让持久化失败丢掉已完成工具的证据。
 def _record_tool_post_archive(agent, record, archive_record, result_rendered):
-    from ..conversation.tool_discovery import persist_discovered_tools
 
     _record_tool_call_ir_if_native(record, result_rendered)
-    persist_discovered_tools(agent, record.params, archive_record)
+    tool_discovery.persist_discovered_tools(agent, record.params, archive_record)
     _observe_turn_asset_mutations(agent, record, archive_record)
 
 
@@ -3390,14 +3393,12 @@ def _observe_turn_asset_mutations(agent, record, archive_record):
         mutation_book = current_mutation_book(getattr(params, 'run_id', ''), getattr(params, 'attempt_id', ''))
         if mutation_book is None or mutation_book.registered:
             return
-        from ..assets.mutation_ledger import AssetMutationLedger, evolution_receipt
 
         home = agent.home_paths.owner_home_dir
         # 原账本聚合目标、执行与归属，整个尝试只维护同一份聚合状态。
         if not mutation_book.mutations:
             mutation_book.mutations.append({})
         state = mutation_book.mutations[0]
-        from ..assets.asset_metadata import normalize_member_of
 
         book = state.setdefault('asset_mutations', {'targets': {}, 'evidence_tags': []})
         members = list(book.get('member_of', []))
@@ -3443,7 +3444,6 @@ def _optional_result_hints(agent, record: ToolCallRecordParams, archive_record: 
 # 函数用途: 在下一模型调用前按首次发现顺序追加Schema，不让集合排序改写既有前缀。
 def _load_discovered_tools(params: ToolLoopExecuteParams, archive_record: dict[str, object], *,
                            agent: object = None) -> None:
-    from ..conversation.tool_discovery import discovery_cache_pinned
     from ..tooling.tool_search_state import (
         ordered_carried_loaded_tool_names,
         ordered_loop_loaded_tool_names,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import tarfile
 import zipfile
@@ -78,3 +79,18 @@ def test_wheel_artifact_rejects_oversized_member(tmp_path) -> None:
     findings = check_zip_findings(archive_path, max_artifact_bytes=128, max_member_bytes=16)
 
     assert any(item.code == "ARTIFACT_MEMBER_TOO_LARGE" for item in findings)
+
+
+def test_clean_package_accepts_exact_wheel_release_stamp_only(tmp_path) -> None:
+    archive_path = tmp_path / "my_agent-1.0-py3-none-any.whl"
+    stamp = "my_agent-1.0.data/data/my-agent-release.json"
+    wheel_metadata = "my_agent-1.0.dist-info/my-agent-release.json"
+    runtime_data = "my_agent-1.0.data/data/session.json"
+    current = json.dumps({"commit": "a" * 40, "git_sha": "a" * 40})
+    previous = json.dumps({"commit": "b" * 40, "git_sha": "b" * 40})
+    for source, expected in ((current, [runtime_data]), (previous, [stamp, runtime_data])):
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr(stamp, current)
+            archive.writestr(wheel_metadata, source)
+            archive.writestr(runtime_data, current)
+        assert [f.path for f in check_zip_findings(archive_path) if f.code == "RUNTIME_DATA_IN_ARTIFACT"] == expected

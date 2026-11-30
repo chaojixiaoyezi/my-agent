@@ -39,7 +39,8 @@ RUN python /opt/observer-verify/verify_owner_observer.py --skip-parent-death
 
 FROM python${py312} AS build
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE NOTICE ./
+ARG MY_AGENT_GIT_SHA
+COPY pyproject.toml setup.py package_boundary_policy.py README.md LICENSE NOTICE ./
 COPY agent_py_agent ./agent_py_agent
 # 独立venv使uv管理的3.14t与/usr/local内的3.12具有一致的包搜索路径。
 RUN uv venv --python python /opt/venv \
@@ -55,7 +56,6 @@ COPY --from=owner-observer /opt/owner-observer/bin/ /usr/local/bin/
 COPY --from=owner-observer /opt/owner-observer/lib/ /usr/local/lib/
 COPY deploy/WATCHMAN_NOTICES.md /usr/local/share/licenses/owner-observer/NOTICE.md
 COPY --from=build /opt/venv /opt/venv
-COPY --from=build /app/agent_py_agent /app/agent_py_agent
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PORT=8080 PATH="/opt/venv/bin:${PATH}"
 # 非 root:固定 uid 便于 K8s runAsUser 对齐

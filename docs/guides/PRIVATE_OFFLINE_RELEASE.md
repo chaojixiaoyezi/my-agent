@@ -107,6 +107,11 @@ export PATH="$HOME/.local/bin:$PATH"
 
 纯 Python 修复且依赖未变时，可从已校验上一版载荷复用 Ubuntu 20.04 同源 runtime/native；业务必须重新从准确 Git 提交构建 wheel，清理发行副本中的旧业务目录及旧 dist-info 后安装，不沿用旧业务 pyc。重生成清单前删除旧 release.json，防止它被纳入自身文件哈希。最终包继续执行 verify-only、原位置更新/数据字节保留、版本/新模块导入及 TUI smoke；复用运行时不等于跳过新包验证，也不把上一版三系统结果当本次重新验证。
 
+普通 wheel 从构建源码的 Git HEAD 生成 `my-agent-release.json`，安装时随 wheel 更新运行时前缀，
+同时保留一份在该 wheel 的分发元数据里。冻结源码导出不含 Git 时，请在构建 wheel 时传入
+`MY_AGENT_GIT_SHA`，或通过离线打包器 `build.py --commit` 指定冻结源码的完整提交。
+离线打包器核对已知 wheel 提交后重写发行身份，再生成逐文件清单。不具备提交证据时身份保持未知。
+
 相对源码发行，只有三个产品适配点：Landlock 启动器读取真实模块 origin；包工作区识别 `.pyc` 入口；
 参数读取方的展示元数据使用同源构建快照。Landlock 启动与断网探测显式传入 `-B`，避免 `-I` 忽略环境变量后向发行运行时写标准库缓存。快照不决定配置权限或运行路由。
 

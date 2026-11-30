@@ -32,6 +32,7 @@ from socketserver import _SocketWriter
 from typing import TYPE_CHECKING, Any
 
 from ..auth.configuration import build_gateway_auth_middleware, validate_gateway_auth_configuration
+from ..auth.middleware import compatible_gateway_headers, require_trusted_source
 from ..common import hot_json
 from ..common.cancellation import (
     CancellationToken, ToolCancelled, bind_cancellation_token, current_cancellation_token,
@@ -39,6 +40,7 @@ from ..common.cancellation import (
 from ..common.direct_socket_io import makefile_rb
 from ..common.fast_dataclass import fast_frozen
 from ..runtime_errors import runtime_error_report
+from . import http_handlers, openai_compat_routes
 from .bounded_http_server import GatewayBoundedHTTPServer
 from .http_handlers import (
     handle_admin_summary,
@@ -90,6 +92,14 @@ _ROUTE_HANDLER_ACCESSORS = {
     for routes in GATEWAY_HTTP_ROUTES.values()
     for route in routes
 }
+_route_handler_modules = {".http_handlers": http_handlers, ".openai_compat_routes": openai_compat_routes}
+
+
+def _route_module(relative_name: str):
+    # 已知路由模块的数量由固定路由表限定。缓存模块，让热路径直接读属性并保留现有惰性冷启动。
+    if (module := _route_handler_modules.get(relative_name)) is not None:
+        return module
+    return _route_handler_modules.setdefault(relative_name, importlib.import_module(relative_name, __package__))
 
 
 # 类用途: 绑定宿主 Agent、原认证服务和监听地址，标准启动必须准备 G1 凭据。
@@ -315,29 +325,25 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         if middleware is not None:
             compatible = self.path.startswith('/v1/') or self.path == '/api/llm/test'
             if compatible:
-                from ..auth.middleware import compatible_gateway_headers
-                from .openai_compat_routes import reject_untrusted, send_error
-
                 try:
                     self.headers = compatible_gateway_headers(self.headers)
                 except ValueError:
-                    send_error(self, 401, 'CAPABILITY_DENIED')
+                    openai_compat_routes.send_error(self, 401, 'CAPABILITY_DENIED')
                     return
             middleware.observe_loopback_request(self, route)
             if route.access_tier in {"credential", "admin"}:
-                from ..auth.middleware import require_trusted_source
-
                 if route.handler_module == ".business_api":
-                    from .business_api import reject_untrusted_business_source
-                    rejected = reject_untrusted_business_source(self)
+                    rejected = _route_module(route.handler_module).reject_untrusted_business_source(self)
                 else:
-                    rejected = reject_untrusted(self, middleware) if compatible else require_trusted_source(self)
+                    rejected = (
+                        openai_compat_routes.reject_untrusted(self, middleware)
+                        if compatible else require_trusted_source(self)
+                    )
                 if rejected:
                     return
         handler_accessor = _ROUTE_HANDLER_ACCESSORS[route.handler_name]
         if route.handler_module:
-            module = importlib.import_module(route.handler_module, __package__)
-            handler_accessor(module)(self, _server_instance)
+            handler_accessor(_route_module(route.handler_module))(self, _server_instance)
             return
         handler_accessor(self)()
 

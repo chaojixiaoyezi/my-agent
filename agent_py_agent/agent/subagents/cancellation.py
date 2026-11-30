@@ -115,7 +115,7 @@ def deferrable_stop_error(exc: BaseException) -> bool:
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from .services.persistence.run_index import SubagentRunIndexUnavailable
 
-    if isinstance(exc, SubagentRunIndexUnavailable):
+    if isinstance(exc, (SubagentRunIndexUnavailable, BlockingIOError)):
         return True
     if getattr(exc, "error_code", None) == "GATEWAY_LOCK_BUSY":
         return True
@@ -138,27 +138,44 @@ def prepare_subagent_stops_for_cleanup(agent: object, requests: list[CancelSubag
 
 
 def _prepare_subagent_stops(agent, requests, include_descendants, deferred):
+    if not requests:
+        return FrozenSubagentStops()
     manager = agent.subagents
     with manager.creation_guard():
-        tasks = _stop_scope_tasks(manager, requests, include_descendants)
+        current = {request.task.id: manager.load(request.task.id) for request in requests}
+        conflicts = {request.task.id for request in requests
+                     if _control_identity(current[request.task.id]) != _control_identity(request.task)}
+        if conflicts and deferred is None:
+            raise RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求选择新的执行轮")
+        tasks = _stop_scope_tasks(manager, requests, include_descendants, current)
         by_id = {task.id: task for task in tasks}
+        children = _subtree_children(tasks) if include_descendants else {}
         selected: dict[str, CancelSubagentTaskRequest] = {}
+        failed = []
+        excluded = set(conflicts)
+        if include_descendants:
+            visited = set()
+            for run_id in conflicts:
+                excluded.update(_subtree_ids(by_id, children, run_id, visited))
+        visited = set(excluded)
         for request in requests:
-            current = manager.load(request.task.id)
-            if _control_identity(current) != _control_identity(request.task):
-                raise RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求选择新的执行轮")
-            ids = subtree_run_ids(tasks, current.id) if include_descendants else [current.id]
-            by_id[current.id] = current
+            head = current[request.task.id]
+            if head.id in excluded:
+                error = RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求选择新的执行轮")
+                failed.append(_failure(head.id, error, "subagent_stop.authority"))
+                continue
+            by_id[head.id] = head
+            ids = _subtree_ids(by_id, children, head.id, visited) if include_descendants else [head.id]
             for run_id in ids:
                 # 根沿用请求的投影与控制代次；后代仍按原取消处理。
-                selected.setdefault(run_id, replace(request, task=current) if run_id == current.id else CancelSubagentTaskRequest(
+                selected.setdefault(run_id, replace(request, task=head) if run_id == head.id else CancelSubagentTaskRequest(
                     by_id[run_id], request.reason, request.kill_process, request.source,
                 ))
         signals = {
             run_id: signal_runner_attempt(run_id, request.task.runner_active_attempt_id)
             for run_id, request in selected.items()
         }
-        closed, failed = {}, []
+        closed = {}
         for run_id, request in selected.items():
             try:
                 closed[run_id] = _close_authority(manager, request)
@@ -301,24 +318,22 @@ def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Cal
     return stops, failed, attempts
 
 
-def _stop_scope_tasks(manager, requests, include_descendants):
+def _stop_scope_tasks(manager, requests, include_descendants, current):
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from .manager import SubAgentManager, request_scope_runs, select_recovery_runs
 
     if not isinstance(manager, SubAgentManager):
         return list(manager.list_runs())
     # 在原创建锁内重读授权身份；索引坏账必须在广播中断以前失败。
-    selected = {request.task.id: manager.load(request.task.id) for request in requests}
-    for request in requests:
-        if _control_identity(selected[request.task.id]) != _control_identity(request.task):
-            raise RuntimeConflictError("停止目标执行身份已变化，不能沿旧请求选择新的执行轮")
+    selected = dict(current)
     if include_descendants:
         frontier = deque(selected)
         while frontier:
             page = [frontier.popleft() for _ in range(min(len(frontier), RETENTION_SCAN_SLICE_ENTRIES))]
             tasks = request_scope_runs(manager, page, "", None)
             frontier.extend(task.id for task in tasks if task.id not in selected)
-            selected.update((task.id, task) for task in tasks)
+            for task in tasks:
+                selected.setdefault(task.id, task)
     if any(request.kill_process for request in requests):
         # 共享宿主的其它活跃轮/未结清理仍参与排他性判定，终态后代保留在原停止范围。
         for task in select_recovery_runs(manager):
@@ -688,19 +703,26 @@ def _close_pending_capability_requests(task: SubAgentTask, reason: str, *, label
 # 函数用途: 从同一创建事务的记录中列出原根及后代，抵御坏数据循环。
 def subtree_run_ids(tasks: list[SubAgentTask], root_id: str) -> list[str]:
     by_id = {task.id: task for task in tasks}
+    return list(_subtree_ids(by_id, _subtree_children(tasks), root_id, set()))
+
+
+def _subtree_children(tasks):
     children: dict[str, list[str]] = {}
     for task in tasks:
         children.setdefault(task.parent_id, []).append(task.id)
-    found, seen, pending = [], set(), [root_id]
+    return children
+
+
+def _subtree_ids(by_id, children, root_id, seen):
+    pending = [root_id]
     while pending:
         run_id = pending.pop()
         if run_id in seen:
             continue
         seen.add(run_id)
         if run_id in by_id:
-            found.append(run_id)
+            yield run_id
         pending.extend(reversed(children.get(run_id, [])))
-    return found
 
 
 # LLM: 有副作用准备阶段的错误统一保留 attempted，不改写成未开始；日志本身不授予重试执行权。

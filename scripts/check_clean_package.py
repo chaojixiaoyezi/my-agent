@@ -11,6 +11,7 @@ tar.gz/zip/wheel 成员，不依赖 Git。所有硬失败都有稳定 reason cod
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -261,6 +262,7 @@ def _member_findings(
     *,
     max_artifact_bytes: int,
     max_member_bytes: int,
+    wheel_release_stamp: str | None = None,
 ) -> list[PackageFinding]:
     findings: list[PackageFinding] = []
     total = 0
@@ -270,7 +272,7 @@ def _member_findings(
             findings.append(PackageFinding("error", "UNSAFE_ARCHIVE_PATH", name, size))
         if _is_dirty(name):
             findings.append(PackageFinding("error", "DIRTY_ARTIFACT", name, size))
-        if _is_runtime_member(name):
+        if _is_runtime_member(name) and name != wheel_release_stamp:
             findings.append(PackageFinding("error", "RUNTIME_DATA_IN_ARTIFACT", name, size))
         if size > max_member_bytes:
             findings.append(
@@ -312,6 +314,35 @@ def check_tarball_findings(
         )
 
 
+def _wheel_release_stamp(archive: zipfile.ZipFile) -> str | None:
+    """只认可标准 wheel data 位置中与同一 wheel 构建身份完全相等的清单。"""
+    matches = [
+        item for item in archive.infolist()
+        if re.fullmatch(r"my_agent-[A-Za-z0-9_.+!]+\.data/data/my-agent-release\.json", item.filename)
+    ]
+    if len(matches) != 1:
+        return None
+    item, = matches
+    wheel_name = item.filename.split(".data/data/", 1)[0]
+    try:
+        metadata = archive.getinfo(wheel_name + ".dist-info/my-agent-release.json")
+        if item.file_size > 200 or item.file_size != metadata.file_size:
+            return None
+        raw = archive.read(item)
+        if raw != archive.read(metadata):
+            return None
+        row = json.loads(raw)
+    except (KeyError, ValueError, zipfile.BadZipFile):
+        return None
+    if not isinstance(row, dict) or row.keys() != {"commit", "git_sha"}:
+        return None
+    commit = row["commit"]
+    if (isinstance(commit, str) and row["git_sha"] == commit
+            and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})?", commit)):
+        return item.filename
+    return None
+
+
 # LLM: wheel 本质是 zip；使用同一 artifact contract，避免 wheel 跳过 package cleanliness。
 # 函数用途: 检查 zip/wheel 制品中的路径、运行数据、缓存和解压后大小预算。
 def check_zip_findings(
@@ -326,6 +357,7 @@ def check_zip_findings(
             members,
             max_artifact_bytes=max_artifact_bytes,
             max_member_bytes=max_member_bytes,
+            wheel_release_stamp=_wheel_release_stamp(archive) if zip_path.suffix == ".whl" else None,
         )
 
 

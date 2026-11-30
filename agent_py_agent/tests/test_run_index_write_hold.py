@@ -121,3 +121,46 @@ def test_write_projection_matches_baseline_rows(tmp_path):
         assert db.execute("SELECT * FROM runs").fetchall() == [(task.id, 0, 7, 19.0, 0)]
         assert db.execute("SELECT * FROM run_lookup").fetchall() == [(task.id, "parent", 0)]
         assert db.execute("SELECT * FROM skill_reference_fingerprints").fetchall() == []
+
+
+def test_identical_projection_and_duplicate_pending_do_not_rewrite_rows(tmp_path):
+    index = run_index.SubagentRunIndex(tmp_path)
+    task = _task(tmp_path)
+    index.upsert(task)
+
+    with index.connect(write=True) as db:
+        before = db.total_changes
+        index.upsert(task, connection=db)
+        assert db.total_changes == before
+
+    index.mark_pending(task.id, task=task)
+    with index.committed() as db:
+        pending = db.execute(
+            "SELECT active,updated,pending FROM runs WHERE run_id=?", (task.id,),
+        ).fetchone()
+        recovery = db.execute(
+            "SELECT recovery,was_published FROM pending_commits WHERE run_id=?", (task.id,),
+        ).fetchone()
+    index.mark_pending(task.id, task=task)
+    with index.committed() as db:
+        assert db.execute("SELECT active,updated,pending FROM runs WHERE run_id=?", (task.id,)).fetchone() == pending
+        assert db.execute("SELECT recovery,was_published FROM pending_commits WHERE run_id=?", (task.id,)).fetchone() == recovery
+    assert pending == (1, 17.0, 1) and recovery[1] == 1
+
+
+def test_status_transition_preserves_unchanged_membership_rows(tmp_path):
+    index = run_index.SubagentRunIndex(tmp_path)
+    task = _task(tmp_path)
+    index.upsert(task)
+    with index.committed() as db:
+        planned = db.execute(
+            "SELECT rowid, scope_id, kind FROM membership WHERE run_id=? AND kind!='status'", (task.id,),
+        ).fetchall()
+    index.upsert(replace(task, status="PENDING"))
+    with index.committed() as db:
+        assert db.execute(
+            "SELECT rowid, scope_id, kind FROM membership WHERE run_id=? AND kind!='status'", (task.id,),
+        ).fetchall() == planned
+        assert db.execute(
+            "SELECT scope_id FROM membership WHERE run_id=? AND kind='status'", (task.id,),
+        ).fetchall() == [("PENDING",)]

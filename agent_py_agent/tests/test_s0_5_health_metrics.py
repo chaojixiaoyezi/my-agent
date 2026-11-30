@@ -309,6 +309,9 @@ def _fake_server(parked=3, streams=2):
 def test_status_health_samples_fds_off_the_request_thread(monkeypatch, pool):
     monkeypatch.setattr(status_module, "_VIEW", None)
     monkeypatch.setattr(status_module, "_FD_SAMPLES", deque(maxlen=status_module.HEALTH_FD_TREND_SAMPLE_COUNT))
+    notice_hints = hm.ShardedCounter("test_parked_notice_hints")
+    notice_hints.add("thread_batches", 3)
+    monkeypatch.setattr(hm, "PARKED_NOTICE_HINTS", notice_hints)
     sampled_on = []
     real = status_module.sqlite_pool.connection_budget_snapshot
 
@@ -331,6 +334,7 @@ def test_status_health_samples_fds_off_the_request_thread(monkeypatch, pool):
     assert fds["total"] > 0 and fds["usage_percent"] is not None and fds["trend"]["samples"] >= 1
     # S5-5：替身服务器没有车道路由与执行器，车道段为空表。
     assert health["http"] == {"parked": 3, "parked_wakes": health["http"]["parked_wakes"], "sse_active": 2,
+                              "parked_notice_hints": {"thread_batches": 3},
                               "lanes": {"lanes": {}, "window_seconds": hm.HTTP_LANE_WAIT_WINDOW_SECONDS}}
     sqlite_part = health["sqlite"]
     assert sqlite_part["totals"]["databases"] >= 1 and "sqlite_cached_by_db" not in sqlite_part["ledger"]

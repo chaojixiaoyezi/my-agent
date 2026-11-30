@@ -16,6 +16,9 @@ from __future__ import annotations
 SUBAGENT_ENDED_STATUSES = frozenset({
     "DONE", "FAILED", "BLOCKED", "CHANNEL_ERROR", "TIMEOUT", "CANCELLED", "ABANDONED", "TAKEN_OVER",
 })
+# 已结束的轮次可能仍待处理。主动取消、放弃、接管和成功结束的子代理不会自动续跑。
+SUBAGENT_HANDLED_TERMINAL_STATUSES = frozenset({"ABANDONED", "CANCELLED", "TAKEN_OVER"})
+SUBAGENT_RECOVERY_CLOSED_STATUSES = frozenset({"DONE", *SUBAGENT_HANDLED_TERMINAL_STATUSES})
 
 
 # ── Tool execution statuses ──────────────────────────────────────────────
@@ -87,6 +90,8 @@ GUIDANCE_TARGET_TYPES = frozenset({"agent_run", "thread", "task", "case"})
 
 __all__ = [
     "SUBAGENT_ENDED_STATUSES",
+    "SUBAGENT_HANDLED_TERMINAL_STATUSES",
+    "SUBAGENT_RECOVERY_CLOSED_STATUSES",
     "CLAIM_FINISH_STATUSES",
     "CLAIM_STATUS_CANCELLED",
     "CLAIM_STATUS_FAILED",

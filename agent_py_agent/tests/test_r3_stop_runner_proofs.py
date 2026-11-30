@@ -1,6 +1,7 @@
 """根已终态时，停止回执仍须等待本树原执行轮的宿主退场。"""
 
 import sqlite3
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from threading import Event
@@ -29,6 +30,12 @@ from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _thread,
 )
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cleanup_tracking(monkeypatch):
+    # 用例共用固定的测试任务编号，分别构造自己的 Gateway 和清理结果。
+    monkeypatch.setattr(stop_convergence, "_CLEANUPS", OrderedDict())
 
 
 def _bind_root(hot, root="task"):
@@ -376,6 +383,7 @@ def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 
     agent, paths, _ = gateway
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     queued, child = _queued_child(gateway)
     repo = agent.subagents.runtime_db
     with _hold_pending_write(agent.subagents, child, monkeypatch) as finish, monkeypatch.context() as first_post:

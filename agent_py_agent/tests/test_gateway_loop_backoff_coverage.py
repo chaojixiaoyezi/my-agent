@@ -389,7 +389,8 @@ def test_recovery_segment_failures_never_slow_dispatch_polling(printed, monkeypa
     for index in range(3):
         _enqueue(paths, f"req-flow-{index}", f"user-{index}")
     calls = {"n": 0}
-    monkeypatch.setattr(gateway_loops, "recover_gateway_processing_requests", lambda *a, **k: _always_failing(calls)())
+    dispatcher._processing_recovery_scan = gateway_loops.ProcessingRecoveryScan()
+    monkeypatch.setattr(gateway_loops, "recover_gateway_processing_slice", lambda *a, **k: _always_failing(calls)())
 
     waits = [gateway_loops._guarded_dispatch_tick(dispatcher) for _ in range(3)]
 

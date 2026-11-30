@@ -332,6 +332,8 @@ HTTP_LANE_WAIT = WindowedHistogram("http_lane_wait", window_seconds=HTTP_LANE_WA
 HTTP_LANE_EVENTS = ShardedCounter("http_lane_events")
 # 停泊长轮询每次被唤醒的来源：change / timeout / disconnect / data（停泊期间客户端又发来字节，提前恢复）/ idle（一批补查里没有任何连接就绪）。
 PARKED_WAKES = ShardedCounter("http_parked_wakes")
+# 提示批次按正本线程范围或 owner 范围计数，独立于唤醒结果。
+PARKED_NOTICE_HINTS = ShardedCounter("http_parked_notice_hints")
 # 经 threading.Thread.start 出生的线程数（只在 Gateway 进程安装计数）。
 THREAD_STARTS = ShardedCounter("thread_starts")
 # owner 级存储维护整体推迟的原因（例如保留策略不安全、协调者协议未就绪），按原因计数。

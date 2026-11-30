@@ -17,7 +17,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
+from ..io.sqlite_pool import open_budgeted_sqlite
+from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .requirement_provenance import (
     AcceptanceRecord,
     IndependentReviewRecord,
@@ -36,7 +39,17 @@ _SCHEMA_VERSION = 3
 _MAX_EVIDENCE_AGE_DAYS = 30
 _MAX_EVENTS_PER_TASK_ROOT = 100
 _MAX_TOTAL_UNREFERENCED_EVENTS = 10_000
-_DB_LOCK = threading.RLock()
+_DB_LOCKS: WeakValueDictionary[Path, threading.RLock] = WeakValueDictionary()
+_DB_LOCKS_GUARD = threading.Lock()
+
+
+def _database_lock(path: Path):
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(path)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[path] = lock
+        return lock
 
 
 _CANDIDATE_BINDING_FIELDS = ('owner_ref', 'requirement_id', 'task_id', 'root', 'input_version',
@@ -113,7 +126,7 @@ class VerificationEvidenceRepository:
     # 函数用途: 记录一次测试命令结果，并把它设为当前最新证据。
     def record(self, context: VerificationContext, evidence: VerificationEvidence) -> dict[str, Any]:
         created_at = _utc_now()
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO verification_events(
@@ -170,7 +183,7 @@ class VerificationEvidenceRepository:
         root_text = str(Path(root).expanduser().resolve(strict=False))
         edited_at = _utc_now()
         changed = sorted({str(path) for path in paths if str(path).strip()})
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 """
                 SELECT changed_paths_json FROM verification_state
@@ -219,7 +232,7 @@ class VerificationEvidenceRepository:
     # 函数用途: 读取某个任务在某个项目里的最新验证状态。
     def status(self, context: VerificationContext, *, root: str | Path) -> dict[str, Any]:
         root_text = str(Path(root).expanduser().resolve(strict=False))
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             state = conn.execute(
                 """
                 SELECT last_event_id, last_edit_at, changed_paths_json
@@ -255,7 +268,6 @@ class VerificationEvidenceRepository:
     # LLM: 只投影原状态指向的同 owner/thread/task 验证；只读连接不创建库或迁移，不加载命令、输出和路径。
     # 函数用途: 为 Goal 完成来源提供验证事件编号和结果；证据 scope 不等于整个目标已通过验收。
     def task_metadata(self, context: VerificationContext) -> list[dict[str, Any]]:
-        from ..io.sqlite_pool import open_budgeted_sqlite
         if not self.db_path.exists():
             return []
         conn = open_budgeted_sqlite(self.db_path, self.db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
@@ -285,7 +297,6 @@ class VerificationEvidenceRepository:
     def progress_metadata(self, context: VerificationContext, *, requirement_id: str = "",
                           related_task_ids: frozenset[str] = frozenset()) -> dict[str, Any]:
         """精确执行范围的有界只读投影；不迁移、不创建、不加载命令或评审正文。"""
-        from ..io.sqlite_pool import open_budgeted_sqlite
         if not self.db_path.exists():
             return {"state": "not_applicable"}
         conn = open_budgeted_sqlite(self.db_path, self.db_path.as_uri() + "?mode=ro", uri=True, timeout=0.05)
@@ -328,7 +339,6 @@ class VerificationEvidenceRepository:
     # LLM: 连接初始化时配置 WAL 模式、忙等待超时及增量自动清理与日志上限（Rule 10）。
     # 函数用途: 创建并配置 SQLite 数据库物理连接。
     def _connect(self) -> sqlite3.Connection:
-        from ..io.sqlite_pool import open_budgeted_sqlite
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = open_budgeted_sqlite(self.db_path, timeout=5.0)
         try:
@@ -344,16 +354,25 @@ class VerificationEvidenceRepository:
             raise
 
     # LLM: 每次操作独占一条连接：提交或回滚后立刻关闭，不交给 GC。3.11 起 sqlite3 连接要等循环回收才关，
-    #   WAL checkpoint 和 -wal/-shm 删除会拖到任意时刻，操作返回后证据库文件仍在变。调用方仍须持 _DB_LOCK。
+    #   WAL checkpoint 和 -wal/-shm 删除会拖到任意时刻，操作返回后证据库文件仍在变。同一物理库的读改写仍须串行。
     # 函数用途: 打开证据库连接，事务结束后关闭它，让每次读写返回时落盘状态已确定。
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        lock = _database_lock(self.db_path)
+        wait = mark_wait("verification_database", path=self.db_path, context_manager=True)
         try:
-            with conn:
-                yield conn
+            lock.acquire()
         finally:
-            conn.close()
+            restore_wait(wait)
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+        finally:
+            lock.release()
 
     # LLM: 增量建表与索引，保持 verification_events & verification_state 与 ORCH-05 三大新表完全正交。
     # 函数用途: 确保数据库存在所需全部数据表及性能索引。
@@ -592,7 +611,7 @@ class VerificationEvidenceRepository:
     ) -> list[str]:
         root_text = str(Path(root).expanduser().resolve(strict=False))
         now_text = _utc_now()
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             invalidated = self._invalidate_requirements_on_paths(
                 conn,
                 owner_ref=context.owner_ref,
@@ -638,7 +657,7 @@ class VerificationEvidenceRepository:
         task_id = record.task_id or context.task_id
         watched_json = json.dumps(list(record.watched_paths), ensure_ascii=False)
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             existing = conn.execute(
                 "SELECT * FROM requirement_links WHERE owner_ref = ? AND requirement_id = ?",
                 (owner_ref, record.requirement_id),
@@ -769,7 +788,7 @@ class VerificationEvidenceRepository:
         input_version: str | None = None,
     ) -> RequirementProvenanceRecord:
         now_text = _utc_now()
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             req_row = conn.execute(
                 "SELECT * FROM requirement_links WHERE owner_ref = ? AND requirement_id = ?",
                 (context.owner_ref, requirement_id),
@@ -886,7 +905,7 @@ class VerificationEvidenceRepository:
         created_at = record.created_at or now_text
         owner_ref = record.owner_ref or context.owner_ref
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             if expected_requirement is not None:
                 # 同一写事务内复核完整候选绑定；锁外门的旧快照不能授权后来换绑的任务。
                 if not conn.in_transaction:
@@ -1007,7 +1026,7 @@ class VerificationEvidenceRepository:
         created_at = record.created_at or now_text
         owner_ref = record.owner_ref or context.owner_ref
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             req_row = conn.execute(
                 "SELECT * FROM requirement_links WHERE owner_ref = ? AND requirement_id = ?",
                 (owner_ref, record.requirement_id),
@@ -1156,7 +1175,7 @@ class VerificationEvidenceRepository:
     # LLM: 按 owner 与 requirement_id 读取单条需求溯源快照。
     # 函数用途: 查询单个需求的详细溯源记录。
     def get_requirement(self, owner_ref: str, requirement_id: str) -> RequirementProvenanceRecord | None:
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM requirement_links WHERE owner_ref = ? AND requirement_id = ?",
                 (owner_ref, requirement_id),
@@ -1165,7 +1184,7 @@ class VerificationEvidenceRepository:
 
     def read_authorized_provenance(self, context, expected):
         """同一只读快照复核原绑定并读取有界历史，不跨连接返回后来换绑的私有内容。"""
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             # 初始化仅含 schema/meta；先提交，再为候选与历史建立同一读快照。
             conn.commit()
             conn.execute('BEGIN')
@@ -1201,7 +1220,7 @@ class VerificationEvidenceRepository:
         query += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit_bounded)
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             return [_row_to_requirement_record(r) for r in rows]
 
@@ -1239,7 +1258,7 @@ class VerificationEvidenceRepository:
         query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
         params.append(limit_bounded + 1)
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             return [_row_to_review_record(r) for r in rows[:limit_bounded]], len(rows) > limit_bounded
 
@@ -1261,7 +1280,7 @@ class VerificationEvidenceRepository:
         query += " ORDER BY created_at DESC LIMIT ?"
         params.append(limit_bounded)
 
-        with _DB_LOCK, self._connection() as conn:
+        with self._connection() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
             return [_row_to_acceptance_record(r) for r in rows]
 

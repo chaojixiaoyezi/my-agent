@@ -175,17 +175,18 @@ class DisplayCheckpointWriter:
         if metadata is None:
             return False
         event = metadata["display_checkpoint"]
-        with self._lock:
-            try:
-                digest = hashlib.sha256(json.dumps(event, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-                key = (event["block_id"], event["phase"])
+        try:
+            digest = hashlib.sha256(json.dumps(event, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            key = (event["block_id"], event["phase"])
+            with self._lock:
                 if self._seen.get(key) == digest:
                     return False
                 self._append(fields["thread_id"], metadata)
                 self._seen[key] = digest
-            except (OSError, RuntimeError, ValueError, TypeError) as exc:
-                logging.getLogger(__name__).warning("display checkpoint persistence failed: %s", type(exc).__name__)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            with self._lock:
                 first = not self.failed
                 self.failed = True
-                return first
+            logging.getLogger(__name__).warning("display checkpoint persistence failed: %s", type(exc).__name__)
+            return first
         return False

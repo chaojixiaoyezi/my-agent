@@ -720,7 +720,7 @@ _PARKED_HUB_DEAD_REASONS = frozenset({"closed", "invalid", "topic_capacity", "su
 
 # 类用途: 一条已登记到 selector 的停泊连接；只由 reactor 线程读写。
 class _ParkedSlot:
-    __slots__ = ("response", "key", "seq", "hub_key")
+    __slots__ = ("response", "key", "seq", "hub_key", "notice_source")
 
     # LLM: 序号用于让截止堆里的旧条目自然失效，不保存 socket 之外的任何身份。
     # 函数用途: 记录停泊连接所属来源、截止堆序号与提示订阅键。
@@ -729,6 +729,7 @@ class _ParkedSlot:
         self.key = key
         self.seq = seq
         self.hub_key = None
+        self.notice_source = None
 
 
 # 类用途: 同一来源（owner、线程、watch 来源）下的停泊连接集合与补查计划；只由 reactor 线程读写。
@@ -746,13 +747,14 @@ class _ParkedSource:
 
 # 类用途: 某个 owner 在事件中心上的唯一订阅及其停泊引用计数；只由 reactor 线程读写。
 class _ParkedHubOwner:
-    __slots__ = ("subscription", "sources", "refs", "idle_since", "dead", "retry_at", "period")
+    __slots__ = ("subscription", "sources", "notice_connections", "refs", "idle_since", "dead", "retry_at", "period")
 
     # LLM: 订阅只是唤醒提示，失效时退回原节拍补查，不影响停泊连接本身。period 是该事件中心的兜底轮询间隔，0 表示原周期。
     # 函数用途: 保存订阅、来源集合、订阅失效后的重试时刻与有订阅时的补查周期。
     def __init__(self, subscription, now, period=0.0):
         self.subscription = subscription
         self.sources = set()
+        self.notice_connections = {}
         self.refs = 0
         self.idle_since = 0.0
         self.dead = subscription is None
@@ -819,6 +821,7 @@ class _DeferredHTTPResponses:
         self._schedule = []
         self._sequence = count()
         self._recheck = set()
+        self._notice_recheck = {}
         self._hint_pending = False
         self._hint_after = 0.0
 
@@ -987,6 +990,7 @@ class _DeferredHTTPResponses:
                 if key not in stamps:
                     stamps[key] = watch.read_stamp()
                 if not watch.changed(stamps[key]):
+                    self._record_notice_source(response, getattr(watch, "notice_source", None))
                     continue
                 health_metrics.PARKED_WAKES.add("change")
             else:
@@ -1001,6 +1005,24 @@ class _DeferredHTTPResponses:
             self._mark_ready(response, ready)
         if waiting and not woke:
             health_metrics.PARKED_WAKES.add("idle")
+
+    def _record_notice_source(self, response, notice_source):
+        # 只用首次认证读取确认的正本线程给等候连接归组。复查仍沿原水位和认证。
+        slot = self._slots.get(response.connection)
+        if slot is None or notice_source is None or slot.notice_source == notice_source:
+            return
+        owner = self._hub_owners.get(slot.hub_key)
+        if owner is not None:
+            self._remove_notice_connection(owner, slot)
+            slot.notice_source = notice_source
+            owner.notice_connections.setdefault(notice_source, {})[response.connection] = response
+
+    @staticmethod
+    def _remove_notice_connection(owner, slot):
+        sockets = owner.notice_connections[slot.notice_source]
+        del sockets[slot.response.connection]
+        if not sockets:
+            del owner.notice_connections[slot.notice_source]
 
     # 函数用途: 返回当前停泊的连接数（S0-5 健康观测；只取一次锁）。
     def parked_count(self) -> int:
@@ -1118,6 +1140,9 @@ class _DeferredHTTPResponses:
         if subscribe and hub is not None and self._bridge is not None:
             slot.hub_key = self._attach_hub(hub, response.owner_id, key, now)
             source.hub_key = slot.hub_key
+            slot.notice_source = None
+            owner = self._hub_owners[slot.hub_key]
+            owner.notice_connections.setdefault(None, {})[connection] = response
         if source.due_seq < 0:
             self._reschedule(source, now)
         self._recheck.add(key)
@@ -1237,6 +1262,7 @@ class _DeferredHTTPResponses:
                     owner.sources.discard(slot.key)
         owner = self._hub_owners.get(slot.hub_key) if slot.hub_key is not None else None
         if owner is not None:
+            self._remove_notice_connection(owner, slot)
             owner.refs -= 1
             if owner.refs == 0:
                 owner.idle_since = time.monotonic()
@@ -1286,7 +1312,7 @@ class _DeferredHTTPResponses:
         self._release(response)
 
     # LLM: 只用公开 API：wait(0) 是不清事件的非阻塞检查，read() 消费提示（会清共享事件，故读到内容后再置一次事件让桥线程补一轮）。
-    #   提示只把该 owner 的来源标记为复核，本轮同源去重；订阅失效时退回节拍补查并立即重排其来源。
+    #   精确提示只复核对应正本线程。缺口或无来源提示仍复核整个 owner，并保留节拍补查。
     # 函数用途: 收集事件中心提示，标记受影响来源的复核。
     def _collect_hints(self, now):
         if not self._hint_pending or now < self._hint_after:
@@ -1312,7 +1338,15 @@ class _DeferredHTTPResponses:
                     source = self._sources.get(key)
                     if source is not None:
                         self._reschedule(source, now)
-            self._recheck.update(owner.sources)
+            sources = {None if isinstance(event, Gap) else event.ref.get("notice_source") for event in events}
+            if None in sources:
+                self._recheck.update(owner.sources)
+                health_metrics.PARKED_NOTICE_HINTS.add("owner_batches")
+                continue
+            self._notice_recheck.update(owner.notice_connections.get(None, ()))
+            for source in sources:
+                self._notice_recheck.update(owner.notice_connections.get(source, ()))
+            health_metrics.PARKED_NOTICE_HINTS.add("thread_batches")
         if consumed:
             self._hub_wake.set()
 
@@ -1332,6 +1366,8 @@ class _DeferredHTTPResponses:
     def _collect_due(self, now):
         with self._lock:
             batch, self._read_complete = self._read_complete, {}
+        batch.update(self._notice_recheck)
+        self._notice_recheck.clear()
         deadlines = self._deadlines
         while deadlines and deadlines[0][0] <= now:
             _deadline, seq, connection = heappop(deadlines)
@@ -1476,6 +1512,7 @@ class _DeferredHTTPResponses:
         self._deadlines.clear()
         self._schedule.clear()
         self._recheck.clear()
+        self._notice_recheck.clear()
         if selector is not None:
             selector.close()
         if wake_r is not None:

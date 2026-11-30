@@ -111,6 +111,14 @@ class NetnsEgressError(RuntimeError):
         self.detail = detail
 
 
+class NetnsEgressConfigError(ValueError):
+    """保留无效设置名，状态投影不公开设置原值。"""
+
+    def __init__(self, field: str):
+        super().__init__(f"NETNS_CONFIG_INVALID: {field}")
+        self.field = field
+
+
 @dataclass(frozen=True)
 class NetnsEgressConfig:
     """L2 netns/veth/nftables 后端配置。"""
@@ -126,26 +134,35 @@ class NetnsEgressConfig:
     audit_flush_max_events: int = 256
 
     def __post_init__(self) -> None:
-        if not _IDENT_RE.fullmatch(self.table_name):
-            raise ValueError("NETNS_CONFIG_INVALID: table_name")
-        timeout = float(self.command_timeout_seconds)
+        if not isinstance(self.table_name, str) or not _IDENT_RE.fullmatch(self.table_name):
+            raise NetnsEgressConfigError("table_name")
+        try:
+            timeout = float(self.command_timeout_seconds)
+        except (TypeError, ValueError) as exc:
+            raise NetnsEgressConfigError("command_timeout_seconds") from exc
         if not (0.1 <= timeout <= 120.0):
-            raise ValueError("NETNS_CONFIG_INVALID: command_timeout_seconds")
-        v4 = ipaddress.ip_network(self.veth_ipv4_pool, strict=False)
+            raise NetnsEgressConfigError("command_timeout_seconds")
+        try:
+            v4 = ipaddress.ip_network(self.veth_ipv4_pool, strict=False)
+        except ValueError as exc:
+            raise NetnsEgressConfigError("veth_ipv4_pool") from exc
         if v4.version != 4 or v4.prefixlen > 29:
-            raise ValueError("NETNS_CONFIG_INVALID: veth_ipv4_pool")
+            raise NetnsEgressConfigError("veth_ipv4_pool")
         if any(v4.overlaps(net) for net in (*PERMANENT_BLOCKED_NETWORKS, *PERMANENT_LOOPBACK_NETWORKS) if net.version == 4):
-            raise ValueError("NETNS_CONFIG_INVALID: veth_ipv4_pool_overlaps_baseline")
+            raise NetnsEgressConfigError("veth_ipv4_pool_overlaps_baseline")
         if self.ipv6_enabled:
-            v6 = ipaddress.ip_network(self.veth_ipv6_pool, strict=False)
+            try:
+                v6 = ipaddress.ip_network(self.veth_ipv6_pool, strict=False)
+            except ValueError as exc:
+                raise NetnsEgressConfigError("veth_ipv6_pool") from exc
             if v6.version != 6 or v6.prefixlen > 124:
-                raise ValueError("NETNS_CONFIG_INVALID: veth_ipv6_pool")
+                raise NetnsEgressConfigError("veth_ipv6_pool")
             if any(v6.overlaps(net) for net in (*PERMANENT_BLOCKED_NETWORKS, *PERMANENT_LOOPBACK_NETWORKS) if net.version == 6):
-                raise ValueError("NETNS_CONFIG_INVALID: veth_ipv6_pool_overlaps_baseline")
+                raise NetnsEgressConfigError("veth_ipv6_pool_overlaps_baseline")
         if self.gateway_port_drop_mode not in ("strict", "local_only"):
-            raise ValueError("NETNS_CONFIG_INVALID: gateway_port_drop_mode")
+            raise NetnsEgressConfigError("gateway_port_drop_mode")
         if type(self.audit_flush_max_events) is not int or not 1 <= self.audit_flush_max_events <= 4096:
-            raise ValueError("NETNS_CONFIG_INVALID: audit_flush_max_events")
+            raise NetnsEgressConfigError("audit_flush_max_events")
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> NetnsEgressConfig:
@@ -161,14 +178,14 @@ class NetnsEgressConfig:
             try:
                 kwargs["command_timeout_seconds"] = float(raw)
             except ValueError as exc:
-                raise ValueError("NETNS_CONFIG_INVALID: MY_AGENT_NETNS_TIMEOUT_SECONDS") from exc
+                raise NetnsEgressConfigError("MY_AGENT_NETNS_TIMEOUT_SECONDS") from exc
         if raw := str(source.get("MY_AGENT_NETNS_IPV6") or "").strip().lower():
             if raw in ("1", "true", "yes", "on"):
                 kwargs["ipv6_enabled"] = True
             elif raw in ("0", "false", "no", "off"):
                 kwargs["ipv6_enabled"] = False
             else:
-                raise ValueError("NETNS_CONFIG_INVALID: MY_AGENT_NETNS_IPV6")
+                raise NetnsEgressConfigError("MY_AGENT_NETNS_IPV6")
         if raw := str(source.get("MY_AGENT_NETNS_GATEWAY_DROP_MODE") or "").strip():
             kwargs["gateway_port_drop_mode"] = raw
         if raw := str(source.get("MY_AGENT_NETNS_LEASE_DIR") or "").strip():
@@ -177,7 +194,7 @@ class NetnsEgressConfig:
             try:
                 kwargs["audit_flush_max_events"] = int(raw)
             except ValueError as exc:
-                raise ValueError("NETNS_CONFIG_INVALID: MY_AGENT_NETNS_AUDIT_MAX_EVENTS") from exc
+                raise NetnsEgressConfigError("MY_AGENT_NETNS_AUDIT_MAX_EVENTS") from exc
         return cls(**kwargs)
 
 
@@ -1901,17 +1918,26 @@ def default_netns_manager() -> NetnsEgressManager:
 
 def netns_status() -> dict[str, object]:
     """返回 L2 netns/veth/nftables 后端配置、宿主就绪度与待清理句柄状态。"""
-    cfg = NetnsEgressConfig.from_environment()
-    ready = probe_netns_egress_readiness(config=cfg)
     mgr = _DEFAULT_NETNS_MANAGER
     active = mgr.active_count() if mgr is not None else 0
+    handles = {"active_handles": active, "pending_teardown": active}
+    try:
+        cfg = NetnsEgressConfig.from_environment()
+    except NetnsEgressConfigError as exc:
+        return {
+            "ready": False,
+            "code": "NETNS_CONFIG_INVALID",
+            "field": exc.field,
+            "next_action": f"请修正或移除宿主出站配置中无效的 {exc.field} 设置，再查询状态。",
+            **handles,
+        }
+    ready = probe_netns_egress_readiness(config=cfg)
     return {
         "ready": ready.ready,
         "code": ready.code,
         "table_name": cfg.table_name,
         "veth_ipv4_pool": cfg.veth_ipv4_pool,
-        "active_handles": active,
-        "pending_teardown": active,
+        **handles,
     }
 
 

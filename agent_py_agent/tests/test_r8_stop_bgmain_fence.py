@@ -363,7 +363,7 @@ def test_refresh_stop_runner_freeze_keeps_late_success_and_never_drops_pending_o
     }
 
     # 1) Successful late retry preserves newly collected runner_refs and clears pending_runner_freeze.
-    def fake_freeze(_owner, _roots, refs, window=None):
+    def fake_freeze(_owner, _roots, refs, *, window=None, deadline=None):
         refs.add(("task-bg", "sub-1", "att-sub-1", "sess-1"))
 
     with monkeypatch.context() as mp:

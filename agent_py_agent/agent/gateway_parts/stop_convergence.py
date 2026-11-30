@@ -19,11 +19,25 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 
 from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
+from ..common.subprocess_admission import (
+    occupied_runner_attempt_run_ids,
+    occupied_runner_attempts_for_run,
+    runner_attempt_occupies_slot,
+)
+from ..concurrency.interrupt import (
+    is_interruptible_registered,
+    registered_runner_attempt_run_ids,
+    registered_runner_attempts_for_run,
+)
+from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
+from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_pool import nonblocking_sqlite_checkout
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 
@@ -830,15 +844,22 @@ def publish_stop_manifest(agent, paths, scope, manifest, stop_id, *, deadline=No
     return refresh_stop_runner_freeze(agent, scope, {**manifest, "frozen_at": time.time()})
 
 
+def stop_runner_freeze_deadline(manifest):
+    """使用首次受理时间，已发布围栏且可核对原代次时允许在原补证窗口内补采。"""
+    origin = manifest.get("stop_started_at") or manifest["frozen_at"]
+    span = STOP_CONVERGENCE_DEADLINE_SECONDS
+    if (manifest["frozen_at"] and manifest["complete"] and not manifest.get("pending_database_fence")
+            and not manifest.get("acted_partial")
+            and "stop_request_generations" in manifest and "stop_attempts" in manifest):
+        span = max(span, manifest.get("late_proof_window_seconds", 0))
+    return origin + span
+
+
 def stop_runner_freeze_expired(manifest):
-    """原停止期限也约束 runner 补采，不因数据库栅栏稍后补交而续期。"""
-    return (bool(manifest.get("pending_runner_freeze")) and
-            time.time() >= (manifest.get("stop_started_at") or manifest["frozen_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS)
+    return bool(manifest.get("pending_runner_freeze") and time.time() >= stop_runner_freeze_deadline(manifest))
 
 
 def refresh_stop_runner_freeze(agent, scope, manifest):
-    from ..io.sqlite_connection import sqlite_error_details
-    from ..runtime_errors import RecoverableRuntimeError
     from .control_service import _request_agent_for_scope
 
     if stop_runner_freeze_expired(manifest):
@@ -853,13 +874,18 @@ def refresh_stop_runner_freeze(agent, scope, manifest):
         started = result.get("stop_started_at") or result["frozen_at"]
         window = (started, result["frozen_at"] or started)
     try:
-        _freeze_descendant_runners(_request_agent_for_scope(agent, scope), roots, refs, window=window)
+        with nonblocking_sqlite_checkout():
+            _freeze_descendant_runners(
+                _request_agent_for_scope(agent, scope), roots, refs, window=window,
+                deadline=stop_runner_freeze_deadline(manifest),
+            )
     except Exception as exc:
         # 已知未结提交、旧库有界回填待完和 reader 冷开时的 WAL 恢复锁都是暂态；无原生 BUSY 证据的坏索引仍未确认。
         index_unavailable = isinstance(exc, RecoverableRuntimeError) and getattr(exc, "error_code", "") == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
-        if index_unavailable and (
+        if isinstance(exc, BlockingIOError) or index_unavailable and (
             getattr(exc, "pending_canonical_commit", False) is True
             or getattr(exc, "stop_backfill_pending", False) is True
+            or isinstance(exc.__cause__, BlockingIOError)
             or sqlite_error_details(exc.__cause__).get("category") == "busy"
         ):
             result["pending_runner_freeze"] = True
@@ -906,22 +932,7 @@ class _StopRunnerFreezeDeadlineReached(_StopRunnerFreezeUnavailable):
     pending_canonical_commit = True
 
 
-def _freeze_descendant_runners(owner, roots, refs, *, window=None):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    from ..common.subprocess_admission import (
-        occupied_runner_attempt_run_ids,
-        occupied_runner_attempts_for_run,
-        runner_attempt_occupies_slot,
-    )
-    from ..concurrency.interrupt import (
-        is_interruptible_registered,
-        registered_runner_attempt_run_ids,
-        registered_runner_attempts_for_run,
-    )
-    from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
-
+def _freeze_descendant_runners(owner, roots, refs, *, window=None, deadline=None):
     if not roots:
         return
     manager = owner.subagents
@@ -932,7 +943,7 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
     if callable(open_attempts_reader):
         try:
             db_open, open_complete = open_attempts_reader()
-        except sqlite3.Error as exc:
+        except (BlockingIOError, sqlite3.Error) as exc:
             raise _StopRunnerFreezeUnavailable(
                 f"subagent open attempt read unavailable: {getattr(exc, 'sqlite_errorname', type(exc).__name__)}"
             ) from exc
@@ -940,7 +951,8 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
             raise _StopRunnerFreezeUnavailable("subagent open attempt inventory truncated")
         extra_run_ids.update(db_open)
 
-    deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS if window else None
+    if deadline is None and window:
+        deadline = window[0] + STOP_CONVERGENCE_DEADLINE_SECONDS
     sorted_roots = sorted(roots)
     owner_scope_factory = getattr(owner, "stop_freeze_selection_scope", None)
     manager_scope_factory = getattr(manager, "stop_freeze_selection_scope", None)
@@ -1042,14 +1054,14 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None):
 
 def checkpoint_frozen_runner_exits(agent, scope, manifest):
     """独立停止车道只消费原冻结 runner 会话；读回执与 HTTP 轮询不执行补写。"""
-    refs = manifest.get("runner_refs", ())
+    refs = {(run_id, attempt, sid) for _, run_id, attempt, sid in manifest.get("runner_refs", ())}
     if not refs:
         return
     from .control_service import _request_agent_for_scope
 
     manager = _request_agent_for_scope(agent, scope).subagents
     selected = set()
-    for _, run_id, attempt, sid in refs:
+    for run_id, attempt, sid in refs:
         if sid:
             selected.add((run_id, attempt, sid))
         else:
@@ -1067,16 +1079,18 @@ def checkpoint_frozen_runner_exits(agent, scope, manifest):
 
 
 def _descendant_missing_proofs(owner, refs, acted_roots):
-    from ..common.subprocess_admission import runner_attempt_occupies_slot
-    from ..concurrency.interrupt import is_interruptible_registered
-
     pending = []
+    inventory = {}
     selected_refs = sorted({(run_id, attempt, session_id) for root, run_id, attempt, session_id in refs
                             if root in acted_roots})
     for run_id, attempt_id, session_id in selected_refs:
         try:
-            task = owner.subagents.load(run_id)
-            sessions = _runner_sessions(task)
+            if run_id not in inventory:
+                task = owner.subagents.load(run_id)
+                sessions = _runner_sessions(task)
+                inventory[run_id] = task, {(s.get("attempt_id", ""), s["session_id"]): s
+                                           for s in sessions if s.get("run_id") == run_id}
+            task, sessions = inventory[run_id]
             wanted = [session_id] if session_id else None
             if wanted is None:
                 # 会话可能在冻结后、关权前发表。只认关闭原代的规范 CAS 所见集合，空集也须有凭据。
@@ -1084,10 +1098,9 @@ def _descendant_missing_proofs(owner, refs, acted_roots):
                 if (receipt.get("schema") == "runner-stop.v1" and receipt.get("run_id") == run_id
                         and receipt.get("attempt_id") == attempt_id):
                     wanted = receipt.get("runner_session_ids")
-            exited = isinstance(wanted, list) and all(isinstance(sid, str) and sid and any(
-                s.get("run_id") == run_id and s.get("attempt_id", "") == attempt_id
-                and s.get("session_id") == sid and _runner_has_exited(s) for s in sessions
-            ) for sid in wanted)
+            exited = isinstance(wanted, list) and all(isinstance(sid, str) and sid
+                and (session := sessions.get((attempt_id, sid))) is not None and _runner_has_exited(session)
+                for sid in wanted)
             if (exited and not runner_attempt_occupies_slot(run_id, attempt_id)
                     and not is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt_id}")):
                 continue

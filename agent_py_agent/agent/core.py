@@ -101,6 +101,7 @@ from .delivery import (
 from .extensions import load_extension_registry
 from .gateway_parts.channel_health import adapter_runtime_health
 from .ingestion.watch_tool import WatchStreamTool
+from .io.sqlite_pool import nonblocking_sqlite_checkout
 from .memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from .memory_archive.control_plane import query_tool_output_refs_for_runs
 from .memory_store.curator import (
@@ -882,7 +883,7 @@ class SimpleAgent(
             return stop_freeze_selection_scope(window=window, extra_run_ids=extra_run_ids)
         selections = {root: request_selection(self, root) for root in normalized_roots}
         identity = manager.persistence._run_index_identity()
-        index = creation_run_index(manager)
+        index = creation_run_index(manager, repair_under_creation_guard=False)
         preselected = index.stop_candidate_ids(
             selections,
             window=window,
@@ -917,7 +918,7 @@ class SimpleAgent(
         with self.subagents.creation_guard():
             identities = tuple(identity for identity in dict.fromkeys((request_id, *related_request_ids)) if identity)
             targets = []
-            with _prepare_stop_selection_scope(self, identities):
+            with nonblocking_sqlite_checkout(), _prepare_stop_selection_scope(self, identities):
                 for identity in identities:
                     targets.extend(self.subagent_run_ids_for_request(identity))
             requests = []
@@ -925,7 +926,7 @@ class SimpleAgent(
                 target = None
                 if created_before is not None:
                     target = self.subagents.load(run_id)
-                    if float(target.created_at or 0.0) > created_before:
+                    if max(float(target.created_at or 0.0), float(target.runner_last_attempt_at or 0.0)) > created_before:
                         continue
                 requests.append(CancelSubagentTaskRequest(
                     authorize_operation(self.subagents, OperationRequest(
@@ -954,11 +955,6 @@ def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = (
 
     manager = getattr(agent, "subagents", None)
     if not isinstance(manager, SubAgentManager) or not identities:
-        return nullcontext()
-    try:
-        if not manager.persistence.run_index.stop_readiness().get("stop_ready"):
-            return nullcontext()
-    except Exception:  # noqa: BLE001 索引不可用时交回原请求选择路径统一 fail-closed 报告
         return nullcontext()
     extra_run_ids: set[str] = set(occupied_runner_attempt_run_ids()) | set(registered_runner_attempt_run_ids())
     runtime_db = getattr(manager, "runtime_db", None)
@@ -1013,10 +1009,7 @@ def _prepare_stop_selection_scope(agent: object, identities: tuple[str, ...] = (
     scope_factory = getattr(agent, "stop_freeze_selection_scope", None)
     if not callable(scope_factory):
         return nullcontext()
-    try:
-        return scope_factory(roots=identities, window=None, extra_run_ids=extra_run_ids, limit=None)
-    except Exception:  # noqa: BLE001 预选遇到未决或索引异常时交回原路径统一上报
-        return nullcontext()
+    return scope_factory(roots=identities, window=None, extra_run_ids=extra_run_ids, limit=None)
 
 
 # LLM: 仅当task_id对应当前活动命名Audit时返回其run_epoch整数，非Audit返回None，链接损坏返回-1。

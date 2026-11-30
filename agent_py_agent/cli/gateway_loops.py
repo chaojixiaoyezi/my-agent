@@ -50,7 +50,6 @@ from ..agent.gateway_parts import (
     gateway_request_counts,
     hang_diagnostics,
     log_gateway_event,
-    recover_gateway_processing_requests,
     write_json_file,
 )
 from ..agent.gateway_parts.input_delivery_service import (
@@ -75,7 +74,11 @@ from ..agent.gateway_parts.loop_health import (
 )
 from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
 from ..agent.gateway_parts.queue_service import GatewayClaim
-from ..agent.gateway_parts.recovery import repair_gateway_terminal_projections
+from ..agent.gateway_parts.recovery import (
+    ProcessingRecoveryScan,
+    recover_gateway_processing_slice,
+    repair_gateway_terminal_projections,
+)
 from ..agent.gateway_parts.request_worker import (
     AdmissionLimits,
     admission,
@@ -1344,6 +1347,7 @@ class _RequestDispatcher:
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
+        self._processing_recovery_scan = ProcessingRecoveryScan()
         self._history_wait = _GatewayHistoryWaitSweep()
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
@@ -1806,13 +1810,14 @@ class _RequestDispatcher:
         return evaluate_closing_deadlines(self.paths, self.bootstrap_agent, now=time.time())
 
     def _recover_once(self) -> None:
-        recover_gateway_processing_requests(
-            self.paths,
-            startup=False,
-            max_attempts=self.bootstrap_agent.config.gateway_request_max_attempts,
-            timeout_seconds=self.bootstrap_agent.config.gateway_processing_timeout_seconds,
-            agent=self.bootstrap_agent,
+        config = self.bootstrap_agent.config
+        recover_gateway_processing_slice(
+            self.paths, self._processing_recovery_scan, self._recovery_context(),
+            limit=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
+            slice_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
         )
+        if self._processing_recovery_scan.more:
+            self._recover_throttle.continue_scan()
 
 
     # 满页表示仍有待核积压，启动完整核对后沿原游标继续扫描。
@@ -2063,6 +2068,7 @@ class _RequestDispatcher:
         ]
 
     def shutdown(self, *, cancel_active: bool = False) -> None:
+        self._processing_recovery_scan.close()
         # 保留执行池处理原请求的关停续片，直到在途物理执行返回。
         self._continuations.drain(cancel_active=cancel_active).result()
         self._ready_executor.shutdown(wait=False)
@@ -5348,6 +5354,10 @@ class _RecoverThrottle:
     # 函数用途: 返回距下次恢复扫描到期的秒数，供维护车道按到期时刻等待。
     def remaining(self) -> float:
         return max(0.0, self._next_at - time.monotonic())
+
+    def continue_scan(self) -> None:
+        """已有目录页待读取时复用正常派发间隔，整轮结束后恢复租约扫描节奏。"""
+        self._next_at = min(self._next_at, time.monotonic() + GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
 
 
 # LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；

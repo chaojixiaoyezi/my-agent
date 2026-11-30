@@ -21,6 +21,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -29,11 +30,13 @@ from typing import TYPE_CHECKING
 
 from ..common.json_io import locked_json_path
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
+from ..io.bounded_directory import DirectoryCursor
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     append_gateway_history_once,
+    gateway_request_deadline_scope,
     gateway_request_fingerprint,
     gateway_response_path,
     gateway_terminal_cleanup_scope,
@@ -98,6 +101,38 @@ class _RecoveryContext:
 class GatewayProcessingRecoveryReport:
     summary: dict[str, int]
     load_errors: list[dict]
+
+
+class ProcessingRecoveryScan:
+    """运行时只扫活跃目录的一小片，每次复用同一目录流。"""
+
+    def __init__(self) -> None:
+        self._cursor = DirectoryCursor()
+        self._gate = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        with self._gate:
+            self._closed = True
+            self._cursor.close()
+
+    def page(self, directory: Path, *, limit: int, deadline: float) -> Iterator[Path]:
+        for _ in range(limit):
+            if time.monotonic() >= deadline:
+                return
+            with self._gate:
+                if self._closed:
+                    return
+                entry = self._cursor.next_entry(directory)
+            if entry is None:
+                return
+            if entry.name.endswith(".json"):
+                yield directory / entry.name
+
+    @property
+    def more(self) -> bool:
+        with self._gate:
+            return self._cursor.entries is not None
 
 
 def gateway_stale_processing(paths: GatewayPaths, timeout_seconds: int) -> list[dict]:
@@ -208,14 +243,6 @@ def recover_gateway_processing_requests_report(
 ) -> GatewayProcessingRecoveryReport:
 
     _ensure_recovery_dirs(paths)
-    summary = {
-        "requeued": 0,
-        "failed": 0,
-        "checked": 0,
-        "archived": 0,
-        "projected": 0,
-    }
-    load_errors: list[dict] = []
     now = time.time()
     max_attempts = _non_negative_int(max_attempts, default=1)
     timeout_seconds = max(1, int(timeout_seconds or 1))
@@ -229,17 +256,50 @@ def recover_gateway_processing_requests_report(
         planned_restart=bool(startup and planned_restart),
     )
     context = replace(context, process_lease_observations={})
+    return _recover_processing_paths(paths, sorted(paths.processing.glob("*.json")), context)
+
+
+def recover_gateway_processing_slice(
+    paths: GatewayPaths, scan: ProcessingRecoveryScan, context: _RecoveryContext, *, limit: int, slice_ms: int,
+) -> GatewayProcessingRecoveryReport:
+    """只用于运行中的维护车道，忙项留在原活跃目录等待下轮。"""
+    deadline = time.monotonic() + slice_ms / 1000
+    context = replace(context, process_lease_observations={}, wait_for_terminal_turn=False)
+    entries = scan.page(paths.processing, limit=limit, deadline=deadline)
+    return _recover_processing_paths(paths, entries, context, deadline=deadline)
+
+
+def _recover_processing_paths(paths, entries, context, *, deadline=None) -> GatewayProcessingRecoveryReport:
+    summary = {"requeued": 0, "failed": 0, "checked": 0, "archived": 0, "projected": 0}
+    load_errors: list[dict] = []
     with coalesce_ready_notifications(paths.inbox):
-        for request_path in sorted(paths.processing.glob("*.json")):
+        for request_path in entries:
             summary["checked"] += 1
-            payload_report = read_json_file_report(
-                request_path, context="gateway.recovery.processing.read"
-            )
+            try:
+                payload_report = read_json_file_report(
+                    request_path, context="gateway.recovery.processing.read",
+                    blocking=deadline is None, deadline=deadline,
+                )
+            except BlockingIOError as exc:
+                if deadline is None:
+                    raise
+                if time.monotonic() >= deadline:
+                    break
+                load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing.read"))
+                continue
+            if deadline is not None and not payload_report.payload and not request_path.exists():
+                continue
             if payload_report.load_error is not None:
                 load_errors.append(payload_report.load_error)
             try:
-                action = _recover_one_processing_request(paths, request_path, context, payload_report)
+                budget = (nullcontext() if deadline is None else
+                          gateway_request_deadline_scope(deadline - time.monotonic(), cleanup=True))
+                with budget:
+                    action = _recover_one_processing_request(paths, request_path, context, payload_report)
             except Exception as exc:
+                if deadline is not None and isinstance(exc, BlockingIOError):
+                    load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing"))
+                    continue
                 committed, report = _recovery_failure_observation(
                     paths, request_path, payload_report.payload, exc
                 )
@@ -288,7 +348,7 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
     request_path = paths.processing / f"{entry.request_id}.json"
     if not request_path.exists():
         return True
-    report = read_json_file_report(request_path, context="gateway.recovery.deferred_closeout.read")
+    report = read_json_file_report(request_path, context="gateway.recovery.deferred_closeout.read", blocking=False)
     if report.load_error is not None:
         # 读不出就核不了 attempt：锁忙、瞬时 IO 错只推迟本条（退避，连续未结清转毒记录）；读的同时已被归档则已结清。
         # 真损坏的记录留给全量恢复扫描按原合同收口，定向收尾不走无 attempt 围栏的失败收口。
@@ -410,8 +470,9 @@ def _recover_terminal_closeout(paths, path, payload, context):
     from .request_worker import _finish_claimed_gateway_request_impl
     from .terminal_closeout_intent import clear_committed_terminal_closeout, read_terminal_closeout
 
-    with gateway_turn_transition(paths, path.stem):
-        report = read_json_file_report(path, context="gateway.recovery.terminal_closeout.claim")
+    with gateway_turn_transition(paths, path.stem, blocking=context.wait_for_terminal_turn):
+        report = read_json_file_report(path, context="gateway.recovery.terminal_closeout.claim",
+                                       blocking=context.wait_for_terminal_turn)
         current = report.payload
         if (report.load_error is not None or current.get("status") != "processing"
                 or current.get("id") != path.stem
@@ -453,8 +514,11 @@ def _recover_terminal_closeout(paths, path, payload, context):
 # 持回合锁核对完整记录，再移动已落盘的 pending，保留执行和 owner 身份。
 # 函数用途: 收回认领rename后或重排rename前退出留下的pending-in-processing文件。
 def _finish_interrupted_queue_move(paths, request_path, payload, context):
-    with gateway_turn_transition(paths, request_path.stem):
-        report = read_json_file_report(request_path, context="gateway.recovery.pending_transport.recheck")
+    with gateway_turn_transition(paths, request_path.stem, blocking=context.wait_for_terminal_turn):
+        report = read_json_file_report(request_path, context="gateway.recovery.pending_transport.recheck",
+                                       blocking=context.wait_for_terminal_turn)
+        if not context.wait_for_terminal_turn and report.lock_busy:
+            return ""
         if report.load_error is not None:
             raise DataCorruptionError("interrupted queue move source is unreadable")
         fresh = report.payload
@@ -1713,7 +1777,7 @@ def _requeue_cause(context: _RecoveryContext) -> str:
 # 函数用途: 精确重排原回合；服务重启沿用原任务，卡死单独计数，保留启动退避及旧副作用保护。
 def _requeue_stale_processing(paths, request_path, payload, context) -> str:
     try:
-        with gateway_turn_transition(paths, request_path.stem):
+        with gateway_turn_transition(paths, request_path.stem, blocking=context.wait_for_terminal_turn):
             return _requeue_stale_processing_locked(paths, request_path, payload, context)
     except OSError as exc:
         _report_gateway_side_effect_error("requeue_gateway_request", request_path.stem, exc)

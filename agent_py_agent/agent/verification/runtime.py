@@ -11,6 +11,7 @@ to write advisory evidence must never change the underlying tool result.
 
 import logging
 import sqlite3
+import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from threading import Lock
@@ -19,6 +20,7 @@ from typing import Any
 from ..agent_core.run_task_workspace_writer import current_run_task_workspace_root
 from ..agent_core.runtime.owner_roots import runtime_owner_root
 from ..agent_core.runtime.task_identity import durable_task_id
+from ..observability.telemetry_ledger import ToolTelemetryLedger
 from ..runtime_context import current_subagent_run_id, current_task_attributes
 from ..tooling.runtime_contracts import ToolCall, ToolResult
 from ..tooling.write_boundary import WRITE_TOOL_NAMES, declared_write_paths
@@ -270,9 +272,7 @@ def _record_tool_telemetry(
     call: ToolCall,
     result: ToolResult,
 ) -> None:
-    import time
 
-    from ..observability.telemetry_ledger import ToolTelemetryLedger
 
     home_paths = getattr(agent, "home_paths", None)
     raw_home = getattr(home_paths, "owner_home_dir", None)
