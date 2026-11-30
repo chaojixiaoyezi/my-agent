@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1959,
+  "count": 1966,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4228,6 +4228,22 @@
       "description": "额外续租线程在收缩前允许保持空闲的最长时间。"
     },
     {
+      "name": "_MAX_TIMING_KEYS_PER_SHARD",
+      "file": "agent_py_agent/agent/concurrency/lock_order.py",
+      "value": 256,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MAX_TIMING_LABEL_CHARS",
+      "file": "agent_py_agent/agent/concurrency/lock_order.py",
+      "value": 48,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_TIMING_SAMPLE_STRIDE",
       "file": "agent_py_agent/agent/concurrency/lock_order.py",
       "value": 16,
@@ -7402,6 +7418,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。"
+    },
+    {
+      "name": "_INPROC_AUDIT_CURSORS_MAX",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 512,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_PROJECTION_JOURNAL_LIMIT",
@@ -11356,12 +11380,44 @@
       "description": ": K.6：投递重试上限，超限进 dead-letter（完整证据保留，可人工重放）。"
     },
     {
+      "name": "RUNTIME_WRITE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 2500,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "单次 SQLite 写尝试的忙等上限（毫秒）：用短忙等+有界抖动退避替代 30s 单体阻塞，避免长持写等待卡死并发池与锁。"
+    },
+    {
+      "name": "RUNTIME_WRITE_RETRY_BUDGET_SECONDS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 10.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
+    },
+    {
       "name": "SETTLE_ADMISSION_RETRY_BUDGET_SECONDS",
       "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
       "value": 5.0,
       "unit": "秒",
       "category": "重试",
       "description": "到期仍按原规则记 UNKNOWN。2026-11-27 60 路压测：runtime.db 单库连接满载，已完成的写入在结算时被拒而记成未知。"
+    },
+    {
+      "name": "SETTLE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 2500,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": ""
+    },
+    {
+      "name": "SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 1500,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": ""
     },
     {
       "name": "SQLITE_PARKED_PER_DB_COUNT",
