@@ -110,11 +110,12 @@ from .io import (
     read_json_snapshot,
     update_json_file_atomic,
 )
+from .managed_owner_runtime import managed_local_user_id
 from .owner_conversation_store import owner_conversation_store_from_config
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import projection_file_stamp
-from .request_owner_binding import frozen_request_owner
+from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY, frozen_request_owner
 from .restart_control import execute_restart_control
 from .session_status_roots import collect_status_roots, status_lineage
 from .status_projection import (
@@ -925,7 +926,8 @@ def _dispatch_gateway_conversation_control(
     if command.kind == "status":
         from ..concurrency.lock_order import lockdep_snapshot
 
-        status = _gateway_task_status(agent, paths, scope, active)
+        with ExitStack() as leases:
+            status = _gateway_task_status(agent, paths, scope, active, leases)
         diagnostics = lockdep_snapshot()
         message = render_conversation_task_status(status, preserve_host_paths=preserve_host_paths)
         if diagnostics["violations"] or diagnostics["handler_overruns"]:
@@ -4962,6 +4964,7 @@ def _gateway_task_status(
     paths: GatewayPaths,
     scope: GatewayControlScope,
     active: _GatewayRequestRecord | None,
+    leases: ExitStack,
 ) -> ConversationTaskStatus:
     from .schedule_control import monitor_counts
 
@@ -4975,12 +4978,9 @@ def _gateway_task_status(
     display_selected = live_request or selected
     payload = display_selected.payload if display_selected is not None else _scope_request_payload(scope)
     if display_selected is None and scope.resolved_owner is not None:
-        try:
-            owner_agent = _request_agent_for_scope(base_agent, scope)
-        except Exception:
-            owner_agent = base_agent
+        owner_agent = _idle_status_owner_agent(base_agent, scope)
     else:
-        owner_agent = _request_agent_or_base(base_agent, payload)
+        owner_agent = _request_agent_or_base(base_agent, payload, paths, leases)
     compact_generation, verbose_level = _conversation_profile(owner_agent, payload, client=scope.metadata)
     from .status_projection import status_display_facts
 
@@ -5023,7 +5023,7 @@ def _gateway_task_status(
         verbose_level=verbose_level,
         durable_work=_named_durable_statuses(owner_agent, paths, scope),
         quarantined_wakes=_quarantined_wake_count(owner_agent),
-        monitors=monitor_counts(base_agent, scope),
+        monitors=monitor_counts(owner_agent, scope) if owner_agent is not None else {"unavailable": True},
         model_timing=facts['model_timing'],
         model_usage=facts['model_usage'],
         background_roots=_session_background_roots(owner_agent, scope),
@@ -5317,9 +5317,36 @@ def _request_agent_for_scope(base_agent: object, scope: GatewayControlScope):
     return _resolve_request_agent_for_owner(base_agent, scope.resolved_owner)
 
 
+def _idle_status_owner_agent(base_agent: object, scope: GatewayControlScope):
+    owner = scope.resolved_owner
+    if (owner.provider, owner.owner_kind) == ("local", "user"):
+        from .request_worker import _resolve_loaded_request_agent_for_owner
+
+        # 无原受理回执时只读取已经加载的普通作用域；已有注册和身份不可核验都保留未知。
+        try:
+            root = getattr(getattr(base_agent, "home_paths", None), "root", None)
+            if root is not None and managed_local_user_id(root, owner) is None:
+                return _resolve_loaded_request_agent_for_owner(base_agent, owner)
+        except Exception:
+            return None
+        return None
+    try:
+        return _request_agent_for_scope(base_agent, scope)
+    except Exception:
+        return base_agent
+
+
 # LLM: 空闲所有者无法实例化时，只读状态可降级展示基础模型事实。
 # 函数用途:状态查询尽量解析 owner；失败时只返回基础 agent，不扩大写权限。
-def _request_agent_or_base(base_agent: object, payload: dict[str, object]):
+def _request_agent_or_base(base_agent: object, payload: dict[str, object], paths: GatewayPaths, leases: ExitStack):
+    if MANAGED_BUSINESS_INGRESS_KEY in payload:
+        from .request_worker import _resolve_request_agent
+
+        # 状态查询只借已验证的常驻受管实例，冷启动或失效时只显示同一请求已有的事实。
+        try:
+            return _resolve_request_agent(base_agent, payload, leases, managed_paths=paths, managed_ready_only=True)
+        except Exception:
+            return None
     try:
         return _request_agent(base_agent, payload)
     except Exception:

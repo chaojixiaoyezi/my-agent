@@ -1464,7 +1464,8 @@ class OwnerScopeUnavailableError(RuntimeError):
     error_code = "OWNER_SCOPE_UNAVAILABLE"
 
 
-def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack | None = None, *, managed_paths=None):
+def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack | None = None, *,
+                           managed_paths=None, managed_ready_only: bool = False):
     """按请求 owner 取作用域 agent(多用户飞书 per-用户隔离)。
 
     本机/单 owner 请求没有远程 channel 身份时走基础 agent。开启后:飞书用户 A/B 各跑在自己
@@ -1472,16 +1473,24 @@ def _resolve_request_agent(agent, request_payload: dict, lease_stack: ExitStack 
     建立失败必须 fail-closed，绝不回退到共享 main agent 串户。
     """
     owner = _resolve_request_owner_identity(agent, request_payload)
-    if managed_paths is not None and lease_stack is not None:
-
+    if MANAGED_BUSINESS_INGRESS_KEY in request_payload:
+        if managed_paths is None or lease_stack is None:
+            raise OwnerScopeUnavailableError("受管请求需要同一原受理路径和 owner 租用。")
         try:
             managed = managed_workspace_submit.managed_business_ingress_owner(request_payload)
-            if managed is not None:
-                if managed != owner or not input_delivery_service.require_gateway_prepared_identity(managed_paths, request_payload):
-                    raise worker_errors.HostAPIError("GATEWAY_WORKSPACE_INVALID", 403, message="受管执行缺少匹配的原受理回执。")
-                pinned = lease_stack.enter_context(managed_owner_runtime.managed_owner_pool_for_agent(agent).acquire_pinned(managed))
+            read_options = {"blocking": False} if managed_ready_only else {}
+            if managed != owner or not input_delivery_service.require_gateway_prepared_identity(
+                    managed_paths, request_payload, **read_options):
+                raise worker_errors.HostAPIError("GATEWAY_WORKSPACE_INVALID", 403, message="受管执行缺少匹配的原受理回执。")
+            if managed_ready_only:
+                pool = getattr(agent, "_managed_owner_pool", None)
+                pinned = lease_stack.enter_context(pool.acquire_pinned(managed, resident_only=True)) if pool else None
+            else:
+                pool = managed_owner_runtime.managed_owner_pool_for_agent(agent)
+                pinned = lease_stack.enter_context(pool.acquire_pinned(managed))
+            if pinned is not None:
                 lease_stack.enter_context(managed_owner_generation.bind_managed_owner_generation(pinned._managed_owner_generation))
-                return pinned
+            return pinned
         except worker_errors.HostAPIError as error:
             rejected = OwnerScopeUnavailableError(error.message)
             rejected.error_code = error.code
@@ -1809,15 +1818,16 @@ def _process_claimed_gateway_request_path_steps(
                 refresh_lease=False,
                 worker_id=worker_id,
             )
-        _finish_claimed_gateway_request(
-            paths,
-            processing_path,
-            request_id,
-            response,
-            conversation_store=_conversation_store_for_request(agent, request_payload),
-            expected_execution_attempt_id=expected_attempt_id,
-            expected_lease_epoch=expected_lease_epoch,
-        )
+        with ExitStack() as leases:
+            _finish_claimed_gateway_request(
+                paths,
+                processing_path,
+                request_id,
+                response,
+                conversation_store=_conversation_store_for_request(agent, request_payload, paths, leases),
+                expected_execution_attempt_id=expected_attempt_id,
+                expected_lease_epoch=expected_lease_epoch,
+            )
         return True
 
     timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
@@ -2762,19 +2772,17 @@ def terminalize_unhandled_claimed_gateway_request(
             error,
             request_id=request_id,
         )
-    _finish_claimed_gateway_request(
-        paths,
-        processing_path,
-        request_id,
-        response,
-        conversation_store=(
-            _conversation_store_for_request(agent, request)
-            if agent is not None and report.load_error is None
-            else None
-        ),
-        expected_execution_attempt_id=expected_execution_attempt_id,
-        expected_lease_epoch=expected_lease_epoch,
-    )
+    with ExitStack() as leases:
+        _finish_claimed_gateway_request(
+            paths,
+            processing_path,
+            request_id,
+            response,
+            conversation_store=(_conversation_store_for_request(agent, request, paths, leases)
+                                if report.load_error is None else None),
+            expected_execution_attempt_id=expected_execution_attempt_id,
+            expected_lease_epoch=expected_lease_epoch,
+        )
 
 
 def _record_approval_retirement_unknown(paths, path, error, *, agent):
@@ -2796,10 +2804,14 @@ def _record_approval_retirement_unknown(paths, path, error, *, agent):
 # LLM: Terminalization may need the owner-scoped ConversationStore, but owner resolution failure
 # must never fall back to the bootstrap agent and cross an isolation boundary.
 # 函数用途: 尽力取得请求所属的会话存储，失败时返回空供收口继续归档。
-def _conversation_store_for_request(agent: SimpleAgent | None, payload: dict) -> object | None:
+def _conversation_store_for_request(
+    agent: SimpleAgent | None, payload: dict, paths: GatewayPaths, leases: ExitStack,
+) -> object | None:
     if agent is None:
         return None
     try:
+        if MANAGED_BUSINESS_INGRESS_KEY in payload:
+            return _resolve_request_agent(agent, payload, leases, managed_paths=paths).conversation_store
         return _resolve_request_agent(agent, payload).conversation_store
     except Exception:
         return None

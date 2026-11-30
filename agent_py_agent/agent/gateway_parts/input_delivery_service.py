@@ -37,8 +37,10 @@ from ..conversation.store_guidance_recovery import (
     TurnEndSettlement,
 )
 from ..conversation.task_state import conversation_task_link_is_terminal
+from ..plugin_host.errors import HostAPIError
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
+from ..user_space.local_user_store import LocalUserStore
 from .input_turn_retention import turn_ref_birth
 from .io import (
     GatewayHTTPEffectReference,
@@ -59,6 +61,7 @@ from .recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
 )
+from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY
 from .standalone_sources import require_standalone_request
 from .steer_closeout_replay import (
     SteerReplayQueue,
@@ -1428,13 +1431,65 @@ def _is_settled_terminal_unknown(paths: GatewayPaths, agent: object, receipt: Ga
     if _terminal_request_without_hot(paths, receipt.request_id):
         return True
     try:
-        from .request_worker import _resolve_request_agent
-
-        scoped = _resolve_request_agent(agent, receipt.prepared_request)
-        binding = gateway_input_guidance_binding(receipt, scoped.conversation_store)
+        with ExitStack() as leases:
+            scoped = _resolve_receipt_owner(paths, agent, receipt, leases)
+            binding = gateway_input_guidance_binding(receipt, scoped.conversation_store)
     except Exception:  # noqa: BLE001
         return False
     return binding is None or str(getattr(binding[0], "status", "") or "") != "pending"
+
+
+def _resolve_receipt_owner(paths: GatewayPaths, agent: object, receipt: GatewayInputReceipt, leases: ExitStack):
+    from .request_worker import _resolve_request_agent
+
+    record = receipt.prepared_request
+    if MANAGED_BUSINESS_INGRESS_KEY in record:
+        return _resolve_request_agent(agent, record, leases, managed_paths=paths)
+    return _resolve_request_agent(agent, record)
+
+
+def _settle_unavailable_managed_receipt(paths, agent, receipt, error, *, busy_skip):
+    from .managed_workspace_submit import managed_business_ingress_owner
+
+    record = receipt.prepared_request
+    if MANAGED_BUSINESS_INGRESS_KEY not in record:
+        raise error
+    code = error.error_code
+    if code == "TARGET_DENIED":
+        owner = managed_business_ingress_owner(record)
+        try:
+            LocalUserStore(agent.home_paths.root).require_enabled(owner.owner_id)
+        except HostAPIError as unavailable:
+            code = unavailable.code
+        else:
+            raise BlockingIOError("managed owner changed during reconciliation") from error
+    if code in {"HOST_NOT_READY", "STORE_UNAVAILABLE", "USER_REVISION_CHANGED", "MANAGED_OWNER_GENERATION_CHANGED"}:
+        raise BlockingIOError(code) from error
+    if code == "GATEWAY_WORKSPACE_INVALID":
+        raise _receipt_corruption("managed input identity is invalid", code, MANAGED_BUSINESS_INGRESS_KEY,
+                                  receipt.state) from error
+    if code not in {"USER_DISABLED", "USER_NOT_FOUND"}:
+        raise error
+    with _bound_input_transition(paths, receipt.request_id, nonblocking=busy_skip):
+        current = read_gateway_input_receipt(paths, receipt.request_id)
+        if current != receipt:
+            raise BlockingIOError("managed input changed before reconciliation") from error
+        if not _terminal_request_without_hot(paths, receipt.request_id):
+            raise _receipt_corruption("revoked managed input has no terminal witness", code,
+                                      MANAGED_BUSINESS_INGRESS_KEY, receipt.state) from error
+        canonical = paths.terminal / f"{receipt.request_id}.json"
+        report = read_json_file_report(canonical, context="gateway.input.managed_terminal", blocking=not busy_skip)
+        _raise_for_input_read_report(report, "managed input terminal record is unreadable")
+        response = report.payload.get("terminal_response")
+        if (report.payload.get("schema_version") != "gateway_terminal_request.v1"
+                or report.payload.get("id") != receipt.request_id
+                or not isinstance(response, dict) or response.get("id") != receipt.request_id
+                or not _prepared_input_matches(receipt, report.payload)):
+            raise _receipt_corruption("managed input terminal identity is invalid",
+                                      "INPUT_RECEIPT_TERMINAL_IDENTITY_MISMATCH", "prepared_request", receipt.state)
+        # Transport termination proves the request will not run again, but cannot prove input consumption.
+        _write_terminal_unknown(paths, receipt, None)
+    return "terminal_unknown"
 
 
 # LLM: 对账先解析原 owner 和已经校验绑定的 guidance；目标类型/编号只取原账，不能从同名请求文件猜测。
@@ -1450,11 +1505,16 @@ def _reconcile_unsettled_receipt(
     *,
     busy_skip: bool = False,
 ) -> None:
-    from .request_worker import _resolve_request_agent
+    from .request_worker import OwnerScopeUnavailableError
 
-    scoped = _resolve_request_agent(agent, receipt.prepared_request)
     effective_busy_skip = busy_skip or _periodic_reconcile_busy_skip.get()
-    state = _reconcile_bound_input(paths, scoped.conversation_store, receipt, busy_skip=effective_busy_skip)
+    with ExitStack() as leases:
+        try:
+            scoped = _resolve_receipt_owner(paths, agent, receipt, leases)
+        except OwnerScopeUnavailableError as error:
+            state = _settle_unavailable_managed_receipt(paths, agent, receipt, error, busy_skip=effective_busy_skip)
+        else:
+            state = _reconcile_bound_input(paths, scoped.conversation_store, receipt, busy_skip=effective_busy_skip)
     if state in summary:
         summary[state] += 1
     if state == "terminal_unknown":

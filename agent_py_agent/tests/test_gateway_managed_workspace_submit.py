@@ -77,6 +77,27 @@ def _metadata_thread(portal, source="models"):
     return threads, thread
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+def test_idle_managed_status_without_receipt_does_not_use_the_bootstrap_owner(portal, deleted):
+    from agent_py_agent.agent.gateway_parts.control_service import (
+        GatewayControlScope,
+        _gateway_task_status,
+    )
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    server, base, accounts, _ = portal
+    if deleted:
+        (accounts.root / "local_users" / "alice.json").unlink()
+    scope = GatewayControlScope("alice", "local", "portal-alice", resolved_owner=OwnerIdentity.local_user("alice"))
+    pools = (getattr(base, "_owner_pool", None), getattr(base, "_managed_owner_pool", None))
+    with ExitStack() as leases:
+        idle = _gateway_task_status(base, server.paths, scope, None, leases)
+    assert idle.state == "idle" and idle.user_role == "未知"
+    assert idle.model_name == "" and idle.compact_generation is None
+    assert idle.monitors == {"unavailable": True}
+    assert (getattr(base, "_owner_pool", None), getattr(base, "_managed_owner_pool", None)) == pools
+
+
 @pytest.mark.parametrize(("source", "explicit"), [("models", False), ("models", True), ("space", False), ("space", True)])
 def test_metadata_only_thread_accepts_its_first_managed_workspace(portal, source, explicit):
     server, _, accounts, _ = portal
@@ -165,6 +186,8 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
 
 @pytest.mark.parametrize("credential,delegated", [("local", False), ("deployment", True)])
 def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(portal, credential, delegated):
+    from agent_py_agent.agent.gateway_parts.control_service import _request_agent_or_base
+
     server, base, accounts, _ = portal
     cwd = _workspace(accounts, "alice")
     declaration = {"cwd": str(cwd), "roots": [str(cwd.parent)]}
@@ -183,6 +206,10 @@ def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(por
     assert receipt.state == "queued" and pending == receipt.prepared_request
     assert pending["conversation"]["thread_id"] == accepted["thread_id"]
     assert ("host_delegated_scope.v1" in pending["metadata"]) is delegated
+    original_pool = getattr(base, "_managed_owner_pool", None)
+    with ExitStack() as status_leases:
+        assert _request_agent_or_base(base, pending, server.paths, status_leases) is None
+    assert getattr(base, "_managed_owner_pool", None) is original_pool
     with ExitStack() as lease:
         managed = _resolve_request_agent(base, pending, lease, managed_paths=server.paths)
         assert managed is not base
@@ -193,6 +220,8 @@ def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(por
         assert thread.runtime_workspace_roots == tuple(accepted["workspace_roots"])
         assert managed.tools.owner_scope_root == str(accounts.owner_home("alice").home_dir)
         assert not managed.conversation_store.storage.message_path(thread.thread_id).exists()
+    with ExitStack() as status_leases:
+        assert _request_agent_or_base(base, pending, server.paths, status_leases) is managed
     retry_status, retry = _call(portal, "sessions.submit", params, credential=credential)
     assert retry_status == 202 and retry["data"] == accepted
     status, conflict = _call(portal, "sessions.submit", {**params, "goal": "另一个输入"}, credential=credential)
@@ -211,6 +240,88 @@ def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(por
     assert status == 400 and drift["error"]["code"] == "GATEWAY_WORKSPACE_INVALID", drift
     assert drift["effect_outcome"] == "not_started"
     assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True).prepared_request == pending
+
+
+@pytest.mark.parametrize("account", ["enabled", "disabled", "deleted"])
+def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch, account):
+    from uuid import uuid4
+
+    from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+        raise_if_input_reconcile_unsettled,
+        reconcile_gateway_input_receipts,
+    )
+    from agent_py_agent.agent.gateway_parts.queue_service import (
+        claim_request,
+        ensure_gateway_folders,
+    )
+    from agent_py_agent.agent.gateway_parts.request_worker import (
+        _process_claimed_gateway_request_path,
+    )
+    from agent_py_agent.agent.plugin_host.errors import HostAPIError
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+    from agent_py_agent.tests.test_session_task_real_chain import ScriptedWire
+
+    server, base, accounts, lifecycle = portal
+    ensure_gateway_folders(server.paths)
+    base.config.stream_enabled = False
+    profile = str(uuid4())
+    execute_model_profile_operation(base, "add", {"profile_id": profile, "profile": {
+        "model_backend": "openai_compatible", "model_name": "managed-receipt-stub",
+        "api_base": "http://127.0.0.1:9/v1", "api_key": "synthetic-model-credential",
+    }})
+    execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
+    provider = ScriptedWire()
+    monkeypatch.setattr(http, "post_json", provider)
+    status, accepted = _call(portal, "sessions.submit", {
+        "goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "alice"))},
+    })
+    assert status == 202, accepted
+    request_id = accepted["data"]["request_id"]
+    headers = {"X-Channel": "local", "X-Conversation-Id": "portal-alice"}
+
+    def get(route, user="alice"):
+        code, _, raw = native_request((server, base), "GET", f"/{route}/{request_id}", user=user, headers=headers)
+        return code, json.loads(raw)
+
+    assert get("input-status")[1]["input_state"] == "queued"
+    if account == "disabled":
+        lifecycle.disable("alice", idempotency_key="portal-managed-disable-after-queue")
+    elif account == "deleted":
+        (accounts.root / "local_users" / "alice.json").unlink()
+    claim = claim_request(server.paths, server.paths.inbox / f"{request_id}.json")
+    assert claim is not None
+    assert _process_claimed_gateway_request_path(base, server.paths, claim.path, claim.lease_owner, claim=claim)
+    result_status, result = get("result")
+    assert result_status == 200, result
+    if account == "enabled":
+        assert result["status"] == "done" and provider.calls, result
+        queued = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
+
+        def pool_busy(_owner):
+            raise HostAPIError("HOST_NOT_READY", 503)
+
+        with monkeypatch.context() as transient:
+            transient.setattr(base._managed_owner_pool, "acquire_pinned", pool_busy)
+            deferred = reconcile_gateway_input_receipts(server.paths, base)
+            raise_if_input_reconcile_unsettled(deferred)
+            assert deferred["deferred_busy"] == 1 and not deferred["quarantined"], deferred
+            assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True) == queued
+    else:
+        assert result["error_code"] == ("USER_DISABLED" if account == "disabled" else "TARGET_DENIED")
+        assert not provider.calls
+
+    summary = reconcile_gateway_input_receipts(server.paths, base)
+    raise_if_input_reconcile_unsettled(summary)
+    assert summary["terminal_unknown"] == 1 and not summary["quarantined"], summary
+    receipt = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
+    assert receipt.state == "terminal_unknown" and not receipt.reconcile_error
+    state_status, observed = get("input-status")
+    assert state_status == 200 and observed["request_id"] == request_id
+    assert observed["input_state"] == "terminal_unknown" and observed["delivery_status"] == "unknown"
+    assert get("input-status", "bob")[0] == 403
+    raise_if_input_reconcile_unsettled(reconcile_gateway_input_receipts(server.paths, base))
+    assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True) == receipt
 
 
 @pytest.mark.parametrize(("scenario", "code"), [

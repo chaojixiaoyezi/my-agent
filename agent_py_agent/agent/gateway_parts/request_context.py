@@ -61,6 +61,7 @@ from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
 from .history_ledger import GatewayHistoryLedger, HistoryLedgerChanged
+from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY
 from .stream_events import CONTEXT_USAGE_SCHEMA
 from .workspace_scope import gateway_request_workspace_scope, path_is_within
 
@@ -1102,7 +1103,6 @@ def _gateway_excluded_conversation_ids(agent: object) -> frozenset[str]:
 
 # 只在宿主准备的普通请求中持久化，纳入原 metadata 请求指纹。
 GATEWAY_DELEGATED_SCOPE_KEY = "host_delegated_scope.v1"
-MANAGED_BUSINESS_INGRESS_KEY = "host_managed_business_ingress.v1"
 
 
 class GatewayDelegatedScopeError(ValueError):

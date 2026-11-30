@@ -55,6 +55,7 @@ from .loop_health import segment_stage
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
+from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY, frozen_request_owner
 from .request_ready_index import coalesce_ready_notifications, move_pending_request
 from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
@@ -501,12 +502,13 @@ def _recover_terminal_closeout(paths, path, payload, context):
     with ExitStack() as stack:
         agent = context.agent
         if agent is not None:
-            agent = _resolve_request_agent(agent, current, stack)
+            agent = _resolve_request_agent(agent, current, stack, **(
+                {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in current else {}))
         if binding is not None:
             stack.enter_context(request_epoch_scope(*binding))
         _finish_claimed_gateway_request_impl(paths, path, path.stem, response,
             execution_agent=agent, conversation_store=(getattr(agent, 'conversation_store', None)
-                or _recovery_conversation_store(context.agent, current)),
+                or _recovery_conversation_store(context.agent, current, paths, stack)),
             expected_execution_attempt_id=current["execution_attempt_id"],
             expected_lease_epoch=current["lease_epoch"])
     return "archived" if clear_committed_terminal_closeout(paths, current, intent_path) else ""
@@ -917,7 +919,9 @@ def _recover_committed_terminal_processing(
 ) -> str:
     conversation_store, settlement_ok = None, True
     retained = None
-    with ExitStack() as turn:
+    with ExitStack() as leases, ExitStack() as turn:
+        managed = MANAGED_BUSINESS_INGRESS_KEY in payload
+        managed_store = _recovery_conversation_store(agent, payload, paths, leases) if managed else None
         if wait_for_turn:
             turn.enter_context(gateway_turn_transition(paths, request_id))
         elif not turn.enter_context(try_gateway_turn_transition(paths, request_id)):
@@ -991,7 +995,11 @@ def _recover_committed_terminal_processing(
             if not canonical_committed or canonical.is_file():
                 write_json_file_atomic(canonical if canonical_committed else request_path,
                                        terminal_payload, durability="terminal" if canonical_committed else "state")
-        conversation_store = _recovery_conversation_store(agent, terminal_payload)
+        if managed or MANAGED_BUSINESS_INGRESS_KEY in terminal_payload:
+            if _same_managed_recovery_scope(terminal_payload, payload):
+                conversation_store = managed_store
+        else:
+            conversation_store = _recovery_conversation_store(agent, terminal_payload, paths, leases)
         terminal_payload, settlement_ok = _settle_recovered_guidance(
             request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
             retained=retained is not None,
@@ -1021,13 +1029,14 @@ def _recover_committed_terminal_processing(
             terminal_payload,
         )
 
-    from .input_delivery_service import settle_gateway_inputs_for_turn
+        turn.close()
+        from .input_delivery_service import settle_gateway_inputs_for_turn
 
-    summary = settle_gateway_inputs_for_turn(
-        paths,
-        target_turn_id=request_id,
-        conversation_store=conversation_store,
-    )
+        summary = settle_gateway_inputs_for_turn(
+            paths,
+            target_turn_id=request_id,
+            conversation_store=conversation_store,
+        )
     repair_gateway_chunk_projection(paths, request_id, terminal_response)
     projection = gateway_terminal_response_projection(paths, request_id, terminal_response)
     write_json_file_atomic(gateway_response_path(paths, request_id), projection)
@@ -1734,9 +1743,9 @@ def _commit_stale_processing_failure(
     paths = context["paths"]
     request_path = context["request_path"]
     request_id = request_path.stem
-    conversation_store = _recovery_conversation_store(context.get("agent"), context["payload"])
     # 已核实原模型等待进程退出。发现片仍限时，原代提交复用独立收尾期限，且不等待忙锁。
-    with (nullcontext() if wait_for_turn else gateway_terminal_cleanup_scope()):
+    with ExitStack() as leases, (nullcontext() if wait_for_turn else gateway_terminal_cleanup_scope()):
+        conversation_store = _recovery_conversation_store(context.get("agent"), context["payload"], paths, leases)
         try:
             terminalize_gateway_request_file(
                 paths,
@@ -1775,8 +1784,11 @@ def _requeue_cause(context: _RecoveryContext) -> str:
 # 函数用途: 精确重排原回合；服务重启沿用原任务，卡死单独计数，保留启动退避及旧副作用保护。
 def _requeue_stale_processing(paths, request_path, payload, context) -> str:
     try:
-        with gateway_turn_transition(paths, request_path.stem, blocking=context.wait_for_terminal_turn):
-            return _requeue_stale_processing_locked(paths, request_path, payload, context)
+        with ExitStack() as leases:
+            managed = MANAGED_BUSINESS_INGRESS_KEY in payload
+            managed_store = _recovery_conversation_store(context.agent, payload, paths, leases) if managed else None
+            with gateway_turn_transition(paths, request_path.stem, blocking=context.wait_for_terminal_turn):
+                return _requeue_stale_processing_locked(paths, request_path, payload, context, leases, managed_store)
     except OSError as exc:
         _report_gateway_side_effect_error("requeue_gateway_request", request_path.stem, exc)
         return ""
@@ -3173,15 +3185,15 @@ def _terminal_gateway_request_payload(
 
 
 # 函数用途: 从原冻结owner取得会话账，未知保留欠账，不跨用户回落。
-def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict) -> object | None:
-    if agent is None:
-        return None
-    try:
-        from .request_worker import _resolve_request_agent
+def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict, paths, leases) -> object | None:
+    from .request_worker import _conversation_store_for_request
 
-        return _resolve_request_agent(agent, payload).conversation_store
-    except Exception:
-        return None
+    return _conversation_store_for_request(agent, payload, paths, leases)
+
+
+def _same_managed_recovery_scope(left: dict, right: dict) -> bool:
+    return (left.get(MANAGED_BUSINESS_INGRESS_KEY) == right.get(MANAGED_BUSINESS_INGRESS_KEY)
+            and frozen_request_owner(left) == frozen_request_owner(right))
 
 
 # 只有当前执行者能让出本请求；回合锁及精确租约 CAS 保护 processing 到 pending 的移动。
@@ -3509,17 +3521,17 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
 
 
 # 回合锁内核对 attempt、epoch 与心跳，先释放旧 guidance，再写请求并归队。
-def _requeue_stale_processing_locked(paths, request_path, payload, context):
+def _requeue_stale_processing_locked(paths, request_path, payload, context, leases, managed_store):
     request_id = request_path.stem
     fresh = _fresh_matching_stale_payload(request_path, payload, context)
     if fresh is None:
         return ""
     dead_attempt_id = str(fresh.get("execution_attempt_id") or "").strip()
-    _release_dead_attempt_guidance(
-        _recovery_conversation_store(context.agent, fresh),
-        request_id,
-        dead_attempt_id=dead_attempt_id,
-    )
+    if MANAGED_BUSINESS_INGRESS_KEY in fresh or MANAGED_BUSINESS_INGRESS_KEY in payload:
+        conversation_store = managed_store if _same_managed_recovery_scope(fresh, payload) else None
+    else:
+        conversation_store = _recovery_conversation_store(context.agent, fresh, paths, leases)
+    _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
     if context.startup and not context.planned_restart:
         due = max(context.now + 10, _valid_provider_retry_time(fresh.get("not_before_at")))

@@ -172,12 +172,16 @@ class ManagedOwnerPool:
     # LLM: 租用在命中或发布的同一池锁内登记，退出必归还；归属复核失败也先归还再抛出。
     # 函数用途: 原子取得并租用准确当前代次的受管Agent。
     @contextmanager
-    def acquire_pinned(self, owner, *, force_reload: bool = False, hard: bool = True):
+    def acquire_pinned(self, owner, *, force_reload: bool = False, hard: bool = True, resident_only: bool = False):
         if force_reload:
             self._retire_user(managed_local_user_id(self._root, owner))
-        agent = self._acquire(owner)
+        agent = self._acquire(owner, build=not resident_only)
+        if agent is None:
+            yield None
+            return
         try:
-            self._refresh_background_idle_policy(agent)
+            if not resident_only:
+                self._refresh_background_idle_policy(agent)
             yield agent
         finally:
             self._release(agent)

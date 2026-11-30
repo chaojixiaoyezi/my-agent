@@ -9,6 +9,7 @@ from ..user_space import admin_channel_identity, owner_resolver
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 REQUEST_OWNER_KEY = 'host_request_owner.v1'
+MANAGED_BUSINESS_INGRESS_KEY = "host_managed_business_ingress.v1"
 
 
 # LLM: 冻结记录完整规范且须与认证写端同一OwnerIdentity闭包，含local/user；路径清洗不能改成另一个身份，main仍仅local/main/main。
