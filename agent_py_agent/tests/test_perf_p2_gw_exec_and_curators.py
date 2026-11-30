@@ -1,10 +1,14 @@
 """Perf-P2 regression tests: gw-exec pool scaling, non-blocking curators, and SQLite scope decoupling."""
 from __future__ import annotations
 
+import json
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import ExitStack
 from types import SimpleNamespace
+
+import pytest
 
 from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.concurrency import daemon_executor
@@ -335,3 +339,218 @@ def test_compact_and_auxiliary_call_do_not_hold_sqlite_scope(tmp_path, monkeypat
     assert result.compacted is True
     assert "concise summary of messages" in result.thread.summary
     assert observed_scopes == [(None, False)]
+
+
+def test_parked_compact_summary_releases_gw_exec_and_respects_cancellation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.concurrency.interrupt import wait_interruptibly
+    from agent_py_agent.agent.conversation import auxiliary_model_call as auxiliary
+    from agent_py_agent.agent.gateway_parts import request_execution
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_turn_transition,
+        update_json_file_atomic,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import (
+        GatewayRequestContinuations,
+    )
+    from agent_py_agent.agent.model_request_selection import _HOST
+    from agent_py_agent.tests.test_gateway_compact_recovery import _history_request
+    from agent_py_agent.tests.test_gateway_model_adoption import fake_http
+    from agent_py_agent.tests.test_gateway_model_observation import install_backend
+
+    def _init_claim(request_path, request_id, request_dict=None):
+        fields = {
+            "id": request_id,
+            "request_id": request_id,
+            "execution_attempt_id": "attempt-1",
+            "lease_epoch": 7,
+            "lease_owner": "worker-1",
+            "status": "processing",
+        }
+        update_json_file_atomic(request_path, lambda row: {**row, **fields})
+        if isinstance(request_dict, dict):
+            request_dict.update(fields)
+        paths = gateway_paths_from_root(request_path.parent.parent.parent)
+        with gateway_turn_transition(paths, request_id):
+            pass
+        return GatewayClaim(request_path, request_id, "attempt-1", 7, "worker-1")
+
+    # 1) Paused compact summary parks off gw-exec so a ready request finishes first on max_workers=1.
+    case_a = tmp_path / "case_a"
+    monkeypatch.setenv("MY_AGENT_HOME", str(case_a / "home"))
+    monkeypatch.setenv("LLM_ADMISSION_WAIT_SECONDS", "0")
+    fixture = _history_request(case_a, mode="disabled", original_window=100_000, history_repeat=2500)
+    agent = fixture.agent
+    agent.config.memory_compact_trigger_percent = 50
+    install_backend(monkeypatch, fixture)
+
+    summary_entered = threading.Event()
+    release_summary = threading.Event()
+    call_sites: list[tuple[str, str, tuple[object, bool]]] = []
+    raw_call_backend = auxiliary._call_backend
+
+    def traced_backend(*args, **kwargs):
+        call_sites.append((
+            "auxiliary",
+            threading.current_thread().name,
+            (current_connection_scope(), owns_connection_scope()),
+        ))
+        return raw_call_backend(*args, **kwargs)
+
+    monkeypatch.setattr(auxiliary, "_call_backend", traced_backend)
+
+    def on_business(wire):
+        host = _HOST.get()
+        if host is not None and host.compact_recovery is not None and not host.compact_recovery.committed:
+            call_sites.append((
+                "summary_http",
+                threading.current_thread().name,
+                (current_connection_scope(), owns_connection_scope()),
+            ))
+            summary_entered.set()
+            assert release_summary.wait(timeout=15)
+            return
+        call_sites.append((
+            "primary_http",
+            threading.current_thread().name,
+            (current_connection_scope(), owns_connection_scope()),
+        ))
+
+    fake_http(monkeypatch, fixture, on_business=on_business)
+    claim1 = _init_claim(fixture.context.request_path, fixture.context.request_id, fixture.context.request)
+    ready_path = fixture.context.request_path.parent / "ready-req.json"
+    ready_path.write_text(json.dumps({"id": "ready-req", "status": "processing"}), encoding="utf-8")
+    claim2 = _init_claim(ready_path, "ready-req")
+
+    body_exec = daemon_executor.DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="gw-exec-p1")
+    ready_exec = daemon_executor.DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="gw-ready-p1")
+    continuations = GatewayRequestContinuations(body_exec, max_running=1, ready_executor=ready_exec, max_ready_running=1)
+    try:
+        req1 = continuations.submit(
+            claim1,
+            lambda: request_execution._run_gateway_ask_steps(fixture.context, park=True),
+            owner_key="owner-1",
+        )
+        assert summary_entered.wait(timeout=10)
+        # While summary HTTP is paused on MODEL_CALL_POOL, gw-exec is free and compact is not committed yet.
+        assert agent.conversation_store.threads.require(fixture.thread_id).compact_generation == 0
+        assert any(kind == "auxiliary" and not thread.startswith("gw-exec-p1") and scope == (None, False)
+                   for kind, thread, scope in call_sites)
+
+        def ready_steps():
+            if False:
+                yield None
+            return ("ready-ok", threading.current_thread().name)
+
+        req2 = continuations.submit(claim2, ready_steps, owner_key="owner-2")
+        ready_val, ready_thread = req2.result(timeout=5)
+        assert ready_val == "ready-ok"
+        assert ready_thread.startswith("gw-exec-p1")
+        assert not req1.done()
+
+        release_summary.set()
+        req1.result(timeout=15)
+        assert agent.conversation_store.threads.require(fixture.thread_id).compact_generation == 1
+        http_order = [kind for kind, _thread, _scope in call_sites if kind.endswith("_http")]
+        assert http_order == ["summary_http", "primary_http"]
+    finally:
+        release_summary.set()
+        continuations.drain(cancel_active=False).result(timeout=10)
+        ready_exec.shutdown(wait=True)
+        body_exec.shutdown(wait=True)
+
+    # 2) Cancellation while compact summary is parked never commits summary and never launches primary model call.
+    case_b = tmp_path / "case_b"
+    monkeypatch.setenv("MY_AGENT_HOME", str(case_b / "home"))
+    fixture2 = _history_request(case_b, mode="disabled", original_window=100_000, history_repeat=2500)
+    agent2 = fixture2.agent
+    agent2.config.memory_compact_trigger_percent = 50
+    install_backend(monkeypatch, fixture2)
+
+    summary_entered2 = threading.Event()
+    primary_calls: list[object] = []
+
+    def on_business_cancel(wire):
+        host = _HOST.get()
+        if host is not None and host.compact_recovery is not None and not host.compact_recovery.committed:
+            summary_entered2.set()
+            wait_interruptibly(15.0)
+            return
+        primary_calls.append(wire)
+
+    fake_http(monkeypatch, fixture2, on_business=on_business_cancel)
+    claim_cancel = _init_claim(fixture2.context.request_path, fixture2.context.request_id, fixture2.context.request)
+    body_exec2 = daemon_executor.DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="gw-exec-cancel")
+    ready_exec2 = daemon_executor.DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="gw-ready-cancel")
+    cont2 = GatewayRequestContinuations(body_exec2, max_running=1, ready_executor=ready_exec2, max_ready_running=1)
+    try:
+        req_cancel = cont2.submit(
+            claim_cancel,
+            lambda: request_execution._run_gateway_ask_steps(fixture2.context, park=True),
+            owner_key="owner-cancel",
+        )
+        assert summary_entered2.wait(timeout=10)
+        update_json_file_atomic(claim_cancel.path, lambda row: {**row, "cancel_requested": True})
+        cont2.drain(cancel_active=True).result(timeout=10)
+        with pytest.raises(InterruptedError):
+            req_cancel.result(timeout=10)
+        assert agent2.conversation_store.threads.require(fixture2.thread_id).compact_generation == 0
+        assert primary_calls == []
+    finally:
+        ready_exec2.shutdown(wait=True)
+        body_exec2.shutdown(wait=True)
+
+
+def test_curator_shutdown_evicts_queued_soft_owners_and_releases_pins(tmp_path, monkeypatch):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.tests.test_owner_scoped_pool import _counting_pool
+
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
+    base = SimpleAgent(
+        AgentConfig(model_backend="echo", enable_tools=False, memory_path="memory.jsonl", my_agent_home=str(tmp_path / "home")),
+        tmp_path / "ws",
+        defer_mcp_connect=True,
+    )
+    sup = gateway_loops._BackgroundMainSupervisor(GatewayRunContext(base, gateway_paths(base), tmp_path / "cfg.yaml"))
+    pool, _ = _counting_pool(tmp_path, max_agents=128)
+    soft = OwnerIdentity.provider_user("feishu", "test-soft")
+    hard = OwnerIdentity.provider_user("feishu", "test-hard")
+    sa, ha = pool.get(soft, hard=False), pool.get(hard, hard=True)
+    gateway_loops._pin_loaded_curator_agent(sup, ha, pool)
+
+    ex = sup._get_owner_warmup_executor()
+    gate = threading.Event()
+    bar = threading.Barrier(ex._max_workers + 1)
+
+    def hold():
+        bar.wait(5)
+        gate.wait(10)
+
+    workers = [ex.submit(hold) for _ in range(ex._max_workers)]
+    bar.wait(5)
+    try:
+        for ag in (sa, ha):
+            fut = Future()
+            fut.set_result(None)
+            sup._curator_inflight[id(ag)] = fut
+        soft_ids = {id(sa)}
+        assert pool._pins.get(id(ha), 0) == 1
+        assert pool.peek(soft) is sa
+
+        gateway_loops._retire_finished_curators(sup, soft_ids, pool, async_teardown=True)
+        retire = sup._curator_retire_futures[0]
+        sup.shutdown()
+
+        assert retire.cancelled() is True
+        assert id(sa) not in soft_ids
+        assert pool._pins.get(id(ha), 0) == 0
+        assert pool.peek(soft) is None
+
+        gate.set()
+        for fut in workers:
+            fut.result(timeout=6)
+        assert pool._pins.get(id(ha), 0) == 0
+        assert pool.peek(soft) is None
+    finally:
+        gate.set()

@@ -95,7 +95,8 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         if phase == "prepared":
             previous = read_model_wait_closeout(row)
             if (row.get("cancel_requested") is True or row.get("tool_stop_fence")
-                    or (previous is not None and previous["phase"] != "prepared")):
+                    or (previous is not None and previous["phase"] != "prepared"
+                        and (previous["phase"] == "stop" or previous["model_call_id"] == model_call_id))):
                 raise _ClosedModelClaim
         if row.get(_MODEL_WAIT_CLOSEOUT_KEY) == record:
             return row
@@ -106,6 +107,9 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         if phase == "timeout":
             return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
                     "status_message": "模型接口请求超时，正在等待底层调用退出。"}
+        if row.get("status_phase") == "closing":
+            cleaned = {k: v for k, v in row.items() if k not in ("status_phase", "status_message")}
+            return {**cleaned, _MODEL_WAIT_CLOSEOUT_KEY: record}
         return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record}
 
     paths = gateway_paths_from_root(claim.path.parent.parent.parent)

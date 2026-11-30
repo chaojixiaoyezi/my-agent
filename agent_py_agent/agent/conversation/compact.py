@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..backends.request_content import compact_source_supported
 from ..common.cancellation import ToolCancelled
+from ..common.continuation import finish_immediate_steps
 from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
 from ..tooling.runtime_contracts import ToolChoice
@@ -400,6 +401,28 @@ def prepare_conversation_context(
     summarizer: ConversationSummarizer | None = None,
 ) -> ConversationCompactResult:
     """Load the uncompacted tail and compact it before it crosses the runtime policy."""
+    return finish_immediate_steps(
+        prepare_conversation_context_steps(
+            agent,
+            store,
+            thread,
+            options=options,
+            summarizer=summarizer,
+            park=False,
+        )
+    )
+
+
+def prepare_conversation_context_steps(
+    agent: SimpleAgent,
+    store: ConversationStore,
+    thread: ConversationThread,
+    *,
+    options: ConversationCompactOptions,
+    summarizer: ConversationSummarizer | None = None,
+    park: bool = True,
+):
+    """分三阶段执行摘要（短 DB 读准备 -> 可停泊的无 SQLite 网络摘要 -> 短 DB CAS 提交）。"""
     from ..backends.request_budget import RequestBudgetExceeded
 
     with sqlite_connection_scope(enabled=True):
@@ -409,6 +432,8 @@ def prepare_conversation_context(
             raise ConversationCompactError("配置的摘要输出预算无法容纳", code="COMPACT_INVALID_OUTPUT_BUDGET") from exc
         if isinstance(prepared, ConversationCompactResult):
             return prepared
+    if park:
+        return (yield from _execute_compact_request_steps(prepared, park=True))
     return _execute_compact_request(prepared)
 
 
@@ -712,9 +737,13 @@ def _validate_compact_tool_source(options, context):
 #   首事件回调也受取消边界保护，防止已发started却没有撤销观测。
 # 函数用途: 执行压缩并上报开始、完成、中断或失败，同时让独立压缩的消耗不依赖后续聊天才能入账。
 def _execute_compact_request(request: _CompactRunRequest) -> ConversationCompactResult:
+    return finish_immediate_steps(_execute_compact_request_steps(request, park=False))
+
+
+def _execute_compact_request_steps(request: _CompactRunRequest, *, park: bool = True):
     try:
         _emit_compact_progress(request, phase="started", stage="preparing", percent=5)
-        result = _compact_pending(request)
+        result = (yield from _compact_pending_steps(request, park=True)) if park else _compact_pending(request)
     except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
         _emit_compact_progress(
             request,
@@ -997,6 +1026,10 @@ def _sanitize_failed_turn_projections(rows: Sequence[MessageLogEntry]) -> Sequen
 # LLM: 分区在模型调用前冻结为一个候选；真实完整请求仍须通过原容量门、取消检查与 checkpoint CAS。
 # 函数用途: 对一次确定的历史分区生成并提交摘要，软目标未达到也不再次调用模型换区。
 def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
+    return finish_immediate_steps(_compact_pending_steps(request, park=False))
+
+
+def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
     # LLM: 供应商施压后的重试必须一次替换全部已完成前缀；反复保护再压同一尾部只会产生检查点抖动，不能帮活动回合装下请求。
     # 普通阈值压缩仍保护有界的完整回合。
     # 逻辑说明: 平时到 90% 时保留近期完整问答；供应商已报压力时一次压完旧段，避免同一尾部连压多代。
@@ -1034,14 +1067,25 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
             percent=summarize_percent,
         )
         try:
-            candidate = _build_compact_candidate(
-                request,
-                compact_rows,
-                retained_tail,
-                provider_surface=provider_surface,
-                progress_range=(summarize_percent, measure_percent),
-                media_decision=media_decision,
-            )
+            if park:
+                candidate = yield from _build_compact_candidate_steps(
+                    request,
+                    compact_rows,
+                    retained_tail,
+                    provider_surface=provider_surface,
+                    progress_range=(summarize_percent, measure_percent),
+                    media_decision=media_decision,
+                    park=True,
+                )
+            else:
+                candidate = _build_compact_candidate(
+                    request,
+                    compact_rows,
+                    retained_tail,
+                    provider_surface=provider_surface,
+                    progress_range=(summarize_percent, measure_percent),
+                    media_decision=media_decision,
+                )
         except (InterruptedError, ToolCancelled):
             raise
         except Exception as exc:
@@ -1294,7 +1338,30 @@ def _candidate_prefix_media_decision(agent, surface, rows, decision, facts):
 
 # LLM: 候选继承同scope摘要/工具分区与原outcome容器；显式摘要器优先于请求内注入，None延迟选择_summarize，完整计量不变。
 # 函数用途: 流式构造同源候选，保留媒体归档原因且不持已拒用前缀，范围与提交仍由原接受门裁决。
-def _build_compact_candidate(
+@dataclass
+class _PreparedCandidateSummary:
+    request: _CompactRunRequest
+    compact_rows: Sequence[MessageLogEntry]
+    retained_tail: Sequence[MessageLogEntry]
+    evidence: dict[str, object]
+    media_facts: MediaArchiveFacts
+    media_decision_box: list[CompactMediaDecision | None]
+    media_outcome: list[CompactMediaDecision]
+    landmark_outcome: list[_LandmarkRebuild]
+    provider_outcome: list[dict[str, object]]
+    run_summary: Callable[[], str]
+
+
+def _compact_interrupt_check(base_check: CompactInterruptCheck | None) -> CompactInterruptCheck:
+    from .auxiliary_model_call import is_parked_call_abandoned
+
+    def check() -> bool:
+        return bool(base_check and base_check()) or is_parked_call_abandoned()
+
+    return check
+
+
+def _prepare_compact_candidate_summary(
     request: _CompactRunRequest,
     compact_rows: Sequence[MessageLogEntry],
     retained_tail: Sequence[MessageLogEntry],
@@ -1303,35 +1370,38 @@ def _build_compact_candidate(
     progress_range: tuple[int, int] = (15, 65),
     media_decision: CompactMediaDecision | None = None,
     summarizer: ConversationSummarizer | None = None,
-) -> _CompactCandidate:
+) -> _PreparedCandidateSummary:
     raise_if_compact_interrupted(request.interrupt_check)
     # 媒体事实只从 canonical 信封统计；策略为 off 或没有决定时不统计、也不写 checkpoint 字段。
     media_facts = (media_archive_facts(compact_rows)
                    if media_decision is not None and media_decision.policy != MEDIA_POLICY_OFF else MediaArchiveFacts())
     media_decision = _candidate_prefix_media_decision(request.agent, provider_surface, compact_rows, media_decision, media_facts)
-    # 网络摘要和视觉探针期间绝不持有任何活跃 SQLite 连接作用域（包含外层调用者残留的空闲缓存连接）。
-    release_idle_scope_connections()
-    with sqlite_connection_scope(enabled=False):
-        # 已证明主前缀由同一后端直接读取媒体，不为其另发视觉探针；归档决策仅用于结果。
-        if (media_decision is not None and media_facts.blocks > 0
-                and not (provider_surface is not None and provider_surface.transcript_prefix is not None)):
-            media_decision = _resolve_summary_vision_candidate(
-                request.agent, media_decision, request.request_id, request.run_id,
-            )
-        base_summary = (request.compact_context.view.summary if request.compact_context is not None
-                        else request.thread.summary)
-        base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
-                         else request.thread.compact_operation_evidence)
-        evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
-        media_outcome: list[CompactMediaDecision] = []
-        landmark_outcome: list[_LandmarkRebuild] = []
-        provider_outcome: list[dict[str, object]] = []
-        from .compact_remote import provider_compaction_content
+    base_summary = (request.compact_context.view.summary if request.compact_context is not None
+                    else request.thread.summary)
+    base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
+                     else request.thread.compact_operation_evidence)
+    evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
+    media_decision_box: list[CompactMediaDecision | None] = [media_decision]
+    media_outcome: list[CompactMediaDecision] = []
+    landmark_outcome: list[_LandmarkRebuild] = []
+    provider_outcome: list[dict[str, object]] = []
+    from .compact_remote import provider_compaction_content
 
-        previous_provider_compaction = (provider_compaction_content(request.compact_context.view.provider_compaction)
-                                        if request.compact_context is not None else "")
-        selected_summarizer = summarizer if summarizer is not None else request.summarizer
-        summary = (_summarize if selected_summarizer is None else selected_summarizer)(
+    previous_provider_compaction = (provider_compaction_content(request.compact_context.view.provider_compaction)
+                                    if request.compact_context is not None else "")
+    selected_summarizer = summarizer if summarizer is not None else request.summarizer
+    interrupt_check = _compact_interrupt_check(request.interrupt_check)
+
+    def run_summary() -> str:
+        resolved_media = media_decision_box[0]
+        # 已证明主前缀由同一后端直接读取媒体，不为其另发视觉探针；归档决策仅用于结果。
+        if (resolved_media is not None and media_facts.blocks > 0
+                and not (provider_surface is not None and provider_surface.transcript_prefix is not None)):
+            resolved_media = _resolve_summary_vision_candidate(
+                request.agent, resolved_media, request.request_id, request.run_id,
+            )
+            media_decision_box[0] = resolved_media
+        return (_summarize if selected_summarizer is None else selected_summarizer)(
             request.agent,
             base_summary,
             evidence,
@@ -1345,13 +1415,13 @@ def _build_compact_candidate(
                 compact_generation=request.thread.compact_generation,
                 provider_surface=(replace(provider_surface, transcript_prefix=None)
                                   if request.idle_compact and provider_surface is not None else provider_surface),
-                interrupt_check=request.interrupt_check,
+                interrupt_check=interrupt_check,
                 tool_source_records=request.tool_source.source_records if request.tool_source is not None else (),
                 tool_source_ir_history=request.tool_source.source_ir_history if request.tool_source is not None else (),
                 preserve_complete_fallback=request.request_projector is not None,
-                media_policy=media_decision.policy if media_decision is not None else MEDIA_POLICY_OFF,
+                media_policy=resolved_media.policy if resolved_media is not None else MEDIA_POLICY_OFF,
                 media_archived=media_facts.blocks > 0,
-                media_decision=media_decision,
+                media_decision=resolved_media,
                 media_facts=media_facts,
                 media_outcome=media_outcome,
                 landmark_outcome=landmark_outcome,
@@ -1365,7 +1435,25 @@ def _build_compact_candidate(
                 ),
             ),
         )
-    final_media = media_outcome[-1] if media_outcome else media_decision
+
+    return _PreparedCandidateSummary(
+        request=request,
+        compact_rows=compact_rows,
+        retained_tail=retained_tail,
+        evidence=evidence,
+        media_facts=media_facts,
+        media_decision_box=media_decision_box,
+        media_outcome=media_outcome,
+        landmark_outcome=landmark_outcome,
+        provider_outcome=provider_outcome,
+        run_summary=run_summary,
+    )
+
+
+def _finalize_compact_candidate(prepared: _PreparedCandidateSummary, summary: str) -> _CompactCandidate:
+    request = prepared.request
+    raise_if_compact_interrupted(request.interrupt_check)
+    final_media = prepared.media_outcome[-1] if prepared.media_outcome else prepared.media_decision_box[0]
     if (final_media is not None and final_media.policy == MEDIA_POLICY_ARCHIVED_REFS
             and final_media.reason == COMPACT_VISION_SUMMARY_FAILED):
         # 看图小请求一次都没成功：写同代次标记；若本次提交失败，同代次重试直接选归档引用，不再发看图请求。
@@ -1378,22 +1466,112 @@ def _build_compact_candidate(
             code="COMPACT_EMPTY_SUMMARY",
         )
     remeasure = partial(_measure_candidate, request, _CandidateTail(
-        retained_tail, evidence, dict(provider_outcome[-1]) if provider_outcome else {},
+        prepared.retained_tail, prepared.evidence, dict(prepared.provider_outcome[-1]) if prepared.provider_outcome else {},
     ))
-    measured = _fit_landmarks_to_target(_candidate_limits(request), remeasure(summary), landmark_outcome, remeasure)
+    measured = _fit_landmarks_to_target(
+        _candidate_limits(request), remeasure(summary), prepared.landmark_outcome, remeasure,
+    )
     return _CompactCandidate(
         summary=measured.summary,
-        operation_evidence=evidence,
-        compact_rows=compact_rows,
-        retained_tail=retained_tail,
+        operation_evidence=prepared.evidence,
+        compact_rows=prepared.compact_rows,
+        retained_tail=prepared.retained_tail,
         projected_tokens_after=measured.tokens,
         request_projection=measured.projection,
         tool_source=request.tool_source,
         # 摘要阶段的准入或看图小请求结果可能改写 B 候选；checkpoint 记的是实际采用的决定（含 summarized_blocks）。
         media_decision=final_media,
-        media_facts=media_facts,
-        provider_compaction=provider_outcome[-1] if provider_outcome else None,
+        media_facts=prepared.media_facts,
+        provider_compaction=prepared.provider_outcome[-1] if prepared.provider_outcome else None,
     )
+
+
+def _build_compact_candidate_steps(
+    request: _CompactRunRequest,
+    compact_rows: Sequence[MessageLogEntry],
+    retained_tail: Sequence[MessageLogEntry],
+    *,
+    provider_surface: ConversationCompactProviderSurface | None,
+    progress_range: tuple[int, int] = (15, 65),
+    media_decision: CompactMediaDecision | None = None,
+    summarizer: ConversationSummarizer | None = None,
+    park: bool = True,
+):
+    from .auxiliary_model_call import auxiliary_outer_wall_limits, park_auxiliary_call_steps
+
+    if not park:
+        return _build_compact_candidate(
+            request,
+            compact_rows,
+            retained_tail,
+            provider_surface=provider_surface,
+            progress_range=progress_range,
+            media_decision=media_decision,
+            summarizer=summarizer,
+        )
+    timeout, has_deadline = auxiliary_outer_wall_limits(request.agent)
+    if _build_compact_candidate is not _ORIGINAL_BUILD_COMPACT_CANDIDATE:
+        return (yield from park_auxiliary_call_steps(
+            f"compact:{request.operation_id}",
+            lambda: _build_compact_candidate(
+                request,
+                compact_rows,
+                retained_tail,
+                provider_surface=provider_surface,
+                progress_range=progress_range,
+                media_decision=media_decision,
+                summarizer=summarizer,
+            ),
+            agent=request.agent,
+            timeout=timeout,
+            has_deadline=has_deadline,
+        ))
+    prepared = _prepare_compact_candidate_summary(
+        request,
+        compact_rows,
+        retained_tail,
+        provider_surface=provider_surface,
+        progress_range=progress_range,
+        media_decision=media_decision,
+        summarizer=summarizer,
+    )
+    summary = yield from park_auxiliary_call_steps(
+        f"compact:{request.operation_id}",
+        prepared.run_summary,
+        agent=request.agent,
+        timeout=timeout,
+        has_deadline=has_deadline,
+    )
+    return _finalize_compact_candidate(prepared, summary)
+
+
+def _build_compact_candidate(
+    request: _CompactRunRequest,
+    compact_rows: Sequence[MessageLogEntry],
+    retained_tail: Sequence[MessageLogEntry],
+    *,
+    provider_surface: ConversationCompactProviderSurface | None,
+    progress_range: tuple[int, int] = (15, 65),
+    media_decision: CompactMediaDecision | None = None,
+    summarizer: ConversationSummarizer | None = None,
+) -> _CompactCandidate:
+    prepared = _prepare_compact_candidate_summary(
+        request,
+        compact_rows,
+        retained_tail,
+        provider_surface=provider_surface,
+        progress_range=progress_range,
+        media_decision=media_decision,
+        summarizer=summarizer,
+    )
+    # 网络摘要和视觉探针期间绝不持有任何活跃 SQLite 连接作用域（包含外层调用者残留的空闲缓存连接）。
+    release_idle_scope_connections()
+    with sqlite_connection_scope(enabled=False):
+        summary = prepared.run_summary()
+    return _finalize_compact_candidate(prepared, summary)
+
+
+_ORIGINAL_BUILD_COMPACT_CANDIDATE = _build_compact_candidate
 
 
 # LLM: projection 与 summary 必须来自同一次计量；提交时用这里的 projection 作为下一请求材料，不能换摘要不换材料。

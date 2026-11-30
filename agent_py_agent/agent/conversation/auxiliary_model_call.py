@@ -10,7 +10,11 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
+from queue import Empty, Queue
+from threading import Event, Lock, local
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,8 +34,18 @@ from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_headers import provider_runtime_scope, provider_transport_scope
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.response_completion import has_reasoning_content
-from ..common.cancellation import raise_if_cancelled
-from ..concurrency.interrupt import is_interrupted
+from ..common.cancellation import (
+    CancellationToken,
+    current_cancellation_token,
+    raise_if_cancelled,
+)
+from ..concurrency.interrupt import (
+    continuation_interrupt_scope,
+    is_interrupted,
+    register_interrupt_callback,
+    register_interrupt_wakeup,
+)
+from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, register_item_local_reset
 from ..contracts.model_call_ledger import (
     ModelCallActivityParams,
     ModelCallFirstTokenParams,
@@ -110,7 +124,7 @@ class AuxiliaryModelCallRequest:
 # 函数用途: 调用普通或结构化辅助模型并沿原账统计；失败与取消仍传播，观察者不能改变结果。
 def generate_auxiliary_model_response(request: AuxiliaryModelCallRequest) -> object:
     raise_if_cancelled()
-    if is_interrupted():
+    if is_interrupted() or is_parked_call_abandoned():
         raise InterruptedError('auxiliary model interrupted')
     agent = request.agent
     if _is_compact_purpose(request.purpose) and request.token_budget is None:
@@ -382,6 +396,8 @@ def _invoke_auxiliary_generate(
 
             # 准入槽等待之后、后端调用之前复核受管原代次。
             require_managed_owner_generation("auxiliary_generation")
+            if is_parked_call_abandoned() or is_interrupted():
+                raise InterruptedError("auxiliary model interrupted")
             llm_inflight(1)
             try:
                 if request.on_submitted is not None:
@@ -825,4 +841,279 @@ def _diagnostic_label(value: object) -> str:
     return label if not label or re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", label) else "invalid_label"
 
 
-__all__ = ["AuxiliaryModelCallObservation", "AuxiliaryModelCallRequest", "auxiliary_response_shape", "generate_auxiliary_model_response", "settle_standalone_model_usage"]
+_PARKED_CALL_GUARD: ContextVar[Event | None] = ContextVar("auxiliary_parked_call_guard", default=None)
+_AUXILIARY_WAKE_SENTINEL = object()
+_AUX_WORKER_LOCAL = local()
+
+
+def _reset_aux_worker_scope() -> None:
+    cleanup = getattr(_AUX_WORKER_LOCAL, "cleanup", None)
+    if cleanup is None:
+        return
+    del _AUX_WORKER_LOCAL.cleanup
+    descriptor, agent = cleanup
+    try:
+        if descriptor is not None:
+            descriptor.__delete__(agent)
+    except AttributeError:
+        pass
+
+
+register_item_local_reset(_reset_aux_worker_scope)
+
+
+def is_parked_call_abandoned() -> bool:
+    """判断当前在 MODEL_CALL_POOL 上停泊执行的辅助调用是否已被取消或超时放弃。"""
+    guard = _PARKED_CALL_GUARD.get()
+    return guard is not None and guard.is_set()
+
+
+class _AuxiliaryResultQueue(Queue):
+    """只属于一次停泊辅助调用；消费者退出后丢弃未消费结果，避免持有栈帧引用。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._consumer_lock = Lock()
+        self._consumer_exited = False
+
+    def put(self, item, block=True, timeout=None) -> None:
+        with self._consumer_lock:
+            if not self._consumer_exited:
+                super().put(item, block=block, timeout=timeout)
+
+    def close_consumer(self) -> None:
+        discarded = []
+        with self._consumer_lock:
+            self._consumer_exited = True
+            while True:
+                try:
+                    discarded.append(self.get_nowait())
+                except Empty:
+                    break
+        discarded.clear()
+
+
+class _AuxiliaryInterruptWake(Event):
+    """把原即时中断唤醒连接到停泊辅助调用的结果队列与继续回调。"""
+
+    def __init__(self, results: Queue) -> None:
+        super().__init__()
+        self._results = results
+        self._send_lock = Lock()
+        self._notify = None
+
+    def set(self) -> None:
+        with self._send_lock:
+            if self.is_set():
+                return
+            super().set()
+            self._results.put_nowait(_AUXILIARY_WAKE_SENTINEL)
+            notify = self._notify
+        if notify is not None:
+            notify()
+
+    def notify_when_cancelled(self, callback) -> None:
+        with self._send_lock:
+            if not self.is_set():
+                self._notify = callback
+                return
+        callback()
+
+    def close_notification(self) -> None:
+        with self._send_lock:
+            self._notify = None
+
+
+@dataclass(frozen=True)
+class _AuxiliaryOutcome:
+    response: object = None
+    exc: BaseException | None = None
+    guard_outcome: str = ""
+    completed_mono: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class _ParkedAuxiliaryModelCall:
+    """与 GatewayRequestContinuations 协议对齐的辅助/摘要模型调用停泊句柄。"""
+
+    model_call_id: str
+    results: _AuxiliaryResultQueue
+    worker: WorkItemHandle
+    timeout: float
+    wake: _AuxiliaryInterruptWake
+    start_worker: Callable[[], None]
+    has_deadline: bool
+    on_abandon: Callable[[], None] | None = None
+    deadline: float | None = None
+    started: bool = False
+
+    def start(self) -> None:
+        if not self.started:
+            self.started = True
+            self.deadline = time.monotonic() + self.timeout if self.has_deadline else None
+            self.start_worker()
+
+    def notify_when_ready(self, callback) -> None:
+        self.wake.notify_when_cancelled(callback)
+        self.worker.add_settled_callback(callback)
+
+    def _deadline_expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def _abandon(self) -> None:
+        if self.on_abandon is not None:
+            self.on_abandon()
+
+    def try_failure(self) -> _AuxiliaryOutcome | None:
+        if self.wake.is_set():
+            self._abandon()
+            return _AuxiliaryOutcome(exc=InterruptedError("辅助模型调用收到停止信号"), guard_outcome="stop")
+        if self._deadline_expired():
+            from ..backends.errors import ProviderTimeoutError
+
+            self._abandon()
+            self.worker.interrupt()
+            return _AuxiliaryOutcome(
+                exc=ProviderTimeoutError(
+                    f"辅助模型接口请求超时: request_timeout={self.timeout:g}s", stage="wall_clock",
+                ),
+                guard_outcome="timeout",
+            )
+        return None
+
+    def try_result(self) -> _AuxiliaryOutcome | None:
+        if self.wake.is_set():
+            return self.try_failure()
+        try:
+            result = self.results.get_nowait()
+        except Empty:
+            return self.try_failure()
+        if result is _AUXILIARY_WAKE_SENTINEL:
+            return self.try_failure()
+        if self.wake.is_set() or (self.deadline is not None and result.completed_mono >= self.deadline):
+            return self.try_failure()
+        return result
+
+    def exited(self) -> bool:
+        return self.worker.done() or self.worker.proven_not_started()
+
+
+def auxiliary_outer_wall_limits(agent: object) -> tuple[float, bool]:
+    """计算停泊辅助调用的外层墙钟期限；流式由传输层控制空闲超时时返回 (0.0, False)。"""
+    backend = getattr(agent, "backend", None)
+    streaming = bool(backend is not None and getattr(backend, "stream_enabled", False))
+    if streaming and bool(getattr(backend, "stream_timeout_is_idle", False)):
+        return 0.0, False
+    request_stub = SimpleNamespace(agent=agent)
+    base = _auxiliary_base_request_timeout(request_stub)
+    if base <= 0:
+        return 0.0, False
+    return _auxiliary_absolute_timeout(request_stub, streaming=streaming, first_event=None), True
+
+
+def park_auxiliary_call_steps(
+    model_call_id: str,
+    fn: Callable[[], object],
+    *,
+    agent: object = None,
+    timeout: float = 0.0,
+    has_deadline: bool = False,
+    on_abandon: Callable[[], None] | None = None,
+):
+    """将一次阻塞的辅助/摘要模型调用停泊到 MODEL_CALL_POOL，立即释放 gw-exec 执行工位。"""
+    from ..conversation import background_shutdown
+    from ..runtime_context import ThreadLocalAgentAttribute
+
+    raise_if_cancelled()
+    if is_interrupted() or is_parked_call_abandoned():
+        raise InterruptedError("auxiliary model interrupted")
+
+    descriptor = getattr(type(agent), "_current_run_params", None) if agent is not None else None
+    run_params_descriptor = descriptor if isinstance(descriptor, ThreadLocalAgentAttribute) else None
+    run_params = getattr(agent, "_current_run_params", None) if run_params_descriptor is not None else None
+    results = _AuxiliaryResultQueue()
+    wake = _AuxiliaryInterruptWake(results)
+    abandoned = Event()
+
+    def _mark_abandoned() -> None:
+        abandoned.set()
+        if on_abandon is not None:
+            on_abandon()
+
+    def _target() -> None:
+        if run_params_descriptor is not None:
+            _AUX_WORKER_LOCAL.cleanup = (run_params_descriptor, agent)
+        try:
+            with continuation_interrupt_scope(None), sqlite_connection_scope(enabled=False):
+                if run_params is not None and run_params_descriptor is not None:
+                    run_params_descriptor.__set__(agent, run_params)
+                if abandoned.is_set() or is_interrupted():
+                    raise InterruptedError("auxiliary model interrupted")
+                token = _PARKED_CALL_GUARD.set(abandoned)
+                try:
+                    value = fn()
+                finally:
+                    _PARKED_CALL_GUARD.reset(token)
+            outcome = _AuxiliaryOutcome(response=value)
+        except BaseException as exc:
+            outcome = _AuxiliaryOutcome(exc=exc)
+        try:
+            results.put(outcome)
+        finally:
+            del outcome
+
+    worker = MODEL_CALL_POOL.prepare(_target, context=copy_context())
+
+    def _interrupt_worker() -> None:
+        _mark_abandoned()
+        worker.interrupt()
+
+    def _abort_from_token() -> None:
+        wake.set()
+        _interrupt_worker()
+
+    token = current_cancellation_token()
+    try:
+        with (
+            register_interrupt_wakeup(wake),
+            register_interrupt_callback(_interrupt_worker),
+            token.register_callback(_abort_from_token) if isinstance(token, CancellationToken) else nullcontext(),
+        ):
+            def start_worker() -> None:
+                if is_interrupted() or abandoned.is_set():
+                    _interrupt_worker()
+                background_shutdown.start_background_model_work_item(worker)
+
+            parked = _ParkedAuxiliaryModelCall(
+                model_call_id=model_call_id,
+                results=results,
+                worker=worker,
+                timeout=timeout,
+                wake=wake,
+                start_worker=start_worker,
+                has_deadline=has_deadline,
+                on_abandon=_mark_abandoned,
+            )
+            release_idle_scope_connections()
+            result = yield parked
+            if result.exc is not None:
+                raise result.exc
+            return result.response
+    finally:
+        try:
+            worker.cancel_if_not_started()
+        finally:
+            wake.close_notification()
+            results.close_consumer()
+
+
+__all__ = [
+    "AuxiliaryModelCallObservation",
+    "AuxiliaryModelCallRequest",
+    "auxiliary_outer_wall_limits",
+    "auxiliary_response_shape",
+    "generate_auxiliary_model_response",
+    "is_parked_call_abandoned",
+    "park_auxiliary_call_steps",
+    "settle_standalone_model_usage",
+]

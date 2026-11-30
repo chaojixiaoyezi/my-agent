@@ -12,7 +12,17 @@ from hashlib import sha256
 
 from ..backends.request_budget import RequestBudgetExceeded
 from ..common.cancellation import ToolCancelled
-from ..conversation.compact import ConversationCompactOptions, prepare_conversation_context
+from ..common.continuation import finish_immediate_steps
+from ..conversation.auxiliary_model_call import (
+    auxiliary_outer_wall_limits,
+    is_parked_call_abandoned,
+    park_auxiliary_call_steps,
+)
+from ..conversation.compact import (
+    ConversationCompactOptions,
+    prepare_conversation_context,
+    prepare_conversation_context_steps,
+)
 from ..conversation.compact_calibration import (
     CompactRequestCalibration,
     calibrated_compact_request_tokens,
@@ -132,9 +142,15 @@ class PreparedCompactRecovery:
     # LLM: 上下文阶段早于候选模型和回退基线；只刷新已有child首请求资格，不重新收集提示材料。
     # 函数用途: 将同次压缩后的冻结输入交给后续自动选模。
     def prepare_request(self, agent: object, params: object, prompt: str) -> tuple[object, str]:
+        return finish_immediate_steps(self.prepare_request_steps(agent, params, prompt, park=False))
+
+    def prepare_request_steps(self, agent: object, params: object, prompt: str, *, park: bool = True):
         if self.consumed or not (agent is self.agent and self.matches_request(params)):
             return params, prompt
-        prepared_params, prepared_prompt = self.select(agent, params, prompt)
+        if not park or type(self).select is not PreparedCompactRecovery.select or "select" in self.__dict__:
+            prepared_params, prepared_prompt = self.select(agent, params, prompt)
+        else:
+            prepared_params, prepared_prompt = yield from self.select_steps(agent, params, prompt, park=True)
         if self.resolved_input is not None and agent is self.agent and self.matches_request(params):
             from .subagent.model_selection import refresh_first_request_prompt
 
@@ -150,6 +166,9 @@ class PreparedCompactRecovery:
     # 压缩前与候选都按它折算；提交后用已接受候选改写本轮观测基线，让同轮下一次真实预检与接受基准一致。
     # 函数用途: 解绑后摘要并选择候选；可选失败在物理窗口内恢复种子请求，强制失败仍终止。
     def select(self, agent: object, params: object, prompt: str) -> tuple[object, str]:
+        return finish_immediate_steps(self.select_steps(agent, params, prompt, park=False))
+
+    def select_steps(self, agent: object, params: object, prompt: str, *, park: bool = True):
         if self.consumed or not (agent is self.agent and self.matches_request(params)):
             return params, prompt
         self.consumed = True
@@ -203,7 +222,11 @@ class PreparedCompactRecovery:
         # LLM: 复用原运行中Compact的线程与token停止语义；异常由原guard按取消处理，不新增停止权威。
         # 函数用途: 在摘要、checkpoint、CAS和返回生成前检查同一恢复轮的停止信号。
         def interrupted() -> bool:
-            return _native_compact_interrupted(params) or bool(self.interrupt_check and self.interrupt_check())
+            return (
+                _native_compact_interrupted(params)
+                or bool(self.interrupt_check and self.interrupt_check())
+                or is_parked_call_abandoned()
+            )
 
         # LLM: 候选闭包只读取本次冻结值；不召回记忆、探针、刷新 Goal 或执行原恢复准备。
         #   measure_only 视图是失败诊断的“只计量、不提交”入口：同一宿主投影后单独计量，不进候选替换与接受门；
@@ -225,21 +248,31 @@ class PreparedCompactRecovery:
 
         try:
             if source.messages:
-                result = prepare_conversation_context(
-                    agent, agent.conversation_store, source.thread,
-                    options=ConversationCompactOptions(
-                        current_prompt=params.user_prompt, exclude_request_id=self.exclude_request_id, force=True,
-                        # self.force 才是窗口上限/供应商施压；阈值自动压缩仍整段压完（force=True）但允许随图摘要。
-                        pressure_forced=self.force,
-                        source=source, request_projector=project, provider_surface=summary_surface,
-                        tool_source=tool_source,
-                        progress_callback=self.progress_callback,
-                        interrupt_check=interrupted,
-                        calibration=self.calibration, trigger_source=self.trigger_source,
-                    ),
+                compact_options = ConversationCompactOptions(
+                    current_prompt=params.user_prompt, exclude_request_id=self.exclude_request_id, force=True,
+                    # self.force 才是窗口上限/供应商施压；阈值自动压缩仍整段压完（force=True）但允许随图摘要。
+                    pressure_forced=self.force,
+                    source=source, request_projector=project, provider_surface=summary_surface,
+                    tool_source=tool_source,
+                    progress_callback=self.progress_callback,
+                    interrupt_check=interrupted,
+                    calibration=self.calibration, trigger_source=self.trigger_source,
                 )
+                if park and prepare_conversation_context is _ORIGINAL_PREPARE_CONVERSATION_CONTEXT:
+                    result = yield from prepare_conversation_context_steps(
+                        agent, agent.conversation_store, source.thread, options=compact_options, park=True,
+                    )
+                else:
+                    result = prepare_conversation_context(
+                        agent, agent.conversation_store, source.thread, options=compact_options,
+                    )
             else:
-                result = self._compact_active_source(params, frozen, interrupted, tool_source, before_tokens)
+                if park:
+                    result = yield from self._compact_active_source_steps(
+                        params, frozen, interrupted, tool_source, before_tokens, park=True,
+                    )
+                else:
+                    result = self._compact_active_source(params, frozen, interrupted, tool_source, before_tokens)
         except (InterruptedError, ToolCancelled):
             raise
         except Exception as exc:
@@ -289,6 +322,11 @@ class PreparedCompactRecovery:
     #   before_tokens 是 select 在解绑旧历史前量得的完整旧请求大小，这里不能再用已解绑的冻结输入重量。
     # 函数用途: 没有已结束历史时，以完整请求计量压缩工具往返和归档交接，未知/过大不提交。
     def _compact_active_source(self, params, frozen, interrupted, tool_source, before_tokens):
+        return finish_immediate_steps(
+            self._compact_active_source_steps(params, frozen, interrupted, tool_source, before_tokens, park=False)
+        )
+
+    def _compact_active_source_steps(self, params, frozen, interrupted, tool_source, before_tokens, *, park: bool = True):
         from ..conversation.active_turn_compact import (
             ActiveTurnArchiveCompactRequest,
             compact_carried_active_turn_archive,
@@ -318,17 +356,34 @@ class PreparedCompactRecovery:
             return _candidate_projection(material)
 
         cache_fork, self.active_cache_fork = self.active_cache_fork, None
-        return compact_carried_active_turn_archive(
-            self.agent, self.agent.conversation_store, self.source.thread, list(params.archive_tool_calls),
-            ActiveTurnArchiveCompactRequest(
-                task_attributes=params.task_attributes, request_id=params.request_id, attempt_id=params.attempt_id,
-                task_prompt=params.user_prompt, progress_callback=self.progress_callback, interrupt_check=interrupted,
-                compact_context=self.source.compact_context, request_projector=project,
-                projected_tokens_before=before_tokens, provider_surface=_summary_surface(frozen), tool_source=tool_source,
-                fixed_request_projector=_active_fixed_projector(self, params, frozen),
-                calibration=self.calibration, trigger_source=self.trigger_source, cache_fork=cache_fork,
-            ),
+        compact_request = ActiveTurnArchiveCompactRequest(
+            task_attributes=params.task_attributes, request_id=params.request_id, attempt_id=params.attempt_id,
+            task_prompt=params.user_prompt, progress_callback=self.progress_callback, interrupt_check=interrupted,
+            compact_context=self.source.compact_context, request_projector=project,
+            projected_tokens_before=before_tokens, provider_surface=_summary_surface(frozen), tool_source=tool_source,
+            fixed_request_projector=_active_fixed_projector(self, params, frozen),
+            calibration=self.calibration, trigger_source=self.trigger_source, cache_fork=cache_fork,
         )
+        if not park:
+            return compact_carried_active_turn_archive(
+                self.agent, self.agent.conversation_store, self.source.thread, list(params.archive_tool_calls),
+                compact_request,
+            )
+        timeout, has_deadline = auxiliary_outer_wall_limits(self.agent)
+        call_id = f"compact-active:{params.request_id or self.source.thread.thread_id}:{params.attempt_id or '0'}"
+        return (yield from park_auxiliary_call_steps(
+            call_id,
+            lambda: compact_carried_active_turn_archive(
+                self.agent, self.agent.conversation_store, self.source.thread, list(params.archive_tool_calls),
+                compact_request,
+            ),
+            agent=self.agent,
+            timeout=timeout,
+            has_deadline=has_deadline,
+        ))
+
+
+_ORIGINAL_PREPARE_CONVERSATION_CONTEXT = prepare_conversation_context
 
 
 # LLM: 冻结投影须完整；熔断open且原输入严格低于物理窗口时跳过可选摘要，不把触发线当硬容量；强制恢复仍在select拒绝。

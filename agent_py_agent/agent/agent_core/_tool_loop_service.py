@@ -1964,7 +1964,10 @@ def next_tool_loop_model_response_steps(
         assembly_started_at = time.monotonic()
         prompt = build_tool_loop_prompt(agent, params)
         assembly_duration = time.monotonic() - assembly_started_at
-        prepared, prompt = model_request_selection.prepare_request_context(agent, params, prompt)
+        if park:
+            prepared, prompt = yield from _prepare_request_context_steps(agent, params, prompt)
+        else:
+            prepared, prompt = model_request_selection.prepare_request_context(agent, params, prompt)
     baseline, baseline_prompt = model_selection.select_first_request_model(agent, prepared, prompt)
     selected, selected_prompt = model_request_selection.select_request_model(agent, baseline, baseline_prompt)
     assembly_started_at = time.monotonic() - assembly_duration
@@ -1982,6 +1985,36 @@ def next_tool_loop_model_response_steps(
             agent, baseline, tool_rounds, first_prompt=baseline_prompt, timings=timings,
         )
         return ModelTurnRequest(prompt, response, baseline)
+
+
+_ORIGINAL_PREPARE_REQUEST_CONTEXT = model_request_selection.prepare_request_context
+
+
+def _prepare_request_context_steps(agent: object, params: object, prompt: str):
+    """允许 Gateway 停泊执行路径把恢复压缩的辅助模型等待交还原调度器。"""
+    if model_request_selection.prepare_request_context is _ORIGINAL_PREPARE_REQUEST_CONTEXT:
+        from ..gateway_model_observation import GatewayModelObservation
+
+        host = model_request_selection._HOST.get()
+        recovery = getattr(host, "compact_recovery", None)
+        if (
+            isinstance(host, GatewayModelObservation)
+            and type(host).prepare_request is GatewayModelObservation.prepare_request
+            and "prepare_request" not in host.__dict__
+            and recovery is not None
+            and not getattr(recovery, "consumed", False)
+            and callable(getattr(recovery, "prepare_request_steps", None))
+        ):
+            prepared, prompt = yield from recovery.prepare_request_steps(agent, params, prompt, park=True)
+            if host.adoption is not None and getattr(recovery, "resolved_input", None) is not None:
+                host.adoption.prompt_input = recovery.resolved_input.prompt_input
+                if getattr(recovery, "committed", False):
+                    host.adoption.thread = replace(
+                        host.adoption.thread,
+                        compact_generation=recovery.committed_thread.compact_generation,
+                    )
+            return prepared, prompt
+    return model_request_selection.prepare_request_context(agent, params, prompt)
 
 
 # LLM: 固定同一份参数完成原请求周期；首发可复用已准备的 prompt，超限重试照原方式重建，prompt/response 成对。

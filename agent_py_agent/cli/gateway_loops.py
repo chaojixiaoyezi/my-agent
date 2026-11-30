@@ -3297,6 +3297,12 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             raise
         finally:
             def _cleanup_curator_and_scopes() -> None:
+                from concurrent.futures import wait
+
+                running_retires: list[object] = []
+                pending_batches: list[_CuratorPendingTeardown] = []
+                pin_items: list[tuple[object, ExitStack]] = []
+                soft_ids: list[object] = []
                 with _curator_state_lock(self):
                     owner_inflight = getattr(self, "_curator_owner_inflight", None)
                     if isinstance(owner_inflight, dict):
@@ -3306,8 +3312,40 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         active_owners.clear()
                     retire_futures = getattr(self, "_curator_retire_futures", None)
                     if isinstance(retire_futures, list):
+                        running_retires = [
+                            future for future in retire_futures
+                            if not getattr(future, "done", lambda: True)()
+                            and not (callable(getattr(future, "cancelled", None)) and future.cancelled())
+                        ]
                         retire_futures.clear()
-                    _release_all_curator_pins(self)
+                    pending_store = getattr(self, "_curator_pending_teardowns", None)
+                    if isinstance(pending_store, list):
+                        for batch in pending_store:
+                            if not batch.claimed:
+                                batch.claimed = True
+                                pending_batches.append(batch)
+                        pending_store.clear()
+                    pin_stacks = getattr(self, "_curator_pin_stacks", None)
+                    if isinstance(pin_stacks, dict):
+                        pin_items = list(pin_stacks.items())
+                        pin_stacks.clear()
+                    tracked_soft = getattr(self, "_curator_soft_agent_ids", None)
+                    if isinstance(tracked_soft, set):
+                        soft_ids = list(tracked_soft)
+                        tracked_soft.clear()
+                if running_retires:
+                    try:
+                        wait(running_retires, timeout=2.0)
+                    except Exception:
+                        pass
+                for key, stack in pin_items:
+                    _close_curator_pin_stack(key, stack)
+                for batch in pending_batches:
+                    _finish_curator_teardown(batch.items, batch.pool, batch.managed_pool)
+                owner_pool = getattr(self, "_owner_pool", None)
+                managed_pool = getattr(self, "_managed_owner_pool", None)
+                for key in soft_ids:
+                    _evict_soft_curator_agent(owner_pool, key, managed_pool=managed_pool)
                 self._retain_owner_planner_scopes(set())
 
             _cleanup_preserving_error(_cleanup_curator_and_scopes, body_error)
@@ -3411,6 +3449,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._curator_owner_inflight: dict[object, object] = {}
         self._curator_active_owners: dict[int, object] = {}
         self._curator_retire_futures: list[object] = []
+        self._curator_pending_teardowns: list[_CuratorPendingTeardown] = []
         self._curator_pin_stacks: dict[object, ExitStack] = {}
         # 纯记忆 owner 只在拿到 curator worker 后临时实例化；完成即逐出，避免历史用户常驻吃内存。
         self._curator_soft_agent_ids: set[int] = set()
@@ -4174,6 +4213,44 @@ def _pin_loaded_curator_agent(
         return
 
 
+@dataclass
+class _CuratorPendingTeardown:
+    """记录尚未确认执行的策展退场批次，防止停机取消排队 future 时漏释放软 owner 或 pin。"""
+
+    items: list[tuple[object, ExitStack | None, bool]]
+    pool: object | None
+    managed_pool: object | None
+    claimed: bool = False
+
+
+def _curator_pending_teardown_store(supervisor: object) -> list[_CuratorPendingTeardown]:
+    pending = getattr(supervisor, "_curator_pending_teardowns", None)
+    if not isinstance(pending, list):
+        pending = []
+        supervisor._curator_pending_teardowns = pending
+    return pending
+
+
+def _claim_curator_teardown_batch(supervisor: object, batch: _CuratorPendingTeardown) -> bool:
+    with _curator_state_lock(supervisor):
+        if batch.claimed:
+            return False
+        batch.claimed = True
+        pending = getattr(supervisor, "_curator_pending_teardowns", None)
+        if isinstance(pending, list):
+            try:
+                pending.remove(batch)
+            except ValueError:
+                pass
+        return True
+
+
+def _run_curator_teardown_batch(supervisor: object, batch: _CuratorPendingTeardown) -> None:
+    if not _claim_curator_teardown_batch(supervisor, batch):
+        return
+    _finish_curator_teardown(batch.items, batch.pool, batch.managed_pool)
+
+
 def _finish_curator_teardown(
     items: list[tuple[object, ExitStack | None, bool]],
     pool: object | None,
@@ -4200,6 +4277,8 @@ def _reap_curator_retire_futures(supervisor: object) -> None:
                 still_running.append(future)
         retire_futures[:] = still_running
     for future in done:
+        if callable(getattr(future, "cancelled", None)) and future.cancelled():
+            continue
         exc_getter = getattr(future, "exception", None)
         if callable(exc_getter):
             try:
@@ -4242,8 +4321,11 @@ def _retire_finished_curators(
     if async_teardown and getattr(supervisor, "_curator_async_enabled", False):
         get_warmup = getattr(supervisor, "_get_owner_warmup_executor", None)
         if callable(get_warmup):
+            batch = _CuratorPendingTeardown(teardown_items, pool, managed)
+            with _curator_state_lock(supervisor):
+                _curator_pending_teardown_store(supervisor).append(batch)
             try:
-                future = get_warmup().submit(_finish_curator_teardown, teardown_items, pool, managed)
+                future = get_warmup().submit(_run_curator_teardown_batch, supervisor, batch)
             except Exception:
                 future = None
             if future is not None:
@@ -4251,6 +4333,8 @@ def _retire_finished_curators(
                     retire_futures = getattr(supervisor, "_curator_retire_futures", None)
                     if isinstance(retire_futures, list):
                         retire_futures.append(future)
+                return
+            if not _claim_curator_teardown_batch(supervisor, batch):
                 return
     _finish_curator_teardown(teardown_items, pool, managed)
 
