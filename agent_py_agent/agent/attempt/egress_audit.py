@@ -221,7 +221,8 @@ class EgressAuditStore:
     def append_broker_decision(self, *, owner_id: str, decision: str, code: str, policy_mode: str,
                                host: str = "", port: int = 0, protocol: str = "",
                                attempt_id: str = "", policy_sha256: str = "",
-                               packets: int | None = None, direction: str = "") -> None:
+                               packets: int | None = None, direction: str = "",
+                               operation_id: str | None = None) -> None:
         # C/W 宿主 broker 只从自己的真实监听及裁决点追加，不能经此入口更新策略或执行维护。
         if decision not in _DECISIONS or policy_mode not in _MODES:
             raise ValueError("不合法的出站判定")
@@ -237,6 +238,10 @@ class EgressAuditStore:
             raise ValueError("不合法的数据包计数")
         if direction and (not isinstance(direction, str) or direction not in _DIRECTIONS):
             raise ValueError("不合法的流量方向")
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or len(operation_id) not in (32, 36):
+                raise ValueError("操作编号必须为 UUID")
+            operation_id = uuid.UUID(operation_id).hex
         payload: dict[str, object] = {"code": code, "policy_mode": policy_mode}
         if protocol:
             payload["protocol"] = protocol
@@ -251,7 +256,7 @@ class EgressAuditStore:
         safe_host = _audit_host(host)
         if safe_host and type(port) is int and 1 <= port <= 65535:
             payload.update(host=safe_host, port=port)
-        self._append("broker_decision", owner_id, decision, payload)
+        self._append("broker_decision", owner_id, decision, payload, operation_id=operation_id)
 
     def _append(self, kind: str, owner_id: str, decision: str | None, payload: dict[str, object],
                 *, operation_id: str | None = None) -> None:

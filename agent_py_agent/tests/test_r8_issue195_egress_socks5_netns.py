@@ -886,23 +886,23 @@ def test_netns_nftables_rendering_determinism_baseline_and_default_deny_inbound(
     assert "type filter hook input priority filter; policy drop;" in ns_nft
     assert "ct state established,related accept" in ns_nft
     assert f'oifname "{topo.veth_host}" ct state established,related accept' in host_nft
-    assert f'oifname "{topo.veth_host}" counter comment' in host_nft
+    assert f'oifname "{topo.veth_host}" counter drop comment' in host_nft
 
-    # 永久基线规则必须在 allow/open accept 之前出现（带 counter comment）
-    accept_pos = ns_nft.index("ip daddr 10.9.0.0/16 tcp dport 443 counter comment")
-    assert '"myagent:allow:EGRESS_ALLOWLISTED:10.9.0.0/16:443" accept' in ns_nft
+    # 永久基线规则必须在 allow/open accept 之前出现（verdict 在 comment 之前）
+    accept_pos = ns_nft.index("ip daddr 10.9.0.0/16 tcp dport 443 counter accept comment")
+    assert 'counter accept comment "myagent:allow:EGRESS_ALLOWLISTED:10.9.0.0/16:443"' in ns_nft
     for needle in (
-        "ip daddr 169.254.0.0/16 counter comment",
-        "ip6 daddr ::ffff:169.254.0.0/112 counter comment",
-        "ip6 daddr fe80::/10 counter comment",
-        "ip daddr 100.100.100.200/32 counter comment",
-        "ip6 daddr fd00:ec2::254/128 counter comment",
-        "ip daddr 127.0.0.0/8 counter comment",
-        "ip6 daddr ::1/128 counter comment",
-        "ip6 daddr ::ffff:127.0.0.0/104 counter comment",
-        f"tcp dport {{ {DEFAULT_PROTECTED_GATEWAY_PORT}, 9444 }} counter comment",
-        "tcp dport { 22, 25 } counter comment",
-        "ip daddr 198.51.100.0/24 tcp dport 8080 counter comment",
+        "ip daddr 169.254.0.0/16 counter drop comment",
+        "ip6 daddr ::ffff:169.254.0.0/112 counter drop comment",
+        "ip6 daddr fe80::/10 counter drop comment",
+        "ip daddr 100.100.100.200/32 counter drop comment",
+        "ip6 daddr fd00:ec2::254/128 counter drop comment",
+        "ip daddr 127.0.0.0/8 counter drop comment",
+        "ip6 daddr ::1/128 counter drop comment",
+        "ip6 daddr ::ffff:127.0.0.0/104 counter drop comment",
+        f"tcp dport {{ {DEFAULT_PROTECTED_GATEWAY_PORT}, 9444 }} counter drop comment",
+        "tcp dport { 22, 25 } counter drop comment",
+        "ip daddr 198.51.100.0/24 tcp dport 8080 counter drop comment",
     ):
         assert needle in ns_nft
         assert ns_nft.index(needle) < accept_pos
@@ -928,12 +928,12 @@ def test_netns_allowlist_and_public_only_and_unresolved_deny_fail_closed():
     )
     assert p_allow.network_access
     assert "type filter hook output priority filter; policy drop;" in p_allow.netns_nftables_policy
-    assert "ip daddr 93.184.216.35/32 tcp dport 443 counter comment" in p_allow.netns_nftables_policy
-    assert "ip daddr 93.184.216.34/32 tcp dport 80 counter comment" in p_allow.netns_nftables_policy
+    assert "ip daddr 93.184.216.35/32 tcp dport 443 counter accept comment" in p_allow.netns_nftables_policy
+    assert "ip daddr 93.184.216.34/32 tcp dport 80 counter accept comment" in p_allow.netns_nftables_policy
 
     pub = plan_netns_egress(NetworkEgressPolicy(mode="public_only", source="explicit"), topology=topo)
-    assert "ip daddr 10.0.0.0/8 counter comment" in pub.netns_nftables_policy
-    assert "ip6 daddr fc00::/7 counter comment" in pub.netns_nftables_policy
+    assert "ip daddr 10.0.0.0/8 counter drop comment" in pub.netns_nftables_policy
+    assert "ip6 daddr fc00::/7 counter drop comment" in pub.netns_nftables_policy
 
     # open/public_only 下若有无法解析的域名 deny，必须 fail-closed
     unresolved_deny = plan_netns_egress(
@@ -961,8 +961,8 @@ def test_netns_permissions_json_and_admin_policy_compatibility(tmp_path):
     )
     plan = plan_owner_netns_egress(paths.root, owner.owner_id)
     assert plan.network_access and plan.mode == "allowlist"
-    assert "ip daddr 93.184.216.34/32 tcp dport 443 counter comment" in plan.netns_nftables_policy
-    assert "tcp dport { 25 } counter comment" in plan.netns_nftables_policy
+    assert "ip daddr 93.184.216.34/32 tcp dport 443 counter accept comment" in plan.netns_nftables_policy
+    assert "tcp dport { 25 } counter drop comment" in plan.netns_nftables_policy
 
     snap2, _ = read_owner_network_permissions(paths.root, owner.owner_id)
     update_owner_network(
@@ -1464,11 +1464,11 @@ def test_n3_netns_audit_counter_delta_flush_before_teardown_and_cap(tmp_path):
 
     # 首次 flush 限制 max_events=1 -> 仅记录 1 条，dropped=1 且未发射规则计数不变
     s1 = handle.flush_netns_audit(max_events=1)
-    assert s1 == {"emitted": 1, "dropped": 1, "errors": 0}
+    assert s1 == {"emitted": 1, "dropped": 1, "errors": 0, "pending": 0}
     s2 = handle.flush_netns_audit()
-    assert s2 == {"emitted": 1, "dropped": 0, "errors": 0}
+    assert s2 == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 0}
     # 计数未增长 -> 零新增
-    assert handle.flush_netns_audit() == {"emitted": 0, "dropped": 0, "errors": 0}
+    assert handle.flush_netns_audit() == {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
 
     # teardown 前先增量 flush +3 数据包，再执行 nft delete table
     counts["allow"] += 3
@@ -1623,3 +1623,205 @@ def test_n5_subnet_lease_multiprocess_concurrency(tmp_path):
         results.append(json.loads(out.strip()))
     slots = [r["slot"] for r in results]
     assert len(set(slots)) == 4
+
+
+
+# ----------------------------------------------------------------- 5. Round 3 (P1-4/P1-5/P1-6) 回归测试
+
+
+def test_p1_4_nftables_grammar_comment_follows_verdict_all_modes():
+    import re
+
+    topo = allocate_netns_topology(slot_index=6, token="p14nft06")
+    scenarios = [
+        (
+            NetworkEgressPolicy("open", allow=("198.51.100.10:443",), deny=("203.0.113.5:80",), denied_ports=(22, 25), source="explicit"),
+            True,
+            (8420, 9444),
+            "strict",
+            True,
+        ),
+        (
+            NetworkEgressPolicy("public_only", deny=("203.0.113.9",), denied_ports=(25,), source="explicit"),
+            True,
+            (8420,),
+            "local_only",
+            False,
+        ),
+        (
+            NetworkEgressPolicy("allowlist", allow=("198.51.100.10:443", "2001:db8::10:8443"), deny=("198.51.100.99",), denied_ports=(23,), source="explicit"),
+            True,
+            (8420,),
+            "strict",
+            True,
+        ),
+        (
+            NetworkEgressPolicy("allowlist", source="explicit"),
+            False,
+            (8420,),
+            "strict",
+            True,
+        ),
+    ]
+    for policy, enabled, gw_ports, drop_mode, bench_allowed in scenarios:
+        cfg = NetnsEgressConfig(gateway_port_drop_mode=drop_mode, benchmark_resolution_allowed=bench_allowed)
+        if enabled:
+            plan = plan_netns_egress(policy, gateway_ports=gw_ports, config=cfg, topology=topo)
+        else:
+            plan = plan_netns_egress(None, network_enabled=False, gateway_ports=gw_ports, config=cfg, topology=topo)
+        for text in (plan.netns_nftables_policy, plan.host_nftables_policy):
+            assert re.search(r'comment\s+"[^"]*"\s+(drop|accept|return)\b', text) is None, text
+            audited_lines = [line for line in text.splitlines() if '"myagent:' in line]
+            assert audited_lines
+            for line in audited_lines:
+                assert re.search(r'\bcounter\s+(?:drop|accept)\s+comment\s+"myagent:', line), line
+
+
+def test_p1_5_lease_release_oserror_retains_handle_and_retries_cleanly(tmp_path):
+    ready = NetnsEgressReadiness(True, "NETNS_READY", "ok", ip_path="/sbin/ip", nft_path="/sbin/nft")
+    lease_dir = tmp_path / "leases-p15"
+    cfg = NetnsEgressConfig(lease_dir=str(lease_dir))
+    plan = plan_netns_egress(
+        NetworkEgressPolicy("allowlist", ("198.51.100.10:443",), (), (), "explicit"),
+        config=cfg,
+    )
+    mgr = NetnsEgressManager(
+        config=cfg,
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", ""),
+        readiness_probe=lambda: ready,
+        host_addrs_probe=lambda: "",
+    )
+    handle = mgr.provision(plan)
+    assert handle._subnet_lease is not None
+    state_file = lease_dir / "leases.json"
+    assert len(json.loads(state_file.read_text(encoding="utf-8"))) == 1
+
+    orig_release = handle._subnet_lease.release
+    should_fail = True
+
+    def flaky_release() -> bool:
+        if should_fail:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_release()
+
+    handle._subnet_lease.release = flaky_release  # type: ignore[method-assign]
+
+    r1 = handle.teardown()
+    assert r1.ok is False
+    assert "release_subnet_lease" in r1.steps
+    assert any("release_subnet_lease:OSError" in err for err in r1.errors)
+    assert not handle.torn_down
+    assert mgr.active_count() == 1
+    assert len(json.loads(state_file.read_text(encoding="utf-8"))) == 1
+
+    should_fail = False
+    reports = mgr.teardown_all()
+    assert len(reports) == 1 and reports[0].ok is True
+    assert reports[0].errors == ()
+    assert handle.torn_down
+    assert mgr.active_count() == 0
+    assert len(json.loads(state_file.read_text(encoding="utf-8"))) == 0
+
+
+def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotently(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agent_py_agent.agent.attempt import egress_audit as egress_audit_mod
+
+    paths = ensure_my_agent_home(tmp_path / "home")
+    owner = ensure_owner_home(paths.root, OwnerIdentity.provider_user("feishu", "ou_p16_lock"))
+    store = EgressAuditStore(paths.root)
+    # 预先通过一次普通写入初始化真实 events.sqlite3 与表结构，再在独立连接上持有 BEGIN IMMEDIATE 写锁
+    store.append_broker_decision(
+        owner_id=owner.owner_id,
+        decision="allow",
+        code="EGRESS_SEED",
+        policy_mode="allowlist",
+        protocol="netns",
+        attempt_id="att-seed",
+    )
+    assert store.path.exists()
+
+    ready = NetnsEgressReadiness(True, "NETNS_READY", "ok", ip_path="/sbin/ip", nft_path="/sbin/nft")
+    lease_dir = tmp_path / "leases-p16"
+    cfg = NetnsEgressConfig(lease_dir=str(lease_dir))
+
+    def _provision_locked_and_teardown(attempt_id: str):
+        plan = plan_netns_egress(
+            NetworkEgressPolicy("allowlist", ("198.51.100.10:443",), (), (), "explicit"),
+            config=cfg,
+            host_root=paths.root,
+            owner_id=owner.owner_id,
+            attempt_id=attempt_id,
+        )
+
+        def counter_source(hdl):
+            assert hdl.topology is not None
+            return {
+                "nftables": [
+                    {
+                        "rule": {
+                            "table": hdl.topology.table_name,
+                            "chain": "outbound",
+                            "comment": "myagent:allow:EGRESS_ALLOWLISTED:198.51.100.10:443",
+                            "expr": [{"counter": {"packets": 9, "bytes": 900}}],
+                        }
+                    }
+                ]
+            }
+
+        mgr = NetnsEgressManager(
+            config=cfg,
+            runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", ""),
+            readiness_probe=lambda: ready,
+            host_addrs_probe=lambda: "",
+            counter_source=counter_source,
+        )
+        handle = mgr.provision(plan)
+        locker = sqlite3.connect(str(store.path), isolation_level=None, timeout=5.0)
+        locker.execute("BEGIN IMMEDIATE")
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(egress_audit_mod, "SQLITE_POOLED_CAPACITY_WAIT_SECONDS", 0.05)
+                r1 = handle.teardown()
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+
+        assert r1.ok is False
+        assert r1.audit_pending == 1
+        assert r1.audit_errors >= 1
+        assert any("flush_netns_audit:pending=1" in err for err in r1.errors)
+        assert mgr.active_count() == 1
+        assert handle._kernel_cleaned_locked() and handle._lease_released
+        assert json.loads((lease_dir / "leases.json").read_text(encoding="utf-8")) == {}
+        assert handle._spool_path is not None and handle._spool_path.exists()
+        return mgr, handle
+
+    # 1) 经 manager.teardown_all() 恢复冻结审计并幂等验证
+    mgr1, h1 = _provision_locked_and_teardown("att-p16-teardown")
+    reports = mgr1.teardown_all()
+    assert len(reports) == 1 and reports[0].ok is True
+    assert reports[0].audit_flushed == 1
+    assert reports[0].audit_pending == 0
+    assert reports[0].audit_errors == 0
+    assert reports[0].errors == ()
+    assert h1.torn_down
+    assert mgr1.active_count() == 0
+    assert h1._spool_path is not None and not h1._spool_path.exists()
+
+    # 重复 teardown & flush_netns_audit 均不得产生重复审计行
+    assert h1.teardown().ok is True
+    assert h1.flush_netns_audit() == {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
+    entries = [e for e in store.page(owner_id=owner.owner_id)["entries"] if e.get("attempt_id") == "att-p16-teardown"]
+    assert len(entries) == 1 and entries[0]["packets"] == 9 and entries[0]["protocol"] == "netns"
+
+    # 2) 经 manager.flush_pending_audit() 也可恢复冻结审计并完成注销
+    mgr2, h2 = _provision_locked_and_teardown("att-p16-flush")
+    flush_stats = mgr2.flush_pending_audit()
+    assert flush_stats == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 0}
+    assert h2.torn_down
+    assert mgr2.active_count() == 0
+    assert h2._spool_path is not None and not h2._spool_path.exists()
+    entries2 = [e for e in store.page(owner_id=owner.owner_id)["entries"] if e.get("attempt_id") == "att-p16-flush"]
+    assert len(entries2) == 1 and entries2[0]["packets"] == 9
