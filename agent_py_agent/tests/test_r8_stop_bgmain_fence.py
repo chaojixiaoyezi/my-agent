@@ -1589,7 +1589,6 @@ def test_fg_stop_redelivery_tick_and_retry_with_real_runtime_db(
     gateway, same_id: bool, with_claim: bool, monkeypatch  # noqa: F811
 ):
     import sqlite3
-    from contextlib import nullcontext
 
     from agent_py_agent.agent.concurrency.interrupt import is_interrupted
     from agent_py_agent.agent.gateway_parts import control_operation_service as operations
@@ -1643,7 +1642,6 @@ def test_fg_stop_redelivery_tick_and_retry_with_real_runtime_db(
         }
     )
 
-    claim_id = ""
     if with_claim:
         claim = store.claims.acquire(
             {
@@ -1654,8 +1652,7 @@ def test_fg_stop_redelivery_tick_and_retry_with_real_runtime_db(
                 "lease_seconds": 30,
             }
         )
-        assert claim is not None
-        claim_id = claim["claim_id"]
+        assert claim is not None and claim["claim_id"]
 
     errors: list[tuple[str, str]] = []
     original_report = gateway_logging._report_gateway_side_effect_error
@@ -1677,12 +1674,8 @@ def test_fg_stop_redelivery_tick_and_retry_with_real_runtime_db(
     observed: dict[str, object] = {}
 
     def live_fg_worker():
-        ctx_mgr = (
-            register_interruptible(conversation_claim_interrupt_name(claim_id))
-            if claim_id
-            else nullcontext()
-        )
-        with register_interruptible(conversation_request_interrupt_name(request_id)), ctx_mgr:
+        # Match request_worker.py: foreground turns register conversation_request_interrupt_name only.
+        with register_interruptible(conversation_request_interrupt_name(request_id)):
             entered.set()
             assert release.wait(10)
             observed["interrupted"] = is_interrupted()
@@ -1717,7 +1710,6 @@ def test_redeliver_rotated_bg_with_real_runtime_db_preserves_gen2_gen3(
     gateway, proc_present: bool  # noqa: F811
 ):
     import sqlite3
-    from contextlib import nullcontext
 
     from agent_py_agent.agent.concurrency.interrupt import is_interrupted
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
@@ -1829,3 +1821,286 @@ def test_redeliver_rotated_bg_with_real_runtime_db_preserves_gen2_gen3(
     ]
     gen3 = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
     assert repo.attempt_invocation_source(gen3["attempt_id"]) == "background_main_agent"
+
+
+@pytest.mark.parametrize("style", ["background_claim", "direct_attempt"])
+def test_redelivery_bare_name_atomic_isolation_against_late_bg_gen3(
+    gateway, style: str, monkeypatch  # noqa: F811
+):
+    from agent_py_agent.agent.concurrency.interrupt import (
+        InterruptHandle,
+        continuation_interrupt_scope,
+        is_interrupted,
+    )
+    from agent_py_agent.agent.gateway_parts import control_operation_service as operations
+    from agent_py_agent.agent.gateway_parts import stop_convergence as sc
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.tests.test_stop_convergence_state_machine import (
+        _queued,
+        _request,
+        _thread,
+    )
+
+    agent, paths, _ = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    task_id = f"task-p1-1-{style}"
+    request_id = f"req-p1-1-{style}"
+    store.tasks.bind({"task_id": task_id, "thread_id": thread.thread_id, "status": "active"})
+    queued = _queued(gateway, thread, request_id)
+    proc_path = paths.processing / queued.name
+    queued.rename(proc_path)
+    write_json_file_atomic(
+        proc_path,
+        {
+            **read_json_file(proc_path),
+            "status": "processing",
+            "turn_phase": "open",
+            "execution_attempt_id": f"exec-p1-1-{style}",
+            "conversation_task_id": task_id,
+        },
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id=task_id,
+        run_id="main",
+        thread_id=thread.thread_id,
+        role="main",
+    )
+    a1 = run["attempt_id"]
+    assert GatewayTaskBindingWriter(
+        proc_path, request_id, execution_attempt_id=f"exec-p1-1-{style}"
+    ).bind_runtime_authority(
+        {
+            "invocation_run_id": request_id,
+            "task_id": task_id,
+            "run_id": "main",
+            "agent_run_id": run["agent_run_id"],
+            "attempt_id": a1,
+        }
+    )
+
+    body = {"message_id": f"stop-p1-1-{style}", "scope": "thread"}
+    code, resp = _request(gateway, "POST", "/client/turn-stop", body)
+    assert code == 202
+    op_id = resp["operation_id"]
+    # Clear pending_first_delivery on the first lane tick while A1 remains open/running so the
+    # same-message_id HTTP retry enters redeliver_stop_interrupts directly.
+    operations._advance_stop_obligation(agent, paths, op_id)
+
+    # Keep processing/<req>.json unchanged on disk, verify A1 first, then race A1->A2->A3
+    # right before bare-name redelivery runs.
+    a3_entered = threading.Event()
+    release_a3 = threading.Event()
+    observed: dict[str, object] = {}
+    pool = ThreadPoolExecutor(max_workers=1)
+    a3_future_holder: list[object] = []
+
+    class FakeClaims:
+        def acquire(self, _payload):
+            return {"claim_id": f"claim-p1-1-{style}"}
+
+        def finish(self, payload):
+            return {"status": payload.get("status", "finished")}
+
+        def renew(self, *args, **kwargs):
+            return {"status": "running"}
+
+        def load(self, *args, **kwargs):
+            return {"status": "running"}
+
+    def start_a3_worker(a3_id: str) -> None:
+        if style == "background_claim":
+            def a3_run_once(_kwargs):
+                a3_entered.set()
+                assert release_a3.wait(10)
+                observed["a3_interrupted"] = is_interrupted()
+                return None
+
+            deps = BackgroundClaimDependencies(
+                claims=FakeClaims(),  # type: ignore[arg-type]
+                claim_scope_id=lambda _t, _k: "",
+                child_owns_task=lambda _: False,
+                terminal_task=lambda _: False,
+                recovery_block=lambda _: None,
+                source_admission=lambda _: "",
+                retire_source=lambda _: None,
+                run_once=a3_run_once,
+                runtime_facts=lambda: {},
+                record_policy_failure=lambda _: None,
+                lease_seconds=30,
+                heartbeat_interval_seconds=10.0,
+                recovery_claim_scope=repo.recovery_claim_scope,
+            )
+            a3_future_holder.append(
+                pool.submit(
+                    Context().run,
+                    run_claimed,
+                    deps,
+                    {"thread_id": thread.thread_id, "task_id": task_id, "reason": "thread_goal_continue"},
+                )
+            )
+        else:
+            def direct_worker() -> None:
+                handle = InterruptHandle()
+                with (
+                    continuation_interrupt_scope(handle),
+                    register_interruptible(conversation_request_interrupt_name(request_id)),
+                    register_interruptible(conversation_request_attempt_interrupt_name(task_id, a3_id)),
+                ):
+                    a3_entered.set()
+                    assert release_a3.wait(10)
+                    observed["a3_interrupted"] = is_interrupted() or handle.cancelled
+
+            a3_future_holder.append(pool.submit(Context().run, direct_worker))
+        assert a3_entered.wait(5), "A3 worker did not enter registered state"
+
+    orig_source_fn = repo.attempt_invocation_source
+    raced = False
+
+    def race_after_a1_source(attempt_id: str) -> str:
+        nonlocal raced
+        src = orig_source_fn(attempt_id)
+        if not raced and attempt_id == a1:
+            raced = True
+            current_a1 = repo.get_attempt(a1)
+            if current_a1 is not None and current_a1["status"] in {"pending", "running"}:
+                assert repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=a1, status="done")[
+                    "settled"
+                ]
+            a2 = repo.create_attempt(run["agent_run_id"], invocation_source="")
+            assert repo.settle_agent_run(
+                agent_run_id=run["agent_run_id"], attempt_id=a2["attempt_id"], status="done"
+            )["settled"]
+            a3 = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+            start_a3_worker(a3["attempt_id"])
+        return src
+
+    monkeypatch.setattr(repo, "attempt_invocation_source", race_after_a1_source)
+    try:
+        code2, resp2 = _request(gateway, "POST", "/client/turn-stop", body)
+        assert code2 == 202 and resp2.get("operation_id") == op_id
+        assert raced is True
+    finally:
+        release_a3.set()
+        for fut in a3_future_holder:
+            fut.result(timeout=10)
+        pool.shutdown(wait=True)
+
+    assert observed.get("a3_interrupted") is False
+    monkeypatch.setattr(sc, "redeliver_stop_interrupts", lambda *_a, **_kw: None)
+    code_get, polled = _request(gateway, "GET", f"/control-status/{op_id}")
+    assert code_get == 200 and polled["operation_id"] == op_id
+
+
+def test_drain_stop_obligations_exposes_monotonic_error_counter_in_status_health(
+    gateway, monkeypatch  # noqa: F811
+):
+    from agent_py_agent.agent.gateway_parts import control_operation_service as operations
+    from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+    from agent_py_agent.tests.test_stop_convergence_state_machine import (
+        _obligations,
+        _queued,
+        _request,
+        _thread,
+    )
+
+    agent, paths, server = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    task_id = "task-p1-3-health"
+    request_id = task_id
+    store.tasks.bind({"task_id": task_id, "thread_id": thread.thread_id, "status": "active"})
+    queued = _queued(gateway, thread, request_id)
+    proc_path = paths.processing / queued.name
+    queued.rename(proc_path)
+    write_json_file_atomic(
+        proc_path,
+        {
+            **read_json_file(proc_path),
+            "status": "processing",
+            "turn_phase": "open",
+            "execution_attempt_id": "exec-p1-3",
+            "conversation_task_id": task_id,
+        },
+    )
+    repo = agent.subagents.runtime_db
+    run = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id,
+        conversation_task_id=task_id,
+        run_id="main",
+        thread_id=thread.thread_id,
+        role="main",
+    )
+    assert GatewayTaskBindingWriter(
+        proc_path, request_id, execution_attempt_id="exec-p1-3"
+    ).bind_runtime_authority(
+        {
+            "invocation_run_id": request_id,
+            "task_id": task_id,
+            "run_id": "main",
+            "agent_run_id": run["agent_run_id"],
+            "attempt_id": run["attempt_id"],
+        }
+    )
+
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
+    assert stop_convergence.due_stop_obligations(paths) == ([], None)
+    server.status_publisher._refresh_once()
+    code_pre, st_pre = _request(gateway, "GET", "/status")
+    assert code_pre == 200
+    pre_stop = st_pre["health"]["stop"]
+    baseline_errors = int(pre_stop["drain_stop_obligation_errors"])
+    baseline_count = int(pre_stop["counts"].get("drain_stop_obligation_error", 0))
+    baseline_open = int(pre_stop["open_obligations"] or 0)
+
+    code_stop, resp_stop = _request(gateway, "POST", "/client/turn-stop", {"message_id": "stop-p1-3", "scope": "thread"})
+    assert code_stop == 202
+    op_id = resp_stop["operation_id"]
+    assert _obligations(gateway) == [op_id]
+
+    orig_advance = operations._advance_stop_obligation
+    injected = False
+
+    def fail_once(ag, p, op):
+        nonlocal injected
+        if not injected:
+            injected = True
+            raise OSError("simulated transient drain failure")
+        return orig_advance(ag, p, op)
+
+    monkeypatch.setattr(operations, "_advance_stop_obligation", fail_once)
+    operations.drain_stop_obligations(agent, paths)
+    assert injected is True
+
+    server.status_publisher._refresh_once()
+    code_mid, st_mid = _request(gateway, "GET", "/status")
+    assert code_mid == 200
+    mid_stop = st_mid["health"]["stop"]
+    assert mid_stop["drain_stop_obligation_errors"] == baseline_errors + 1
+    assert mid_stop["counts"]["drain_stop_obligation_error"] == baseline_count + 1
+    assert mid_stop["open_obligations"] == baseline_open + 1
+
+    # Settle underlying execution and expire convergence deadline so drain_stop_obligations settles cleanly.
+    proc_path.unlink()
+    current_att = repo.get_attempt(run["attempt_id"])
+    if current_att is not None and current_att["status"] in {"pending", "running"}:
+        assert repo.settle_agent_run(
+            agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"], status="done"
+        )["settled"]
+    monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0.0)
+    with stop_convergence._LOCK:
+        idx = stop_convergence._INDEXES.get(stop_convergence._root_key(paths))
+        if idx is not None and op_id in idx.records:
+            idx.records[op_id] = dict(idx.records[op_id], next_check_at=0.0)
+    operations.drain_stop_obligations(agent, paths)
+
+    server.status_publisher._refresh_once()
+    code_post, st_post = _request(gateway, "GET", "/status")
+    assert code_post == 200
+    post_stop = st_post["health"]["stop"]
+    assert _obligations(gateway) == []
+    assert post_stop["open_obligations"] == baseline_open
+    assert post_stop["drain_stop_obligation_errors"] == baseline_errors + 1
+    assert post_stop["counts"]["drain_stop_obligation_error"] == baseline_count + 1

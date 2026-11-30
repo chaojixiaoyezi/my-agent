@@ -1468,6 +1468,8 @@ def drain_stop_obligations(agent, paths) -> float | None:
             settle_stop_obligation(paths, operation_id)
             continue
         failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None)
+        if error is not None:
+            count_stop_outcome("drain_stop_obligation_error")
         if failures == 1:
             _report_gateway_side_effect_error("drain_stop_obligation", operation_id, error)
         if abandon:
