@@ -6,10 +6,30 @@
 
 import sqlite3
 
+import pytest
+
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
 from agent_py_agent.tests.support import sqlite_lease_assertions
+
+
+@pytest.fixture
+def isolated_sqlite_cache(monkeypatch):
+    # 复用合同使用本用例的真实账本及连接，不受同进程其它用例的缓存占用影响。
+    registry, capacity = sqlite_pool._Registry(), sqlite_pool._CapacityLedger()
+    with monkeypatch.context() as isolated:
+        isolated.setattr(sqlite_pool, "_REGISTRY", registry)
+        isolated.setattr(sqlite_pool, "_CAPACITY", capacity)
+        try:
+            yield
+        finally:
+            registry.retire_idle(float("inf"))
+            for path in tuple(capacity.cached):
+                retire_parked_runtime_connections(path)
+            assert not registry.entries and not capacity.by_type
 
 
 # RuntimeDB 写借用外包 RuntimeWriteFence；租期与物理连接身份观察取栅栏内层借用。
@@ -21,7 +41,7 @@ def assert_reused_lease(current, previous):
     sqlite_lease_assertions.assert_reused_lease(_lease_layer(current), _lease_layer(previous))
 
 
-def test_return_runs_no_checkpoint_and_keeps_business_busy_timeout(tmp_path):
+def test_return_runs_no_checkpoint_and_keeps_business_busy_timeout(tmp_path, isolated_sqlite_cache):
     path = tmp_path / 'reset.db'
     with sqlite_connection_scope(True):
         repo = RuntimeRepository(path)
@@ -38,7 +58,7 @@ def test_return_runs_no_checkpoint_and_keeps_business_busy_timeout(tmp_path):
             assert next_borrow.execute("SELECT value FROM metadata WHERE key='saved'").fetchone()[0] == 'new'
 
 
-def test_reader_at_latest_frame_no_longer_retires_the_writer(tmp_path):
+def test_reader_at_latest_frame_no_longer_retires_the_writer(tmp_path, isolated_sqlite_cache):
     path = tmp_path / 'reader.db'
     repo = RuntimeRepository(path)
     reader = sqlite3.connect(path)

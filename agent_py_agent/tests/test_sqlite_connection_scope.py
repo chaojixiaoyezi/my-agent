@@ -15,6 +15,11 @@ from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
 from agent_py_agent.tests.support import sqlite_lease_assertions
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 # RuntimeDB 写借用外包 RuntimeWriteFence；租期与物理连接身份观察取栅栏内层借用。

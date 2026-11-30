@@ -30,7 +30,7 @@ from agent_py_agent.agent.tooling import (
     web_fetch_tools,
 )
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-from agent_py_agent.agent.tooling.process_registry import ProcessTerminationReceipt
+from agent_py_agent.agent.tooling.process_registry import ProcessRegistry, ProcessTerminationReceipt
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 from agent_py_agent.agent.tooling.sandbox import SandboxReadiness
 from agent_py_agent.agent.tooling.web import WebFetchTool as LegacyWebFetchTool
@@ -535,7 +535,9 @@ def test_shell_background_wires_launcher_after_sandbox_and_keeps_scopes(tmp_path
     launcher = _Launcher(hosted)
     attached = SimpleNamespace(pid=41, child_pid=42, session_id="bg-fixture")
     attach = Mock(return_value=attached)
-    monkeypatch.setattr(shell, "process_registry", SimpleNamespace(attach=attach))
+    registry = ProcessRegistry()
+    monkeypatch.setattr(registry, "attach", attach)
+    monkeypatch.setattr(shell, "process_registry", registry)
     monkeypatch.setattr(shell, "_record_background_job", Mock())
     monkeypatch.setattr(shell, "_background_start_outcome", lambda **kw: ToolHandlerOutcome("run_command", True, "fixture-handoff"))
     tool = shell.ShellTool(tmp_path, sandbox_factory=factory, launcher=launcher)

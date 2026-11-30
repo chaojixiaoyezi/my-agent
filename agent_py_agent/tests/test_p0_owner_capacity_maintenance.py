@@ -15,6 +15,9 @@ from agent_py_agent.agent.subagents.services.persistence import owner_capacity a
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
 )
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
 
 def test_unavailable_registration_keeps_cursor_without_an_owner_loop_error(tmp_path, monkeypatch):
@@ -53,7 +56,7 @@ def test_owner_maintenance_reads_registration_before_writing(tmp_path, monkeypat
     assert result["creation_root_retirement"]["registration_unavailable"] is True
 
 
-def test_unchanged_project_reuses_deferral_without_wal_write(tmp_path, monkeypatch):
+def test_unchanged_project_reuses_deferral_without_wal_write(tmp_path, monkeypatch, isolated_sqlite_cache):
     directory = tmp_path / "capacity"
     directory.mkdir(mode=0o700)
     projection = oc._capacity_index(directory)
@@ -307,7 +310,7 @@ def test_durable_cursor_reaches_tail_after_page_budget(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fault", [False, True])
-def test_whole_unchanged_owner_tick_is_wal_idle(tmp_path, monkeypatch, fault):
+def test_whole_unchanged_owner_tick_is_wal_idle(tmp_path, monkeypatch, fault, isolated_sqlite_cache):
     workspace = tmp_path / "workspace"
     directory = workspace / "runtime" / "services" / "subagent_capacity"
     directory.mkdir(mode=0o700, parents=True)
@@ -439,7 +442,7 @@ def test_sequential_gateway_generations_release_retired_root_entries(tmp_path):
         assert not any(path.is_relative_to(tmp_path) for path in oc._MIGRATION_GATEWAY_ROOTS)
 
 
-def test_real_maintenance_ticks_keep_one_warm_writer_connection(tmp_path, monkeypatch):
+def test_real_maintenance_ticks_keep_one_warm_writer_connection(tmp_path, monkeypatch, isolated_sqlite_cache):
     assert oc.shutdown_owner_capacity_maintenance()
     directory = tmp_path / "workspace" / "runtime" / "services" / "subagent_capacity"
     directory.mkdir(mode=0o700, parents=True)

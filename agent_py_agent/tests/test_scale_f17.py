@@ -1,15 +1,46 @@
 """固定窗口的调查数量不能放大真实用量账本读取。"""
+from contextlib import contextmanager
+
 from agent_py_agent.agent.conversation.business_contracts import (
     BusinessContextIntent,
     BusinessExecutionContext,
 )
+from agent_py_agent.agent.conversation.owner_usage_index import owner_usage_db_path
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.io.sqlite_pool import _fd_path, held_connections_by_db
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.tests import test_v13_w12_metrics as baseline
 from agent_py_agent.tests.test_scale_f01 import _fds
 
 metrics_case = baseline.metrics_case
 usage_case = baseline.usage_case
 v13_host = baseline.v13_host
+
+
+@contextmanager
+def _assert_usage_request_releases_fds(case):
+    """核对本测试 owner 的请求租约及物理 FD，允许受管的 SQLite 闲置复用。"""
+    usage = case.host.conversation_store.model_usage
+    databases = (usage._source_index().path, owner_usage_db_path(usage._directory))
+    owner_prefix = str(case.home.resolve()) + '/'
+
+    def owner_fds():
+        paths = {fd: _fd_path(fd) for fd in _fds()}
+        return {fd: path for fd, path in paths.items() if path.startswith(owner_prefix)}
+
+    # 按库走原停放退役入口，先排除夹具留下的闲置句柄，再核对本次读请求的归还。
+    for path in databases:
+        retire_parked_runtime_connections(path)
+    before = owner_fds()
+    try:
+        yield
+        in_use = {path: counts['in_use'] for path, counts in held_connections_by_db().items()
+                  if path.startswith(owner_prefix) and counts['in_use']}
+        assert not in_use
+    finally:
+        for path in databases:
+            retire_parked_runtime_connections(path)
+    assert owner_fds() == before
 
 
 # LLM: 所有事件、任务、调查和查询都走真实原入口；计量包装只转发已有读口。
@@ -46,12 +77,11 @@ def test_investigation_reads_one_usage_window(usage_case, monkeypatch):
             lambda records: records.clear() or records.update({row['run_id']: row for row in rows}) or {},
             idempotency_key=f'runs-{count}', params_digest=f'runs-{count}')
         values.update(bytes=0, reads=0)
-        before = _fds()
-        result = baseline._data(case, 'costs.investigations_aggregate', {'space_id': case.space})
+        with _assert_usage_request_releases_fds(case):
+            result = baseline._data(case, 'costs.investigations_aggregate', {'space_id': case.space})
         assert result['totals']['input_tokens'] == 123 + (count - 1) * 10
         assert result['investigations'] == count and len(result['top']) == count
         assert result['totals']['cost'] is None and 'cost' in result['unknown']
-        assert _fds() == before
         observed.append(dict(values))
     print('usage source bytes/reads for R=1,5,10:', observed)
     assert observed[1] == observed[0] and observed[2] == observed[0]
@@ -95,8 +125,8 @@ def test_dashboard_reads_each_usage_ledger_once_per_request(usage_case, monkeypa
     for _index in range(2):
         counts.clear()
         snapshots.clear()
-        before = _fds()
-        result = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
+        with _assert_usage_request_releases_fds(case):
+            result = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
         assert result['totals']['actual']['input_tokens'] == 200
         assert [row['actual']['input_tokens'] for row in result['by_agent']] == [123, 77]
         assert result['by_model'] == [{'model': 'model-a', 'attempt_count': 4}]
@@ -104,7 +134,6 @@ def test_dashboard_reads_each_usage_ledger_once_per_request(usage_case, monkeypa
         assert set(counts) == {'agent-a', 'agent-b', 'agent-other'}
         assert all(count == 1 for count in counts.values())
         assert len(snapshots) == 1
-        assert _fds() == before
 
 
 # LLM: 坏usage用真实坏行表示；降级资源行不能再次扫描，下一请求又必须重读而非跨请求缓存。
@@ -295,10 +324,12 @@ def test_dashboard_keeps_active_usage_with_empty_space(usage_case):
 def test_dashboard_keeps_unknown_for_agent_events_outside_window(usage_case):
     case = usage_case
     identifier = _idle_agent(case, old_event=True)
+    baseline._settle_usage(case.host.conversation_store)
     data = baseline._data(case, 'costs.dashboard', {'space_id': case.space})
     assert data['totals']['actual']['input_tokens'] == 200
     idle = next(row for row in data['by_agent'] if row['agent_id'] == identifier)
     assert idle['actual']['input_tokens'] is None and idle['actual']['cost'] is None
+    assert idle['actual']['coverage'] == data['coverage'] == 'partial'
     assert data['by_model'] == [{'model': 'model-a', 'attempt_count': 4}]
 
 

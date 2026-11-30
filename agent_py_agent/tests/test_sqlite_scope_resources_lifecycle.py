@@ -13,6 +13,9 @@ from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
 
 def lease(store):
@@ -138,7 +141,7 @@ def _nested_borrows(borrow, path):
         assert len({id(outer), id(inner), id(deeper)}) == 3
 
 
-def test_cursor_ddl_survives_a_rename_with_its_sidecars_after_return(tmp_path):
+def test_cursor_ddl_survives_a_rename_with_its_sidecars_after_return(tmp_path, isolated_sqlite_cache):
     source = tmp_path / "source.db"
     destination = tmp_path / "destination.db"
     with sqlite_connection_scope(True):

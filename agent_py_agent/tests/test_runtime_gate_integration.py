@@ -169,12 +169,15 @@ def test_registry_rejects_invalid_protocol_named_tool_argument_before_execute(tm
 
     assert result.ok is False
     assert result.error_code == "TOOL_INVALID_ARGUMENTS"
+    assert result.handler_executed is False
+    assert result.effect_outcome == "not_started"
     assert result.metadata["action_decision"]["evidence"]["issues"] == [
         {
             "keyword": "enum",
             "path": "$.kind",
             "expected": ["fact", "note"],
             "actual_type": "string",
+            "details": {"expected_type": "string"},
         }
     ]
 
