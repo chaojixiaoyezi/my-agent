@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -372,7 +373,13 @@ def _http_status(url: str, *, headers: dict[str, str] | None = None) -> tuple[in
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(tmp_path):
+def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(tmp_path, monkeypatch):
+    # 凭据临时区及其前后快照使用同一个测试私有根，避免并行 CI 的其他临时文件干扰。
+    tmpdir_path = tmp_path / "host-tmp"
+    tmpdir_path.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmpdir_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmpdir_path))
+
     # 0. Verify cryptography SM4 implementation against GM/T 0002-2012 standard public vector
     vec_key = bytes.fromhex(_SM4_TEST_KEY_HEX)
     vec_block = bytes.fromhex("0123456789abcdeffedcba9876543210")
@@ -501,7 +508,6 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
         encoding="utf-8",
     )
 
-    tmpdir_path = Path(os.environ.get("TMPDIR") or "/tmp")
     tmpdir_before = set(os.listdir(tmpdir_path))
     ws_before = set(os.listdir(ws_dir))
     children_before = _child_pids_of_self()
