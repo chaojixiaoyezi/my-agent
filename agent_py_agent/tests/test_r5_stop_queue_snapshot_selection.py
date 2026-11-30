@@ -464,18 +464,20 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.stop()
 
 
-@pytest.mark.parametrize("retained_claim", [False, True])
-def test_published_queue_stop_fence_prevents_claim_before_control_delivery(gateway, monkeypatch, retained_claim):
+@pytest.mark.parametrize("shape", ["fresh", "resumed", "legacy"])
+def test_published_queue_stop_fence_prevents_claim_before_control_delivery(gateway, monkeypatch, shape):
     from agent_py_agent.agent.gateway_parts import queue_service
     from agent_py_agent.agent.gateway_parts.recovery import requeue_current_processing_request
     from agent_py_agent.agent.gateway_parts.request_binding import (
         GatewayActiveTurnTransition,
         GatewayTaskBindingWriter,
     )
-    from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _queued, _thread
 
     agent, paths, _ = gateway
-    original = _ask(gateway, "queued-before-fence")
+    original = (_queued(gateway, _thread(gateway), "queued-before-fence-legacy") if shape == "legacy"
+                else _ask(gateway, "queued-before-fence"))
+    retained_claim = shape == "resumed"
     if retained_claim:
         claimed = claim_request(paths, original)
         assert claimed is not None and claimed.lease_epoch == 1
@@ -514,24 +516,36 @@ def test_published_queue_stop_fence_prevents_claim_before_control_delivery(gatew
             assert fence_published.wait(6)
             assert claim_request(paths, original) is None
             assert not (paths.processing / original.name).exists()
+            assert not (paths.terminal / original.name).exists()
+            pending = read_json_file(original)
+            assert pending["cancel_requested"] is True and pending["turn_phase"] == "closing"
+            assert pending.get("lease_epoch", 0) == int(retained_claim)
             if retained_claim:
-                pending = read_json_file(original)
-                assert pending["lease_epoch"] == 1 and pending["cancel_requested"] is True
-                assert pending["turn_phase"] == "closing"
-                assert not (paths.terminal / original.name).exists()
-            else:
-                assert _settled(gateway, original)
+                assert pending.get("conversation_claim")
         finally:
             release_control.set()
         code, final = operation.result(timeout=10)
     assert code == 200 and final["operation_id"] == observed[0], final
     assert final["control_state"] == "completed"
+    assert final["ok"] and final["delivery_status"] == "accepted"
+    assert final["details"]["queued_cancelled"] == 1
     assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
     assert _settled(gateway, original)
     terminal = read_json_file(paths.terminal / original.name)
     assert terminal["tool_stop_fence"] == observed[0]
     assert terminal.get("lease_epoch", 0) == int(retained_claim)
     assert not terminal.get("execution_attempt_id")
+
+
+def test_unfenced_queued_cancel_still_settles_in_claim_lane(gateway):
+    from agent_py_agent.agent.gateway_parts.queue_service import mark_request_stopping_payload
+
+    _, paths, _ = gateway
+    original = _ask(gateway, "queued-cancel-unfenced")
+    pending = mark_request_stopping_payload(read_json_file(original), user_id="u-1", now=time.time())
+    write_json_file_atomic(original, pending)
+    assert claim_request(paths, original) is None
+    assert _settled(gateway, original)
 
 
 @pytest.mark.parametrize("claimed_before_freeze,reclaimed,with_pty", [

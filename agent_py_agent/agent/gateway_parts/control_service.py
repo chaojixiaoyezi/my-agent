@@ -3874,7 +3874,16 @@ def _mark_request_stopping_locked(
                 bound_thread = _stop_request_thread_id(current)
                 if bound_thread and bound_thread not in scope.metadata["target_thread_ids"]:
                     return current
-        if not _request_matches_scope(current, scope) or not _request_accepts_active_input(fresh):
+        if not _request_matches_scope(current, scope):
+            return current
+        stop_id = active_stop_operation_id()
+        if (stop_id and current.get("tool_stop_fence") == stop_id
+                and current.get("status", "pending") == "pending" and not current.get("execution_attempt_id")
+                and current.get("cancel_requested") is True and current.get("turn_phase") == "closing"):
+            # 围栏已在同一原件上提交取消；由本次操作继续计数和结清。
+            updated_ref[0] = True
+            return current
+        if not _request_accepts_active_input(fresh):
             return current
         updated_ref[0] = True
         return mark_request_stopping_payload(current, user_id=scope.user_id, now=time.time())

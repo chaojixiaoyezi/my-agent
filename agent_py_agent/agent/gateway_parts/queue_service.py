@@ -414,11 +414,11 @@ def claim_request(
                 return None
             if observation['status'] == 'protected':
                 return None
-            if settle_pending_stop_locked(paths, request_path, pending_payload):
-                return None
             if (pending_payload.get("tool_stop_fence") and pending_payload.get("cancel_requested") is True
                     and pending_payload.get("turn_phase") == "closing"):
-                # 需要原会话存储的排队取消由原停止车道结清；不能因结清暂缓而开启新租约。
+                # 已登记的原停止负责结清和计数，认领车道不能同时归档或开启新租约。
+                return None
+            if settle_pending_stop_locked(paths, request_path, pending_payload):
                 return None
             from .recovery import history_preparation_waiting
 
