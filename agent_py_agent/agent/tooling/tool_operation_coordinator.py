@@ -28,12 +28,14 @@ logger = logging.getLogger(__name__)
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common import hot_json
-from ..common.cancellation import ToolCancelled
+from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.daemon_executor import DeferredCall
+from ..concurrency.interrupt import is_interrupted
 from ..concurrency.lease_scheduler import LEASE_TICKS, RenewalRetryBudget, try_submit_renewal
 from ..concurrency.restart_gate import tool_execution_admission
+from ..concurrency.retry import apply_retry_jitter
 from ..contracts.effect_settlement import (
     classify_effect_settlement,
     operation_status_for_settlement,
@@ -59,6 +61,7 @@ from ..runtime_db.managed_operation_store import (
     RuntimeConflictError,
 )
 from ..runtime_db.operations import RuntimeStopFenced
+from ..runtime_db.recovery_guard import is_transient_sqlite_busy_error
 from .input_schema import clone_json_value
 from .models import (
     ToolFailureStage,
@@ -308,15 +311,22 @@ def _claim_operation(
         except RuntimeConflictError as exc:
             if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
                 raise
-            # S-D1: 锁冲突是瞬态并发语义——有界短重试（0.5s/1s/2s），
+            # S-D1: 锁冲突是瞬态并发语义——有界抖动短重试，
             # 重试耗尽才映射为 BUSY_CONFLICT（高频派工不再整批失败）。
             conflict_error = exc
-            if attempt >= _BUSY_RETRY_ATTEMPT_COUNT:
+            if attempt >= _BUSY_RETRY_ATTEMPT_COUNT or cancellation_requested() or is_interrupted():
                 break
-            time.sleep(_BUSY_RETRY_DELAYS[attempt])
+            time.sleep(apply_retry_jitter(_BUSY_RETRY_DELAYS[attempt]))
         except Exception as exc:  # noqa: BLE001 - authoritative store failures fail closed
             if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
                 raise
+            if (
+                is_transient_sqlite_busy_error(exc)
+                and attempt < _BUSY_RETRY_ATTEMPT_COUNT
+                and not (cancellation_requested() or is_interrupted())
+            ):
+                time.sleep(apply_retry_jitter(_BUSY_RETRY_DELAYS[attempt]))
+                continue
             authority_missing = isinstance(exc, AuthorityContextMissing)
             result = _operation_error(
                 request.tool_name,

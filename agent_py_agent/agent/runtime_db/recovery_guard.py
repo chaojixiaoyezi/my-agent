@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from ..common import json_io
 from ..observability import health_metrics
@@ -91,19 +91,106 @@ class RuntimeDatabaseRecoveryRequired(RuntimeDatabaseDeferred):
 # 效果后结算（工具操作账本 finish）遇到“连接准入被拒、事务从未开始”时的有界重试总预算（秒）：远小于执行锁租约 EXEC_LOCK_LEASE_SECONDS，
 # 到期仍按原规则记 UNKNOWN。2026-11-27 60 路压测：runtime.db 单库连接满载，已完成的写入在结算时被拒而记成未知。
 SETTLE_ADMISSION_RETRY_BUDGET_SECONDS = 5.0
+# 单次 SQLite 写尝试的忙等上限（毫秒）：用短忙等+有界抖动退避替代 30s 单体阻塞，避免长持写等待卡死并发池与锁。
+RUNTIME_WRITE_BUSY_TIMEOUT_MS = 2500
+RUNTIME_WRITE_RETRY_BUDGET_SECONDS = 10.0
+SETTLE_BUSY_TIMEOUT_MS = 2500
+SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS = 1500
+
+
+# 函数用途: 在当前写尝试期间把连接的 busy_timeout 收窄到指定毫秒数，并在安全归还前恢复原值。
+@contextmanager
+def sqlite_attempt_busy_timeout(conn: Any, timeout_ms: int):
+    target_ms = max(0, int(timeout_ms))
+    previous = None
+    try:
+        row = conn.execute("PRAGMA busy_timeout").fetchone()
+        if row is not None:
+            previous = int(row[0])
+    except Exception:
+        yield
+        return
+    effective = min(previous, target_ms) if previous is not None else target_ms
+    if previous is not None and effective == previous:
+        yield
+        return
+    conn.execute(f"PRAGMA busy_timeout={effective}")
+    try:
+        yield
+    finally:
+        if previous is not None and not getattr(conn, "in_transaction", False):
+            try:
+                conn.execute(f"PRAGMA busy_timeout={previous}")
+            except Exception:
+                pass
+
+
+# 函数用途: 判断异常是否属于事务提交前可安全退避重试的瞬态 SQLite 忙等或准入延后。
+def is_transient_sqlite_busy_error(exc: BaseException) -> bool:
+    from ..common.cancellation import cancellation_requested
+    from ..concurrency.interrupt import is_interrupted
+
+    if cancellation_requested() or is_interrupted():
+        return False
+    if isinstance(exc, RuntimeDatabaseDeferred):
+        return (
+            exc.status == "deferred"
+            and exc.retryable is True
+            and exc.effect_outcome == "not_started"
+            and getattr(exc, "admission_wait", "") != "skipped_in_transaction"
+        )
+    if isinstance(exc, sqlite3.OperationalError):
+        return (
+            _runtime_sqlite_error_details(exc).get("category") == "busy"
+            and not getattr(exc, "_after_commit", False)
+        )
+    return False
 
 
 # LLM: 只重试“连接准入被拒、事务从未开始”的 RuntimeDatabaseDeferred（effect_outcome=not_started、仍是 deferred 且
-#   retryable）：本线程持有事务时（admission_wait=skipped_in_transaction）等待只会拖住别人，不重试；取消或中断时立即
-#   放弃，交回原 UNKNOWN 收口。其它异常（冲突、结构损坏、真实写失败）原样上抛，语义不变。
-# 函数用途: 判断一次结算持久化失败是否属于可安全重放的准入延后。
+#   retryable）或提交前瞬态 SQLITE_BUSY：本线程持有事务时（admission_wait=skipped_in_transaction）等待只会拖住别人，
+#   不重试；取消或中断时立即放弃，交回原 UNKNOWN 收口。其它异常（冲突、结构损坏、真实写失败）原样上抛，语义不变。
+# 函数用途: 判断一次结算持久化失败是否属于可安全重放的准入延后或瞬态忙等。
 def _settle_admission_retryable(exc: BaseException) -> bool:
-    from ..common.cancellation import cancellation_requested
-    from ..concurrency.interrupt import is_interrupted
-    return (isinstance(exc, RuntimeDatabaseDeferred) and exc.status == "deferred" and exc.retryable is True
-            and exc.effect_outcome == "not_started"
-            and getattr(exc, "admission_wait", "") != "skipped_in_transaction"
-            and not (cancellation_requested() or is_interrupted()))
+    return is_transient_sqlite_busy_error(exc)
+
+
+# 函数用途: 在有界预算内对提交前瞬态 SQLITE_BUSY / 准入延后执行带抖动的指数退避重试。
+def retry_transient_sqlite_busy(
+    operation: Callable[[], T],
+    *,
+    budget_seconds: float | None = None,
+    base_delay: float = 0.15,
+    max_delay: float = 1.5,
+    max_attempts: int = 8,
+) -> T:
+    from ..concurrency.retry import jittered_backoff
+
+    budget = RUNTIME_WRITE_RETRY_BUDGET_SECONDS if budget_seconds is None else max(0.0, float(budget_seconds))
+    deadline = time.monotonic() + budget
+    attempt = 0
+    while True:
+        try:
+            return operation()
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or attempt >= max_attempts or not is_transient_sqlite_busy_error(exc):
+                if is_transient_sqlite_busy_error(exc):
+                    try:
+                        exc._busy_retry_exhausted = True
+                    except Exception:
+                        pass
+                raise
+            attempt += 1
+            delay = jittered_backoff(min(attempt, 20), base_delay=base_delay, max_delay=max_delay)
+            time.sleep(min(remaining, delay))
+            if deadline - time.monotonic() <= 0 or not is_transient_sqlite_busy_error(exc):
+                if is_transient_sqlite_busy_error(exc):
+                    try:
+                        exc._busy_retry_exhausted = True
+                    except Exception:
+                        pass
+                raise
 
 
 # LLM: 退避沿 concurrency.retry.jittered_backoff，基数取连接池自身的准入等待上限 SQLITE_POOLED_CAPACITY_WAIT_SECONDS

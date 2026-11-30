@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..capability.runtime_config_reload import capability_config_for_agent
 from ..capability.skill_snapshot import SkillSnapshotError
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
+from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_context import current_subagent_run_id
+from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..settings.model_profiles import ModelProfileError
 from ..subagents.capability_scope import bind_creation_tool_authority
 from ..subagents.services.base import CreateRunParams, PreparedSubagentRun
@@ -169,6 +173,17 @@ class PreparedSubagentCreation:
     request_params: dict[str, object]
     batch: bool = False
     prepared_runs: list[PreparedSubagentRun | None] = field(default_factory=list, repr=False, compare=False)
+    entry_initialized: bool = field(default=False, repr=False, compare=False)
+
+
+_MATERIALIZATION_TRACKER: ContextVar[dict[str, Any] | None] = ContextVar(
+    "create_subagents_materialization_tracker",
+    default=None,
+)
+_DEFERRED_PUBLICATION_SLOT: ContextVar[list[Any] | None] = ContextVar(
+    "create_subagents_deferred_publication",
+    default=None,
+)
 
 
 @dataclass(frozen=True)
@@ -385,11 +400,69 @@ def _nested_create_params(
     }
 
 
-# LLM: 60-TUI 2.2：模板、工具与规格准备（含模型建议）全部在创建锁外完成；锁内只核版本 CAS 后物化。
-#   准备前钉住创建事务代次，锁内代次未变即沿用锁外准备；变了（期间有别的创建/停止/换代事务真实提交）就在锁内按原样
-#   重新准备并复用已冻结的 run 准备，停止、容量与持久幂等检查从不被绕过。
-#   L40：准备之后、根创建锁与版本核对之前，先在 owner 短事务里整批预留 owner 级名额（锁序 owner 预留→根创建锁）；
-#   锁内发表前复核预留仍在，退出根创建锁后幂等释放，已发表的孩子由各项目索引继续计数。
+# 函数用途: 在创建锁外完成模型建议校验与能力包首请求初始化，缩短锁内持锁时间。
+def _apply_creation_prep(
+    agent: SimpleAgent,
+    prepared: PreparedSubagentCreation,
+    decision,
+    outcome,
+) -> PreparedSubagentCreation:
+    if not isinstance(prepared, PreparedSubagentCreation):
+        return prepared
+    from ..capability.subagent_package_entries import (
+        prepare_subagent_entry_initialization,
+        subagent_entries_enabled,
+    )
+
+    if decision is not None:
+        advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, prepared))
+        for index, proposal in advice.items():
+            if prepared.prepared_runs[index] is not None:
+                prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
+    if getattr(agent, "subagents", None) is not None and subagent_entries_enabled(agent):
+        if len(prepared.prepared_runs) < len(prepared.task_params) or any(
+            run is None and find_reusable_named_child(agent.subagents, request) is None
+            for run, request in zip(prepared.prepared_runs, prepared.task_params, strict=True)
+        ):
+            _decision_children(agent, prepared)
+        prepared.prepared_runs[:] = [
+            prepare_subagent_entry_initialization(agent, run) if run else None
+            for run in prepared.prepared_runs
+        ]
+        return replace(prepared, entry_initialized=True)
+    return prepared
+
+
+# 函数用途: 刷新一次锁外准备并保持既有的 owner 容量预留一致性。
+def _refresh_stale_creation_outside_guard(
+    agent: SimpleAgent,
+    params: dict[str, object],
+    prepared: PreparedSubagentCreation,
+    decision,
+    outcome,
+    *,
+    root: str,
+) -> PreparedSubagentCreation | ToolHandlerOutcome:
+    current = _prepare_create_subagents(agent, params)
+    if isinstance(current, ToolHandlerOutcome):
+        return current
+    if root and _publication_root(agent, current) != root:
+        return _owner_reservation_lost_result()
+    if _owner_capacity_caps(agent) and (
+        len(current.task_params) != len(prepared.task_params)
+        or any(
+            run is None and find_reusable_named_child(agent.subagents, request) is None
+            for run, request in zip(prepared.prepared_runs, current.task_params, strict=True)
+        )
+    ):
+        return _owner_reservation_lost_result()
+    refreshed = replace(current, prepared_runs=prepared.prepared_runs, entry_initialized=False)
+    return _apply_creation_prep(agent, refreshed, decision, outcome)
+
+
+# LLM: 60-TUI 2.2：模板、工具与规格准备（含模型建议与能力包首请求准备）全部在创建锁外完成；
+#   锁内只核预留与代次 CAS 后直接物化；若进锁时发现代次已变，立即释放创建锁到锁外重做准备后再重进，
+#   不在锁内滞留；最终发射启动/绑定（release_before_start=True）同样在锁外执行。
 # 函数用途: 在原创建服务批量建议模型，复核后只把 pending 绑定原准备载体，等待期间仍可取消。
 def execute_create_subagents_service(
     agent: SimpleAgent,
@@ -406,6 +479,7 @@ def execute_create_subagents_service(
 
     materialization_started = False
     reservation = None
+    tracker: dict[str, Any] = {"tracked": False, "committed": 0}
     try:
         with ExitStack() as pins:
             generation = pins.enter_context(_pinned_creation_generation(agent))
@@ -416,38 +490,68 @@ def execute_create_subagents_service(
                 return prepared
             decision = prepare_subagent_model_decision(agent, params, lambda: _decision_children(agent, prepared))
             outcome = decide_subagent_models(agent, decision) if decision is not None else None
+            prepared = _apply_creation_prep(agent, prepared, decision, outcome)
             reservation = _reserve_owner_batch(agent, prepared)
             if isinstance(reservation, ToolHandlerOutcome):
                 return reservation
             manager = agent.subagents
-            root = _publication_root(agent, prepared)
-            guard = manager.root_creation_guard(root) if root else _create_subagents_transaction(agent)
-            # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
-            with bind_owner_reservation(reservation), guard:
-                raise_if_cancelled()
-                if reservation is not None and not owner_reservation_held(reservation):
-                    return _owner_reservation_lost_result()
-                if _prepared_is_stale(agent, root_generation if root else generation, decision, root_id=root):
-                    current = _prepare_create_subagents(agent, params)
-                    if isinstance(current, ToolHandlerOutcome):
-                        return current
-                    if root and _publication_root(agent, current) != root:
-                        return _owner_reservation_lost_result()
-                    if _owner_capacity_caps(agent) and (
-                        len(current.task_params) != len(prepared.task_params)
-                        or any(run is None and find_reusable_named_child(agent.subagents, request) is None
-                               for run, request in zip(prepared.prepared_runs, current.task_params, strict=True))
-                    ):
-                        return _owner_reservation_lost_result()
-                    prepared = replace(current, prepared_runs=prepared.prepared_runs)
-                if decision is not None:
-                    advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, prepared))
-                    for index, proposal in advice.items():
-                        prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
-                materialization_started = True
-                if not root:
-                    return _materialize_create_subagents(agent, prepared)
-                publication = _materialize_create_subagents(agent, prepared, release_before_start=True)
+            max_outside_reprep = 2
+            publication = None
+            with bind_owner_reservation(reservation):
+                for prep_attempt in range(max_outside_reprep + 1):
+                    root = _publication_root(agent, prepared)
+                    guard = manager.root_creation_guard(root) if root else _create_subagents_transaction(agent)
+                    need_outside_reprep = False
+                    # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
+                    with guard:
+                        raise_if_cancelled()
+                        if reservation is not None and not owner_reservation_held(reservation):
+                            return _owner_reservation_lost_result()
+                        if _prepared_is_stale(agent, root_generation if root else generation, decision, root_id=root):
+                            if prep_attempt < max_outside_reprep and callable(getattr(manager, "creation_guard", None)):
+                                need_outside_reprep = True
+                            else:
+                                refreshed = _refresh_stale_creation_outside_guard(
+                                    agent, params, prepared, decision, outcome, root=root,
+                                )
+                                if isinstance(refreshed, ToolHandlerOutcome):
+                                    return refreshed
+                                prepared = refreshed
+                        if not need_outside_reprep:
+                            materialization_started = True
+                            token = _MATERIALIZATION_TRACKER.set(tracker)
+                            deferred_slot: list[Any] | None = (
+                                [] if (not root and callable(getattr(manager, "creation_guard", None))) else None
+                            )
+                            pub_token = _DEFERRED_PUBLICATION_SLOT.set(deferred_slot)
+                            try:
+                                if root:
+                                    publication = _materialize_create_subagents(
+                                        agent, prepared, release_before_start=True,
+                                    )
+                                else:
+                                    direct_outcome = _materialize_create_subagents(agent, prepared)
+                                    if deferred_slot:
+                                        publication = deferred_slot[0]
+                                    else:
+                                        return direct_outcome
+                            finally:
+                                _DEFERRED_PUBLICATION_SLOT.reset(pub_token)
+                                _MATERIALIZATION_TRACKER.reset(token)
+                            break
+                    # 发现代次已变且尚有锁外重试次数：已退出 CG_BARRIER/CG，在锁外重新准备后再进锁。
+                    generation = pins.enter_context(_pinned_creation_generation(agent))
+                    root_hint = _bound_publication_root(agent)
+                    root_generation = (
+                        pins.enter_context(_pinned_creation_generation(agent, root_id=root_hint))
+                        if root_hint else None
+                    )
+                    refreshed = _refresh_stale_creation_outside_guard(
+                        agent, params, prepared, decision, outcome, root=root,
+                    )
+                    if isinstance(refreshed, ToolHandlerOutcome):
+                        return refreshed
+                    prepared = refreshed
             raise_if_cancelled()
             return publication()
     except (ToolCancelled, InterruptedError):
@@ -458,12 +562,39 @@ def execute_create_subagents_service(
 
         from ..common.log_redaction import redact_sensitive_text
 
+        pre_commit_db_busy = (
+            tracker.get("tracked") is True
+            and int(tracker.get("committed", 0)) == 0
+            and isinstance(exc, sqlite3.OperationalError)
+            and classify_sqlite_operational_error(exc) == "bounded_backoff"
+            and getattr(exc, "_run_authority_not_committed", False) is True
+        )
         index_preflight = not materialization_started and isinstance(exc, SubagentRunIndexUnavailable)
-        if not index_preflight:
+        if not index_preflight and not pre_commit_db_busy:
             logging.getLogger(__name__).error(
                 "create_subagents crashed: %s\n%s",
                 type(exc).__name__,
                 redact_sensitive_text(_tb.format_exc()),
+            )
+
+        if pre_commit_db_busy:
+            reason = redact_sensitive_text(str(exc))
+            return ToolHandlerOutcome(
+                "create_subagents",
+                False,
+                f"运行账本暂时繁忙（{type(exc).__name__}: {reason}），本次尚未创建任何子代理；"
+                "请保持原任务参数直接重试。",
+                error_code="RUNTIME_DB_RECOVERY_DEFERRED",
+                reported_error_code=getattr(exc, "error_code", "") or "RUNTIME_DB_BUSY",
+                effect_outcome="not_started",
+                result_envelope={
+                    "error_type": type(exc).__name__,
+                    "reason": reason,
+                    "failure_stage": "materialization_pre_commit",
+                    "partial_creation_possible": False,
+                    "retryable": True,
+                    "sqlite_error": sqlite_error_details(exc),
+                },
             )
 
         # 名额预留与模型建议在物化前执行，只有物化会开始写入本批孩子的正式记录。
@@ -771,15 +902,16 @@ def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
 # LLM: 唯一物化出口持原 creation_guard；开启包准备时给同一 canonical 对象传 typed 初始化材料，Jev off 不调用选择模型。
 # 函数用途: 把最终验证过的单项或批量规格沿原幂等和发布机制落盘。
 def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagentCreation, *, release_before_start=False):
-    from ..capability.subagent_package_entries import (
-        prepare_subagent_entry_initialization,
-        subagent_entries_enabled,
-    )
+    if not getattr(prepared, "entry_initialized", False):
+        from ..capability.subagent_package_entries import (
+            prepare_subagent_entry_initialization,
+            subagent_entries_enabled,
+        )
 
-    if subagent_entries_enabled(agent):
-        _decision_children(agent, prepared)
-        prepared.prepared_runs[:] = [prepare_subagent_entry_initialization(agent, run) if run else None
-                                     for run in prepared.prepared_runs]
+        if subagent_entries_enabled(agent):
+            _decision_children(agent, prepared)
+            prepared.prepared_runs[:] = [prepare_subagent_entry_initialization(agent, run) if run else None
+                                         for run in prepared.prepared_runs]
     resolutions = _resolve_task_params(agent, prepared.task_params, prepared.prepared_runs)
     if not prepared.batch:
         def finish():
@@ -792,16 +924,24 @@ def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagent
         _save_created_items(request)
         def finish():
             return _created_items_result(request)
-    return finish if release_before_start else finish()
+    if release_before_start:
+        return finish
+    deferred_slot = _DEFERRED_PUBLICATION_SLOT.get()
+    if deferred_slot is not None:
+        deferred_slot.append(finish)
+        return None
+    return finish()
 
 
 # LLM: Batch persistence is cancellation-aware between records.  Partial canonical records are
 # intentional and remain discoverable by exact request lineage; no late lifecycle publication is
 # allowed after the token flips.
-# 函数用途: 批量保存和发布子代理时逐项检查停止信号，让大批派工可以在安全点及时收口。
+# 函数用途: 批量保存和发布子代理时逐项检查停止信号，跳过 create_run 已持久落盘且无未落盘增量的记录。
 def _save_created_items(request: CreatedItemsResultRequest) -> None:
     for item in request.resolutions:
         raise_if_cancelled()
+        if getattr(item, "persisted", False) or item.reused:
+            continue
         request.agent.subagents.save(item.task)
 
 
@@ -1182,11 +1322,17 @@ def _validate_single_goal(request: ValidateSingleGoalRequest) -> str:
 # LLM: 逐项取消检查和原持久幂等不变；可选准备身份只透传，部分创建仍由原 canonical 父链供停止协调发现。
 # 函数用途: 逐个创建或复用子代理，保持准备对象并在安全点响应停止，避免整批继续落盘。
 def _resolve_task_params(agent: SimpleAgent, task_params: list[CreateRunParams], prepared_runs: list[PreparedSubagentRun | None] | None = None) -> list[CreateTaskResolution]:
+    tracker = _MATERIALIZATION_TRACKER.get()
+    if tracker is not None:
+        tracker["tracked"] = True
     resolutions: list[CreateTaskResolution] = []
     for index, item in enumerate(task_params):
         raise_if_cancelled()
         prepared = prepared_runs[index] if prepared_runs and index < len(prepared_runs) else None
-        resolutions.append(resolve_create_run(agent.subagents, item, prepared=prepared))
+        resolution = resolve_create_run(agent.subagents, item, prepared=prepared)
+        if tracker is not None and not resolution.reused:
+            tracker["committed"] = int(tracker.get("committed", 0)) + 1
+        resolutions.append(resolution)
     raise_if_cancelled()
     return resolutions
 

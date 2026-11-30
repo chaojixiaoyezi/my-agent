@@ -104,11 +104,17 @@ def write_tool_result_blob(owner_home: str | Path, blob: ToolResultBlob) -> None
 # 函数用途: 结算提交前确认回执引用的 blob 仍在，并登记该操作的引用。
 def commit_tool_result_blob(conn, owner_home: str | Path, operation_id: str, blob: ToolResultBlob) -> None:
     home = Path(owner_home)
+    blob_path = home.joinpath(*_parts(blob.digest))
     try:
-        present = os.stat(home.joinpath(*_parts(blob.digest))).st_size == len(blob.data)
+        present = os.stat(blob_path).st_size == len(blob.data)
     except FileNotFoundError:
         present = False
-    if not present:
+    if present:
+        try:
+            os.utime(blob_path)
+        except OSError:
+            pass
+    else:
         write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
     conn.execute(
         "INSERT INTO tool_operation_result_blobs(operation_id, blob_ref, bytes) VALUES (?, ?, ?) "
@@ -227,9 +233,9 @@ def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, fl
     return True, info.st_size, None
 
 
-# LLM: 必须在 runtime.db 写事务（BEGIN IMMEDIATE）里调用：与结算事务的“确认 blob 仍在”互斥。先按成为孤儿的先后处理待回收
-#   队列（只删过了宽限期、仍无引用、mtime 也过了宽限期的），剩余额度再轮转检查一个目录分片，兜住结算失败或崩溃留下、
-#   从未有过引用的 blob；分片内每轮从不同偏移起看。引用表缺失时一个都不删。游标=轮次*256+分片，只随分片检查前进。
+# LLM: 把候选查询与活跃引用读取放在短读查询中，文件系统 listdir / lstat / unlink 全部放在 BEGIN IMMEDIATE
+#   写锁之外，最后仅对确认要更新或出队的孤儿行开启亚毫秒级 BEGIN IMMEDIATE 提交（若调用方已在外部显式开启写事务，
+#   则保持原事务边界不提前 commit）。引用表缺失时一个都不删。游标=轮次*256+分片，只随分片检查前进。
 # 函数用途: 回收一批无引用的过期 blob，返回 (游标, 待回收队列是否已清空, 检查数, 删除数, 释放字节)。
 def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_files: int,
                             now: float) -> tuple[int, bool, int, int, int]:
@@ -241,6 +247,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
         "ORDER BY orphaned_at, blob_ref LIMIT ?", (cutoff, max_files)).fetchall()]
     complete, items, deleted, released = len(queue) < max_files, 0, 0, 0
     referenced = _referenced(conn, queue)
+    refreshed_updates: list[tuple[float, str]] = []
+    queue_deletes: list[tuple[str]] = []
     for ref in queue:
         items += 1
         digest = ref[7:] if ref.startswith("sha256:") else ""
@@ -249,11 +257,10 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
             if refreshed is not None:
                 # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
                 #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
-                conn.execute("UPDATE tool_operation_result_blob_orphans SET orphaned_at=MAX(orphaned_at, ?) "
-                             "WHERE blob_ref=?", (min(refreshed, now), ref))
+                refreshed_updates.append((min(refreshed, now), ref))
                 continue
             deleted, released = deleted + removed, released + size
-        conn.execute("DELETE FROM tool_operation_result_blob_orphans WHERE blob_ref=?", (ref,))
+        queue_deletes.append((ref,))
     budget = max_files - items
     if budget > 0:
         shard = cursor % 256
@@ -274,4 +281,26 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
             removed, size, _refreshed = _unlink_stale(home, name[:-5], cutoff)
             deleted, released = deleted + removed, released + size
         cursor += 1
+    if refreshed_updates or queue_deletes:
+        owns_tx = not getattr(conn, "in_transaction", False)
+        if owns_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            if refreshed_updates:
+                conn.executemany(
+                    "UPDATE tool_operation_result_blob_orphans SET orphaned_at=MAX(orphaned_at, ?) "
+                    "WHERE blob_ref=?",
+                    refreshed_updates,
+                )
+            if queue_deletes:
+                conn.executemany(
+                    "DELETE FROM tool_operation_result_blob_orphans WHERE blob_ref=?",
+                    queue_deletes,
+                )
+            if owns_tx:
+                conn.commit()
+        except BaseException:
+            if owns_tx and getattr(conn, "in_transaction", False):
+                conn.rollback()
+            raise
     return cursor, complete, items, deleted, released

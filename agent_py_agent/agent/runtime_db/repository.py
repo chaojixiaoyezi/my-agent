@@ -129,9 +129,13 @@ from .operations import (
     require_unfenced_attempt,
 )
 from .recovery_guard import (
+    RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+    RUNTIME_WRITE_RETRY_BUDGET_SECONDS,
     classify_sqlite_operational_error,
     close_runtime_connection,
     mark_runtime_connection_idle,
+    retry_transient_sqlite_busy,
+    sqlite_attempt_busy_timeout,
 )
 from .run_creation import RunCreation, create_run_chain
 from .schema import RuntimeSchemaMixin, RuntimeWriteFence, runtime_db_identity, runtime_db_path
@@ -981,6 +985,7 @@ class RuntimeRepository(
         task_run_metadata: dict[str, Any] | None = None,
         host_parent_execution: HostParentExecutionRef | None = None,
         invocation_source: str = "",
+        delegation_scope: dict[str, Any] | str | None = None,
     ) -> dict[str, str]:
         """create_run 权威主链写入（单事务）。
 
@@ -1006,56 +1011,95 @@ class RuntimeRepository(
         normalized_attempt_status = str(attempt_status or "").strip().lower()
         if normalized_attempt_status not in {ATTEMPT_STATUS_PENDING, "running"}:
             raise ValueError(f"不支持的初始 attempt 状态: {attempt_status!r}")
-        with self.transaction() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            metadata = json.loads(json.dumps(task_run_metadata or {}, ensure_ascii=False))
-            if "business_context" in metadata:
-                context = BusinessExecutionContext.from_dict(metadata["business_context"])
-                if context.owner_id != owner_id or metadata.get("session_task_ref") != context.task_id:
-                    raise ValueError("business context owner/session_task_ref mismatch")
-            if host_parent_execution is not None:
-                parent = self._validated_parent_execution(conn, owner_id, host_parent_execution)
-                if parent_run_id and parent_run_id != host_parent_execution.run_id:
-                    raise ValueError("host parent run_id conflicts with legacy parent")
-                parent_run_id = host_parent_execution.run_id
-                inherited = _json_object(parent["metadata_json"])
-                if metadata and metadata != inherited:
-                    raise ValueError("child business context conflicts with parent TaskRun")
-            elif parent_run_id:
-                parent = conn.execute(
-                    "SELECT t.owner_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
-                    "JOIN tasks t ON t.task_id=tr.task_id WHERE ar.run_id=?", (parent_run_id,)).fetchone()
-                if parent is not None and parent["owner_id"] != owner_id:
-                    raise ValueError("parent owner mismatch")
-                if metadata:
-                    raise ValueError("business child requires host parent execution proof")
-            existing_task = conn.execute("SELECT owner_id FROM tasks WHERE task_id=?", (conversation_task_id,)).fetchone()
-            if existing_task is not None and existing_task["owner_id"] != owner_id:
-                raise ValueError("task owner mismatch")
-            result = create_run_chain(
-                conn,
-                RunCreation(
-                    owner_id=owner_id, goal=goal, conversation_task_id=conversation_task_id,
-                    thread_id=thread_id, run_id=run_id, role=role, parent_run_id=parent_run_id,
-                    attempt_status=normalized_attempt_status,
-                    task_run_metadata=metadata,
-                    attempt_metadata={
-                        **(_runner_identity_metadata() if normalized_attempt_status == "running"
-                           else {"lifecycle": ATTEMPT_STATUS_PENDING}),
-                        **({"invocation_source": invocation_source} if invocation_source else {}),
-                        "takeover_generation": 1,
-                    },
-                ),
-                now=time.time(),
+        scope_json = (
+            None
+            if delegation_scope is None
+            else (
+                delegation_scope
+                if isinstance(delegation_scope, str)
+                else json.dumps(delegation_scope, ensure_ascii=False)
             )
-            timing = _attempt_stage_metadata(result["attempt_id"])
-            if timing and normalized_attempt_status == "running":
-                row = conn.execute("SELECT metadata_json FROM agent_attempts WHERE attempt_id=?", (result["attempt_id"],)).fetchone()
-                meta = _json_object(row["metadata_json"])
-                meta.update(timing)
-                conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",
-                             (json.dumps(meta, ensure_ascii=False), result["attempt_id"]))
-            return result
+        )
+
+        def _execute_attempt() -> dict[str, str]:
+            committed = False
+            timeout_ms = 0 if self.existing_only else RUNTIME_WRITE_BUSY_TIMEOUT_MS
+            with self._runtime_connection() as conn, sqlite_attempt_busy_timeout(conn, timeout_ms):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    metadata = json.loads(json.dumps(task_run_metadata or {}, ensure_ascii=False))
+                    if "business_context" in metadata:
+                        context = BusinessExecutionContext.from_dict(metadata["business_context"])
+                        if context.owner_id != owner_id or metadata.get("session_task_ref") != context.task_id:
+                            raise ValueError("business context owner/session_task_ref mismatch")
+                    effective_parent_run_id = parent_run_id
+                    if host_parent_execution is not None:
+                        parent = self._validated_parent_execution(conn, owner_id, host_parent_execution)
+                        if effective_parent_run_id and effective_parent_run_id != host_parent_execution.run_id:
+                            raise ValueError("host parent run_id conflicts with legacy parent")
+                        effective_parent_run_id = host_parent_execution.run_id
+                        inherited = _json_object(parent["metadata_json"])
+                        if metadata and metadata != inherited:
+                            raise ValueError("child business context conflicts with parent TaskRun")
+                    elif effective_parent_run_id:
+                        parent = conn.execute(
+                            "SELECT t.owner_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                            "JOIN tasks t ON t.task_id=tr.task_id WHERE ar.run_id=?", (effective_parent_run_id,)).fetchone()
+                        if parent is not None and parent["owner_id"] != owner_id:
+                            raise ValueError("parent owner mismatch")
+                        if metadata:
+                            raise ValueError("business child requires host parent execution proof")
+                    existing_task = conn.execute("SELECT owner_id FROM tasks WHERE task_id=?", (conversation_task_id,)).fetchone()
+                    if existing_task is not None and existing_task["owner_id"] != owner_id:
+                        raise ValueError("task owner mismatch")
+                    result = create_run_chain(
+                        conn,
+                        RunCreation(
+                            owner_id=owner_id, goal=goal, conversation_task_id=conversation_task_id,
+                            thread_id=thread_id, run_id=run_id, role=role, parent_run_id=effective_parent_run_id,
+                            attempt_status=normalized_attempt_status,
+                            task_run_metadata=metadata,
+                            attempt_metadata={
+                                **(_runner_identity_metadata() if normalized_attempt_status == "running"
+                                   else {"lifecycle": ATTEMPT_STATUS_PENDING}),
+                                **({"invocation_source": invocation_source} if invocation_source else {}),
+                                "takeover_generation": 1,
+                            },
+                        ),
+                        now=time.time(),
+                    )
+                    timing = _attempt_stage_metadata(result["attempt_id"])
+                    if timing and normalized_attempt_status == "running":
+                        row = conn.execute("SELECT metadata_json FROM agent_attempts WHERE attempt_id=?", (result["attempt_id"],)).fetchone()
+                        meta = _json_object(row["metadata_json"])
+                        meta.update(timing)
+                        conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",
+                                     (json.dumps(meta, ensure_ascii=False), result["attempt_id"]))
+                    if scope_json is not None and result.get("delegation_id"):
+                        conn.execute(
+                            "UPDATE delegations SET granted_scope_json = ? WHERE delegation_id = ?",
+                            (scope_json, result["delegation_id"]),
+                        )
+                    conn.commit()
+                    committed = True
+                    return result
+                except BaseException as exc:
+                    if committed:
+                        try:
+                            exc._after_commit = True
+                        except Exception:
+                            pass
+                    if getattr(conn, "in_transaction", False):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    raise
+
+        return retry_transient_sqlite_busy(
+            _execute_attempt,
+            budget_seconds=0.0 if self.existing_only else RUNTIME_WRITE_RETRY_BUDGET_SECONDS,
+        )
 
     @staticmethod
     def _validated_parent_execution(conn, owner_id: str, parent: HostParentExecutionRef):

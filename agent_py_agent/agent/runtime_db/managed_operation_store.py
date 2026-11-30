@@ -88,7 +88,14 @@ from .operations import (
     require_unfenced_attempt,
     tool_operation_request_fingerprint,
 )
-from .recovery_guard import retry_settlement_admission
+from .recovery_guard import (
+    RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+    SETTLE_BUSY_TIMEOUT_MS,
+    SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS,
+    RuntimeDatabaseDeferred,
+    retry_settlement_admission,
+    sqlite_attempt_busy_timeout,
+)
 from .tool_result_blobs import (
     commit_tool_result_blob,
     externalize_tool_result,
@@ -262,7 +269,8 @@ class ManagedOperationStore:
             )
         # 效果前事实：EXECUTING 必须随提交同步落盘，断电后 UNKNOWN 恢复才看得到“可能已执行”。
         with (sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT),
-              self._repo._runtime_connection() as conn):
+              self._repo._runtime_connection() as conn,
+              sqlite_attempt_busy_timeout(conn, RUNTIME_WRITE_BUSY_TIMEOUT_MS)):
             conn.execute("BEGIN IMMEDIATE")
             now = float(request.now or time.time())
             # attempt 锚定（seq 248 #1/#4）：调用者 attempt 经 agent_attempts
@@ -340,12 +348,24 @@ class ManagedOperationStore:
                 conn.commit()
                 return _rehydrated_claim(self._repo, decision)
             _insert_executing_operation(conn, run, request, now)
+            claimed_row = conn.execute(
+                """
+                SELECT op.*, ar.run_id AS _run_id
+                FROM tool_operations op
+                JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
+                WHERE op.operation_id = ?
+                """,
+                (request.operation_id,),
+            ).fetchone()
             conn.commit()
-        record = _operation_record(
-            self._repo,
-            request.operation_id,
+        if claimed_row is None:
+            raise ToolOperationStateError(
+                f"tool operation claim was not persisted: {request.operation_id}"
+            )
+        record = _record_from_row(
+            claimed_row,
             owner_id=request.owner_id,
-            run_id=request.run_id,
+            run_id=request.run_id or str(claimed_row["_run_id"] or ""),
             task_id=request.task_id,
         )
         return ToolOperationClaim("execute", record)
@@ -378,14 +398,23 @@ class ManagedOperationStore:
             raise
         except Exception as exc:
             # 已知结构损坏后只允许原连接清理，不再打开同库补 UNKNOWN，更不能清空重建。
-            if sqlite_error_details(exc).get("category") == "structural":
+            details = sqlite_error_details(exc)
+            if details.get("category") == "structural":
                 raise
+            # 若原故障本身已是忙等/锁冲突/恢复延后，收口标记最多等待 500ms（行已持久处于 EXECUTING），
+            # 绝不再烧第二个 30s busy_timeout。
+            mark_timeout_ms = (
+                min(500, SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS)
+                if (isinstance(exc, RuntimeDatabaseDeferred) or details.get("category") in {"busy", "locked"})
+                else SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS
+            )
             _mark_settle_failure(
                 self._repo,
                 request.operation_id,
                 holder_id=str(request.holder_id or ""),
                 expected_generation=int(request.generation or 0),
                 reason=f"settle_crash:{type(exc).__name__}",
+                busy_timeout_ms=mark_timeout_ms,
             )
             raise
         return self._settled_record(request, settled)
@@ -1706,117 +1735,134 @@ def _settle_operation_via_repo(
     expected_generation = details.pop("_expected_generation", None)
     result_blob = details.pop("_result_blob", None)
     # 效果后结算：断电丢失时行停在 EXECUTING，恢复按 UNKNOWN 收口，不需要逐次同步。
-    with sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT), repo._runtime_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT op.*, ar.workspace_epoch AS _current_epoch
-            FROM tool_operations op
-            JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
-            WHERE op.operation_id = ?
-            """,
-            (operation_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"operation 不存在: {operation_id}")
-        payload = _outcome_payload(row)
-        holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
-        # seq 253 #1：holder 必须无条件非空且恒等比较——空值不能当「跳过校验」。
-        if not expected_holder:
-            raise RuntimeConflictError(
-                f"settle 拒绝: operation {operation_id} 缺少 holder 标识（不得跳过校验）"
-            )
-        if str(holder.get("holder_id") or "") != expected_holder:
-            raise RuntimeConflictError(
-                f"settle 拒绝: operation {operation_id} holder 不符"
-                f"(提交 {expected_holder}, 行持有 {holder.get('holder_id') or ''})"
-            )
-        if (
-            expected_generation is not None
-            and int(expected_generation) != int(row["tool_operation_generation"])
-        ):
-            raise RuntimeConflictError(
-                f"settle 拒绝: operation {operation_id} 代数不符"
-                f"(提交 gen={expected_generation}, "
-                f"行 gen={row['tool_operation_generation']})"
-            )
-        from .operation_reconciliation_authority import assert_reconciliation_completion
-        recovery_authorized = assert_reconciliation_completion(conn, row, payload)
-        claim_epoch = int((payload.get('reconciliation_claim') or {}).get('workspace_epoch') if recovery_authorized
-                          else payload.get('workspace_epoch') or 0)
-        if claim_epoch != int(row["_current_epoch"]):
-            raise RuntimeConflictError(
-                f"settle 拒绝: operation {operation_id} workspace_epoch 已翻新"
-                f"(claim epoch={claim_epoch}, 当前={row['_current_epoch']})"
-            )
-        # 终态结果不能用较早的回读覆盖已提交的组件 checkpoint。
-        for key in ("first_dispatch_at", "component_receipts"):
-            if key in payload:
-                details[key] = payload[key]
-        updated = conn.execute(
-            """
-            UPDATE tool_operations
-            SET status = ?, settled_at = ?, outcome_json = ?, updated_at = ?
-            WHERE operation_id = ?
-              AND settled_at = 0
-              AND tool_operation_generation = ?
-              AND ((attempt_id = (
-                  SELECT current_attempt_id FROM agent_runs r
-                  WHERE r.agent_run_id = tool_operations.agent_run_id)
-              AND attempt_generation = (
-                  SELECT current_attempt_generation FROM agent_runs r
-                  WHERE r.agent_run_id = tool_operations.agent_run_id)) OR ?)
-              AND (? != 'CANCELLED' OR handler_started_at = 0)
-            """,
-            (
-                outcome,
-                now,
-                json.dumps(details or {}, ensure_ascii=False),
-                now,
-                operation_id,
-                int(row["tool_operation_generation"]),
-                recovery_authorized,
-                outcome,
-            ),
-        ).rowcount
-        if updated != 1:
-            # 诊断（不构成决策）：区分失败原因，报结构化错误（对齐 repo 语义）。
-            op = conn.execute(
-                "SELECT status, settled_at, handler_started_at, agent_run_id, "
-                "attempt_id, attempt_generation "
-                "FROM tool_operations WHERE operation_id = ?",
+    committed = False
+    with (sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
+          repo._runtime_connection() as conn,
+          sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS)):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT op.*, ar.workspace_epoch AS _current_epoch
+                FROM tool_operations op
+                JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
+                WHERE op.operation_id = ?
+                """,
                 (operation_id,),
             ).fetchone()
-            if int(op["settled_at"]) != 0:
+            if row is None:
+                raise KeyError(f"operation 不存在: {operation_id}")
+            payload = _outcome_payload(row)
+            holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
+            # seq 253 #1：holder 必须无条件非空且恒等比较——空值不能当「跳过校验」。
+            if not expected_holder:
                 raise RuntimeConflictError(
-                    f"operation 已 settle,禁止二次 settle: {operation_id}"
+                    f"settle 拒绝: operation {operation_id} 缺少 holder 标识（不得跳过校验）"
                 )
-            if outcome == OP_CANCELLED and int(op["handler_started_at"]) != 0:
+            if str(holder.get("holder_id") or "") != expected_holder:
                 raise RuntimeConflictError(
-                    f"operation {operation_id} 已启动 handler(无法证明零副作用),"
-                    f"禁止 CANCELLED,只能 UNKNOWN"
+                    f"settle 拒绝: operation {operation_id} holder 不符"
+                    f"(提交 {expected_holder}, 行持有 {holder.get('holder_id') or ''})"
                 )
-            current = conn.execute(
-                "SELECT current_attempt_id, current_attempt_generation "
-                "FROM agent_runs WHERE agent_run_id = ?",
-                (str(op["agent_run_id"]),),
-            ).fetchone()
-            raise RuntimeConflictError(
-                f"settle 拒绝: operation {operation_id} 已不是 current pointer"
-                f"(操作 attempt={op['attempt_id']}/gen={op['attempt_generation']},"
-                f"当前={current['current_attempt_id'] if current else '?'}/"
-                f"gen={current['current_attempt_generation'] if current else '?'})"
-            )
-        if result_blob is not None:
-            # S2-5：清扫只在持写锁时删 blob；这里同样持写锁，确认回执引用的正文仍在（缺失则补写），引用行同事务提交。
-            commit_tool_result_blob(conn, _owner_home(repo), operation_id, result_blob)
-        # 同事务收尾：终态 CAS 成功才删锁 + mutation 终态 STABLE。
-        scopes = _scopes_from_payload(_outcome_payload(row))
-        _delete_locks_in_tx(conn, scopes)
-        for scope in scopes:
-            _mark_mutation_stable_in_tx(conn, scope, now=now)
-        settled = _settled_row_in_tx(conn, operation_id)
-        conn.commit()
+            if (
+                expected_generation is not None
+                and int(expected_generation) != int(row["tool_operation_generation"])
+            ):
+                raise RuntimeConflictError(
+                    f"settle 拒绝: operation {operation_id} 代数不符"
+                    f"(提交 gen={expected_generation}, "
+                    f"行 gen={row['tool_operation_generation']})"
+                )
+            from .operation_reconciliation_authority import assert_reconciliation_completion
+            recovery_authorized = assert_reconciliation_completion(conn, row, payload)
+            claim_epoch = int((payload.get('reconciliation_claim') or {}).get('workspace_epoch') if recovery_authorized
+                              else payload.get('workspace_epoch') or 0)
+            if claim_epoch != int(row["_current_epoch"]):
+                raise RuntimeConflictError(
+                    f"settle 拒绝: operation {operation_id} workspace_epoch 已翻新"
+                    f"(claim epoch={claim_epoch}, 当前={row['_current_epoch']})"
+                )
+            # 终态结果不能用较早的回读覆盖已提交的组件 checkpoint。
+            for key in ("first_dispatch_at", "component_receipts"):
+                if key in payload:
+                    details[key] = payload[key]
+            updated = conn.execute(
+                """
+                UPDATE tool_operations
+                SET status = ?, settled_at = ?, outcome_json = ?, updated_at = ?
+                WHERE operation_id = ?
+                  AND settled_at = 0
+                  AND tool_operation_generation = ?
+                  AND ((attempt_id = (
+                      SELECT current_attempt_id FROM agent_runs r
+                      WHERE r.agent_run_id = tool_operations.agent_run_id)
+                  AND attempt_generation = (
+                      SELECT current_attempt_generation FROM agent_runs r
+                      WHERE r.agent_run_id = tool_operations.agent_run_id)) OR ?)
+                  AND (? != 'CANCELLED' OR handler_started_at = 0)
+                """,
+                (
+                    outcome,
+                    now,
+                    json.dumps(details or {}, ensure_ascii=False),
+                    now,
+                    operation_id,
+                    int(row["tool_operation_generation"]),
+                    recovery_authorized,
+                    outcome,
+                ),
+            ).rowcount
+            if updated != 1:
+                # 诊断（不构成决策）：区分失败原因，报结构化错误（对齐 repo 语义）。
+                op = conn.execute(
+                    "SELECT status, settled_at, handler_started_at, agent_run_id, "
+                    "attempt_id, attempt_generation "
+                    "FROM tool_operations WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if int(op["settled_at"]) != 0:
+                    raise RuntimeConflictError(
+                        f"operation 已 settle,禁止二次 settle: {operation_id}"
+                    )
+                if outcome == OP_CANCELLED and int(op["handler_started_at"]) != 0:
+                    raise RuntimeConflictError(
+                        f"operation {operation_id} 已启动 handler(无法证明零副作用),"
+                        f"禁止 CANCELLED,只能 UNKNOWN"
+                    )
+                current = conn.execute(
+                    "SELECT current_attempt_id, current_attempt_generation "
+                    "FROM agent_runs WHERE agent_run_id = ?",
+                    (str(op["agent_run_id"]),),
+                ).fetchone()
+                raise RuntimeConflictError(
+                    f"settle 拒绝: operation {operation_id} 已不是 current pointer"
+                    f"(操作 attempt={op['attempt_id']}/gen={op['attempt_generation']},"
+                    f"当前={current['current_attempt_id'] if current else '?'}/"
+                    f"gen={current['current_attempt_generation'] if current else '?'})"
+                )
+            if result_blob is not None:
+                # S2-5：清扫只在持写锁时删 blob；这里同样持写锁，确认回执引用的正文仍在（缺失则补写），引用行同事务提交。
+                commit_tool_result_blob(conn, _owner_home(repo), operation_id, result_blob)
+            # 同事务收尾：终态 CAS 成功才删锁 + mutation 终态 STABLE。
+            scopes = _scopes_from_payload(_outcome_payload(row))
+            _delete_locks_in_tx(conn, scopes)
+            for scope in scopes:
+                _mark_mutation_stable_in_tx(conn, scope, now=now)
+            settled = _settled_row_in_tx(conn, operation_id)
+            conn.commit()
+            committed = True
+        except BaseException as exc:
+            if committed:
+                try:
+                    exc._after_commit = True
+                except Exception:
+                    pass
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
     return settled
 
 
@@ -1853,6 +1899,7 @@ def _mark_unknown_single_transaction(
     holder_id: str,
     mark: _UnknownMark,
     expected_generation: int | None = None,
+    busy_timeout_ms: int = SETTLE_BUSY_TIMEOUT_MS,
 ) -> sqlite3.Row:
     """finish(UNKNOWN) 单事务内联：行 UNKNOWN + 删锁 + mutation DIRTY 同 commit。
 
@@ -1869,72 +1916,89 @@ def _mark_unknown_single_transaction(
     由 reconcile 重开处理）。
     """
     now = time.time()
+    committed = False
     # 效果后收口：丢失时行仍为 EXECUTING，恢复同样落到 UNKNOWN，不弱化“可能已执行”的事实。
-    with sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT), repo._runtime_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT op.*, ar.workspace_epoch AS _current_epoch
-            FROM tool_operations op
-            JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
-            WHERE op.operation_id = ?
-            """,
-            (operation_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"operation 不存在: {operation_id}")
-        payload = _outcome_payload(row)
-        holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
-        if str(holder.get("holder_id") or "") != str(holder_id or ""):
-            raise RuntimeConflictError(
-                f"UNKNOWN 标记拒绝: operation {operation_id} holder 不符"
-                f"(提交 {holder_id}, 行持有 {holder.get('holder_id') or ''})"
-            )
-        if (
-            expected_generation is not None
-            and int(expected_generation) != int(row["tool_operation_generation"])
-        ):
-            raise RuntimeConflictError(
-                f"UNKNOWN 标记拒绝: operation {operation_id} 代数不符"
-                f"(提交 gen={expected_generation}, "
-                f"行 gen={row['tool_operation_generation']})"
-            )
-        claim_epoch = int(payload.get("workspace_epoch") or 0)
-        if claim_epoch != int(row["_current_epoch"]):
-            raise RuntimeConflictError(
-                f"UNKNOWN 标记拒绝: operation {operation_id} workspace_epoch "
-                f"已翻新 (claim epoch={claim_epoch}, 当前={row['_current_epoch']})"
-            )
-        payload["reason"] = mark.reason
-        payload["unknown_reason"] = mark.reason
-        if mark.result:
-            payload["result"] = mark.result
-        if mark.error_code:
-            payload["error_code"] = mark.error_code
-        updated = conn.execute(
-            """
-            UPDATE tool_operations
-            SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
-            WHERE operation_id = ? AND settled_at = 0
-            """,
-            (json.dumps(payload, ensure_ascii=False), now, operation_id),
-        ).rowcount
-        if updated != 1:
-            raise RuntimeConflictError(
-                f"operation 已 settled,禁止标记 UNKNOWN: {operation_id}"
-            )
-        scopes = _scopes_from_payload(payload)
-        _delete_locks_in_tx(conn, scopes, holder_id=holder_id)
-        for scope in scopes:
-            _mark_mutation_dirty_in_tx(
-                conn,
-                scope,
-                reason=f"settle_failed:{mark.reason[:200]}",
-                attempt_id=str(row["attempt_id"] or ""),
-                now=now,
-            )
-        settled = _settled_row_in_tx(conn, operation_id)
-        conn.commit()
+    with (sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
+          repo._runtime_connection() as conn,
+          sqlite_attempt_busy_timeout(conn, busy_timeout_ms)):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT op.*, ar.workspace_epoch AS _current_epoch
+                FROM tool_operations op
+                JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
+                WHERE op.operation_id = ?
+                """,
+                (operation_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"operation 不存在: {operation_id}")
+            payload = _outcome_payload(row)
+            holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
+            if str(holder.get("holder_id") or "") != str(holder_id or ""):
+                raise RuntimeConflictError(
+                    f"UNKNOWN 标记拒绝: operation {operation_id} holder 不符"
+                    f"(提交 {holder_id}, 行持有 {holder.get('holder_id') or ''})"
+                )
+            if (
+                expected_generation is not None
+                and int(expected_generation) != int(row["tool_operation_generation"])
+            ):
+                raise RuntimeConflictError(
+                    f"UNKNOWN 标记拒绝: operation {operation_id} 代数不符"
+                    f"(提交 gen={expected_generation}, "
+                    f"行 gen={row['tool_operation_generation']})"
+                )
+            claim_epoch = int(payload.get("workspace_epoch") or 0)
+            if claim_epoch != int(row["_current_epoch"]):
+                raise RuntimeConflictError(
+                    f"UNKNOWN 标记拒绝: operation {operation_id} workspace_epoch "
+                    f"已翻新 (claim epoch={claim_epoch}, 当前={row['_current_epoch']})"
+                )
+            payload["reason"] = mark.reason
+            payload["unknown_reason"] = mark.reason
+            if mark.result:
+                payload["result"] = mark.result
+            if mark.error_code:
+                payload["error_code"] = mark.error_code
+            updated = conn.execute(
+                """
+                UPDATE tool_operations
+                SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
+                WHERE operation_id = ? AND settled_at = 0
+                """,
+                (json.dumps(payload, ensure_ascii=False), now, operation_id),
+            ).rowcount
+            if updated != 1:
+                raise RuntimeConflictError(
+                    f"operation 已 settled,禁止标记 UNKNOWN: {operation_id}"
+                )
+            scopes = _scopes_from_payload(payload)
+            _delete_locks_in_tx(conn, scopes, holder_id=holder_id)
+            for scope in scopes:
+                _mark_mutation_dirty_in_tx(
+                    conn,
+                    scope,
+                    reason=f"settle_failed:{mark.reason[:200]}",
+                    attempt_id=str(row["attempt_id"] or ""),
+                    now=now,
+                )
+            settled = _settled_row_in_tx(conn, operation_id)
+            conn.commit()
+            committed = True
+        except BaseException as exc:
+            if committed:
+                try:
+                    exc._after_commit = True
+                except Exception:
+                    pass
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
     return settled
 
 def _completion_payload(repo: Any, request: ToolOperationCompletionRequest) -> dict[str, Any]:
@@ -1986,6 +2050,7 @@ def _mark_settle_failure(
     holder_id: str,
     reason: str,
     expected_generation: int | None = None,
+    busy_timeout_ms: int = SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS,
 ) -> None:
     """settle 持久化故障 → 行 UNKNOWN + 删锁 + mutation DIRTY 单事务。
 
@@ -2002,6 +2067,7 @@ def _mark_settle_failure(
             holder_id=holder_id,
             mark=_UnknownMark(reason),
             expected_generation=expected_generation,
+            busy_timeout_ms=busy_timeout_ms,
         )
     except (KeyError, RuntimeConflictError, sqlite3.Error, OSError):
         return

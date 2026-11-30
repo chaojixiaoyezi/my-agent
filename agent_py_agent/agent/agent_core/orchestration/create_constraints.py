@@ -278,6 +278,7 @@ _INDEXED_SYSTEM_AGENT_RE = re.compile(r"^agent-d\d+-(?P<role>[a-z0-9_-]+)-(?P<in
 class CreateTaskResolution:
     task: Any
     reused: bool = False
+    persisted: bool = False
 
 
 # LLM: 原幂等锁和持久复用优先于内存准备对象；准备只透传到唯一创建入口，不为已存在孩子重冻或重新选模型。
@@ -308,14 +309,30 @@ def _resolve_create_run_unlocked(
 ) -> CreateTaskResolution:
     existing = find_reusable_named_child(manager, params)
     if existing is not None:
-        return CreateTaskResolution(task=existing, reused=True)
+        return CreateTaskResolution(task=existing, reused=True, persisted=True)
+    had_delegation_constraints = (
+        isinstance(params.attributes, dict) and "delegation_constraints" in params.attributes
+    ) or (
+        prepared is not None
+        and isinstance(getattr(prepared.task, "attributes", None), dict)
+        and "delegation_constraints" in prepared.task.attributes
+    )
     if prepared is not None:
         prepared = manager.base_service.refreeze_run(params=params, prepared=prepared)
-        resolution = CreateTaskResolution(task=manager.create_run(params=params, prepared=prepared), reused=False)
+        task = manager.create_run(params=params, prepared=prepared)
     else:
-        resolution = CreateTaskResolution(task=manager.create_run(params=params), reused=False)
-    _persist_delegation_scope(manager, resolution.task)
-    return resolution
+        task = manager.create_run(params=params)
+    task_attrs = getattr(task, "attributes", None)
+    already_persisted_scope = (
+        had_delegation_constraints
+        and getattr(manager, "runtime_db", None) is not None
+        and isinstance(task_attrs, dict)
+        and "runtime_authority" in task_attrs
+    )
+    if not already_persisted_scope:
+        _persist_delegation_scope(manager, task)
+    persisted = int(getattr(task, "state_revision", 0) or 0) > 0
+    return CreateTaskResolution(task=task, reused=False, persisted=persisted)
 
 
 # LLM: 将已冻结在 task.attributes['delegation_constraints'] 上的约束同步存入 delegations.granted_scope_json 权威表。
