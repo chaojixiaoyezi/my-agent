@@ -6,6 +6,7 @@
       "ref": "one",
       "session": "main",
       "text": "fixture-question",
+      "release_provider_after_child": "parent-closeout",
       "wait": "completed"
     },
     {
@@ -26,8 +27,14 @@
         }
       ]
     },
-    {},
-    {}
+    {
+      "wait_for_release": "parent-closeout",
+      "after_tool_call": "fixture-spawn"
+    },
+    {
+      "wait_for_release": "parent-closeout",
+      "after_tool_call": "fixture-spawn"
+    }
   ],
   "expected_effects": {
     "im_send": 1,

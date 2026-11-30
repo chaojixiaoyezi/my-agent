@@ -16,6 +16,7 @@
     {
       "action": "stop",
       "ref": "stop-one",
+      "hold_original_turn_lock": true,
       "session": "main",
       "target": "one"
     },
@@ -57,6 +58,7 @@
     {
       "action": "stop",
       "ref": "stop-three",
+      "hold_original_turn_lock": true,
       "session": "main",
       "target": "three"
     },
@@ -73,12 +75,12 @@
       "action": "ask",
       "ref": "four",
       "session": "second",
-      "text": "fixture-question",
-      "wait": "provider_request"
+      "text": "fixture-question"
     },
     {
       "action": "restart",
-      "target": "four"
+      "target": "four",
+      "boundary": "before_provider_post"
     },
     {
       "action": "wait_terminal",

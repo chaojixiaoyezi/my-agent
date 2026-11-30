@@ -170,7 +170,10 @@ class FakeProvider:
                                     "name": provider.auto_tool["name"], "arguments": json.dumps(provider.auto_tool["arguments"])}}]}
                             elif kind and kind.group(1) == "stream" and provider.long_stream_length:
                                 entry = {"tokens": [f"<fixture-stream:{tag.group(1) if tag else row['fixture_owner']}:{index}:{i}>" for i in range(provider.long_stream_length)]}
-                if entry.get("wait_for_release"):
+                tool_call_id = entry.get("after_tool_call")
+                if entry.get("wait_for_release") and (not tool_call_id or any(
+                        message.get("role") == "tool" and message.get("tool_call_id") == tool_call_id
+                        for message in body.get("messages", []))):
                     name = "default" if entry["wait_for_release"] is True else entry["wait_for_release"]
                     with provider.condition:
                         gate = provider.phase_gate(name)

@@ -127,7 +127,7 @@
     "timestamp": 2,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "0d18f13399cc70d10f11baf45fe8336157b6556ae270403aef80cc96fad1b1b7",
+    "body_hash": "1f69d42aacd736c2ab553a2789b6cdf28b0d65575750a1707f5233756688ac3e",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -184,12 +184,12 @@
                   "type": "boolean"
                 },
                 "limit": {
-                  "description": "分页大小；目录很多时先小批量查看，再用 next_offset 继续。",
+                  "description": "分页大小。用回执的 next_after_entry 继续大目录的列表。",
                   "minimum": 1,
                   "type": "integer"
                 },
                 "offset": {
-                  "description": "上一页返回 next_offset 后，下一次传入这里继续看。",
+                  "description": "跳过多少条匹配结果。提供 after_entry 时，从该游标之后开始计数。",
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -213,6 +213,10 @@
                 "include_ignored": {
                   "description": "宽泛列表默认跳过 .git、node_modules 和常见缓存目录。未传该参数且显式 file_glob 在可见文件中零命中时，会自动检查忽略目录；传 false 可强制排除，传 true 可始终包含。",
                   "type": "boolean"
+                },
+                "after_entry": {
+                  "description": "从指定条目之后继续。保持 path 和筛选条件，复制回执的 next_after_entry；也接受相对于 path 的条目路径或绝对路径。例如 src/main.py。scan_incomplete=true 表示扫描达到时间预算，可用游标继续。",
+                  "type": "string"
                 }
               },
               "type": "object"
@@ -255,7 +259,7 @@
                   "type": "boolean"
                 },
                 "cursor": {
-                  "description": "冻结分页的不透明凭证，不能与offset并用；失效后显式新建snapshot。",
+                  "description": "传空字符串开始按路径续页，再原样传回每页 cursor。冻结分页仍使用 snapshot.next_cursor；续页省略 offset。",
                   "type": "string"
                 }
               },
@@ -297,6 +301,11 @@
                   "description": "字符窗口大小；适合大文件分块阅读、摘要、再继续。",
                   "minimum": 1,
                   "type": "integer"
+                },
+                "checkpoint": {
+                  "additionalProperties": true,
+                  "description": "将上次编号读取返回的完整 decode_checkpoint 原样作为 checkpoint 传回；文件变化后请从新内容重新读取。",
+                  "type": "object"
                 }
               },
               "required": [
@@ -363,6 +372,10 @@
                 "include_ignored": {
                   "description": "默认跳过 runs、compact、memory_archive、blobs、.background_jobs、releases、workspace/runtime 与代码缓存；明确把 path 指向其中的目录也可搜索该目录。",
                   "type": "boolean"
+                },
+                "cursor": {
+                  "description": "传空字符串开启有序扫描；保留其余查询条件并原样传回上一页的 cursor，续页时省略 offset。",
+                  "type": "string"
                 }
               },
               "required": [
@@ -670,6 +683,17 @@
                   "maximum": 65535,
                   "minimum": 1,
                   "type": "integer"
+                },
+                "limit": {
+                  "description": "list 每页上限，默认 50。达到上限时复制 next_cursor 继续读取。",
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "cursor": {
+                  "description": "list 下一页的 next_cursor。若返回 cursor_generation_changed，从第一页重启读取。",
+                  "maxLength": 256,
+                  "type": "string"
                 }
               },
               "required": [
@@ -842,7 +866,7 @@
                   "type": "string"
                 },
                 "cursor": {
-                  "description": "仅requests/tool_calls：原样使用上一页next_cursor并保持筛选；改scope/筛选后清空。",
+                  "description": "仅requests/tool_calls 使用。保留上一页 next_cursor、scope 和筛选。requests 游标固定首查历史窗口，来源换代时清空游标重新查询。",
                   "type": "string"
                 },
                 "message_ref": {
@@ -1366,12 +1390,12 @@
           "type": "function",
           "function": {
             "name": "remember",
-            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。",
+            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。纠正已展示的记忆时用correct，原样传entry_id和version并给出verdict。反馈进入待审，正式记忆仍由原晋升流程修改。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "entry_id": {
-                  "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                  "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                   "type": "string"
                 },
                 "content": {
@@ -1458,13 +1482,14 @@
                   "type": "string"
                 },
                 "action": {
-                  "description": "add(默认)、list、replace、remove 或 batch。",
+                  "description": "add(默认)、list、replace、remove、batch 或 correct。",
                   "enum": [
                     "add",
                     "list",
                     "replace",
                     "remove",
-                    "batch"
+                    "batch",
+                    "correct"
                   ],
                   "type": "string"
                 },
@@ -1474,7 +1499,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "entry_id": {
-                        "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                        "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                         "type": "string"
                       },
                       "content": {
@@ -1580,6 +1605,26 @@
                 },
                 "cursor": {
                   "description": "仅 list 续页：原样传上一页回执的 next_cursor；首页省略。",
+                  "type": "string"
+                },
+                "version": {
+                  "description": "仅 correct：条目展示的版本。",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "verdict": {
+                  "description": "仅 correct：错误、过时、不完整或已核实。",
+                  "enum": [
+                    "wrong",
+                    "outdated",
+                    "incomplete",
+                    "confirmed"
+                  ],
+                  "type": "string"
+                },
+                "note": {
+                  "description": "仅 correct 的可选简短说明。",
+                  "maxLength": 2000,
                   "type": "string"
                 }
               },
@@ -2277,7 +2322,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "f378a3670a79b07426db30358248f461354614311d407496004e3e0a6df8b3e1",
+    "body_hash": "6da360f05cac93c3b56b6e8b21abbba842fccab266367e30c57d4ee628813ebd",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -2332,7 +2377,7 @@
         {
           "role": "tool",
           "tool_call_id": "tool_call_id#1",
-          "content": "[tool=create_subagents; status=ok]\norchestration_summary:\n- policy: refs-first orchestration output; do not read artifact/file bodies unless a specific evidence ref requires it.\n- created: 1\n- allowed_tools: [\"tool_search\", \"self_map\", \"task_progress\", \"get_goal\", \"create_goal\", \"update_goal\", \"list_files\", \"read_file\", \"search_text\", \"read_artifact\", \"skill_search\", \"web_search\", \"web_fetch\", \"capability_request\", \"record_lesson\"]\n- created_run_ids: [\"embedded_id#1\"]\n- current_turn_run_state: {\"blocked_run_ids\": [], \"by_status\": {\"PLANNING\": 1}, \"completed_run_ids\": [], \"dispatchable_run_ids\": [], \"missing_run_ids\": [], \"recovery_recommendations\": [], \"running_run_ids\": [], \"starting_run_ids\": [\"embedded_id#1\"], \"state_machine_contract\": \"state_machine.v1\", \"task_load_errors\": [], \"total\": 1, \"unfinished_run_ids\": [\"embedded_id#1\"]}\n- next_action: {\"action\": \"continue_independent_work\", \"immediate_control_tools\": [\"send_guidance\", \"cancel_subagents\"], \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\", \"run_ids\": [\"embedded_id#1\"]}\n- result_refs_by_run:\n  - run_id=embedded_id#1 status=PLANNING primary_artifact_ids=[] primary_artifact_refs=[] expected_outputs=[] read_order=[]\n- result_ref_policy: read read_order first, then primary_artifact_refs; expected_outputs are declared targets, not readable results until they exist or are registered; do not guess child filenames; run_closeout_ref and internal final reports are diagnostic progress refs, not the first child result.\n- output_call_id: tool_call_id#1\n- output_scoped_call_id: request_id#1:tool_call_id#1\n- artifact_ref_policy: use output_scoped_call_id for read_artifact; absolute blob paths are archival only.\n- output_hash: 5b2d8084acd8594701a59c9f4ae70354982b187dc8f50fa534aa4a42a8c48dab\n- output_size_bytes: 17734"
+          "content": "[tool=create_subagents; status=ok]\norchestration_summary:\n- policy: refs-first orchestration output; do not read artifact/file bodies unless a specific evidence ref requires it.\n- created: 1\n- allowed_tools: [\"tool_search\", \"self_map\", \"task_progress\", \"get_goal\", \"create_goal\", \"update_goal\", \"list_files\", \"read_file\", \"search_text\", \"read_artifact\", \"skill_search\", \"web_search\", \"web_fetch\", \"capability_request\", \"record_lesson\"]\n- created_run_ids: [\"embedded_id#1\"]\n- current_turn_run_state: {\"blocked_run_ids\": [], \"by_status\": {\"PLANNING\": 1}, \"completed_run_ids\": [], \"dispatchable_run_ids\": [], \"missing_run_ids\": [], \"recovery_recommendations\": [], \"running_run_ids\": [], \"starting_run_ids\": [\"embedded_id#1\"], \"state_machine_contract\": \"state_machine.v1\", \"task_load_errors\": [], \"total\": 1, \"unfinished_run_ids\": [\"embedded_id#1\"]}\n- next_action: {\"action\": \"continue_independent_work\", \"immediate_control_tools\": [\"send_guidance\", \"cancel_subagents\"], \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\", \"run_ids\": [\"embedded_id#1\"]}\n- result_refs_by_run:\n  - run_id=embedded_id#1 status=PLANNING primary_artifact_ids=[] primary_artifact_refs=[] expected_outputs=[] read_order=[]\n- result_ref_policy: read read_order first, then primary_artifact_refs; expected_outputs are declared targets, not readable results until they exist or are registered; do not guess child filenames; run_closeout_ref and internal final reports are diagnostic progress refs, not the first child result.\n- output_call_id: tool_call_id#1\n- output_scoped_call_id: request_id#1:tool_call_id#1\n- artifact_ref_policy: use output_scoped_call_id for read_artifact; absolute blob paths are archival only.\n- output_hash: ba4ae5f6859dc66d82319e9dfe7a9a4950b1f182b8095e4066872b777eb62a24\n- output_size_bytes: 17986"
         },
         {
           "role": "user",
@@ -2348,7 +2393,7 @@
         },
         {
           "role": "user",
-          "content": "# Tool Batch Execution Facts\n```json\n{\"batch_call_count\":1,\"calls\":[{\"call_id\":\"tool_call_id#1\",\"effect\":\"mutating\",\"effect_outcome\":\"confirmed\",\"handler_executed\":true,\"ok\":true,\"operation_id\":\"embedded_id#4\",\"refs\":[\"tool-operation://request_id#1/embedded_id#4\",\"fixture_root#1/gateway/home/owners/local/main/blobs/tool_outputs/create_subagents-tool_call_id#1-artifact_nonce#1-5b2d8084acd8.json\"],\"status\":\"ok\",\"tool\":\"create_subagents\",\"tool_operation_action\":\"executed\",\"tool_operation_status\":\"succeeded\",\"verification_status\":\"succeeded\"}],\"omitted_batch_call_count\":0,\"raw_archive_refs\":[\"fixture_root#1/gateway/home/owners/local/main/audit/date#1.jsonl\"],\"request_call_count\":1,\"schema\":\"tool_batch_execution.v1\",\"scope\":\"latest_completed_tool_batch\",\"turn_id\":\"request_id#1:model:1:after-tools:0:model_turn_nonce#1\"}\n```\n仅补充该批已返回工具的执行状态；更早结果保留在原生历史、摘要及工具账本。未列出不表示未执行，勿因此重复调用；操作成功不等于整个任务完成，失败和未知不得当作成功。\n"
+          "content": "# Tool Batch Execution Facts\n```json\n{\"batch_call_count\":1,\"calls\":[{\"call_id\":\"tool_call_id#1\",\"effect\":\"mutating\",\"effect_outcome\":\"confirmed\",\"handler_executed\":true,\"ok\":true,\"operation_id\":\"embedded_id#4\",\"refs\":[\"tool-operation://request_id#1/embedded_id#4\",\"fixture_root#1/gateway/home/owners/local/main/blobs/tool_outputs/create_subagents-tool_call_id#1-artifact_nonce#1-ba4ae5f6859d.json\"],\"status\":\"ok\",\"tool\":\"create_subagents\",\"tool_operation_action\":\"executed\",\"tool_operation_status\":\"succeeded\",\"verification_status\":\"succeeded\"}],\"omitted_batch_call_count\":0,\"raw_archive_refs\":[\"fixture_root#1/gateway/home/owners/local/main/audit/date#1.jsonl\"],\"request_call_count\":1,\"schema\":\"tool_batch_execution.v1\",\"scope\":\"latest_completed_tool_batch\",\"turn_id\":\"request_id#1:model:1:after-tools:0:model_turn_nonce#1\"}\n```\n仅补充该批已返回工具的执行状态；更早结果保留在原生历史、摘要及工具账本。未列出不表示未执行，勿因此重复调用；操作成功不等于整个任务完成，失败和未知不得当作成功。\n"
         }
       ],
       "tools": [
@@ -2369,12 +2414,12 @@
                   "type": "boolean"
                 },
                 "limit": {
-                  "description": "分页大小；目录很多时先小批量查看，再用 next_offset 继续。",
+                  "description": "分页大小。用回执的 next_after_entry 继续大目录的列表。",
                   "minimum": 1,
                   "type": "integer"
                 },
                 "offset": {
-                  "description": "上一页返回 next_offset 后，下一次传入这里继续看。",
+                  "description": "跳过多少条匹配结果。提供 after_entry 时，从该游标之后开始计数。",
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -2398,6 +2443,10 @@
                 "include_ignored": {
                   "description": "宽泛列表默认跳过 .git、node_modules 和常见缓存目录。未传该参数且显式 file_glob 在可见文件中零命中时，会自动检查忽略目录；传 false 可强制排除，传 true 可始终包含。",
                   "type": "boolean"
+                },
+                "after_entry": {
+                  "description": "从指定条目之后继续。保持 path 和筛选条件，复制回执的 next_after_entry；也接受相对于 path 的条目路径或绝对路径。例如 src/main.py。scan_incomplete=true 表示扫描达到时间预算，可用游标继续。",
+                  "type": "string"
                 }
               },
               "type": "object"
@@ -2440,7 +2489,7 @@
                   "type": "boolean"
                 },
                 "cursor": {
-                  "description": "冻结分页的不透明凭证，不能与offset并用；失效后显式新建snapshot。",
+                  "description": "传空字符串开始按路径续页，再原样传回每页 cursor。冻结分页仍使用 snapshot.next_cursor；续页省略 offset。",
                   "type": "string"
                 }
               },
@@ -2482,6 +2531,11 @@
                   "description": "字符窗口大小；适合大文件分块阅读、摘要、再继续。",
                   "minimum": 1,
                   "type": "integer"
+                },
+                "checkpoint": {
+                  "additionalProperties": true,
+                  "description": "将上次编号读取返回的完整 decode_checkpoint 原样作为 checkpoint 传回；文件变化后请从新内容重新读取。",
+                  "type": "object"
                 }
               },
               "required": [
@@ -2548,6 +2602,10 @@
                 "include_ignored": {
                   "description": "默认跳过 runs、compact、memory_archive、blobs、.background_jobs、releases、workspace/runtime 与代码缓存；明确把 path 指向其中的目录也可搜索该目录。",
                   "type": "boolean"
+                },
+                "cursor": {
+                  "description": "传空字符串开启有序扫描；保留其余查询条件并原样传回上一页的 cursor，续页时省略 offset。",
+                  "type": "string"
                 }
               },
               "required": [
@@ -2855,6 +2913,17 @@
                   "maximum": 65535,
                   "minimum": 1,
                   "type": "integer"
+                },
+                "limit": {
+                  "description": "list 每页上限，默认 50。达到上限时复制 next_cursor 继续读取。",
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "cursor": {
+                  "description": "list 下一页的 next_cursor。若返回 cursor_generation_changed，从第一页重启读取。",
+                  "maxLength": 256,
+                  "type": "string"
                 }
               },
               "required": [
@@ -3027,7 +3096,7 @@
                   "type": "string"
                 },
                 "cursor": {
-                  "description": "仅requests/tool_calls：原样使用上一页next_cursor并保持筛选；改scope/筛选后清空。",
+                  "description": "仅requests/tool_calls 使用。保留上一页 next_cursor、scope 和筛选。requests 游标固定首查历史窗口，来源换代时清空游标重新查询。",
                   "type": "string"
                 },
                 "message_ref": {
@@ -3551,12 +3620,12 @@
           "type": "function",
           "function": {
             "name": "remember",
-            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。",
+            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。纠正已展示的记忆时用correct，原样传entry_id和version并给出verdict。反馈进入待审，正式记忆仍由原晋升流程修改。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "entry_id": {
-                  "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                  "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                   "type": "string"
                 },
                 "content": {
@@ -3643,13 +3712,14 @@
                   "type": "string"
                 },
                 "action": {
-                  "description": "add(默认)、list、replace、remove 或 batch。",
+                  "description": "add(默认)、list、replace、remove、batch 或 correct。",
                   "enum": [
                     "add",
                     "list",
                     "replace",
                     "remove",
-                    "batch"
+                    "batch",
+                    "correct"
                   ],
                   "type": "string"
                 },
@@ -3659,7 +3729,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "entry_id": {
-                        "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                        "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                         "type": "string"
                       },
                       "content": {
@@ -3765,6 +3835,26 @@
                 },
                 "cursor": {
                   "description": "仅 list 续页：原样传上一页回执的 next_cursor；首页省略。",
+                  "type": "string"
+                },
+                "version": {
+                  "description": "仅 correct：条目展示的版本。",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "verdict": {
+                  "description": "仅 correct：错误、过时、不完整或已核实。",
+                  "enum": [
+                    "wrong",
+                    "outdated",
+                    "incomplete",
+                    "confirmed"
+                  ],
+                  "type": "string"
+                },
+                "note": {
+                  "description": "仅 correct 的可选简短说明。",
+                  "maxLength": 2000,
                   "type": "string"
                 }
               },
@@ -4432,8 +4522,8 @@
     },
     "referenced_outputs": [
       {
-        "sha256": "5b2d8084acd8594701a59c9f4ae70354982b187dc8f50fa534aa4a42a8c48dab",
-        "content": "{\n  \"allowed_tools\": [\n    \"tool_search\",\n    \"self_map\",\n    \"task_progress\",\n    \"get_goal\",\n    \"create_goal\",\n    \"update_goal\",\n    \"list_files\",\n    \"read_file\",\n    \"search_text\",\n    \"read_artifact\",\n    \"skill_search\",\n    \"web_search\",\n    \"web_fetch\",\n    \"capability_request\",\n    \"record_lesson\"\n  ],\n  \"auto_start\": {\n    \"dispatch_mode\": \"background\",\n    \"run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\",\n    \"status\": \"started\"\n  },\n  \"batch_mode\": \"items\",\n  \"child_output_read_order\": [\n    {\n      \"agent_name\": \"agent-d1-worker-1\",\n      \"expected_outputs\": [],\n      \"read_order\": [],\n      \"role\": \"worker\",\n      \"run_id\": \"run_id#1\",\n      \"status\": \"PLANNING\"\n    }\n  ],\n  \"child_result_index\": [\n    {\n      \"agent_name\": \"agent-d1-worker-1\",\n      \"artifact_registry_refs\": [],\n      \"expected_outputs\": [],\n      \"parent_run_id\": \"request_id#1\",\n      \"primary_artifact_refs\": [],\n      \"primary_artifact_stats\": [],\n      \"read_order\": [],\n      \"role\": \"worker\",\n      \"root_run_id\": \"request_id#1\",\n      \"run_id\": \"run_id#1\",\n      \"status\": \"PLANNING\",\n      \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n      \"work_scope_key\": \"\"\n    }\n  ],\n  \"conversation_bind_errors\": [],\n  \"created\": 1,\n  \"created_run_ids\": [\n    \"embedded_id#1\"\n  ],\n  \"current_turn_run_state\": {\n    \"blocked_run_ids\": [],\n    \"by_status\": {\n      \"PLANNING\": 1\n    },\n    \"completed_run_ids\": [],\n    \"dispatchable_run_ids\": [],\n    \"missing_run_ids\": [],\n    \"recovery_recommendations\": [],\n    \"running_run_ids\": [],\n    \"starting_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"state_machine_contract\": \"state_machine.v1\",\n    \"task_load_errors\": [],\n    \"total\": 1,\n    \"unfinished_run_ids\": [\n      \"embedded_id#1\"\n    ]\n  },\n  \"next_action\": {\n    \"action\": \"continue_independent_work\",\n    \"immediate_control_tools\": [\n      \"send_guidance\",\n      \"cancel_subagents\"\n    ],\n    \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\",\n    \"run_ids\": [\n      \"embedded_id#1\"\n    ]\n  },\n  \"operation_contract\": {\n    \"contract\": \"idempotency.v1\",\n    \"created_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"idempotency_key\": \"idem:create_subagents:2dee69cdd4c2015ca3f4f486\",\n    \"operation\": \"create_subagents\",\n    \"operation_id\": \"operation_id#1\",\n    \"pending_start_run_ids\": [],\n    \"reused_run_ids\": []\n  },\n  \"parent_execution_scope\": {\n    \"allowed_work\": [\n      \"coordinate_children\",\n      \"read_declared_results\",\n      \"integrate_existing_artifacts\",\n      \"run_allowed_tests\",\n      \"report_results\",\n      \"user_authorized_nonoverlapping_work\"\n    ],\n    \"authority\": \"model_execution_guidance_only\",\n    \"delegated_work\": \"avoid_duplicate_active_work_respect_user_scope\",\n    \"gap_action\": \"authorized_local_work_or_scoped_child\",\n    \"mode\": \"collaborative_delegation\",\n    \"schema\": \"coordinator_execution_scope.v2\"\n  },\n  \"pending_start_run_ids\": [],\n  \"replacement_records\": [],\n  \"reused_run_ids\": [],\n  \"schedule_lifecycle\": {\n    \"authority\": {\n      \"recorded\": \"subagent_store\",\n      \"running\": \"task_state_machine\",\n      \"start_accepted\": \"background_start_receipt\"\n    },\n    \"counts\": {\n      \"failed\": 0,\n      \"recorded\": 1,\n      \"running\": 0,\n      \"start_accepted\": 1\n    },\n    \"failed_run_ids\": [],\n    \"recorded_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"requested_count\": 1,\n    \"running_run_ids\": [],\n    \"start_accepted_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\"\n  },\n  \"scheduling_advice\": [],\n  \"task_progress_seed\": {\n    \"generation_id\": \"request_id#1\",\n    \"items\": [\n      {\n        \"id\": \"embedded_id#1\",\n        \"status\": \"in_progress\",\n        \"title\": \"子代理[embedded_id#1]:Return fixture-answer.\"\n      }\n    ],\n    \"note\": \"已把派工与 task_progress 结构化关联；有 covers 的子代理沿用原清单项，其余子代理按真实 run_id 登记为独立待办，不会关闭现有计划项。子代理终态会按精确 run_id/covers id 回写；后续如何整合、验证或汇报由当前代理依据目标决定。\",\n    \"plan_revision\": 1,\n    \"run_id\": \"run_id#2\",\n    \"seeded\": 1\n  },\n  \"tasks\": [\n    {\n      \"attributes\": {\n        \"background_start\": {\n          \"attempt_id\": \"attempt_id#1\",\n          \"error\": \"\",\n          \"launch_id\": \"launch_id#1\",\n          \"pid\": \"pid#1\",\n          \"status\": \"running\",\n          \"updated_at\": 5\n        },\n        \"canonical_state_ref\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/work/agents/embedded_id#1/canonical_state.json\",\n        \"conversation_execution_cwd\": \"fixture_root#1/gateway/home/owners/local/main\",\n        \"conversation_request_id\": \"request_id#1\",\n        \"conversation_runtime_workspace_roots\": [\n          \"fixture_root#1/gateway/home/owners/local/main\"\n        ],\n        \"conversation_task_id\": \"request_id#1\",\n        \"conversation_thread_id\": \"thread_id#1\",\n        \"direct_parent_tool_authority\": {\n          \"available_tool_names\": [\n            \"admin_controls\",\n            \"apply_patch\",\n            \"asset_delivery\",\n            \"audit_group_invoke_asset\",\n            \"audit_group_query\",\n            \"audit_records\",\n            \"business_activity\",\n            \"business_assets_versions_accept\",\n            \"business_execution\",\n            \"business_space\",\n            \"cancel_session_task\",\n            \"cancel_subagents\",\n            \"channel_messages\",\n            \"compact_policy\",\n            \"create_goal\",\n            \"create_session_task\",\n            \"create_subagents\",\n            \"datasources\",\n            \"edit_file\",\n            \"feishu_auth\",\n            \"find_files\",\n            \"gateway_status\",\n            \"get_goal\",\n            \"get_session_task\",\n            \"list_agents\",\n            \"list_files\",\n            \"list_owner_sessions\",\n            \"list_pending_requests\",\n            \"manage_handoff_board\",\n            \"manage_models\",\n            \"manage_requirement_provenance\",\n            \"package_build\",\n            \"package_install\",\n            \"process_session\",\n            \"read_artifact\",\n            \"read_business_asset\",\n            \"read_file\",\n            \"remember\",\n            \"remote_agent_push\",\n            \"request_credentials\",\n            \"resolve_capability_requests\",\n            \"restart_gateway\",\n            \"run_command\",\n            \"runtime_governance\",\n            \"schedule\",\n            \"scripts\",\n            \"search_text\",\n            \"self_map\",\n            \"send_guidance\",\n            \"send_session_message\",\n            \"session_search\",\n            \"skill_feedback\",\n            \"skill_search\",\n            \"skill_summarize\",\n            \"skill_transfer\",\n            \"stop_named_work\",\n            \"task_progress\",\n            \"terminal_session\",\n            \"tool_program\",\n            \"tool_search\",\n            \"update_goal\",\n            \"update_persona\",\n            \"user_config\",\n            \"watch_stream\",\n            \"web_fetch\",\n            \"web_search\",\n            \"workflows\",\n            \"write_file\"\n          ],\n          \"owner_type\": \"main_agent\",\n          \"parent_run_id\": \"request_id#1\",\n          \"schema_version\": \"direct_parent_tool_authority.v1\",\n          \"snapshot_hash\": \"sha256:8714fafbcfe11a0350bbe00846baac741c42962dc83a9e257d98bc995617c04e\",\n          \"tool_grants\": [\n            \"admin_controls\",\n            \"apply_patch\",\n            \"asset_delivery\",\n            \"audit_group_invoke_asset\",\n            \"audit_group_query\",\n            \"audit_records\",\n            \"business_activity\",\n            \"business_assets_versions_accept\",\n            \"business_execution\",\n            \"business_space\",\n            \"cancel_session_task\",\n            \"cancel_subagents\",\n            \"channel_messages\",\n            \"compact_policy\",\n            \"create_goal\",\n            \"create_session_task\",\n            \"create_subagents\",\n            \"datasources\",\n            \"edit_file\",\n            \"feishu_auth\",\n            \"find_files\",\n            \"gateway_status\",\n            \"get_goal\",\n            \"get_session_task\",\n            \"list_agents\",\n            \"list_files\",\n            \"list_owner_sessions\",\n            \"list_pending_requests\",\n            \"manage_handoff_board\",\n            \"manage_models\",\n            \"manage_requirement_provenance\",\n            \"package_build\",\n            \"package_install\",\n            \"process_session\",\n            \"read_artifact\",\n            \"read_business_asset\",\n            \"read_file\",\n            \"remember\",\n            \"remote_agent_push\",\n            \"request_credentials\",\n            \"resolve_capability_requests\",\n            \"restart_gateway\",\n            \"run_command\",\n            \"runtime_governance\",\n            \"schedule\",\n            \"scripts\",\n            \"search_text\",\n            \"self_map\",\n            \"send_guidance\",\n            \"send_session_message\",\n            \"session_search\",\n            \"skill_feedback\",\n            \"skill_search\",\n            \"skill_summarize\",\n            \"skill_transfer\",\n            \"stop_named_work\",\n            \"task_progress\",\n            \"terminal_session\",\n            \"tool_program\",\n            \"tool_search\",\n            \"update_goal\",\n            \"update_persona\",\n            \"user_config\",\n            \"watch_stream\",\n            \"web_fetch\",\n            \"web_search\",\n            \"workflows\",\n            \"write_file\",\n            \"business_space:approvals.get\",\n            \"business_space:approvals.list\",\n            \"business_space:assets.get\",\n            \"business_space:assets.list\",\n            \"business_space:assets.register\",\n            \"business_space:assets.unlink\",\n            \"business_space:assets.versions.add\",\n            \"business_space:assets.versions.list\",\n            \"business_space:controllers.ensure\",\n            \"business_space:controllers.get\",\n            \"business_space:interfaces.bind\",\n            \"business_space:interfaces.get\",\n            \"business_space:interfaces.list\",\n            \"business_space:interfaces.resolve\",\n            \"business_space:interfaces.unbind\",\n            \"business_space:interfaces.update\",\n            \"business_space:model_profiles.list\",\n            \"business_space:permissions.get\",\n            \"business_space:sessions.space.get\",\n            \"business_space:sessions.space.set\",\n            \"business_space:spaces.archive\",\n            \"business_space:spaces.capabilities.resolve\",\n            \"business_space:spaces.create\",\n            \"business_space:spaces.get\",\n            \"business_space:spaces.list\",\n            \"business_space:spaces.packages.attach\",\n            \"business_space:spaces.packages.catalog\",\n            \"business_space:spaces.packages.detach\",\n            \"business_space:spaces.packages.list\",\n            \"business_space:spaces.packages.preview\",\n            \"business_space:spaces.packages.reorder\",\n            \"business_space:spaces.packages.set\",\n            \"business_space:spaces.restore\",\n            \"business_space:spaces.update\",\n            \"business_space:spaces.usage.list\",\n            \"business_space:system.capabilities\"\n          ]\n        },\n        \"host_model_profile.v1\": {\n          \"profile_id\": \"00000000-0000-4000-8000-000000000001\"\n        },\n        \"host_reasoning_effort.v1\": {\n          \"level\": \"auto\"\n        },\n        \"learning_source\": {\n          \"can_learn\": true,\n          \"policy_version\": 1,\n          \"schema_version\": 1,\n          \"source_kind\": \"user_dialogue\",\n          \"source_run_ids\": [],\n          \"source_task_ids\": [],\n          \"subagent_tag\": \"\",\n          \"trigger_kind\": \"user_dialogue\"\n        },\n        \"memory_scope\": {\n          \"auto_promote_to_parent_memory\": false,\n          \"namespace\": \"subagent:request_id#1:embedded_id#1\",\n          \"schema_version\": \"subagent_memory_scope.v2\"\n        },\n        \"pack_linked_tools_allowed\": false,\n        \"role_template\": {\n          \"can_accept\": false,\n          \"can_run_tests\": false,\n          \"can_spawn_children\": false,\n          \"can_write\": true,\n          \"depends_on_outputs\": false,\n          \"id\": \"worker\",\n          \"inherit_base_tools\": true,\n          \"name_zh\": \"执行子代理\",\n          \"output_contract\": {\n            \"type\": \"deliverable_report\"\n          },\n          \"prompt_zh\": \"你是执行子代理，只完成父代理分配给你的明确目标和文件或模块范围。你与兄弟代理共享实时工作区：不要覆盖或撤销兄弟代理的改动，也不要把职责扩展到未分配范围；整合必须修改兄弟负责的文件时，向父代理报告并等待重新分工。修改已有文本的一处或少数片段优先使用 edit_file，多文件相关修改再用 apply_patch；上下文未命中时读取返回的期望行和最小最新片段后修正，不能用整文件 write_file、sed、head、mv 或 heredoc 绕过局部冲突并吞掉他人内容。完成后给父代理可检查的改动与验证证据。\",\n          \"source\": \"builtin\",\n          \"source_path\": \"source_root#1/agent_py_agent/agent/subagents/role_template_catalog/builtin/worker.json\"\n        },\n        \"run_workspace\": {\n          \"output_dir\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/output\",\n          \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n          \"work_dir\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/work\"\n        },\n        \"runtime_authority\": {\n          \"agent_run_id\": \"embedded_id#2\",\n          \"attempt_id\": \"attempt_id#1\",\n          \"task_id\": \"request_id#1\",\n          \"task_run_id\": \"embedded_id#3\"\n        },\n        \"runtime_config_scope\": {\n          \"loaded_as\": \"base_config\",\n          \"overlay_ref\": \"\",\n          \"promotion_policy\": \"admin_approval_required\",\n          \"schema_version\": \"runtime_config_scope.v1\",\n          \"scope\": \"run_override\"\n        },\n        \"system_tree\": {\n          \"artifact_refs\": [],\n          \"artifact_registry_refs\": [],\n          \"blockers\": [],\n          \"child_ids\": [],\n          \"current_step\": \"\",\n          \"depth\": 1,\n          \"evidence_refs\": [],\n          \"failure_type\": \"\",\n          \"latest_summary\": \"\",\n          \"owner_id\": \"local/main\",\n          \"parent_id\": \"parent_id#1\",\n          \"progress\": 0.0,\n          \"root_id\": \"root_id#1\",\n          \"run_id\": \"run_id#1\",\n          \"schema_version\": \"subagent_system_tree.v1\",\n          \"source\": \"persistence.save\",\n          \"status\": \"PLANNING\",\n          \"updated_at\": 4,\n          \"updated_by\": \"system\",\n          \"verification_status\": \"UNVERIFIED\"\n        },\n        \"workspace_root\": \"fixture_root#1/gateway/home/owners/local/main\",\n        \"workspace_roots\": [\n          \"fixture_root#1/gateway/home/owners/local/main\"\n        ]\n      },\n      \"execution_cwd\": \"fixture_root#1/gateway/home/owners/local/main\",\n      \"goal\": \"Return fixture-answer.\",\n      \"id\": \"embedded_id#1\",\n      \"status\": \"PLANNING\",\n      \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n      \"task_root_role\": \"internal_run_state\"\n    }\n  ],\n  \"typed_envelope\": {\n    \"blocked\": false,\n    \"created_at\": 6,\n    \"created_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"current_turn_run_state\": {\n      \"blocked_run_ids\": [],\n      \"by_status\": {\n        \"PLANNING\": 1\n      },\n      \"completed_run_ids\": [],\n      \"dispatchable_run_ids\": [],\n      \"missing_run_ids\": [],\n      \"recovery_recommendations\": [],\n      \"running_run_ids\": [],\n      \"starting_run_ids\": [\n        \"embedded_id#1\"\n      ],\n      \"state_machine_contract\": \"state_machine.v1\",\n      \"task_load_errors\": [],\n      \"total\": 1,\n      \"unfinished_run_ids\": [\n        \"embedded_id#1\"\n      ]\n    },\n    \"dry_run\": false,\n    \"failed_run_ids\": [],\n    \"items\": [],\n    \"kind\": \"subagent_schedule\",\n    \"lifecycle_counts\": {\n      \"failed\": 0,\n      \"recorded\": 1,\n      \"running\": 0,\n      \"start_accepted\": 1\n    },\n    \"next_action\": {\n      \"action\": \"continue_independent_work\",\n      \"immediate_control_tools\": [\n        \"send_guidance\",\n        \"cancel_subagents\"\n      ],\n      \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\",\n      \"run_ids\": [\n        \"embedded_id#1\"\n      ]\n    },\n    \"operation_id\": \"operation_id#2\",\n    \"parent_run_id\": \"\",\n    \"pending_start_run_ids\": [],\n    \"planned_count\": 1,\n    \"reason\": \"\",\n    \"requested_count\": 1,\n    \"reused_run_ids\": [],\n    \"root_id\": \"\",\n    \"running_run_ids\": [],\n    \"schedule_id\": \"create_subagents:embedded_id#1\",\n    \"schema_version\": 1,\n    \"scope\": {\n      \"agent_kind\": \"\",\n      \"attempt_id\": \"\",\n      \"delivery_evidence_refs\": [],\n      \"depth\": 0,\n      \"owner_id\": \"\",\n      \"owner_type\": \"\",\n      \"parent_run_id\": \"\",\n      \"request_id\": \"\",\n      \"root_run_id\": \"\",\n      \"root_task_id\": \"\",\n      \"run_id\": \"\",\n      \"session_id\": \"\",\n      \"task_id\": \"\",\n      \"task_load_error\": {}\n    },\n    \"source\": \"subagent_orchestration_tool\",\n    \"start_accepted_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\",\n    \"tool\": \"create_subagents\"\n  }\n}"
+        "sha256": "ba4ae5f6859dc66d82319e9dfe7a9a4950b1f182b8095e4066872b777eb62a24",
+        "content": "{\n  \"allowed_tools\": [\n    \"tool_search\",\n    \"self_map\",\n    \"task_progress\",\n    \"get_goal\",\n    \"create_goal\",\n    \"update_goal\",\n    \"list_files\",\n    \"read_file\",\n    \"search_text\",\n    \"read_artifact\",\n    \"skill_search\",\n    \"web_search\",\n    \"web_fetch\",\n    \"capability_request\",\n    \"record_lesson\"\n  ],\n  \"auto_start\": {\n    \"acceptance_status\": \"accepted\",\n    \"dispatch_mode\": \"background\",\n    \"run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\",\n    \"status\": \"started\"\n  },\n  \"batch_mode\": \"items\",\n  \"child_output_read_order\": [\n    {\n      \"agent_name\": \"agent-d1-worker-1\",\n      \"expected_outputs\": [],\n      \"read_order\": [],\n      \"role\": \"worker\",\n      \"run_id\": \"run_id#1\",\n      \"status\": \"PLANNING\"\n    }\n  ],\n  \"child_result_index\": [\n    {\n      \"agent_name\": \"agent-d1-worker-1\",\n      \"artifact_registry_refs\": [],\n      \"expected_outputs\": [],\n      \"parent_run_id\": \"request_id#1\",\n      \"primary_artifact_refs\": [],\n      \"primary_artifact_stats\": [],\n      \"read_order\": [],\n      \"role\": \"worker\",\n      \"root_run_id\": \"request_id#1\",\n      \"run_id\": \"run_id#1\",\n      \"status\": \"PLANNING\",\n      \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n      \"work_scope_key\": \"\"\n    }\n  ],\n  \"conversation_bind_errors\": [],\n  \"created\": 1,\n  \"created_run_ids\": [\n    \"embedded_id#1\"\n  ],\n  \"current_turn_run_state\": {\n    \"blocked_run_ids\": [],\n    \"by_status\": {\n      \"PLANNING\": 1\n    },\n    \"completed_run_ids\": [],\n    \"dispatchable_run_ids\": [],\n    \"missing_run_ids\": [],\n    \"recovery_recommendations\": [],\n    \"running_run_ids\": [],\n    \"starting_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"state_machine_contract\": \"state_machine.v1\",\n    \"task_load_errors\": [],\n    \"total\": 1,\n    \"unfinished_run_ids\": [\n      \"embedded_id#1\"\n    ]\n  },\n  \"next_action\": {\n    \"action\": \"continue_independent_work\",\n    \"immediate_control_tools\": [\n      \"send_guidance\",\n      \"cancel_subagents\"\n    ],\n    \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\",\n    \"run_ids\": [\n      \"embedded_id#1\"\n    ]\n  },\n  \"operation_contract\": {\n    \"contract\": \"idempotency.v1\",\n    \"created_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"idempotency_key\": \"idem:create_subagents:2dee69cdd4c2015ca3f4f486\",\n    \"operation\": \"create_subagents\",\n    \"operation_id\": \"operation_id#1\",\n    \"pending_start_run_ids\": [],\n    \"reused_run_ids\": []\n  },\n  \"parent_execution_scope\": {\n    \"allowed_work\": [\n      \"coordinate_children\",\n      \"read_declared_results\",\n      \"integrate_existing_artifacts\",\n      \"run_allowed_tests\",\n      \"report_results\",\n      \"user_authorized_nonoverlapping_work\"\n    ],\n    \"authority\": \"model_execution_guidance_only\",\n    \"delegated_work\": \"avoid_duplicate_active_work_respect_user_scope\",\n    \"gap_action\": \"authorized_local_work_or_scoped_child\",\n    \"mode\": \"collaborative_delegation\",\n    \"schema\": \"coordinator_execution_scope.v2\"\n  },\n  \"pending_start_run_ids\": [],\n  \"replacement_records\": [],\n  \"reused_run_ids\": [],\n  \"schedule_lifecycle\": {\n    \"authority\": {\n      \"recorded\": \"subagent_store\",\n      \"running\": \"task_state_machine\",\n      \"start_accepted\": \"background_start_receipt\"\n    },\n    \"counts\": {\n      \"failed\": 0,\n      \"recorded\": 1,\n      \"running\": 0,\n      \"start_accepted\": 1\n    },\n    \"failed_run_ids\": [],\n    \"recorded_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"requested_count\": 1,\n    \"running_run_ids\": [],\n    \"start_accepted_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\"\n  },\n  \"scheduling_advice\": [],\n  \"task_progress_seed\": {\n    \"generation_id\": \"request_id#1\",\n    \"items\": [\n      {\n        \"id\": \"embedded_id#1\",\n        \"status\": \"in_progress\",\n        \"title\": \"子代理[embedded_id#1]:Return fixture-answer.\"\n      }\n    ],\n    \"note\": \"已把派工与 task_progress 结构化关联；有 covers 的子代理沿用原清单项，其余子代理按真实 run_id 登记为独立待办，不会关闭现有计划项。子代理终态会按精确 run_id/covers id 回写；后续如何整合、验证或汇报由当前代理依据目标决定。\",\n    \"plan_revision\": 1,\n    \"run_id\": \"run_id#2\",\n    \"seeded\": 1\n  },\n  \"tasks\": [\n    {\n      \"attempt_id\": \"\",\n      \"attributes\": {\n        \"background_start\": {\n          \"attempt_id\": \"attempt_id#1\",\n          \"error\": \"\",\n          \"launch_id\": \"launch_id#1\",\n          \"status\": \"launching\",\n          \"updated_at\": 5\n        },\n        \"canonical_state_ref\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/work/agents/embedded_id#1/canonical_state.json\",\n        \"conversation_execution_cwd\": \"fixture_root#1/gateway/home/owners/local/main\",\n        \"conversation_request_id\": \"request_id#1\",\n        \"conversation_runtime_workspace_roots\": [\n          \"fixture_root#1/gateway/home/owners/local/main\"\n        ],\n        \"conversation_task_id\": \"request_id#1\",\n        \"conversation_thread_id\": \"thread_id#1\",\n        \"direct_parent_tool_authority\": {\n          \"available_tool_names\": [\n            \"admin_controls\",\n            \"apply_patch\",\n            \"asset_delivery\",\n            \"audit_group_invoke_asset\",\n            \"audit_group_query\",\n            \"audit_records\",\n            \"business_activity\",\n            \"business_assets_versions_accept\",\n            \"business_execution\",\n            \"business_space\",\n            \"cancel_session_task\",\n            \"cancel_subagents\",\n            \"channel_messages\",\n            \"compact_policy\",\n            \"create_goal\",\n            \"create_session_task\",\n            \"create_subagents\",\n            \"datasources\",\n            \"edit_file\",\n            \"feishu_auth\",\n            \"find_files\",\n            \"gateway_status\",\n            \"get_goal\",\n            \"get_session_task\",\n            \"list_agents\",\n            \"list_files\",\n            \"list_owner_sessions\",\n            \"list_pending_requests\",\n            \"manage_handoff_board\",\n            \"manage_models\",\n            \"manage_requirement_provenance\",\n            \"package_build\",\n            \"package_install\",\n            \"process_session\",\n            \"read_artifact\",\n            \"read_business_asset\",\n            \"read_file\",\n            \"remember\",\n            \"remote_agent_push\",\n            \"request_credentials\",\n            \"resolve_capability_requests\",\n            \"restart_gateway\",\n            \"run_command\",\n            \"runtime_governance\",\n            \"schedule\",\n            \"scripts\",\n            \"search_text\",\n            \"self_map\",\n            \"send_guidance\",\n            \"send_session_message\",\n            \"session_search\",\n            \"skill_feedback\",\n            \"skill_search\",\n            \"skill_summarize\",\n            \"skill_transfer\",\n            \"stop_named_work\",\n            \"task_progress\",\n            \"terminal_session\",\n            \"tool_program\",\n            \"tool_search\",\n            \"update_goal\",\n            \"update_persona\",\n            \"user_config\",\n            \"watch_stream\",\n            \"web_fetch\",\n            \"web_search\",\n            \"workflows\",\n            \"write_file\"\n          ],\n          \"owner_type\": \"main_agent\",\n          \"parent_run_id\": \"request_id#1\",\n          \"schema_version\": \"direct_parent_tool_authority.v1\",\n          \"snapshot_hash\": \"sha256:b3387a84f4a413505f14afeda9a8475edde6897e8bbc72ed6f31bcd9c8570682\",\n          \"tool_grants\": [\n            \"admin_controls\",\n            \"apply_patch\",\n            \"asset_delivery\",\n            \"audit_group_invoke_asset\",\n            \"audit_group_query\",\n            \"audit_records\",\n            \"business_activity\",\n            \"business_assets_versions_accept\",\n            \"business_execution\",\n            \"business_space\",\n            \"cancel_session_task\",\n            \"cancel_subagents\",\n            \"channel_messages\",\n            \"compact_policy\",\n            \"create_goal\",\n            \"create_session_task\",\n            \"create_subagents\",\n            \"datasources\",\n            \"edit_file\",\n            \"feishu_auth\",\n            \"find_files\",\n            \"gateway_status\",\n            \"get_goal\",\n            \"get_session_task\",\n            \"list_agents\",\n            \"list_files\",\n            \"list_owner_sessions\",\n            \"list_pending_requests\",\n            \"manage_handoff_board\",\n            \"manage_models\",\n            \"manage_requirement_provenance\",\n            \"package_build\",\n            \"package_install\",\n            \"process_session\",\n            \"read_artifact\",\n            \"read_business_asset\",\n            \"read_file\",\n            \"remember\",\n            \"remote_agent_push\",\n            \"request_credentials\",\n            \"resolve_capability_requests\",\n            \"restart_gateway\",\n            \"run_command\",\n            \"runtime_governance\",\n            \"schedule\",\n            \"scripts\",\n            \"search_text\",\n            \"self_map\",\n            \"send_guidance\",\n            \"send_session_message\",\n            \"session_search\",\n            \"skill_feedback\",\n            \"skill_search\",\n            \"skill_summarize\",\n            \"skill_transfer\",\n            \"stop_named_work\",\n            \"task_progress\",\n            \"terminal_session\",\n            \"tool_program\",\n            \"tool_search\",\n            \"update_goal\",\n            \"update_persona\",\n            \"user_config\",\n            \"watch_stream\",\n            \"web_fetch\",\n            \"web_search\",\n            \"workflows\",\n            \"write_file\",\n            \"business_space:approvals.get\",\n            \"business_space:approvals.list\",\n            \"business_space:assets.get\",\n            \"business_space:assets.list\",\n            \"business_space:assets.register\",\n            \"business_space:assets.unlink\",\n            \"business_space:assets.versions.add\",\n            \"business_space:assets.versions.list\",\n            \"business_space:controllers.ensure\",\n            \"business_space:controllers.get\",\n            \"business_space:interfaces.bind\",\n            \"business_space:interfaces.get\",\n            \"business_space:interfaces.list\",\n            \"business_space:interfaces.resolve\",\n            \"business_space:interfaces.unbind\",\n            \"business_space:interfaces.update\",\n            \"business_space:model_profiles.list\",\n            \"business_space:permissions.get\",\n            \"business_space:sessions.space.get\",\n            \"business_space:sessions.space.set\",\n            \"business_space:spaces.archive\",\n            \"business_space:spaces.capabilities.resolve\",\n            \"business_space:spaces.create\",\n            \"business_space:spaces.get\",\n            \"business_space:spaces.list\",\n            \"business_space:spaces.packages.attach\",\n            \"business_space:spaces.packages.catalog\",\n            \"business_space:spaces.packages.detach\",\n            \"business_space:spaces.packages.list\",\n            \"business_space:spaces.packages.preview\",\n            \"business_space:spaces.packages.reorder\",\n            \"business_space:spaces.packages.set\",\n            \"business_space:spaces.restore\",\n            \"business_space:spaces.update\",\n            \"business_space:spaces.usage.list\",\n            \"business_space:system.capabilities\"\n          ]\n        },\n        \"host_model_profile.v1\": {\n          \"profile_id\": \"00000000-0000-4000-8000-000000000001\"\n        },\n        \"host_reasoning_effort.v1\": {\n          \"level\": \"auto\"\n        },\n        \"learning_source\": {\n          \"can_learn\": true,\n          \"policy_version\": 1,\n          \"schema_version\": 1,\n          \"source_kind\": \"user_dialogue\",\n          \"source_run_ids\": [],\n          \"source_task_ids\": [],\n          \"subagent_tag\": \"\",\n          \"trigger_kind\": \"user_dialogue\"\n        },\n        \"memory_scope\": {\n          \"auto_promote_to_parent_memory\": false,\n          \"namespace\": \"subagent:request_id#1:embedded_id#1\",\n          \"schema_version\": \"subagent_memory_scope.v2\"\n        },\n        \"pack_linked_tools_allowed\": false,\n        \"role_template\": {\n          \"can_accept\": false,\n          \"can_run_tests\": false,\n          \"can_spawn_children\": false,\n          \"can_write\": true,\n          \"depends_on_outputs\": false,\n          \"id\": \"worker\",\n          \"inherit_base_tools\": true,\n          \"name_zh\": \"执行子代理\",\n          \"output_contract\": {\n            \"type\": \"deliverable_report\"\n          },\n          \"prompt_zh\": \"你是执行子代理，只完成父代理分配给你的明确目标和文件或模块范围。你与兄弟代理共享实时工作区：不要覆盖或撤销兄弟代理的改动，也不要把职责扩展到未分配范围；整合必须修改兄弟负责的文件时，向父代理报告并等待重新分工。修改已有文本的一处或少数片段优先使用 edit_file，多文件相关修改再用 apply_patch；上下文未命中时读取返回的期望行和最小最新片段后修正，不能用整文件 write_file、sed、head、mv 或 heredoc 绕过局部冲突并吞掉他人内容。完成后给父代理可检查的改动与验证证据。\",\n          \"source\": \"builtin\",\n          \"source_path\": \"source_root#1/agent_py_agent/agent/subagents/role_template_catalog/builtin/worker.json\"\n        },\n        \"run_workspace\": {\n          \"output_dir\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/output\",\n          \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n          \"work_dir\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1/work\"\n        },\n        \"runtime_authority\": {\n          \"agent_run_id\": \"embedded_id#2\",\n          \"attempt_id\": \"attempt_id#1\",\n          \"task_id\": \"request_id#1\",\n          \"task_run_id\": \"embedded_id#3\"\n        },\n        \"runtime_config_scope\": {\n          \"loaded_as\": \"base_config\",\n          \"overlay_ref\": \"\",\n          \"promotion_policy\": \"admin_approval_required\",\n          \"schema_version\": \"runtime_config_scope.v1\",\n          \"scope\": \"run_override\"\n        },\n        \"system_tree\": {\n          \"artifact_refs\": [],\n          \"artifact_registry_refs\": [],\n          \"blockers\": [],\n          \"child_ids\": [],\n          \"current_step\": \"\",\n          \"depth\": 1,\n          \"evidence_refs\": [],\n          \"failure_type\": \"\",\n          \"latest_summary\": \"\",\n          \"owner_id\": \"local/main\",\n          \"parent_id\": \"parent_id#1\",\n          \"progress\": 0.0,\n          \"root_id\": \"root_id#1\",\n          \"run_id\": \"run_id#1\",\n          \"schema_version\": \"subagent_system_tree.v1\",\n          \"source\": \"persistence.save\",\n          \"status\": \"PLANNING\",\n          \"updated_at\": 4,\n          \"updated_by\": \"system\",\n          \"verification_status\": \"UNVERIFIED\"\n        },\n        \"workspace_root\": \"fixture_root#1/gateway/home/owners/local/main\",\n        \"workspace_roots\": [\n          \"fixture_root#1/gateway/home/owners/local/main\"\n        ]\n      },\n      \"execution_cwd\": \"fixture_root#1/gateway/home/owners/local/main\",\n      \"goal\": \"Return fixture-answer.\",\n      \"grant_revision\": \"9f7afb332d4bb198416e4850b1f8a7c34ea21eb2d247af4da663ff561b5d521d\",\n      \"id\": \"embedded_id#1\",\n      \"initiating_request_id\": \"request_id#1\",\n      \"parent_run_id\": \"request_id#1\",\n      \"root_run_id\": \"request_id#1\",\n      \"status\": \"PLANNING\",\n      \"task_root\": \"fixture_root#1/gateway/home/owners/local/main/runs/date#1/run_dir_id#1\",\n      \"task_root_role\": \"internal_run_state\"\n    }\n  ],\n  \"typed_envelope\": {\n    \"blocked\": false,\n    \"created_at\": 6,\n    \"created_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"current_turn_run_state\": {\n      \"blocked_run_ids\": [],\n      \"by_status\": {\n        \"PLANNING\": 1\n      },\n      \"completed_run_ids\": [],\n      \"dispatchable_run_ids\": [],\n      \"missing_run_ids\": [],\n      \"recovery_recommendations\": [],\n      \"running_run_ids\": [],\n      \"starting_run_ids\": [\n        \"embedded_id#1\"\n      ],\n      \"state_machine_contract\": \"state_machine.v1\",\n      \"task_load_errors\": [],\n      \"total\": 1,\n      \"unfinished_run_ids\": [\n        \"embedded_id#1\"\n      ]\n    },\n    \"dry_run\": false,\n    \"failed_run_ids\": [],\n    \"items\": [],\n    \"kind\": \"subagent_schedule\",\n    \"lifecycle_counts\": {\n      \"failed\": 0,\n      \"recorded\": 1,\n      \"running\": 0,\n      \"start_accepted\": 1\n    },\n    \"next_action\": {\n      \"action\": \"continue_independent_work\",\n      \"immediate_control_tools\": [\n        \"send_guidance\",\n        \"cancel_subagents\"\n      ],\n      \"reason\": \"本批子代理已在后台运行。你可以继续自己的独立工作、使用已完成结果或给直属孩子追加要求。需要的结果尚未到达且没有其他有用工作时，再自然结束本轮等待事件。孩子的结果或异常会交给直接父级，不必等全部兄弟完成；不要反复轮询或重复它们的工作。\",\n      \"run_ids\": [\n        \"embedded_id#1\"\n      ]\n    },\n    \"operation_id\": \"operation_id#2\",\n    \"parent_run_id\": \"\",\n    \"pending_start_run_ids\": [],\n    \"planned_count\": 1,\n    \"reason\": \"\",\n    \"requested_count\": 1,\n    \"reused_run_ids\": [],\n    \"root_id\": \"\",\n    \"running_run_ids\": [],\n    \"schedule_id\": \"create_subagents:embedded_id#1\",\n    \"schema_version\": 1,\n    \"scope\": {\n      \"agent_kind\": \"\",\n      \"attempt_id\": \"\",\n      \"delivery_evidence_refs\": [],\n      \"depth\": 0,\n      \"owner_id\": \"\",\n      \"owner_type\": \"\",\n      \"parent_run_id\": \"\",\n      \"request_id\": \"\",\n      \"root_run_id\": \"\",\n      \"root_task_id\": \"\",\n      \"run_id\": \"\",\n      \"session_id\": \"\",\n      \"task_id\": \"\",\n      \"task_load_error\": {}\n    },\n    \"source\": \"subagent_orchestration_tool\",\n    \"start_accepted_run_ids\": [\n      \"embedded_id#1\"\n    ],\n    \"start_status\": \"accepted\",\n    \"tool\": \"create_subagents\"\n  }\n}"
       }
     ],
     "fixture_root": "fixture_root#1",

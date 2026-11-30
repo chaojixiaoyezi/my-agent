@@ -15,7 +15,13 @@ import pytest
 
 from .normalize import assert_invariants, normalize
 from .recorder import Recorder
-from .replayer import Replayer, ReplayGatewayProcess, _child_worker_exited, replay
+from .replayer import (
+    Replayer,
+    ReplayGatewayProcess,
+    _child_worker_exited,
+    _in_process_child_lease_finished,
+    replay,
+)
 
 HERE = Path(__file__).parent
 SCENARIOS = [json.loads(path.read_text()) for path in sorted((HERE / "scenarios").glob("*.json"))]
@@ -275,6 +281,38 @@ def test_child_terminal_state_waits_for_exact_owned_worker_exit():
         process.wait(timeout=5)
 
 
+def test_in_process_child_needs_the_exact_finished_gateway_lease():
+    child = {"id": "child", "status": "DONE", "runner_active_attempt_id": "", "attributes": {
+        "runner_session": {"schema_version": "runner_session_pool.v1", "run_id": "child",
+                           "attempt_id": "attempt", "launch_id": "launch", "worker_pid": os.getpid(),
+                           "worker_birth_token": "gateway-birth", "status": "completed", "in_process": True,
+                           "started_at": 1.0, "ended_at": 2.0},
+        "runtime_authority": {"attempt_id": "attempt"},
+        "background_start": {"status": "finished", "attempt_id": "attempt", "launch_id": "launch"},
+    }}
+
+    def finished(**identity):
+        return _in_process_child_lease_finished(
+            child, **{"gateway_pid": os.getpid(), "gateway_birth_token": "gateway-birth", **identity},
+        )
+
+    assert finished() and not _child_worker_exited(child)
+    assert not finished(gateway_pid=os.getpid() + 1)
+    assert not finished(gateway_birth_token="other") and not finished(gateway_birth_token="")
+    child["runner_active_attempt_id"] = "later"
+    assert not finished()
+    child["runner_active_attempt_id"] = ""
+    for group, key, wrong in (("runner_session", "status", "running"), ("runner_session", "ended_at", 0),
+                              ("runtime_authority", "attempt_id", "other"),
+                              ("background_start", "status", "running"),
+                              ("background_start", "launch_id", "other")):
+        record = child["attributes"][group]
+        original = record[key]
+        record[key] = wrong
+        assert not finished(), (group, key)
+        record[key] = original
+
+
 def test_replay_gateway_prepares_real_private_credential_before_start(tmp_path, golden_parameters):
     from agent_py_agent.agent.gateway_parts.local_client_token import (
         load_local_client_credential,
@@ -474,6 +512,7 @@ def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim)
 @pytest.mark.parametrize("fault", [
     None, "other_operation", "other_request", "missing_proof", "unconfirmed", "deadline", "forbidden",
     "partial_manifest", "missing_manifest", "partial_manifest_deadline", "partial_completed",
+    "unbound_prepared", "unbound_claims_delivery", "binding_regressed",
 ])
 def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fault):
     from . import replayer
@@ -506,6 +545,12 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
             convergence["manifest_complete"] = False
     delivered = receipt("stop_convergence_pending", "accepted", {**proofs, "cancel_delivered": True})
     complete = receipt("completed", "accepted", dict.fromkeys(proofs, True))
+    unbound = fault in {"unbound_prepared", "unbound_claims_delivery"}
+    if unbound:
+        pending.update(control_state="prepared", request_id="")
+        pending.pop("details")
+        if fault == "unbound_claims_delivery":
+            pending["delivery_status"] = "accepted"
     if fault == "other_operation":
         complete.update(operation_id="another", receipt_id="another")
     elif fault == "other_request":
@@ -516,7 +561,13 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         complete["control_state"] = "physical_exit_unconfirmed"
     elif fault == "partial_completed":
         complete["details"]["convergence"]["manifest_complete"] = False
-    responses = iter([(202, pending), (200, delivered), (200, complete)])
+    elif fault == "binding_regressed":
+        complete.update(control_state="executing", request_id="", delivery_status="unknown")
+        complete.pop("details")
+    responses = [(202, pending)]
+    if unbound:
+        responses.append((200, {**pending, "control_state": "executing"}))
+    responses = iter([*responses, (200, delivered), (200, complete)])
     routes = []
 
     def request(_origin, path, body=None, *, headers, timeout):
@@ -533,6 +584,11 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
 
     monkeypatch.setattr(replayer, "json_request", request)
     step = {"action": "stop", "target": "one", "ref": "stop-one"}
+    if fault == "unbound_claims_delivery":
+        with pytest.raises(AssertionError):
+            player.control(step)
+        assert routes == ["/control"] and not player.requests["req"]
+        return
     if fault == "partial_manifest_deadline":
         player.bounds["condition_seconds"] = 0.025
         with pytest.raises(AssertionError, match="observable condition deadline expired"):
@@ -542,11 +598,12 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         assert json.loads((player.stop_observations.root / "raw.jsonl").read_text().splitlines()[-1])["payload"]["body"] == pending
         return
     player.control(step)
-    assert routes == ["/control", "/control-status/op"]
+    acknowledgement_routes = ["/control"] + ["/control-status/op"] * (2 if unbound else 1)
+    assert routes == acknowledgement_routes
     assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response", "stop_ack"]
     first = player.recorder.events[1]
     assert (first["status_code"], first["control_state"], first["delivery_status"]) == (
-        202, "stop_convergence_pending", "accepted" if untrusted else "unknown")
+        202, "prepared" if unbound else "stop_convergence_pending", "accepted" if untrusted else "unknown")
     ack, session, frozen = player.requests["req"]["stop"]
     assert ack == delivered and frozen == player.fence(row)
     if fault == "deadline":
@@ -555,9 +612,9 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
             player._wait_stop(ack, "req", session, exit_required=True)
         assert len(routes) > 3 and set(routes[1:]) == {"/control-status/op"}
         return
-    if fault and not untrusted:
+    if fault and not (untrusted or unbound):
         with pytest.raises(AssertionError):
             player._wait_stop(ack, "req", session, exit_required=True)
     else:
         assert player._wait_stop(ack, "req", session, exit_required=True) == complete
-    assert routes == ["/control", "/control-status/op", "/control-status/op"]
+    assert routes == [*acknowledgement_routes, "/control-status/op"]

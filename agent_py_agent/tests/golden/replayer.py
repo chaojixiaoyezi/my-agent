@@ -6,7 +6,7 @@ import json
 import os
 import signal
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date
 from itertools import islice
 from pathlib import Path
@@ -18,23 +18,47 @@ from .normalize import normalize
 from .recorder import Recorder
 
 
-def _child_worker_exited(child):
-    """终态不是退出：原canonical session须绑定该run/attempt/worker，再证明准确PID已消失。"""
-    session = (child.get('attributes') or {}).get('runner_session')
+def _completed_child_session(child):
+    attributes = child.get("attributes")
+    session = attributes.get("runner_session") if isinstance(attributes, dict) else None
     if (not isinstance(session, dict) or session.get('schema_version') != 'runner_session_pool.v1'
             or session.get('run_id') != child.get('id') or session.get('status') != 'completed'
-            or session.get('in_process') is not False or child.get('runner_active_attempt_id') != ''
+            or child.get('runner_active_attempt_id') != ''
             or any(type(session.get(key)) is not str or not session[key]
                    for key in ('attempt_id', 'launch_id', 'worker_birth_token'))):
-        return False
+        return None
     pid = session.get('worker_pid')
     if type(pid) is not int or pid <= 0:
+        return None
+    return session
+
+
+def _child_worker_exited(child):
+    """独立执行体必须证明原 PID 已消失，任务终态从不充当进程退出证明。"""
+    session = _completed_child_session(child)
+    if session is None or session.get("in_process") is not False:
         return False
     try:
-        os.kill(pid, 0)
+        os.kill(session["worker_pid"], 0)
     except ProcessLookupError:
         return True
     return False  # 存活、PID复用或权限未知均不能当作该执行体已退出。
+
+
+def _in_process_child_lease_finished(child, *, gateway_pid, gateway_birth_token):
+    """共享宿主持续服务。原执行轮、续租和后台派工均已结清才允许下一请求。"""
+    session = _completed_child_session(child)
+    if (session is None or session.get("in_process") is not True or not gateway_birth_token
+            or session["worker_pid"] != gateway_pid or session["worker_birth_token"] != gateway_birth_token):
+        return False
+    attributes = child["attributes"]
+    authority = attributes.get("runtime_authority")
+    launch = attributes.get("background_start")
+    started, ended = session.get("started_at"), session.get("ended_at")
+    return (isinstance(authority, dict) and authority.get("attempt_id") == session["attempt_id"]
+            and isinstance(launch, dict) and launch.get("status") == "finished"
+            and launch.get("attempt_id") == session["attempt_id"] and launch.get("launch_id") == session["launch_id"]
+            and type(started) in (int, float) and type(ended) in (int, float) and 0 < started <= ended < float("inf"))
 
 
 def replay_bounds(parameters):
@@ -233,7 +257,11 @@ class Replayer:
         row = wait_until(lambda: self.payload(request_id), self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         self.recorder.raw("request_file", row)
         if step.get("wait") == "completed":
-            self.complete(alias)
+            child_phase = step.get("release_provider_after_child")
+            with self._parent_closeout_after_committed_child(request_id, child_phase) if child_phase else nullcontext():
+                terminal = self.complete(alias)
+                if child_phase:
+                    assert terminal["capability_closeout"]["acknowledged"] is True, terminal
         elif step.get("wait") == "provider_request":
             wait_until(lambda: sum(not row["is_probe"] for row in self.provider.records) > before_calls,
                        self.bounds["condition_seconds"], self.bounds["poll_seconds"])
@@ -325,16 +353,24 @@ class Replayer:
     def _wait_stop(self, initial, target, session, *, exit_required):
         """按最初受理的身份查询。投递确认与四证收口分开，先保留真实首回包。"""
         op = initial.get("operation_id")
-        assert isinstance(op, str) and op, initial
+        assert isinstance(op, str) and op and isinstance(target, str) and target, initial
         route = "/control-status/" + op
         headers = {**self.gateway.headers(), "X-Conversation-Id": session}
+        bound = False
 
         def proven(row):
+            nonlocal bound
             assert row.get("operation_id") == row.get("receipt_id") == op, row
-            assert row.get("kind") == "stop" and row.get("request_id") == target and row.get("ok") is True, row
+            assert row.get("kind") == "stop" and row.get("ok") is True, row
             state = row.get("control_state")
             assert state in {"prepared", "executing", "stop_convergence_pending", "completed"}, row
             convergence = row.get("details", {}).get("convergence", {})
+            if row.get("request_id") != target:
+                # 首次围栏尚未绑定回合时只有原 operation 的回执，绝不把它当投递或结束证明。
+                assert (not bound and row.get("request_id") == "" and state in {"prepared", "executing"}
+                        and row.get("delivery_status") == "unknown" and not convergence), row
+                return None
+            bound = True
             proofs = convergence.get("proofs", {})
             if state == "completed":
                 assert convergence.get("manifest_complete") is True and convergence.get("pending_count") == 0, row
@@ -358,8 +394,19 @@ class Replayer:
     # 函数用途: Execute a typed control and retain acknowledgement separately from exit proof.
     def control(self, step):
         session = step.get("session", "main")
-        result = self.call("/control", {"command": "/" + step["action"], "conversation_id": session,
-            "metadata": {"message_id": step["ref"]}}, session=session)
+        hold_turn = step.get("hold_original_turn_lock", False)
+        transition = nullcontext()
+        if hold_turn:
+            from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+
+            assert step["action"] == "stop"
+            transition = gateway_turn_transition(self.gateway.paths(), self.aliases[step["target"]])
+        with transition:
+            result = self.call("/control", {"command": "/" + step["action"], "conversation_id": session,
+                "metadata": {"message_id": step["ref"]}}, session=session)
+        if hold_turn:
+            assert (result.get("control_state"), result.get("delivery_status"), result.get("request_id")) == (
+                "prepared", "unknown", ""), result
         if step["action"] == "stop":
             request_id = self.aliases[step["target"]]
             row = self.observe_start(request_id)
@@ -411,11 +458,12 @@ class Replayer:
             operation_id=permission.binding["operation_id"], decision=decision.decision,
             effect_kind="approval_decision", count=1)
 
-    # LLM: Child status comes from canonical task-local storage, not from a tool's accepted response.
-    # 函数用途: Wait for the actual spawned child to close and record its durable terminal result.
-    def wait_children(self, step):
+    def _wait_finished_children(self, request_id):
         from agent_py_agent.agent.subagents.services.agent_run_state import read_agent_state_payload
-        request_id = self.aliases[step["target"]]
+        from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
+
+        gateway_pid = self.gateway.proc.pid
+        gateway_birth = capture_process_birth_token(gateway_pid)
 
         # LLM: The bounded fixture home contains only this scenario's tasks; canonical locators are resolved by production code.
         # 函数用途: Find the real child task and wait for its terminal state.
@@ -423,14 +471,67 @@ class Replayer:
             rows = {}
             for path in self.gateway.home.rglob("task.json"):
                 data = read_agent_state_payload(path)
-                if data.get("goal") == "Return fixture-answer.":
+                if data.get("parent_id") == data.get("root_id") == request_id:
                     rows[data["id"]] = data
             # canonical已DONE时，worker仍可能在提交runner-session/投影；下一ask不能抢进这个收口窗口。
             closed = rows and all(str(row.get("status", "")).upper() in {"DONE", "FAILED", "CANCELLED"}
-                                  and _child_worker_exited(row) for row in rows.values())
+                                  and (_child_worker_exited(row) or _in_process_child_lease_finished(
+                                      row, gateway_pid=gateway_pid, gateway_birth_token=gateway_birth,
+                                  )) for row in rows.values())
             return list(rows.values()) if closed else None
         children = wait_until(terminal_children, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         assert len(children) == 1, children
+        return children
+
+    @contextmanager
+    def _parent_closeout_after_committed_child(self, request_id, phase):
+        """健康场景的父模型答复只在原孩子的规范索引提交后释放。"""
+        from agent_py_agent.agent.common.json_io import locked_json_path
+        from agent_py_agent.agent.subagents.services.persistence.run_index import (
+            SubagentRunIndex,
+            SubagentRunIndexUnavailable,
+        )
+        from agent_py_agent.agent.subagents.services.persistence.service import (
+            _canonical_state_guard_path,
+            load_subagent_task,
+        )
+
+        def provider_held():
+            with self.provider.condition:
+                return any(row.get("gate_name") == phase and row.get("waiting") for row in self.provider.records)
+
+        wait_until(provider_held, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        [index_path] = self.gateway.home.rglob(SubagentRunIndex.filename)
+        index = SubagentRunIndex(index_path.parent, read_only=True)
+
+        with ExitStack() as guard:
+            def ready():
+                try:
+                    selected, pending = index.request_ids_with_pending((request_id,), "", None)
+                    if pending or len(selected) != 1:
+                        return False
+                    child = load_subagent_task(index.workspace, selected[0])
+                    assert child.id == selected[0] and child.parent_id == child.root_id == request_id, child
+                    with ExitStack() as held:
+                        held.enter_context(locked_json_path(_canonical_state_guard_path(index.workspace, child), blocking=False))
+                        if index.request_ids_with_pending((request_id,), "", None) != (selected, []):
+                            return False
+                        guard.enter_context(held.pop_all())
+                except (BlockingIOError, SubagentRunIndexUnavailable):
+                    return False
+                return True
+
+            # 只钉住原孩子的写者，避免读完已提交索引后恰好撞上下一个心跳提交。
+            wait_until(ready, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            assert self.payload(request_id, terminal=True) is None and provider_held()
+            self.provider.release_phase(phase)
+            yield
+
+    # LLM: Child status comes from canonical task-local storage, not from a tool's accepted response.
+    # 函数用途: Wait for the actual spawned child to close and record its durable terminal result.
+    def wait_children(self, step):
+        request_id = self.aliases[step["target"]]
+        children = self._wait_finished_children(request_id)
         row = self.payload(request_id, terminal=True)
         for child in children:
             assert str(child["status"]).upper() == "DONE", child

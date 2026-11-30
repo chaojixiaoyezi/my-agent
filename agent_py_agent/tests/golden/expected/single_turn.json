@@ -127,7 +127,7 @@
     "timestamp": 2,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "0d18f13399cc70d10f11baf45fe8336157b6556ae270403aef80cc96fad1b1b7",
+    "body_hash": "1f69d42aacd736c2ab553a2789b6cdf28b0d65575750a1707f5233756688ac3e",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -184,12 +184,12 @@
                   "type": "boolean"
                 },
                 "limit": {
-                  "description": "分页大小；目录很多时先小批量查看，再用 next_offset 继续。",
+                  "description": "分页大小。用回执的 next_after_entry 继续大目录的列表。",
                   "minimum": 1,
                   "type": "integer"
                 },
                 "offset": {
-                  "description": "上一页返回 next_offset 后，下一次传入这里继续看。",
+                  "description": "跳过多少条匹配结果。提供 after_entry 时，从该游标之后开始计数。",
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -213,6 +213,10 @@
                 "include_ignored": {
                   "description": "宽泛列表默认跳过 .git、node_modules 和常见缓存目录。未传该参数且显式 file_glob 在可见文件中零命中时，会自动检查忽略目录；传 false 可强制排除，传 true 可始终包含。",
                   "type": "boolean"
+                },
+                "after_entry": {
+                  "description": "从指定条目之后继续。保持 path 和筛选条件，复制回执的 next_after_entry；也接受相对于 path 的条目路径或绝对路径。例如 src/main.py。scan_incomplete=true 表示扫描达到时间预算，可用游标继续。",
+                  "type": "string"
                 }
               },
               "type": "object"
@@ -255,7 +259,7 @@
                   "type": "boolean"
                 },
                 "cursor": {
-                  "description": "冻结分页的不透明凭证，不能与offset并用；失效后显式新建snapshot。",
+                  "description": "传空字符串开始按路径续页，再原样传回每页 cursor。冻结分页仍使用 snapshot.next_cursor；续页省略 offset。",
                   "type": "string"
                 }
               },
@@ -297,6 +301,11 @@
                   "description": "字符窗口大小；适合大文件分块阅读、摘要、再继续。",
                   "minimum": 1,
                   "type": "integer"
+                },
+                "checkpoint": {
+                  "additionalProperties": true,
+                  "description": "将上次编号读取返回的完整 decode_checkpoint 原样作为 checkpoint 传回；文件变化后请从新内容重新读取。",
+                  "type": "object"
                 }
               },
               "required": [
@@ -363,6 +372,10 @@
                 "include_ignored": {
                   "description": "默认跳过 runs、compact、memory_archive、blobs、.background_jobs、releases、workspace/runtime 与代码缓存；明确把 path 指向其中的目录也可搜索该目录。",
                   "type": "boolean"
+                },
+                "cursor": {
+                  "description": "传空字符串开启有序扫描；保留其余查询条件并原样传回上一页的 cursor，续页时省略 offset。",
+                  "type": "string"
                 }
               },
               "required": [
@@ -670,6 +683,17 @@
                   "maximum": 65535,
                   "minimum": 1,
                   "type": "integer"
+                },
+                "cursor": {
+                  "description": "list 下一页的 next_cursor。若返回 cursor_generation_changed，从第一页重启读取。",
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "limit": {
+                  "description": "list 每页上限，默认 50。达到上限时复制 next_cursor 继续读取。",
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
                 }
               },
               "required": [
@@ -842,7 +866,7 @@
                   "type": "string"
                 },
                 "cursor": {
-                  "description": "仅requests/tool_calls：原样使用上一页next_cursor并保持筛选；改scope/筛选后清空。",
+                  "description": "仅requests/tool_calls 使用。保留上一页 next_cursor、scope 和筛选。requests 游标固定首查历史窗口，来源换代时清空游标重新查询。",
                   "type": "string"
                 },
                 "message_ref": {
@@ -1366,12 +1390,12 @@
           "type": "function",
           "function": {
             "name": "remember",
-            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。",
+            "description": "提交当前owner的事实、事件或项目知识候选。正式保存须用户完整预览并确认；来源可信不等于批准，不把模型推断当已验证事实。替换/删除须entry_id，宿主冻结目标版本并在确认时CAS。用户亲口提供或明确要求保存用user_explicit；事实仅来自成功工具结果时用tool_verified并附精确evidence_refs。省略scope使用本人personal；personal/session不自填身份键，session不填有效时间，需时间过期用temporary。画像/称呼/长期偏好用update_persona，教训走lesson候选链。纠正已展示的记忆时用correct，原样传entry_id和version并给出verdict。反馈进入待审，正式记忆仍由原晋升流程修改。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "entry_id": {
-                  "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                  "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                   "type": "string"
                 },
                 "content": {
@@ -1458,13 +1482,14 @@
                   "type": "string"
                 },
                 "action": {
-                  "description": "add(默认)、list、replace、remove 或 batch。",
+                  "description": "add(默认)、list、replace、remove、batch 或 correct。",
                   "enum": [
                     "add",
                     "list",
                     "replace",
                     "remove",
-                    "batch"
+                    "batch",
+                    "correct"
                   ],
                   "type": "string"
                 },
@@ -1474,7 +1499,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "entry_id": {
-                        "description": "replace/remove 的正式长期记忆稳定编号；必须来自 list。",
+                        "description": "正式长期记忆编号。replace/remove 来自 list，correct 使用已展示的编号及版本。",
                         "type": "string"
                       },
                       "content": {
@@ -1581,6 +1606,26 @@
                 "cursor": {
                   "description": "仅 list 续页：原样传上一页回执的 next_cursor；首页省略。",
                   "type": "string"
+                },
+                "note": {
+                  "description": "仅 correct 的可选简短说明。",
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                "verdict": {
+                  "description": "仅 correct：错误、过时、不完整或已核实。",
+                  "enum": [
+                    "wrong",
+                    "outdated",
+                    "incomplete",
+                    "confirmed"
+                  ],
+                  "type": "string"
+                },
+                "version": {
+                  "description": "仅 correct：条目展示的版本。",
+                  "minimum": 1,
+                  "type": "integer"
                 }
               },
               "type": "object"
