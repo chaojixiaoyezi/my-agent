@@ -964,7 +964,8 @@ class SubAgentPersistenceService:
                 task,
                 allow_terminal_reactivation=allow_terminal_reactivation,
             ):
-                self.run_index.upsert(task)
+                if not self.run_index.has_published_projection(self.run_index._prepare_projection(task)):
+                    self.run_index.upsert(task)
                 return
             _merge_concurrent_capability_and_runner_state(self, task)
             _persist_task_inside_guard(
@@ -1067,6 +1068,10 @@ class SubAgentPersistenceService:
                     return (previous["status"], previous["ended_at"]) == (session["status"], now)
             if _runner_session_write_is_stale(payload, session):
                 return False
+            prev_session = (payload.get("attributes") or {}).get("runner_session") or {}
+            prev_session_id = prev_session.get("session_id") if isinstance(prev_session, dict) else None
+            prev_session_status = prev_session.get("status") if isinstance(prev_session, dict) else None
+            before_proj = self.run_index._prepare_projection(self.task_from_payload(payload))
             if verify_exit_identity:
                 # 物理退场发生在过去；补记原会话不得把任务最近心跳或业务状态更新时间拨回去。
                 payload["attributes"]["runner_session"] = dict(session)
@@ -1077,15 +1082,30 @@ class SubAgentPersistenceService:
             canonical_ref = _canonical_state_ref_from_payload(payload)
             if not canonical_ref:
                 raise FileNotFoundError(f"canonical subagent state missing for runner session: {run_id}")
-            self.run_index.mark_pending(run_id, task=initial_task)
+            after_task = self.task_from_payload(payload)
+            after_proj = self.run_index._prepare_projection(after_task)
+            same_runner_session = (
+                not verify_exit_identity
+                and bool(session.get("session_id"))
+                and prev_session_id == session.get("session_id")
+                and prev_session_status == session.get("status")
+            )
+            needs_run_index = not (
+                same_runner_session
+                and self.run_index.projection_relevant_matches(before_proj, after_proj)
+                and self.run_index.has_published_projection(after_proj)
+            )
+            if needs_run_index:
+                self.run_index.mark_pending(run_id, task=initial_task)
             write_private_json_file_atomic(Path(canonical_ref), payload)
             # list_runs 的文件指纹来自 locator；只刷新这个轻量文件，
             # 让列表入口及时看到新 heartbeat，不重建其余派生投影。
             locator = read_json_object_report(locator_path).payload
             if locator:
                 locator["updated_at"] = now
-                write_private_json_file_atomic(locator_path, locator)
-            self.run_index.upsert(self.task_from_payload(payload))
+                _write_private_locator_if_changed(locator_path, locator)
+            if needs_run_index:
+                self.run_index.upsert(after_task)
         return True
 
 
@@ -1192,20 +1212,14 @@ def _bounded_canonical_guard(guard_path: Path):
     @contextmanager
     def _guard():
         remaining = retry_remaining_seconds()
-        with ExitStack() as resources:
-            if remaining is None:
-                resources.enter_context(locked_json_path(guard_path))
-            else:
-                while True:
-                    try:
-                        resources.enter_context(locked_json_path(guard_path, blocking=False))
-                        break
-                    except BlockingIOError:
-                        rem = retry_remaining_seconds()
-                        if rem is None or rem <= 0:
-                            raise
-                        time.sleep(min(0.02, rem))
-            yield
+        if remaining is None:
+            with locked_json_path(guard_path):
+                yield
+        else:
+            if remaining <= 0:
+                raise BlockingIOError("canonical guard deadline expired")
+            with locked_json_path(guard_path, deadline_s=time.monotonic() + remaining):
+                yield
 
     return _guard()
 
@@ -1221,6 +1235,7 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
             raise ValueError("existing child identity changed")
         if selection is not None and not existing_subagent_selection_matches(task, selection):
             raise ValueError("existing child selection identity changed")
+        before_task = copy.deepcopy(task)
         before = asdict(task)
         reducer(task)
         after = asdict(task)
@@ -1229,7 +1244,13 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
         changed = {key for key in before if before[key] != after[key]}
         if changed - allowed:
             raise ValueError("existing child metadata reducer changed unrelated fields")
-        index = None
+        index = SubagentRunIndex(Path(workspace))
+        before_proj = index._prepare_projection(before_task)
+        after_proj = index._prepare_projection(task)
+        needs_run_index = not (
+            index.projection_relevant_matches(before_proj, after_proj)
+            and index.has_published_projection(after_proj)
+        )
         if changed:
             for key in changed - {"capability_requests"}:
                 payload[key] = copy.deepcopy(after[key])
@@ -1245,8 +1266,8 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
             canonical = _canonical_state_ref_from_payload(payload)
             if not canonical or not Path(canonical).is_file():
                 raise FileNotFoundError("existing child canonical state unavailable")
-            index = SubagentRunIndex(Path(workspace))
-            index.mark_pending(run_id, task=task)
+            if needs_run_index:
+                index.mark_pending(run_id, task=task)
             write_private_json_file_atomic(Path(canonical), payload)
         # 即使上次canonical已经发表而locator写失败，重试仍只补原locator、不重复递增版本。
         for path in dict.fromkeys((locator_path, locator_path.with_name("run.json"),
@@ -1259,8 +1280,10 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
                 updated = dict(locator, status_mirror=task.status, updated_at=task.updated_at)
                 if updated != locator:
                     write_private_json_file_atomic(path, updated)
-        (index if index is not None else SubagentRunIndex(Path(workspace))).upsert(task_from_payload(payload))
-        return task_from_payload(payload)
+        final_task = task_from_payload(payload)
+        if needs_run_index:
+            index.upsert(final_task)
+        return final_task
 
 
 # LLM: 只投影canonical中不随grant/终态变化的原前缀身份；不从时间截止或现在的OPEN集合猜过去，不写盘或签权限。
@@ -1347,7 +1370,7 @@ def _commit_task_inside_guard(
     authority_changed = previous is None or capability_authority_fields(previous) != capability_authority_fields(task)
     task.capability_revision = prior_capability_revision + int(authority_changed)
     task.state_revision = max(existing_revision, int(task.state_revision or 0)) + 1
-    task_dir, owner_projection = _prepare_and_write_state(service, task)
+    task_dir, owner_projection = _prepare_and_write_state(service, task, previous=previous)
     sync_derived_projections(service.manager, task, task_dir, owner_projection)
 
 
@@ -1531,11 +1554,27 @@ def _write_private_locator_if_changed(path: Path, locator_payload: dict[str, Any
     write_private_json_file_atomic(path, locator_payload)
 
 
+def _run_index_write_needed(
+    run_index: SubagentRunIndex,
+    previous: SubAgentTask | None,
+    task: SubAgentTask,
+) -> bool:
+    if previous is None:
+        return True
+    after_proj = run_index._prepare_projection(task)
+    before_proj = run_index._prepare_projection(previous)
+    if not run_index.projection_relevant_matches(before_proj, after_proj):
+        return True
+    return not run_index.has_published_projection(after_proj)
+
+
 # LLM: 详细状态只写原canonical；未来字段仅补充已知schema之外的键，不允许覆盖权限或身份字段。
 # 函数用途: 沿原事务准备并保存完整状态、未知字段及派生定位记录。
 def _prepare_and_write_state(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
+    *,
+    previous: SubAgentTask | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     sync_task_workspace_fields(service.workspace, task)
     task_dir = Path(task.task_dir)
@@ -1571,7 +1610,9 @@ def _prepare_and_write_state(
     extra = getattr(task, "_extra_fields", {})
     if extra:
         state.payload.update(copy.deepcopy({key: value for key, value in extra.items() if key not in state.payload}))
-    service.run_index.mark_pending(task.id, task=task)
+    needs_run_index = _run_index_write_needed(service.run_index, previous, task)
+    if needs_run_index:
+        service.run_index.mark_pending(task.id, task=task)
     write_agent_run_state(state)
     locator_payload = build_agent_state_locator(task, state)
     locator_dir = service.workspace / _directory_id_for_task(service, task)
@@ -1583,7 +1624,8 @@ def _prepare_and_write_state(
         task_dir / "run.json",
     )):
         _write_private_locator_if_changed(target_path, locator_payload)
-    service.run_index.upsert(task)
+    if needs_run_index:
+        service.run_index.upsert(task)
     from ...capability_updates import observe_capability_updates
     observe_capability_updates(service.manager, task)
     return task_dir, build_owner_agent_projection(task, state)

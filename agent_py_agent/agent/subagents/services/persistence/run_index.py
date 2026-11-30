@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -18,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 from sqlite3 import OperationalError
 from types import SimpleNamespace
+from weakref import WeakValueDictionary
 
 from ....common import nofollow_fs
 from ....common.audit_activation import structured_audit_source_worker_attributes
@@ -132,6 +134,38 @@ class _RunIndexConnection(TrackedSQLiteConnection):
     """池中的连接保留 SQLite 自身的检查点策略，归还只结束本次借用的游标。"""
 
 
+class _RunIndexWriteGate:
+    """Per-path condition variable to wake deadline-bounded writers without 20ms sleep polling."""
+
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.active_writers = 0
+
+
+_WRITE_GATES: WeakValueDictionary[str, _RunIndexWriteGate] = WeakValueDictionary()
+_WRITE_GATES_LOCK = threading.Lock()
+_PRE_STAGED_CAPACITY = threading.local()
+
+
+def _reset_write_gates_after_fork() -> None:
+    global _WRITE_GATES, _WRITE_GATES_LOCK
+    _WRITE_GATES, _WRITE_GATES_LOCK = WeakValueDictionary(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_write_gates_after_fork)
+
+
+def _write_gate_for(path: Path) -> _RunIndexWriteGate:
+    key = str(path.absolute())
+    with _WRITE_GATES_LOCK:
+        gate = _WRITE_GATES.get(key)
+        if gate is None:
+            gate = _RunIndexWriteGate()
+            _WRITE_GATES[key] = gate
+        return gate
+
+
 class _RunIndexPool(PooledSqlite):
     def __init__(self, index):
         self.read_only = index.read_only
@@ -140,8 +174,22 @@ class _RunIndexPool(PooledSqlite):
         self._check_stop_index = self._check_meta and not index.read_only
         self.workspace = index.workspace
         super().__init__(index.path, verify_open=index._open_verified, ensure_schema=index._ensure_schema)
+        self._write_gate = _write_gate_for(self.path)
         # 冷读实例之间共用同线程连接，且冷读从不借用可写连接。
         self._cache_kind = type(self), self.read_only
+
+    @contextmanager
+    def _writer_guard(self, state):
+        gate = self._write_gate
+        with super()._writer_guard(state):
+            with gate.condition:
+                gate.active_writers += 1
+            try:
+                yield
+            finally:
+                with gate.condition:
+                    gate.active_writers -= 1
+                    gate.condition.notify_all()
 
     @contextmanager
     def _open_guard(self, state):
@@ -342,7 +390,7 @@ class SubagentRunIndex:
             ON CONFLICT(run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
         END""",
         """CREATE TRIGGER IF NOT EXISTS stop_dirty_runs_update
-        AFTER UPDATE ON runs
+        AFTER UPDATE OF active, audit_epoch, pending ON runs
         WHEN NEW.pending = 0
         BEGIN
             UPDATE meta SET value = value + 1 WHERE key = 'stop_dirty_seq';
@@ -454,12 +502,21 @@ class SubagentRunIndex:
             "SELECT value FROM meta WHERE key='stop_index_ready'",
         ).fetchone()
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_dirty_seq', 1)")
+        trig_row = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='stop_dirty_runs_update'",
+        ).fetchone()
+        trigger_upgraded = (
+            trig_row is not None
+            and "UPDATE OF active, audit_epoch, pending" not in str(trig_row[0] or "")
+        )
+        if trigger_upgraded:
+            db.execute("DROP TRIGGER IF EXISTS stop_dirty_runs_update")
         for ddl in cls._STOP_PROJECTION_DDL:
             db.execute(ddl)
         has_runs = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
         complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
         dirty_exists = db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None
-        changed = (not had_table) or (not had_dirty_table) or (had_rev is None)
+        changed = (not had_table) or (not had_dirty_table) or (had_rev is None) or trigger_upgraded
 
         if had_rev is None:
             # 首次安装或从无修订号旧版/回退前 HEAD 升级：若库内已有 runs 行，必须经过一次完整核验回填。
@@ -599,6 +656,14 @@ class SubagentRunIndex:
     @contextmanager
     def _tracked_transaction(self, *, immediate):
         remaining = retry_remaining_seconds()
+        gate = self._pool._write_gate
+        pre_stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
+        pre_entry = pre_stack[-1] if pre_stack and not pre_stack[-1][2] else None
+        if pre_entry is not None:
+            pre_entry[2] = True
+        pre_changes = pre_entry[0] if pre_entry is not None else {}
+        pre_intent = pre_entry[1] if pre_entry is not None else None
+        raced_actual: dict[str, tuple[int] | None] = {}
         with ExitStack() as resources:
             if remaining is None:
                 db = resources.enter_context(self._pool.checkout(write=immediate))
@@ -619,27 +684,111 @@ class SubagentRunIndex:
                             )
                             if code not in busy_codes and "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
                                 raise
-                        rem = retry_remaining_seconds()
-                        if rem is None or rem <= 0:
-                            if isinstance(exc, BlockingIOError):
-                                raise
-                            raise BlockingIOError("subagent run index checkout deadline expired") from exc
-                        time.sleep(min(0.02, rem))
+                        with gate.condition:
+                            rem = retry_remaining_seconds()
+                            if rem is None or rem <= 0:
+                                if isinstance(exc, BlockingIOError):
+                                    raise
+                                raise BlockingIOError("subagent run index checkout deadline expired") from exc
+                            if isinstance(exc, BlockingIOError) and gate.active_writers > 0:
+                                gate.condition.wait_for(lambda: gate.active_writers == 0, timeout=rem)
+                            else:
+                                gate.condition.wait(timeout=min(rem, 0.05))
             db.run_creation_basis_changed = False
             db.owner_capacity_changes = {}
             yield db
             changed = db.run_creation_basis_changed
-            intent = None
-            if db.owner_capacity_changes:
-                from .owner_capacity import stage_capacity_changes
-
-                intent = stage_capacity_changes(self, db, db.owner_capacity_changes)
-        if intent is not None:
+            post_changes = dict(db.owner_capacity_changes)
+            if pre_intent is not None and pre_changes:
+                for rid in pre_changes:
+                    if rid not in post_changes:
+                        raced_actual[rid] = db.execute(
+                            "SELECT active FROM runs WHERE run_id=?", (rid,),
+                        ).fetchone()
+        remaining_changes = dict(post_changes)
+        if pre_intent is not None:
             from .owner_capacity import settle_capacity_changes
 
-            settle_capacity_changes(intent)
+            proj, project, gen, token, _staged_map = pre_intent
+            matched = {}
+            for rid, staged_row in pre_changes.items():
+                actual_row = post_changes[rid] if rid in post_changes else raced_actual.get(rid)
+                if actual_row == staged_row:
+                    matched[rid] = staged_row
+                    remaining_changes.pop(rid, None)
+            if matched:
+                settle_capacity_changes((proj, project, gen, token, matched))
+            for rid, staged_row in pre_changes.items():
+                if rid not in matched and rid not in post_changes:
+                    remaining_changes[rid] = raced_actual.get(rid)
+        if remaining_changes:
+            intent = self._stage_capacity_outside_tx(remaining_changes)
+            if intent is not None:
+                from .owner_capacity import settle_capacity_changes
+
+                settle_capacity_changes(intent)
         if changed:
             note_creation_commit(self.workspace)
+
+    def _stage_capacity_outside_tx(self, changes):
+        if not changes or self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return None
+        from .owner_capacity import stage_capacity_changes
+
+        if self.capacity_directory is not None:
+            return stage_capacity_changes(self, None, changes)
+        try:
+            with self.committed() as rdb:
+                return stage_capacity_changes(self, rdb, changes)
+        except SubagentRunIndexUnavailable:
+            return None
+
+    @contextmanager
+    def _pre_stage_capacity(self, changes):
+        intent = self._stage_capacity_outside_tx(changes) if changes else None
+        stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
+        if stack is None:
+            stack = _PRE_STAGED_CAPACITY.stack = []
+        stack.append([dict(changes or {}), intent, False])
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _pre_stage_changes_for_active(self, run_id: str, active: int) -> dict[str, tuple[int] | None]:
+        if self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return {}
+        try:
+            with self.committed() as rdb:
+                prev = rdb.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        except SubagentRunIndexUnavailable:
+            return {}
+        if (prev == (1,) and active == 0) or (prev != (1,) and active == 1):
+            return {run_id: (active,)}
+        return {}
+
+    def _pre_stage_changes_for_pending(self, run_id: str, *, can_reactivate: bool) -> dict[str, tuple[int] | None]:
+        if self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return {}
+        try:
+            with self.committed() as rdb:
+                prior = rdb.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        except SubagentRunIndexUnavailable:
+            return {}
+        if prior is None or (not prior[0] and can_reactivate):
+            return {run_id: (1,)}
+        return {}
+
+    def _pre_stage_changes_for_discard(self, run_id: str) -> dict[str, tuple[int] | None]:
+        if self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return {}
+        try:
+            with self.committed() as rdb:
+                if rdb.execute("SELECT 1 FROM runs WHERE run_id=? AND pending=1", (run_id,)).fetchone() is not None:
+                    return {run_id: None}
+        except SubagentRunIndexUnavailable:
+            pass
+        return {}
 
     def bind_capacity_directory(self, directory):
         """自定义项目目录的直接写者从同一已提交索引读原 owner 绑定。"""
@@ -761,7 +910,8 @@ class SubagentRunIndex:
             published = canonical.exists() or (self.workspace / run_id / "task.json").exists()
             recovery_json = _identity_key(recovery)
             can_reactivate = not task_status_in(task.status, SUBAGENT_ENDED_STATUSES)
-        with self.connect(write=True) as db:
+        pre_changes = self._pre_stage_changes_for_pending(run_id, can_reactivate=can_reactivate)
+        with self._pre_stage_capacity(pre_changes), self.connect(write=True) as db:
             prior = db.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if recovery_json is not None:
                 # 旧 committed 或没有恢复凭据的未知 pending 都不可因文件缺失而删除占位。
@@ -802,9 +952,53 @@ class SubagentRunIndex:
         """先从规范快照准备列，再在同一写事务中发表投影和调用方的 SQL。"""
         projection = self._prepare_projection(task)
         watch = self._watch_creation_basis()
-        with self.connect(write=True) as db:
+        pre_changes = self._pre_stage_changes_for_active(projection.run[0], projection.run[1])
+        with self._pre_stage_capacity(pre_changes), self.connect(write=True) as db:
             self._write_projection(db, projection, watch=watch)
             yield db
+
+    @staticmethod
+    def _projection_relevant_signature(projection: _RunProjection) -> tuple:
+        return (
+            projection.run[:3],
+            projection.membership,
+            projection.current_membership,
+            projection.skill_digest,
+            projection.lookup,
+            projection.system_name,
+            tuple(row[:-1] for row in projection.reusable),
+            projection.stop_obligations,
+        )
+
+    @classmethod
+    def projection_relevant_matches(cls, before: _RunProjection, after: _RunProjection) -> bool:
+        return cls._projection_relevant_signature(before) == cls._projection_relevant_signature(after)
+
+    def has_published_projection(self, projection: _RunProjection) -> bool:
+        """Fast read-only check that the run already has a committed, non-pending projection."""
+        run_id, active, epoch, _ = projection.run
+        try:
+            with self.committed() as db:
+                db.execute("BEGIN")
+                row = db.execute(
+                    "SELECT active, audit_epoch, pending FROM runs WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if row != (active, epoch, 0):
+                    return False
+                if db.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone() is not None:
+                    return False
+                if db.execute("SELECT 1 FROM stop_dirty_runs WHERE run_id=?", (run_id,)).fetchone() is not None:
+                    return False
+                if db.execute("SELECT parent_id, cover_open FROM run_lookup WHERE run_id=?", (run_id,)).fetchone() != projection.lookup[1:]:
+                    return False
+                if set(db.execute("SELECT scope_id, kind, run_id FROM membership WHERE run_id=?", (run_id,))) != set(projection.membership):
+                    return False
+                if set(db.execute("SELECT scope_id, kind, run_id, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?", (run_id,))) != set(projection.stop_obligations):
+                    return False
+                return True
+        except SubagentRunIndexUnavailable:
+            return False
 
     def _prepare_projection(self, task) -> _RunProjection:
         run_id = validate_opaque_id(task.id, kind="run_id")
@@ -870,11 +1064,18 @@ class SubagentRunIndex:
         run_id, active, _, _ = projection.run
         before = self._creation_basis(db, run_id) if watch and not db.run_creation_basis_changed else None
         previous_active = db.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        db.execute("INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
-                   "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0 "
-                   "WHERE (runs.active,runs.audit_epoch,runs.updated,runs.pending) IS NOT "
-                   "(excluded.active,excluded.audit_epoch,excluded.updated,excluded.pending)",
-                   projection.run)
+        runs_changed = db.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,0) ON CONFLICT(run_id) DO UPDATE SET "
+            "active=excluded.active,audit_epoch=excluded.audit_epoch,updated=excluded.updated,pending=0 "
+            "WHERE (runs.active,runs.audit_epoch,runs.pending) IS NOT "
+            "(excluded.active,excluded.audit_epoch,0)",
+            projection.run,
+        ).rowcount
+        if not runs_changed:
+            db.execute(
+                "UPDATE runs SET updated=? WHERE run_id=? AND updated IS NOT ?",
+                (projection.run[3], run_id, projection.run[3]),
+            )
         existing_members = set(db.execute(
             "SELECT scope_id,kind,run_id FROM membership WHERE run_id=?", (run_id,),
         ))
@@ -884,15 +1085,31 @@ class SubagentRunIndex:
             db.executemany("DELETE FROM membership WHERE scope_id=? AND kind=? AND run_id=?", sorted(removed_members))
         if added_members := desired_members - existing_members:
             db.executemany("INSERT INTO membership VALUES (?,?,?)", sorted(added_members))
-        existing_stop = db.execute(
-            "SELECT scope_id,kind,run_id,stop_open,stop_exit_at FROM stop_obligations WHERE run_id=?", (run_id,),
-        ).fetchall()
-        desired_stop_set = set(projection.stop_obligations)
-        if set(existing_stop) != desired_stop_set or len(existing_stop) != len(desired_stop_set):
+        if not projection.stop_obligations:
             db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
-            if projection.stop_obligations:
-                db.executemany("INSERT INTO stop_obligations VALUES (?,?,?,?,?)", projection.stop_obligations)
-        self._acknowledge_stop_dirty_run(db, run_id, max_rev=self._stop_dirty_seq(db))
+        else:
+            keep_clauses = " OR ".join("(scope_id=? AND kind=?)" for _ in projection.stop_obligations)
+            keep_params: list[object] = [run_id]
+            for scope_id, kind, _, _, _ in projection.stop_obligations:
+                keep_params.extend((scope_id, kind))
+            db.execute(
+                f"DELETE FROM stop_obligations WHERE run_id=? AND NOT ({keep_clauses})",
+                keep_params,
+            )
+            db.executemany(
+                "INSERT INTO stop_obligations VALUES (?,?,?,?,?) ON CONFLICT(scope_id,kind,run_id) DO UPDATE SET "
+                "stop_open=excluded.stop_open,stop_exit_at=excluded.stop_exit_at "
+                "WHERE (stop_obligations.stop_open,stop_obligations.stop_exit_at) IS NOT "
+                "(excluded.stop_open,excluded.stop_exit_at)",
+                projection.stop_obligations,
+            )
+        if (
+            runs_changed
+            or removed_members
+            or added_members
+            or db.execute("SELECT 1 FROM stop_dirty_runs WHERE run_id=?", (run_id,)).fetchone() is not None
+        ):
+            self._acknowledge_stop_dirty_run(db, run_id, max_rev=self._stop_dirty_seq(db))
         self._write_skill_reference_fingerprint(db, run_id, projection.skill_digest)
         if any(row[1] == "status" and row[0] in SUBAGENT_ENDED_STATUSES for row in previous_members):
             previous_members = set()
@@ -903,24 +1120,35 @@ class SubagentRunIndex:
                    "parent_id=excluded.parent_id,cover_open=excluded.cover_open "
                    "WHERE (run_lookup.parent_id,run_lookup.cover_open) IS NOT "
                    "(excluded.parent_id,excluded.cover_open)", projection.lookup)
-        existing_system_name = db.execute(
-            "SELECT run_id,parent_id,depth,ordinal FROM system_names WHERE run_id=?", (run_id,),
-        ).fetchone()
-        if existing_system_name != projection.system_name:
+        if projection.system_name is None:
             db.execute("DELETE FROM system_names WHERE run_id=?", (run_id,))
-            if projection.system_name is not None:
-                db.execute("INSERT INTO system_names VALUES (?,?,?,?)", projection.system_name)
-        existing_reusable = db.execute(
-            "SELECT kind,identity,parent_id,root_id,role,write_roots,display_identity,run_id,updated "
-            "FROM reusable WHERE run_id=?", (run_id,),
-        ).fetchall()
-        desired_reusable_set = set(projection.reusable)
-        if set(existing_reusable) != desired_reusable_set or len(existing_reusable) != len(desired_reusable_set):
+        else:
+            db.execute(
+                "INSERT INTO system_names VALUES (?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
+                "parent_id=excluded.parent_id,depth=excluded.depth,ordinal=excluded.ordinal "
+                "WHERE (system_names.parent_id,system_names.depth,system_names.ordinal) IS NOT "
+                "(excluded.parent_id,excluded.depth,excluded.ordinal)",
+                projection.system_name,
+            )
+        if not projection.reusable:
             db.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
-            if projection.reusable:
-                db.executemany("INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?)", projection.reusable)
+        else:
+            kinds = tuple(row[0] for row in projection.reusable)
+            placeholders = ",".join("?" for _ in kinds)
+            db.execute(f"DELETE FROM reusable WHERE run_id=? AND kind NOT IN ({placeholders})", (run_id, *kinds))
+            db.executemany(
+                "INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,run_id) DO UPDATE SET "
+                "identity=excluded.identity,parent_id=excluded.parent_id,root_id=excluded.root_id,"
+                "role=excluded.role,write_roots=excluded.write_roots,display_identity=excluded.display_identity,"
+                "updated=excluded.updated "
+                "WHERE (reusable.identity,reusable.parent_id,reusable.root_id,reusable.role,"
+                "reusable.write_roots,reusable.display_identity,reusable.updated) IS NOT "
+                "(excluded.identity,excluded.parent_id,excluded.root_id,excluded.role,"
+                "excluded.write_roots,excluded.display_identity,excluded.updated)",
+                projection.reusable,
+            )
         db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
-        if previous_active != (active,):
+        if (previous_active == (1,) and active == 0) or (previous_active != (1,) and active == 1):
             self._record_capacity_change(db, run_id)
         if before is not None and before != self._creation_basis(db, run_id):
             db.run_creation_basis_changed = True
@@ -1916,7 +2144,12 @@ class SubagentRunIndex:
                         locks.enter_context(locked_json_path(guard, blocking=False))
                     if any(self._inventory_observation(path) != stamp for path, stamp in sources.items()):
                         return 0
-            with self.connect(write=True) as db:
+            pre_changes = (
+                self._pre_stage_changes_for_active(projection.run[0], projection.run[1])
+                if prepared is not None and projection is not None
+                else {}
+            )
+            with self._pre_stage_capacity(pre_changes), self.connect(write=True) as db:
                 ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()
                 if ready != (1,) or db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone():
                     return 0
@@ -1979,7 +2212,8 @@ class SubagentRunIndex:
     # LLM: 仅服务在 canonical 锁内确认首存未发表后可调用；已有提交投影绝不因缺文件被删除。
     # 函数用途: 清除一个已证明没有发表过的 pending 首存占位。
     def discard_unpublished(self, run_id: str) -> None:
-        with self.connect(write=True) as db:
+        pre_changes = self._pre_stage_changes_for_discard(run_id)
+        with self._pre_stage_capacity(pre_changes), self.connect(write=True) as db:
             if db.execute("SELECT 1 FROM run_lookup WHERE run_id=?", (run_id,)).fetchone():
                 raise ValueError("published run cannot be discarded")
             changed = db.execute("DELETE FROM membership WHERE run_id=?", (run_id,)).rowcount

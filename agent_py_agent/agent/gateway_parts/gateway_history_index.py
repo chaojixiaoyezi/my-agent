@@ -22,7 +22,11 @@ from pathlib import Path
 from threading import Condition, Lock
 from weakref import WeakValueDictionary
 
-from ..common.json_io import append_private_jsonl_records, write_private_text_file_atomic
+from ..common.json_io import (
+    append_private_jsonl_records,
+    locked_json_path,
+    write_private_text_file_atomic,
+)
 from ..common.nofollow_fs import (
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -198,21 +202,10 @@ class GatewayHistoryIndex:
         with ExitStack() as resources:
             if deadline is None:
                 resources.enter_context(locked_file_transition(self.transition))
+                conn = resources.enter_context(private_projection_connection(self.path))
             else:
-                while True:
-                    try:
-                        resources.enter_context(locked_file_transition(self.transition, blocking=False))
-                        break
-                    except BlockingIOError:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise
-                        time.sleep(min(0.01, remaining))
-            conn = resources.enter_context(
-                private_projection_connection(self.path)
-                if deadline is None
-                else private_projection_connection(self.path, blocking=False, deadline=deadline)
-            )
+                resources.enter_context(locked_json_path(self.transition, deadline_s=deadline))
+                conn = resources.enter_context(private_projection_connection(self.path, deadline=deadline))
             conn.row_factory = sqlite3.Row
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in {0, _SCHEMA_VERSION}:
