@@ -510,7 +510,7 @@ class SubAgentPersistenceService:
             return self.backfill_run_index(batch_size=64)
         # 正常写者刚发 pending 时不在创建门内等待它的文件锁。
         # 已稳定的兄弟行仍可恢复，真正未结行继续由原持久责任保护。
-        recovery = self._recover_prepared_pending(64, lambda publish: publish(), defer_busy=True)
+        recovery = self._recover_prepared_pending(64, lambda publish: publish(), report_contention=True)
         return {**self.run_index.coverage(), **recovery, "loaded": 0,
                 "stop_ready": self.run_index.stop_readiness()["stop_ready"]}
 
@@ -541,7 +541,7 @@ class SubAgentPersistenceService:
                     errors.append({"run_id": run_id, "error_type": type(exc).__name__})
         return {"recovered": recovered, "discarded": discarded, "errors": errors}
 
-    def _recover_prepared_pending(self, batch_size, commit, *, defer_busy=False):
+    def _recover_prepared_pending(self, batch_size, commit, *, report_contention=False):
         identity = self._run_index_identity()
         report = {"recovered": 0, "discarded": 0, "errors": []}
         for record in self.run_index.pending_rows(batch_size=batch_size):
@@ -554,7 +554,7 @@ class SubAgentPersistenceService:
                 with nonblocking_sqlite_checkout():
                     result = commit(lambda: self._commit_pending(identity, record, prepared))
             except BlockingIOError as exc:
-                if not defer_busy:
+                if not report_contention:
                     raise
                 report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
                 continue

@@ -147,6 +147,48 @@ def test_declarations_must_stay_static_literals(tmp_path):
         _gate().run_gate(root)
 
 
+@pytest.mark.parametrize(("declaration", "expected"), [
+    ('static_keys = ("audit_enabled",)\nKEYS = frozenset(static_keys)\n', {"audit_enabled", "local"}),
+    ('KEYS = frozenset({"audit_enabled"})\nKEYS = build()\n', None),
+    ('from .parameter_registry import DEPLOYMENT_ONLY_KEYS as KEYS\n', None),
+])
+def test_imported_deployment_key_declaration_is_still_static(tmp_path, declaration, expected):
+    registry = "agent_py_agent/agent/settings/parameter_registry.py"
+    root = _repo(tmp_path, **{
+        registry: "from .host_keys import KEYS as HOST_KEYS\nDEPLOYMENT_ONLY_KEYS = HOST_KEYS | frozenset({'local'})\n",
+        "agent_py_agent/agent/settings/host_keys.py": declaration,
+    })
+    gate = _gate()
+    if expected is not None:
+        assert gate.module_literal(gate.Repo(root), registry, "DEPLOYMENT_ONLY_KEYS") == expected
+    else:
+        with pytest.raises(gate.GateError, match="must stay a static literal"):
+            gate.module_literal(gate.Repo(root), registry, "DEPLOYMENT_ONLY_KEYS")
+
+
+@pytest.mark.parametrize(("deployment", "tunable"), [(True, False), (False, False), (True, True)])
+def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tunable):
+    config = "agent_py_agent/agent/settings/config.py"
+    yaml = "agent_py_agent/config/agent_config.yaml"
+    registry = "agent_py_agent/agent/settings/parameter_registry.py"
+    user_config = "agent_py_agent/agent/settings/user_config_capability.py"
+    root = _repo(tmp_path, **{
+        config: _FILES[config].replace("import dataclass", "import dataclass, field").replace(
+            "audit_enabled: bool = True", 'audit_enabled: bool = True\n'
+            '            topology_enabled: bool = field(default=True, metadata={"effect": "restart_gateway"})'),
+        yaml: _FILES[yaml] + "topology_enabled: true\n",
+        registry: _FILES[registry].replace('"audit_enabled"', '"audit_enabled", "topology_enabled"')
+        if deployment else _FILES[registry],
+        user_config: _FILES[user_config].replace('"max_tokens": None', '"max_tokens": None, "topology_enabled": None')
+        if tunable else _FILES[user_config],
+    })
+    rules = _rules(root)
+    if deployment and not tunable:
+        assert rules == set()
+    else:
+        assert ("A-RESTART-SCOPE", "topology_enabled") in rules
+
+
 def test_baseline_is_shrink_only(tmp_path):
     gate = _gate()
     root = _repo(tmp_path, **{"agent_py_agent/agent/feature.py": "def scan(*, bounded: bool = False):\n    return 1\n"})

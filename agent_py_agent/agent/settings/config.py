@@ -429,8 +429,10 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     netns_veth_ipv6_pool: str = field(default=NETNS_AGENT_FIELDS["veth_ipv6_pool"], kw_only=True)
     netns_table_name: str = field(default=NETNS_AGENT_FIELDS["table_name"], kw_only=True)
     netns_command_timeout_seconds: float = field(default=NETNS_AGENT_FIELDS["command_timeout_seconds"], kw_only=True)
-    netns_ipv6_enabled: bool = field(default=NETNS_AGENT_FIELDS["ipv6_enabled"], kw_only=True)
-    netns_benchmark_resolution_allowed: bool = field(default=NETNS_AGENT_FIELDS["benchmark_resolution_allowed"], kw_only=True)
+    netns_ipv6_enabled: bool = field(default=NETNS_AGENT_FIELDS["ipv6_enabled"], kw_only=True,
+                                    metadata={"effect": "restart_gateway"})
+    netns_benchmark_resolution_allowed: bool = field(default=NETNS_AGENT_FIELDS["benchmark_resolution_allowed"],
+                                                    kw_only=True, metadata={"effect": "restart_gateway"})
     netns_gateway_port_drop_mode: str = field(default=NETNS_AGENT_FIELDS["gateway_port_drop_mode"], kw_only=True)
     netns_lease_dir: str = field(default=NETNS_AGENT_FIELDS["lease_dir"], kw_only=True)
     netns_audit_flush_max_events: int = field(default=NETNS_AGENT_FIELDS["audit_flush_max_events"], kw_only=True)
