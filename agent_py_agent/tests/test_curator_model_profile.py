@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,6 +146,8 @@ def test_unusable_reference_and_owner_default_is_a_typed_failure_with_id(host, t
     # 用本地正午及同一时钟下的消息，避免前一日日终优先拿走本次 session_close。
     now = datetime(2026, 9, 24, 12).astimezone()
     store, _, _ = _conversation(tmp_path / "curator", 2, started_at=now.timestamp() - 10)
+    # 本例验证模型诊断，给共享 CI 工位上的真实消息读取留出时间。
+    config = replace(config, retention_scan_slice_ms=1_000)
     service = _service(tmp_path / "curator", backend, store, config)
     service.request("session_close")
     failed = service.run_if_due(now=now)
