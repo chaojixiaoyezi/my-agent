@@ -10,10 +10,14 @@ import pytest
 from agent_py_agent.agent.gateway_parts import (
     control_service,
     input_delivery_service,
+    io,
     request_active_index,
     stop_convergence,
 )
-from agent_py_agent.agent.gateway_parts.control_operation_service import drain_stop_obligations
+from agent_py_agent.agent.gateway_parts.control_operation_service import (
+    _STOP_RESPONSE_MARGIN_SECONDS,
+    drain_stop_obligations,
+)
 from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, read_json_file
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
@@ -399,3 +403,112 @@ def test_warm_peer_busy_defers_exclusion_without_borrowing_new_targets(tmp_path,
         assert (paths.terminal / original.name).is_file() and claimed[0].path.read_bytes() == peer_bytes
         if later is not None:
             assert later.is_file() and not read_json_file(later).get("cancel_requested")
+
+
+@pytest.mark.parametrize("peer_session", ["c-2", "c-1"])
+def test_late_queue_member_busy_preserves_original_stop_witness(tmp_path, monkeypatch, peer_session):
+    with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        ensure_gateway_folders(paths)
+
+        def ask(session, label):
+            code, result = _post(server, agent, "/ask", {
+                "conversation_id": session, "prompt": label, "metadata": {"message_id": label},
+            }, conversation=session)
+            assert code == 202
+            return paths.inbox / f"{result['request_id']}.json"
+
+        original = ask("c-1", "before-freeze")
+        while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+            pass
+        native_frontiers = request_active_index.read_active_frontiers
+        native_snapshot = control_service.read_json_snapshot
+        native_receipt = input_delivery_service._read_input_receipt_report
+        peer = claimed = None
+        busy = True
+        refused = []
+
+        with ThreadPoolExecutor(1) as worker:
+            def enqueue_after_capture(inbox, shards):
+                nonlocal peer
+                if peer is None:
+                    peer = worker.submit(ask, peer_session, "after-freeze").result(timeout=5)
+                return native_frontiers(inbox, shards)
+
+            def move_after_probe(path, **options):
+                nonlocal claimed
+                if path == peer and claimed is None:
+                    claimed = worker.submit(claim_request, paths, peer).result(timeout=5)
+                    assert claimed is not None and not peer.exists()
+                return native_snapshot(path, **options)
+
+            def hold_peer_receipt(paths_, path, **options):
+                if busy and claimed is not None and path.stem == peer.stem and options.get("snapshot_only"):
+                    refused.append(path.stem)
+                    return GatewayJsonReadReport({}, {"error_type": "BlockingIOError"}, lock_busy=True)
+                return native_receipt(paths_, path, **options)
+
+            monkeypatch.setattr(request_active_index, "read_active_frontiers", enqueue_after_capture)
+            monkeypatch.setattr(control_service, "read_json_snapshot", move_after_probe)
+            monkeypatch.setattr(input_delivery_service, "_read_input_receipt_report", hold_peer_receipt)
+            code, initial = _post(server, agent, "/client/turn-stop", {
+                "conversation_id": "c-1", "message_id": "stop-late-peer-busy", "scope": "thread",
+            })
+
+        assert refused and code == 202 and initial["delivery_status"] == "unknown"
+        operation = initial["operation_id"]
+        receipt_path = paths.root / "control_operations" / f"{operation}.json"
+        manifest = read_json_file(receipt_path)["stop_manifest"]
+        assert manifest["pending_queue_coverage"]["names"] == [original.name]
+        assert manifest["candidates"]["requests"] == [original.stem]
+        outside = claimed.path.read_bytes()
+        busy = False
+        drain_stop_obligations(agent, paths)
+        code, settled = _post(server, agent, f"/control-status/{operation}", None, method="GET")
+        assert code == 200 and settled["operation_id"] == operation
+        assert (settled["control_state"] == "completed") == (peer_session == "c-2")
+        assert (settled["delivery_status"] == "accepted") == (peer_session == "c-2")
+        assert claimed.path.read_bytes() == outside
+        assert (paths.terminal / original.name).is_file()
+
+
+def test_first_stop_retries_native_inventory_inside_remaining_http_time(tmp_path, monkeypatch):
+    with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        ensure_gateway_folders(paths)
+        code, queued = _post(server, agent, "/ask", {
+            "conversation_id": "c-1", "prompt": "原请求", "metadata": {"message_id": "queue-before-pressure"},
+        })
+        assert code == 202
+        original = queued["request_id"]
+        while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+            pass
+        reads = []
+
+        @contextmanager
+        def native_after_pressure(path, **options):
+            if path == request_active_index._database(paths.inbox) and options.get("read_only"):
+                reads.append(options["deadline"])
+                if len(reads) == 1:
+                    raise ProjectionReadUnavailableError(
+                        "control FD quota", reason="control_fd_capacity", retryable=True,
+                    )
+            with private_projection_connection(path, **options) as db:
+                yield db
+
+        remaining = _STOP_RESPONSE_MARGIN_SECONDS / 2
+        monkeypatch.setattr(io, "gateway_request_remaining_seconds", lambda: remaining)
+        monkeypatch.setattr(request_active_index, "private_projection_connection", native_after_pressure)
+        code, initial = _post(server, agent, "/client/turn-stop", {
+            "conversation_id": "c-1", "message_id": "last-http-window", "scope": "thread",
+        })
+
+        assert code in (200, 202)
+        assert len(reads) >= 2 and reads[0] is None and reads[1] is not None
+        operation = initial["operation_id"]
+        receipt_path = paths.root / "control_operations" / f"{operation}.json"
+        assert read_json_file(receipt_path)["stop_manifest"]["candidates"]["requests"] == [original]
+        drain_stop_obligations(agent, paths)
+        code, settled = _post(server, agent, f"/control-status/{operation}", None, method="GET")
+        assert code == 200 and settled["control_state"] == "completed"
+        proofs = settled["details"]["convergence"]["proofs"]
+        assert all(proofs[key] is True for key in ("cancel_delivered", "physical_exit",
+                                                   "terminal_committed", "capacity_released"))

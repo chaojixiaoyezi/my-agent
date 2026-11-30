@@ -58,6 +58,7 @@ from .io import (
 )
 from .paths import GatewayPaths
 from .queue_service import QueuedStopCleanupPending
+from .request_active_index import _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS
 
 _CONTROL_OPERATION_SCHEMA = "gateway_control_operation.v2"
 _CONTROL_INPUT_DIGEST_LEGACY_VERSION = 1
@@ -914,10 +915,15 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     # 首次准备草案只附加目标；展示线程随 executing 发布，保留原 prepared 的逐字段见证。
     execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
     effect_scope = _receipt_scope(receipt, scope.event_hub)
-    wait_until = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
+    now = time.monotonic()
+    wait_until = now + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
     fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
+    # 原清单尚未冻结时，复用索引短重读预算。收敛预留不能使尚有 HTTP 余量的首次读取直接降级。
+    queue_deadline = max(wait_until, now + _first_stop_wait_seconds(
+        _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS, reserve_response_margin=False,
+    )) if fence else None
     manifest = receipt.stop_manifest or freeze_stop_manifest(
-        agent, paths, effect_scope, prepare_fence=fence, queue_deadline=wait_until if fence else None)
+        agent, paths, effect_scope, prepare_fence=fence, queue_deadline=queue_deadline)
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
     keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
     if keep_prepared:
@@ -974,11 +980,12 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
                                  first=True)
 
 
-def _first_stop_wait_seconds(limit: float) -> float:
+def _first_stop_wait_seconds(limit: float, *, reserve_response_margin: bool = True) -> float:
     from .io import gateway_request_remaining_seconds
 
     remaining = gateway_request_remaining_seconds()
-    return limit if remaining is None else max(0.0, min(limit, remaining - _STOP_RESPONSE_MARGIN_SECONDS))
+    margin = _STOP_RESPONSE_MARGIN_SECONDS if reserve_response_margin else 0.0
+    return limit if remaining is None else max(0.0, min(limit, remaining - margin))
 
 
 # LLM: 同 ID 重试与后台车道共用：只推进冻结目标。acted 未知（首次执行中途结束）时在冻结过滤器下重跑原停止逻辑，

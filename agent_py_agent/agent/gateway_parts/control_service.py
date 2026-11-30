@@ -3078,12 +3078,16 @@ def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, 
             if not name.endswith(".json"):
                 return False
             if cold:
-                if _stop_peer_exclusion(paths, name, scope) is not True:
-                    return False
+                excluded = _stop_peer_exclusion(paths, name, scope)
+                if excluded is not True:
+                    return excluded
                 continue
             if path.parent == paths.inbox and _spool_folder_absent(path) is True:
                 path = paths.processing / name
             record, certain = _stop_queue_original(paths, path, scope)
+        except BlockingIOError:
+            # 已冻结原成员，只把新见名字的归属留给同一份清单复核。
+            return None
         except (OSError, ValueError, DataCorruptionError):
             return False
         if not certain or record is not None:
