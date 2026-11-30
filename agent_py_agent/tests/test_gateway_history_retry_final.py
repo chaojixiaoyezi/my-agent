@@ -473,9 +473,13 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         if previous_pending is not None:
             assert pending['lease_epoch'] > previous_pending['lease_epoch']
         previous_pending = pending
-        delay = max(0, pending['not_before_at'] - time.time())
+        not_before = pending['not_before_at']
+        delay = max(0, not_before - time.time())
         assert delay < retries_deadline - time.monotonic()
-        time.sleep(delay)
+        # 宿主的独立历史车道在原请求退避时仍会推进。手动派发也须继续驱动它，不能每次退避只处理一片。
+        while time.monotonic() < retries_deadline and (delay := not_before - time.time()) > 0:
+            if not maintain_gateway_history_repairs(limit=4):
+                time.sleep(min(.01, delay))
     assert response.is_file(), (request_id, previous_pending)
     result = json.loads(response.read_text())
     if cancel_before_requeue:
