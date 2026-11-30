@@ -1895,30 +1895,33 @@ class NetnsEgressManager:
         host = [ip]
         sandbox = [ip, "netns", "exec", topo.netns_name, ip]
 
-        def run(prefix, *args, step):
+        def run(prefix: list[str], args: tuple[str, ...], *, step: str) -> None:
             self._run_checked([*prefix, *args], step=step, timeout=timeout)
 
-        run(host, "link", "add", topo.veth_host, "address", host_mac, "type", "veth", "peer", "name",
-            topo.veth_ns, "address", ns_mac, step="veth_add")
+        run(host, ("link", "add", topo.veth_host, "address", host_mac, "type", "veth", "peer", "name",
+                   topo.veth_ns, "address", ns_mac), step="veth_add")
         handle.veth_created = True
-        run(host, "link", "set", topo.veth_ns, "netns", topo.netns_name, step="veth_move")
-        run(host, "addr", "add", f"{topo.host_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_host, step="host_veth_addr4")
-        run(sandbox, "addr", "add", f"{topo.ns_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_ns, step="ns_veth_addr4")
+        run(host, ("link", "set", topo.veth_ns, "netns", topo.netns_name), step="veth_move")
+        run(host, ("addr", "add", f"{topo.host_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_host),
+            step="host_veth_addr4")
+        run(sandbox, ("addr", "add", f"{topo.ns_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_ns),
+            step="ns_veth_addr4")
         if topo.host_ipv6:
             # 规范租约已排除地址冲突。对端 MAC 在创建时固定，默认拒绝无需放行 ND 多播。
-            run(host, "-6", "addr", "add", f"{topo.host_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_host,
-                "nodad", step="host_veth_addr6")
-            run(sandbox, "-6", "addr", "add", f"{topo.ns_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_ns,
-                "nodad", step="ns_veth_addr6")
-        run(host, "link", "set", topo.veth_host, "up", step="host_veth_up")
-        run(sandbox, "link", "set", topo.veth_ns, "up", step="ns_veth_up")
-        run(sandbox, "route", "add", "default", "via", topo.host_ipv4, "dev", topo.veth_ns, step="ns_route_default4")
+            run(host, ("-6", "addr", "add", f"{topo.host_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_host,
+                       "nodad"), step="host_veth_addr6")
+            run(sandbox, ("-6", "addr", "add", f"{topo.ns_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_ns,
+                          "nodad"), step="ns_veth_addr6")
+        run(host, ("link", "set", topo.veth_host, "up"), step="host_veth_up")
+        run(sandbox, ("link", "set", topo.veth_ns, "up"), step="ns_veth_up")
+        run(sandbox, ("route", "add", "default", "via", topo.host_ipv4, "dev", topo.veth_ns),
+            step="ns_route_default4")
         if topo.host_ipv6:
-            run(host, "-6", "neigh", "replace", topo.ns_ipv6, "lladdr", ns_mac, "nud", "permanent", "dev",
-                topo.veth_host, step="host_veth_neigh6")
-            run(sandbox, "-6", "neigh", "replace", topo.host_ipv6, "lladdr", host_mac, "nud", "permanent", "dev",
-                topo.veth_ns, step="ns_veth_neigh6")
-            run(sandbox, "-6", "route", "add", "default", "via", topo.host_ipv6, "dev", topo.veth_ns,
+            run(host, ("-6", "neigh", "replace", topo.ns_ipv6, "lladdr", ns_mac, "nud", "permanent", "dev",
+                       topo.veth_host), step="host_veth_neigh6")
+            run(sandbox, ("-6", "neigh", "replace", topo.host_ipv6, "lladdr", host_mac, "nud", "permanent", "dev",
+                          topo.veth_ns), step="ns_veth_neigh6")
+            run(sandbox, ("-6", "route", "add", "default", "via", topo.host_ipv6, "dev", topo.veth_ns),
                 step="ns_route_default6")
 
     def _prepare_recovery_intent(self, lease: NetnsSubnetLease, handle: NetnsEgressHandle) -> dict:
