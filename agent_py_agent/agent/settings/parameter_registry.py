@@ -673,11 +673,33 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         "配置容量预览：0关闭独立Web/SSE流池，飞书不占此池；auto 按本进程容量画像取 max(128, 派生值)，显式值超过 FD 预算时截断；"
         "保存后重启Gateway加载，未探测当前实例",
     ),
+    "gateway_http_max_request_workers": (
+        lambda config: effective_capacity_value(config, "gateway_http_max_request_workers"),
+        "§2.2 容量键：同时参与推导 gw-exec 执行池上限（min(全局在途, max(8×CPU, 单用户在途, 本值))）；"
+        "实际生效值见 /status capacity_profile.keys 与 health.runtime.execution.gw_exec_pool；保存后重启Gateway生效",
+    ),
+    "gateway_global_inflight_limit": (
+        lambda config: effective_capacity_value(config, "gateway_global_inflight_limit"),
+        "§2.2 容量键：同时作为 gw-exec 执行池上限（min(全局在途, max(8×CPU, 单用户在途, HTTP请求线程数))）的天花板；"
+        "实际生效值见 /status capacity_profile.keys 与 health.runtime.execution.gw_exec_pool；保存后重启Gateway生效",
+    ),
+    "gateway_user_inflight_limit": (
+        lambda config: effective_capacity_value(config, "gateway_user_inflight_limit"),
+        "§2.2 容量键：同时作为单用户在 gw-exec 执行池的并发上限并参与推导池规模；"
+        "实际生效值见 /status capacity_profile.keys 与 health.runtime.execution.gw_exec_pool；保存后重启Gateway生效",
+    ),
     **{key: ((lambda config, key=key: effective_capacity_value(config, key)),
              "§2.2 容量键：auto 在 Gateway 启动时取 max(现值, 派生值) 并受物理上限截断，无画像（CLI）取现值；显式整数优先，"
              "只被物理上限截断；实际 requested/effective/reason 见 /status capacity_profile.keys；保存后重启Gateway生效")
        for key in AUTO_CAPACITY_KEYS
-       if key not in {"gateway_event_fallback_poll_seconds", "gateway_http_control_lane_workers", "gateway_native_stream_max"}},
+       if key not in {
+           "gateway_event_fallback_poll_seconds",
+           "gateway_http_control_lane_workers",
+           "gateway_native_stream_max",
+           "gateway_http_max_request_workers",
+           "gateway_global_inflight_limit",
+           "gateway_user_inflight_limit",
+       }},
     "max_tokens": (effective_max_output_tokens, "未测量/探针的兜底上限：不超过窗口 ÷ 4，窗口没填时按 128000 算；"
                    "已计量且配置共享总窗口的请求可用配置天花板，仍须逐次减去实际输入和安全余量"),
     "memory_compact_summary_max_output_tokens": (_compact_output_reserve,

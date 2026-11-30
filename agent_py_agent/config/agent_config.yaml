@@ -614,11 +614,11 @@ gateway_request_timeout: 300
 # - gateway_processing_timeout_seconds 用来判断 processing 请求是否已经卡死。
 # - gateway_request_max_attempts：processing 租约实际卡死的累计失败上限，默认 2 即首次重排、再次卡死归档 failed。
 #   服务重启接续同一回合不占失败次数；旧 attempts 只记执行代次。0 表示不卡死次数上限，未知副作用门不放宽。
-# 每个用户同时处理的请求上限，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 max(128, 全局在途/4)）；也作为事件中心每个主题的订阅者上限，超出请求仍排队。
+# 每个用户同时处理的请求上限，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 max(128, 全局在途/4)）；也作为单用户在 gw-exec 执行池与事件中心每个主题的并发/订阅上限，超出请求仍排队。
 gateway_user_inflight_limit: auto
 # 后台服务同时最多处理多少个请求（所有会话加在一起），默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值500；派生 clamp(16×CPU, 500, FD预算/4)）。
 # 一般远远用不到；显式整数超过 FD 预算时按 FD 预算截断并在 /status 写明理由；想限制资源占用时才需要调小。
-# 同一个数也是 Gateway 里同时在跑的后台子代理总数上限（所有批次与各层合计，超出的排队），以及后台派工批次的工位数。
+# 同一个数也是 gw-exec 执行池最大线程数（min(全局在途, max(8×CPU, 单用户在途, HTTP请求线程数))）的上界、Gateway 里同时在跑的后台子代理总数上限，以及后台派工批次的工位数。
 gateway_global_inflight_limit: auto
 # Gateway 待领请求的准入容量，四个上限分别用 0 关闭。字节上限按已准入的待领请求合计算。
 gateway_inbox_owner_pending_limit: 32
@@ -1372,7 +1372,7 @@ agents_source_network_enabled: false
 # PARAM-W0 集中参数声明：配置保存后需重启 Gateway（CLI 下次启动）加载，不作即时热更新承诺。
 # HTTP 监听等待队列容量，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 min(somaxconn, clamp(32×CPU, 128, 4096))），范围1..65535；超过内核 somaxconn 时按其截断；等待接纳不等于正在处理，重启加载。
 gateway_http_listen_backlog: auto
-# HTTP普通请求线程池大小，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值32；派生 clamp(4×CPU, 32, 512)），范围1..1024；按需创建且线程不回收，3.14t下突发后保留的内存约为峰值线程数×单请求峰值，重启加载。
+# HTTP普通请求线程池大小，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值32；派生 clamp(4×CPU, 32, 512)），范围1..1024；同时参与推导 gw-exec 执行池上限（min(全局在途, max(8×CPU, 单用户在途, 本值))）；按需创建且线程不回收，3.14t下突发后保留的内存约为峰值线程数×单请求峰值，重启加载。
 gateway_http_max_request_workers: auto
 # HTTP已接纳的排队和执行请求总量（也是停泊长轮询容量），默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值256；派生 max(256, min(FD预算/4, 64×CPU))），至少等于请求线程数，显式值超过 FD 预算时截断；不等同业务inflight，重启加载。
 gateway_http_max_outstanding_requests: auto

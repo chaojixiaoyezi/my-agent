@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..backends.request_content import compact_source_supported
 from ..common.cancellation import ToolCancelled
-from ..io.sqlite_scope import sqlite_connection_scope
+from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
 from ..tooling.runtime_contracts import ToolChoice
 from .channels import project_user_reply
@@ -390,8 +390,7 @@ def conversation_scope(
 
 
 # LLM: 使用原只读来源或本次加载的来源生成候选；summarizer仅由可信宿主提供，typed取消及原checkpoint/CAS边界不变。
-# 函数用途: 计量并一次提交会话摘要，保留原游标及失败边界；不替宿主再次准备恢复请求。
-@sqlite_connection_scope(enabled=True)
+# 函数用途: 分三阶段执行摘要（短 DB 读准备 -> 无 SQLite 作用域的网络摘要 -> 短 DB CAS 提交），不跨网络持有连接作用域。
 def prepare_conversation_context(
     agent: SimpleAgent,
     store: ConversationStore,
@@ -403,12 +402,13 @@ def prepare_conversation_context(
     """Load the uncompacted tail and compact it before it crosses the runtime policy."""
     from ..backends.request_budget import RequestBudgetExceeded
 
-    try:
-        prepared = _prepare_compact_request(agent, store, thread, options, summarizer=summarizer)
-    except RequestBudgetExceeded as exc:
-        raise ConversationCompactError("配置的摘要输出预算无法容纳", code="COMPACT_INVALID_OUTPUT_BUDGET") from exc
-    if isinstance(prepared, ConversationCompactResult):
-        return prepared
+    with sqlite_connection_scope(enabled=True):
+        try:
+            prepared = _prepare_compact_request(agent, store, thread, options, summarizer=summarizer)
+        except RequestBudgetExceeded as exc:
+            raise ConversationCompactError("配置的摘要输出预算无法容纳", code="COMPACT_INVALID_OUTPUT_BUDGET") from exc
+        if isinstance(prepared, ConversationCompactResult):
+            return prepared
     return _execute_compact_request(prepared)
 
 
@@ -736,7 +736,8 @@ def _execute_compact_request(request: _CompactRunRequest) -> ConversationCompact
         if request.standalone_usage:
             from .auxiliary_model_call import settle_standalone_model_usage
 
-            settle_standalone_model_usage(request)
+            with sqlite_connection_scope(enabled=True):
+                settle_standalone_model_usage(request)
     _emit_compact_progress(
         request,
         phase="completed",
@@ -1019,7 +1020,8 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
     partition_count = 1
     trigger_fallback: _CompactCandidate | None = None
     rejected = _RejectedCandidates(request)
-    provider_surface = _resolved_provider_surface(request)
+    with sqlite_connection_scope(enabled=True):
+        provider_surface = _resolved_provider_surface(request)
     for partition_index, (compact_rows, ordinary_tail) in enumerate(partitions):
         retained_tail = concatenate_message_rows((ordinary_tail, protected_suffix))
         raise_if_compact_interrupted(request.interrupt_check)
@@ -1045,17 +1047,19 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
         except Exception as exc:
             raise_if_compact_interrupted(request.interrupt_check)
             if trigger_fallback is not None:
-                return _commit_or_reject_trigger_fallback(
-                    request,
-                    trigger_fallback,
-                    rejected,
-                )
+                with sqlite_connection_scope(enabled=True):
+                    return _commit_or_reject_trigger_fallback(
+                        request,
+                        trigger_fallback,
+                        rejected,
+                    )
             code = compact_exception_code(exc)
-            if code == COMPACT_VISION_SUMMARY_FAILED:
-                # 随图摘要的 typed 失败只写线程代次标记，不进熔断；同代次下一次压缩自动改走归档引用。
-                record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
-            else:
-                _record_request_compact_failure(request, code=code)
+            with sqlite_connection_scope(enabled=True):
+                if code == COMPACT_VISION_SUMMARY_FAILED:
+                    # 随图摘要的 typed 失败只写线程代次标记，不进熔断；同代次下一次压缩自动改走归档引用。
+                    record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
+                else:
+                    _record_request_compact_failure(request, code=code)
             raise
         _emit_compact_progress(
             request,
@@ -1068,7 +1072,8 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
             candidate = None
             continue
         if candidate.projected_tokens_after <= request.policy.recovery_target_tokens:
-            return _commit_or_reject_trigger_fallback(request, candidate, rejected)
+            with sqlite_connection_scope(enabled=True):
+                return _commit_or_reject_trigger_fallback(request, candidate, rejected)
         if (
             trigger_fallback is None
             or candidate.projected_tokens_after
@@ -1077,13 +1082,15 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
             trigger_fallback = candidate
 
     if trigger_fallback is not None:
-        return _commit_or_reject_trigger_fallback(request, trigger_fallback, rejected)
+        with sqlite_connection_scope(enabled=True):
+            return _commit_or_reject_trigger_fallback(request, trigger_fallback, rejected)
 
     error = ConversationCompactError(
         "conversation compact candidate did not fit the input trigger and known output reserve",
         code="COMPACT_CANDIDATE_TOO_LARGE", capacity=rejected.capacity(),
     )
-    _record_request_compact_failure(request, code=error.code)
+    with sqlite_connection_scope(enabled=True):
+        _record_request_compact_failure(request, code=error.code)
     raise error
 
 
@@ -1302,64 +1309,68 @@ def _build_compact_candidate(
     media_facts = (media_archive_facts(compact_rows)
                    if media_decision is not None and media_decision.policy != MEDIA_POLICY_OFF else MediaArchiveFacts())
     media_decision = _candidate_prefix_media_decision(request.agent, provider_surface, compact_rows, media_decision, media_facts)
-    # 已证明主前缀由同一后端直接读取媒体，不为其另发视觉探针；归档决策仅用于结果。
-    if (media_decision is not None and media_facts.blocks > 0
-            and not (provider_surface is not None and provider_surface.transcript_prefix is not None)):
-        media_decision = _resolve_summary_vision_candidate(
-            request.agent, media_decision, request.request_id, request.run_id,
-        )
-    base_summary = (request.compact_context.view.summary if request.compact_context is not None
-                    else request.thread.summary)
-    base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
-                     else request.thread.compact_operation_evidence)
-    evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
-    media_outcome: list[CompactMediaDecision] = []
-    landmark_outcome: list[_LandmarkRebuild] = []
-    provider_outcome: list[dict[str, object]] = []
-    from .compact_remote import provider_compaction_content
+    # 网络摘要和视觉探针期间绝不持有任何活跃 SQLite 连接作用域（包含外层调用者残留的空闲缓存连接）。
+    release_idle_scope_connections()
+    with sqlite_connection_scope(enabled=False):
+        # 已证明主前缀由同一后端直接读取媒体，不为其另发视觉探针；归档决策仅用于结果。
+        if (media_decision is not None and media_facts.blocks > 0
+                and not (provider_surface is not None and provider_surface.transcript_prefix is not None)):
+            media_decision = _resolve_summary_vision_candidate(
+                request.agent, media_decision, request.request_id, request.run_id,
+            )
+        base_summary = (request.compact_context.view.summary if request.compact_context is not None
+                        else request.thread.summary)
+        base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
+                         else request.thread.compact_operation_evidence)
+        evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
+        media_outcome: list[CompactMediaDecision] = []
+        landmark_outcome: list[_LandmarkRebuild] = []
+        provider_outcome: list[dict[str, object]] = []
+        from .compact_remote import provider_compaction_content
 
-    previous_provider_compaction = (provider_compaction_content(request.compact_context.view.provider_compaction)
-                                    if request.compact_context is not None else "")
-    selected_summarizer = summarizer if summarizer is not None else request.summarizer
-    summary = (_summarize if selected_summarizer is None else selected_summarizer)(
-        request.agent,
-        base_summary,
-        evidence,
-        compact_rows,
-        call=_CompactSummaryCall(
-            thread_id=request.thread.thread_id,
-            custom_instructions=request.custom_instructions,
-            request_id=request.request_id,
-            run_id=request.run_id,
-            task_id=request.task_id,
-            compact_generation=request.thread.compact_generation,
-            provider_surface=(replace(provider_surface, transcript_prefix=None)
-                              if request.idle_compact and provider_surface is not None else provider_surface),
-            interrupt_check=request.interrupt_check,
-            tool_source_records=request.tool_source.source_records if request.tool_source is not None else (),
-            tool_source_ir_history=request.tool_source.source_ir_history if request.tool_source is not None else (),
-            preserve_complete_fallback=request.request_projector is not None,
-            media_policy=media_decision.policy if media_decision is not None else MEDIA_POLICY_OFF,
-            media_archived=media_facts.blocks > 0,
-            media_decision=media_decision,
-            media_facts=media_facts,
-            media_outcome=media_outcome,
-            landmark_outcome=landmark_outcome,
-            provider_outcome=provider_outcome,
-            previous_provider_compaction=previous_provider_compaction,
-            calibration=request.calibration,
-            idle_compact=request.idle_compact,
-            source_progress=lambda covered, total: _emit_compact_progress(
-                request, phase="progress", stage="summarizing",
-                percent=progress_range[0] + int((progress_range[1] - progress_range[0]) * covered / max(1, total)),
+        previous_provider_compaction = (provider_compaction_content(request.compact_context.view.provider_compaction)
+                                        if request.compact_context is not None else "")
+        selected_summarizer = summarizer if summarizer is not None else request.summarizer
+        summary = (_summarize if selected_summarizer is None else selected_summarizer)(
+            request.agent,
+            base_summary,
+            evidence,
+            compact_rows,
+            call=_CompactSummaryCall(
+                thread_id=request.thread.thread_id,
+                custom_instructions=request.custom_instructions,
+                request_id=request.request_id,
+                run_id=request.run_id,
+                task_id=request.task_id,
+                compact_generation=request.thread.compact_generation,
+                provider_surface=(replace(provider_surface, transcript_prefix=None)
+                                  if request.idle_compact and provider_surface is not None else provider_surface),
+                interrupt_check=request.interrupt_check,
+                tool_source_records=request.tool_source.source_records if request.tool_source is not None else (),
+                tool_source_ir_history=request.tool_source.source_ir_history if request.tool_source is not None else (),
+                preserve_complete_fallback=request.request_projector is not None,
+                media_policy=media_decision.policy if media_decision is not None else MEDIA_POLICY_OFF,
+                media_archived=media_facts.blocks > 0,
+                media_decision=media_decision,
+                media_facts=media_facts,
+                media_outcome=media_outcome,
+                landmark_outcome=landmark_outcome,
+                provider_outcome=provider_outcome,
+                previous_provider_compaction=previous_provider_compaction,
+                calibration=request.calibration,
+                idle_compact=request.idle_compact,
+                source_progress=lambda covered, total: _emit_compact_progress(
+                    request, phase="progress", stage="summarizing",
+                    percent=progress_range[0] + int((progress_range[1] - progress_range[0]) * covered / max(1, total)),
+                ),
             ),
-        ),
-    )
+        )
     final_media = media_outcome[-1] if media_outcome else media_decision
     if (final_media is not None and final_media.policy == MEDIA_POLICY_ARCHIVED_REFS
             and final_media.reason == COMPACT_VISION_SUMMARY_FAILED):
         # 看图小请求一次都没成功：写同代次标记；若本次提交失败，同代次重试直接选归档引用，不再发看图请求。
-        record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
+        with sqlite_connection_scope(enabled=True):
+            record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
     if not str(summary or "").strip():
         # 60TUI-2.7：任何摘要器（含宿主注入的）给出空或只有空白的摘要都是失败；在计量与提交前拒绝，保留上一检查点。
         raise ConversationCompactError(

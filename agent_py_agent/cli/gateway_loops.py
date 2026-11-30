@@ -1289,8 +1289,11 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
     return lanes
 
 
-def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
-    """按可用 CPU 和原准入额度派生短业务片容量，空席由多个 owner 轮转借用。"""
+def _runnable_gateway_worker_limits(
+    limits: AdmissionLimits,
+    config: object | None = None,
+) -> tuple[int, int]:
+    """按可用 CPU、HTTP 请求并发与原准入额度派生 gw-exec 短业务片容量，空席由多个 owner 轮转借用。"""
     process_cpu_count = getattr(os, "process_cpu_count", None)
     available = process_cpu_count() if process_cpu_count is not None else None
     if available is None and hasattr(os, "sched_getaffinity"):
@@ -1298,7 +1301,20 @@ def _runnable_gateway_worker_limits(limits: AdmissionLimits) -> tuple[int, int]:
             available = len(os.sched_getaffinity(0))
         except OSError:
             available = None
-    running = min(limits.global_inflight, max(2, available or os.cpu_count() or 1))
+    cpus = max(1, available or os.cpu_count() or 1)
+    http_workers = 0
+    if config is not None:
+        raw_http = getattr(config, "gateway_http_max_request_workers", 0)
+        try:
+            parsed_http = int(raw_http)
+        except (TypeError, ValueError):
+            parsed_http = 0
+        if parsed_http > 0:
+            http_workers = parsed_http
+    # gw-exec 执行片承载工具 I/O、SQLite 等待与模型续接，按 I/O 并发需求扩展上限，
+    # 再由 DurableDaemonThreadPoolExecutor(resident_core=True) 在空闲后回收超出核心数的弹性线程。
+    target = max(2, cpus * 8, limits.user_inflight, http_workers)
+    running = min(limits.global_inflight, target)
     return running, min(limits.user_inflight, running)
 
 
@@ -1359,7 +1375,7 @@ class _RequestDispatcher:
                     ))
                 return subscriptions.pop_all().close
 
-        running, owner_running = _runnable_gateway_worker_limits(self.limits)
+        running, owner_running = _runnable_gateway_worker_limits(self.limits, config=self.bootstrap_agent.config)
         diagnostics = getattr(context, "exec_diagnostics", None)
         watch = None
         seconds = getattr(self.bootstrap_agent.config, "gateway_exec_stall_seconds", 0.0)
@@ -1390,6 +1406,16 @@ class _RequestDispatcher:
 
             diagnostics.watch = watch
             register_health_provider("execution", "gw_exec_stall", diagnostics.public_status)
+            register_health_provider(
+                "execution",
+                "gw_exec_pool",
+                lambda max_workers=running, owner_max_workers=owner_running, ready_max_workers=ready_running, idle_seconds=idle_timeout: {
+                    "max_workers": max_workers,
+                    "owner_max_workers": owner_max_workers,
+                    "ready_max_workers": ready_max_workers,
+                    "idle_retire_seconds": idle_seconds,
+                },
+            )
         self._request_futures = {}
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
@@ -3270,10 +3296,21 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             body_error = exc
             raise
         finally:
-            _cleanup_preserving_error(
-                lambda: (_release_all_curator_pins(self), self._retain_owner_planner_scopes(set())),
-                body_error,
-            )
+            def _cleanup_curator_and_scopes() -> None:
+                with _curator_state_lock(self):
+                    owner_inflight = getattr(self, "_curator_owner_inflight", None)
+                    if isinstance(owner_inflight, dict):
+                        owner_inflight.clear()
+                    active_owners = getattr(self, "_curator_active_owners", None)
+                    if isinstance(active_owners, dict):
+                        active_owners.clear()
+                    retire_futures = getattr(self, "_curator_retire_futures", None)
+                    if isinstance(retire_futures, list):
+                        retire_futures.clear()
+                    _release_all_curator_pins(self)
+                self._retain_owner_planner_scopes(set())
+
+            _cleanup_preserving_error(_cleanup_curator_and_scopes, body_error)
 
     # LLM: 异常由 typed 退避组件隔离，不能终止 supervisor、消费事件或修改 Goal；慢流中的执行不经过此门。
     # LLM: 仅本宿主关闭期间的typed中断不计业务失败；其它异常仍沿原退避与结构化诊断。
@@ -3368,7 +3405,12 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._next_watch_recovery_at = 0.0
         # 后台记忆策展唤醒:节流扫描 + 独立 in-flight 去重(见 _run_due_curators)。
         self._next_curator_run_at = 0.0
+        self._curator_async_enabled = True
+        self._curator_lock = threading.RLock()
         self._curator_inflight: dict[object, object] = {}
+        self._curator_owner_inflight: dict[object, object] = {}
+        self._curator_active_owners: dict[int, object] = {}
+        self._curator_retire_futures: list[object] = []
         self._curator_pin_stacks: dict[object, ExitStack] = {}
         # 纯记忆 owner 只在拿到 curator worker 后临时实例化；完成即逐出，避免历史用户常驻吃内存。
         self._curator_soft_agent_ids: set[int] = set()
@@ -3723,17 +3765,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         只负责「按时唤醒」:到期判断/租约/失败退避/journal 回滚全在 run_if_due 内部,
         调度器不做重复判断(curator.py:164 run_if_due 自带 pending/turn/interval/daily 触发)。
         提取批次的 LLM 调用可能耗时几十秒,必须丢进独立有界线程池并做 in-flight 去重。
-        它不能复用主会话后台池：历史 owner 积压曾同时占满 8 个工位，让真实 child lifecycle
-        wake 排在记忆整理之后。单 owner 异常只记录不中断其他 owner(健壮性)。
-
-        每日全局配额(LLM 提取烧钱,防失控):紧急车道(pending reason/active lease,事故必办)
-        不受配额约束;常规车道(interval/daily/turn 轮询,归档类晚一天无害)占用配额,
-        当日满了就顺延明天——配额账本落盘,重启不丢。
+        冷 owner 解析/构造与慢退场同样下放到预热/策展后台池，绝不阻塞后台主循环。
         """
         soft_agent_ids = getattr(self, "_curator_soft_agent_ids", set())
         self._curator_soft_agent_ids = soft_agent_ids
         pool = getattr(self, "_owner_pool", None)
-        _retire_finished_curators(self, soft_agent_ids, pool)
+        async_enabled = bool(getattr(self, "_curator_async_enabled", False))
+        _retire_finished_curators(self, soft_agent_ids, pool, async_teardown=async_enabled)
         now = time.monotonic()
         if not _background_curation_enabled(self._base_agent) or now < self._next_curator_run_at:
             return
@@ -3742,7 +3780,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         )
         available = max(
             0,
-            _memory_curator_workers(self._base_agent) - len(self._curator_inflight),
+            _memory_curator_workers(self._base_agent) - _curator_inflight_total(self),
         )
         if available <= 0:
             return
@@ -3778,10 +3816,11 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if quota <= 0:
             return True  # 配额关闭 = 不限额
         today = utc_now_iso()[:10]
-        if self._curator_quota_date != today:
-            self._curator_quota_date = today
-            self._curator_quota_count = 0
-        return self._curator_quota_count < quota
+        with _curator_state_lock(self):
+            if self._curator_quota_date != today:
+                self._curator_quota_date = today
+                self._curator_quota_count = 0
+            return self._curator_quota_count < quota
 
     # LLM: 额度0只取消准入限制，实际消费仍沿原date/count记账；不改变真实执行后的调用时机或建立第二账。
     # 函数用途: 在真实Curator事务执行后更新每日消费记录，不限额也保留计数与持久化。
@@ -3792,15 +3831,18 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         not_due(interval 未到/无新消息),没烧 LLM 也照样扣(真机:当日配额被推到
         3651)。按 run 结果记账后,配额 ≈ 实际 LLM 消耗。按日滚动,落盘重启不丢。"""
         today = utc_now_iso()[:10]
-        if self._curator_quota_date != today:
-            self._curator_quota_date = today
-            self._curator_quota_count = 0
-        self._curator_quota_count += 1
-        if self._curator_quota_path is not None:
+        with _curator_state_lock(self):
+            if self._curator_quota_date != today:
+                self._curator_quota_date = today
+                self._curator_quota_count = 0
+            self._curator_quota_count += 1
+            count = self._curator_quota_count
+            quota_path = self._curator_quota_path
+        if quota_path is not None:
             try:
-                self._curator_quota_path.parent.mkdir(parents=True, exist_ok=True)
-                self._curator_quota_path.write_bytes(
-                    hot_json.dumps({"date": today, "count": self._curator_quota_count}, sort_keys=True).encode("utf-8")
+                quota_path.parent.mkdir(parents=True, exist_ok=True)
+                quota_path.write_bytes(
+                    hot_json.dumps({"date": today, "count": count}, sort_keys=True).encode("utf-8")
                 )
             except OSError:
                 pass  # 配额账本写失败不阻塞策展(内存计数仍在)
@@ -4023,6 +4065,42 @@ def _pool_for_owner(
     return primary_pool
 
 
+_curator_async_warmup_local = threading.local()
+
+
+def _curator_state_lock(supervisor: object):
+    lock = getattr(supervisor, "_curator_lock", None)
+    return lock if lock is not None else nullcontext()
+
+
+def _curator_candidate_dedup_key(candidate: object) -> object:
+    if hasattr(candidate, "provider") and hasattr(candidate, "owner_kind") and hasattr(candidate, "owner_id"):
+        return (candidate.provider, candidate.owner_kind, candidate.owner_id)
+    try:
+        hash(candidate)
+        return candidate
+    except TypeError:
+        return ("id", id(candidate))
+
+
+def _reap_curator_owner_inflight_locked(supervisor: object) -> None:
+    owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+    if not isinstance(owner_inflight, dict):
+        return
+    for owner_key, future in list(owner_inflight.items()):
+        if getattr(future, "done", lambda: True)():
+            owner_inflight.pop(owner_key, None)
+
+
+def _curator_inflight_total(supervisor: object) -> int:
+    with _curator_state_lock(supervisor):
+        _reap_curator_owner_inflight_locked(supervisor)
+        inflight = getattr(supervisor, "_curator_inflight", {})
+        owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+        pending = len(owner_inflight) if isinstance(owner_inflight, dict) else 0
+        return len(inflight) + pending
+
+
 def _curator_pin_store(supervisor: object) -> dict[object, ExitStack]:
     pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
     if not isinstance(pin_stacks, dict):
@@ -4031,24 +4109,31 @@ def _curator_pin_store(supervisor: object) -> dict[object, ExitStack]:
     return pin_stacks
 
 
-def _release_curator_pin(supervisor: object, key: object) -> None:
-    pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
-    if not isinstance(pin_stacks, dict):
-        return
-    stack = pin_stacks.pop(key, None)
-    if stack is None:
-        return
+def _close_curator_pin_stack(key: object, stack: ExitStack) -> None:
     try:
         stack.close()
     except Exception as exc:
         _print_gateway_loop_error("gateway_memory_curator.pin_release", str(key), exc)
 
 
-def _release_all_curator_pins(supervisor: object) -> None:
-    pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
-    if not isinstance(pin_stacks, dict):
+def _release_curator_pin(supervisor: object, key: object) -> None:
+    with _curator_state_lock(supervisor):
+        pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
+        if not isinstance(pin_stacks, dict):
+            return
+        stack = pin_stacks.pop(key, None)
+    if stack is None:
         return
-    for key in list(pin_stacks):
+    _close_curator_pin_stack(key, stack)
+
+
+def _release_all_curator_pins(supervisor: object) -> None:
+    with _curator_state_lock(supervisor):
+        pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
+        if not isinstance(pin_stacks, dict):
+            return
+        keys = list(pin_stacks)
+    for key in keys:
         _release_curator_pin(supervisor, key)
 
 
@@ -4059,10 +4144,11 @@ def _pin_loaded_curator_agent(
 ) -> None:
     if agent is getattr(supervisor, "_base_agent", None):
         return
-    pin_stacks = _curator_pin_store(supervisor)
     key = id(agent)
-    if key in pin_stacks:
-        return
+    with _curator_state_lock(supervisor):
+        pin_stacks = _curator_pin_store(supervisor)
+        if key in pin_stacks:
+            return
     for current_pool in _iter_loaded_owner_pools(supervisor, pool):
         hard_agents = getattr(current_pool, "hard_agents", None)
         pin = getattr(current_pool, "pin", None)
@@ -4076,26 +4162,97 @@ def _pin_loaded_curator_agent(
         except BaseException:
             stack.close()
             raise
-        pin_stacks[key] = stack
+        with _curator_state_lock(supervisor):
+            pin_stacks = _curator_pin_store(supervisor)
+            if key in pin_stacks:
+                duplicate = True
+            else:
+                pin_stacks[key] = stack
+                duplicate = False
+        if duplicate:
+            stack.close()
         return
+
+
+def _finish_curator_teardown(
+    items: list[tuple[object, ExitStack | None, bool]],
+    pool: object | None,
+    managed_pool: object | None,
+) -> None:
+    for key, stack, is_soft in items:
+        if stack is not None:
+            _close_curator_pin_stack(key, stack)
+        if is_soft:
+            _evict_soft_curator_agent(pool, key, managed_pool=managed_pool)
+
+
+def _reap_curator_retire_futures(supervisor: object) -> None:
+    with _curator_state_lock(supervisor):
+        retire_futures = getattr(supervisor, "_curator_retire_futures", None)
+        if not isinstance(retire_futures, list) or not retire_futures:
+            return
+        still_running: list[object] = []
+        done: list[object] = []
+        for future in retire_futures:
+            if getattr(future, "done", lambda: True)():
+                done.append(future)
+            else:
+                still_running.append(future)
+        retire_futures[:] = still_running
+    for future in done:
+        exc_getter = getattr(future, "exception", None)
+        if callable(exc_getter):
+            try:
+                err = exc_getter()
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                _print_gateway_loop_error("gateway_memory_curator.teardown", "curator-teardown", err)
 
 
 def _retire_finished_curators(
     supervisor: object,
     soft_agent_ids: set[object],
     pool: object | None,
+    *,
+    async_teardown: bool = False,
 ) -> None:
-    inflight = getattr(supervisor, "_curator_inflight", {})
-    managed = getattr(supervisor, "_managed_owner_pool", None)
-    for key, future in list(inflight.items()):
-        if not getattr(future, "done", lambda: True)():
-            continue
-        inflight.pop(key, None)
-        _release_curator_pin(supervisor, key)
-        if key not in soft_agent_ids:
-            continue
-        soft_agent_ids.discard(key)
-        _evict_soft_curator_agent(pool, key, managed_pool=managed)
+    _reap_curator_retire_futures(supervisor)
+    teardown_items: list[tuple[object, ExitStack | None, bool]] = []
+    with _curator_state_lock(supervisor):
+        _reap_curator_owner_inflight_locked(supervisor)
+        inflight = getattr(supervisor, "_curator_inflight", {})
+        active_owners = getattr(supervisor, "_curator_active_owners", None)
+        pin_stacks = getattr(supervisor, "_curator_pin_stacks", None)
+        managed = getattr(supervisor, "_managed_owner_pool", None)
+        for key, future in list(inflight.items()):
+            if not getattr(future, "done", lambda: True)():
+                continue
+            inflight.pop(key, None)
+            if isinstance(active_owners, dict):
+                active_owners.pop(key, None)
+            stack = pin_stacks.pop(key, None) if isinstance(pin_stacks, dict) else None
+            was_soft = key in soft_agent_ids
+            if was_soft:
+                soft_agent_ids.discard(key)
+            if stack is not None or was_soft:
+                teardown_items.append((key, stack, was_soft))
+    if not teardown_items:
+        return
+    if async_teardown and getattr(supervisor, "_curator_async_enabled", False):
+        get_warmup = getattr(supervisor, "_get_owner_warmup_executor", None)
+        if callable(get_warmup):
+            try:
+                future = get_warmup().submit(_finish_curator_teardown, teardown_items, pool, managed)
+            except Exception:
+                future = None
+            if future is not None:
+                with _curator_state_lock(supervisor):
+                    retire_futures = getattr(supervisor, "_curator_retire_futures", None)
+                    if isinstance(retire_futures, list):
+                        retire_futures.append(future)
+                return
+    _finish_curator_teardown(teardown_items, pool, managed)
 
 
 # LLM: 软代理逐出只是内存清理，不是权限或调度门；逐出失败不得阻塞其他所有者的记忆整理车道。
@@ -4162,30 +4319,41 @@ def _resolve_curator_candidate(
         peek = getattr(target_pool, "peek", None)
         loaded = peek(candidate) if callable(peek) else None
         if loaded is not None:
-            if supervisor is not None and id(loaded) not in getattr(supervisor, "_curator_inflight", {}):
-                pin_stacks = _curator_pin_store(supervisor)
-                pin = getattr(target_pool, "pin", None)
-                if id(loaded) not in pin_stacks and callable(pin):
-                    stack = ExitStack()
-                    try:
-                        stack.enter_context(pin(loaded, touch=False))
-                        pin_stacks[id(loaded)] = stack
-                    except Exception:
-                        stack.close()
-                        if callable(peek) and peek(candidate) is None:
-                            loaded = None
-                        else:
-                            raise
+            if supervisor is not None:
+                with _curator_state_lock(supervisor):
+                    already_inflight = id(loaded) in getattr(supervisor, "_curator_inflight", {})
+                    already_pinned = id(loaded) in _curator_pin_store(supervisor)
+                if not already_inflight and not already_pinned:
+                    pin = getattr(target_pool, "pin", None)
+                    if callable(pin):
+                        stack = ExitStack()
+                        try:
+                            stack.enter_context(pin(loaded, touch=False))
+                            with _curator_state_lock(supervisor):
+                                if id(loaded) in _curator_pin_store(supervisor) or id(loaded) in getattr(supervisor, "_curator_inflight", {}):
+                                    duplicate = True
+                                else:
+                                    _curator_pin_store(supervisor)[id(loaded)] = stack
+                                    duplicate = False
+                            if duplicate:
+                                stack.close()
+                        except Exception:
+                            stack.close()
+                            if callable(peek) and peek(candidate) is None:
+                                loaded = None
+                            else:
+                                raise
             if loaded is not None:
                 return loaded, True
         if supervisor is not None:
             state, urgent = _cold_curator_precheck(supervisor, candidate)
             if state == "not_due" or (_startup_grace_active(supervisor) and not urgent):
                 return None, True
-            builds = getattr(supervisor, "_curator_cold_builds", 0)
-            if builds >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT:
-                return None, True
-            supervisor._curator_cold_builds = builds + 1
+            if not getattr(_curator_async_warmup_local, "active", False):
+                builds = getattr(supervisor, "_curator_cold_builds", 0)
+                if builds >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT:
+                    return None, True
+                supervisor._curator_cold_builds = builds + 1
         acquire_pinned = getattr(target_pool, "acquire_pinned", None)
         if supervisor is not None and callable(acquire_pinned):
             stack = ExitStack()
@@ -4195,20 +4363,33 @@ def _resolve_curator_candidate(
                 stack.close()
                 raise
             key = id(agent)
-            if key in getattr(supervisor, "_curator_inflight", {}) or key in _curator_pin_store(supervisor):
+            with _curator_state_lock(supervisor):
+                if key in getattr(supervisor, "_curator_inflight", {}) or key in _curator_pin_store(supervisor):
+                    duplicate = True
+                else:
+                    _curator_pin_store(supervisor)[key] = stack
+                    duplicate = False
+            if duplicate:
                 stack.close()
-            else:
-                _curator_pin_store(supervisor)[key] = stack
             return agent, True
         agent = target_pool.get(candidate, hard=False)
         pin = getattr(target_pool, "pin", None)
         if supervisor is not None and agent is not None and callable(pin):
             key = id(agent)
-            if key not in getattr(supervisor, "_curator_inflight", {}) and key not in _curator_pin_store(supervisor):
+            with _curator_state_lock(supervisor):
+                need_pin = key not in getattr(supervisor, "_curator_inflight", {}) and key not in _curator_pin_store(supervisor)
+            if need_pin:
                 stack = ExitStack()
                 try:
                     stack.enter_context(pin(agent, touch=False))
-                    _curator_pin_store(supervisor)[key] = stack
+                    with _curator_state_lock(supervisor):
+                        if key in getattr(supervisor, "_curator_inflight", {}) or key in _curator_pin_store(supervisor):
+                            duplicate = True
+                        else:
+                            _curator_pin_store(supervisor)[key] = stack
+                            duplicate = False
+                    if duplicate:
+                        stack.close()
                 except BaseException:
                     stack.close()
                     raise
@@ -4233,8 +4414,9 @@ def _curator_candidate_is_admitted(
     pool: object | None,
 ) -> bool:
     key = id(agent)
-    if key in supervisor._curator_inflight:
-        return False
+    with _curator_state_lock(supervisor):
+        if key in supervisor._curator_inflight:
+            return False
     if _curator_run_allowed(supervisor, agent) or _curator_maintenance_due(agent) or _skill_learning_pending(agent):
         return True
     _release_curator_pin(supervisor, key)
@@ -4272,7 +4454,34 @@ def _curator_maintenance_due(agent: object) -> bool:
     if not getattr(config, "memory_curator_enabled", True) or not _agent_memory_enabled(agent):
         return False
     curator = getattr(agent, "memory_curator", None)
-    return callable(getattr(curator, "run_maintenance_if_due", None))
+    if not callable(getattr(curator, "run_maintenance_if_due", None)):
+        return False
+    last_mono = getattr(curator, "_maintenance_at", None)
+    if isinstance(last_mono, (int, float)):
+        interval = 0
+        eff = getattr(curator, "_effective_config", None)
+        if callable(eff):
+            try:
+                interval = int(getattr(eff(), "interval_seconds", 0) or 0)
+            except Exception:
+                interval = 0
+        if interval <= 0:
+            try:
+                interval = int(getattr(getattr(curator, "config", None), "interval_seconds", 0) or 0)
+            except (TypeError, ValueError):
+                interval = 0
+        if interval > 0 and (time.monotonic() - float(last_mono)) < float(interval):
+            owner_home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
+            if owner_home:
+                try:
+                    from ..agent.owner_wake_discovery import _memory_read_index_pending
+
+                    if _memory_read_index_pending(Path(str(owner_home))):
+                        return True
+                except Exception:
+                    return True
+            return False
+    return True
 
 
 def _recover_owner_feedback_reviews(agent: object, label: str) -> None:
@@ -4392,24 +4601,123 @@ def _submit_curator_candidate(
     is_soft: bool,
     soft_agent_ids: set[object],
     pool: object | None,
+    owner_key: object = None,
 ) -> None:
     key = id(agent)
     managed = getattr(supervisor, "_managed_owner_pool", None)
     try:
         _pin_loaded_curator_agent(supervisor, agent, pool)
-        future = supervisor._get_curator_executor().submit(
-            supervisor._safe_run_curator,
-            agent,
-            str(getattr(agent, "owner_id", "local")),
-        )
+        with _curator_state_lock(supervisor):
+            inflight = getattr(supervisor, "_curator_inflight", {})
+            if key in inflight:
+                return
+            future = supervisor._get_curator_executor().submit(
+                supervisor._safe_run_curator,
+                agent,
+                str(getattr(agent, "owner_id", "local")),
+            )
+            inflight[key] = future
+            if is_soft:
+                soft_agent_ids.add(key)
+            if owner_key is not None:
+                active_owners = getattr(supervisor, "_curator_active_owners", None)
+                if isinstance(active_owners, dict):
+                    active_owners[key] = owner_key
     except Exception:
         _release_curator_pin(supervisor, key)
         if is_soft:
             _evict_soft_curator_agent(pool, key, managed_pool=managed)
         raise
-    supervisor._curator_inflight[key] = future
-    if is_soft:
-        soft_agent_ids.add(key)
+
+
+def _warm_and_submit_curator(
+    supervisor: object,
+    kind: str,
+    candidate: object,
+    soft_agent_ids: set[object],
+    pool: object | None,
+    owner_key: object,
+) -> None:
+    shutdown_control = getattr(supervisor, "_shutdown_control", None)
+    if shutdown_control is not None and getattr(shutdown_control, "stopping", False):
+        with _curator_state_lock(supervisor):
+            owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+            if isinstance(owner_inflight, dict):
+                owner_inflight.pop(owner_key, None)
+        return
+    agent = None
+    is_soft = True
+    try:
+        observe = getattr(shutdown_control, "observe", None)
+        scope = observe(None) if callable(observe) else nullcontext()
+        with scope:
+            _curator_async_warmup_local.active = True
+            try:
+                agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
+            finally:
+                _curator_async_warmup_local.active = False
+            if agent is None:
+                return
+            if not _curator_candidate_is_admitted(
+                supervisor,
+                agent,
+                is_soft=is_soft,
+                pool=pool,
+            ):
+                with _curator_state_lock(supervisor):
+                    already_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
+                if not already_inflight:
+                    _release_curator_pin(supervisor, id(agent))
+                    if is_soft:
+                        _evict_soft_curator_agent(
+                            pool,
+                            id(agent),
+                            managed_pool=getattr(supervisor, "_managed_owner_pool", None),
+                        )
+                return
+            with _curator_state_lock(supervisor):
+                if id(agent) in getattr(supervisor, "_curator_inflight", {}):
+                    return
+                if shutdown_control is not None and getattr(shutdown_control, "stopping", False):
+                    _release_curator_pin(supervisor, id(agent))
+                    if is_soft:
+                        _evict_soft_curator_agent(
+                            pool,
+                            id(agent),
+                            managed_pool=getattr(supervisor, "_managed_owner_pool", None),
+                        )
+                    return
+                _submit_curator_candidate(
+                    supervisor,
+                    agent,
+                    is_soft=is_soft,
+                    soft_agent_ids=soft_agent_ids,
+                    pool=pool,
+                    owner_key=owner_key,
+                )
+    except (BackgroundCommitRefused, InterruptedError):
+        if agent is not None:
+            with _curator_state_lock(supervisor):
+                already_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
+            if not already_inflight:
+                _release_curator_pin(supervisor, id(agent))
+                if is_soft:
+                    _evict_soft_curator_agent(
+                        pool,
+                        id(agent),
+                        managed_pool=getattr(supervisor, "_managed_owner_pool", None),
+                    )
+    except Exception as exc:
+        _print_gateway_loop_error(
+            "gateway_memory_curator.async_dispatch",
+            str(getattr(candidate, "owner_id", "")),
+            exc,
+        )
+    finally:
+        with _curator_state_lock(supervisor):
+            owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+            if isinstance(owner_inflight, dict):
+                owner_inflight.pop(owner_key, None)
 
 
 # LLM: 每检查一个候选即推进游标；每拍两个冷构建，保护期仅延迟非紧急策展，不阻止 future 核收。
@@ -4424,15 +4732,72 @@ def _submit_due_curators(
     index = int(getattr(supervisor, "_curator_candidate_cursor", 0) or 0) % len(candidates)
     examined = 0
     supervisor._curator_cold_builds = 0
+    async_enabled = bool(getattr(supervisor, "_curator_async_enabled", False))
+    get_warmup = getattr(supervisor, "_get_owner_warmup_executor", None)
+    use_async = async_enabled and callable(get_warmup)
+    if use_async:
+        with _curator_state_lock(supervisor):
+            _reap_curator_owner_inflight_locked(supervisor)
+        warmup_executor = get_warmup()
+    else:
+        warmup_executor = None
+    async_warmups = 0
     while available > 0 and examined < len(candidates):
-        if supervisor._curator_cold_builds >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT:
+        if not use_async and supervisor._curator_cold_builds >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT:
             break
         kind, candidate = candidates[index]
+        if use_async and kind == "owner":
+            owner_key = _curator_candidate_dedup_key(candidate)
+            with _curator_state_lock(supervisor):
+                owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+                active_owners = getattr(supervisor, "_curator_active_owners", None)
+                in_warmup = isinstance(owner_inflight, dict) and owner_key in owner_inflight
+                in_run = isinstance(active_owners, dict) and owner_key in active_owners.values()
+                warmup_count = len(owner_inflight) if isinstance(owner_inflight, dict) else 0
+            if not in_warmup and not in_run and (
+                async_warmups >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT
+                or warmup_count >= _COLD_CURATOR_BUILDS_PER_TICK_COUNT
+            ):
+                break
+            index = (index + 1) % len(candidates)
+            examined += 1
+            if in_warmup or in_run:
+                continue
+            with _curator_state_lock(supervisor):
+                owner_inflight = getattr(supervisor, "_curator_owner_inflight", None)
+                if isinstance(owner_inflight, dict):
+                    owner_inflight[owner_key] = _RunningFutureSentinel()
+                try:
+                    future = warmup_executor.submit(
+                        _warm_and_submit_curator,
+                        supervisor,
+                        kind,
+                        candidate,
+                        soft_agent_ids,
+                        pool,
+                        owner_key,
+                    )
+                except Exception:
+                    if isinstance(owner_inflight, dict):
+                        owner_inflight.pop(owner_key, None)
+                    raise
+                if isinstance(owner_inflight, dict):
+                    if getattr(future, "done", lambda: False)():
+                        owner_inflight.pop(owner_key, None)
+                    else:
+                        owner_inflight[owner_key] = future
+            async_warmups += 1
+            available -= 1
+            continue
         index = (index + 1) % len(candidates)
         examined += 1
         if (kind != "owner" and _startup_grace_active(supervisor)
                 and not supervisor._curator_has_pending_reason(candidate) and not _skill_learning_pending(candidate)):
             continue
+        if kind != "owner":
+            with _curator_state_lock(supervisor):
+                if id(candidate) in getattr(supervisor, "_curator_inflight", {}):
+                    continue
         agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
         if agent is None:
             continue
@@ -4442,7 +4807,9 @@ def _submit_due_curators(
             is_soft=is_soft,
             pool=pool,
         ):
-            if id(agent) not in getattr(supervisor, "_curator_inflight", {}):
+            with _curator_state_lock(supervisor):
+                still_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
+            if not still_inflight:
                 _release_curator_pin(supervisor, id(agent))
                 if is_soft:
                     _evict_soft_curator_agent(
@@ -4460,6 +4827,14 @@ def _submit_due_curators(
         )
         available -= 1
     return index
+
+
+class _RunningFutureSentinel:
+    """内部占位标记，确保同步/并发执行器提交期间 dedup 槽位已就绪。"""
+
+    @staticmethod
+    def done() -> bool:
+        return False
 
 
 # 单进程 owner 维护每拍最多使用的单调时钟秒数。

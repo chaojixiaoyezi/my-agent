@@ -38,6 +38,7 @@ from ..contracts.model_call_ledger import (
     ModelCallStartedParams,
     ModelCallTimeoutParams,
 )
+from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
 from ..tooling.runtime_contracts import ToolChoice
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
@@ -371,6 +372,8 @@ def _invoke_auxiliary_generate(
     # 用来回答"压缩请求有没有复用主请求前缀"；不记正文，不改请求。
     # 普通进度插话不带主工具上下文，独立其传输锚点/缓存亲和；账本、权限和真实线程保持原身份。
     transport_purpose = 'active_turn_input_reply' if request.purpose == 'active_turn_input_reply' else ''
+    # 辅助模型的准入排队和同步 HTTPS/SSE 等待期间不占用当前线程的 SQLite 连接作用域或闲置缓存连接。
+    release_idle_scope_connections()
     with provider_runtime_scope(request.agent, request), provider_transport_scope(transport_purpose), provider_attempt_observer(
         _observe_provider_attempt, cache_diagnostics=_is_compact_purpose(request.purpose),
     ):
@@ -383,8 +386,9 @@ def _invoke_auxiliary_generate(
             try:
                 if request.on_submitted is not None:
                     request.on_submitted(call_id)
-                return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
-                                     budget_state=call.token_budget_state)
+                with sqlite_connection_scope(enabled=False):
+                    return _call_backend(generate, request, on_chunk, timeouts=call.timeouts,
+                                         budget_state=call.token_budget_state)
             finally:
                 llm_inflight(-1)
 
