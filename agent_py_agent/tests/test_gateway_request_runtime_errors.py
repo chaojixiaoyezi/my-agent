@@ -873,6 +873,95 @@ def _recoverable_claim_fixture(tmp_path):
     return agent, paths, thread.thread_id, request_id, path, writer
 
 
+@pytest.mark.parametrize("later", [
+    "original", "successor_claim", "successor_attempt", "missing_fence", "goal", "pending_terminal",
+])
+def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_path, later):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts import control_service
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.queue_service import mark_request_stopping_payload
+
+    agent, paths, thread_id, request_id, path, writer = _recoverable_claim_fixture(tmp_path)
+    store = agent.conversation_store
+    owner_id = agent.home_paths.owner_id
+    store.threads.update_atomic(
+        thread_id, lambda thread: replace(thread, owner_id=owner_id, owner_home=str(agent.home_paths.owner_home_dir)),
+    )
+    transport = {"execution_attempt_id": "transport-original", "lease_epoch": 1}
+    write_json_file_atomic(path, {**read_json_file(path), **transport, "owner_id": owner_id})
+    claim_request = {"thread_id": thread_id, "task_id": f"gateway:{request_id}",
+                     "reason": "gateway_foreground_turn", "recover_same_task_only": True}
+    original = store.claims.acquire({**claim_request, "gateway_execution_identity": transport})
+    assert original is not None
+    # 首受理时原前台已取车道，但尚未发布运行绑定和会话链接。
+    assert "runtime_authority" not in read_json_file(path)
+    assert not store.threads.require(thread_id).active_task_ids
+
+    repo = agent.subagents.runtime_db
+    task = repo.create_task(task_id=request_id, owner_id=owner_id, thread_id=thread_id,
+                            conversation_task_id=request_id)
+    task_run = repo.create_task_run(task_id=task["task_id"])
+    run = repo.create_agent_run(task_run_id=task_run["task_run_id"], run_id=request_id, role="main")
+    attempt = repo.create_attempt(run["agent_run_id"])
+    assert writer.bind_runtime_authority({
+        "invocation_run_id": request_id, "task_id": request_id, "run_id": request_id,
+        "agent_run_id": run["agent_run_id"], "attempt_id": attempt["attempt_id"],
+    })
+    task_path = str(agent.home_paths.owner_home_dir / "tasks" / request_id)
+    store.tasks.bind({"thread_id": thread_id, "task_id": request_id, "task_path": task_path, "goal": "原前台任务"})
+    assert request_binding.persist_gateway_request_task_binding(
+        path, request_id, thread_id=thread_id, task_id=request_id, task_path=task_path,
+    )
+    stop_id = "gwctl-msg-original-stop"
+    if later != "missing_fence":
+        assert repo.publish_thread_stop([(thread_id, run["agent_run_id"], attempt["attempt_id"])], stop_id)
+    stopped = mark_request_stopping_payload(
+        {**read_json_file(path), "tool_stop_fence": stop_id}, user_id="owner", now=original["started_at"] + 1,
+    )
+    write_json_file_atomic(path, stopped)
+    response = {"id": request_id, "status": "interrupted", "ok": True, "error_code": "INTERRUPTED"}
+    if later == "pending_terminal":
+        with pytest.raises(BlockingIOError, match="等待原执行轮提交终态"):
+            terminalize_gateway_request_file(paths, path, paths.done, request_id, conversation_store=store,
+                                             terminal_response=response)
+        assert store.tasks.load(request_id).status == "active"
+        assert store.claims.load(thread_id)["status"] == "running"
+        assert not (paths.terminal / path.name).exists()
+    repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=attempt["attempt_id"], status="cancelled")
+    successor = None
+    if later == "successor_claim":
+        assert store.claims.finish({"thread_id": thread_id, "claim_id": original["claim_id"], "status": "cancelled"})
+        successor = store.claims.acquire({
+            **claim_request, "gateway_execution_identity": {"execution_attempt_id": "new-transport", "lease_epoch": 2},
+        })
+        assert successor is not None
+    elif later == "successor_attempt":
+        successor = repo.create_attempt(run["agent_run_id"])
+        assert successor["attempt_id"] != attempt["attempt_id"]
+    elif later == "goal":
+        goal = store.goals.create({"thread_id": thread_id, "task_id": request_id, "objective": "继续原 Goal"})
+
+    terminalize_gateway_request_file(paths, path, paths.done, request_id, conversation_store=store,
+                                     terminal_response=response)
+    settled = later in {"original", "pending_terminal"}
+    expected_status = "interrupted" if settled else "active"
+    assert store.tasks.load(request_id).status == expected_status
+    assert control_service._status_view_has_no_live_indexed_tasks(store, store.threads.require(thread_id)) is settled
+    if later == "successor_claim":
+        assert store.claims.load(thread_id)["claim_id"] == successor["claim_id"]
+        assert store.claims.load(thread_id)["status"] == "running"
+    elif later == "successor_attempt":
+        assert repo.get_attempt(successor["attempt_id"])["status"] == "running"
+    elif later == "goal":
+        assert store.goals.load(thread_id) == goal
+    if settled:
+        archived = paths.terminal / path.name
+        terminalize_gateway_request_file(paths, archived, paths.done, request_id, conversation_store=store)
+        assert store.tasks.load(request_id).status == "interrupted"
+
+
 @pytest.mark.parametrize("status", ["done", "failed", "cancelled", "interrupted"])
 @pytest.mark.parametrize("moment", ["acquired", "returned", "reclaimed"])
 def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monkeypatch, status, moment):

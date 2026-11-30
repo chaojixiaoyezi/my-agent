@@ -41,6 +41,7 @@ from .io import (
     gateway_response_path,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
+    locked_file_transition,
     read_json_file_report,
     read_json_snapshot,
     release_moved_lock_sidecar,
@@ -2603,6 +2604,89 @@ def repair_gateway_terminal_request(
         )
 
 
+def _settle_stopped_foreground_link(payload, request_id, store, binding, identity) -> None:
+    """收口冻结之后才建立、且属于同一已停止执行轮的普通前台任务。"""
+    stop_id = payload.get("tool_stop_fence")
+    runtime = payload.get("conversation_runtime")
+    if (payload.get("status") not in ("interrupted", "cancelled") or payload.get("cancel_requested") is not True
+            or not isinstance(stop_id, str) or not stop_id or not isinstance(runtime, dict)):
+        return
+    from .request_binding import gateway_runtime_authority
+
+    thread_id = binding["thread_id"]
+    owner_id = payload.get("owner_id")
+    task_path = runtime.get("task_path")
+    if (not owner_id or not isinstance(task_path, str) or not task_path or runtime.get("thread_id") != thread_id
+            or runtime.get("request_id") != request_id or runtime.get("task_id") != request_id
+            or not payload.get("execution_attempt_id") or identity["lease_epoch"] <= 0):
+        return
+    authority = gateway_runtime_authority(payload, request_id)
+    if (not authority or authority["task_id"] != request_id
+            or authority["gateway_execution_attempt_id"] != identity["execution_attempt_id"]):
+        return
+    link, link_error = store.tasks.link_report(thread_id, request_id)
+    if link_error is not None:
+        raise DataCorruptionError(f"Gateway 前台停止收尾无法读取原任务链接：{link_error.get('error_type', 'unknown')}")
+    if link is None or link.status != "active":
+        return
+    claim_path = store.storage.background_claim_path(thread_id)
+    with (store.goals.transition_guard(thread_id), store.tasks.transition_guard(request_id),
+          locked_file_transition(claim_path, blocking=False)):
+        thread, thread_error = store.threads.load_report(thread_id)
+        if thread_error is not None:
+            raise DataCorruptionError(f"Gateway 前台停止收尾无法读取原会话线程：{thread_error.get('error_type', 'unknown')}")
+        if thread is None or thread.owner_id != owner_id or not thread.owner_home:
+            return
+        link, link_error = store.tasks.link_report(thread_id, request_id)
+        if link_error is not None:
+            raise DataCorruptionError(f"Gateway 前台停止收尾无法读取原任务链接：{link_error.get('error_type', 'unknown')}")
+        if (link is None or link.status != "active" or link.task_path != task_path
+                or link.cancellation_scope != "foreground" or link.work_kind or link.run_epoch):
+            return
+        goal, goal_error = store.goals.load_report(thread_id)
+        if goal_error is not None:
+            raise DataCorruptionError(f"Gateway 前台停止收尾无法核验 Goal 归属：{goal_error.get('error_type', 'unknown')}")
+        if goal is not None and goal.task_id == request_id:
+            return
+        claim, claim_error = store.claims.load_report(thread_id)
+        if claim_error is not None:
+            raise DataCorruptionError(f"Gateway 前台停止收尾无法读取原会话租约：{claim_error.get('error_type', 'unknown')}")
+        if (claim.get("schema_version") != "background_run_claim.v1" or not claim.get("claim_id")
+                or claim.get("reason") != "gateway_foreground_turn" or claim.get("recover_same_task_only") is not True
+                or claim.get("task_id") != binding["task_id"] or claim.get("thread_id") != thread_id
+                or claim.get("claim_scope_id") != thread_id or claim.get("gateway_execution_identity") != identity
+                or claim.get("status") not in ("running", "cancelled")):
+            return
+        if not _stopped_foreground_runtime_attempt(thread.owner_home, request_id, thread_id, owner_id, stop_id, authority):
+            return
+        if store.tasks.update_status({
+            "task_id": request_id, "expected_status": link.status, "status": "interrupted",
+        }) is None:
+            raise BlockingIOError("Gateway 前台停止收尾的任务链接在提交时发生变化")
+
+
+def _stopped_foreground_runtime_attempt(owner_home, request_id, thread_id, owner_id, stop_id, authority) -> bool:
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import runtime_db_path
+
+    repo = RuntimeRepository(runtime_db_path(Path(owner_home)), read_only=True, existing_only=True)
+    # 在同一读快照核对原 owner、现行代次以及原停止操作的持久栅栏。
+    with repo._runtime_connection() as connection:
+        original = connection.execute(
+            "SELECT a.status FROM tasks t JOIN task_runs tr ON tr.task_id=t.task_id "
+            "JOIN agent_runs r ON r.task_run_id=tr.task_run_id "
+            "JOIN agent_attempts a ON a.attempt_id=r.current_attempt_id AND a.agent_run_id=r.agent_run_id "
+            "JOIN thread_stop_fences f ON f.attempt_id=a.attempt_id "
+            "WHERE t.task_id=? AND t.conversation_task_id=t.task_id AND t.owner_id=? AND t.thread_id=? "
+            "AND r.agent_run_id=? AND r.run_id=? AND r.role='main' AND r.parent_agent_run_id='' AND a.attempt_id=? "
+            "AND f.thread_id=t.thread_id AND f.stop_id=?",
+            (request_id, owner_id, thread_id, authority["agent_run_id"], authority["run_id"], authority["attempt_id"], stop_id),
+        ).fetchone()
+    if original is not None and original["status"] in ("created", "pending", "running", "unknown"):
+        raise BlockingIOError("Gateway 前台停止收尾等待原执行轮提交终态")
+    return original is not None and original["status"] == "cancelled"
+
+
 # LLM: Release only the host-bound request's running recovery claim, using the already scoped
 # store and atomic task selector. No model calls, path guessing, or replacement-attempt recovery.
 #   L01：claim 结束成功后同步解除内存会话钉住（只解除同一原请求的钉住）；回队路径传 release_pin=False，
@@ -2641,6 +2725,8 @@ def _finish_gateway_conversation_claim(
         ),
         "runtime_facts": {"execution_source": "gateway", "request_id": request_id},
     }
+    if release_pin:
+        _settle_stopped_foreground_link(payload, request_id, conversation_store, binding, identity)
     finished = conversation_store.claims.finish(finish_request)
     if release_pin:
         release_gateway_conversation_pin(payload, request_id)
