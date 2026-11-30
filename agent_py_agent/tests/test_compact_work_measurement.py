@@ -24,6 +24,7 @@ from agent_py_agent.agent.conversation.compact_provider_surface import (
 )
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.history_index import ensure_thread_history_indexed
+from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
 from agent_py_agent.agent.local_storage import LocalStore
 
 
@@ -190,6 +191,8 @@ def install_scan_counters(monkeypatch, counts, count):
 # 函数用途: 在给定行数的合成线程上测一次完整压缩的工作量，并断言各项上限。
 def _assert_compaction_work_bounded(tmp_path, monkeypatch, count: int, min_source_bytes: int,
                                   *, tool_result_bytes: int = 1024) -> None:
+    # 接受门测健康复用。先物理清退同批其它测试的闲置连接，保留真实借还与精确打开次数。
+    retire_idle_connections(now=float('inf'))
     agent, thread, path = synthetic_case(tmp_path, count, tool_result_bytes=tool_result_bytes)
     # 提交后的冷转（f74d1161e）会把已覆盖历史移出热文件，来源大小必须在压缩前量取。
     source_bytes = path.stat().st_size

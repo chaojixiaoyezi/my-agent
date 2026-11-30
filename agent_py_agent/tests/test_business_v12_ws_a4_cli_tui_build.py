@@ -525,9 +525,19 @@ def test_positional_cli_slash_commands_cas_resolution_roundtrip(tmp_path, monkey
         assert res_pause["ok"] is True
         assert res_pause["data"]["agent"]["identity_state"] == "suspended"
 
+        stale = client.send(client.prepare(
+            "background_agents.resume", {"agent_id": agent_id},
+            expected_revision=res_agent["data"]["agent"]["revision"],
+        ))
+        assert stale["ok"] is False and stale["error"]["code"] == "REVISION_CONFLICT"
+        current = client.call("background_agents.get", {"agent_id": agent_id})
+        assert current["ok"] is True
+        assert current["data"]["agent"]["identity_state"] == "suspended"
+        assert current["data"]["agent"]["revision"] == res_pause["data"]["agent"]["revision"]
+
         # 7. /team resume (自动拉取 background_agents.get 获取 identity_revision)
         res_resume = consume_business_command(f"/team resume {agent_id}", session=session)
-        assert res_resume["ok"] is True
+        assert res_resume["ok"] is True, res_resume.get("error")
         assert res_resume["data"]["agent"]["identity_state"] == "available"
 
         # 8. /team model (自动拉取 background_agents.model.get 获取 selection_revision)

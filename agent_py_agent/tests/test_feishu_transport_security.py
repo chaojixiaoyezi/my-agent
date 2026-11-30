@@ -97,7 +97,11 @@ def test_send_message_keeps_verified_bytes_when_text_side_effect_replaces_path(t
     uploads = []
 
     def wire(request, timeout):
-        uploads.append(bytes(request.data or b''))
+        data = request.data
+        body = data if isinstance(data, bytes) else b''.join(data or ())
+        if length := request.get_header('Content-length'):
+            assert len(body) == int(length)
+        uploads.append(body)
         return BytesIO(b'{"code":0,"data":{"file_key":"file_synthetic"}}')
 
     monkeypatch.setattr(feishu, 'open_authenticated_request', wire)

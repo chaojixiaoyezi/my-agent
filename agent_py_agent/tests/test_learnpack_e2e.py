@@ -27,13 +27,12 @@ from agent_py_agent.agent.gateway_parts import control_service
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.plugin_install_store import PluginInstallStore
 from agent_py_agent.agent.plugin_management import PluginManagement, plugin_management_context
-from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     owner_identity_from_config,
     resolve_owner_home,
 )
-from agent_py_agent.tests.test_learnpack_merge import _Turns
+from agent_py_agent.tests.test_learnpack_merge import _agent, _run_in_project, _Turns
 
 ROOT = Path(__file__).resolve().parents[2]
 _LOAD = ("tool_search", {"query": "package_build package_install 打包 安装 能力包 插件", "limit": 5})
@@ -70,12 +69,6 @@ def _plugin_turn() -> list:
 def _reply(seen: str) -> str:
     lines = _LINE.findall(seen[seen.rfind("tool=package_install"):])
     return f"做好了，开关关着所以还没装。要装就把这一行发给我：\n{lines[-1]}" if lines else "做好了，已经按开关装上。"
-
-
-def _agent(tmp_path, monkeypatch) -> SimpleAgent:
-    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
-    return SimpleAgent(AgentConfig(model_backend="echo", enable_tools=True, my_agent_owner_provider="local",
-                                   my_agent_owner_kind="main", my_agent_owner_id="main"), tmp_path / "project")
 
 
 def _switches(agent, *, pack=False, plugin=False) -> None:
@@ -117,7 +110,7 @@ def _entry(agent, package_id):
 def _ask(agent, text) -> None:
     thread = agent.conversation_store.threads.get_or_create(
         {"canonical_user_id": "learnpack-user", "channel": "internal", "channel_conversation_id": "e2e"})
-    agent.run(text, task_attributes={"conversation_thread_id": thread.thread_id}, source="gateway")
+    _run_in_project(agent, thread.thread_id, text)
 
 
 def test_pack_with_the_switch_off_through_tui_and_im(tmp_path, monkeypatch):

@@ -50,10 +50,15 @@ def _require_sqlalchemy() -> None:
         )
 
 
+# 单个数据库允许借出的普通 PostgreSQL 连接数。
 POSTGRES_CONNECTIONS_PER_DB_COUNT = 30
+# 进程内普通 PostgreSQL 连接可借出的总数量。
 POSTGRES_CONNECTIONS_PER_PROCESS_COUNT = 96
+# 为单个 PostgreSQL 数据库的保留车道预留的连接数。
 POSTGRES_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
+# 进程级 PostgreSQL 保留车道连接总额度。
 POSTGRES_RESERVED_CONNECTIONS_PER_PROCESS_COUNT = 8
+# 向 PostgreSQL 连接池请求容量使用的等待时间。
 POSTGRES_POOL_TIMEOUT_SECONDS = 0
 
 

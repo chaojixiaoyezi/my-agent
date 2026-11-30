@@ -40,6 +40,8 @@ from agent_py_agent.agent.conversation import store_claims, turn_resume_notice
 from agent_py_agent.agent.conversation.turn_resume_notice import turn_resumed_notice_text
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import (
+    daemon_metadata,
+    queue_service,
     read_json_file,
     recover_gateway_processing_requests,
     request_execution,
@@ -336,7 +338,7 @@ def test_real_chain_refused_turn_resumes_after_restart(tmp_path, monkeypatch):
     paths = _gateway(agent)
     owner = agent.home_paths.owner_id
     request_id = "gwreq-real-shutdown"
-    path = _processing(paths, request_id, prompt="SR-WORK 看一下当前目录", conversation={
+    path = _processing(paths, request_id, lease_epoch=1, prompt="SR-WORK 看一下当前目录", conversation={
         "canonical_user_id": owner, "channel": "chat", "channel_conversation_id": "sr-session", "channel_user_id": owner})
 
     first = request_execution._handle_gateway_request(agent, path)
@@ -352,11 +354,16 @@ def test_real_chain_refused_turn_resumes_after_restart(tmp_path, monkeypatch):
     # 旧回合留下的会话车道占用也按“持有进程已死”立即接管（同一测试进程里只能这样模拟，生产里旧进程确实已退出）。
     monkeypatch.setattr(model_call_ledger, "_ADMISSION_REGISTRY", model_call_ledger._ModelCallAdmissionRegistry())
     monkeypatch.setattr(store_claims, "process_identity_is_live", lambda _identity: False)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda _identity: False)
     successor = _real_agent(tmp_path)
     recovered = recover_gateway_processing_requests(
         paths, startup=True, max_attempts=2, timeout_seconds=900, agent=successor, planned_restart=False)
     assert recovered["requeued"] == 1
-    _claim_again(paths, path)
+    pending = paths.inbox / path.name
+    eligible_at = read_json_file(pending)["not_before_at"]
+    monkeypatch.setattr(queue_service, "_claim_wall_now", lambda now=None: eligible_at if now is None else now)
+    claimed = queue_service.claim_request(paths, pending)
+    assert claimed is not None and claimed.path == path and claimed.lease_epoch == 2
     second = request_execution._handle_gateway_request(successor, path)
 
     assert second["ok"] and "SR-DONE" in second["response"]

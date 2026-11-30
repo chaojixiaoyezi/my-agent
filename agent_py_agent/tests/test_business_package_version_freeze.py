@@ -205,7 +205,8 @@ def test_registry_executor_checks_frozen_package_and_keeps_unrelated_reads(world
         path_access_mode='normal', path_dangerous_roots=(), owner_scope_root=str(world.owner.home_dir),
         runtime_guard_policy=None, _construction_params=SimpleNamespace(permission_state_reader=None),
         approval_mode_reader=lambda: 'auto', operation_store=None, operation_store_required=False,
-        operation_owner_id=world.owner.owner_id, owner_type='main_agent', plugin_gate_reviewer=None)
+        operation_owner_id=world.owner.owner_id, _operation_owner_root=world.owner.home_dir,
+        owner_type='main_agent', plugin_gate_reviewer=None)
     tools = {name: Reader(name) for name in ('skill_search', 'read_file', 'write_file')}
     snapshot = runtime_snapshot_for_tools(tools)
 

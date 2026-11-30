@@ -15,8 +15,11 @@ import threading
 from collections import defaultdict
 from typing import Literal, TypeVar
 
+# 单个指标可独立存储的不同标签组合数量上限。
 _MAX_LABEL_SERIES = 1024
+# 单条指标记录允许携带的标签数量。
 _MAX_LABELS = 16
+# 指标标签的名称或值允许包含的最大字符数。
 _MAX_LABEL_LENGTH = 256
 _OVERFLOW = (("overflow", "true"),)
 

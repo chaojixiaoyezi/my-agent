@@ -1,12 +1,13 @@
-"""R4-P1-01：外层Seatbelt跳过内层沙箱时，普通owner的注册脚本与工作流步骤仍受冻结owner读取边界约束。
+"""R4-P1-01：普通 owner 的注册脚本与工作流步骤受冻结的读取边界约束。
 
-Agent、self-map注册、运行账本、ScriptRunner与Python守卫均为生产实现；只把外层Seatbelt探针固定为已生效，
-以选择受支持的非strict跳过分支。owner home都经原owner_resolver在临时数据根内规范创建。
+Agent、self-map 注册、运行账本、ScriptRunner、原生沙箱与 Python 守卫均走生产实现。
+owner home 经 owner_resolver 在临时数据根内创建。
 """
 from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,10 +20,11 @@ from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.tooling.sandbox import _proc_mount_args
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.agent.workflows import script_runner
 
-# 子进程探针：每项都是真实文件系统调用，只把PermissionError记为拒绝，其它异常让脚本失败。
+# 子进程探针保留文件缺失与权限拒绝的区别，其它异常让脚本失败。
 _PROBE = '''import json, os
 from pathlib import Path
 
@@ -54,6 +56,8 @@ for name, (kind, *args) in PLAN.items():
         result[name] = True
     except PermissionError:
         result[name] = False
+    except FileNotFoundError:
+        result[name] = 'absent'
 if REPORT:
     Path(REPORT).write_text(json.dumps(result))
 print(json.dumps(result))
@@ -99,7 +103,7 @@ def _run(case, plan):
     return data['output_data']
 
 
-# LLM: 普通feishu用户与另一个规范owner共用临时数据根；只固定外层Seatbelt探针，spec与守卫裁决保持真实。
+# LLM: 普通飞书用户与兄弟 owner 共用隔离数据根，记录原生沙箱实际生效的规格。
 # 函数用途: 准备普通owner、外部owner业务文件、shared引用与数据根控制面夹具。
 @pytest.fixture
 def case(tmp_path, monkeypatch):
@@ -124,7 +128,6 @@ def case(tmp_path, monkeypatch):
         launches.append((sandbox.spec, original(sandbox, strict=strict)))
         return launches[-1][1]
 
-    monkeypatch.setattr(script_runner, '_outer_seatbelt_active', lambda: True)
     monkeypatch.setattr(script_runner, '_can_apply_sandbox', record)
     return SimpleNamespace(agent=agent, home=home, owner=owner, workspace=workspace, foreign=foreign,
                            secret=_file(foreign / 'workspace/report.txt', 'foreign business'),
@@ -149,7 +152,7 @@ def test_registered_script_reads_own_and_shared_but_not_another_owner(case):
     assert output.read_text() == 'business output'
     spec, applied = case.launches[-1]
     # 只走外层Seatbelt跳过分支；原生spec的共享根与私有读根保持原非restrict形态。
-    assert applied is False
+    assert applied is True
     assert spec.shared_workspace == spec.owner_home and spec.private_read_roots == ()
 
 
@@ -166,7 +169,7 @@ def test_registered_workflow_step_applies_the_same_owner_boundary(case):
     outcome = tool.execute({'action': 'run', 'workflow_id': 'read-flow'})
     assert outcome.ok, outcome.output
     assert json.loads(report.read_text()) == {'own': True, 'shared': True, 'foreign': False}
-    assert [applied for _, applied in case.launches] == [False]
+    assert [applied for _, applied in case.launches] == [True]
 
 
 def test_positive_grants_and_symlink_aliases_do_not_reopen_another_owner(case):
@@ -216,8 +219,10 @@ def test_owner_ancestors_keep_metadata_without_directory_contents(case):
     owners = case.home / 'owners'
     plan = {'resolve-own': ('resolve', own), 'list-own': ('list', own.parent),
             'open-owners': ('open-dir', owners), 'read-at-own': ('read-at', owners, own.relative_to(owners))}
-    expected = dict.fromkeys(plan, True)
-    # 祖先目录句柄只服务nofollow链；经dir_fd枚举或打开外部owner仍按真实目标拒绝。
+    linux = sys.platform.startswith('linux')
+    expected = {'resolve-own': True, 'list-own': True, 'open-owners': linux,
+                'read-at-own': linux and _proc_mount_args()[0] == '--proc'}
+    # Linux 可打开祖先占位目录，使用隔离 procfs 复核原 dir_fd；无 procfs 时保持拒绝。
     plan.update({'read-at-foreign': ('read-at', owners, case.secret.relative_to(owners)),
                  'stat-at-foreign': ('stat-at', owners, case.foreign.relative_to(owners)),
                  'list-fd-owners': ('list-fd', owners)})
@@ -235,8 +240,19 @@ def test_missing_run_params_keeps_ordinary_owner_scope(case):
     options = self_map_bootstrap._script_runtime_options(case.agent)
     assert Path(options['owner_scope_root']) == case.owner
     assert Path(options['agent_home_root']).resolve() == case.home
-    result = _run(case, {'own': ('read', own), 'shared': ('read', case.shared), 'foreign': ('read', case.secret)})
-    assert result == {'own': True, 'shared': True, 'foreign': False}
+    plan = {'own': ('read', own), 'shared': ('read', case.shared),
+            'shared-write': ('write', case.shared), 'foreign': ('read', case.secret)}
+    expected = {'own': True, 'shared': True, 'shared-write': False, 'foreign': False}
+    if sys.platform.startswith('linux'):
+        sibling = _file(case.home / 'shared/non_skill/fixture.txt', 'sibling stays private to the mount')
+        plan['shared-sibling'] = ('read', sibling)
+        expected['shared-sibling'] = 'absent'
+    assert _run(case, plan) == expected
+    assert case.shared.read_text() == 'shared reference'
+    if sys.platform.startswith('linux'):
+        spec, applied = case.launches[-1]
+        assert applied and case.shared.parent.parent in spec.public_read_roots
+        assert case.home / 'shared' not in spec.public_read_roots
 
 
 def test_provider_takes_owner_scope_from_the_single_boundary_snapshot(case, monkeypatch):
@@ -277,7 +293,7 @@ def test_owner_boundary_requires_a_valid_canonical_app_home(case, kind):
         script_runner.ScriptRunner(case.owner, owner_scope_root=scope, agent_home_root=home)
 
 
-def test_no_owner_wall_keeps_direct_runner_and_full_access_admin_behavior(case, tmp_path):
+def test_no_owner_wall_keeps_direct_runner_and_full_access_admin_behavior(case, tmp_path, monkeypatch):
     _save(case.owner, case.workspace, _probe({'foreign': ('read', case.secret)}))
     for options in ({}, {'owner_scope_root': None, 'agent_home_root': case.home}, {'owner_scope_root': ''}):
         runner = script_runner.ScriptRunner(case.owner, use_sandbox=False, **options)
@@ -290,6 +306,8 @@ def test_no_owner_wall_keeps_direct_runner_and_full_access_admin_behavior(case, 
     other = ensure_owner_home(admin.home_paths.root, OwnerIdentity.provider_user('feishu', 'ou_other')).home_dir
     secret = _file(Path(other) / 'workspace/report.txt', 'foreign business')
     _save(Path(admin.home_paths.owner_home_dir), admin.effective_workspace_root, _probe({'foreign': ('read', secret)}))
+    # 保留管理员的原外层隔离分支。普通 owner 的路径都由上述原生沙箱测试验证。
+    monkeypatch.setattr(script_runner, '_outer_seatbelt_active', lambda: True)
     outcome = admin.tools.tools['scripts'].execute({'action': 'run', 'script_id': 'read-scope'})
     assert outcome.ok, outcome.output
     assert json.loads(outcome.output)['output_data'] == {'foreign': True}

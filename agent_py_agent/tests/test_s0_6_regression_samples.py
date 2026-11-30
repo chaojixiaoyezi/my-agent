@@ -32,6 +32,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import write_text_file_atomic
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
@@ -418,19 +419,25 @@ def test_sample3_local_db_capacity_refusal_is_typed_not_started(sample_gateway):
     _held(g, "s3")
     # 只占满本回合工作区的 local.db（local/main 的工作区），不碰进程级上限与其它库；钩子把第一次落在工具前账本
     # 求值上的拒绝交给调用方后立即归还，回退结果因此能落库并作为工具结果回送模型。
-    (g.control / "hold").write_text("owners/local/main/workspace/runtime/workspaces/*/local_store/local.db")
+    write_text_file_atomic(
+        g.control / "hold", "owners/local/main/workspace/runtime/workspaces/*/local_store/local.db")
+    released = g.control / "released"
+
+    def release_reason():
+        return released.read_text() if released.is_file() else ''
+
     try:
         wait_until((g.control / "held").is_file, _WAIT, 0.05)
         held = json.loads((g.control / "held").read_text())
         assert held and all(count > 0 for count in held.values()), held
         status_code, status_body = json_request(g.base, "/status", timeout=_WAIT)
         g.provider.release_phase("s3")
-        wait_until((g.control / "released").is_file, _WAIT, 0.05)
+        wait_until(release_reason, _WAIT, 0.05)
     finally:
-        if not (g.control / "released").is_file():
+        if not release_reason():
             (g.control / "release").write_text("1")
-            wait_until((g.control / "released").is_file, _WAIT, 0.05)
-    released_by = (g.control / "released").read_text()
+            wait_until(release_reason, _WAIT, 0.05)
+    released_by = release_reason()
     refused = json.loads((g.control / "refused.json").read_text())
     terminal = g.paths.terminal / f"{request_id}.json"
     wait_until(terminal.is_file, _WAIT, 0.05)

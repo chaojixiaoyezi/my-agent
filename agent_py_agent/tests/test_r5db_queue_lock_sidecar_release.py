@@ -43,7 +43,7 @@ def test_claim_terminal_and_chunk_projection_leave_no_queue_sidecars(tmp_path: P
     assert _locks(paths.inbox) == []
 
     append_private_text(paths.processing / "r1.chunks.jsonl", '{"type": "delta"}\n')
-    response = {"status": "completed", "response": "ok", "id": "r1"}
+    response = {"status": "completed", "ok": True, "response": "ok", "id": "r1"}
     recovery.terminalize_gateway_request_file(
         paths, claim.path, paths.done, "r1", terminal_response=response,
         expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,

@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.test_gateway_conversation_control import _free_port
@@ -60,6 +61,8 @@ def test_closeout_completes_and_leaves_the_projection_marker_for_the_projector(g
     first_marker = paths.root / 'projection_state' / 'terminal_complete' / (first + '.json')
     assert 'canonical_stamp' in json.loads(first_marker.read_text())
     index = paths.root / 'history_index.sqlite3'
+    # 模拟冷打开时才遇到的头损坏，先让真实空闲 writer 归还，避免测试的文件读写影响持有的 WAL 锁。
+    retire_idle_connections(now=float('inf'), path=index)
     damaged = b'NOT-A-SQLITE-DB!' + index.read_bytes()[16:]
     index.write_bytes(damaged)
     reported = []

@@ -610,13 +610,18 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
 def _task_projection_sources(storage: ConversationStorage):
     for kind in ("urgent", "normal"):
         for path in (storage.wake_queue_dir / kind).glob("*.json"):
-            signal = _signal(_read_record(path))
+            record = _read_record(path)
+            if record is None:
+                raise DataCorruptionError("task wake queue record missing during rebuild")
+            signal = _signal(record)
             if path.stem != signal.wake_signal_id:
                 raise DataCorruptionError("task wake filename identity conflicts")
             if signal.status == "pending" and session_task_identity(signal) is not None:
                 yield signal, bool(signal.dedupe_key and storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key).is_file())
     for path in storage.wake_dedupe_dir.glob("*.json"):
         record = _read_record(path)
+        if record is None:
+            raise DataCorruptionError("task wake receipt missing during rebuild")
         if record.get("schema_version") == _LEGACY_SCHEMA:
             signal = _read_existing_identity(storage, str(record.get("wake_signal_id") or ""))
             if signal is None or (signal.thread_id, signal.dedupe_key) != (record.get("thread_id"), record.get("dedupe_key")):

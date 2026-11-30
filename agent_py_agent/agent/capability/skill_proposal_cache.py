@@ -30,6 +30,7 @@ PROPOSAL_CHANGE_WINDOW = 256
 PROPOSAL_WRITE_LOCK = ".proposals"
 # 代次、末序号、是否正在改变规范叶，以及按时序排列的提案 ID。
 _HEADER = struct.Struct(">4s16sQB")
+# 每条技能提案变更在日志中写入的定长提案标识字节数。
 _KEY_BYTES = 12
 _DIGEST_BYTES = hashlib.sha256().digest_size
 

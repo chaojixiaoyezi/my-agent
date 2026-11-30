@@ -144,7 +144,12 @@ def test_no_tool_decision_cancelled_before_or_during_verification_never_reworks(
     env.params.task_attributes = {"output_files": [str(env.workspace / "missing.txt")]}
     again = _no_tool_calls_decision(request)
     assert again.action == "break" and again.response.runtime_status == "cancelled"
-    assert env.params.live_archive_state == {} and env.params.tool_context == []
+    assert env.params.live_archive_state == {
+        "declared_file_delivery": {
+            "acceptance_state": "not_declared", "target_delivered": None, "files_written": None, "missing": [],
+        },
+    }
+    assert env.params.tool_context == [] and env.ledger.count("rework") == 0 and len(calls) == 1
 
 
 def _cancel_after(result, env):

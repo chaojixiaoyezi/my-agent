@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
 from agent_py_agent.tests.support import sqlite_lease_assertions
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 # RuntimeDB 写借用外包 RuntimeWriteFence；租期与物理连接身份观察取栅栏内层借用。
@@ -82,6 +89,31 @@ def test_half_read_exception_also_releases_wal_lock(store):
         with pytest.raises(sqlite3.ProgrammingError):
             cursor.fetchone()
         assert _write_and_checkpoint(store.db_path) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("exit_style", ["normal", "error", "scope"])
+def test_half_read_uncached_borrow_releases_wal_lock(store, monkeypatch, exit_style):
+    monkeypatch.setattr(sqlite_pool, "sqlite_cache_has_room", lambda _path: False)
+    borrowed = lease(store)
+    with sqlite_connection_scope(True):
+        if exit_style == "scope":
+            conn = borrowed.__enter__()
+            cursor = conn.execute("SELECT value FROM checkpoint_rows")
+            assert cursor.fetchone()[0] == 0
+        else:
+            expected = pytest.raises(ValueError) if exit_style == "error" else nullcontext()
+            with expected, borrowed as conn:
+                cursor = conn.execute("SELECT value FROM checkpoint_rows")
+                assert cursor.fetchone()[0] == 0
+                if exit_style == "error":
+                    raise ValueError("借用方中止")
+    try:
+        with pytest.raises(sqlite3.ProgrammingError):
+            cursor.fetchone()
+        assert _write_and_checkpoint(store.db_path) == (0, 0, 0)
+    finally:
+        if exit_style == "scope":
+            borrowed.__exit__(None, None, None)
 
 
 def test_untracked_connection_is_retired_instead_of_cached(tmp_path):

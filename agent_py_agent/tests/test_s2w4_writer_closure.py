@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from contextlib import closing
 
 import pytest
 
@@ -127,7 +126,7 @@ def test_runtime_meter_falsifies_helper_that_skips_hook(monkeypatch, tmp_path):
         meter.step(lambda: repo.upsert_wake(root_task_id="a", next_due_at=100), hints, "runtime_wake")
 
         def helper_without_hook():
-            with closing(repo._runtime_connect()) as conn:
+            with repo._runtime_connection() as conn:
                 conn.execute("DELETE FROM wake_queue")
                 conn.commit()
 

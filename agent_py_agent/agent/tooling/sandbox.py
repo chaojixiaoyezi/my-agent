@@ -1778,7 +1778,8 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
     cred_mounts = _credential_file_bwrap_mounts(spec.bwrap_path, spec.credential_file)
     egress = spec.egress_socket_dir
     egress_mounts = ["--ro-bind", str(egress), str(egress)] if egress is not None else []
-    return wrap_resource_command([*mounted, *masks, *egress_mounts, *cred_mounts, *chdir], spec.resource_limits)
+    # 凭据先重挂私有 /dev/shm，再只读挂回本次原出站代理的 socket 目录。
+    return wrap_resource_command([*mounted, *masks, *cred_mounts, *egress_mounts, *chdir], spec.resource_limits)
 
 
 # LLM: CLI必须等所有argv构造器完成定义再启动；只移动启动时机，不把binary成功升级成完整隔离成功。

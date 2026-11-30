@@ -60,15 +60,12 @@ def _make_task_with_run(repo, *, run_status: str = "created"):
     task_run = repo.create_task_run(task_id=task["task_id"])
     run = repo.create_agent_run(task_run_id=task_run["task_run_id"], role="main")
     if run_status != "created":
-        conn = repo._runtime_connect()
-        try:
+        with repo._runtime_connection() as conn:
             conn.execute(
                 "UPDATE agent_runs SET status = ? WHERE agent_run_id = ?",
                 (run_status, run["agent_run_id"]),
             )
             conn.commit()
-        finally:
-            conn.close()
     return task, task_run, run
 
 
@@ -83,8 +80,7 @@ def _insert_exec_lock(repo, *, agent_run_id: str, holder_instance: str,
     """
     import uuid
 
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         conn.execute(
             "DELETE FROM resource_locks WHERE canonical_scope = ?",
             (_exec_scope(agent_run_id),),
@@ -102,8 +98,6 @@ def _insert_exec_lock(repo, *, agent_run_id: str, holder_instance: str,
              time.time(), time.time()),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def _insert_operation(repo, *, attempt_id: str, status: str,
@@ -117,8 +111,7 @@ def _insert_operation(repo, *, attempt_id: str, status: str,
     }
     if effect_key:
         payload["effect_key"] = effect_key
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         conn.execute(
             """
             INSERT INTO tool_operations(operation_id, attempt_id, agent_run_id,
@@ -131,19 +124,14 @@ def _insert_operation(repo, *, attempt_id: str, status: str,
              json.dumps(payload, ensure_ascii=False), time.time(), time.time()),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def _events_of_type(repo, event_type: str) -> list:
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         rows = conn.execute(
             "SELECT * FROM runtime_events WHERE event_type = ?", (event_type,)
         ).fetchall()
         return list(rows)
-    finally:
-        conn.close()
 
 
 # =================================================================== A. 挂载闸
@@ -237,16 +225,13 @@ def test_b_create_attempt_rejects_expired_lock_while_holder_alive(repo, tmp_path
 
 
 def _expire_lock(repo, agent_run_id: str) -> None:
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         conn.execute(
             "UPDATE resource_locks SET lease_expires_at = ? "
             "WHERE canonical_scope = ?",
             (time.time() - 7200, _exec_scope(agent_run_id)),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def test_b_create_attempt_takes_over_expired_dead_holder_lock(repo, tmp_path):
@@ -599,14 +584,16 @@ def test_i_scheduler_claim_isolated(tmp_path, repo):
     run = sched.reserve_due_runs(now=1_001)[0]
     claimed = sched.claim_run(str(run["run_id"]), lease_seconds=10, now=1_002)
     assert claimed is not None
-    before = (repo._runtime_connect().execute(
-        "SELECT COUNT(*) FROM agent_runs").fetchone()[0],
-        repo._runtime_connect().execute(
-        "SELECT COUNT(*) FROM agent_attempts").fetchone()[0])
+    with repo._runtime_connection() as borrowed_runtime:
+        before = (borrowed_runtime.execute(
+            "SELECT COUNT(*) FROM agent_runs").fetchone()[0],
+            borrowed_runtime.execute(
+            "SELECT COUNT(*) FROM agent_attempts").fetchone()[0])
     sched.finish_run(str(run["run_id"]), str(claimed["claim_id"]),
                      SchedulerRunFinish(status="done", now=1_020))
-    after = (repo._runtime_connect().execute(
-        "SELECT COUNT(*) FROM agent_runs").fetchone()[0],
-        repo._runtime_connect().execute(
-        "SELECT COUNT(*) FROM agent_attempts").fetchone()[0])
+    with repo._runtime_connection() as borrowed_runtime:
+        after = (borrowed_runtime.execute(
+            "SELECT COUNT(*) FROM agent_runs").fetchone()[0],
+            borrowed_runtime.execute(
+            "SELECT COUNT(*) FROM agent_attempts").fetchone()[0])
     assert after == before

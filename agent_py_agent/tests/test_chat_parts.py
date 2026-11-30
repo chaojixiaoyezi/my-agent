@@ -286,7 +286,7 @@ def test_plain_eof_waits_for_queued_work_before_shutdown() -> None:
         result = run_plain(cfg)
 
     assert result == 0
-    jobs.put.assert_called_once()
+    jobs.put_nowait.assert_called_once()
     jobs.join.assert_called_once()
     session_manager.touch_session.assert_called_once_with("sess-piped", channel="chat")
 

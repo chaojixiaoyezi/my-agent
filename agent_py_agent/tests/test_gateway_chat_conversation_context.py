@@ -14,6 +14,7 @@ from agent_py_agent.agent.agent_core._runtime_params import (
     ArchiveRunParams,
     ToolLoopExecuteParams,
 )
+from agent_py_agent.agent.agent_core.models import AgentRunResult
 from agent_py_agent.agent.agent_core.orchestration.create_policy import (
     add_current_conversation_attrs,
     create_run_params,
@@ -1692,79 +1693,84 @@ def test_gateway_foreground_turn_waits_for_existing_conversation_lane(tmp_path, 
 
 
 def test_two_gateway_foreground_turns_share_one_lane_and_fresh_history(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+
     agent = SimpleAgent(
         AgentConfig(
             model_backend="echo",
             my_agent_home=str(tmp_path / "home"),
             prompt_files=[],
+            gateway_per_user_owner_scoping=False,
         ),
         tmp_path,
     )
     agent.backend = get_backend("echo", agent.config)
-    conversation = {
-        "channel": "feishu",
-        "channel_conversation_id": "oc_two_foreground_turns",
-        "channel_user_id": "ou_user1",
-        "canonical_user_id": "ou_user1",
-    }
-    original_run = agent.run
+    paths = gateway_paths(agent)
+    session_id = "two-foreground-turns"
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
     first_entered = threading.Event()
     release_first = threading.Event()
     second_entered = threading.Event()
-    second_injection: list[str] = []
     second_history: list[tuple[str, str]] = []
-    errors: list[BaseException] = []
 
-    def controlled_run(prompt, *, params=None, **kwargs):
+    def controlled_run(prompt, *, params=None, **_kwargs):
         if prompt == "第一轮先运行":
             first_entered.set()
-            assert release_first.wait(timeout=2)
+            assert release_first.wait(timeout=20)
         if prompt == "第二轮随后运行":
-            second_injection.extend(str(item) for item in params.inject)
             second_history.extend(seed_text_messages(params.conversation_history_seed))
             second_entered.set()
-        return original_run(prompt, params=params, **kwargs)
+        return AgentRunResult(prompt=prompt, response="本轮完成", backend="echo", used_memories=0)
 
     monkeypatch.setattr(agent, "run", controlled_run)
 
-    def invoke(prompt: str, request_id: str) -> None:
+    def run_claim(claim, user, conversation):
         try:
-            _run_claimed_gateway_ask(
-                GatewayAskRunContext(
-                    agent,
-                    {"prompt": prompt, "conversation": conversation},
-                    tmp_path / f"{request_id}.json",
-                    tmp_path / f"{request_id}.response.json",
-                    request_id,
-                    lambda _chunk: None,
-                )
-            )
-        except BaseException as exc:  # noqa: BLE001 - thread failure is asserted below
-            errors.append(exc)
+            return request_worker._process_claimed_gateway_request_path(agent, paths, claim.path, "lane-test", claim=claim)
+        finally:
+            request_worker.admission.release(user, conversation_key=conversation)
 
-    first = threading.Thread(target=invoke, args=("第一轮先运行", "gw-concurrent-1"))
-    second = threading.Thread(target=invoke, args=("第二轮随后运行", "gw-concurrent-2"))
-    first.start()
-    assert first_entered.wait(timeout=2)
-    second.start()
-    time.sleep(0.12)
-    assert not second_entered.is_set()
-    release_first.set()
-    first.join(timeout=3)
-    second.join(timeout=3)
+    def enqueue(prompt):
+        return submit_gateway_ask(paths, params=GatewayAskParams(prompt, chat_session_id=session_id, agent=agent))
 
-    assert not first.is_alive()
-    assert not second.is_alive()
-    assert errors == []
+    first_id, _, first_response = enqueue("第一轮先运行")
+    limits = request_worker.AdmissionLimits(2, 2)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        scheduled = []
+
+        def submit(*args):
+            scheduled.append(workers.submit(run_claim, *args))
+
+        assert request_worker.dispatch_pending_requests(paths, limits, submit) == 1
+        try:
+            assert first_entered.wait(timeout=20)
+            second_id, second_path, second_response = enqueue("第二轮随后运行")
+            assert request_worker.dispatch_pending_requests(paths, limits, submit) == 0
+            assert len(scheduled) == 1 and second_path.is_file() and not second_entered.is_set()
+        finally:
+            release_first.set()
+        assert scheduled[0].result(timeout=20)
+        assert json.loads(first_response.read_text())["ok"]
+        deadline = time.monotonic() + 15
+        while not second_response.exists() and time.monotonic() < deadline:
+            maintain_gateway_history_repairs(limit=4)
+            if request_worker.dispatch_pending_requests(paths, limits, submit):
+                assert scheduled[-1].result(timeout=20)
+            else:
+                time.sleep(0.02)
+        assert second_response.is_file() and json.loads(second_response.read_text())["ok"]
     assert second_entered.is_set()
     assert ("user", "第一轮先运行") in second_history
-    thread = _conversation_context(agent, {"conversation": conversation}, "inspect", "检查")
+    thread = agent.conversation_store.threads.resolve(
+        channel="chat", channel_conversation_id=session_id, channel_user_id="local-agent",
+    )
+    assert thread is not None
     rows = agent.conversation_store.messages.recent(thread.thread_id, limit=10)
     assert [row.metadata["gateway_request_id"] for row in rows] == [
-        "gw-concurrent-1",
-        "gw-concurrent-1",
-        "gw-concurrent-2",
-        "gw-concurrent-2",
+        first_id, first_id, second_id, second_id,
     ]
 
 
@@ -2185,7 +2191,7 @@ def test_gateway_fails_closed_before_model_when_user_turn_cannot_persist(tmp_pat
     monkeypatch.setattr(
         agent.conversation_store.messages,
         'append',
-        lambda _request: (_ for _ in ()).throw(OSError("disk full")),
+        lambda _request, **_kwargs: (_ for _ in ()).throw(OSError("disk full")),
     )
     request = {
         "prompt": "这一轮不能丢",
@@ -2353,11 +2359,11 @@ def test_gateway_returns_answer_and_repairs_assistant_transcript_on_next_turn(
     original_append = agent.conversation_store.messages.append
     calls = {"count": 0}
 
-    def flaky_append(request):
+    def flaky_append(request, **kwargs):
         calls["count"] += 1
         if calls["count"] == 2:
             raise OSError("temporary assistant ledger failure")
-        return original_append(request)
+        return original_append(request, **kwargs)
 
     monkeypatch.setattr(agent.conversation_store.messages, 'append', flaky_append)
     conversation = {
@@ -2415,12 +2421,21 @@ def test_gateway_returns_answer_and_repairs_assistant_transcript_on_next_turn(
     assert "private-call" not in json.dumps(repair_verification)
 
     monkeypatch.setattr(agent.conversation_store.messages, 'append', original_append)
-    next_turn = _conversation_context(
+    pending = _conversation_context(
         agent,
         {"conversation": conversation},
         "gw-next",
         "刚才说了什么？",
     )
+    assert pending.history_repair_progress["history_repair_enqueued"]
+    assert repair_path.exists()
+    from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
+
+    for _ in range(8):
+        if not repair_path.exists():
+            break
+        assert maintain_gateway_history_repairs() > 0
+    next_turn = _conversation_context(agent, {"conversation": conversation}, "gw-next", "刚才说了什么？")
     rows = agent.conversation_store.messages.recent(next_turn.thread_id, limit=10)
     assert [(row.role, row.metadata["gateway_request_id"]) for row in rows] == [
         ("user", "gw-repair"),
@@ -5555,8 +5570,8 @@ def test_gateway_recovery_rehydrates_exact_active_turn_tool_history(
             ("running" if display_task_differs else "unknown", time.time(), authority["attempt_id"]),
         )
         conn.execute(
-            "UPDATE agent_runs SET status='unknown', updated_at=? WHERE agent_run_id=?",
-            (time.time(), authority["agent_run_id"]),
+            "UPDATE agent_runs SET status=?, updated_at=? WHERE agent_run_id=?",
+            ("created" if display_task_differs else "unknown", time.time(), authority["agent_run_id"]),
         )
     request = {
         "id": request_id,

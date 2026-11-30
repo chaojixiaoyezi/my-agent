@@ -321,8 +321,9 @@ def test_owned_recovery_fits_over_budget_native_history_before_business_request(
 
 @pytest.mark.parametrize("failure", ["cancel", "too_large", "no_progress"])
 def test_native_ir_recovery_failure_sends_no_business_or_commit(tmp_path, monkeypatch, failure) -> None:
+    full_result = "FULL-CONTENT-" + "y" * 5_000
     agent, store, thread, execution, sink, history, params, context, recorded = _native_ir_attempt(
-        tmp_path, monkeypatch, backend="anthropic_compatible", full_result="FULL-CONTENT-" + "y" * 5_000,
+        tmp_path, monkeypatch, backend="anthropic_compatible", full_result=full_result,
     )
     summaries, business = [], []
     original_project = recovery_core._project_mixed_recovery_material
@@ -365,8 +366,11 @@ def test_native_ir_recovery_failure_sends_no_business_or_commit(tmp_path, monkey
             business.append(wire)
             pytest.fail("原生 IR 候选未提交时发送了业务请求")
 
-    http_helper = _http if failure == "no_progress" else partial(_http_with_live_summary, is_summary=lambda: in_summary)
-    http_helper(monkeypatch, backend="anthropic_compatible", on_business=on_http)
+    # 无进展场景用格式合格但比原材料还长的摘要，必须走到生产投影与进展门。
+    options = {"completed": f"{full_result}\n{full_result}"} if failure == "no_progress" else {}
+    _http_with_live_summary(
+        monkeypatch, backend="anthropic_compatible", on_business=on_http, is_summary=lambda: in_summary, **options,
+    )
     expected_error = InterruptedError if failure == "cancel" else ConversationCompactError
     with pytest.raises(expected_error) as raised:
         background_execution._run_background_recovery_attempt(

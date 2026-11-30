@@ -32,7 +32,9 @@ _stage_rank = {"provider_created": 0, "adapter_received": 1, "gateway_accepted":
                "tool_settled": 8, "turn_finished": 9, "delivery_started": 10, "delivery_sent": 11}
 _round_ms_fields = ("request_prepare_ms", "pre_call_housekeeping_ms", "supervision_sweep_ms", "context_assembly_ms",
                     "inter_round_gap_ms", "first_token_wait_ms", "duration_ms")
+# 仅需概要时允许读取的旧版用量阶段账本的字节上限。
 _LEGACY_SUMMARY_MAX_BYTES = 1024 * 1024
+# 读取运行时消息阶段概要可占用的时间预算。
 _RUNTIME_SUMMARY_BUDGET_SECONDS = 0.050
 
 

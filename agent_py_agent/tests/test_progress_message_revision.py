@@ -211,7 +211,7 @@ def test_nonempty_terminal_remains_original_authority_over_done_conflict():
               {"type": "response.output_item.done", "output_index": 9, "item": _message("冲突旧文", "final_answer", message_id="old2")},
               {"type": "response.completed", "response": terminal}]
     obj = collect_response((json.dumps(row) for row in events), None, None)
-    assert obj == terminal and type(obj) is dict
+    assert isinstance(obj, dict) and obj == terminal
     response = ModelResponse(backend="openai_responses", **response_fields(obj, "model"))
     assert not response.truncated and response.text == "真正终态"
     assert [(row["message_id"], row["output_index"]) for row in response_messages(response)] == [("terminal", 0)]

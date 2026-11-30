@@ -154,8 +154,7 @@ def test_shared_only_gate_precedes_physical_attempt_and_failure_releases(tmp_pat
         raise OSError('synthetic connection failure')
 
     monkeypatch.setattr(http, '_gateway_request_attempt', attempt)
-    req = SimpleNamespace(provider_max_concurrent_requests=0, deadline=None,
-                          max_retries=0, retry_backoff_seconds=())
+    req = http.GatewayRequest("http://model.invalid/v1", "test", "/chat", {}, {}, 1, max_retries=0)
     with gate.gateway_transport_binding(tmp_path, 1):
         with pytest.raises(OSError, match='synthetic connection failure'):
             http._open_gateway_request(req)

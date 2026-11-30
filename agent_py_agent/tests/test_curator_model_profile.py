@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -144,7 +145,8 @@ def test_unusable_reference_and_owner_default_is_a_typed_failure_with_id(host, t
     store, _, _ = _conversation(tmp_path / "curator", 2)
     service = _service(tmp_path / "curator", backend, store, config)
     service.request("session_close")
-    failed = service.run_if_due()
+    # 种子消息固定在纪元第 11、12 秒，首次启用窗口应覆盖该批输入。
+    failed = service.run_if_due(now=datetime.fromtimestamp(20, timezone.utc))
     assert failed.failure_code == "CURATOR_MODEL_NOT_CONFIGURED"
     [record] = service.run_log.list()
     [warning] = [item for item in record.warnings if item.startswith("failure_diagnostic=")]

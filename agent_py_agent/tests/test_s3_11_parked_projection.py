@@ -31,6 +31,9 @@ import pytest
 
 from agent_py_agent.agent.io import sqlite_pool, sqlite_probe, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
 
 TAG = "s3-11-test"
 
@@ -115,6 +118,7 @@ def _held(path):
 
 # (EX) 本线程持该库 EX（不建恢复意图，如运行库操作索引维护）期间打开的连接，代次门借的是 EX 描述符的副本：
 #   归还时不停放，EX 作用域退出后别的打开照常拿到 SH；停放了副本时 EX 会一直留着，SH 打开报 generation_busy。
+@pytest.mark.usefixtures("sqlite_cache_room")
 def test_a_connection_opened_inside_an_exclusive_scope_is_never_parked(tmp_path):
     path = tmp_path / "projection.sqlite3"
     _seed(path)

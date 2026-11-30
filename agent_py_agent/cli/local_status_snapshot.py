@@ -296,10 +296,14 @@ def _capacity_residual(agent, coverage):
     if not isinstance(workspace, str | Path) or not str(workspace).strip():
         return
     path = owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
-    if not path.is_file():
-        return
     deadline = time.monotonic() + _STATUS_SQLITE_SECONDS
     try:
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(mode):
+            return
         with readonly_sqlite_connection(path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as connection:
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             try:

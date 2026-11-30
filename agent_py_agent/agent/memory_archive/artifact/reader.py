@@ -141,6 +141,7 @@ class ReadToolOutputArtifactRequest:
 
 
 
+# 产物偏移索引正在初始化或容量受限时建议查询方等待的时间。
 _ARTIFACT_INDEX_RETRY_AFTER_MS = 250
 
 
@@ -1146,7 +1147,7 @@ def _artifact_index_candidate(record: dict[str, Any], query: _ArtifactIndexQuery
 def _validate_artifact_index_file(path: Path) -> None:
     try:
         if isinstance(path, _ArtifactIndexSource):
-            _parsed_artifact_index(path, literal_ref="")
+            _parsed_artifact_index(path, literal_ref="", validation_only=True)
             return
         for _ in iter_decoded_tool_index_objects(path):
             pass
@@ -1228,7 +1229,8 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                            generation_proof: list[_VerifiedIndexRead] | None = None,
                            directory_observations: list[tuple[int, int]] | None = None,
                            physical_ref: str | None = None,
-                           tail_request: ReadToolOutputArtifactRequest | None = None):
+                           tail_request: ReadToolOutputArtifactRequest | None = None,
+                           validation_only: bool = False):
     options = {} if directory_observations is None else {"directory_observations": directory_observations}
     with source.open("rb", **options) as handle:
         source_stat = os.fstat(handle.fileno())
@@ -1284,6 +1286,10 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                 handle.seek(0)
             elif isinstance(source, _ArtifactIndexSource):
                 raise _ArtifactIndexDeferred("lookup_incomplete", "大索引缺少可验证的字面引用")
+        if validation_only:
+            for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(handle)):
+                pass
+            return (), {}
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None
         if literal_only:

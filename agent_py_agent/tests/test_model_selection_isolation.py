@@ -152,6 +152,7 @@ def test_full_large_request_keeps_history_when_small_candidate_cannot_fit(tmp_pa
         canonical_native_messages_envelope,
     )
     from agent_py_agent.tests.test_gateway_model_adoption import fake_http
+    from agent_py_agent.tests.test_media_compact_preflight import prepare_seeded_gateway_history
 
     fixture = actual_request(tmp_path, tools=True, original_window=1_000_000, window=window)
     requirement = "COMPLETE_CURRENT_BEGIN " + "a" * 760_000 + " COMPLETE_CURRENT_END"
@@ -167,6 +168,7 @@ def test_full_large_request_keeps_history_when_small_candidate_cannot_fit(tmp_pa
         "metadata": {"conversation_request_id": "completed-old-tool",
                      CANONICAL_NATIVE_MESSAGES_METADATA_KEY: canonical_native_messages_envelope(history)},
     })
+    prepare_seeded_gateway_history(fixture.agent.conversation_store, fixture.thread_id)
     decision = install_backend(monkeypatch, fixture)
     measured = []
     original_capacity = gateway_model_adoption._capacity

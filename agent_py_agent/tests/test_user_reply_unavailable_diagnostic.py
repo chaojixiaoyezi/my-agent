@@ -60,6 +60,9 @@ def test_provider_projection_has_only_types_lengths_and_actual_request_facts(mon
         # none仅禁止调用，既有合同保留schema；诊断记真实出站数，不把none猜成零。
         "tools_count": 1, "is_probe": True, "compaction_trigger": True,
         "response_status": "completed", "incomplete_reason": None,
+        "response_shape": "visible_text", "text_chars": 27, "tool_use_count": 1,
+        "stream_end_frame": True if stream else None, "stop_reason": "end_turn",
+        "prompt_tokens": 10, "output_tokens": 2, "reasoning_tokens": None,
         "output_items": [
             {"type": "message", "deliverable_text_chars": 27, "content_types": ["output_text", "refusal"]},
             {"type": "reasoning", "deliverable_text_chars": 0, "content_types": []},

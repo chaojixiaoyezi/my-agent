@@ -35,6 +35,7 @@ _PARKED_EPOCHS = {}
 _PARKED_EPOCH_SEQUENCE = itertools.count(1)
 # S3-11a：物理关闭未确认的停放记录，保留强引用（SH 门与额度照旧占着），下一次退役该库时重试。
 _UNCLOSED_PARKED = []
+# 轮询未完成关闭的运行库连接时使用的起始位置。
 _UNCLOSED_RETIREMENT_CURSOR = 0
 # S3-11a：fork 前的停放栈；子进程只保留引用，不借出、不关闭（不调 SQLite C 接口，代次锁 flock 与父进程共享）。
 _INHERITED_PARKED = []

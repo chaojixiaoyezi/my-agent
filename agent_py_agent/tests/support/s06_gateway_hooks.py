@@ -45,6 +45,7 @@ def _fill_fds(target: int) -> list[int]:
 
 
 def _hold_local_databases(control: Path) -> None:
+    from agent_py_agent.agent.common.json_io import write_json_file_atomic
     from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
@@ -98,7 +99,7 @@ def _hold_local_databases(control: Path) -> None:
                 held[str(path.relative_to(home))] = count
                 state["held"].add(str(sqlite_pool._absolute(path)))
             state["armed"] = True
-            (control / "held").write_text(json.dumps(held))
+            write_json_file_atomic(control / "held", held)
         if (control / "release").exists() and not (control / "released").exists():
             release("test")
 

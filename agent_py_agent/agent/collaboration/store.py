@@ -136,7 +136,6 @@ class CollaborationBaseStore:
         self._history_worker = None
         self._history_maintenance_report = {}
         self._start_history_maintenance()
-        self._start_handoff_maintenance()
 
     def _ensure_dirs(self) -> None:
         for path in (
@@ -1179,6 +1178,10 @@ def _readiness(blockers: list[dict[str, Any]]) -> dict[str, Any]:
 
 class CollaborationStore(CollaborationPendingRequestStore):
     """Public collaboration store — the single entry point."""
+
+    def __init__(self, root: str | Path):
+        super().__init__(root)
+        self._start_handoff_maintenance()
 
     def overview(self) -> dict[str, Any]:
         statuses = [self.case_status(case.case_id) for case in self.list_cases()]

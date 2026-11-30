@@ -293,7 +293,9 @@ def plugin_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(plugin_registration, "PluginMCPClient", PluginClient)
     monkeypatch.setattr(plugin_registration, "_discover_plugin_manifests", lambda owner: (tuple(rows), (1,)))
     monkeypatch.setattr(plugin_registration, "_plugin_environment_key", lambda *args: ("sw-w5-test", (True,)))
-    owner = SimpleNamespace(identity=OwnerIdentity.local_main())
+    from agent_py_agent.agent.user_space.owner_resolver import resolve_owner_home
+
+    owner = resolve_owner_home(tmp_path, OwnerIdentity.local_main())
     registry = make_registry(tmp_path, live_config=config, plugin_owner=owner)
     return registry, config, rows, events
 

@@ -282,6 +282,8 @@ def _edit_before_native_write(monkeypatch, agent, name, staged_name, body):
 
 @pytest.mark.parametrize("action", ["skills.create", "skills.update", "skills.activate", "skills.retire"])
 def test_known_pre_write_cas_refusal_settles_the_original_key(r3_native, monkeypatch, action):
+    from agent_py_agent.agent.user_space.owner_quota import reconcile_owner_quota_slice
+
     server, agent = r3_native
     name = "cas-" + action.split(".")[1]
     params = {"skill_id": name}
@@ -321,6 +323,12 @@ def test_known_pre_write_cas_refusal_settles_the_original_key(r3_native, monkeyp
         status, stale = _http_business(server, action, params, idempotency_key="m43-cas-stale-0001")
         assert status == 409 and stale["error"]["code"] == "REVISION_CONFLICT", stale
         assert stale["effect_outcome"] == "not_started" and path.read_text() == owner_edit
+    # 模拟所有者直接编辑后的正常对账。新操作不能使用编辑前的配额证明。
+    for _ in range(20):
+        usage = reconcile_owner_quota_slice(agent.home_paths.owner_home_dir)
+        if usage["complete"]:
+            break
+    assert usage["complete"], usage
     status, fresh = _http_business(server, "skills.update", {
         "skill_id": name, "body_markdown": _skill_markdown(name, "fresh"), "expected_version_ref": current["version_ref"],
     }, idempotency_key="m43-cas-fresh-update-0001")

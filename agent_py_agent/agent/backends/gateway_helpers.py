@@ -184,7 +184,8 @@ class PostTtftStreamBudgetExpired(RuntimeError):
     def __init__(self, *, elapsed_seconds: float, max_seconds: float) -> None:
         self.elapsed_seconds = max(0.0, float(elapsed_seconds))
         self.max_seconds = max(0.0, float(max_seconds))
-        super().__init__(
+        RuntimeError.__init__(
+            self,
             f"模型接口流式首包后墙钟已达上限: elapsed={self.elapsed_seconds:.2f}s max_seconds={self.max_seconds:g}s"
         )
 

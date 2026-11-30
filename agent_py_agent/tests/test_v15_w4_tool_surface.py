@@ -147,10 +147,14 @@ def test_status_reads_active_runs_and_batch_projection(tmp_path):
 
     # LLM: reader明确按状态过滤，确保工具不是先截全历史再筛活动。
     # 函数用途: 提供有界活动运行记录。
-    def list_runs(workflow_id=None, status=None, limit=50):
-        return [row for row in rows if row['status'] == status and (workflow_id is None or row['workflow_id'] == workflow_id)][:limit]
+    def status_page(workflow_id, *, statuses, limit, after):
+        assert statuses == ('running', 'queued', 'paused_for_resume')
+        assert limit == 50 and after is None
+        selected = [row for row in rows if row['status'] in statuses
+                    and (workflow_id is None or row['workflow_id'] == workflow_id)]
+        return {'runs': selected[:limit], 'coverage': 'complete', 'next_cursor': None}
 
-    tool = WorkflowsTool(tmp_path, engine=SimpleNamespace(owner_home=tmp_path, store=SimpleNamespace(list_runs=list_runs)))
+    tool = WorkflowsTool(tmp_path, engine=SimpleNamespace(owner_home=tmp_path, store=SimpleNamespace(status_page=status_page)))
     data = call(tool, {'action': 'status', 'workflow_id': None})
     row = data['runs'][0]
     assert row['workflow_run_id'] == 'run-a' and row['definition_version'] == 3

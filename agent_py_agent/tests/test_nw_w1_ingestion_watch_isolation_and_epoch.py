@@ -851,19 +851,21 @@ def test_disk_merge_read_error_preserves_canonical_snapshot_for_all_writers(
 
         path = watch_state_module.state_dir(owner_home) / f"{state.watch_id}.json"
         before = path.read_bytes()
-        original_read_text = Path.read_text
+        original_read = watch_state_module.read_json_object_report
         reads_failed = 0
 
-        def fail_once(self: Path, *args, **kwargs) -> str:
+        def fail_once(candidate: Path, *args, **kwargs):
             nonlocal reads_failed
-            if self == path and reads_failed == 0:
+            if candidate == path and kwargs.get("context") == "watch_state.merge" and reads_failed == 0:
+                from agent_py_agent.agent.common.json_io import JsonObjectReadReport
+
                 reads_failed += 1
-                raise OSError(errno.EIO, "simulated I/O error")
-            return original_read_text(self, *args, **kwargs)
+                return JsonObjectReadReport({}, {"error_type": "OSError", "errno": errno.EIO})
+            return original_read(candidate, *args, **kwargs)
 
         fd_before = _open_fd_count()
         with monkeypatch.context() as patch:
-            patch.setattr(Path, "read_text", fail_once)
+            patch.setattr(watch_state_module, "read_json_object_report", fail_once)
             with pytest.raises(OSError) as exc_info:
                 if writer == "metadata":
                     stale.audit_objective = "metadata revision"

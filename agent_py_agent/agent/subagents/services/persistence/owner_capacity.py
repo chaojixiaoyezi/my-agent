@@ -67,11 +67,15 @@ _MIGRATION_PAGE = 64
 _OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES = 4 * 1024 * 1024
 # 项目容量来源无变化时按秒推迟重验，避免重复读写同一未决记录。
 _PROJECT_DEFERRAL_RECHECK_SECONDS = 60
+# 子代理所有者容量发现及其维护切片的时间预算。
 _DISCOVERY_TICK_SECONDS = 0.05
+# 子代理所有者容量发现单轮最多推进的分页数量。
 _DISCOVERY_TICK_PAGES = 4
+# 一次所有者容量回收检查处理的过期预约数量上限。
 _RECLAIM_BATCH = 16
 logger = logging.getLogger(__name__)
 _LEDGER_NAME = "ledger.json"
+# 所有者子代理容量账本允许读取的最大字节数。
 _OWNER_CAPACITY_MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _INDEX_NAME = ".run-index.sqlite3"
 # 当前线程正在提交的本批预留；锁内重新准备时容量快照不把自己的预留再算一遍。

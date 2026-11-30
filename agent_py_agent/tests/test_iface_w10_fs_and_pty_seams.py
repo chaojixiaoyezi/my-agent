@@ -125,6 +125,14 @@ def test_injected_snapshot_matches_default_projection_without_index_lookup(tmp_p
     monkeypatch.setattr(reads, "text_file_index", lambda *_: pytest.fail("default lookup used"))
     actual = tool.execute({"path": "text.txt", **params})
     assert actual.ok and actual.output == expected.output
+    assert "decode_checkpoint" not in actual.result_envelope
+    window = expected.result_envelope["read_window"]
+    checkpoint = window.pop("decode_checkpoint", None)
+    assert expected.result_envelope.pop("decode_checkpoint", None) == checkpoint
+    if params == {"end_line": 1}:
+        assert checkpoint["line"] == 2 and checkpoint["file_id"]
+    else:
+        assert checkpoint is None
     assert actual.result_envelope == expected.result_envelope
     assert provider.targets == [target]
     assert snapshot.events and snapshot.events[-1] == "check"
@@ -538,7 +546,7 @@ def test_protocol_signatures_expose_only_minimal_host_contracts():
 # 函数用途: 验证模型看不到注入参数。
 def test_model_schemas_do_not_expose_host_injection():
     assert set(ReadFileTool.model_spec.input_schema["properties"]) == {
-        "path", "start_line", "end_line", "offset", "max_chars",
+        "path", "start_line", "end_line", "offset", "max_chars", "checkpoint",
     }
     assert set(pty.TerminalSessionTool.model_spec.input_schema["properties"]) == {
         "action", "session_id", "command", "working_dir", "data", "append_newline",

@@ -7,12 +7,18 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_loop import round_execution as rounds
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.io.sqlite_scope import (
     scoped_connection,
     sqlite_connection_factory,
     sqlite_connection_scope,
 )
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
 from agent_py_agent.tests.test_tool_round_execution import _round_request, _success
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 # LLM: 工厂记录实际物理连接，仍执行标准SQLite与真实scope策略。
@@ -49,7 +55,9 @@ def test_serial_work_item_has_own_sqlite_scope(tmp_path, entry, cap):
                              tool_rounds=1, response=None, calls=[{"tool": "read"}],
                              execute_one=execute, record_one=lambda _: None)
     if entry == "serial":
-        rounds._execute_serial_step(request, request.calls, 0, 0, rounds._ToolRoundProgress())
+        finish_immediate_steps(rounds._execute_serial_step(
+            request, request.calls, 0, 0, rounds._ToolRoundProgress(), park=False,
+        ))
     else:
         rounds._execute_parallel_segment(request, request.calls, start_idx=1)
     assert len(physical) == 1

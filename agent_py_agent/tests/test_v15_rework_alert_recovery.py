@@ -174,6 +174,8 @@ def test_confirmed_root_receipt_repairs_failed_anchor_and_routes_distinct_update
 @pytest.mark.parametrize('layout', ['primary', 'secondary', 'migrated'])
 @pytest.mark.parametrize('error_type', [OSError, InterruptedError])
 def test_presend_error_or_cancellation_releases_exact_record_without_fd_leak(tmp_path, monkeypatch, layout, error_type):
+    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
+
     provider = RecordingProvider()
     _layout(tmp_path, layout, provider)
     service = _service(tmp_path, provider)
@@ -187,6 +189,8 @@ def test_presend_error_or_cancellation_releases_exact_record_without_fd_leak(tmp
     lock_identity = (lock_file.stat().st_dev, lock_file.stat().st_ino)
     ready = anchors._read_ready(root)
     fd_dir = '/dev/fd' if Path('/dev/fd').is_dir() else '/proc/self/fd'
+    pending_index = tmp_path / 'data/channel-delivery/pending.sqlite3'
+    retire_idle_connections(now=float('inf'), path=pending_index)
     before = len(os.listdir(fd_dir))
 
     def fail_prepare(*args, **kwargs):
@@ -205,6 +209,7 @@ def test_presend_error_or_cancellation_releases_exact_record_without_fd_leak(tmp
     reopened, _ = _topic(tmp_path, _service(tmp_path, provider))
     assert reopened.deliver(context, ReplyEnvelope('original root')).delivery_status == 'sent'
     assert len(provider.calls) == 1
+    retire_idle_connections(now=float('inf'), path=pending_index)
     assert len(os.listdir(fd_dir)) - before == 0
 
 

@@ -16,6 +16,7 @@ open_task_runs 只增不减，发现扫描每一轮都对这些行白跑一次�
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 
 import pytest
 
@@ -25,6 +26,7 @@ from agent_py_agent.agent.owner_wake_discovery import (
     unfinished_task_ids,
 )
 from agent_py_agent.agent.runtime_db.operations import exec_lock_scope
+from agent_py_agent.agent.runtime_db.recovery_guard import close_runtime_connection
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 
@@ -63,39 +65,50 @@ def _block_child(repo, tree) -> None:
 
 
 def _run_status(repo, agent_run_id: str) -> str:
-    row = repo._runtime_connect().execute(
-        "SELECT status FROM agent_runs WHERE agent_run_id = ?", (agent_run_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status FROM agent_runs WHERE agent_run_id = ?", (agent_run_id,),
+        ).fetchone()
     return str(row["status"] or "")
 
 
 def _lock_rows(repo, agent_run_id: str) -> list:
-    return repo._runtime_connect().execute(
-        "SELECT * FROM resource_locks WHERE canonical_scope = ?", (exec_lock_scope(agent_run_id),),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM resource_locks WHERE canonical_scope = ?", (exec_lock_scope(agent_run_id),),
+        ).fetchall()
 
 
 def _task_run(repo, task_run_id: str):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,),
+        ).fetchone()
 
 
 def _events(repo, task_run_id: str, event_type: str) -> list[dict]:
-    rows = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = ? ORDER BY seq",
-        (task_run_id, event_type),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = ? ORDER BY seq",
+            (task_run_id, event_type),
+        ).fetchall()
     return [{**dict(row), "payload": json.loads(row["payload_json"])} for row in rows]
 
 
 def _sql(repo, statement: str, params: tuple) -> None:
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         conn.execute(statement, params)
         conn.commit()
+
+
+@contextmanager
+def _native_runtime_connection(repo):
+    """检查点与备份需要直接 SQLite 连接，结束后归还代次门和配额。"""
+    conn = repo._runtime_connect()
+    try:
+        yield conn
     finally:
-        conn.close()
+        close_runtime_connection(conn)
 
 
 def test_blocked_child_lets_terminal_root_close_task_run(repo):
@@ -248,11 +261,12 @@ def test_pending_activation_started_events_report_their_own_columns(repo):
     )
     activated = repo.create_attempt(child["agent_run_id"], reuse_pending=True)
     assert activated["attempt_id"] == child["attempt_id"] and activated["status"] == "running"
-    events = {row["event_type"]: json.loads(row["payload_json"]) for row in repo._runtime_connect().execute(
-        "SELECT event_type, payload_json FROM runtime_events WHERE attempt_id = ? "
-        "AND event_type IN ('agent_attempt.started', 'agent_run.started')",
-        (child["attempt_id"],),
-    ).fetchall()}
+    with repo._runtime_connection() as borrowed_runtime:
+        events = {row["event_type"]: json.loads(row["payload_json"]) for row in borrowed_runtime.execute(
+            "SELECT event_type, payload_json FROM runtime_events WHERE attempt_id = ? "
+            "AND event_type IN ('agent_attempt.started', 'agent_run.started')",
+            (child["attempt_id"],),
+        ).fetchall()}
     assert events["agent_attempt.started"] == {"previous_status": "pending", "status": "running", "attempt_generation": 1}
     assert events["agent_run.started"]["status"] == _run_status(repo, child["agent_run_id"]) == "created"
     assert events["agent_run.started"]["attempt_generation"] == 1
@@ -428,15 +442,13 @@ def test_b4_unavailable_runtime_authority_keeps_blocked_child_visible(tmp_path, 
 # LLM: 新attempt通过原协议重开TaskRun；即使state.json字节不变且主库mtime不变，WAL也应立即打破静止缓存。
 # 函数用途: 验证静止owner恢复执行后能马上被直接探针和完整发现入口重新找到。
 def test_b4_new_attempt_reopens_task_and_invalidates_quiet_owner_cache(tmp_path, monkeypatch):
-    from contextlib import closing
-
     from agent_py_agent.agent import owner_wake_discovery as discovery
 
     owners, home, runtime, tree, path = _b4_quiet_owner(tmp_path)
     monkeypatch.setattr(discovery, "_FACT_MIN_CACHED_SECONDS", 0.0)
     state_bytes = path.read_bytes()
     # 领域借用现在包着写代际栅栏，WAL checkpoint 会先被 BEGIN IMMEDIATE 包进事务；锚连接改用原物理连接。
-    with closing(runtime._runtime_connect()) as anchor:
+    with _native_runtime_connection(runtime) as anchor:
         anchor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         assert discover_wake_pending_owners(owners) == []
         assert discover_wake_pending_owners(owners) == []
@@ -608,7 +620,7 @@ def test_b4_cold_wal_probe_does_not_create_sidecars_or_use_writable_repo(tmp_pat
     path.write_bytes(state.read_bytes())
     db = home / "data/runtime.db" if layout == "data" else home / "runtime.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    with closing(runtime._runtime_connect()) as source, closing(sqlite3.connect(db)) as target:
+    with _native_runtime_connection(runtime) as source, closing(sqlite3.connect(db)) as target:
         source.backup(target)
         assert target.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     assert not db.with_name(db.name + "-wal").exists()
@@ -648,7 +660,7 @@ def test_b4_locked_delete_journal_database_keeps_waking(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_bytes(state.read_bytes())
     db = home / "runtime.db"
-    with closing(runtime._runtime_connect()) as source, closing(sqlite3.connect(db)) as target:
+    with _native_runtime_connection(runtime) as source, closing(sqlite3.connect(db)) as target:
         source.backup(target)
         assert target.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     with closing(sqlite3.connect(db)) as locker:

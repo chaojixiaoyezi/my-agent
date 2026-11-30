@@ -23,6 +23,7 @@ from agent_py_agent.agent.conversation.decision_selection_cadence import (
 )
 from agent_py_agent.agent.gateway_parts import request_binding, request_context, request_execution
 from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.recovery import _finish_gateway_conversation_claim
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.decision_settings_defaults import decision_config_fields
 from agent_py_agent.agent.settings.decision_settings_schema import validate_decision_field
@@ -60,14 +61,13 @@ def _next_request(fixture, request_id: str):
 
 
 # LLM: 测试辅助：直接调用 _run_gateway_ask 不会走请求终态收尾，前台车道认领一直占着，同一会话的下一条请求会永远等；
-#   跑完后按产品同一结构化入口（claims.finish）释放本请求的认领。
+#   跑完后按产品终态入口释放本请求的持久认领和内存会话 pin。
 # 函数用途: 跑一条请求、释放它的会话车道认领，并返回它的选模型观察标记。
 def _run(fixture, context) -> dict:
-    assert request_execution._run_gateway_ask(context) == "original-main"
-    fixture.agent.conversation_store.claims.finish({
-        "thread_id": fixture.thread_id, "expected_task_id": f"gateway:{context.request_id}", "recover_same_task_only": True,
-        "status": "finished", "runtime_facts": {"execution_source": "gateway", "request_id": context.request_id}})
-    return read_json_file(context.request_path)[request_binding.MODEL_OBSERVATION_KEY]
+    assert request_execution._run_gateway_ask(context).response == "original-main"
+    payload = read_json_file(context.request_path)
+    _finish_gateway_conversation_claim(payload, context.request_id, fixture.agent.conversation_store)
+    return payload[request_binding.MODEL_OBSERVATION_KEY]
 
 
 # 函数用途: 指纹文件路径（与产品同一规范目录）。

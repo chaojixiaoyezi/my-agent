@@ -95,11 +95,12 @@ def _read_json(path: Path) -> dict:
 
 
 def _stale_conflict_events(repo: RuntimeRepository) -> list[dict]:
-    rows = repo._runtime_connect().execute(
-        "SELECT event_id FROM runtime_events "
-        "WHERE event_type = 'status_conflict' "
-        "AND payload_json LIKE '%ledger_stale_after_terminal%'"
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT event_id FROM runtime_events "
+            "WHERE event_type = 'status_conflict' "
+            "AND payload_json LIKE '%ledger_stale_after_terminal%'"
+        ).fetchall()
     return list(rows)
 
 
@@ -123,9 +124,10 @@ def test_terminal_run_projects_task_ledger_terminal(stale_owner):
     link = _read_json(stale_owner["link_path"])
     assert link["status"] == "cancelled"
     # ③ task_run 终态化（closed_at CAS）
-    row = repo._runtime_connect().execute(
-        "SELECT status, closed_at FROM task_runs WHERE task_id = ?", (task_id,)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status, closed_at FROM task_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()
     assert row is not None and row["status"] == "cancelled" and row["closed_at"] > 0
     # ⑤ 不再写诊断事件（风暴自然停）
     assert _stale_conflict_events(repo) == []
@@ -264,9 +266,10 @@ def test_done_run_does_not_project_lifecycle_link(tmp_path):
     link_after = _read_json(link_dir / f"{task_id}.json")
     assert link_after["status"] == "active"  # 生命周期权威保持 active
     assert _read_json(task_root / "work" / "state.json")["status"] == "RUNNING"
-    row = repo._runtime_connect().execute(
-        "SELECT closed_at FROM task_runs WHERE task_id = ?", (task_id,)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT closed_at FROM task_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()
     assert row["closed_at"] == 0
 
 
@@ -421,11 +424,12 @@ def test_terminal_link_replays_open_task_run_closeout_after_restart(tmp_path):
     assert task_run is not None
     assert task_run["status"] == "done"
     assert task_run["closed_at"] > 0
-    events = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE task_run_id = ? "
-        "AND event_type = 'task_run.closed'",
-        (rec["task_run_id"],),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        events = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE task_run_id = ? "
+            "AND event_type = 'task_run.closed'",
+            (rec["task_run_id"],),
+        ).fetchall()
     assert len(events) == 1
 
 

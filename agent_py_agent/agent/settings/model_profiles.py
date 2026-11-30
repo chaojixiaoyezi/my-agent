@@ -342,7 +342,7 @@ class ModelSelectionConflict(ModelProfileError):
         self.field = field
 
 
-def _select_model(agent, payload, thread_id, *, blocking):
+def _select_model(agent, payload, thread_id, *, blocking, selection_authority_check):
     from .thread_model_selection import thread_model_profile_id
 
     if not thread_id:
@@ -363,7 +363,11 @@ def _select_model(agent, payload, thread_id, *, blocking):
     path = model_profiles_path(agent.home_paths)
     with group_capability_guard(agent, "assistant.configure", thread_id=thread_id, blocking=blocking):
         # 目录与线程保持原加锁顺序；锁内完成条件核验及原线程 CAS，不进行网络操作。
-        with _locked_model_catalogs(agent, profile_id, blocking=blocking):
+        # 卡片冻结的是完整目录。将其版本检查放在选择原事务内，只获取一次目录锁。
+        lock_scope = profile_id if selection_authority_check is None else "default"
+        with _locked_model_catalogs(agent, lock_scope, blocking=blocking):
+            if selection_authority_check is not None:
+                selection_authority_check()
             data = read_model_profiles(path)
             if expected_provider is not None:
                 chosen = _default_for_owner(agent) if profile_id == "default" else profile_id
@@ -388,6 +392,7 @@ def _select_model(agent, payload, thread_id, *, blocking):
 # 函数用途: 管理模型与决策设置；决策操作不初始化生成选择，网络只在显式认证/目录/连接测试时发生，回执不含令牌。
 def execute_model_profile_operation(
     agent: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True, read_only: bool = False,
+    selection_authority_check: Callable[[], None] | None = None,
 ) -> dict:
     lock_options = {} if blocking else {"blocking": False}
     if read_only and operation not in {"list", "decision_read", "decision_models", "auth_status", "auth_parameters"}:
@@ -412,7 +417,8 @@ def execute_model_profile_operation(
         return probe_decision_model(agent, payload, thread_id=thread_id)
     path = model_profiles_path(agent.home_paths)
     if operation == "select":
-        return _select_model(agent, payload, thread_id, blocking=blocking)
+        return _select_model(agent, payload, thread_id, blocking=blocking,
+                             selection_authority_check=selection_authority_check)
     if thread_id and operation != "list":
         from .thread_model_selection import _require_owner, thread_model_profile_id
 

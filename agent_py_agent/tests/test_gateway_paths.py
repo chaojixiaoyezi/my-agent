@@ -143,10 +143,11 @@ class TestGatewayPathsResolver:
     def test_gateway_paths_from_agent(self):
         """验证从 agent 配置解析路径。"""
         from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+        from agent_py_agent.agent.settings.config import AgentConfig
 
         mock_agent = MagicMock()
         mock_agent.root = Path("/tmp/agent")
-        mock_agent.config.gateway_workspace = "data/gateway"
+        mock_agent.config = AgentConfig(gateway_workspace="data/gateway")
 
         paths = gateway_paths(mock_agent)
 

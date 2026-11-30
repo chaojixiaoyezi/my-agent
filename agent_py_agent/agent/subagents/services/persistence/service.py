@@ -339,10 +339,18 @@ class SubAgentPersistenceService:
 
         return self.list_runs_report().runs
 
+    def _read_index_or_schedule_repair(self, read):
+        try:
+            return read()
+        except SubagentRunIndexUnavailable as error:
+            if not self.read_only and self.run_index.reinstallable_after_read(error):
+                self._start_run_index_maintenance()
+            raise
+
     # LLM: 热入口只点修一批 pending 并异步请求库存维护；当前仍 partial 时索引读继续 fail closed。
     # 函数用途: 为正常容量/请求/派工读准备索引，限定同步恢复为固定一批且绝不全扫。
     def prepare_run_index(self, *, tolerate_pending: bool = False):
-        state = self.run_index.readiness()
+        state = self._read_index_or_schedule_repair(self.run_index.readiness)
         if self.read_only:
             if not state["complete"] or (state["pending"] and not tolerate_pending):
                 raise SubagentRunIndexUnavailable("subagent run index coverage unavailable")
@@ -357,7 +365,7 @@ class SubAgentPersistenceService:
     #   锁内点修一批；否则只调度单飞后台维护，未结行由调用方按 pending 报告。覆盖不全仍由选择调用 fail closed。
     # 函数用途: 为容忍 pending 的只读选择准备索引，不在读路径上等待创建锁。
     def prepare_run_index_for_read(self, *, repair_under_creation_guard: bool = True):
-        state = self.run_index.stop_readiness()
+        state = self._read_index_or_schedule_repair(self.run_index.stop_readiness)
         if self.read_only:
             return state
         if state["pending"] and repair_under_creation_guard and creation_guard_held(self.workspace):
@@ -417,8 +425,12 @@ class SubAgentPersistenceService:
         if self.read_only:
             return
         if state is None:
-            state = self.run_index.stop_readiness()
-        if state["complete"] and not state["pending"] and state.get("stop_ready", True):
+            try:
+                state = self.run_index.stop_readiness()
+            except SubagentRunIndexUnavailable as error:
+                if not self.run_index.reinstallable_after_read(error):
+                    raise
+        if state is not None and state["complete"] and not state["pending"] and state.get("stop_ready", True):
             return
         key = self.workspace.absolute()
         with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -488,7 +500,12 @@ class SubAgentPersistenceService:
             self._run_index_maintenance_report = {"complete": False, "errors": [{"error_type": type(exc).__name__}]}
 
     def _maintain_run_index_page(self):
-        state = self.run_index.stop_readiness()
+        try:
+            state = self.run_index.stop_readiness()
+        except SubagentRunIndexUnavailable as error:
+            if not self.run_index.reinstallable_after_read(error):
+                raise
+            return self.backfill_run_index(batch_size=64)
         if not state["complete"] or not state["pending"]:
             return self.backfill_run_index(batch_size=64)
         # 正常写者刚发 pending 时不在创建门内等待它的文件锁。

@@ -687,7 +687,12 @@ def test_continue_goal_after_report_handles_state_error_and_retries_raise_wake(t
         phase_fn=lambda _tid: ("subagents_active", ""),
         raise_wake_fn=lambda *a, **kw: active_calls.append(1),
     )
-    continue_goal_after_report(deps_active, signal, report=report, now=60.0)
+    # 已裁决的旧唤醒重放原决定；活跃子代理应约束下一条未裁决唤醒。
+    fresh = store.wakes.raise_signal({
+        **signal.to_dict(), "dedupe_key": "goal-fresh-w7", "wake_signal_id": "w-fresh-w7",
+    })
+    assert fresh.wake_signal_id != signal.wake_signal_id
+    continue_goal_after_report(deps_active, fresh, report=report, now=60.0)
     assert active_calls == []
 
 

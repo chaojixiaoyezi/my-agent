@@ -35,6 +35,7 @@ from agent_py_agent.agent.agent_core.runtime_mixin import (
 from agent_py_agent.agent.agent_core.tool_loop.response_decision import (
     _persist_protocol_violation_event,
 )
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 
@@ -53,36 +54,39 @@ def _record(repo, run_id="run-1"):
 
 
 def _run_row(repo, agent_run_id):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM agent_runs WHERE agent_run_id = ?", (agent_run_id,)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM agent_runs WHERE agent_run_id = ?", (agent_run_id,)
+        ).fetchone()
 
 
 def _attempts(repo, agent_run_id):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM agent_attempts WHERE agent_run_id = ? ORDER BY started_at",
-        (agent_run_id,),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM agent_attempts WHERE agent_run_id = ? ORDER BY started_at",
+            (agent_run_id,),
+        ).fetchall()
 
 
 def _task_run_row(repo, task_run_id):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,)
+        ).fetchone()
 
 
 def _completed_events(repo, agent_run_id):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = 'agent_run.completed' "
-        "ORDER BY seq",
-        (agent_run_id,),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = 'agent_run.completed' "
+            "ORDER BY seq",
+            (agent_run_id,),
+        ).fetchall()
 
 
 def _insert_unknown_tool_operation(repo, rec) -> str:
     operation_id = uuid.uuid4().hex
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         conn.execute(
             """
             INSERT INTO tool_operations(operation_id, attempt_id, agent_run_id,
@@ -101,8 +105,6 @@ def _insert_unknown_tool_operation(repo, rec) -> str:
             ),
         )
         conn.commit()
-    finally:
-        conn.close()
     return operation_id
 
 
@@ -154,11 +156,12 @@ def test_new_attempt_reopens_terminal_run_and_can_settle_again(repo):
 
     reopened = _run_row(repo, rec["agent_run_id"])
     assert reopened["status"] == "created"
-    started = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE agent_run_id = ? "
-        "AND event_type = 'agent_run.started' ORDER BY seq DESC LIMIT 1",
-        (rec["agent_run_id"],),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        started = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE agent_run_id = ? "
+            "AND event_type = 'agent_run.started' ORDER BY seq DESC LIMIT 1",
+            (rec["agent_run_id"],),
+        ).fetchone()
     assert started is not None
     assert started["attempt_id"] == second["attempt_id"]
     assert '"previous_status": "done"' in started["payload_json"]
@@ -226,23 +229,23 @@ def test_settle_rejects_non_terminal_status(repo):
     assert attempts[0]["status"] == "running"
     assert attempts[0]["ended_at"] == 0
     assert len(_completed_events(repo, rec["agent_run_id"])) == 0
-    conflict = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = 'status_conflict'",
-        (rec["agent_run_id"],),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        conflict = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = 'status_conflict'",
+            (rec["agent_run_id"],),
+        ).fetchall()
     assert len(conflict) == 1
 
 
 def test_settle_event_falls_back_to_latest_attempt(repo):
     rec = _record(repo)
     second = repo.create_attempt(rec["agent_run_id"])
-    conn = repo._runtime_connect()
-    conn.execute(
-        "UPDATE agent_runs SET current_attempt_id = '' WHERE agent_run_id = ?",
-        (rec["agent_run_id"],),
-    )
-    conn.commit()
-    conn.close()
+    with repo._runtime_connection() as conn:
+        conn.execute(
+            "UPDATE agent_runs SET current_attempt_id = '' WHERE agent_run_id = ?",
+            (rec["agent_run_id"],),
+        )
+        conn.commit()
     repo.settle_agent_run(agent_run_id=rec["agent_run_id"], status="done")
     events = _completed_events(repo, rec["agent_run_id"])
     assert events[0]["attempt_id"] == second["attempt_id"]
@@ -296,11 +299,12 @@ def test_persisted_completed_link_closes_task_run_without_transient_flag(repo):
     task_run = _task_run_row(repo, rec["task_run_id"])
     assert task_run["status"] == "done"
     assert task_run["closed_at"] > 0
-    events = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE task_run_id = ? "
-        "AND event_type = 'task_run.closed'",
-        (rec["task_run_id"],),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        events = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE task_run_id = ? "
+            "AND event_type = 'task_run.closed'",
+            (rec["task_run_id"],),
+        ).fetchall()
     assert len(events) == 1
     assert '"reason": "conversation_task_completed"' in events[0]["payload_json"]
 
@@ -331,10 +335,11 @@ def test_resumed_attempt_reopens_task_run_and_can_close_with_new_outcome(repo):
     resumed = repo.create_attempt(rec["agent_run_id"])
     current = _task_run_row(repo, rec["task_run_id"])
     assert current["closed_at"] == 0 and current["status"] == "created"
-    reopened = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.reopened'",
-        (rec["task_run_id"],),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        reopened = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.reopened'",
+            (rec["task_run_id"],),
+        ).fetchall()
     assert len(reopened) == 1 and reopened[0]["attempt_id"] == resumed["attempt_id"]
     assert json.loads(reopened[0]["payload_json"])["previous_closed_at"] == closed_at
     assert not repo.settle_task_run_if_agent_tree_terminal(task_run_id=rec["task_run_id"])["settled"]
@@ -350,9 +355,9 @@ def test_rejected_attempt_does_not_reopen_task_run(repo):
     repo.settle_agent_run(agent_run_id=rec["agent_run_id"], status="cancelled", attempt_id=rec["attempt_id"])
     repo.settle_task_run_if_agent_tree_terminal(task_run_id=rec["task_run_id"])
     previous = dict(_task_run_row(repo, rec["task_run_id"]))
-    conn = repo._runtime_connect()
-    conn.execute("UPDATE agent_attempts SET status = 'unknown' WHERE attempt_id = ?", (rec["attempt_id"],))
-    conn.commit()
+    with repo._runtime_connection() as conn:
+        conn.execute("UPDATE agent_attempts SET status = 'unknown' WHERE attempt_id = ?", (rec["attempt_id"],))
+        conn.commit()
     with pytest.raises(RuntimeConflictError):
         repo.create_attempt(rec["agent_run_id"])
     assert dict(_task_run_row(repo, rec["task_run_id"])) == previous
@@ -405,10 +410,11 @@ def test_task_run_closeout_preserves_unknown_tool_operation(repo):
 
     assert result == {"settled": False, "reason": "execution_effect_unknown"}
     assert _task_run_row(repo, rec["task_run_id"])["closed_at"] == 0
-    operation = repo._runtime_connect().execute(
-        "SELECT status FROM tool_operations WHERE operation_id = ?",
-        (operation_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        operation = borrowed_runtime.execute(
+            "SELECT status FROM tool_operations WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
     assert operation is not None
     assert operation["status"] == "UNKNOWN"
 
@@ -601,7 +607,7 @@ def test_run_once_context_prepare_failure_settles_bound_attempt(repo, monkeypatc
     monkeypatch.setattr(runtime_mixin, "_prepare_runtime_context", fail_before_model)
 
     with pytest.raises(ValueError, match="capability probe failed"):
-        _run_once_with_params(agent, "请完成任务", params)
+        finish_immediate_steps(_run_once_with_params(agent, "请完成任务", params, park=False))
 
     row = _run_row(repo, rec["agent_run_id"])
     attempt = _attempts(repo, rec["agent_run_id"])[0]
@@ -960,9 +966,10 @@ def test_protocol_violation_persists_runtime_event(repo):
         text='<tool_calls>\n<tool_call><name>list_files</name>'
         '<params><path>/tmp</path></params></tool_call>\n</tool_calls>',
     )
-    rows = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
+        ).fetchall()
     assert len(rows) == 1
     payload = rows[0]["payload_json"]
     assert "model_output_head" in payload
@@ -986,9 +993,10 @@ def test_protocol_violation_break_records_repair_count(repo):
     )
     assert decision.action == "break"
     # decision 内部已落账（_protocol_violation_decision 调 _persist）
-    rows = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
+        ).fetchall()
     assert len(rows) == 1
     payload = rows[0]["payload_json"]
     assert '"protocol_repairs": 2' in payload
@@ -1007,9 +1015,10 @@ def test_protocol_violation_no_repo_is_silent(repo):
         ),
     )
     _persist_protocol_violation_event(request, [], "bad")  # 不应抛
-    rows = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE event_type = 'protocol_violation'"
+        ).fetchall()
     assert len(rows) == 0
 
 

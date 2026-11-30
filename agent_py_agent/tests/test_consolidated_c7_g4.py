@@ -2505,7 +2505,10 @@ def test_r4_selected_agent_view_reads_outside_reset_lock(alert_case, monkeypatch
         case.store.threads.update_atomic(case.local.thread_id, lambda row: replace(row, workspace_task_id="task-r4-parent"))
         monkeypatch.setattr(agent_activity, "conversation_agent_activity", lambda *_args, **_kwargs: SimpleNamespace(to_dict=lambda: activity))
         monkeypatch.setattr(agent_activity, "conversation_agent_view", view)
-        monkeypatch.setattr(agent_tool_approval, "renew_agent_tool_approval_consumer", permission_io)
+        def unexpected_renewal(*_args, **_kwargs):
+            pytest.fail("本地快照只列审批，续租由独立心跳负责")
+
+        monkeypatch.setattr(agent_tool_approval, "renew_agent_tool_approval_consumer", unexpected_renewal)
         monkeypatch.setattr(agent_tool_approval, "list_pending_agent_tool_approvals", permission_io)
         monkeypatch.setattr(message_stream, "read_background_response_page", lambda *_args, **_kwargs: ([], 3, True))
         result = _consume_local_background_snapshot(case.agent, case.store, "terminal-alerts", runtime, app_ref, set(), [0], navigation)
@@ -2513,7 +2516,7 @@ def test_r4_selected_agent_view_reads_outside_reset_lock(alert_case, monkeypatch
     assert len(view_calls) == 1 and view_calls[0][0] is False, view_calls
     assert view_calls[0][1] == 3, "父页必须在详情IO前完成提交"
     assert sample_locks and all(sample_locks), sample_locks
-    assert len(permission_locks) == (2 if transport == "local" else 0)
+    assert len(permission_locks) == (1 if transport == "local" else 0)
     assert all(locked is False for locked in permission_locks), permission_locks
     if reaction == "keep":
         assert navigation.event_cursor("child-r4-a") == 11

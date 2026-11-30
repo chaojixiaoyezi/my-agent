@@ -107,7 +107,7 @@ def _canonical_terminal(tmp_path: Path, request_id: str, attempt: str) -> Path:
     paths.terminal.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.terminal / f"{request_id}.json", {
         "schema_version": "gateway_terminal_request.v1", "id": request_id, "status": "failed",
-        "execution_attempt_id": attempt,
+        "execution_attempt_id": attempt, "lease_epoch": 1,
         "terminal_response": {"id": request_id, "ok": False, "status": "failed", "error_code": "GATEWAY_PROCESSING_TIMEOUT"},
     })
     return paths.processing / f"{request_id}.json"

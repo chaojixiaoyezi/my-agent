@@ -73,15 +73,20 @@ logger = logging.getLogger(__name__)
 
 # 上下文最近任务工作区最多保留 4 个：只给模型最近几个可续做的现场。
 _MAX_RECENT_TASK_WORKSPACES_COUNT = 4
+# 会话历史修复队列和有限诊断记录分别可保留的条目上限。
 _HISTORY_REPAIR_LIMIT = 1024
+# 对话历史一次修复切片可检查的记录条数。
 _HISTORY_REPAIR_ENTRIES = 128
+# 会话历史一次修复切片的时间预算。
 _HISTORY_REPAIR_SLICE_SECONDS = 0.1
+# 读取会话记账文件与账本连接时采用的短等待预算。
 _LEDGER_READ_TIMEOUT_SECONDS = 0.02
 _HISTORY_REPAIR_LOCK = threading.Lock()
 _HISTORY_REPAIR_QUEUE: OrderedDict[tuple[str, str], object] = OrderedDict()
 _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
 _HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
+# 进程内并行执行的会话历史修复线程数上限。
 _HISTORY_REPAIR_PARALLELISM = 4
 # S4-1：历史修复的并行轮次改用常驻守护池（工位数等于并行上限），不再每轮新建线程池再全部退出；空闲工位按池的空闲超时退役。
 _HISTORY_REPAIR_WORKERS = DurableDaemonThreadPoolExecutor(max_workers=_HISTORY_REPAIR_PARALLELISM,

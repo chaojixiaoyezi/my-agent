@@ -1,6 +1,7 @@
 """0b 内存准入的代次、快照和恢复排位回归。"""
 
 import time
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,8 @@ from agent_py_agent.agent.gateway_parts.io import (
     write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests import test_opus60_0b_admission as fixtures
 from agent_py_agent.tests.test_opus60_0b_admission import (
     _ask,
@@ -135,14 +138,17 @@ def test_recovery_waiting_for_another_pin_cannot_spend_its_owners_share(tmp_path
 def test_expiry_recheck_defers_held_record_under_turn_lock(tmp_path, held_record):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     rw.ensure_gateway_folders(paths)
-    candidate = _ask("steer", time.time(), metadata={"expected_turn_id": "target"})
+    scope = {"owner_id": "local/main", REQUEST_OWNER_KEY: asdict(OwnerIdentity.local_main())}
+    candidate = _ask("steer", time.time(), metadata={"expected_turn_id": "target"}, **scope)
     pending = _enqueue(paths, candidate)
     terminal = paths.terminal / "target.json"
     if held_record == "pending":
         held = pending
     elif held_record == "target_terminal":
         held = terminal
-        write_json_file_atomic(held, {"id": "target"})
+        target = _ask("target", time.time(), **scope)
+        envelope = recovery._terminal_gateway_request_payload("target", target, {"id": "target", "status": "done", "ok": True})
+        write_json_file_atomic(held, envelope)
     else:
         held = input_delivery_service.gateway_input_receipt_path(paths, "steer")
         write_json_file_atomic(held, {"id": "steer"})
@@ -150,10 +156,17 @@ def test_expiry_recheck_defers_held_record_under_turn_lock(tmp_path, held_record
     thread, release = fixtures._hold_lock(gateway_io._locked_json_path(held))
     try:
         started = time.monotonic()
-        with gateway_turn_transition(paths, "steer"), pytest.raises(BlockingIOError):
-            queued_steer_expiry.expire_queued_steer_locked(
-                paths, pending, candidate, retain_inbox=True, blocking=False,
-            )
+        with gateway_turn_transition(paths, "steer"):
+            if held_record == "target_terminal":
+                # 已持久封口的快照可在锁外核对，正常结束的原回合也不会使插话过期。
+                assert queued_steer_expiry.expire_queued_steer_locked(
+                    paths, pending, candidate, retain_inbox=True, blocking=False,
+                ) is None
+            else:
+                with pytest.raises(BlockingIOError):
+                    queued_steer_expiry.expire_queued_steer_locked(
+                        paths, pending, candidate, retain_inbox=True, blocking=False,
+                    )
         assert time.monotonic() - started < 1
         assert pending.exists() and not (paths.terminal / pending.name).exists()
     finally:

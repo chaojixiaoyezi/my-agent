@@ -34,6 +34,7 @@ from ..runtime_db.recovery_guard import (
 )
 
 _logger = logging.getLogger(__name__)
+# SQLite 收尾时终态投影索引允许保留的日志大小。
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。

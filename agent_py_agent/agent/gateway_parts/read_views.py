@@ -27,7 +27,9 @@ READ_VIEW_FIRST_WAIT_SECONDS = 0.05
 READ_VIEW_WRITE_WAIT_SECONDS = 1.0
 # 每个视图导出目录最多保留的 scope 文件数，超过按最旧修改时间删除。
 READ_VIEW_EXPORT_MAX_FILES = 256
+# 读取视图的持久导出目录可累计占用的总字节预算。
 READ_VIEW_EXPORT_MAX_BYTES = 32 * 1024 * 1024
+# 单个所有者的读取视图持久导出可占用的字节预算。
 READ_VIEW_EXPORT_OWNER_MAX_BYTES = 4 * 1024 * 1024
 # 每个视图最多记住的写者序号条数（读己之写），超过按最久未写淘汰。
 READ_VIEW_WRITER_MAX_ENTRIES = 4096
@@ -38,6 +40,7 @@ READ_VIEW_IDLE_WAKE_SECONDS = 30.0
 READ_VIEW_SCOPE_MAX_ENTRIES = 1024
 # 仅保留每个 scope 最新一代；独立读者获取独立解码数据。
 READ_VIEW_OWNER_MAX_BYTES = 4 * 1024 * 1024
+# 单个读取视图可在进程内保留的快照字节预算。
 READ_VIEW_MAX_BYTES = 32 * 1024 * 1024
 _LOGGER = logging.getLogger(__name__)
 _NEVER = float("-inf")

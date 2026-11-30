@@ -12,7 +12,9 @@ from .process_pipe_pump import ProcessPipePump
 
 # 进程输出捕获默认上限 4 MiB：防止后台进程刷屏把内存/磁盘打爆。
 DEFAULT_CAPTURE_BYTES = 4 * 1024 * 1024
+# Windows 输出采集同时允许保留的采集任务数。
 _WINDOWS_CAPTURE_WORKERS = 128
+# Windows 管道输出采集轮询间隔。
 _WINDOWS_CAPTURE_POLL_SECONDS = 0.01
 _WINDOWS_CAPTURE_LOCK = threading.Lock()
 _windows_active_captures = 0

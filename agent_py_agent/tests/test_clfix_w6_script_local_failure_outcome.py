@@ -1,5 +1,4 @@
-"""W6 (D-11 option A): a network-off sandbox-local script that exits non-zero records a determined failure, and a
-declared retry policy replays it within the same run; uncertain outcomes keep the original replay refusal."""
+"""本地脚本的失败回执与工作流重试分别验证。只有已证明未启动的瞬态失败可以重试。"""
 from __future__ import annotations
 
 import json
@@ -7,6 +6,7 @@ import json
 import pytest
 
 from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 
 # 只声明本地文件目标：脚本按非网络运行（未声明目标的脚本沿原规则默认开网络）。
 _LOCAL = [{"target_id": "local", "type": "file", "endpoint": "workspace"}]
@@ -64,15 +64,19 @@ def test_missing_entrypoint_is_not_started(tmp_path):
     assert ScriptRunner(tmp_path).run_script("collect", {}).effect_outcome == "not_started"
 
 
-def test_declared_retry_replays_a_local_failure_within_the_run(tmp_path):
+def test_declared_retry_does_not_replay_an_executed_local_failure(tmp_path):
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir()
     _script(tmp_path, _flaky(marker_dir))
-    run = _engine(tmp_path, marker_dir).run_workflow(_workflow())
+    run = _engine(tmp_path, marker_dir).run_workflow(_workflow(on_error="fail"))
     step = run.steps[0]
-    assert run.status == "succeeded", (run.status, step.error_code, step.escalation_result)
-    assert step.attempt_count == 2 and step.status == "succeeded"
-    assert step.escalation_result["retry_history"][0]["error_code"] == "SCRIPT_EXIT_NONZERO"
+    assert run.status == step.status == "failed"
+    assert step.attempt_count == 1 and step.max_attempts == 2
+    assert step.error_code == "SCRIPT_EXIT_NONZERO"
+    assert step.escalation_result["effect_outcome"] == "failed"
+    assert step.escalation_result["retry_suppressed_reason"] == "UNCERTAIN_EFFECT_REPLAY_FORBIDDEN"
+    assert not step.escalation_result.get("retry_history")
+    assert (marker_dir / "attempt-marker").read_text() == "1"
 
 
 def test_network_on_failure_still_refuses_replay(tmp_path):
@@ -85,8 +89,20 @@ def test_network_on_failure_still_refuses_replay(tmp_path):
     assert step.escalation_result["retry_suppressed_reason"] == "UNCERTAIN_EFFECT_REPLAY_FORBIDDEN"
 
 
-def test_exhausted_retries_still_escalate(tmp_path):
+def test_exhausted_retries_still_escalate(tmp_path, monkeypatch):
     _script(tmp_path, "import sys; sys.exit(3)")
-    run = WorkflowEngine(tmp_path).run_workflow(_workflow())
+    calls = []
+
+    def timed_out_before_launch(self, script_id, inputs, **options):
+        calls.append(script_id)
+        return ScriptExecutionResult(script_id, False, None, 0, 0, 0, {}, "", "",
+                                     error_code="TOOL_TIMEOUT", effect_outcome="not_started")
+
+    monkeypatch.setattr(ScriptRunner, "run_script", timed_out_before_launch)
+    run = WorkflowEngine(tmp_path).run_workflow(_workflow(
+        retry_policy={"max_attempts": 2, "retryable_codes": ["TOOL_TIMEOUT"]}))
     step = run.steps[0]
+    assert calls == ["collect", "collect"]
     assert step.attempt_count == 2 and step.status == "paused_for_resume"
+    assert step.escalation_result["effect_outcome"] == "not_started"
+    assert [entry["error_code"] for entry in step.escalation_result["retry_history"]] == ["TOOL_TIMEOUT"]

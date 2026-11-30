@@ -133,12 +133,14 @@ def test_missing_curator_conflicts_gets_one_repair(tmp_path):
     assert candidate.content == draft["candidates"][0]["content"]
 
 
-@pytest.mark.parametrize(("max_retries", "repair"), [
-    pytest.param(0, None, id="budget-exhausted"),
-    pytest.param(2, {"$.candidates[0].conflicts_with": ["unseen-memory"]}, id="unverified-conflict"),
-    pytest.param(2, {"$.candidates[0].conflicts_with": [], "content": "改写原稿"}, id="extra-field"),
+@pytest.mark.parametrize(("max_retries", "repair", "failure_code"), [
+    pytest.param(0, None, "CURATOR_REPAIR_BUDGET_DEFERRED", id="budget-exhausted"),
+    pytest.param(2, {"$.candidates[0].conflicts_with": ["unseen-memory"]},
+                 "CURATOR_SCHEMA_INVALID", id="unverified-conflict"),
+    pytest.param(2, {"$.candidates[0].conflicts_with": [], "content": "改写原稿"},
+                 "CURATOR_SCHEMA_INVALID", id="extra-field"),
 ])
-def test_curator_invalid_repair_preserves_cursor_and_eligibility(tmp_path, max_retries, repair):
+def test_curator_invalid_repair_preserves_cursor_and_eligibility(tmp_path, max_retries, repair, failure_code):
     store, thread, messages = _conversation(tmp_path, 1)
     message_id = messages[0].message_id
     draft = _valid_output(thread.thread_id, [message_id])
@@ -148,7 +150,7 @@ def test_curator_invalid_repair_preserves_cursor_and_eligibility(tmp_path, max_r
         max_retries=max_retries, retention_scan_slice_ms=5000,
     ))
 
-    assert service.run(reason="admin").failure_code == "CURATOR_SCHEMA_INVALID"
+    assert service.run(reason="admin").failure_code == failure_code
     assert len(backend.prompts) == (1 if repair is None else 2)
     assert service.state_store.load().per_thread_cursors == {}
     assert not service.candidate_service.list()

@@ -82,9 +82,20 @@ def test_empty_retry_is_once_and_capacity_fallback_is_typed_once(monkeypatch):
         if isinstance(second, BaseException):
             with pytest.raises(ProviderConfigurationError):
                 budget.generate_bounded_compact_response(request)
+        elif not second.stop_reason:
+            with pytest.raises(budget.CompactAttemptExhausted) as exhausted:
+                budget.generate_bounded_compact_response(request)
+            assert exhausted.value.code == 'COMPACT_EMPTY_BUDGET_EXHAUSTED'
+            assert exhausted.value.attempt_facts['consumed_by_stage'] == {
+                'cached': 1, 'auxiliary': 1, 'segment': 1, 'segment_repair': 2,
+            }
+            assert exhausted.value.attempt_facts['empty_count'] == len(calls) == 5
         else:
             assert budget.generate_bounded_compact_response(request) is second
-        assert len(calls) == 2 and calls[0] == calls[1]
+        first, repair, *segments = calls
+        assert first.messages == repair.messages == request.messages and first.tools == repair.tools == request.tools
+        assert repair.prompt.startswith(first.prompt) and repair.tool_choice.mode == 'none'
+        assert all(call.messages != request.messages and call.tool_choice.mode == 'none' for call in segments)
     surface = ConversationCompactProviderSurface('stable', None, '', transcript_prefix=lambda _rows: None)
     seen = []
     def too_large(*args, **kwargs):

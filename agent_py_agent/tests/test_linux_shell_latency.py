@@ -14,18 +14,32 @@ from agent_py_agent.agent.tooling.process_output_capture import ProcessOutputCap
 # LLM: 只启动本测试可回收的短命令，finally总是关闭采集器并回收组长。
 # 函数用途: 验证空输出进程只占一个采集线程，而不是每条流一个。
 @pytest.mark.skipif(os.name != "posix", reason="POSIX selector contract")
-def test_posix_capture_uses_one_thread():
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    before = set(threading.enumerate())
-    capture = ProcessOutputCapture(proc)
+def test_posix_capture_uses_one_thread(monkeypatch):
+    observed = []
+    original = ProcessOutputCapture.record_data
+
+    def record_data(self, name, data):
+        observed.append((self, threading.current_thread()))
+        return original(self, name, data)
+
+    monkeypatch.setattr(ProcessOutputCapture, "record_data", record_data)
+    first, first_writers = _pipes()
+    second, second_writers = _pipes()
     try:
-        readers = set(threading.enumerate()) - before
-        assert len(readers) == 1
+        os.write(first_writers[0], b"first")
+        os.write(second_writers[0], b"second")
+        captures = [ProcessOutputCapture(first), ProcessOutputCapture(second)]
     finally:
-        capture.finish(0)
-        proc.kill()
-        proc.wait(timeout=3)
+        for writer in (*first_writers, *second_writers):
+            os.close(writer)
+    try:
+        assert all(capture.finish(2) for capture in captures)
+        assert [capture.result()[0] for capture in captures] == ["first", "second"]
+        assert {capture for capture, _thread in observed} == set(captures)
+        assert len({thread for _capture, thread in observed}) == 1
+    finally:
+        for capture in captures:
+            capture.finish(0)
 
 
 # LLM: 先保存generation再发生EOF；wait_changed必须识别早于wait的变化，不能丢通知。
@@ -174,26 +188,19 @@ def test_idle_selector_blocks_until_wake(monkeypatch):
 
     proc, writers = _pipes()
     entered, timeouts = threading.Event(), []
-    original = pump.selectors.DefaultSelector
+    native = pump._native_reads()
+    select = native._selector.select
+    capture = None
 
-    # LLM: 真实selector继续管理所有FD，仅插入无副作用计数。
-    # 函数用途: 观察每次select使用的期限。
-    def selector():
-        instance = original()
-        select = instance.select
-
-        # LLM: 不缩短等待、不伪造事件，通知主线程已进入阻塞。
-        # 函数用途: 记录reader是否固定短超时空醒。
-        def observed(timeout=None):
+    def observed(timeout=None):
+        if capture is not None and capture._pump.watch in native._active:
             timeouts.append(timeout)
             entered.set()
-            return select(timeout)
+        return select(timeout)
 
-        instance.select = observed
-        return instance
-
-    monkeypatch.setattr(pump.selectors, "DefaultSelector", selector)
+    monkeypatch.setattr(native._selector, "select", observed)
     capture = ProcessOutputCapture(proc)
+    native.wake()
     try:
         assert entered.wait(1)
         assert not capture.finish(.03)
@@ -262,17 +269,37 @@ def test_windows_compatibility_branch_keeps_two_readers(monkeypatch):
 
     from agent_py_agent.agent.tooling import process_output_capture as module
 
+    if os.name == "posix":
+        import array
+        import fcntl
+        import select
+        import termios
+
+        def pipe_available(fd):
+            def probe():
+                if not select.select([fd], [], [], 0)[0]:
+                    return 0
+                available = array.array("i", [0])
+                fcntl.ioctl(fd, termios.FIONREAD, available, True)
+                return available[0] or None
+            return probe
+
+        monkeypatch.setattr(module, "os", SimpleNamespace(name="nt", read=os.read))
+        monkeypatch.setattr(module, "_windows_pipe_available", pipe_available)
     proc, writers = _pipes()
-    monkeypatch.setattr(module, "os", SimpleNamespace(name="nt", read=os.read, set_blocking=os.set_blocking))
+    baseline = module.windows_pipe_wait_snapshot()["active"]
     capture = ProcessOutputCapture(proc)
     try:
-        assert len(capture._threads) == 2 and capture._pump is None
+        assert len(capture._threads) == 1 and capture._pump is None
+        assert module.windows_pipe_wait_snapshot()["active"] == baseline + 1
         os.write(writers[0], b"out")
         os.write(writers[1], b"err")
     finally:
         for writer in writers:
             os.close(writer)
     assert capture.finish(1) and capture.result()[:2] == ("out", "err")
+    assert capture.result()[2]["streams_eof"] == {"stdout": True, "stderr": True}
+    assert module.windows_pipe_wait_snapshot()["active"] == baseline
 
 
 # LLM: 仅注入第二个wake FD初始化失败；无论失败与否都关闭测试自建FD，不污染后续测试。
@@ -300,7 +327,7 @@ def test_pump_initialization_failure_closes_wake_fds(monkeypatch):
     monkeypatch.setattr(pump.os, "set_blocking", blocking)
     try:
         with pytest.raises(OSError, match="set_blocking failure"):
-            pump.ProcessPipePump(None, {})
+            pump._NativeReads()
         for fd in descriptors:
             with pytest.raises(OSError):
                 os.fstat(fd)

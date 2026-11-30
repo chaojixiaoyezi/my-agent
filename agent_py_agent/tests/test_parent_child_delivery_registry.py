@@ -278,6 +278,7 @@ def test_unknown_child_artifact_obligation_cannot_be_silently_cancelled(tmp_path
 
     from agent_py_agent.agent.agent_core import child_delivery_artifacts
     from agent_py_agent.agent.agent_core.tool_loop.background_public_receipt import (
+        finish_background_receipt_repair,
         prepare_background_public_receipt,
     )
     from agent_py_agent.tests.test_background_public_receipt_contract import (
@@ -294,7 +295,10 @@ def test_unknown_child_artifact_obligation_cannot_be_silently_cancelled(tmp_path
         task_attributes=w.ctx.task_attributes,
         delivery_contract={**params.delivery_contract, 'task_workspace': {'output_dir': str(w.output)}})
     response, _ = _response(params, _body('internal_only', ''))
-    action, result = prepare_background_public_receipt(params, response, agent=w.agent)
-    assert action == 'finish' and result.runtime_status == 'failed'
+    action, prepared = prepare_background_public_receipt(params, response, agent=w.agent)
+    assert action == 'repair' and prepared.internal_response
+    repair, _ = _response(params, '', purpose='background_receipt_repair', call_id='call-repair')
+    result = finish_background_receipt_repair(params, repair, accepted=False)
+    assert result.runtime_status == 'failed'
     assert result.runtime_reason == 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION'
     assert params.task_attributes['child_delivery_diagnostics'][0]['coverage'] == 'partial'

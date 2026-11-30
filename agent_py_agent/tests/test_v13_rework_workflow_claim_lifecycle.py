@@ -170,21 +170,21 @@ def _fd_count():
 
 
 # LLM: 仅准确run首次executing写入故障；发表后错误仍执行原写叶，绝不伪造成功回执。
-# 函数用途: 在原JSON写路径注入一次绑定前或绑定后IO错误。
+# 函数用途: 在规范提交边界注入一次绑定前或绑定后IO错误。
 def _one_bind_error(monkeypatch, run_id, *, published):
-    write = run_records._write_json
+    commit = run_records.WorkflowRunStore._commit_run_data
     errors = []
 
-    def save(root, parts, value):
-        proof = value.get("concurrency_claim", {}) if isinstance(value, dict) else {}
-        if parts[-2:] == (run_id, "run.json") and proof.get("phase") == "executing" and not errors:
+    def save(store, target_run_id, value, **kwargs):
+        proof = value.get("concurrency_claim", {})
+        if target_run_id == run_id and proof.get("phase") == "executing" and not errors:
             errors.append(proof["record"]["nonce"])
             if published:
-                write(root, parts, value)
+                commit(store, target_run_id, value, **kwargs)
             raise OSError(errno.EIO, "one binding write error")
-        return write(root, parts, value)
+        return commit(store, target_run_id, value, **kwargs)
 
-    monkeypatch.setattr(run_records, "_write_json", save)
+    monkeypatch.setattr(run_records.WorkflowRunStore, "_commit_run_data", save)
     return errors
 
 

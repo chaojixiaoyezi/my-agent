@@ -37,7 +37,9 @@ from agent_py_agent.agent.backends import ProviderTimeoutError
 from agent_py_agent.agent.concurrency.interrupt import set_interrupt
 from agent_py_agent.agent.concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle
 from agent_py_agent.agent.gateway_parts import lease_service
+from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
 from agent_py_agent.agent.gateway_parts.lease_service import start_lease_heartbeat
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.cli.chat_parts.gateway_client import (
     GatewayChunkPollRequest,
     poll_gateway_chunks,
@@ -296,26 +298,30 @@ def test_late_heartbeat_after_stall_does_not_resurrect_dead_wait(tmp_path) -> No
 # ③ 服务端租约心跳:静默期持续推进(进程存活不等于健康,但推进必须被看见)
 # --------------------------------------------------------------------------------------
 def test_lease_heartbeat_advances_without_display_activity(tmp_path, monkeypatch) -> None:
-    request_path = tmp_path / "req.json"
-    request_path.write_text(
-        json.dumps(
-            {
-                "schema": "gateway_request.v1",
-                "id": "req-heartbeat",
-                "owner": {"provider": "local", "kind": "main", "id": "local/main"},
-                "status": "processing",
-                "lease_owner": "worker-1",
-            }
-        ),
-        encoding="utf-8",
-    )
+    paths = gateway_paths_from_root(tmp_path)
+    paths.processing.mkdir(parents=True)
+    request_id = "req-heartbeat"
+    request_path = paths.processing / f"{request_id}.json"
+    # 原领取方创建 T 锁，心跳只能借用同一个 inode。
+    with gateway_turn_transition(paths, request_id):
+        request_path.write_text(json.dumps({
+            "schema": "gateway_request.v1",
+            "id": request_id,
+            "owner": {"provider": "local", "kind": "main", "id": "local/main"},
+            "status": "processing",
+            "lease_owner": "worker-1",
+            "execution_attempt_id": "attempt-heartbeat",
+            "lease_epoch": 1,
+        }), encoding="utf-8")
     monkeypatch.setattr(lease_service, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", 0.05)
     agent = SimpleNamespace(config=SimpleNamespace(gateway_processing_timeout_seconds=0))
     stop, thread = start_lease_heartbeat(
         agent,
         request_path,
-        request_id="req-heartbeat",
+        request_id=request_id,
         worker_id="worker-1",
+        execution_attempt_id="attempt-heartbeat",
+        lease_epoch=1,
     )
     try:
         stamps: list[float] = []
@@ -332,9 +338,9 @@ def test_lease_heartbeat_advances_without_display_activity(tmp_path, monkeypatch
 
     assert len(stamps) >= 3, f"静默期必须持续刷新租约,实际 {stamps}"
     assert stamps == sorted(stamps)
-    first_size = request_path.stat().st_size
+    final_receipt = request_path.read_bytes()
     time.sleep(0.2)
-    assert request_path.stat().st_size == first_size or True  # 停止后不再要求(仅记录)
+    assert request_path.read_bytes() == final_receipt
 
 
 # --------------------------------------------------------------------------------------

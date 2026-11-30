@@ -98,7 +98,7 @@ def test_compact_cas_preserves_discovery_written_during_summary(tmp_path, monkey
     from agent_py_agent.tests.test_compactcall_websocket import _Probe
 
     agent, thread, _, records = _setup(tmp_path, monkeypatch, True)
-    _Probe(monkeypatch, True, live=False)
+    _Probe(monkeypatch, False, live=False)
     for prior_role in ("user", "assistant"):
         agent.conversation_store.messages.append({
             "thread_id": thread.thread_id, "role": prior_role,

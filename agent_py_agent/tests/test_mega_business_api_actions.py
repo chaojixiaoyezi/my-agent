@@ -466,11 +466,14 @@ def test_background_port_requires_current_issued_context_and_same_owner(host):
 
 def observed_native_task(native, *, user='business-alice'):
     """经真实HTTP提交普通任务，后续观察不替换任何领域/流生产者。"""
+    from agent_py_agent.tests.test_business_v12_background_scheduling import refresh_projections
+
     params, agent = create_background(native, user=user)
     status, assigned = background_call(native, 'tasks.assign', {'agent_id': agent['agent_id'],
         'space_id': params['space_id'], 'instruction': '原生产任务'}, user=user, idempotency_key='observe-task')
     assert status == 200, assigned
     [services] = [item for item in native[0]._business_services.values() if item.owner_id.endswith('/' + user)]
+    refresh_projections(native[1], store=services.host.conversation_store)
     return services, services.host.conversation_store.session_tasks.require(assigned['data']['task_id'])
 
 

@@ -180,8 +180,8 @@ def test_damaged_index_never_blocks_publication(tmp_path, damage):
 
 
 # LLM: 通过真实create_session_task工具派活；发送方取助手的管理会话，宿主运行参数只携带当前会话这一结构化字段。
-# 函数用途: 经工具路径给暂停中的后台助手派一条任务并返回task_id。
-def _tool_dispatch(host, view, goal):
+# 函数用途: 经工具路径观察原派活回执。
+def _tool_dispatch(host, view, goal, *, expect_refused=False):
     from agent_py_agent.agent.agent_core.orchestration.tools.create_session_task import (
         CreateSessionTaskTool,
     )
@@ -191,18 +191,26 @@ def _tool_dispatch(host, view, goal):
         outcome = CreateSessionTaskTool(host).execute({"target_thread_id": view["agent_id"], "goal": goal})
     finally:
         del host._current_run_params
+    if expect_refused:
+        assert not outcome.ok and json.loads(outcome.output)["error"] == "session_task_not_dispatched", outcome.output
+        return None
     assert outcome.ok, outcome.output
     return json.loads(outcome.output)["task_id"]
 
 
-# 场景4：暂停→工具派活（不发唤醒）→恢复，恰好得到一条 session_task:{task}:{generation} 唤醒，执行一次。
+# 场景4：派活后暂停，原唤醒结案后恢复，恰好为已受理任务补发一条唤醒。
 def test_resume_after_tool_dispatch_to_suspended_identity_wakes_once(business_wire):
     case = runtime_case(business_wire)
     host, client, _sid, view, model, scheduler = case
     store, thread_id = host.conversation_store, view["agent_id"]
+    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：暂停前派活")
+    [original] = task_wakes(store, task_id)
     suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=view["revision"])
-    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：暂停后派活")
+    store.wakes.mark_handled(original.wake_signal_id)
     assert task_wakes(store, task_id) == []
+    tasks = store.session_tasks.list_report(limit=0)
+    _tool_dispatch(host, view, "整理另一份文字结果：暂停后派活", expect_refused=True)
+    assert store.session_tasks.list_report(limit=0) == tasks
     completed(client, "background_agents.resume", {"agent_id": thread_id}, expected_revision=suspended["agent"]["revision"])
     generation = background_identity(store.threads.require(thread_id)).identity_revision
     assert [wake.dedupe_key for wake in task_wakes(store, task_id)] == [f"session_task:{task_id}:{generation}"]
@@ -211,7 +219,7 @@ def test_resume_after_tool_dispatch_to_suspended_identity_wakes_once(business_wi
     assert model.calls == model.peak == 1
 
 
-# 场景4（V14F-07）：W5升级后的unknown旧库，可写打开完成覆盖升级；暂停→工具派活→退休drain恰好恢复一次，完成后身份retired。
+# 场景4（V14F-07）：旧库覆盖升级后，退休排空仅重新唤醒原已受理任务一次。
 def test_drain_on_legacy_upgraded_store_resumes_tool_task_and_retires(business_wire):
     case = runtime_case(business_wire)
     host, client, _sid, view, model, scheduler = case
@@ -219,14 +227,16 @@ def test_drain_on_legacy_upgraded_store_resumes_tool_task_and_retires(business_w
     earlier = assign(case, "r1-before-upgrade")
     scheduler.tick_thread(thread_id)
     assert store.session_tasks.require(earlier).status == "done"
+    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：升级后排空")
+    [original] = task_wakes(store, task_id)
+    current = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
+    suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=current["revision"])
+    store.wakes.mark_handled(original.wake_signal_id)
+    assert task_wakes(store, task_id) == []
     # 已处理的派活唤醒保留去重记录，正是W5把覆盖标成unknown的旧账。
     assert next(store.storage.wake_dedupe_dir.glob("*.json"), None) is not None
     store.storage.wake_task_index_path.unlink()
     _w5_unknown_index(store.storage)
-    current = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
-    suspended = completed(client, "background_agents.suspend", {"agent_id": thread_id}, expected_revision=current["revision"])
-    task_id = _tool_dispatch(host, view, "整理一份简短文字结果：升级后排空")
-    assert task_wakes(store, task_id) == []
     assert store.wakes.task_responsibility_report(thread_id, task_id)[1] is not None, "precondition: unknown coverage"
     ConversationStore(store.storage.root)
     assert store.wakes.task_responsibility_report(thread_id, task_id) == ([], None), "writable open must upgrade coverage"

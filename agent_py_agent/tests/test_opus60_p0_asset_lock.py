@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import threading
 import time
@@ -23,7 +22,6 @@ from agent_py_agent.agent.gateway_parts.loop_health import (
     evaluate_background_main_stall,
 )
 from agent_py_agent.agent.scheduler import SchedulerJobCreateRequest, SchedulerRepository
-from agent_py_agent.agent.scheduler import repository as scheduler_repository
 
 
 @pytest.fixture(autouse=True)
@@ -271,9 +269,8 @@ def _due_scheduler(tmp_path):
     return home, repo, job
 
 
-def test_reserve_due_runs_skips_tick_when_asset_lock_busy(tmp_path, monkeypatch, caplog):
+def test_reserve_due_runs_does_not_wait_for_unrelated_asset_writer(tmp_path):
     home, repo, job = _due_scheduler(tmp_path)
-    monkeypatch.setattr(scheduler_repository, "_RESERVE_ASSET_LOCK_WAIT_SECONDS", 0.3)
     held, release = threading.Event(), threading.Event()
 
     def holder():
@@ -283,17 +280,18 @@ def test_reserve_due_runs_skips_tick_when_asset_lock_busy(tmp_path, monkeypatch,
 
     thread = threading.Thread(target=holder, daemon=True)
     thread.start()
-    assert held.wait(5)
     due_at = float(job["next_run_at"]) + 1
-    started = time.monotonic()
-    with caplog.at_level(logging.WARNING, logger=scheduler_repository.__name__):
-        assert repo.reserve_due_runs(now=due_at) == []
-    assert time.monotonic() - started < 3.0
-    assert any("asset_lock_busy" in record.getMessage() for record in caplog.records)
-    release.set()
-    thread.join(5)
-    reserved = repo.reserve_due_runs(now=due_at)
+    try:
+        assert held.wait(5)
+        started = time.monotonic()
+        reserved = repo.reserve_due_runs(now=due_at)
+        assert time.monotonic() - started < 3.0
+        assert thread.is_alive()
+    finally:
+        release.set()
+        thread.join(5)
     assert [run["job_id"] for run in reserved] == [job["job_id"]]
+    assert repo.reserve_due_runs(now=due_at) == []
 
 
 def test_background_main_progress_age_and_stall_projection(monkeypatch):

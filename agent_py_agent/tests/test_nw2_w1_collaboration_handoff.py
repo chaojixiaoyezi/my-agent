@@ -22,9 +22,6 @@ from agent_py_agent.agent.collaboration import (
     external_mailbox_adapter as mailbox_adapter_mod,
 )
 from agent_py_agent.agent.collaboration import (
-    store as collab_store_mod,
-)
-from agent_py_agent.agent.collaboration import (
     store_common as collab_store_common_mod,
 )
 from agent_py_agent.agent.collaboration.external_mailbox_adapter import (
@@ -32,6 +29,7 @@ from agent_py_agent.agent.collaboration.external_mailbox_adapter import (
     create_external_mailbox_layout,
 )
 from agent_py_agent.agent.collaboration.handoff_board import HandoffBoardService
+from agent_py_agent.agent.collaboration.history_index import HandoffCoverageError
 from agent_py_agent.agent.common.opaque_id import OpaqueIdError
 from agent_py_agent.agent.conversation import ConversationStore
 
@@ -273,7 +271,7 @@ def test_nw02_active_cases_index_validates_opaque_ids_and_repairs_without_nested
 
     def guarded_case_lock(case_id: str):
         if in_active_read["flag"]:
-            raise AssertionError("handoff_case_lock must never nest inside _active_case_ids_locked")
+            raise AssertionError("handoff query must never acquire the case writer lock")
         return orig_handoff_lock(case_id)
 
     monkeypatch.setattr(store, "handoff_case_lock", guarded_case_lock)
@@ -295,29 +293,30 @@ def test_nw02_active_cases_index_validates_opaque_ids_and_repairs_without_nested
             in_active_read["flag"] = False
 
         assert [item.item_id for item in items] == [pub_item.item_id]
-        repaired = json.loads(idx_path.read_text(encoding="utf-8"))
-        assert repaired == {
-            "active_cases": sorted([c_active.case_id, c_corrupt_tail.case_id])
-        }
+        assert idx_path.read_text(encoding="utf-8") == raw_text
 
-    # Missing index file also reconstructs and writes .active_cases.json without handoff_case_lock.
+    # 旧 JSON 无权威。真正的 SQLite 覆盖缺失须由原 case 写侧恢复。
     idx_path.unlink()
+    store.history_index.mark_handoff_dirty(c_active.case_id)
     in_active_read["flag"] = True
     try:
-        items_missing = store.list_all_handoff_items(state="published")
+        with pytest.raises(HandoffCoverageError):
+            store.list_all_handoff_items(state="published")
     finally:
         in_active_read["flag"] = False
-    assert [item.item_id for item in items_missing] == [pub_item.item_id]
-    assert json.loads(idx_path.read_text(encoding="utf-8")) == {
-        "active_cases": sorted([c_active.case_id, c_corrupt_tail.case_id])
-    }
+    store.repair_handoff_projection()
+    assert [item.item_id for item in store.list_all_handoff_items(state="published")] == [pub_item.item_id]
+    assert not idx_path.exists()
+    closed_items, errors = store.case_handoff_items_report(c_corrupt_tail.case_id)
+    assert [item.item_id for item in closed_items if item.state == "closed"] == [tail_item.item_id]
+    assert errors
 
     with pytest.raises(OpaqueIdError):
-        store._update_active_cases_index("../outside", is_active=True)
+        store.case_handoff_items_report("../outside")
 
     monkeypatch.setattr(store, "handoff_case_lock", orig_handoff_lock)
 
-    # Concurrent publish + close + list_all_handoff_items + index deletion must not deadlock.
+    # 并发发表、关闭和查询不会死锁，写入中的短暂覆盖缺失保持显式。
     extra_cases = [
         store.open_case({"title": f"Concurrent {i}", "summary": "s", "created_by": "coord"})
         for i in range(4)
@@ -334,19 +333,18 @@ def test_nw02_active_cases_index_validates_opaque_ids_and_repairs_without_nested
         )
         if idx % 2 == 0:
             service.close_item(case_id=cid, item_id=published.item_id, reason="finished")
-        store.list_all_handoff_items(state="published")
+        try:
+            store.list_all_handoff_items(state="published")
+        except HandoffCoverageError:
+            pass
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(worker, idx) for idx in range(4)]
         for fut in futures:
             fut.result(timeout=15)
 
-    final_index = json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
-    assert c_active.case_id in final_index
-    assert extra_cases[1].case_id in final_index
-    assert extra_cases[3].case_id in final_index
-    assert extra_cases[0].case_id not in final_index
-    assert extra_cases[2].case_id not in final_index
+    final_index = {item.case_id for item in store.list_all_handoff_items(state="published")}
+    assert final_index == {c_active.case_id, extra_cases[1].case_id, extra_cases[3].case_id}
 
 
 def test_nw03_external_mailbox_holds_cursor_on_retryable_apply_io_error(
@@ -886,29 +884,24 @@ def test_nw2r1_p1_01_close_one_of_two_items_with_read_eio_does_not_evict_active_
         idempotency_key="two-2",
     )
 
-    idx_path = store.handoff_items_dir / ".active_cases.json"
-    assert case.case_id in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
+    assert {item.item_id for item in store.list_all_handoff_items(state="published")} == {first.item_id, second.item_id}
 
-    target_handoff_path = store._handoff_items_path(case.case_id)
-    orig_cached_read = collab_store_common_mod.read_text_lines_cached
-    read_state = {"calls": 0}
+    def fail_projection(*_args, **_kwargs):
+        raise OSError(errno.EIO, "simulated EIO reading previous projection after canonical close")
 
-    def flaky_read_text_lines_cached(path: Path) -> tuple[str, ...]:
-        if path == target_handoff_path:
-            read_state["calls"] += 1
-            # Call #1: close_item -> load_handoff_item succeeds; Call #2: append_handoff_item remaining check hits EIO.
-            if read_state["calls"] == 2:
-                raise OSError(errno.EIO, "simulated EIO reading remaining items after close")
-        return orig_cached_read(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(store.history_index, "publish_handoffs", fail_projection)
+        with pytest.raises(OSError) as exc:
+            service.close_item(case_id=case.case_id, item_id=first.item_id, reason="first done")
+        assert exc.value.errno == errno.EIO
 
-    monkeypatch.setattr(collab_store_common_mod, "read_text_lines_cached", flaky_read_text_lines_cached)
-
-    with pytest.raises(OSError):
-        service.close_item(case_id=case.case_id, item_id=first.item_id, reason="first done")
-
-    assert case.case_id in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
     assert store.load_handoff_item(case.case_id, first.item_id).state == "closed"
+    assert store.load_handoff_item(case.case_id, second.item_id).state == "published"
+    assert store.history_index.handoff_coverage() == (True, [case.case_id])
+    with pytest.raises(HandoffCoverageError):
+        store.list_all_handoff_items(state="published")
 
+    store.repair_handoff_projection()
     published = store.list_all_handoff_items(state="published")
     assert [it.item_id for it in published] == [second.item_id]
 
@@ -921,21 +914,17 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
     service = HandoffBoardService(store=store, workspace_root=tmp_path / "workspace")
     case_ordered = store.open_case({"title": "Ordered write", "summary": "s", "created_by": "coord"})
 
-    idx_path = store.handoff_items_dir / ".active_cases.json"
-    idx_path.parent.mkdir(parents=True, exist_ok=True)
-    idx_path.write_text(json.dumps({"active_cases": []}), encoding="utf-8")
-
-    # Part A: Single EIO on .active_cases.json fails BEFORE canonical JSONL publish; retry succeeds cleanly.
-    orig_write = collab_store_mod.write_json_file_atomic_unlocked
+    # SQLite 先标未决覆盖，然后才允许 canonical JSONL append。
+    original_mark = store.history_index.mark_handoff_dirty
     fault = {"active": True}
 
-    def flaky_write_index(path: Path, data: object, sort_keys: bool = True) -> None:
-        if path == idx_path and fault["active"]:
+    def flaky_write_index(case_id):
+        if case_id == case_ordered.case_id and fault["active"]:
             fault["active"] = False
             raise OSError(errno.EIO, "simulated active index write EIO")
-        orig_write(path, data, sort_keys=sort_keys)
+        return original_mark(case_id)
 
-    monkeypatch.setattr(collab_store_mod, "write_json_file_atomic_unlocked", flaky_write_index)
+    monkeypatch.setattr(store.history_index, "mark_handoff_dirty", flaky_write_index)
 
     with pytest.raises(OSError):
         service.publish_item(
@@ -948,7 +937,7 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
         )
 
     assert not store._handoff_items_path(case_ordered.case_id).exists()
-    assert json.loads(idx_path.read_text(encoding="utf-8")) == {"active_cases": []}
+    assert store.history_index.handoff_coverage() == (True, [])
 
     published_ordered = service.publish_item(
         case_id=case_ordered.case_id,
@@ -958,7 +947,6 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
         frozen_input_version="v1",
         idempotency_key="ordered-key",
     )
-    assert case_ordered.case_id in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
     assert [it.item_id for it in store.list_all_handoff_items(state="published")] == [published_ordered.item_id]
 
     # Part B: Pre-existing unindexed canonical non-closed item healed by idempotent publish retry.
@@ -971,15 +959,17 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
         frozen_input_version="v1",
         idempotency_key="heal-key",
     )
-    # Simulate an unindexed valid index file (missing case_heal.case_id).
-    idx_path.write_text(json.dumps({"active_cases": [case_ordered.case_id]}), encoding="utf-8")
-    assert store.list_all_handoff_items(state="published", responsible_actor="ext_heal") == []
+    store.history_index.mark_handoff_dirty(case_heal.case_id)
+    with pytest.raises(HandoffCoverageError):
+        store.list_all_handoff_items(state="published", responsible_actor="ext_heal")
 
     coord_root = tmp_path / "mailbox_heal"
     coord_root.mkdir(parents=True, exist_ok=True)
     layout = create_external_mailbox_layout(coord_root, "ext_heal")
     adapter = ExternalMailboxAdapter(allowed_roots=[coord_root], max_file_bytes=262144)
-    assert adapter.sync_external_mailbox(service, layout, now=30.0)["delivered_item_ids"] == []
+    with pytest.raises(HandoffCoverageError):
+        adapter.sync_external_mailbox(service, layout, now=30.0)
+    assert not layout.coordinator_outbox_path.exists()
 
     replayed_heal = service.publish_item(
         case_id=case_heal.case_id,
@@ -990,13 +980,13 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
         idempotency_key="heal-key",
     )
     assert replayed_heal.item_id == orig_heal.item_id
-    assert case_heal.case_id in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
+    assert [it.item_id for it in store.list_all_handoff_items(state="published", responsible_actor="ext_heal")] == [orig_heal.item_id]
 
     sync_heal = adapter.sync_external_mailbox(service, layout, now=31.0)
     assert sync_heal["delivered_item_ids"] == [orig_heal.item_id]
     assert layout.coordinator_outbox_path.exists()
 
-    # Part C: Closed replay does NOT re-add closed case back into .active_cases.json.
+    # 已关闭的交接在同键重放后仍不可发布。
     case_closed = store.open_case({"title": "Closed replay", "summary": "s", "created_by": "coord"})
     closed_pub = service.publish_item(
         case_id=case_closed.case_id,
@@ -1006,7 +996,7 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
         idempotency_key="closed-replay-key",
     )
     service.close_item(case_id=case_closed.case_id, item_id=closed_pub.item_id, reason="done")
-    assert case_closed.case_id not in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
+    assert not store.list_all_handoff_items(state="published", responsible_actor="worker-closed")
     closed_replayed = service.publish_item(
         case_id=case_closed.case_id,
         request_id="",
@@ -1016,7 +1006,7 @@ def test_nw2r1_p1_02_active_index_write_ordering_and_idempotent_replay_heal(
     )
     assert closed_replayed.item_id == closed_pub.item_id
     assert closed_replayed.state == "closed"
-    assert case_closed.case_id not in json.loads(idx_path.read_text(encoding="utf-8"))["active_cases"]
+    assert not store.list_all_handoff_items(state="published", responsible_actor="worker-closed")
 
 
 def test_nw2r2_p1_01_reader_stat_and_lstat_eio_after_preflight_holds_cursor_and_recovers(

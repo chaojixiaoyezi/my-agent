@@ -24,6 +24,11 @@ from agent_py_agent.tests.support.sqlite_lease_assertions import (
     assert_reused_lease,
     physical_connection,
 )
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 def _raw_lease(path):
@@ -205,10 +210,10 @@ def test_scoped_key_does_not_resolve_filesystem_paths(tmp_path, monkeypatch):
     def no_resolve(self, *args, **kwargs):
         raise AssertionError("lease must not call realpath")
 
-    monkeypatch.setattr(Path, "resolve", no_resolve)
     path = tmp_path / "store.db"
     with sqlite_connection_scope(True):
         first = _raw_once(path)
+        monkeypatch.setattr(Path, "resolve", no_resolve)
         assert_reused_lease(_raw_once(path), first)
 
 

@@ -12,6 +12,7 @@ import pytest
 
 from agent_py_agent.agent import gateway_model_observation as model_observation
 from agent_py_agent.agent.agent_core.model.call_runtime import model_call_summary
+from agent_py_agent.agent.agent_core.models import AgentRunResult
 from agent_py_agent.agent.backends import gateway_helpers
 from agent_py_agent.agent.backends.decision_protocol import (
     DecisionAnswer,
@@ -111,9 +112,9 @@ def capture_main(monkeypatch):
 
     def execute(context, prompt, conversation, *, observer=None):
         calls.append((context.agent.config.model_name, context.agent.backend, prompt, conversation))
-        return "original-main"
+        return AgentRunResult(prompt, "original-main", "echo", 0), conversation
 
-    monkeypatch.setattr(request_execution, "_execute_gateway_conversation_turn", execute)
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact", execute)
     return calls
 
 
@@ -143,7 +144,7 @@ def test_each_eligible_request_counts_one_reach_outcome(tmp_path, monkeypatch, c
             raise DecisionInputError("候选超出协议上限")
 
         monkeypatch.setattr(model_observation, "_material", broken)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main" and len(main) == 1
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main" and len(main) == 1
     assert len(backend.calls) == expected[1] and reach(fixture) == expected
 
 @pytest.mark.parametrize("mode", ["observe", "apply"])
@@ -154,17 +155,18 @@ def test_lane_hook_observes_once_and_preserves_original_model_and_request(tmp_pa
     initial_model = fixture.agent.config.model_name
     fingerprint = gateway_request_fingerprint(fixture.context.request, fixture.context.request_id)
     events = []
-    original_repair = request_context.request_history.repair_gateway_conversation_messages
+    original_append = request_context.request_history.append_gateway_conversation_message
 
-    def repair(*args, **kwargs):
-        # 历史准备完成后才允许决策调用，未就绪历史不得消耗决策预算。
-        assert not backend.calls
-        events.append("repair")
-        return original_repair(*args, **kwargs)
+    def append(*args, **kwargs):
+        persisted = original_append(*args, **kwargs)
+        if kwargs["role"] == "user":
+            assert persisted and not backend.calls
+            events.append("user_history")
+        return persisted
 
-    monkeypatch.setattr(request_context.request_history, "repair_gateway_conversation_messages", repair)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main"
-    assert len(backend.calls) == 1 and len(main) == 1 and events == ["repair"]
+    monkeypatch.setattr(request_context.request_history, "append_gateway_conversation_message", append)
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
+    assert len(backend.calls) == 1 and len(main) == 1 and events == ["user_history"]
     assert main[0][0] == initial_model
     assert backend.calls[0][2] != threading.get_ident()
     current = fixture.agent.conversation_store.threads.load(fixture.thread_id)
@@ -262,7 +264,7 @@ def test_optional_failure_keeps_original_main(tmp_path, monkeypatch, fault):
 
     backend = install_backend(monkeypatch, fixture, action=fail, choice="not-in-candidates" if fault == "invalid_answer" else None)
     main = capture_main(monkeypatch)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main"
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
     assert len(backend.calls) == 1 and len(main) == 1
     marker = fixture.context.request[request_binding.MODEL_OBSERVATION_KEY]
     assert marker["status"] in {"error", "deadline"} and marker["adopted"] is False
@@ -276,7 +278,7 @@ def test_recovery_or_existing_marker_or_control_never_reobserves(tmp_path, monke
                                       if field == "active_turn_recovery" else True)
     capture_main(monkeypatch)
     backend = install_backend(monkeypatch, fixture)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main"
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
     assert not backend.calls and reach(fixture) == ({}, 0), "机制性退出不算到达"
 
 
@@ -306,8 +308,8 @@ def test_preparation_failure_settles_original_decision_usage(tmp_path, monkeypat
     def fail(*args, **kwargs):
         raise OSError("history unavailable")
 
-    # 故障点放在决策之后的索引准备，继续验证已发生决策的原用量结算。
-    monkeypatch.setattr(request_context.request_history, "ensure_gateway_conversation_index", fail)
+    # 保留实际观察，并在后续的正文准备入口注入故障。
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact", fail)
     with pytest.raises(OSError, match="history unavailable"):
         request_execution._run_gateway_ask(fixture.context)
     events, errors = fixture.agent.conversation_store.model_usage.events_report(fixture.thread_id)
@@ -358,10 +360,10 @@ def test_off_matches_original_gateway_runner_input_bytes_and_io(tmp_path, monkey
             "history": ([] if conversation.history_source is None else list(history_source_provider_messages(conversation.history_source))), "summary": conversation.compact_summary,
             "model_name": context.agent.config.model_name, "backend": context.agent.config.model_backend},
             ensure_ascii=False, sort_keys=True).encode())
-        return "ok"
+        return AgentRunResult(prompt, "ok", "echo", 0), conversation
 
     monkeypatch.setattr(request_binding, "gateway_conversation_execution_lane", held_lane)
-    monkeypatch.setattr(request_execution, "_execute_gateway_conversation_turn", original_runner_input)
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact", original_runner_input)
     request_execution._run_gateway_ask(fixture.context)  # 原后端与读取缓存先按正常路径预热。
     monkeypatch.setattr(Path, "read_text", read)
     monkeypatch.setattr(Path, "write_text", write)
@@ -428,10 +430,10 @@ def test_compact_reload_does_not_reuse_initial_observation_hook(tmp_path, monkey
         reload_request = build_gateway_compact_load_request(context, prompt, params, ())
         assert reload_request.on_thread_loaded is None
         request_context.gateway_conversation_context(reload_request)
-        return "after-compact-reload"
+        return AgentRunResult(prompt, "after-compact-reload", "echo", 0), conversation
 
-    monkeypatch.setattr(request_execution, "_execute_gateway_conversation_turn", main)
-    assert request_execution._run_gateway_ask(fixture.context) == "after-compact-reload"
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact", main)
+    assert request_execution._run_gateway_ask(fixture.context).response == "after-compact-reload"
     assert len(backend.calls) == 1
 
 

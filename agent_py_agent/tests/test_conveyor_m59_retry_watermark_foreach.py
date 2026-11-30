@@ -556,5 +556,6 @@ def test_retry_foreach_interruption_preserves_the_completed_batch(tmp_path):
     assert cold.status == "paused_for_resume" and cold.effect_outcome == "unknown"
     first, second = cold.steps[0].batches
     assert (first["status"], first["output"]) == ("succeeded", {"value": "completed"})
-    assert (second["status"], bool(second["attempt_id"])) == ("running", True)
+    assert second["attempt_id"]
+    assert (second["status"], second["error_code"]) == ("failed", "WORKFLOW_EFFECT_CLEANUP_PENDING")
     assert calls == ["completed", "interrupted"]

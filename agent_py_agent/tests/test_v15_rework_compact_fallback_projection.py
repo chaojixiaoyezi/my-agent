@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from threading import Event
 
 import pytest
 
@@ -11,15 +12,19 @@ from agent_py_agent.agent.agent_core.model.context_pressure import (
 from agent_py_agent.agent.agent_core.runtime.context_compactor import runtime_compact_policy
 from agent_py_agent.agent.agent_core.tool_request_projection import ToolLoopRequestProjection
 from agent_py_agent.agent.backends.base import ModelResponse, ProviderToolCapability, _utc_now_iso
-from agent_py_agent.agent.conversation import compact
+from agent_py_agent.agent.backends.errors import ProviderContextWindowError
+from agent_py_agent.agent.conversation import compact, compact_request_budget
 from agent_py_agent.agent.conversation.compact_checkpoint import iter_committed_compact_checkpoints
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 
 
-@pytest.mark.parametrize("summary_mode", ["tool_call", "empty"])
-def test_child_goal_recovers_with_canonical_mechanical_summary(tmp_path, summary_mode):
+@pytest.mark.parametrize("summary_mode,failure_code", [
+    pytest.param("tool_call", "COMPACT_NO_PROGRESS", id="tool_call"),
+    pytest.param("empty", "COMPACT_EMPTY_BUDGET_EXHAUSTED", id="empty"),
+])
+def test_child_goal_recovers_with_canonical_mechanical_summary(tmp_path, monkeypatch, summary_mode, failure_code):
     agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")), tmp_path)
     task = agent.subagents.create_run(
         goal="处理两段工作", role="worker", attributes={"persistent_goal": "完成两段工作并总结"},
@@ -27,6 +32,17 @@ def test_child_goal_recovers_with_canonical_mechanical_summary(tmp_path, summary
     # 摘要调用会浅拷贝后端；共享计数和请求列表不能依赖后端自身的整数属性。
     calls = Counter()
     summary_requests = []
+    sending_summary = Event()
+    send_auxiliary = compact_request_budget._generate_auxiliary_with_retry
+
+    def observe_auxiliary(request):
+        sending_summary.set()
+        try:
+            return send_auxiliary(request)
+        finally:
+            sending_summary.clear()
+
+    monkeypatch.setattr(compact_request_budget, "_generate_auxiliary_with_retry", observe_auxiliary)
 
     class Backend:
         name = "mechanical-summary-recovery"
@@ -39,7 +55,7 @@ def test_child_goal_recovers_with_canonical_mechanical_summary(tmp_path, summary
             )
 
         def generate(self, prompt, on_chunk=None, **kwargs):
-            if "Direct factual archival only: maintain a concise summary" in prompt:
+            if sending_summary.is_set():
                 calls["summary"] += 1
                 summary_requests.append(kwargs)
                 return ModelResponse(text="", backend=self.name, tool_use_blocks=(
@@ -47,31 +63,28 @@ def test_child_goal_recovers_with_canonical_mechanical_summary(tmp_path, summary
                     if summary_mode == "tool_call" else []
                 ))
             calls["turn"] += 1
-            assert calls["turn"] <= 2, "COMPACT_NO_PROGRESS 中止后不得继续执行业务轮"
+            assert calls["turn"] <= 2, "供应商拒绝后不得原样重发业务轮"
             if calls["turn"] == 1:
                 return ModelResponse(text="第一段已处理，后续继续。", backend=self.name)
-            return ModelResponse(
-                text="上下文压力", backend=self.name, runtime_status="context_overflow",
-                runtime_reason="context_overflow", runtime_source="provider_error",
-            )
+            raise ProviderContextWindowError("测试供应商已拒绝原请求的上下文")
 
     agent.backend = Backend()
     result = agent.run_subagent(task.id, dry_run=False, probe=False)
 
-    # PD-2: preserve_complete_fallback mechanical fallback retains full rows plus fallback headers
-    # (`after > before`), so it cannot shrink and must reject via COMPACT_NO_PROGRESS without mutating state.
+    # 机械保全候选无法缩小请求。全空则没有候选，保留摘要预算耗尽的原始原因。
     assert result.ok is False, result.message
     assert result.status == "FAILED"
-    assert "COMPACT_NO_PROGRESS" in result.message
-    assert calls == {"turn": 2, "summary": 2}
+    assert failure_code in result.message
+    assert calls["turn"] == 2 and 2 < calls["summary"] == len(summary_requests) <= 5
     assert summary_requests[0]["tools"] == summary_requests[1]["tools"]
-    assert summary_requests[0]["tool_choice"] == summary_requests[1]["tool_choice"]
+    assert summary_requests[0]["tool_choice"].mode == "auto"
+    assert all(request["tool_choice"].mode == "none" for request in summary_requests[1:])
     assert agent.conversation_store.goals.load(task.agent_thread_id).status == "active"
     committed = agent.conversation_store.threads.require(task.agent_thread_id)
     assert committed.compact_generation == 0
     assert committed.compact_checkpoint_id == ""
     assert committed.summary == ""
-    assert committed.compact_failure_code == "COMPACT_NO_PROGRESS"
+    assert committed.compact_failure_code == failure_code
     assert list(iter_committed_compact_checkpoints(agent, committed)) == []
     assert agent.subagents.load(task.id).status == "FAILED"
 
@@ -135,7 +148,8 @@ def test_child_goal_recovers_with_canonical_stripped_summary_after_repair(tmp_pa
     assert result.status == "DONE"
     assert calls == {"turn": 4, "summary": 2}
     assert summary_requests[0]["tools"] == summary_requests[1]["tools"]
-    assert summary_requests[0]["tool_choice"] == summary_requests[1]["tool_choice"]
+    assert summary_requests[0]["tool_choice"].mode == "auto"
+    assert summary_requests[1]["tool_choice"].mode == "none"
     committed = agent.conversation_store.threads.require(task.agent_thread_id)
     assert committed.compact_generation == 1
     assert committed.compact_checkpoint_id

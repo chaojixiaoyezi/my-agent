@@ -52,7 +52,8 @@ def _service(
         if with_space
         else None
     )
-    reader = build_workflow_reference_reader(owner_home) if (use_default_reader and reference_reader is None) else reference_reader
+    reader = (build_workflow_reference_reader(owner_home, space_store=spaces, owner_id=actor.owner_id)
+              if use_default_reader and reference_reader is None else reference_reader)
     factory = (lambda home, **kwargs: WorkflowEngine(home, **kwargs)) if engine_factory is None else engine_factory
     context_provider = (
         (lambda _actor_obj, _req: BusinessExecutionContext('alice', space_id, None, 'stask-w5', 1, None, (), (), 'business-context.v1'))

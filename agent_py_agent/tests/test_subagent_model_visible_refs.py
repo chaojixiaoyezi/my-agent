@@ -28,6 +28,7 @@ def _mock_create_agent():
     mock_agent.subagents.workspace = Path("/tmp/project/tasks/current/work/agents")
     task = MagicMock()
     task.id = "run_0"
+    task.root_id = ""
     task.goal = ""
     task.status = "PLANNING"
     task.verification_status = "UNVERIFIED"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,22 +29,9 @@ def _resolve(home):
     return resolve_effective_owner_policy(home)
 
 
-def _parent_policy(**overrides) -> SimpleNamespace:
-    defaults = {
-        "filesystem_access_mode": "workspace-write",
-        "shell_access_mode": "workspace-write",
-        "network_enabled": True,
-        "max_active_agents": 8,
-        "max_subagents": 4,
-        "max_depth": 3,
-        "max_disk_mb": 1024,
-        "disabled_tools": (),
-        "enabled_shared_skills": (),
-        "memory_enabled": True,
-        "skills_enabled": True,
-    }
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+def _parent_policy(home, **overrides):
+    return replace(_resolve(home), max_active_agents=8, max_subagents=4, max_depth=3,
+                   max_disk_mb=1024, **overrides)
 
 
 def _write_owner_skill(root: Path, name: str, description: str) -> Path:
@@ -116,20 +104,20 @@ def test_child_and_inherits_parent_switches(tmp_path: Path) -> None:
 
     # 父闸关 → 子文件开着也继承为关
     closed_parent = resolve_effective_owner_policy(
-        home, parent_policy=_parent_policy(memory_enabled=False, skills_enabled=False)
+        home, parent_policy=_parent_policy(home, memory_enabled=False, skills_enabled=False)
     )
     assert closed_parent.memory_enabled is False
     assert closed_parent.skills_enabled is False
 
     # 父 Memory 关、Skill 开 → 子分别继承
     memory_only_off = resolve_effective_owner_policy(
-        home, parent_policy=_parent_policy(memory_enabled=False, skills_enabled=True)
+        home, parent_policy=_parent_policy(home, memory_enabled=False, skills_enabled=True)
     )
     assert memory_only_off.memory_enabled is False
     assert memory_only_off.skills_enabled is True
 
     # 父全开、子文件也开 → 全开
-    all_open = resolve_effective_owner_policy(home, parent_policy=_parent_policy())
+    all_open = resolve_effective_owner_policy(home, parent_policy=_parent_policy(home))
     assert all_open.memory_enabled is True
     assert all_open.skills_enabled is True
     assert all_open.max_disk_mb == 1024

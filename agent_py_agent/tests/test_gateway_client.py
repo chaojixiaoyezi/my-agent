@@ -1153,10 +1153,10 @@ def test_gateway_claim_fence_write_failure_rolls_back_to_inbox(tmp_path, monkeyp
 
     original_write = queue_service.write_json_file_atomic
 
-    def write_or_fail(path, payload):
+    def write_or_fail(path, payload, **kwargs):
         if path.parent == paths.processing and path.name == f"{request_id}.json":
             return fail_processing_lease_write(path, payload)
-        return original_write(path, payload)
+        return original_write(path, payload, **kwargs)
 
     monkeypatch.setattr(queue_service, "write_json_file_atomic", write_or_fail)
 

@@ -14,7 +14,9 @@ _RESTORE_KEY = "history_restore.v1"
 _FRAGMENT_TABLE = "history_restore_fragments"
 _EXPORT_NAME = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[a-f0-9]{64})\.jsonl")
 _TERMINAL_NAME = re.compile(r"[a-zA-Z0-9_-]+\.json")
+# 每次增量恢复历史索引可读取的来源数据字节预算。
 _BYTE_LIMIT = 256 * 1024
+# 每次增量恢复历史索引可访问的分段文件数上限。
 _FILE_LIMIT = 16
 
 

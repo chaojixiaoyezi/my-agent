@@ -59,7 +59,8 @@ def test_run_records_a_distinct_code_and_waits_an_hour_before_retrying(tmp_path:
     service = _service(tmp_path, backend, store, config)
     service.request("session_close")
 
-    failed = service.run_if_due()
+    # 种子消息为纪元第 11–13 秒，首次启用扫描从同一测试时钟取窗口。
+    failed = service.run_if_due(now=datetime.fromtimestamp(20, timezone.utc))
     state = service.state_store.load()
     assert failed.failure_code == "CURATOR_MODEL_NOT_CONFIGURED"
     assert state.last_failure_code == "CURATOR_MODEL_NOT_CONFIGURED" and state.pending_reasons

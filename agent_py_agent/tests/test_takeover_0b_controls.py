@@ -100,7 +100,8 @@ def test_queued_stop_closes_old_claim_and_pin_before_success(lane):
 def test_late_old_generation_cleanup_keeps_replacement_claim_and_pin(lane, new_attempt, new_epoch):
     _, store, thread_id, paths, admission = lane
     path, old = _enqueue(paths, thread_id)
-    _claim(store, thread_id, "old", 1)
+    original_claim = _claim(store, thread_id, "old", 1)
+    assert original_claim is not None
     started, proceed = threading.Event(), threading.Event()
     late = []
 
@@ -121,8 +122,14 @@ def test_late_old_generation_cleanup_keeps_replacement_claim_and_pin(lane, new_a
     try:
         assert started.wait(5)
         with gateway_turn_transition(paths, _REQUEST):
+            # 原权威先独立结清，再交付后继；旧回调仅是延迟到达的重复清理。
+            closed = store.claims.finish({
+                "thread_id": thread_id, "claim_id": original_claim["claim_id"], "status": "finished",
+            })
+            assert closed is not None and closed["status"] == "finished"
             _enqueue(paths, thread_id, new_attempt, new_epoch)
             replacement = _claim(store, thread_id, new_attempt, new_epoch)
+            assert replacement is not None and replacement["claim_id"] != original_claim["claim_id"]
             request_worker.pin_gateway_conversation(
                 read_json_file(path), _REQUEST, thread_id=thread_id,
             )

@@ -46,9 +46,13 @@ from ..tool_ir_history import record_user_turn_ir
 _LOG = logging.getLogger(__name__)
 
 
+# 工具首次等候输入后安排补查的延时。
 _INITIAL_RECHECK_SECONDS = 0.1
+# 空闲工具输入订阅的常规水位核对间隔。
 _WATERMARK_INTERVAL = 0.5
+# 一轮水位核对出队处理的订阅上限。
 _WATERMARK_BATCH = 64
+# 订阅仍有积压时安排下一批水位核对的最长间隔。
 _WATERMARK_BATCH_DELAY = 0.05
 
 

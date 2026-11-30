@@ -102,15 +102,17 @@ def _interrupt_and_cancel(owner: dict, *, minutes_ago: float) -> None:
 
 
 def _task_run(repo: RuntimeRepository, task_id: str):
-    return repo._runtime_connect().execute(
-        "SELECT status, closed_at, task_run_id FROM task_runs WHERE task_id = ?", (task_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT status, closed_at, task_run_id FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()
 
 
 def _events(repo: RuntimeRepository, event_type: str) -> list[dict]:
-    rows = repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events WHERE event_type = ? ORDER BY seq", (event_type,),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type = ? ORDER BY seq", (event_type,),
+        ).fetchall()
     return [json.loads(row["payload_json"]) for row in rows]
 
 

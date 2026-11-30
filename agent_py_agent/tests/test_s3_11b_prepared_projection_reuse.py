@@ -30,6 +30,9 @@ from agent_py_agent.agent.conversation import guidance_pending_index as guidance
 from agent_py_agent.agent.conversation import observation_index as observation_module
 from agent_py_agent.agent.io import sqlite_pool, sqlite_recovery, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +106,7 @@ def _run(where, borrows):
 # (1) 复用的快路借用与新开等价：自己的读事务、自己的 busy_timeout；三次借用只开一条只读物理连接。
 @pytest.mark.parametrize("where", ["owned-scope", "across-threads"])
 @pytest.mark.parametrize("kind", ["observation", "guidance"])
+@pytest.mark.usefixtures("sqlite_cache_room")
 def test_reused_fast_path_borrow_runs_its_own_read_transaction_and_busy_timeout(tmp_path, monkeypatch, kind, where):
     index = _index(ConversationStore(tmp_path / "conversations"), kind)
     assert _query(index, kind) == []

@@ -1213,6 +1213,7 @@ def test_versioned_scope_keeps_single_body_and_cleanup_proof_until_ack(tmp_path,
 
     retry_workflow_versions(tmp_path)
     engine = WorkflowEngine(tmp_path)
+    observer = WorkflowRunStore(tmp_path)
     engine.runner = CountingLocalRunner(tmp_path)
     entered, release = threading.Event(), threading.Event()
     at_ack, allow_ack = threading.Event(), threading.Event()
@@ -1254,8 +1255,8 @@ def test_versioned_scope_keeps_single_body_and_cleanup_proof_until_ack(tmp_path,
             release.set()
             assert at_ack.wait(15)
             lease = leases[0]
-            run_json = tmp_path / 'data/workflow_runs' / lease.record['run_id'] / 'run.json'
-            proof = json.loads(run_json.read_text())['concurrency_claim']
+            run_id = lease.record['run_id']
+            proof = observer._read(run_id, 'run.json', include_steps=False)['concurrency_claim']
             assert proof['phase'] == 'release_pending' and proof['record'] == lease.record
             scope = concurrency_policy._scope(tmp_path, 'workflow', 'daily', lease.record['run_id'])
             key = concurrency_policy._claim_key(scope, lease)
@@ -1266,7 +1267,7 @@ def test_versioned_scope_keeps_single_body_and_cleanup_proof_until_ack(tmp_path,
         first = future.result(timeout=15)
     assert first.status == 'succeeded' and maximum[0] == 1
     assert len(engine.runner.calls) == 1
-    confirmed = json.loads(run_json.read_text())['concurrency_claim']
+    confirmed = observer._read(run_id, 'run.json', include_steps=False)['concurrency_claim']
     assert confirmed['phase'] == 'released' and confirmed['record'] == proof['record']
     assert key not in concurrency_policy._PENDING_RELEASES
     assert fd_count() - before_fd == 0

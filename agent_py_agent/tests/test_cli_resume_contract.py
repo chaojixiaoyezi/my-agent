@@ -15,6 +15,7 @@ from agent_py_agent.agent.agent_core.cli_run_conversation import (
     bind_cli_run_conversation,
 )
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.io.sqlite_pool import sqlite_health_snapshot
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.cli.resume_contract import (
     CliContinuationContext,
@@ -22,12 +23,25 @@ from agent_py_agent.cli.resume_contract import (
     record_budget_exhausted,
     resume_prompt_for,
 )
+from agent_py_agent.cli.resume_loop import ResumeRunOnce
 from agent_py_agent.tests.support.ci_cli_owner_fixtures import isolated_cli_owner_paths
 
 
 @pytest.fixture
 def repo(tmp_path):
     return RuntimeRepository(tmp_path / "home" / "runtime.db")
+
+
+def test_cli_resume_latest_attempt_returns_physical_connections(repo):
+    run = repo.record_run_creation(owner_id="local/main", run_id="root", role="main")
+    agent = SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo))
+    resume = ResumeRunOnce(agent, base_params=RunParams())
+    resume.ctx = CliContinuationContext("task", "root", "thread", "request", "previous")
+    database = str(repo.db_path)
+    assert database not in sqlite_health_snapshot()["by_db"]
+    for _ in range(3):
+        assert resume._latest_db_attempt() == run["attempt_id"]
+    assert database not in sqlite_health_snapshot()["by_db"]
 
 
 def _params(**overrides) -> RunParams:
@@ -219,13 +233,15 @@ def test_settle_continuation_round_keeps_task_nonterminal(repo):
     )
     _settle_main_agent_run(SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo)), params, result)
     # run 保持 created(任务级非终态), attempt 不落 failed
-    row = repo._runtime_connect().execute(
-        "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
+        ).fetchone()
     assert row["status"] == "created"
-    attempts = repo._runtime_connect().execute(
-        "SELECT status FROM agent_attempts WHERE agent_run_id = ?", (rec["agent_run_id"],)
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        attempts = borrowed_runtime.execute(
+            "SELECT status FROM agent_attempts WHERE agent_run_id = ?", (rec["agent_run_id"],)
+        ).fetchall()
     assert all(a["status"] != "failed" for a in attempts)
 
 
@@ -249,9 +265,10 @@ def test_settle_first_round_still_falls_back_failed(repo):
         tool_rounds=7,
     )
     _settle_main_agent_run(SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo)), params, result)
-    row = repo._runtime_connect().execute(
-        "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
+        ).fetchone()
     assert row["status"] == "failed"
 
 
@@ -275,9 +292,10 @@ def test_settle_first_round_continuable_keeps_nonterminal(repo):
         tool_rounds=7,
     )
     _settle_main_agent_run(SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo)), params, result)
-    row = repo._runtime_connect().execute(
-        "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
+        ).fetchone()
     assert row["status"] == "created"  # 非终态保留, 等 resume_loop 续跑
 
 
@@ -300,9 +318,10 @@ def test_settle_continuation_round_keeps_nonterminal(repo):
         tool_rounds=7,
     )
     _settle_main_agent_run(SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo)), params, result)
-    row = repo._runtime_connect().execute(
-        "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status FROM agent_runs WHERE agent_run_id = ?", (rec["agent_run_id"],)
+        ).fetchone()
     assert row["status"] == "created"  # 续跑轮不覆盖任务级终态
 
 
@@ -319,9 +338,10 @@ def test_record_budget_exhausted_event(repo):
         budget_after=3,
         reason="resume_limit_reached",
     )
-    rows = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE event_type = 'continuation_budget_exhausted'"
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT * FROM runtime_events WHERE event_type = 'continuation_budget_exhausted'"
+        ).fetchall()
     assert len(rows) == 1
     payload = rows[0]["payload_json"]
     assert '"budget_before": 3' in payload
@@ -659,36 +679,41 @@ def test_orphan_reclaim_nonterminal_ops_writes_visible_event(tmp_path):
     assert result.get("reason") == "nonterminal_ops"
     # 双席核对点3(2026-08-15): 拦截转结构化终态——attempt 标 unknown
     assert result.get("marked_unknown") is True
-    attempt = repo._runtime_connect().execute(
-        "SELECT status, ended_at FROM agent_attempts WHERE attempt_id = ?",
-        (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        attempt = borrowed_runtime.execute(
+            "SELECT status, ended_at FROM agent_attempts WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
     assert attempt["status"] == "unknown"
     assert attempt["ended_at"] > 0
     # 可见事件已写(不再静默): orphan_reclaim_blocked + attempt_unknown_terminal
-    events = repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events "
-        "WHERE event_type = 'orphan_reclaim_blocked'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        events = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events "
+            "WHERE event_type = 'orphan_reclaim_blocked'",
+        ).fetchall()
     assert len(events) == 1
     assert "nonterminal_ops" in events[0]["payload_json"]
-    terminal = repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events "
-        "WHERE event_type = 'attempt_unknown_terminal'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        terminal = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events "
+            "WHERE event_type = 'attempt_unknown_terminal'",
+        ).fetchall()
     assert len(terminal) == 1
     assert "nonterminal_ops" in terminal[0]["payload_json"]
     # 幂等(双席 seq1947 + 核对点3): 再次触发 reclaim 直接 already_terminal,
     # 不重复标记也不重复刷事件
     result2 = repo.reclaim_orphaned_attempt(attempt_id, operator="test", reason="x")
     assert result2.get("reason") == "already_terminal"
-    events2 = repo._runtime_connect().execute(
-        "SELECT 1 FROM runtime_events WHERE event_type = 'orphan_reclaim_blocked'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        events2 = borrowed_runtime.execute(
+            "SELECT 1 FROM runtime_events WHERE event_type = 'orphan_reclaim_blocked'",
+        ).fetchall()
     assert len(events2) == 1  # 同 attempt 只写一次
-    terminal2 = repo._runtime_connect().execute(
-        "SELECT 1 FROM runtime_events WHERE event_type = 'attempt_unknown_terminal'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        terminal2 = borrowed_runtime.execute(
+            "SELECT 1 FROM runtime_events WHERE event_type = 'attempt_unknown_terminal'",
+        ).fetchall()
     assert len(terminal2) == 1
 
 
@@ -730,16 +755,18 @@ def test_reclaim_side_effect_gate_marks_unknown_and_keeps_lock(tmp_path):
     assert result.get("reclaimed") is False
     assert result.get("reason") == "side_effect_gate"
     assert result.get("marked_unknown") is True
-    attempt = repo._runtime_connect().execute(
-        "SELECT status, ended_at FROM agent_attempts WHERE attempt_id = ?",
-        (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        attempt = borrowed_runtime.execute(
+            "SELECT status, ended_at FROM agent_attempts WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
     assert attempt["status"] == "unknown"
     assert attempt["ended_at"] > 0
     # 执行权锁保留(不释放——recovered 前新 attempt 无法挂载)
-    lock = repo._runtime_connect().execute(
-        "SELECT 1 FROM resource_locks WHERE attempt_id = ?", (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        lock = borrowed_runtime.execute(
+            "SELECT 1 FROM resource_locks WHERE attempt_id = ?", (attempt_id,),
+        ).fetchone()
     assert lock is not None
     # 幂等: 再次 reclaim 不再重复标记
     result2 = repo.reclaim_orphaned_attempt(attempt_id, operator="test", reason="x")
@@ -789,15 +816,17 @@ def test_create_attempt_blocked_while_unknown_prevents_auto_continue(tmp_path):
     except RuntimeConflictError:
         pass
     # 诊断事件落账
-    blocked = repo._runtime_connect().execute(
-        "SELECT 1 FROM runtime_events WHERE event_type = 'attempt_unknown_blocked'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        blocked = borrowed_runtime.execute(
+            "SELECT 1 FROM runtime_events WHERE event_type = 'attempt_unknown_blocked'",
+        ).fetchall()
     assert len(blocked) == 1
     # 新 attempt 未创建(run 保持 created + 原 attempt 终态)
-    runs = repo._runtime_connect().execute(
-        "SELECT status, current_attempt_id FROM agent_runs "
-        "WHERE agent_run_id = ?", (str(rec["agent_run_id"]),),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        runs = borrowed_runtime.execute(
+            "SELECT status, current_attempt_id FROM agent_runs "
+            "WHERE agent_run_id = ?", (str(rec["agent_run_id"]),),
+        ).fetchall()
     assert runs[0]["status"] == "created"
     assert runs[0]["current_attempt_id"] == attempt_id
 
@@ -849,19 +878,22 @@ def test_recover_attempt_unknown_releases_lock_and_allows_mount(tmp_path):
         reason="副作用已人工入账",
     )
     assert ok.get("recovered") is True
-    attempt = repo._runtime_connect().execute(
-        "SELECT status FROM agent_attempts WHERE attempt_id = ?", (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        attempt = borrowed_runtime.execute(
+            "SELECT status FROM agent_attempts WHERE attempt_id = ?", (attempt_id,),
+        ).fetchone()
     assert attempt["status"] == "recovered"
     # 执行权锁已释放
-    lock = repo._runtime_connect().execute(
-        "SELECT 1 FROM resource_locks WHERE attempt_id = ?", (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        lock = borrowed_runtime.execute(
+            "SELECT 1 FROM resource_locks WHERE attempt_id = ?", (attempt_id,),
+        ).fetchone()
     assert lock is None
     # 审计事件
-    rec_ev = repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events WHERE event_type = 'attempt_recovered'",
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rec_ev = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type = 'attempt_recovered'",
+        ).fetchall()
     assert len(rec_ev) == 1
     assert "recorded" in rec_ev[0]["payload_json"]
     # recover 幂等: 已 recovered 再 recover 拒绝
@@ -876,18 +908,20 @@ def test_recover_attempt_unknown_releases_lock_and_allows_mount(tmp_path):
     assert str(new_attempt["attempt_id"])
     # 账链关联(双席边界①): 新 attempt metadata 记 recovered_from_attempt_id,
     # recovered → 新 attempt 可追溯, 且新 attempt 无 tool ledger 可证未重放
-    new_row = repo._runtime_connect().execute(
-        "SELECT metadata_json FROM agent_attempts WHERE attempt_id = ?",
-        (str(new_attempt["attempt_id"]),),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        new_row = borrowed_runtime.execute(
+            "SELECT metadata_json FROM agent_attempts WHERE attempt_id = ?",
+            (str(new_attempt["attempt_id"]),),
+        ).fetchone()
     import json as _json
     meta = _json.loads(new_row["metadata_json"] or "{}")
     assert meta.get("recovered_from_attempt_id") == attempt_id
     # 新 attempt 无工具操作(未重放原 UNKNOWN op)
-    ops = repo._runtime_connect().execute(
-        "SELECT count(*) FROM tool_operations WHERE attempt_id = ?",
-        (str(new_attempt["attempt_id"]),),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        ops = borrowed_runtime.execute(
+            "SELECT count(*) FROM tool_operations WHERE attempt_id = ?",
+            (str(new_attempt["attempt_id"]),),
+        ).fetchone()
     assert ops[0] == 0
 
 
@@ -906,9 +940,10 @@ def test_recover_rejects_running_attempt(tmp_path):
     assert result.get("recovered") is False
     assert result.get("reason") == "not_unknown"
     # 活 attempt 不受影响
-    attempt = repo._runtime_connect().execute(
-        "SELECT status FROM agent_attempts WHERE attempt_id = ?", (attempt_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        attempt = borrowed_runtime.execute(
+            "SELECT status FROM agent_attempts WHERE attempt_id = ?", (attempt_id,),
+        ).fetchone()
     assert attempt["status"] == "running"
 
 
@@ -1004,15 +1039,17 @@ def test_settle_marks_unstarted_claimed_ops_cancelled(tmp_path):
     )
     assert result.get("settled") is True
     # 未启动 op → CANCELLED + settled_at 落账
-    row = repo._runtime_connect().execute(
-        "SELECT status, settled_at FROM tool_operations WHERE operation_id = 'op-unstarted-2'",
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status, settled_at FROM tool_operations WHERE operation_id = 'op-unstarted-2'",
+        ).fetchone()
     assert row["status"] == "CANCELLED"
     assert row["settled_at"] > 0
     # 已启动 EXECUTING op 不被动(保持 fail-closed 原状)
-    exec_row = repo._runtime_connect().execute(
-        "SELECT status FROM tool_operations WHERE operation_id = 'op-exec-1'",
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        exec_row = borrowed_runtime.execute(
+            "SELECT status FROM tool_operations WHERE operation_id = 'op-exec-1'",
+        ).fetchone()
     assert exec_row["status"] == "EXECUTING"
 
 
@@ -1150,9 +1187,10 @@ def test_settle_unstarted_op_cancelled_outcome_schema_valid(tmp_path):
         attempt_id=attempt_id,
         payload={"status": "done"},
     ).get("settled") is True
-    row = repo._runtime_connect().execute(
-        "SELECT status, outcome_json FROM tool_operations WHERE operation_id = 'op-replay-1'",
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT status, outcome_json FROM tool_operations WHERE operation_id = 'op-replay-1'",
+        ).fetchone()
     assert row["status"] == "CANCELLED"
     payload = _json.loads(row["outcome_json"])
     # schema-valid: result 带 schema_version + handler_executed=false + not_started

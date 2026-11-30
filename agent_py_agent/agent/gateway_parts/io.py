@@ -1233,6 +1233,7 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
             _TURN_LOCK.reset(token)
 
 
+# 网关文件锁的身份在取得锁期间变化时允许的重新确认次数。
 _LOCK_IDENTITY_RETRY_COUNT = 5
 
 

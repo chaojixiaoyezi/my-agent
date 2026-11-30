@@ -24,6 +24,7 @@ import pytest
 from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_authority
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     ManagedOperationStore,
@@ -45,13 +46,14 @@ def _agent(repo):
 
 
 def _main_run_rows(repo, task_id):
-    return repo._runtime_connect().execute(
-        "SELECT ar.* FROM agent_runs ar "
-        "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
-        "WHERE tr.task_id = ? AND ar.role = 'main' AND ar.parent_agent_run_id = '' "
-        "ORDER BY ar.created_at",
-        (task_id,),
-    ).fetchall()
+    with repo._runtime_connection() as conn:
+        return conn.execute(
+            "SELECT ar.* FROM agent_runs ar "
+            "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
+            "WHERE tr.task_id = ? AND ar.role = 'main' AND ar.parent_agent_run_id = '' "
+            "ORDER BY ar.created_at",
+            (task_id,),
+        ).fetchall()
 
 
 def test_main_binding_publishes_actual_runtime_ids_before_model(repo):
@@ -281,7 +283,9 @@ def test_gateway_transport_attempt_is_replaced_before_root_closeout(repo, monkey
         lambda _agent, params, _prompt: params,
     )
 
-    def fake_run_once(_agent, _prompt, params):
+    def fake_run_once(_agent, _prompt, params, *, park):
+        assert park is False
+        yield from ()
         observed["attempt_id"] = params.attempt_id
         return SimpleNamespace(
             runtime_status="ok",
@@ -300,7 +304,7 @@ def test_gateway_transport_attempt_is_replaced_before_root_closeout(repo, monkey
     monkeypatch.setattr(runtime_mixin, "finish_run_task_workspace_if_needed", lambda *_: None)
     monkeypatch.setattr(runtime_mixin, "persist_cli_run_assistant", lambda *_: None)
 
-    result = runtime_mixin._run_with_params(
+    result = finish_immediate_steps(runtime_mixin._run_with_params(
         agent,
         "只负责盯着多个子代理完成任务。",
         RunParams(
@@ -311,7 +315,8 @@ def test_gateway_transport_attempt_is_replaced_before_root_closeout(repo, monkey
             root_user_prompt="只负责盯着多个子代理完成任务。",
             source="gateway",
         ),
-    )
+        park=False,
+    ))
 
     run = repo.main_agent_run_for_task(task_id)
     assert run is not None
@@ -351,7 +356,9 @@ def test_compact_continuation_closeout_uses_latest_authoritative_attempt(repo, m
         lambda _agent, params, _prompt: params,
     )
 
-    def fake_run_once(_agent, _prompt, params):
+    def fake_run_once(_agent, _prompt, params, *, park):
+        assert park is False
+        yield from ()
         observed_attempts.append(params.attempt_id)
         status = "context_overflow" if len(observed_attempts) == 1 else "ok"
         return SimpleNamespace(
@@ -394,7 +401,7 @@ def test_compact_continuation_closeout_uses_latest_authoritative_attempt(repo, m
     monkeypatch.setattr(runtime_mixin, "finish_run_task_workspace_if_needed", lambda *_: None)
     monkeypatch.setattr(runtime_mixin, "persist_cli_run_assistant", lambda *_: None)
 
-    result = runtime_mixin._run_with_params(
+    result = finish_immediate_steps(runtime_mixin._run_with_params(
         agent,
         "执行长任务。",
         RunParams(
@@ -405,7 +412,8 @@ def test_compact_continuation_closeout_uses_latest_authoritative_attempt(repo, m
             root_user_prompt="执行长任务。",
             source="gateway",
         ),
-    )
+        park=False,
+    ))
 
     run = repo.main_agent_run_for_task(task_id)
     assert run is not None

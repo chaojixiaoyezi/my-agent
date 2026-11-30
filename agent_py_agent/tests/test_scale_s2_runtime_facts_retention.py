@@ -171,9 +171,11 @@ def test_pending_fact_pin_proof_keeps_candidate_and_resumes_without_cooldown(own
     assert first['complete'] is False and first['cursor'].get('facts_after', '') == ''
     assert first['cursor'].get('facts_due_at', 0) <= owner[1]
     assert first['deferred_reason'] == reference_pins.ReferencePinScanPending.code
+    assert observed == [directory / 'task.json']
     resumed = lane_pass(owner, cursor=first['cursor'])
     assert not directory.exists() and sum(row.get('deleted_items', 0) for row in resumed) == 1
-    assert observed == [directory / 'task.json', directory / 'task.json']
+    pending = sum(row.get('deferred_reason') == reference_pins.ReferencePinScanPending.code for row in resumed)
+    assert observed == [directory / 'task.json'] * (2 + pending)
 
 
 @pytest.mark.parametrize('items', [7, STORAGE_LANE_SLICE_ENTRIES])
@@ -465,7 +467,8 @@ def test_reference_published_in_write_gate_is_checked_under_fact_locks(owner, mo
     monkeypatch.setattr(reference_pins.ReferencePinSnapshot, 'current', current)
     with no_fd_growth():
         receipts = lane_pass(owner, commit=commit)
-    assert directory.exists() and observed == [directory / 'task.json']
+    pending = sum(row.get('deferred_reason') == reference_pins.ReferencePinScanPending.code for row in receipts)
+    assert directory.exists() and observed == [directory / 'task.json'] * (1 + pending)
     assert not any(row.get('errors') for row in receipts)
 
 

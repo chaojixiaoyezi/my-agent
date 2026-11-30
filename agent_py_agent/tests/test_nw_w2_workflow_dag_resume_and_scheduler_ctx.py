@@ -63,8 +63,8 @@ class _SpyStore(WorkflowRunStore):
         super().__init__(owner_home)
         self._on_save_step = on_save_step
 
-    def save_step_result(self, workflow_run_id, step, *, resuming=False):
-        result = super().save_step_result(workflow_run_id, step, resuming=resuming)
+    def save_step_result(self, workflow_run_id, step, *, resuming=False, known_run=None):
+        result = super().save_step_result(workflow_run_id, step, resuming=resuming, known_run=known_run)
         if self._on_save_step is not None:
             self._on_save_step(workflow_run_id, step, result)
         return result
@@ -899,8 +899,7 @@ def test_dag_pre_admission_non_agent_failure_settles_while_foreach_keeps_effect_
 
 
 def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_retained_guards(tmp_path):
-    # (a) 非 agent_task 步骤（tool_call）在 _admit_effect 后、worker 正文执行前取消暂停（paused_for_resume + effect_started=True）：
-    #     未取消前仍保留并发占位（skip_if_running 跳过）；显式 cancel_workflow_run 后转 cancelled 并释放占位，后续运行正常成功。
+    # (a) 软件层回调取消发生在耐久准入之后。缺执行结果时，取消可结束运行；未知副作用仍保留原并发占位。
     prebody_dir = tmp_path / 'prebody_cancel'
     prebody_calls = []
     prebody_mode = {'pause': True}
@@ -958,8 +957,8 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     assert outstanding == []
     cancelled_pre = pre_engine.store.load_run('run-prebody-paused')
     assert cancelled_pre.status == 'cancelled'
-    assert _concurrency_settled(cancelled_pre) is True
-    assert pre_engine.store._read('run-prebody-paused', 'run.json')['concurrency_claim']['phase'] == 'released'
+    assert _concurrency_settled(cancelled_pre) is False
+    assert pre_engine.store._read('run-prebody-paused', 'run.json')['concurrency_claim']['phase'] == 'retained'
 
     prebody_mode['pause'] = False
     following_pre = pre_engine.run_workflow(
@@ -967,12 +966,11 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
         workflow_run_id='run-prebody-following',
         concurrency_policy='skip_if_running',
     )
-    assert isinstance(following_pre, WorkflowRunRecord)
-    assert following_pre.status == 'succeeded'
-    assert prebody_calls == ['executed']
+    assert following_pre['status'] == 'skipped'
+    assert following_pre['running_run_id'] == 'run-prebody-paused'
+    assert prebody_calls == []
 
-    # (b) 同步非 agent_task 步骤以 effect_outcome='unknown' 失败（未取消前保留占位并拦截 skip_if_running），
-    #     显式 cancel_workflow_run 后转 cancelled 并释放占位，后续运行成功。
+    # (b) 同步非 agent_task 步骤显式报 unknown，取消状态不能替代实际执行结果。
     failed_dir = tmp_path / 'sync_failed_cancel'
     sync_mode = {'fail_unknown': True}
 
@@ -1031,8 +1029,8 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     )
     cancelled_sync = sync_engine.store.load_run('run-sync-failed')
     assert cancelled_sync.status == 'cancelled'
-    assert _concurrency_settled(cancelled_sync) is True
-    assert sync_engine.store._read('run-sync-failed', 'run.json')['concurrency_claim']['phase'] == 'released'
+    assert _concurrency_settled(cancelled_sync) is False
+    assert sync_engine.store._read('run-sync-failed', 'run.json')['concurrency_claim']['phase'] == 'retained'
 
     sync_mode['fail_unknown'] = False
     following_sync = sync_engine.run_workflow(
@@ -1040,8 +1038,8 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
         workflow_run_id='run-sync-following',
         concurrency_policy='skip_if_running',
     )
-    assert isinstance(following_sync, WorkflowRunRecord)
-    assert following_sync.status == 'succeeded'
+    assert following_sync['status'] == 'skipped'
+    assert following_sync['running_run_id'] == 'run-sync-failed'
 
     # (c) cleanup_error 与未结清 agent_task 即使在 run.status == 'cancelled' 时仍必须阻断释放；
     #     未取消的 failed/paused_for_resume 且 effect_started=True 也继续保留占位。

@@ -1,12 +1,13 @@
 """工作流业务工具的显示名和操作账本身份可独立核验。"""
 
+import json
+
 import pytest
 
 from agent_py_agent.agent.agent_core.self_map_bootstrap import _WorkflowToolDispatcher
 from agent_py_agent.agent.contracts.tool_operation_reference import ToolOperationReference
 from agent_py_agent.agent.gateway_parts import business_api
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
-from agent_py_agent.agent.workflows import run_store as run_records
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.tests.test_acceptance_workflow_native_ports import (  # noqa: F401
     flow,
@@ -131,18 +132,18 @@ def test_space_create_resumes_after_interrupted_result(host, monkeypatch):  # no
 
 def test_space_create_resumes_after_terminal_write_error(host, monkeypatch):  # noqa: F811
     _enable_business_tool(host)
-    write = run_records._write_json
+    write = WorkflowRunStore._put_published_header
     failed_publications = []
 
-    def fail_terminal_once(root, parts, data):
-        if (parts[-1] == "run.json" and data.get("status") == "succeeded"
-                and not failed_publications):
-            receipt = data["steps"][0]["escalation_result"]["tool_receipt"]
+    def fail_terminal_once(store, connection, head):
+        if head["status"] == "succeeded" and not failed_publications:
+            (saved,), = connection.execute("SELECT body FROM published_steps").fetchall()
+            receipt = json.loads(saved)["escalation_result"]["tool_receipt"]
             failed_publications.append(receipt)
             raise OSError("simulated terminal publication error")
-        return write(root, parts, data)
+        return write(store, connection, head)
 
-    monkeypatch.setattr(run_records, "_write_json", fail_terminal_once)
+    monkeypatch.setattr(WorkflowRunStore, "_put_published_header", fail_terminal_once)
     result, run = local_run(host, _space_definition())
     assert not result.ok and run.status == "paused_for_resume", run.to_dict()
     assert failed_publications == [run.steps[0].escalation_result["tool_receipt"]]

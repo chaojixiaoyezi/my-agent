@@ -26,10 +26,15 @@ from .io import read_json_snapshot, try_gateway_turn_transition, update_json_fil
 from .paths import gateway_paths_from_root
 from .queue_service import GatewayClaim
 
+# 续跑读取或提交暂遇占用时用于安排下一次尝试的基础间隔。
 _READ_RETRY_SECONDS = 0.05
+# 请求续跑截止堆在重建前额外容忍的旧记录数量。
 _DEADLINE_HEAP_SLACK = 16
+# 将原请求续跑重新提交到执行队列时允许的失败次数。
 _RESUME_SUBMIT_RETRY_COUNT = 3
+# 续跑调度单次可从到期队列移入就绪队列的请求数。
 _DUE_PROMOTION_BATCH = 4
+# 同一所有者有等待项时可连续优先处理的续跑完成项数。
 _OWNER_COMPLETED_BURST = 2
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"

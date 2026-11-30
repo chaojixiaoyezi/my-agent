@@ -468,11 +468,15 @@ class DeliveryService:
 # LLM: envelope只携带原引用，不信任serialized内容；能力决定原size上限，读取/核验完成前不发任何正文或附件。
 # 函数用途: 按原图片/文件选择规则冻结完整集合，任一失败不返回部分内容。
 _ATTACHMENT_OWNER_BYTES = 128 * 1024 * 1024
+# 同一进程可并行占用的附件内容总字节数。
 _ATTACHMENT_GLOBAL_BYTES = 512 * 1024 * 1024
+# 同一进程可并行占用的附件总件数。
 _ATTACHMENT_GLOBAL_FILES = 256
 _ATTACHMENT_LOCK = threading.Lock()
 _ATTACHMENT_RESERVED: dict[Path, int] = {}
+# 进程交付附件准入账本中已占用的附件字节数初值。
 _ATTACHMENT_TOTAL = 0
+# 进程交付附件准入账本中已占用的附件件数初值。
 _ATTACHMENT_FILES = 0
 
 

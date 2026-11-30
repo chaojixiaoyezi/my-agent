@@ -11,7 +11,9 @@ from pathlib import Path
 from ..common.json_io import _sync_parent_directory
 
 TERMINAL_COMMIT_TOKEN = "durable_terminal_commit_token"
+# 同组持久化操作合并提交前允许等待其他成员的时间。
 _GROUP_SECONDS = 0.002
+# 持久化批次同时等待同一次提交的成员数上限。
 _GROUP_LIMIT = 32
 
 

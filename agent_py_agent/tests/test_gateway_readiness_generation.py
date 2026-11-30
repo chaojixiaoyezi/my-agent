@@ -29,10 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from agent_py_agent.agent.gateway_parts.daemon_metadata import (
-    _get_process_start_time,
-    build_process_identity,
-)
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.agent.gateway_parts.status_rendering import (
     _record_replaces,
@@ -93,7 +90,7 @@ def _write_pid_record(paths: GatewayPaths, pid: int, *, anchor_at: float | None 
             {
                 "pid": int(pid),
                 "kind": "my-agent-gateway",
-                "start_time": _get_process_start_time(int(pid)),
+                "start_time": build_process_identity(pid)["start_time"],
                 "updated_at": datetime.fromtimestamp(
                     anchor_at if anchor_at is not None else time.time(),
                     timezone.utc,
@@ -304,8 +301,8 @@ def test_state_starting_with_current_generation_heartbeat_is_ready(tmp_path: Pat
     agent = _stub_agent(tmp_path)
     pid = os.getpid()
     anchor = time.time()
-    _write_pid_record(paths, pid, anchor_at=anchor)
     identity = _set_birth_observation(monkeypatch)
+    _write_pid_record(paths, pid, anchor_at=anchor)
     _write_record(paths, pid=pid, status="starting", started_at=anchor)
     _write_gateway_heartbeat(paths, agent, status="running", pid=pid,
                              context=SimpleNamespace(process_identity=identity, process_started_at=anchor))

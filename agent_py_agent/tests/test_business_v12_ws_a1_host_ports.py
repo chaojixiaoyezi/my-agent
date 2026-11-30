@@ -244,6 +244,8 @@ def test_biz_011_workflow_agent_steps(native):  # noqa: F811
 # LLM: 验证 BIZ-012：回收引用读者与 owner_maintenance 完整覆盖与阻断。
 # 函数用途: 测试活跃任务/订阅阻断工作流回收，以及无引用时正常回收。
 def test_biz_012_workflow_reference_reader_and_recycle(native, monkeypatch):  # noqa: F811
+    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
+
     server, agent = native
     wire_business_host_ports(agent)
     if hasattr(server, '_business_services'):
@@ -253,20 +255,17 @@ def test_biz_012_workflow_reference_reader_and_recycle(native, monkeypatch):  # 
     ok(native, 'workflows.create', {'definition': definition(flow_id)}, idempotency_key='recycle-create-flow-0001')
 
     # 1. 当存在活跃 SessionTask 引用此 workflow 时，reader 必须返回 blocker 且 recycle 拒绝
-    stask_active = SimpleNamespace(
-        task_id='task-blocker-01',
-        status='running',
-        metadata={'workflow_ref': flow_id}
-    )
-    monkeypatch.setattr(agent.conversation_store.session_tasks, 'list_page', lambda limit=100: {'items': [stask_active], 'next_cursor': None})
+    tasks = agent.conversation_store.session_tasks
+    task = tasks.create(SessionTaskDraft('source', 'target', '验证工作流的原始任务引用'))
+    tasks._update_task(task.task_id, lambda row: {**row, 'metadata': {**row['metadata'], 'workflow_ref': flow_id}})
 
     reader = build_default_business_workflow_reference_reader(agent)
     cov = reader(flow_id)
     assert cov['coverage'] == 'complete'
-    assert any(b['kind'] == 'task' and b['ref'] == 'task-blocker-01' for b in cov['blockers'])
+    assert any(b['kind'] == 'task' and b['ref'] == task.task_id for b in cov['blockers'])
 
     # 2. 当无活跃引用时，reader 返回 blockers 为空，且 workflows.recycle 成功
-    monkeypatch.setattr(agent.conversation_store.session_tasks, 'list_page', lambda limit=100: {'items': [], 'next_cursor': None})
+    tasks.advance(task.task_id, SessionTaskUpdate(status='cancelled'))
     cov_empty = reader(flow_id)
     assert cov_empty['coverage'] == 'complete'
     assert cov_empty['blockers'] == []

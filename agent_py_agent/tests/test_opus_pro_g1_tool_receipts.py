@@ -90,16 +90,19 @@ def test_admin_store_unavailable_keeps_unknown_outcome(tmp_path, monkeypatch) ->
 # LLM: 真实 message_stage_timeline 读 Gateway 请求记录与 owner home 下的轮次遥测；工作区根故意与 owner home 不同。
 # 函数用途: R05 —— 状态面请求时间线从 owner home 取模型轮次，而不是从 agent.root。
 def test_request_timeline_reads_rounds_from_owner_home(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
+
     request_id = "req-g1-r05"
     gateway_root = tmp_path / "gateway"
     (gateway_root / "requests" / "done").mkdir(parents=True)
     (gateway_root / "requests" / "done" / f"{request_id}.json").write_text(json.dumps(
         {"id": request_id, "created_at": 1_800_000_000.0, "completed_at": 1_800_000_003.0}), encoding="utf-8")
     owner_home = tmp_path / "home" / "owners" / "local" / "main"
-    rounds = owner_home / "data" / "telemetry" / "task_calls" / f"{request_id}.rounds.jsonl"
-    rounds.parent.mkdir(parents=True)
-    rounds.write_text(json.dumps({"row": {"started_at": 1_800_000_001.0, "duration_ms": 1500.0,
-                                          "model": "probe"}}) + "\n", encoding="utf-8")
+    owner_home.mkdir(parents=True)
+    TaskCallInspector(owner_home).append_round(
+        request_id, {"started_at": 1_800_000_001.0, "duration_ms": 1500.0, "model": "probe"},
+        create_if_missing=True,
+    )
     monkeypatch.setattr(gateway_status, "gateway_paths", lambda _agent: SimpleNamespace(root=gateway_root))
     agent = SimpleNamespace(root=tmp_path / "workspace", home_paths=SimpleNamespace(owner_home_dir=owner_home))
 

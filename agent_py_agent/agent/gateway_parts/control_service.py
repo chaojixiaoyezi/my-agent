@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
+from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
 from ..common.opaque_id import is_opaque_id
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
@@ -478,7 +479,8 @@ def execute_gateway_conversation_control(
     result = _dispatch_gateway_conversation_control(agent, paths, command, scope, preserve_host_paths=keep)
     stopped = command.kind == "stop" and command.operation != "interrupt"
     switched = command.kind == "new" and (result.details or {}).get("binding_confirmed") is True
-    if result.ok and (stopped or switched):
+    verbose_changed = command.kind == "verbose" and bool(command.value)
+    if result.ok and (stopped or switched or verbose_changed):
         from .conversation_status_view import note_conversation_status_write
 
         note_conversation_status_write(paths, scope)
@@ -611,7 +613,6 @@ def _dispatch_gateway_conversation_control(
     if command.kind in {"dir", "fork"}:
         return _execute_gateway_workspace_control(agent, command, scope, is_admin=access.is_admin)
     if command.kind in {"space", "team"}:
-        import json as _json
         import shlex as _shlex
         import uuid as _uuid
 
@@ -859,7 +860,7 @@ def _dispatch_gateway_conversation_control(
                 ag = data.get("agent") or {}
                 rendered = f"后台代理：{ag.get('name', '')} ({ag.get('agent_id', '')}) · 状态：{ag.get('state', '')}"
             else:
-                rendered = _json.dumps(data, ensure_ascii=False)
+                rendered = hot_json.dumps(data, ensure_ascii=False)
             return ConversationControlResult(
                 command.kind,
                 True,
@@ -4803,6 +4804,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     elif active_complete and active_count == 0 and queued_complete and store_complete:
         task_status.setdefault("state", "idle")
 
+    if store_complete:
+        task_status["verbose_level"] = effective_verbose_level(thread, scope.metadata, channel=scope.channel)
     if queued_complete:
         task_status["queued_count"] = queued_count
     if record is not None:
@@ -4836,6 +4839,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
     labels = {"idle": "空闲", "queued": "排队中", "running": "运行中", "stopping": "停止中"}
     message = f"状态：{labels[state]}"
+    if verbose := task_status.get("verbose_level"):
+        message += f"\n过程显示：{verbose}"
     if task := task_status.get("task"):
         message += f"\n任务：{task}"
     if background_roots:

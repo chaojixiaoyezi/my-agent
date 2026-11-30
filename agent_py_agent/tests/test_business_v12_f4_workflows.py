@@ -251,9 +251,11 @@ def test_legacy_delete_cannot_bypass_business_recycle_protection(tmp_path):
 def test_real_script_sees_durable_admission_before_process_effect(tmp_path):
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
     from agent_py_agent.tests.test_workflow_script_engine import script, step, workflow
-    record = tmp_path / 'data' / 'workflow_runs' / 'exact-running' / 'run.json'
-    script(tmp_path, f'import json\nfrom pathlib import Path\nr=json.loads(Path({str(record)!r}).read_text())\n'
-                     'print(json.dumps({"value":r["effect_outcome"]}))')
+    record = tmp_path / 'data' / 'workflow_runs' / 'exact-running' / 'publication.sqlite3'
+    script(tmp_path, 'import json, sqlite3\nfrom contextlib import closing\n'
+                     f'with closing(sqlite3.connect({record.as_uri() + "?mode=ro"!r}, uri=True)) as conn:\n'
+                     '    row = conn.execute("SELECT body FROM publication WHERE slot=1").fetchone()\n'
+                     '    print(json.dumps({"value":json.loads(row[0])["effect_outcome"]}))')
     done = WorkflowEngine(tmp_path).run_workflow(workflow(step()), workflow_run_id='exact-running')
     assert done.status == 'succeeded' and done.final_output == {'value': 'unknown'}
 

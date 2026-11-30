@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +57,17 @@ def startup_exit_window(monkeypatch):
             events.append(("load", session_id))
             return SimpleNamespace(record=dict(state["record"]), load_error=state["load_error"])
 
+        def transaction_load(session_id):
+            report = load(session_id)
+            if report.load_error:
+                raise OSError("fixture authority read error")
+            return report.record
+
+        @contextmanager
+        def transaction(*, wait_check):
+            wait_check()
+            yield SimpleNamespace(load=transaction_load)
+
         def terminated(pid, birth):
             events.append(("terminated", pid, birth))
             state.update(terminal)
@@ -65,7 +77,7 @@ def startup_exit_window(monkeypatch):
 
         monkeypatch.setattr(launch, "_process_instance_terminated", terminated)
         monkeypatch.setattr(launch.time, "sleep", lambda _: pytest.fail("退出后应立即复读，不得加等待"))
-        return SimpleNamespace(load=load), events
+        return SimpleNamespace(load=load, transaction=transaction), events
 
     return arrange
 
@@ -101,6 +113,54 @@ def test_cancel_at_host_exit_prevents_startup_handoff(startup_exit_window):
     with bind_cancellation_token(token), pytest.raises(ToolCancelled):
         launch._observe_startup(store, "bg-original", 42, "host-birth", 3)
     assert events == [("load", "bg-original"), ("terminated", 42, "host-birth")]
+
+
+@_requires_background_launcher_identity
+def test_startup_authority_lock_deadline_keeps_original_handoff_unconfirmed(tmp_path, monkeypatch):
+    request = managed_request(tmp_path)
+    observed = launch._observe_startup
+    # 锁持有者是独立进程，避开进程内互斥替代 OS 锁的情况。
+    code = '''import sys
+from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+print("ready", flush=True)
+if sys.stdin.readline().strip() == "lock":
+    with ProcessSessionStore(sys.argv[1]).transaction():
+        print("held", flush=True)
+        sys.stdin.readline()
+'''
+    observed_hosts = []
+    observation_start = []
+    with subprocess.Popen([sys.executable, "-c", code, str(request.store_root)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+
+            def hold_during_observation(store, session_id, pid, birth, timeout):
+                observed_hosts.append((session_id, pid, birth))
+                holder.stdin.write("lock\n")
+                holder.stdin.flush()
+                assert holder.stdout.readline().strip() == "held"
+                observation_start.append(time.monotonic())
+                return observed(store, session_id, pid, birth, timeout)
+
+            monkeypatch.setattr(launch, "_observe_startup", hold_during_observation)
+            with pytest.raises(launch.BackgroundLaunchError) as caught:
+                launch.start_background_process(request, startup_timeout_seconds=0.1)
+            assert time.monotonic() - observation_start[0] < 3
+            assert holder.poll() is None
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=5)
+    error = caught.value
+    assert isinstance(error.cause, TimeoutError) and not error.cleanup_confirmed
+    assert len(observed_hosts) == 1
+    session_id, pid, birth = observed_hosts[0]
+    assert (session_id, pid) == (error.record["session_id"], error.process.pid) and birth
+    assert error.cleanup_error["session_ids"] == [session_id]
+    assert error.cleanup_error["termination_receipts"][0]["confirmed"]
+    saved = ProcessSessionStore(request.store_root).load(error.record["session_id"]).record
+    assert saved and not saved["handoff_confirmed"]
+    assert _background_launch_failure("run_command", error).effect_outcome == "unknown"
 
 
 @pytest.mark.parametrize("checkpoint", [1, 2, 3])

@@ -829,7 +829,7 @@ def test_native_background_message_projects_real_execution_and_child_tree(tmp_pa
     assert {'from_id': 'native-message', 'to_id': 'native-child', 'relation': 'child_of'} in tree['edges']
     assert env.store.claims.load_report('worker')[0] == before
     from agent_py_agent.agent.conversation import background_scheduling_view
-    monkeypatch.setattr(background, '_thread', lambda *_: worker)
+    monkeypatch.setattr(background, '_thread', lambda *_, projection_only=False: worker)
     monkeypatch.setattr(background_scheduling_view, 'model_readiness', lambda *_: (True, ''))
     assert background.get('worker', actor=env.actor)['scheduling']['state'] == 'running'
     with env.repo._runtime_connection() as conn:

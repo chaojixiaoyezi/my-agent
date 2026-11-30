@@ -240,6 +240,7 @@ def test_intent_recovers_canonical_published_before_index_failure(tmp_path, monk
         store.put_if_absent(row)
     assert store._record_path(row.ingress_id).is_file()
     recovered = GatewayIngressStore(tmp_path)
+    recovered.maintenance()
     assert recovered.pending() == [row]
     assert recovered.put_if_absent(row) == (row, False, False)
     assert recovered._index.audit_ids(intents=True) == []
@@ -265,6 +266,7 @@ def test_intent_recovers_write_boundary_errors(tmp_path, monkeypatch, published)
         with pytest.raises(OSError, match="canonical write"):
             store.put_if_absent(row)
     recovered = GatewayIngressStore(tmp_path)
+    recovered.maintenance()
     assert recovered.pending() == ([row] if published else [])
     assert recovered.put_if_absent(row) == (row, not published, False)
 
@@ -487,6 +489,7 @@ store.put_if_absent(build_gateway_ingress_record(channel='test', user_id='actor'
     assert result.returncode == 23, result.stdout + result.stderr
     recovered = GatewayIngressStore(tmp_path)
     expected = _record(1, now=1.0)
+    recovered.maintenance()
     assert recovered.pending() == [expected]
     assert recovered.put_if_absent(expected) == (expected, False, False)
     with recovered._index.connect() as db:
@@ -506,14 +509,19 @@ def test_due_retry_is_not_starved_by_continuous_new_arrivals(tmp_path):
         assert store.due(now)[0].ingress_id == retry.ingress_id
 
 
-# LLM: 旧目录发现也由 pending 有界推进，不能先返回空再指望调用者碰巧启动 worker。
-# 函数用途: 验证没有 SQLite 投影的旧责任在直接调用 pending 时可见。
-def test_first_pending_discovers_legacy_responsibility(tmp_path):
+# LLM: 旧目录发现由有界写侧维护完成，查询只读已发表的投影。
+# 函数用途: 验证既有规范责任在维护后可见，冷查询不初始化投影。
+def test_maintenance_discovers_legacy_responsibility(tmp_path):
     row = _record("legacy", now=1)
     directory = tmp_path / "ingress" / "records"
     directory.mkdir(parents=True)
     ingress._write_private_json(directory / f"{row.ingress_id}.json", row.to_dict())
-    assert GatewayIngressStore(tmp_path).pending() == [row]
+    store = GatewayIngressStore(tmp_path)
+    before = set(directory.parent.iterdir())
+    assert store.pending() == []
+    assert set(directory.parent.iterdir()) == before
+    store.maintenance()
+    assert store.pending() == [row]
 
 
 # LLM: 每拍都重建 store 模拟反复重启；发现游标必须落盘且任何拍末不保留 FD。

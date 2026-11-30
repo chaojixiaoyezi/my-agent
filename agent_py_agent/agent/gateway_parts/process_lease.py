@@ -7,9 +7,11 @@ import time
 from .io import read_json_snapshot
 from .standalone_sources import is_standalone_process_lease
 
+# 旧格式未显式写明期限时使用的处理租约有效时间。
 COMPAT_LEASE_SECONDS = 60.0
 # 给仍按旧请求列判断的进程留出调度和文件竞争余量。
 MIN_COMPAT_STALE_SECONDS = 90.0
+# 处理进程心跳仍可作为存活依据的最大时间差。
 _PROCESS_HEARTBEAT_MAX_AGE = 15.0
 _IDENTITY_KEYS = ("host_id", "pid", "start_time")
 

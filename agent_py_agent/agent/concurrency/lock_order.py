@@ -43,6 +43,7 @@ _LAST: dict = {}
 _PATH_CATEGORY: ContextVar[tuple | None] = ContextVar("lockdep_path_category", default=None)
 
 
+# 文件锁与线程锁分别每隔多少次加锁采集一次耗时。
 _TIMING_SAMPLE_STRIDE = 16
 _TIMING_UPPER_NS = (10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000,
                     50_000_000, 100_000_000, 500_000_000, 1_000_000_000, 5_000_000_000)

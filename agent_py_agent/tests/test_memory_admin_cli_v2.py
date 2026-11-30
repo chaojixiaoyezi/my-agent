@@ -138,10 +138,17 @@ def _candidate(agent: SimpleNamespace):
 
 # LLM: 只解析真实命令与帮助文本，不运行任何外部服务或持久修改。
 # 函数用途: 验证管理命令层级和中文候选状态说明。
-def test_memory_admin_parser_exposes_one_nested_chinese_command_tree(capsys) -> None:
+def test_memory_admin_parser_exposes_one_nested_chinese_command_tree(capsys, monkeypatch) -> None:
+    dispatched = []
+
+    def candidates_list(args):
+        dispatched.append(args)
+        return 37
+
+    monkeypatch.setattr(memory_admin_commands, "cmd_memory_candidates_list", candidates_list)
     parser = build_parser()
     args = parser.parse_args(["memory", "candidates", "list"])
-    assert args.func is memory_admin_commands.cmd_memory_candidates_list
+    assert args.func(args) == 37 and dispatched == [args]
     try:
         parser.parse_args(["memory", "candidates", "--help"])
     except SystemExit as exc:

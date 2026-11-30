@@ -406,6 +406,10 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
     std_client_script = ws_dir / "query_std_site.py"
     std_client_script.write_text(
         "import json, os, sys, urllib.request\n"
+        # 本地合成站点位于沙箱外。让客户端经真实代理访问其已授权的回环 origin。
+        "if sys.platform.startswith('linux'):\n"
+        "    os.environ.pop('NO_PROXY', None)\n"
+        "    os.environ.pop('no_proxy', None)\n"
         "base_url, header_name = sys.argv[1], sys.argv[2]\n"
         "with open(os.environ['MY_AGENT_CREDENTIAL_FILE'], encoding='utf-8') as fh:\n"
         "    cred = json.load(fh)\n"
@@ -462,6 +466,9 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
         "            prev = b''.join(v.to_bytes(4, 'big') for v in reversed(x))\n"
         "            out.extend(prev)\n"
         "        return bytes(out)\n"
+        "if sys.platform.startswith('linux'):\n"
+        "    os.environ.pop('NO_PROXY', None)\n"
+        "    os.environ.pop('no_proxy', None)\n"
         "base_url, key_hex, iv_hex, emit_canary = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == '1'\n"
         "with open(os.environ['MY_AGENT_CREDENTIAL_FILE'], encoding='utf-8') as fh:\n"
         "    cred = json.load(fh)\n"

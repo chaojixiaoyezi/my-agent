@@ -192,6 +192,8 @@ def test_real_corruption_stays_terminal_unknown_without_rewrites_and_is_counted(
     assert first["last_terminal_unknown_error"] == {
         "request_id": request_id, "error_type": "DataCorruptionError", "category": "data_corruption",
         "context": "gateway.input_receipt.reconcile", "stage": "terminal_unknown",
+        "effect": "unknown", "field": "", "next_step": "check_message_lifecycle_before_any_replay",
+        "reason_code": "INPUT_RECEIPT_UNCLASSIFIED", "receipt_state": "terminal_unknown",
     }
     before = receipt_path.read_bytes()
 

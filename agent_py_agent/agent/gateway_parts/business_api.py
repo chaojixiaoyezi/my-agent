@@ -521,6 +521,7 @@ class BusinessServices:
         self._default_capabilities = self._capabilities is None
         self.projection = projection if projection is not None else getattr(host, 'business_projection', None)
         self._default_projection = self.projection is None
+        self._native_observation_readers_ready = False
         self.approvals = getattr(host, 'business_approval_decider', None)
         # 被动组合由组合根声明完整宿主接线；直接传入的宿主本身即owner宿主。
         self.complete_host_wired = bool(getattr(host, 'business_complete_host_wired', True))
@@ -642,13 +643,12 @@ class BusinessServices:
             if callable(provider):
                 readers.update(provider())
             projection.readers = readers
+            self._native_observation_readers_ready = callable(provider)
 
     def _refresh_native_observation_if_needed(self):
-        host = self.host
-        if (getattr(host, 'native_observation_readers_provider', None) is not None
-                and not getattr(host, 'native_observation_readers_ready', False)):
+        if (self._default_projection and not self._native_observation_readers_ready
+                and callable(getattr(self.host, 'native_observation_readers_provider', None))):
             self.refresh_observation_readers()
-            host.native_observation_readers_ready = True
 
     @property
     def observation(self):
@@ -1631,10 +1631,16 @@ def _business_view_call(services, service, action, params, actor, call):
             result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
     elif action == 'background_agents.get':
         cached = result['agent']
-        current = service.store.threads.load_background_identity(cached['agent_id'], owner_id=actor.owner_id)
-        if current is None or current.space_id != cached.get('space_id'):
+        current = service.current_roster_identity(cached['agent_id'], actor)
+        if current is None or current['space_id'] != cached.get('space_id'):
             raise BusinessError('RESOURCE_NOT_FOUND', details={'reason': 'read_view_target_identity_changed'})
-        service._space(current.space_id, actor)
+        service._space(current['space_id'], actor)
+        if (cached['revision'], cached['selection_revision']) != (current['revision'], current['selection_revision']):
+            # 对象身份的 CAS 只发布本次核过的规范字段。工作观察继续由视图发布，并标明旧帧覆盖不全。
+            scheduling = {**result['scheduling'], 'state': 'unknown', 'coverage': 'partial',
+                          'reason_code': 'READ_VIEW_STALE'}
+            result = {**result, 'agent': current, 'scheduling': scheduling}
+            meta = {**meta, 'state': 'stale', 'coverage': 'partial'}
     if result.get('coverage') not in {'complete', 'partial', 'expired', 'unknown'} and 'coverage' in result:
         result['coverage'] = 'unknown'
     return {**result, 'read_view': meta}
@@ -2801,8 +2807,10 @@ def _build_business_accept_model_spec(spec):
         'type': 'object', 'additionalProperties': False,
         'description': '可选。落地直属子任务已写的暂存文件；按其清单提供原 child_run_id 和精确 destination。',
         'required': ['child_run_id', 'destination'],
-        'properties': {'child_run_id': {'type': 'string', 'minLength': 1},
-                       'destination': {'type': 'string', 'minLength': 1}},
+        'properties': {
+            'child_run_id': {'type': 'string', 'minLength': 1, 'description': '清单登记的直属子任务原运行编号。'},
+            'destination': {'type': 'string', 'minLength': 1, 'description': '清单登记的准确目标路径，照录原值。'},
+        },
     }
     example = {
         'action': 'assets.versions.accept',

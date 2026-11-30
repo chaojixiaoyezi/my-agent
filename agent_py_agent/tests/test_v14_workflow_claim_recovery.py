@@ -84,17 +84,17 @@ def _child(home, mode, strategy):
         current.run_workflow(_definition(), workflow_run_id='original', concurrency_policy=strategy)
         raise AssertionError('bootstrap boundary not entered')
     if mode == 'ack-error':
-        write = run_store._write_json
+        commit = run_store.WorkflowRunStore._commit_run_data
         errors = []
 
-        def save(root, parts, value):
-            proof = value.get('concurrency_claim', {}) if isinstance(value, dict) else {}
-            if proof.get('phase') == 'released' and not errors:
+        def save(store, run_id, value, **kwargs):
+            proof = value.get('concurrency_claim', {})
+            if run_id == 'original' and proof.get('phase') == 'released' and not errors:
                 errors.append(proof['record']['nonce'])
                 raise OSError(errno.EIO, 'simulated I/O error')
-            return write(root, parts, value)
+            return commit(store, run_id, value, **kwargs)
 
-        run_store._write_json = save
+        run_store.WorkflowRunStore._commit_run_data = save
         result = current.run_workflow(_definition(), workflow_run_id='original', concurrency_policy=strategy)
         assert result.status == 'succeeded' and len(errors) == 1
         assert current.store._read('original', 'run.json')['concurrency_claim']['phase'] == 'release_pending'
@@ -197,24 +197,26 @@ def test_previous_release_ack_retries_once_before_new_generation(tmp_path, monke
     assert exited.returncode == 0, exited.stderr
     current = _engine(home)
     old = current.store._read('original', 'run.json')['concurrency_claim']
-    write = run_store._write_json
+    commit = run_store.WorkflowRunStore._commit_run_data
     events = []
 
-    def save(root, parts, value):
-        proof = value.get('concurrency_claim', {}) if isinstance(value, dict) else {}
+    def save(store, run_id, value, **kwargs):
+        if run_id != 'original':
+            return commit(store, run_id, value, **kwargs)
+        proof = value.get('concurrency_claim', {})
         if proof.get('record', {}).get('nonce') == old['record']['nonce'] and proof.get('phase') == 'released':
             if not events:
                 events.append('ack-error')
                 if published:
-                    write(root, parts, value)
+                    commit(store, run_id, value, **kwargs)
                 raise OSError(errno.EIO, 'simulated I/O error')
             events.append('acknowledged')
         if proof.get('phase') == 'executing' and proof['record']['nonce'] != old['record']['nonce']:
             assert current.store._read('original', 'run.json')['concurrency_claim']['phase'] == 'released'
             events.append('new-generation')
-        return write(root, parts, value)
+        return commit(store, run_id, value, **kwargs)
 
-    monkeypatch.setattr(run_store, '_write_json', save)
+    monkeypatch.setattr(run_store.WorkflowRunStore, '_commit_run_data', save)
     assert current.resume_workflow_run('original').status == 'succeeded'
     assert events == (['ack-error', 'new-generation'] if published else
                       ['ack-error', 'acknowledged', 'new-generation'])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -254,14 +255,17 @@ class TestLogRecord:
 class TestContentFilePath:
     def test_content_file_path_format(self, tmp_path):
         store = MinimalStore(tmp_path)
-        store.upsert_record(
+        record = store.upsert_record(
             source_type="test",
             source_id="path",
             title="T",
             content="c",
         )
-        files = list(store.files_dir.glob("rec-*.txt"))
-        assert len(files) == 1
+        bucket = hashlib.sha256(record.id.encode()).hexdigest()[:2]
+        relative_path = Path(bucket) / f"{record.id}.txt"
+        assert record.id.startswith("rec-")
+        assert (store.files_dir / relative_path).read_text(encoding="utf-8") == "c"
+        assert Path(store.get_record(record.id).content_path) == Path("files") / relative_path
 
 
 class TestStoredPath:

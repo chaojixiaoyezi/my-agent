@@ -1505,10 +1505,19 @@ class ScriptRunner:
                                            self.owner_scope_root, self.agent_home_root)
             if self.use_sandbox:
                 shared_root = folder if (self.restrict_to_roots or cred_lease is not None) else self.owner_home
+                shared_skill_roots = ()
+                if (sys.platform.startswith('linux') and self.owner_scope_root is not None
+                        and self.agent_home_root is not None and not exact_read_scope
+                        and not self.restrict_to_roots and cred_lease is None):
+                    # 普通 owner 已有共享 Skill 的读取权限。Linux 空根沙箱需要显式只读挂载。
+                    skills = self.agent_home_root / 'shared' / 'skills'
+                    if skills.is_dir() and skills.resolve(strict=False) == skills:
+                        shared_skill_roots = (skills,)
                 sandbox = AttemptExecutionSandbox(AttemptSandboxSpec(
                     attempt_view=folder, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
                     extra_write_roots=(folder, *self.extra_write_roots, *ds_runtime.write_roots),
-                    public_read_roots=tuple(dict.fromkeys((*runtime_read_roots, *self.public_read_roots, *ds_runtime.read_roots))),
+                    public_read_roots=tuple(dict.fromkeys((*runtime_read_roots, *self.public_read_roots,
+                                                          *ds_runtime.read_roots, *shared_skill_roots))),
                     private_read_roots=private_roots,
                     protected_write_paths=readonly_paths,
                     write_scope_denied_roots=denied_write_roots,

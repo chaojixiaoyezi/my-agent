@@ -42,6 +42,10 @@ from agent_py_agent.tests.test_session_task_real_chain import (  # noqa: E402
 CROSS_TURN_HIT_FLOOR = 0.90
 # 单次场景的模型调用上限：脚本出招失效时会一直转，超过就明确报错而不是把测试挂死。
 _CALL_GUARD_COUNT = 40
+_LIVE_HANDOFF = (
+    "[compact-live-handoff.v1]\ncurrent_progress: 已核对目录\nuser_constraints: 保留请求约束\n"
+    "completed: 两次目录读取\nfailures: 无\nunresolved: 无\nnext_step: 提交最终结果"
+)
 
 
 # LLM: 只按结构化标记出招（# User Task 里的标记），不解析自然语言；每次调用都交给模拟器记账。
@@ -55,6 +59,7 @@ class CacheScenarioWire:
         # 每轮已经发出过几次工具调用；用结构化标记定位“本轮”，避免跨轮累加导致永远不出最终答复。
         self._tool_calls_in_turn: dict[str, int] = {}
         self._last_marker = ""
+        self.live_summary = False
 
     # 函数用途: 替换 backends.http.post_json：先按脚本出招，再交给模拟器记命中事实。
     def __call__(self, request) -> dict:
@@ -66,6 +71,10 @@ class CacheScenarioWire:
             # 否则本轮会被判“不支持原生工具调用”而根本跑不起来（与真实探针的成功条件一致）。
             nonce = re.search(r"nonce ([0-9a-f]+)", json.dumps(payload, ensure_ascii=False))
             return _tool_call(payload, "my_agent_capability_probe", {"nonce": nonce.group(1) if nonce else ""})
+        if self.live_summary:
+            self.payloads.append(payload)
+            response, _ = self.simulator.serve(payload)
+            return response if "error" in response else _completion(payload, _LIVE_HANDOFF)
         if len(self.simulator.calls) >= _CALL_GUARD_COUNT:
             # 脚本出招没收敛（例如一直返工具调用）：明确失败，不把测试挂死。
             raise AssertionError(f"场景超过 {_CALL_GUARD_COUNT} 次模型调用仍未结束：{self.turns[-5:]}")
@@ -249,7 +258,9 @@ def test_three_real_turns_keep_the_cache_prefix_hot(tmp_path, monkeypatch):
 
 # LLM: 只观察 conversation_compact_summary 这一种摘要请求：记录请求对象和它在模拟器里的调用区间，原样转发不改行为。
 # 函数用途: 给 Gateway 前台 Compact 的摘要入口挂观察点，返回（摘要请求列表，[(请求, 起始调用号, 结束调用号)]）。
-def _observe_compact_requests(monkeypatch, simulator, purpose: str = "conversation_compact_summary") -> tuple[list, list]:
+def _observe_compact_requests(
+    monkeypatch, simulator, purpose: str = "conversation_compact_summary", *, live_scenario=None,
+) -> tuple[list, list]:
     compact_requests = []
     compact_request_call_ranges = []
     original_send = compact_request_budget._generate_auxiliary_with_retry
@@ -259,9 +270,13 @@ def _observe_compact_requests(monkeypatch, simulator, purpose: str = "conversati
             return original_send(request)
         compact_requests.append(request)
         call_start = len(simulator.calls)
+        if live_scenario is not None:
+            live_scenario.live_summary = True
         try:
             return original_send(request)
         finally:
+            if live_scenario is not None:
+                live_scenario.live_summary = False
             compact_request_call_ranges.append((request, call_start, len(simulator.calls)))
 
     monkeypatch.setattr(compact_request_budget, "_generate_auxiliary_with_retry", observe_compact_request)
@@ -320,7 +335,9 @@ def test_compaction_call_reuses_the_conversation_history_prefix(tmp_path, monkey
 # 函数用途: 钉住回合中压缩的摘要请求复用正在运行的主请求前缀。
 def test_active_turn_compaction_reuses_the_running_request_prefix(tmp_path, monkeypatch):
     chain, simulator, scenario = _environment(tmp_path, monkeypatch)
-    live_requests, live_ranges = _observe_compact_requests(monkeypatch, simulator, purpose="compact_live_tool_summary")
+    live_requests, live_ranges = _observe_compact_requests(
+        monkeypatch, simulator, purpose="compact_live_tool_summary", live_scenario=scenario,
+    )
 
     chain.ask("SIM", "SIM-ACTIVE\n看两次目录再收尾。")
 

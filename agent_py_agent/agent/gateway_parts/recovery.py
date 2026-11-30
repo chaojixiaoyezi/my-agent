@@ -3101,7 +3101,9 @@ def _recovery_conversation_store(agent: SimpleAgent | None, payload: dict) -> ob
 # 只有当前执行者能让出本请求；回合锁及精确租约 CAS 保护 processing 到 pending 的移动。
 # 函数用途: 将已经让出执行的原请求按结构化到期时间回到同一队列，不把陈旧回执当恢复许可。
 _HISTORY_PREPARATION_EPISODE_SCHEMA = "gateway_history_preparation_episode.v1"
+# 领取对话请求前整理历史失败后允许尝试的次数上限。
 _HISTORY_PREPARATION_RETRY_LIMIT = 16
+# 该对话请求的历史准备阶段发生暂时故障时允许继续重试的总时间。
 _HISTORY_PREPARATION_RETRY_SECONDS = 30.0
 
 

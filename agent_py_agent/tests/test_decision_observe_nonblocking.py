@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.model.call_runtime import model_call_summary
+from agent_py_agent.agent.agent_core.models import AgentRunResult
 from agent_py_agent.agent.agent_core.runtime.loop_models import RuntimeContextRequest
 from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
 from agent_py_agent.agent.conversation import decision_point_limits as limits
@@ -404,10 +405,10 @@ def test_model_selection_starts_the_main_model_first_and_backfills_while_the_tur
         gate.set()
         assert wait_nonblocking_idle(3)
         seen.append(marker(fixture)["status"])
-        return "original-main"
+        return AgentRunResult(prompt, "original-main", "echo", 0), conversation
 
-    monkeypatch.setattr(request_execution, "_execute_gateway_conversation_turn", execute)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main"
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact", execute)
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
     assert seen == ["deferred", "observed"]
     final = marker(fixture)
     assert final["choice"] == fixture.candidate and final["adopted"] is False and final["requested_mode"] == "observe"
@@ -423,7 +424,7 @@ def test_model_selection_answer_after_the_turn_closed_is_not_written_back(tmp_pa
     gate = threading.Event()
     install_backend(monkeypatch, fixture, action=lambda _request: gate.wait(3))
     capture_main(monkeypatch)
-    assert request_execution._run_gateway_ask(fixture.context) == "original-main"
+    assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
     # 回合收口：请求不再处于 processing，原 active-turn 事务从此拒绝任何补记。
     update_json_file_atomic(fixture.context.request_path, lambda current: {**current, "status": "done"},
                             require_existing=True)

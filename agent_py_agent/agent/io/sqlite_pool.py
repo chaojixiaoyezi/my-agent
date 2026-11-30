@@ -31,13 +31,21 @@ SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
 SQLITE_FDS_PER_CONNECTION_COUNT = 4
 # 为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。
 SQLITE_FD_RESERVE_COUNT = 64
+# 进程内普通 SQLite 连接准入容量的默认下界。
 SQLITE_CONNECTIONS_PER_PROCESS_COUNT = 128
+# 普通 SQLite 连接单库准入容量的默认下界。
 SQLITE_CONNECTIONS_PER_DB_COUNT = 24
+# 启用固定默认配置时进程留给 SQLite 保留车道的连接数。
 SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT = 8
+# 启用固定默认配置时每库留给 SQLite 保留车道的连接数。
 SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
+# 进程内 SQLite 空闲连接缓存的默认容量下界。
 SQLITE_CACHE_PER_PROCESS_COUNT = 96
+# 单个 SQLite 数据库可保留的空闲连接数的默认容量下界。
 SQLITE_CACHE_PER_DB_COUNT = 16
+# SQLite 普通通道遇到容量不足时可有界等候的最长时间。
 SQLITE_POOLED_CAPACITY_WAIT_SECONDS = 0.5
+# 进程重复采样可用文件描述符容量的最短间隔。
 FD_SAMPLE_INTERVAL_SECONDS = 0.25
 
 # 4.1：当前执行段的容量类别；renewal/control 可动用保留的 FD 余量，ordinary 不能。

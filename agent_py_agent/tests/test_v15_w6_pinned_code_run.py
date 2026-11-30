@@ -30,12 +30,12 @@ print(json.dumps({"value":1,"stage":os.getcwd(),"source_report":{
 
 
 class CountingLocalRunner(script_runner.ScriptRunner):
-    """每次计数都委托原runner执行真实本地进程；只关闭平台沙箱，不伪造结果。"""
+    """每次计数都委托原 runner 执行真实、受沙箱隔离的本地进程。"""
 
     # LLM: 临时Owner内使用原准备、Python守卫、进程执行及清理链，不接外部服务。
     # 函数用途: 保存每次实际执行的合同、历史来源和原结果。
     def __init__(self, home):
-        super().__init__(home, use_sandbox=False, restrict_to_roots=True)
+        super().__init__(home, use_sandbox=True, restrict_to_roots=True)
         self.calls, self.results = [], []
 
     # LLM: 观察已绑定的真实Store快照，所有调用仍原样交给父类，无结果字典替身。
@@ -57,7 +57,8 @@ def save_transient_version(home, *, idempotent):
     descriptor = AssetDescriptor('probe', 'script', '本地瞬态报告',
         access_targets=(AccessTarget('local', 'file', 'result.json', extra={'read_only': False}),),
         metadata={'retry_policy': {'idempotent': idempotent}})
-    return ScriptStore(home).save_script(descriptor, TRANSIENT_CODE, timeout_seconds=10)
+    # 同一预算覆盖三次实际沙箱进程启动；这里断言的是重试许可和次数。
+    return ScriptStore(home).save_script(descriptor, TRANSIENT_CODE, timeout_seconds=30)
 
 
 # LLM: 编号pin必须点读完整历史；相同代码不允许复用当前重试策略，当前收窄也不能被历史放宽。
@@ -70,7 +71,7 @@ def test_numbered_equal_code_pin_keeps_policy_intersection(tmp_path, old_policy,
     runner = CountingLocalRunner(tmp_path)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner,
         expected_script_pin={**pin(first), 'version': 1, 'execution_definition_ref': history['execution_definition_ref']})
-    assert value.ok, value.stderr_preview
+    assert value.ok, (value.error_code, value.stderr_preview)
     assert len(runner.calls) == expected_calls
     assert all(call['history']['version'] == 1 for call in runner.calls)
     assert value.source_check['pin_resolution']['version'] == 1
@@ -89,7 +90,7 @@ def test_equal_code_legacy_and_current_retry_controls(tmp_path, selection, expec
     expected = pin(first) if selection == 'legacy' else pin(current) if selection == 'current' else None
     runner = CountingLocalRunner(tmp_path)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', runner=runner, expected_script_pin=expected)
-    assert value.ok, value.stderr_preview
+    assert value.ok, (value.error_code, value.stderr_preview)
     assert len(runner.calls) == expected_calls
     assert all(call['history'] is None for call in runner.calls)
     assert value.source_check['pin_resolution'] == {'mode': 'current'}
@@ -123,7 +124,7 @@ def versions(home, *, old=None, current=None, code=None, side_files=None):
 def test_historical_sha_executes_v1_and_removes_staging(tmp_path):
     store, first, history = versions(tmp_path)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False, restrict_to_roots=True))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True))
     assert value.ok, value.stderr_preview
     assert value.output_data['version'] == 1
     assert value.source_check['pin_resolution'] == {'mode': 'history', 'version': history['version'],
@@ -139,7 +140,7 @@ def test_historical_side_files_are_read_in_run_scoped_directory(tmp_path):
     code = 'import json\nfrom pathlib import Path\nprint(json.dumps({"side":Path("rows.json").read_text()}))'
     _, first, _ = versions(tmp_path, code=code, side_files={'rows.json': 'historical-rows'})
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False, restrict_to_roots=True))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True))
     assert value.ok and value.output_data == {'side': 'historical-rows'}
     assert not list((tmp_path / 'tmp/script_exec').iterdir())
 
@@ -176,7 +177,7 @@ def test_matching_pin_uses_current_code(tmp_path):
     store, _, _ = versions(tmp_path)
     current = store.get_script('probe')
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(current),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True))
     assert value.ok and value.output_data['version'] == 2
     assert 'pin_resolution' in value.source_check and value.source_check['pin_resolution']['mode'] == 'current'
 
@@ -187,7 +188,7 @@ def test_current_disabled_descriptor_still_blocks_history(tmp_path):
     current = AssetDescriptor('probe', 'script', '停用脚本', enabled=False)
     _, first, _ = versions(tmp_path, current=current)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True))
     assert not value.ok and value.error_code == 'ASSET_DISABLED_BY_OWNER'
     assert 'pin_resolution' in value.source_check and value.source_check['pin_resolution']['mode'] == 'history'
 
@@ -210,7 +211,7 @@ print(json.dumps({"version":1,"denied":denied}))
     secret.write_text('synthetic-private-value')
     value = runtime.run_script_with_datasources(tmp_path, 'probe', {'path': str(secret)},
         expected_script_pin=pin(first), runner=script_runner.ScriptRunner(tmp_path,
-            use_sandbox=False, restrict_to_roots=True))
+            use_sandbox=True, restrict_to_roots=True))
     assert value.ok and value.output_data == {'version': 1, 'denied': True}
 
 
@@ -266,7 +267,7 @@ def test_historical_staging_is_removed_on_execution_error(tmp_path, monkeypatch)
 
     monkeypatch.setattr(script_runner, '_execute', unavailable)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True))
     assert not value.ok and len(seen) == 1
     assert not seen[0].exists() and not list((tmp_path / 'tmp/script_exec').iterdir())
 
@@ -347,7 +348,7 @@ print(json.dumps({"version":1,"access":current_datasource_bindings()["events-a"]
 '''
     _, first, _ = versions(tmp_path, old=old, current=current, code=code)
     value = runtime.run_script_with_datasources(tmp_path, 'probe', expected_script_pin=pin(first),
-        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=False, restrict_to_roots=True))
+        runner=script_runner.ScriptRunner(tmp_path, use_sandbox=True, restrict_to_roots=True))
     assert value.ok, value.stderr_preview
     assert value.output_data == {'version': 1, 'access': 'read'}
     assert value.source_check['pin_resolution']['mode'] == 'history'

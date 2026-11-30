@@ -76,6 +76,7 @@ class _PathLock:
 
 # 分片只按规范路径；每片弱引用只保留仍被等待者或持有者引用的锁。
 _PATH_LOCK_SHARD_COUNT = 16
+# 每个路径锁分片可保留的目录计数条目上限。
 _PATH_LOCK_ROOTS_PER_SHARD = 32
 _PATH_LOCK_SHARDS = tuple(
     (threading.Lock(), weakref.WeakValueDictionary(), OrderedDict())

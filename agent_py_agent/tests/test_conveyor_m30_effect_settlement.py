@@ -42,7 +42,8 @@ from agent_py_agent.tests.test_dispatch_liveness_and_revive import (
         (True, "", "failed", "", "unknown"),
         (None, "", "DONE", "", "applied"),
         (False, "", "FAILED", "coordinator_post_execution_error:OSError", "unknown"),
-        (None, "", "FAILED", "", "not_started"),
+        (None, "", "FAILED", "", "unknown"),
+        (False, "", "FAILED", "", "not_started"),
         (False, "", "unknown", "", "unknown"),
     ],
 )
@@ -50,6 +51,15 @@ def test_classifier_rule_order(handler, effect, status, reason, expected):
     from agent_py_agent.agent.contracts.effect_settlement import classify_effect_settlement
 
     assert classify_effect_settlement(handler, effect, status, unknown_reason=reason) == expected
+
+
+def test_legacy_failed_row_requires_explicit_reader_context():
+    from agent_py_agent.agent.contracts.effect_settlement import classify_effect_settlement
+
+    assert classify_effect_settlement(None, "", "FAILED", legacy_failed_row=True) == "not_started"
+    assert classify_effect_settlement(
+        None, "", "FAILED", legacy_failed_row=True, unknown_reason="coordinator_post_execution_error:OSError",
+    ) == "unknown"
 
 
 @pytest.mark.parametrize(

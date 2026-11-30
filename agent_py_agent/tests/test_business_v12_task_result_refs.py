@@ -17,6 +17,7 @@ from agent_py_agent.tests.test_business_v12_background_scheduling import (  # no
     assigned_task,
     native,
     ok,
+    refresh_projections,
 )
 
 ART_A, ART_B = 'art_' + 'a' * 20, 'art_' + 'b' * 20
@@ -63,6 +64,7 @@ def _finish(native, name, refs, artifacts=(), *, registry_root=None):  # noqa: F
     closed = close_out_turn(host, turn, TaskTurnOutcome(ok=True, summary='done', result_refs=tuple(refs),
                                                         result_artifacts=tuple(artifacts)))
     assert closed is not None and closed.status == 'done'
+    refresh_projections(host)
     return task_id
 
 

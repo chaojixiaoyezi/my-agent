@@ -35,6 +35,7 @@ from .request_owner_binding import frozen_request_owner
 from .request_worker import _admin_channel_identity_enabled_for_config, private_channel_identity
 
 _VIEW_INIT_LOCK = threading.Lock()
+# 会话状态、通知与绑定读取视图的刷新间隔。
 _VIEW_INTERVAL_SECONDS = 2.0
 _FIRST_STATUS_WAIT_SECONDS = 1.0
 _ACCEPTED_INPUT_REFERENCE_PREFIX = "input:"

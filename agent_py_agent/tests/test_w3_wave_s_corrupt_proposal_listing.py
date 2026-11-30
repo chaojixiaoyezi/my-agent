@@ -49,9 +49,11 @@ def test_cli_report_names_the_torn_proposal_and_proposal_listing_stays_strict(tm
     ctx = _with_torn_proposal(tmp_path)
     report = learned_skills_report(ctx.store, SimpleNamespace(enable_self_learning=True))
     assert report["pending_proposals"] is None
+    diagnostic = {"code": "SKILL_LEARNING_PROPOSAL_UNREADABLE", "folder": "proposals",
+                  "file": _TORN, "error": "UnicodeDecodeError"}
     assert report["proposal_coverage"] == {
         "status": "unavailable", "code": "SKILL_LEARNING_PROPOSAL_UNREADABLE",
-        "detail": {"folder": "proposals", "file": _TORN, "error": "UnicodeDecodeError"}}
+        "detail": diagnostic, "known_pending": 0, "diagnostics": [diagnostic]}
     lines = _list_lines({**report, "owner_id": "local/main"})
     assert any(_TORN in line for line in lines) and any("csv-merge-by-date" in line for line in lines)
     with pytest.raises(ValueError, match=_TORN):

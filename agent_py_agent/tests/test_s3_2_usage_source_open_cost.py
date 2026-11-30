@@ -14,6 +14,12 @@ import pytest
 
 from agent_py_agent.agent.conversation import session_list_index, usage_sources
 from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +62,9 @@ def _schema(path: Path) -> set[str]:
 def test_reopening_the_write_connection_skips_committed_ddl(tmp_path, opened_sql):
     (tmp_path / "usage").mkdir()
     index = UsageSourceIndex(tmp_path / "usage")
-    for _ in range(3):
+    for attempt in range(3):
+        if attempt:
+            assert retire_parked_runtime_connections(index.path) == 1
         _write(index)
     first, *later = opened_sql
     assert len(_ddl(first)) == 5
@@ -69,11 +77,13 @@ def test_replaced_or_externally_changed_schema_reruns_the_ddl(tmp_path, opened_s
     (tmp_path / "usage").mkdir()
     index = UsageSourceIndex(tmp_path / "usage")
     _write(index)
+    assert retire_parked_runtime_connections(index.path) == 1
     with closing(sqlite3.connect(index.path)) as conn:
         conn.execute("DROP INDEX sources_epoch")
         conn.commit()
     _write(index)
     assert _ddl(opened_sql[-1]) and "sources_epoch" in _schema(index.path)
+    assert retire_parked_runtime_connections(index.path) == 1
     for suffix in ("", "-wal", "-shm"):
         Path(f"{index.path}{suffix}").unlink(missing_ok=True)
     _write(index)

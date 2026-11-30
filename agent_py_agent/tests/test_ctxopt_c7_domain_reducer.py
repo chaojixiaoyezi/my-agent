@@ -126,15 +126,20 @@ def test_real_shell_display_keeps_each_stream_failure_tail():
 @pytest.mark.parametrize('action', ['status', 'wait', 'list', 'network_status'])
 def test_real_process_session_shapes_keep_known_facts(monkeypatch, tmp_path, action):
     from agent_py_agent.agent.tooling import process_sessions as sessions
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
 
     process = {'session_id': 'bg-owned-shape', 'status': 'exited', 'exit_code': 23,
                'timed_out': False, 'output_tail': 'SHAPE-HEAD\n' + 'n' * 20000 + '\nSHAPE-FAILED'}
     network = {'listener_pids': [321], 'lan_reachability': 'unverified'}
-    scope = SimpleNamespace(owner_home=tmp_path, is_bound=lambda: True)
+    scope = ProcessAccessScope(owner_id="local/main", conversation_id="fixture", owner_home=str(tmp_path))
     monkeypatch.setattr(sessions, 'process_access_scope', lambda *_a: scope)
     monkeypatch.setattr(sessions.process_registry, 'status', lambda *_a: process)
     monkeypatch.setattr(sessions.process_registry, 'wait', lambda *_a: {**process, 'wait_timed_out': True})
-    monkeypatch.setattr(sessions.process_registry, 'list_report', lambda *_a: ([process], []))
+    def list_page(access, _store_root, *, limit, cursor):
+        assert access == scope and limit == 50 and cursor == ""
+        return [process], [], ""
+
+    monkeypatch.setattr(sessions.process_registry, 'list_page', list_page)
     monkeypatch.setattr(sessions.process_registry, 'get', lambda *_a: SimpleNamespace(to_summary=lambda **_kw: process))
     monkeypatch.setattr(sessions, 'managed_process_network_status', lambda *_a, **_kw: network)
     outcome = sessions.ProcessSessionTool(tmp_path, tmp_path).execute({'action': action, 'session_id': process['session_id']})

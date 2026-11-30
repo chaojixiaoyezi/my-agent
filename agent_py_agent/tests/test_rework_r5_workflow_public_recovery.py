@@ -22,12 +22,11 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.workflows import engine as engine_module
-from agent_py_agent.agent.workflows import run_store as run_records
 from agent_py_agent.agent.workflows.agent_steps import WorkflowAgentSteps
 from agent_py_agent.agent.workflows.business_scope import WorkflowScopeService
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.governance import WorkflowGovernance, workflow_candidate_hash
-from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord, payload
+from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
 from agent_py_agent.agent.workflows.run_store import (
     WorkflowExecutionError,
     WorkflowRunStore,
@@ -153,18 +152,17 @@ def complete(fixture, task_id):
 
 def paused_after_submission(fixture, monkeypatch):
     """只在真实任务提交成功后的 waiting 步骤写叶注入一次 EIO，其余持久化不变。"""
-    write, failures = run_records._write_json, []
+    write, failures = WorkflowRunStore._put_published_step, []
 
-    def fail(root, parts, value):
-        data = payload(value)
-        if parts[-2:] == ('steps', 'agent.json') and data['status'] == 'waiting_for_agent' and not failures:
+    def fail(store, conn, data, position):
+        if data['step_id'] == 'agent' and data['status'] == 'waiting_for_agent' and not failures:
             task = fixture.store.session_tasks.require(data['escalation_result']['task_id'])
             assert task.status == 'queued' and len(fixture.submissions) == 1
             failures.append(data)
             raise OSError(errno.EIO, 'one waiting step snapshot EIO after canonical submission')
-        return write(root, parts, value)
+        return write(store, conn, data, position)
 
-    monkeypatch.setattr(run_records, '_write_json', fail)
+    monkeypatch.setattr(WorkflowRunStore, '_put_published_step', fail)
     with pytest.raises(WorkflowExecutionError) as caught:
         start(fixture)
     first = fixture.runs.load_run(caught.value.record.workflow_run_id)

@@ -219,17 +219,22 @@ def test_owner_verification_refuses_foreign_and_unprivileged_access(runtime):
     assert not blocked.ok and blocked.details["reason"] == "admin_required"
 
 
-def test_c128_pending_query(runtime):
+def test_c128_pending_query(runtime, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
     from threading import Barrier
     from time import monotonic
 
+    from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.runtime_db.managed_operation_store import settle_pending_verification
 
     run = _run(runtime, "concurrency")
     _insert_operations(runtime, [(f"op-{index:03d}", run, "UNKNOWN", 0, {}) for index in range(115)])
     snapshot, _ = _query(runtime, limit=8)
     readers = 128
+    # 此用例验证 128 个分页读者与一个结算写者，独立保留现有容量拒绝测试。
+    limits = replace(sqlite_pool._APPLIED_LIMITS, per_db=readers + 1, per_process=readers + 1)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", limits)
     start = Barrier(readers + 1, timeout=45)
 
     def read_pages():

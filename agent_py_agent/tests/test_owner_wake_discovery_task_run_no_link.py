@@ -43,16 +43,18 @@ def _request_run(repo: RuntimeRepository, task_id: str, *, settle: bool = True) 
 
 
 def _task_run(repo: RuntimeRepository, task_run_id: str):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,),
-    ).fetchone()
+    with repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,),
+        ).fetchone()
 
 
 def _closed_events(repo: RuntimeRepository, task_run_id: str) -> list[dict]:
-    rows = repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
-        (task_run_id,),
-    ).fetchall()
+    with repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
+            (task_run_id,),
+        ).fetchall()
     return [json.loads(row["payload_json"]) for row in rows]
 
 

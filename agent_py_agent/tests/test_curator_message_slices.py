@@ -5,6 +5,7 @@ import json
 import os
 import time
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,12 @@ def _seed_cursor(service, cursors):
         service.state_store._write_unlocked(replace(current, per_thread_cursors=cursors))
 
 
+def _daily_finalize_time(service):
+    return datetime.now().astimezone().replace(
+        hour=service.config.daily_finalize_hour, minute=0, second=0, microsecond=0,
+    )
+
+
 def test_service_partial_keeps_lease_reason_consumption_and_finalize_pending(tmp_path):
     from agent_py_agent.tests.test_memory_curator_v2 import (
         _service,
@@ -294,8 +301,9 @@ def test_service_partial_keeps_lease_reason_consumption_and_finalize_pending(tmp
     assert after.per_thread_cursors == before.per_thread_cursors
     assert after.pending_reasons == before.pending_reasons and not after.active_lease
     assert not after.last_daily_finalize_date and not after.last_success_at
+    now = _daily_finalize_time(service)
     for _ in range(2 * 5000 // service.config.retention_scan_slice_entries + 10):
-        result = service.run_if_due()
+        result = service.run_if_due(now=now)
         if result.status == 'succeeded':
             break
     assert result.status == 'succeeded' and backend.calls == 0
@@ -326,8 +334,9 @@ def test_other_thread_commit_does_not_consume_partial_reason(tmp_path):
     assert state.per_thread_cursors[tid] == rows[-1].message_id
     assert state.per_thread_cursors[fast.thread_id] == message.message_id
     assert 'daily_finalize' in state.pending_reasons and not state.last_daily_finalize_date
+    now = _daily_finalize_time(service)
     for _ in range(2 * 5000 // service.config.retention_scan_slice_entries + 10):
-        result = service.run_if_due()
+        result = service.run_if_due(now=now)
         if result.status == 'succeeded' and not service.state_store.load().pending_reasons:
             break
     assert not service.state_store.load().pending_reasons

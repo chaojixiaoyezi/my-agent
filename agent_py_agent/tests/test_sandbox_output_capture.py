@@ -164,8 +164,8 @@ def test_reader_failure_exposes_stream_error_and_missing_eof(monkeypatch):
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     stdout, stderr = os.fdopen(out_r, 'rb'), os.fdopen(err_r, 'rb')
-    os.close(out_w)
     os.close(err_w)
+    faults = []
     # ProcessPipePump.start() 会先 os.dup(stdout) 再 close(out_r)，使后续 dup(stderr) 复用 out_r 编号。
     # 跟踪 stdout 对应的实际读描述符，避免故障注入落到 stderr。
     fail_fd = out_r
@@ -183,23 +183,30 @@ def test_reader_failure_exposes_stream_error_and_missing_eof(monkeypatch):
 
     def read(fd, count):
         if fd == fail_fd:
+            faults.append(fd)
             raise OSError('synthetic output read failure')
         return original(fd, count)
 
     monkeypatch.setattr(capture_module.os, 'dup', dup)
     monkeypatch.setattr(capture_module.os, 'read', read)
     try:
+        # 保持写端及可读字节，Windows PeekNamedPipe 按数据就绪进入 os.read。
+        os.write(out_w, b'x')
         capture = capture_module.ProcessOutputCapture(SimpleNamespace(stdout=stdout, stderr=stderr))
         capture.finish(1)
+        assert stdout.closed and stderr.closed
     finally:
         fail_fd = -1
+        os.close(out_w)
+        stdout.close()
+        stderr.close()
     out, err, facts = capture.result()
 
+    assert len(faults) == 1
     assert out == '' and err == ''
     assert facts['errors'] == {'stdout': 'OSError'}
     assert facts['streams_eof'] == {'stdout': False, 'stderr': True}
     assert not facts['complete'] and not facts['truncated']
-    assert stdout.closed and stderr.closed
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX pipe descriptor boundary')

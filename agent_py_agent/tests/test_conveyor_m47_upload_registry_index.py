@@ -231,7 +231,7 @@ def _publish(owner, artifact_id, version="v1"):
 def test_atomic_uploads_between_bounded_lookups_keep_verified_progress(tmp_path):
     owner, path, ids = _registry(tmp_path, 400)
     block = 40 * len(_line(ids[0]))
-    watermarks, inodes = [], set()
+    watermarks = []
     result = None
     for step in range(200):
         result = lookup_business_upload(owner, ids[0], max_bytes=block, max_steps=1, return_pending=True)
@@ -239,11 +239,12 @@ def test_atomic_uploads_between_bounded_lookups_keep_verified_progress(tmp_path)
             break
         watermarks.append(result.watermark)
         # An ordinary upload replaces the registry inode between every pair of bounded reads.
+        previous_inode = path.stat().st_ino
         _publish(owner, f"artifact-new-{step:035x}")
-        inodes.add(path.stat().st_ino)
+        assert path.stat().st_ino != previous_inode
     assert result is not None and not result.pending
     assert result.record.artifact_id == ids[0]
-    assert len(inodes) == len(watermarks) > 1
+    assert len(watermarks) > 1
     assert watermarks == sorted(watermarks) and len(set(watermarks)) == len(watermarks)
     assert verify_record_proof(owner, result.proof).artifact_id == ids[0]
     # The appended rows are indexed from the carried frontier with latest-record semantics.

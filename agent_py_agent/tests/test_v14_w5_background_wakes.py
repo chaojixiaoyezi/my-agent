@@ -1,6 +1,7 @@
 """W5：真实派活、claim、队列与消费；只有模型生成由 Event 控制。"""
 import copy
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +22,7 @@ from agent_py_agent.agent.conversation.session_tasks import SESSION_TASK_TERMINA
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.wake_poison import ledger_corrupt_decision
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests.test_business_v12_background_scheduling import refresh_projections
 from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
     business_wire as business_wire,
 )
@@ -89,9 +91,25 @@ def finals(store, thread_id):
     return [message for message in messages if message.role == "assistant" and message.content.strip()]
 
 
+def _published_identity(host, client, agent_id):
+    refresh_projections(host)
+    identity = background_identity(host.conversation_store.threads.require(agent_id))
+    deadline = time.monotonic() + 10
+    while True:
+        receipt = client.call("background_agents.get", {"agent_id": agent_id})
+        if receipt["ok"]:
+            view = receipt["data"]["agent"]
+            if (view["revision"], view["identity_state"]) == (identity.identity_revision, identity.identity_state):
+                return view
+        else:
+            assert receipt["error"]["code"] == "READ_VIEW_INITIALIZING", receipt
+        assert time.monotonic() < deadline, receipt
+        time.sleep(0.02)
+
+
 def drain(case):
-    _host, client, _space_id, view, _model, _scheduler = case
-    current = completed(client, "background_agents.get", {"agent_id": view["agent_id"]})["agent"]
+    host, client, _space_id, view, _model, _scheduler = case
+    current = _published_identity(host, client, view["agent_id"])
     return completed(client, "background_agents.retire", {"agent_id": view["agent_id"], "disposition": "drain"},
         expected_revision=current["revision"])
 
@@ -205,7 +223,7 @@ def test_stream_drain_restore_assign_has_one_execution_and_one_final_per_task(bu
         terminal_seen |= status in SESSION_TASK_TERMINAL_STATUSES
     assert handled_statuses and all(status in SESSION_TASK_TERMINAL_STATUSES for status in handled_statuses)
     assert store.session_tasks.require(task_id).metadata.get("task_learning_candidate") == original
-    retired_view = completed(client, "background_agents.get", {"agent_id": thread_id})["agent"]
+    retired_view = _published_identity(host, client, thread_id)
     restored = completed(client, "background_agents.restore", {"agent_id": thread_id}, expected_revision=retired_view["revision"])
     assert restored["agent"]["identity_state"] == "available"
     second = assign(case, "after-restore")

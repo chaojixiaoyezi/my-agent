@@ -13,6 +13,7 @@ import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -691,6 +692,8 @@ def iso(stamp):
 # LLM: 生产扫描只读，源记录由真实RuntimeRepository与SessionManager准备。
 # 函数用途: 建立已追平且可核实的活动源。
 def activity(env, stamp):
+    from unittest.mock import patch
+
     env.home.mkdir(parents=True, exist_ok=True)
     repository = RuntimeRepository(env.home / 'runtime.db')
     repository.record_run_creation(owner_id='local/alice', run_id=secrets.token_hex(16))
@@ -698,10 +701,10 @@ def activity(env, stamp):
         connection.execute('UPDATE task_runs SET created_at=?', (stamp,))
         connection.execute('UPDATE agent_runs SET created_at=?', (stamp,))
     manager = SessionManager(SimpleNamespace(session_workspace=env.home / 'sessions', user_id='alice'))
-    session = manager.create_session()
-    session.created_at = stamp
-    session.updated_at = stamp
-    manager.save_session(session)
+    # 会话创建时间属于并发保护身份，须在首次发布时固定。
+    with patch("agent_py_agent.agent.session.manager.time", SimpleNamespace(time=lambda: stamp)):
+        session = manager.create_session()
+    assert manager.load_session(session.session_id).updated_at == stamp
     assert manager.list_page()['coverage'] == 'complete'
 
 # LLM: 通过原native tokens.json生产元数据，不给扫描器预填发现。
@@ -1468,8 +1471,14 @@ def test_registry_contracts_closed_and_complete(tmp_path):
         V13_DEFS,
         V13_JOB_KINDS,
     )
-    # 经冻结合同逐字段核验后的静态投影指纹；不依赖部署外任务文件。
-    for value, expected in ((_ACTION_CONTRACTS, '609892a9c5d0fcb76b20062d76da36463439fef8c6b0b7255e5d9215db943398'),
+    # 独立锁定技能生效/退役的可选版本 CAS 字段，再检查其余冻结合同。
+    frozen_actions = deepcopy(_ACTION_CONTRACTS)
+    for action in frozen_actions:
+        if action['action'] in {'skills.activate', 'skills.retire'}:
+            schema = action['params_schema']
+            assert schema['properties'].pop('expected_version_ref') == {'type': 'string', 'minLength': 1, 'maxLength': 64}
+            assert 'expected_version_ref' not in schema['required']
+    for value, expected in ((frozen_actions, '609892a9c5d0fcb76b20062d76da36463439fef8c6b0b7255e5d9215db943398'),
                             (V13_DEFS, '3fd49da67b0f0955d66f0533f6eff0b09ab20c2f6fb5eed57610e7404020e9fc')):
         encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
         assert hashlib.sha256(encoded).hexdigest() == expected
@@ -1684,7 +1693,8 @@ def open_stream(native, request, *, user='business-alice', timeout=20):
 
 # LLM: 归档态默认排除；显式 archived 与空间筛选都必须读真实记录。
 # 函数用途: 验证示例参数下的会话列表筛选。
-def test_list_example_params_filters_archived(v13_native):  # noqa: F811
+def test_list_example_params_filters_archived(v13_native, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(v13_native[1].config, "max_background_agents_per_user", 3)
     space = new_space(v13_native, '空间-' + uuid4().hex[:8])
     other_space = new_space(v13_native, '空间-' + uuid4().hex[:8])
     archived = conversation(v13_native, space, '待归档会话')
@@ -2055,7 +2065,8 @@ def test_changed_context_key_does_not_create_orphan_conversation(v13_native):  #
 
 # LLM: query必须先过滤再分页，旧cursor不能用于另一个查询条件。
 # 函数用途: 回归小页搜索不会漏掉后面的命中会话。
-def test_query_filters_before_paging_and_binds_cursor(v13_native):  # noqa: F811
+def test_query_filters_before_paging_and_binds_cursor(v13_native, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(v13_native[1].config, "max_background_agents_per_user", 3)
     space = new_space(v13_native, '查询-' + uuid4().hex[:8])
     for title in ('暂定一', '暂定二', '暂定三'):
         conversation(v13_native, space, title)

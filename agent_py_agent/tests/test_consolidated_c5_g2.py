@@ -1769,18 +1769,23 @@ def test_capacity_is_bounded_and_eviction_is_lru(now):
         nonce="SYNTHETIC_ONLY_NONCE_C",
         guard=guard,
     )
+    fourth = _request(now, nonce="SYNTHETIC_ONLY_NONCE_D", guard=guard)
 
     assert crypto.verify_and_decode_webhook(first) is not None
     assert crypto.verify_and_decode_webhook(second) is not None
 
-    # 重复命中刷新 A 的 LRU 顺序，但仍拒绝该次调用。
+    # 预查拒绝已提交的请求，不刷新它的 LRU 顺序。
     assert crypto.verify_and_decode_webhook(first) is None
     assert crypto.verify_and_decode_webhook(third) is not None
     assert len(guard) == 2
+    assert crypto.is_committed_webhook_replay(first) is False
+    assert crypto.is_committed_webhook_replay(second) is True
 
-    # 此时 A 尚在，B 已被容量淘汰。
-    assert crypto.verify_and_decode_webhook(first) is None
-    assert crypto.verify_and_decode_webhook(second) is not None
+    # 提交口原子拒绝重复，并把该槽位移到 LRU 末尾。
+    assert crypto.commit_webhook_replay(second) is False
+    assert crypto.verify_and_decode_webhook(fourth) is not None
+    assert crypto.is_committed_webhook_replay(second) is True
+    assert crypto.is_committed_webhook_replay(third) is False
     assert len(guard) == 2
 
 

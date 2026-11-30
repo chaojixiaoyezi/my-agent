@@ -158,6 +158,7 @@ def test_lightweight_poll_requests_use_five_second_timeout(endpoint):
         result = GatewayChatClientAgent.request_background_notices(
             client, 'session-poll', after=12, event_after=7, event_stream_id='stream-poll')
         expected = {'after': 12, 'event_after': 7, 'event_stream_id': 'stream-poll',
+            'client_timeout_seconds': 5.0,
             'client_capabilities': {'tool_approval': True, 'foreground_messages': True,
                                     'foreground_transcript': True, 'display_checkpoints': True},
             'user_id': 'local-agent', 'channel': 'chat', 'conversation_id': 'session-poll'}

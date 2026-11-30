@@ -68,7 +68,9 @@ except ImportError:  # R0 尚未合入的独立分片沿当前 main 已登记的
 
 
 _LOGGER = logging.getLogger(__name__)
+# 受管进程会话列表每页允许请求的最大会话数。
 PROCESS_SESSION_PAGE_MAX = 100
+# 进程会话列表迁移一次扫描最多可检查的记录数。
 _PROCESS_LIST_MIGRATION_MAX_ENTRIES = 2048
 
 

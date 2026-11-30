@@ -89,7 +89,7 @@ def test_writer_and_progress_matrix(tmp_path, channel, admin, chat_type, full):
     writer = BufferedChunkStreamWriter(path, delivery_channel=channel,
         preserve_host_paths=_visible(channel, admin, chat_type), rich_transcript=True, text_delta_holdback_chars=1)
     writer.set_verbose_level("stream")
-    writer.bind_model_call("path-call")(PATH_TEXT + "\n")
+    writer.bind_model_call("path-call")(PATH_TEXT + "\n" + "后续正文。" * 100)
     writer.write_thinking_delta(PATH_TEXT + "\n")
     writer.flush_thinking_delta()
     writer.write_thinking(PATH_TEXT)

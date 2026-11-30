@@ -117,6 +117,10 @@ def test_retained_media_reaches_wire_or_fails_capacity_without_dropping(tmp_path
             proactive_delivery_available=False, activity_sink=sink,
         )
     rows = _append_history(agent.conversation_store, tid, size=200_000 if large else 800)
+    if host == "gateway":
+        from agent_py_agent.tests.test_media_compact_preflight import prepare_seeded_gateway_history
+
+        prepare_seeded_gateway_history(agent.conversation_store, tid)
     if large:
         assert sum(len(row.content) for row in rows) > 200_000 * .9 * 3
     captured, recoveries = [], []

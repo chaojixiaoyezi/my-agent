@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.subagents.manager import SubagentRunIndexUnavailable, request_scope_runs
 from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
@@ -141,7 +142,10 @@ def test_cold_existing_only_never_writes_or_falls_back(tmp_path, monkeypatch, da
     if damage == "missing":
         index.path.unlink()
     elif damage == "corrupt":
-        index.path.write_bytes(b"not sqlite")
+        sqlite_pool.retire_idle_connections(now=float('inf'), path=index.path)
+        broken = tmp_path / "corrupt.sqlite3"
+        broken.write_bytes(b"not sqlite")
+        broken.replace(index.path)
     else:
         with index.connect() as db:
             if damage == "partial":
@@ -193,6 +197,7 @@ def test_old_schema_backfills_memberships_with_existing_coverage_protocol(tmp_pa
         db.execute("UPDATE meta SET value=3 WHERE key='schema'")
     cold = SubAgentPersistenceService(SimpleNamespace(workspace=manager.workspace))
     assert _current(cold, include_open_capabilities=True).load_errors
+    manager.persistence.run_index = SubagentRunIndex(manager.workspace)
     monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda: None)
     for _ in range(3):
         state = manager.persistence.backfill_run_index(batch_size=1)
@@ -243,11 +248,17 @@ def test_root_parent_and_request_reads_revalidate_exact_canonical_relations(tmp_
     assert manager.persistence.run_index.known_ids((child.id, "absent")) == {child.id}
     assert {task.id for task in request_scope_runs(manager, (parent.id,), "", None)} == {parent.id, child.id}
     source = manager.persistence.run_index.request_ids
+    root_source = manager.persistence.run_index.request_ids_with_pending
 
     def stale(*args):
         return [*source(*args), other.id]
 
+    def stale_root(*args):
+        committed, pending = root_source(*args)
+        return [*committed, other.id], pending
+
     monkeypatch.setattr(manager.persistence.run_index, "request_ids", stale)
+    monkeypatch.setattr(manager.persistence.run_index, "request_ids_with_pending", stale_root)
     report = manager.list_runs_for_root_report(root.id)
     assert report.load_errors and other.id not in {task.id for task in report.runs}
     with pytest.raises(SubagentRunIndexUnavailable):
@@ -316,8 +327,10 @@ def test_existing_rollback_journal_reader_defers_without_uncommitted_rows(tmp_pa
     index = manager.persistence.run_index
     index.upsert(_task(manager, "one"))
     cold = SubAgentPersistenceService(SimpleNamespace(workspace=manager.workspace))
+    sqlite_pool.retire_idle_connections(now=float('inf'), path=index.path)
     with closing(sqlite3.connect(index.path)) as writer:
         try:
+            assert writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
             writer.execute("BEGIN EXCLUSIVE")
             writer.execute("DELETE FROM runs")
             assert Path(f"{index.path}-journal").exists()

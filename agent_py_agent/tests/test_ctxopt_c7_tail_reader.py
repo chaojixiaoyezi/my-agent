@@ -73,7 +73,7 @@ def _meter(monkeypatch, expected_path):
     def tracked_open(path, mode="r", *args, **kwargs):
         assert path == expected_path, f"unexpected timeline path: {path}"
         # Append callers legitimately write after dedup; meter reads, not their unchanged append path.
-        if mode == "a":
+        if mode in {"a", "ab"}:
             return original_open(path, mode, *args, **kwargs)
         opens.append(path)
         assert mode == "rb", "timeline read must be binary and bounded, not read_text"

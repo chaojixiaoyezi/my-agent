@@ -5,7 +5,6 @@ from __future__ import annotations
 import hmac
 import json
 import time
-from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,14 +302,10 @@ def _selection_submit(base, host, owner, row, operation, fields, *, blocking=Tru
     if operation not in {'select', 'set_default'} or profile_id not in choices:
         raise ValueError('模型选择无效')
     if operation == 'select':
-        from ..settings.shared_model_catalog import _admin_profiles_path, shared_catalog_path
-        paths = (model_profiles_path(host.home_paths), _admin_profiles_path(host.home_paths), shared_catalog_path(host.home_paths))
-        with ExitStack() as stack:
-            for path in dict.fromkeys(paths):
-                stack.enter_context(locked_json_path(path, **lock_options))
-            _require_current(host, row)
-            execute_model_profile_operation(host, operation, {'profile_id': profile_id, 'expected_revision': row['selection_revision']},
-                                            thread_id=row['thread_id'], **lock_options)
+        execute_model_profile_operation(
+            host, operation, {'profile_id': profile_id, 'expected_revision': row['selection_revision']},
+            thread_id=row['thread_id'], selection_authority_check=lambda: _require_current(host, row), **lock_options,
+        )
     else:
         # LLM: 原目录锁内再核对卡版本；默认设置不重入同一目录锁。
         # 函数用途: 防止保存前目录/会话变化被旧默认卡覆盖。

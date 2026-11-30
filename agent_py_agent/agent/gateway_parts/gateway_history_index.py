@@ -35,9 +35,13 @@ from .recovery_pending_index import maintain_private_projection, private_project
 from .request_audit_records import _outcome_entry, _record_owner
 
 _SCHEMA_VERSION = 1
+# 历史索引单批可包含的索引记录数。
 _BATCH_LIMIT = 32
+# 历史索引写入一个批次所收集的来源数据字节预算。
 _BATCH_BYTES = 1024 * 1024
+# 历史索引写者单次运行可从队列连续取走的批次数。
 _BURST_GROUPS = 4
+# 历史索引写者等候收齐一个批次所用的最长时间。
 _BATCH_WAIT = .002
 
 

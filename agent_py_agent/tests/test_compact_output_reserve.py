@@ -17,6 +17,7 @@ from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.settings import model_profiles
 from agent_py_agent.tests.test_background_compact_recovery import _background
 from agent_py_agent.tests.test_gateway_compact_recovery import _history_request
+from agent_py_agent.tests.test_media_compact_preflight import prepare_seeded_gateway_history
 from agent_py_agent.tests.test_mixed_compact_recovery import _wire_from_material
 from agent_py_agent.tests.test_model_profiles import add
 from agent_py_agent.tests.test_subagent_compact_recovery import _child, _http
@@ -61,6 +62,8 @@ def _case(tmp_path, host, backend, large):
             "content": "OLD_SOURCE_BEGIN " + "b" * 360_000 + " OLD_SOURCE_END",
             "metadata": {"conversation_request_id": f"large-history-{number}"},
         })
+    if host == "gateway":
+        prepare_seeded_gateway_history(agent.conversation_store, tid)
     return agent, tid, run, requirement
 
 

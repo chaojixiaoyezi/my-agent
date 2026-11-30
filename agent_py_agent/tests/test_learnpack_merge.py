@@ -21,6 +21,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import ProviderToolCapability, _utc_now_iso
 from agent_py_agent.agent.capability.learnpack_store import LearnpackStore
@@ -29,6 +30,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.plugin_install_store import PluginInstallStore
 from agent_py_agent.agent.plugin_management import PluginManagement, plugin_management_context
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref
 from agent_py_agent.agent.user_space.owner_resolver import (
     owner_identity_from_config,
     resolve_owner_home,
@@ -100,9 +102,21 @@ class _Turns:
 
 
 def _agent(tmp_path, monkeypatch) -> SimpleAgent:
-    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
-    return SimpleAgent(AgentConfig(model_backend="echo", enable_tools=True, my_agent_owner_provider="local",
-                                   my_agent_owner_kind="main", my_agent_owner_id="main"), tmp_path / "project")
+    home = tmp_path / "home"
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    config = AgentConfig(model_backend="echo", enable_tools=True, my_agent_owner_provider="local",
+                         my_agent_owner_kind="main", my_agent_owner_id="main")
+    owner = resolve_owner_home(home, owner_identity_from_config(config))
+    return SimpleAgent(config, owner.home_dir / "project")
+
+
+def _run_in_project(agent, thread_id, text):
+    project = agent.root
+    project.mkdir(parents=True, exist_ok=True)
+    workspace = freeze_workspace_ref(project)
+    assert workspace is not None
+    params = RunParams(workspace_ref=workspace, write_boundary={"execution_cwd": str(project)})
+    agent.run(text, params=params, task_attributes={"conversation_thread_id": thread_id}, source="gateway")
 
 
 # 和真 TUI 一样：每条命令带当前目录版本和一个新请求编号。
@@ -132,7 +146,7 @@ def test_merge_into_the_same_domain_pack_bumps_the_version_and_reverts(tmp_path,
         {"canonical_user_id": "learnpack-user", "channel": "internal", "channel_conversation_id": "merge"})
 
     def ask(text):
-        agent.run(text, task_attributes={"conversation_thread_id": thread.thread_id}, source="gateway")
+        _run_in_project(agent, thread.thread_id, text)
 
     ask("LEARN-1 学一下 drama-agent 的短剧分场方法，做成能力包")
     assert _tui(agent, _CONFIRM.findall(model.replies["LEARN-1"])[-1])["ok"]

@@ -337,7 +337,12 @@ def test_signed_event_changed_target_requires_owner_resolution_before_dispatch(n
 def test_active_native_subscription_retains_exact_bound_controller_until_paused(native):
     from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
     from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-    from agent_py_agent.tests.test_business_v12_background_scheduling import add_echo_profile, ok
+    from agent_py_agent.tests.test_business_v12_background_scheduling import (
+        add_echo_profile,
+        background_get,
+        ok,
+        refresh_projections,
+    )
     _, host = native
     wire_business_host_ports(host)
     add_echo_profile(host)
@@ -351,7 +356,8 @@ def test_active_native_subscription_retains_exact_bound_controller_until_paused(
         idempotency_key='retirement-source-subscription')['subscription']['subscription_id']
     thread = host.conversation_store.threads.require(agent)
     assert 'subscription:' + sub in identity_outstanding(host, thread)[0]
-    before = ok(native, 'background_agents.get', {'agent_id': agent})
+    refresh_projections(host)
+    before = background_get(native, agent)
     retired = ok(native, 'background_agents.retire', {'agent_id': agent, 'disposition': 'drain'},
         expected_revision=before['agent']['revision'], idempotency_key='retirement-source-retire')
     assert retired['agent']['identity_state'] == 'retiring'
@@ -359,7 +365,8 @@ def test_active_native_subscription_retains_exact_bound_controller_until_paused(
     ok(native, 'subscriptions.pause', {'subscription_id': sub}, expected_revision=0,
        idempotency_key='retirement-source-pause')
     assert 'subscription:' + sub not in identity_outstanding(host, thread)[0]
-    assert ok(native, 'background_agents.get', {'agent_id': agent})['agent']['identity_state'] == 'retired'
+    refresh_projections(host)
+    assert background_get(native, agent, after=before['read_view']['generation'])['agent']['identity_state'] == 'retired'
 
 
 @pytest.mark.parametrize('fault', ['row_owner', 'binding_owner', 'unbound', 'space', 'global', 'missing'])

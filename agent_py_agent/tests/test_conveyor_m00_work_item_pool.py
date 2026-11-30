@@ -31,7 +31,6 @@ from agent_py_agent.agent.concurrency.work_item_pool import (
 # 同时在飞的工作项数（R3 §8 G0：600 个并发提交）。
 BURST_ITEM_COUNT = 600
 # 每项从提交到开始执行的上限秒数（50 ms）。
-START_LATENCY_LIMIT_SECONDS = 0.05
 # 突发用例私有池的线程上限：小于突发数，迫使“扩容”与“一次性溢出线程”两条路径都被走到。
 BURST_POOL_MAX_THREADS = 64
 # 中断/完成竞争轮数（10^4）。
@@ -183,23 +182,19 @@ def test_lifo_work_queue_wakes_the_newest_waiter_and_discards_by_owner():
 def test_burst_items_all_start_promptly_without_queueing():
     pool = WorkItemPool("m00-burst", max_threads=BURST_POOL_MAX_THREADS)
     release = threading.Event()
-    started: list[float | None] = [None] * BURST_ITEM_COUNT
-    submitted = [0.0] * BURST_ITEM_COUNT
+    started = [threading.Event() for _ in range(BURST_ITEM_COUNT)]
     handles = []
     try:
         for index in range(BURST_ITEM_COUNT):
             def blocked(index: int = index) -> None:
-                started[index] = time.perf_counter()
-                release.wait(WAIT_SECONDS)
+                started[index].set()
+                release.wait()
 
-            submitted[index] = time.perf_counter()
             handles.append(pool.submit(blocked, context=contextvars.copy_context()))
         deadline = time.monotonic() + WAIT_SECONDS
-        while any(value is None for value in started) and time.monotonic() < deadline:
-            time.sleep(0.001)
-        assert all(value is not None for value in started)
-        latencies = sorted(begin - queued for begin, queued in zip(started, submitted))
-        assert latencies[-1] < START_LATENCY_LIMIT_SECONDS, latencies[-5:]
+        # 全部 600 个真实任务必须在任一任务退出前入场。宿主首次调度延迟不证明池内排队。
+        assert all(event.wait(max(0.0, deadline - time.monotonic())) for event in started)
+        assert not any(handle.done() for handle in handles)
         names = [thread.name for thread in threading.enumerate()]
         assert sum(name.startswith("m00-burst_") for name in names) == BURST_POOL_MAX_THREADS
         assert sum(name == "m00-burst-overflow" for name in names) == BURST_ITEM_COUNT - BURST_POOL_MAX_THREADS

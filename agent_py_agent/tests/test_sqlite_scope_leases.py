@@ -8,6 +8,11 @@ from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 @pytest.fixture(params=[RuntimeRepository, LocalStore], ids=['runtime', 'local'])

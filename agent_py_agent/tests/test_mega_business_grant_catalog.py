@@ -168,6 +168,22 @@ def _normalize_observability_extensions(api, schemas, definitions):
 
     result_ref = {"type": "string", "minLength": 1, "maxLength": 512}
     display = {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/PublicModelDisplayEvent"}}
+    read_view = {
+        "type": "object",
+        "properties": {
+            "generation": {"type": "integer", "minimum": 0},
+            "applied_seq": {"type": "integer", "minimum": 0},
+            "published_at": {"type": "number", "minimum": 0},
+            "coverage": {"type": "string", "enum": [
+                "complete", "partial", "expired", "unknown", "unavailable", "initializing", "stale",
+            ]},
+            "state": {"type": "string", "enum": ["ready", "stale", "initializing", "unavailable"]},
+            "error": {"type": "string", "maxLength": 128},
+        },
+        "required": ["generation", "applied_seq", "published_at", "coverage", "state"],
+        "additionalProperties": False,
+    }
+    roster_view = {"read_view": {"$ref": "#/$defs/ReadView"}}
     for defs in (api["$defs"], schemas["$defs"], definitions):
         space_result(defs["Result_spaces_create"])
         remove_optional(defs["MessageView"], frozen["message_execution_association"])
@@ -183,6 +199,9 @@ def _normalize_observability_extensions(api, schemas, definitions):
         remove_optional(defs["WorkflowStepView"], frozen["workflow_output_artifacts"])
         remove_optional(defs["WorkflowStepView"], frozen["workflow_retry_observation"])
         assert defs.pop("PublicModelDisplayEvent") == frozen["public_model_display_event"]
+        assert defs.pop("ReadView") == read_view
+        remove_optional(defs["Result_background_agents_list"], roster_view)
+        remove_optional(defs["Result_background_agents_get"], roster_view)
     for index, row in enumerate(api["actions"]):
         action = row["action"]
         if action == "spaces.create":
@@ -201,6 +220,8 @@ def _normalize_observability_extensions(api, schemas, definitions):
         elif action == "tool_calls.get":
             assert row["result_schema"]["properties"]["result_ref"] == result_ref
             row["result_schema"]["properties"]["result_ref"] = {"$ref": "#/$defs/Id"}
+        elif action in {"background_agents.list", "background_agents.get"}:
+            remove_optional(row["result_schema"], roster_view)
         elif action == "assets.versions.accept":
             # 只还原旧目录展示：真实enforcement仍须显式内容授权，另由撤权行为测试证明。
             assert row.pop("content_authorization_required") is True

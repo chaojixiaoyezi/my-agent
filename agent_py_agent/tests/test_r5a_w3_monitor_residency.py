@@ -123,12 +123,21 @@ def test_production_agents_borrow_one_pool_and_owner_retirement_does_not_close_i
 
 @pytest.mark.parametrize("workers,inflight", [(64, 500), (128, 256), (128, 500)])
 def test_managed_owner_preserves_deployment_monitor_capacity(tmp_path, isolated_executors, workers, inflight):
+    from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
+    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
+    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+        owner_capacity_dir,
+    )
+
     gc.collect()
     fd_dir = next((path for path in (Path("/proc/self/fd"), Path("/dev/fd")) if path.is_dir()), None)
     before = len(os.listdir(fd_dir)) if fd_dir is not None else None
+    owned_indexes = set()
 
     def verify_closed_resources():
         gc.collect()
+        for index in owned_indexes:
+            retire_idle_connections(now=float('inf'), path=index)
         if fd_dir is not None:
             fd_delta = len(os.listdir(fd_dir)) - before
             assert fd_delta == 0
@@ -145,10 +154,14 @@ def test_managed_owner_preserves_deployment_monitor_capacity(tmp_path, isolated_
             background_owner_workers=workers, gateway_global_inflight_limit=inflight,
         ), tmp_path / "workspace", defer_mcp_connect=True)
         cleanup.callback(_close_agent_mcp_clients, host)
+        owned_indexes.add(host.subagents.persistence.run_index.path)
+        owned_indexes.add(owner_capacity_dir(host) / OWNER_CAPACITY_DATABASE_NAME)
         pool = host.scheduler_service.monitor_pool
         managed = managed_owner_pool_for_agent(host)
         try:
             with managed.acquire_pinned(owner) as agent:
+                owned_indexes.add(agent.subagents.persistence.run_index.path)
+                owned_indexes.add(owner_capacity_dir(agent) / OWNER_CAPACITY_DATABASE_NAME)
                 assert agent.scheduler_service.monitor_pool is pool
                 assert agent.config.background_owner_workers == workers
                 assert agent.config.gateway_global_inflight_limit == inflight

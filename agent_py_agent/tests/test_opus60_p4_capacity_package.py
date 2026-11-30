@@ -111,6 +111,10 @@ def test_failed_physical_close_retains_capacity_until_original_confirmation(monk
 
 def test_real_pipe_pressure_preserves_both_fd_reserves(monkeypatch, tmp_path):
     resource = pytest.importorskip("resource")
+    # 测试的压力来自真实 pipe。隔离相邻用例的可清退空闲连接和容量画像。
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
     initial = sqlite_pool.connection_budget_snapshot()["fds"]
     if initial["total"] is None:
         pytest.skip("host has no actual FD enumeration")

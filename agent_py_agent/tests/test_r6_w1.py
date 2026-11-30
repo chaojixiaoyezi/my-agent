@@ -617,14 +617,14 @@ def test_one_unusable_resident_releases_only_derived_state(tmp_path, monkeypatch
         assert Path(home.owner_home_dir).is_relative_to(tmp_path)
         shutil.rmtree(home.owner_home_dir)
     elif reason == "unreadable-policy":
-        original = Path.read_bytes
+        original = scan.read_bytes_beneath
 
-        def unreadable(path):
-            if path == policy_path:
+        def unreadable(parent, parts, **kwargs):
+            if Path(parent).joinpath(*parts) == policy_path:
                 raise PermissionError("single policy read error")
-            return original(path)
+            return original(parent, parts, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", unreadable)
+        monkeypatch.setattr(scan, "read_bytes_beneath", unreadable)
     else:
         original = scan._PinProjection._stamp
 

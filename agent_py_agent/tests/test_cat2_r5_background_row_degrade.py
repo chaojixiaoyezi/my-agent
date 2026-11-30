@@ -134,7 +134,7 @@ def test_history_pending_commit_is_unknown_until_fresh_complete_read(case, monke
     case.request.task_id = first.id
     before = _source_state(case)
     index = manager.persistence.run_index
-    original_mark, original_ids = index.mark_pending, index.request_ids
+    original_mark, original_ids = index.mark_pending, index.request_ids_with_pending
     start, pending, release = Event(), Event(), Event()
     errors = []
 
@@ -157,7 +157,7 @@ def test_history_pending_commit_is_unknown_until_fresh_complete_read(case, monke
             errors.append(error)
 
     monkeypatch.setattr(index, 'mark_pending', mark)
-    monkeypatch.setattr(index, 'request_ids', ids)
+    monkeypatch.setattr(index, 'request_ids_with_pending', ids)
     writer = Thread(target=write, name='history-pending-commit')
     writer.start()
     try:
@@ -175,7 +175,7 @@ def test_history_pending_commit_is_unknown_until_fresh_complete_read(case, monke
         release.set()
         writer.join(timeout=5)
     assert not writer.is_alive() and errors == []
-    monkeypatch.setattr(index, 'request_ids', original_ids)
+    monkeypatch.setattr(index, 'request_ids_with_pending', original_ids)
     fresh = prepare_background_history_or_raise(case.agent, case.store, case.thread, case.request)
     assert fresh.status == 'ready' and not fresh.load_errors
     assert seed_text_messages(fresh.seed) == case.expected

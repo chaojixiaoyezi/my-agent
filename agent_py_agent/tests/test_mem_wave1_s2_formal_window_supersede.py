@@ -6,6 +6,7 @@ import hashlib
 import re
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -352,13 +353,14 @@ class _RecordingFormalSource:
 
 
 def test_curator_reads_the_formal_window_once_with_the_user_query(tmp_path):
-    store, thread, message = _conversation(tmp_path)
+    now = datetime.now(timezone.utc)
+    store, thread, message = _conversation(tmp_path, message_at=now.timestamp() - 1)
     backend = _StaticStructuredBackend(_valid_output(thread.thread_id, message.message_id, message.content))
     source = _RecordingFormalSource()
     service = _service(tmp_path, backend, store, formal_memory_source=source)
     service.request("task_complete")
 
-    assert service.run_if_due().status == "succeeded"
+    assert service.run_if_due(now=now).status == "succeeded"
 
     assert len(source.calls) == 1
     call = source.calls[0]

@@ -1,4 +1,4 @@
-"""单次无正文摘要必须有界原样重试，不能一次失误就让整份摘要机械降级。"""
+"""单次空摘要先在原缓存面有界纠正，持续失败才试独立片段。"""
 from dataclasses import replace
 
 import pytest
@@ -23,8 +23,10 @@ def test_single_empty_summary_retries_exact_surface_before_whole_fallback(monkey
     monkeypatch.setattr(budget, "generate_auxiliary_model_response", generate)
     result = budget.generate_bounded_compact_response(replace(request, messages=None), message_source=source)
     assert result.text == "完整摘要：保留用户约束与已验证进度"
-    assert len(calls) == 2 and calls[0] == calls[1]
-    assert calls[0].messages == original and calls[0].tools == request.tools
+    first, repair = calls
+    assert first.messages == repair.messages == original and first.tools == repair.tools == request.tools
+    assert repair.prompt.startswith(first.prompt) and repair.prompt != first.prompt
+    assert repair.tool_choice.mode == "none"
     assert "mechanical" not in result.text
 
 
@@ -33,9 +35,16 @@ def test_persistent_empty_summary_has_only_one_same_surface_retry(monkeypatch):
     calls = []
     empty = ModelResponse(text=" ", backend="fake")
     monkeypatch.setattr(budget, "generate_auxiliary_model_response", lambda candidate: calls.append(candidate) or empty)
-    result = budget.generate_bounded_compact_response(request)
-    assert len(calls) == 2 and result is empty
-    assert calls[0] == calls[1]
+    with pytest.raises(budget.CompactAttemptExhausted) as exhausted:
+        budget.generate_bounded_compact_response(request)
+    assert exhausted.value.code == "COMPACT_EMPTY_BUDGET_EXHAUSTED"
+    stages = exhausted.value.attempt_facts["consumed_by_stage"]
+    assert stages == {"cached": 1, "auxiliary": 1, "segment": 1, "segment_repair": 2}
+    assert exhausted.value.attempt_facts["empty_count"] == len(calls) == sum(stages.values())
+    first, repair, *segments = calls
+    assert first.messages == repair.messages == request.messages and first.tools == repair.tools == request.tools
+    assert repair.prompt.startswith(first.prompt) and repair.tool_choice.mode == "none"
+    assert all(call.messages != request.messages and call.tool_choice.mode == "none" for call in segments)
 
 
 def test_cancel_after_empty_reply_never_sends_repair(monkeypatch):

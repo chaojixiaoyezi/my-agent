@@ -28,6 +28,7 @@ from agent_py_agent.cli.chat_client_context import (
     owner_identity_from_config,
 )
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests.test_business_v12_background_scheduling import refresh_projections
 
 
 @pytest.fixture
@@ -86,6 +87,7 @@ def test_http_business_read_uses_selected_conversation_scope(agent):
         outcome, created = _call(agent, 'background_agents.create', {'name': '监控助手', 'space_id': None},
             idempotency_key='create-agent')
         assert outcome.ok and created['error'] is None, outcome.output
+        refresh_projections(agent)
         threads_dir = agent.conversation_store.storage.threads_dir
         threads_before = sorted(path.name for path in threads_dir.glob('*.json'))
         status, scoped = _http(server, identity, 'background_agents.list', {'limit': 50}, 'sess-bg-w1')
@@ -281,9 +283,9 @@ def test_replay_racing_cancellation_keeps_cleanup_and_single_scope_claim(agent, 
     outcome, assigned = _call(agent, 'tasks.assign', case.params, idempotency_key='racing-child')
     assert outcome.ok, outcome.output
     task = store.session_tasks.require(assigned['data']['task_id'])
-    entered, proceed = Event(), Event()
+    entered, proceed, competing = Event(), Event(), Event()
     find = store.session_tasks.find_by_dedupe_key
-    results, errors = [], []
+    results, competing_claims, errors = [], [], []
     claim = store.claims.acquire({'thread_id': case.second, 'reason': 'lineage-test', 'task_id': task.task_id})
     assert claim is not None
 
@@ -301,21 +303,34 @@ def test_replay_racing_cancellation_keeps_cleanup_and_single_scope_claim(agent, 
         except BaseException as error:
             errors.append(error)
 
+    def compete():
+        competing.set()
+        try:
+            competing_claims.append(store.claims.acquire({'thread_id': case.second, 'reason': 'competing-task'}))
+        except BaseException as error:
+            errors.append(error)
+
     monkeypatch.setattr(store.session_tasks, 'find_by_dedupe_key', pause_after_lookup)
     thread = Thread(target=replay)
+    contender = Thread(target=compete)
     thread.start()
     try:
         assert entered.wait(10)
         _background_turn(agent, case.chat.thread_id, None, request_id='concurrent-chat-turn')
-        assert store.claims.acquire({'thread_id': case.second, 'reason': 'competing-task'}) is None
+        # 竞争领取与重放共用身份准入锁，不能阻塞释放重放挂点的测试线程。
+        contender.start()
+        assert competing.wait(10)
         store.session_tasks.advance(task.task_id, SessionTaskUpdate('cancelled'))
         cancelled = store.session_tasks.record_cancellation_control(task.task_id, outstanding_refs=['cleanup:original'])
         wakes_before = [row.wake_signal_id for row in store.wakes.pending(limit=0)]
     finally:
         proceed.set()
         thread.join(10)
+        if contender.ident is not None:
+            contender.join(10)
         store.claims.finish({'thread_id': case.second, 'claim_id': claim['claim_id'], 'status': 'cancelled'})
-    assert not thread.is_alive() and not errors
+    assert not thread.is_alive() and not contender.is_alive() and not errors
+    assert competing_claims == [None]
     assert results[0][0].ok, results[0][0].output
     assert store.session_tasks.require(task.task_id).to_dict() == cancelled.to_dict()
     assert [row.wake_signal_id for row in store.wakes.pending(limit=0)] == wakes_before

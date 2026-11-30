@@ -314,9 +314,11 @@ def test_plain_gateway_stream_steer_stop_new_and_next_turn(tmp_path, monkeypatch
 
         assert plain._handle_plain_message(cfg, "/stop", refs) is False
         path, payload, status, body = controls[-1]
-        assert path == "/control" and status == 200 and body["ok"] is True
+        assert path == "/client/turn-stop" and status in (200, 202) and body["ok"] is True
         assert body["kind"] == "stop" and body["request_id"] == first_id
-        assert payload["metadata"]["expected_turn_id"] == first_id
+        assert payload["expected_turn_id"] == first_id and payload["scope"] == "thread"
+        if status == 202:
+            assert body["operation_id"]
         assert provider.stopped.wait(15), repr(failures)
         assert settled[0].wait(15) and jobs.drained.wait(15), repr(failures)
         first_terminal = paths.terminal / f"{first_id}.json"

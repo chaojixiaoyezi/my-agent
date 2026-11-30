@@ -188,7 +188,8 @@ def test_live_bookkeeping_retires_on_stable_change_and_idle_retention_does_not_s
     runtime._publish("assistant_completed", "completed", "departed", {"text": "已完成正文"})
     frozen = runtime.store.snapshot()
     render_tui_snapshot(frozen, context, cache=cache)
-    assert "departed" in cache._live_last_key and "kept" in cache._live_last_key
+    assert cache._live_last_key.keys() == cache._live_last_at.keys() == {"kept"}
+    assert cache._retained_stable_blocks is frozen.stable_blocks
     for index in range(2):
         runtime._publish("assistant_completed", "completed", f"next-{index}", {"text": f"后续回复 {index}"})
     changed = runtime.store.snapshot()

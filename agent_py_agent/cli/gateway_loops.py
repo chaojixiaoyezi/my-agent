@@ -159,6 +159,7 @@ _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
 _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS = 1.0
 # 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
 _THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.5
+# Gateway 派发循环单次同步的所有者数量上限。
 _OWNER_SYNC_SLICE_COUNT = 16
 _OWNER_DISCOVERY_EXECUTOR = None
 _OWNER_DISCOVERY_EXECUTOR_LOCK = threading.Lock()

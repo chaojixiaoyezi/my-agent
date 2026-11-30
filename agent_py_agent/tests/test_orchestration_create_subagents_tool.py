@@ -36,6 +36,9 @@ def _mock_create_items_agent(task_count: int = 3):
     mock_agent.subagents.workspace_roots = [Path("/tmp/project")]
     mock_agent.subagents.workspace = Path("/tmp/project/.my-agent/subagents")
     tasks = [_mock_created_task(index) for index in range(task_count)]
+    for task in tasks:
+        task.root_id = "fixture-root"
+    mock_agent.subagents.runtime_db.main_agent_run_stop_fenced.return_value = False
     mock_agent._created_tasks = tasks
     mock_agent.subagents.create_run.side_effect = tasks
     def load(run_id):

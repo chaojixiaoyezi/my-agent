@@ -29,7 +29,9 @@ from .schemas import canonical_json, strict_json, thaw
 
 # 兼容目录发现按总字节和单次截止限制，记录数本身不是不可用的原因。
 RUNTIME_SCAN_MAX_BYTES = 64 * 1024 * 1024
+# 扫描插件当前运行记录时允许占用的时间预算。
 RUNTIME_SCAN_MAX_SECONDS = 1.5
+# 单条插件运行记录允许读取和解码的最大字节数。
 RUNTIME_RECORD_MAX_BYTES = 4 * 1024 * 1024
 
 

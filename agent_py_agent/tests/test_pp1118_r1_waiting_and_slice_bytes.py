@@ -16,6 +16,7 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler import postcheck as postcheck_module
 from agent_py_agent.agent.scheduler import service as service_module
+from agent_py_agent.agent.scheduler.postcheck import snapshot_execution_root
 from agent_py_agent.agent.scheduler.repository import (
     SchedulerJobCreateRequest,
     SchedulerRepository,
@@ -72,6 +73,7 @@ def _enqueue_and_claim(agent: SimpleAgent, job_id: str, *, now: float) -> tuple[
         claimed.claim.run_id,
         claimed.claim.claim_id,
         now=dispatch_ts,
+        execution_root_ref=snapshot_execution_root(agent.root),
     )
     return claimed.claim, signal
 
@@ -156,11 +158,11 @@ def test_waiting_and_direct_completion_produce_identical_postcheck_outcomes_outs
     real_eval = service_module.evaluate_postcheck
 
     @contextmanager
-    def _tracked_scope():
+    def _tracked_scope(**kwargs):
         nonlocal lock_depth
         lock_depth += 1
         try:
-            with original_scope() as ctx:
+            with original_scope(**kwargs) as ctx:
                 yield ctx
         finally:
             lock_depth -= 1

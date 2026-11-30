@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from contextvars import Context
 from types import SimpleNamespace
 
 import pytest
@@ -40,12 +42,14 @@ def test_budget_reaches_http_without_mutating_backend_or_other_thread():
         api_base="http://model.invalid/v1", api_key="test", model_name="test", request_timeout=240,
     ))
     seen = []
+    before_deadline = time.monotonic()
     with provider_request_budget(720):
         request = backend._gateway_request("/chat/completions", {}, {})
-        assert 710 < request.timeout <= 720
+        assert before_deadline + 720 <= request.deadline <= time.monotonic() + 720
+        assert request.timeout == 240
         with provider_request_budget(900):
-            assert provider_request_timeout(240) <= request.timeout
-        thread = threading.Thread(target=lambda: seen.append(provider_request_timeout(240)))
+            assert backend._gateway_request("/chat/completions", {}, {}).deadline == request.deadline
+        thread = threading.Thread(target=Context().run, args=(lambda: seen.append(provider_request_timeout(240)),))
         thread.start()
         thread.join(timeout=1)
     assert seen == [240]

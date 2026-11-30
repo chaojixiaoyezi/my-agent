@@ -24,6 +24,7 @@ from agent_py_agent.agent.gateway_parts.request_context import (
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.audit_lifecycle_topic import metadata_only
 from agent_py_agent.tests.test_consolidated_c1_g1 import _r8_gateway_history, _read_counter
+from agent_py_agent.tests.test_media_compact_preflight import prepare_seeded_gateway_history
 from agent_py_agent.tests.test_res_w5_gateway_context_degrade import _events
 from agent_py_agent.tests.test_res_w5_gateway_context_degrade import (
     case as case,  # noqa: F401 - pytest fixture
@@ -31,7 +32,6 @@ from agent_py_agent.tests.test_res_w5_gateway_context_degrade import (
 
 EXPECTED_PREP_STEPS = (
     "repair",
-    "index",
     "compact_load",
     "history_source",
     "artifacts",
@@ -214,6 +214,7 @@ def test_fake_turn_records_prep_steps_ms_and_im_route_ms_in_stages(tmp_path, cas
         on_chunk=None,
         stages=stages,
     )
+    prepare_seeded_gateway_history(case.store, case.thread.thread_id)
     request_execution._run_gateway_ask(ask_ctx)
     assert "conversation_prep_ms" in stages
     assert "conversation_prep_steps_ms" in stages

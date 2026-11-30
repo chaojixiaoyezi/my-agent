@@ -736,7 +736,7 @@ def test_real_workflow_dispatch_untyped_unknown_never_reenters_submit(real_workf
     assert fixture.engine.store.load_run(first.workflow_run_id).status == 'cancelling'
 
 
-# LLM: 只在真实Store已原子发表步骤快照后注入一次IO错误，保留run旧状态；不用伪Store代替恢复。
+# LLM: 兼容旧版先发表单步骤、再更新运行头形成的真实持久状态。
 # 函数用途: 验证完成快照与run状态间的崩溃不会卡死、重派任务或重放前缀/后缀。
 @pytest.mark.parametrize('status', ['completed', 'failed'])
 def test_real_workflow_dispatch_completion_snapshot_crash_recovers_without_effects(real_workflow_dispatch, monkeypatch, status):
@@ -748,16 +748,21 @@ def test_real_workflow_dispatch_completion_snapshot_crash_recovers_without_effec
     fixture.engine.agent_steps.completion_reader = lambda task_id, **identity: {
         **identity, 'task_id': task_id, 'status': status, 'completion_ref': 'canonical-completion',
         'output': {'value': 7}, 'run_id': 'canonical-agent-run', 'result_ref': 'canonical-result'}
-    original_write = fixture.engine.store._write_step
+    store = fixture.engine.store
+    save_run = store.save_run
     faults = []
 
-    def lose_step_ack(workflow_run_id, step):
-        original_write(workflow_run_id, step)
-        if step.step_id == 'agent' and step.status in ('succeeded', 'failed') and not faults:
+    def lose_step_ack(record, **kwargs):
+        step = record.steps[1]
+        if (record.workflow_run_id == first.workflow_run_id
+                and step.escalation_result.get('completion_ref') == 'canonical-completion' and not faults):
+            # 当前写者同事务发表；以真实步骤提交构造旧版本留下的可恢复状态。
+            store.save_step_result(record.workflow_run_id, step, resuming=True)
             faults.append('snapshot-published')
             raise OSError('completion snapshot durable before workflow status acknowledgement')
+        return save_run(record, **kwargs)
 
-    monkeypatch.setattr(fixture.engine.store, '_write_step', lose_step_ack)
+    monkeypatch.setattr(store, 'save_run', lose_step_ack)
     with pytest.raises(OSError, match='completion snapshot durable'):
         fixture.engine.resume_workflow_run(first.workflow_run_id)
     crashed = fixture.engine.store.load_run(first.workflow_run_id)

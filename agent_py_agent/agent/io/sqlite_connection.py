@@ -99,6 +99,12 @@ class TrackedSQLiteConnection(sqlite3.Connection):
     def close(self) -> None:
         from ..runtime_db.recovery_guard import release_closed_runtime_connection
 
+        # SQLite 可推迟关闭仍有原生游标的句柄。直接收回原生游标，避免自定义游标的清理错误再次阻断物理关闭。
+        cursors = getattr(self, "_lease_cursors", None)
+        if cursors:
+            for cursor in tuple(cursors):
+                sqlite3.Cursor.close(cursor)
+            cursors.clear()
         sqlite3.Connection.close(self)
         release_closed_runtime_connection(self)
 

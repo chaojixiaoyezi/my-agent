@@ -45,6 +45,7 @@ from .request_ready_schema import (
 )
 
 _log = logging.getLogger(__name__)
+# 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
 # S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时的唤醒钩子，按待派发目录登记；维护车道空载退避时靠它立即醒来。

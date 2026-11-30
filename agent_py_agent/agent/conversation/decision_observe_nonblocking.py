@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextvars import Context
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -58,7 +60,9 @@ def enqueue_nonblocking_observe(job: NonblockingObserve) -> bool:
         _PENDING.append(job)
         if _WORKER is not None:
             return True
-        worker = threading.Thread(target=_drain, name="decision-observe", daemon=True)
+        # 自由线程解释器默认继承调用方 context。observe 仅在发送前读取显式令牌。
+        options = {"context": Context()} if hasattr(sys.flags, "thread_inherit_context") else {}
+        worker = threading.Thread(target=_drain, name="decision-observe", daemon=True, **options)
         try:
             worker.start()
         except RuntimeError:

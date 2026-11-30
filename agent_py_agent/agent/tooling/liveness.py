@@ -18,8 +18,11 @@ from ..concurrency.daemon_executor import (
     DurableDaemonThreadPoolExecutor,
 )
 
+# 等待执行存活显示提交结束的最长时间。
 _DISPLAY_JOIN_SECONDS = 0.1
+# 执行存活状态提交可并行使用的工作线程数。
 _DISPLAY_WORKERS = 4
+# 执行存活状态提交线程空闲后可保留的时间。
 _DISPLAY_IDLE_SECONDS = 1.0
 
 

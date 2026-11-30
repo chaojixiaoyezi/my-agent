@@ -36,7 +36,7 @@ def fixture_context(tmp_path, monkeypatch):
         gateway_user_inflight_limit=2, gateway_global_inflight_limit=4)
     agent = SimpleNamespace(config=config, subagents=SimpleNamespace(workspace=tmp_path / "sub"),
         home_paths=SimpleNamespace(root=tmp_path / "home"))
-    identity = {"pid": os.getpid(), "start_time": "original-birth", "host_id": "fixture"}
+    identity = handover.build_process_identity(os.getpid())
     context = GatewayRunContext(agent, paths, tmp_path / "agent.yaml", process_identity=identity,
                                 process_started_at=time.time())
     monkeypatch.setattr(process, "get_running_pid", lambda _path: None)
@@ -60,7 +60,7 @@ def test_setup_never_announces_completion(tmp_path, monkeypatch):
 @pytest.mark.parametrize("bad_field", ["process_identity", "restart_request_id", "missing"])
 def test_readiness_requires_exact_generation_and_restart_request(tmp_path, bad_field):
     paths = gateway_paths_from_root(tmp_path / "gateway")
-    generation = {"pid": os.getpid(), "start_time": "new-birth"}
+    generation = handover.build_process_identity(os.getpid())
     state = {"status": "running", "pid": os.getpid(), "started_at": time.time(),
              "process_identity": generation, "restart_request_id": "restart-current"}
     if bad_field == "missing":

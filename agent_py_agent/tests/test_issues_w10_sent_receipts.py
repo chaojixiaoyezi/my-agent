@@ -47,7 +47,11 @@ def _delivered(root, count, clock, monkeypatch):
     worker = _worker(store, deliveries)
     for i in range(count):
         worker.enqueue(PendingGatewayReply(f"request-{i}", "fixture", "user", f"message-{i}"))
-    assert worker.run_once() == count
+    remaining = count
+    while remaining:
+        delivered = worker.run_once()
+        assert 0 < delivered <= min(remaining, 128)
+        remaining -= delivered
     assert len(deliveries) == count
     store.prune_sent_receipts(now=clock.now)
     for path in (root / "sent").glob("*.json"):

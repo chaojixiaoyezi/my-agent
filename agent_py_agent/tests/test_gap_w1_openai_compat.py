@@ -228,6 +228,8 @@ def test_configured_session_header_reaches_real_http_assembly(model_host, monkey
     original_backends, requests = [], []
 
     class HeaderBackend(FakeBackend):
+        provider_backoff_profile = HttpBackend.provider_backoff_profile
+
         def __init__(self, agent, config, seen):
             super().__init__(agent, config, seen)
             self.api_base, self.api_key = config.api_base, config.api_key

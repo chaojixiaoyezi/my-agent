@@ -205,8 +205,9 @@ def test_creation_storage_error_is_not_invalid_arguments(monkeypatch):
     monkeypatch.setattr(orchestration, "_prepare_create_subagents", fail)
     result = orchestration.execute_create_subagents_service(SimpleNamespace(), {"goal": "valid"})
     assert result.error_code == "TOOL_EXECUTION_FAILED"
-    assert result.effect_outcome == "unknown"
-    assert result.result_envelope["error_category"] == "storage"
+    assert result.effect_outcome == "not_started"
+    assert result.result_envelope == {"error_type": "OSError", "reason": "storage unavailable",
+                                      "failure_stage": "preflight", "partial_creation_possible": False}
 
 
 def test_parent_wait_load_failure_is_unavailable():

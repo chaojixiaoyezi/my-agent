@@ -11,7 +11,7 @@ import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers as http
 from agent_py_agent.agent.backends import request_scope as scope
-from agent_py_agent.agent.backends.errors import ProviderQueueTimeoutError
+from agent_py_agent.agent.backends.errors import ProviderTimeoutError
 from agent_py_agent.agent.llm_scale import gateway_transport_admission as shared
 from agent_py_agent.tests.test_provider_queue import wait_until
 
@@ -26,8 +26,9 @@ def test_global_wait_has_no_partial_endpoint_lease_and_times_out_on_original_dea
             waiting = executor.submit(scope.acquire_provider_request, request)
             wait_until(lambda: scope.provider_endpoint_counts(request) == (0, 1))
             assert shared.counts()["active"] == 1
-            with pytest.raises(ProviderQueueTimeoutError):
+            with pytest.raises(ProviderTimeoutError) as timed_out:
                 waiting.result(timeout=3)
+            assert timed_out.value.stage == "wall_clock"
             record_property("gateway_capacity_wait_ms", round((time.monotonic() - started) * 1000))
             record_property("partial_endpoint_active", scope.provider_endpoint_counts(request)[0])
             assert scope.provider_endpoint_counts(request) == (0, 0)

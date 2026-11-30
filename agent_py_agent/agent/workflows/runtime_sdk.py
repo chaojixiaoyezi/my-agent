@@ -189,8 +189,11 @@ class _SqlAuthorization:
         return sqlite3.SQLITE_DENY
 
 
+# 工作流 SQL 查询或导出一次允许返回的最大行数。
 _SQL_MAX_ROWS = 1024
+# 工作流 SQL 查询允许传入以及对外导出的一次最大字节预算。
 _SQL_MAX_BYTES = 1024 * 1024
+# 工作流 SQL 查询单次可用的最长执行时间。
 _SQL_MAX_SECONDS = 2.0
 
 

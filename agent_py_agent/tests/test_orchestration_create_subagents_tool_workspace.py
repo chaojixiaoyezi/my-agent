@@ -29,6 +29,7 @@ class TestCreateSubagentsToolWorkspaceDefaults:
     def test_create_next_action_auto_starts_by_default(self, tmp_path, monkeypatch):
         """创建多个任务后默认直接开跑，下一步只建议登记非阻塞等待。"""
         from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+        from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
         mock_agent = local_mock_agent()
         mock_agent.config.enable_subagents = True
@@ -36,10 +37,12 @@ class TestCreateSubagentsToolWorkspaceDefaults:
         # 后台派工的结构化前置闸要求 workspace 是真实路径类型;给 tmp 路径,
         # 派工启动日志落 tmp 而不是按 MagicMock.__fspath__ 污染仓库目录。
         mock_agent.subagents.workspace = tmp_path
+        mock_agent.subagents.runtime_db = RuntimeRepository(tmp_path / "runtime.db")
         tasks = []
         for index in range(2):
             task = MagicMock()
             task.id = f"run_{index}"
+            task.root_id = "original-root"
             task.goal = ""
             task.status = "PLANNING"
             task.verification_status = "UNVERIFIED"

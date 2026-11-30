@@ -14,6 +14,8 @@ import pytest
 from agent_py_agent.agent.memory_store import curator_commit as cc
 from agent_py_agent.tests import test_review18_contracts as original
 
+CHILD_STARTUP_TIMEOUT_SECONDS = 60
+
 
 def _service(root):
     output = json.loads((root / "output.json").read_text())
@@ -30,8 +32,13 @@ def _signal(child):
     child.stdin.flush()
 
 
-def _receive(child):
-    assert select.select([child.stdout], [], [], 20)[0], "child progress timeout"
+def _await_continue():
+    if sys.stdin.readline() != "continue\n":
+        raise SystemExit(0)
+
+
+def _receive(child, *, timeout=20):
+    assert select.select([child.stdout], [], [], timeout)[0], "child progress timeout"
     line = child.stdout.readline()
     assert line, (child.poll(), child.stderr.read())
     return json.loads(line)
@@ -53,7 +60,12 @@ def _spawn_crash_process(root: Path, cut: int) -> Path:
         stderr=subprocess.PIPE,
         text=True,
     )
-    stdout, stderr = child.communicate(timeout=20)
+    try:
+        stdout, stderr = child.communicate(timeout=CHILD_STARTUP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate(timeout=25)
+        raise
     assert child.returncode == 73, (child.returncode, stdout, stderr)
     manifests = list((root / "memory" / "curator" / "transactions").glob("*/manifest.json"))
     assert len(manifests) == 1
@@ -69,7 +81,7 @@ def _contender(root, control):
     def loaded(path, memory_root):
         manifest = load(path, memory_root)
         _emit("manifest", run_id=manifest["run_id"])
-        sys.stdin.readline()
+        _await_continue()
         return manifest
 
     def init_restoring(committer_self, manifest, *, paths_locked):
@@ -82,7 +94,7 @@ def _contender(root, control):
         cc.CuratorBatchCommitter._restore_transaction = init_restoring
         _service(root)
         _emit("init_done", restores=restores)
-        sys.stdin.readline()
+        _await_continue()
         return
 
     # 事务目录为空时先行构造两个空闲服务并挂接钩子，再由父进程触发并发崩溃现场进入 run()。
@@ -96,43 +108,57 @@ def _contender(root, control):
     def cleaning(path):
         if name == "A" and seam == "cleanup_gap":
             _emit("cleanup")
-            sys.stdin.readline()
+            _await_continue()
         return cleanup(path)
 
     def executing(context):
         _emit("execute", lease_id=context.lease_id)
-        sys.stdin.readline()
+        _await_continue()
         return execute(context)
 
     cc._load_manifest, cc._cleanup_transaction = loaded, cleaning
     service.committer._restore_transaction, service._execute = restoring, executing
     _emit("ready")
-    sys.stdin.readline()
+    _await_continue()
     now = datetime.now(timezone.utc) + timedelta(hours=2) if expired else None
     result = service.run(reason="admin", now=now)
     _emit("result", status=result.status, failure_code=result.failure_code,
           restores=restores, backend_calls=service.backend.calls)
-    sys.stdin.readline()  # 决策被父进程收齐前保持胜者存活，不能把胜者误当死租约。
+    _await_continue()  # 决策被父进程收齐前保持胜者存活，不能把胜者误当死租约。
 
 
 @contextmanager
 def _children(root, control):
     mode, seam, expired = control
-    children = [subprocess.Popen(
-        [sys.executable, __file__, str(root), mode, name, seam, str(int(expired))],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    ) for name in ("A", "B")]
+    children = []
     try:
+        for name in ("A", "B"):
+            child = subprocess.Popen(
+                [sys.executable, __file__, str(root), mode, name, seam, str(int(expired))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            children.append(child)
+            # 已启动的子进程在 stdin 停泊，避免把无关的冷初始化锁算作恢复竞争。
+            if mode == "run":
+                assert _receive(child, timeout=CHILD_STARTUP_TIMEOUT_SECONDS) == {"event": "ready"}
         yield children
     finally:
+        failed = []
         for child in children:
-            stdout, stderr = child.communicate("\n" * 8, timeout=25)
-            assert child.returncode == 0, (child.returncode, stdout, stderr)
+            try:
+                stdout, stderr = child.communicate(timeout=25)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                stdout, stderr = child.communicate(timeout=25)
+            if child.returncode != 0:
+                failed.append((child.returncode, stdout, stderr))
+        if failed and (original_failure := sys.exception()) is not None:
+            original_failure.add_note(f"child cleanup: {failed!r}")
+        else:
+            assert not failed, failed
 
 
 def _decisions(children):
-    ready = [_receive(child) for child in children]
-    assert [row["event"] for row in ready] == ["manifest", "manifest"]
     _signal(children[0])
     first = _receive(children[0])
     _signal(children[1])
@@ -159,18 +185,24 @@ def test_two_services_restore_and_take_over_only_once(tmp_path, case):
     output = original.fixtures._valid_output(thread.thread_id, message.message_id, message.content)
     (tmp_path / "output.json").write_text(json.dumps(output))
     with _children(tmp_path, ("run", seam, expired)) as children:
-        ready = [_receive(child) for child in children]
-        assert [row["event"] for row in ready] == ["ready", "ready"]
         manifest = _spawn_crash_process(tmp_path, cut)
+        original_run_id = manifest.parent.name
+        before = original.cs.MemoryCuratorStateStore(tmp_path / "memory/curator/state.json").load()
+        assert before.last_committed_run_id != original_run_id
+        assert before.active_lease["run_id"] == original_run_id
+        # 先让双方各自取得同一份真实清单，再竞争接管。短暂 state 锁忙不代替此交错。
         for child in children:
             _signal(child)
+            discovered = _receive(child)
+            assert discovered["event"] == "manifest" and discovered["run_id"] == original_run_id, discovered
         rows = _decisions(children)
         records = original.fixtures.CuratorRunLog(tmp_path / "memory" / "curator" / "runs").list()
         assert all(row["status"] in {"busy", "succeeded"} for row in rows), rows
-        assert sum(len(row["restores"]) for row in rows) == 1, rows
         assert sum(row["status"] == "succeeded" for row in rows) == 1, rows
-        assert sum(row["backend_calls"] for row in rows) == 1, rows
-        assert sum(r.status == "recovered_rollback" for r in records) == 1
+        restored = [run_id for row in rows for run_id in row["restores"]]
+        original_records = [record for record in records if record.run_id == original_run_id]
+        assert restored == [original_run_id] and sum(row["backend_calls"] for row in rows) == 1, rows
+        assert [record.status for record in original_records] == ["recovered_rollback"]
         assert not manifest.exists()
 
 
@@ -178,7 +210,7 @@ def test_two_services_init_recover_incomplete_only_once(tmp_path):
     """#21 Option A：两个新启动的 MemoryCuratorService 同时执行 __init__ recover_incomplete() 时只能恢复一次。"""
     manifest = _stage_crashed_transaction(tmp_path, 1)
     with _children(tmp_path, ("init", "loaded_manifest", False)) as children:
-        discovered = [_receive(child) for child in children]
+        discovered = [_receive(child, timeout=CHILD_STARTUP_TIMEOUT_SECONDS) for child in children]
         assert [row["event"] for row in discovered] == ["manifest", "manifest"]
         _signal(children[0])
         first = _receive(children[0])

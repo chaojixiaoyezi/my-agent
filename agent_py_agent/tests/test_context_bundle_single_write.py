@@ -24,6 +24,7 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     externalize_tool_output_record,
 )
 from agent_py_agent.agent.user_space import context_bundle as context_bundle_module
+from agent_py_agent.agent.user_space import context_bundle_artifacts as artifacts_module
 from agent_py_agent.agent.user_space.context_bundle import (
     MainContextBundleRequest,
     build_main_context_bundle,
@@ -408,13 +409,13 @@ def test_artifact_update_reads_bundle_once(tmp_path: Path, monkeypatch) -> None:
     root, bundle, scope = _artifact_ready_bundle(tmp_path)
     json_path = Path(bundle.json_path)
     reads: list[str] = []
-    real_read_text = Path.read_text
+    real_read = artifacts_module.read_json_object_report
 
-    def spy(self, *args, **kwargs):
-        reads.append(str(self))
-        return real_read_text(self, *args, **kwargs)
+    def spy(path, *args, **kwargs):
+        reads.append(str(path))
+        return real_read(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", spy)
+    monkeypatch.setattr(artifacts_module, "read_json_object_report", spy)
     update = update_main_context_bundle_artifacts(
         MainContextBundleArtifactUpdateRequest(
             context_bundle_path=bundle.json_path,

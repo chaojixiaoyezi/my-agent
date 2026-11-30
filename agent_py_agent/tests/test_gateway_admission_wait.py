@@ -687,17 +687,20 @@ def test_pending_invalid_or_empty_payload_is_not_cached(tmp_path, pending_scan_c
 def test_pending_raw_read_failure_falls_back(tmp_path, monkeypatch, pending_scan_cache):
     paths = _paths(tmp_path)
     path = _enqueue(paths, "fallback", "owner-a")
-    original, attempts = Path.read_bytes, []
+    from types import SimpleNamespace
+
+    original, attempts = rw.os.open, []
 
     # LLM: 只使缓存预读故障；权威reader的UTF-8文本读取仍能成功。
     # 函数用途: 模拟缓存字节探针的OS错误。
-    def unavailable(current):
+    def unavailable(current, flags, *args, **kwargs):
         if current == path:
             attempts.append(True)
             raise PermissionError("raw probe unavailable")
-        return original(current)
+        return original(current, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", unavailable)
+    cache_os = SimpleNamespace(**{**vars(rw.os), "open": unavailable})
+    monkeypatch.setattr(rw, "os", cache_os)
     assert rw._iter_pending_requests(paths)[0].payload["user_id"] == "owner-a"
     assert attempts and not pending_scan_cache
 
@@ -718,7 +721,12 @@ def test_pending_failed_report_is_not_cached(tmp_path, monkeypatch, pending_scan
 
     monkeypatch.setattr(rw, "read_json_file_report", reader)
     monkeypatch.setattr(rw, "_DEFAULT_READ_JSON_FILE_REPORT", reader, raising=False)
-    assert rw._iter_pending_requests(paths)[0].payload is payload
+    candidate = rw._iter_pending_requests(paths)[0]
+    assert candidate.busy is (failure == "lock_busy")
+    if candidate.busy:
+        assert candidate.payload == {}
+    else:
+        assert candidate.payload is payload
     assert not pending_scan_cache
 
 

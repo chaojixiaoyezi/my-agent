@@ -234,8 +234,8 @@ def _observe_http_worker(monkeypatch):
     claims, resolved = [], []
     original_claim = request_worker.claim_request
     original_resolve = request_worker._resolve_request_agent_for_owner
-    def claim_probe(*args):
-        result = original_claim(*args)
+    def claim_probe(*args, **kwargs):
+        result = original_claim(*args, **kwargs)
         if result is not None:
             claims.append(result)
         return result
@@ -261,6 +261,8 @@ def http_gateway(tmp_path, monkeypatch):
         ready = threading.Event()
         scheduler.start(DeferredCall(ready.set), 0)
         assert ready.wait(5)
+    from agent_py_agent.agent.gateway_parts import read_views
+    monkeypatch.setattr(read_views, "READ_VIEW_IDLE_WAKE_SECONDS", 0.1)
     baseline_threads = set(threading.enumerate())
     # B7 起 plugin_events_enabled 是正式配置字段，类属性会被实例默认值 False 盖住；按真实配置入口打开总开关。
     agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home'),
@@ -288,8 +290,12 @@ def http_gateway(tmp_path, monkeypatch):
     finally:
         for worker in workers:
             worker.join(timeout=10)
+        owned = {server._thread, server.status_publisher._thread}
         server.stop()
-        _wait_for(lambda: not (set(threading.enumerate()) - baseline_threads))
+        def remaining():
+            return {t.name for t in set(threading.enumerate()) - baseline_threads
+                    if t in owned or t.name.startswith(("gateway-http", "read-view-"))}
+        _wait_for(lambda: not remaining())
         assert not any(worker.is_alive() for worker in workers)
         assert server.server is None and server._thread is None
 

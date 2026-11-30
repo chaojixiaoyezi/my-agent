@@ -53,6 +53,8 @@ from ..contract_identity import (
 
 logger = logging.getLogger(__name__)
 
+_RUN_INDEX_SCHEMA_GENERATION = 4
+
 
 # 与 backfill 的确定性结项契约对齐。占用为零的确认缺失不进入容量维护库存页。
 CAPACITY_INVENTORY_CONTRIBUTORS = (
@@ -79,10 +81,12 @@ class SubagentRunIndexUnavailable(RecoverableRuntimeError):
 
     error_code = "SUBAGENT_RUN_INDEX_UNAVAILABLE"
 
-    def __init__(self, message, *, pending_canonical_commit=False, stop_backfill_pending=False):
+    def __init__(self, message, *, pending_canonical_commit=False, stop_backfill_pending=False,
+                 schema_upgrade_required=False):
         super().__init__(message)
         self.pending_canonical_commit = pending_canonical_commit
         self.stop_backfill_pending = stop_backfill_pending
+        self.schema_upgrade_required = schema_upgrade_required
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,14 +287,14 @@ class SubagentRunIndex:
             _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
-        if db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() != (4,):
+        if not _schema_current(db):
             with os.scandir(self.workspace) as entries:
                 sampled = list(islice(entries, 8))
             legacy = (bool(db.execute("SELECT 1 FROM runs LIMIT 1").fetchone())
                       or len(sampled) == 8 or any(entry.is_dir(follow_symlinks=False) or entry.is_symlink() for entry in sampled))
             db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
                            [("complete", int(not legacy)), ("offset", 0),
-                            ("inventory_ready", int(not legacy)), ("schema", 4),
+                            ("inventory_ready", int(not legacy)), ("schema", _RUN_INDEX_SCHEMA_GENERATION),
                             ("stop_index_ready", int(not legacy))])
             db.execute("DELETE FROM meta WHERE key='stop_projection_revision'")
         self._ensure_stop_obligation_projection(db)
@@ -544,11 +548,20 @@ class SubagentRunIndex:
     # LLM: 每连接只点查schema键；缺表或未完成种子复用原安装器，异常不能伪装成空库存。
     # 函数用途: 补未初始化的表及元数据，返回是否推进池代次，由调用者复核身份后提交。
     def _ensure_schema(self, db):
-        current = _schema_current(db)
+        generation = _schema_generation(db)
+        current = generation == _RUN_INDEX_SCHEMA_GENERATION
         if self.read_only:
             if not current:
-                raise SubagentRunIndexUnavailable("subagent run index schema unavailable")
+                raise SubagentRunIndexUnavailable(
+                    "subagent run index schema unavailable",
+                    schema_upgrade_required=type(generation) is int and 0 < generation < _RUN_INDEX_SCHEMA_GENERATION,
+                )
             return False
+        if type(generation) is int and generation > _RUN_INDEX_SCHEMA_GENERATION:
+            raise SubagentRunIndexUnavailable(
+                f"subagent run index schema generation {generation} exceeds {_RUN_INDEX_SCHEMA_GENERATION}; "
+                "effect_outcome=not_started; next_action=use a compatible Gateway version"
+            )
         if current:
             missing = {"current_membership_revision", "skill_reference_revision"} - {
                 row[0] for row in db.execute("SELECT key FROM meta WHERE key IN "
@@ -643,6 +656,22 @@ class SubagentRunIndex:
 
     def _connect_existing(self):
         return self._pool.checkout()
+
+    def reinstallable_after_read(self, error: SubagentRunIndexUnavailable) -> bool:
+        """维护只重装缺失或支持的旧代索引，损坏和不明代次仍拒绝。"""
+        if error.schema_upgrade_required:
+            return True
+        if not isinstance(error.__cause__, FileNotFoundError):
+            return False
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            try:
+                Path(f"{self.path}{suffix}").lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        return True
 
     def _open_verified(self) -> sqlite3.Connection:
         """冷开复核目录和边车文件，不开关可能持有记录锁的数据库 FD。"""
@@ -1506,7 +1535,15 @@ class SubagentRunIndex:
     def prepare_inventory(self):
         """旧目录枚举在项目创建门之外，页内数据库写仍独立提交。"""
         with locked_json_path(self.workspace / ".run-index-maintenance.guard"):
-            if not self.readiness()["complete"]:
+            try:
+                state = self.readiness()
+            except SubagentRunIndexUnavailable as error:
+                if self.read_only or not self.reinstallable_after_read(error):
+                    raise
+                with self.connect():
+                    pass
+                state = self.readiness()
+            if not state["complete"]:
                 self._inventory()
 
     # LLM: 库存一次枚举与固定 canonical 批次明确分开；服务只在显式维护/后台调用，不由热 miss 同步执行。
@@ -1990,13 +2027,18 @@ def _read_signature(path, info):
     return identity if path.name.endswith("-shm") else (*identity, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _schema_current(db) -> bool:
+def _schema_generation(db):
     try:
-        return db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() == (4,)
+        row = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
     except OperationalError as exc:
         if str(exc) != "no such table: meta":
             raise
-        return False
+        return None
+    return row[0] if row is not None else None
+
+
+def _schema_current(db) -> bool:
+    return _schema_generation(db) == _RUN_INDEX_SCHEMA_GENERATION
 
 
 def _reparse_point(info) -> bool:

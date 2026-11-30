@@ -159,6 +159,7 @@ def test_round_exception_waits_for_other_inflight(tmp_path, monkeypatch):
     request = _round_request(agent=agent, params=SimpleNamespace(tool_context=[]), tool_rounds=1,
                             response=None, calls=[{"tool": "a"}, {"tool": "b"}],
                             execute_one=execute, record_one=lambda _: None)
+    agent.config.tool_wait_input_reply_enabled = False  # 同步调度分支直接等待 Future.result。
     monkeypatch.setattr(module, "Future", ObservedFuture)
     with ThreadPoolExecutor(1) as pool:
         future = pool.submit(rounds._execute_parallel_segment, request, request.calls, start_idx=1)
@@ -432,8 +433,9 @@ def test_serial_rechecks_gate_after_queue(tmp_path, monkeypatch, reason, code):
     request = _round_request(agent=agent, params=SimpleNamespace(tool_context=[], cancellation_token=token),
         tool_rounds=1, response=None, calls=[{"tool": "read"}],
         execute_one=lambda work: handlers.append(work) or _success(work, "ok"), record_one=lambda _: None)
+    steps = rounds._execute_serial_step(request, request.calls, 0, 0, rounds._ToolRoundProgress(), park=False)
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(rounds._execute_serial_step, request, request.calls, 0, 0, rounds._ToolRoundProgress())
+        future = pool.submit(rounds.finish_immediate_steps, steps)
         try:
             assert queued.wait(5)
             switched[0] = True
@@ -513,8 +515,8 @@ def test_serial_workspace_promotion_and_concurrent_commit_dedupe(tmp_path, cap):
         record_one=lambda _: None,
     )
     progress = rounds._ToolRoundProgress()
-    rounds._execute_serial_step(request, request.calls, 0, 0, progress)
-    rounds._execute_serial_step(request, request.calls, 1, 1, progress)
+    rounds.finish_immediate_steps(rounds._execute_serial_step(request, request.calls, 0, 0, progress, park=False))
+    rounds.finish_immediate_steps(rounds._execute_serial_step(request, request.calls, 1, 1, progress, park=False))
     assert seen_workspaces == [str(tmp_path), promoted_root]
     assert agent._current_run_task_workspace == promoted_root
 

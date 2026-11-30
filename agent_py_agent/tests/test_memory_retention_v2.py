@@ -330,7 +330,11 @@ def test_retention_plan_is_read_only_and_apply_covers_every_authority(tmp_path: 
         completion_clock.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
         applied = _apply_complete(service, now=NOW)
 
-    assert not applied.scan_partial and applied.scan_cursor == {}
+    assert not applied.scan_partial
+    assert set(applied.scan_cursor) == {"candidate:immutable_nodes"}
+    candidate_scan = applied.scan_cursor["candidate:immutable_nodes"]
+    assert candidate_scan["status"] == "complete" and candidate_scan["mark"]["pending"] == []
+    assert candidate_scan["proof"]["observed_at"] == NOW.timestamp()
     assert applied.ok is True
     assert applied.applied is True
     # audit 类别不再参与清理，两个文件都必须原地保留。

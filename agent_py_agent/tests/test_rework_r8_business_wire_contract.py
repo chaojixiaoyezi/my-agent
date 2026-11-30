@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -18,9 +19,14 @@ from urllib.parse import urlsplit
 import pytest
 
 from agent_py_agent.agent.gateway_parts.client_credentials import gateway_client_credentials
+from agent_py_agent.agent.gateway_parts.owner_conversation_store import owner_conversation_store
 from agent_py_agent.agent.plugin_host.contracts import DomainResult
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
 from agent_py_agent.cli import chat_client_context
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent, post_gateway_json
 from agent_py_agent.cli.chat_parts.tui_background_agents import TuiBackgroundAgents
@@ -31,6 +37,7 @@ from agent_py_agent.cli.space_commands import (
     business_client_for_agent,
     consume_business_command,
 )
+from agent_py_agent.tests.test_business_v12_background_scheduling import refresh_projections
 
 APP = Path(__file__).resolve().parents[1] / 'static/business_space_ui/app.js'
 ALICE = OwnerIdentity.provider_user('feishu', 'business-alice')
@@ -326,6 +333,8 @@ def test_tui_roster_and_workflow_numbers_consume_real_rows(gateway):
     member = command(session, '/team create', params={'space_id': space['space_id'], 'name': '名册成员'},
                      idempotency_key='wire-r8-roster-member')
     assert member['ok'] is True
+    home = home_paths_with_owner(gateway.agent.home_paths, resolve_owner_home(gateway.agent.home_paths.root, ALICE))
+    refresh_projections(gateway.agent, store=owner_conversation_store(gateway.agent, home, initialize=False))
     roster = TuiBackgroundAgents(business_client_for_agent(agent))
     roster.refresh()
     assert [row['agent_id'] for row in roster.rows] == [member['data']['agent']['agent_id']]
@@ -334,7 +343,13 @@ def test_tui_roster_and_workflow_numbers_consume_real_rows(gateway):
     root_rows = roster.navigation_rows(None)
     assert any(row['kind'] == 'space' and row['space_id'] == space['space_id'] for row in root_rows)
     assert not any(row.get('agent_id') == member['data']['agent']['agent_id'] for row in root_rows)
-    roster.load_space(space['space_id'])
+    deadline = time.monotonic() + 10
+    while True:
+        roster.load_space(space['space_id'])
+        if roster.list_coverage(space['space_id']) == 'complete':
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
     assert [row['agent_id'] for row in roster.navigation_rows(space['space_id'])] == [member['data']['agent']['agent_id']]
     assert roster.list_coverage(space['space_id']) == 'complete'
     assert any('名册成员' in line and space['space_id'] in line for line in roster.lines(space_id=space['space_id']))
@@ -468,6 +483,7 @@ def test_tui_followup_uses_original_task_wire_and_freezes_selected_target(gatewa
     asyncio.run(pending.pop())
     sent = [row['body'] for row in wire[before:]]
     assert [row['action'] for row in sent] == (['tasks.get'] if wrong_target else ['tasks.get', 'tasks.follow_up', 'tasks.get'])
+    refresh_projections(gateway.agent)
     tasks = client.call('tasks.list', {'filter': {'agent_id': agent_id}})['data']['items']
     assert len(tasks) == (1 if wrong_target else 2)
     if not wrong_target:

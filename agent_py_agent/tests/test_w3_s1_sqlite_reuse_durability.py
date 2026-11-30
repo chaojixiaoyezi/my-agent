@@ -29,6 +29,11 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     ToolOperationExecutionRequest,
     execute_tool_operation,
 )
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="子进程以 SIGKILL 模拟进程死亡")
 

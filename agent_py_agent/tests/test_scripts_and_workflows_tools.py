@@ -867,7 +867,7 @@ def _sec_f_guard_run(api, tmp_path, code, *, allowed=(), network=True):
 
     owner = tmp_path / 'owner'
     register(api[0](owner), code=code)
-    result = ScriptRunner(owner, use_sandbox=False, restrict_to_roots=True,
+    result = ScriptRunner(owner, use_sandbox=not network, restrict_to_roots=True,
         public_read_roots=allowed, extra_write_roots=allowed).run_script('collect', network_access=network)
     assert result.ok, result.stderr_preview
     return result.output_data['value']
@@ -912,7 +912,6 @@ def test_sec_f_prepare_projects_gateway_ports(api, tmp_path, monkeypatch, restri
             super().__init__(spec)
 
     monkeypatch.setattr(script_runner, 'AttemptExecutionSandbox', Observer)
-    monkeypatch.setattr(script_runner, '_can_apply_sandbox', lambda *a, **k: False)
     owner = tmp_path / 'owner'
     register(api[0](owner))
     runner = script_runner.ScriptRunner(owner, restrict_to_roots=restricted, workspace_root=tmp_path)
@@ -941,7 +940,6 @@ def test_sec_f_prepare_excludes_workspace_ancestors(api, tmp_path, monkeypatch):
             super().__init__(spec)
 
     monkeypatch.setattr(script_runner, 'AttemptExecutionSandbox', Observer)
-    monkeypatch.setattr(script_runner, '_can_apply_sandbox', lambda *a, **k: False)
     owner = tmp_path / 'owner'
     register(api[0](owner))
     runner = script_runner.ScriptRunner(owner, restrict_to_roots=True, workspace_root=tmp_path)

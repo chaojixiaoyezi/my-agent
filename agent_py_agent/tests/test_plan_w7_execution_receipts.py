@@ -227,8 +227,10 @@ def test_cancel_after_confirmed_step_preserves_prefix_and_does_not_repeat(tmp_pa
 def test_cancel_at_final_publish_retains_original_receipt(tmp_path, monkeypatch, boundary):
     token = CancellationToken()
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 1})
-    finalize, save, write_step = engine._finalize_record, engine.store.save_run, engine.store._write_step
+    finalize, save = engine._finalize_record, engine.store.save_run
+    write_header = engine.store._put_published_header
     in_terminal_save = False
+    cancelled_in_header = False
 
     # LLM: 原结算逻辑仍执行，只在成功候选形成后置取消。
     # 函数用途: 制造最终结算后停止。
@@ -248,19 +250,22 @@ def test_cancel_at_final_publish_retains_original_receipt(tmp_path, monkeypatch,
         finally:
             in_terminal_save = False
 
-    # LLM: 最后一步快照写完后取消，必须在run成功发表前再次检查。
-    # 函数用途: 制造终态存储内部的停止窗口。
-    def write_then_cancel(*args):
-        result = write_step(*args)
+    # SQLite 写入成功终态头以后、事务提交以前，取消应保留原运行及已确认步骤。
+    def write_then_cancel(conn, head):
+        nonlocal cancelled_in_header
+        result = write_header(conn, head)
         if boundary == 'terminal_write' and in_terminal_save:
+            assert head['status'] == 'succeeded'
+            cancelled_in_header = True
             token.cancel('before run terminal publication')
         return result
 
     monkeypatch.setattr(engine, '_finalize_record', finalize_then_cancel)
     monkeypatch.setattr(engine.store, 'save_run', save_terminal)
-    monkeypatch.setattr(engine.store, '_write_step', write_then_cancel)
+    monkeypatch.setattr(engine.store, '_put_published_header', write_then_cancel)
     with bind_cancellation_token(token), pytest.raises(ToolCancelled) as caught:
         engine.run_workflow(_workflow(_analysis()))
+    assert cancelled_in_header is (boundary == 'terminal_write')
     run = engine.store.list_runs()[0]
     assert run.status == 'paused_for_resume' and run.steps[0].status == 'succeeded'
     assert caught.value.receipt['workflow_run_id'] == run.workflow_run_id

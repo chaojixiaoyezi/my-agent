@@ -185,7 +185,7 @@ def test_registry_stop_raises_authority_missing_and_the_tool_reports_it(tmp_path
     monkeypatch.setattr(cleanup_module, "stop_process_session",
                         lambda *_args, **_kwargs: ProcessSessionCleanup(record, False, authority_missing=True))
     with pytest.raises(ProcessSessionAuthorityError):
-        process_registry.kill(record["session_id"])
+        process_registry.kill(record["session_id"], store_root=tmp_path)
     outcome = ProcessSessionTool().execute({"action": "stop", "session_id": record["session_id"], "__run_scope": SCOPE})
     assert outcome.reported_error_code == "PROCESS_SESSION_AUTHORITY_UNREADABLE"
     assert outcome.effect_outcome == "not_started", "第一事务发现记录不在：没发信号，结果已知是没开始"

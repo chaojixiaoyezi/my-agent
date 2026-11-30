@@ -534,6 +534,10 @@ def test_browser_request_token_enforcement_and_non_browser_bypass(native_http):
 # LLM: 验证参考消费端 app.js 与真实 Gateway HTTP 服务进行在线 Schema 对齐往返测试。
 # 函数用途: 使用 Node.js 驱动 app.js 真实调用 Gateway，验证 suspendAgent/resumeAgent/retireAgent/messages.list/permissions.get 零 INVALID_SCHEMA 错误。
 def test_reference_surface_aligned_schemas_real_http_roundtrip(tmp_path, monkeypatch):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+
     home = tmp_path / "node-roundtrip-home"
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     agent = SimpleAgent(
@@ -547,6 +551,9 @@ def test_reference_surface_aligned_schemas_real_http_roundtrip(tmp_path, monkeyp
         tmp_path / "workspace",
     )
     wire_business_host_ports(agent)
+    actor_home = ensure_owner_home(agent.home_paths.root, OwnerIdentity.provider_user('feishu', 'business-alice'))
+    # 权限读口需要当前 owner 的正式运行库。由夹具初始化，业务 GET 保持只读。
+    RuntimeRepository(runtime_db_path(actor_home.home_dir))
     server = GatewayHTTPServer(
         0,
         gateway_paths_from_root(agent.home_paths.root / "gateway"),
@@ -649,6 +656,8 @@ const app = require({json.dumps(str(app_path))});
   const permRes = await surface.delivery.getPermissions({{ kind: 'background_main', id: agentId }});
   assert.equal(permRes.state, 'completed', 'getPermissions 失败: ' + JSON.stringify(permRes.error));
   assert.equal(permRes.error, null);
+  assert.ok(permRes.data.effective_scope.thread_ids.includes(agentId));
+  assert.ok(permRes.data.effective_scope.space_ids.includes(spaceId));
 
   // 上传真实字节，再通过公开消费端按准确版本登记；不手写服务端回执。
   const assetSpace = await client.call('spaces.create', {{name: 'asset-wire-space'}}, {{mutating: true}});

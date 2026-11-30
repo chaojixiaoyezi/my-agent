@@ -364,6 +364,7 @@ def _run_subagent_conversation_turn(
             ):
                 _complete_subagent_conversation_turn(agent, task, turn, result, transcript_sink)
                 return result
+            compact_trigger_source = str(getattr(result, "runtime_source", "") or "")
             (
                 carried_archive_tool_calls,
                 carried_active_turn_user_inputs,
@@ -412,7 +413,7 @@ def _prepare_initial_subagent_context(agent, task, turn, compact_progress, model
 
 
 # LLM: 首轮有历史时自动预检，溢出轮强制恢复；scope仅覆盖一次原agent.run，成功CAS后的host_state回到原循环。
-#   trigger_source 只透传给恢复宿主的进度事件，不参与是否压缩的判定。
+#   恢复宿主按 trigger_source 区分本地预检和供应商拒绝，限制未提交时的原请求续跑。
 # 函数用途: 用当前子代理完整准备执行一次模型尝试，并带回实际已提交的新历史。
 def _run_subagent_recovery_attempt(agent, params, current, *, task, turn, progress_callback, force_compact=True,
                                    trigger_source=""):

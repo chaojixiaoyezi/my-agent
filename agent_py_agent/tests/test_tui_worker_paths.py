@@ -171,6 +171,7 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
     assert job.gateway_request_id == request_id
     assert payload["client_capabilities"] == {
         "tool_approval": True, "rich_transcript": True, "tui_streaming": True,
+        "chunk_replay_protocol": "sealed_v1",
     }
 
 

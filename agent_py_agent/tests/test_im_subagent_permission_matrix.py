@@ -1,4 +1,6 @@
 """三类真实 owner 的创建树、原运行边界、执行器与进程沙箱对照；无线上资料。"""
+import shlex
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -16,11 +18,33 @@ from agent_py_agent.tests.test_web_fetch_ssrf import server as _server_fixture
 server = _server_fixture
 
 
+def _fixture_http_command(url, *, interpreter="python3"):
+    # Linux 的 NO_PROXY 指向沙箱自己的回环。本用例的 origin 在宿主，需显式使用注入的代理。
+    program = textwrap.dedent(f"""\
+        import http.client, os, sys, urllib.parse, urllib.request
+
+        url = {url!r}
+        proxy = urllib.parse.urlsplit(os.environ.get('HTTP_PROXY', ''))
+        if sys.platform == 'linux' and proxy.hostname == '127.0.0.1':
+            connection = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=10)
+            try:
+                connection.request('GET', url)
+                reply = connection.getresponse()
+                assert reply.status == 200, (reply.status, reply.getheader('X-My-Agent-Egress'))
+                print(reply.status)
+            finally:
+                connection.close()
+        else:
+            with urllib.request.urlopen(url, timeout=10) as reply:
+                print(reply.status)
+        """)
+    return f"{shlex.quote(interpreter)} -c {shlex.quote(program)}"
+
+
 @pytest.mark.parametrize('role', ['ordinary', 'admin-normal', 'admin-full'])
 @pytest.mark.parametrize('enabled', [False, True])
 def test_owner_network_switch_reaches_real_child_shell_sandbox(tmp_path, server, role, enabled):
     import json
-    import shlex
     from types import SimpleNamespace
 
     from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
@@ -51,8 +75,8 @@ def test_owner_network_switch_reaches_real_child_shell_sandbox(tmp_path, server,
     directory.mkdir(parents=True,exist_ok=True)
     registry = _registry(directory)
     registry.owner_scope_root = str(owner)
-    program = f'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:{server.server_address[1]}/page",timeout=1).status)'
-    result = execute_registry_test_call(registry,'run_command',{'command':'python3 -c '+shlex.quote(program)},
+    command = _fixture_http_command(f'http://127.0.0.1:{server.server_address[1]}/page')
+    result = execute_registry_test_call(registry,'run_command',{'command':command,'timeout':30},
         run_id=task.id,write_boundary=boundary)
     assert result.ok is enabled, (result.error_code,result.output)
     assert result.handler_executed

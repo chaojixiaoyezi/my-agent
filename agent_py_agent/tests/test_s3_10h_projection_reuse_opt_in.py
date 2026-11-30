@@ -23,6 +23,11 @@ import pytest
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 def _index(store, kind):

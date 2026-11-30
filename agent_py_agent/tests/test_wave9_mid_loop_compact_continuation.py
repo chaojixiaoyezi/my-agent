@@ -279,7 +279,9 @@ def test_gateway_distinguishes_soft_preflight_from_provider_overflow(monkeypatch
     agent = SimpleNamespace()
     context = SimpleNamespace(agent=agent, request={})
     load = request_context.GatewayConversationLoadRequest(agent, {}, "request", "prompt")
-    refreshed = SimpleNamespace(compact_source=SimpleNamespace(messages=("source",)), compact_generation=0)
+    refreshed = request_context.GatewayConversationContext(
+        compact_source=SimpleNamespace(messages=("source",)),
+    )
     observer = SimpleNamespace(compact_recovery=None)
     seen = []
     monkeypatch.setattr(request_execution, "build_gateway_compact_load_request", lambda *a: load)

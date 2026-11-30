@@ -62,8 +62,8 @@ def _observe_pending_sql(monkeypatch, counts):
     # LLM: 原 context manager 负责提交、回滚和释放原索引锁。
     # 函数用途: 将观测连接限定于被测调用的生命周期。
     @contextmanager
-    def observe(index):
-        with original(index) as conn:
+    def observe(index, **kwargs):
+        with original(index, **kwargs) as conn:
             yield ObservedConnection(conn)
 
     monkeypatch.setattr(SessionTaskPendingIndex, "_connection", observe)

@@ -360,17 +360,14 @@ def cleanup_proves_not_started(engine, run_id, step):
 
 
 def _worker_with_effect_admission(engine, run_id, step):
-    from .governance import WorkflowEffectPhase
-
     worker = copy(engine)
     guard = Lock()
     admitted = set()
     reservation = step.escalation_result.get('effect_reservation_id')
 
-    def authorize(run, phase, *, definition=None):
-        result = engine._authorize_run(run, phase, definition=definition)
-        if not isinstance(phase, WorkflowEffectPhase) or run.workflow_run_id != run_id or phase.step_id != step.step_id:
-            return result
+    def admit(run, candidate):
+        if run.workflow_run_id != run_id or candidate.step_id != step.step_id:
+            return
         # 准入身份是尝试编号：就地重试的新尝试重新发表标记，foreach 批共享父尝试的一次准入；锁只覆盖本地标记的耐久发表。
         with guard:
             _check_stop()
@@ -381,9 +378,9 @@ def _worker_with_effect_admission(engine, run_id, step):
                 engine.store.admit_step_effect(run_id, step)
                 step.escalation_result.update(effect_state='admitted', effect_started=True)
                 admitted.add(attempt)
-        return result
 
-    worker._authorize_run = authorize
+    # 只给原步骤发表准入。子流程的运行授权仍由其自身宿主作用域提供。
+    worker._worker_effect_admission = admit
     return worker
 
 

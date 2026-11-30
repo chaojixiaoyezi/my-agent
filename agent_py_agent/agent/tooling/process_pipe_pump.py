@@ -10,8 +10,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+# 本地管道事件泵允许并行登记的读端数量上限。
 _NATIVE_READ_LIMIT = 1024
+# 本地管道事件泵轮询进程是否退出的时间间隔。
 _NATIVE_EXIT_TICK_SECONDS = 0.05
+# 本地管道事件泵每轮最多执行的待处理命令数。
 _NATIVE_COMMAND_BATCH = 64
 _LOGGER = logging.getLogger(__name__)
 

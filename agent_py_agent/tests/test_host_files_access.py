@@ -1009,15 +1009,27 @@ def test_real_chain_full_access_write_reports_the_specific_host_code(tmp_path, m
     assert own.read_text(encoding="utf-8") == elsewhere.read_text(encoding="utf-8") == "x"
 
 
-def test_host_write_denials_are_terminal_failures_not_unknown():
-    """文件工具在写之前按路径拒写宿主文件，零副作用：结果归 FAILED（模型可换路子），不能归 UNKNOWN 触发“结果未知”停机。"""
+def test_host_write_denials_are_terminal_failures_not_unknown(tmp_path, monkeypatch):
+    """真实写入拒绝以未开始证据结算。同码且缺执行证据的回执保持未知。"""
+    from dataclasses import replace
+
     from agent_py_agent.agent.local_storage import TOOL_OPERATION_FAILED
-    from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+    from agent_py_agent.agent.tooling._filesystem_read import FileSystemAccessOptions
+    from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool, WriteFileToolOptions
     from agent_py_agent.agent.tooling.tool_operation_coordinator import _operation_status_for_result
 
-    for code in (CONFIG_CODE, STATE_CODE):
-        outcome = ToolHandlerOutcome("write_file", False, "blocked", error_code=code, handler_executed=True)
-        assert _operation_status_for_result(outcome) == TOOL_OPERATION_FAILED, code
+    home = _home(tmp_path)
+    main = home["main"]
+    monkeypatch.setenv("MY_AGENT_HOME", str(home["root"]))
+    tool = WriteFileTool(main, options=WriteFileToolOptions(access_options=FileSystemAccessOptions(path_access_mode="full")))
+    for target, code in ((main / "config" / "capability_config.yaml", CONFIG_CODE), (main / "permissions.json", STATE_CODE)):
+        original = target.read_bytes()
+        outcome = tool.execute({"path": str(target), "content": "fixture change"})
+        outcome.handler_executed = True
+        assert (outcome.ok, outcome.error_code, outcome.effect_outcome) == (False, code, "not_started")
+        assert _operation_status_for_result(outcome) == TOOL_OPERATION_FAILED
+        assert _operation_status_for_result(replace(outcome, effect_outcome="")) == "unknown"
+        assert target.read_bytes() == original
 
 
 def test_write_boundary_reports_the_specific_host_code(tmp_path, monkeypatch):
@@ -1299,12 +1311,43 @@ def _host_state_bytes(root: Path, owner: Path) -> dict[Path, bytes]:
     return found
 
 
+def test_cli_capacity_metadata_denial_keeps_coverage_unavailable(tmp_path, monkeypatch):
+    import errno
+
+    from agent_py_agent.agent.contracts.owner_capacity_residual import (
+        OWNER_CAPACITY_DATABASE_NAME,
+        owner_capacity_directory,
+    )
+    from agent_py_agent.cli.local_status_snapshot import _capacity_residual
+
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_workspace_dir=tmp_path))
+    path = owner_capacity_directory(tmp_path) / OWNER_CAPACITY_DATABASE_NAME
+    coverage = {}
+    _capacity_residual(agent, coverage)
+    assert coverage == {}
+    path.parent.mkdir(parents=True)
+    path.touch()
+    original_stat = Path.stat
+
+    def denied_stat(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError(errno.EACCES, "fixture path unreadable", str(path))
+        return original_stat(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "stat", denied_stat)
+        _capacity_residual(agent, coverage)
+    capacity = coverage["capacity_residual_unsupervised"]
+    assert (capacity["status"], capacity["error_code"], capacity["effect_outcome"]) == (
+        "unavailable", "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", "not_started")
+
+
 @needs_sandbox
 @pytest.mark.parametrize("scoped", [False, True], ids=["full-access", "isolated"])
 def test_real_sandbox_cli_cannot_start_and_says_so(tmp_path, monkeypatch, scoped):
-    """锁住现状（3a 最终裁定）：模型在命令里跑 my-agent CLI 会失败——每条命令都要构造完整 SimpleAgent，启动时要写 workspace/runtime
-    下的本地库，而宿主状态在沙箱里只读（隔离 owner 原来就这样）。失败给结构化码 CLI_HOST_STATE_READ_ONLY，A 类字节不变。
-    只读子命令走只读启动已由 3a 于 2026-10-03 定乙不做（见 docs/design/CLI_READONLY_STARTUP.md）。"""
+    """内置 status 可读快照，需启动完整 Agent 的 CLI 在宿主状态只读时返回原拒绝码。"""
+    import json
+
     import agent_py_agent
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
@@ -1333,7 +1376,17 @@ def test_real_sandbox_cli_cannot_start_and_says_so(tmp_path, monkeypatch, scoped
     if not probe.ok:
         pytest.skip("沙箱视图里看不到本仓库源码（Linux 隔离视图只挂授权根）")
 
-    outcome = shell.execute({"command": f"{python} -m agent_py_agent --config {config} status",
+    if not scoped:
+        status = shell.execute({"command": f"{python} -m agent_py_agent --config {config} status --json",
+                                "working_dir": str(work), "timeout": 120})
+        assert status.ok, status.output[-2000:]
+        payload, _ = json.JSONDecoder().raw_decode(status.output.partition("stdout=")[2])
+        assert payload["coverage"]["active_work"]["effect_outcome"] == "not_started"
+        if IS_MACOS:
+            assert payload["coverage"]["capacity_residual_unsupervised"]["status"] == "unavailable"
+        assert _host_state_bytes(root, main) == before
+
+    outcome = shell.execute({"command": f"{python} -m agent_py_agent --config {config} local-store-status",
                              "working_dir": str(work), "timeout": 120, **extra})
 
     assert not outcome.ok

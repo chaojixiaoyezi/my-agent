@@ -39,6 +39,7 @@ from .schemas import PAGE_MAX_BYTES, canonical_json, strict_json, thaw
 
 _PENDING_STATUSES = {"task_credential": "pending", "model_configuration": "active", "feishu_oauth": "pending"}
 _PENDING_INDEX_DIR = ".plugin-pending"
+# 插件待处理记录单页读取以及定期清理过期记录的批量上限。
 _PENDING_READ_COUNT = 128
 
 

@@ -131,8 +131,11 @@ def reset_unknown_purpose_key_counts() -> None:
 
 # 一个慢索引不阻塞其他 owner，忙库回退不占用物理工位。所有写后义务仍由持久凭据承担。
 USAGE_SOURCE_DRAIN_WORKERS_COUNT = 2
+# 用量来源落账执行线程空闲后回收前的等待时间。
 USAGE_SOURCE_DRAIN_IDLE_SECONDS = 1.0
+# 单个用量记录路径可积压的写入意图数。
 USAGE_SOURCE_PENDING_PER_PATH_COUNT = 32_768
+# 进程内所有用量记录路径合计可积压的写入意图数。
 USAGE_SOURCE_PENDING_PROCESS_COUNT = 65_536
 
 

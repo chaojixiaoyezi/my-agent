@@ -212,11 +212,12 @@ class ResumeRunOnce:
             row = repo.agent_run_for_run_id(self.ctx.root_run_id)
             if row is None:
                 return ""
-            latest = repo._runtime_connect().execute(
-                "SELECT attempt_id FROM agent_attempts "
-                "WHERE agent_run_id = ? ORDER BY started_at DESC LIMIT 1",
-                (str(row["agent_run_id"]),),
-            ).fetchone()
+            with repo._runtime_connection() as conn:
+                latest = conn.execute(
+                    "SELECT attempt_id FROM agent_attempts "
+                    "WHERE agent_run_id = ? ORDER BY started_at DESC LIMIT 1",
+                    (str(row["agent_run_id"]),),
+                ).fetchone()
             return str(latest["attempt_id"] or "") if latest else ""
         except Exception:  # noqa: BLE001 查不到保守返回空(沿用上轮 parent)
             return ""

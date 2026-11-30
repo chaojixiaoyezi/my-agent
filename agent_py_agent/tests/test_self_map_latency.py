@@ -37,7 +37,6 @@ def test_work_never_refreshes_process_registry(make_agent, monkeypatch, tmp_path
                       execution_scope={'owner_home': owner, 'thread_id': thread.thread_id, 'root_task_id': '', 'run_id': '', 'attempt_id': ''})
     with ProcessSessionStore(root).transaction() as transaction:
         transaction.write(record)
-    refresh = process_registry.list_report
     monkeypatch.setattr('agent_py_agent.agent.tooling.process_registry._process_instance_terminated', lambda *a: True)
     monkeypatch.setattr(process_registry, 'list_report', lambda *a, **kw: pytest.fail('refresh writes'))
     before = _bytes(tmp_path)
@@ -47,6 +46,6 @@ def test_work_never_refreshes_process_registry(make_agent, monkeypatch, tmp_path
     assert process['state'] == 'not_observed' and process['count'] is None
     assert _bytes(tmp_path) == before
     assert _bytes(root) == process_before
-    rows, errors = refresh(store_root=root)
-    assert not errors and rows[0]['status'] == 'unknown'
+    refreshed = process_registry.get(record['session_id'], store_root=root)
+    assert refreshed is not None and refreshed.status == 'unknown'
     assert _bytes(root) != process_before

@@ -40,6 +40,33 @@ def _seed_index(memory, records):
     raise AssertionError(coverage)
 
 
+@pytest.mark.parametrize("offset", [0, 1])
+def test_partial_index_rebuild_applies_fixed_row_delta_without_losing_its_cursor(tmp_path, monkeypatch, offset):
+    memory = JsonlMemory(tmp_path / "memory" / "long_term" / "memory.jsonl")
+    _seed_index(memory, [_fact(f"record-{i}", f"original {i}") for i in range(3)])
+    index = MemoryReadIndex(memory.path)
+    index.invalidate()
+    assert memory.rebuild_read_index(batch_size=1)["cursor"] == [0, 1]
+    root = index.store.manifest()
+    target = index.store.segment_rows(root["segments"][0])[offset]["entry_id"]
+
+    def unavailable(**_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as locked_projection:
+        locked_projection.setattr(memory, "rebuild_read_index", unavailable)
+        replacement, = memory.apply_batch([{"action": "replace", "entry_id": target, "content": "replacement"}])
+    changed = index.store.manifest()["segments"][0]
+    assert changed["index_delta"]["offset"] == offset
+    assert changed["index_key"] == root["segments"][0]["index_key"]
+
+    cursors = [memory.rebuild_read_index(batch_size=1)["cursor"] for _ in range(3)]
+    assert cursors == ([[0, 1], [0, 2], [1, 0]] if offset == 0 else [[0, 2], [1, 0], [1, 0]])
+    assert index.coverage()["status"] == "complete"
+    [stored] = memory.read_ids([target])
+    assert (stored.version, stored.content) == (replacement.version, replacement.content)
+
+
 @pytest.mark.parametrize("query", ["deploy", ""])
 def test_formal_window_keeps_scoped_rows_before_index_limit(tmp_path, query):
     memory = JsonlMemory(tmp_path / "memory" / "long_term" / "memory.jsonl")
@@ -98,6 +125,18 @@ def test_complete_v3_watermark_rebuilds_scoped_recall(tmp_path):
     index = MemoryReadIndex(memory.path)
     root = index.store.manifest()
     source_bytes = {part["path"]: (memory.path.parent / part["path"]).read_bytes() for part in root["segments"]}
+    coverage = index.coverage()
+    assert coverage["status"] == "complete"
+    legacy_watermark = {
+        "owner": index.store.tombstones.owner,
+        "operation_id": root["operation_id"],
+        "index_signature": root.get("index_signature", root["operation_id"]),
+        "format_version": 3,
+        "generation": root["generation"],
+        "indexed_records": coverage["indexed_records"],
+        "cursor": coverage["cursor"],
+        "complete": True,
+    }
     # 保留真正的旧表列、全文投影和同代完成水位。
     with closing(sqlite3.connect(index.path)) as db, db:
         db.executescript("""
@@ -108,9 +147,7 @@ def test_complete_v3_watermark_rebuilds_scoped_recall(tmp_path):
                 FROM entries_current;
             DROP TABLE entries_current;
         """)
-        watermark = json.loads(db.execute("SELECT value FROM metadata WHERE key='watermark'").fetchone()[0])
-        assert watermark["complete"]
-        db.execute("UPDATE metadata SET value=? WHERE key='watermark'", (json.dumps({**watermark, "format_version": 3}),))
+        db.execute("UPDATE metadata SET value=? WHERE key='watermark'", (json.dumps(legacy_watermark),))
 
     scope = MemoryRecallScope((("project", "project:current"), ("project", "task:current"), ("personal", "personal")))
     predicate = runtime_recall_predicate(scope, "deploy")
@@ -123,7 +160,10 @@ def test_complete_v3_watermark_rebuilds_scoped_recall(tmp_path):
     assert index.query("deploy")[0] == []
     assert_recall()
     assert memory.rebuild_read_index(batch_size=1)["status"] == "partial"
-    assert index.query("deploy")[0] == []
+    candidates, partial = index.query("deploy")
+    first = index.store.segment_rows(root["segments"][0])[0]
+    assert partial["status"] == "partial"
+    assert [row["id"] for row in candidates] == [first["entry_id"]]
     assert_recall()
     assert memory.rebuild_read_index(batch_size=3)["status"] == "complete"
     assert_recall()

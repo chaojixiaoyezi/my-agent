@@ -22,6 +22,7 @@ from ..common.fast_dataclass import fast_frozen, slot_setter
 # 事件元数据里安全标识符、以及游标字段额外允许的版本化游标的完整匹配式。模块级预编译：模块级 re.fullmatch(str, ...)
 #   每次都按 (type, pattern, flags) 元组键查 re 的共享缓存，3.14t 关闭 GIL 时 128 线程吞吐只剩 16 线程时的约 0.11 倍。
 _SAFE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+# 请求事件中心分段存放会话订阅的锁数。
 _SCOPE_LOCK_COUNT = 16
 _SAFE_CURSOR_PATTERN = re.compile(r"[A-Za-z0-9_-]+|v1(?:[.:][A-Za-z0-9_-]+)+")
 

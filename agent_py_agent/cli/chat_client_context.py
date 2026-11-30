@@ -41,6 +41,7 @@ from .workspace_resolution import (
     validate_requested_workspace_roots,
 )
 
+# Gateway 客户端套接字操作允许采用的最小超时值。
 _MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS = 0.1
 
 # LLM: Gateway HTTP 在原身份头加 G3 唯一凭据，读取失败按 G2b 开关分流——开关关（默认）降级不带凭据发送并记一次

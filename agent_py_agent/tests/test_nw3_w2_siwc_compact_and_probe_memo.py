@@ -536,13 +536,14 @@ def test_capability_probe_memo_invalidation_and_rejection_eviction(monkeypatch):
     probes = 0
     monkeypatch.setattr(http, "post_json", _wire_probe_json_handler([], native=True))
 
-    def _make_backend(model_name: str = "m-evict") -> OpenAICompatibleBackend:
+    def _make_backend(model_name: str = "m-evict", *, route: str = "") -> OpenAICompatibleBackend:
         return OpenAICompatibleBackend(
             BackendOptions(
                 api_base="https://evict.example.test/v1",
                 api_key="secret-evict",
                 model_name=model_name,
                 stream_enabled=False,
+                custom_headers={"X-Test-Probe-Route": route} if route else {},
             )
         )
 
@@ -621,24 +622,23 @@ def test_capability_probe_memo_invalidation_and_rejection_eviction(monkeypatch):
     b_deg = _make_backend("m-evict")
     assert b_deg.probe_tool_capability().native_supported is True
     assert len(http._capability_probe_entries) == 2
+    # 不同路由触发真实 cache miss，但仍属于同模型、同凭据的逻辑身份。
+    fresh = _make_backend("m-evict", route="alternate")
     monkeypatch.setattr(
-        b_deg,
+        fresh,
         "_probe_tool_capability_uncached",
         lambda: ProviderToolCapability(
             provider="openai_compatible",
-            endpoint=b_deg._tool_endpoint(),
+            endpoint=fresh._tool_endpoint(),
             model="m-evict",
             stream=False,
             native_supported=False,
             evidence="live_probe_returned_no_valid_structured_tool_call",
         ),
     )
-    b_deg._provider_tool_capability_cache = None
-    # Simulate stale-local re-probe returning degraded result; entry must be removed from memo.
-    with monkeypatch.context() as scoped_patch:
-        scoped_patch.setattr(http, "_lookup_capability_probe_memo", lambda _key: (None, 0))
-        assert b_deg.probe_tool_capability().native_supported is False
+    assert fresh.probe_tool_capability().native_supported is False
     assert len(http._capability_probe_entries) == 1
+    assert b_deg._cached_instance_capability() is None
 
     # Concurrent multi-thread hits against memo stay consistent.
     monkeypatch.setattr(http, "post_json", _wire_probe_json_handler([], native=True))

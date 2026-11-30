@@ -27,7 +27,9 @@ from queue import Empty
 # 共用调度线程用导入时绑定的单调钟（同 threading.Timer）：调用方或测试替换 time.monotonic 只改它自己的计时，拨不动全进程的到期堆。
 from time import monotonic as _monotonic
 
+# 持久执行池的空闲工位默认保留时间。
 DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
+# 非驻留延迟任务执行工位在空闲后回收前的等待时间。
 DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
 
 

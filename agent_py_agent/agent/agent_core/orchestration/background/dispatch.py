@@ -29,6 +29,7 @@ from ..dispatch.params import DispatchExecutionPlan, DispatchParams
 from ..dispatch.tool_helpers import _dispatch_capability_config
 
 _BACKGROUND_LAUNCH_PREFIX = "subagent-start-"
+# 每个代理保留的近期已完成后台派发历史条数。
 _BACKGROUND_DISPATCH_HISTORY_LIMIT = 64
 _BACKGROUND_DISPATCH_REGISTRY_LOCK = threading.Lock()
 # 冻结原生 Thread 类型与启动函数（兼容 health_metrics.install_thread_start_counter 的 __wrapped__），

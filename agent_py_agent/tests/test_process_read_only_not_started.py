@@ -52,7 +52,7 @@ def _raising(error):
 @pytest.fixture
 def authority_unreadable(monkeypatch):
     """让只读方法都读不出权威，但不改 stop（stop 另有分支）。"""
-    for name in ("list_report", "status", "wait", "get"):
+    for name in ("list_page", "status", "wait", "get"):
         monkeypatch.setattr(process_registry, name, _authority_unreadable)
     return monkeypatch
 
@@ -272,7 +272,7 @@ def test_stop_with_cleanup_failure_stays_unknown(monkeypatch):
 @pytest.mark.parametrize("action", READ_ONLY_ACTIONS)
 def test_read_only_text_follows_not_started_even_on_cleanup_error(monkeypatch, action):
     error = ProcessSessionCleanupError(RuntimeError("commit failed"), {"session_id": "bg-test"}, (), False)
-    for name in ("list_report", "status", "wait", "get"):
+    for name in ("list_page", "status", "wait", "get"):
         monkeypatch.setattr(process_registry, name, _raising(error))
     outcome = ProcessSessionTool().execute({"action": action, "session_id": "bg-test", "__run_scope": SCOPE})
     assert outcome.effect_outcome == "not_started"

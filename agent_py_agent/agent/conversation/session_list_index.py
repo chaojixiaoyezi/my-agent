@@ -39,6 +39,7 @@ _REBUILD_BATCH = 128
 _LIST_CURSOR_TTL_SECONDS = 120
 # 一批展示最多读取的过滤键数及原文总量。
 _LIST_PAGE_MAX_KEYS = 100
+# 会话清单生成一页时允许读取的来源总字节数。
 _LIST_PAGE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 # 列表投影建表结论缓存上限；键为 (路径, dev, ino, kind)，值为建表提交后的 schema_version，超出按 LRU 淘汰。
 _LIST_PROJECTION_DDL_MEMO_ENTRIES = 4096

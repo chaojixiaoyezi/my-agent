@@ -102,21 +102,23 @@ def _mark_unknown(world, rec) -> None:
 
 
 def _statuses(world, rec) -> tuple[str, str]:
-    conn = world.repo._runtime_connect()
-    run = conn.execute("SELECT status FROM agent_runs WHERE agent_run_id=?", (rec["agent_run_id"],)).fetchone()
-    attempt = conn.execute("SELECT status FROM agent_attempts WHERE attempt_id=?", (rec["attempt_id"],)).fetchone()
+    with world.repo._runtime_connection() as conn:
+        run = conn.execute("SELECT status FROM agent_runs WHERE agent_run_id=?", (rec["agent_run_id"],)).fetchone()
+        attempt = conn.execute("SELECT status FROM agent_attempts WHERE attempt_id=?", (rec["attempt_id"],)).fetchone()
     return str(run[0]), str(attempt[0])
 
 
 def _task_run_closed(world) -> bool:
-    row = world.repo._runtime_connect().execute(
-        "SELECT closed_at FROM task_runs WHERE task_run_id=?", (world.main["task_run_id"],)).fetchone()
+    with world.repo._runtime_connection() as borrowed_runtime:
+        row = borrowed_runtime.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id=?", (world.main["task_run_id"],)).fetchone()
     return row[0] > 0
 
 
 def _events(world, event_type: str) -> list[dict]:
-    rows = world.repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events WHERE event_type=? ORDER BY rowid", (event_type,)).fetchall()
+    with world.repo._runtime_connection() as borrowed_runtime:
+        rows = borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type=? ORDER BY rowid", (event_type,)).fetchall()
     return [json.loads(row[0]) for row in rows]
 
 

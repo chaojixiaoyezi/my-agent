@@ -193,6 +193,12 @@ def test_fifo_wait_is_observed_per_lane_and_database_kind():
 
 
 @pytest.fixture
+def isolated_sqlite_pool_ledger(monkeypatch):
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+
+
+@pytest.fixture
 def pool(tmp_path):
     path = tmp_path / "health.sqlite"
 
@@ -208,6 +214,7 @@ def _db_row(pool):
     return sqlite_pool.sqlite_health_snapshot()["by_db"].get(str(pool.path))
 
 
+@pytest.mark.usefixtures("isolated_sqlite_pool_ledger")
 def test_pool_rows_split_in_use_idle_closing_and_queued(pool, monkeypatch):
     with pool.checkout() as conn:
         conn.execute("select 1").fetchone()
@@ -313,17 +320,22 @@ def test_status_health_samples_fds_off_the_request_thread(monkeypatch, pool):
     notice_hints.add("thread_batches", 3)
     monkeypatch.setattr(hm, "PARKED_NOTICE_HINTS", notice_hints)
     sampled_on = []
+    release_sample = threading.Event()
     real = status_module.sqlite_pool.connection_budget_snapshot
 
     def recording():
         sampled_on.append(threading.current_thread().name)
+        assert release_sample.wait(_WAIT)
         return real()
 
     monkeypatch.setattr(status_module.sqlite_pool, "connection_budget_snapshot", recording)
-    with pool.checkout() as conn:
-        conn.execute("select 1").fetchone()
-        first = status_module.status_health(_fake_server())
-    assert first["sampled"]["state"] == "initializing" and "fds" not in first["sampled"]
+    try:
+        with pool.checkout() as conn:
+            conn.execute("select 1").fetchone()
+            first = status_module.status_health(_fake_server())
+        assert first["sampled"]["state"] == "initializing" and "fds" not in first["sampled"]
+    finally:
+        release_sample.set()
     deadline = time.monotonic() + _WAIT
     while status_module._sample_view().generation("process") is None and time.monotonic() < deadline:
         time.sleep(0.01)

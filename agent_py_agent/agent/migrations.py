@@ -40,6 +40,7 @@ except ImportError:
 
 # 迁移串行化用的 PG 事务级 advisory lock key（固定常量）；保证多进程迁移互斥（无物理单位）。
 _ADVISORY_LOCK_KEY = 7242319002  # 迁移串行用的 PG advisory lock key
+# 在线数据库迁移在确认未开始写入前争取执行锁的最长时间。
 _ONLINE_LOCK_WAIT_SECONDS = 300
 
 

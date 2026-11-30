@@ -81,7 +81,8 @@ def test_every_corrective_request_fits_same_budget(monkeypatch, reason):
         assert budget._request_tokens(candidate) <= 1472
         start, end, _, part = segment_part(candidate.prompt)
         attempts[start] = attempts.get(start, 0) + 1
-        if attempts[start] == 1:
+        # 在共享纠正额度内同时覆盖多个失败片段，其余片段继续验证完整连续覆盖。
+        if len(attempts) <= 2 and attempts[start] == 1:
             return invalid
         covered.append((start, end, part))
         return ModelResponse(text="完整事实摘要", backend="fake")
@@ -91,7 +92,8 @@ def test_every_corrective_request_fits_same_budget(monkeypatch, reason):
     budget.generate_bounded_compact_response(request, preserve_complete_fallback=True)
     assert "".join(part for _, _, part in covered) == json.dumps(request.messages, ensure_ascii=False)
     assert all(a[1] == b[0] for a, b in zip(covered, covered[1:]))
-    assert max(attempts.values()) == 2
+    assert len(covered) > 2
+    assert list(attempts.values()).count(2) == 2 and max(attempts.values()) == 2
 
 
 def test_many_message_summary_avoids_whole_json_copy(monkeypatch):

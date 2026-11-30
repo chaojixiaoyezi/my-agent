@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
@@ -19,11 +20,15 @@ from agent_py_agent.agent.collaboration.models import AgentCapability
 from agent_py_agent.agent.collaboration.store import CollaborationStore
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+from agent_py_agent.agent.io.sqlite_pool import invalidate
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.session_lock.store import SessionLockStore
 from agent_py_agent.agent.subagents.manager import SubAgentManager
-from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+from agent_py_agent.agent.subagents.services.persistence.run_index import (
+    SubagentRunIndex,
+    SubagentRunIndexUnavailable,
+)
 
 
 def _portable(monkeypatch):
@@ -228,22 +233,73 @@ def test_runtime_concurrent_reinstall_is_stamped_once(tmp_path, monkeypatch, cap
 
 
 @pytest.mark.parametrize('portable', [False, True])
-def test_run_projection_rebuilds_canonical_sources_before_cached_manager_creates(tmp_path, monkeypatch, portable):
+@pytest.mark.parametrize('repair', ['explicit', 'background'])
+@pytest.mark.parametrize('disruption', ['missing', 'older'])
+def test_run_projection_rebuilds_canonical_sources_before_cached_manager_creates(
+    tmp_path, monkeypatch, portable, repair, disruption,
+):
     if portable:
         _portable(monkeypatch)
     manager = SubAgentManager(tmp_path / 'subagents', workspace_root=tmp_path)
     first = manager.create_run(goal='first fixture')
-    index = manager.persistence.run_index
-    _family(index.path)
-    assert index.coverage()['complete'] is False
-    with pytest.raises(RuntimeError, match='coverage is partial'):
+    service = manager.persistence
+    index = service.run_index
+    if disruption == 'missing':
+        _family(index.path)
+    else:
+        with index.connect() as db:
+            db.execute("UPDATE meta SET value=2 WHERE key='schema'")
+    with pytest.raises(SubagentRunIndexUnavailable) as cold_read:
         index.active_counts()
-    report = manager.persistence.backfill_run_index()
+    if disruption == 'missing':
+        assert isinstance(cold_read.value.__cause__, FileNotFoundError)
+        assert not index.path.exists()
+    else:
+        assert cold_read.value.schema_upgrade_required
+    if repair == 'explicit':
+        report = service.backfill_run_index()
+    else:
+        with pytest.raises(SubagentRunIndexUnavailable):
+            service.prepare_run_index_for_read()
+        worker = service._run_index_maintenance_thread
+        assert worker is not None
+        worker.join(timeout=8)
+        assert not worker.is_alive()
+        report = service._run_index_maintenance_report
     assert report['complete'] is True and not report['errors'], report
     assert first.id in index.known_ids((first.id,))
     second = manager.create_run(goal='second fixture')
     assert second.id != first.id
     assert manager.persistence.run_index is index
+
+
+def test_run_projection_does_not_replace_future_schema(tmp_path):
+    index = SubagentRunIndex(tmp_path)
+    future_schema = 1000
+    with index.connect() as db:
+        db.execute("UPDATE meta SET value=? WHERE key='schema'", (future_schema,))
+
+    with pytest.raises(SubagentRunIndexUnavailable) as observed:
+        index.prepare_inventory()
+    assert not observed.value.schema_upgrade_required
+    with pytest.raises(SubagentRunIndexUnavailable, match='exceeds'):
+        with index.connect():
+            pytest.fail('更高代次不能借出写连接')
+
+    with closing(sqlite3.connect(index.path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() == (future_schema,)
+
+
+def test_run_projection_does_not_create_main_with_retained_sidecar(tmp_path):
+    index = SubagentRunIndex(tmp_path)
+    invalidate(index.path)
+    retained = Path(f'{index.path}-wal')
+    assert retained.exists()
+    before = retained.stat()
+    index.path.unlink()
+    with pytest.raises(SubagentRunIndexUnavailable, match='FileNotFoundError'):
+        index.prepare_inventory()
+    assert not index.path.exists() and retained.stat() == before
 
 
 @pytest.mark.parametrize('portable', [False, True])
@@ -350,6 +406,12 @@ def test_projection_reinstall_precedes_first_read_transaction(tmp_path, monkeypa
         else:
             source.write_text('{}')
     _family(path)
+    if kind == 'subagent_run_index':
+        with pytest.raises(SubagentRunIndexUnavailable, match='FileNotFoundError'):
+            read()
+        assert not path.exists()
+        if not abort_first:
+            index.prepare_inventory()
     if abort_first:
         with pytest.raises(RuntimeError, match='injected business failure'):
             with index.connect() as db:

@@ -49,9 +49,7 @@ from agent_py_agent.tests._tool_runtime_harness import (
 from agent_py_agent.tests.test_gateway_agent_control_service import _bound_agent_tree
 from agent_py_agent.tests.test_plugin_tool_gate_execution import _Harness, _Probe
 from agent_py_agent.tests.test_shutdown_turn_resume import (
-    _claim_again,
     _gateway,
-    _processing,
     _real_agent,
     _reply,
 )
@@ -358,8 +356,18 @@ def test_i4_gateway_resume_reasks_plugin_and_needs_new_decision(tmp_path, monkey
     agent = _real_agent(tmp_path, plugin_events_enabled=True)
     paths = _gateway(agent)
     owner = agent.home_paths.owner_id
-    path = _processing(paths, "gate-i4", prompt="读取当前目录", client_capabilities={"tool_approval": True},
-        conversation={"canonical_user_id": owner, "channel": "chat", "channel_conversation_id": "i4-gate", "channel_user_id": owner})
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+    )
+
+    _, pending_path, _ = submit_gateway_ask(paths, params=GatewayAskParams(
+        prompt="读取当前目录", chat_session_id="i4-gate", canonical_user_id=owner,
+        channel_user_id=owner, interactive_approvals=True))
+    first_claim = claim_request(paths, pending_path)
+    assert first_claim is not None
+    path = first_claim.path
     first = request_execution._handle_gateway_request(agent, path)
     assert first.get("restart_resume") and len(harness.sent) == 1, json.dumps({key: first.get(key) for key in ("error", "error_code", "user_error")}, ensure_ascii=False)
     chunks = path.with_suffix(".chunks.jsonl")
@@ -371,10 +379,17 @@ def test_i4_gateway_resume_reasks_plugin_and_needs_new_decision(tmp_path, monkey
     monkeypatch.setattr(store_claims, "process_identity_is_live", lambda _identity: False)
     monkeypatch.setattr(stream_approval, "wait_for_gateway_permission_decision", original_wait)
     successor = _real_agent(tmp_path, plugin_events_enabled=True)
-    recovered = recover_gateway_processing_requests(paths, startup=True, agent=successor, planned_restart=True)
+    from agent_py_agent.agent.gateway_parts import daemon_metadata
+    original_process = read_json_file(path)["lease_process_identity"]
+    observe_liveness = daemon_metadata.process_identity_is_live
+    with monkeypatch.context() as observed_predecessor:
+        observed_predecessor.setattr(daemon_metadata, "process_identity_is_live", lambda identity:
+            False if identity == original_process else observe_liveness(identity))
+        recovered = recover_gateway_processing_requests(paths, startup=True, agent=successor, planned_restart=True)
     assert recovered["requeued"] == 1
     assert read_json_file(paths.inbox / path.name)["active_turn_recovery"]["cause"] == "gateway_safe_restart"
-    _claim_again(paths, path)
+    claim = claim_request(paths, paths.inbox / path.name)
+    assert claim is not None and claim.request_id == path.stem and claim.lease_epoch == first_claim.lease_epoch + 1
     results = []
     waiter = threading.Thread(target=lambda: results.append(request_execution._handle_gateway_request(successor, path)))
     waiter.start()

@@ -101,8 +101,12 @@ def test_health_cursor_preserves_v4_rows_and_ties(tmp_path):
                                                             after=first['next_cursor'])
     assert [item.workflow_run_id for item in second['runs']] == ['c']
     with closing(sqlite3.connect(tmp_path / 'data/workflow_run_index.sqlite3')) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 4
+    with index.connection() as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 5
         assert "updated_at" not in {row[1] for row in conn.execute('PRAGMA table_info(runs)')}
+    migrated = WorkflowRunStore(tmp_path).sample_runs_readonly(workflow_id='flow', limit=3)
+    assert [item.workflow_run_id for item in migrated['runs']] == ['a', 'b', 'c']
 
 
 def test_report_sample_size_is_loaded_from_config(tmp_path, monkeypatch):

@@ -58,22 +58,26 @@ def _set_scope(native, name, scope, key):  # noqa: F811
 # 函数用途: 经原生workflows.run产生一条副作用未开始、可续跑的暂停运行。
 def _paused(native, agent, monkeypatch, space, key):  # noqa: F811
     """在首个副作用之前注入一次停止：运行落为可续跑暂停，副作用未开始（原生无需对账）。"""
-    real, armed = workflow_engine._check_stop, [True]
+    from agent_py_agent.agent.workflows import dag_scheduler
+
+    armed = [True]
 
     # LLM: 仅首次进入时抛出一次中断信号，后续调用恢复原停止检查。
     # 函数用途: 在首个步骤副作用开始前构造一次确定性暂停。
-    def stop_once():
-        if armed:
-            armed.clear()
-            raise InterruptedError('simulated stop before the first effect')
-        return real()
+    def stop_once(real):
+        def check():
+            if armed:
+                armed.clear()
+                raise InterruptedError('simulated stop before the first effect')
+            return real()
+        return check
 
     before = {row.workflow_run_id for row in _runs(agent)}
-    monkeypatch.setattr(workflow_engine, '_check_stop', stop_once)
-    try:
+    with monkeypatch.context() as patch:
+        for module in (workflow_engine, dag_scheduler):
+            patch.setattr(module, '_check_stop', stop_once(module._check_stop))
         call(native, 'workflows.run', {'workflow_ref': 'r1-flow', 'space_id': space}, idempotency_key=key)
-    finally:
-        monkeypatch.setattr(workflow_engine, '_check_stop', real)
+    assert not armed, '原执行路径必须经过注入点'
     [paused] = [row for row in _runs(agent) if row.workflow_run_id not in before]
     assert (paused.status, paused.effect_outcome) == ('paused_for_resume', 'not_started')
     assert not paused.steps[0].escalation_result.get('effect_started') and not paused.steps[0].output_snapshot
@@ -488,6 +492,7 @@ def test_policy_resume_behind_a_claim_holder_refuses_revoked_run_without_any_wri
         assert (fresh_status, fresh['data']['state']) == (200, 'blocked'), fresh
         assert store.load_run(fresh_id).status == 'skipped'
     entered, release = threading.Event(), threading.Event()
+    promoted_workers = set()
     if policy == 'queue':
         real_run = ScriptRunner.run_script
 
@@ -495,6 +500,9 @@ def test_policy_resume_behind_a_claim_holder_refuses_revoked_run_without_any_wri
         # 函数用途: 精确打开排队控制进入真实执行期（持execution_lock）的并发观测窗口。
         def gated(self, *args, **kwargs):
             if not entered.is_set():
+                thread = threading.current_thread()
+                if thread.name == 'workflow-queue-' + tickets[0]['nonce']:
+                    promoted_workers.add(thread.ident)
                 entered.set()
                 assert release.wait(20)
             return real_run(self, *args, **kwargs)
@@ -522,7 +530,9 @@ def test_policy_resume_behind_a_claim_holder_refuses_revoked_run_without_any_wri
                 503, 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING', 'not_started', []), exec_competing
             assert {'key': 'reason_code', 'value': 'control_already_pending'} in exec_competing['error']['details']
             assert _evidence(agent, waiting, holder, fresh_id) == running_snapshot
-            assert [entry['run_id'] for entry in _queue_tickets(agent)] == [fresh_id] and _queue_workers() <= workers
+            assert len(promoted_workers) == 1
+            assert [entry['run_id'] for entry in _queue_tickets(agent)] == [fresh_id]
+            assert _queue_workers() <= workers | promoted_workers
         else:
             key, revision = 'r3h-resume-after-' + tag, store.load_run(waiting).revision
             ok(native, 'workflow_runs.resume', {'workflow_run_id': waiting}, idempotency_key=key,
@@ -583,10 +593,16 @@ def test_queued_resume_refused_at_execution_replays_honestly(native, monkeypatch
     _set_scope(native, 'r1-flow', {'scope_mode': 'spaces', 'space_ids': [other]}, 'r3f-scope-other-0001')
     ok(native, 'workflow_runs.cancel', {'workflow_run_id': holder}, idempotency_key='r3f-cancel-holder-01',
        expected_revision=store.load_run(holder).revision)
-    for thread in [row for row in threading.enumerate() if row.name == worker]:
-        thread.join(20)
-    assert not any(row.name == worker for row in threading.enumerate())
-    current = store._read(waiting, 'run.json')
+    deadline = time.monotonic() + 20
+    while True:
+        current = store._read(waiting, 'run.json')
+        if (_queue_tickets(agent) == []
+                and current.get('concurrency_claim', {}).get('phase') == 'released'
+                and not any(row.name == worker for row in threading.enumerate())):
+            break
+        # 仲裁器在持有者退出后才创建队列线程，当前线程列表不能证明原票据已结清。
+        assert time.monotonic() < deadline, current
+        time.sleep(0.02)
     assert _queue_tickets(agent) == [] and current['concurrency_claim']['phase'] == 'released'
     assert key not in current.get('control_operations', {})
     assert (current['status'], current['revision']) == ('paused_for_resume', revision)

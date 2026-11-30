@@ -18,7 +18,7 @@ import pytest
 from agent_py_agent.agent.tooling import _filesystem_find as find
 from agent_py_agent.agent.tooling import _filesystem_helpers as helpers
 from agent_py_agent.agent.tooling import _filesystem_search as search
-from agent_py_agent.agent.tooling import shell
+from agent_py_agent.agent.tooling import process_pipe_pump, shell
 from agent_py_agent.agent.tooling._filesystem_read import FileSystemAccessOptions
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
 
@@ -33,6 +33,13 @@ def fd_balance():
     yield
     if before is not None:
         assert_fd_unchanged(before)
+
+
+@pytest.fixture
+def native_pipe_pump_ready():
+    if os.name == 'posix':
+        watcher = process_pipe_pump.watch_native_reads({}, lambda _error: None)
+        assert watcher.done.wait(2)
 
 
 def _tool(root, kind):
@@ -242,7 +249,9 @@ def test_shell_backoff_only_matches_readonly_wide_runtime_targets(tmp_path, monk
         assert set(ARCHIVES) <= set(facts['excluded_directories_hint'])
 
 
-def test_shell_runtime_search_returns_partial_output_and_structured_backoff(tmp_path, monkeypatch, fd_balance):
+def test_shell_runtime_search_returns_partial_output_and_structured_backoff(
+    tmp_path, monkeypatch, native_pipe_pump_ready, fd_balance,
+):
     root = tmp_path / 'data'
     root.mkdir()
     monkeypatch.setenv('MY_AGENT_HOME', str(root))

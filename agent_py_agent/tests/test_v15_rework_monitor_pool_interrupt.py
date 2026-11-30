@@ -30,6 +30,7 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.conversation.claim_execution_binding import current_claim_execution
 from agent_py_agent.agent.conversation.control_commands import conversation_request_interrupt_name
 from agent_py_agent.agent.conversation.run_claim import conversation_claim_interrupt_name
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.scheduler.control import cancel_monitor
 from agent_py_agent.agent.scheduler.execution import _run_with_claim_interrupts
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
@@ -48,8 +49,34 @@ def _fd_count():
     return len(os.listdir(root))
 
 
+def _retire_idle_projections(case):
+    # 等原用量投影追加结束，再退役两个精确派生库的闲置连接。
+    usage = case.store.model_usage
+    assert usage.wait_window_sources(5)
+    retire_parked_runtime_connections(usage._source_index().path)
+    retire_parked_runtime_connections(case.store.observations._index.path)
+
+
 @pytest.fixture
 def case(tmp_path, monkeypatch):
+    from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
+    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
+    from agent_py_agent.agent.scheduler import monitor_pool
+    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+        owner_capacity_dir,
+    )
+
+    # 此处验证同一物理 worker 清除取消标志；固定真实单工位池，排除宿主自动扩容和线程分派顺序。
+    pool = monitor_pool.MonitorPool(max_workers=1)
+    monkeypatch.setattr(monitor_pool, 'shared_monitor_pool', lambda **_limits: pool)
+    monitor_workers = {}
+    execute_monitor = pool._execute
+
+    def observed_monitor(owner_home, monitor_id, run_id, *args, **kwargs):
+        monitor_workers[monitor_id] = get_ident()
+        return execute_monitor(owner_home, monitor_id, run_id, *args, **kwargs)
+
+    monkeypatch.setattr(pool, '_execute', observed_monitor)
     agent = _agent(tmp_path)
     home = agent.home_paths.owner_home_dir
     scripts = ScriptStore(home, workspace_root=tmp_path)
@@ -120,7 +147,7 @@ print(json.dumps({{'step': {index}}}))
         repo=agent.scheduler_repository, scheduler=scheduler, channels=channels,
         workflows=WorkflowStore(home, workspace_root=tmp_path), runs=WorkflowRunStore(home),
         root=tmp_path, calls=calls, threads=threads, markers=markers, completed=completed,
-        process_exits=process_exits)
+        process_exits=process_exits, monitor_workers=monitor_workers)
     try:
         yield value
     finally:
@@ -128,6 +155,10 @@ print(json.dumps({{'step': {index}}}))
             thread.join(timeout=30)
             assert not thread.is_alive(), 'scheduler tick did not release its claim'
         service.monitor_pool.shutdown()
+        retire_idle_connections(now=float('inf'), path=agent.subagents.persistence.run_index.path)
+        capacity_directory = owner_capacity_dir(agent)
+        if capacity_directory is not None:
+            retire_idle_connections(now=float('inf'), path=capacity_directory / OWNER_CAPACITY_DATABASE_NAME)
 
 
 def _schedule(case, name, *, fail=False):
@@ -237,6 +268,7 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
+    _retire_idle_projections(case)
     fd_before, delivery_before, call_before = fd_baseline(case.home), len(case.channels.attempts), len(case.calls)
     run = _schedule(case, 'stopped')
     thread, errors = _start(case, run)
@@ -273,21 +305,24 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     assert _claim(binding)['status'] == 'cancelled'
     assert not is_interruptible_registered(conversation_request_interrupt_name(run.signal.root_task_id))
     assert not is_interruptible_registered(conversation_claim_interrupt_name(binding.claim_id))
+    _retire_idle_projections(case)
     assert_fd_unchanged(fd_before, case.home)
 
     # C：原 worker 必须清旗；取消操作仅在 worker 退出后结为 UNKNOWN 并释放 scope 锁。
+    stopped_worker = case.monitor_workers[run.job['job_id']]
     probe = case.service.monitor_pool.submit(case.home, run.job['job_id'], 'r3-reuse-probe',
         partial(_run_with_claim_interrupts, (), Event(), lambda: (get_ident(), is_interrupted())))
-    assert probe.result(timeout=2) == (case.calls[call_before][1], False)
+    assert probe.result(timeout=2) == (stopped_worker, False)
     # 保留原 pending wake；取消操作的 scope 锁只在 worker 退出后释放，新的真实定时线程可正常完成。
     next_run = _schedule(case, 'fresh')
     case.scheduler = BackgroundMainAgentScheduler({'runtime': case.scheduler.runtime,
         'store': case.store, 'scheduler_service': case.service})
     _join(*_start(case, next_run, thread_only=True))
     _assert_done(case, next_run)
-    assert {call[1] for call in case.calls[call_before:]} == {case.calls[call_before][1]}
+    assert case.monitor_workers[next_run.job['job_id']] == stopped_worker
     assert case.store.tasks.load(run.signal.root_task_id).status == ('cancelled' if sender == 'cancel_monitor' else 'active')
     assert len(case.channels.attempts) == delivery_before + 1
+    _retire_idle_projections(case)
     assert_fd_unchanged(fd_before, case.home)
 
 
@@ -380,6 +415,7 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
+    _retire_idle_projections(case)
     fd_before, delivery_before = fd_baseline(case.home), len(case.channels.attempts)
     run = _schedule(case, 'failed', fail=True)
     _join(*_start(case, run))
@@ -398,6 +434,7 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     assert receipt.delivery_status == 'sent'
     assert 'SCRIPT' in envelope.content
     assert history[0]['error_code']
+    _retire_idle_projections(case)
     assert_fd_unchanged(fd_before, case.home)
 
 

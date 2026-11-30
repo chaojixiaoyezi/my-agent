@@ -378,7 +378,7 @@ class TestChatCommandArguments:
 class TestChatCommandRuntime:
     """测试 chat 命令运行时分发。"""
 
-    def test_cmd_chat_passes_plain_config_object(self):
+    def test_cmd_chat_passes_plain_config_object(self, tmp_path):
         """非 TTY plain 路径应传 RunPlainConfig，而不是散装 kwargs。"""
         from agent_py_agent.cli.chat import cmd_chat
         from agent_py_agent.cli.chat_parts.plain_state import RunPlainConfig
@@ -391,7 +391,10 @@ class TestChatCommandRuntime:
             memory_limit=5,
         )
         agent = MagicMock()
-        agent.config.agent_name = "myagent"
+        from agent_py_agent.agent.settings.config import AgentConfig
+
+        agent.config = AgentConfig(agent_name="myagent")
+        agent.root = tmp_path
         session_manager = MagicMock()
         session_manager.create_session.return_value = SimpleNamespace(session_id="sess-test")
 
@@ -407,7 +410,7 @@ class TestChatCommandRuntime:
         assert cfg.agent is agent
         assert cfg.current_session_id == "sess-test"
 
-    def test_cmd_chat_plain_uses_plain_even_with_prompt_toolkit(self):
+    def test_cmd_chat_plain_uses_plain_even_with_prompt_toolkit(self, tmp_path):
         """--plain 要绕开 TUI，避免 prompt_toolkit 重绘吞掉普通输出。"""
         from agent_py_agent.cli.chat import cmd_chat
 
@@ -420,7 +423,10 @@ class TestChatCommandRuntime:
             plain=True,
         )
         agent = MagicMock()
-        agent.config.agent_name = "myagent"
+        from agent_py_agent.agent.settings.config import AgentConfig
+
+        agent.config = AgentConfig(agent_name="myagent")
+        agent.root = tmp_path
         session_manager = MagicMock()
         session_manager.create_session.return_value = SimpleNamespace(session_id="sess-test")
 

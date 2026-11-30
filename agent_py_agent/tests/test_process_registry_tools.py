@@ -102,6 +102,7 @@ def test_signal_snapshot_skips_zombies(monkeypatch, with_live):
     monkeypatch.setattr(registry.os, 'getpgid', lambda pid: 200)
     monkeypatch.setattr(registry, '_same_process', lambda *args: True)
     monkeypatch.setattr(registry, '_process_is_zombie', lambda pid: pid == 200)
+    monkeypatch.setattr(registry, 'pidfd_supported', lambda: False)
     kill, killpg = Mock(), Mock()
     monkeypatch.setattr(registry.os, 'kill', kill)
     monkeypatch.setattr(registry.os, 'killpg', killpg)

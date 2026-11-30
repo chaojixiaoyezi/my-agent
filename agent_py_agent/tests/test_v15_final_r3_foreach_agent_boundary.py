@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.business_api import (
     bind_business_context,
     execute_business,
 )
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.workflows.agent_steps import WorkflowAgentSteps
@@ -494,6 +495,8 @@ def test_resource_delta_is_zero_at_all_boundary_exits(business, outcome, record_
                 task_run_id='resource-original-run', result_refs=('original-result',)))
     assert call(case, 'workflow_runs.get', {'workflow_run_id': original.workflow_run_id})['ok']
     engine = case.services.workflows._engine(case.scope_actor)
+    guidance_index = case.conversations.guidance.ledger._pending.path
+    retire_parked_runtime_connections(guidance_index)
     before = resource_count()
     if outcome == 'exception':
         error = OSError('simulated admission observation error')
@@ -514,6 +517,7 @@ def test_resource_delta_is_zero_at_all_boundary_exits(business, outcome, record_
             assert receipt['ok'], receipt
             assert run_store(case).load_run(original.workflow_run_id).status == (
                 'cancelled' if outcome == 'cancellation' else 'succeeded')
+    retire_parked_runtime_connections(guidance_index)
     delta = resource_count() - before
     record_property('fd_delta' if os.name != 'nt' else 'handle_delta', delta)
     assert delta == 0

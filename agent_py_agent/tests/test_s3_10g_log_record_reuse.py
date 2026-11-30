@@ -16,6 +16,11 @@ import pytest
 
 from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.local_storage import LocalStore
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 @pytest.mark.parametrize("caller_scope", [False, True], ids=["no-scope", "caller-scope"])

@@ -21,6 +21,7 @@ from agent_py_agent.tests.test_v15_rework_monitor_pool_interrupt import (
     _assert_occupied,
     _await_step,
     _join,
+    _retire_idle_projections,
     _schedule,
     _start,
 )
@@ -59,6 +60,7 @@ def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_complet
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
+    _retire_idle_projections(case)
     fd_before = fd_baseline(case.home)
     repo = case.agent.subagents.runtime_db
     execute = script_runner._execute
@@ -161,6 +163,7 @@ def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_complet
     assert mutation is not None and fresh_run is not None
     assert mutation['state'] == 'STABLE' and mutation['attempt_id'] == fresh_run['current_attempt_id']
     assert case.store.tasks.load(stopped.signal.root_task_id).status == 'cancelled'
+    _retire_idle_projections(case)
     assert_fd_unchanged(fd_before, case.home)
 
 

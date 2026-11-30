@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import json
-import shlex
 import shutil
 import sys
 import threading
@@ -249,8 +248,9 @@ def test_live_agent_original_executor_rechecks_owner_network_before_spawn(tmp_pa
                                             parent_id=child.id, root_id=child.root_id, depth=1)
     task = child if executor == "child" else grandchild if executor == "grandchild" else None
     base = agent.subagents.runner_context.build_execution_context(task.id).write_boundary if task else {}
-    code = f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{toy_http.server_port}/', timeout=2).status)"
-    command = "/usr/bin/python3 -c " + shlex.quote(code)
+    from agent_py_agent.tests.test_im_subagent_permission_matrix import _fixture_http_command
+
+    command = _fixture_http_command(f"http://127.0.0.1:{toy_http.server_port}/", interpreter="/usr/bin/python3")
     for phase in ("valid", "damaged", "disabled", "repaired"):
         if phase == "damaged":
             path.write_text("{damaged-json")

@@ -74,10 +74,15 @@ from .daily import (
 
 CURATOR_TRANSACTION_SCHEMA_VERSION = "my-agent.memory-curator-transaction.v1"
 _RECOVERY_CURSOR_VERSION = 1
+# 内存整理回滚恢复扫描每页可容纳的候选清单条数。
 _RECOVERY_PAGE_ENTRIES = 32
+# 内存整理回滚恢复游标文件可读取的最大字节数。
 _RECOVERY_CURSOR_BYTES = 64 * 1024
+# 内存整理回滚清单可读写的最大字节数。
 _RECOVERY_MANIFEST_BYTES = 4 * 1024 * 1024
+# 内存整理回滚恢复单轮切片允许的处理时间。
 _RECOVERY_SLICE_SECONDS = 0.05
+# 内存整理回滚恢复清单扫描一轮后安排下次扫描的基础间隔。
 _RECOVERY_RESCAN_SECONDS = 300
 logger = logging.getLogger(__name__)
 

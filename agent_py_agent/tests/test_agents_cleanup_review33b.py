@@ -234,11 +234,11 @@ def test_parallel_owner_admissions_are_local_to_exact_repository(tmp_path, monke
     observations, errors, results = [], [], []
     barrier = threading.Barrier(2)
     check = OwnerQuotaAdmission.check
-    def checked(admission, changes):
+    def checked(admission, changes, **kwargs):
         rows = list(changes)
         observations.append({'thread': threading.current_thread().name,
             'owner': str(admission._enforcer.owner_root), 'paths': [str(item.path) for item in rows]})
-        return check(admission, rows)
+        return check(admission, rows, **kwargs)
     def promote(index):
         try:
             barrier.wait(5)

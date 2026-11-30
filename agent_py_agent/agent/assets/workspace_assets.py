@@ -58,8 +58,11 @@ _LOGGER = logging.getLogger(__name__)
 # 根与集合的已提交列表共享同一有界驻留表。权限与文件系统访问每次单独核验。
 _CATALOG_KINDS = ('script', 'workflow')
 _CATALOG_HIDDEN_FIELDS = frozenset({'code', 'entrypoint_path', 'steps', 'body_markdown'})
+# 资产目录对外显示一页最多容纳的行数。
 _CATALOG_PAGE_ROWS = 256
+# 资产清单分段读取或展示时单批最多处理的行数。
 _ASSET_LIST_CHUNK_ROWS = 32
+# 资产目录扫描每个切片最多处理的目录项数。
 _CATALOG_SCAN_SLICE_ENTRIES = 256
 _CATALOG_COLD_MAX_BYTES = MAX_ASSET_BYTES
 # 手工更改叶文件可能不刷新集合目录，完整验证须定期重做。

@@ -30,6 +30,7 @@ from agent_py_agent.agent.agent_core.model.context_pressure import (
     preflight_context_pressure_response,
     projected_model_context_components,
 )
+from agent_py_agent.agent.agent_core.runtime.context_compactor import runtime_compact_policy
 from agent_py_agent.agent.backends import http
 from agent_py_agent.agent.backends.base import BackendOptions
 from agent_py_agent.agent.backends.http import HttpBackend
@@ -47,7 +48,10 @@ from agent_py_agent.agent.conversation.compact_progress import (
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import request_context, request_execution
+from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.recovery import _finish_gateway_conversation_claim
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.settings.model_scope import selected_model_scope
 from agent_py_agent.tests import test_active_turn_compact_projection as active_turn_tests
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case
@@ -455,7 +459,7 @@ def test_tool_context_window_overflow_is_a_structured_trigger_source() -> None:
 
 _WINDOW = 90_000
 _OUTPUT = 10_000
-# 输入上限 = min(90% × 90_000 = 81_000, 90_000 − 10_000 = 80_000)。
+# 物理输入上限；预检还为同一窗口内的摘要保留输出。
 _GATEWAY_CEILING = 80_000
 # 供应商实际 = 本地估算 × 0.7，即估算偏高约 43%。
 _RATIO = 0.7
@@ -539,7 +543,7 @@ def _fake_provider_http(monkeypatch):
 
 
 # LLM: 正式触发键显式90%，输出预留仍10000；仅模型及HTTP末端替身，原接受门、观测和CAS不替换。
-# 函数用途: 准备具有明确80000输入上限的两回合Gateway校准场景。
+# 函数用途: 准备有明确物理上限及有效触发线的两回合 Gateway 校准场景。
 def _gateway_case(tmp_path, monkeypatch, *, ratio):
     fixture = _history_request(tmp_path, mode="disabled", tools=True, original_window=_WINDOW, history_repeat=500)
     agent = fixture.agent
@@ -577,14 +581,10 @@ def _gateway_case(tmp_path, monkeypatch, *, ratio):
     )
 
 
-# LLM: 测试直接调用业务执行入口，须按原准确任务身份结束其固定租约，不清理其它请求或绕过认领合同。
-# 函数用途: 用真实claims终态入口释放本例请求的执行车道。
 def _finish_turn(case, request_id: str) -> None:
-    """按 Gateway 终态收尾的同一结构化调用释放该请求钉住的执行车道（测试直接调 _run_gateway_ask，不经请求终态）。"""
-    case.agent.conversation_store.claims.finish({
-        "thread_id": case.thread_id, "expected_task_id": f"gateway:{request_id}", "recover_same_task_only": True,
-        "status": "finished", "runtime_facts": {"execution_source": "gateway", "request_id": request_id},
-    })
+    """直接执行 ask 的夹具仍沿原终态入口释放该请求的认领和 pin。"""
+    payload = read_json_file(case.fixture.paths.processing / f"{request_id}.json")
+    _finish_gateway_conversation_claim(payload, request_id, case.agent.conversation_store)
 
 
 # LLM: 只在隔离临时目录写第二回合处理中记录，沿原会话身份构造真实Gateway上下文，不复用旧attempt。
@@ -645,9 +645,9 @@ def _expected_sizes(case, calibration, *, fits: bool):
     candidate_raw = min(case.candidates)
     expected_before = calibrated_compact_request_tokens(before_raw, calibration)
     expected_candidate = calibrated_compact_request_tokens(candidate_raw, calibration)
-    assert before_raw >= _GATEWAY_CEILING and candidate_raw >= _GATEWAY_CEILING, (before_raw, candidate_raw)
-    assert expected_before >= _GATEWAY_CEILING, (before_raw, expected_before)
-    assert (expected_candidate < _GATEWAY_CEILING) == fits, (candidate_raw, expected_candidate)
+    assert before_raw >= case.ceiling and candidate_raw >= case.ceiling, (before_raw, candidate_raw)
+    assert expected_before >= case.ceiling, (before_raw, expected_before)
+    assert (expected_candidate < case.ceiling) == fits, (candidate_raw, expected_candidate)
     return expected_before, expected_candidate
 
 
@@ -674,7 +674,7 @@ def _assert_failure_snapshot_is_calibrated(case, sink, expected_before, expected
     failed = _phase(sink.progress, "failed")
     assert failed["error_code"] == "COMPACT_CANDIDATE_TOO_LARGE"
     assert failed["candidate_tokens"] == expected_candidate
-    assert failed["input_ceiling_tokens"] == _GATEWAY_CEILING
+    assert failed["input_ceiling_tokens"] == case.ceiling
     assert len(case.business) == 1 and thread.compact_generation == 0
     assert thread.compact_failure_code == "COMPACT_CANDIDATE_TOO_LARGE"
     # 失败路径的线程快照是压缩前的校准值（无观测时就是原始值），不被原始估算误导。
@@ -688,12 +688,19 @@ def _assert_failure_snapshot_is_calibrated(case, sink, expected_before, expected
 def test_gateway_recovery_measures_candidates_with_the_preflight_calibration(tmp_path, monkeypatch, scenario):
     case = _gateway_case(tmp_path, monkeypatch, ratio=None if scenario == "no_observation" else _RATIO)
     calibration = _first_turn(case, observed=scenario != "no_observation")
+    thread = case.agent.conversation_store.threads.require(case.thread_id)
+    with selected_model_scope(case.agent, thread_id=case.thread_id):
+        policy = runtime_compact_policy(case.agent, thread=thread)
+    assert policy.context_window_tokens == _WINDOW
+    case.ceiling = policy.trigger_tokens
+    assert 0 < case.ceiling <= _GATEWAY_CEILING
     # 第二回合：大段新需求让完整请求越过上限；候选原始计量也越过上限，只有按观测折算后才可能放下。
     # 默认工具延迟展开和提示精简后，增加合成新需求；原生工具协议补回合结束契约后固定开销变大，合成新需求相应减小。
     # 具体压缩前/候选大小仍由_expected_sizes实测断言。
     # 保持80K输入上限、0.7校准率，以及「仅校准后放得下/校准后仍超限/无观测」三个场景。
     sink = _ProgressSink()
-    context = _second_turn(case, "材料核对项。" * (11_500 if scenario == "calibrated_too_large" else 7_800), sink)
+    repeats = {"calibrated_fit": 6_550, "calibrated_too_large": 11_500, "no_observation": 7_800}
+    context = _second_turn(case, "材料核对项。" * repeats[scenario], sink)
     fits = scenario == "calibrated_fit"
     if fits:
         assert request_execution._run_gateway_ask(context).response == "资料整理完成。"

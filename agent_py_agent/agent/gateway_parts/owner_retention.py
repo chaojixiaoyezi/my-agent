@@ -189,6 +189,7 @@ _RECEIPT_PARTITION_MONTH = re.compile(r'[0-9]{4}(?:0[1-9]|1[0-2])')
 _RECEIPT_STAGING_DIRECTORY = 'receipt-locator-staging'
 _RECEIPT_STAGING_FILE = 'unpublished.sqlite3'
 _RECEIPT_STAGING_NAMES = (_RECEIPT_STAGING_FILE + '-journal', _RECEIPT_STAGING_FILE)
+# 所有者暂存目录逐月清理所用的最早月份序号。
 _FIRST_STAGING_MONTH = 1970 * 12
 
 

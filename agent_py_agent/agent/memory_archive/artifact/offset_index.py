@@ -19,35 +19,57 @@ from dataclasses import dataclass, field
 from typing import Any
 from weakref import ReferenceType, ref
 
+# 产物文件启用偏移索引的大小门槛，较小文件可直接读取。
 ARTIFACT_OFFSET_MIN_BYTES = 16 * 1024 * 1024
+# 允许构建产物偏移索引的来源文件最大字节数。
 ARTIFACT_OFFSET_MAX_SOURCE_BYTES = 512 * 1024 * 1024
+# 索引可接受的单行产物记录最大字节数。
 ARTIFACT_OFFSET_MAX_LINE_BYTES = 1024 * 1024
+# 构建产物偏移索引每次分块读取的最大字节数。
 ARTIFACT_OFFSET_SCAN_CHUNK_BYTES = 256 * 1024
+# 单张产物偏移索引表可消耗的缓存字节预算。
 ARTIFACT_OFFSET_MAX_TABLE_BYTES = 96 * 1024 * 1024
+# 产物偏移索引缓存可保留的表及构建预留字节总预算。
 ARTIFACT_OFFSET_MAX_CACHE_BYTES = 128 * 1024 * 1024
 # 每 worker 的工作集额度包括预发布表的数组预留和单桶排序临时对象。
 ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES = 120 * 1024 * 1024
+# 构建单张产物索引时内部数组允许分配的字节上限。
 _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES = 112 * 1024 * 1024
+# 可留在产物索引缓存表或拒绝记录表中的条目数量上限。
 ARTIFACT_OFFSET_MAX_ENTRIES = 8
+# 正在被索引构建或消费者持有的产物表代次上限。
 ARTIFACT_OFFSET_MAX_LIVE_GENERATIONS = 32
+# 构建产物偏移索引的后台工作线程数。
 ARTIFACT_OFFSET_BUILD_WORKERS = 2
 ARTIFACT_OFFSET_MAX_GLOBAL_BYTES = (
     ARTIFACT_OFFSET_MAX_CACHE_BYTES
     + ARTIFACT_OFFSET_BUILD_WORKERS * ARTIFACT_OFFSET_BUILD_RESERVATION_BYTES
 )
+# 可同时排队或进行中的产物偏移索引构建数上限。
 ARTIFACT_OFFSET_BUILD_QUEUE = 8
+# 一次产物查询允许核对的候选来源行数。
 ARTIFACT_OFFSET_MAX_CANDIDATES = 512
+# 一次产物查找可以读取的最大候选数据字节数。
 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES = 8 * 1024 * 1024
+# 产物追加见证记录可包含的代次衔接条数上限。
 ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT = 32
+# 产物追加后允许直接扫描而无须等待重建的尾段最大字节数。
 ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES = 256 * 1024
+# 冷态追踪产物增量追加代次时可保留的关联条数上限。
 _ARTIFACT_OFFSET_MAX_COLD_APPEND_LINKS = 4096
 _ARTIFACT_OFFSET_UINT32_MAX = (1 << 32) - 1
+# 验证产物追加链时最多读取的代次见证文件字节数。
 ARTIFACT_OFFSET_APPEND_WITNESS_BYTES = 16 * 1024
 ARTIFACT_OFFSET_APPEND_WITNESS_FILE = ".index-append-generation.json"
+# 一张产物偏移索引表用于引用哈希查询的分桶数量。
 _BUCKET_COUNT = 256
+# 从产物引用摘要截取分桶内匹配键的位掩码。
 _BUCKET_HASH_MASK = 0xFFFF
+# 产物引用分块内可暂存的未封存引用条目数。
 _REFERENCE_CHUNK_ITEMS = 65_536
+# 索引容量账本为单个产物行偏移与长度估算的字节数。
 _ROW_PAYLOAD_BYTES = 8
+# 索引容量账本为单条产物引用估算的字节数。
 _REFERENCE_PAYLOAD_BYTES = 6
 _DIGEST_SIZE = hashlib.sha256().digest_size
 _LOGGER = logging.getLogger(__name__)

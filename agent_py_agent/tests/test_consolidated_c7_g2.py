@@ -297,7 +297,7 @@ def test_activity_index_failure_starts_all_loops_hint_free(runtime, monkeypatch,
     assert runtime.context.agent._owner_wake_hints is None
     assert getattr(runtime.supervisors[0], "_wake_hints", None) is None
     assert all(getattr(controller, "_wake_hints", None) is None for controller in runtime.controllers.values())
-    assert runtime.timers[0]._thread is None
+    assert runtime.timers[0].snapshot()["running"] is False
 
 
 @pytest.mark.parametrize("failure", ["wake_listener", "discovery"])
@@ -336,7 +336,7 @@ def test_partial_construction_removes_registered_listeners(runtime, monkeypatch,
         assert removed == handles and handles
         assert hint._removers == []
         assert runtime.context.agent._owner_wake_hints is None
-        assert runtime.timers[0]._thread is None
+        assert runtime.timers[0].snapshot()["running"] is False
     finally:
         for remove in handles:
             remove()
@@ -1297,7 +1297,7 @@ def test_provider_cannot_replace_original_identity(gateway):
 
 def test_control_receipt_round_trip_keeps_exact_conversation(gateway):
     observer = client(gateway)
-    status, accepted = observer.agent.post_gateway_json("/control", {"command": "/status",
+    status, accepted = observer.agent.post_gateway_json("/control", {"command": "/new",
         "conversation_id": "session-a", "metadata": {"message_id": "receipt-r4"}}, timeout=5)
     assert status == 200, accepted
     operation_id = accepted["operation_id"]
@@ -1523,22 +1523,48 @@ def measured_gateway(tmp_path):
     """原认证监听器完整退出后核对描述符，包含断连与失败用例的 finally。"""
     import socket
 
+    from agent_py_agent.agent.io.sqlite_pool import (
+        _fd_path,
+        held_connections_by_db,
+        retire_idle_connections,
+    )
+
     # macOS 的 libc 首次反查会保留进程级 mDNS 连接；先初始化，再测本用例拥有的资源。
     socket.getfqdn("127.0.0.1")
     fd_root = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     if not os.path.isdir(fd_root):
         pytest.skip("descriptor census requires procfs or devfs")
+    def descriptors():
+        result = {}
+        for entry in os.listdir(fd_root):
+            if not entry.isdecimal():
+                continue
+            fd = int(entry)
+            try:
+                info = os.fstat(fd)
+            except OSError:
+                continue  # 列目录自身使用的短命 FD 已关闭。
+            result[(fd, info.st_dev, info.st_ino, info.st_mode)] = _fd_path(fd)
+        return result
+
     gc.collect()
-    before = len(os.listdir(fd_root))
+    before = descriptors()
     fixture = gateway.__wrapped__(tmp_path)
+    state = next(fixture)
+    listener = state.server.server.socket
     try:
-        yield next(fixture)
+        yield state
     finally:
         fixture.close()
         gc.collect()
-        delta = len(os.listdir(fd_root)) - before
-        print(f"resource_check fd_delta={delta} teardown_complete=true")
-        assert delta == 0
+        # 服务退出后显式清退本用例目录中的合法 idle SQLite 缓存；活租期、socket 和 pipe 仍须归零。
+        for path in held_connections_by_db():
+            db = Path(path)
+            if db.is_relative_to(tmp_path):
+                retire_idle_connections(now=float("inf"), path=db)
+        added = {key: path for key, path in descriptors().items() if key not in before}
+        print(f"resource_check fd_added={len(added)} teardown_complete=true")
+        assert listener.fileno() == -1 and not added, added
 
 
 # LLM: One production writer has at most one sequential waiter; finally cancels and joins it even on the pre-fix callback failure.
@@ -1944,6 +1970,13 @@ for name in ("agent_py_agent", "psycopg", "psycopg_binary"):
     module.__version__ = os.environ["R5_RESOLVED"]
     module.pq = types.SimpleNamespace(__impl__="binary")
     sys.modules[name] = module
+manifest = types.ModuleType("agent_py_agent.agent.common.runtime_manifest")
+manifest.runtime_manifest = lambda: {
+    "python": {"version": ".".join(map(str, sys.version_info[:3]))},
+    "sqlite": {"version": "3.53.1", "source_id": "fixture"},
+    "warnings": [],
+}
+sys.modules[manifest.__name__] = manifest
 original_import = builtins.__import__
 def imported(name, *args, **kwargs):
     if name.startswith("psycopg") and os.environ.get("R5_IMPORT_FAIL"):
@@ -1975,12 +2008,14 @@ def test_normal_314_installs_resolved_binary_wheel_then_imports(prepare_case, re
     result, calls = prepare_case(resolved=resolved)
     assert result.returncode == 0, result.stderr
     installs = [call for call in calls if call[:3] == ["-m", "pip", "install"]]
-    assert len(installs) == 2
-    assert installs[1][-1] in {f"psycopg-binary=={resolved}", f"psycopg[binary]=={resolved}"}
-    assert "--only-binary=:all:" in installs[1]
+    assert len(installs) == 3
+    assert "--force-reinstall" in installs[0] and "--no-deps" in installs[0]
+    assert installs[0][-1].endswith(".whl") and installs[1][-1] == installs[0][-1] + "[scale,secrets]"
+    assert installs[2][-1] in {f"psycopg-binary=={resolved}", f"psycopg[binary]=={resolved}"}
+    assert "--only-binary=:all:" in installs[2]
     imports = [call for call in calls if call[0] == "-c" and "import psycopg" in call[1]]
     assert imports
-    assert calls.index(imports[0]) > calls.index(installs[1])
+    assert calls.index(imports[0]) > calls.index(installs[2])
 
 
 @pytest.mark.parametrize("version,gil", [((3, 14), 1), ((3, 11), 0), ((3, 12), 0), ((3, 15), 0)])
@@ -1988,8 +2023,9 @@ def test_free_threaded_and_legacy_prepare_do_not_add_cp314_binary(prepare_case, 
     result, calls = prepare_case(version=version, gil=gil)
     assert result.returncode == 0, result.stderr
     installs = [call for call in calls if call[:3] == ["-m", "pip", "install"]]
-    assert len(installs) == 1
-    assert installs[0][-1].endswith(".whl[scale,secrets]")
+    assert len(installs) == 2
+    assert "--force-reinstall" in installs[0] and "--no-deps" in installs[0]
+    assert installs[0][-1].endswith(".whl") and installs[1][-1] == installs[0][-1] + "[scale,secrets]"
     assert all("psycopg-binary==" not in arg and "psycopg[binary]==" not in arg for call in calls for arg in call)
 
 
@@ -2120,11 +2156,11 @@ def test_stop_interrupts_bounded_wait_and_base_exception_still_ends_loop(tmp_pat
     halted = _worker(tmp_path / "halt", callbacks)
     calls = []
 
-    def halt():
+    def halt(*_args, **_kwargs):
         calls.append(threading.current_thread().name)
         raise _Halt()
 
-    monkeypatch.setattr(halted, "run_once", halt)
+    monkeypatch.setattr(halted.store, "due_lane_heads", halt)
     with pytest.raises(_Halt):
         halted._run()
     assert len(calls) == 1

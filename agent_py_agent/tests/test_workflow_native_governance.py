@@ -28,6 +28,7 @@ def pending_review(wire, tmp_path):  # noqa: F811
     definition['descriptor']['metadata'] = {'workflow_review_policy': {'steps': ['effect'], 'minimum_reviews': 1}}
     assert client.call('workflows.create', {'definition': definition})['ok']
     first = client.call('workflows.run', {'workflow_ref': 'native-review'})
+    assert first['data'].get('workflow_run_id'), first
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     run = store.load_run(first['data']['workflow_run_id'])
     assert run.status == 'failed' and run.steps[0].error_code == 'WORKFLOW_REVIEW_REQUIRED'
@@ -393,6 +394,7 @@ def test_native_reviewed_subworkflow_binds_own_original_run(wire, reviewed):  # 
     for definition in (child, parent):
         assert client.call('workflows.create', {'definition': definition})['ok']
     outcome = client.call('workflows.run', {'workflow_ref': 'reviewed-nested-parent'})
+    assert outcome['data'].get('workflow_run_id'), outcome
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     runs = store.list_runs(limit=10)
     nested = next(run for run in runs if run.workflow_id == 'reviewed-nested-child')

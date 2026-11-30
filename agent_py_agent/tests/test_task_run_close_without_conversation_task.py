@@ -39,14 +39,16 @@ def _params(rec, run_id):
 
 
 def _task_run(world):
-    return world.repo._runtime_connect().execute(
-        "SELECT status, closed_at FROM task_runs WHERE task_run_id = ?", (world.main["task_run_id"],)).fetchone()
+    with world.repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT status, closed_at FROM task_runs WHERE task_run_id = ?", (world.main["task_run_id"],)).fetchone()
 
 
 def _close_events(world):
-    return world.repo._runtime_connect().execute(
-        "SELECT payload_json FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
-        (world.main["task_run_id"],)).fetchall()
+    with world.repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT payload_json FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
+            (world.main["task_run_id"],)).fetchall()
 
 
 def test_request_without_conversation_task_closes_its_task_run(world):
@@ -74,9 +76,9 @@ def test_running_child_keeps_it_open_until_the_last_child_edge(world):
 def test_unknown_child_attempt_still_blocks_closing(world):
     child = world.repo.record_run_creation(owner_id="local/main", run_id="run-child", role="worker",
                                            parent_run_id="run-main")
-    conn = world.repo._runtime_connect()
-    conn.execute("UPDATE agent_attempts SET status = 'unknown', ended_at = 1 WHERE attempt_id = ?", (child["attempt_id"],))
-    conn.commit()
+    with world.repo._runtime_connection() as conn:
+        conn.execute("UPDATE agent_attempts SET status = 'unknown', ended_at = 1 WHERE attempt_id = ?", (child["attempt_id"],))
+        conn.commit()
     _settle_main_agent_run(world.agent, _params(world.main, "run-main"), _OK)
     assert _task_run(world)["closed_at"] == 0
 
@@ -105,8 +107,8 @@ def test_new_attempt_reopens_a_closed_request_task_run(world):
 
 def test_empty_task_id_is_not_taken_as_no_link(world):
     # 空任务身份证明不了“没有关联”（读关联时空 ID 同样返回空），不能据此关闭。
-    conn = world.repo._runtime_connect()
-    conn.execute("UPDATE task_runs SET task_id = '' WHERE task_run_id = ?", (world.main["task_run_id"],))
-    conn.commit()
+    with world.repo._runtime_connection() as conn:
+        conn.execute("UPDATE task_runs SET task_id = '' WHERE task_run_id = ?", (world.main["task_run_id"],))
+        conn.commit()
     _settle_main_agent_run(world.agent, _params(world.main, "run-main"), _OK)
     assert _task_run(world)["closed_at"] == 0

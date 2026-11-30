@@ -596,7 +596,7 @@ def _generate_cached_summary_response(request, attempt):
             raise compact_handoff_unavailable(f"{handoff_failure}，纠正请求超过输入预算")
         return response
     if handoff_failure and attempt.attempt_budget is not None and attempt.attempt_budget.remaining <= 0:
-        raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary")
+        raise _compact_attempt_exhausted(attempt.attempt_budget, "auxiliary", handoff_failure=handoff_failure)
     repaired = _generate_materialized_response(retry, attempt.message_source, attempt=attempt,
                                                stage="auxiliary", source_range=source_range)
     raise_if_compact_interrupted(attempt.interrupt_check)

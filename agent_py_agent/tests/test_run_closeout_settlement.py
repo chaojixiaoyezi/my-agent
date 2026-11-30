@@ -26,6 +26,7 @@ import pytest
 
 from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
@@ -50,9 +51,14 @@ def _agent(repo):
 
 def _patch_turn_outer(monkeypatch, fake_run_once):
     """只保留真实收口：外围副作用（会话绑定、工作区、交付、Compact 决策）换替身。"""
+    def immediate_run(agent, prompt, params, *, park):
+        assert park is False
+        yield from ()
+        return fake_run_once(agent, prompt, params)
+
     monkeypatch.setattr(runtime_mixin, "bind_cli_run_conversation", lambda _agent, params, _prompt: params)
     monkeypatch.setattr(runtime_mixin, "attach_run_task_workspace_context", lambda _agent, params, _prompt: params)
-    monkeypatch.setattr(runtime_mixin, "_run_once_with_params", fake_run_once)
+    monkeypatch.setattr(runtime_mixin, "_run_once_with_params", immediate_run)
     monkeypatch.setattr(
         runtime_mixin, "compact_auto_continuation_decision",
         lambda _result, depth: SimpleNamespace(should_continue=False),
@@ -63,7 +69,7 @@ def _patch_turn_outer(monkeypatch, fake_run_once):
 
 def _run_gateway_turn(repo, task_id, fake_run_once, monkeypatch):
     _patch_turn_outer(monkeypatch, fake_run_once)
-    return runtime_mixin._run_with_params(
+    return finish_immediate_steps(runtime_mixin._run_with_params(
         _agent(repo),
         "完成任务",
         RunParams(
@@ -74,7 +80,8 @@ def _run_gateway_turn(repo, task_id, fake_run_once, monkeypatch):
             root_user_prompt="完成任务",
             source="gateway",
         ),
-    )
+        park=False,
+    ))
 
 
 def _main_run(repo, task_id):
@@ -82,10 +89,11 @@ def _main_run(repo, task_id):
 
 
 def _events(repo, agent_run_id, event_type):
-    return repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = ? ORDER BY seq",
-        (agent_run_id, event_type),
-    ).fetchall()
+    with repo._runtime_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM runtime_events WHERE agent_run_id = ? AND event_type = ? ORDER BY seq",
+            (agent_run_id, event_type),
+        ).fetchall()
 
 
 def _task_run(repo, task_id):
@@ -119,10 +127,11 @@ def test_gateway_normal_completion_settles_run_and_task_run_done(repo, monkeypat
     assert len(completed) == 1
     task_run = _task_run(repo, "gwreq-rco-done")
     assert task_run["status"] == "done" and task_run["closed_at"] > 0
-    closed = repo._runtime_connect().execute(
-        "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
-        (task_run["task_run_id"],),
-    ).fetchall()
+    with repo._runtime_connection() as conn:
+        closed = conn.execute(
+            "SELECT * FROM runtime_events WHERE task_run_id = ? AND event_type = 'task_run.closed'",
+            (task_run["task_run_id"],),
+        ).fetchall()
     assert len(closed) == 1
 
 
@@ -167,8 +176,8 @@ def test_gateway_execution_error_settles_failed(repo, monkeypatch):
 
     monkeypatch.setattr(runtime_mixin, "_prepare_runtime_context", fail_before_model)
 
-    with pytest.raises(ValueError):
-        runtime_mixin._run_with_params(
+    with pytest.raises(ValueError, match="model loop blew up"):
+        finish_immediate_steps(runtime_mixin._run_with_params(
             _agent(repo),
             "完成任务",
             RunParams(
@@ -179,7 +188,8 @@ def test_gateway_execution_error_settles_failed(repo, monkeypatch):
                 root_user_prompt="完成任务",
                 source="gateway",
             ),
-        )
+            park=False,
+        ))
 
     run = _main_run(repo, "gwreq-rco-error")
     assert str(run["status"]) == "failed"

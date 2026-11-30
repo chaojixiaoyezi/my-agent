@@ -1896,6 +1896,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                 phase.review_precondition_reader = lambda snapshot, step: prepare(
                     run=run, step=record, definition=snapshot, engine=self, outputs=outputs or {})
             admission = self._authorize_run(run, phase)
+            if worker_admission := getattr(self, '_worker_effect_admission', None):
+                worker_admission(run, record)
         except WorkflowReviewPending as error:
             record.escalation_result['pending_review'] = error.binding
             record.escalation_result['reviewers_needed'] = error.reviewers_needed

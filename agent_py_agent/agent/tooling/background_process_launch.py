@@ -156,6 +156,10 @@ class BackgroundLaunchError(RuntimeError):
         self.process = process
 
 
+class _StartupAuthorityTimeout(TimeoutError):
+    """本代启动观察在取得进程记录锁前用完预算。"""
+
+
 # LLM: 准入与交接在原 Store 锁内；Popen 只执行一次，提交后异常恢复原 session；未交出的 stdio 由本入口关闭。
 # 函数用途: 预留资源并启动独立 host，交接成功后返回原句柄及管道，失败精确清理。
 def start_background_process(
@@ -287,6 +291,16 @@ def start_background_process(
             record = transaction.write({**current, "handoff_confirmed": True})
         handed_off = True
         return HostedBackgroundProcess(process, record, store.root)
+    except _StartupAuthorityTimeout as exc:
+        # 原记录锁仍可能被占用。只清理本次尚未交接的已知出生实例，不以 OS 回执代签持久退出。
+        try:
+            receipts = (terminate_process_tree(
+                process.pid, process, expected_birth_token=birth, grace_seconds=0.5,
+            ),) if process is not None else ()
+            cleanup = ProcessSessionCleanupError(exc, record, receipts, False)
+        except (OSError, RuntimeError, TypeError, ValueError) as cleanup_error:
+            cleanup = ProcessSessionCleanupError(cleanup_error, record, (), False)
+        raise BackgroundLaunchError(exc, record, False, cleanup.report, process=process) from exc
     except Exception as exc:
         report = store.load(session_id)
         if report.record.get("handoff_confirmed") and process is not None:
@@ -395,12 +409,23 @@ def _observe_startup(
     deadline = time.monotonic() + max(0.1, timeout)
     settled_at = None
     host_exited = False
+
+    def check_authority_wait() -> None:
+        # running 后仍允许原短稳态观察，锁等待不能跨过同一总预算。
+        if time.monotonic() >= deadline + (BACKGROUND_START_SETTLE_SECONDS if settled_at is not None else 0):
+            raise _StartupAuthorityTimeout("managed background startup authority lock deadline")
+
     while True:
         raise_if_cancelled()
-        report = store.load(session_id)
-        if report.load_error or not report.record:
+        try:
+            with store.transaction(wait_check=check_authority_wait) as transaction:
+                record = transaction.load(session_id)
+        except _StartupAuthorityTimeout:
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise OSError("managed background authority unreadable") from exc
+        if not record:
             raise OSError("managed background authority unreadable")
-        record = report.record
         if _host_settled_terminal(record):
             # host 已按结构化原因（如监听范围越界）回收并写下终态：交接给调用方投影，不当成启动被撤销。
             return

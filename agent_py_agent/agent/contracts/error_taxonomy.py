@@ -11890,3 +11890,516 @@ ERROR_CONTRACTS.update({
         recovery_hint="能力申请尚未记录。按 error_details.json_path 和 expected_type 修正，并参考 example 提交同一申请意图。",
     ),
 })
+
+# 分类不改变原操作效果。仅已确认未开始、且瞬时资源故障的调用可以按原意图重试。
+ERROR_CONTRACTS.update({
+    "CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED": ErrorContract(
+        code="CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="附件校验超过通道预算，消息未发送；核对原通道合同并缩减附件后提交同一消息意图。",
+    ),
+    "CONVERSATION_LANE_DEFERRED": ErrorContract(
+        code="CONVERSATION_LANE_DEFERRED", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="本请求未取得会话车道，尚无模型或工具动作；等待宿主重新调度同一请求，按原请求号查询。",
+    ),
+    "DELIVERY_EXECUTION_AUTHORITY_LOST": ErrorContract(
+        code="DELIVERY_EXECUTION_AUTHORITY_LOST", category="permission", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="当前持有者不再拥有投递执行权，本次工具未开始；由原任务的当前领取者核对动作回执后继续。",
+    ),
+    "EGRESS_AUDIT_UNAVAILABLE": ErrorContract(
+        code="EGRESS_AUDIT_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="出站审计读写未确认；参数中的读写阶段及错误类型用于核对原审计目录。读可按原筛选重查，写只用原操作编号补记。",
+    ),
+    "GATEWAY_HISTORY_LEDGER_VERSION_BUSY": ErrorContract(
+        code="GATEWAY_HISTORY_LEDGER_VERSION_BUSY", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原历史账本版本暂不可稳定读取；等待同一会话的写者完成，再用原请求号查询现有结果。",
+    ),
+    "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="旧回合缺少原执行代次或退出证明，本次未调用模型；核对原请求的执行编号、会话领用代次和退出回执后再恢复。",
+    ),
+    "GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_GATEWAY_MISMATCH", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="查询宿主与原待核请求不属同一网关根；在原网关查询同一请求的历史修复状态。",
+    ),
+    "GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="读取时原历史目录的身份变化，现有快照未获核验；检查原请求的目录代次后重新读取状态。",
+    ),
+    "GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_NAMESPACE_UNSAFE", category="path", retryable=False,
+        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
+        recovery_hint="原历史目录不满足安全路径核验，未取用其记录；由宿主检查目录类型及链接，同一规范位置恢复后重新读。",
+    ),
+    "GATEWAY_HISTORY_WAIT_OWNER_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_OWNER_UNAVAILABLE", category="permission", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原请求的 owner 或可验证宿主不可用；核对请求冻结身份及网关装配，再查询原回执。",
+    ),
+    "GATEWAY_LOCK_BUSY": ErrorContract(
+        code="GATEWAY_LOCK_BUSY", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原请求的锁等待预算已尽；用原请求或操作编号查询已产生的效果，没有执行证明时保留不确定状态。",
+    ),
+    "GATEWAY_PROJECTION_READ_DEFERRED": ErrorContract(
+        code="GATEWAY_PROJECTION_READ_DEFERRED", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="前置投影因暂态资源约束未能读取，尚未执行正文；等待调度器推进同一请求，用原请求号查询。",
+    ),
+    "GATEWAY_QUEUED_STOP_CLEANUP_PENDING": ErrorContract(
+        code="GATEWAY_QUEUED_STOP_CLEANUP_PENDING", category="execution", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原排队停止已进入结算，旧领取或占位仍待核实清理；查询原停止回执，等待原收尾责任完成。",
+    ),
+    "GATEWAY_TERMINAL_AUTHORITY_CORRUPT": ErrorContract(
+        code="GATEWAY_TERMINAL_AUTHORITY_CORRUPT", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原终态事实源损坏，无法签发最终状态；保留原文件并按原请求号恢复权威终态，避免重跑业务。",
+    ),
+    "GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT": ErrorContract(
+        code="GATEWAY_TERMINAL_CLOSEOUT_INTENT_CONFLICT", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="来报与冻结的终答冲突，本次未发布新结算意图；核对同一请求的原终答和代次，不覆盖原事实。",
+    ),
+    "GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原执行已返回，终态结算责任未确认发表；用原请求号核对原响应与结算意图，保留待收尾状态。",
+    ),
+    "GATEWAY_TERMINAL_RECORD_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_TERMINAL_RECORD_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="读取原终态归档失败，本次查询无写入；核对 result_load_error 和归档，按原请求号重新读取。",
+    ),
+    "INTERRUPTED": ErrorContract(
+        code="INTERRUPTED", category="execution", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原回合收到中断；通过原请求号核对中断前工具结果和原停止回执，再决定是否开启新工作。",
+    ),
+    "INVALID_CURSOR": ErrorContract(
+        code="INVALID_CURSOR", category="contract", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="分页游标无法验证，未读取下一页；保留相同 owner 和筛选，去掉无效游标从第一页重读。",
+    ),
+    "MODEL_SELECTION_CONDITION_MISMATCH": ErrorContract(
+        code="MODEL_SELECTION_CONDITION_MISMATCH", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="模型设置的预期版本或选择条件已变化，本次未提交；先读取当前会话的模型档案和版本，再按新事实提交。",
+    ),
+    "NETNS_CONFIG_INVALID": ErrorContract(
+        code="NETNS_CONFIG_INVALID", category="configuration", retryable=False,
+        recommended_action=RecoveryAction.REPAIR.value,
+        recovery_hint="宿主网络命名空间参数无效，受管出站尚未就绪；按 readiness 返回的 field 修正宿主出站配置，再重查状态。",
+    ),
+    "PROCESS_SESSION_LIST_INCOMPLETE": ErrorContract(
+        code="PROCESS_SESSION_LIST_INCOMPLETE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="进程列表覆盖不全，本次只读；依显式 reason 和 next_cursor 续读，核对已知进程请按同一 session_id 查询。",
+    ),
+    "PROJECTION_READ_UNAVAILABLE": ErrorContract(
+        code="PROJECTION_READ_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="派生投影未能核实；先看结构化 reason、retryable 和源身份，只有明确暂态才重查同一页，不能用空值替代未知。",
+    ),
+    "SCHEDULER_BACKGROUND_TARGET_RETIRED": ErrorContract(
+        code="SCHEDULER_BACKGROUND_TARGET_RETIRED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="目标正在退役或已退役，未写入调度；请选择原 owner 下明确可用的背景目标再提交。",
+    ),
+    "SCHEDULER_BACKGROUND_TARGET_UNVERIFIED": ErrorContract(
+        code="SCHEDULER_BACKGROUND_TARGET_UNVERIFIED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="计划的后台目标无法核验，未写入调度；按原 owner 与 thread_id 核对目标身份后重试。",
+    ),
+    "SCHEDULER_CLAIM_CLOCK_READ_FAILED": ErrorContract(
+        code="SCHEDULER_CLAIM_CLOCK_READ_FAILED", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="调度续租时钟不可读，本次操作未开始；核对原 owner 的时钟文件及 sqlite_error，再查询对应租期。",
+    ),
+    "UNSUPPORTED_BUSINESS_COMMAND": ErrorContract(
+        code="UNSUPPORTED_BUSINESS_COMMAND", category="contract", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="当前宿主未提供此业务命令，未开始执行；查看该身份可用命令和参数后改用受支持入口。",
+    ),
+    "WORKFLOW_DEADLINE_EXCEEDED": ErrorContract(
+        code="WORKFLOW_DEADLINE_EXCEEDED", category="execution", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原工作流达到执行期限；先核对同一运行的已完成步骤、效果记录及退出证明，再恢复未完成部分。",
+    ),
+    "WORKFLOW_EFFECT_CLEANUP_PENDING": ErrorContract(
+        code="WORKFLOW_EFFECT_CLEANUP_PENDING", category="execution", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原工作流尝试的退出或效果仍待清理；查询同一运行及 attempt 的真实状态，等待收敛后再下一步。",
+    ),
+})
+
+# 各入口继续提供实际副作用和逐次重试事实，旧传输回执的专用重放判定由工作流自身监督。
+ERROR_CONTRACTS.update({
+    "ADMIN_AUTHORITY_REQUIRED": ErrorContract(
+        code="ADMIN_AUTHORITY_REQUIRED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
+        recovery_hint="本次管理操作未开始。请使用已核验的本机管理员身份或已绑定的管理员私聊。",
+    ),
+    "APPROVAL_CONSUMER_CHANNEL_DENIED": ErrorContract(
+        code="APPROVAL_CONSUMER_CHANNEL_DENIED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="当前通道无法续租审批接收能力。请在原 chat 会话的客户端续接，审批状态保持原样。",
+    ),
+    "APPROVAL_CONSUMER_SCOPE_INVALID": ErrorContract(
+        code="APPROVAL_CONSUMER_SCOPE_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="审批接收续租未开始。只传 action=renew_consumer 和当前 conversation_id，删除请求中额外的任务或回合身份。",
+    ),
+    "APPROVAL_CONSUMER_UNAVAILABLE": ErrorContract(
+        code="APPROVAL_CONSUMER_UNAVAILABLE", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="无法核实审批接收租约。先核对原会话、结构化 reason 和 effect_outcome，再由同一认证会话续租。",
+    ),
+    "ASSET_CATALOG_INITIALIZING": ErrorContract(
+        code="ASSET_CATALOG_INITIALIZING", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="已提交资产的目录仍在建立，本次读取没有写入。等待目录发布后重新读取同一资产范围。",
+    ),
+    "ASSET_CATALOG_STALE": ErrorContract(
+        code="ASSET_CATALOG_STALE", category="state", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="旧资产目录未通过当前来源代次核验，读取没有写入。等待新目录发布，或通过资产工具按原引用核实。",
+    ),
+    "BACKGROUND_AGENT_MAINTENANCE_OWNER_STORE_MISMATCH": ErrorContract(
+        code="BACKGROUND_AGENT_MAINTENANCE_OWNER_STORE_MISMATCH", category="permission", retryable=False,
+        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
+        recovery_hint="规范会话库越出维护 owner 的根目录，未执行该维护。检查此 owner 的会话路径和宿主配置。",
+    ),
+    "BACKGROUND_AGENT_QUOTA_GENERATION_CHANGED": ErrorContract(
+        code="BACKGROUND_AGENT_QUOTA_GENERATION_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="后台代理额度库在读页期间换代，该页未获核验。等待原 owner 的索引发布后从同一范围重查，额度保持未知。",
+    ),
+    "BACKGROUND_AGENT_QUOTA_UNREADABLE": ErrorContract(
+        code="BACKGROUND_AGENT_QUOTA_UNREADABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="后台代理额度库未通过普通文件与单链接核验。检查原 owner 的库路径和权限，维护暂停到可核验时。",
+    ),
+    "BACKGROUND_CONTROLLER_ALIAS_UNRESOLVED": ErrorContract(
+        code="BACKGROUND_CONTROLLER_ALIAS_UNRESOLVED", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="无法把后台控制者别名解析成原 owner 的规范身份。核对当前控制者的已登记绑定，再访问该代理。",
+    ),
+    "BUSINESS_ACTION_FAILED": ErrorContract(
+        code="BUSINESS_ACTION_FAILED", category="business", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="业务动作未给出精确成功凭据。按原操作编号、结构化详情和效果记录核验，再继续未完成的动作。",
+    ),
+    "CANDIDATE_INDEX_MAINTENANCE_FAILED": ErrorContract(
+        code="CANDIDATE_INDEX_MAINTENANCE_FAILED", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="候选索引维护失败。按 error_type 检查原候选清单、派生索引和生效配额，修复后等待原 owner 维护接续。",
+    ),
+    "CONNECTION_REFUSED": ErrorContract(
+        code="CONNECTION_REFUSED", category="network", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原工作流回执记载连接被拒。核对原目标的连接状态和该步骤效果，只有可靠的未开始证明才允许原步骤重试。",
+    ),
+    "CONVERSATION_MAILBOX_FULL": ErrorContract(
+        code="CONVERSATION_MAILBOX_FULL", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="消息未进入会话邮箱。按回执中队列或字节限制等待同一邮箱释放，超大消息需先缩小。",
+    ),
+    "CONVERSATION_STATUS_COVERAGE_UNKNOWN": ErrorContract(
+        code="CONVERSATION_STATUS_COVERAGE_UNKNOWN", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="当前会话状态证据不完整。查看 coverage_gaps 的来源诊断，恢复原来源后重新查询同一会话。",
+    ),
+    "CONVERSATION_THREAD_UNREADABLE": ErrorContract(
+        code="CONVERSATION_THREAD_UNREADABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="技术续跑无法读取规范线程。保留原续跑归属，核对该会话的线程和读取错误后继续。",
+    ),
+    "DATASOURCE_SQL_RESULT_LIMIT": ErrorContract(
+        code="DATASOURCE_SQL_RESULT_LIMIT", category="resource", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="查询超出行数、字节或时限预算。按 reason 缩小 SQL 范围，只读行数或字节超限可按 continuation 使用 query_sql_pages。",
+    ),
+    "EGRESS_AUDIT_CLEANUP_UNAVAILABLE": ErrorContract(
+        code="EGRESS_AUDIT_CLEANUP_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原策略已经生效且审计已写，审计意图待清理。核对原 operation_id 或通过原入口用完全相同的请求完成幂等清理。",
+    ),
+    "EGRESS_AUDIT_INTENT_UNAVAILABLE": ErrorContract(
+        code="EGRESS_AUDIT_INTENT_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="审计意图未确认持久发布，权限变更尚未开始。检查原意图存储和当前策略摘要后再提交。",
+    ),
+    "EGRESS_AUDIT_RECOVERY_UNKNOWN": ErrorContract(
+        code="EGRESS_AUDIT_RECOVERY_UNKNOWN", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="审计意图或权限代次无法核实。比对原操作、当前权限摘要与已存审计后再决定如何恢复。",
+    ),
+    "GATEWAY_ARCHIVE_INDEX_PENDING": ErrorContract(
+        code="GATEWAY_ARCHIVE_INDEX_PENDING", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="终态档案索引覆盖仍在初始化。等待原索引发布后按同一 request_id 查询结果。",
+    ),
+    "GATEWAY_HISTORY_REPAIR_FAILED": ErrorContract(
+        code="GATEWAY_HISTORY_REPAIR_FAILED", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="会话历史修复失败，本次执行预检未通过。查看原线程历史修订和底层错误后继续原请求。",
+    ),
+    "GATEWAY_HISTORY_REPAIR_STALLED": ErrorContract(
+        code="GATEWAY_HISTORY_REPAIR_STALLED", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="历史修复切片既未推进也没有可确认的短暂等待原因。核对原线程的规范历史、修订和修复游标。",
+    ),
+    "GATEWAY_HISTORY_REQUIRED_REVISION_MISSING": ErrorContract(
+        code="GATEWAY_HISTORY_REQUIRED_REVISION_MISSING", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="预检无法确认本次执行所需的历史修订。保留原请求，等待宿主重新核对该会话的历史版本。",
+    ),
+    "GATEWAY_HISTORY_WAIT_BINDING_INVALID": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_BINDING_INVALID", category="contract", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="历史等待记录的绑定字段无法核验。按原 request_id 检查持久回执和必要修订。",
+    ),
+    "GATEWAY_HISTORY_WAIT_THREAD_INVALID": ErrorContract(
+        code="GATEWAY_HISTORY_WAIT_THREAD_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="历史等待记录缺少有效线程标识。核实原请求的规范线程绑定后重新查询等待状态。",
+    ),
+    "GATEWAY_HTTP_PARK_LIMIT": ErrorContract(
+        code="GATEWAY_HTTP_PARK_LIMIT", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="读取等候容量已满，本次没有登记等候。保留原游标，等待名额后重读，或提交 wait=0 查询当前页。",
+    ),
+    "GATEWAY_HTTP_PARK_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_HTTP_PARK_UNAVAILABLE", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="读取等候任务无法启动或发表。保留原游标使用 wait=0 重读，持续失败时核对返回的调度异常。",
+    ),
+    "GATEWAY_HTTP_READ_DEADLINE_EXPIRED": ErrorContract(
+        code="GATEWAY_HTTP_READ_DEADLINE_EXPIRED", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="只读查询超过时限且未提交业务变更。按原身份和范围重新查询，可缩小一页读取量。",
+    ),
+    "GATEWAY_HTTP_RESUME_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_HTTP_RESUME_UNAVAILABLE", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="在原限时内未取得可继续送出的通知页。保留同一已认证会话与上次有效游标后重读。",
+    ),
+    "GATEWAY_INBOX_ADMISSION_BUSY": ErrorContract(
+        code="GATEWAY_INBOX_ADMISSION_BUSY", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="入队账本正忙，请求未受理。等待 Retry-After 后使用同一请求 ID 重试。",
+    ),
+    "GATEWAY_INBOX_ADMISSION_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_INBOX_ADMISSION_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="入队账本未通过核验，请求未受理。按日志核对 SQLite 与原账本身份，恢复后以同一请求 ID 提交。",
+    ),
+    "GATEWAY_INBOX_PAYLOAD_TOO_LARGE": ErrorContract(
+        code="GATEWAY_INBOX_PAYLOAD_TOO_LARGE", category="resource", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="请求超过入队字节上限，未受理。按 bound 和 limit 缩小请求后用新请求 ID 提交。",
+    ),
+    "GATEWAY_INBOX_SATURATED": ErrorContract(
+        code="GATEWAY_INBOX_SATURATED", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="原 owner 或网关的队列容量已满，请求未受理。等待 Retry-After 后用同一请求 ID 重试。",
+    ),
+    "GATEWAY_LIST_BUSY": ErrorContract(
+        code="GATEWAY_LIST_BUSY", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="此方法或 owner 的查询席位已满，本次查询未开始。等待 Retry-After 后仅重发同一只读查询。",
+    ),
+    "GATEWAY_PROGRESS_SOURCE_UNAVAILABLE": ErrorContract(
+        code="GATEWAY_PROGRESS_SOURCE_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="源进度归档无法读取，游标未推进。核对原请求进度存储后从同一 since 游标读取。",
+    ),
+    "HTTP_503_SERVICE_UNAVAILABLE": ErrorContract(
+        code="HTTP_503_SERVICE_UNAVAILABLE", category="network", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="旧步骤回执记录上游暂不可用。先核对同一操作的原回执与效果，再决定是否继续原步骤。",
+    ),
+    "HTTP_504_GATEWAY_TIMEOUT": ErrorContract(
+        code="HTTP_504_GATEWAY_TIMEOUT", category="network", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="旧步骤回执记录上游等待超时，实际执行状态未确认。先查询原操作回执和效果，再决定是否恢复。",
+    ),
+    "INPUT_RECEIPT_IO_UNAVAILABLE": ErrorContract(
+        code="INPUT_RECEIPT_IO_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="输入回执发生 I/O 错误，效果可能尚未确认。按原 request_id 检查回执字段和落盘状态。",
+    ),
+    "INPUT_RECONCILE_CURSOR_COMMIT_FAILED": ErrorContract(
+        code="INPUT_RECONCILE_CURSOR_COMMIT_FAILED", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="输入对账的游标提交失败。核实原游标和已记录的逐条结算后由对账车道继续。",
+    ),
+    "INPUT_RECONCILE_PAGE_UNAVAILABLE": ErrorContract(
+        code="INPUT_RECONCILE_PAGE_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="输入对账无法取得权威页。核对 stage、原回执及当前游标后让原对账车道按已确认位置继续。",
+    ),
+    "INPUT_RECONCILE_PROJECTION_UNAVAILABLE": ErrorContract(
+        code="INPUT_RECONCILE_PROJECTION_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="输入对账的派生索引不可用。依据 reason 核实投影代次及原回执，保留已确认结算和待恢复条目。",
+    ),
+    "INPUT_STATUS_UNAVAILABLE": ErrorContract(
+        code="INPUT_STATUS_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="本次无法核验输入回执。按返回的 reason 修复原回执读取，再用原 request_id 读取输入状态。",
+    ),
+    "INVALID_NETWORK_POLICY_REQUEST": ErrorContract(
+        code="INVALID_NETWORK_POLICY_REQUEST", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="管理请求格式或字段无效，尚未提交权限变更。按 field 修正结构和类型，再读取最新权限摘要。",
+    ),
+    "MEMORY_RETENTION_CANDIDATES_UNREADABLE": ErrorContract(
+        code="MEMORY_RETENTION_CANDIDATES_UNREADABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="记忆候选来源无法读取，候选相关保留清理受阻。检查原 owner 候选文件的身份和读取权限，保留原件及引用。",
+    ),
+    "MEMORY_RETENTION_POLICY_MISSING": ErrorContract(
+        code="MEMORY_RETENTION_POLICY_MISSING", category="configuration", retryable=False,
+        recommended_action=RecoveryAction.REPAIR.value,
+        recovery_hint="原 owner 缺少规范留存策略，该策略控制的删除未获准。通过原 owner 初始化入口恢复策略后再运行维护。",
+    ),
+    "MODEL_METADATA_OPERATION_FAILED": ErrorContract(
+        code="MODEL_METADATA_OPERATION_FAILED", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="模型元数据操作异常，保存结果未确认。重读当前会话模型列表并核对档案、服务商和选择版本。",
+    ),
+    "NETWORK_TIMEOUT": ErrorContract(
+        code="NETWORK_TIMEOUT", category="network", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="旧步骤回执记录网络超时，远端状态未获核验。先查询原调用的投递和效果凭据，再决定是否继续。",
+    ),
+    "NOTICE_CURSOR_THREAD_INVALID": ErrorContract(
+        code="NOTICE_CURSOR_THREAD_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="通知请求的线程参数无法核验。请核对当前会话绑定的线程与原游标，再提交原范围内的查询。",
+    ),
+    "NOTICE_VIEW_UNAVAILABLE": ErrorContract(
+        code="NOTICE_VIEW_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="通知子视图无法读取。核对失败的 view 和同一会话标识，保留上次有效游标后重读该视图。",
+    ),
+    "NOTICE_WAIT_OWNER_UNAVAILABLE": ErrorContract(
+        code="NOTICE_WAIT_OWNER_UNAVAILABLE", category="permission", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="通知等待时未通过原 owner 绑定核验。核对本人会话和当前认证绑定后，保留原游标重连。",
+    ),
+    "OPEN_OBLIGATION_SOURCE_CHANGED": ErrorContract(
+        code="OPEN_OBLIGATION_SOURCE_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="归档前待履约来源版本变化，本次未开始归档。重读原空间履约状态并用原幂等键继续。",
+    ),
+    "OWNER_NETWORK_EGRESS_INVALID": ErrorContract(
+        code="OWNER_NETWORK_EGRESS_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="owner 出站策略字段未通过校验，尚未提交更新。按 field 修正目标条目或策略模式后重新读取摘要。",
+    ),
+    "OWNER_NOT_FOUND": ErrorContract(
+        code="OWNER_NOT_FOUND", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="未找到可核验的已登记 owner。请按当前身份可见的 owner 列表核对准确标识。",
+    ),
+    "OWNER_PERMISSIONS_BUSY": ErrorContract(
+        code="OWNER_PERMISSIONS_BUSY", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="原权限文件锁暂忙，本次策略写入未开始。先核对当前权限摘要，确认仍符合原条件后重试。",
+    ),
+    "OWNER_PERMISSIONS_CONFLICT": ErrorContract(
+        code="OWNER_PERMISSIONS_CONFLICT", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="权限文件摘要与提交条件不一致，本次未写入。读取该 owner 的当前权限和摘要再提交。",
+    ),
+    "OWNER_PERMISSIONS_WRITE_UNCERTAIN": ErrorContract(
+        code="OWNER_PERMISSIONS_WRITE_UNCERTAIN", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="权限写入结果需要核验。根据 effect_outcome 及观察到的摘要，对照原权限和审计意图后继续。",
+    ),
+    "OWNER_QUOTA_POLICY_INVALID": ErrorContract(
+        code="OWNER_QUOTA_POLICY_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR.value,
+        recovery_hint="原配额策略类型不符，未写入。按 field 将 quota.json 对应值修为有效非负整数后重新读取。",
+    ),
+    "PROJECTION_PERMISSION_REPAIR_REQUIRED": ErrorContract(
+        code="PROJECTION_PERMISSION_REPAIR_REQUIRED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REPAIR.value,
+        recovery_hint="投影目录权限过宽，读取未开始且列表仍未知。请按原宿主修复入口收紧该 owner 目录权限后刷新。",
+    ),
+    "READ_VIEW_BYTE_LIMIT": ErrorContract(
+        code="READ_VIEW_BYTE_LIMIT", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="新视图超出可发布字节预算。缩小当前查询的页面或字段范围，再获取该范围的视图。",
+    ),
+    "READ_VIEW_STALE": ErrorContract(
+        code="READ_VIEW_STALE", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原读帧的调度子视图未通过最新代次核验，覆盖保持部分。等待对应视图发布后重读该代理状态。",
+    ),
+    "REFERENCE_VERSION_UNREADABLE": ErrorContract(
+        code="REFERENCE_VERSION_UNREADABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="事实来源的版本不可核验。核对原引用对应的权威版本和存储，恢复容量内的版本读取后继续。",
+    ),
+    "SESSION_LIST_PROJECTION_UNAVAILABLE": ErrorContract(
+        code="SESSION_LIST_PROJECTION_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="会话列表的派生索引无法读取，本次读取未开始。等待原索引维护后重新查询同一会话范围。",
+    ),
+    "SESSION_LIST_SOURCE_CHANGED": ErrorContract(
+        code="SESSION_LIST_SOURCE_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="会话列表中的源记录或定位信息已经变化，该页只覆盖已核实条目。按原范围读取新的页面。",
+    ),
+    "SESSION_LIST_SOURCE_TOO_LARGE": ErrorContract(
+        code="SESSION_LIST_SOURCE_TOO_LARGE", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="单条会话源记录超过页面可读取字节预算。通过原线程详情核对该记录或修复超限源。",
+    ),
+    "STOP_PHYSICAL_EXIT_UNCONFIRMED": ErrorContract(
+        code="STOP_PHYSICAL_EXIT_UNCONFIRMED", category="execution", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原停止操作仍缺全部目标的物理退出证明。继续用同一 operation_id 查询原四项证明。",
+    ),
+    "THREAD_CURSOR_STALLED": ErrorContract(
+        code="THREAD_CURSOR_STALLED", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="线程分页的续点未推进。检查当前来源页与游标并刷新原范围，保持缺口可见。",
+    ),
+    "WORKFLOW_EFFECT_CLEANUP_EVIDENCE_CAPACITY": ErrorContract(
+        code="WORKFLOW_EFFECT_CLEANUP_EVIDENCE_CAPACITY", category="resource", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="清理证据记录容量达到上限，当前回执尚未保存。保留原清理义务，核对原工作流、步骤和效果预约编号。",
+    ),
+    "WORKFLOW_RUN_INDEX_GENERATION_CHANGED": ErrorContract(
+        code="WORKFLOW_RUN_INDEX_GENERATION_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="索引候选与已发表运行快照版本不一致，本页覆盖不全。等待运行索引发布后重读原状态页。",
+    ),
+    "WORKFLOW_RUN_INDEX_UNAVAILABLE": ErrorContract(
+        code="WORKFLOW_RUN_INDEX_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="原工作流运行索引无法读取，未取得完整状态页。核对原索引维护后刷新同一工作流。",
+    ),
+    "WORKFLOW_RUN_SNAPSHOT_READ_BUDGET": ErrorContract(
+        code="WORKFLOW_RUN_SNAPSHOT_READ_BUDGET", category="resource", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="已发表运行快照超出单次读取预算。按原运行和步骤定位读取所需状态，保留本页覆盖缺口。",
+    ),
+    "WORKFLOW_RUN_SNAPSHOT_UNAVAILABLE": ErrorContract(
+        code="WORKFLOW_RUN_SNAPSHOT_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="工作流运行快照无法核验。核对原 run_id 和返回的 error_type，再读同一状态页。",
+    ),
+})

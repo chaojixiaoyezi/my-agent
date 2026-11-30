@@ -103,6 +103,7 @@ _BASE_BACKOFF_MS = 1000
 _MAX_BACKOFF_MS = 300_000  # 退避上限 5 分钟
 # lane advisory 锁的命名空间(int4 classid):与共享 DB 里别的产品的 advisory 锁隔开,绝不串号互锁。
 _LANE_LOCK_NS = 0x6D796167  # "myag"
+# 入队请求领取令牌所用互斥锁的命名空间编号。
 _CLAIM_TOKEN_LOCK_NS = 0x6D796174  # "myat"
 
 

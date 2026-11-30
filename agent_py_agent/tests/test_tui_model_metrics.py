@@ -324,6 +324,7 @@ def test_late_http_attempt_can_settle_without_recounting_same_model_call(tmp_pat
 def test_exception_closeout_keeps_known_usage_without_masking_error(tmp_path, monkeypatch, error):
     from agent_py_agent.agent.agent_core import runtime_mixin
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.common.continuation import finish_immediate_steps
 
     agent, sample, clock, _runtime, thread = fixture(tmp_path)
     agent.config = SimpleNamespace(enable_tools=False, auto_save_memory=False)
@@ -336,7 +337,7 @@ def test_exception_closeout_keeps_known_usage_without_masking_error(tmp_path, mo
 
     monkeypatch.setattr(runtime_mixin, "_prepare_runtime_context", fail_after_a_real_settlement)
     with pytest.raises(type(error)) as caught:
-        runtime_mixin._run_once_with_params(agent, "继续整理原项目", params)
+        finish_immediate_steps(runtime_mixin._run_once_with_params(agent, "继续整理原项目", params, park=False))
     assert caught.value is error
     summary = agent.conversation_store.model_usage.summary(thread.thread_id)
     assert summary["provider"]["input_tokens"] == 1000

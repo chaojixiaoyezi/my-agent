@@ -14,10 +14,15 @@ from pathlib import Path
 
 from ..observability.metrics import record_cost_accounting_issue
 
+# 模型费用账本对可跟踪运行数量的默认上限。
 _MAX_RUN_COUNT = 10_000
+# 模型费用账本对可跟踪租户数量的默认上限。
 _MAX_TENANT_COUNT = 5_000
+# 模型费用账本可积存的待写租户与日期分组数。
 _MAX_PENDING_DAYS = 5_000
+# 待写租户与日期分组数达到此阈值时唤醒模型费用账本的写者。
 _BATCH_READY_DAYS = 256
+# 模型费用账本积攒稀疏批次时等待后续写入的时间。
 _BATCH_DELAY_SECONDS = 0.015
 # S4-1：写者写完一批后常驻等新记录，空闲这么久才退出（原先队列一空就退出，负载下每秒新建约 2 个写者线程）。
 _WRITER_IDLE_SECONDS = 30.0

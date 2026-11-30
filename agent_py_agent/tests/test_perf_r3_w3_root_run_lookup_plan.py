@@ -31,11 +31,8 @@ class _RecordingConn:
 
 
 def _plan(repo, sql, params):
-    conn = repo._runtime_connect()
-    try:
+    with repo._runtime_connection() as conn:
         return [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
-    finally:
-        conn.close()
 
 
 def _root_lookup(statements):

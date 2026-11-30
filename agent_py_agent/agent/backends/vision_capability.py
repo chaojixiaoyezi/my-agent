@@ -69,12 +69,16 @@ class VisionCapability:
         return self.status == VISION_SUPPORTED
 
 
+# 视觉能力探测结果用于缓存命中的有效时间。
 _CACHE_TTL_SECONDS = 300
+# 视觉能力缓存允许保留的估算字节总量。
 _CACHE_MAX_BYTES = 64 * 1024
 # 容器、摘要、代次和对象的固定摊销保证短值也受数目上界约束。
 _CACHE_ENTRY_OVERHEAD = 1024
 _CACHE_LOCK = threading.Lock()
+# 视觉能力缓存已计入预算的字节数初值。
 _CACHE_BYTES = 0
+# 视觉能力缓存的初始代次，用于区分失效前后发起的查询。
 _CACHE_EPOCH = 0
 _CacheKey = tuple[bytes, int, _CapabilityValidity]
 _CACHE: OrderedDict[_CacheKey, tuple[float, int, VisionCapability]] = OrderedDict()

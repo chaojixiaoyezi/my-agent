@@ -28,15 +28,22 @@ if TYPE_CHECKING:
     from .paths import GatewayPaths
 
 _T = TypeVar("_T")
+# 入队账本一次恢复检查可取出的到期票据数。
 _RECHECK_LIMIT = 8
+# 新记录的入队票据首次进入恢复检查前的等待时间。
 _PROBE_DELAY = 15.0
+# 本轮无法确认入队票据状态时重新检查前的等待时间。
 _RECOVERY_RECHECK_DELAY = 5.0
+# 入队账本连接的默认等待时间。
 _LEDGER_WAIT_SECONDS = 2.0
+# 退还入队容量时等待账本连接和写入的最长时间。
 _LEDGER_RETURN_WAIT_SECONDS = 0.12
 _PROCESS_IDENTITY_LOCK = threading.Lock()
 _ABORTED_TICKETS_LOCK = threading.Lock()
 _ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
+# 入队账本在内存中保留的已撤销票据数量上限。
 _ABORTED_TICKETS_LIMIT = 4096
+# 网关入队达到容量上限时建议客户端等待的时间。
 _INBOX_RETRY_AFTER = 2  # 健康 D09 完成吞吐约 0.59 请求/秒，跨一个完成窗口后再重试。
 
 

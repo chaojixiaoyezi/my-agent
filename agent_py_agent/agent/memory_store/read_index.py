@@ -85,8 +85,11 @@ class MemoryReadIndex:
         segment_no = next((number for number, path in enumerate(paths) if path not in completed), len(paths))
         row_no = state["cursor"][1] if segment_no < len(paths) and paths[segment_no] == partial_path else 0
         revisions = state.get("delta_revisions", {}) if compatible else {}
+        # 原地替换可能修订已经扫过的部分前缀，同样需要按旧坐标补做。
         pending = [(number, delta) for number, segment in enumerate(root["segments"])
-                   if (key := _segment_key(segment)) in completed and (delta := segment.get("index_delta"))
+                   if (delta := segment.get("index_delta"))
+                   and ((key := _segment_key(segment)) in completed
+                        or (number == segment_no and delta["offset"] < row_no))
                    and revisions.get(key) != delta["operation_id"]]
         indexed_records = sum(item["count"] for item in root["segments"] if _segment_key(item) in completed) + row_no - len(pending)
         coverage = {"status": ("complete" if segment_no == len(paths) and not pending else "partial") if compatible else "missing",
@@ -113,8 +116,9 @@ class MemoryReadIndex:
         segment_no, row_no = before["cursor"]
         prepared = []
         completed = before["completed_paths"]
+        partial_path = _segment_key(root["segments"][segment_no]) if row_no else None
         revisions = {key: operation for key, operation in before["watermark"].get("delta_revisions", {}).items()
-                     if key in completed}
+                     if key in completed or key == partial_path}
         for number, delta in before["pending_deltas"][:batch_size]:
             segment = root["segments"][number]
             offset = delta["offset"]
@@ -125,18 +129,22 @@ class MemoryReadIndex:
             revisions[_segment_key(segment)] = delta["operation_id"]
         while segment_no < len(root["segments"]) and len(prepared) < batch_size:
             segment = root["segments"][segment_no]
-            if _segment_key(segment) in completed:
+            key = _segment_key(segment)
+            if key in completed:
                 segment_no, row_no = segment_no + 1, 0
                 continue
             rows = self.store.segment_rows(segment)
+            delta = segment.get("index_delta")
             while row_no < len(rows) and len(prepared) < batch_size:
-                prepared.append(_project_index_row(rows[row_no], segment_no, row_no, segment))
+                row = _project_index_row(rows[row_no], segment_no, row_no, segment)
+                if delta is not None and row_no == delta["offset"]:
+                    if row[0] != delta["entry_id"]:
+                        raise ValueError("MEMORY_READ_INDEX_DELTA_CONFLICT")
+                    revisions[key] = delta["operation_id"]
+                prepared.append(row)
                 row_no += 1
             if row_no == len(rows):
-                key = _segment_key(segment)
                 completed.add(key)
-                if delta := segment.get("index_delta"):
-                    revisions[key] = delta["operation_id"]
                 segment_no, row_no = segment_no + 1, 0
         state = {"owner": self.store.tombstones.owner, "operation_id": root["operation_id"],
                  "index_signature": root.get("index_signature", root["operation_id"]),

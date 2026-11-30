@@ -14,6 +14,11 @@ from agent_py_agent.agent.runtime_db.sqlite_scope import (
     new_persistent_sqlite_scope,
 )
 from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
+
+pytestmark = pytest.mark.usefixtures("sqlite_cache_room")
 
 
 # LLM: 每次使用真实SQLite工厂及原租期协议；物理连接只供测试观测，不交给产品调用方。

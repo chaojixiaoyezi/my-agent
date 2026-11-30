@@ -182,12 +182,15 @@ def test_mechanical_fallback_keeps_its_transcript_when_the_previous_summary_has_
     agent = SimpleNamespace(config=SimpleNamespace(model_context_window_tokens=100_000),
                             backend=None, tools=SimpleNamespace(tools={}))
     rows = [_user("msg-new", "新要求：日期写成 YYYY-MM-DD。")]
-    summary = _finish_summary(_SummaryFinish(agent, previous, {}, rows, rows, "", "", _CompactSummaryCall()), "")
-    # 模型没给正文时走机械续接包：旧摘要只取语义部分，剥离旧备份时不会把续接包里的原文段一起切掉；全文只有一段备份。
-    assert summary.startswith("[conversation-compact-mechanical-fallback]") and summary.count(LANDMARK_HEADING) == 1
-    assert "- chronological_transcript:" in summary and "旧摘要：用户在整理三份需求。" in summary
-    assert '- user [msg-old]: "旧要求：金额保留两位小数。"' in summary
-    assert '- user [msg-new]: "新要求：日期写成 YYYY-MM-DD。"' in summary
+    call = _CompactSummaryCall(preserve_complete_fallback=True)
+    summary = _finish_summary(_SummaryFinish(agent, previous, {}, rows, rows, "", "", call), "")
+    # 生效的续接区只有一段备份，末尾另附未经改写的上一代摘要及本次原文。
+    rendered, original_summary, transcript = summary.partition(f"\n\n{previous}\n\n")
+    assert original_summary and transcript.startswith("user: 新要求：日期写成 YYYY-MM-DD。")
+    assert rendered.startswith("[conversation-compact-mechanical-fallback]") and rendered.count(LANDMARK_HEADING) == 1
+    assert "- chronological_transcript:" in rendered and "旧摘要：用户在整理三份需求。" in rendered
+    assert '- user [msg-old]: "旧要求：金额保留两位小数。"' in rendered
+    assert '- user [msg-new]: "新要求：日期写成 YYYY-MM-DD。"' in rendered
 
 
 class _CountingRows(list):

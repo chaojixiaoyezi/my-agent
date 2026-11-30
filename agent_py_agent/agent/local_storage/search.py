@@ -221,7 +221,7 @@ class LocalStoreSearchMixin:
         conn.execute("DELETE FROM records_fts WHERE id = ?", (record_id,))
         conn.execute(
             "INSERT INTO records_fts(id, title, content) VALUES (?, ?, ?)",
-            (record_id, title, content),
+            (record_id, _fts_index_text(title), _fts_index_text(content)),
         )
 
     def _replace_fts_row_at(
@@ -236,7 +236,7 @@ class LocalStoreSearchMixin:
         conn.execute("DELETE FROM records_fts WHERE rowid = ?", (rowid,))
         conn.execute(
             "INSERT INTO records_fts(rowid, id, title, content) VALUES (?, ?, ?, ?)",
-            (rowid, record_id, title, content),
+            (rowid, record_id, _fts_index_text(title), _fts_index_text(content)),
         )
 
     def _delete_fts_row(
@@ -423,6 +423,11 @@ def _search_thread_like(store: Any, query: str, scope: ThreadSearch) -> list[Loc
 
 
 _CJK_RE = re.compile(r"[一-鿿]")
+
+
+def _fts_index_text(text: str) -> str:
+    """旧版 trigram 会在 NUL 截断。仅规范化派生投影，正文和标题原件保留。"""
+    return text.replace("\x00", " ")
 
 
 def _compile_fts_match(query: str) -> str:

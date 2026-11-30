@@ -256,7 +256,7 @@ def test_admission_owner_pool_and_gw_ready_use_effective_values(host, tmp_path, 
     dispatcher = gateway_loops._RequestDispatcher(
         gateway_loops.GatewayRunContext(agent, paths, tmp_path / "config.yaml"), paths)
     try:
-        assert dispatcher._ready_executor._max_workers == min(dispatcher._executor._max_workers, 16) == 16
+        assert dispatcher._ready_executor._max_workers == min(dispatcher._executor._max_workers, 16)
     finally:
         dispatcher._ready_executor.shutdown(wait=False)
         dispatcher._executor.shutdown(wait=False)

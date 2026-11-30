@@ -81,6 +81,20 @@ def test_preflight_threshold_follows_compact_capacity(monkeypatch, case, policy)
         assert ("compact_capacity=non_text" in response.text) is (media and policy == "off")
 
 
+def prepare_seeded_gateway_history(store, thread_id):
+    """直接调用模型准备的测试先补齐真实 Gateway 历史账本。"""
+    from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+
+    ledger = GatewayHistoryLedger(store)
+    with ledger.connection() as conn:
+        for _ in range(8):
+            if ledger.catch_up(conn, thread_id):
+                break
+        else:
+            raise AssertionError("fixture history exceeds the preparation budget")
+        assert ledger.append_index_ready(conn, thread_id)
+
+
 # LLM: 只经原 Store 写入已完成回合；图片经产品导入到 owner 附件目录，原生信封与真实会话同形。
 # 函数用途: 按用例写入一轮问答（带图与否）和若干长文字行，返回写入的消息 ID。
 def _seed(agent, thread_id: str, case: tuple, tmp_path) -> list[str]:
@@ -100,6 +114,7 @@ def _seed(agent, thread_id: str, case: tuple, tmp_path) -> list[str]:
             metadata[CANONICAL_NATIVE_MESSAGES_METADATA_KEY] = canonical_native_messages_envelope(envelope)
         ids.append(store.messages.append({"thread_id": thread_id, "role": role, "content": content,
                                           "metadata": metadata, "now": 10.0}).message_id)
+    prepare_seeded_gateway_history(store, thread_id)
     return ids
 
 

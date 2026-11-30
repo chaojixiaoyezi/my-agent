@@ -106,8 +106,8 @@ def test_drain_exception_logs_and_persists_unknown(tmp_path, monkeypatch, caplog
         assert first_published.wait(5)
         raise OSError("simulated drain receipt error")
 
-    def publish(run_id, step, *, resuming=False):
-        result = save(run_id, step, resuming=resuming)
+    def publish(run_id, step, *, resuming=False, known_run=None):
+        result = save(run_id, step, resuming=resuming, known_run=known_run)
         if step.step_id == "first" and step.status == "failed":
             first_published.set()
         return result

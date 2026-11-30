@@ -6,6 +6,7 @@ from __future__ import annotations
 测试 LocalStore 组合类及其 mixin 的 CRUD 操作、索引查询、事件记录功能。
 """
 
+import hashlib
 import sqlite3
 import tempfile
 import time
@@ -94,8 +95,10 @@ class TestLocalStoreRecords:
                 title="Memory Title",
                 content="Memory Content Here",
             )
-            content_path = Path(store.files_dir) / f"{result.id}.txt"
-            assert content_path.exists()
+            bucket = hashlib.sha256(result.id.encode()).hexdigest()[:2]
+            content_path = Path(store.files_dir) / bucket / f"{result.id}.txt"
+            assert content_path.read_text(encoding="utf-8") == "Memory Content Here"
+            assert store.get_record(result.id).content_path == content_path.relative_to(store.root).as_posix()
 
     def test_get_record_by_id(self) -> None:
         """测试按 ID 获取记录。"""

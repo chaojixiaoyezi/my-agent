@@ -43,8 +43,9 @@ def _operation(world, run, *, status="UNKNOWN", settled_at=0.0, age=0.0, tool="r
 
 
 def _rows(world):
-    return world.repo._runtime_connect().execute(
-        "SELECT operation_id, status, settled_at, updated_at FROM tool_operations ORDER BY operation_id").fetchall()
+    with world.repo._runtime_connection() as borrowed_runtime:
+        return borrowed_runtime.execute(
+            "SELECT operation_id, status, settled_at, updated_at FROM tool_operations ORDER BY operation_id").fetchall()
 
 
 def test_no_block_lists_unsettled_unknown_operations_without_writing(world):

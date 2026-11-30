@@ -137,6 +137,7 @@ class TestCmdLocalDoctor:
 
     def test_local_doctor_with_repair(self, tmp_path: Path):
         """带修复选项的诊断。"""
+        from agent_py_agent.agent.settings.config import AgentConfig
         from agent_py_agent.cli.local_commands import cmd_local_doctor
 
         args = MagicMock()
@@ -148,8 +149,7 @@ class TestCmdLocalDoctor:
 
         mock_agent = MagicMock()
         mock_agent.local_store.stats.return_value = {"record_count": 100}
-        mock_agent.config.gateway_request_max_attempts = 3
-        mock_agent.config.gateway_processing_timeout_seconds = 300
+        mock_agent.config = AgentConfig(gateway_request_max_attempts=3, gateway_processing_timeout_seconds=300)
 
         mock_report = {
             "ok": True,

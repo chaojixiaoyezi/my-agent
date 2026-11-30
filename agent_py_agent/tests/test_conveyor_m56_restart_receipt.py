@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation import decision_policy
 from agent_py_agent.agent.conversation.control_commands import ConversationControlCommand
 from agent_py_agent.agent.gateway_parts import restart_service
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
@@ -154,6 +155,8 @@ def test_c128_restart_receipt(tmp_path):
 
 def test_private_gateway_startup_records_independent_phase_times(tmp_path, monkeypatch):
     home = tmp_path / "home"
+    # 本用例在 pytest 进程内执行真实关停，标志仅适用于本次临时宿主。
+    monkeypatch.setattr(decision_policy, "_HOST_SHUTDOWN", False)
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     monkeypatch.setenv(restart_service.HOSTING_GATEWAY_PID_ENV, str(os.getpid()))
     workspace = tmp_path / "workspace"
@@ -243,6 +246,7 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
     monkeypatch.setattr(gateway_process, "restart_startup_timing", observe_clock_start)
     monkeypatch.setattr(gateway_restart_handover, "restart_startup_snapshot", observe_snapshot)
     assert gateway_process.cmd_gateway_run(args) == 0
+    assert decision_policy.host_shutdown_started()
     receipt = observed["state"]["restart_receipt"]
     assert observed["state"]["restart_request_id"] == marker["request_id"]
     assert receipt["requeued_requests"] == 1

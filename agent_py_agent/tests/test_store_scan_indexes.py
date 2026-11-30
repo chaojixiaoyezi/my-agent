@@ -910,6 +910,32 @@ def test_scan_index_enumeration_matches_glob_for_non_regular_entries(tmp_path) -
     assert _wake_snapshot(store) == hot
 
 
+@pytest.mark.parametrize('record_kind', ['queue', 'receipt'])
+def test_missing_wake_record_keeps_rebuilt_task_index_unknown(tmp_path, monkeypatch, record_kind):
+    from agent_py_agent.agent.conversation import store_wake_publication as publication
+
+    root = tmp_path / 'conversations'
+    folder = root / 'wake_queue' / ('urgent' if record_kind == 'queue' else 'dedupe')
+    folder.mkdir(parents=True)
+    record = folder / 'wake-unreadable.json'
+    record.write_text('{}', encoding='utf-8')
+    original = publication._read_record
+    observed = []
+
+    def disappear(path):
+        if path == record:
+            observed.append(path)
+            return None
+        return original(path)
+
+    monkeypatch.setattr(publication, '_read_record', disappear)
+    store = ConversationStore(root)
+    rows, error = publication.task_responsibility_report(store.storage, 'thread', 'task')
+    assert observed == [record]
+    assert rows == [] and error is not None
+    assert 'coverage is unknown' in error['message']
+
+
 # LLM: 超限判断只计查询模式匹配文件，不匹配成员不得抬高规模。
 # 函数用途: 验证目录大小门使用与实际查询一致的模式。
 def test_scan_index_dir_too_large_uses_the_query_pattern(tmp_path) -> None:
@@ -1599,12 +1625,13 @@ def test_case_same_size_restored_mtime_invalidates(tmp_path):
 # LLM: 协作快照的entities/metadata均可变，不能只replace浅拷贝；另一个Store须共享文件命中而非状态决定。
 # 函数用途: 验证case热读不再解析JSON，状态改写及目录增删仍即时可见。
 def test_planner_memo_collaboration_case_reads_and_isolation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.collaboration import store as collaboration_store
     from agent_py_agent.agent.collaboration.store import CollaborationCaseStore
 
     store = CollaborationCaseStore(tmp_path / 'collaboration')
     case = store.open_case({'thread_id': 'thread-one', 'entities': {'rows': [1]}, 'metadata': {'rows': [2]}})
     reads = []
-    original = Path.read_text
+    original = collaboration_store.read_json_file
 
     # LLM: 只计数case JSON文件，透传真实reader的锁/解析及错误。
     # 函数用途: 记录协作目录的物理读取，不干涉其它账本。
@@ -1613,7 +1640,7 @@ def test_planner_memo_collaboration_case_reads_and_isolation(tmp_path, monkeypat
             reads.append(path)
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, 'read_text', read)
+    monkeypatch.setattr(collaboration_store, 'read_json_file', read)
     first = store.list_cases(status='open')[0]
     first.entities['rows'].append('caller')
     first.metadata['rows'].append('caller')
@@ -1621,7 +1648,7 @@ def test_planner_memo_collaboration_case_reads_and_isolation(tmp_path, monkeypat
     assert again.entities == {'rows': [1]} and again.metadata == {'rows': [2]}
     assert len(reads) == 1
     path = store._case_path(case.case_id)
-    data = json.loads(original(path))
+    data = original(path)
     data['status'] = 'closed'
     path.write_text(json.dumps(data), encoding='utf-8')
     assert store.list_cases(status='open') == []

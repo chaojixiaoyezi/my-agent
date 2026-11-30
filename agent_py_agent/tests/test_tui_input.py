@@ -498,7 +498,7 @@ def test_escape_stops_canonical_background_task_while_local_worker_is_idle() -> 
 
     assert len(captured) == 1
     assert captured[0].command_kind == "stop"
-    assert captured[0].command_text == "/interrupt"
+    assert captured[0].command_text == "/stop"
     assert captured[0].expected_turn_id == "task-background"
     assert app.invalidate_calls == 1
 
@@ -1231,7 +1231,7 @@ def test_gateway_stop_is_not_sent_before_exact_turn_is_bound() -> None:
         control_operation_reconciler=Reconciler(),
     )
 
-    assert tui_actions._tui_submit_control_operation(params, "/stop")
+    assert tui_actions._tui_submit_control_operation(params, "/interrupt")
     assert "当前没有可精确绑定的运行回合" in runtime.notice()
 
 

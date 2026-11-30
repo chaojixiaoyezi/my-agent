@@ -34,6 +34,14 @@ def _store(tmp_path):
     return store, thread
 
 
+def _retire_idle_usage_indexes(store, thread_id):
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
+
+    usage_store = store.model_usage
+    retire_parked_runtime_connections(usage_store._source_index().path)
+    retire_parked_runtime_connections(usage_store._index(thread_id).path)
+
+
 # LLM: 固定批次追平后计数热路，完整账本另作独立核对。
 # 函数用途: 验证追加和快照成本不随历史增长。
 @pytest.mark.parametrize("history", [1000, 10000])
@@ -67,11 +75,13 @@ def test_usage_append_cost_is_independent_of_history(tmp_path, monkeypatch, hist
 
     monkeypatch.setattr(json, "loads", observe)
     append = store.model_usage.append_snapshot_once if snapshot else store.model_usage.append_once
+    _retire_idle_usage_indexes(store, thread.thread_id)
     before = len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else None
     first = append(_request(thread, "new", scope="same-scope"))
     assert append(_request(thread, "new", scope="same-scope")) == first
     # 来源投影在复用池上排空：等本进程排空者退役后再计 FD，其解析仍记入本次追加。
     assert store.model_usage.wait_window_sources(5)
+    _retire_idle_usage_indexes(store, thread.thread_id)
     if before is not None:
         assert len(os.listdir("/dev/fd")) == before
     assert counts["json"] <= 40, counts
@@ -237,6 +247,7 @@ def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
     monkeypatch.setattr(module, "_reader", reader)
     monkeypatch.setattr(json, "loads", loads)
     fd_root = "/dev/fd" if Path("/dev/fd").exists() else "/proc/self/fd"
+    _retire_idle_usage_indexes(store, thread.thread_id)
     before = len(os.listdir(fd_root))
     for n in range(5):
         counts.update(dict.fromkeys(counts, 0))
@@ -251,6 +262,7 @@ def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
         counts.update(dict.fromkeys(counts, 0))
         assert store.model_usage.summary(thread.thread_id)["event_count"] == history + n + 1
         assert counts["read_bytes"] == 0 and counts["json_loads"] < 8, counts
+        _retire_idle_usage_indexes(store, thread.thread_id)
         assert len(os.listdir(fd_root)) == before
     print(json.dumps({"history": history, "append": append_counts, "summary": counts, "fd_delta": 0}))
 

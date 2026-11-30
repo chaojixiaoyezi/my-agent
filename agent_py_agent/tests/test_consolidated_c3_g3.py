@@ -43,6 +43,7 @@ from agent_py_agent.agent.conversation.background_context import (
     BackgroundContextLoad,
     _task_context_ids,
 )
+from agent_py_agent.agent.io.sqlite_pool import invalidate as invalidate_sqlite_pool
 from agent_py_agent.agent.memory_archive import compact_tool_output_refs as refs
 from agent_py_agent.agent.observability import task_call_inspector as inspector_module
 from agent_py_agent.agent.observability import task_rounds as storage
@@ -538,7 +539,12 @@ def test_index_unknown_never_becomes_healthy_empty(tmp_path, monkeypatch, damage
     manager = _selected_manager(tmp_path)
     task = manager.create_run(goal="索引未知保持可见")
     service, index = manager.persistence, manager.persistence.run_index
-    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda: None)
+    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda **_: None)
+    if damage in {"missing", "corrupt"}:
+        # 清退原代物理连接后再修改测试投影，避免实际读到仍健康的旧 WAL 快照。
+        invalidate_sqlite_pool(index.path)
+        for suffix in ("-wal", "-shm", "-journal"):
+            index.path.with_name(index.path.name + suffix).unlink(missing_ok=True)
     if damage == "missing":
         index.path.unlink()
     elif damage == "corrupt":
@@ -579,7 +585,7 @@ def test_old_generation_backfill_restores_terminal_closeout_membership(tmp_path,
     task.status, task.attributes = "TAKEN_OVER", pending.attributes
     manager.save(task)
     service, index = manager.persistence, manager.persistence.run_index
-    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda: None)
+    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda **_: None)
     with index.connect() as db:
         db.execute("DELETE FROM membership WHERE kind='closeout'")
         db.execute("INSERT INTO inventory(run_id,done) VALUES (?,1)", (task.id,))
@@ -589,13 +595,20 @@ def test_old_generation_backfill_restores_terminal_closeout_membership(tmp_path,
     assert [row.id for row in managers.select_recovery_runs(manager)] == [task.id]
 
 
-def test_pending_canonical_commit_uses_existing_exact_repair(tmp_path):
+def test_pending_canonical_commit_uses_existing_exact_repair(tmp_path, monkeypatch):
     manager = _selected_manager(tmp_path)
     task = manager.create_run(goal="中断的索引提交")
-    index = manager.persistence.run_index
+    service = manager.persistence
+    index = service.run_index
+    scheduled = []
+    monkeypatch.setattr(service, "_start_run_index_maintenance", lambda *, state: scheduled.append(state))
     index.mark_pending(task.id, task=task)
-    # 一条未完成提交只让本页跳过它，不再让整个 owner 的恢复选择失败；精确修复仍由 prepare_run_index 完成。
+    # 热读跳过未决提交并排维护，原精确修复完成后才能恢复选择。
     assert index.recovery_ids(limit=1) == ([], "")
+    report = service.list_recovery_runs_report(tolerate_pending=True)
+    assert not report.load_errors and not report.runs and report.pending_ids == [task.id]
+    assert len(scheduled) == 1 and scheduled[0]["pending"] == 1
+    assert service.recover_pending_run_index(batch_size=1)["recovered"] == 1
     assert [row.id for row in managers.select_recovery_runs(manager)] == [task.id]
     assert index.coverage()["pending"] == 0
 

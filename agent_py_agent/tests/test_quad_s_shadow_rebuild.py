@@ -300,8 +300,8 @@ def test_q21_shadow_rebuild_verify_fts_batch_one_preserves_bodies_bit_for_bit(tm
                 (record_id,),
             ).fetchone()
             assert fts_row is not None
-            assert fts_row["title"] == expected_title
-            assert fts_row["content"] == expected_content
+            assert fts_row["title"] == expected_title.replace("\x00", " ")
+            assert fts_row["content"] == expected_content.replace("\x00", " ")
     assert [hit.id for hit in store.search("hello")] == ["nul_first3"]
     assert [hit.id for hit in store.search("空闲页")] == ["cn_text"]
 
@@ -362,10 +362,7 @@ def test_q21_verify_fts_trigram_samples_and_negative_oracle(tmp_path):
                 "INSERT INTO records(rowid, id, title, content_path, content_preview) VALUES (?, ?, ?, ?, ?)",
                 (rowid, rid, title, rel_path, content),
             )
-            conn.execute(
-                "INSERT INTO records_fts(rowid, id, title, content) VALUES (?, ?, ?, ?)",
-                (rowid, rid, title, content),
-            )
+            records_helper._replace_fts_row_at(conn, rowid, rid, title, content)
         conn.commit()
         # 正常 trigram 索引应完整通过核验（含 NUL 前缀、纯标点、组合音标与中英文）。
         rebuild._verify_fts(conn, records_helper)
@@ -386,7 +383,7 @@ def test_q21_verify_fts_trigram_samples_and_negative_oracle(tmp_path):
         # 负例 3：正文取不到无 NUL 样本时改取标题样本；标题倒排与存储列错配同样必须报 shadow_fts_sample_mismatch。
         (files / "nul_tri.txt").write_text("\x00\x00", encoding="utf-8")
         conn.execute("UPDATE records SET title='valid searchable title', content_preview=? WHERE rowid=1", ("\x00\x00",))
-        conn.execute("UPDATE records_fts SET title='unrelated words', content=? WHERE rowid=1", ("\x00\x00",))
+        conn.execute("UPDATE records_fts SET title='unrelated words', content='  ' WHERE rowid=1")
         conn.execute("UPDATE records_fts_content SET c1='valid searchable title' WHERE id=1")
         with pytest.raises(ValueError, match="shadow_fts_sample_mismatch"):
             rebuild._verify_fts(conn, records_helper)

@@ -408,6 +408,7 @@ def submit_workflow_step(engine, run, fn, *, coordinator=False):
     return future
 
 
+# 工作流执行结束后用于排空已提交操作的宽限时间。
 _WORKFLOW_DRAIN_GRACE_SECONDS = 0.5
 _WORKFLOW_DEADLINE = ContextVar('workflow_monotonic_deadline', default=None)
 

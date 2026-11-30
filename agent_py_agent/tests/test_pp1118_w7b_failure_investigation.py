@@ -180,12 +180,12 @@ def test_service_finish_postcheck_outcomes_and_unlocked_evaluation(tmp_path, mon
     real_eval = service_module.evaluate_postcheck
 
     @contextmanager
-    def _traced_scope():
+    def _traced_scope(**kwargs):
         nonlocal lock_depth
         events.append("lock_enter")
         lock_depth += 1
         try:
-            with original_scope() as ctx:
+            with original_scope(**kwargs) as ctx:
                 yield ctx
         finally:
             lock_depth -= 1

@@ -77,7 +77,7 @@ class TestRuntimeMixinMemoryMethods:
         mixin = SimpleAgentRuntimeMixin()
         mock_memory = MagicMock()
         record = SimpleNamespace(entry_id="entry-1")
-        mock_memory.all.return_value = [record]
+        mock_memory.locate_for_promotion.return_value = [record]
         mixin.memory = mock_memory
         pending = SimpleNamespace(candidate_id="candidate-1", status="pending_review")
         approved = SimpleNamespace(candidate_id="candidate-1", status="approved")
@@ -92,6 +92,7 @@ class TestRuntimeMixinMemoryMethods:
         )
 
         result = mixin.remember("内容")
+        mock_memory.locate_for_promotion.assert_called_once_with(entry_id="entry-1")
 
         observation = mixin.memory_candidates.observe.call_args.args[0]
         assert observation.candidate_type == "long_term_fact"

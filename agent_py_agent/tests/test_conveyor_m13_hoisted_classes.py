@@ -24,7 +24,7 @@ _HOISTED_CLASSES = {
         "_RegisterBusinessToolsBusinessDomainTool",
         "_RegisterBusinessToolsBusinessAcceptTool",
     ),
-    "agent.memory_archive.tool_output_retention": ("_SweepLocksSweepBudgetStop",),
+    "agent.memory_archive.tool_output_retention": (),
     "agent.user_space.home_index_compact": ("_CompactIndexPageSourceIdentity",),
     "agent.conversation.runtime_reconciliation": ("_SchedulerEffectReadonlyReadOnlyHistory",),
 }

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -60,10 +61,6 @@ def _observe(monkeypatch):
         return result
 
     monkeypatch.setattr(run_store, 'read_bytes_beneath', counted_bytes)
-    module = 'agent_py_agent.agent.workflows.run_list_index'
-    if importlib.util.find_spec(module) is not None:
-        from agent_py_agent.agent.workflows import run_list_index
-        monkeypatch.setattr(run_list_index, 'read_text_beneath', counted)
     return observations
 
 
@@ -184,18 +181,34 @@ def test_all_filter_plans_and_keysets_have_bounded_vm_steps(history):
                 print({'workflow': workflow, 'status': status, 'after': after, 'plan': plan, 'vm_steps': len(steps)})
 
 
-# LLM: 独立步骤只在显式 detail 入口读，原列表没有权利从额外步骤叶构造新工作。
-# 函数用途: 核对真实引擎产物的列表/详情文件访问边界。
+# LLM: 状态页读取有界派生摘要，详情沿规范发布读取完整步骤。
+# 函数用途: 核对真实引擎产物的状态页与详情步骤读取边界。
 def test_list_does_not_open_steps_but_detail_does(tmp_path, monkeypatch):
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
     from agent_py_agent.tests.test_v14_workflow_claim_recovery import _definition
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 7})
     assert engine.run_workflow(_definition(), workflow_run_id='detail-run').status == 'succeeded'
     observed = _observe(monkeypatch)
-    assert engine.store.list_runs()[0].status == 'succeeded'
+    statements = []
+    read_publication = engine.store._publication_reader
+
+    @contextmanager
+    def observed_publication(*args, **kwargs):
+        with read_publication(*args, **kwargs) as connection:
+            if connection is not None:
+                connection.set_trace_callback(statements.append)
+            yield connection
+
+    monkeypatch.setattr(engine.store, '_publication_reader', observed_publication)
+    detail_query = 'SELECT body FROM published_steps'
+    page = engine.store.status_page(statuses=('succeeded',))
+    assert page['coverage'] == 'complete'
+    assert [row['status'] for row in page['runs']] == ['succeeded']
     assert observed['step_files'] == 0
+    assert not any(sql.lstrip().startswith(detail_query) for sql in statements)
     assert engine.store.load_run('detail-run').steps[0].status == 'succeeded'
-    assert observed['step_files'] == 1
+    assert sum(sql.lstrip().startswith(detail_query) for sql in statements) == 1
+    assert observed['step_files'] == 0
 
 
 # LLM: 工具与 Broker 都经过真实协议校验和同一 Owner Store，不伪造对端列表或序列化回执。

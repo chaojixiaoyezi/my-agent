@@ -20,6 +20,9 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
+from agent_py_agent.agent.gateway_parts.owner_conversation_store import (
+    refresh_owner_conversation_views,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.chat_client_context import (
@@ -75,6 +78,31 @@ def add_echo_profile(agent, *, default=True):
     return profile_id
 
 
+def refresh_projections(host, *, store=None):
+    # 测试的独立 HTTP server 没有 CLI 维护线程；写后走同一有界发表入口。
+    refresh_owner_conversation_views(
+        store if store is not None else host.conversation_store,
+        config=host.config,
+        run_slice=lambda operation: operation(),
+        stop_requested=lambda: False,
+    )
+
+
+def background_get(native, agent_id, *, after=0, settled=None):
+    """用真实 HTTP 观察后台新代发布，避免把上一帧结果当作本次写入后的状态。"""
+    deadline = time.monotonic() + 10
+    while True:
+        status, payload = call(native, 'background_agents.get', {'agent_id': agent_id})
+        if status == 200:
+            data = payload['data']
+            if data['read_view']['generation'] > after and (settled is None or settled(data)):
+                return data
+        if status != 200:
+            assert payload['error']['code'] == 'READ_VIEW_INITIALIZING', payload
+        assert time.monotonic() < deadline, payload
+        time.sleep(0.02)
+
+
 def assigned_task(native, name='order-worker'):
     space = ok(native, 'spaces.create', {'name': 'orders-' + name}, idempotency_key='sched-space-' + name + '-0001')
     agent = ok(native, 'background_agents.create', {'space_id': space['space_id'], 'name': name},
@@ -83,6 +111,7 @@ def assigned_task(native, name='order-worker'):
                                           'instruction': 'compute order A total'},
                  idempotency_key='sched-assign-' + name + '-001')
     assert receipt['receipt_state'] == 'accepted'
+    refresh_projections(native[1])
     return agent, receipt['task_id']
 
 
@@ -107,14 +136,14 @@ def attempt_state(agent, wake_id):
 def test_unconfigured_model_is_reported_as_structured_blocker_and_reads_consume_nothing(native):
     _, host = native
     agent, task_id = assigned_task(native)
-    before = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})
+    before = background_get(native, agent['agent_id'])
     scheduling = before['scheduling']
     assert scheduling['state'] == 'model_unavailable' and scheduling['reason_code'] == 'MODEL_NOT_CONFIGURED'
     assert scheduling['model_ready'] is False and scheduling['pending_task_count'] == 1
     [wake_id] = scheduling['wake_signal_ids']
     result = tick(scheduler_for(host), agent['agent_id'], time.time())
     assert type(result).__name__ == 'ModelNotConfiguredError'
-    after = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})['scheduling']
+    after = background_get(native, agent['agent_id'], after=before['read_view']['generation'])['scheduling']
     assert after['state'] == 'model_unavailable' and after['uncounted_count'] == 1 and after['failure_count'] == 0
     assert after['last_failure_at'] and after['next_attempt_at'] and after['wake_signal_ids'] == [wake_id]
     # 只读投影：重复观察不推进唤醒、不改尝试账、不领取任务。
@@ -132,7 +161,7 @@ def test_configured_model_executes_and_projection_moves_from_queued_to_terminal(
     _, host = native
     add_echo_profile(host)
     agent, task_id = assigned_task(native)
-    queued = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})
+    queued = background_get(native, agent['agent_id'])
     assert queued['scheduling']['state'] == 'queued' and queued['scheduling']['model_ready'] is True
     assert queued['scheduling']['wake_signal_ids'] and queued['pending_tasks'][0]['current_run_id'] is None
     # G1/ROUTE-05：未结束的任务没有结果视图；受理不等于已结束。
@@ -140,7 +169,8 @@ def test_configured_model_executes_and_projection_moves_from_queued_to_terminal(
     reports = tick(scheduler_for(host), agent['agent_id'], time.time())
     assert isinstance(reports, list) and reports and reports[0].runtime_status == 'ok'
     assert host.conversation_store.session_tasks.require(task_id).status == 'done'
-    idle = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})
+    refresh_projections(host)
+    idle = background_get(native, agent['agent_id'], after=queued['read_view']['generation'])
     assert idle['scheduling']['state'] == 'no_work' and idle['pending_tasks'] == []
     detail = ok(native, 'tasks.get', {'task_id': task_id})
     assert detail['task']['status'] == 'done'
@@ -263,13 +293,17 @@ def test_suspended_identity_reports_paused_and_lost_wake_reports_stalled(native)
     agent, task_id = assigned_task(native)
     ok(native, 'background_agents.suspend', {'agent_id': agent['agent_id']},
        expected_revision=agent['revision'], idempotency_key='sched-suspend-agent-0001')
-    paused = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})['scheduling']
+    paused = background_get(
+        native, agent['agent_id'], settled=lambda data: data['scheduling']['reason_code'] == 'IDENTITY_SUSPENDED',
+    )['scheduling']
     assert paused['state'] == 'paused' and paused['reason_code'] == 'IDENTITY_SUSPENDED'
     other, other_task = assigned_task(native, 'second-worker')
-    [wake_id] = ok(native, 'background_agents.get', {'agent_id': other['agent_id']})['scheduling']['wake_signal_ids']
+    before = background_get(native, other['agent_id'])
+    [wake_id] = before['scheduling']['wake_signal_ids']
     # 模拟受理后唤醒丢失（测试直接结案原唤醒）：任务仍非终态，投影必须显式报 stalled，不能显示为普通排队。
     host.conversation_store.wakes.mark_handled(wake_id)
-    stalled = ok(native, 'background_agents.get', {'agent_id': other['agent_id']})['scheduling']
+    stalled = background_get(native, other['agent_id'], after=before['read_view']['generation'],
+                             settled=lambda data: data['scheduling']['reason_code'] == 'NO_PENDING_WAKE')['scheduling']
     assert stalled['state'] == 'stalled' and stalled['reason_code'] == 'NO_PENDING_WAKE'
     assert host.conversation_store.session_tasks.require(other_task).status == 'queued'
 
@@ -313,8 +347,10 @@ def test_deterministic_rejections_are_not_started_and_write_uncertainty_stays_un
 
 def _cancel(native, task_id, key):
     revision = ok(native, 'tasks.get', {'task_id': task_id})['task']['revision']
-    return ok(native, 'tasks.cancel', {'task_id': task_id, 'include_descendants': True},
-              idempotency_key=key, expected_revision=revision)
+    receipt = ok(native, 'tasks.cancel', {'task_id': task_id, 'include_descendants': True},
+                 idempotency_key=key, expected_revision=revision)
+    refresh_projections(native[1])
+    return receipt
 
 
 def test_cancel_after_failed_attempt_settles_body_and_agent_is_idle_not_failed(native):
@@ -325,7 +361,7 @@ def test_cancel_after_failed_attempt_settles_body_and_agent_is_idle_not_failed(n
     receipt = _cancel(native, task_id, 'sched-cancel-failed-try-1')
     assert receipt['state'] == 'completed' and receipt['outstanding_refs'] == []
     assert host.conversation_store.guidance.pending_report('thread', agent['agent_id'], limit=20) == ([], [])
-    view = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})
+    view = background_get(native, agent['agent_id'], settled=lambda data: data['agent']['work_state'] == 'idle')
     assert view['agent']['work_state'] == 'idle' and view['scheduling']['state'] == 'no_work'
     assert host.conversation_store.session_tasks.require(task_id).status == 'cancelled'
 
@@ -353,14 +389,24 @@ def test_retire_with_cancel_after_failed_attempt_reaches_retired_and_releases_qu
     agent, task_id = assigned_task(native)
     scheduler = scheduler_for(host)
     tick(scheduler, agent['agent_id'], time.time())
-    current = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})['agent']
+    before = background_get(native, agent['agent_id'])
+    current = before['agent']
     ok(native, 'background_agents.retire', {'agent_id': agent['agent_id'], 'disposition': 'cancel_tasks'},
        expected_revision=current['revision'], idempotency_key='sched-retire-cancel-0001')
     tick(scheduler, agent['agent_id'], time.time() + 400)
-    view = ok(native, 'background_agents.get', {'agent_id': agent['agent_id']})
+    refresh_projections(host)
+    view = background_get(native, agent['agent_id'], after=before['read_view']['generation'],
+                          settled=lambda data: data['scheduling']['state'] == 'retired')
     assert view['agent']['identity_state'] == 'retired' and view['scheduling']['state'] == 'retired'
     assert host.conversation_store.session_tasks.require(task_id).status == 'cancelled'
-    assert ok(native, 'background_agents.list', {})['quota']['used'] == 0
+    deadline = time.monotonic() + 10
+    while True:
+        listed = ok(native, 'background_agents.list', {})
+        if listed.get('quota', {}).get('coverage') == 'complete':
+            break
+        assert time.monotonic() < deadline, listed
+        time.sleep(0.02)
+    assert listed['quota']['used'] == 0
 
 
 # S9-R3：同一终态回报的重放与并发只在新发布时计一次会话对额度；真实临时 Store、真实限流器与真实 producer。
@@ -403,20 +449,26 @@ def test_child_execution_is_waiting_child_on_real_business_wire(native, monkeypa
         thread_id=assistant['agent_id'], run_id=task_id, role='main')
     child = repo.record_run_creation(owner_id=host.home_paths.owner_id, conversation_task_id=task_id,
         thread_id=assistant['agent_id'], run_id='child-view-running', role='assistant', parent_run_id=task_id)
-    wake_id, = ok(native, 'background_agents.get', {'agent_id': assistant['agent_id']})['scheduling']['wake_signal_ids']
+    initial = background_get(native, assistant['agent_id'])
+    wake_id, = initial['scheduling']['wake_signal_ids']
     host.conversation_store.wakes.mark_handled(wake_id)
-    for action, params in [('tasks.get', {'task_id': task_id}),
-                           ('background_agents.get', {'agent_id': assistant['agent_id']})]:
-        view = ok(native, action, params)['scheduling']
+    canonical = ok(native, 'tasks.get', {'task_id': task_id})
+    before = background_get(native, assistant['agent_id'], after=initial['read_view']['generation'],
+                            settled=lambda data: data['scheduling']['reason_code'] == 'CHILD_RUNNING')
+    for row in (canonical, before):
+        view = row['scheduling']
         assert view['state'] == 'waiting_child' and view['reason_code'] == 'CHILD_RUNNING'
     from agent_py_agent.agent.conversation import background_execution_view
     def unavailable_root(*args, **kwargs):
         raise background_execution_view.ExecutionViewError('CLAIM_UNREADABLE')
     with monkeypatch.context() as patch:
         patch.setattr(background_execution_view, 'thread_execution_view', unavailable_root)
-        for action, params in [('tasks.get', {'task_id': task_id}),
-                               ('background_agents.get', {'agent_id': assistant['agent_id']})]:
-            view = ok(native, action, params)['scheduling']
+        canonical = ok(native, 'tasks.get', {'task_id': task_id})
+        # 读取端可能先收到故障注入前已入队的正常发布，后续只接受真实故障已经入帧的视图。
+        projected = background_get(native, assistant['agent_id'], after=before['read_view']['generation'],
+                                   settled=lambda data: data['scheduling']['reason_code'] == 'CLAIM_UNREADABLE')
+        for row in (canonical, projected):
+            view = row['scheduling']
             assert view['state'] == 'waiting_child' and view['reason_code'] == 'CLAIM_UNREADABLE'
             assert view['coverage'] == 'partial'
     assert repo.settle_agent_attempt(agent_run_id=child['agent_run_id'], attempt_id=child['attempt_id'])['settled']

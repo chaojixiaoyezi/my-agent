@@ -84,7 +84,8 @@ def test_budget_failure_never_publishes_partial_projection(tmp_path, monkeypatch
             patch.setattr(store_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
         records, errors = store.list_records(**budget)
     assert records == [] and len(errors) == 1
-    assert errors[0]["error_type"] == "RuntimeError"
+    assert errors[0]["error_code"] == "PROCESS_SESSION_LIST_INCOMPLETE"
+    assert errors[0]["reason"] == ("deadline" if "max_ms" in budget else "entry_limit")
     assert key not in cache
 
     assert store.list_records() == (expected, [])
@@ -95,7 +96,8 @@ def test_budget_failure_never_publishes_partial_projection(tmp_path, monkeypatch
     expected.append(store.write(_reservation("bg-new")))
     records, errors = store.list_records(max_entries=1)
     assert records == [] and len(errors) == 1
-    assert errors[0]["error_type"] == "RuntimeError"
+    assert errors[0]["error_code"] == "PROCESS_SESSION_LIST_INCOMPLETE"
+    assert errors[0]["reason"] == "entry_limit"
     assert cache[key] is cached
     assert store.list_records() == (expected, [])
 
@@ -460,8 +462,14 @@ def test_committed_install_failure_preserves_receipt_and_invalidates_open_transa
         report = store.load("bg-a")
         assert not report.record and report.load_error["committed"] is True
     fresh_store = ProcessSessionStore(tmp_path)
-    assert all(record["stop_requested"] for record in fresh_store.list_records()[0])
-    assert not (tmp_path / ".process-sessions.redo.json").exists()
+    redo = tmp_path / ".process-sessions.redo.json"
+    before = redo.read_bytes()
+    records, errors = fresh_store.list_records()
+    assert not records and len(errors) == 1 and errors[0]["committed"] is True
+    assert redo.read_bytes() == before
+    assert fresh_store.load("bg-a").record["stop_requested"] is True
+    assert fresh_store.load("bg-b").record["stop_requested"] is True
+    assert not redo.exists()
     fresh_store.write(_reservation("bg-new"))
     assert not fresh_store.load("bg-new").record["stop_requested"]
 

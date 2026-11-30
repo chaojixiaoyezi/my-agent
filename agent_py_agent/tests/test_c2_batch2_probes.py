@@ -116,7 +116,8 @@ def test_transcript_compact_prioritizes_real_recent_tool_use(tmp_path, monkeypat
     from agent_py_agent.tests.test_compactcall_websocket import _Probe, _setup
 
     agent, thread, _, _ = _setup(tmp_path, monkeypatch, True)
-    _Probe(monkeypatch, True, live=False)
+    # 文本检查点需要摘要正文；加密 compaction block 另有独立的协议用例。
+    _Probe(monkeypatch, False, live=False)
     history = tuple(f"t{i}" for i in range(1, 10))
     thread = agent.conversation_store.threads.update_atomic(thread.thread_id, lambda current: replace(
         current, loaded_tool_names=history, metadata={"discovered_tool_history": list(history)}))
@@ -217,7 +218,7 @@ def test_transcript_cas_preserves_existing_tool_rediscovered_during_summary(
     from agent_py_agent.tests.test_compactcall_websocket import _Probe, _setup
 
     agent, thread, _, _ = _setup(tmp_path, monkeypatch, True)
-    _Probe(monkeypatch, True, live=False)
+    _Probe(monkeypatch, False, live=False)
     history = tuple(f"t{i}" for i in range(1, 10))
     thread = agent.conversation_store.threads.update_atomic(thread.thread_id, lambda current: replace(
         current, loaded_tool_names=history, metadata={"discovered_tool_history": list(history)}))

@@ -828,8 +828,9 @@ def test_cross_call_browser_session_cache_retains_zero_secrets_or_variants_acros
             *,
             transport: Any = None,
             request_meta: dict[str, Any] | None = None,
+            parallel_safe: bool = False,
         ):
-            _ = transport
+            _ = transport, parallel_safe
             cred_meta = (request_meta or {}).get("credential_fill") or {}
             phase = cred_meta.get("phase")
             if tool_name == "fill" and phase == "inspect":

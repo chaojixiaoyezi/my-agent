@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -128,7 +129,11 @@ def test_grace_and_legal_hold_preserve_files(tmp_path, hold):
 
 @pytest.mark.parametrize("sidecars_first", [False, True], ids=["native", "sidecars-first-portable"])
 def test_cold_restart_maintenance_cursor_drains_over_128_without_recursing_other_data(
-        tmp_path, request, sidecar_first_pair_scandir, sidecars_first):
+        tmp_path, request, monkeypatch, sidecar_first_pair_scandir, sidecars_first):
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+
+    # 配对桶仍用真实维护预算。这里只固定前置保留检查的墙钟，保留其条数及字节上限。
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
     home, limiter = _fixture(tmp_path / "host")
     now = time.time()
     old = [_seed(limiter, f"old-{index}", now - WINDOW_SECONDS * 4) for index in range(180)]

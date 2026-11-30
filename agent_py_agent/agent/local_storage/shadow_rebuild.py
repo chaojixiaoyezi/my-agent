@@ -38,7 +38,7 @@ from .maintenance import (
     _fts_retired_sql,
 )
 from .records import _LocalStoreRecordHelpers
-from .search import LocalStoreSearchMixin
+from .search import LocalStoreSearchMixin, _fts_index_text
 
 # 重建所需空间之外保留的磁盘余量。
 SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES = 1024 * 1024 * 1024
@@ -340,9 +340,7 @@ def _convert(shadow, records, *, has_fts, epoch):
             raise RuntimeDatabaseDeferred("shadow_wal_checkpoint_incomplete", effect_outcome="not_started")
 
 
-# LLM: 对样本同时核对原正文、对齐 rowid 和内容列 MATCH。Q-21：影子库的 records_fts 总在 _realign 里按 trigram 重建，
-#   trigram 下任意连续三个字符都可查询，但查询串里的 NUL 会截断 FTS5 解析；样本取正文（其次标题）中第一段无 NUL 的
-#   三个字符，取不到时只做行身份与覆盖核验。
+# LLM: 三元组索引已按统一正文投影写入，可核对 NUL 后的词，不受 SQLite 版本截断行为影响。
 # 函数用途: 验证索引覆盖和样本查询命中同一个记录身份。
 def _verify_fts(conn, records):
     if (schema._read_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY) != "true"
@@ -357,10 +355,11 @@ def _verify_fts(conn, records):
         (SHADOW_REBUILD_FTS_SAMPLE_COUNT,),
     ).fetchall()
     for row in samples:
-        if (row["fts_id"] != row["id"] or row["fts_title"] != row["title"]
-                or row["content"] != records._read_content(row)):
+        content = records._read_content(row)
+        if (row["fts_id"] != row["id"] or row["fts_title"] != _fts_index_text(row["title"])
+                or row["content"] != _fts_index_text(content)):
             raise ValueError("shadow_fts_row_identity_mismatch")
-        sample = _NON_NUL_RUN_RE.search(row["content"] or "") or _NON_NUL_RUN_RE.search(row["title"] or "")
+        sample = _NON_NUL_RUN_RE.search(content) or _NON_NUL_RUN_RE.search(row["title"])
         if sample is None:
             continue
         # 引号是 FTS 字符串转义；限定样本 rowid 可避免物化常见词的全部命中。

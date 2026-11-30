@@ -17,13 +17,21 @@ from .daemon_executor import RUNTIME_DEADLINES, DeferredCall
 
 # 单 owner 的八个慢续约仍给其他 owner 留出至少一个工位。
 LEASE_RENEW_WORKER_COUNT = 9
+# 同一所有者可同时占用的续租工作线程数。
 LEASE_RENEW_OWNER_WORKERS = 8
+# 续租调度器内所有所有者合计可排队的工作项数。
 LEASE_RENEW_QUEUE_LIMIT = 4096
+# 每个所有者可排队等待续租处理的工作项数。
 LEASE_RENEW_OWNER_QUEUE_LIMIT = 256
+# 续租工作线程空闲后可保留的时间。
 LEASE_RENEW_IDLE_SECONDS = 15.0
+# 调度器观察到续租积压后允许增开工位前的等待时间。
 _LEASE_RENEW_SCALE_SECONDS = 0.1
+# 额外续租线程在收缩前允许保持空闲的最长时间。
 _LEASE_RENEW_SURPLUS_IDLE_SECONDS = 0.25
+# 续租工作项可重新提交的次数上限。
 LEASE_RENEW_RETRY_LIMIT = 2
+# 一次续租失败后安排重试的最长延迟。
 LEASE_RENEW_RETRY_DELAY_SECONDS = 0.03
 
 _T = TypeVar("_T")

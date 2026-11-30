@@ -290,8 +290,10 @@ def wire(tmp_path, monkeypatch, request):
         model_thread.join(2)
 
 
-def _requeue_alpha(wire):
+def _requeue_alpha(wire, *, prepare_owner=False):
     a = wire.ask("alpha-wire")
+    if prepare_owner:
+        rw._resolve_request_agent(wire.agent, wire.pending(a))
     assert wire.dispatch() == 1
     requeued = wire.pending(a)
     assert wire.endpoint.attempts == ["alpha-wire"], (wire.endpoint.attempts, wire.terminal(a).get("terminal_response"), requeued)
@@ -431,7 +433,8 @@ def test_late_stop_fences_requeued_a_and_hands_conversation_to_b(wire):
     ids=["same-owner", "shared-profile-across-owners", "reopened-shared-profile"],
 )
 def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, request, peer_user, reopened):
-    a, requeued = _requeue_alpha(wire)
+    # 冷 owner 准备单独完成，运输占位计时仍包含真实 dispatch、退避与物理请求。
+    a, requeued = _requeue_alpha(wire, prepare_owner=True)
     if reopened:
         wire.restart(monkeypatch)
     # 先按两个真实入队请求的认证归属初始化 owner，再进入半开的受控并发区间。
@@ -450,17 +453,16 @@ def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, 
         "durable_retry_deadline": requeued["active_turn_recovery"].get("provider_retry_deadline_at"),
         "predecessor_epoch": requeued["lease_epoch"],
     }
-    if hasattr(table, "acquire"):
-        original = table.acquire
+    original = table.reserve
 
-        def observe(*args, **kwargs):
-            permit, wait = original(*args, **kwargs)
-            if permit is None and wait > 0:
-                competing_waits.append({"seen_at": time.monotonic(), "wait_seconds": wait})
-                wire.endpoint.peer_observed.set()
-            return permit, wait
+    def observe(*args, **kwargs):
+        permit, wait, changed = original(*args, **kwargs)
+        if wire.endpoint.probe_entered.is_set() and permit is None and (wait > 0 or changed is not None):
+            competing_waits.append({"seen_at": time.monotonic(), "wait_seconds": wait})
+            wire.endpoint.peer_observed.set()
+        return permit, wait, changed
 
-        monkeypatch.setattr(table, "acquire", observe)
+    monkeypatch.setattr(table, "reserve", observe)
     with wire.endpoint.guard:
         wire.endpoint.fail_alpha = False
         wire.endpoint.pause_probe = True

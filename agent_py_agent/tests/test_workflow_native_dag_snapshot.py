@@ -1,4 +1,5 @@
 """原生DAG治理读取原子冻结定义，不反向等待父执行锁；执行权仍互斥。"""
+import json
 import multiprocessing
 import os
 from threading import Event, Thread
@@ -18,7 +19,16 @@ def test_definition_reader_survives_concurrent_atomic_save(tmp_path, monkeypatch
         pytest.skip('此交错针对支持 dir_fd 的文件系统')
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 1})
     run = engine.run_workflow(_flow([{'step_id': 'one', 'mode': 'llm_skill_analysis'}]))
-    original = engine.store.load_workflow_snapshot(run.workflow_run_id)
+    data = engine.store._read_published(run.workflow_run_id)
+    original = data['workflow_snapshot']
+    legacy_home = tmp_path / 'legacy'
+    legacy = WorkflowRunStore(legacy_home)
+    directory = legacy.run_dir(run.workflow_run_id)
+    directory.mkdir(parents=True)
+    path = directory / 'run.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+    replacement = path.with_suffix('.next')
+    replacement.write_text(json.dumps(data), encoding='utf-8')
     original_open = os.open
     published = False
 
@@ -27,13 +37,11 @@ def test_definition_reader_survives_concurrent_atomic_save(tmp_path, monkeypatch
         if (not published and name == 'run.json' and kwargs.get('dir_fd') is not None
                 and flags & os.O_ACCMODE == os.O_RDONLY):
             published = True
-            engine.store.save_run(run)
+            replacement.replace(path)
         return original_open(name, flags, *args, **kwargs)
 
-    # os.supports_dir_fd 按函数对象识别能力；插入调度点后仍须走本机实际的 no-follow 读链。
-    monkeypatch.setattr(os, 'supports_dir_fd', os.supports_dir_fd | {open_during_save})
     monkeypatch.setattr(os, 'open', open_during_save)
-    assert engine.store.load_workflow_snapshot(run.workflow_run_id) == original
+    assert legacy.load_workflow_snapshot(run.workflow_run_id) == original
     assert published
 
 
@@ -62,7 +70,7 @@ def test_atomic_definition_reader_does_not_wait_for_execution_lock(tmp_path):
     assert 'workflow_review_policy' not in engine.store.load_workflow_snapshot(run.workflow_run_id)['descriptor']['metadata']
 
 
-def _native_dag_worker(home, entered, release, cancel, results):
+def _native_dag_worker(home, ready, entered, release, cancel, results):
     from agent_py_agent.agent.common.cancellation import ToolCancelled
     from agent_py_agent.agent.workflows.native_governance import NativeWorkflowGovernance
 
@@ -86,6 +94,7 @@ def _native_dag_worker(home, entered, release, cancel, results):
         {'step_id': 'first', 'mode': 'llm_skill_analysis'},
         {'step_id': 'reviewed', 'mode': 'llm_skill_analysis', 'depends_on': ['first']},
     ], descriptor={'metadata': {'workflow_review_policy': {'steps': ['reviewed'], 'minimum_reviews': 1}}})
+    ready.set()
     try:
         run = engine.run_workflow(definition, workflow_run_id='native-dag-run')
         results.put({'status': run.status, 'called': called,
@@ -101,11 +110,12 @@ def _native_dag_worker(home, entered, release, cancel, results):
 def test_real_native_dag_governance_keeps_execution_mutex_and_cancellation(tmp_path, cancel):
     # 子进程仅隔离回归死锁；不改锁实现或继承父线程的held集合，失败也能回收测试执行体。
     context = multiprocessing.get_context('spawn')
-    entered, release, results = context.Event(), context.Event(), context.Queue()
+    ready, entered, release, results = context.Event(), context.Event(), context.Event(), context.Queue()
     process = context.Process(target=_native_dag_worker,
-        args=(str(tmp_path), entered, release, cancel, results))
+        args=(str(tmp_path), ready, entered, release, cancel, results))
     process.start()
     try:
+        assert ready.wait(20), '子进程未完成解释器导入和离线夹具初始化'
         assert entered.wait(5), 'DAG worker在原生governance读冻结定义时被父执行锁卡住'
         store = WorkflowRunStore(tmp_path)
         snapshot = store.load_workflow_snapshot('native-dag-run')
@@ -139,16 +149,14 @@ def test_real_native_dag_governance_keeps_execution_mutex_and_cancellation(tmp_p
 
 @pytest.mark.parametrize('changed', ['workflow_run_id', 'workflow_snapshot'])
 def test_atomic_definition_reader_rejects_wrong_identity(tmp_path, changed):
-    import json
-
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 1})
     run = engine.run_workflow(_flow([{'step_id': 'one', 'mode': 'llm_skill_analysis'}]))
-    path = engine.store.run_dir(run.workflow_run_id) / 'run.json'
-    data = json.loads(path.read_text())
+    data = engine.store._read_published(run.workflow_run_id, include_steps=False)
     if changed == 'workflow_run_id':
         data[changed] = 'different-run'
     else:
         data[changed]['descriptor']['id'] = 'different-definition'
-    path.write_text(json.dumps(data))
+    with engine.store._publication_writer(run.workflow_run_id) as conn:
+        engine.store._put_published_header(conn, data)
     with pytest.raises(ValueError, match='身份'):
         engine.store.load_workflow_snapshot(run.workflow_run_id)
