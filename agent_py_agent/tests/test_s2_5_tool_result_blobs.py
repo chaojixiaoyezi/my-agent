@@ -379,7 +379,7 @@ def test_refreshed_orphans_leave_the_head_of_the_queue(tmp_path):
     assert second[1] is True and second[0] == first[0] + 1
 
 
-def test_the_sweep_step_deletes_only_while_holding_the_write_lock(tmp_path, monkeypatch):
+def test_the_sweep_step_deletes_without_holding_runtime_db_write_lock(tmp_path, monkeypatch):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     stray = _written(tmp_path, "h" * 9)
     _age(tmp_path, stray, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 60)
@@ -388,8 +388,8 @@ def test_the_sweep_step_deletes_only_while_holding_the_write_lock(tmp_path, monk
     def probe(home, digest, cutoff):
         other = sqlite3.connect(repo.db_path, timeout=0)
         try:
-            with pytest.raises(sqlite3.OperationalError):
-                other.execute("BEGIN IMMEDIATE")
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
         finally:
             other.close()
         probes.append(digest)
