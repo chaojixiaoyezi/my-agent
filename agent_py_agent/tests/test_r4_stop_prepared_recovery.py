@@ -382,6 +382,8 @@ def test_stop_draft_for_queued_request_protects_first_claim_and_late_runtime_bin
 
 def test_expired_runner_inventory_keeps_missing_stop_obligation_discoverable(gateway, monkeypatch):
     agent, paths, _ = gateway
+    # 此例验证补证窗口已过的行为；关闭可选晚窗后，下面的故障时钟才会同时越过两个期限。
+    monkeypatch.setattr(agent.config, "gateway_stop_late_proof_window_seconds", 0)
     thread = _thread(gateway)
     claim, _, _ = _bound_request(gateway, thread)
     child = agent.subagents.create_run(goal="等待规范提交", parent_id=claim.request_id,
@@ -403,6 +405,7 @@ def test_expired_runner_inventory_keeps_missing_stop_obligation_discoverable(gat
     receipt = read_json_file(path)
     manifest = receipt["stop_manifest"]
     assert receipt["state"] == "executing" and manifest["acted"] is None
+    assert manifest["late_proof_window_seconds"] == 0
     assert manifest["pending_runner_freeze"] is True and manifest["stop_requests"] == [claim.request_id]
     sidecar = paths.root / "stop_obligations" / (operation_id + ".json")
     sidecar.unlink()
