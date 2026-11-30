@@ -2,17 +2,17 @@
 native thread per model turn."""
 from __future__ import annotations
 
-import os
 import sys
 import threading
 import time
 from types import SimpleNamespace
 
+from agent_py_agent.agent.concurrency import lease_scheduler
 from agent_py_agent.agent.conversation.run_claim import ConversationRunClaimHeartbeat
 
 # 同时持有车道的回合数（每回合一只心跳）。
 HEARTBEATS = 12
-# 依次起停的批数；批数×每批心跳数必须大于共用线程数上限，旧实现才会显红。
+# 依次起停的批数，覆盖续租池空闲后重新启动的生命周期。
 ROUNDS = 4
 # 心跳续约间隔（秒）。
 INTERVAL_SECONDS = 0.05
@@ -57,17 +57,25 @@ def _wait_until(predicate) -> bool:
     return predicate()
 
 
-# 函数用途: 反复起停多批心跳，新建线程数有与回合数无关的上限（一条调度线程 + 有上限的续约池）。
+# 函数用途: 反复起停多批心跳，一条共享调度线程投递到有界续约池。
 def test_heartbeat_lifecycles_do_not_start_a_thread_each(monkeypatch):
+    lifecycle_thread = threading.current_thread()
     starts = []
+    renewal_workers = []
     original_start = threading.Thread.start
 
     def counting_start(self):
-        starts.append(self.name)
+        if threading.current_thread() is lifecycle_thread:
+            starts.append(self.name)
         return original_start(self)
 
+    def renew(payload):
+        # 空池可回收并重建工位；真实续约期间的在役工位才受并发上限约束。
+        renewal_workers.append(lease_scheduler.renewal_executor_snapshot()["workers"])
+        return {"claim_id": payload["claim_id"]}
+
     monkeypatch.setattr(threading.Thread, "start", counting_start)
-    claims = _Claims()
+    claims = _Claims(renew)
     for round_index in range(ROUNDS):
         batch = [_heartbeat(claims, f"r{round_index}-{index}") for index in range(HEARTBEATS)]
         for heartbeat in batch:
@@ -78,8 +86,8 @@ def test_heartbeat_lifecycles_do_not_start_a_thread_each(monkeypatch):
             for heartbeat in batch:
                 heartbeat.stop()
         assert not any(heartbeat.is_alive() for heartbeat in batch)
-    bound = 1 + min(32, (os.cpu_count() or 1) + 4)
-    assert len(starts) <= bound < ROUNDS * HEARTBEATS, f"{ROUNDS * HEARTBEATS} 次心跳新建了 {len(starts)} 条线程"
+    assert len(starts) <= 1, starts
+    assert 1 <= min(renewal_workers) <= max(renewal_workers) <= lease_scheduler.LEASE_RENEW_WORKER_COUNT < HEARTBEATS
 
 
 # 函数用途: 续约按间隔反复进行且带原字段；stop 返回后不再续约，is_alive 变 False。

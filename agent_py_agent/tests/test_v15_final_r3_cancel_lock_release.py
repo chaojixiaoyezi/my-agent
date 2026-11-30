@@ -10,10 +10,16 @@ from threading import Lock
 import pytest
 
 from agent_py_agent.agent.common.heartbeat import process_start_time
+from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
 from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.operations import attempt_status_is_terminal, exec_lock_scope
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.scheduler.control import cancel_monitor
+from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+    owner_capacity_dir,
+    shutdown_owner_capacity_maintenance,
+)
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
 from agent_py_agent.tests.test_v15_rework_monitor_pool_interrupt import (
@@ -55,12 +61,26 @@ def _assert_unknown_dirty(repo, attempt_id, before, reason):
     return rows
 
 
+def _retire_case_projections(case):
+    _retire_idle_projections(case)
+    assert shutdown_owner_capacity_maintenance(case.home)
+    capacity_directory = owner_capacity_dir(case.agent)
+    assert capacity_directory is not None
+    paths = (case.agent.subagents.persistence.run_index.path, capacity_directory / OWNER_CAPACITY_DATABASE_NAME)
+    for path in paths:
+        sqlite_pool.retire_idle_connections(now=float('inf'), path=path)
+    held = sqlite_pool.held_connections_by_db()
+    assert not {str(path): held[str(path)] for path in paths if str(path) in held}
+
+
 @pytest.mark.parametrize('release_error', [False, True], ids=['worker_exit', 'lease_backstop'])
 def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_completes(case, monkeypatch, release_error):
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
-    _retire_idle_projections(case)
+    # 基线前退役先前测试的闲置连接，终点只退役本用例的已知投影。
+    sqlite_pool.retire_idle_connections(now=float('inf'))
+    _retire_case_projections(case)
     fd_before = fd_baseline(case.home)
     repo = case.agent.subagents.runtime_db
     execute = script_runner._execute
@@ -163,7 +183,7 @@ def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_complet
     assert mutation is not None and fresh_run is not None
     assert mutation['state'] == 'STABLE' and mutation['attempt_id'] == fresh_run['current_attempt_id']
     assert case.store.tasks.load(stopped.signal.root_task_id).status == 'cancelled'
-    _retire_idle_projections(case)
+    _retire_case_projections(case)
     assert_fd_unchanged(fd_before, case.home)
 
 
