@@ -5,7 +5,10 @@ import gc
 import hashlib
 import importlib
 import json
+import os
 import tracemalloc
+from contextlib import contextmanager
+from threading import TIMEOUT_MAX
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +26,7 @@ from agent_py_agent.agent.conversation.compact import (
     prepare_conversation_context,
 )
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
+from agent_py_agent.agent.conversation.compact_progress_pulse import compact_progress_pulse
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
 from agent_py_agent.agent.conversation.compact_provider_surface import (
     ConversationCompactProviderSurface,
@@ -71,11 +75,14 @@ _LAZY_COMPACT_MODULES = (
     'agent_py_agent.agent.backends.http',
     'agent_py_agent.agent.backends.model_metadata',
     'agent_py_agent.agent.conversation.compact_checkpoint_scan',
+    'agent_py_agent.agent.conversation.compact_index_lifecycle',
     'agent_py_agent.agent.conversation.compact_remote',
     'agent_py_agent.agent.conversation.compact_summary_view',
     'agent_py_agent.agent.conversation.compact_threshold_policy',
     'agent_py_agent.agent.conversation.compact_tool_refs',
     'agent_py_agent.agent.conversation.compact_tool_summary',
+    'agent_py_agent.agent.conversation.hamt_reachability',
+    'agent_py_agent.agent.conversation.immutable_node_store',
     'agent_py_agent.agent.conversation.run_claim',
     'agent_py_agent.agent.tooling.operation_verification',
 )
@@ -116,17 +123,19 @@ def test_selected_history_to_summary_commit_releases_source_bodies(tmp_path, mon
     monkeypatch.setattr(message_scan, 'rotate_committed_transcript', measured_rotate)
     for name in _LAZY_COMPACT_MODULES:
         importlib.import_module(name)
-    gc.collect()
-    tracemalloc.start()
-    try:
-        source = load_conversation_compact_source(agent, agent.conversation_store, thread, scope=THREAD_COMPACT_SCOPE)
-        result = prepare_conversation_context(agent, agent.conversation_store, thread, options=ConversationCompactOptions(
-            source=source, force=True, exclude_request_id='current-request',
-            provider_surface=ConversationCompactProviderSurface('稳定前缀', None, '摘要系统'),
-        ))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    # 保持共享心跳线程在线，避免把解释器冷启动内存计入正文驻留。
+    with compact_progress_pulse(lambda *_: None, interval=TIMEOUT_MAX):
+        gc.collect()
+        tracemalloc.start()
+        try:
+            source = load_conversation_compact_source(agent, agent.conversation_store, thread, scope=THREAD_COMPACT_SCOPE)
+            result = prepare_conversation_context(agent, agent.conversation_store, thread, options=ConversationCompactOptions(
+                source=source, force=True, exclude_request_id='current-request',
+                provider_surface=ConversationCompactProviderSurface('稳定前缀', None, '摘要系统'),
+            ))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
     assert calls > 2 and digest.digest() == expected
     assert result.compacted and result.thread.compact_generation == 1
     chain = committed_compact_checkpoint_chain(agent, result.thread)
@@ -138,6 +147,36 @@ def test_selected_history_to_summary_commit_releases_source_bodies(tmp_path, mon
     assert peak < body_chars // 2, '选中历史或摘要provider正文仍在整份驻留'
     # 冷转驻留只随单个冷段（读入行与拼接副本）增长，不随来源总量增长。
     assert rotation['growth'] < 3 * message_scan._TRANSCRIPT_SEGMENT_BYTES < body_chars, '冷转仍整份驻留已覆盖历史'
+
+
+def test_compact_thread_cas_reads_only_the_observed_header_and_sentinel(tmp_path, monkeypatch):
+    agent, thread, *_ = _case(tmp_path, count=1)
+    store = agent.conversation_store
+    original = store.storage.thread_path(thread.thread_id).stat()
+    original_fdopen = os.fdopen
+    requested = []
+
+    @contextmanager
+    def observe(stream):
+        with stream:
+            def read(size):
+                requested.append(size)
+                return stream.read(size)
+
+            yield SimpleNamespace(fileno=stream.fileno, read=read)
+
+    def fdopen(fd, mode='r', *args, **kwargs):
+        stream = original_fdopen(fd, mode, *args, **kwargs)
+        if mode == 'rb':
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) == (original.st_dev, original.st_ino):
+                return observe(stream)
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fdopen', fdopen)
+        assert store.threads.update_atomic(thread.thread_id, lambda latest: latest).thread_id == thread.thread_id
+    assert requested == [original.st_size + 1]
 
 
 # LLM: 只给原入口传入同次scope和真实provider面，不替换reader/分段器/检查点/CAS；额外参数用于边界控制。

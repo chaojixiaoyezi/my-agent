@@ -491,7 +491,8 @@ def _read_json_dict_unlocked_report(path: Path) -> tuple[dict, bool, str, os.sta
             limit = 1024 * 1024
             if before.st_size > limit:
                 raise ValueError('gateway JSON header exceeds bounded read limit')
-            raw = handle.read(limit + 1)
+            # 按已核验的文件大小分配读取缓冲，多读一字节观察并发增长。
+            raw = handle.read(before.st_size + 1)
             if len(raw) > limit:
                 raise ValueError('gateway JSON header exceeds bounded read limit')
             raw_text = raw.decode('utf-8')
