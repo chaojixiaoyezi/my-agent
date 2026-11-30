@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1969,
+  "count": 1973,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5772,6 +5772,30 @@
       "description": "热层每 tick 只消费 wake_queue 到期字条(索引查询)。长期助手 分频同款。"
     },
     {
+      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 16,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_ROOTS",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": "进程内纯展示更新导致的目录戳变更链（O(1) 有界 LRU + 纪元锚点），使连续展示写后只读列表快路仍可直接核验。"
+    },
+    {
+      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT",
+      "file": "agent_py_agent/agent/conversation/session_list_index.py",
+      "value": 512,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_LIST_CURSOR_TTL_SECONDS",
       "file": "agent_py_agent/agent/conversation/session_list_index.py",
       "value": 120,
@@ -6010,6 +6034,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条会话绑定的缓存体积上界，超出时直接读取权威记录。"
+    },
+    {
+      "name": "_DIR_MUTATION_MAX_ROOTS",
+      "file": "agent_py_agent/agent/conversation/store_threads.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": "进程内 threads_dir 非展示变更追踪（有界 LRU），防止并发创建/删除/排序修改混入纯展示目录戳转移。"
     },
     {
       "name": "_THREAD_CACHE_MAX_TOTAL_BYTES",
