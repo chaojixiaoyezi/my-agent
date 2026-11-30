@@ -16,22 +16,27 @@ from agent_py_agent.agent.adapter.delivery import (
     GatewayReplyReceiptCallbacks,
     PendingGatewayReply,
 )
-from agent_py_agent.agent.gateway_parts import background_resource_report, stop_convergence
+from agent_py_agent.agent.gateway_parts import (
+    background_resource_report,
+    request_worker,
+    stop_convergence,
+)
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
-from agent_py_agent.agent.gateway_parts.background_resource_report import SessionLeftoverStop
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.subagents import cancellation
+from agent_py_agent.agent.tooling import background_process_launch
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
 )
 from agent_py_agent.tests.test_control_receipt_delivery_closure import delivery_case
+from agent_py_agent.tests.test_r4_stop_prepared_recovery import _bound_request
+from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
 from agent_py_agent.tests.test_session_stop_background_resources import _seed_running
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
     _obligations,
-    _queued,
     _receipt_path,
     _request,
     _thread,
@@ -140,8 +145,6 @@ def test_session_stop_updates_initial_unknown_after_tracked_process_exits(gatewa
     stopped = store.load(entry["session_id"]).record
     assert stopped["stop_requested"]
     terminal = store.write({**stopped, "status": "exited", "exit_code": 0, "finished_at": time.time()})
-    from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
-
     clock = _Clock()
     monkeypatch.setattr(stop_convergence, "time", clock)
     wait = operations.drain_stop_obligations(agent, paths)
@@ -204,33 +207,78 @@ def test_session_stop_waits_for_all_deferred_child_cleanups(gateway, monkeypatch
     assert "error_code" not in final and final["convergence"]["proofs"] == _ALL_PROVEN
 
 
-def test_session_stop_keeps_unverified_request_resources_separate_from_exit(gateway):
-    _, paths, _ = gateway
-    queued = _queued(gateway, _thread(gateway), "request-without-resource-binding")
-    # 请求可中断，但从未发布资源归属；请求的物理退出不能证明未知资源已经停止。
-    queued.rename(paths.processing / queued.name)
-    _, first = _request(gateway, "POST", "/client/turn-stop",
-                        {"scope": "session", "message_id": "stop-missing-resource-binding"})
+def test_session_stop_keeps_unverified_request_resources_separate_from_exit(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    store = agent.conversation_store
+    claim, _, _ = _bound_request(gateway, _thread(gateway))
+    load = store.tasks.load
+    checked = []
+
+    def unreadable(task_id):
+        # 只阻断中断后的原请求资源归属查询，保留受理清单与执行绑定。
+        if task_id == claim.request_id and read_json_file(claim.path).get("cancel_requested"):
+            checked.append(task_id)
+            raise OSError("受控的原请求资源归属读取失败")
+        return load(task_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.tasks, "load", unreadable)
+        code, first = _request(gateway, "POST", "/client/turn-stop",
+                              {"scope": "session", "message_id": "stop-missing-resource-binding"})
+    assert code == 202 and first["control_state"] != "completed"
+    assert checked == [claim.request_id] and read_json_file(claim.path)["cancel_requested"] is True
     receipt = read_json_file(_receipt_path(gateway, first["operation_id"]))
-    assert receipt["stop_manifest"]["acted"]["requests"] == ["request-without-resource-binding"]
+    assert receipt["stop_manifest"]["acted"]["requests"] == [claim.request_id]
     assert receipt["stop_manifest"]["acted_partial"] and not receipt["result"]["ok"]
     assert receipt["result"]["error_code"] == "TASK_RESOURCE_STOP_UNCONFIRMED"
+    assert receipt["result"]["delivery_status"] == "unknown"
+    assert not receipt["result"]["details"]["convergence"]["proofs"]["physical_exit"]
+    request_worker._finish_claimed_gateway_request(
+        paths, claim.path, claim.request_id, {"id": claim.request_id, "status": "interrupted", "ok": False},
+        conversation_store=store, execution_agent=agent,
+        expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+    )
+    operations.drain_stop_obligations(agent, paths)
+    _, settled = _request(gateway, "GET", f"/control-status/{first['operation_id']}")
+    assert not claim.path.exists()
+    assert settled["control_state"] == "physical_exit_unconfirmed" and settled["delivery_status"] == "unknown"
+    assert settled["details"]["convergence"]["manifest_complete"] is False
 
 
 def test_untracked_leftovers_never_let_the_stop_receipt_claim_completion(gateway, monkeypatch, tmp_path):
-    _thread(gateway)
-    untracked = {"session_id": "bg-untracked", "root_task_id": "gwreq-old", "run_id": "", "pid": 54321}
-    frozen = SessionLeftoverStop(processes=(untracked,), failed=(
-        {"session_id": "bg-untracked", "stopped": False, "reason": "scope_incomplete"},))
-    assert frozen.unconfirmed
-    monkeypatch.setattr(background_resource_report, "freeze_session_leftover_processes", lambda *_a, **_k: frozen)
-    monkeypatch.setattr(background_resource_report, "cleanup_session_leftover_processes", lambda _frozen: [])
+    thread = _thread(gateway)
+    owner = str(gateway[0].home_paths.owner_home_dir)
+    reserve = background_process_launch._reservation
+
+    def reserve_untracked(request, session_id):
+        record = reserve(request, session_id)
+        return {**record, "execution_scope": {**record["execution_scope"], "run_id": ""}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(background_process_launch, "_reservation", reserve_untracked)
+        entry = _seed_running(tmp_path, "bg-untracked", thread=thread.thread_id, owner=owner)
+    record_path = ProcessSessionStore(process_session_store_root(tmp_path, owner)).record_path(entry["session_id"])
+    before = record_path.read_bytes()
+    code, first = _control_stop(gateway, "stop-leftovers")
+    assert code == 202 and first["control_state"] == "stop_convergence_pending", first
+    operation_id = first["operation_id"]
+    stored = read_json_file(_receipt_path(gateway, operation_id))
+    manifest = stored["stop_manifest"]
+    assert manifest["candidates"]["processes"] == [entry["session_id"]] and manifest["acted"]["processes"] == []
+    assert manifest["acted_partial"] is True and record_path.read_bytes() == before
+    assert first["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+    # 过原期限后结清不可投递目标，不凭空给缺 run 归属的进程签发退出证明。
+    clock = _Clock()
+    clock.now = first["details"]["convergence"]["deadline_at"] + 1
+    monkeypatch.setattr(operations, "time", clock)
+    monkeypatch.setattr(stop_convergence, "time", clock)
+    operations.drain_stop_obligations(gateway[0], gateway[1])
     code, body = _control_stop(gateway, "stop-leftovers")
-    # 缺 run 归属的遗留进程没停、也不在 acted 里：其余目标（这里没有）全部退出也不能声称 completed。
     assert code == 202 and body["control_state"] == "physical_exit_unconfirmed", body
-    assert body["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and body["delivery_status"] == "unknown"
-    stored = read_json_file(_receipt_path(gateway, body["operation_id"]))
-    assert stored["stop_manifest"]["acted_partial"] is True and stored["stop_manifest"]["acted"]["processes"] == []
+    assert body["operation_id"] == operation_id and body["delivery_status"] == "unknown"
+    assert body["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED"
+    assert body["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+    assert record_path.read_bytes() == before
     assert _obligations(gateway) == []
     # IM 观察者看到不会再变的未确认结论即收口，不永久轮询。
     receipt = operations.read_gateway_control_operation(gateway[1], body["operation_id"], read_only=True)
@@ -240,22 +288,27 @@ def test_untracked_leftovers_never_let_the_stop_receipt_claim_completion(gateway
     assert worker.store.pending() == []
 
 
-def test_unreadable_leftovers_never_let_the_stop_receipt_claim_completion(gateway, monkeypatch):
+def test_unreadable_leftovers_never_let_the_stop_receipt_claim_completion(gateway, tmp_path):
     agent, paths, _ = gateway
     _thread(gateway)
-
-    def unreadable(*_args, **_kwargs):
-        raise OSError("受控的遗留资源读取失败")
-
-    monkeypatch.setattr(background_resource_report, "freeze_session_leftover_processes", unreadable)
+    owner = str(agent.home_paths.owner_home_dir)
+    records = ProcessSessionStore(process_session_store_root(tmp_path, owner))
+    unreadable = records.record_path("bg-unreadable")
+    unreadable.parent.mkdir(parents=True, exist_ok=True)
+    unreadable.write_bytes(b'{"session_id":')
     code, body = _control_stop(gateway, "stop-unreadable")
     operation_id = body["operation_id"]
     # 遗留资源读不出：一个都没停、也不知道有没有目标，回执如实收为退出未确认，不凭空的 acted 声称 completed。
     assert code == 202 and body["control_state"] == "physical_exit_unconfirmed", body
     assert body["ok"] is False and body["delivery_status"] == "unknown"
-    assert body["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and "未执行停止" in body["message"]
+    assert body["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED" and "首次受理时目标清单不完整" in body["message"]
+    convergence = body["details"]["convergence"]
+    assert convergence["manifest_complete"] is False and convergence["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
     stored = read_json_file(_receipt_path(gateway, operation_id))
-    assert stored["state"] == "physical_exit_unconfirmed" and stored["stop_manifest"]["acted_partial"] is True
+    assert stored["state"] == "physical_exit_unconfirmed"
+    manifest = stored["stop_manifest"]
+    assert manifest["complete"] is False and manifest["acted"]["processes"] == []
+    assert manifest["fence_errors"]["process_inventory"] == "original_processes_unreadable"
     assert _obligations(gateway) == []
     # 车道、GET 与同 ID 重试之后也始终不会变成 completed。
     operations.drain_stop_obligations(agent, paths)
@@ -264,6 +317,7 @@ def test_unreadable_leftovers_never_let_the_stop_receipt_claim_completion(gatewa
     code, replayed = _control_stop(gateway, "stop-unreadable")
     assert code == 202 and replayed["control_state"] == "physical_exit_unconfirmed", replayed
     assert read_json_file(_receipt_path(gateway, operation_id))["state"] == "physical_exit_unconfirmed"
+    assert unreadable.read_bytes() == b'{"session_id":'
 
 
 @pytest.mark.parametrize(("kind", "released"), [("stop", False), ("help", False), ("steer", True)])
