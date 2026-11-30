@@ -126,6 +126,7 @@ from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
     StopRequestLockBusy,
+    active_stop_operation_id,
     allowed_stop_process_ids,
     allowed_stop_request_ids,
     defer_stop_empty_task_input_cleanup,
@@ -3654,6 +3655,15 @@ def _stop_live_window_request(
             return result
     else:
         if not interrupt_only:
+            stop_id = active_stop_operation_id()
+            if (stop_id and frozen_stop_request_delivery() and store is not None and not linked_task_id
+                    and not binding_error and "runtime_authority" not in live_request.payload
+                    and live_request.payload.get("tool_stop_fence") == stop_id):
+                # 原回合锁内提交的围栏先于执行绑定；无绑定的原件已无法开始模型或工具。
+                return ConversationControlResult(
+                    "stop", True, "已停止本轮，模型和工具尚未开始。", request_id=request_id,
+                    delivery_status="accepted",
+                )
             return _stop_unpromoted_main(owner_agent, live_request, scope, binding, binding_error)
     return ConversationControlResult(
         "stop",

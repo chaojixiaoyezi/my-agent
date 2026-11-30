@@ -553,6 +553,84 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeyp
     assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [original.stem]
 
 
+@pytest.mark.parametrize("already_bound", [False, True])
+def test_stop_fence_distinguishes_before_dispatch_from_bound_runtime(gateway, monkeypatch, already_bound):
+    from agent_py_agent.agent.gateway_parts import request_worker
+    from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
+
+    agent, paths, _ = gateway
+    request = _ask(gateway, "stops-on-runtime-binding")
+    current = claim_request(paths, request)
+    assert current is not None and current.lease_epoch == 1
+    thread = _thread(gateway)
+    writer = GatewayTaskBindingWriter(current.path, request.stem, execution_attempt_id=current.execution_attempt_id)
+    assert writer.bind_conversation_claim(thread.thread_id)
+    claim = agent.conversation_store.claims.acquire({
+        "thread_id": thread.thread_id, "task_id": f"gateway:{request.stem}", "reason": "gateway_foreground_turn",
+    })
+    repo = agent.subagents.runtime_db
+    binding = {"invocation_run_id": request.stem, "task_id": request.stem, "run_id": request.stem,
+               "agent_run_id": "unpublished-run", "attempt_id": "unpublished-attempt"}
+    if already_bound:
+        run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=request.stem,
+                                       run_id=request.stem, thread_id=thread.thread_id, role="main")
+        binding.update(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"])
+        assert writer.bind_runtime_authority(binding)
+
+    published, denied = Event(), Event()
+    live_outcomes = []
+    publish = stop_convergence.publish_stop_manifest
+    stop_live = control_service._stop_live_window_request
+
+    def observe_live_request(*args, **kwargs):
+        result = stop_live(*args, **kwargs)
+        live_outcomes.append(result)
+        return result
+
+    def pause(*args, **kwargs):
+        manifest = publish(*args, **kwargs)
+        assert manifest["stop_requests"] == [request.stem]
+        assert read_json_file(current.path)["tool_stop_fence"]
+        published.set()
+        assert denied.wait(6)
+        return manifest
+
+    monkeypatch.setattr(stop_convergence, "publish_stop_manifest", pause)
+    monkeypatch.setattr(control_service, "_stop_live_window_request", observe_live_request)
+    body = {"scope": "session", "message_id": "runtime-binding-stop"}
+    with ThreadPoolExecutor(1) as worker:
+        stopping = worker.submit(_request, gateway, "POST", "/client/turn-stop", body)
+        try:
+            assert published.wait(6)
+            if not already_bound:
+                with pytest.raises(InterruptedError, match="尚未进入模型或工具"):
+                    writer.bind_runtime_authority(binding)
+                assert "runtime_authority" not in read_json_file(current.path)
+        finally:
+            denied.set()
+        code, initial = stopping.result(timeout=10)
+    assert code in (200, 202), initial
+    assert live_outcomes and live_outcomes[0].ok, live_outcomes
+    operation = initial["operation_id"]
+    assert not read_json_file(_receipt_path(gateway, operation))["stop_manifest"].get("acted_partial")
+    assert initial["delivery_status"] == "accepted"
+    assert not initial["details"]["convergence"]["proofs"]["physical_exit"]
+    if already_bound:
+        assert repo.get_attempt(binding["attempt_id"])["status"] == "cancelled"
+    request_worker._finish_claimed_gateway_request(
+        paths, current.path, current.request_id, {"id": current.request_id, "status": "interrupted", "ok": False},
+        conversation_store=agent.conversation_store, execution_agent=agent,
+        expected_execution_attempt_id=current.execution_attempt_id, expected_lease_epoch=current.lease_epoch,
+    )
+    agent.conversation_store.claims.finish({
+        "thread_id": thread.thread_id, "claim_id": claim["claim_id"], "status": "cancelled",
+    })
+    _, final = _request(gateway, "POST", "/client/turn-stop", body)
+    assert final["operation_id"] == operation and final["control_state"] == "completed", final
+    assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
+
+
 def test_generation_changed_after_snapshot_discovery_protects_successor(gateway):
     """快照发现冻结原代后若原请求被重领换代，同 operation 释放锁重驱必须拒绝取消后继代。"""
     if fcntl is None:
