@@ -8,7 +8,7 @@ import io
 import json
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,14 +67,12 @@ def test_creation_capacity_does_not_enumerate_terminal_history(tmp_path, monkeyp
         return original(path, pattern, *args, **kwargs)
 
     monkeypatch.setattr(Path, "glob", observe)
-    before = len(os.listdir("/dev/fd" if Path("/dev/fd").exists() else "/proc/self/fd"))
-    slots, details = available_creation_slots(agent)
-    after = len(os.listdir("/dev/fd" if Path("/dev/fd").exists() else "/proc/self/fd"))
+    with _assert_run_index_releases_descriptors(manager.persistence.run_index.path):
+        slots, details = available_creation_slots(agent)
     assert slots == 8 - active
     assert details["owner_active"] == active
     assert details["task_active"] == active
     assert calls == []
-    assert after - before == 0
 
 
 # LLM: 使用正式 defer_start 参数延后孩子执行；不绕过创建、命名、covers、持久化或工具返回链，无替身。
@@ -297,6 +295,33 @@ def _fd_snapshot():
         except OSError:
             continue
     return result
+
+
+@contextmanager
+def _assert_run_index_releases_descriptors(path, *, record_property=None):
+    """接纳本库空闲读者的 WAL 描述符，并用真实退役验证物理归还。"""
+    db_path = str(path.resolve())
+    limits = {db_path: 2, db_path + "-wal": 2, db_path + "-shm": 1}
+
+    def other_fds(snapshot):
+        return {fd: target for fd, target in snapshot.items() if target.removesuffix(" (deleted)") not in limits}
+
+    before = other_fds(_fd_snapshot())
+    try:
+        yield
+        held = sqlite_pool.held_connections_by_db().get(db_path, {"in_use": 0, "idle": 0})
+        assert held["in_use"] == 0 and held["idle"] <= 2, held
+        observed = _fd_snapshot()
+        assert other_fds(observed) == before
+        for target, limit in limits.items():
+            assert sum(name == target for name in observed.values()) <= limit, observed
+    finally:
+        sqlite_pool.retire_idle_connections(now=float("inf"), path=path)
+    after = _fd_snapshot()
+    delta = len(after) - len(before)
+    if record_property is not None:
+        record_property("fd_delta", delta)
+    assert after == before, {"delta_after_retirement": delta, "before": before, "after": after}
 
 
 # LLM: 只等待真实生产线程；有限等待失败保留覆盖事实，不用无界轮询掩盖卡住的迁移。

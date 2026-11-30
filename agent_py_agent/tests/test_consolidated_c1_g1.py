@@ -448,21 +448,18 @@ def test_index_scope_connections_release_descriptors_on_success_and_error(tmp_pa
     from agent_py_agent.agent.subagents.services.agent_run_state import (
         canonical_state_path_from_payload,
     )
+    from agent_py_agent.tests.test_scale_f05 import _assert_run_index_releases_descriptors
 
     manager = SubAgentManager(tmp_path)
     task = manager.create_run(goal="fd", thought="", plan=[], attributes={"conversation_thread_id": "session"})
-    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
-    before = len(os.listdir(fd_dir))
-    for _ in range(4):
-        manager.board.build_board(options=SubAgentBoardOptions(root_id=task.id))
-        manager.kernel_snapshot(SubagentKernelQuery(root_id=task.id))
-    canonical_state_path_from_payload(asdict(task)).write_text("{broken", encoding="utf-8")
-    for _ in range(4):
-        with pytest.raises(SubagentRunIndexUnavailable):
+    with _assert_run_index_releases_descriptors(manager.persistence.run_index.path, record_property=record_property):
+        for _ in range(4):
             manager.board.build_board(options=SubAgentBoardOptions(root_id=task.id))
-    delta = len(os.listdir(fd_dir)) - before
-    record_property("fd_delta", delta)
-    assert delta == 0
+            manager.kernel_snapshot(SubagentKernelQuery(root_id=task.id))
+        canonical_state_path_from_payload(asdict(task)).write_text("{broken", encoding="utf-8")
+        for _ in range(4):
+            with pytest.raises(SubagentRunIndexUnavailable):
+                manager.board.build_board(options=SubAgentBoardOptions(root_id=task.id))
 
 
 def test_missing_index_is_reported_by_kernel_instead_of_healthy_empty(tmp_path):

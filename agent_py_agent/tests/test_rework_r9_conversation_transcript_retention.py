@@ -30,6 +30,10 @@ from agent_py_agent.agent.user_space.owner_quota import (
     owner_logical_usage_bytes,
     owner_quota_enforcer_from_policy,
 )
+from agent_py_agent.tests.test_local_store_derived_ttl_wave6 import (
+    _assert_case_fd_unchanged,
+    _case_fd_snapshot,
+)
 
 NOW = datetime(2026, 8, 4, tzinfo=timezone.utc)
 OLD = datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp()
@@ -396,9 +400,20 @@ def _ledger_family_snapshot(store, thread_id):
     return {path: path.read_bytes() for path in members}
 
 
-def _fd_count():
-    directory = "/dev/fd" if Path("/dev/fd").is_dir() else "/proc/self/fd"
-    return len(os.listdir(directory))
+def _ledger_fd_snapshot(tmp_path, store, thread_id):
+    from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+
+    # 等原用量来源写者退出，仅退役本会话夹具的两个已知 SQLite 缓存。
+    assert store.model_usage.wait_window_sources(timeout=10)
+    databases = (store.model_usage._index(thread_id).path, store.model_usage._source_index().path)
+    held = held_connections_by_db()
+    for path in databases:
+        assert not held.get(str(path), {}).get("in_use"), path
+        assert retire_idle_runtime_connections(path), path
+    remaining = held_connections_by_db()
+    assert all(str(path) not in remaining for path in databases), remaining
+    return _case_fd_snapshot(tmp_path)
 
 
 def _assert_family_locks_released(store, thread_id):
@@ -430,7 +445,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
     store, thread, _roots, _cold = _retired_ledger_conversation(home)
     action = _conversation_action(_plan_completed(service, now=NOW), thread.thread_id)
     _assert_family_locks_released(store, thread.thread_id)
-    before_fd = _fd_count()
+    before_fd = _ledger_fd_snapshot(tmp_path, store, thread.thread_id)
     held, retiring, release = threading.Event(), threading.Event(), threading.Event()
     writer_errors, retire_errors, results = [], [], []
     connection_active = []
@@ -517,7 +532,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
     assert _conversation_action(_apply_completed(service, now=NOW), thread.thread_id).status == "trashed"
     assert all(not path.exists() for path in before)
     _assert_family_locks_released(store, thread.thread_id)
-    assert _fd_count() == before_fd
+    _assert_case_fd_unchanged(before_fd, _ledger_fd_snapshot(tmp_path, store, thread.thread_id))
 
 
 def test_ledger_retirement_single_move_failure_restores_family_and_retries(tmp_path, monkeypatch):
@@ -526,7 +541,7 @@ def test_ledger_retirement_single_move_failure_restores_family_and_retries(tmp_p
     action = _conversation_action(_plan_completed(service, now=NOW), thread.thread_id)
     before = _ledger_family_snapshot(store, thread.thread_id)
     _assert_family_locks_released(store, thread.thread_id)
-    before_fd = _fd_count()
+    before_fd = _ledger_fd_snapshot(tmp_path, store, thread.thread_id)
     source = sorted(path for path in cold if path.name.startswith("seg-"))[0]
     error = OSError("simulated ordinary move error")
     cause = ValueError("original move cause")
@@ -550,7 +565,7 @@ def test_ledger_retirement_single_move_failure_restores_family_and_retries(tmp_p
         assert {path: path.read_bytes() for path in before} == before
         assert not action.destination.exists()
         _assert_family_locks_released(store, thread.thread_id)
-        assert _fd_count() == before_fd
+        _assert_case_fd_unchanged(before_fd, _ledger_fd_snapshot(tmp_path, store, thread.thread_id))
     assert _conversation_action(_apply_completed(service, now=NOW), thread.thread_id).status == "trashed"
     _apply_completed(service, now=NOW + timedelta(days=31))
     assert not action.destination.exists()

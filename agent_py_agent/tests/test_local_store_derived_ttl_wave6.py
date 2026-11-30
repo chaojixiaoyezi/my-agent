@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ import pytest
 
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.tests.support.fd_lifetime import (
-    assert_fd_unchanged,
+    FdSnapshot,
     capture_fd_snapshot,
     close_owner_quota_scan,
     fd_baseline,
@@ -959,18 +960,40 @@ def test_holistic_gateway_event_mirror_gate(attribute, configured, enabled):
         assert calls[0]["metadata"]["status"] == "completed"
 
 
+def _case_fd_snapshot(tmp_path, snapshot=None):
+    """保留当前用例及无路径描述符，只排除同一 pytest 临时根下其它用例的已定位文件。"""
+    root = tmp_path.resolve()
+    snapshot = capture_fd_snapshot() if snapshot is None else snapshot
+    targets = {}
+    for fd, target in snapshot.targets.items():
+        path = Path(target[3])
+        if path.is_absolute() and path.is_relative_to(root.parent) and not path.is_relative_to(root):
+            continue
+        targets[fd] = target
+    # listdir 和 fstat 间已关闭的 FD 不对应任何可计入的物理资源。
+    return FdSnapshot(len(targets), targets)
+
+
+def _assert_case_fd_unchanged(before, after):
+    opened = Counter(after.targets.values()) - Counter(before.targets.values())
+    assert after.count == before.count and not opened, {
+        'delta': after.count - before.count, 'new_resources': dict(opened),
+    }
+
+
 @pytest.fixture
 def reference_fd_guard(record_property, tmp_path):
     directory = next((path for path in (Path('/dev/fd'), Path('/proc/self/fd')) if path.is_dir()), None)
-    before = fd_baseline() if directory else None
+    before = _case_fd_snapshot(tmp_path, fd_baseline()) if directory else None
     yield before
     if before is not None:
         owner = tmp_path / 'home/owners/local/main'
         # 跨片配额游标是本owner主动保留的缓存，显式退休它；终点绝不GC其它资源。
         if owner.is_dir():
             close_owner_quota_scan(owner)
-        record_property('fd_delta', capture_fd_snapshot().count - before.count)
-        assert_fd_unchanged(before)
+        after = _case_fd_snapshot(tmp_path)
+        record_property('fd_delta', after.count - before.count)
+        _assert_case_fd_unchanged(before, after)
 
 
 def test_reference_fd_guard_releases_only_owned_partial_quota_cursor(tmp_path, monkeypatch, reference_fd_guard):
@@ -999,15 +1022,23 @@ def test_reference_fd_guard_releases_only_owned_partial_quota_cursor(tmp_path, m
         assert raised.value.errno == errno.EBADF
 
 
-def test_reference_fd_guard_still_rejects_unclosed_pipe_without_gc(monkeypatch, reference_fd_guard):
+def test_reference_fd_guard_still_rejects_unclosed_pipe_without_gc(tmp_path, monkeypatch, reference_fd_guard):
     import gc
 
     monkeypatch.setattr(gc, 'collect', lambda: pytest.fail('终点不得用GC掩盖真实pipe泄漏'))
+    if reference_fd_guard is not None:
+        sibling = tmp_path.with_name(f'{tmp_path.name}-other-case')
+        sibling.mkdir()
+        with (sibling / 'watch_state.lock').open('wb'):
+            with (tmp_path / 'retained-fd').open('wb'):
+                with pytest.raises(AssertionError, match='retained-fd'):
+                    _assert_case_fd_unchanged(reference_fd_guard, _case_fd_snapshot(tmp_path))
+            _assert_case_fd_unchanged(reference_fd_guard, _case_fd_snapshot(tmp_path))
     handles = os.pipe()
     try:
         if reference_fd_guard is not None:
             with pytest.raises(AssertionError, match='new_resources'):
-                assert_fd_unchanged(reference_fd_guard)
+                _assert_case_fd_unchanged(reference_fd_guard, _case_fd_snapshot(tmp_path))
         else:
             # 没有FD目录的平台仍核实际pipe关闭，不伪称支持全进程差分。
             assert all(os.fstat(descriptor) for descriptor in handles)
