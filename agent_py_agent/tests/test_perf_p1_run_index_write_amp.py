@@ -451,20 +451,25 @@ def test_backfill_stop_obligations_skips_missing_historical_files_and_unchanged_
     # 游标必须单调推进到收口，不得因 FileNotFoundError 重置回 '' 后重复扫描。
     assert all(a < b for a, b in zip(cursors[:-1], cursors[1:]) if b), cursors
 
-    # 已有匹配 stop_obligations 的运行（runs[0], runs[3], runs[4]）不应触发 DELETE/INSERT stop_obligations 写放大；
-    # 唯一允许的 stop_obligations 写是清理 missing_canonical 与 missing_locator 的陈旧行。
+    # 已有匹配 stop_obligations 的运行（runs[0], runs[3], runs[4]）及保留有效 stop_exit_at 的 missing_canonical（runs[1]）
+    # 不应触发 DELETE/INSERT stop_obligations 写放大；
+    # 唯一允许的 stop_obligations 写是依据 recovered canonical_state 证伪并退休 missing_locator 的陈旧 stop_open=1 行。
     stop_writes = [
         stmt for stmt in write_sql_statements
         if "stop_obligations" in stmt.lower() and stmt.lstrip().lower().startswith(("delete", "insert", "update"))
     ]
-    assert len(stop_writes) == 2, stop_writes
-    assert all(
-        stmt.startswith("DELETE FROM stop_obligations WHERE run_id=")
-        for stmt in stop_writes
-    ), stop_writes
-    assert {missing_canonical.id, missing_locator.id}.issubset(
-        {stmt.split("'")[-2] for stmt in stop_writes},
-    )
+    assert len(stop_writes) == 1, stop_writes
+    assert missing_locator.id in stop_writes[0], stop_writes[0]
+    assert "INSERT INTO stop_obligations" in stop_writes[0], stop_writes[0]
+    with reopened_idx.committed() as db:
+        assert db.execute(
+            "SELECT stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
+            (missing_canonical.id,),
+        ).fetchall() == [(0, 101.0), (0, 101.0)]
+        assert db.execute(
+            "SELECT stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
+            (missing_locator.id,),
+        ).fetchall() == [(0, 102.0), (0, 102.0)]
 
     # 就绪后再次调用 prepare_run_index_for_read / backfill_stop_obligations 不得再触发任何写锁。
     write_sql_statements.clear()
@@ -472,6 +477,12 @@ def test_backfill_stop_obligations_skips_missing_historical_files_and_unchanged_
     assert write_sql_statements == []
     sel = reopened_idx.stop_candidate_ids({"root-bf": ({"root-bf"}, "root-bf", None)}, window=None, limit=64)
     assert sel.unique_run_ids == (runs[4].id,)
+    sel_freeze = reopened_idx.stop_candidate_ids(
+        {"root-bf": ({"root-bf"}, "root-bf", None)},
+        window=(100.5, 105.0),
+        limit=64,
+    )
+    assert set(sel_freeze.unique_run_ids) == {missing_canonical.id, missing_locator.id, runs[3].id, runs[4].id}
 
 
 def test_backfill_stop_obligations_preserves_active_run_missing_locator_and_converges_after_restore(
@@ -558,8 +569,8 @@ def test_backfill_stop_obligations_preserves_active_run_missing_locator_and_conv
             "SELECT stop_open FROM stop_obligations WHERE run_id=?", (active_wiped.id,),
         ).fetchall() == [(1,), (1,)]
         assert db.execute(
-            "SELECT 1 FROM stop_obligations WHERE run_id=?", (terminal_missing.id,),
-        ).fetchone() is None
+            "SELECT stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?", (terminal_missing.id,),
+        ).fetchall() == [(0, 200.0), (0, 200.0)]
 
     sel = index.stop_candidate_ids({"stop-scope": ({"stop-scope"}, "stop-scope", None)}, window=None, limit=64)
     assert sel.complete is True
@@ -586,3 +597,160 @@ def test_backfill_stop_obligations_preserves_active_run_missing_locator_and_conv
         ).fetchall() == [(0,), (0,)]
     sel_after = index.stop_candidate_ids({"stop-scope": ({"stop-scope"}, "stop-scope", None)}, window=None, limit=64)
     assert sel_after.unique_run_ids == (active_wiped.id,)
+
+
+@pytest.mark.parametrize("mode", ["open", "freeze"])
+@pytest.mark.parametrize("drop_canonical", [False, True])
+def test_backfill_stop_obligations_preserves_logical_done_open_and_freeze_exit_and_converges_after_restore(
+    tmp_path, monkeypatch, mode: str, drop_canonical: bool,
+):
+    """F1 复审回归：逻辑 DONE 仍有活跃 attempt 或已退出且 stop_exit_at 落入冻结窗时，缺 locator 不得删责或清退出水位，恢复定位后公开入口须重新选中。"""
+    from pathlib import Path
+
+    from agent_py_agent.agent.subagents.manager import stop_scope_runs
+    from agent_py_agent.agent.subagents.services.agent_run_state import CANONICAL_STATE_FILENAME
+    from agent_py_agent.agent.subagents.services.persistence.run_index import (
+        SubagentRunIndexUnavailable,
+    )
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        SubAgentPersistenceService,
+    )
+
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda *_a, **_kw: None)
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    service = manager.persistence
+    index = service.run_index
+
+    run = manager.create_run(goal=f"done-{mode}", root_id="stop-scope", parent_id="stop-scope", depth=1)
+    manager.mutate(
+        run.id,
+        lambda t: (setattr(t, "status", "RUNNING"), setattr(t, "runner_active_attempt_id", "real-active-attempt")),
+    )
+    window = (time.time() - 1.0, time.time() + 60.0) if mode == "freeze" else None
+    if mode == "freeze":
+        manager.mutate(run.id, lambda t: setattr(t, "runner_active_attempt_id", ""))
+    manager.lifecycle.set_status(run.id, "DONE")
+
+    other = manager.create_run(goal="other-healthy", root_id="other-scope", parent_id="other-scope", depth=1)
+    manager.mutate(other.id, lambda t: setattr(t, "status", "RUNNING"))
+
+    active = manager.load(run.id)
+    assert active.status == "DONE"
+    selectors = {"stop-scope": ({"stop-scope"}, "stop-scope", None)}
+    baseline_public = [t.id for t in stop_scope_runs(manager, {"stop-scope"}, "stop-scope", None, window=window, limit=64)]
+    assert run.id in baseline_public
+
+    locator = manager.workspace / run.id / "task.json"
+    mirror = manager.workspace / run.id / "run.json"
+    canonical = Path(active.agent_run_workspace_dir) / CANONICAL_STATE_FILENAME
+    assert canonical.exists() and locator.exists() and not canonical.samefile(locator)
+    original_locator = locator.read_bytes()
+    original_canonical = canonical.read_bytes()
+
+    with index.connect(write=True) as db:
+        db.execute("UPDATE runs SET active=active WHERE run_id=?", (run.id,))
+    locator.unlink()
+    if drop_canonical:
+        if mirror.exists():
+            mirror.unlink()
+        canonical.unlink()
+
+    steps = [index.backfill_stop_obligations(service.load, batch_size=64) for _ in range(2)]
+    assert steps[-1]["stop_ready"] is True
+    assert all(step["errors"] == [] for step in steps)
+
+    with index.committed() as db:
+        assert db.execute("SELECT active, pending FROM runs WHERE run_id=?", (run.id,)).fetchone() == (0, 0)
+        proofs = db.execute(
+            "SELECT kind, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=? ORDER BY kind",
+            (run.id,),
+        ).fetchall()
+    if mode == "open":
+        assert proofs == [("lineage", 1, 0.0), ("lineage", 1, 0.0)]
+    else:
+        assert len(proofs) == 2 and all(k == "lineage" and open_flag == 0 and exit_at >= window[0] for k, open_flag, exit_at in proofs)
+
+    sel = index.stop_candidate_ids(selectors, window=window, limit=64)
+    assert sel.complete is True and run.id in sel.unique_run_ids
+    if mode == "freeze":
+        assert run.id not in index.stop_candidate_ids(selectors, window=None, limit=64).unique_run_ids
+
+    other_sel = index.stop_candidate_ids({"other-scope": ({"other-scope"}, "other-scope", None)}, window=None, limit=64)
+    assert other_sel.unique_run_ids == (other.id,)
+
+    # 定位缺失期间公开入口必须显式报错，绝不静默返回空列表。
+    with pytest.raises(SubagentRunIndexUnavailable):
+        stop_scope_runs(manager, {"stop-scope"}, "stop-scope", None, window=window, limit=64)
+
+    # 恢复定位与规范文件后，多轮维护收敛，公开入口重新选中同一 run。
+    if drop_canonical:
+        canonical.write_bytes(original_canonical)
+    locator.write_bytes(original_locator)
+    restored_steps = [index.backfill_stop_obligations(service.load, batch_size=64) for _ in range(3)]
+    assert all(step["stop_ready"] is True and step["errors"] == [] for step in restored_steps)
+    after_restore_public = [
+        t.id for t in stop_scope_runs(manager, {"stop-scope"}, "stop-scope", None, window=window, limit=64)
+    ]
+    assert after_restore_public == [run.id]
+
+
+def test_backfill_stop_obligations_retired_zero_exit_missing_run_has_zero_write_loop(tmp_path, monkeypatch):
+    """已结清且无退出时间/开放责任的历史缺失记录只读推进游标并收口就绪，后续不再产生写循环。"""
+    from pathlib import Path
+
+    from agent_py_agent.agent.subagents.services.agent_run_state import CANONICAL_STATE_FILENAME
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        SubAgentPersistenceService,
+    )
+
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda *_a, **_kw: None)
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    service = manager.persistence
+    index = service.run_index
+
+    retired = manager.create_run(goal="retired-zero-exit", root_id="hist-scope", parent_id="hist-scope", depth=1)
+    manager.mutate(
+        retired.id,
+        lambda t: (setattr(t, "status", "DONE"), setattr(t, "runner_active_attempt_id", ""), setattr(t, "ended_at", 0.0)),
+    )
+    loaded = manager.load(retired.id)
+    (manager.workspace / retired.id / "task.json").unlink()
+    (manager.workspace / retired.id / "run.json").unlink()
+    canonical = Path(loaded.agent_run_workspace_dir) / CANONICAL_STATE_FILENAME
+    if canonical.exists():
+        canonical.unlink()
+
+    with index.connect(write=True) as db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready', 0)")
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision', 0)")
+        db.execute("INSERT OR REPLACE INTO stop_index_backfill(id, after_run_id, had_errors) VALUES (1, '', 0)")
+
+    write_sql: list[str] = []
+    orig_connect = index.connect
+
+    @contextmanager
+    def spy_connect(*, write: bool = False):
+        with orig_connect(write=write) as db:
+            if write:
+                db.set_trace_callback(write_sql.append)
+            try:
+                yield db
+            finally:
+                if write:
+                    db.set_trace_callback(None)
+
+    monkeypatch.setattr(index, "connect", spy_connect)
+    report = index.backfill_stop_obligations(service.load, batch_size=16)
+    assert report["stop_ready"] is True and report["errors"] == []
+    stop_dml = [
+        stmt for stmt in write_sql
+        if "stop_obligations" in stmt.lower() and stmt.lstrip().lower().startswith(("delete", "insert", "update"))
+    ]
+    assert stop_dml == [], stop_dml
+    with index.committed() as db:
+        assert db.execute("SELECT 1 FROM stop_obligations WHERE run_id=?", (retired.id,)).fetchone() is None
+
+    write_sql.clear()
+    second = index.backfill_stop_obligations(service.load, batch_size=16)
+    assert second == {"stop_ready": True, "cursor": "", "processed": 0, "remaining": 0, "errors": []}
+    assert write_sql == []

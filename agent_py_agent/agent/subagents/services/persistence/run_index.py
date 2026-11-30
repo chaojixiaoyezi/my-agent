@@ -2016,18 +2016,168 @@ class SubagentRunIndex:
             kind == "status" and not task_status_in(scope_id, SUBAGENT_ENDED_STATUSES)
             for scope_id, kind in member_rows
         )
-        if not is_active:
-            return set()
         preserved: dict[tuple[str, str], tuple[str, str, str, int, float]] = {}
-        for scope_id, kind, row_run_id, stop_open, _stop_exit_at in existing_rows:
+        has_open_existing = False
+        for scope_id, kind, row_run_id, stop_open, stop_exit_at in existing_rows:
             if stop_open == 1:
-                preserved[(scope_id, kind)] = (scope_id, kind, row_run_id, 1, 0.0)
+                has_open_existing = True
+                preserved[(scope_id, kind)] = (scope_id, kind, row_run_id, 1, float(stop_exit_at or 0.0))
+            elif stop_exit_at > 0.0:
+                preserved[(scope_id, kind)] = (scope_id, kind, row_run_id, 0, float(stop_exit_at))
+        if not is_active:
+            if has_open_existing:
+                for scope_id, kind in member_rows:
+                    if kind in ("lineage", "request") and scope_id:
+                        preserved.setdefault((scope_id, kind), (scope_id, kind, run_id, 1, 0.0))
+            return set(preserved.values())
         for scope_id, kind in member_rows:
             if kind in ("lineage", "request") and scope_id:
-                preserved.setdefault((scope_id, kind), (scope_id, kind, run_id, 1, 0.0))
+                existing = preserved.get((scope_id, kind))
+                if existing is None or existing[3] != 1:
+                    preserved[(scope_id, kind)] = (scope_id, kind, run_id, 1, 0.0)
         if not preserved:
             raise FileNotFoundError(f"active subagent run missing locator and stop scopes: {run_id}")
         return set(preserved.values())
+
+    @staticmethod
+    def _load_validated_canonical_task(
+        candidate_path: Path,
+        expected_run_id: str,
+        *,
+        anchor_root: Path | None = None,
+        relative_parts: tuple[str, ...] | None = None,
+    ):
+        """按 no-follow 边界读取并校验同一 run_id 的规范状态文件。"""
+        from ..agent_run_state import is_agent_state_locator
+        from .service import task_from_payload
+
+        require_fd = nofollow_fs._supports_dir_fd()
+        try:
+            if anchor_root is not None and relative_parts is not None:
+                raw = nofollow_fs.read_bytes_beneath(anchor_root, relative_parts, require_dir_fd=require_fd)
+            else:
+                raw = nofollow_fs.read_bytes_beneath(
+                    candidate_path.parent,
+                    (candidate_path.name,),
+                    require_dir_fd=require_fd,
+                )
+        except (OSError, ValueError, NoFollowPathError):
+            return None
+        if raw is None:
+            return None
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or is_agent_state_locator(payload):
+            return None
+        try:
+            task = task_from_payload(payload)
+        except (ValueError, TypeError, KeyError):
+            return None
+        if task.id != expected_run_id:
+            return None
+        expected_canonical = canonical_state_path_from_payload(payload)
+        if expected_canonical is None:
+            return None
+        try:
+            if expected_canonical.resolve(strict=False) != candidate_path.resolve(strict=False):
+                return None
+        except OSError:
+            return None
+        return task
+
+    def _recover_missing_locator_task(self, run_id: str, exc: Exception):
+        """locator (task.json) 缺失时优先经已验证的镜像定位或规范工作区路径恢复同一 run 的退出证据。"""
+        if not isinstance(exc, FileNotFoundError) or getattr(exc, "canonical_path", None) is not None:
+            return None
+        locator_path = self.workspace / run_id / "task.json"
+        try:
+            locator_path.lstat()
+            return None
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return None
+
+        from ....common.path_segments import safe_path_segment
+        from ..agent_run_state import CANONICAL_STATE_FILENAME, is_agent_state_locator
+        from .service import task_from_payload
+
+        require_fd = nofollow_fs._supports_dir_fd()
+        try:
+            raw_mirror = nofollow_fs.read_bytes_beneath(
+                self.workspace,
+                (run_id, "run.json"),
+                max_bytes=256 * 1024,
+                require_dir_fd=require_fd,
+            )
+        except (OSError, ValueError, NoFollowPathError):
+            raw_mirror = None
+        if raw_mirror is not None:
+            try:
+                mirror = json.loads(raw_mirror)
+            except (ValueError, TypeError):
+                mirror = None
+            if isinstance(mirror, dict):
+                if is_agent_state_locator(mirror):
+                    mirror_run_id = text_value(mirror.get("run_id") or mirror.get("agent_id"))
+                    if mirror_run_id == run_id:
+                        canonical_path = canonical_state_path_from_payload(mirror)
+                        if canonical_path is not None:
+                            task = self._load_validated_canonical_task(canonical_path, run_id)
+                            if task is not None:
+                                return task
+                elif mirror.get("id") == run_id:
+                    try:
+                        task = task_from_payload(mirror)
+                        if task.id == run_id:
+                            return task
+                    except (ValueError, TypeError, KeyError):
+                        pass
+
+        with self.committed() as db:
+            db.execute("BEGIN")
+            pending_row = db.execute(
+                "SELECT recovery FROM pending_commits WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            lineage_scopes = [
+                row[0]
+                for row in db.execute(
+                    "SELECT scope_id FROM membership WHERE run_id=? AND kind='lineage'",
+                    (run_id,),
+                )
+            ]
+
+        if pending_row and pending_row[0]:
+            try:
+                rec = json.loads(pending_row[0])
+            except (ValueError, TypeError):
+                rec = None
+            if isinstance(rec, dict) and rec.get("id") == run_id:
+                canonical_path = canonical_state_path_from_payload(rec)
+                if canonical_path is not None:
+                    task = self._load_validated_canonical_task(canonical_path, run_id)
+                    if task is not None:
+                        return task
+
+        run_seg = safe_path_segment(run_id, default="agent", replacement="_")
+        for scope_id in dict.fromkeys([*lineage_scopes, run_id]):
+            if not scope_id:
+                continue
+            scope_seg = safe_path_segment(scope_id, default="task", replacement="_")
+            rel_parts = ("tasks", scope_seg, "work", "agents", run_seg, CANONICAL_STATE_FILENAME)
+            candidate_path = self.workspace.joinpath(*rel_parts)
+            task = self._load_validated_canonical_task(
+                candidate_path,
+                run_id,
+                anchor_root=self.workspace,
+                relative_parts=rel_parts,
+            )
+            if task is not None:
+                return task
+        return None
 
     def _repair_stop_obligation_row(self, loader, run_id: str, *, observed_dirty_rev: int | None) -> None:
         from .service import _canonical_state_guard_path
@@ -2041,10 +2191,14 @@ class SubagentRunIndex:
                 if task.id != run_id:
                     raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
                 projection = self._prepare_projection(task)
-            except Exception as exc:  # noqa: BLE001 缺源时按运行行与成员活跃证据分类：已证终态清陈旧行，活跃/未结保留开放责任
+            except Exception as exc:  # noqa: BLE001 缺源时优先尝试恢复已验证的规范退出证据；仍缺源则保留开放义务与有效退出水位
                 if not self._is_permanent_missing_stop_source(exc):
                     raise
-                missing_source = True
+                recovered = self._recover_missing_locator_task(run_id, exc)
+                if recovered is not None:
+                    projection = self._prepare_projection(recovered)
+                else:
+                    missing_source = True
 
             loaded_rows = set(projection.stop_obligations) if projection is not None else set()
             with self.committed() as db:
