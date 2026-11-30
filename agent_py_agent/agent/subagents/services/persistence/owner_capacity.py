@@ -49,6 +49,7 @@ from ...coordination import (
     try_subagent_creation_guard,
 )
 from ...models import SUBAGENT_ENDED_STATUSES, task_status_in
+from ...process_control import is_pid_alive
 from ...runner_session_liveness import has_fresh_runner_session
 from .run_index import (
     CAPACITY_INVENTORY_CONTRIBUTORS,
@@ -80,6 +81,86 @@ _OWNER_CAPACITY_MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _INDEX_NAME = ".run-index.sqlite3"
 # 当前线程正在提交的本批预留；锁内重新准备时容量快照不把自己的预留再算一遍。
 _BOUND_RESERVATION: ContextVar[str] = ContextVar("subagent_owner_reservation", default="")
+# 跨库结算时把 .run-index 已提交的 outbox 版本传给 settle_capacity_changes，并回传已在 capacity.sqlite3 确认的版本。
+_SETTLEMENT_VERSIONS: ContextVar[dict[str, int] | None] = ContextVar("subagent_capacity_settlement_versions", default=None)
+_SETTLEMENT_CONFIRMED: ContextVar[dict[str, int] | None] = ContextVar("subagent_capacity_settlement_confirmed", default=None)
+_PRE_STAGE_COLLECTOR: ContextVar[list[tuple[str, str, str]] | None] = ContextVar(
+    "subagent_capacity_pre_stage_collector", default=None,
+)
+_PRE_STAGE_STALE_SECONDS = 30.0
+_IN_FLIGHT_INTENTS_LOCK = threading.Lock()
+_IN_FLIGHT_INTENTS: dict[tuple[str, str, str], int] = {}
+
+
+@contextmanager
+def _bind_settlement_versions(versions: dict[str, int], confirmed: dict[str, int]):
+    t_ver = _SETTLEMENT_VERSIONS.set(versions)
+    t_conf = _SETTLEMENT_CONFIRMED.set(confirmed)
+    try:
+        yield
+    finally:
+        _SETTLEMENT_CONFIRMED.reset(t_conf)
+        _SETTLEMENT_VERSIONS.reset(t_ver)
+
+
+@contextmanager
+def _bind_pre_stage_collector(collector: list[tuple[str, str, str]]):
+    token = _PRE_STAGE_COLLECTOR.set(collector)
+    try:
+        yield
+    finally:
+        _PRE_STAGE_COLLECTOR.reset(token)
+
+
+def _register_in_flight_intent(intent) -> list[tuple[str, str, str]]:
+    _, project, _, token, changes = intent
+    keys = [(project, run_id, token) for run_id in changes]
+    if not keys:
+        return []
+    with _IN_FLIGHT_INTENTS_LOCK:
+        for key in keys:
+            _IN_FLIGHT_INTENTS[key] = _IN_FLIGHT_INTENTS.get(key, 0) + 1
+    return keys
+
+
+def _unregister_in_flight_intent(keys: list[tuple[str, str, str]]) -> None:
+    if not keys:
+        return
+    with _IN_FLIGHT_INTENTS_LOCK:
+        for key in keys:
+            count = _IN_FLIGHT_INTENTS.get(key, 0)
+            if count <= 1:
+                _IN_FLIGHT_INTENTS.pop(key, None)
+            else:
+                _IN_FLIGHT_INTENTS[key] = count - 1
+
+
+def _is_in_flight_pre_stage(
+    project: str, run_id: str, token: str, intent_pid: int, intent_at: float, now: float,
+) -> bool:
+    if not token:
+        return False
+    with _IN_FLIGHT_INTENTS_LOCK:
+        if (project, run_id, token) in _IN_FLIGHT_INTENTS:
+            return True
+    if intent_pid <= 0 or intent_pid == os.getpid():
+        return False
+    if intent_at > 0 and (now - intent_at) >= _PRE_STAGE_STALE_SECONDS:
+        return False
+    return is_pid_alive(intent_pid)
+
+
+def _defer_capacity_settlement(index, error: Exception) -> None:
+    from ....io.sqlite_pool import sqlite_checkout_may_wait
+
+    logger.warning("subagent capacity settlement deferred: %s", type(error).__name__)
+    if not sqlite_checkout_may_wait():
+        return
+    directory = getattr(index, "capacity_directory", None)
+    if directory is None:
+        directory = _capacity_for_workspace(index.workspace.resolve())
+    if directory is not None:
+        _start_owner_capacity_maintenance(directory, ensure_followup=True)
 
 
 class OwnerCapacityUnavailable(RuntimeError):
@@ -278,7 +359,7 @@ class _CapacityIndex(SubagentRunIndex):
 
     @staticmethod
     def schema_current(db):
-        return db.execute("PRAGMA user_version").fetchone() == (2,)
+        return db.execute("PRAGMA user_version").fetchone() == (3,)
 
     def _ensure_schema(self, db):
         if self.schema_current(db):
@@ -296,7 +377,11 @@ class _CapacityIndex(SubagentRunIndex):
             CREATE INDEX IF NOT EXISTS projects_retirement_registered ON projects(path) WHERE retirement_registered=1;
             CREATE TABLE IF NOT EXISTS occupancy (
                 project TEXT NOT NULL, run_id TEXT NOT NULL, active INTEGER NOT NULL,
-                generation TEXT NOT NULL, intent TEXT, PRIMARY KEY (project,run_id)
+                generation TEXT NOT NULL, intent TEXT,
+                version INTEGER NOT NULL DEFAULT 0,
+                intent_pid INTEGER NOT NULL DEFAULT 0,
+                intent_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (project,run_id)
             );
             CREATE INDEX IF NOT EXISTS occupancy_active ON occupancy(active,project) WHERE active=1;
             CREATE INDEX IF NOT EXISTS occupancy_intents ON occupancy(project,run_id) WHERE intent IS NOT NULL;
@@ -315,6 +400,14 @@ class _CapacityIndex(SubagentRunIndex):
             );
             INSERT INTO coverage(complete) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM coverage);
         """)
+        occ_columns = {row[1] for row in db.execute("PRAGMA table_info(occupancy)")}
+        for name, declaration in (
+            ("version", "INTEGER NOT NULL DEFAULT 0"),
+            ("intent_pid", "INTEGER NOT NULL DEFAULT 0"),
+            ("intent_at", "REAL NOT NULL DEFAULT 0"),
+        ):
+            if name not in occ_columns:
+                db.execute(f"ALTER TABLE occupancy ADD COLUMN {name} {declaration}")
         columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
         for name, declaration in (
             ("capacity_slots", "INTEGER"),
@@ -346,7 +439,7 @@ class _CapacityIndex(SubagentRunIndex):
                 retry_pass INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1);
-            PRAGMA user_version=2;
+            PRAGMA user_version=3;
         """)
         return True
 
@@ -421,13 +514,29 @@ def _register_project(db, project, generation):
     )
 
 
-def _set_run_occupancy(db, project, generation, run_id, row):
+def _set_run_occupancy(db, project, generation, run_id, row, *, version=None):
     if row is None:
-        db.execute("DELETE FROM occupancy WHERE project=? AND run_id=?", (project, run_id))
+        if version is None:
+            db.execute("DELETE FROM occupancy WHERE project=? AND run_id=?", (project, run_id))
+        else:
+            db.execute(
+                "DELETE FROM occupancy WHERE project=? AND run_id=? AND (generation!=? OR version<=?)",
+                (project, run_id, generation, version),
+            )
     else:
+        ver = int(version) if version is not None else 0
         db.execute(
-            "INSERT INTO occupancy VALUES (?,?,?,?,NULL) ON CONFLICT(project,run_id) DO UPDATE SET "
-            "active=excluded.active,generation=excluded.generation,intent=NULL", (project, run_id, row[0], generation),
+            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at) "
+            "VALUES (?,?,?,?,NULL,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
+            "active=excluded.active,generation=excluded.generation,intent=NULL,"
+            "version=CASE WHEN occupancy.generation=excluded.generation "
+            "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
+            "intent_pid=0,intent_at=0 "
+            "WHERE occupancy.generation!=excluded.generation "
+            "OR occupancy.version<excluded.version "
+            "OR (occupancy.version=excluded.version AND occupancy.intent IS NOT NULL) "
+            "OR (?=0 AND occupancy.intent IS NOT NULL)",
+            (project, run_id, row[0], generation, ver, int(version is not None)),
         )
 
 
@@ -449,19 +558,31 @@ def stage_capacity_changes(index, local, changes):
     token = uuid.uuid4().hex
     projection = _capacity_index(directory)
     generation = _index_generation(index)
+    now = time.time()
+    pid = os.getpid()
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
         # 新代的本地写入不得消去旧代活跃占用，旧 intent 也只能由其代次结清。
         db.executemany(
-            "INSERT INTO occupancy VALUES (?,?,?,?,?) ON CONFLICT(project,run_id) DO UPDATE SET "
+            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at) "
+            "VALUES (?,?,?,?,?,0,?,?) ON CONFLICT(project,run_id) DO UPDATE SET "
             "active=max(occupancy.active,excluded.active),"
             "generation=CASE WHEN occupancy.generation=excluded.generation OR "
             "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
             "intent=CASE WHEN occupancy.generation=excluded.generation OR "
-            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END",
-            ((project, run_id, row[0] if row is not None else 0, generation, token) for run_id, row in changes.items()),
+            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
+            "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
+            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
+            "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
+            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END",
+            ((project, run_id, row[0] if row is not None else 0, generation, token, pid, now)
+             for run_id, row in changes.items()),
         )
-    return projection, project, generation, token, changes
+    intent = (projection, project, generation, token, changes)
+    collector = _PRE_STAGE_COLLECTOR.get()
+    if collector is not None:
+        collector.extend(_register_in_flight_intent(intent))
+    return intent
 
 
 def settle_capacity_changes(intent):
@@ -479,7 +600,49 @@ def settle_capacity_changes(intent):
             _start_owner_capacity_maintenance(projection.workspace, ensure_followup=True)
 
 
+def _apply_versioned_occupancy(db, project, generation, run_id, row, version, now, *, expected_token=None):
+    existing = db.execute(
+        "SELECT active,generation,intent,version,intent_pid,intent_at FROM occupancy WHERE project=? AND run_id=?",
+        (project, run_id),
+    ).fetchone()
+    if existing is None:
+        if row is not None:
+            _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        return True
+    occ_active, occ_gen, occ_intent, occ_ver, occ_pid, occ_at = existing
+    if expected_token is not None and (occ_gen, occ_intent) == (generation, expected_token):
+        if occ_ver > version:
+            return True
+        _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        return True
+    if occ_gen != generation:
+        if occ_active != 0 or occ_intent is not None:
+            return False
+        if row is not None:
+            _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        return True
+    if occ_ver >= version and occ_intent is None:
+        return True
+    if occ_intent is None:
+        _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        return True
+    if occ_ver >= version:
+        return False
+    if _is_in_flight_pre_stage(project, run_id, occ_intent, occ_pid, occ_at, now):
+        return False
+    _set_run_occupancy(db, project, generation, run_id, row, version=version)
+    return True
+
+
 def _settle_run_intent(db, project, generation, run_id, token, row):
+    versions = _SETTLEMENT_VERSIONS.get() or {}
+    confirmed = _SETTLEMENT_CONFIRMED.get()
+    version = versions.get(run_id)
+    if version is not None:
+        if _apply_versioned_occupancy(db, project, generation, run_id, row, version, time.time(), expected_token=token):
+            if confirmed is not None:
+                confirmed[run_id] = version
+        return
     if db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                   (project, run_id)).fetchone() == (generation, token):
         _set_run_occupancy(db, project, generation, run_id, row)
@@ -798,8 +961,18 @@ def _capacity_inventory_page(local, after):
     return rows[-1][0], slots
 
 
-def _seed_capacity_runs(local, db, project, generation, after_run):
-    # 四个稀疏来源合并同一个按 ID 的有界页，不遍历已终结历史。
+def _owner_rows_for_seed(db, project: str, after_run: str) -> list[tuple[str]]:
+    page = _MIGRATION_PAGE
+    return db.execute(
+        "SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
+        "WHERE active=1 AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
+        "UNION SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_intents "
+        "WHERE intent IS NOT NULL AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
+        "ORDER BY run_id LIMIT ?", (project, after_run, page, project, after_run, page, page),
+    ).fetchall()
+
+
+def _read_local_seed_entries(local, owner_rows, after_run: str):
     page = _MIGRATION_PAGE
     local_rows = local.execute(
         "SELECT run_id FROM (SELECT run_id FROM runs INDEXED BY runs_active "
@@ -807,97 +980,252 @@ def _seed_capacity_runs(local, db, project, generation, after_run):
         "UNION SELECT run_id FROM (SELECT run_id FROM pending_commits WHERE run_id>? ORDER BY run_id LIMIT ?) "
         "ORDER BY run_id LIMIT ?", (after_run, page, after_run, page, page),
     ).fetchall()
-    owner_rows = db.execute(
-        "SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
-        "WHERE active=1 AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
-        "UNION SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_intents "
-        "WHERE intent IS NOT NULL AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
-        "ORDER BY run_id LIMIT ?", (project, after_run, page, project, after_run, page, page),
-    ).fetchall()
     run_ids = sorted({run_id for (run_id,) in local_rows + owner_rows})[:page]
+    entries = []
     for run_id in run_ids:
         row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        if row is None and not local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone():
-            continue
-        active = row[0] if row is not None else 1
-        current = db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
-                             (project, run_id)).fetchone()
-        if current is None or current[1] is None and (current[0] == generation or active and row is not None):
-            # 同一个已提交的活动 ID 可以移交代次。旧代 intent 或未证终态保留原占用。
+        has_pending = (
+            row is None and local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone() is not None
+        )
+        if row is not None or has_pending:
+            entries.append((run_id, row[0] if row is not None else 1, row is not None))
+    next_after = run_ids[-1] if run_ids else after_run
+    return next_after, len(run_ids) < page, entries
+
+
+def _apply_seed_entries(db, project, generation, entries):
+    for run_id, active, has_run_row in entries:
+        current = db.execute(
+            "SELECT generation,intent,version FROM occupancy WHERE project=? AND run_id=?",
+            (project, run_id),
+        ).fetchone()
+        if current is None or (current[1] is None and current[2] == 0 and (current[0] == generation or active and has_run_row)):
+            # 同一个已提交的活动 ID 可以移交代次。旧代 intent、未证终态或已有 versioned 确认保留原占用。
             _set_run_occupancy(db, project, generation, run_id, (active,))
         elif current[0] != generation and active:
             db.execute("UPDATE occupancy SET active=1 WHERE project=? AND run_id=? AND active=0",
                        (project, run_id))
-    return run_ids[-1] if run_ids else after_run, len(run_ids) < page
 
 
-def _seed_project_capacity(projection, index):
+def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
     project = _workspace_key(index.workspace)
     generation = _index_generation(index)
-    with index.connect(write=True) as local, projection.connect(write=True) as db:
-        _register_project(db, project, generation)
+
+    # 1) 只读快照读取 capacity.sqlite3 中的未决 intent 与项目进度。
+    with projection.committed() as db:
+        db.execute("BEGIN")
+        proj_row = db.execute(
+            "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
+            "inventory_after,inventory_slots,inventory_complete_basis FROM projects WHERE path=?",
+            (project,),
+        ).fetchone()
         intents = db.execute(
-            "SELECT run_id,intent FROM occupancy INDEXED BY occupancy_intents "
+            "SELECT run_id,intent,version,intent_pid,intent_at FROM occupancy INDEXED BY occupancy_intents "
             "WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, generation, _MIGRATION_PAGE),
         ).fetchall()
-        for run_id, token in intents:
-            row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            _settle_run_intent(db, project, generation, run_id, token, row)
+        if proj_row is not None and proj_row[0] == generation:
+            step1_state = proj_row[1:]
+        else:
+            step1_state = (0, "", "", None, 0, 0, 0, 0)
+        complete, after_run, issue, bound, seeded, cursor, slots, complete_basis = step1_state
+        owner_rows_at_after = _owner_rows_for_seed(db, project, after_run) if not seeded else []
+        owner_rows_from_start = (
+            _owner_rows_for_seed(db, project, "")
+            if (complete or complete_basis) and after_run != ""
+            else owner_rows_at_after
+        )
+
+    # 2) 只读快照读取 .run-index.sqlite3 的 outbox、runs 及 inventory（严格不嵌套写入两库）。
+    with index.committed() as local:
+        local.execute("BEGIN")
+        seq_row = local.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()
+        seq_before = seq_row[0] if seq_row is not None else 0
+        has_outbox_table = local.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capacity_outbox'",
+        ).fetchone() is not None
+        outbox_rows = (
+            local.execute(
+                "SELECT run_id,version,active FROM capacity_outbox ORDER BY run_id LIMIT ?",
+                (_MIGRATION_PAGE,),
+            ).fetchall()
+            if has_outbox_table
+            else []
+        )
+        local_intent_runs = {}
+        local_intent_outbox = {}
+        for run_id, _token, _occ_ver, _pid, _at in intents:
+            local_intent_runs[run_id] = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            local_intent_outbox[run_id] = (
+                local.execute("SELECT version,active FROM capacity_outbox WHERE run_id=?", (run_id,)).fetchone()
+                if has_outbox_table
+                else None
+            )
+        meta = dict(local.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready')"))
+        has_pending_inv = local.execute("SELECT 1 FROM inventory WHERE done=0 LIMIT 1").fetchone() is not None
+        local_complete = meta.get("complete") == 1 and not has_pending_inv
+        seed_needed = meta.get("inventory_ready") == 1 and not (complete and local_complete)
+        seed_after = after_run
+        seed_cursor = cursor
+        seed_slots = slots
+        seed_complete_basis = complete_basis
+        seed_was_seeded = bool(seeded)
+        seed_entries = []
+        new_after = after_run
+        new_seeded = bool(seeded)
+        next_cursor = cursor
+        page_slots = 0
+        if seed_needed:
+            if not local_complete and (complete or complete_basis):
+                seed_after, seed_was_seeded, seed_cursor, seed_slots, seed_complete_basis = "", False, 0, 0, 0
+            if local_complete and not seed_complete_basis:
+                # 部分扫描可能保留已释放责任。完整后从新一轮稀疏索引快照取准确值。
+                seed_cursor, seed_slots, seed_complete_basis = 0, 0, 1
+            if not seed_was_seeded:
+                owner_rows = owner_rows_from_start if seed_after == "" else owner_rows_at_after
+                new_after, new_seeded, seed_entries = _read_local_seed_entries(local, owner_rows, seed_after)
+            if seed_cursor != -1:
+                next_cursor, page_slots = _capacity_inventory_page(local, seed_cursor)
+        if _index_generation(index) != generation:
+            raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
+
+    # 3) 独立写事务提交 capacity.sqlite3，严格按版本幂等更新与保护创建中预占。
+    now = time.time()
+    confirmed_outbox: dict[str, int] = {}
+    preserved_in_flight = 0
+    deleted_orphaned_intents: list[str] = []
+    seed_entries_applied = False
+    more_intents = False
+    inventory_more = False
+    seeded_out = bool(seeded)
+    with projection.connect(write=True) as db:
+        _register_project(db, project, generation)
+        for run_id, token, _occ_ver, intent_pid, intent_at in intents:
+            out_entry = local_intent_outbox.get(run_id)
+            if out_entry is not None:
+                out_ver, out_active = out_entry
+                row_to_set = (out_active,) if out_active is not None else None
+                if _apply_versioned_occupancy(
+                    db, project, generation, run_id, row_to_set, out_ver, now, expected_token=token,
+                ):
+                    confirmed_outbox[run_id] = out_ver
+                continue
+            run_row = local_intent_runs.get(run_id)
+            if run_row is not None:
+                if db.execute(
+                    "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                    (project, run_id),
+                ).fetchone() == (generation, token):
+                    _set_run_occupancy(db, project, generation, run_id, run_row)
+                continue
+            if _is_in_flight_pre_stage(project, run_id, token, intent_pid, intent_at, now):
+                preserved_in_flight += 1
+                continue
+            if db.execute(
+                "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                (project, run_id),
+            ).fetchone() == (generation, token):
+                _set_run_occupancy(db, project, generation, run_id, None)
+                deleted_orphaned_intents.append(run_id)
+
+        for run_id, out_ver, out_active in outbox_rows:
+            row_to_set = (out_active,) if out_active is not None else None
+            if _apply_versioned_occupancy(db, project, generation, run_id, row_to_set, out_ver, now):
+                confirmed_outbox[run_id] = max(confirmed_outbox.get(run_id, 0), out_ver)
+
         previous = db.execute(
             "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
             "inventory_complete_basis FROM projects WHERE path=?", (project,),
         ).fetchone()
-        complete, after_run, issue, bound, seeded, cursor, slots, complete_basis = previous
-        more_intents = len(intents) == _MIGRATION_PAGE
-        meta = dict(local.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready')"))
+        more_intents = len(intents) == _MIGRATION_PAGE and preserved_in_flight < len(intents)
         if meta.get("inventory_ready") != 1:
-            if complete or seeded or cursor or bound is not None:
+            if previous[0] or previous[4] or previous[5] or previous[3] is not None:
                 db.execute("UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
                            "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=?", (project,))
-            return more_intents
-        local_complete = meta.get("complete") == 1 and local.execute(
-            "SELECT 1 FROM inventory WHERE done=0 LIMIT 1",
-        ).fetchone() is None
-        if complete and local_complete:
-            return more_intents
-        if not local_complete and (complete or complete_basis):
-            complete, after_run, bound, seeded, cursor, slots, complete_basis = 0, "", None, 0, 0, 0, 0
-        if local_complete and not complete_basis:
-            # 部分扫描可能保留已释放责任。完整后从新一轮稀疏索引快照取准确值。
-            cursor, slots, complete_basis = 0, 0, 1
-        if not seeded:
-            after_run, seeded = _seed_capacity_runs(local, db, project, generation, after_run)
-        inventory_more = False
-        if cursor != -1:
-            next_cursor, page_slots = _capacity_inventory_page(local, cursor)
-            if next_cursor is None:
-                bound = None
-                issue = "project_capacity_bound_unavailable"
-            else:
-                cursor = next_cursor
-                slots += page_slots
-                inventory_more = cursor != -1
-        if _index_generation(index) != generation:
-            raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
-        if seeded and cursor == -1:
-            # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
-            uncovered_prior = db.execute(
-                "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
-                "WHERE project=? AND generation!=? AND active=1 UNION ALL "
-                "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
-                "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
-                (project, generation, project, generation),
-            ).fetchone()
-            bound = slots
-            complete = local_complete and not uncovered_prior
-            if local_complete:
-                issue = "previous_generation_active_unconfirmed" if uncovered_prior else ""
-        current = (int(complete), after_run, issue, bound, int(seeded), cursor, slots, complete_basis)
-        if current != previous:
-            db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
-                       "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?", (*current, project))
-        return more_intents or not seeded or inventory_more
+            seeded_out = True
+        elif previous == step1_state and not (previous[0] and local_complete):
+            cur_complete, cur_after, cur_issue, cur_bound, cur_seeded = (
+                complete, new_after if not seed_was_seeded else seed_after, issue, bound, int(new_seeded),
+            )
+            if not local_complete and (complete or complete_basis):
+                cur_complete, cur_bound = 0, None
+            cur_cursor, cur_slots, cur_complete_basis = seed_cursor, seed_slots, seed_complete_basis
+            if not seed_was_seeded:
+                _apply_seed_entries(db, project, generation, seed_entries)
+                seed_entries_applied = bool(seed_entries)
+            if cur_cursor != -1:
+                if next_cursor is None:
+                    cur_bound = None
+                    cur_issue = "project_capacity_bound_unavailable"
+                else:
+                    cur_cursor = next_cursor
+                    cur_slots += page_slots
+                    inventory_more = cur_cursor != -1
+            if _index_generation(index) != generation:
+                raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
+            if new_seeded and cur_cursor == -1:
+                # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
+                uncovered_prior = db.execute(
+                    "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
+                    "WHERE project=? AND generation!=? AND active=1 UNION ALL "
+                    "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
+                    "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
+                    (project, generation, project, generation),
+                ).fetchone()
+                cur_bound = cur_slots
+                cur_complete = local_complete and not uncovered_prior
+                if local_complete:
+                    cur_issue = "previous_generation_active_unconfirmed" if uncovered_prior else ""
+            current = (
+                int(cur_complete), cur_after, cur_issue, cur_bound,
+                cur_seeded, cur_cursor, cur_slots, cur_complete_basis,
+            )
+            if current != previous:
+                db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
+                           "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?",
+                           (*current, project))
+            seeded_out = bool(cur_seeded)
+        elif previous != step1_state:
+            seeded_out = False
+
+    # 4) 独立写事务核销已确认的 outbox 版本；并复核交错边界。
+    if confirmed_outbox:
+        index._ack_capacity_outbox(confirmed_outbox)
+    race_detected = False
+    if deleted_orphaned_intents or seed_entries_applied:
+        with index.committed() as local:
+            local.execute("BEGIN")
+            if deleted_orphaned_intents:
+                marks = ",".join("?" for _ in deleted_orphaned_intents)
+                if (
+                    local.execute(
+                        f"SELECT 1 FROM runs WHERE run_id IN ({marks}) LIMIT 1",
+                        deleted_orphaned_intents,
+                    ).fetchone() is not None
+                    or (
+                        has_outbox_table
+                        and local.execute(
+                            f"SELECT 1 FROM capacity_outbox WHERE run_id IN ({marks}) LIMIT 1",
+                            deleted_orphaned_intents,
+                        ).fetchone() is not None
+                    )
+                ):
+                    race_detected = True
+            if not race_detected and seed_entries_applied:
+                seq_after_row = local.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()
+                seq_after = seq_after_row[0] if seq_after_row is not None else 0
+                if seq_after != seq_before:
+                    race_detected = True
+    if race_detected and _recheck_depth < 2:
+        if seed_entries_applied:
+            with projection.connect(write=True) as db:
+                db.execute(
+                    "UPDATE projects SET complete=0,after_run='',capacity_seeded=0 WHERE path=? AND generation=?",
+                    (project, generation),
+                )
+        return _seed_project_capacity(projection, index, _recheck_depth=_recheck_depth + 1)
+    more_outbox = len(outbox_rows) == _MIGRATION_PAGE and bool(confirmed_outbox)
+    return more_intents or more_outbox or not seeded_out or inventory_more
 
 
 
@@ -913,7 +1241,14 @@ def initialize_owner_capacity(service):
                                     (_workspace_key(service.workspace),)).fetchone()
             incomplete = db.execute("SELECT 1 FROM projects WHERE complete=0 LIMIT 1").fetchone()
             intents = db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
-        if discovered and registered == (_index_generation(service.run_index), 1) and not incomplete and not intents:
+        has_outbox = service.run_index.has_pending_capacity_outbox()
+        if (
+            discovered
+            and registered == (_index_generation(service.run_index), 1)
+            and not incomplete
+            and not intents
+            and not has_outbox
+        ):
             return
         # 新 owner 的空目录可在固定小页内完成首次证明；旧库后台跑原迁移。
         if not discovered:
@@ -1106,9 +1441,8 @@ def _settle_or_classify_run(service, run_id, now, blocking=True):
             return "supervised" if has_fresh_runner_session(task, now=now) else "unsupervised"
         with service.run_index.upserting(task) as local:
             # 本地索引早已是终态时 upsert 不记容量变化；按同一已提交行补记，交给事务出口的正常 settle。
-            local.owner_capacity_changes.setdefault(
-                run_id, local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone(),
-            )
+            if run_id not in local.owner_capacity_changes:
+                service.run_index._record_capacity_change(local, run_id)
     return "settled"
 
 
@@ -1419,6 +1753,7 @@ def _reset_capacity_after_fork():
     global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
+    global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
     _MIGRATION_LOCK = threading.Condition()
@@ -1431,6 +1766,8 @@ def _reset_capacity_after_fork():
     _PROJECT_DEFERRALS = OrderedDict()
     _SUPERVISION_SINCE = OrderedDict()
     _SUPERVISION_CHECKED = OrderedDict()
+    _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
+    _IN_FLIGHT_INTENTS = {}
 
 
 atexit.register(shutdown_owner_capacity_maintenance, timeout=0)

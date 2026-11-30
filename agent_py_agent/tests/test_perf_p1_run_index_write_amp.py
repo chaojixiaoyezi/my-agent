@@ -234,6 +234,48 @@ def test_capacity_staging_runs_outside_run_index_writer_guard_and_skips_inactive
     assert staged_calls == [({"live-1": (0,)}, 0)]
 
 
+def test_capacity_outbox_version_fencing_blocks_stale_settlement_and_stays_unnested(tmp_path, monkeypatch):
+    cap_dir = tmp_path / "capacity"
+    index = SubagentRunIndex(tmp_path / "runs", capacity_directory=cap_dir)
+    gate = index._pool._write_gate
+    projection = oc._capacity_index(cap_dir)
+
+    orig_seed = oc._seed_project_capacity
+
+    def assert_unnested_seed(proj, idx, **kw):
+        assert gate.active_writers == 0, "_seed_project_capacity must NOT hold .run-index writer_guard"
+        return orig_seed(proj, idx, **kw)
+
+    monkeypatch.setattr(oc, "_seed_project_capacity", assert_unnested_seed)
+
+    live = SubAgentTask(id="fence-1", goal="live", thought="", plan=[], status="RUNNING")
+    index.upsert(live)
+    index.upsert(replace(live, status="DONE"))
+    project = str(index.workspace.resolve())
+    with projection.committed() as db:
+        row = db.execute(
+            "SELECT active, intent, version FROM occupancy WHERE project=? AND run_id=?",
+            (project, "fence-1"),
+        ).fetchone()
+    assert row is not None and row[0] == 0 and row[1] is None and row[2] >= 2
+    newer_ver = row[2]
+
+    # 陈旧版本的重放（version < newer_ver）绝不能把已结束的 occupancy 翻回 active=1。
+    stale_intent = (projection, project, oc._index_generation(index), "stale-tok", {"fence-1": (1,)})
+    with oc._bind_settlement_versions({"fence-1": newer_ver - 1}, {}):
+        oc.settle_capacity_changes(stale_intent)
+
+    with projection.committed() as db:
+        after = db.execute(
+            "SELECT active, intent, version FROM occupancy WHERE project=? AND run_id=?",
+            (project, "fence-1"),
+        ).fetchone()
+    assert after == (0, None, newer_ver)
+    oc._seed_project_capacity(projection, index)
+    with index.committed() as db:
+        assert db.execute("SELECT count(*) FROM capacity_outbox").fetchone() == (0,)
+
+
 def test_condition_backed_wait_replaces_sleep_polling_and_trims_pre_upsert_selects(tmp_path, monkeypatch):
     # 1) 验证 _tracked_transaction 等待锁释放不调用 time.sleep 轮询。
     index = SubagentRunIndex(tmp_path / "runs")

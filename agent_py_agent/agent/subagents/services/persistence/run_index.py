@@ -251,8 +251,8 @@ class _RunIndexPool(PooledSqlite):
         if self._check_stop_index:
             return db.execute(
                 "SELECT count(*) FROM meta WHERE key IN "
-                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision')"
-            ).fetchone() == (4,)
+                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready')"
+            ).fetchone() == (5,)
         return db.execute(
             "SELECT count(*) FROM meta WHERE key IN ('current_membership_revision','skill_reference_revision')"
         ).fetchone() == (2,)
@@ -346,6 +346,7 @@ class SubagentRunIndex:
             _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
+        self._ensure_capacity_outbox(db)
         if not _schema_current(db):
             with os.scandir(self.workspace) as entries:
                 sampled = list(islice(entries, 8))
@@ -594,6 +595,25 @@ class SubagentRunIndex:
             db.execute("UPDATE meta SET value=value+1 WHERE key='skill_reference_revision'")
 
     @staticmethod
+    def _ensure_capacity_outbox(db) -> bool:
+        had_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capacity_outbox'",
+        ).fetchone() is not None
+        had_seq = db.execute(
+            "SELECT 1 FROM meta WHERE key='capacity_version_seq'",
+        ).fetchone() is not None
+        had_ready = db.execute(
+            "SELECT 1 FROM meta WHERE key='capacity_outbox_ready'",
+        ).fetchone() is not None
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS capacity_outbox ("
+            "run_id TEXT PRIMARY KEY, version INTEGER NOT NULL, active INTEGER)"
+        )
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('capacity_version_seq', 1)")
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('capacity_outbox_ready', 1)")
+        return not (had_table and had_seq and had_ready)
+
+    @staticmethod
     def _ensure_membership_revision(db):
         # 首次建立用随机持久代次，缺失不等同旧缓存中的零；不改变原覆盖完成证明。
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('current_membership_revision',?)",
@@ -639,8 +659,9 @@ class SubagentRunIndex:
                 self._ensure_membership_revision(db)
             if "skill_reference_revision" in missing:
                 self._ensure_skill_reference_projection(db)
+            outbox_upgraded = self._ensure_capacity_outbox(db)
             stop_upgraded = self._ensure_stop_obligation_projection(db)
-            return bool(missing or stop_upgraded)
+            return bool(missing or outbox_upgraded or stop_upgraded)
         self._install(db)
         logger.warning("SQLITE_SCHEMA_REINSTALLED store=subagent_run_index path=%s", self.path)
         return True
@@ -696,9 +717,11 @@ class SubagentRunIndex:
                                 gate.condition.wait(timeout=min(rem, 0.05))
             db.run_creation_basis_changed = False
             db.owner_capacity_changes = {}
+            db.owner_capacity_versions = {}
             yield db
             changed = db.run_creation_basis_changed
             post_changes = dict(db.owner_capacity_changes)
+            post_versions = dict(db.owner_capacity_versions)
             if pre_intent is not None and pre_changes:
                 for rid in pre_changes:
                     if rid not in post_changes:
@@ -706,8 +729,9 @@ class SubagentRunIndex:
                             "SELECT active FROM runs WHERE run_id=?", (rid,),
                         ).fetchone()
         remaining_changes = dict(post_changes)
+        confirmed_versions: dict[str, int] = {}
         if pre_intent is not None:
-            from .owner_capacity import settle_capacity_changes
+            from .owner_capacity import _bind_settlement_versions, settle_capacity_changes
 
             proj, project, gen, token, _staged_map = pre_intent
             matched = {}
@@ -717,16 +741,30 @@ class SubagentRunIndex:
                     matched[rid] = staged_row
                     remaining_changes.pop(rid, None)
             if matched:
-                settle_capacity_changes((proj, project, gen, token, matched))
+                matched_versions = {rid: post_versions[rid] for rid in matched if rid in post_versions}
+                with _bind_settlement_versions(matched_versions, confirmed_versions):
+                    settle_capacity_changes((proj, project, gen, token, matched))
             for rid, staged_row in pre_changes.items():
                 if rid not in matched and rid not in post_changes:
                     remaining_changes[rid] = raced_actual.get(rid)
         if remaining_changes:
-            intent = self._stage_capacity_outside_tx(remaining_changes)
-            if intent is not None:
-                from .owner_capacity import settle_capacity_changes
+            from .owner_capacity import (
+                _bind_settlement_versions,
+                _defer_capacity_settlement,
+                settle_capacity_changes,
+            )
 
-                settle_capacity_changes(intent)
+            try:
+                intent = self._stage_capacity_outside_tx(remaining_changes)
+            except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
+                _defer_capacity_settlement(self, exc)
+                intent = None
+            if intent is not None:
+                remaining_versions = {rid: post_versions[rid] for rid in remaining_changes if rid in post_versions}
+                with _bind_settlement_versions(remaining_versions, confirmed_versions):
+                    settle_capacity_changes(intent)
+        if confirmed_versions:
+            self._ack_capacity_outbox(confirmed_versions)
         if changed:
             note_creation_commit(self.workspace)
 
@@ -745,15 +783,26 @@ class SubagentRunIndex:
 
     @contextmanager
     def _pre_stage_capacity(self, changes):
-        intent = self._stage_capacity_outside_tx(changes) if changes else None
-        stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
-        if stack is None:
-            stack = _PRE_STAGED_CAPACITY.stack = []
-        stack.append([dict(changes or {}), intent, False])
-        try:
+        if not changes:
             yield
+            return
+        from .owner_capacity import _bind_pre_stage_collector, _unregister_in_flight_intent
+
+        registered: list[tuple[str, str, str]] = []
+        try:
+            with _bind_pre_stage_collector(registered):
+                intent = self._stage_capacity_outside_tx(changes)
+            stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
+            if stack is None:
+                stack = _PRE_STAGED_CAPACITY.stack = []
+            stack.append([dict(changes), intent, False])
+            try:
+                yield
+            finally:
+                stack.pop()
         finally:
-            stack.pop()
+            if registered:
+                _unregister_in_flight_intent(registered)
 
     def _pre_stage_changes_for_active(self, run_id: str, active: int) -> dict[str, tuple[int] | None]:
         if self.read_only or type(self).filename != SubagentRunIndex.filename:
@@ -1155,8 +1204,44 @@ class SubagentRunIndex:
 
     @staticmethod
     def _record_capacity_change(db, run_id):
-        db.owner_capacity_changes[run_id] = db.execute(
-            "SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        row = db.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        active_val = row[0] if row is not None else None
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('capacity_version_seq', 1)")
+        db.execute("UPDATE meta SET value=value+1 WHERE key='capacity_version_seq'")
+        version = db.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()[0]
+        db.execute(
+            "INSERT INTO capacity_outbox(run_id, version, active) VALUES (?,?,?) "
+            "ON CONFLICT(run_id) DO UPDATE SET version=excluded.version, active=excluded.active",
+            (run_id, version, active_val),
+        )
+        db.owner_capacity_changes[run_id] = row
+        versions = getattr(db, "owner_capacity_versions", None)
+        if isinstance(versions, dict):
+            versions[run_id] = version
+
+    def has_pending_capacity_outbox(self) -> bool:
+        try:
+            with self.committed() as db:
+                db.execute("BEGIN")
+                if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capacity_outbox'",
+                ).fetchone() is None:
+                    return False
+                return db.execute("SELECT 1 FROM capacity_outbox LIMIT 1").fetchone() is not None
+        except SubagentRunIndexUnavailable:
+            return False
+
+    def _ack_capacity_outbox(self, confirmed: Mapping[str, int]) -> None:
+        if not confirmed or self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return
+        try:
+            with self.connect(write=True) as db:
+                db.executemany(
+                    "DELETE FROM capacity_outbox WHERE run_id=? AND version<=?",
+                    confirmed.items(),
+                )
+        except (OSError, sqlite3.Error, BlockingIOError, RuntimeError, SubagentRunIndexUnavailable) as exc:
+            logger.warning("subagent capacity outbox ack deferred: %s", type(exc).__name__)
 
     @staticmethod
     def _creation_basis(db, run_id):
