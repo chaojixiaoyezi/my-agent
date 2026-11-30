@@ -595,7 +595,7 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
                "event_type": "gateway_request_processing_failed"}
     response = _build_gateway_failure_response(failure)
     response.update(user_error=message, side_effect_state="unknown", interruption_reason=reason)
-    return _commit_stale_processing_failure(source, failure, response)
+    return _commit_stale_processing_failure(source, failure, response, wait_for_turn=context.wait_for_terminal_turn)
 
 
 def _fail_unreadable_processing(
@@ -1727,38 +1727,35 @@ def _fail_resume_limit_processing(context: dict) -> str:
 #   terminalize 同时释放执行车道、收口插话；归档成功后才写 response、history 和 request_aborted 流事件。
 #   归档 I/O 失败只记副作用错误、返回空串，留给下次恢复重试，不重跑模型。
 # 函数用途: 把已经构造好的失败答复按精确执行身份提交成终态并对外发布。
-def _commit_stale_processing_failure(context: dict, failure_context: dict, response: dict) -> str:
+def _commit_stale_processing_failure(
+    context: dict, failure_context: dict, response: dict, *, wait_for_turn: bool = True,
+) -> str:
     paths = context["paths"]
     request_path = context["request_path"]
     request_id = request_path.stem
     conversation_store = _recovery_conversation_store(context.get("agent"), context["payload"])
-    try:
-        terminalize_gateway_request_file(
-            paths,
-            request_path,
-            paths.failed,
-            request_id,
-            conversation_store=conversation_store,
-            terminal_response=response,
-            expected_execution_attempt_id=str(
-                context["payload"].get("execution_attempt_id") or ""
-            ).strip(),
-            expected_lease_epoch=_gateway_lease_epoch(context["payload"]),
-            expected_lease_heartbeat_at=_gateway_lease_heartbeat(
-                context["payload"]
-            ),
-            expected_request_status="processing",
-            expected_turn_phase=str(
-                context["payload"].get("turn_phase") or "open"
-            ),
-            expected_cancel_requested=(
-                context["payload"].get("cancel_requested") is True
-            ),
-        )
-    except OSError as exc:
-        _report_gateway_side_effect_error("archive_gateway_failed_request", request_path.stem, exc)
-        return ""
-    _publish_gateway_failure_response(paths, failure_context, response)
+    # 已核实原模型等待进程退出。发现片仍限时，原代提交复用独立收尾期限，且不等待忙锁。
+    with (nullcontext() if wait_for_turn else gateway_terminal_cleanup_scope()):
+        try:
+            terminalize_gateway_request_file(
+                paths,
+                request_path,
+                paths.failed,
+                request_id,
+                conversation_store=conversation_store,
+                terminal_response=response,
+                expected_execution_attempt_id=str(context["payload"].get("execution_attempt_id") or "").strip(),
+                expected_lease_epoch=_gateway_lease_epoch(context["payload"]),
+                expected_lease_heartbeat_at=_gateway_lease_heartbeat(context["payload"]),
+                expected_request_status="processing",
+                expected_turn_phase=str(context["payload"].get("turn_phase") or "open"),
+                expected_cancel_requested=(context["payload"].get("cancel_requested") is True),
+                wait_for_turn=wait_for_turn,
+            )
+        except OSError as exc:
+            _report_gateway_side_effect_error("archive_gateway_failed_request", request_path.stem, exc)
+            return ""
+        _publish_gateway_failure_response(paths, failure_context, response)
     return "failed"
 
 
@@ -2689,6 +2686,7 @@ def terminalize_gateway_request_file(
     expected_request_status: str = "",
     expected_turn_phase: str = "",
     expected_cancel_requested: bool | None = None,
+    wait_for_turn: bool = True,
 ) -> Path:
     turn_id = str(request_id or path.stem).strip()
     canonical_path = paths.terminal / f"{turn_id}.json"
@@ -2708,16 +2706,18 @@ def terminalize_gateway_request_file(
         "expected_turn_phase": expected_turn_phase,
         "expected_cancel_requested": expected_cancel_requested,
     }
-    with gateway_turn_transition(paths, turn_id):
+    with gateway_turn_transition(paths, turn_id, blocking=wait_for_turn):
         archived, settlement_ok = _terminalize_gateway_request_locked(
             paths, path, target_dir, turn_id, conversation_store, terminal_response, expected,
+            wait_for_turn=wait_for_turn,
         )
     _complete_gateway_terminal_projection(paths, turn_id, conversation_store, settlement_ok)
     return archived
 
 
 # 持回合锁按执行代次 CAS，先封存热记录、结算 guidance、释放 claim，再提交规范终态。
-def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conversation_store, terminal_response, expected):
+def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conversation_store, terminal_response, expected,
+                                        *, wait_for_turn=True):
     canonical_path = paths.terminal / f"{turn_id}.json"
     terminal_payload, settlement = {}, []
     retained = None
@@ -2727,11 +2727,14 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         read_json_file_report(
             path,
             context="gateway.terminalize.request.read",
+            blocking=wait_for_turn,
         )
         if path_exists
         else None
     )
     if request_report is not None:
+        if not wait_for_turn and request_report.lock_busy:
+            raise BlockingIOError("gateway terminal processing record is busy")
         require_standalone_request(request_report.payload)
         _require_expected_gateway_execution_attempt(
             request_report.payload,
@@ -2747,7 +2750,10 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         canonical_report = read_json_file_report(
             canonical,
             context="gateway.terminalize.missing_processing.read",
+            blocking=wait_for_turn,
         )
+        if not wait_for_turn and canonical_report.lock_busy:
+            raise BlockingIOError("gateway canonical terminal record is busy")
         canonical_response = canonical_report.payload.get("terminal_response")
         if (
             canonical_report.load_error is not None

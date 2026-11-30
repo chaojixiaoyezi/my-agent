@@ -1,19 +1,26 @@
 """R4-F02 原扫描、SQLite 批次和同代输入回执的让片与最终一致性。"""
 import json
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.common.json_io import locked_json_path, write_json_file_atomic_unlocked
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
-from agent_py_agent.agent.gateway_parts import io
+from agent_py_agent.agent.gateway_parts import io, recovery
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
+from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
 
 
 def test_ready_reconcile_batches_one_owner_and_checks_source_outside_writer(tmp_path, monkeypatch):
@@ -185,3 +192,78 @@ def test_direct_publication_allows_other_request_while_checking_terminal(tmp_pat
             release.set()
         writer.result(5)
     assert {p for p, _ in ready.select_ready_requests(paths.inbox).candidates} == {first, second}
+
+
+@pytest.mark.parametrize("busy", ["turn", "processing_record"])
+def test_dead_model_wait_finishes_after_scan_budget_and_skips_busy_original(tmp_path, monkeypatch, busy):
+    paths = _paths(tmp_path)
+    _, dead = _old_birth(True)
+    original_attempts = {}
+    for prompt in ("original one", "original two"):
+        _, request, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt=prompt))
+        claim = claim_request(paths, request)
+        assert claim is not None and _record_model_wait(claim, prompt, "prepared") == "recorded"
+        payload = io.read_json_snapshot(claim.path).payload
+        payload.update(lease_process_identity=dead, lease_heartbeat_at=1)
+        io.write_json_file_atomic(claim.path, payload)
+        original_attempts[claim.path] = payload["execution_attempt_id"], payload["lease_epoch"]
+    blocked, ready_path = (path for path in paths.processing.iterdir() if path.suffix == ".json")
+    before = blocked.read_bytes()
+    checked, locked = Event(), Event()
+
+    commit = recovery._commit_stale_processing_failure
+
+    def expire_scan(*args, **kwargs):
+        deadline = io._gateway_request_deadline()
+        assert deadline is not None
+        deadline.deadline = time.monotonic() - 1
+        return commit(*args, **kwargs)
+
+    terminalize = recovery.terminalize_gateway_request_file
+
+    def hold_after_discovery(paths, path, *args, **kwargs):
+        if busy == "processing_record" and path == blocked and not locked.is_set():
+            checked.set()
+            assert locked.wait(5)
+        return terminalize(paths, path, *args, **kwargs)
+
+    monkeypatch.setattr(recovery, "_commit_stale_processing_failure", expire_scan)
+    monkeypatch.setattr(recovery, "terminalize_gateway_request_file", hold_after_discovery)
+    scan = recovery.ProcessingRecoveryScan()
+    context = recovery._RecoveryContext(time.time(), 1, 5, False, None, None)
+
+    def run_slice():
+        return recovery.recover_gateway_processing_slice(paths, scan, context, limit=16, slice_ms=500)
+
+    def first_slice(result):
+        assert result.summary["checked"] == 2 and result.summary["failed"] == 1
+        assert not result.load_errors and blocked.read_bytes() == before
+        assert not (paths.terminal / blocked.name).exists() and not ready_path.exists()
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            if busy == "turn":
+                with io.gateway_turn_transition(paths, blocked.stem):
+                    first_slice(pool.submit(run_slice).result(timeout=5))
+            else:
+                result = pool.submit(run_slice)
+                assert checked.wait(5)
+                with locked_json_path(blocked):
+                    locked.set()
+                    first_slice(result.result(timeout=5))
+        recovered = run_slice()
+        if recovered.summary["checked"] == 0:
+            # 目录迭代器可能在上拍保留了 EOF，原车道下一片会重新打开目录。
+            assert not scan.more and not recovered.load_errors
+            recovered = run_slice()
+        assert recovered.summary["failed"] == 1 and not recovered.load_errors
+        assert not blocked.exists() and not list(paths.inbox.glob("*.json"))
+        for path in (blocked, ready_path):
+            terminal = io.read_json_snapshot(paths.terminal / path.name).payload
+            response = io.read_json_snapshot(io.gateway_response_path(paths, path.stem)).payload
+            assert terminal["turn_phase"] == "closed" and response == terminal["terminal_response"]
+            assert (terminal["execution_attempt_id"], terminal["lease_epoch"]) == original_attempts[path]
+            assert response["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+            assert response["side_effect_state"] == "unknown"
+    finally:
+        scan.close()
