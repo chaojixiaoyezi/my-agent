@@ -907,7 +907,7 @@ def _repair_gateway_conversation_messages(
                               repair_retryable=history_repair_error_retryable(exc))
                 _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.tail_seal'))
                 return
-        with (ledger.connection() if connection is None else nullcontext(connection)) as conn:
+        with (ledger.connection(durable=not legacy_verified) if connection is None else nullcontext(connection)) as conn:
             if legacy_verified:
                 if _legacy_source_stamp(repair_dir) != expected_legacy_stamp:
                     raise HistoryLedgerChanged("legacy repairs appeared before thread indexing")

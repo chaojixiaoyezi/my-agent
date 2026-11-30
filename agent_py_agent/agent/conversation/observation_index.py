@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import errno
 import itertools
 import json
 import math
@@ -60,6 +61,13 @@ class ObservationIndexError(ValueError):
 # 类用途: 暴露索引尚未追平，避免未迁移 ack 再次上报。
 class ObservationIndexIncomplete(ObservationIndexError):
     pass
+
+
+class _ObservationReadSnapshotChanged(BlockingIOError):
+    """冷/热只读快照在批查询期间发生变化，需丢弃整批并重读。"""
+
+    def __init__(self, message: str = "projection snapshot changed during read"):
+        super().__init__(errno.EAGAIN, message)
 
 
 def _close_failed_factory(conn, error):
@@ -259,10 +267,11 @@ class ObservationIndex:
     def _read_connection(self, *, blocking=True, deadline=None):
         """已安装且 WAL 设施齐备或冷 WAL 静止时只读；返回 None 由调用方在退出后进入原写路径。"""
         check_io_deadline(deadline)
-        seconds = 5 if blocking else 0
-        if deadline is not None:
-            seconds = min(seconds, max(0, deadline - time.monotonic()))
         for _attempt in range(3):
+            check_io_deadline(deadline)
+            seconds = 5 if blocking else 0
+            if deadline is not None:
+                seconds = min(seconds, max(0, deadline - time.monotonic()))
             try:
                 identity = _identity(self.path)
             except ObservationIndexError:
@@ -288,34 +297,47 @@ class ObservationIndex:
                 uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
                 conn = None
                 retry = False
+                data_version = None
+
+                def _cold_snapshot_intact(*, ro_conn=None, expected_data_version=None) -> bool:
+                    current = _identity(self.path)
+                    if (
+                        current is None
+                        or current != identity
+                        or any(_identity(Path(str(self.path) + suffix)) is not None for suffix in ("-wal", "-shm", "-journal"))
+                        or runtime_db_corruption_recovery_pending(self.path)
+                    ):
+                        return False
+                    if ro_conn is not None and expected_data_version is not None:
+                        return ro_conn.execute("PRAGMA data_version").fetchone()[0] == expected_data_version
+                    return True
+
                 try:
                     conn = open_budgeted_sqlite(self.path, uri, uri=True, timeout=seconds,
                                                 factory=sqlite_connection_factory())
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA query_only=ON")
-                    conn.execute("BEGIN")
-                    conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
-                    current = _identity(self.path)
-                    if (current is None or current != identity
-                            or any(_identity(Path(str(self.path) + suffix)) is not None for suffix in ("-wal", "-shm", "-journal"))
-                            or runtime_db_corruption_recovery_pending(self.path)):
-                        conn.rollback()
-                        conn.close()
-                        conn = None
-                        retry = not runtime_db_corruption_recovery_pending(self.path)
+                    try:
+                        conn.row_factory = sqlite3.Row
+                        conn.execute("PRAGMA query_only=ON")
+                        conn.execute("BEGIN")
+                        conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                        data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                        if not _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version):
+                            conn.rollback()
+                            conn.close()
+                            conn = None
+                            retry = not runtime_db_corruption_recovery_pending(self.path)
+                    except BaseException:
+                        if conn is not None:
+                            conn.close()
+                            conn = None
+                        raise
                 except RuntimeDatabaseDeferred:
-                    if conn is not None:
-                        conn.close()
                     if not runtime_db_corruption_recovery_pending(self.path):
                         raise
                     conn = None
                 except ObservationIndexError:
-                    if conn is not None:
-                        conn.close()
                     conn = None
                 except sqlite3.DatabaseError as exc:
-                    if conn is not None:
-                        conn.close()
                     if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                         raise
                     with _INSTALLED_LOCK:
@@ -323,20 +345,47 @@ class ObservationIndex:
                     conn = None
                 if retry:
                     continue
+                caller_exc = None
                 try:
                     yield conn
                     check_io_deadline(deadline)
-                finally:
-                    if conn is not None:
+                except BaseException as exc:
+                    caller_exc = exc
+                    if conn is not None and isinstance(exc, sqlite3.DatabaseError):
                         try:
-                            if conn.in_transaction:
-                                conn.rollback()
-                        finally:
-                            conn.close()
+                            intact = _cold_snapshot_intact()
+                        except ObservationIndexError:
+                            intact = False
+                        if not intact:
+                            raise _ObservationReadSnapshotChanged(
+                                "cold projection snapshot changed during read"
+                            ) from exc
+                    raise
+                finally:
+                    try:
+                        if conn is not None and caller_exc is None:
+                            try:
+                                intact = _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version)
+                            except ObservationIndexError:
+                                intact = False
+                            if not intact:
+                                raise _ObservationReadSnapshotChanged(
+                                    "cold projection snapshot changed during read"
+                                )
+                    finally:
+                        if conn is not None:
+                            try:
+                                if conn.in_transaction:
+                                    conn.rollback()
+                            finally:
+                                conn.close()
                 return
             if wal_id is None or shm_id is None:
                 if _attempt < 2:
-                    time.sleep(0.001)
+                    pause = 0.001 if deadline is None else min(0.001, max(0.0, deadline - time.monotonic()))
+                    if pause > 0:
+                        time.sleep(pause)
+                    check_io_deadline(deadline)
                     continue
                 yield None
                 return
@@ -381,8 +430,25 @@ class ObservationIndex:
                         continue
                     else:
                         raise
-                yield conn
-                check_io_deadline(deadline)
+                caller_exc = None
+                try:
+                    yield conn
+                    check_io_deadline(deadline)
+                except BaseException as exc:
+                    caller_exc = exc
+                    raise
+                finally:
+                    if conn is not None and caller_exc is None:
+                        try:
+                            current = _identity(self.path)
+                        except ObservationIndexError:
+                            current = None
+                        if current is None or current[:2] != identity[:2]:
+                            err = _ObservationReadSnapshotChanged(
+                                "warm projection identity changed during read"
+                            )
+                            retire_borrowed_connection(conn, err)
+                            raise err
                 return
         yield None
 
@@ -664,13 +730,21 @@ class ObservationIndex:
         ids = list(dict.fromkeys(ids))
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         complete, result = False, {}
-        with self._read_connection() as conn:
-            if conn is not None and self._journal_current(conn):
-                result = self._lookup(conn, ids)
-                if (not include_legacy or all(result.get(key, 0) > 0 for key in ids)
-                        or self._legacy_current(conn, self.storage.observation_handled_path)):
-                    self.last_work = work
-                    return result
+        for _ in range(3):
+            fast_result = None
+            try:
+                with self._read_connection() as conn:
+                    if conn is not None and self._journal_current(conn):
+                        candidate = self._lookup(conn, ids)
+                        if (not include_legacy or all(candidate.get(key, 0) > 0 for key in ids)
+                                or self._legacy_current(conn, self.storage.observation_handled_path)):
+                            fast_result = candidate
+            except _ObservationReadSnapshotChanged:
+                continue
+            if fast_result is not None:
+                self.last_work = work
+                return fast_result
+            break
         with self._connection() as conn:
             synced = self._sync(conn, work)
             result = self._lookup(conn, ids)
@@ -851,22 +925,29 @@ class ObservationIndex:
     # LLM: 显式维护与普通查询使用相同固定预算；恢复进度在返回 partial 前已经提交。
     # 函数用途: 推进一次恢复并返回真实覆盖与 IO 计数。
     def maintenance(self):
-        try:
-            with self._read_connection(blocking=False) as conn:
-                if (conn is not None and self._sources_current_readonly(conn)
-                        and self._legacy_current(conn, self.storage.observation_handled_path)):
-                    work = {
-                        "bytes_read": 0, "bytes_written": 0, "json_decodes": 0,
-                        "load_errors": [], "legacy_offset": int(self._get(conn, "legacy_offset")),
-                        "coverage": "complete",
-                    }
-                    self.last_work = work
-                    return work
-        except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
-            pass
-        except sqlite3.OperationalError as exc:
-            if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
-                raise
+        for _ in range(3):
+            fast_work = None
+            try:
+                with self._read_connection(blocking=False) as conn:
+                    if (conn is not None and self._sources_current_readonly(conn)
+                            and self._legacy_current(conn, self.storage.observation_handled_path)):
+                        fast_work = {
+                            "bytes_read": 0, "bytes_written": 0, "json_decodes": 0,
+                            "load_errors": [], "legacy_offset": int(self._get(conn, "legacy_offset")),
+                            "coverage": "complete",
+                        }
+            except _ObservationReadSnapshotChanged:
+                continue
+            except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
+                break
+            except sqlite3.OperationalError as exc:
+                if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+                    raise
+                break
+            if fast_work is not None:
+                self.last_work = fast_work
+                return fast_work
+            break
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0, "load_errors": []}
         complete = False
         with self._connection() as conn:
@@ -919,57 +1000,72 @@ class ObservationIndex:
         if quiet:
             self.last_work = {**work, "candidate_rows": 0}
             return [], None
-        try:
-            with self._read_connection(blocking=False) as conn:
-                if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
-                    probe = self._candidates(conn, 1, wake, thread_id)
-                    if not probe or self._legacy_current(conn, self.storage.observation_handled_path):
-                        rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
-                        fast_cursor = None
-                        if paging and len(rows) > limit:
-                            rows = rows[:limit]
-                            fast_cursor = (rows[-1]["due"], rows[-1]["id"])
-                        fast_result = []
-                        fast_ok = True
-                        for row in rows:
-                            ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
-                            if ack and ack[0] > 0:
-                                continue
-                            path = self.storage.observations_dir / row["path"]
-                            try:
-                                with _reader(path) as handle:
-                                    handle.seek(row["offset"])
-                                    raw = handle.read(row["length"])
-                                work["bytes_read"] += len(raw)
-                                work["json_decodes"] += 1
-                                event = ObservationEvent.from_dict(json.loads(raw))
-                            except (FileNotFoundError, ObservationIndexError, ValueError, TypeError, KeyError):
-                                fast_ok = False
-                                break
-                            if (event.observation_id != row["id"]
-                                    or (thread_id is not None and event.thread_id != thread_id)):
-                                fast_ok = False
-                                break
-                            if event.handled_at <= 0 and ((wake is not None and event.wake_signal_id == wake) or
-                                                           (wake is None and (event.requires_main_agent or event.requires_llm_report))):
-                                fast_result.append(event)
-                            else:
-                                fast_ok = False
-                                break
-                        if fast_ok:
-                            work["candidate_rows"] = len(rows)
-                            self.last_work = work
-                            if not paging:
-                                if not fast_result:
-                                    self._remember_quiet(scope, signature, min((row["due"] for row in rows), default=math.inf))
+        for _ in range(3):
+            work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
+            fast_payload = None
+            try:
+                with self._read_connection(blocking=False) as conn:
+                    if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
+                        probe = self._candidates(conn, 1, wake, thread_id)
+                        if not probe or self._legacy_current(conn, self.storage.observation_handled_path):
+                            rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
+                            fast_cursor = None
+                            if paging and len(rows) > limit:
+                                rows = rows[:limit]
+                                fast_cursor = (rows[-1]["due"], rows[-1]["id"])
+                            fast_result = []
+                            fast_ok = True
+                            for row in rows:
+                                ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
+                                if ack and ack[0] > 0:
+                                    continue
+                                path = self.storage.observations_dir / row["path"]
+                                try:
+                                    with _reader(path) as handle:
+                                        handle.seek(row["offset"])
+                                        raw = handle.read(row["length"])
+                                    work["bytes_read"] += len(raw)
+                                    work["json_decodes"] += 1
+                                    event = ObservationEvent.from_dict(json.loads(raw))
+                                except (FileNotFoundError, ObservationIndexError, ValueError, TypeError, KeyError):
+                                    fast_ok = False
+                                    break
+                                if (event.observation_id != row["id"]
+                                        or (thread_id is not None and event.thread_id != thread_id)):
+                                    fast_ok = False
+                                    break
+                                if event.handled_at <= 0 and ((wake is not None and event.wake_signal_id == wake) or
+                                                               (wake is None and (event.requires_main_agent or event.requires_llm_report))):
+                                    fast_result.append(event)
                                 else:
-                                    self._forget_quiet(scope)
-                            return fast_result, fast_cursor
-        except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
-            pass
-        except sqlite3.OperationalError as exc:
-            if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
-                raise
+                                    fast_ok = False
+                                    break
+                            if fast_ok:
+                                fast_payload = (
+                                    fast_result,
+                                    fast_cursor,
+                                    len(rows),
+                                    min((row["due"] for row in rows), default=math.inf),
+                                )
+            except _ObservationReadSnapshotChanged:
+                continue
+            except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
+                break
+            except sqlite3.OperationalError as exc:
+                if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+                    raise
+                break
+            if fast_payload is not None:
+                fast_result, fast_cursor, candidate_rows, earliest_due = fast_payload
+                work["candidate_rows"] = candidate_rows
+                self.last_work = work
+                if not paging:
+                    if not fast_result:
+                        self._remember_quiet(scope, signature, earliest_due)
+                    else:
+                        self._forget_quiet(scope)
+                return fast_result, fast_cursor
+            break
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         result, complete, cursor = [], False, None
         with self._connection() as conn:

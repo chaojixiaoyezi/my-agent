@@ -31,6 +31,7 @@ from .observation_index import (
     _directory_stamp,
     _identity,
     _legacy_slice,
+    _ObservationReadSnapshotChanged,
     _quiet_sources_settled,
     _reader,
 )
@@ -227,10 +228,20 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 批量精确查询请求涉及的退休事实。
     def delivered_many(self, ids, *, blocking=True, deadline=None):
         ids = tuple(ids)
-        with self._read_connection(blocking=blocking, deadline=deadline) as conn:
-            if conn is not None and self._acks_current(conn):
+        for _ in range(3):
+            check_io_deadline(deadline)
+            found = None
+            try:
+                with self._read_connection(blocking=blocking, deadline=deadline) as conn:
+                    if conn is not None and self._acks_current(conn):
+                        found = self._lookup(conn, ids)
+            except _ObservationReadSnapshotChanged:
+                continue
+            if found is not None:
                 self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-                return self._lookup(conn, ids)
+                return found
+            break
+        check_io_deadline(deadline)
         with self._connection(blocking=blocking, deadline=deadline) as conn:
             complete = self._prepare_acks(conn, blocking=blocking, deadline=deadline)
             found = self._lookup(conn, ids)
@@ -477,41 +488,48 @@ class GuidancePendingIndex(ObservationIndex):
 
         # 纯读快速通道：SQLite 索引已就绪且队列无未提交漂移时，通过只读连接查询，避免 exclusive flock
         if self.path.exists() and not dirty_has_entries:
-            try:
-                with self._read_connection(blocking=False, deadline=None) as conn:
-                    if conn is not None and self._acks_current(conn):
-                        queue_identity = _identity(queue_path)
-                        if queue_identity is None:
-                            queue_synced = conn.execute(
-                                'SELECT 1 FROM sources WHERE path=? LIMIT 1', (str(queue_path),)
-                            ).fetchone() is None
-                        else:
-                            row = conn.execute(
-                                'SELECT stamp, offset FROM sources WHERE path=?', (str(queue_path),)
-                            ).fetchone()
-                            queue_synced = (
-                                row is not None
-                                and row['stamp'] == json.dumps(queue_identity)
-                                and row['offset'] == queue_identity[2]
-                            )
-                        if queue_synced and not include_delivered:
-                            if conn.execute(
-                                "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='unknown' LIMIT 1",
-                                (target_type, target_id),
-                            ).fetchone() is not None:
-                                queue_synced = False
-                        if queue_synced:
-                            read_rows, errors = self._target_rows(
-                                conn, target_type, target_id, limit, include_delivered
-                            )
-                            self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-                            if not read_rows and not errors:
-                                self._remember_quiet(scope, signature, math.inf)
+            for _ in range(3):
+                fast_payload = None
+                try:
+                    with self._read_connection(blocking=False, deadline=None) as conn:
+                        if conn is not None and self._acks_current(conn):
+                            queue_identity = _identity(queue_path)
+                            if queue_identity is None:
+                                queue_synced = conn.execute(
+                                    'SELECT 1 FROM sources WHERE path=? LIMIT 1', (str(queue_path),)
+                                ).fetchone() is None
                             else:
-                                self._forget_quiet(scope)
-                            return list(reversed(read_rows)), errors
-            except Exception:
-                pass
+                                row = conn.execute(
+                                    'SELECT stamp, offset FROM sources WHERE path=?', (str(queue_path),)
+                                ).fetchone()
+                                queue_synced = (
+                                    row is not None
+                                    and row['stamp'] == json.dumps(queue_identity)
+                                    and row['offset'] == queue_identity[2]
+                                )
+                            if queue_synced and not include_delivered:
+                                if conn.execute(
+                                    "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='unknown' LIMIT 1",
+                                    (target_type, target_id),
+                                ).fetchone() is not None:
+                                    queue_synced = False
+                            if queue_synced:
+                                fast_payload = self._target_rows(
+                                    conn, target_type, target_id, limit, include_delivered
+                                )
+                except _ObservationReadSnapshotChanged:
+                    continue
+                except Exception:
+                    break
+                if fast_payload is not None:
+                    read_rows, errors = fast_payload
+                    self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
+                    if not read_rows and not errors:
+                        self._remember_quiet(scope, signature, math.inf)
+                    else:
+                        self._forget_quiet(scope)
+                    return list(reversed(read_rows)), errors
+                break
 
         complete, found = self._refresh(
             target_type, target_id,
@@ -563,21 +581,31 @@ class GuidancePendingIndex(ObservationIndex):
             queue_stamp = _identity(queue)
             if queue_stamp is None:
                 return None if dirty() or _identity(queue) is not None else False
-            with self._read_connection(blocking=False) as conn:
-                if conn is None or not self._acks_current(conn):
-                    return None
-                source = conn.execute('SELECT stamp,offset FROM sources WHERE path=?', (str(queue),)).fetchone()
-                if source is None or json.loads(source[0]) != list(queue_stamp) or source[1] != queue_stamp[2]:
-                    return None
-                if conn.execute('SELECT 1 FROM errors WHERE path=? LIMIT 1', (str(queue),)).fetchone():
-                    return None
-                present = conn.execute(
-                    "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='pending' LIMIT 1",
-                    (target_type, target_id),
-                ).fetchone() is not None
-                if dirty() or _identity(queue) != queue_stamp or not self._acks_current(conn):
-                    return None
-                return present
+            for _ in range(3):
+                present = None
+                decided = False
+                try:
+                    with self._read_connection(blocking=False) as conn:
+                        if conn is None or not self._acks_current(conn):
+                            return None
+                        source = conn.execute('SELECT stamp,offset FROM sources WHERE path=?', (str(queue),)).fetchone()
+                        if source is None or json.loads(source[0]) != list(queue_stamp) or source[1] != queue_stamp[2]:
+                            return None
+                        if conn.execute('SELECT 1 FROM errors WHERE path=? LIMIT 1', (str(queue),)).fetchone():
+                            return None
+                        present = conn.execute(
+                            "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='pending' LIMIT 1",
+                            (target_type, target_id),
+                        ).fetchone() is not None
+                        if dirty() or _identity(queue) != queue_stamp or not self._acks_current(conn):
+                            return None
+                        decided = True
+                except _ObservationReadSnapshotChanged:
+                    continue
+                if decided:
+                    return present
+                return None
+            return None
         except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError):
             return None
 
@@ -589,24 +617,31 @@ class GuidancePendingIndex(ObservationIndex):
                 if not queue_path.exists():
                     return False
             return False
-        try:
-            with self._read_connection(blocking=False, deadline=None) as conn:
-                if conn is not None:
-                    if target_type is not None and target_id is not None:
-                        row = conn.execute(
-                            "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='pending' LIMIT 1",
-                            (target_type, target_id),
-                        ).fetchone()
-                    elif target_type is not None:
-                        row = conn.execute(
-                            "SELECT 1 FROM pending WHERE target_type=? AND status='pending' LIMIT 1",
-                            (target_type,),
-                        ).fetchone()
-                    else:
-                        row = conn.execute("SELECT 1 FROM pending WHERE status='pending' LIMIT 1").fetchone()
-                    return row is not None
-        except Exception:
-            pass
+        for _ in range(3):
+            found = None
+            try:
+                with self._read_connection(blocking=False, deadline=None) as conn:
+                    if conn is not None:
+                        if target_type is not None and target_id is not None:
+                            row = conn.execute(
+                                "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='pending' LIMIT 1",
+                                (target_type, target_id),
+                            ).fetchone()
+                        elif target_type is not None:
+                            row = conn.execute(
+                                "SELECT 1 FROM pending WHERE target_type=? AND status='pending' LIMIT 1",
+                                (target_type,),
+                            ).fetchone()
+                        else:
+                            row = conn.execute("SELECT 1 FROM pending WHERE status='pending' LIMIT 1").fetchone()
+                        found = row is not None
+            except _ObservationReadSnapshotChanged:
+                continue
+            except Exception:
+                break
+            if found is not None:
+                return found
+            break
         if target_type and target_id:
             rows, _ = self.rows(target_type, target_id, limit=1, include_delivered=False)
             return len(rows) > 0
@@ -616,24 +651,31 @@ class GuidancePendingIndex(ObservationIndex):
         """Fast query for pending guidance entries."""
         if not self.path.exists():
             return []
-        try:
-            with self._read_connection(blocking=False, deadline=None) as conn:
-                if conn is not None:
-                    args = []
-                    where = "p.status='pending'"
-                    if target_type is not None:
-                        where += " AND p.target_type=?"
-                        args.append(target_type)
-                    if target_id is not None:
-                        where += " AND p.target_id=?"
-                        args.append(target_id)
-                    sql = f"SELECT e.* FROM pending p JOIN entries e ON e.id=p.id WHERE {where} ORDER BY p.sequence DESC"
-                    if limit > 0:
-                        sql += " LIMIT ?"
-                        args.append(limit)
-                    return list(conn.execute(sql, args).fetchall())
-        except Exception:
-            pass
+        for _ in range(3):
+            found = None
+            try:
+                with self._read_connection(blocking=False, deadline=None) as conn:
+                    if conn is not None:
+                        args = []
+                        where = "p.status='pending'"
+                        if target_type is not None:
+                            where += " AND p.target_type=?"
+                            args.append(target_type)
+                        if target_id is not None:
+                            where += " AND p.target_id=?"
+                            args.append(target_id)
+                        sql = f"SELECT e.* FROM pending p JOIN entries e ON e.id=p.id WHERE {where} ORDER BY p.sequence DESC"
+                        if limit > 0:
+                            sql += " LIMIT ?"
+                            args.append(limit)
+                        found = list(conn.execute(sql, args).fetchall())
+            except _ObservationReadSnapshotChanged:
+                continue
+            except Exception:
+                break
+            if found is not None:
+                return found
+            break
         if target_type and target_id:
             rows, _ = self.rows(target_type, target_id, limit=limit, include_delivered=False)
             return rows
@@ -653,10 +695,20 @@ class GuidancePendingIndex(ObservationIndex):
     # LLM: 兼容显式全列表读口，不得在pending/recent或回执热路径调用。
     # 函数用途: 返回已经完整恢复的全部送达事实。
     def all_delivered(self, *, blocking=True, deadline=None):
-        with self._read_connection(blocking=blocking, deadline=deadline) as conn:
-            if conn is not None and self._acks_current(conn):
+        for _ in range(3):
+            check_io_deadline(deadline)
+            found = None
+            try:
+                with self._read_connection(blocking=blocking, deadline=deadline) as conn:
+                    if conn is not None and self._acks_current(conn):
+                        found = dict(conn.execute('SELECT id,at FROM acks'))
+            except _ObservationReadSnapshotChanged:
+                continue
+            if found is not None:
                 self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-                return dict(conn.execute('SELECT id,at FROM acks'))
+                return found
+            break
+        check_io_deadline(deadline)
         with self._connection(blocking=blocking, deadline=deadline) as conn:
             complete = self._prepare_acks(conn, blocking=blocking, deadline=deadline)
             result = dict(conn.execute('SELECT id,at FROM acks')) if complete else None

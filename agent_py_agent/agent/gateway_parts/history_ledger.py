@@ -166,53 +166,80 @@ class GatewayHistoryLedger:
                 uri = abs_path.as_uri() + "?mode=ro&immutable=1"
                 conn = None
                 retry = False
+                data_version = None
+
+                def _cold_snapshot_intact(*, ro_conn=None, expected_data_version=None) -> bool:
+                    try:
+                        current = abs_path.lstat()
+                    except FileNotFoundError:
+                        return False
+                    if (
+                        (current.st_dev, current.st_ino, current.st_size,
+                         current.st_mtime_ns, current.st_ctime_ns, current.st_nlink)
+                        != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, 1)
+                        or any(_sidecar(s) is not None for s in ("-wal", "-shm", "-journal"))
+                        or runtime_db_corruption_recovery_pending(abs_path)
+                    ):
+                        return False
+                    if ro_conn is not None and expected_data_version is not None:
+                        return ro_conn.execute("PRAGMA data_version").fetchone()[0] == expected_data_version
+                    return True
+
                 try:
                     conn = open_budgeted_sqlite(
                         abs_path, uri, uri=True, timeout=wait_s, factory=sqlite_connection_factory()
                     )
-                    conn.execute("PRAGMA query_only=ON")
-                    conn.execute("BEGIN")
-                    if not _verify_schema_ro(conn):
-                        conn.rollback()
-                        conn.close()
-                        conn = None
-                    else:
-                        current = abs_path.lstat()
-                        if (
-                            (current.st_dev, current.st_ino, current.st_size,
-                             current.st_mtime_ns, current.st_ctime_ns, current.st_nlink)
-                            != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, 1)
-                            or any(_sidecar(s) is not None for s in ("-wal", "-shm", "-journal"))
-                            or runtime_db_corruption_recovery_pending(abs_path)
-                        ):
+                    try:
+                        conn.execute("PRAGMA query_only=ON")
+                        conn.execute("BEGIN")
+                        if not _verify_schema_ro(conn):
                             conn.rollback()
                             conn.close()
                             conn = None
-                            retry = not runtime_db_corruption_recovery_pending(abs_path)
+                        else:
+                            data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                            if not _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version):
+                                conn.rollback()
+                                conn.close()
+                                conn = None
+                                retry = not runtime_db_corruption_recovery_pending(abs_path)
+                    except BaseException:
+                        if conn is not None:
+                            conn.close()
+                            conn = None
+                        raise
                 except RuntimeDatabaseDeferred:
-                    if conn is not None:
-                        conn.close()
                     if not runtime_db_corruption_recovery_pending(abs_path):
                         raise
                     conn = None
                 except sqlite3.DatabaseError as exc:
-                    if conn is not None:
-                        conn.close()
                     if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                         raise
                     _forget_ledger_schema(abs_path, info)
                     conn = None
                 if retry:
                     continue
+                caller_exc = None
                 try:
                     yield conn
+                except BaseException as exc:
+                    caller_exc = exc
+                    if conn is not None and isinstance(exc, sqlite3.DatabaseError):
+                        if not _cold_snapshot_intact():
+                            raise HistoryLedgerChanged("history version changed during immutable read") from exc
+                    raise
                 finally:
-                    if conn is not None:
-                        try:
-                            if conn.in_transaction:
-                                conn.rollback()
-                        finally:
-                            conn.close()
+                    try:
+                        if conn is not None and caller_exc is None:
+                            if not _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version):
+                                raise HistoryLedgerChanged("history version changed during immutable verification")
+                    finally:
+                        if conn is not None:
+                            try:
+                                if conn.in_transaction:
+                                    conn.rollback()
+                            finally:
+                                conn.close()
                 return
 
             if wal_info is None or shm_info is None:
@@ -264,12 +291,27 @@ class GatewayHistoryLedger:
                         continue
                     else:
                         raise
-                yield conn
+                caller_exc = None
+                try:
+                    yield conn
+                except BaseException as exc:
+                    caller_exc = exc
+                    raise
+                finally:
+                    if conn is not None and caller_exc is None:
+                        try:
+                            current = abs_path.lstat()
+                        except FileNotFoundError:
+                            current = None
+                        if current is None or (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+                            err = DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: read retired")
+                            retire_borrowed_connection(conn, err)
+                            raise err
                 return
         yield None
 
     @contextmanager
-    def connection(self, *, blocking=True, sqlite_timeout=5.0, repair_thread=None, read_only=False):
+    def connection(self, *, blocking=True, sqlite_timeout=5.0, repair_thread=None, read_only=False, durable=False):
         if read_only:
             with self.read_connection(blocking=blocking, sqlite_timeout=sqlite_timeout) as conn:
                 yield conn
@@ -319,6 +361,7 @@ class GatewayHistoryLedger:
             def prepare(conn):
                 busy_ms = 0 if not blocking else int(max(0.0, float(sqlite_timeout)) * 1000)
                 conn.execute(f'PRAGMA busy_timeout={busy_ms}')
+                conn.execute('PRAGMA synchronous=FULL' if durable else 'PRAGMA synchronous=NORMAL')
                 if repair_thread is None:
                     cached_version = _ledger_schema_cached(abs_path, info)
                     current_version = conn.execute('PRAGMA schema_version').fetchone()[0]

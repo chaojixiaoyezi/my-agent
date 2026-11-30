@@ -833,7 +833,7 @@ def _catch_up_history_index(store, thread_id):
             with locked_json_path(ledger.path, blocking=False):
                 _ledger_read_state(ledger.path, thread_id, include_revision=True)
     if not legacy_verified or present is None or not present.st_size:
-        with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS) as conn:
+        with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, durable=not legacy_verified) as conn:
             if not legacy_verified:
                 # 排在同一 owner 锁后的线程须重核，不能重复消费目录游标。
                 stamp = request_history._legacy_source_stamp(repair_dir)
