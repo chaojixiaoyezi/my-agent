@@ -15,10 +15,20 @@ import pytest
 from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.gateway_parts import recovery_pending_index as projection
 from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
+
+_HAS_CHECKPOINT_CONTROL = hasattr(sqlite3.Connection, "setconfig") and hasattr(
+    sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE",
+)
+needs_checkpoint_control = pytest.mark.skipif(
+    not _HAS_CHECKPOINT_CONTROL, reason="cached projection writers require SQLite close-checkpoint control",
+)
 
 
 @pytest.fixture
-def path(tmp_path):
+def path(tmp_path, isolated_sqlite_cache):
     private = tmp_path / "projection"
     private.mkdir(mode=0o700)
     database = private / "writer.sqlite3"
@@ -51,6 +61,7 @@ def _rows(path):
         return connection.execute("SELECT value FROM facts ORDER BY value").fetchall()
 
 
+@needs_checkpoint_control
 def test_one_connect_and_no_redundant_chmod(path, opens, monkeypatch):
     path.touch()
     path.chmod(0o640)
@@ -94,6 +105,7 @@ def test_file_replacement_reopens_and_does_not_write_old_inode(path, opens):
     assert _rows(path) == [(2,), (3,)]
 
 
+@needs_checkpoint_control
 def test_retirement_returns_capacity_and_next_write_reopens(path, opens):
     _append(path, 1)
     retired = sqlite_pool.retire_idle_connections(
@@ -108,6 +120,7 @@ def test_retirement_returns_capacity_and_next_write_reopens(path, opens):
     assert _rows(path) == [(1,), (2,)]
 
 
+@needs_checkpoint_control
 def test_invalidate_during_lease_leaves_writer_open_until_commit(path, opens):
     _append(path, 1)
     entered = threading.Event()
@@ -139,6 +152,7 @@ def test_invalidate_during_lease_leaves_writer_open_until_commit(path, opens):
     assert _rows(path) == [(1,), (2,), (3,)]
 
 
+@needs_checkpoint_control
 def test_threads_serialize_and_share_one_connection(path, opens):
     start = threading.Barrier(2)
 
@@ -158,6 +172,7 @@ def test_threads_serialize_and_share_one_connection(path, opens):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@needs_checkpoint_control
 def test_fork_resets_writer_and_child_budget(path):
     program = """
 import os, sys
@@ -220,6 +235,7 @@ def test_sidecar_type_is_rechecked_on_warm_writer(path, opens, suffix):
     assert _rows(path) == [(1,)]
 
 
+@needs_checkpoint_control
 def test_database_error_busy_and_borrowed_deadline_drop_writer(path, opens, monkeypatch):
     _append(path, 1)
     with pytest.raises(sqlite3.DatabaseError):
@@ -253,6 +269,7 @@ def test_database_error_busy_and_borrowed_deadline_drop_writer(path, opens, monk
     assert _rows(path) == [(1,), (3,), (5,), (7,), (9,)]
 
 
+@needs_checkpoint_control
 def test_warm_borrow_restores_durability_factory_and_timeout(path, opens):
     with projection.private_projection_connection(path, blocking=False) as connection:
         assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0
@@ -264,6 +281,7 @@ def test_warm_borrow_restores_durability_factory_and_timeout(path, opens):
     assert len(opens) == 1
 
 
+@needs_checkpoint_control
 def test_handled_sql_error_is_not_reused(path, opens):
     _append(path, 1)
     with projection.private_projection_connection(path) as connection:
@@ -307,6 +325,7 @@ def test_nonblocking_competitor_does_not_abort_cold_writer(path, monkeypatch):
     assert _rows(path) == [(1,)]
 
 
+@needs_checkpoint_control
 def test_wal_survives_commit_until_writer_retires(path, opens):
     with projection.private_projection_connection(path) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
@@ -334,6 +353,7 @@ for given in sys.argv[1:]:
 
 
 @pytest.mark.parametrize("retire_first", [False, True])
+@needs_checkpoint_control
 def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens, retire_first):
     from agent_py_agent.agent.runtime_db.recovery_guard import (
         RuntimeDatabaseRecoveryRequired,
@@ -374,6 +394,7 @@ def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens,
         assert new.execute("SELECT value FROM facts").fetchall() == [("new",)]
 
 
+@needs_checkpoint_control
 def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypatch):
     from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseRecoveryRequired
 
@@ -417,7 +438,7 @@ def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypat
         assert new.execute("SELECT value FROM facts").fetchall() == [("new",)]
 
 
-@pytest.mark.parametrize("old_mode", ["wal", "delete"])
+@pytest.mark.parametrize("old_mode", ["wal", pytest.param("delete", marks=needs_checkpoint_control)])
 def test_full_generation_replacement_reopens_only_with_old_wal_identity_proof(path, opens, old_mode):
     from agent_py_agent.agent.runtime_db.recovery_guard import (
         RuntimeDatabaseRecoveryRequired,
@@ -462,6 +483,7 @@ def test_full_generation_replacement_reopens_only_with_old_wal_identity_proof(pa
             opens[0].execute("SELECT 1")
 
 
+@needs_checkpoint_control
 def test_permission_denial_does_not_checkpoint_idle_wal(path, opens):
     with projection.private_projection_connection(path) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
@@ -485,7 +507,8 @@ def test_permission_denial_does_not_checkpoint_idle_wal(path, opens):
 
 
 def test_no_safe_checkpoint_switch_uses_original_short_lifecycle(path, opens, monkeypatch):
-    monkeypatch.setattr(projection, "_set_projection_close_checkpoint", lambda db, *, disabled: False)
+    if _HAS_CHECKPOINT_CONTROL:
+        monkeypatch.setattr(projection, "_set_projection_close_checkpoint", lambda db, *, disabled: False)
     _append(path, 1)
     _append(path, 2)
     assert len(opens) == 2

@@ -623,6 +623,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
     ordinary = wire != "btw"
     assert state.server.agent is state.host
     keys, asks = [], {}
+    ask_routes = {}
     queued = {}
     other_root = state.config.parent / "other-project"
     other_root.mkdir()
@@ -720,7 +721,8 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
         return options
 
     def request(observer, method, path, payload=None, **kwargs):
-        text = (payload.get("goal") or payload.get("prompt")) if method == "POST" and path == "/ask" else None
+        asks_input = method == "POST" and path in {"/ask", "/client/turn-input"}
+        text = (payload.get("goal") or payload.get("prompt")) if asks_input else None
         if text and ordinary and payload.get("client_capabilities", {}).get("cli_chat_style") is True:
             assert payload["inject"].count(CHAT_RESPONSE_STYLE_INJECT) == 1
             if wire == "7114e8e63":
@@ -729,9 +731,12 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
                 del caps["cli_chat_style"]
                 payload = {**payload, "client_capabilities": caps}
         if text == "显式整条排队":
+            # 显式排队沿 /ask 受理，原生活动输入路由仅接受自动投递。
+            path = "/ask"
             payload = {**payload, "delivery_intent": "queue"}
         result = original_json(observer, method, path, payload, **kwargs)
         if text:
+            ask_routes[text] = path
             asks[text] = (payload, result)
         if method == "POST" and path in {"/control", "/client/turn-stop"}:
             controls.append((payload, result))
@@ -805,6 +810,8 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
                 if ordinary:
                     pipe.send_text("保留这条补充\r")
                     _wait_until(lambda: "保留这条补充" in asks)
+                    assert ask_routes["开始首轮"] == "/ask"
+                    assert ask_routes["保留这条补充"] == "/client/turn-input"
                     first_wire = asks["开始首轮"][0]
                     steer_payload, (status, receipt) = asks["保留这条补充"]
                     for sent in (first_wire, steer_payload):
@@ -893,6 +900,8 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
                             if text == "保留自定义注入":
                                 key_params.runtime_inject.remove(custom)
                         payload, (code, answer) = asks[text]
+                        expected_route = "/ask" if text == "显式整条排队" else "/client/turn-input"
+                        assert ask_routes[text] == expected_route
                         assert code == 202 and answer["disposition"] == "queued", (text, answer)
                         assert answer["request_id"] != cfg.running_request_id_ref[0]
                         queued[text] = answer["request_id"]

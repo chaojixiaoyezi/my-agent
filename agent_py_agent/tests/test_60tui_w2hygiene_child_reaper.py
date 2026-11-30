@@ -3,12 +3,19 @@ import os
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
+from contextlib import contextmanager
 
 import pytest
 
 from agent_py_agent.agent.tooling import process_registry as registry_module
-from agent_py_agent.agent.tooling.process_registry import ProcessRegistry
+from agent_py_agent.agent.tooling.process_registry import (
+    ProcessRegistry,
+    capture_process_birth_token,
+)
+from agent_py_agent.agent.tooling.process_session_store import (
+    LEGACY_PROCESS_SESSION_SCHEMA,
+    ProcessSessionStore,
+)
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX zombie semantics")
 
@@ -33,13 +40,34 @@ def _assert_reaped(proc):
         os.waitpid(proc.pid, os.WNOHANG)
 
 
-def test_attached_host_that_nobody_queries_is_reaped():
+@contextmanager
+def _attached_child(registry, store, session_id):
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    ) as proc:
+        birth_token = capture_process_birth_token(proc.pid)
+        assert birth_token
+        record = store.write({
+            "schema": LEGACY_PROCESS_SESSION_SCHEMA,
+            "session_id": session_id,
+            "pid": proc.pid,
+            "pid_birth_token": birth_token,
+            "started_at": time.time(),
+            "status": "running",
+            "access_scope": {"owner_id": "reaper-test", "conversation_id": "local"},
+        })
+        registry.attach(record, proc, store.root)
+        yield proc
+
+
+def test_attached_host_that_nobody_queries_is_reaped(tmp_path):
     registry = ProcessRegistry()
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    registry._processes[("root", "bg-1")] = SimpleNamespace(process=proc)
-    registry._ensure_child_reaper()
-    assert _until(lambda: proc.returncode is not None)
-    _assert_reaped(proc)
+    with _attached_child(registry, ProcessSessionStore(tmp_path), "bg-1") as proc:
+        proc.stdin.close()
+        assert _until(lambda: proc.returncode is not None)
+        _assert_reaped(proc)
     assert _until(lambda: registry._reaper_pid == 0)
 
 
@@ -53,37 +81,32 @@ def test_retained_child_is_reaped_without_further_registry_activity():
     assert _until(lambda: registry._reaper_pid == 0)
 
 
-def test_reaper_only_polls_live_children_and_never_signals_them():
+def test_reaper_only_polls_live_children_and_never_signals_them(tmp_path):
     registry = ProcessRegistry()
-    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
-    polls = []
-    real_poll = proc.poll
+    with _attached_child(registry, ProcessSessionStore(tmp_path), "bg-live") as proc:
+        polls = []
+        real_poll = proc.poll
 
-    def counting_poll():
-        polls.append(1)
-        return real_poll()
+        def counting_poll():
+            polls.append(1)
+            return real_poll()
 
-    proc.poll = counting_poll
-    registry._processes[("root", "bg-live")] = SimpleNamespace(process=proc)
-    try:
-        registry._ensure_child_reaper()
+        proc.poll = counting_poll
         assert _until(lambda: len(polls) >= 3)
         assert proc.returncode is None and real_poll() is None
-    finally:
         proc.stdin.close()
         assert _until(lambda: proc.returncode is not None)
-    assert proc.returncode == 0
+        _assert_reaped(proc)
     assert _until(lambda: registry._reaper_pid == 0)
 
 
-def test_reaper_restarts_after_idle_exit():
+def test_reaper_restarts_after_idle_exit(tmp_path):
     registry = ProcessRegistry()
-    first = subprocess.Popen([sys.executable, "-c", "pass"])
-    registry._processes[("root", "a")] = SimpleNamespace(process=first)
-    registry._ensure_child_reaper()
-    assert _until(lambda: first.returncode is not None and registry._reaper_pid == 0)
-    second = subprocess.Popen([sys.executable, "-c", "pass"])
-    registry._processes[("root", "b")] = SimpleNamespace(process=second)
-    registry._ensure_child_reaper()
-    assert _until(lambda: second.returncode is not None)
-    _assert_reaped(second)
+    store = ProcessSessionStore(tmp_path)
+    with _attached_child(registry, store, "bg-a") as first:
+        first.stdin.close()
+        assert _until(lambda: first.returncode is not None and registry._reaper_pid == 0)
+    with _attached_child(registry, store, "bg-b") as second:
+        second.stdin.close()
+        assert _until(lambda: second.returncode is not None)
+        _assert_reaped(second)
