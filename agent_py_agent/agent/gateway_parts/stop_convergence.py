@@ -729,6 +729,11 @@ def _is_first_request_claim(payload):
             and _string_list([payload.get("execution_attempt_id")]))
 
 
+def _first_claim_matches_unbound_generation(expected, transport_id):
+    # 首次冻结可先于领取，也可在首个运输令牌已提交、运行权限尚未绑定时发生。
+    return expected == ["", 0, "", ""] or bool(transport_id and expected == [transport_id, 1, "", ""])
+
+
 def _is_background_continuation_attempt(
     repository, agent_run_id: str, frozen_attempt_ids, current_attempt_id: str
 ) -> bool:
@@ -1334,7 +1339,8 @@ def validate_stop_manifest(value: object) -> None:
         generations = value.get("stop_request_generations", {})
         if (value["thread_ids"] or not requests or type(activations) is not dict or not activations
                 or not activations.keys() <= set(requests)
-                or any(generations.get(key) != ["", 0, "", ""] or not _valid_first_claim_witness(ref, started)
+                or any(not _valid_first_claim_witness(ref, started)
+                       or not _first_claim_matches_unbound_generation(generations.get(key), ref[1])
                        for key, ref in activations.items())):
             raise DataCorruptionError("gateway stop first live claim is invalid")
     if {"pty_refs", "pty_acted", "pty_exited"} & value.keys():
@@ -1617,12 +1623,14 @@ def deliver_late_first_claims(agent, paths, scope, manifest, stop_id, acted, *, 
         return manifest, acted, outcome, partial
     generations = manifest.get("stop_request_generations", {})
     for request_id in missing_stop_deliveries(manifest, acted)["requests"]:
-        if generations.get(request_id) != ["", 0, "", ""]:
+        generation = generations.get(request_id)
+        if not generation or not _first_claim_matches_unbound_generation(generation, generation[0]):
             continue
         try:
             path = paths.processing / f"{projection_key(request_id)}.json"
             payload = _record_payload(path)
             if (not payload or payload.get("id") != request_id or not _is_first_request_claim(payload)
+                    or not _first_claim_matches_unbound_generation(generation, payload["execution_attempt_id"])
                     or _stop_queue_scope_matches(payload, scope) is not True):
                 continue
             receipt = read_gateway_input_receipt(paths, request_id, snapshot_only=True)

@@ -464,20 +464,27 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.stop()
 
 
-@pytest.mark.parametrize("reclaimed,with_pty", [
-    (False, False), (True, False),
-    pytest.param(False, "normal", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
-    pytest.param(False, "retry-consumer", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
+@pytest.mark.parametrize("claimed_before_freeze,reclaimed,with_pty", [
+    (False, False, False), (False, True, False),
+    pytest.param(True, False, False, id="frozen-first-transport"),
+    pytest.param(True, True, False, id="frozen-first-transport-reclaimed"),
+    pytest.param(False, False, "normal", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
+    pytest.param(False, False, "retry-consumer", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
 ])
 def test_frozen_unbound_request_stops_only_its_first_live_lease(
-    gateway, monkeypatch, reclaimed, with_pty, request, tmp_path, _unsandboxed_spawn,
+    gateway, monkeypatch, claimed_before_freeze, reclaimed, with_pty, request, tmp_path, _unsandboxed_spawn,
 ):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+    from agent_py_agent.agent.runtime_errors import DataCorruptionError
     from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
 
     agent, paths, _ = gateway
     original = _ask(gateway, "queued-before-first-claim")
+    first_claim = claim_request(paths, original) if claimed_before_freeze else None
+    if claimed_before_freeze:
+        assert first_claim is not None and first_claim.lease_epoch == 1
+    generation = [first_claim.execution_attempt_id, 1, "", ""] if first_claim else ["", 0, "", ""]
     ready, bound = Event(), Event()
     stop_pty, release_pty = Event(), Event()
     freeze = stop_convergence.freeze_stop_manifest
@@ -485,7 +492,7 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(
     def pause(*args, **kwargs):
         draft = freeze(*args, **kwargs)
         assert draft["thread_ids"] == []
-        assert draft["stop_request_generations"] == {original.stem: ["", 0, "", ""]}
+        assert draft["stop_request_generations"] == {original.stem: generation}
         ready.set()
         assert bound.wait(10)
         return draft
@@ -497,7 +504,7 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(
         })
         try:
             assert ready.wait(6)
-            current = claim_request(paths, original)
+            current = first_claim or claim_request(paths, original)
             assert current is not None and current.lease_epoch == 1
             if reclaimed:
                 resume = ProviderTransientResume(
@@ -605,6 +612,11 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(
     manifest = read_json_file(receipt)["stop_manifest"]
     assert manifest["thread_ids"] == [] and manifest["candidates"]["roots"] == []
     assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [original.stem]
+    assert manifest["stop_request_generations"] == {original.stem: generation}
+    if claimed_before_freeze:
+        replaced = {**manifest, "stop_request_generations": {original.stem: ["different-transport", 1, "", ""]}}
+        with pytest.raises(DataCorruptionError, match="gateway stop first live claim is invalid"):
+            stop_convergence.validate_stop_manifest(replaced)
     if with_pty:
         assert manifest["pty_exited"] == [original_pty.session_id]
         assert neighbor_pty.process.poll() is None
