@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1966,
+  "count": 1967,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12306,6 +12306,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "整批预留的租期：过期后、且在其根创建锁内核实从未发表，才可被别的 owner 事务回收。"
+    },
+    {
+      "name": "_PRE_STAGE_STALE_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_PROJECT_DEFERRAL_RECHECK_SECONDS",
