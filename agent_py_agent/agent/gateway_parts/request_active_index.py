@@ -354,11 +354,13 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 #   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
 def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
-                       include_pending: bool = False) -> ActiveShardRead:
-    view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending)
+                       include_pending: bool = False, include_cold: bool = False) -> ActiveShardRead:
+    """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
+    view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
+                               include_cold=include_cold)
     if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
         return view
-    return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending,
+    return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending, include_cold=include_cold,
                                deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
 
 
@@ -367,7 +369,7 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
 #   否则阻塞到该绝对截止（锁等待与 SQLite 忙等共用）。
 # 函数用途: 按给定截止做一次活动索引分片快照读。
 def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
-                        deadline: float | None, include_pending: bool) -> ActiveShardRead:
+                        deadline: float | None, include_pending: bool, include_cold: bool) -> ActiveShardRead:
     placeholders = ",".join("?" for _ in shards)
     db_path = _database(inbox)
     try:
@@ -380,7 +382,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 complete, generation = db.execute(
                     "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
                 state = _pass_state(db_path)
-                if not complete or generation not in (state.covered, state.empty_birth):
+                cold = generation not in (state.covered, state.empty_birth)
+                if not complete or (cold and not include_cold):
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
                 frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
                     f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
@@ -404,7 +407,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
     except _READ_FAILURES as error:
         return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING" if _database_missing(error, db_path)
                                else "STATUS_ACTIVE_INDEX_UNREADABLE")
-    return ActiveShardRead(names, committed, generation=generation)
+    # 停止可冻结上一代覆盖内的原成员与写前意图；启动核对实际完成前仍是缺口。
+    return ActiveShardRead(names, committed, "STATUS_ACTIVE_INDEX_REBUILDING" if cold else "", generation)
 
 
 # LLM: 只有“库不存在”才算缺失（可协助重建）；其余打开失败一律按不可读处理，绝不判空闲。

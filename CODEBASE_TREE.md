@@ -21,6 +21,7 @@ agent_py_agent/
 |-- tests/test_r4_stop_request_contention.py  # 请求锁竞争下确认原操作，保留原停止围栏与后继请求
 |-- tests/test_r4_c14_stop_receipt.py  # 用真实 HTTP 核对同一停止操作的受理、投递和四项退出证明
 |-- tests/test_r4_c14_stop_queue_freeze.py  # 覆盖停止首次枚举的队列漏读、跨会话隔离及同代搬移
+|-- tests/test_r9_stop_cold_queue_witness.py  # 核验重启前原队列停止见证、同代重建与后到会话隔离
 |-- tests/test_r4_stop_late_foreground_lock.py  # 验证同线程后到的前台请求持锁时，原停止仍能独立完成
 |-- tests/test_r4_catalog_quota_recovery.py  # 日志中断恢复按实际物化峰值核验配额，同键请求只提交一次
 |-- tests/test_r4_stop_backend_send.py         # 子代理排队取模型名额后仍受原执行轮的停止围栏约束

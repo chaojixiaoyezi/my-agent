@@ -1261,7 +1261,9 @@ def validate_stop_manifest(value: object) -> None:
         raise DataCorruptionError("gateway pending runner freeze is invalid")
     if "pending_queue_coverage" in value:
         queue = value["pending_queue_coverage"]
-        if (not started or type(queue) is not dict or set(queue) != {"generation", "frontiers", "names"}
+        base = {"generation", "frontiers", "names"}
+        if (not started or type(queue) is not dict or set(queue) not in (base, base | {"cold"})
+                or queue.get("cold", True) is not True
                 or not _string_list([queue["generation"]]) or type(queue["frontiers"]) is not list
                 or not 1 <= len(queue["frontiers"]) <= 4
                 or not all(type(counter) is int and counter >= 0 for counter in queue["frontiers"])

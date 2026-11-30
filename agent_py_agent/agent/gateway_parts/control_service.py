@@ -2768,7 +2768,7 @@ def _stop_spool_stamps(folders):
     return tuple(stamps)
 
 
-def _stop_spool_inventory(folders, limit):
+def _stop_spool_inventory(folders, limit, *, require_same_directories=False):
     """名称只从两份热目录取一页；连同非 JSON 目录项也受枚举预算约束。"""
     names, complete = {}, True
     before = _stop_spool_stamps(folders)
@@ -2785,7 +2785,13 @@ def _stop_spool_inventory(folders, limit):
             pass
         except OSError:
             complete = False
-    stable = before is not None and before == _stop_spool_stamps(folders)
+    after = _stop_spool_stamps(folders)
+    if require_same_directories:
+        complete = complete and before is not None and after is not None and all(
+            left is not None and right is not None and left[:2] == right[:2]
+            for left, right in zip(before, after, strict=True)
+        )
+    stable = before is not None and before == after
     return names, complete, stable
 
 
@@ -2834,13 +2840,14 @@ def _stop_queue_original(paths, path, scope):
 
 def _stop_queue_report(paths, scope, limit):
     from .recovery_pending_index import projection_key
-    from .request_active_index import read_active_shards
+    from .request_active_index import read_active_shards, wake_active_index_after_failure
 
     folders = (paths.inbox, paths.processing)
     shards = _stop_queue_shards(scope)
-    index = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True) if shards else None
+    index = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True) if shards else None
+    cold = index is not None and index.gap == "STATUS_ACTIVE_INDEX_REBUILDING" and bool(index.generation)
     pending_coverage = None
-    if index is not None and not index.gap:
+    if index is not None and (not index.gap or cold):
         complete = len(index.names) <= limit
         names = {}
         for name in index.names[:limit]:
@@ -2862,12 +2869,28 @@ def _stop_queue_report(paths, scope, limit):
     for path in names.values():
         try:
             record, certain = _stop_queue_original(paths, path, scope)
+            if (cold and _spool_folder_absent(paths.processing / path.name) is not True
+                    and _spool_folder_absent(paths.inbox / path.name) is not True
+                    and _spool_folder_absent(paths.processing / path.name) is not True):
+                # 两份同名原件不能互相签发代次。顺序复读避免把正常重排当作同时存在。
+                record, certain = None, _cold_stop_peer_excluded(paths, path.name, scope)
         except (OSError, ValueError, DataCorruptionError):
             certain, record = False, None
         if record is not None:
             records.append(record)
         complete = complete and certain
-    if complete and index is not None and not index.gap:
+    if cold and complete:
+        spool, covered, _ = _stop_spool_inventory(folders, limit, require_same_directories=True)
+        witnessed = names.keys() | spool.keys()
+        if (covered and len(witnessed) <= limit
+                and all(_cold_stop_peer_excluded(paths, name, scope) for name in spool.keys() - names.keys())):
+            # 原已受理成员和写前意图均在第一次索引读中冻结。冷扫后来发现的名字只证明不属本范围，绝不成为停止目标。
+            pending_coverage = {"generation": index.generation, "frontiers": list(index.committed),
+                                "names": sorted(witnessed), "cold": True}
+            wake_active_index_after_failure(paths.inbox)
+        else:
+            complete = False
+    elif complete and index is not None and not index.gap:
         witness = {"generation": index.generation, "frontiers": list(index.committed), "names": sorted(names)}
         verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
         if verified is None:
@@ -2875,6 +2898,16 @@ def _stop_queue_report(paths, scope, limit):
         else:
             complete = verified
     return records, complete, pending_coverage
+
+
+def _cold_stop_peer_excluded(paths, name, scope):
+    from .input_delivery_service import read_gateway_input_receipt
+
+    try:
+        receipt = read_gateway_input_receipt(paths, Path(name).stem, snapshot_only=True)
+    except (OSError, ValueError, DataCorruptionError):
+        return False
+    return receipt is not None and _stop_queue_scope_matches(receipt.prepared_request, scope) is False
 
 
 def _stop_queue_shards(scope):
@@ -2892,24 +2925,30 @@ def verify_frozen_stop_queue_coverage(paths, scope, witness, limit):
     if shards is None or len(shards) != len(witness["frontiers"]):
         return False
     current = read_active_frontiers(paths.inbox, shards)
-    if current == (witness["generation"], tuple(witness["frontiers"])):
+    cold = witness.get("cold") is True
+    if not cold and current == (witness["generation"], tuple(witness["frontiers"])):
         return True
     if current is not None and current[0] != witness["generation"]:
         return False
     return _stop_queue_members_covered(paths, scope, shards, witness["names"], limit,
-                                       generation=witness["generation"])
+                                       generation=witness["generation"], cold=cold)
 
 
-def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, generation):
+def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, generation, cold=False):
     from .recovery_pending_index import projection_key
-    from .request_active_index import read_active_shards
+    from .request_active_index import read_active_shards, wake_active_index_after_failure
 
     original_names = frozenset(original_names)
     current = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True)
     if current.gap in {"STATUS_ACTIVE_INDEX_REBUILDING", "STATUS_ACTIVE_INDEX_FRONTIER_GAP"}:
         # 重启重建与暂未结算的写前登记不撤销原冻结范围；仍须等原代恢复覆盖。
+        if cold:
+            wake_active_index_after_failure(paths.inbox)
         return None
     if current.gap == "STATUS_ACTIVE_INDEX_UNREADABLE":
+        if cold:
+            # 冷证据只有同一索引代次实际核完启动库存后才能确认。
+            return None
         # 连接槽忙时由一次受限的原目录快照复核，不能根据过期索引判空。
         names, covered, stable = _stop_spool_inventory((paths.inbox, paths.processing), limit)
         if not covered:
@@ -2926,6 +2965,10 @@ def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, 
             projection_key(name)
             if not name.endswith(".json"):
                 return False
+            if cold:
+                if not _cold_stop_peer_excluded(paths, name, scope):
+                    return False
+                continue
             if path.parent == paths.inbox and _spool_folder_absent(path) is True:
                 path = paths.processing / name
             record, certain = _stop_queue_original(paths, path, scope)
