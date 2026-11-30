@@ -83,6 +83,7 @@ class ActiveShardRead:
     gap: str = ""
     generation: str = ""
     retryable: bool = False
+    needs_stable_spool: bool = False
 
 
 # LLM: 状态只在本进程内有效；键是库路径字面，不同拼写各算一份（只会多核对一轮，不会误判覆盖）。
@@ -394,8 +395,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 complete, generation = db.execute(
                     "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
                 state = _pass_state(db_path)
-                cold = generation not in (state.covered, state.empty_birth)
-                if not complete or (cold and not include_cold):
+                cold = not complete or generation not in (state.covered, state.empty_birth)
+                if not generation or (cold and not include_cold):
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
                 frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
                     f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
@@ -414,6 +415,9 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                     if len(intents) > limit:
                         return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
                     names = tuple(sorted(set(names).union(intents))[:limit + 1])
+                if not complete and (not names or not any(committed)):
+                    # 代次编号本身不能证明在这个范围已经登记过原件或写前意图。
+                    return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
             finally:
                 db.rollback()
     except _READ_FAILURES as error:
@@ -423,7 +427,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                      or classify_sqlite_operational_error(error) == "bounded_backoff")
         return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_UNREADABLE", retryable=retryable)
     # 停止可冻结上一代覆盖内的原成员与写前意图；启动核对实际完成前仍是缺口。
-    return ActiveShardRead(names, committed, "STATUS_ACTIVE_INDEX_REBUILDING" if cold else "", generation)
+    return ActiveShardRead(names, committed, "STATUS_ACTIVE_INDEX_REBUILDING" if cold else "", generation,
+                           needs_stable_spool=not complete)
 
 
 # LLM: 只有“库不存在”才算缺失（可协助重建）；其余打开失败一律按不可读处理，绝不判空闲。

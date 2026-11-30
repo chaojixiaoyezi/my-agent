@@ -2,16 +2,20 @@
 
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
 
 from agent_py_agent.agent.gateway_parts import (
     control_service,
+    input_delivery_service,
     request_active_index,
     stop_convergence,
 )
-from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.control_operation_service import drain_stop_obligations
+from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, read_json_file
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     ProjectionReadUnavailableError,
     private_projection_connection,
@@ -184,3 +188,104 @@ def test_unavailable_first_capture_keeps_unstable_original_scope_unverified(cold
     assert [item.payload["id"] for item in records] == [original]
     assert not complete and witness is None and deadlines == [None]
     assert (paths.inbox / f"{siblings[0]}.json").is_file()
+
+
+@pytest.mark.parametrize("seed", ["native", "uuid-only", "legacy-removed"])
+def test_partial_old_generation_requires_original_members_and_stable_spool(cold_queue, monkeypatch, seed):
+    paths, database, scope, original, ask = cold_queue
+    with private_projection_connection(database) as db:
+        db.execute("UPDATE active_coverage SET complete=0")
+        if seed == "uuid-only":
+            db.execute("DELETE FROM active_members")
+            db.execute("DELETE FROM active_intents")
+    legacy = paths.inbox / "unregistered-legacy.json"
+    if seed == "legacy-removed":
+        legacy.write_bytes((paths.inbox / f"{original}.json").read_bytes())
+    old_stamps = control_service._stop_spool_stamps
+    stamps, peers = [], []
+
+    def change_inside_original_scan(folders):
+        if not stamps and seed != "legacy-removed":
+            stamp = old_stamps(folders)
+            stamps.append(stamp)
+            peers.append(ask("other-session", "peer-during-inventory"))
+            return stamp
+        if len(stamps) == 1 and seed == "legacy-removed":
+            legacy.unlink()
+        stamps.append(old_stamps(folders))
+        return stamps[-1]
+
+    monkeypatch.setattr(control_service, "_stop_spool_stamps", change_inside_original_scan)
+    deadline = time.monotonic() + 10
+    records, complete, pending = control_service._stop_queue_report(paths, scope, 64, deadline=deadline)
+    assert [record.payload["id"] for record in records] == [original]
+    if seed != "native":
+        assert not complete and pending is None
+        return
+    assert complete and pending["cold"] is True and len(stamps) == 3
+    assert stamps[0] != stamps[1] == stamps[2]
+    assert set(pending["names"]) == {f"{original}.json", f"{peers[0]}.json"}
+    assert control_service.verify_frozen_stop_queue_coverage(paths, scope, pending, 64) is None
+    while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+        pass
+    assert control_service.verify_frozen_stop_queue_coverage(paths, scope, pending, 64) is True
+
+
+@pytest.mark.parametrize("scope_case", ["other", "same", "late-same", "missing-receipt"])
+def test_warm_peer_busy_defers_exclusion_without_borrowing_new_targets(tmp_path, monkeypatch, scope_case):
+    with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        ensure_gateway_folders(paths)
+
+        def ask(target, label):
+            code, body = _post(server, agent, "/ask", {
+                "conversation_id": target, "prompt": label, "metadata": {"message_id": label},
+            }, conversation=target)
+            assert code == 202
+            return paths.inbox / f"{body['request_id']}.json"
+
+        original = ask("c-1", "original")
+        peer = ask("c-1" if scope_case == "same" else "c-2", "peer")
+        while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+            pass
+        native_snapshot = control_service.read_json_snapshot
+        native_receipt = input_delivery_service._read_input_receipt_report
+        claimed, refused = [], []
+        with ThreadPoolExecutor(1) as workers:
+            def move_before_read(path, **options):
+                if path == peer and not claimed:
+                    claimed.append(workers.submit(claim_request, paths, peer).result(timeout=5))
+                    assert claimed[0] is not None and not peer.exists()
+                return native_snapshot(path, **options)
+
+            def busy_once(paths_, path, **options):
+                if path.stem == peer.stem and options.get("snapshot_only") and claimed and not refused:
+                    refused.append(path.stem)
+                    return GatewayJsonReadReport({}, {"error_type": "BlockingIOError"}, lock_busy=True)
+                return native_receipt(paths_, path, **options)
+
+            monkeypatch.setattr(control_service, "read_json_snapshot", move_before_read)
+            monkeypatch.setattr(input_delivery_service, "_read_input_receipt_report", busy_once)
+            code, initial = _post(server, agent, "/client/turn-stop", {
+                "conversation_id": "c-1", "message_id": "stop-peer-busy", "scope": "thread",
+            })
+
+        assert code == 202 and initial["delivery_status"] == "unknown" and refused == [peer.stem]
+        operation = initial["operation_id"]
+        receipt_path = paths.root / "control_operations" / f"{operation}.json"
+        manifest = read_json_file(receipt_path)["stop_manifest"]
+        assert manifest["pending_queue_coverage"]["unverified_names"] == [peer.name]
+        assert manifest["candidates"]["requests"] == [original.stem]
+        assert not initial["details"]["convergence"]["manifest_complete"]
+        peer_bytes = claimed[0].path.read_bytes()
+        later = ask("c-1", "late-same-scope") if scope_case == "late-same" else None
+        if scope_case == "missing-receipt":
+            input_delivery_service.gateway_input_receipt_path(paths, peer.stem).unlink()
+        drain_stop_obligations(agent, paths)
+        code, settled = _post(server, agent, f"/control-status/{operation}", None, method="GET")
+        assert code == 200 and settled["operation_id"] == operation
+        assert (settled["control_state"] == "completed") == (scope_case == "other")
+        assert (settled["delivery_status"] == "accepted") == (scope_case == "other")
+        assert read_json_file(receipt_path)["stop_manifest"]["candidates"]["requests"] == [original.stem]
+        assert (paths.terminal / original.name).is_file() and claimed[0].path.read_bytes() == peer_bytes
+        if later is not None:
+            assert later.is_file() and not read_json_file(later).get("cancel_requested")

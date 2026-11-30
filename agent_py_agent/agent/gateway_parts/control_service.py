@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import Counter
@@ -2761,7 +2762,9 @@ def _stop_spool_stamps(folders):
     stamps = []
     for folder in folders:
         try:
-            info = folder.stat()
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                return None
             stamps.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
         except FileNotFoundError:
             stamps.append(None)
@@ -2770,30 +2773,35 @@ def _stop_spool_stamps(folders):
     return tuple(stamps)
 
 
-def _stop_spool_inventory(folders, limit, *, require_same_directories=False):
+def _stop_spool_inventory(folders, limit, *, require_same_directories=False, confirm_stable=False, deadline=None):
     """名称只从两份热目录取一页；连同非 JSON 目录项也受枚举预算约束。"""
     names, complete = {}, True
-    before = _stop_spool_stamps(folders)
-    for folder in folders:
-        try:
-            with os.scandir(folder) as entries:
-                for index, entry in enumerate(entries):
-                    if index >= limit:
-                        complete = False
-                        break
-                    if entry.name.endswith(".json"):
-                        names.setdefault(entry.name, folder / entry.name)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            complete = False
-    after = _stop_spool_stamps(folders)
-    if require_same_directories:
-        complete = complete and before is not None and after is not None and all(
-            left is not None and right is not None and left[:2] == right[:2]
-            for left, right in zip(before, after, strict=True)
-        )
-    stable = before is not None and before == after
+    initial = before = _stop_spool_stamps(folders)
+    for _ in range(2 if confirm_stable else 1):
+        for folder in folders:
+            try:
+                with os.scandir(folder) as entries:
+                    for index, entry in enumerate(entries):
+                        if index >= limit:
+                            complete = False
+                            break
+                        if entry.name.endswith(".json"):
+                            names.setdefault(entry.name, folder / entry.name)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                complete = False
+        after = _stop_spool_stamps(folders)
+        if require_same_directories:
+            complete = complete and initial is not None and after is not None and all(
+                left is not None and right is not None and left[:2] == right[:2]
+                for left, right in zip(initial, after, strict=True)
+            )
+        stable = before is not None and before == after
+        if stable or not complete or deadline is None or time.monotonic() >= deadline:
+            break
+        # 两次清点保留所见名字的并集；第二次不能换目录，也不能补选原目标。
+        before = after
     return names, complete, stable
 
 
@@ -2849,9 +2857,19 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
     index = (read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True,
                                 stop_deadline=deadline) if shards else None)
     cold = index is not None and index.gap == "STATUS_ACTIVE_INDEX_REBUILDING" and bool(index.generation)
+    warm = index is not None and not index.gap
     pending_coverage = None
+    witnessed = set()
     if index is not None and (not index.gap or cold):
         complete = len(index.names) <= limit
+        spool, source_readable = {}, True
+        if cold:
+            spool, covered, stable = _stop_spool_inventory(
+                folders, limit, require_same_directories=True, confirm_stable=index.needs_stable_spool, deadline=deadline)
+            witnessed = set(index.names).union(spool)
+            source_readable = covered and (not index.needs_stable_spool or (
+                stable and (deadline is None or time.monotonic() < deadline)))
+            complete = complete and source_readable and len(witnessed) <= limit
         names = {}
         for name in index.names[:limit]:
             try:
@@ -2862,13 +2880,17 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
             if not name.endswith(".json"):
                 complete = False
                 continue
-            pending = paths.inbox / name
-            names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
+            if name in spool:
+                names[name] = spool[name]
+            elif source_readable:
+                # 冷目录未核实不能点读未见的旧成员。可枚举时才追查已移动原件的原代终态。
+                pending = paths.inbox / name
+                names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
     else:
         names, covered, stable = _stop_spool_inventory(folders, limit)
         # 没有原索引水位时，后来的队列子集不能证明首扫时没跨目录漏掉原目标。
         complete = covered and stable
-    records = []
+    records, unverified_names = [], []
     for path in names.values():
         try:
             record, certain = _stop_queue_original(paths, path, scope)
@@ -2876,38 +2898,49 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
                     and _spool_folder_absent(paths.inbox / path.name) is not True
                     and _spool_folder_absent(paths.processing / path.name) is not True):
                 # 两份同名原件不能互相签发代次。顺序复读避免把正常重排当作同时存在。
-                record, certain = None, _cold_stop_peer_excluded(paths, path.name, scope)
+                record, certain = None, _stop_peer_exclusion(paths, path.name, scope) is True
+        except BlockingIOError:
+            # 有原快照时才可补验这份回执的归属。补验只排除他人，不能加入取消候选。
+            certain, record = warm, None
+            if warm:
+                unverified_names.append(path.name)
         except (OSError, ValueError, DataCorruptionError):
             certain, record = False, None
         if record is not None:
             records.append(record)
         complete = complete and certain
     if cold and complete:
-        spool, covered, _ = _stop_spool_inventory(folders, limit, require_same_directories=True)
-        witnessed = names.keys() | spool.keys()
-        if (covered and len(witnessed) <= limit
-                and all(_cold_stop_peer_excluded(paths, name, scope) for name in spool.keys() - names.keys())):
+        if all(_stop_peer_exclusion(paths, name, scope) is True for name in spool.keys() - names.keys()):
             # 原已受理成员和写前意图均在第一次索引读中冻结。冷扫后来发现的名字只证明不属本范围，绝不成为停止目标。
             pending_coverage = {"generation": index.generation, "frontiers": list(index.committed),
                                 "names": sorted(witnessed), "cold": True}
             wake_active_index_after_failure(paths.inbox)
         else:
             complete = False
-    elif complete and index is not None and not index.gap:
+    elif complete and warm:
         witness = {"generation": index.generation, "frontiers": list(index.committed), "names": sorted(names)}
-        verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
-        if verified is None:
+        if unverified_names:
+            witness["unverified_names"] = sorted(unverified_names)
             pending_coverage = witness
         else:
-            complete = verified
+            verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
+            if verified is None:
+                pending_coverage = witness
+            else:
+                complete = verified
     return records, complete, pending_coverage
 
 
-def _cold_stop_peer_excluded(paths, name, scope):
+def _stop_peer_exclusion(paths, name, scope):
     from .input_delivery_service import read_gateway_input_receipt
+    from .recovery_pending_index import projection_key
 
     try:
+        if not projection_key(name).endswith(".json"):
+            return False
         receipt = read_gateway_input_receipt(paths, Path(name).stem, snapshot_only=True)
+    except BlockingIOError:
+        return None
     except (OSError, ValueError, DataCorruptionError):
         return False
     return receipt is not None and _stop_queue_scope_matches(receipt.prepared_request, scope) is False
@@ -2927,7 +2960,14 @@ def verify_frozen_stop_queue_coverage(paths, scope, witness, limit):
     shards = _stop_queue_shards(scope)
     if shards is None or len(shards) != len(witness["frontiers"]):
         return False
+    unverified_names = witness.get("unverified_names", ())
+    for name in unverified_names:
+        excluded = _stop_peer_exclusion(paths, name, scope)
+        if excluded is not True:
+            return excluded
     current = read_active_frontiers(paths.inbox, shards)
+    if current is None and unverified_names:
+        return None
     cold = witness.get("cold") is True
     if not cold and current == (witness["generation"], tuple(witness["frontiers"])):
         return True
@@ -2969,7 +3009,7 @@ def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, 
             if not name.endswith(".json"):
                 return False
             if cold:
-                if not _cold_stop_peer_excluded(paths, name, scope):
+                if _stop_peer_exclusion(paths, name, scope) is not True:
                     return False
                 continue
             if path.parent == paths.inbox and _spool_folder_absent(path) is True:
