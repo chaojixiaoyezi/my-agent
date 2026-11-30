@@ -37,7 +37,7 @@ from agent_py_agent.agent.agent_core.tool_runtime_ledger import persist_tool_run
 from agent_py_agent.agent.contracts.gates.command_policy import evaluate_command_policy
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
-from agent_py_agent.agent.gateway_parts import http_handlers, plugin_panels_http
+from agent_py_agent.agent.gateway_parts import http_handlers, http_service, plugin_panels_http
 from agent_py_agent.agent.gateway_parts.control_operation_service import (
     execute_gateway_control_operation,
 )
@@ -856,6 +856,21 @@ class _GuardCounter(BaseTool):
         return ToolHandlerOutcome(self.model_spec.name, True, 'counted')
 
 
+class _GuardBackend(_Backend):
+    def generate(self, prompt, on_chunk=None, **kwargs):
+        if self.calls:
+            # 两个回合可复用 provider call_id。单回合探针只验最新 tool_use 后的原生结果，保留原重放历史。
+            messages = kwargs['messages']
+            latest_call = next((index for index in reversed(range(len(messages)))
+                if messages[index].get('role') == 'assistant' and any(
+                    isinstance(block, dict) and block.get('type') == 'tool_use'
+                    and block.get('id') == 'event-native-call' and block.get('name') == self.tool_name
+                    for block in messages[index].get('content', ()))), None)
+            assert latest_call is not None, f'缺少当前工具轮原生请求 {self.tool_name}'
+            kwargs['messages'] = messages[latest_call:]
+        return super().generate(prompt, on_chunk=on_chunk, **kwargs)
+
+
 # LLM: 联合结果固定成小对象，所有身份来自原执行路径；不手工编审批或写 runtime_events。
 # 类用途: 把一次真实回合的执行回执、用户事件和实际征询帧带回断言。
 @dataclass(frozen=True)
@@ -941,7 +956,7 @@ def _run_case(bundle, monkeypatch, spec):
     # 仅在隔离注册表的装配期换成无副作用 handler，随后仍经原 register 校验与冻结。
     monkeypatch.delitem(agent.tools.tools, spec.name)
     agent.tools.register(tool)
-    agent.backend = _Backend(spec.name, spec.arguments)
+    agent.backend = _GuardBackend(spec.name, spec.arguments)
     recorded, permissions = _capture_executions(monkeypatch), []
     _reply_with_user_decision(monkeypatch, permissions, spec.decision)
     # 同一个 owner 里跑第二轮时客户端会累积帧；先记基线，只断言本轮新增的那一次征询。
@@ -950,11 +965,12 @@ def _run_case(bundle, monkeypatch, spec):
     capabilities = {'tool_approval': True} if spec.interactive else {}
     handler = _Handler({'prompt': 'joint-gate-private-marker', 'conversation_id': 'joint-gate-thread',
                         'client_capabilities': capabilities})
-    http_handlers.handle_ask(handler, server, lambda: 'joint-gate-request')
+    # 同一会话的两次征询是独立入站，使用原 HTTP 生成器分配各自的请求身份。
+    http_handlers.handle_ask(handler, server, http_service._generate_request_id)
     assert handler.replies[-1][0] == 202
     request_id = handler.replies[-1][1]['request_id']
     queued = json.loads((paths.inbox / f'{request_id}.json').read_text())
-    queued.update(status='processing', turn_phase='open', execution_attempt_id='joint-gate-attempt')
+    queued.update(status='processing', turn_phase='open', execution_attempt_id=f'{request_id}-attempt')
     processing = paths.processing / f'{request_id}.json'
     processing.write_text(json.dumps(queued))
     response = _handle_gateway_request(agent, processing)
@@ -1253,6 +1269,8 @@ def test_recent_decisions_are_rendered_newest_first(guard_joint, monkeypatch):
                       _RunSpec('run_command', {'command': _GUARD_ONLY_COMMAND}))
     assert older.reply['reason_code'] == 'DELETE_FILE_BLOCKED'
     assert newer.reply['reason_code'] == 'RM_RF'
+    assert older.execution.call.call_id == newer.execution.call.call_id == 'event-native-call'
+    assert older.execution.call.operation_id != newer.execution.call.operation_id
 
     rows, text = _gate_rows(guard_joint), _plugins_info(guard_joint)
     assert len(rows) == 2, {'runtime_events': rows, 'plugins_info': text}
