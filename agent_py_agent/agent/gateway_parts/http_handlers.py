@@ -48,6 +48,7 @@ from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
 from ..common.log_redaction import redact_sensitive_value
 from ..common.memory_headroom import memory_admission_status
+from ..common.opaque_id import is_opaque_id
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..common.runtime_manifest import runtime_manifest_status
 from ..conversation import agent_tool_approval
@@ -128,7 +129,7 @@ from .daemon_control import (
     write_targeted_gateway_stop_request,
 )
 from .event_points import prompt_queued
-from .execution_target import execution_target_payload
+from .execution_target import GatewayExecutionTarget, execution_target_payload
 from .http_input_receipt import gateway_http_input_status_payload
 from .http_lanes import http_enqueued_at, lane_queue_ms
 from .idle_notice_page import (
@@ -208,6 +209,7 @@ class _AskRequestContext:
     user_id: str
     channel: str
     preserve_host_paths: bool = False
+    allow_active_turn: bool = False
 
 
 # LLM: 原HTTPMessage的重复字段必须交同一middleware裁决，不能先dict折叠而把冲突变成本机管理员；无mw只属合法单机。
@@ -1205,19 +1207,48 @@ def _send_ask_scope_error(handler, error, request_id: str = "") -> None:
                              "effect_outcome": "not_started", "request_id": request_id, "message": str(error)})
 
 
-def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
+def _send_invalid_ask_arguments(handler, message: str) -> None:
+    handler._send_json(400, {"ok": False, "error_code": "INVALID_ARGUMENTS",
+                             "effect_outcome": "not_started", "message": message})
+
+
+def _valid_turn_input_target(body: dict) -> bool:
+    metadata = body.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    message_id = metadata.get("message_id")
+    expected_turn_id = metadata.get("expected_turn_id")
+    if not (isinstance(message_id, str) and message_id.strip()
+            and is_opaque_id(expected_turn_id, kind="expected_turn_id")):
+        return False
+    if "expected_execution" not in metadata:
+        return True
+    target = GatewayExecutionTarget.from_dict(metadata["expected_execution"])
+    return target is not None and target.turn_id == expected_turn_id
+
+
+def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_input: bool = False) -> None:
     if require_trusted_source(handler):
         return  # 不可信来源(远程无 token)拒绝派工:已发 403(回环本机/单机放行,渠道用户经适配器可提交)
     try:
         body = handler._read_json()
     except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+        if turn_input:
+            _send_invalid_ask_arguments(handler, "活动输入正文不是有效 JSON。请检查格式后重新提交。")
+        else:
+            handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+        return
+    if not isinstance(body, dict):
+        _send_invalid_ask_arguments(handler, "请求正文必须是 JSON 对象。请检查格式后重新提交。")
         return
     body = dict(body)
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
         return
     if read_only:
+        if turn_input:
+            _deny_delegated_http_control(handler)
+            return
         # 普通消息可能稍后由另一 worker 领取，原只读上界随受理快照传递。
         body.setdefault("delegated_scope", {"mode": "read_only"})
     if "verbose_level" in body and (
@@ -1226,6 +1257,11 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         handler._send_json(400, {"error": "verbose_level必须是off/on/full/stream之一。", "error_code": "INVALID_VERBOSE_LEVEL"})
         return
     delivery_intent = body.get("delivery_intent", "auto")
+    if turn_input and (body.get("kind", "ask") != "ask" or delivery_intent != "auto"
+                       or not _valid_turn_input_target(body)):
+        _send_invalid_ask_arguments(handler, "请提供普通输入及非空 metadata.message_id、metadata.expected_turn_id。"
+                                    "附带执行快照时须指向同一回合。独立排队请使用 /ask。")
+        return
     if not isinstance(delivery_intent, str) or delivery_intent not in {"auto", "queue"}:
         handler._send_json(400, {"error": "delivery_intent必须是auto或queue。"})
         return
@@ -1253,7 +1289,12 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if kind != "ask":
         handler._send_json(400, {"error": f"unsupported kind: {kind}"})
         return
-    goal = str(body.get("goal", body.get("prompt", "")) or "")
+    prompt = body.get("goal", body.get("prompt", ""))
+    if turn_input and (not isinstance(prompt, str) or not prompt.strip()
+                       or not isinstance(body.get("conversation_id"), str) or not body["conversation_id"].strip()):
+        _send_invalid_ask_arguments(handler, "活动输入须提供非空字符串 goal（或 prompt）和 conversation_id。")
+        return
+    goal = str(prompt or "")
     if not goal:
         handler._send_json(400, {"error": "goal is required"})
         return
@@ -1261,6 +1302,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
         handler._send_json(500, {"error": "server not initialized"})
         return
     task_command = parse_conversation_task_command(goal)
+    if turn_input and task_command is not None:
+        _send_invalid_ask_arguments(handler, "活动输入只接受普通正文。请通过原任务入口发送任务命令。")
+        return
     if read_only and task_command is not None:
         _deny_delegated_http_control(handler)
         return
@@ -1280,6 +1324,9 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
     if task_command is None:
         command = parse_conversation_control(goal, reject_unknown_slash=True)
         if command is not None:
+            if turn_input:
+                _send_invalid_ask_arguments(handler, "活动输入只接受普通正文。请通过 /control 发送控制命令。")
+                return
             if read_only and not _delegated_control_allowed(command):
                 _deny_delegated_http_control(handler)
                 return
@@ -1315,7 +1362,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str]) -> None:
                 channel=channel,
                 request_id=request_id,
                 client_input_digest=client_input_digest,
-                allow_active_turn=delivery_intent != "queue" and not read_only,
+                allow_active_turn=(delivery_intent != "queue" and not read_only
+                                   and (turn_input or "workspace" not in body)),
             )
             return
     else:
@@ -1411,7 +1459,8 @@ def _handle_idempotent_ordinary_ask(
     )
     prepared_request = _build_ask_request(
         _AskRequestContext(routed_body, goal, request_id, user_id, channel,
-            preserve_host_paths=scope.metadata["host_path_display"] == "full")
+            preserve_host_paths=scope.metadata["host_path_display"] == "full",
+            allow_active_turn=allow_active_turn)
     )
     from .im_dispatch_policy import IM_DISPATCH_KEY
     from .request_owner_binding import frozen_request_owner
@@ -3132,8 +3181,13 @@ def _build_ask_request(context: _AskRequestContext) -> dict:
     raw_metadata = context.body.get("metadata")
     metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
     metadata.pop(GATEWAY_DELEGATED_SCOPE_KEY, None)
-    if gateway_delegated_read_only(context.body):
+    delegated = gateway_delegated_read_only(context.body)
+    if delegated:
         metadata[GATEWAY_DELEGATED_SCOPE_KEY] = {"mode": "read_only"}
+    if not context.allow_active_turn and (delegated or "workspace" in context.body):
+        # 本次独立排队，旧回合终止时不能按待投插话使本请求过期。
+        metadata.pop("expected_turn_id", None)
+        metadata.pop("expected_execution", None)
     metadata["user_id"] = context.user_id
     metadata["channel"] = context.channel
     metadata["host_path_display"] = "full" if context.preserve_host_paths else "basename"

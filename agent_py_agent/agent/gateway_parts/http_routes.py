@@ -53,6 +53,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/client/business/artifacts", "handle_business_artifact_upload", "credential", ".business_artifacts_http"),
         GatewayHTTPRoute("/remote-agent/push", "handle_remote_push", "push_token", ".remote_push_service"),
         GatewayHTTPRoute("/ask", "_handle_ask", "credential"),
+        GatewayHTTPRoute("/client/turn-input", "_handle_turn_input", "credential"),
         GatewayHTTPRoute("/channel-observations", "handle_channel_observation", "credential", ".channel_observations"),
         GatewayHTTPRoute("/control", "_handle_control", "credential"),
         GatewayHTTPRoute("/client/memory", "_handle_client_memory", "credential"),

@@ -291,6 +291,83 @@ def test_scope_does_not_join_the_live_turn(tmp_path, monkeypatch, scoped_input):
         assert agent.conversation_store.guidance.pending("request", "req-live") == []
 
 
+def test_workspace_ask_and_native_turn_input_share_receipts_under_distinct_delivery_contracts(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.execution_target import read_gateway_execution_target
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
+    from agent_py_agent.agent.gateway_parts.request_binding import (
+        GatewayTaskBindingWriter,
+        gateway_runtime_authority,
+    )
+    from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref
+
+    with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        live = _live_request(agent, paths)
+        running = json.loads(live.read_text())
+        directory = agent.home_paths.owner_home_dir / "workspace" / "same"
+        directory.mkdir(parents=True)
+        another = directory.with_name("another")
+        another.mkdir()
+        ref = freeze_workspace_ref(directory, roots=[directory])
+        authority = gateway_runtime_authority(running, "req-live")
+        writer = GatewayTaskBindingWriter(live, "req-live", execution_attempt_id=running["execution_attempt_id"],
+                                          workspace_ref=ref)
+        assert writer.bind_runtime_authority({**authority, "invocation_run_id": "req-live"})
+        target = read_gateway_execution_target(paths, agent.conversation_store, running["conversation_claim"]["thread_id"])
+        assert target is not None and target.runtime_authority["workspace_ref"] == ref.to_record()
+        turn_fields = {"expected_turn_id": target.turn_id, "expected_execution": target.to_dict()}
+        ordinary = _message("independent input", workspace=_workspace(directory),
+                            metadata={"message_id": "ordinary-workspace", **turn_fields})
+
+        code, queued = _post(server, agent, "/ask", ordinary)
+        assert code == 202 and queued["input_state"] == "queued", queued
+        assert queued["workspace_path"] == str(directory.resolve())
+        assert queued["workspace_roots"] == [str(directory.resolve())]
+        state = read_gateway_input_receipt(paths, queued["request_id"])
+        assert state.state == "queued" and not state.target_turn_id
+        assert turn_fields.keys().isdisjoint(state.prepared_request["metadata"])
+        assert not agent.conversation_store.guidance.pending("request", target.turn_id)
+        assert _post(server, agent, "/client/turn-input", ordinary) == (code, queued)
+
+        active = _message("bound supplement", workspace=_workspace(directory),
+                          metadata={"message_id": "native-turn-input", **turn_fields})
+        code, accepted = _post(server, agent, "/client/turn-input", active)
+        assert code == 202 and accepted["target_turn_id"] == target.turn_id, accepted
+        assert accepted["input_state"] == "active_pending"
+        assert accepted["workspace_path"] == queued["workspace_path"]
+        assert _post(server, agent, "/ask", active) == (code, accepted)
+        assert _post(server, agent, "/client/turn-input", active) == (code, accepted)
+        pending = agent.conversation_store.guidance.pending("request", target.turn_id)
+        assert [item.message for item in pending] == [active["prompt"]]
+
+        cross_workspace = _message("different workspace", workspace=_workspace(another),
+                                   metadata={"message_id": "other-workspace", **turn_fields})
+        code, different = _post(server, agent, "/client/turn-input", cross_workspace)
+        assert code == 202 and different["input_state"] == "queued", different
+        assert different["workspace_path"] == str(another.resolve())
+        assert not different.get("target_turn_id")
+        assert agent.conversation_store.guidance.pending("request", target.turn_id) == pending
+
+
+@pytest.mark.parametrize(("fields", "status", "error"), [
+    ({"delegated_scope": READ_ONLY}, 403, "DELEGATED_SCOPE_DENIED"),
+    ({"delegated_scope": {}}, 400, "DELEGATED_SCOPE_INVALID"),
+    ({"metadata": {"message_id": "new-input"}}, 400, "INVALID_ARGUMENTS"),
+    ({"metadata": {"message_id": "new-input", "expected_turn_id": True}}, 400, "INVALID_ARGUMENTS"),
+    ({"metadata": {"message_id": "new-input", "expected_turn_id": "req-live",
+                   "expected_execution": {}}}, 400, "INVALID_ARGUMENTS"),
+    ({"kind": "session_lifecycle"}, 400, "INVALID_ARGUMENTS"),
+    ({"prompt": "/stop"}, 400, "INVALID_ARGUMENTS"),
+])
+def test_native_turn_input_checks_scope_and_target_before_acceptance(tmp_path, monkeypatch, fields, status, error):
+    with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        _live_request(agent, paths)
+        before = _snapshot(paths, agent.conversation_store.storage.root)
+        body = _message("supplement", metadata={"message_id": "new-input", "expected_turn_id": "req-live"})
+        code, response = _post(server, agent, "/client/turn-input", {**body, **fields})
+        assert code == status and _error(response) == (error, "not_started"), response
+        assert _snapshot(paths, agent.conversation_store.storage.root) == before
+
+
 @contextmanager
 def _dispatch(agent, paths, tmp_path):
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
@@ -362,17 +439,31 @@ def _call(identifier, tool, arguments):
 
 def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.action_policy import ActionPolicy
+    from agent_py_agent.agent.tooling.executor import ToolExecutor
     from agent_py_agent.tests.slo.fake_provider import FakeProvider
+    from agent_py_agent.tests.test_r2_portal_tools_scope import _test_tool
 
     decided = []
+    default_denials = []
+    probe = _test_tool("change")
+    probe_name = probe.model_spec.name
     decide = ActionPolicy.decide
+    execute = ToolExecutor.execute
 
     def observe_policy(policy, request):
-        decided.append(request.call.tool_name)
+        decided.append((request.call.tool_name, request.call.arguments.get("value")))
         return decide(policy, request)
 
+    def observe_execution(executor, request):
+        execution = execute(executor, request)
+        if request.call.tool_name == probe_name and not request.call.arguments:
+            default_denials.append(execution)
+        return execution
+
     monkeypatch.setattr(ActionPolicy, "decide", observe_policy)
+    monkeypatch.setattr(ToolExecutor, "execute", observe_execution)
     with _gateway(tmp_path, monkeypatch) as (server, agent, paths):
+        agent.tools.register(probe)
         directory = agent.home_paths.owner_home_dir / "workspace" / "fixture"
         directory.mkdir(parents=True)
         target = directory / "existing.txt"
@@ -382,6 +473,8 @@ def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monke
         calls = [
             _call("allowed-read", "read_file", {"path": str(target)}),
             _call("denied-write", "write_file", {"path": str(write_target), "content": "fixture"}),
+            _call("denied-default", probe_name, {}),
+            _call("allowed-explicit", probe_name, {"value": "view"}),
         ]
         script = [{"tool_calls": calls}, {"content": "fixture-complete"}]
         with FakeProvider(tmp_path / "provider", script=script) as provider:
@@ -398,10 +491,18 @@ def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monke
             assert any(original in str(row["content"]) for row in returned_tools)
             denied = [str(row["content"]) for row in returned_tools
                       if "DELEGATED_SCOPE_DENIED" in str(row["content"])]
-            assert len(denied) == 1
+            assert len(denied) == 2
             assert target.read_text() == original
             assert not write_target.exists()
-            assert "read_file" in decided and "write_file" not in decided
+            assert ("read_file", None) in decided and ("write_file", None) not in decided
+            assert [value for name, value in decided if name == probe_name] == ["view"]
+            assert probe.executions == 1
+            [default_denial] = default_denials
+            assert default_denial.call.arguments == {"value": "change"}
+            assert default_denial.decision.evidence["delegated_effect"] == "mutating"
+            assert default_denial.result.error_code == "DELEGATED_SCOPE_DENIED"
+            assert default_denial.result.effect_outcome == "not_started"
+            assert default_denial.result.handler_executed is False
             repo = agent.subagents.runtime_db
             run = repo.main_agent_run_for_task(accepted["request_id"])
             events = repo.events_for_agent_run(run["agent_run_id"], event_type="tool_completed")

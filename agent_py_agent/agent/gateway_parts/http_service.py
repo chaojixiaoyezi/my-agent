@@ -389,6 +389,9 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
     def _handle_ask(self) -> None:
         handle_ask(self, _server_instance, _generate_request_id)
 
+    def _handle_turn_input(self) -> None:
+        handle_ask(self, _server_instance, _generate_request_id, turn_input=True)
+
     def _handle_control(self) -> None:
         handle_control(self, _server_instance)
 

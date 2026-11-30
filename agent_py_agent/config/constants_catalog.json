@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1947,
+  "count": 1948,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14522,6 +14522,14 @@
       "unit": "个",
       "category": "其它",
       "description": "参数减量第 3 批：chat 默认带入的记忆条数不再是配置项，--memory-limit 仍优先。"
+    },
+    {
+      "name": "_MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/cli/chat_client_context.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "超时",
+      "description": ""
     },
     {
       "name": "GATEWAY_SERVICE_COMMAND_TIMEOUT_SECONDS",

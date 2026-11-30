@@ -168,9 +168,10 @@ def _assert_guarded_endpoint(port, method, path, credential):
     assert "LOCAL_CREDENTIAL_REQUIRED" not in json.dumps(with_cred_body)
 
 
-# 抽三个挂 require_trusted_source 的入口覆盖：/ask（提交）、/control（系统命令）、/client/notices（会话读取）。
+# 普通提交、活动输入、会话控制和会话读取均沿同一凭据守卫。
 @pytest.mark.parametrize("method,path", [
     ("POST", "/ask"),
+    ("POST", "/client/turn-input"),
     ("POST", "/control"),
     ("POST", "/client/notices"),
 ])

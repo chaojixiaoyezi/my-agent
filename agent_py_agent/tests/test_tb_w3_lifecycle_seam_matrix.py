@@ -271,7 +271,7 @@ class _Cell:
             row = {"path": path, "sent": json.loads(json.dumps(payload)), "text": payload.get("goal", payload.get("prompt", "")),
                    "status": result[0], "body": result[1]}
             self.ledger["http"].append(row)
-            if path == "/ask" and result[0] in {200, 202} and result[1].get("request_id"):
+            if path in {"/ask", "/client/turn-input"} and result[0] in {200, 202} and result[1].get("request_id"):
                 self.ledger["accepted"].append(row)
             self.changed.set()
             return result

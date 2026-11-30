@@ -553,7 +553,7 @@ def test_gateway_chat_client_posts_correlated_active_turn_input(monkeypatch, tmp
     assert result.delivery is ActiveTurnInputDelivery.ACCEPTED
     assert result.request_id == "gwreq-msg-active-1"
     assert captured == {
-        "url": "http://127.0.0.1:18420/ask",
+        "url": "http://127.0.0.1:18420/client/turn-input",
         "payload": {
             "goal": "把导出格式改成 JSON",
             "user_id": "local-agent",
@@ -619,6 +619,43 @@ def test_gateway_chat_client_rejects_non_steer_control_result(monkeypatch, tmp_p
         expected_turn_id="gwreq-finished",
     )
     assert result.delivery is ActiveTurnInputDelivery.REJECTED
+
+
+@pytest.mark.parametrize(("old_reply", "elapsed", "expected", "fallback"), [
+    ((404, {"error": "not found"}), 0.5, "queued", True),
+    ((404, {"error": "not found"}), 1.95, "unknown", False),
+    ((404, {"error": "not found", "error_code": "LOCAL_CREDENTIAL_REQUIRED"}), 0.5, "rejected", False),
+    ((404, {}), 0.5, "unknown", False),
+    ((503, {}), 0.5, "unknown", False),
+    ((0, {}), 0.5, "unknown", False),
+])
+def test_active_turn_input_falls_back_only_on_legacy_missing_route(
+    tmp_path, monkeypatch, old_reply, elapsed, expected, fallback,
+):
+    from agent_py_agent.cli import chat_client_context
+
+    client = chat_client_context.GatewayChatClientAgent(
+        SimpleNamespace(), SimpleNamespace(gateway_port=18420), tmp_path, [tmp_path], SimpleNamespace(),
+    )
+    calls = []
+    clock = iter((10.0, 10.0 + elapsed))
+    monkeypatch.setattr(chat_client_context, "monotonic", lambda: next(clock))
+
+    def post(path, payload, *, timeout):
+        calls.append((path, payload, timeout))
+        return old_reply if len(calls) == 1 else (202, {"request_id": "gwreq-queued", "disposition": "queued"})
+
+    monkeypatch.setattr(client, "post_gateway_json", post)
+    result = client.request_active_turn_input("session", message="supplement", message_id="turn-supplement",
+                                              expected_turn_id="req-live")
+    assert result.delivery.value == expected
+    assert calls[0][0] == "/client/turn-input" and calls[0][2] == 2.0
+    assert calls[0][1]["metadata"]["message_id"] == "turn-supplement"
+    if fallback:
+        assert calls[1] == ("/ask", calls[0][1], 1.5)
+        assert result.request_id == "gwreq-queued"
+    else:
+        assert len(calls) == 1
 
 
 def test_gateway_chat_client_preserves_unknown_transport_result(monkeypatch, tmp_path) -> None:
@@ -703,7 +740,7 @@ def test_active_turn_input_403_is_rejected_with_reason_code(monkeypatch, tmp_pat
     def fail_urlopen(_request, timeout):
         del timeout
         raise urllib.error.HTTPError(
-            "http://127.0.0.1:18420/ask",
+            "http://127.0.0.1:18420/client/turn-input",
             403,
             "forbidden",
             hdrs=None,
@@ -743,7 +780,7 @@ def test_active_turn_input_401_without_code_is_rejected(monkeypatch, tmp_path) -
     def fail_urlopen(_request, timeout):
         del timeout
         raise urllib.error.HTTPError(
-            "http://127.0.0.1:18420/ask", 401, "unauthorized", hdrs=None, fp=None
+            "http://127.0.0.1:18420/client/turn-input", 401, "unauthorized", hdrs=None, fp=None
         )
 
     monkeypatch.setattr("urllib.request.urlopen", fail_urlopen)

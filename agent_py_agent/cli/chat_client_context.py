@@ -8,6 +8,7 @@ import urllib.request
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 
 from ..agent.gateway_parts.client_credentials import (
     GatewayClientCredentials,
@@ -39,6 +40,8 @@ from .workspace_resolution import (
     resolve_workspace_roots,
     validate_requested_workspace_roots,
 )
+
+_MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS = 0.1
 
 # LLM: Gateway HTTP 在原身份头加 G3 唯一凭据，读取失败按 G2b 开关分流——开关关（默认）降级不带凭据发送并记一次
 #   warning，开关开才抛 G1 码；TUI 启动（make_gateway_chat_client）按同一开关预检一次，开关开且不可用即拒绝启动；
@@ -529,7 +532,14 @@ class GatewayChatClientAgent:
             payload["workspace"] = workspace
         if execution_options is not None:
             payload.update(execution_options.to_payload())
-        status, body = self.post_gateway_json("/ask", payload, timeout=2.0)
+        timeout = 2.0
+        deadline = monotonic() + timeout
+        status, body = self.post_gateway_json("/client/turn-input", payload, timeout=timeout)
+        if status == 404 and body == {"error": "not found"}:
+            # 旧 Gateway 未匹配到路由，尚未受理；沿原凭据与同一消息身份继续。
+            remaining = deadline - monotonic()
+            if remaining >= _MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS:
+                status, body = self.post_gateway_json("/ask", payload, timeout=remaining)
         return _active_turn_input_result(status, body)
 
     # LLM: Only local-main may propose a host cwd. A scoped user already selects its canonical
@@ -576,7 +586,7 @@ class GatewayChatClientAgent:
             ),
         )
         try:
-            with urllib.request.urlopen(request, timeout=max(0.1, float(timeout))) as response:
+            with urllib.request.urlopen(request, timeout=max(_MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS, float(timeout))) as response:
                 body = json.loads(response.read().decode("utf-8", "replace"))
                 status = int(response.status)
         except urllib.error.HTTPError as exc:
@@ -619,7 +629,7 @@ def post_gateway_json(
     status = 0
     read_projection = path in {"/client/notices", "/client/agent-view"}
     try:
-        with urllib.request.urlopen(request, timeout=max(0.1, float(timeout))) as response:
+        with urllib.request.urlopen(request, timeout=max(_MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS, float(timeout))) as response:
             status = int(response.status)
             body = json.loads(response.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
@@ -640,7 +650,7 @@ def post_gateway_json(
     return status, {"error_code": "GATEWAY_INVALID_JSON"} if read_projection else {}
 
 
-# LLM: POST /ask and GET /input-status share one result decoder. Client UI decisions rely only on
+# LLM: POST /client/turn-input and GET /input-status share one result decoder. Client UI decisions rely only on
 # typed disposition/delivery/input_state fields and retain the server's canonical request id.
 # 函数用途: 把 Gateway 普通消息状态转换成 TUI 使用的结果（接收、排队、拒绝、冲突、未知或最终未确认）。
 def _active_turn_input_result(

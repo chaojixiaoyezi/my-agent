@@ -190,6 +190,8 @@ def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(por
         assert managed.home_paths.owner_id == accepted["owner_id"]
         thread = managed.conversation_store.threads.require(accepted["thread_id"])
         assert thread.cwd == accepted["workspace_path"]
+        assert thread.runtime_workspace_roots == tuple(accepted["workspace_roots"])
+        assert managed.tools.owner_scope_root == str(accounts.owner_home("alice").home_dir)
         assert not managed.conversation_store.storage.message_path(thread.thread_id).exists()
     retry_status, retry = _call(portal, "sessions.submit", params, credential=credential)
     assert retry_status == 202 and retry["data"] == accepted
@@ -216,6 +218,8 @@ def test_managed_submit_queues_canonical_receipt_and_leases_restricted_owner(por
     ("disabled", "USER_DISABLED"),
     ("web", "GATEWAY_WORKSPACE_INVALID"),
     ("foreign", "GATEWAY_WORKSPACE_INVALID"),
+    ("foreign_root", "GATEWAY_WORKSPACE_INVALID"),
+    ("owner_state_root", "GATEWAY_WORKSPACE_INVALID"),
     ("dangling", "GATEWAY_WORKSPACE_INVALID"),
     ("cross_site", "CAPABILITY_DENIED"),
     ("other_thread", "GATEWAY_WORKSPACE_INVALID"),
@@ -237,6 +241,12 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
         params["thread_id"] = "thread-different-session"
     elif scenario == "delegated_control":
         params.update(goal="/stop", delegated_scope={"mode": "read_only"})
+    elif scenario in {"foreign_root", "owner_state_root"}:
+        target = (_workspace(accounts, "bob") if scenario == "foreign_root"
+                  else accounts.owner_home("alice").home_dir / "data")
+        extra_root = cwd / "extra-root"
+        extra_root.symlink_to(target, target_is_directory=True)
+        params["workspace"]["roots"].append(str(extra_root))
     else:
         target = _workspace(accounts, "bob")
         if scenario == "dangling":

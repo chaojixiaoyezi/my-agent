@@ -176,12 +176,13 @@ def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypa
 
 
 # LLM: 直接遍历规范路由表并经真实HTTP分发逐条验证；固定数量、唯一性与安全档位，不运行真实业务处理器。
-# 函数用途: 确认50条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
+# 函数用途: 确认51条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
 def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, monkeypatch):
     routes = getattr(http_service, "GATEWAY_HTTP_ROUTES", None)
     assert routes is not None, "分发和观察须复用同一张结构化路由表"
     pairs = [(method, route.template, route.access_tier) for method, group in routes.items() for route in group]
-    assert len(pairs) == 50 and len({(method, template) for method, template, _ in pairs}) == 50
+    assert len(pairs) == 51 and len({(method, template) for method, template, _ in pairs}) == 51
+    assert ("POST", "/client/turn-input", "credential") in pairs
     assert ("POST", "/v1/chat/completions", "credential") in pairs
     assert ("POST", "/api/llm/test", "credential") in pairs
     assert ("POST", "/client/goal", "credential") in pairs
@@ -260,7 +261,7 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
             else:
                 assert _request(port, method, template.replace("*", "fixture-id")) == (200, {"route": template})
             assert called[-1] == template
-        assert len(called) == len(pairs) == 50
+        assert len(called) == len(pairs) == 51
         assert _request(port, "GET", "/no-route")[0] == 404
     finally:
         server.stop()

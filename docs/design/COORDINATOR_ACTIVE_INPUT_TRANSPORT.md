@@ -2,6 +2,8 @@
 
 状态：候选组件；不是正式Count2/物理排空或发行验收。
 
+R9 的普通 `POST /ask` 带显式工作区时先排队并返回原工作区回执。原生 TUI 的 `POST /client/turn-input` 提供明确的原消息和活动回合身份，进入下述原收件链。受理与投递分别核对目录身份，读取回执沿 `/input-status/<request_id>`。
+
 原始输入仍由一个gateway_input_receipt持有完整prepared、client digest、actor/media与规范owner。v2没有transport字段时编码原样；v3仅增加完整、不可部分降级的定位投影。投影包含原Gateway请求fence、原route及原会话claim目标，不授P2/P3、工具或owner权限。
 
 C只有实际HTTP pool的finish_request区间能创建本次固定元数据source。相同handler/socket、upper/lower server、pool/executor、actual Thread/PID、control/runtime/controller/lease/Root均须同对象；退出、copy_context迟到、换同run-id对象和关闭不能续权。首次active发布沿input T→try target T→controller→lease→Root；其余固定动作沿各自原input T与Root短门。所有短窗JSON沿各自原try-lock，门内不等待目标T/M/模型/线程。单个work只保本次一个raw JSON CAS快照和typed对象快照，二者都须相同，不能靠bool/int或字典归一化跳过变化。

@@ -10,6 +10,12 @@
 
 受托调用 `POST /client/models` 可以读取 `list`、`auxiliary_list`、`embedding_list`、`decision_read`、`decision_models`、`auth_status` 与 `auth_parameters`。会话已有绑定时读取本人当前设置，首次查看沿用本人的默认值。受托的 `/model`、`/effort`、`/help` 直接返回文字，已有探测通知保留给本人确认。受管本地账号发起对话仍须使用下述业务入口。
 
+## 显式工作区与活跃输入
+
+普通文本 `POST /ask` 显式携带 `workspace` 时单独排队。受理回执返回规范 `workspace_path` 和 `workspace_roots`。复用线程或继续执行时，Gateway 复核受理路径、目录身份及线程已有的工作区绑定。目录移动、同名替换、越界或与既有绑定冲突时返回 `GATEWAY_WORKSPACE_INVALID`。
+
+原生 TUI 对已观察的活跃回合补充文字时，使用可信凭据调用 `POST /client/turn-input`，提供 `metadata.message_id` 与精确的 `metadata.expected_turn_id`。可带同回合的 `metadata.expected_execution`。工作区与执行选项仍经原回执检查，重试使用原消息编号。旧 Gateway 明确返回路由未注册时，新版 TUI 可在本次剩余预算内用同一消息走旧入口。受托请求使用普通提交入口。
+
 ## 受管本地账号提交工作区会话
 
 对已启用的 `local/<uid>`，门户携带受信任 Gateway 客户端凭据以及本人通道/身份，经 `POST /client/business` 提交 `sessions.submit`。使用原凭据头 `X-Gateway-Token`、本人 `X-User-Id`、`X-Channel: local` 和当前门户会话的 `X-Conversation-Id`。受限账号沿本人的执行工厂使用其原有权限。下面的目录是接口示例，部署者应使用该账号已有个人工作区里的绝对目录。
