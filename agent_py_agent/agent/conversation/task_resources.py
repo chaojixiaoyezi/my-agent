@@ -51,9 +51,13 @@ class FrozenTaskResources:
 # 函数用途: 同步固定主资源和原子树，清理阶段不能把恢复后新增的资源算进来。
 def freeze_task_resources(
     agent: object, scope: ProcessExecutionScope | None, request_id: str, *, related_request_ids: tuple[str, ...] = (),
+    process_session_ids: frozenset[str] | None = None,
 ) -> FrozenTaskResources:
     frozen_at = time.time()
-    main = process_resources.freeze_process_stop(scope) if scope is not None else None
+    main = None
+    if scope is not None:
+        process_selection = {} if process_session_ids is None else {"session_ids": process_session_ids}
+        main = process_resources.freeze_process_stop(scope, **process_selection)
     try:
         children = agent.prepare_request_subagent_stop(
             request_id, reason="conversation_user_stop", related_request_ids=related_request_ids,

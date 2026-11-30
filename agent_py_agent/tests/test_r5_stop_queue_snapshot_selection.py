@@ -1,6 +1,7 @@
 """R5-F01 回归：/stop 队列发现用受信根无跟随原子快照读取，短锁不漏冻结目标且送达仍在执行锁内重验。"""
 from __future__ import annotations
 
+import errno
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -39,11 +40,14 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 )
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.tooling import pty_sessions as pty
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.support.ci_authenticated_gateway import authenticated_middleware
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as case
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import post
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _post
+from agent_py_agent.tests.test_pty_turn_lifecycle import _long_command
+from agent_py_agent.tests.test_pty_turn_lifecycle import _unsandboxed_spawn as _unsandboxed_spawn
 from agent_py_agent.tests.test_r4_c14_stop_queue_freeze import _ask
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
 from agent_py_agent.tests.test_s5_1_status_active_index import _drain
@@ -460,8 +464,14 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.stop()
 
 
-@pytest.mark.parametrize("reclaimed", [False, True])
-def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeypatch, reclaimed):
+@pytest.mark.parametrize("reclaimed,with_pty", [
+    (False, False), (True, False),
+    pytest.param(False, "normal", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
+    pytest.param(False, "retry-consumer", marks=pytest.mark.skipif(os.name == "nt", reason="stdlib PTY requires POSIX")),
+])
+def test_frozen_unbound_request_stops_only_its_first_live_lease(
+    gateway, monkeypatch, reclaimed, with_pty, request, tmp_path, _unsandboxed_spawn,
+):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
     from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
@@ -469,6 +479,7 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeyp
     agent, paths, _ = gateway
     original = _ask(gateway, "queued-before-first-claim")
     ready, bound = Event(), Event()
+    stop_pty, release_pty = Event(), Event()
     freeze = stop_convergence.freeze_stop_manifest
 
     def pause(*args, **kwargs):
@@ -509,6 +520,37 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeyp
             assert writer.bind_runtime_authority({"invocation_run_id": original.stem, "task_id": original.stem,
                                                   "run_id": original.stem, "agent_run_id": run["agent_run_id"],
                                                   "attempt_id": run["attempt_id"]})
+            if with_pty:
+                registry = pty.pty_session_registry
+                pty_scope = {"owner_home": str(agent.home_paths.owner_home_dir), "session_id": thread.thread_id,
+                             "root_task_id": original.stem, "run_id": original.stem, "attempt_id": run["attempt_id"]}
+                original_pty = registry.start(_long_command(), tmp_path, run_scope=pty_scope)
+                request.addfinalizer(lambda: registry.close(original_pty.session_id))
+                neighbor_pty = registry.start(_long_command(), tmp_path,
+                                              run_scope={**pty_scope, "attempt_id": "other-attempt"})
+                retire = pty._retire_session_process
+
+                def hold_close(process):
+                    if process is original_pty.process:
+                        stop_pty.set()
+                        assert release_pty.wait(20)
+                    return retire(process)
+
+                monkeypatch.setattr(pty, "_retire_session_process", hold_close)
+                request.addfinalizer(lambda: registry.close(neighbor_pty.session_id))
+                request.addfinalizer(release_pty.set)
+                if with_pty == "retry-consumer":
+                    hold_refs = operations._hold_stop_pty_refs
+                    registry_busy = Event()
+
+                    def fault_hold(paths, operation_id, manifest):
+                        if manifest.get("activated_first_claims") and not registry_busy.is_set():
+                            registry_busy.set()
+                            assert read_json_file(_receipt_path(gateway, operation_id))["stop_manifest"] == manifest
+                            raise OSError(errno.EIO, "首次持久化后退出证明消费者登记被中断")
+                        hold_refs(paths, operation_id, manifest)
+
+                    monkeypatch.setattr(operations, "_hold_stop_pty_refs", fault_hold)
             before = current.path.read_bytes()
         finally:
             bound.set()
@@ -545,12 +587,27 @@ def test_frozen_unbound_request_stops_only_its_first_live_lease(gateway, monkeyp
     agent.conversation_store.claims.finish({
         "thread_id": thread.thread_id, "claim_id": claim["claim_id"], "status": "cancelled",
     })
+    if with_pty:
+        assert stop_pty.wait(5) and original_pty.process.poll() is None
+        _, pending = _request(gateway, "POST", "/client/turn-stop", {"scope": "session", "message_id": "stop-while-unbound"})
+        assert pending["control_state"] != "completed", pending
+        assert not pending["details"]["convergence"]["proofs"]["physical_exit"]
+        ref, = read_json_file(receipt)["stop_manifest"]["pty_refs"]
+        assert (ref["session_id"], ref["pid"]) == (original_pty.session_id, original_pty.process.pid)
+        assert neighbor_pty.process.poll() is None
+        release_pty.set()
+        original_pty.process.wait(timeout=5)
+        original_pty.retirement_future.result(timeout=5)
+        assert read_json_file(receipt)["stop_manifest"]["pty_exited"] == [original_pty.session_id]
     _, final = _request(gateway, "POST", "/client/turn-stop", {"scope": "session", "message_id": "stop-while-unbound"})
     assert final["operation_id"] == op and final["control_state"] == "completed", final
     assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
     manifest = read_json_file(receipt)["stop_manifest"]
     assert manifest["thread_ids"] == [] and manifest["candidates"]["roots"] == []
     assert manifest["candidates"]["requests"] == manifest["acted"]["requests"] == [original.stem]
+    if with_pty:
+        assert manifest["pty_exited"] == [original_pty.session_id]
+        assert neighbor_pty.process.poll() is None
 
 
 @pytest.mark.parametrize("already_bound", [False, True])

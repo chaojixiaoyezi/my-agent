@@ -130,6 +130,7 @@ from .stop_convergence import (
     allowed_stop_process_ids,
     allowed_stop_request_ids,
     defer_stop_empty_task_input_cleanup,
+    first_claim_stop_process_ids,
     frozen_stop_request_delivery,
     note_cleanup_abandoned,
     note_cleanup_started,
@@ -3754,8 +3755,12 @@ def _stop_unpromoted_main(
             )
             if selected is None:
                 raise ValueError("主执行链未受管理，资源归属无法确认")
+            process_ids = first_claim_stop_process_ids(request_id)
+            if process_ids is not None:
+                selected = fast_replace(selected, attempt_id=binding["attempt_id"])
             resources = freeze_task_resources(
                 owner_agent, selected, request_id, related_request_ids=(binding["task_id"],),
+                process_session_ids=process_ids,
             )
         _cancel_request_execution(request_id, resources=resources)
         if resources.unconfirmed:

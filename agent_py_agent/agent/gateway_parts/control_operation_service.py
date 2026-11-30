@@ -826,6 +826,22 @@ def _stop_pty_proof_matches(ref, proof):
             and termination.get("method") != "already_exited")
 
 
+def _hold_stop_pty_refs(paths, operation_id, manifest):
+    if refs := manifest.get("pty_refs"):
+        from ..tooling.pty_sessions import pty_session_registry
+
+        exited = set(manifest.get("pty_exited", ()))
+        pending_by_registry = {}
+        for ref in refs:
+            if ref["session_id"] not in exited:
+                pending_by_registry.setdefault(ref["registry_id"], []).append(ref)
+        for registry_id, group in pending_by_registry.items():
+            pty_session_registry.hold_stop_refs(
+                group, operation_id=operation_id,
+                consumer=_StopPtyProofConsumer(paths, operation_id, registry_id),
+            )
+
+
 def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadline=None):
     from .stop_convergence import (
         StopRequestLockBusy,
@@ -834,19 +850,7 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
     )
 
     if fence:
-        if refs := manifest.get("pty_refs"):
-            from ..tooling.pty_sessions import pty_session_registry
-
-            exited = set(manifest.get("pty_exited", ()))
-            pending_by_registry = {}
-            for ref in refs:
-                if ref["session_id"] not in exited:
-                    pending_by_registry.setdefault(ref["registry_id"], []).append(ref)
-            for registry_id, group in pending_by_registry.items():
-                pty_session_registry.hold_stop_refs(
-                    group, operation_id=receipt.operation_id,
-                    consumer=_StopPtyProofConsumer(paths, receipt.operation_id, registry_id),
-                )
+        _hold_stop_pty_refs(paths, receipt.operation_id, manifest)
         if "stop_request_generations" not in manifest:
             manifest = dict(manifest)
             manifest["stop_request_generations"] = recover_stop_request_generations(
@@ -1049,6 +1053,8 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
     first_delivery_due = advanced["acted"] is None or _pending_first_delivery_open(advanced)
     if advanced.get("pending_first_delivery") and not first_delivery_due:
         advanced = expire_first_delivery(advanced)
+    if first_delivery_due and advanced.get("activated_first_claims"):
+        _hold_stop_pty_refs(paths, receipt.operation_id, advanced)
     advanced = observe_stop_ptys(agent, scope, advanced, operation_id=receipt.operation_id if first_delivery_due else None)
     changed = advanced != manifest
     if changed:
