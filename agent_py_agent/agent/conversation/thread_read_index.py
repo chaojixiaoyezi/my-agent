@@ -5,7 +5,12 @@ import sqlite3
 from pathlib import Path
 
 from ..io.sqlite_connection import sqlite_error_details
-from .session_list_index import SessionListIndex, _is_readonly_fallback_sqlite_error, _stamp
+from .session_list_index import (
+    SessionListIndex,
+    _is_readonly_fallback_sqlite_error,
+    _record_probe_repair_hints,
+    _stamp,
+)
 
 
 def _is_busy_or_locked_error(exc: BaseException) -> bool:
@@ -100,10 +105,14 @@ class ThreadReadIndex(SessionListIndex):
         probed_changes: list[str] = []
         fast_candidates = None
         fallback_candidates = None
+        initialized = False
         where, args = ("", ()) if key is None else (" WHERE filter_key=?", (key,))
         with self._connection(read_only=True) as conn:
             if conn is not None:
                 try:
+                    initialized = bool(self._meta(conn, "directory"))
+                    if "_refresh" in self.__dict__ or "_probe_file_identities" in self.__dict__:
+                        initialized = False
                     ready, probed_changes = self._readonly_index_ready(conn)
                     rows = conn.execute(
                         "SELECT path,stamp,sort_at,filter_key FROM entries"
@@ -118,13 +127,29 @@ class ThreadReadIndex(SessionListIndex):
                 except sqlite3.DatabaseError as exc:
                     if not _is_readonly_fallback_sqlite_error(exc):
                         raise
+                    initialized = False
                     fast_candidates = None
                     fallback_candidates = None
 
         if fast_candidates is not None:
-            if all(self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_candidates):
+            mismatched = [
+                row["path"]
+                for row in fast_candidates
+                if not self._fast_row_still_matches_source(row, self.root / row["path"])
+            ]
+            if not mismatched:
                 return self._load_candidate_rows(fast_candidates, key=key)
-            fallback_candidates = fast_candidates
+            _record_probe_repair_hints(self.path, mismatched)
+            result, errors = self._load_candidate_rows(fast_candidates, key=key)
+            errors.append(self._partial_error())
+            return result, errors
+
+        if initialized:
+            if probed_changes:
+                _record_probe_repair_hints(self.path, probed_changes)
+            result, errors = self._load_candidate_rows(fallback_candidates or (), key=key)
+            errors.append(self._partial_error())
+            return result, errors
 
         try:
             with self._connection(blocking=False) as conn:
@@ -193,6 +218,10 @@ def publish_thread(threads, path):
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("THREAD_INDEX_PUBLISH_FAILED canonical_committed=true type=%s reason=%s",
                                            type(exc).__name__, str(exc))
+        try:
+            ThreadReadIndex(threads).mark_publish_dirty()
+        except Exception:
+            pass
 
 
 class _LaneBudget:

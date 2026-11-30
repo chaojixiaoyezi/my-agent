@@ -5,17 +5,19 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation import ConversationStore, store_threads
 from agent_py_agent.agent.conversation import session_list_index as sli_mod
 from agent_py_agent.agent.conversation.context_usage import save_context_usage_snapshot
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
@@ -23,6 +25,7 @@ from agent_py_agent.agent.conversation.session_task_pending_index import Session
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
 from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
 
 def _json_reader(path: Path):
@@ -422,11 +425,29 @@ def test_unclassified_mutations_detected_never_falsely_complete_and_converge(tmp
             assert rows[-1].thread_id == threads[-1].thread_id
         finally:
             writer.rollback()
-    # First uncontended read detects the in-place sort mismatch in top candidates, repairs it, and marks partial;
-    # the subsequent read is clean and complete.
-    rows, errs = store.threads.list_report(limit=50)
+    # Initialized list_report stays 100% read-only (0 DML) and returns PARTIAL; index.maintain() converges,
+    # and the subsequent list_report is clean and complete.
+    dml_stmts: list[str] = []
+
+    def tracing_ro_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if index.path.name in str(args[0]):
+            conn.set_trace_callback(dml_stmts.append)
+        return conn
+
+    with patch.object(sqlite3, "connect", tracing_ro_connect):
+        rows, errs = store.threads.list_report(limit=50)
     assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
     assert rows[-1].thread_id == threads[-1].thread_id
+    assert not any(
+        s.strip().upper().startswith(("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE", "REPLACE"))
+        for s in dml_stmts
+    )
+    for _ in range(5):
+        if index.maintain()["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("in-place sort edit did not converge after index.maintain()")
     rows, errs = store.threads.list_report(limit=50)
     assert not errs and rows[-1].thread_id == threads[-1].thread_id
 
@@ -488,3 +509,382 @@ def test_concurrent_display_creates_and_list_reports_thread_safe(tmp_path: Path)
             break
     final_rows, final_errs = store.threads.list_report(limit=100)
     assert not final_errs and len(final_rows) == 84
+
+
+def _child_python_cmd() -> list[str]:
+    return [sys.executable, *([] if getattr(sys, "_is_gil_enabled", lambda: True)() else ["-X", "gil=0"]), "-B"]
+
+
+def _trace_write_sql(db_name: str):
+    real_connect = sqlite3.connect
+    stmts: list[str] = []
+    enabled = {"on": False}
+
+    def tracing_connect(database, *args, **kwargs):
+        conn = real_connect(database, *args, **kwargs)
+        if db_name in str(database):
+            def _record(sql: str) -> None:
+                if enabled["on"]:
+                    stmts.append(sql)
+
+            conn.set_trace_callback(_record)
+        return conn
+
+    def write_ops() -> list[str]:
+        out: list[str] = []
+        for sql in stmts:
+            parts = sql.lstrip().upper().split()
+            if not parts:
+                continue
+            if parts[0] in {"INSERT", "UPDATE", "DELETE", "REPLACE"} or parts[:2] == ["BEGIN", "IMMEDIATE"]:
+                out.append(" ".join(parts[:2]) if parts[0] == "BEGIN" else parts[0])
+        return out
+
+    return real_connect, tracing_connect, stmts, enabled, write_ops
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_warmed_scope_display_transitions_order_independent_under_writer_lock(
+    tmp_path: Path, out_of_order: bool
+) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    real_connect, tracing_connect, stmts, enabled, write_ops = _trace_write_sql(index.path.name)
+
+    with patch.object(sqlite3, "connect", tracing_connect), sqlite_connection_scope(True):
+        # Warm writable connection inside this request scope, then converge again.
+        store.threads.create(canonical_user_id="u1", title="warm-seed")
+        for _ in range(6):
+            if index.maintain()["coverage"] == "complete":
+                break
+        else:
+            pytest.fail("warmed scope did not converge")
+
+        with closing(real_connect(index.path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                first_entered = threading.Event()
+                allow_first_record = threading.Event()
+                real_record = store_threads.record_display_dir_transition
+                results: dict[str, object] = {}
+                edges: dict[str, tuple[str, str]] = {}
+
+                def controlled_record(root, before, after):
+                    who = "A" if threading.current_thread().name == "disp-A" else "B"
+                    edges[who] = (before, after)
+                    if who == "A" and out_of_order:
+                        first_entered.set()
+                        assert allow_first_record.wait(10.0)
+                    elif who == "A":
+                        first_entered.set()
+                    real_record(root, before, after)
+
+                def run_a() -> None:
+                    results["a"] = save_context_usage_snapshot(store, threads[0], _usage_payload(19001))
+
+                with patch.object(store_threads, "record_display_dir_transition", controlled_record):
+                    worker = threading.Thread(target=run_a, name="disp-A")
+                    worker.start()
+                    try:
+                        assert first_entered.wait(10.0)
+                        if not out_of_order:
+                            allow_first_record.set()
+                            worker.join(10.0)
+                            assert not worker.is_alive()
+                        results["b"] = save_context_usage_snapshot(store, threads[-1], _usage_payload(19002))
+                    finally:
+                        allow_first_record.set()
+                        worker.join(10.0)
+                    assert not worker.is_alive()
+                    assert results == {"a": True, "b": True}
+
+                with closing(real_connect(index.path)) as ro:
+                    meta_dir = ro.execute("SELECT value FROM meta WHERE key='directory'").fetchone()[0]
+                cur_dir = sli_mod._stamp(store.storage.threads_dir)
+                root_key = str(index._resolved_root)
+                assert sli_mod._is_verified_display_dir_transition(root_key, meta_dir, cur_dir) is True
+                # Reverse direction must never be treated as verified.
+                assert sli_mod._is_verified_display_dir_transition(root_key, cur_dir, meta_dir) is False
+
+                stmts.clear()
+                enabled["on"] = True
+                try:
+                    t0 = time.monotonic()
+                    rows, errs = store.threads.list_report(limit=50)
+                    elapsed = time.monotonic() - t0
+                finally:
+                    enabled["on"] = False
+                assert len(rows) == 50
+                assert errs == []
+                assert elapsed < 1.0
+                assert write_ops() == []
+            finally:
+                writer.rollback()
+
+        # Structural mutation clears stale cached display edges for this root.
+        store.threads.create(canonical_user_id="u1", title="clear-edges")
+        assert sli_mod._is_verified_display_dir_transition(root_key, meta_dir, cur_dir) is False
+
+
+@pytest.mark.parametrize("warm_scope", [True, False])
+def test_cross_process_display_updates_readonly_under_lock_and_uncontested(
+    tmp_path: Path, warm_scope: bool
+) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    real_connect, tracing_connect, stmts, enabled, write_ops = _trace_write_sql(index.path.name)
+
+    def run_child_display(thread_id: str, tokens: int) -> None:
+        script = (
+            "from pathlib import Path; import sys; "
+            "from agent_py_agent.agent.conversation import ConversationStore; "
+            "from agent_py_agent.agent.conversation.context_usage import save_context_usage_snapshot; "
+            "from agent_py_agent.tests.test_rework_b2_list_lock_and_subclass_scope import _usage_payload; "
+            "st = ConversationStore(Path(sys.argv[1])); "
+            "t = st.threads.require(sys.argv[2]); "
+            "assert save_context_usage_snapshot(st, t, _usage_payload(int(sys.argv[3])))"
+        )
+        subprocess.run(
+            [*_child_python_cmd(), "-c", script, str(store.storage.root), thread_id, str(tokens)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    with patch.object(sqlite3, "connect", tracing_connect), (
+        sqlite_connection_scope(True) if warm_scope else nullcontext()
+    ):
+        if warm_scope:
+            store.threads.create(canonical_user_id="u1", title="warm-child-test")
+            for _ in range(6):
+                if index.maintain()["coverage"] == "complete":
+                    break
+            else:
+                pytest.fail("warmed scope did not converge")
+
+        with closing(real_connect(index.path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                run_child_display(threads[-1].thread_id, 14201)
+                stmts.clear()
+                enabled["on"] = True
+                try:
+                    t0 = time.monotonic()
+                    rows, errs = store.threads.list_report(limit=50)
+                    elapsed = time.monotonic() - t0
+                finally:
+                    enabled["on"] = False
+                assert len(rows) == 50
+                assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+                assert elapsed < 1.0
+                assert write_ops() == []
+            finally:
+                writer.rollback()
+
+        for _ in range(6):
+            if index.maintain()["coverage"] == "complete":
+                break
+        else:
+            pytest.fail("index did not converge after cross-process display update")
+
+        # 3 consecutive uncontested cross-process display updates + list_report(50): 0 write txns, 0 DML.
+        for idx_step, t in enumerate(threads[-3:]):
+            run_child_display(t.thread_id, 14300 + idx_step)
+            stmts.clear()
+            enabled["on"] = True
+            try:
+                rows, errs = store.threads.list_report(limit=50)
+            finally:
+                enabled["on"] = False
+            assert len(rows) == 50
+            assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+            assert write_ops() == []
+
+        for _ in range(6):
+            if index.maintain()["coverage"] == "complete":
+                break
+        else:
+            pytest.fail("index did not converge after 3 cross-process display updates")
+        rows, errs = store.threads.list_report(limit=50)
+        assert len(rows) == 50 and errs == []
+
+
+def test_cross_process_create_during_display_and_same_size_dirty_marker(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    assert not index._publish_dirty_path.exists()
+
+    target_file = store.storage.thread_path(threads[0].thread_id)
+    orig_update = store_threads.update_json_file_atomic
+    created_info: dict[str, object] = {}
+
+    def sync_point(path, mutator, *args, **kwargs):
+        def wrapped(payload):
+            result = mutator(payload)
+            if Path(path) == target_file:
+                child_code = (
+                    "import json, sys; from pathlib import Path; "
+                    "from agent_py_agent.agent.conversation import ConversationStore; "
+                    "t = ConversationStore(Path(sys.argv[1])).threads.create(canonical_user_id='u1', title='ext-new'); "
+                    "print(json.dumps({'id': t.thread_id}))"
+                )
+                proc = subprocess.run(
+                    [*_child_python_cmd(), "-c", child_code, str(store.storage.root)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                )
+                created_info.update(json.loads(proc.stdout))
+                created_info["publish_failed_logged"] = (
+                    "THREAD_INDEX_PUBLISH_FAILED" in proc.stderr and "locked" in proc.stderr
+                )
+            return result
+
+        return orig_update(path, wrapped, *args, **kwargs)
+
+    with closing(sqlite3.connect(index.path, timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            with patch.object(store_threads, "update_json_file_atomic", sync_point):
+                assert save_context_usage_snapshot(store, threads[0], _usage_payload(17_000)) is True
+        finally:
+            writer.rollback()
+
+    assert created_info.get("publish_failed_logged") is True
+    assert index._publish_dirty_path.exists()
+    new_tid = str(created_info["id"])
+
+    # After unlock, repeated list_report calls must stay PARTIAL (never falsely empty errors while missing new_tid).
+    for _ in range(3):
+        rows, errs = store.threads.list_report(limit=50)
+        assert len(rows) == 50
+        assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+
+    for _ in range(6):
+        if index.maintain()["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("index did not converge after cross-process publish failure")
+
+    rows, errs = store.threads.list_report(limit=50)
+    assert errs == []
+    assert rows[-1].thread_id == new_tid
+
+    # Simulated same-st_size cross-process publish failure (e.g. ext4 fixed-size dir or swap) caught via .dirty:
+    # Even if a same-process display transition matches dir_stamp_before -> dir_stamp_after with identical st_size,
+    # unacknowledged .dirty must force THREAD_INDEX_PARTIAL until maintain() converges and acks .dirty.
+    s_before = sli_mod._stamp(store.storage.threads_dir)
+    parts = s_before.split(":")
+    s_same_size = f"{parts[0]}:{parts[1]}:{parts[2]}:{int(parts[3]) + 10}:{int(parts[4]) + 10}"
+    sli_mod.record_display_dir_transition(store.storage.threads_dir, s_before, s_same_size)
+    assert sli_mod._is_verified_display_dir_transition(str(index._resolved_root), s_before, s_same_size) is True
+
+    child_dirty = (
+        "import sys; from pathlib import Path; "
+        "from agent_py_agent.agent.conversation import ConversationStore; "
+        "from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex; "
+        "ThreadReadIndex(ConversationStore(Path(sys.argv[1])).threads).mark_publish_dirty()"
+    )
+    subprocess.run([*_child_python_cmd(), "-c", child_dirty, str(store.storage.root)], check=True, timeout=30)
+    real_stamp = sli_mod._stamp
+
+    def same_size_stamp(p: Path) -> str:
+        if Path(p) == store.storage.threads_dir:
+            return s_same_size
+        return real_stamp(p)
+
+    with patch.object(sli_mod, "_stamp", same_size_stamp):
+        rows, errs = store.threads.list_report(limit=50)
+    assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+    for _ in range(6):
+        if index.maintain()["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("index did not converge after same-size .dirty")
+    rows, errs = store.threads.list_report(limit=50)
+    assert errs == [] and rows[-1].thread_id == new_tid
+
+
+def test_warmed_scope_nonblocking_borrow_fails_fast_and_restores_busy_timeout(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+
+    with sqlite_connection_scope(True):
+        # Warm both writable and read-only scoped connections with normal 5000ms busy_timeout.
+        t_warm = store.threads.create(canonical_user_id="u1", title="warm-timeout-test")
+        for _ in range(6):
+            if index.maintain()["coverage"] == "complete":
+                break
+        rows, errs = store.threads.list_report(limit=50)
+        assert len(rows) == 50 and errs == []
+
+        # Create an unpublished thread on disk so index.maintain(budget=...) must enter BEGIN IMMEDIATE.
+        ext_path = store.storage.thread_path("thread-ext-timeout")
+        ext_payload = t_warm.to_dict()
+        ext_payload["thread_id"] = "thread-ext-timeout"
+        ext_payload["updated_at"] = t_warm.updated_at + 10.0
+        ext_path.write_text(json.dumps(ext_payload), encoding="utf-8")
+
+        with closing(sqlite3.connect(index.path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                budget = RetentionScanBudget(128, 1024 * 1024, time.monotonic() + 5.0)
+                t0 = time.monotonic()
+                with pytest.raises(sqlite3.OperationalError):
+                    index.maintain(budget=budget)
+                assert time.monotonic() - t0 < 1.0
+
+                # Non-blocking read borrow on reused RO connection also restores 5000ms on exit.
+                with index._connection(read_only=True, blocking=False) as ro_conn:
+                    assert ro_conn is not None
+                    assert ro_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+                with index._connection(read_only=True, blocking=True) as ro_conn:
+                    assert ro_conn is not None
+                    assert ro_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+                # Non-blocking write borrow directly on reused writable connection must fail fast and restore 5000ms.
+                t1 = time.monotonic()
+                with pytest.raises(sqlite3.OperationalError):
+                    with index._connection(blocking=False) as rw_conn:
+                        assert rw_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+                        rw_conn.execute("BEGIN IMMEDIATE")
+                assert time.monotonic() - t1 < 1.0
+            finally:
+                writer.rollback()
+
+        # Subsequent normal blocking write/publish inside the same warmed scope must still observe busy_timeout=5000
+        # and wait through brief contention rather than failing immediately with timeout=0.
+        with index._scoped_write_connection() as scoped_conn:
+            assert scoped_conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+        holder_ready = threading.Event()
+        holder_done = threading.Event()
+
+        def brief_holder() -> None:
+            with closing(sqlite3.connect(index.path, timeout=0)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                holder_ready.set()
+                time.sleep(0.15)
+                lock.rollback()
+            holder_done.set()
+
+        t_hold = threading.Thread(target=brief_holder)
+        t_hold.start()
+        try:
+            assert holder_ready.wait(5.0)
+            updated = store.threads.update_atomic(
+                t_warm.thread_id, lambda row: replace(row, updated_at=row.updated_at + 50.0)
+            )
+        finally:
+            t_hold.join(5.0)
+        assert not t_hold.is_alive() and holder_done.is_set()
+
+        for _ in range(6):
+            if index.maintain()["coverage"] == "complete":
+                break
+        else:
+            pytest.fail("index did not converge after non-blocking borrow test")
+        rows, errs = store.threads.list_report(limit=50)
+        assert not errs and rows[-1].thread_id == updated.thread_id

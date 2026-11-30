@@ -31,7 +31,7 @@ from .models import (
     ConversationThread,
     new_id,
 )
-from .session_list_index import _stamp, record_display_dir_transition
+from .session_list_index import _stamp, clear_display_dir_transitions, record_display_dir_transition
 from .store_index import _file_fingerprint
 from .store_io import (
     LEDGER_ARCHIVE_DIR,
@@ -142,6 +142,7 @@ def _evict_idle_dir_mutation_roots() -> None:
 
 
 def _enter_non_display_mutation(root_key: str) -> None:
+    clear_display_dir_transitions(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:
@@ -154,6 +155,8 @@ def _enter_non_display_mutation(root_key: str) -> None:
 
 
 def _exit_non_display_mutation(root_key: str, *, mutated: bool = True) -> None:
+    if mutated:
+        clear_display_dir_transitions(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:
@@ -175,6 +178,7 @@ def _snapshot_dir_mutation(root_key: str) -> tuple[int, int]:
 
 
 def _bump_dir_mutation_seq(root_key: str) -> None:
+    clear_display_dir_transitions(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:

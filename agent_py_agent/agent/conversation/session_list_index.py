@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import itertools
 import json
 import math
 import os
@@ -16,7 +15,7 @@ import stat
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -57,6 +56,7 @@ _LIST_PROJECTION_DDL_LOCK = threading.Lock()
 # 稳态只读探针的进程内滚动游标（LRU 有界），避免每次只读页向 SQLite 写入 probe_after。
 _PROBE_AFTER_MEMO_ENTRIES = 4096
 _PROBE_AFTER_MEMO: OrderedDict[Path, str] = OrderedDict()
+_PENDING_REPAIR_HINTS: OrderedDict[Path, OrderedDict[str, None]] = OrderedDict()
 _PROBE_AFTER_LOCK = threading.Lock()
 # S4-5c：本进程定位投影发布失败（规范写入已落盘、投影没跟上）时的唤醒钩子；Gateway 读视图维护据此退出空载退避。
 _PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
@@ -66,16 +66,14 @@ _DISPLAY_DIR_TRANSITIONS_MAX_ROOTS = 4096
 _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT = 512
 _DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT = 16
 _DISPLAY_DIR_TRANSITIONS_LOCK = threading.Lock()
-_DISPLAY_EPOCH_COUNTER = itertools.count(1)
 
 
 class _DisplayTransitionRootState:
-    __slots__ = ("epochs", "origin_to_epoch", "stamps")
+    __slots__ = ("edges", "adj")
 
     def __init__(self) -> None:
-        self.epochs: OrderedDict[int, str] = OrderedDict()
-        self.origin_to_epoch: dict[str, int] = {}
-        self.stamps: OrderedDict[str, int] = OrderedDict()
+        self.edges: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self.adj: dict[str, set[str]] = {}
 
 
 _DISPLAY_DIR_TRANSITIONS: OrderedDict[str, _DisplayTransitionRootState] = OrderedDict()
@@ -85,22 +83,32 @@ def _resolved_display_root_key(root: Path | str) -> str:
     return str(Path(root).resolve(strict=False))
 
 
-def _evict_display_epoch_if_needed(state: _DisplayTransitionRootState) -> None:
-    while len(state.epochs) > _DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT:
-        old_epoch, old_origin = state.epochs.popitem(last=False)
-        if state.origin_to_epoch.get(old_origin) == old_epoch:
-            state.origin_to_epoch.pop(old_origin, None)
-        stale = [stamp for stamp, epoch_id in state.stamps.items() if epoch_id == old_epoch]
-        for stamp in stale:
-            state.stamps.pop(stamp, None)
+def _parse_display_dir_stamp(stamp: str) -> tuple[str, str, str, str, str] | None:
+    if not isinstance(stamp, str) or not stamp or stamp == "missing":
+        return None
+    parts = stamp.split(":")
+    if len(parts) != 5 or any(not part for part in parts):
+        return None
+    return (parts[0], parts[1], parts[2], parts[3], parts[4])
+
+
+def clear_display_dir_transitions(root: Path | str) -> None:
+    """在进程内结构性变更时清除该根缓存的展示目录戳有向图。"""
+    root_key = _resolved_display_root_key(root)
+    with _DISPLAY_DIR_TRANSITIONS_LOCK:
+        _DISPLAY_DIR_TRANSITIONS.pop(root_key, None)
 
 
 def record_display_dir_transition(root: Path | str, before_stamp: str, after_stamp: str) -> None:
-    """登记一次已核验的纯展示目录戳转移，支持连续展示更新链路。"""
-    if (not before_stamp or not after_stamp or before_stamp == after_stamp
-            or before_stamp == "missing" or after_stamp == "missing"):
+    """登记一次已核验的纯展示目录戳有向边，支持同根乱序到达的连续展示更新。"""
+    before_parts = _parse_display_dir_stamp(before_stamp)
+    after_parts = _parse_display_dir_stamp(after_stamp)
+    if before_parts is None or after_parts is None or before_stamp == after_stamp:
+        return
+    if before_parts[:3] != after_parts[:3]:
         return
     root_key = _resolved_display_root_key(root)
+    edge = (before_stamp, after_stamp)
     with _DISPLAY_DIR_TRANSITIONS_LOCK:
         state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
         if state is None:
@@ -110,73 +118,55 @@ def record_display_dir_transition(root: Path | str, before_stamp: str, after_sta
         while len(_DISPLAY_DIR_TRANSITIONS) > _DISPLAY_DIR_TRANSITIONS_MAX_ROOTS:
             _DISPLAY_DIR_TRANSITIONS.popitem(last=False)
 
-        epoch = state.stamps.get(before_stamp)
-        if epoch is None:
-            epoch = state.origin_to_epoch.get(before_stamp)
-        if epoch is None:
-            epoch = next(_DISPLAY_EPOCH_COUNTER)
-            state.epochs[epoch] = before_stamp
-            state.origin_to_epoch[before_stamp] = epoch
-            _evict_display_epoch_if_needed(state)
+        if edge in state.edges:
+            state.edges.move_to_end(edge)
         else:
-            state.epochs.move_to_end(epoch)
-
-        existing_origin_epoch = state.origin_to_epoch.get(after_stamp)
-        if existing_origin_epoch is not None and existing_origin_epoch != epoch:
-            state.origin_to_epoch.pop(after_stamp, None)
-        state.stamps[before_stamp] = epoch
-        state.stamps.move_to_end(before_stamp)
-        state.stamps[after_stamp] = epoch
-        state.stamps.move_to_end(after_stamp)
-        while len(state.stamps) > _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT:
-            state.stamps.popitem(last=False)
-
-
-def _pin_display_dir_stamp(root_key: str, stamp: str) -> None:
-    if not stamp or stamp == "missing":
-        return
-    with _DISPLAY_DIR_TRANSITIONS_LOCK:
-        state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
-        if state is None:
-            return
-        epoch = state.stamps.get(stamp)
-        if epoch is None:
-            return
-        old_origin = state.epochs.get(epoch)
-        if old_origin is not None and old_origin != stamp and state.origin_to_epoch.get(old_origin) == epoch:
-            state.origin_to_epoch.pop(old_origin, None)
-        state.epochs[epoch] = stamp
-        state.epochs.move_to_end(epoch)
-        state.origin_to_epoch[stamp] = epoch
-        state.stamps.move_to_end(stamp)
+            state.edges[edge] = None
+            targets = state.adj.get(before_stamp)
+            if targets is None:
+                targets = set()
+                state.adj[before_stamp] = targets
+            targets.add(after_stamp)
+            while len(state.edges) > _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT:
+                old_before, old_after = state.edges.popitem(last=False)
+                old_targets = state.adj.get(old_before)
+                if old_targets is not None:
+                    old_targets.discard(old_after)
+                    if not old_targets:
+                        state.adj.pop(old_before, None)
 
 
 def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, current_dir_stamp: str) -> bool:
-    if (not meta_dir_stamp or not current_dir_stamp
-            or meta_dir_stamp == "missing" or current_dir_stamp == "missing"):
+    meta_parts = _parse_display_dir_stamp(meta_dir_stamp)
+    current_parts = _parse_display_dir_stamp(current_dir_stamp)
+    if meta_parts is None or current_parts is None:
         return False
     if meta_dir_stamp == current_dir_stamp:
         return True
+    if meta_parts[:3] != current_parts[:3]:
+        return False
     with _DISPLAY_DIR_TRANSITIONS_LOCK:
         state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
         if state is None:
             return False
         _DISPLAY_DIR_TRANSITIONS.move_to_end(root_key)
-        e_meta = state.stamps.get(meta_dir_stamp)
-        if e_meta is None:
-            e_meta = state.origin_to_epoch.get(meta_dir_stamp)
-        e_cur = state.stamps.get(current_dir_stamp)
-        if e_cur is None:
-            e_cur = state.origin_to_epoch.get(current_dir_stamp)
-        if e_meta is None or e_cur is None or e_meta != e_cur:
+        if meta_dir_stamp not in state.adj:
             return False
-        if e_meta in state.epochs:
-            state.epochs.move_to_end(e_meta)
-        if meta_dir_stamp in state.stamps:
-            state.stamps.move_to_end(meta_dir_stamp)
-        if current_dir_stamp in state.stamps:
-            state.stamps.move_to_end(current_dir_stamp)
-        return True
+        queue = deque([meta_dir_stamp])
+        visited = {meta_dir_stamp}
+        max_visits = len(state.edges) + 1
+        while queue and len(visited) <= max_visits:
+            node = queue.popleft()
+            neighbors = state.adj.get(node)
+            if not neighbors:
+                continue
+            if current_dir_stamp in neighbors:
+                return True
+            for nxt in neighbors:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        return False
 
 
 class _ListProjectionNeedsMigration(Exception):
@@ -224,6 +214,40 @@ def _clear_probe_after(path: Path) -> None:
     key = _probe_key(path)
     with _PROBE_AFTER_LOCK:
         _PROBE_AFTER_MEMO.pop(key, None)
+
+
+def _record_probe_repair_hints(path: Path, rel_paths: list[str] | tuple[str, ...]) -> None:
+    if not rel_paths:
+        return
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        bucket = _PENDING_REPAIR_HINTS.get(key)
+        if bucket is None:
+            bucket = OrderedDict()
+            _PENDING_REPAIR_HINTS[key] = bucket
+        _PENDING_REPAIR_HINTS.move_to_end(key)
+        while len(_PENDING_REPAIR_HINTS) > _PROBE_AFTER_MEMO_ENTRIES:
+            _PENDING_REPAIR_HINTS.popitem(last=False)
+        for rel in rel_paths:
+            if rel in bucket:
+                bucket.move_to_end(rel)
+            else:
+                bucket[rel] = None
+                while len(bucket) > 128:
+                    bucket.popitem(last=False)
+
+
+def _pop_probe_repair_hints(path: Path) -> list[str]:
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        bucket = _PENDING_REPAIR_HINTS.pop(key, None)
+        return list(bucket.keys()) if bucket else []
+
+
+def _clear_probe_repair_hints(path: Path) -> None:
+    key = _probe_key(path)
+    with _PROBE_AFTER_LOCK:
+        _PENDING_REPAIR_HINTS.pop(key, None)
 
 
 def _ensure_wal_journal_mode(conn: sqlite3.Connection, *, timeout: float) -> None:
@@ -314,6 +338,44 @@ class SessionListIndex:
         self._resolved_root = self.root.resolve()
         self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
 
+    @property
+    def _publish_dirty_path(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.dirty")
+
+    def mark_publish_dirty(self) -> None:
+        """原子写入跨进程发布失败脏标记（仅在 publish 失败异常分支调用，正常路径绝不创建）。"""
+        dirty_path = self._publish_dirty_path
+        parent = dirty_path.parent
+        tmp_path: Path | None = None
+        try:
+            ensure_private_dir(parent)
+            tmp_name = f".{dirty_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+            tmp_path = parent / tmp_name
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                payload = f"{time.time_ns()}:{os.getpid()}:{uuid.uuid4().hex}\n".encode("ascii")
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, dirty_path)
+            tmp_path = None
+        except (OSError, ValueError):
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _dirty_stamp(self) -> str:
+        try:
+            return _stamp(self._publish_dirty_path)
+        except ValueError:
+            return "invalid"
+
+    def _has_unacked_publish_dirty(self, conn) -> bool:
+        dirty_stamp = self._dirty_stamp()
+        return dirty_stamp != "missing" and dirty_stamp != self._meta(conn, "publish_dirty_ack")
+
     def _ddl_cache_key(self) -> tuple[str, int, int, str] | None:
         try:
             info = self.path.lstat()
@@ -378,7 +440,11 @@ class SessionListIndex:
                 connect = self._open_projection if blocking else lambda: self._open_projection(timeout=0)
                 scope = scoped_connection(self.path, False, connect, rebuild_projection=self._projection_rebuild_proof,
                                           admission_wait_seconds=None if blocking else 0.0)
+            target_ms = 0 if (projection_page or not blocking) else 5000
             with scope as conn:
+                prev_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                if prev_ms != target_ms:
+                    conn.execute(f"PRAGMA busy_timeout={target_ms}").close()
                 try:
                     yield conn
                     if conn.in_transaction:
@@ -387,10 +453,18 @@ class SessionListIndex:
                     if conn.in_transaction:
                         conn.rollback()
                     raise
+                finally:
+                    if prev_ms != target_ms:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                            conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
+                        except sqlite3.Error:
+                            pass
 
     @contextmanager
     def _read_connection(self, *, blocking=True):
-        """无锁 WAL 只读快路：不持 locked_json_path、不写 PRAGMA（复用时）、不调用 commit。"""
+        """无锁 WAL 只读快路：不持 locked_json_path、不写数据页；每次借用按需施加并还原 busy_timeout。"""
         try:
             info = self.path.lstat()
         except FileNotFoundError:
@@ -405,6 +479,7 @@ class SessionListIndex:
         identity = (info.st_dev, info.st_ino)
         timeout_s = 5.0 if blocking else 0.0
         target_ms = 5000 if blocking else 0
+        prev_ms = target_ms
 
         def connect():
             raw = sqlite_scope.connect_projection_sqlite(self.path, read_only=True, timeout=timeout_s, reusable=True)
@@ -415,17 +490,16 @@ class SessionListIndex:
                     raise _ListProjectionNeedsMigration(str(mode))
                 raw.execute("PRAGMA query_only=ON").close()
                 raw.execute("PRAGMA cache_size=-1024").close()
-                if hasattr(raw, "__dict__"):
-                    raw._b2_busy_timeout_ms = target_ms
                 return raw
             except BaseException as error:
                 _close_failed_factory(raw, error)
                 raise
 
         def prepare(conn):
-            if hasattr(conn, "__dict__") and getattr(conn, "_b2_busy_timeout_ms", target_ms) != target_ms:
+            nonlocal prev_ms
+            prev_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            if prev_ms != target_ms:
                 conn.execute(f"PRAGMA busy_timeout={target_ms}").close()
-                conn._b2_busy_timeout_ms = target_ms
             conn.execute("BEGIN").close()
 
         from contextlib import ExitStack
@@ -460,8 +534,16 @@ class SessionListIndex:
             try:
                 yield conn
             finally:
-                if conn is not None and conn.in_transaction:
-                    conn.rollback()
+                if conn is not None:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    finally:
+                        if prev_ms != target_ms:
+                            try:
+                                conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
+                            except sqlite3.Error:
+                                pass
 
     @contextmanager
     def _scoped_write_connection(self, *, lock_held=False):
@@ -499,7 +581,13 @@ class SessionListIndex:
                     _close_failed_factory(raw, error)
                     raise
 
+            prev_ms = 5000
+
             def prepare(conn):
+                nonlocal prev_ms
+                prev_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                if prev_ms != 5000:
+                    conn.execute("PRAGMA busy_timeout=5000").close()
                 self._ensure_projection_ready(conn, seed_revision=False)
                 if conn.execute("SELECT 1 FROM meta WHERE key='revision'").fetchone() is None:
                     conn.execute("INSERT OR IGNORE INTO meta VALUES ('revision', ?)", (str(time.time_ns()),))
@@ -520,6 +608,14 @@ class SessionListIndex:
                     if conn.in_transaction:
                         conn.rollback()
                     raise
+                finally:
+                    if prev_ms != 5000:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                            conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
+                        except sqlite3.Error:
+                            pass
 
     def _projection_rebuild_proof(self):
         return _stamp(self.root) if self.root.is_dir() else None
@@ -913,22 +1009,24 @@ class SessionListIndex:
 
     def _start_pass(self, conn, directory):
         _clear_probe_after(self.path)
+        _clear_probe_repair_hints(self.path)
         self._put_meta(conn, "directory", directory)
         self._put_meta(conn, "directory_cursor", "{}")
         self._put_meta(conn, "offset", 0)
         self._put_meta(conn, "complete", 0)
         self._put_meta(conn, "generation", int(self._meta(conn, "generation", "0")) + 1)
         self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
+        self._put_meta(conn, "pass_dirty_stamp", self._dirty_stamp())
         if self._continues_pass:
             self._put_meta(conn, "pass_dirty", 0)
-        if not self._tracks_task_changes and type(self)._record is SessionListIndex._record:
-            _pin_display_dir_stamp(str(self._resolved_root), directory)
 
     # LLM: 重建和游标版本在同一连接事务提交；每批成员变化都废弃前一批的游标。
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
     def _refresh(self, conn, *, budget=None, ensure_progress=False) -> bool:
         current = _stamp(self.root)
-        if self._meta(conn, "directory") == current and self._meta(conn, "complete", "0") == "1":
+        if (self._meta(conn, "directory") == current
+                and self._meta(conn, "complete", "0") == "1"
+                and not self._has_unacked_publish_dirty(conn)):
             if ensure_progress:
                 return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
             return not (self._probe_file_identities(conn) if budget is None
@@ -936,13 +1034,19 @@ class SessionListIndex:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
             current = _stamp(self.root)
-            if self._meta(conn, "directory") == current and self._meta(conn, "complete", "0") == "1":
+            if (self._meta(conn, "directory") == current
+                    and self._meta(conn, "complete", "0") == "1"
+                    and not self._has_unacked_publish_dirty(conn)):
                 conn.rollback()
                 if ensure_progress:
                     return not self._probe_file_identities(conn, budget=budget, ensure_progress=True)
                 return not (self._probe_file_identities(conn) if budget is None
                             else self._probe_file_identities(conn, budget=budget))
-        if self._meta(conn, "directory") != current:
+        dirty_now = self._dirty_stamp()
+        if (self._meta(conn, "directory") != current
+                or self._meta(conn, "complete", "0") == "1"
+                or (self._meta(conn, "pass_dirty_stamp", "missing") != dirty_now
+                    and (not self._continues_pass or self._meta(conn, "directory_cursor") in ("", "{}")))):
             if (self._continues_pass and self._meta(conn, "complete", "0") != "1"
                     and self._meta(conn, "directory_cursor") not in ("", "{}")):
                 self._put_meta(conn, "pass_dirty", 1)
@@ -997,7 +1101,9 @@ class SessionListIndex:
             if path is not None:
                 self._refresh_entry(conn, path, generation)
         changed = conn.total_changes > before
-        complete = exhausted and current == _stamp(self.root)
+        pass_dirty_stamp = self._meta(conn, "pass_dirty_stamp", "missing")
+        dirty_unchanged = self._dirty_stamp() == pass_dirty_stamp
+        complete = exhausted and current == _stamp(self.root) and dirty_unchanged
         ended = complete
         if self._continues_pass:
             ended = exhausted
@@ -1042,6 +1148,8 @@ class SessionListIndex:
             if self._continues_pass and settled and not complete:
                 self._put_meta(conn, "passes_completed", int(self._meta(conn, "passes_completed", "0")) + 1)
                 self._start_pass(conn, _stamp(self.root))
+        if complete:
+            self._put_meta(conn, "publish_dirty_ack", pass_dirty_stamp)
         # entries 的写入或最终清理与版本一起提交，不能签发跨批仍有效的旧游标。
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
@@ -1125,12 +1233,41 @@ class SessionListIndex:
     def _probe_file_identities(self, conn, *, budget=None, ensure_progress=False):
         # 老写者可原位改正文而不改变目录mtime。每页只stat两个引用，循环游标落进程内/原投影；
         # 仅发现变化时写入 SQLite，避免稳态读触发写事务。
+        changed = False
+        hints = _pop_probe_repair_hints(self.path)
+        if hints:
+            try:
+                for pos, rel in enumerate(hints):
+                    if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                        _record_probe_repair_hints(self.path, hints[pos:])
+                        break
+                    path = self.root / rel
+                    known = conn.execute("SELECT stamp FROM entries WHERE path=?", (rel,)).fetchone()
+                    version = _stamp(path)
+                    mismatched = known is None or version != known[0]
+                    record_bytes = path.lstat().st_size if version != "missing" and mismatched else 0
+                    if ensure_progress and record_bytes > budget.max_bytes - budget.size:
+                        _record_probe_repair_hints(self.path, hints[pos:])
+                        break
+                    if budget is not None:
+                        budget.charge(entries=1, size=record_bytes)
+                    if mismatched:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                        if self._tracks_task_changes and _stamp(path) == "missing":
+                            self._task_publication(conn, rel, deleted=True)
+                        self._record(conn, path, int(self._meta(conn, "generation", "0")))
+                        changed = True
+            except BaseException:
+                _record_probe_repair_hints(self.path, hints)
+                raise
+
         after = _get_probe_after(self.path, lambda: self._meta(conn, "probe_after"))
         rows = conn.execute("SELECT path,stamp FROM entries WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
         if not rows:
             rows = conn.execute("SELECT path,stamp FROM entries ORDER BY path LIMIT 2").fetchall()
-        changed = False
         checked = []
+        row_changed = False
         for row in rows:
             if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
                 break
@@ -1149,12 +1286,14 @@ class SessionListIndex:
                     self._task_publication(conn, row["path"], deleted=True)
                 self._record(conn, path, int(self._meta(conn, "generation", "0")))
                 changed = True
+                row_changed = True
         next_after = checked[-1]["path"] if checked else ""
         if checked or not rows:
             _set_probe_after(self.path, next_after)
-        if changed:
+        if row_changed:
             self._put_meta(conn, "probe_after", next_after)
-            self._put_meta(conn, "revision", int(self._meta(conn, "revision")) + 1)
+        if changed:
+            self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         return changed
 
     def _fast_row_still_matches_source(self, row, path: Path) -> bool:
@@ -1175,6 +1314,8 @@ class SessionListIndex:
 
     def _readonly_index_ready(self, conn) -> tuple[bool, list[str]]:
         if "_refresh" in self.__dict__ or "_probe_file_identities" in self.__dict__:
+            return False, []
+        if self._has_unacked_publish_dirty(conn):
             return False, []
         meta_dir = self._meta(conn, "directory")
         current_dir = _stamp(self.root)
