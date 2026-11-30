@@ -15,6 +15,9 @@ from agent_py_agent.agent.conversation import compact_checkpoint_scan as scan
 from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
 
 
 def _drive_compact_lane(case, *, predicate=lambda: True, cursor=None, **kwargs):
@@ -468,6 +471,7 @@ def test_node_batch_refuses_copied_context_on_another_thread(tmp_path):
     assert index.get(reference, 'key') is True
 
 
+@pytest.mark.usefixtures("sqlite_cache_room")
 @pytest.mark.parametrize('history', [1, 240, 10000])
 def test_persistent_node_read_write_connections_do_not_grow_with_history(tmp_path, monkeypatch, history):
     import sqlite3

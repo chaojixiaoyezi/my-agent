@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
+from agent_py_agent.agent.concurrency import daemon_executor
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 
 
@@ -40,7 +41,8 @@ class _Handler(BaseHTTPRequestHandler):
 @contextmanager
 def _listener(*, selector):
     server = GatewayBoundedHTTPServer(('127.0.0.1', 0), _Handler,
-        config=SimpleNamespace(gateway_http_max_request_workers=128),
+        # 轮询间隔为 0.16 秒，留住承接轮询的工位，其余工位在观测窗口内退役。
+        config=SimpleNamespace(gateway_http_max_request_workers=128, gateway_worker_idle_retire_seconds=1.0),
         control_lane_workers=2 if selector else 0)
     server.active = 0
     server.release = threading.Event()
@@ -121,11 +123,14 @@ def _exercise(assert_retirement, *, selector=True):
             assert not previous.intersection(server._request_executor._threads)
 
 
-def test_ordinary_http_workers_retire_and_rewarm_after_real_burst():
+def test_ordinary_http_workers_retire_and_rewarm_after_real_burst(monkeypatch):
+    # 这两个用例验证无常驻核心的监听器，退役下限须为零。
+    monkeypatch.setattr(daemon_executor, '_core_resident_threads', 0)
     _exercise(assert_retirement=True)
 
 
-def test_plain_listener_uses_recently_idle_worker_before_spawning():
+def test_plain_listener_uses_recently_idle_worker_before_spawning(monkeypatch):
+    monkeypatch.setattr(daemon_executor, '_core_resident_threads', 0)
     _exercise(assert_retirement=True, selector=False)
 
 
@@ -134,8 +139,6 @@ if __name__ == '__main__':
 
 
 def test_cancelled_item_reuses_newborn_ordinary_http_worker(monkeypatch):
-    from agent_py_agent.agent.concurrency import daemon_executor
-
     original = daemon_executor._daemon_worker
     started = threading.Event()
     allow_take = threading.Event()

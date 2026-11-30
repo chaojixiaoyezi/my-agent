@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import time
 from contextlib import closing
 from dataclasses import replace
@@ -104,8 +105,9 @@ def test_approval_list_pages_past_processing_scan_cap(tmp_path, monkeypatch):
 
 
 def _child_process(*args):
+    gil_options = ("-X", "gil=0") if sysconfig.get_config_var("Py_GIL_DISABLED") else ()
     subprocess.run(
-        [sys.executable, "-X", "gil=0", "-c", *args],
+        [sys.executable, *gil_options, "-c", *args],
         check=True, capture_output=True, text=True, timeout=30,
     )
 

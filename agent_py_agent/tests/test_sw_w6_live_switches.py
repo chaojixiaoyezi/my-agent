@@ -19,6 +19,7 @@ from agent_py_agent.agent.audit.logger import AuditLogger, LogParams
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.capability import runtime_config_reload as capability
 from agent_py_agent.agent.common.cache_freshness import CACHE_TRUST_AGE_SECONDS
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.settings import live_switches as live
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.runtime_guard_config import runtime_guard_policy
@@ -224,7 +225,9 @@ def test_run_refreshes_guard_policy_on_agent_and_tools(tmp_path, enabled):
 
     _write(policy_path, json.dumps({"schema_version": "deployment-policy.v1", "revision": 2,
                                   "runtime_guards": {"terminal_block_enabled": enabled}}))
-    result = runtime._run_once_with_params(agent, "核对本轮部署守卫", runtime.RunParams(save=False))
+    result = finish_immediate_steps(runtime._run_once_with_params(
+        agent, "核对本轮部署守卫", runtime.RunParams(save=False), park=False,
+    ))
 
     assert result.runtime_status == "ok"
     assert agent.config.runtime_guard_policy is not previous
@@ -341,7 +344,9 @@ def test_run_start_refreshes_before_tool_preparation(tmp_path, monkeypatch, cont
     monkeypatch.setattr(runtime, "_prepare_runtime_context", lambda *args: seen.append(config.enable_tools))
     monkeypatch.setattr(runtime, "_runtime_loop_params", lambda *args: None)
     monkeypatch.setattr(runtime, "_execute_runtime_loop", lambda *args: SimpleNamespace(native_compact_carry=None))
-    assert runtime._run_once_with_params(agent, "hello", runtime.RunParams(context_scope=context_scope)) is result
+    assert finish_immediate_steps(runtime._run_once_with_params(
+        agent, "hello", runtime.RunParams(context_scope=context_scope), park=False,
+    )) is result
     assert seen == [False]
 
 
@@ -609,7 +614,9 @@ def test_run_start_does_not_prepare_tools_for_scoped_restriction(tmp_path, monke
     monkeypatch.setattr(runtime, "_prepare_runtime_context", lambda *args: seen.append(config.enable_tools))
     monkeypatch.setattr(runtime, "_runtime_loop_params", lambda *args: None)
     monkeypatch.setattr(runtime, "_execute_runtime_loop", lambda *args: SimpleNamespace(native_compact_carry=None))
-    assert runtime._run_once_with_params(agent, "核对工具限制", runtime.RunParams(context_scope=context_scope)) is result
+    assert finish_immediate_steps(runtime._run_once_with_params(
+        agent, "核对工具限制", runtime.RunParams(context_scope=context_scope), park=False,
+    )) is result
     assert seen == [False]
     assert config.config_source_for("enable_tools")["source"] == str(overlay)
 
@@ -705,7 +712,11 @@ def test_model_projected_normal_turns_refresh_before_tool_preparation(tmp_path, 
     _write(path, f"enable_tools: {str(not initial).lower()}\nmemory_curator_enabled: false\n")
     enabled = initial if owner_override else not initial
     for turn in range(2):
-        result = agent.run(f"核对本轮工具开关 {turn}", save=False, task_attributes={"conversation_thread_id": thread_id})
+        # 用一个真实工具核对投影与准备顺序，避免任务无关的全量工具契约挤占 Echo 的测试窗口。
+        result = agent.run(
+            f"核对本轮工具开关 {turn}", save=False, allowed_tools=["read_file"],
+            task_attributes={"conversation_thread_id": thread_id},
+        )
         assert result.runtime_status == "ok"
         assert len(prepared) == (turn + 1 if enabled else 0)
     assert all(value is enabled and source == {"source": "owner_model_profile", "priority": 90, "profile_id": profile_id}

@@ -20,6 +20,7 @@ import pytest
 from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams, RuntimeContextRequest
 from agent_py_agent.agent.agent_core.runtime.loop_support import _base_runtime_injections
+from agent_py_agent.agent.common.continuation import finish_immediate_steps
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.gateway_parts import control_service
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -491,7 +492,9 @@ def test_opt7_review_successful_turn_acknowledges_notice_only(tmp_path, monkeypa
 
     # LLM: 记录真实绑定传给执行接缝的提示，只把模型回答替换为本地桩，不声称实测了供应商。
     # 函数用途: 验证核实提示先到执行入口，再产生交接确认。
-    def run_once(_agent, _prompt, params):
+    def run_once(_agent, _prompt, params, *, park):
+        assert park is False
+        yield from ()
         seen.extend(params.inject or [])
         return SimpleNamespace(runtime_status="ok", runtime_reason="", runtime_source="gateway", tool_rounds=0)
 
@@ -506,10 +509,10 @@ def test_opt7_review_successful_turn_acknowledges_notice_only(tmp_path, monkeypa
             raise OSError("audit unavailable")
 
         monkeypatch.setattr(repo, "acknowledge_foreground_recovery_handoff", fail_ack)
-    result = runtime_mixin._run_with_params(owner, "继续", RunParams(
+    result = finish_immediate_steps(runtime_mixin._run_with_params(owner, "继续", RunParams(
         source="gateway", run_id=rec["run_id"], task_id="task-recover",
         task_attributes={"conversation_thread_id": "thread-recover"},
-    ))
+    ), park=False))
     assert result.runtime_status == "ok" and "run_command" in "\n".join(seen)
     with repo._runtime_connection() as conn:
         count = conn.execute("SELECT count(*) FROM runtime_events WHERE event_type='foreground_recovery_notice_delivered'").fetchone()[0]

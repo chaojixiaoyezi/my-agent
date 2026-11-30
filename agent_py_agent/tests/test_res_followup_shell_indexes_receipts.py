@@ -205,16 +205,17 @@ def test_index_change_between_cache_sample_and_append_invalidates_other_entities
     register()
     changed = replace(refs['tasks'][1], status='done')
     sampled, published = Event(), Event()
-    original_generation = indexes._index_file_generation
+    original_cached = indexes._index_record_cached
 
-    def generation_after_sample(source):
-        generation = original_generation(source)
+    def cached_after_sample(cache_key, fingerprint):
+        cached = original_cached(cache_key, fingerprint)
         if not sampled.is_set():
             sampled.set()
             assert published.wait(5), '并发写者未发表变更'
-        return generation
+        return cached
 
-    monkeypatch.setattr(indexes, '_index_file_generation', generation_after_sample)
+    # 第一次查询缓存发生在原 sidecar 锁外，第二次在锁内复核。
+    monkeypatch.setattr(indexes, '_index_record_cached', cached_after_sample)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(indexes.register_task_ref, home, changed)
         try:

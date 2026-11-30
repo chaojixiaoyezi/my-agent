@@ -17,6 +17,7 @@ def test_runtime_outer_failure_retains_same_native_cleanup_debt(tmp_path, monkey
     import time
     import urllib.request
 
+    from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
     from agent_py_agent.agent.gateway_parts.http_service import (
         GatewayHTTPServer,
@@ -24,8 +25,13 @@ def test_runtime_outer_failure_retains_same_native_cleanup_debt(tmp_path, monkey
     )
     from agent_py_agent.agent.gateway_parts.io import read_json_file
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-    from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+    from agent_py_agent.cli import gateway_loops
     from agent_py_agent.cli.models import GatewayRunContext
+
+    # 每个隔离 Gateway 有自己的会话钉住表；未结的原请求应保留在本次用例内。
+    admission = request_worker.GatewayAdmission()
+    monkeypatch.setattr(request_worker, 'admission', admission)
+    monkeypatch.setattr(gateway_loops, 'admission', admission)
 
     world = _foreground(tmp_path, kind='user')
     agent, repo = world.agent, world.agent.subagents.runtime_db
@@ -51,7 +57,7 @@ def test_runtime_outer_failure_retains_same_native_cleanup_debt(tmp_path, monkey
         raise outer_error
     monkeypatch.setattr(runtime_mixin, 'update_runtime_fact_terminal_if_enabled', fail_original_runtime_terminal)
     server = GatewayHTTPServer(0, world.paths, params=GatewayHTTPServerParams(agent=agent))
-    dispatcher = _RequestDispatcher(GatewayRunContext(agent, world.paths, tmp_path / 'synthetic.yaml'), world.paths)
+    dispatcher = gateway_loops._RequestDispatcher(GatewayRunContext(agent, world.paths, tmp_path / 'synthetic.yaml'), world.paths)
     server.start()
 
     def ask(message):

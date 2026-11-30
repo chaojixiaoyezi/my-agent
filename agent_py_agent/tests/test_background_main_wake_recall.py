@@ -47,6 +47,9 @@ from agent_py_agent.agent.delivery import (
 from agent_py_agent.agent.owner_scoped_pool import shared_active_owner_registry
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.support.sqlite_lease_assertions import (
+    sqlite_cache_room as sqlite_cache_room,
+)
 
 
 class _CapturingBackend:
@@ -879,6 +882,7 @@ def test_process_completion_preserves_patched_status_contract(tmp_path, monkeypa
 
 # LLM: 规划连接按owner跨拍复用，但提交前必须解除Context；异常隔离、关闭开关和停机均不能泄漏物理连接。
 # 函数用途: 验证连续两拍只建每owner一条连接，直到停机或禁用复用才关闭。
+@pytest.mark.usefixtures("sqlite_cache_room")
 @pytest.mark.parametrize('failure_stage', ['', 'prepare', 'ready'])
 def test_thread_tick_planning_reuses_sqlite_and_releases_scope(tmp_path, failure_stage):
     from agent_py_agent.agent.io import sqlite_scope

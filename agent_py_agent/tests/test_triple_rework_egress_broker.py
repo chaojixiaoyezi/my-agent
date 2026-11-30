@@ -326,7 +326,11 @@ def test_tunnel_dispatched_after_close_registers_nothing_and_is_closed(origin):
         broker._dispatch(listener, near)
         assert _wait_until(lambda: near.fileno() == -1 and listener.tunnels == 0)
         far.settimeout(_WAIT_SECONDS)
-        assert far.recv(4096) == b""
+        # 关闭时请求仍未读取，对端可能收到 EOF 或连接重置。
+        try:
+            assert far.recv(4096) == b""
+        except ConnectionResetError as exc:
+            assert exc.errno == errno.ECONNRESET
         snapshot = broker.snapshot()
         assert (snapshot["state"], snapshot["active_sockets"], snapshot["allowed_total"]) == ("closed", 0, 0)
     finally:
@@ -649,6 +653,7 @@ def test_pty_session_process_keeps_egress_route_after_plan_is_dropped(tmp_path, 
 def test_background_run_command_binds_egress_lease_to_hosted_process(tmp_path, monkeypatch, launch_fails):
     from agent_py_agent.agent.tooling import shell
     from agent_py_agent.agent.tooling.background_process_launch import HostedBackgroundProcess
+    from agent_py_agent.agent.tooling.process_registry import ProcessRegistry
     from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
 
     broker = _broker()
@@ -666,7 +671,9 @@ def test_background_run_command_binds_egress_lease_to_hosted_process(tmp_path, m
             raise RuntimeError("attach unconfirmed")  # 交接确认失败：结果未知，进程仍归后台
 
         monkeypatch.setattr(shell, "start_background_process", launch)
-        monkeypatch.setattr(shell, "process_registry", SimpleNamespace(attach=attach))
+        registry = ProcessRegistry()
+        monkeypatch.setattr(registry, "attach", attach)
+        monkeypatch.setattr(shell, "process_registry", registry)
         owner_home = str((tmp_path / "owner").resolve())
         outcome = shell.ShellTool(tmp_path)._start_background_command(
             "true", tmp_path, (None, None, None), ProcessAccessScope("owner-bg", "thread-bg", owner_home))
@@ -677,6 +684,7 @@ def test_background_run_command_binds_egress_lease_to_hosted_process(tmp_path, m
             _assert_one_route_retired(broker)
             return
         assert outcome.effect_outcome == "unknown"
+        assert outcome.reported_error_code == "BACKGROUND_SESSION_ATTACH_UNCONFIRMED"
         assert isinstance(process._my_agent_egress_lease, egress_broker.RouteLease)
         assert broker.reap_idle_routes() == 0  # 规划已丢弃，后台宿主进程仍持有路由
         process.communicate(b"", timeout=30)
