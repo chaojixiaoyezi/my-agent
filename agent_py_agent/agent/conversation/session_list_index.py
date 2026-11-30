@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -60,6 +61,122 @@ _PROBE_AFTER_LOCK = threading.Lock()
 # S4-5c：本进程定位投影发布失败（规范写入已落盘、投影没跟上）时的唤醒钩子；Gateway 读视图维护据此退出空载退避。
 _PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
 _PUBLISH_FAILURE_WAKERS_LOCK = threading.Lock()
+# 进程内纯展示更新导致的目录戳变更链（O(1) 有界 LRU + 纪元锚点），使连续展示写后只读列表快路仍可直接核验。
+_DISPLAY_DIR_TRANSITIONS_MAX_ROOTS = 4096
+_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT = 512
+_DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT = 16
+_DISPLAY_DIR_TRANSITIONS_LOCK = threading.Lock()
+_DISPLAY_EPOCH_COUNTER = itertools.count(1)
+
+
+class _DisplayTransitionRootState:
+    __slots__ = ("epochs", "origin_to_epoch", "stamps")
+
+    def __init__(self) -> None:
+        self.epochs: OrderedDict[int, str] = OrderedDict()
+        self.origin_to_epoch: dict[str, int] = {}
+        self.stamps: OrderedDict[str, int] = OrderedDict()
+
+
+_DISPLAY_DIR_TRANSITIONS: OrderedDict[str, _DisplayTransitionRootState] = OrderedDict()
+
+
+def _resolved_display_root_key(root: Path | str) -> str:
+    return str(Path(root).resolve(strict=False))
+
+
+def _evict_display_epoch_if_needed(state: _DisplayTransitionRootState) -> None:
+    while len(state.epochs) > _DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT:
+        old_epoch, old_origin = state.epochs.popitem(last=False)
+        if state.origin_to_epoch.get(old_origin) == old_epoch:
+            state.origin_to_epoch.pop(old_origin, None)
+        stale = [stamp for stamp, epoch_id in state.stamps.items() if epoch_id == old_epoch]
+        for stamp in stale:
+            state.stamps.pop(stamp, None)
+
+
+def record_display_dir_transition(root: Path | str, before_stamp: str, after_stamp: str) -> None:
+    """登记一次已核验的纯展示目录戳转移，支持连续展示更新链路。"""
+    if (not before_stamp or not after_stamp or before_stamp == after_stamp
+            or before_stamp == "missing" or after_stamp == "missing"):
+        return
+    root_key = _resolved_display_root_key(root)
+    with _DISPLAY_DIR_TRANSITIONS_LOCK:
+        state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
+        if state is None:
+            state = _DisplayTransitionRootState()
+            _DISPLAY_DIR_TRANSITIONS[root_key] = state
+        _DISPLAY_DIR_TRANSITIONS.move_to_end(root_key)
+        while len(_DISPLAY_DIR_TRANSITIONS) > _DISPLAY_DIR_TRANSITIONS_MAX_ROOTS:
+            _DISPLAY_DIR_TRANSITIONS.popitem(last=False)
+
+        epoch = state.stamps.get(before_stamp)
+        if epoch is None:
+            epoch = state.origin_to_epoch.get(before_stamp)
+        if epoch is None:
+            epoch = next(_DISPLAY_EPOCH_COUNTER)
+            state.epochs[epoch] = before_stamp
+            state.origin_to_epoch[before_stamp] = epoch
+            _evict_display_epoch_if_needed(state)
+        else:
+            state.epochs.move_to_end(epoch)
+
+        existing_origin_epoch = state.origin_to_epoch.get(after_stamp)
+        if existing_origin_epoch is not None and existing_origin_epoch != epoch:
+            state.origin_to_epoch.pop(after_stamp, None)
+        state.stamps[before_stamp] = epoch
+        state.stamps.move_to_end(before_stamp)
+        state.stamps[after_stamp] = epoch
+        state.stamps.move_to_end(after_stamp)
+        while len(state.stamps) > _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT:
+            state.stamps.popitem(last=False)
+
+
+def _pin_display_dir_stamp(root_key: str, stamp: str) -> None:
+    if not stamp or stamp == "missing":
+        return
+    with _DISPLAY_DIR_TRANSITIONS_LOCK:
+        state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
+        if state is None:
+            return
+        epoch = state.stamps.get(stamp)
+        if epoch is None:
+            return
+        old_origin = state.epochs.get(epoch)
+        if old_origin is not None and old_origin != stamp and state.origin_to_epoch.get(old_origin) == epoch:
+            state.origin_to_epoch.pop(old_origin, None)
+        state.epochs[epoch] = stamp
+        state.epochs.move_to_end(epoch)
+        state.origin_to_epoch[stamp] = epoch
+        state.stamps.move_to_end(stamp)
+
+
+def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, current_dir_stamp: str) -> bool:
+    if (not meta_dir_stamp or not current_dir_stamp
+            or meta_dir_stamp == "missing" or current_dir_stamp == "missing"):
+        return False
+    if meta_dir_stamp == current_dir_stamp:
+        return True
+    with _DISPLAY_DIR_TRANSITIONS_LOCK:
+        state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
+        if state is None:
+            return False
+        _DISPLAY_DIR_TRANSITIONS.move_to_end(root_key)
+        e_meta = state.stamps.get(meta_dir_stamp)
+        if e_meta is None:
+            e_meta = state.origin_to_epoch.get(meta_dir_stamp)
+        e_cur = state.stamps.get(current_dir_stamp)
+        if e_cur is None:
+            e_cur = state.origin_to_epoch.get(current_dir_stamp)
+        if e_meta is None or e_cur is None or e_meta != e_cur:
+            return False
+        if e_meta in state.epochs:
+            state.epochs.move_to_end(e_meta)
+        if meta_dir_stamp in state.stamps:
+            state.stamps.move_to_end(meta_dir_stamp)
+        if current_dir_stamp in state.stamps:
+            state.stamps.move_to_end(current_dir_stamp)
+        return True
 
 
 class _ListProjectionNeedsMigration(Exception):
@@ -804,6 +921,8 @@ class SessionListIndex:
         self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         if self._continues_pass:
             self._put_meta(conn, "pass_dirty", 0)
+        if not self._tracks_task_changes and type(self)._record is SessionListIndex._record:
+            _pin_display_dir_stamp(str(self._resolved_root), directory)
 
     # LLM: 重建和游标版本在同一连接事务提交；每批成员变化都废弃前一批的游标。
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
@@ -1057,8 +1176,15 @@ class SessionListIndex:
     def _readonly_index_ready(self, conn) -> tuple[bool, list[str]]:
         if "_refresh" in self.__dict__ or "_probe_file_identities" in self.__dict__:
             return False, []
-        if self._meta(conn, "directory") != _stamp(self.root):
-            return False, []
+        meta_dir = self._meta(conn, "directory")
+        current_dir = _stamp(self.root)
+        if meta_dir != current_dir:
+            if (
+                self._tracks_task_changes
+                or type(self)._record is not SessionListIndex._record
+                or not _is_verified_display_dir_transition(str(self._resolved_root), meta_dir, current_dir)
+            ):
+                return False, []
         if self._meta(conn, "complete", "0") != "1":
             return False, []
         if not self._readonly_subclass_ready(conn):

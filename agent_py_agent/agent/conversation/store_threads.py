@@ -31,6 +31,7 @@ from .models import (
     ConversationThread,
     new_id,
 )
+from .session_list_index import _stamp, record_display_dir_transition
 from .store_index import _file_fingerprint
 from .store_io import (
     LEDGER_ARCHIVE_DIR,
@@ -119,6 +120,69 @@ _BINDING_LOOKUP_CACHE_MAX_ENTRIES = 4096
 _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES = 8192
 _BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int], str]] = OrderedDict()
 _BINDING_LOOKUP_CACHE_LOCK = threading.Lock()
+
+# 进程内 threads_dir 非展示变更追踪（有界 LRU），防止并发创建/删除/排序修改混入纯展示目录戳转移。
+_DIR_MUTATION_MAX_ROOTS = 4096
+_DIR_MUTATION_LOCK = threading.Lock()
+_DIR_MUTATION_STATE: OrderedDict[str, list[int]] = OrderedDict()
+
+
+def _dir_mutation_key(threads_dir: Path) -> str:
+    return str(threads_dir.resolve(strict=False))
+
+
+def _evict_idle_dir_mutation_roots() -> None:
+    if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_ROOTS:
+        return
+    for key in list(_DIR_MUTATION_STATE):
+        if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_ROOTS:
+            break
+        if _DIR_MUTATION_STATE[key][0] == 0:
+            _DIR_MUTATION_STATE.pop(key, None)
+
+
+def _enter_non_display_mutation(root_key: str) -> None:
+    with _DIR_MUTATION_LOCK:
+        state = _DIR_MUTATION_STATE.get(root_key)
+        if state is None:
+            state = [0, 0]
+            _DIR_MUTATION_STATE[root_key] = state
+        _DIR_MUTATION_STATE.move_to_end(root_key)
+        state[0] += 1
+        state[1] += 1
+        _evict_idle_dir_mutation_roots()
+
+
+def _exit_non_display_mutation(root_key: str, *, mutated: bool = True) -> None:
+    with _DIR_MUTATION_LOCK:
+        state = _DIR_MUTATION_STATE.get(root_key)
+        if state is None:
+            return
+        state[0] = max(0, state[0] - 1)
+        if mutated:
+            state[1] += 1
+        _DIR_MUTATION_STATE.move_to_end(root_key)
+        _evict_idle_dir_mutation_roots()
+
+
+def _snapshot_dir_mutation(root_key: str) -> tuple[int, int]:
+    with _DIR_MUTATION_LOCK:
+        state = _DIR_MUTATION_STATE.get(root_key)
+        if state is None:
+            return 0, 0
+        _DIR_MUTATION_STATE.move_to_end(root_key)
+        return state[0], state[1]
+
+
+def _bump_dir_mutation_seq(root_key: str) -> None:
+    with _DIR_MUTATION_LOCK:
+        state = _DIR_MUTATION_STATE.get(root_key)
+        if state is None:
+            state = [0, 0]
+            _DIR_MUTATION_STATE[root_key] = state
+        state[1] += 1
+        _DIR_MUTATION_STATE.move_to_end(root_key)
+        _evict_idle_dir_mutation_roots()
 
 
 
@@ -349,8 +413,18 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
             _drop_cached_thread(path)
             return True
         if (path.is_symlink() or current_error is None
-                or current_error.get("error_type") not in {"JSONDecodeError", "UnicodeDecodeError", "DataCorruptionError"}
-                or not archive_ledger_file(path, archive)):
+                or current_error.get("error_type") not in {"JSONDecodeError", "UnicodeDecodeError", "DataCorruptionError"}):
+            raise DataCorruptionError(str(error))
+        if context == "conversation.thread.read":
+            root_key = _dir_mutation_key(store.storage.threads_dir)
+            _enter_non_display_mutation(root_key)
+            try:
+                archived = archive_ledger_file(path, archive)
+            finally:
+                _exit_non_display_mutation(root_key, mutated=True)
+        else:
+            archived = archive_ledger_file(path, archive)
+        if not archived:
             raise DataCorruptionError(str(error))
         _drop_cached_thread(path)
         logger.warning("THREAD_RECORD_QUARANTINED thread=%s path=%s", thread_id or "-", path)
@@ -1178,9 +1252,12 @@ class ThreadStore:
     # 函数用途: 原子保存线程并丢弃旧投影，下次读取从磁盘建立新缓存。
     def write(self, thread: ConversationThread, *, blocking: bool = True) -> None:
         path = self.storage.thread_path(thread.thread_id)
+        root_key = _dir_mutation_key(self.storage.threads_dir)
+        _enter_non_display_mutation(root_key)
         try:
             write_json_file_atomic(path, thread.to_dict(), **({} if blocking else {"blocking": False}))
         finally:
+            _exit_non_display_mutation(root_key, mutated=True)
             _drop_cached_thread(path)
         from .thread_read_index import publish_thread
         publish_thread(self, path)
@@ -1194,11 +1271,28 @@ class ThreadStore:
         publish_index: bool = True,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
+        threads_dir = self.storage.threads_dir
+        root_key = _dir_mutation_key(threads_dir)
         needs_publish = True
+        marked_non_display = False
+        dir_stamp_before: str | None = None
+        seq_before = 0
 
         def record_decision(value: bool) -> None:
-            nonlocal needs_publish
+            nonlocal needs_publish, marked_non_display, dir_stamp_before, seq_before
             needs_publish = value
+            if value:
+                if not marked_non_display:
+                    _enter_non_display_mutation(root_key)
+                    marked_non_display = True
+                return
+            if path.parent == threads_dir:
+                active_before, seq_before = _snapshot_dir_mutation(root_key)
+                if active_before == 0:
+                    try:
+                        dir_stamp_before = _stamp(threads_dir)
+                    except (OSError, ValueError):
+                        dir_stamp_before = None
 
         try:
             payload = update_json_file_atomic(
@@ -1213,8 +1307,26 @@ class ThreadStore:
                 require_existing=True,
                 **({} if blocking else {"blocking": False}),
             )
+        except BaseException:
+            if not marked_non_display:
+                _bump_dir_mutation_seq(root_key)
+            raise
         finally:
+            if marked_non_display:
+                _exit_non_display_mutation(root_key, mutated=True)
             _drop_cached_thread(path)
+        if not needs_publish and dir_stamp_before is not None and path.parent == threads_dir:
+            active_after, seq_after = _snapshot_dir_mutation(root_key)
+            if active_after == 0 and seq_after == seq_before:
+                try:
+                    info = path.lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024:
+                        validate_opaque_id(path.stem, kind="thread_id")
+                        dir_stamp_after = _stamp(threads_dir)
+                        if dir_stamp_after != dir_stamp_before:
+                            record_display_dir_transition(threads_dir, dir_stamp_before, dir_stamp_after)
+                except (OSError, ValueError):
+                    pass
         if needs_publish:
             from .thread_read_index import publish_thread
             publish_thread(self, path)
@@ -1547,7 +1659,12 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                 candidate, _ = _read_thread_record_report(threads.storage.thread_path(created.thread_id), thread_id=created.thread_id)
                 if (published is not None and _succession_target(published, scope) != created.thread_id
                         and candidate is not None and candidate.to_dict() == created.to_dict()):
-                    unlink_file_beneath(threads.storage.threads_dir, (created.thread_id + ".json",))
+                    root_key = _dir_mutation_key(threads.storage.threads_dir)
+                    _enter_non_display_mutation(root_key)
+                    try:
+                        unlink_file_beneath(threads.storage.threads_dir, (created.thread_id + ".json",))
+                    finally:
+                        _exit_non_display_mutation(root_key, mutated=True)
             raise
         current = threads.require(resolve_thread_successor_chain(threads, archived.thread_id, binding=scope))
         if current.metadata.get("succession_published") is not True:
@@ -1662,10 +1779,13 @@ def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> Co
             raise FileExistsError("conversation thread already exists")
         return thread.to_dict()
 
+    root_key = _dir_mutation_key(threads.storage.threads_dir)
+    _enter_non_display_mutation(root_key)
     try:
         result = update_json_file_atomic(path, create)
-        from .thread_read_index import publish_thread
-        publish_thread(threads, path)
-        return ConversationThread.from_dict(result)
     finally:
+        _exit_non_display_mutation(root_key, mutated=True)
         _drop_cached_thread(path)
+    from .thread_read_index import publish_thread
+    publish_thread(threads, path)
+    return ConversationThread.from_dict(result)

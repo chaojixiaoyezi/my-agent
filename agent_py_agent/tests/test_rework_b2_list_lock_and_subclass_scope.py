@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -262,3 +263,228 @@ def test_session_task_advance_create_accepted_done_inside_scope(tmp_path: Path) 
         assert "task_references" in tables
         assert conn.execute("SELECT value FROM meta WHERE key='references_schema'").fetchone()[0] == "2"
     assert tasks.pending_learning_page()["coverage"] == "complete"
+
+
+def _seed_80_threads_and_converge(store: ConversationStore):
+    threads = [store.threads.create(canonical_user_id="u1", title=f"t-{i}") for i in range(80)]
+    index = ThreadReadIndex(store.threads)
+    for _ in range(5):
+        if index.page(limit=50)["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("80-thread index did not converge")
+    rows, err = store.threads.list_report(limit=50)
+    assert len(rows) == 50 and not err
+    return threads, index
+
+
+def test_80_threads_display_save_then_list_report_unblocked_under_writer_lock(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    target = threads[0]
+    path = store.storage.thread_path(target.thread_id)
+    stmts: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if index.path.name in str(args[0]):
+            conn.set_trace_callback(stmts.append)
+        return conn
+
+    with patch.object(sqlite3, "connect", tracing_connect):
+        with closing(real_connect(index.path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                dir_before = store.storage.threads_dir.stat().st_mtime_ns
+                t0 = time.monotonic()
+                assert save_context_usage_snapshot(store, target, _usage_payload(12_000)) is True
+                t_disp = time.monotonic() - t0
+                assert store.storage.threads_dir.stat().st_mtime_ns != dir_before
+
+                t1 = time.monotonic()
+                listed, err = store.threads.list_report(limit=50)
+                t_list = time.monotonic() - t1
+
+                assert len(listed) == 50 and not err
+                assert t_disp < 1.0 and t_list < 1.0
+                # Exact no-op publish also remains non-blocking.
+                index.publish(path)
+                assert not any(
+                    sql.strip().upper().startswith(("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE"))
+                    for sql in stmts
+                )
+            finally:
+                writer.rollback()
+
+
+def test_three_consecutive_display_updates_then_list_zero_dml(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    counts: Counter[str] = Counter()
+    real_connect = sqlite3.connect
+
+    def trace(statement: str) -> None:
+        parts = statement.upper().split()
+        if parts and parts[0] in {"INSERT", "DELETE", "UPDATE", "REPLACE", "COMMIT", "BEGIN"}:
+            key = " ".join(parts[:2]) if parts[0] == "BEGIN" and len(parts) > 1 else parts[0]
+            counts[key] += 1
+
+    def record_connect(database, *args, **kwargs):
+        conn = real_connect(database, *args, **kwargs)
+        if index.path.name in str(database):
+            conn.set_trace_callback(trace)
+        return conn
+
+    with patch.object(sqlite3, "connect", record_connect):
+        for thread, tokens in zip(threads[-3:], (13_000, 14_000, 15_000), strict=True):
+            counts.clear()
+            assert save_context_usage_snapshot(store, thread, _usage_payload(tokens)) is True
+            assert counts == {}
+            counts.clear()
+            rows, err = store.threads.list_report(limit=50)
+            assert len(rows) == 50
+            assert err == []
+            assert not any(k in counts for k in ("BEGIN IMMEDIATE", "INSERT", "UPDATE", "DELETE", "REPLACE"))
+
+
+def test_unclassified_mutations_detected_never_falsely_complete_and_converge(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    real_connect = sqlite3.connect
+
+    # 1) Display-only change first, then external create under writer lock -> PARTIAL (never blocks 5s, never falsely complete).
+    assert save_context_usage_snapshot(store, threads[0], _usage_payload(11_000)) is True
+    ext_new = store.threads.storage.thread_path("thread-ext-new")
+    ext_new_payload = store.threads.require(threads[0].thread_id).to_dict()
+    ext_new_payload["thread_id"] = "thread-ext-new"
+    ext_new_payload["updated_at"] = threads[-1].updated_at + 500.0
+    ext_new.write_text(json.dumps(ext_new_payload), encoding="utf-8")
+
+    with closing(real_connect(index.path, timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            t0 = time.monotonic()
+            rows, errs = store.threads.list_report(limit=50)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0
+            assert len(rows) == 50
+            assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+        finally:
+            writer.rollback()
+
+    for _ in range(5):
+        if index.maintain()["coverage"] == "complete":
+            break
+    rows, errs = store.threads.list_report(limit=50)
+    assert not errs and rows[-1].thread_id == "thread-ext-new"
+
+    # 2) External delete -> detected, never falsely complete, converges after maintain.
+    cursor_before = index.page(limit=1)["next_cursor"]
+    assert cursor_before is not None
+    ext_new.unlink()
+    rows, errs = store.threads.list_report(limit=50)
+    assert all(r.thread_id != "thread-ext-new" for r in rows)
+    for _ in range(5):
+        if index.maintain()["coverage"] == "complete":
+            break
+    assert index.page(limit=1, cursor=cursor_before)["coverage"] == "expired"
+    rows, errs = store.threads.list_report(limit=50)
+    assert not errs and rows[-1].thread_id == threads[-1].thread_id
+
+    # 3) External atomic same-name replace promoting threads[1] to newest -> detected and reordered.
+    p1 = store.storage.thread_path(threads[1].thread_id)
+    raw1 = json.loads(p1.read_text(encoding="utf-8"))
+    raw1["updated_at"] = threads[-1].updated_at + 600.0
+    tmp_replace = store.storage.threads_dir / ".tmp-replace"
+    tmp_replace.write_text(json.dumps(raw1), encoding="utf-8")
+    os.replace(tmp_replace, p1)
+    for _ in range(5):
+        if index.maintain()["coverage"] == "complete":
+            break
+    rows, errs = store.threads.list_report(limit=50)
+    assert not errs and rows[-1].thread_id == threads[1].thread_id
+
+    # 4) In-place sort change on top candidate without dir mtime change -> detected, and under busy writer still returns PARTIAL quickly.
+    p_top = store.storage.thread_path(threads[-1].thread_id)
+    raw_top = json.loads(p_top.read_text(encoding="utf-8"))
+    raw_top["updated_at"] = threads[-1].updated_at + 700.0
+    with p_top.open("r+", encoding="utf-8") as fh:
+        json.dump(raw_top, fh)
+        fh.truncate()
+    with closing(real_connect(index.path, timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            t0 = time.monotonic()
+            rows, errs = store.threads.list_report(limit=50)
+            assert time.monotonic() - t0 < 1.0
+            assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+            assert rows[-1].thread_id == threads[-1].thread_id
+        finally:
+            writer.rollback()
+    # First uncontended read detects the in-place sort mismatch in top candidates, repairs it, and marks partial;
+    # the subsequent read is clean and complete.
+    rows, errs = store.threads.list_report(limit=50)
+    assert any(e.get("error_code") == "THREAD_INDEX_PARTIAL" for e in errs)
+    assert rows[-1].thread_id == threads[-1].thread_id
+    rows, errs = store.threads.list_report(limit=50)
+    assert not errs and rows[-1].thread_id == threads[-1].thread_id
+
+    # 5) Corrupt file -> error reported and never silently dropped or falsely clean.
+    p_corrupt = store.storage.thread_path(threads[-2].thread_id)
+    p_corrupt.write_text("{corrupt", encoding="utf-8")
+    _, errs = store.threads.list_report(limit=50)
+    assert any(e.get("thread_id") == threads[-2].thread_id for e in errs)
+
+
+def test_concurrent_display_creates_and_list_reports_thread_safe(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "conversations")
+    threads, index = _seed_80_threads_and_converge(store)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(6)
+
+    def display_worker(tid: str) -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            for step in range(10):
+                t = store.threads.require(tid)
+                save_context_usage_snapshot(store, t, _usage_payload(1000 + step))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def create_worker() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            for i in range(4):
+                store.threads.create(canonical_user_id="u1", title=f"conc-{i}")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader_worker() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            for _ in range(15):
+                rows, _ = store.threads.list_report(limit=50)
+                assert len(rows) == 50
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    workers = [
+        threading.Thread(target=display_worker, args=(threads[0].thread_id,)),
+        threading.Thread(target=display_worker, args=(threads[1].thread_id,)),
+        threading.Thread(target=create_worker),
+        threading.Thread(target=reader_worker),
+        threading.Thread(target=reader_worker),
+        threading.Thread(target=reader_worker),
+    ]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(timeout=30.0)
+        assert not w.is_alive()
+    assert errors == []
+    for _ in range(5):
+        if index.maintain()["coverage"] == "complete":
+            break
+    final_rows, final_errs = store.threads.list_report(limit=100)
+    assert not final_errs and len(final_rows) == 84
