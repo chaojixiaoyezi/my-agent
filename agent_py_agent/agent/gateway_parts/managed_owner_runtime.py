@@ -24,6 +24,7 @@ from ..owner_scoped_pool import (
 )
 from ..plugin_host.errors import HostAPIError
 from ..settings.defaults import register_resident_owner_capacity
+from ..settings.netns_egress_config import NETNS_DEPLOYMENT_KEYS
 
 # 有限宿主运行白名单：只含时限、预算与产品开关。凭据、访问模式/写根/私网、MCP/扩展、路径覆盖、
 # 提示文件与模型投影一律不复制；模型由受管用户自己的选择（或管理员显式共享的初始模型）逐片解析。
@@ -38,6 +39,7 @@ _HOST_OPERATIONAL_FIELDS = (
     "max_background_agents", "max_background_agents_per_user",
     "owner_agent_pool_max_agents", "owner_agent_idle_seconds", "background_threads_per_owner",
     "owner_maintenance_scan_interval_seconds", "memory_curator_enabled", "log_level",
+    *sorted(NETNS_DEPLOYMENT_KEYS),
 )
 # 可热调整且不参与执行代次的宿主标量，不能借此复制宿主的配置路径。
 _BACKGROUND_IDLE_POLICY = "background_agent_idle_retire_hours"

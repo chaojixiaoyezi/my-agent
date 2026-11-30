@@ -158,6 +158,25 @@ def test_provision_failure_retains_receipt_and_resumes(tmp_path, monkeypatch):
     assert lifecycle(tmp_path).create("alice", operation()).user.status == "enabled"
 
 
+def test_resume_after_old_permissions_seed_preserves_original_bytes(tmp_path, monkeypatch):
+    service = lifecycle(tmp_path)
+    path = service.store.owner_home("alice").permissions_json
+    legacy = {'schema_version': 'permissions.v1', 'filesystem': {'access_mode': 'workspace-write'},
+              'network': {'enabled': False}}
+
+    def interrupted_seed(uid):
+        service.store.write_json(("owners", "local", uid, "permissions.json"), legacy)
+        raise HostAPIError("STORE_UNAVAILABLE", 503)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(service, "seed_policies", interrupted_seed)
+        with pytest.raises(HostAPIError, match="STORE_UNAVAILABLE"):
+            service.create("alice", operation())
+    original = path.read_bytes()
+    assert service.create("alice", operation()).user.status == "enabled"
+    assert path.read_bytes() == original
+
+
 # LLM: 测真实路径替换和维护状态，不能只断言UID字符串。
 # 函数用途: 拒绝链接调包、重建目录以及独立owner维护停用。
 def test_enabled_checks_directory_identity_and_maintenance(tmp_path):
@@ -244,7 +263,9 @@ def test_seed_uses_original_owner_policy_schema(tmp_path):
     host = HostFixture(tmp_path)
     host.create_user()
     home = host.factory.store.owner_home("alice").home_dir
-    assert json.loads((home / "permissions.json").read_text()).get("schema_version") == "permissions.v1"
+    permissions = json.loads((home / "permissions.json").read_text())
+    assert permissions["schema_version"] == "permissions.v1"
+    assert permissions["network"] == {"enabled": False, "egress": {"mode": "public_only", "allow": []}}
     assert json.loads((home / "quota.json").read_text()).get("schema_version") == "quota.v2"
 
 

@@ -1681,7 +1681,10 @@ class ShellTool(BaseTool):
             hosted = start_background_process(request, **({"launcher": self.launcher} if self.launcher is not None else {}))
         except BackgroundLaunchError as exc:
             if egress is not None:
-                egress.release()
+                if exc.cleanup_confirmed or egress.netns_handle is None:
+                    egress.release()
+                else:
+                    process_registry.retain_managed_egress(exc.record, exc.process, egress)
             return _background_launch_failure(self.model_spec.name, exc)
         except (OSError, TypeError, ValueError, SandboxUnavailable) as exc:
             if egress is not None:
@@ -1693,7 +1696,8 @@ class ShellTool(BaseTool):
             if egress is not None:
                 egress.release()
             raise
-        # Layer 3：出站路由租约交给后台宿主进程句柄，进程结束（或句柄回收）前路由不退役；启动失败时规划随本帧释放。
+        # 交接回执已提交；即使后续登记失败，同一物理代的资源仍由回收线程接手。
+        process_registry.retain_managed_egress(hosted.record, hosted.process, egress)
         egress.bind_process(hosted.process)
         try:
             record = process_registry.attach(hosted.record, hosted.process, hosted.store_root)

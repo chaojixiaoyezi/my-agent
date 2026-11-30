@@ -45,6 +45,7 @@ _MAX_OWNERS_COUNT = 200
 _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource": "resource_grant",
                    "revoke_resource": "resource_revoke"}
 _USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"})
+_NETWORK_ACTIONS = frozenset({"get_network_policy", "update_network_policy"})
 # 拒绝原因码到错误码：身份/范围类是权限拒绝，策略文件坏了按持久化阻塞，其余按参数错误
 _REASON_CODES = {"not_admin": "ADMIN_CONTROL_DENIED", "admin_self_only": "ADMIN_CONTROL_DENIED",
                  "policy_unreadable": "TOOL_PERSISTENCE_FAILED"}
@@ -144,15 +145,33 @@ class AdminControlsTool(BaseTool):
             "resource 含 provider、resource_type、resource_token、operations；飞书 sheet 操作为 sheet_meta/sheet_read/sheet_append/sheet_update/sheet_add/sheet_rename，"
             "docx 操作为 document_read/document_append，wiki 定位为 wiki_resolve；不填写密钥。"
             "list/resources 只读查询；set/resource_grant/resource_revoke 执行管理员已要求的修改，不要自行开启跨用户审计。"
+            "get_network_policy 读取普通用户网络策略、其有效模式和权限摘要；update_network_policy 用此摘要并发保护写入。"
+            "网络策略动作仅在本机管理员前台主会话或已绑定管理员的 IM 私聊中可用。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["get", "list_owners", "set_controls", "grant_resource", "revoke_resource",
                     "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user",
-                    "list", "set", "resources", "resource_grant", "resource_revoke", *GOVERNANCE_TOOL_ACTIONS], "description": "管理账号、控制、受管治理和准确资源许可，兼容旧动作。"},
+                    "list", "set", "resources", "resource_grant", "resource_revoke", "get_network_policy", "update_network_policy",
+                    *GOVERNANCE_TOOL_ACTIONS], "description": "管理账号、控制、受管治理、网络策略和准确资源许可，兼容旧动作。"},
                 **_described_governance_schema(),
-                "owner_id": {"type": "string", "description": "set 必填：list 返回的规范 owner_id，例如 local/main 或 providers/feishu/users/<id>。"},
+                "owner_id": {"type": "string", "description": "set 和网络策略动作必填，填写 list 返回的规范 owner_id；网络策略仅接受普通用户，例如 local/alice。"},
+                "expected_sha256": {"type": "string", "description": "update_network_policy 必填，复制 get_network_policy 返回的 permissions_sha256（64 位摘要或 absent）。"},
+                "enabled": {"type": "boolean", "description": "更新网络策略、切换用户资产等动作的目标启用状态。网络总开关为 false 时阻止普通用户工具出站。"},
+                "egress": {
+                    "type": ["object", "null"],
+                    "description": "update_network_policy 必填。对象为目标策略，null 恢复身份默认。若只改总开关，原样提交读取回执的 network.egress。",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["open", "public_only", "allowlist"],
+                                 "description": "open 通网且保留永久拦截，public_only 通公网及 allow，allowlist 仅通 allow；省略 mode 的对象按 allowlist。"},
+                        "allow": {"type": "array", "items": {"type": "string"}, "description": "允许的主机、地址或网段。"},
+                        "deny": {"type": "array", "items": {"type": "string"}, "description": "禁止的主机、地址或网段。"},
+                        "denied_ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535},
+                                         "description": "禁止的目标端口。"},
+                    },
+                    "additionalProperties": False,
+                },
                 "user_id": {"type": "string", "description": "本地普通用户名，可由 owner_id 推导。"},
                 "password": {"type": "string", "description": "初始或新密码，至少8位且含大小写字母与数字，不回显。"},
                 "display_name": {"type": "string", "description": "创建时的可选显示名称。"},
@@ -200,12 +219,14 @@ class AdminControlsTool(BaseTool):
                 "管理员要求关闭或开启某个用户的 Jev 决策模型",
                 "管理员要求关闭或开启某个用户的审计工具",
                 "管理员明确允许或收回 my-agent 跨用户审计",
+                "管理员私聊要求查看或配置普通用户网络出站策略",
             ),
             avoid_when=("普通用户问自己的设置时（用 user_config 或 audit_records）",),
             examples=(
                 '{"action":"list_owners","limit":50}',
                 '{"action":"set_controls","owner_id":"local/alice","controls":{"decision_model_allowed":true,"audit_allowed":false}}',
                 '{"action":"grant_resource","owner_id":"local/alice","resource":{"provider":"feishu","resource_type":"docx","resource_token":"doccnExampleToken","operations":["document_read"]}}',
+                '{"action":"get_network_policy","owner_id":"local/alice"}',
             ),
             default_deferred=True,
             deferred_summary="管理员专用：创建和管理本地用户、决策/审计控制及精确资源授权",
@@ -213,7 +234,7 @@ class AdminControlsTool(BaseTool):
     )
     runtime_policy = ToolRuntimePolicy(
         effect_resolver=EffectResolverPolicy("mutating", by_parameter=(("action", tuple((action, "read_only") for action in
-            ("list", "resources", "get", "list_owners", "list_users", "get_user", *GOVERNANCE_READ_ACTIONS))),)),
+            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", *GOVERNANCE_READ_ACTIONS))),)),
         approval_policy=ApprovalPolicy("never"),
         sandbox_policy=SandboxPolicy("none"),
         concurrency_policy=ConcurrencyPolicy("serial"),
@@ -252,6 +273,8 @@ class AdminControlsTool(BaseTool):
         if (current_subagent_run_id(self._agent)
                 or getattr(getattr(self._agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
             return _refuse("not_admin", "用户授权只能由管理员主会话管理。")
+        if action in _NETWORK_ACTIONS:
+            return _network_control(self._agent, home, params)
         if action in _USER_ACTIONS:
             return _user_control(self._agent, params)
         if action in GOVERNANCE_TOOL_ACTIONS:
@@ -393,6 +416,69 @@ def _refuse(reason: str, message: str) -> ToolHandlerOutcome:
     code = _REASON_CODES.get(reason, "TOOL_INVALID_ARGUMENTS")
     return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"reason": reason, "message": message}, ensure_ascii=False),
                               error_code=code, effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": reason}})
+
+
+def _network_control(agent, home, params) -> ToolHandlerOutcome:
+    from ..contracts.error_taxonomy import error_contract
+    from ..gateway_parts.network_egress_admin import (
+        NetworkEgressAdminError,
+        checked_owner_id,
+        get_owner_network,
+        invalid_request,
+        update_owner_network,
+    )
+    from ..user_space.owner_access import is_foreground_admin_interactive
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .delegated_scope import is_delegated_read_only
+
+    action = params["action"]
+    run = getattr(agent, "_current_run_params", None)
+
+    def authorize():
+        if is_delegated_read_only(getattr(run, "delegated_read_only", False)):
+            raise NetworkEgressAdminError(403, "DELEGATED_SCOPE_DENIED", "请由已认证的管理员从前台主会话单独发起。")
+        actor = getattr(run, "host_channel_actor", None)
+        if (getattr(agent, "_current_run_params", None) is not run
+                or not is_foreground_admin_interactive(agent, params=run)
+                or (actor is not None and (
+                    actor.entry_request_id != run.request_id
+                    or getattr(getattr(agent, "config", None), "admin_channel_identity_enabled", False) is not True
+                ))):
+            raise NetworkEgressAdminError(403, "ADMIN_CONTROL_DENIED", "请从已认证的本机管理员前台主会话或已绑定管理员的私聊重新发起。")
+
+    try:
+        authorize()
+        owner_id = checked_owner_id(params.get("owner_id"))
+        if owner_identity_from_owner_id(owner_id).owner_kind != "user":
+            raise invalid_request("owner_id", "请使用普通用户的规范 owner_id，例如 local/alice。")
+        if action == "get_network_policy":
+            if set(params) != {"action", "owner_id"}:
+                raise invalid_request("action", "get_network_policy 只接受 action 和 owner_id。")
+            report = {"policy": get_owner_network(home.root, owner_id)}
+            authorize()
+        else:
+            data = {key: value for key, value in params.items() if key != "action"}
+            report = update_owner_network(home.root, data, actor_owner_id=home.owner_id, authorize=authorize)
+    except NetworkEgressAdminError as exc:
+        error = {"error_code": exc.code, "effect_outcome": exc.effect, "next_action": exc.next_action}
+        if exc.field:
+            error["field"] = exc.field
+        if exc.digest:
+            error["permissions_sha256"] = exc.digest
+        code = error_contract(exc.code).code
+        if code == "UNKNOWN_ERROR":
+            code = {404: "RESOURCE_NOT_FOUND", 409: "REVISION_CONFLICT", 422: "TOOL_INVALID_ARGUMENTS"}.get(
+                exc.status, "TOOL_PERSISTENCE_FAILED",
+            )
+        committed = exc.effect == "committed"
+        source_effect = {"source": "business_host", "action": action, "request_id": run.request_id,
+                         "operation_id": None, "effect_outcome": "committed"} if committed else {}
+        return ToolHandlerOutcome(
+            TOOL_NAME, False, json.dumps({"action": action, **error}, ensure_ascii=False), error_code=code,
+            reported_error_code=exc.code, effect_outcome="" if committed else exc.effect,
+            result_envelope={TOOL_NAME: error}, source_effect=source_effect, next_action=exc.next_action,
+        )
+    return ToolHandlerOutcome(TOOL_NAME, True, json.dumps({"action": action, **report}, ensure_ascii=False))
 
 
 __all__ = ["AdminControlsTool", "TOOL_NAME"]

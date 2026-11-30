@@ -25,6 +25,12 @@ from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..agent.attempt.netns_egress import (
+    NetnsEgressConfig,
+    NetnsEgressConfigError,
+    _resolve_lease_dir,
+    default_netns_manager,
+)
 from ..agent.common import hot_json
 from ..agent.common.capacity_profile import capacity_floor, derived_at_least
 from ..agent.common.fast_dataclass import fast_frozen, fast_replace
@@ -434,6 +440,7 @@ _GATEWAY_VIEW_MARKS_MAX_COUNT = 16384
 # 控制操作回执退役段：每个维护轮都跑一片（预算取自已加载配置），上一片 budget_exhausted 时下一轮沿原游标续扫，
 # 不能挂在小时级 sidecar 节拍里，否则每小时最多退役一片，忙碌 gateway 的 control_operations/ 无界增长。
 _CONTROL_RETENTION_SITE = _LoopSite("dispatcher", "gateway_control_operation_retention.iteration", "control-retention")
+_NETNS_CLEANUP_SITE = _LoopSite("dispatcher", "gateway_netns_cleanup.iteration", "netns-cleanup")
 # T4-16：本进程有停放连接时控制回执退役车道空载等待的上限秒数；外部恢复要等该车道扫到才关停放连接（SH 挡着 EX）。
 GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS = 2.0
 # 派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。
@@ -997,6 +1004,8 @@ class _DispatcherMaintenanceLanes:
         self._ready_wake = threading.Event()
         self._recovery_wake = threading.Event()
         self._stop_proof_wake = threading.Event()
+        self._netns_manager = None
+        self._netns_recover_first = True
         # S4-5：事件中心未开启时，输入对账车道靠本进程回执写前登记唤醒（空载退避中也立即醒来）。
         self._reconcile_wake = threading.Event()
         # T5A-11：同理，事件中心未开启时，终态投影车道靠本进程终态写前登记唤醒。
@@ -1022,6 +1031,14 @@ class _DispatcherMaintenanceLanes:
             (_HISTORY_REPAIR_SITE, dispatcher._history_repair_lane_step),
             (_READY_INDEX_SITE, self._repair_ready_slice),
         )
+        if sys.platform.startswith("linux") and _dispatcher_candidate_home(dispatcher) is not None:
+            try:
+                self._netns_manager = default_netns_manager()
+            except NetnsEgressConfigError as exc:
+                _print_gateway_loop_error("gateway_netns_cleanup.initialize", "netns-cleanup", exc)
+            else:
+                self._netns_manager.set_gateway_maintenance(True)
+                lanes += ((_NETNS_CLEANUP_SITE, self._netns_cleanup_step),)
         started: list[threading.Thread] = []
         self.running = True
         try:
@@ -1091,6 +1108,28 @@ class _DispatcherMaintenanceLanes:
             self._ready_hints.clear()
         return self._dispatcher._ready_index_lane_step(names)
 
+    def _netns_cleanup_step(self) -> float:
+        home = _dispatcher_candidate_home(self._dispatcher)
+        config = self._dispatcher.bootstrap_agent.config
+        cfg = NetnsEgressConfig.from_agent_config(config)
+        max_entries = getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
+        slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        interval = getattr(config, "owner_maintenance_scan_interval_seconds",
+                           AgentConfig.owner_maintenance_scan_interval_seconds)
+        deadline = time.monotonic() + slice_ms / 1000
+        lease_dir = _resolve_lease_dir(cfg, host_root=home.root)
+        # 热账恢复和死宿主接手共享预算，轮转首项避免任一类持续争用时饿死另一类。
+        recover_first = self._netns_recover_first
+        self._netns_recover_first = not recover_first
+        if recover_first:
+            recovery = self._netns_manager.recover_pending(lease_dir, max_entries=max_entries, deadline=deadline)
+        self._netns_manager.retry_pending(max_entries=max_entries, deadline=deadline)
+        if not recover_first:
+            recovery = self._netns_manager.recover_pending(lease_dir, max_entries=max_entries, deadline=deadline)
+        if recovery["more"]:
+            return LaneContinue(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
+        return float(interval or AgentConfig.owner_maintenance_scan_interval_seconds)
+
     # LLM: 段内失败已由 _run_segment 记账并折算成本段推迟秒数；这里只兜段外代码（到期判断等）逃逸的异常与后台提交被拒，
     #   两步之间至少隔一个派发轮询间隔，绝不空转。
     #   S4-5：步返回 LaneIdle（本域证明无脏、无到期）时按本车道的空载退避倍增等待，封顶且不越过域给的下一笔到期；
@@ -1146,6 +1185,7 @@ class _DispatcherMaintenanceLanes:
                                                          signal.wake if signal is not None else fallback.set)
         wake = (self._history_wake if history else self._ready_wake if site is _READY_INDEX_SITE
                 else self._stop_proof_wake if site is _CLOSING_SITE
+                else self._netns_manager.cleanup_wake if site is _NETNS_CLEANUP_SITE
                 else self._recovery_wake if recovery
                 else self._projection_wake if site is _PROJECTION_SITE and signal is None
                 else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
@@ -1208,6 +1248,8 @@ class _DispatcherMaintenanceLanes:
                 signal.close()
             if unregister is not None:
                 unregister()
+            if site is _NETNS_CLEANUP_SITE:
+                self._netns_manager.close_recovery_cursor()
 
     # 函数用途: 通知全部车道停止并在总预算内等待退出；仍卡在段内的守护线程，其后续提交仍受后台关停门约束。
     def stop(self, timeout: float) -> None:
@@ -1218,9 +1260,13 @@ class _DispatcherMaintenanceLanes:
         self._recovery_wake.set()
         self._reconcile_wake.set()
         self._projection_wake.set()
+        if self._netns_manager is not None:
+            self._netns_manager.cleanup_wake.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._netns_manager is not None:
+            self._netns_manager.set_gateway_maintenance(False)
         if self._ready_thread is not None and not self._ready_thread.is_alive():
             scan_gate = self._dispatcher._scan_gate
             scan_gate.ready_reconcile_in_background = False

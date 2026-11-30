@@ -380,11 +380,14 @@ PLUGIN_OWNER_NETWORK_INVALID_MODE = "invalid"
 #   ceiling 为客户端创建期的同形记录：每次实际启动都重读 owner 策略并与它取交集（收窄立即生效、放宽以创建期为上界）。
 #   宿主全局内网白名单不在插件运行上下文中，插件只认 owner 自己的 allow 条目（更严）。
 # 函数用途: 为插件 owner 生成本次启动的出站规划记录。
-def plugin_owner_egress_record(owner: object, *, ceiling: object = None) -> dict[str, object] | None:
+def plugin_owner_egress_record(
+    owner: object, *, ceiling: object = None, config: object | None = None,
+) -> dict[str, object] | None:
     from collections.abc import Mapping
     from types import SimpleNamespace
 
     from .contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
+    from .settings.netns_egress_config import netns_config_record
     from .user_space.home_layout import home_paths
     from .user_space.owner_policy import owner_egress_record, resolve_effective_owner_policy
     from .user_space.owner_resolver import home_paths_with_owner
@@ -405,7 +408,11 @@ def plugin_owner_egress_record(owner: object, *, ceiling: object = None) -> dict
         if bound is None:
             return {"mode": PLUGIN_OWNER_NETWORK_INVALID_MODE}
         egress = cap_network_egress(egress, bound)
-    return owner_egress_record(SimpleNamespace(home_paths=paths, config=None), egress)
+    # 仅透传部署参数，插件内网权限仍只来自原 owner 策略。
+    record = owner_egress_record(SimpleNamespace(home_paths=paths), egress)
+    if record is not None and (settings := netns_config_record(config)) is not None:
+        record["netns_config"] = settings
+    return record
 
 
 # LLM: Layer 3 在调用 sandboxed_plugin_argv 之前套到规格上。每次实际启动（含重连刷新）都重新规划，路由失效后不沿用旧端口；

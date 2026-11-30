@@ -339,8 +339,8 @@ def test_forwarder_routes_command_through_broker_and_exits_with_it(origin, socke
             "    out['denied']=[e.code,e.headers.get('X-My-Agent-Egress')]\n"
             "print(json.dumps(out))\n")
         completed = subprocess.run(
-            [sys.executable, "-I", "-S", "-B", egress_forwarder.__file__, "--uds", route.socket_path, "--",
-             sys.executable, "-c", client],
+            [sys.executable, "-I", "-S", "-B", egress_forwarder.__file__, "--uds", route.socket_path,
+             "--max-tunnels", str(route.max_tunnels), "--", sys.executable, "-c", client],
             capture_output=True, text=True, timeout=60, env={**os.environ, "ALL_PROXY": "socks5://203.0.113.1:1"})
         assert completed.returncode == 0, completed.stderr
         out = json.loads(completed.stdout)

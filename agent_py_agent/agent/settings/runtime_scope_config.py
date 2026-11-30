@@ -19,6 +19,7 @@ from typing import Any
 from .config_io import load_simple_yaml
 from .config_layers import ConfigLayer, EffectiveConfig
 from .config_sources import public_config_keys
+from .netns_egress_config import NETNS_DEPLOYMENT_KEYS
 from .normalize import normalize_agent_config
 
 _SCOPE_PRIORITIES = {
@@ -78,7 +79,7 @@ def runtime_scope_priority(scope: str, explicit: int | None = None) -> int:
 def make_runtime_config_layer(request: RuntimeConfigLayerRequest) -> RuntimeConfigLayer:
     """Normalize one scoped override layer and reject internal diagnostics fields."""
 
-    allowed = public_config_keys(request.config_cls)
+    allowed = public_config_keys(request.config_cls) - NETNS_DEPLOYMENT_KEYS
     raw_values = dict(request.values)
     normalized, normalize_warnings = normalize_agent_config(raw_values)
     unknown = sorted(key for key in raw_values if key not in allowed)
@@ -145,7 +146,7 @@ def merge_runtime_config_layers(
     layer_records = list(_base_config_layers(base_config))
     for layer in sorted((item.to_config_layer() for item in layers), key=lambda item: item.priority):
         layer_records.append({"source": layer.source, "priority": layer.priority})
-        _apply_runtime_config_layer(values=values, sources=sources, layer=layer, allowed=allowed)
+        _apply_runtime_config_layer(values=values, sources=sources, layer=layer, allowed=allowed - NETNS_DEPLOYMENT_KEYS)
     return EffectiveConfig(values=values, sources=sources, layers=tuple(layer_records))
 
 

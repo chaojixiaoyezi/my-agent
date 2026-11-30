@@ -20,6 +20,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -31,6 +32,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from ..common.json_io import write_private_text_file_atomic_unlocked
+from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, split_existing_anchor
 from ..contracts.gates.network_safety import (
     DEFAULT_PROTECTED_GATEWAY_PORT,
     PERMANENT_BLOCKED_NETWORKS,
@@ -39,11 +42,19 @@ from ..contracts.gates.network_safety import (
     NetworkEgressInvalid,
     NetworkEgressPolicy,
     NetworkResolver,
+    cap_network_egress,
     is_always_blocked_hostname,
     is_always_blocked_ip,
     is_loopback_or_unspecified_ip,
     parsed_egress_rules,
+    parsed_private_egress_grants,
 )
+from ..io.bounded_directory import DirectoryCursor
+from ..settings import default_config_int
+from ..settings.netns_egress_config import NetnsEgressConfig, NetnsEgressConfigError
+from ..settings.netns_egress_config import netns_identifier as _IDENT_RE
+from . import netns_recovery
+from .egress_audit import EgressAuditStore, EgressAuditUnavailable
 
 try:
     import fcntl
@@ -54,7 +65,6 @@ _LOGGER = logging.getLogger("agent_py_agent.egress.netns")
 
 # Linux IFNAMSIZ（16 字节含结尾 NUL）决定网络接口名最长 15 个 ASCII 字符。
 _IFNAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,15}$")
-_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _PRIVATE_AND_RESERVED_V4 = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -109,93 +119,6 @@ class NetnsEgressError(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail
-
-
-class NetnsEgressConfigError(ValueError):
-    """保留无效设置名，状态投影不公开设置原值。"""
-
-    def __init__(self, field: str):
-        super().__init__(f"NETNS_CONFIG_INVALID: {field}")
-        self.field = field
-
-
-@dataclass(frozen=True)
-class NetnsEgressConfig:
-    """L2 netns/veth/nftables 后端配置。"""
-
-    veth_ipv4_pool: str = "10.200.0.0/16"
-    veth_ipv6_pool: str = "fd42:195::/48"
-    table_name: str = "my_agent_egress"
-    command_timeout_seconds: float = 5.0
-    ipv6_enabled: bool = True
-    benchmark_resolution_allowed: bool = True
-    gateway_port_drop_mode: str = "strict"
-    lease_dir: str = ""
-    audit_flush_max_events: int = 256
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.table_name, str) or not _IDENT_RE.fullmatch(self.table_name):
-            raise NetnsEgressConfigError("table_name")
-        try:
-            timeout = float(self.command_timeout_seconds)
-        except (TypeError, ValueError) as exc:
-            raise NetnsEgressConfigError("command_timeout_seconds") from exc
-        if not (0.1 <= timeout <= 120.0):
-            raise NetnsEgressConfigError("command_timeout_seconds")
-        try:
-            v4 = ipaddress.ip_network(self.veth_ipv4_pool, strict=False)
-        except ValueError as exc:
-            raise NetnsEgressConfigError("veth_ipv4_pool") from exc
-        if v4.version != 4 or v4.prefixlen > 29:
-            raise NetnsEgressConfigError("veth_ipv4_pool")
-        if any(v4.overlaps(net) for net in (*PERMANENT_BLOCKED_NETWORKS, *PERMANENT_LOOPBACK_NETWORKS) if net.version == 4):
-            raise NetnsEgressConfigError("veth_ipv4_pool_overlaps_baseline")
-        if self.ipv6_enabled:
-            try:
-                v6 = ipaddress.ip_network(self.veth_ipv6_pool, strict=False)
-            except ValueError as exc:
-                raise NetnsEgressConfigError("veth_ipv6_pool") from exc
-            if v6.version != 6 or v6.prefixlen > 124:
-                raise NetnsEgressConfigError("veth_ipv6_pool")
-            if any(v6.overlaps(net) for net in (*PERMANENT_BLOCKED_NETWORKS, *PERMANENT_LOOPBACK_NETWORKS) if net.version == 6):
-                raise NetnsEgressConfigError("veth_ipv6_pool_overlaps_baseline")
-        if self.gateway_port_drop_mode not in ("strict", "local_only"):
-            raise NetnsEgressConfigError("gateway_port_drop_mode")
-        if type(self.audit_flush_max_events) is not int or not 1 <= self.audit_flush_max_events <= 4096:
-            raise NetnsEgressConfigError("audit_flush_max_events")
-
-    @classmethod
-    def from_environment(cls, environ: Mapping[str, str] | None = None) -> NetnsEgressConfig:
-        source = os.environ if environ is None else environ
-        kwargs: dict[str, object] = {}
-        if raw := str(source.get("MY_AGENT_NETNS_VETH_POOL") or "").strip():
-            kwargs["veth_ipv4_pool"] = raw
-        if raw := str(source.get("MY_AGENT_NETNS_VETH_V6_POOL") or "").strip():
-            kwargs["veth_ipv6_pool"] = raw
-        if raw := str(source.get("MY_AGENT_NETNS_TABLE") or "").strip():
-            kwargs["table_name"] = raw
-        if raw := str(source.get("MY_AGENT_NETNS_TIMEOUT_SECONDS") or "").strip():
-            try:
-                kwargs["command_timeout_seconds"] = float(raw)
-            except ValueError as exc:
-                raise NetnsEgressConfigError("MY_AGENT_NETNS_TIMEOUT_SECONDS") from exc
-        if raw := str(source.get("MY_AGENT_NETNS_IPV6") or "").strip().lower():
-            if raw in ("1", "true", "yes", "on"):
-                kwargs["ipv6_enabled"] = True
-            elif raw in ("0", "false", "no", "off"):
-                kwargs["ipv6_enabled"] = False
-            else:
-                raise NetnsEgressConfigError("MY_AGENT_NETNS_IPV6")
-        if raw := str(source.get("MY_AGENT_NETNS_GATEWAY_DROP_MODE") or "").strip():
-            kwargs["gateway_port_drop_mode"] = raw
-        if raw := str(source.get("MY_AGENT_NETNS_LEASE_DIR") or "").strip():
-            kwargs["lease_dir"] = raw
-        if raw := str(source.get("MY_AGENT_NETNS_AUDIT_MAX_EVENTS") or "").strip():
-            try:
-                kwargs["audit_flush_max_events"] = int(raw)
-            except ValueError as exc:
-                raise NetnsEgressConfigError("MY_AGENT_NETNS_AUDIT_MAX_EVENTS") from exc
-        return cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -339,7 +262,9 @@ class NetnsTopology:
             raise ValueError("veth_host and veth_ns must differ")
         if not _IDENT_RE.fullmatch(self.table_name):
             raise ValueError(f"invalid table_name: {self.table_name!r}")
-        host_tbl = self.host_table_name or f"{self.table_name}_{self.veth_host}"[:32]
+        # 宿主表跨网络命名空间共享，截短前缀时保留区分同名表的 veth 身份。
+        prefix_length = 32 - len(self.veth_host) - 1
+        host_tbl = self.host_table_name or f"{self.table_name[:prefix_length]}_{self.veth_host}"
         if not _IDENT_RE.fullmatch(host_tbl):
             raise ValueError(f"invalid host_table_name: {host_tbl!r}")
         object.__setattr__(self, "host_table_name", host_tbl)
@@ -483,39 +408,55 @@ def _lease_flock(lease_dir: Path):
 
 
 def _read_leases_file(state_path: Path) -> dict[str, dict[str, object]]:
-    if not state_path.exists():
-        return {}
     try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        anchor, parts = split_existing_anchor(state_path.parent)
+        content = read_bytes_beneath(anchor, (*parts, state_path.name))
+        if content is None:
+            return {}
+        raw = json.loads(content)
+    except FileNotFoundError:
         return {}
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+    except (OSError, ValueError) as exc:
+        raise NetnsEgressError("NETNS_SUBNET_LEASE_UNAVAILABLE", f"read:{type(exc).__name__}") from exc
+    if not isinstance(raw, dict) or any(not _valid_lease_entry(v) for v in raw.values()):
+        raise NetnsEgressError("NETNS_SUBNET_LEASE_UNAVAILABLE", "invalid_record")
+    return raw
+
+
+def _valid_lease_entry(entry: object) -> bool:
+    if not isinstance(entry, dict) or type(entry.get("pid")) is not int or entry["pid"] <= 0:
+        return False
+    if not all(isinstance(entry.get(key), str) and entry[key] for key in ("netns_name", "veth_host", "host_ipv4")):
+        return False
+    try:
+        ipaddress.IPv4Interface(f'{entry["host_ipv4"]}/{entry.get("ipv4_prefixlen", 30)}')
+        if host_ipv6 := entry.get("host_ipv6"):
+            ipaddress.IPv6Interface(f'{host_ipv6}/{entry.get("ipv6_prefixlen", 126)}')
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _write_leases_file(state_path: Path, leases: Mapping[str, Mapping[str, object]]) -> None:
-    tmp_path = state_path.with_name(f".leases.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     payload = json.dumps(leases, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp_path, flags, 0o600)
     try:
-        os.write(fd, payload.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, state_path)
+        write_private_text_file_atomic_unlocked(state_path, payload, preserve_bytes=True)
+    except OSError as exc:
+        raise NetnsEgressError("NETNS_SUBNET_LEASE_UNAVAILABLE", f"write:{type(exc).__name__}") from exc
 
 
 class NetnsSubnetLease:
     """跨进程 fcntl.flock 保护的 /30（与可选 /126）子网租约。"""
 
-    def __init__(self, *, slot_key: str, slot_index: int, lease_dir: Path, topology: NetnsTopology) -> None:
+    def __init__(self, *, slot_key: str, slot_index: int, lease_dir: Path, topology: NetnsTopology,
+                 reservation_id: str = "") -> None:
         self.slot_key = slot_key
         self.slot_index = slot_index
         self.lease_dir = lease_dir
         self.topology = topology
+        self.reservation_id = reservation_id
         self._released = False
+        self._release_started = False
         self._lock = threading.Lock()
 
     @property
@@ -530,12 +471,22 @@ class NetnsSubnetLease:
             with _lease_flock(self.lease_dir):
                 leases = _read_leases_file(state_path)
                 entry = leases.get(self.slot_key)
-                if entry is not None and (
-                    entry.get("netns_name") == self.topology.netns_name
-                    and entry.get("veth_host") == self.topology.veth_host
-                ):
+                if entry is not None:
+                    if (
+                        entry.get("netns_name") != self.topology.netns_name
+                        or entry.get("veth_host") != self.topology.veth_host
+                        or entry.get("host_ipv4") != self.topology.host_ipv4
+                        or entry.get("reservation_id", "") != self.reservation_id
+                    ):
+                        raise NetnsEgressError("NETNS_SUBNET_LEASE_UNAVAILABLE", "reservation_changed")
                     del leases[self.slot_key]
+                    self._release_started = True
                     _write_leases_file(state_path, leases)
+                elif self._release_started:
+                    # replace 可能已发生。再同步当前前像才能确认先前未确认的发布。
+                    _write_leases_file(state_path, leases)
+                else:
+                    raise NetnsEgressError("NETNS_SUBNET_LEASE_UNAVAILABLE", "reservation_missing")
             self._released = True
             return True
 
@@ -571,7 +522,7 @@ def acquire_netns_subnet_lease(
             pid_val = item.get("pid")
             veth_name = str(item.get("veth_host") or "")
             alive = pid_alive(pid_val) if isinstance(pid_val, int) else False
-            if not alive and veth_name not in active_ifaces:
+            if not alive and veth_name not in active_ifaces and not netns_recovery.has_netns_cleanup_intent(lease_dir, key):
                 del leases[key]
 
         def _overlaps_live(topo: NetnsTopology) -> bool:
@@ -606,18 +557,21 @@ def acquire_netns_subnet_lease(
         chosen_key = ""
         chosen_topo: NetnsTopology | None = None
         if requested_topology is not None:
-            if _overlaps_leases(requested_topology) or _overlaps_live(requested_topology):
+            chosen_key = f"explicit:{requested_topology.netns_name}:{requested_topology.veth_host}"
+            if (
+                _overlaps_leases(requested_topology) or _overlaps_live(requested_topology)
+                or netns_recovery.has_netns_cleanup_intent(lease_dir, chosen_key)
+            ):
                 raise NetnsEgressError(
                     "NETNS_SUBNET_POOL_EXHAUSTED",
                     f"显式拓扑 {requested_topology.host_ipv4}/{requested_topology.ipv4_prefixlen} 已被占用",
                 )
             chosen_slot = 0
-            chosen_key = f"explicit:{requested_topology.netns_name}:{requested_topology.veth_host}"
             chosen_topo = requested_topology
         else:
             for slot in range(1, max_slots + 1):
                 slot_key = str(slot)
-                if slot_key in leases:
+                if slot_key in leases or netns_recovery.has_netns_cleanup_intent(lease_dir, slot_key):
                     continue
                 candidate = _topology_for_slot(slot, token=token, config=cfg)
                 if _overlaps_live(candidate) or _overlaps_leases(candidate):
@@ -634,6 +588,7 @@ def acquire_netns_subnet_lease(
                 f"L2 netns 子网池 {cfg.veth_ipv4_pool} 无可用 /30 槽位",
             )
 
+        reservation_id = uuid.uuid4().hex
         leases[chosen_key] = {
             "slot": chosen_slot,
             "pid": os.getpid(),
@@ -647,6 +602,7 @@ def acquire_netns_subnet_lease(
             "ns_ipv6": chosen_topo.ns_ipv6,
             "ipv6_prefixlen": chosen_topo.ipv6_prefixlen,
             "created_at": time.time(),
+            "reservation_id": reservation_id,
         }
         _write_leases_file(state_path, leases)
         return NetnsSubnetLease(
@@ -654,6 +610,7 @@ def acquire_netns_subnet_lease(
             slot_index=chosen_slot,
             lease_dir=lease_dir,
             topology=chosen_topo,
+            reservation_id=reservation_id,
         )
 
 
@@ -717,49 +674,80 @@ def _is_baseline_blocked_network(network: ipaddress.IPv4Network | ipaddress.IPv6
     return False
 
 
-def _matching_host_ips(
-    rule: EgressRule,
-    resolved_ips_by_host: Mapping[str, Iterable[str]],
-    resolver: NetworkResolver | None,
-) -> tuple[str, ...]:
-    ips: list[str] = []
-    if rule.host:
-        if is_always_blocked_hostname(rule.host):
-            return ()
-        candidates = resolved_ips_by_host.get(rule.host)
-        if candidates is None and resolver is not None:
-            try:
-                candidates = tuple(str(item) for item in resolver(rule.host))
-            except Exception:
-                candidates = None
-        if candidates:
-            ips.extend(str(item) for item in candidates)
-    elif rule.suffix:
-        if is_always_blocked_hostname(rule.suffix):
-            return ()
-        suffix_dot = "." + rule.suffix
-        for host, values in resolved_ips_by_host.items():
-            normalized = str(host).lower().rstrip(".")
-            if normalized.endswith(suffix_dot) and not is_always_blocked_hostname(normalized):
-                ips.extend(str(item) for item in values)
-    deduped: list[str] = []
-    for raw in ips:
-        try:
-            addr = ipaddress.ip_address(raw.split("%", 1)[0])
-        except ValueError:
-            continue
-        text = str(addr.ipv4_mapped) if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped else str(addr)
-        if text not in deduped:
-            deduped.append(text)
+def _normalize_netns_ips(values: Iterable[object]) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, Mapping)):
+        return ()
+    deduped: dict[str, None] = {}
+    try:
+        for raw in values:
+            addr = ipaddress.ip_address(str(raw).split("%", 1)[0])
+            mapped = addr.ipv4_mapped if isinstance(addr, ipaddress.IPv6Address) else None
+            deduped[str(mapped or addr)] = None
+    except (TypeError, ValueError):
+        return ()
     return tuple(deduped)
+
+
+# hosts 仅提供有限候选名称，地址仍由宿主解析器确认。读入量受单个系统文本文件上限约束。
+_NETNS_HOSTS_MAX_BYTES = 1 << 20
+
+
+def _host_inventory() -> Iterable[str]:
+    try:
+        raw = read_bytes_beneath(Path("/etc").resolve(), ("hosts",), max_bytes=_NETNS_HOSTS_MAX_BYTES)
+        text = raw.decode("utf-8") if raw is not None else ""
+    except (OSError, ValueError):
+        return ()
+    return (
+        name.lower().rstrip(".")
+        for line in text.splitlines()
+        for name in line.partition("#")[0].split()[1:]
+    )
+
+
+def _resolve_netns_names(
+    rules: tuple[EgressRule, ...],
+    supplied: Mapping[str, Iterable[str]],
+    resolver: NetworkResolver | None,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    known = {key.lower().rstrip("."): values for key, values in supplied.items() if isinstance(key, str)}
+    exact = {rule.host for rule in rules if rule.host}
+    suffixes = {rule.suffix for rule in rules if rule.suffix}
+    suffix_ips: dict[str, dict[str, None]] = {suffix: {} for suffix in suffixes}
+    names = dict.fromkeys(sorted(exact))
+    if suffixes:
+        names.update(dict.fromkeys(known))
+        if resolver is not None:
+            names.update(dict.fromkeys(_host_inventory()))
+    resolved: dict[str, tuple[str, ...]] = {}
+    for host in names:
+        if is_always_blocked_hostname(host):
+            continue
+        suffix_hits = [host[index + 1:] for index, char in enumerate(host)
+                       if char == "." and host[index + 1:] in suffixes]
+        if host not in exact and not suffix_hits:
+            continue
+        if resolver is None:
+            values = known.get(host)
+        else:
+            try:
+                values = resolver(host)
+            except Exception:
+                values = None
+        ips = _normalize_netns_ips(values) if values is not None else ()
+        resolved[host] = ips
+        for suffix in suffix_hits:
+            if ips and not any(is_always_blocked_ip(ip) or is_loopback_or_unspecified_ip(ip) for ip in ips):
+                suffix_ips[suffix].update(dict.fromkeys(ips))
+    return resolved, {suffix: tuple(ips) for suffix, ips in suffix_ips.items()}
 
 
 def _compile_rules(
     rules: tuple[EgressRule, ...],
     *,
     is_allow: bool,
-    resolved_ips_by_host: Mapping[str, Iterable[str]],
-    resolver: NetworkResolver | None,
+    resolved_ips_by_host: Mapping[str, tuple[str, ...]],
+    resolved_ips_by_suffix: Mapping[str, tuple[str, ...]],
     gateway_ports: tuple[int, ...],
 ) -> tuple[tuple[_CompiledCidrRule, ...], tuple[str, ...]]:
     compiled: dict[tuple[str, int, int | None], _CompiledCidrRule] = {}
@@ -772,12 +760,16 @@ def _compile_rules(
             key = (cidr, rule.network.version, rule.port)
             compiled[key] = _CompiledCidrRule(cidr, rule.network.version, rule.port)
             continue
-        ips = _matching_host_ips(rule, resolved_ips_by_host, resolver)
-        if not ips:
+        # 有限快照能证明已知后缀成员的允许规则，无法证明通配拒绝覆盖了全部成员。
+        if rule.suffix:
+            ips = resolved_ips_by_suffix.get(rule.suffix, ()) if is_allow else ()
+        else:
+            ips = resolved_ips_by_host.get(rule.host, ())
+        if not ips or (is_allow and any(is_always_blocked_ip(ip) or is_loopback_or_unspecified_ip(ip) for ip in ips)):
             unresolved.append(rule.text)
             continue
         for ip in ips:
-            if is_allow and (is_always_blocked_ip(ip) or is_loopback_or_unspecified_ip(ip) or rule.port in gateway_ports):
+            if is_allow and rule.port in gateway_ports:
                 continue
             addr = ipaddress.ip_address(ip)
             net = ipaddress.ip_network(addr)
@@ -1036,6 +1028,7 @@ def plan_netns_egress(
     owner_id: str = "",
     resolved_ips_by_host: Mapping[str, Iterable[str]] | None = None,
     resolver: NetworkResolver | None = None,
+    private_grants: Iterable[str] = (),
     gateway_ports: Iterable[int] = (),
     config: NetnsEgressConfig | None = None,
     topology: NetnsTopology | None = None,
@@ -1104,27 +1097,31 @@ def plan_netns_egress(
             explicit_topology=explicit_topo,
         ))
 
-    resolved_map = resolved_ips_by_host or {}
+    if policy.mode == "public_only":
+        allow_parsed = (*allow_parsed, *parsed_private_egress_grants(private_grants))
+    resolved_map, suffix_map = _resolve_netns_names(
+        (*allow_parsed, *(rule for rule in deny_parsed if rule.host)), resolved_ips_by_host or {}, resolver,
+    )
     compiled_deny, unresolved_deny = _compile_rules(
         deny_parsed,
         is_allow=False,
         resolved_ips_by_host=resolved_map,
-        resolver=resolver,
+        resolved_ips_by_suffix=suffix_map,
         gateway_ports=ports,
     )
     compiled_allow, unresolved_allow = _compile_rules(
         allow_parsed,
         is_allow=True,
         resolved_ips_by_host=resolved_map,
-        resolver=resolver,
+        resolved_ips_by_suffix=suffix_map,
         gateway_ports=ports,
     )
 
-    if unresolved_deny and policy.mode in ("open", "public_only"):
+    if unresolved_deny or (policy.mode == "allowlist" and not compiled_allow and unresolved_allow):
         return _with_rendered_policies(NetnsEgressPlan(
             network_access=False,
             mode=policy.mode,
-            code="EGRESS_UNRESOLVED_DENY_RULE",
+            code="EGRESS_UNRESOLVED_DENY_RULE" if unresolved_deny else "EGRESS_DNS_FAILED",
             owner_id=owner_id,
             topology=topo,
             gateway_ports=ports,
@@ -1164,8 +1161,10 @@ def plan_owner_netns_egress(
     home_root: Path,
     owner_id: str,
     *,
+    ceiling: NetworkEgressPolicy | None = None,
     resolved_ips_by_host: Mapping[str, Iterable[str]] | None = None,
     resolver: NetworkResolver | None = None,
+    private_grants: Iterable[str] = (),
     gateway_ports: Iterable[int] = (),
     config: NetnsEgressConfig | None = None,
     topology: NetnsTopology | None = None,
@@ -1193,11 +1192,12 @@ def plan_owner_netns_egress(
             explicit_topology=topology is not None,
         ))
     return plan_netns_egress(
-        policy,
+        cap_network_egress(policy, ceiling),
         network_enabled=True,
         owner_id=owner_id,
         resolved_ips_by_host=resolved_ips_by_host,
         resolver=resolver,
+        private_grants=private_grants,
         gateway_ports=gateway_ports,
         config=cfg,
         topology=topology,
@@ -1222,33 +1222,13 @@ class NetnsTeardownReport:
 
 
 @dataclass(frozen=True)
-class _PendingAuditEvent:
-    operation_id: str
-    owner_id: str
-    decision: str
-    code: str
-    policy_mode: str
-    host: str
-    port: int
-    attempt_id: str
-    policy_sha256: str
+class _AuditCounter:
+    table: str
+    chain: str
+    comment: str
+    identity: str
     packets: int
-    direction: str
-
-    def to_record(self) -> dict[str, object]:
-        return {
-            "operation_id": self.operation_id,
-            "owner_id": self.owner_id,
-            "decision": self.decision,
-            "code": self.code,
-            "policy_mode": self.policy_mode,
-            "host": self.host,
-            "port": self.port,
-            "attempt_id": self.attempt_id,
-            "policy_sha256": self.policy_sha256,
-            "packets": self.packets,
-            "direction": self.direction,
-        }
+    transport_protocol: str
 
 
 def _is_already_absent_error(stderr: str) -> bool:
@@ -1280,6 +1260,8 @@ def _extract_host_port_from_rule(rule_label: str) -> tuple[str, int]:
         addr_part, port_part = rule_label[1:].split("]:", 1)
         host_only = addr_part.split("/", 1)[0]
         return (host_only, int(port_part)) if port_part.isdigit() else (host_only, 0)
+    if match := re.fullmatch(r"([0-9a-fA-F:]+)/[0-9]+:([0-9]+)", rule_label):
+        return match[1], int(match[2])
     if rule_label.count(":") == 1:
         addr_part, port_part = rule_label.split(":", 1)
         host_only = addr_part.split("/", 1)[0]
@@ -1287,29 +1269,85 @@ def _extract_host_port_from_rule(rule_label: str) -> tuple[str, int]:
     return rule_label.split("/", 1)[0], 0
 
 
-def _extract_nft_rule_counters(doc: Mapping[str, object], *, default_table: str = "") -> list[tuple[str, str, str, int]]:
+def _transport_protocol(exprs: list) -> str:
+    for expr in exprs:
+        if not isinstance(expr, dict):
+            continue
+        match = expr.get("match")
+        if not isinstance(match, dict):
+            continue
+        left = match.get("left")
+        if not isinstance(left, dict):
+            continue
+        payload = left.get("payload")
+        meta = left.get("meta")
+        if isinstance(payload, dict) and payload.get("protocol") in ("tcp", "udp"):
+            return payload["protocol"]
+        if isinstance(meta, dict) and meta.get("key") == "l4proto" and match.get("right") in ("tcp", "udp"):
+            return match["right"]
+    return ""
+
+
+def nft_audit_rule_counts(plan: NetnsEgressPlan) -> dict[str, int]:
+    topology = plan.topology
+    if topology is None:
+        return {}
+    marker = f'comment "{_AUDIT_COMMENT_PREFIX}'
+    return {
+        topology.table_name: plan.netns_nftables_policy.count(marker),
+        topology.host_table_name: plan.host_nftables_policy.count(marker),
+    }
+
+
+def _has_nft_generation(doc: Mapping[str, object], table: str, generation: str) -> bool:
+    items = doc.get("nftables")
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and isinstance(counter := item.get("counter"), dict)
+        and counter.get("family") == "inet" and counter.get("table") == table
+        and counter.get("name") == f"myagent_{generation}"
+        for item in items
+    )
+
+
+def _extract_nft_rule_counters(doc: Mapping[str, object], *, expected_table: str = "") -> list[_AuditCounter]:
     items = doc.get("nftables")
     if not isinstance(items, list):
-        return []
-    found: list[tuple[str, str, str, int]] = []
-    for entry in items:
-        if not isinstance(entry, dict) or "rule" not in entry or not isinstance(entry["rule"], dict):
+        raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "invalid_document")
+    if expected_table and not any(
+        isinstance(entry, dict) and isinstance(entry.get("table"), dict)
+        and entry["table"].get("name") == expected_table for entry in items
+    ):
+        raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{expected_table}:table_missing")
+    found: list[_AuditCounter] = []
+    for ordinal, entry in enumerate(items):
+        if not isinstance(entry, dict) or not isinstance(rule := entry.get("rule"), dict):
             continue
-        rule = entry["rule"]
         comment = str(rule.get("comment") or "")
         if not comment.startswith(_AUDIT_COMMENT_PREFIX):
             continue
-        table = str(rule.get("table") or default_table or "egress")
-        chain = str(rule.get("chain") or "outbound")
-        packets = 0
+        table = str(rule.get("table") or "")
+        chain = str(rule.get("chain") or "")
+        handle = rule.get("handle")
         exprs = rule.get("expr")
-        if isinstance(exprs, list):
-            for expr in exprs:
-                if isinstance(expr, dict) and isinstance(expr.get("counter"), dict):
-                    raw_pkts = expr["counter"].get("packets", 0)
-                    if type(raw_pkts) is int and raw_pkts >= 0:
-                        packets += raw_pkts
-        found.append((table, chain, comment, packets))
+        if (
+            not table or not chain or not isinstance(exprs, list)
+            or expected_table and (table != expected_table or type(handle) is not int)
+            or _parse_audit_comment(comment) is None
+        ):
+            raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{expected_table}:invalid_rule")
+        counters = [expr["counter"] for expr in exprs if isinstance(expr, dict) and "counter" in expr]
+        if len(counters) != 1 or not isinstance(counters[0], dict):
+            raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:counter_missing")
+        packets = counters[0].get("packets")
+        if type(packets) is not int or packets < 0:
+            raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:invalid_counter")
+        protocol = _transport_protocol(exprs)
+        # 真实表保留内核句柄。无句柄的注入来源沿固定规则顺序区分位置。
+        identity = hashlib.sha256(json.dumps(
+            (table, chain, handle if type(handle) is int else str(ordinal), protocol, comment),
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        found.append(_AuditCounter(table, chain, comment, identity, packets, protocol))
     return found
 
 
@@ -1327,6 +1365,10 @@ class NetnsEgressHandle:
         subnet_lease: NetnsSubnetLease | None = None,
         on_close: Callable[[NetnsEgressHandle], None] | None = None,
         counter_source: NetnsCounterSource | None = None,
+        on_pending: Callable[[NetnsEgressHandle], None] | None = None,
+        restore_audit: bool = False,
+        audit_reservation_id: str = "",
+        terminal_probe: Callable[[], bool] | None = None,
     ) -> None:
         self.plan = plan
         self.topology = plan.topology
@@ -1336,7 +1378,13 @@ class NetnsEgressHandle:
         self._timeout = timeout_seconds
         self._subnet_lease = subnet_lease
         self._on_close = on_close
+        self._on_pending = on_pending
+        self._terminal_probe = terminal_probe
+        self._provision_confirmation_required = False
+        self._publish_final_audit: Callable[[], None] | None = None
         self._counter_source = counter_source
+        self._expected_audit_counts = nft_audit_rule_counts(plan) if runner is _default_runner else {}
+        self._native_generation: str | None = None
         self._lock = threading.Lock()
         self._torn_down = False
         self._report: NetnsTeardownReport | None = None
@@ -1349,11 +1397,20 @@ class NetnsEgressHandle:
         self._netns_cleaned = False
         self._lease_released = subnet_lease is None
         self._teardown_attempted = False
-        self._last_packet_counts: dict[tuple[str, str, str], int] = {}
-        self._pending_audit: list[_PendingAuditEvent] = []
+        self._last_packet_counts: dict[str, int] = {}
+        self._pending_audit: list = []
+        self._audit_restored = not restore_audit
+        self._audit_complete = False
+        self._audit_retired = False
+        self._audit_error = ""
+        reservation = audit_reservation_id or (subnet_lease.reservation_id if subnet_lease else "")
         spool_suffix = plan.topology.netns_name if plan.topology is not None else secrets.token_hex(4)
+        self._audit_generation = hashlib.sha256(json.dumps(
+            (plan.owner_id, plan.attempt_id, spool_suffix, reservation),
+            separators=(",", ":"),
+        ).encode()).hexdigest()
         self._spool_path: Path | None = (
-            Path(plan.host_root) / "data" / "egress-audit" / f"netns-pending-{spool_suffix}.jsonl"
+            Path(plan.host_root) / "data" / "egress-audit" / f"netns-pending-{spool_suffix}-{reservation or self._audit_generation}.jsonl"
             if plan.host_root
             else None
         )
@@ -1371,42 +1428,48 @@ class NetnsEgressHandle:
             raise NetnsEgressError("NETNS_PLAN_MISSING_TOPOLOGY")
         return [self._ip_path, "netns", "exec", self.topology.netns_name]
 
-    def _query_nft_json_documents(self) -> list[Mapping[str, object]]:
-        if self._counter_source is not None:
-            raw = self._counter_source(self)
+    def _query_nft_json_documents(self, source: NetnsCounterSource | None) -> list[_AuditCounter]:
+        if source is not None:
+            raw = source(self)
             items = [raw] if isinstance(raw, (str, Mapping)) else list(raw)
-            docs: list[Mapping[str, object]] = []
+            if not items:
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "empty_source")
+            counters = []
             for item in items:
-                if isinstance(item, str) and item.strip():
-                    parsed = json.loads(item)
-                    if isinstance(parsed, Mapping):
-                        docs.append(parsed)
-                elif isinstance(item, Mapping):
-                    docs.append(item)
-            return docs
+                parsed = json.loads(item) if isinstance(item, str) else item
+                if not isinstance(parsed, Mapping):
+                    raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "invalid_document")
+                counters.extend(_extract_nft_rule_counters(parsed))
+            return counters
 
         topo = self.topology
         if topo is None:
             return []
-        docs = []
-        queries: list[list[str]] = []
+        queries: list[tuple[str, list[str]]] = []
         if self.host_nft_loaded and not self._host_nft_cleaned:
-            queries.append([self._nft_path, "-j", "list", "table", "inet", topo.host_table_name])
+            queries.append((topo.host_table_name, [self._nft_path, "-a", "-j", "list", "table", "inet", topo.host_table_name]))
         if self.ns_nft_loaded and self.netns_created and not self._netns_cleaned:
-            queries.append([self._ip_path, "netns", "exec", topo.netns_name, self._nft_path, "-j", "list", "table", "inet", topo.table_name])
-        for argv in queries:
+            queries.append((topo.table_name, [*self.command_prefix(), self._nft_path, "-a", "-j",
+                                              "list", "table", "inet", topo.table_name]))
+        counters = []
+        for table, argv in queries:
             try:
                 proc = self._runner(argv, timeout=self._timeout)
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if proc.returncode == 0 and proc.stdout:
-                try:
-                    parsed = json.loads(proc.stdout)
-                except ValueError:
-                    continue
-                if isinstance(parsed, Mapping):
-                    docs.append(parsed)
-        return docs
+                if proc.returncode != 0 or not proc.stdout:
+                    raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:rc={proc.returncode}")
+                parsed = json.loads(proc.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:{type(exc).__name__}") from exc
+            if not isinstance(parsed, Mapping):
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:invalid_document")
+            if self._native_generation is not None and not _has_nft_generation(parsed, table, self._native_generation):
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:generation_changed")
+            table_counters = _extract_nft_rule_counters(parsed, expected_table=table)
+            expected = self._expected_audit_counts.get(table)
+            if expected is not None and len(table_counters) != expected:
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{table}:rule_count_changed")
+            counters.extend(table_counters)
+        return counters
 
     def _kernel_cleaned_locked(self) -> bool:
         return (
@@ -1415,289 +1478,241 @@ class NetnsEgressHandle:
             and (not self.netns_created or self._netns_cleaned)
         )
 
-    def _sync_audit_spool_locked(self) -> None:
-        spool_path = self._spool_path
-        if spool_path is None:
+    def _sync_audit_spool_locked(self, batch: list) -> None:
+        if self._spool_path is None:
             return
-        max_spool_records = 256
-        try:
-            if not self._pending_audit:
-                if spool_path.exists():
-                    spool_path.unlink()
-                return
-            spool_path.parent.mkdir(parents=True, exist_ok=True)
-            lines = [
-                json.dumps(event.to_record(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-                for event in self._pending_audit[:max_spool_records]
-            ]
-            fd, tmp_name = tempfile.mkstemp(prefix=".netns-audit-spool-", dir=str(spool_path.parent))
+        if batch:
+            # 先冻结一批再尝试提交。旧进程的文件遗留也不作为空批次采用。
+            state = {"generation": self._audit_generation, "batch": batch}
+            write_private_text_file_atomic_unlocked(
+                self._spool_path, json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n",
+            )
+        else:
+            self._spool_path.unlink(missing_ok=True)
+
+    def _restore_audit_locked(self, store: EgressAuditStore) -> None:
+        positions, finalized = store.netns_counter_positions(self._audit_generation)
+        pending = []
+        if self._spool_path is not None:
             try:
-                os.chmod(tmp_name, 0o600)
-                os.write(fd, ("\n".join(lines) + "\n").encode("utf-8"))
-                os.close(fd)
-                fd = -1
-                os.replace(tmp_name, spool_path)
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-        except OSError:
-            return
+                anchor, parts = split_existing_anchor(self._spool_path.parent)
+                content = read_bytes_beneath(anchor, (*parts, self._spool_path.name))
+            except FileNotFoundError:
+                content = None
+            if content is not None:
+                state = json.loads(content)
+                if not isinstance(state, dict) or state.get("generation") != self._audit_generation:
+                    raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "spool_identity_changed")
+                pending = state["batch"]
+                if not isinstance(pending, list):
+                    raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "spool_invalid")
+        self._pending_audit = pending
+        self._last_packet_counts = positions
+        self._audit_complete = finalized
+        self._audit_restored = True
+
+    def _audit_deltas_locked(self, counters: list[_AuditCounter]) -> list:
+        deltas = []
+        seen = set()
+        for counter in counters:
+            rule_id = counter.identity
+            previous = self._last_packet_counts.get(rule_id, 0)
+            if rule_id in seen or counter.packets < previous:
+                raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", f"{counter.table}:counter_identity_changed")
+            seen.add(rule_id)
+            if counter.packets == previous:
+                continue
+            parsed = _parse_audit_comment(counter.comment)
+            assert parsed is not None
+            decision, code, rule_label = parsed
+            host, port = _extract_host_port_from_rule(rule_label)
+            op_id = uuid.uuid5(
+                _NETNS_AUDIT_OP_NAMESPACE,
+                f"{self._audit_generation}|{rule_id}|{previous}|{counter.packets}",
+            ).hex
+            deltas.append((rule_id, previous, counter.packets, {
+                "operation_id": op_id,
+                "owner_id": self.plan.owner_id,
+                "decision": decision,
+                "code": code,
+                "policy_mode": self.plan.mode if self.plan.mode in ("open", "public_only", "allowlist") else "allowlist",
+                "host": host,
+                "port": port,
+                "attempt_id": self.plan.attempt_id,
+                "policy_sha256": self.plan.policy_sha256,
+                "packets": counter.packets - previous,
+                "direction": counter.chain if counter.chain in ("inbound", "forward") else "outbound",
+                "rule_id": rule_id,
+                "transport_protocol": counter.transport_protocol,
+            }))
+        if self._last_packet_counts.keys() - seen:
+            raise NetnsEgressError("NETNS_AUDIT_COUNTERS_UNAVAILABLE", "previous_counter_missing")
+        return deltas
 
     def _flush_netns_audit_locked(
-        self,
-        *,
-        counter_source: NetnsCounterSource | None = None,
-        max_events: int | None = None,
+        self, *, counter_source: NetnsCounterSource | None = None,
+        max_events: int | None = None, final: bool = False,
     ) -> dict[str, int]:
-        if not self.plan.host_root or not self.plan.owner_id:
-            return {"emitted": 0, "dropped": 0, "errors": 0, "pending": len(self._pending_audit)}
-        policy_mode = self.plan.mode if self.plan.mode in ("open", "public_only", "allowlist") else "allowlist"
-        cap = self.plan.config.audit_flush_max_events if max_events is None else max(1, int(max_events))
-        spool_cap = 256
-        prev_source = self._counter_source
-        if counter_source is not None:
-            self._counter_source = counter_source
-        try:
-            docs = self._query_nft_json_documents()
-        finally:
-            self._counter_source = prev_source
-
-        deltas: list[tuple[tuple[str, str, str], int, int, str, str, str]] = []
-        for doc in docs:
-            for table, chain, comment, packets in _extract_nft_rule_counters(doc):
-                key = (table, chain, comment)
-                previous = self._last_packet_counts.get(key, 0)
-                delta = packets - previous
-                if delta <= 0:
-                    continue
-                parsed = _parse_audit_comment(comment)
-                if parsed is None:
-                    continue
-                decision, code, rule_label = parsed
-                deltas.append((key, previous, packets, decision, code, rule_label))
-
-        netns_name = self.topology.netns_name if self.topology is not None else ""
-        dropped = 0
-        admitted = 0
-        for key, previous, packets, decision, code, rule_label in deltas:
-            if admitted >= cap or len(self._pending_audit) >= spool_cap:
-                dropped += 1
-                continue
-            table, chain, comment = key
-            direction = "inbound" if chain == "inbound" else ("forward" if chain == "forward" else "outbound")
-            host, port = _extract_host_port_from_rule(rule_label)
-            op_seed = (
-                f"{self.plan.owner_id}|{netns_name}|{self.plan.attempt_id}|"
-                f"{table}|{chain}|{comment}|{previous}|{packets}"
-            )
-            op_id = uuid.uuid5(_NETNS_AUDIT_OP_NAMESPACE, op_seed).hex
-            self._pending_audit.append(
-                _PendingAuditEvent(
-                    operation_id=op_id,
-                    owner_id=self.plan.owner_id,
-                    decision=decision,
-                    code=code,
-                    policy_mode=policy_mode,
-                    host=host,
-                    port=port,
-                    attempt_id=self.plan.attempt_id,
-                    policy_sha256=self.plan.policy_sha256,
-                    packets=packets - previous,
-                    direction=direction,
-                )
-            )
-            self._last_packet_counts[key] = packets
-            admitted += 1
-
-        if not self._pending_audit:
-            self._sync_audit_spool_locked()
-            return {"emitted": 0, "dropped": dropped, "errors": 0, "pending": 0}
-
-        from .egress_audit import EgressAuditStore, EgressAuditUnavailable
-
+        stats = {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
+        if self._torn_down or not self.plan.host_root or not self.plan.owner_id:
+            return stats
         store = EgressAuditStore(Path(self.plan.host_root))
-        emitted = 0
-        errors = 0
-        remaining: list[_PendingAuditEvent] = []
-        for event in self._pending_audit:
-            try:
-                store.append_broker_decision(
-                    owner_id=event.owner_id,
-                    decision=event.decision,
-                    code=event.code,
-                    policy_mode=event.policy_mode,
-                    host=event.host,
-                    port=event.port,
-                    protocol="netns",
-                    attempt_id=event.attempt_id,
-                    policy_sha256=event.policy_sha256,
-                    packets=event.packets,
-                    direction=event.direction,
-                    operation_id=event.operation_id,
-                )
-                emitted += 1
-            except (EgressAuditUnavailable, ValueError):
-                errors += 1
-                remaining.append(event)
-        self._pending_audit = remaining
-        self._sync_audit_spool_locked()
-        if dropped:
-            _LOGGER.warning("netns_audit_flush_capped owner=%s emitted=%d dropped=%d", self.plan.owner_id, emitted, dropped)
-        return {"emitted": emitted, "dropped": dropped, "errors": errors, "pending": len(self._pending_audit)}
-
-    def flush_netns_audit(
-        self,
-        *,
-        counter_source: NetnsCounterSource | None = None,
-        max_events: int | None = None,
-    ) -> dict[str, int]:
-        """增量读取 nftables 规则数据包计数并写入 EgressAuditStore（支持故障冻结重放）。"""
-        finalize_cb: Callable[[NetnsEgressHandle], None] | None = None
-        with self._lock:
-            stats = self._flush_netns_audit_locked(counter_source=counter_source, max_events=max_events)
-            if (
-                self._teardown_attempted
-                and not self._torn_down
-                and self._kernel_cleaned_locked()
-                and self._lease_released
-                and not self._pending_audit
-                and stats["errors"] == 0
-            ):
-                self._torn_down = True
-                self._finalizer.detach()
-                if self.topology is not None:
-                    self._report = NetnsTeardownReport(
-                        ok=True,
-                        netns_name=self.topology.netns_name,
-                        veth_host=self.topology.veth_host,
-                        steps=("flush_netns_audit",),
-                        errors=(),
-                        audit_flushed=stats["emitted"],
-                        audit_dropped=stats["dropped"],
-                        audit_errors=0,
-                        audit_pending=0,
-                    )
-                finalize_cb = self._on_close
-        if finalize_cb is not None:
-            finalize_cb(self)
+        cap = self.plan.config.audit_flush_max_events
+        if max_events is not None:
+            cap = min(cap, max(1, int(max_events)))
+        try:
+            if not self._audit_restored:
+                self._restore_audit_locked(store)
+            if self._audit_complete:
+                return stats
+            replay = bool(self._pending_audit)
+            if not replay:
+                counters = self._query_nft_json_documents(counter_source or self._counter_source)
+                deltas = self._audit_deltas_locked(counters)
+                self._pending_audit = deltas[:cap]
+                stats["pending"] = len(deltas)
+            else:
+                stats["pending"] = len(self._pending_audit)
+            if self._pending_audit:
+                batch = self._pending_audit[:cap]
+                self._sync_audit_spool_locked(self._pending_audit)
+                store.append_netns_counter_batch(self._audit_generation, batch)
+                for rule_id, _previous, packets, _event in batch:
+                    self._last_packet_counts[rule_id] = packets
+                stats["emitted"] = len(batch)
+                stats["pending"] -= len(batch)
+                del self._pending_audit[:len(batch)]
+                self._sync_audit_spool_locked(self._pending_audit)
+            if final and replay and stats["pending"] == 0:
+                # 重放后重新观察原表。冻结批次不能证明同时期其他规则没有新增。
+                counters = self._query_nft_json_documents(counter_source or self._counter_source)
+                stats["pending"] = len(self._audit_deltas_locked(counters))
+            if final and stats["pending"] == 0:
+                store.finalize_netns_counters(self._audit_generation)
+                self._audit_complete = True
+        except (EgressAuditUnavailable, NetnsEgressError, OSError, subprocess.SubprocessError,
+                ValueError, TypeError, KeyError) as exc:
+            self._audit_error = getattr(exc, "code", type(exc).__name__)
+            stats["errors"] += 1
         return stats
 
-    def teardown(self) -> NetnsTeardownReport:
-        finalize_cb: Callable[[NetnsEgressHandle], None] | None = None
+    def flush_netns_audit(
+        self, *, counter_source: NetnsCounterSource | None = None, max_events: int | None = None,
+    ) -> dict[str, int]:
+        """读取增量快照。待回收句柄由同一 teardown 入口推进。"""
         with self._lock:
+            if not self._teardown_attempted or self._torn_down:
+                return self._flush_netns_audit_locked(counter_source=counter_source, max_events=max_events)
+        report = self.teardown()
+        return {"emitted": report.audit_flushed, "dropped": report.audit_dropped,
+                "errors": report.audit_errors, "pending": report.audit_pending}
+
+    @property
+    def teardown_attempted(self) -> bool:
+        return self._teardown_attempted
+
+    def request_cleanup(self) -> bool:
+        if self._on_pending is None:
+            return False
+        self._on_pending(self)
+        return True
+
+    def teardown(self, *, blocking: bool = True) -> NetnsTeardownReport:
+        if not self._lock.acquire(blocking=blocking):
+            return NetnsTeardownReport(False, self.topology.netns_name if self.topology else "",
+                                       self.topology.veth_host if self.topology else "", errors=("teardown:busy",))
+        try:
             if self._torn_down and self._report is not None:
                 return self._report
             self._teardown_attempted = True
-            topo = self.topology
-            if topo is None:
-                steps_no_topo: list[str] = []
-                errors_no_topo: list[str] = []
-                if not self._lease_released and self._subnet_lease is not None:
-                    steps_no_topo.append("release_subnet_lease")
-                    try:
-                        self._subnet_lease.release()
-                        self._lease_released = True
-                    except OSError as exc:
-                        errors_no_topo.append(f"release_subnet_lease:{type(exc).__name__}:{exc}")
-                all_cleaned = self._lease_released
-                self._report = NetnsTeardownReport(
-                    ok=all_cleaned,
-                    netns_name="",
-                    veth_host="",
-                    steps=tuple(steps_no_topo),
-                    errors=tuple(errors_no_topo),
-                )
-                if not all_cleaned:
-                    return self._report
+            report = self._teardown_locked()
+            self._report = report
+            if report.ok:
                 self._torn_down = True
                 self._finalizer.detach()
-                finalize_cb = self._on_close
+                callback = self._on_close
             else:
-                audit_stats = {"emitted": 0, "dropped": 0, "errors": 0, "pending": len(self._pending_audit)}
-                if (
-                    (self.host_nft_loaded and not self._host_nft_cleaned)
-                    or (self.ns_nft_loaded and not self._netns_cleaned)
-                    or self._pending_audit
-                ):
-                    try:
-                        audit_stats = self._flush_netns_audit_locked()
-                    except Exception:  # noqa: BLE001 - 审计异常不阻断内核资源与租约回收
-                        audit_stats["errors"] += 1
-                        audit_stats["pending"] = len(self._pending_audit)
+                callback = self._on_pending
+        finally:
+            self._lock.release()
+        if callback is not None:
+            callback(self)
+        return report
 
-                steps: list[str] = []
-                errors: list[str] = []
+    def _teardown_locked(self) -> NetnsTeardownReport:
+        topo = self.topology
+        name = topo.netns_name if topo else ""
+        veth = topo.veth_host if topo else ""
+        if self._terminal_probe is not None and (
+            self._provision_confirmation_required or not self._kernel_cleaned_locked()
+        ):
+            try:
+                quiesced = self._terminal_probe()
+            except (OSError, ValueError, NetnsEgressError, subprocess.SubprocessError):
+                quiesced = False
+            if not quiesced:
+                return NetnsTeardownReport(False, name, veth, errors=("NETNS_EXIT_NOT_CONFIRMED",))
+        steps: list[str] = []
+        errors: list[str] = []
+        needs_audit = self.plan.host_root and self.plan.owner_id and (
+            self.host_nft_loaded or self.ns_nft_loaded or self._pending_audit or not self._audit_restored
+        )
+        audit = (
+            self._flush_netns_audit_locked(final=True)
+            if needs_audit
+            else {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
+        )
+        if audit["pending"] or audit["errors"] or (needs_audit and not self._audit_complete):
+            detail = self._audit_error if audit["errors"] else "batch_deferred"
+            return NetnsTeardownReport(
+                False, name, veth, errors=(f'flush_netns_audit:pending={audit["pending"]}:{detail}',),
+                audit_flushed=audit["emitted"], audit_errors=audit["errors"], audit_pending=audit["pending"],
+            )
+        if self._publish_final_audit is not None:
+            try:
+                self._publish_final_audit()
+            except (OSError, RuntimeError, KeyError, ValueError, TypeError) as exc:
+                return NetnsTeardownReport(False, name, veth, errors=(f"persist_audit_cut:{type(exc).__name__}",),
+                                           audit_flushed=audit["emitted"])
+            self._publish_final_audit = None
 
-                if self.host_nft_loaded and not self._host_nft_cleaned:
-                    steps.append("delete_host_nft")
-                    ok, err = self._run_cleanup_step(
-                        "delete_host_nft",
-                        [self._nft_path, "delete", "table", "inet", topo.host_table_name],
-                    )
-                    if ok:
-                        self._host_nft_cleaned = True
-                    else:
-                        errors.append(err)
+        def cleanup(required: bool, attr: str, label: str, argv: list[str]) -> None:
+            if required and not getattr(self, attr):
+                steps.append(label)
+                ok, error = self._run_cleanup_step(label, argv)
+                if ok:
+                    setattr(self, attr, True)
+                else:
+                    errors.append(error)
 
-                if self.veth_created and not self._veth_cleaned:
-                    steps.append("delete_veth_host")
-                    ok, err = self._run_cleanup_step(
-                        "delete_veth_host",
-                        [self._ip_path, "link", "del", topo.veth_host],
-                    )
-                    if ok:
-                        self._veth_cleaned = True
-                    else:
-                        errors.append(err)
+        if topo is not None:
+            cleanup(self.host_nft_loaded, "_host_nft_cleaned", "delete_host_nft",
+                    [self._nft_path, "delete", "table", "inet", topo.host_table_name])
+            cleanup(self.veth_created, "_veth_cleaned", "delete_veth_host",
+                    [self._ip_path, "link", "del", veth])
+            cleanup(self.netns_created, "_netns_cleaned", "delete_netns",
+                    [self._ip_path, "netns", "del", name])
 
-                if self.netns_created and not self._netns_cleaned:
-                    steps.append("delete_netns")
-                    ok, err = self._run_cleanup_step(
-                        "delete_netns",
-                        [self._ip_path, "netns", "del", topo.netns_name],
-                    )
-                    if ok:
-                        self._netns_cleaned = True
-                    else:
-                        errors.append(err)
-
-                kernel_cleaned = self._kernel_cleaned_locked()
-                if kernel_cleaned and not self._lease_released and self._subnet_lease is not None:
-                    steps.append("release_subnet_lease")
-                    try:
-                        self._subnet_lease.release()
-                        self._lease_released = True
-                    except OSError as exc:
-                        errors.append(f"release_subnet_lease:{type(exc).__name__}:{exc}")
-
-                audit_pending = len(self._pending_audit)
-                audit_errors = int(audit_stats.get("errors", 0))
-                if audit_pending > 0 or audit_errors > 0:
-                    errors.append(f"flush_netns_audit:pending={audit_pending}:errors={audit_errors}")
-
-                all_cleaned = kernel_cleaned and self._lease_released and audit_pending == 0 and audit_errors == 0
-                self._report = NetnsTeardownReport(
-                    ok=all_cleaned,
-                    netns_name=topo.netns_name,
-                    veth_host=topo.veth_host,
-                    steps=tuple(steps),
-                    errors=tuple(errors),
-                    audit_flushed=int(audit_stats.get("emitted", 0)),
-                    audit_dropped=int(audit_stats.get("dropped", 0)),
-                    audit_errors=audit_errors,
-                    audit_pending=audit_pending,
-                )
-                if not all_cleaned:
-                    return self._report
-
-                self._torn_down = True
-                self._finalizer.detach()
-                finalize_cb = self._on_close
-        if finalize_cb is not None:
-            finalize_cb(self)
-        return self._report
+        if self._kernel_cleaned_locked():
+            if self._audit_complete and not self._audit_retired and self.plan.host_root:
+                try:
+                    self._sync_audit_spool_locked([])
+                    EgressAuditStore(Path(self.plan.host_root)).retire_netns_counters(self._audit_generation)
+                    self._audit_retired = True
+                except (OSError, EgressAuditUnavailable) as exc:
+                    errors.append(f"retire_netns_counters:{type(exc).__name__}")
+            if not errors and not self._lease_released and self._subnet_lease is not None:
+                steps.append("release_subnet_lease")
+                try:
+                    self._subnet_lease.release()
+                    self._lease_released = True
+                except (OSError, NetnsEgressError) as exc:
+                    errors.append(f"release_subnet_lease:{getattr(exc, 'code', type(exc).__name__)}")
+        return NetnsTeardownReport(
+            ok=self._kernel_cleaned_locked() and self._lease_released and not errors,
+            netns_name=name, veth_host=veth, steps=tuple(steps), errors=tuple(errors),
+            audit_flushed=audit["emitted"], audit_dropped=audit["dropped"],
+        )
 
     def _run_cleanup_step(self, label: str, argv: list[str]) -> tuple[bool, str]:
         try:
@@ -1735,24 +1750,48 @@ class NetnsEgressManager:
     ) -> None:
         self.config = config or NetnsEgressConfig.from_environment()
         self._runner = runner or _default_runner
-        self._readiness_probe = readiness_probe or (lambda: probe_netns_egress_readiness(
-            runner=self._runner, config=self.config,
-        ))
+        self._readiness_probe = readiness_probe
         self._host_addrs_probe = host_addrs_probe
         self._counter_source = counter_source
         self._lock = threading.Lock()
         self._handles: set[NetnsEgressHandle] = set()
+        self._native = runner is None and platform.system() == "Linux"
+        self._intents: dict[NetnsEgressHandle, tuple[Path, str]] = {}
+        self._pending: dict[NetnsEgressHandle, None] = {}
+        self._wake = threading.Event()
+        self._recovery_cursor = DirectoryCursor()
+        self._recovery_gate = threading.Lock()
+        self._retry_gate = threading.Lock()
+        self._gateway_maintained = False
+        self._standalone_cleanup: threading.Thread | None = None
 
-    def readiness(self) -> NetnsEgressReadiness:
-        return self._readiness_probe()
+    def readiness(self, *, config: NetnsEgressConfig | None = None) -> NetnsEgressReadiness:
+        if self._readiness_probe is not None:
+            return self._readiness_probe()
+        return probe_netns_egress_readiness(runner=self._runner, config=config or self.config)
+
+    @property
+    def cleanup_wake(self) -> threading.Event:
+        return self._wake
+
+    def set_gateway_maintenance(self, active: bool) -> None:
+        with self._lock:
+            self._gateway_maintained = active
+            self._wake.set()
+
+    def close_recovery_cursor(self) -> None:
+        with self._recovery_gate:
+            self._recovery_cursor.close()
 
     def active_count(self) -> int:
         with self._lock:
             return len(self._handles)
 
-    def _run_checked(self, argv: list[str], *, input_text: str | None = None, step: str) -> None:
+    def _run_checked(self, argv: list[str], *, input_text: str | None = None, step: str,
+                     timeout: float | None = None) -> None:
         try:
-            proc = self._runner(argv, input_text=input_text, timeout=self.config.command_timeout_seconds)
+            budget = self.config.command_timeout_seconds if timeout is None else timeout
+            proc = self._runner(argv, input_text=input_text, timeout=budget)
         except (OSError, subprocess.SubprocessError) as exc:
             raise NetnsEgressError("NETNS_PROVISION_FAILED", f"{step}: {type(exc).__name__}") from exc
         if proc.returncode != 0:
@@ -1760,12 +1799,12 @@ class NetnsEgressManager:
             raise NetnsEgressError("NETNS_PROVISION_FAILED", f"{step}: rc={proc.returncode} {detail}".strip())
 
     def provision(self, plan: NetnsEgressPlan) -> NetnsEgressHandle:
-        ready = self.readiness()
-        if not ready.ready:
-            raise NetnsEgressError(ready.code, ready.detail)
         cfg = plan.config or self.config
         if plan.config is not None and not plan.config.lease_dir and self.config.lease_dir:
             cfg = replace(plan.config, lease_dir=self.config.lease_dir)
+        ready = self.readiness(config=cfg)
+        if not ready.ready:
+            raise NetnsEgressError(ready.code, ready.detail)
         lease = acquire_netns_subnet_lease(
             config=cfg,
             host_root=plan.host_root or None,
@@ -1773,26 +1812,10 @@ class NetnsEgressManager:
             host_addrs_probe=self._host_addrs_probe,
             ip_path=ready.ip_path,
         )
-        effective_plan = plan if plan.explicit_topology else _with_rendered_policies(
-            NetnsEgressPlan(
-                network_access=plan.network_access,
-                mode=plan.mode,
-                code=plan.code,
-                owner_id=plan.owner_id,
-                topology=lease.topology,
-                gateway_ports=plan.gateway_ports,
-                denied_ports=plan.denied_ports,
-                allow_rules=plan.allow_rules,
-                deny_rules=plan.deny_rules,
-                unresolved_allow_rules=plan.unresolved_allow_rules,
-                unresolved_deny_rules=plan.unresolved_deny_rules,
-                config=cfg,
-                host_root=plan.host_root,
-                attempt_id=plan.attempt_id,
-                policy_sha256=plan.policy_sha256,
-                explicit_topology=True,
-            )
-        )
+        effective_plan = replace(plan, config=cfg)
+        if not plan.explicit_topology:
+            effective_plan = _with_rendered_policies(replace(effective_plan, topology=lease.topology,
+                                                              explicit_topology=True))
         topo = effective_plan.topology
         if topo is None:
             lease.release()
@@ -1807,83 +1830,385 @@ class NetnsEgressManager:
             subnet_lease=lease,
             on_close=self._unregister_handle,
             counter_source=self._counter_source,
+            on_pending=self._request_cleanup,
         )
         with self._lock:
             self._handles.add(handle)
+        record = None
         try:
-            self._run_checked([ready.ip_path, "netns", "add", topo.netns_name], step="netns_add")
+            record = self._prepare_recovery_intent(lease, handle) if self._native else None
+            generation = record["generation"] if record is not None else secrets.token_hex(16)
+            timeout = cfg.command_timeout_seconds
+            self._run_checked([ready.ip_path, "netns", "add", topo.netns_name], step="netns_add", timeout=timeout)
             handle.netns_created = True
+            if record is not None:
+                namespace_id = netns_recovery.named_namespace_id(topo.netns_name)
+                if namespace_id is None:
+                    raise NetnsEgressError("NETNS_PROVISION_FAILED", "namespace identity unavailable")
+                record["namespace_id"] = namespace_id
+                handle._native_generation = generation
+                handle._terminal_probe = lambda: self._quiesce_handle_network(
+                    handle, ready.ip_path, namespace_id, generation,
+                )
+                path = netns_recovery.intent_path(lease.lease_dir, lease.slot_key)
+                with netns_recovery.intent_lock(path):
+                    netns_recovery.write_intent(path, record)
             self._run_checked(
                 [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "link", "set", "lo", "up"],
-                step="netns_lo_up",
+                step="netns_lo_up", timeout=timeout,
             )
             if effective_plan.network_access:
-                self._run_checked(
-                    [ready.ip_path, "link", "add", topo.veth_host, "type", "veth", "peer", "name", topo.veth_ns],
-                    step="veth_add",
-                )
-                handle.veth_created = True
-                self._run_checked(
-                    [ready.ip_path, "link", "set", topo.veth_ns, "netns", topo.netns_name],
-                    step="veth_move",
-                )
-                self._run_checked(
-                    [ready.ip_path, "addr", "add", f"{topo.host_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_host],
-                    step="host_veth_addr4",
-                )
-                if topo.host_ipv6:
-                    self._run_checked(
-                        [ready.ip_path, "-6", "addr", "add", f"{topo.host_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_host],
-                        step="host_veth_addr6",
-                    )
-                self._run_checked([ready.ip_path, "link", "set", topo.veth_host, "up"], step="host_veth_up")
-                self._run_checked(
-                    [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "addr", "add",
-                     f"{topo.ns_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_ns],
-                    step="ns_veth_addr4",
-                )
-                if topo.ns_ipv6:
-                    self._run_checked(
-                        [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "-6", "addr", "add",
-                         f"{topo.ns_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_ns],
-                        step="ns_veth_addr6",
-                    )
-                self._run_checked(
-                    [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "link", "set", topo.veth_ns, "up"],
-                    step="ns_veth_up",
-                )
-                self._run_checked(
-                    [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "route", "add",
-                     "default", "via", topo.host_ipv4, "dev", topo.veth_ns],
-                    step="ns_route_default4",
-                )
-                if topo.host_ipv6 and topo.ns_ipv6:
-                    self._run_checked(
-                        [ready.ip_path, "netns", "exec", topo.netns_name, ready.ip_path, "-6", "route", "add",
-                         "default", "via", topo.host_ipv6, "dev", topo.veth_ns],
-                        step="ns_route_default6",
-                    )
+                self._setup_veth(handle, ready.ip_path, generation, timeout)
+            namespace_policy = effective_plan.netns_nftables_policy
+            host_policy = effective_plan.host_nftables_policy
+            if record is not None:
+                namespace_policy = netns_recovery.tag_nftables_table(namespace_policy, generation)
+                if effective_plan.network_access:
+                    host_policy = netns_recovery.tag_nftables_table(host_policy, generation)
             self._run_checked(
                 [ready.ip_path, "netns", "exec", topo.netns_name, ready.nft_path, "-f", "-"],
-                input_text=effective_plan.netns_nftables_policy,
-                step="ns_nft_load",
+                input_text=namespace_policy, step="ns_nft_load", timeout=timeout,
             )
             handle.ns_nft_loaded = True
             if effective_plan.network_access:
                 self._run_checked(
                     [ready.nft_path, "-f", "-"],
-                    input_text=effective_plan.host_nftables_policy,
-                    step="host_nft_load",
+                    input_text=host_policy, step="host_nft_load", timeout=timeout,
                 )
                 handle.host_nft_loaded = True
+            if record is not None:
+                record["provisioned"] = True
+                with netns_recovery.intent_lock(path):
+                    netns_recovery.write_intent(path, record)
             return handle
         except BaseException:
+            if record is not None:
+                handle._provision_confirmation_required = True
+                handle._terminal_probe = lambda: self._confirm_failed_provision(handle, ready, record)
             handle.teardown()
+            raise
+
+    def _setup_veth(self, handle: NetnsEgressHandle, ip: str, generation: str, timeout: float) -> None:
+        topo = handle.topology
+        host_mac = netns_recovery.peer_mac(generation, namespace=False)
+        ns_mac = netns_recovery.peer_mac(generation, namespace=True)
+        host = [ip]
+        sandbox = [ip, "netns", "exec", topo.netns_name, ip]
+
+        def run(prefix, *args, step):
+            self._run_checked([*prefix, *args], step=step, timeout=timeout)
+
+        run(host, "link", "add", topo.veth_host, "address", host_mac, "type", "veth", "peer", "name",
+            topo.veth_ns, "address", ns_mac, step="veth_add")
+        handle.veth_created = True
+        run(host, "link", "set", topo.veth_ns, "netns", topo.netns_name, step="veth_move")
+        run(host, "addr", "add", f"{topo.host_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_host, step="host_veth_addr4")
+        run(sandbox, "addr", "add", f"{topo.ns_ipv4}/{topo.ipv4_prefixlen}", "dev", topo.veth_ns, step="ns_veth_addr4")
+        if topo.host_ipv6:
+            # 规范租约已排除地址冲突。对端 MAC 在创建时固定，默认拒绝无需放行 ND 多播。
+            run(host, "-6", "addr", "add", f"{topo.host_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_host,
+                "nodad", step="host_veth_addr6")
+            run(sandbox, "-6", "addr", "add", f"{topo.ns_ipv6}/{topo.ipv6_prefixlen}", "dev", topo.veth_ns,
+                "nodad", step="ns_veth_addr6")
+        run(host, "link", "set", topo.veth_host, "up", step="host_veth_up")
+        run(sandbox, "link", "set", topo.veth_ns, "up", step="ns_veth_up")
+        run(sandbox, "route", "add", "default", "via", topo.host_ipv4, "dev", topo.veth_ns, step="ns_route_default4")
+        if topo.host_ipv6:
+            run(host, "-6", "neigh", "replace", topo.ns_ipv6, "lladdr", ns_mac, "nud", "permanent", "dev",
+                topo.veth_host, step="host_veth_neigh6")
+            run(sandbox, "-6", "neigh", "replace", topo.host_ipv6, "lladdr", host_mac, "nud", "permanent", "dev",
+                topo.veth_ns, step="ns_veth_neigh6")
+            run(sandbox, "-6", "route", "add", "default", "via", topo.host_ipv6, "dev", topo.veth_ns,
+                step="ns_route_default6")
+
+    def _prepare_recovery_intent(self, lease: NetnsSubnetLease, handle: NetnsEgressHandle) -> dict:
+        path = netns_recovery.intent_path(lease.lease_dir, lease.slot_key)
+        ensure_private_dir(path.parent, canonical_root=lease.lease_dir)
+        plan = handle.plan
+        record = netns_recovery.new_intent(
+            slot_key=lease.slot_key, slot_index=lease.slot_index, reservation_id=lease.reservation_id,
+            topology=asdict(lease.topology),
+            plan={"owner_id": plan.owner_id, "attempt_id": plan.attempt_id, "host_root": plan.host_root,
+                  "mode": plan.mode, "policy_sha256": plan.policy_sha256, "network_access": plan.network_access,
+                  "timeout_seconds": handle._timeout, "audit_flush_max_events": plan.config.audit_flush_max_events,
+                  "audit_rule_counts": nft_audit_rule_counts(plan)},
+        )
+        with netns_recovery.intent_lock(path):
+            if netns_recovery.has_netns_cleanup_intent(lease.lease_dir, lease.slot_key):
+                raise NetnsEgressError("NETNS_PROVISION_FAILED", "cleanup intent still owns the slot")
+            with self._lock:
+                self._intents[handle] = path, record["generation"]
+            netns_recovery.write_intent(path, record)
+        handle._publish_final_audit = lambda: self._persist_audit_cut(path, record["generation"])
+        return record
+
+    def _persist_audit_cut(self, path: Path, generation: str) -> None:
+        with netns_recovery.intent_lock(path, blocking=False):
+            record = netns_recovery.read_intent(path)
+            if record["generation"] != generation:
+                raise NetnsEgressError("NETNS_RECOVERY_IDENTITY_UNCONFIRMED", "audit cut generation")
+            netns_recovery.publish_audit_cut(path, record)
+
+    def _namespace_quiesced(self, name: str, identity: list[int] | None, ip: str, timeout: float) -> bool:
+        observed = netns_recovery.named_namespace_id(name)
+        if observed is None:
+            return True
+        if observed != identity:
+            return False
+        proc = self._runner([ip, "netns", "pids", name], timeout=timeout)
+        return (proc.returncode == 0 and not (proc.stdout or "").strip()
+                and netns_recovery.named_namespace_id(name) == identity)
+
+    def _quiesce_handle_network(
+        self, handle: NetnsEgressHandle, ip: str, identity: list[int] | None, generation: str,
+    ) -> bool:
+        topo = handle.topology
+        if not self._namespace_quiesced(topo.netns_name, identity, ip, handle._timeout):
+            return False
+        if handle.veth_created and not handle._veth_cleaned:
+            links = self._recovery_kernel_read([ip, "-j", "link", "show", "dev", topo.veth_host], handle._timeout)
+            if links is not None:
+                self._require_veth_generation(links, generation)
+                self._run_checked([ip, "link", "set", "dev", topo.veth_host, "down"],
+                                  step="quiesce_veth", timeout=handle._timeout)
+        return True
+
+    def _confirm_failed_provision(self, handle: NetnsEgressHandle, ready: NetnsEgressReadiness, record: dict) -> bool:
+        topo = handle.topology
+        observed = netns_recovery.named_namespace_id(topo.netns_name)
+        if observed is not None and not self._namespace_quiesced(topo.netns_name, record["namespace_id"], ready.ip_path,
+                                                                handle._timeout):
+            return False
+        has_veth, host_table, ns_table = self._recover_kernel_flags(
+            ready, handle.plan, record["generation"], namespace_exists=observed is not None,
+        )
+        handle.netns_created = handle.netns_created or observed is not None
+        handle.veth_created = handle.veth_created or has_veth
+        handle.host_nft_loaded = handle.host_nft_loaded or host_table
+        handle.ns_nft_loaded = handle.ns_nft_loaded or ns_table
+        handle._provision_confirmation_required = False
+        handle._native_generation = record["generation"]
+        handle._terminal_probe = lambda: self._quiesce_handle_network(
+            handle, ready.ip_path, record["namespace_id"], record["generation"],
+        )
+        return handle._terminal_probe()
+
+    def _request_cleanup(self, handle: NetnsEgressHandle) -> None:
+        with self._lock:
+            if handle not in self._handles and handle not in self._intents:
+                return
+            if handle not in self._pending:
+                self._pending[handle] = None
+                self._wake.set()
+            if self._native and not self._gateway_maintained and self._standalone_cleanup is None:
+                worker = threading.Thread(target=self._run_standalone_cleanup, name="netns-cleanup", daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError as exc:
+                    _LOGGER.warning("netns cleanup launch deferred (%s)", type(exc).__name__)
+                else:
+                    self._standalone_cleanup = worker
+
+    def _run_standalone_cleanup(self) -> None:
+        limit = default_config_int("retention_scan_slice_entries")
+        budget = default_config_int("retention_scan_slice_ms") / 1000
+        delay = default_config_int("owner_maintenance_scan_interval_seconds")
+        try:
+            while True:
+                with self._lock:
+                    if self._gateway_maintained or not self._pending:
+                        self._standalone_cleanup = None
+                        return
+                    self._wake.clear()
+                self.retry_pending(max_entries=limit, deadline=time.monotonic() + budget)
+                with self._lock:
+                    if not self._pending:
+                        self._standalone_cleanup = None
+                        return
+                self._wake.wait(delay)
+        except BaseException:
+            with self._lock:
+                self._standalone_cleanup = None
             raise
 
     def _unregister_handle(self, handle: NetnsEgressHandle) -> None:
         with self._lock:
+            intent = self._intents.get(handle)
+        if intent is not None:
+            path, generation = intent
+            try:
+                with netns_recovery.intent_lock(path, blocking=False):
+                    if netns_recovery.read_intent(path)["generation"] == generation:
+                        netns_recovery.remove_intent(path)
+            except FileNotFoundError:
+                pass
+            except (OSError, RuntimeError, KeyError, ValueError, TypeError):
+                self._request_cleanup(handle)
+                return
+        with self._lock:
             self._handles.discard(handle)
+            self._intents.pop(handle, None)
+            self._pending.pop(handle, None)
+
+    def retry_pending(self, *, max_entries: int, deadline: float) -> None:
+        if not self._retry_gate.acquire(blocking=False):
+            return
+        try:
+            with self._lock:
+                count = min(max_entries, len(self._pending))
+            for _ in range(count):
+                if time.monotonic() >= deadline:
+                    break
+                with self._lock:
+                    handle = next(iter(self._pending), None)
+                    if handle is None:
+                        break
+                    del self._pending[handle]
+                    self._pending[handle] = None
+                if handle.torn_down:
+                    self._unregister_handle(handle)
+                else:
+                    handle.teardown(blocking=False)
+        finally:
+            self._retry_gate.release()
+
+    def recover_pending(self, lease_dir: Path, *, max_entries: int, deadline: float) -> dict[str, int]:
+        """有界推进死宿主原代的收尾；仍活或身份不可证明时保留原物证。"""
+        totals = {"examined": 0, "completed": 0, "deferred": 0, "errors": 0, "more": 0}
+        if not self._native or not self._recovery_gate.acquire(blocking=False):
+            return totals
+        try:
+            directory = lease_dir / "cleanup"
+            try:
+                metadata = directory.lstat()
+            except FileNotFoundError:
+                self._recovery_cursor.close()
+                return totals
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+                raise NetnsEgressError("NETNS_RECOVERY_PROBE_FAILED", "cleanup journal directory is not private")
+            for _ in range(max_entries):
+                if time.monotonic() >= deadline:
+                    break
+                entry = self._recovery_cursor.next_entry(directory)
+                if entry is None:
+                    break
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                totals["examined"] += 1
+                path = Path(entry.path)
+                try:
+                    with netns_recovery.intent_lock(path, blocking=False):
+                        completed = self._recover_intent(path)
+                except FileNotFoundError:
+                    continue
+                except (OSError, RuntimeError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                    totals["errors"] += 1
+                    _LOGGER.debug("netns recovery retained original generation (%s)", type(exc).__name__)
+                else:
+                    totals["completed" if completed else "deferred"] += 1
+            totals["more"] = int(self._recovery_cursor.entries is not None)
+            return totals
+        finally:
+            self._recovery_gate.release()
+
+    def _recover_intent(self, path: Path) -> bool:
+        record = netns_recovery.read_intent(path)
+        if not netns_recovery.producer_has_exited(record):
+            return False
+        topo = NetnsTopology(**record["topology"])
+        plan_record = record["plan"]
+        timeout = plan_record["timeout_seconds"]
+        cfg = replace(self.config, command_timeout_seconds=timeout,
+                      audit_flush_max_events=plan_record["audit_flush_max_events"])
+        plan = NetnsEgressPlan(
+            plan_record["network_access"], plan_record["mode"], "NETNS_RECOVERING",
+            owner_id=plan_record["owner_id"], attempt_id=plan_record["attempt_id"],
+            host_root=plan_record["host_root"], policy_sha256=plan_record["policy_sha256"],
+            config=cfg, topology=topo, explicit_topology=True,
+        )
+        lease_dir = path.parent.parent
+        slot, reservation = record["slot_key"], record["reservation_id"]
+        with _lease_flock(lease_dir):
+            row = _read_leases_file(lease_dir / "leases.json").get(slot)
+        if row is not None and row.get("reservation_id") != reservation:
+            return False
+        ready = self.readiness(config=cfg)
+        if not ready.ready:
+            return False
+        identity = record["namespace_id"]
+        observed = netns_recovery.named_namespace_id(topo.netns_name)
+        if observed is not None and (identity != observed or not self._namespace_quiesced(
+            topo.netns_name, identity, ready.ip_path, timeout,
+        )):
+            return False
+        veth_exists, host_table, ns_table = self._recover_kernel_flags(ready, plan, record["generation"],
+                                                                       namespace_exists=observed is not None)
+        finalized = record["audit_finalized"]
+        if record["provisioned"] and not finalized and (not ns_table or (plan.network_access and not host_table)):
+            return False
+        if row is None and (observed is not None or veth_exists or host_table):
+            return False
+        lease = None if row is None else NetnsSubnetLease(
+            slot_key=slot, slot_index=record["slot_index"], lease_dir=lease_dir, topology=topo,
+            reservation_id=reservation,
+        )
+        handle = NetnsEgressHandle(
+            plan, ip_path=ready.ip_path, nft_path=ready.nft_path, runner=self._runner,
+            timeout_seconds=timeout, subnet_lease=lease, restore_audit=not finalized,
+            audit_reservation_id=reservation,
+        )
+        handle.netns_created, handle.veth_created = observed is not None, veth_exists
+        handle.host_nft_loaded, handle.ns_nft_loaded = host_table, ns_table
+        audit_counts = plan_record["audit_rule_counts"]
+        if (not isinstance(audit_counts, dict) or not audit_counts.keys() <= {topo.table_name, topo.host_table_name}
+                or any(type(count) is not int or count < 0 for count in audit_counts.values())):
+            raise ValueError("invalid network namespace audit rule counts")
+        handle._expected_audit_counts = audit_counts
+        handle._native_generation = record["generation"]
+        handle._terminal_probe = lambda: self._quiesce_handle_network(handle, ready.ip_path, identity, record["generation"])
+        handle._audit_complete = finalized and bool(plan.host_root and plan.owner_id)
+        if not finalized:
+            handle._publish_final_audit = lambda: netns_recovery.publish_audit_cut(path, record)
+        # 只让主管重试重建的句柄，避免终结器留住本次扫描的快照。
+        handle._finalizer.detach()
+        if not handle.teardown().ok:
+            return False
+        netns_recovery.remove_intent(path)
+        return True
+
+    def _recovery_kernel_read(self, argv: list[str], timeout: float):
+        result = self._runner(argv, timeout=timeout)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        if _is_already_absent_error(result.stderr or ""):
+            return None
+        raise NetnsEgressError("NETNS_RECOVERY_PROBE_FAILED", Path(argv[0]).name)
+
+    def _require_veth_generation(self, links, generation: str) -> None:
+        expected = netns_recovery.peer_mac(generation, namespace=False)
+        if (not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict)
+                or links[0].get("address") != expected):
+            raise NetnsEgressError("NETNS_RECOVERY_IDENTITY_UNCONFIRMED", "veth")
+
+    def _recover_kernel_flags(
+        self, ready: NetnsEgressReadiness, plan: NetnsEgressPlan, generation: str, *, namespace_exists: bool,
+    ) -> tuple[bool, bool, bool]:
+        topo, timeout = plan.topology, plan.config.command_timeout_seconds
+
+        def table_exists(prefix, name):
+            doc = self._recovery_kernel_read([*prefix, ready.nft_path, "-j", "list", "table", "inet", name], timeout)
+            if doc is None:
+                return False
+            if _has_nft_generation(doc, name, generation):
+                return True
+            raise NetnsEgressError("NETNS_RECOVERY_IDENTITY_UNCONFIRMED", "nft table")
+
+        links = (self._recovery_kernel_read([ready.ip_path, "-j", "link", "show", "dev", topo.veth_host], timeout)
+                 if plan.network_access else None)
+        if links is not None:
+            self._require_veth_generation(links, generation)
+        return (links is not None, plan.network_access and table_exists([], topo.host_table_name),
+                namespace_exists and table_exists([ready.ip_path, "netns", "exec", topo.netns_name], topo.table_name))
 
     def teardown_all(self) -> tuple[NetnsTeardownReport, ...]:
         with self._lock:
@@ -1916,13 +2241,13 @@ def default_netns_manager() -> NetnsEgressManager:
         return _DEFAULT_NETNS_MANAGER
 
 
-def netns_status() -> dict[str, object]:
+def netns_status(*, agent_config: object | None = None) -> dict[str, object]:
     """返回 L2 netns/veth/nftables 后端配置、宿主就绪度与待清理句柄状态。"""
     mgr = _DEFAULT_NETNS_MANAGER
     active = mgr.active_count() if mgr is not None else 0
     handles = {"active_handles": active, "pending_teardown": active}
     try:
-        cfg = NetnsEgressConfig.from_environment()
+        cfg = NetnsEgressConfig.from_agent_config(agent_config)
     except NetnsEgressConfigError as exc:
         return {
             "ready": False,

@@ -244,13 +244,15 @@ def _broker_view():
     return out
 
 
-def update_owner_network(root, data, *, actor_owner_id, deadline_s=None):
+def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authorize=None):
     from ..attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
 
     if type(data) is not dict or set(data) != {"owner_id", "expected_sha256", "enabled", "egress"}:
         raise invalid_request("body", "请求必须且只能含 owner_id、expected_sha256、enabled 和 egress。")
     owner_id = checked_owner_id(data["owner_id"])
     def verify_owner():
+        if authorize is not None:
+            authorize()
         _account, diagnostic = _local_account(root, owner_id)
         if diagnostic is not None:
             raise NetworkEgressAdminError(503, diagnostic, "请通过原账号生命周期核对或恢复 owner 目录。")
@@ -310,6 +312,8 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None):
             retry=exc.effect_outcome == "committed" or exc.code == "OWNER_PERMISSIONS_BUSY") from exc
     except OSError as exc:
         raise NetworkEgressAdminError(503, "OWNER_PERMISSIONS_UNAVAILABLE", "请核对 owner 目录与权限文件。") from exc
+    except (ValueError, RecursionError) as exc:
+        raise invalid_request("egress", "无法保存出站策略，请核对字段和条目大小后重新读取摘要再提交。") from exc
 
     policy = resolve_network_egress_policy(after.report.payload["network"].get("egress"), local_admin=owner_id == "local/main")
     return {"policy": _policy_view(owner_id, after, policy), "changed": changed, "audit_recovered": recovered,

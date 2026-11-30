@@ -23,6 +23,12 @@ from ._memory_coercion import _FIELDS as MEMORY_FIELDS
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE, COMPACT_TRIGGER_PERCENT_RANGE
 from .config import AgentConfig
 from .live_switches import LIVE_SWITCH_KEYS
+from .netns_egress_config import (
+    NETNS_AUDIT_FLUSH_RANGE,
+    NETNS_COMMAND_TIMEOUT_RANGE,
+    NETNS_DEPLOYMENT_KEYS,
+    NETNS_GATEWAY_PORT_DROP_MODES,
+)
 from .services._normalize import GatewayFieldsService
 from .services.runtime_tool_field_specs import TOOL_INT_FIELDS
 
@@ -88,6 +94,7 @@ def unit_for_key(key: str) -> str:
 
 # 其它 Service 的整数/浮点范围（ModelFields、Subagent 组），来源是 settings/services/_normalize.py 的字面量。
 _EXTRA_INT_RANGES = {
+    "netns_audit_flush_max_events": NETNS_AUDIT_FLUSH_RANGE,
     "request_timeout": (1, 600),
     "max_tokens": (1, None),
     "model_context_window_tokens": (1, None),
@@ -104,11 +111,13 @@ _EXTRA_INT_RANGES = {
     "background_process_settled_ttl_seconds": (0, None),
 }
 _EXTRA_FLOAT_RANGES = {
+    "netns_command_timeout_seconds": NETNS_COMMAND_TIMEOUT_RANGE,
     "estimated_output_tokens_per_second": (1.0, None),
     "top_p": (0.0, 1.0),
 }
 # 枚举选择（choices）范围：与 _normalize.py 的 _apply_choice_field 同一组枚举。
 _CHOICES = {
+    "netns_gateway_port_drop_mode": NETNS_GATEWAY_PORT_DROP_MODES,
     "scale_owner_snapshot_mode": ("full", "delta_compat", "delta"),
     "model_backend": ("", "echo", "anthropic_compatible", "openai_compatible", "openai_responses"),
     "model_reasoning_effort": REASONING_LEVELS,
@@ -243,6 +252,8 @@ def _count_references(path: Path, counts: dict[str, dict[str, int]]) -> None:
 #   字段用 decision_config_fields 映射补；都没有返回 None。只读。
 # 函数用途: 为一个配置字段选出主要读取方与归属模块。
 def _reader_for(name: str, counts: dict[str, dict[str, int]], mapped: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
+    if name in NETNS_DEPLOYMENT_KEYS:
+        return "attempt", "agent/attempt/netns_egress"
     per_module = counts.get(name)
     if per_module:
         reader = max(per_module, key=lambda module: (per_module[module], module))

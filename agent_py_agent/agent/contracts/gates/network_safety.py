@@ -750,7 +750,7 @@ def _normalized_network_egress(value: object, *, max_entries: int | None) -> dic
     return {"mode": mode, "allow": allow, "deny": deny, "denied_ports": ports}
 
 
-# LLM: owner 默认只看结构化身份：本机管理员（local/main）沿旧 open，其它 owner 默认 public_only；文档显式字段优先。
+# 未声明 egress 时按 owner 身份取默认值。普通 owner 显式配置 egress 后，省略 mode 表示只按 allow 放行。
 # 函数用途: 由原始 network.egress 与身份事实得到 owner 自身的出站策略；非法时抛 NetworkEgressInvalid。
 def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkEgressPolicy:
     default_mode = "open" if local_admin else "public_only"
@@ -758,7 +758,7 @@ def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkE
     if normalized is None:
         return NetworkEgressPolicy(mode=default_mode, source="default")
     return NetworkEgressPolicy(
-        mode=normalized["mode"] or default_mode,
+        mode=normalized["mode"] or (default_mode if local_admin else "allowlist"),
         allow=normalized["allow"],
         deny=normalized["deny"],
         denied_ports=normalized["denied_ports"],
@@ -1090,6 +1090,11 @@ def _parsed_egress_rules(texts: tuple[str, ...]) -> tuple[_EgressRule, ...]:
 
 EgressRule = _EgressRule
 parsed_egress_rules = _parsed_egress_rules
+
+
+def parsed_private_egress_grants(grants: object) -> tuple[EgressRule, ...]:
+    """将宿主已有的私网授权转换为同一种规则，供地址层规划使用。"""
+    return _parsed_egress_rules(tuple(str(entry) for entry in _parse_private_allowlist(grants)))
 is_always_blocked_hostname = _is_always_blocked_hostname
 is_always_blocked_ip = _is_always_blocked_ip
 is_loopback_or_unspecified_ip = _is_loopback_or_unspecified_ip
@@ -1395,6 +1400,7 @@ __all__ = [
     "is_loopback_or_unspecified_ip",
     "is_private_host_or_ip",
     "parsed_egress_rules",
+    "parsed_private_egress_grants",
     "private_host_or_ip_is_allowlisted",
     "resolve_network_egress_policy",
     "validate_network_egress",

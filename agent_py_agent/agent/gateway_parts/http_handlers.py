@@ -456,7 +456,7 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     # Layer 3：owner 出站代理状态（not_started / running / closed、计数与最近一次 egress=unavailable:<原因>）；
     #   不含令牌、socket 路径或 owner 列表。
 
-    response["egress"] = egress_status()
+    response["egress"] = egress_status(agent_config=getattr(getattr(server, "agent", None), "config", None))
     middleware = getattr(server, "auth_middleware", None)
 
     response.update(status_model_summary(server, trusted=True))

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
 
+from .attempt.netns_egress import NetnsEgressError
 from .attempt.sandbox import SandboxUnavailableError
 from .capability._agents_contract_fields import AgentsContractError
 from .capability.agents_source_processes import (
@@ -93,6 +94,8 @@ from .tooling.models import (
     ToolInvocationContext,
 )
 from .tooling.observation_binding import ObservationBinding
+from .tooling.process_registry import process_registry
+from .tooling.process_session_cleanup import ProcessSessionCleanupError
 from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
 from .user_space.task_credential_storage import CredentialInputError
 from .workspace_read_context import WORKSPACE_READ_EXTENSION, WORKSPACE_READ_VERSION
@@ -1127,6 +1130,7 @@ class PluginMCPClient(MCPStdioClient):
         self._source_raw_argv = (command, *args)
         self._source_sandbox_spec = None
         self._source_egress_record = None
+        self._source_egress_config = config
         # 只保留当前物理启动的规划；transport 尚未发表时第一项为空。
         self._source_egress: tuple[MCPTransport | None, SandboxEgressPlan] | None = None
         self._source_configurations = ()
@@ -1150,7 +1154,7 @@ class PluginMCPClient(MCPStdioClient):
             spec = plugin_sandbox_spec(cwd=cwd, data_dir=data_dir, owner_home=owner.home_dir, sandbox_policy=policy,
                                        host_exclusive_roots=self._host_exclusive_roots)
             self._source_sandbox_spec = spec
-            self._source_egress_record = plugin_owner_egress_record(owner) if spec.network_access else None
+            self._source_egress_record = plugin_owner_egress_record(owner, config=config) if spec.network_access else None
             launch_spec = plugin_egress_spec(spec, self._source_egress_record)
             command, *args = sandboxed_plugin_argv([command, *args], launch_spec)
             sandbox_env = {"TMPDIR": str(data_dir / SANDBOX_TMP_DIRECTORY)}
@@ -1401,18 +1405,33 @@ class PluginMCPClient(MCPStdioClient):
     def stop(self):
         with self._credential_session_lock:
             self._credential_session_bindings.clear()
-        stop_transport = super().stop
+        with self._state_lock:
+            transport = self._transport
         try:
-            receipt = stop_transport()
+            receipt = super().stop()
             if self.lazy and getattr(receipt, "method", "") == "launch_pending":
-                # 当前启动线程会按原托管回执回收候选，关闭者等待同一次启动收口。
+                # 启动线程按同代托管回执回收候选。关闭者等同一次启动收口。
                 with self._lazy_lock:
-                    return stop_transport()
+                    with self._state_lock:
+                        transport = self._transport
+                    receipt = super().stop()
+            if receipt.confirmed and transport is not None:
+                self._release_transport_egress(transport)
+            elif transport is not None:
+                self._defer_transport_egress(transport)
             return receipt
+        except ProcessSessionCleanupError:
+            if transport is not None:
+                self._defer_transport_egress(transport)
+            raise
         finally:
-            # 永久关闭后不再有本客户端的插件进程使用出站路由；清理未确认的残留进程随路由退役断网（失败关闭）。
+            # L1 可单独撤销代理而不碰仍在运行的进程；L2 必须保留原内核隔离直到退出。
             with self._state_lock:
-                generation, self._source_egress = self._source_egress, None
+                generation = self._source_egress
+                if generation is not None and generation[1].netns_plan is None:
+                    self._source_egress = None
+                else:
+                    generation = None
             if generation is not None:
                 generation[1].release()
 
@@ -1422,10 +1441,27 @@ class PluginMCPClient(MCPStdioClient):
         if is_current:
             with self._credential_session_lock:
                 self._credential_session_bindings.clear()
-        receipt = super().disconnect(transport=transport)
+        try:
+            receipt = super().disconnect(transport=transport)
+        except ProcessSessionCleanupError:
+            self._defer_transport_egress(transport)
+            raise
         if receipt.confirmed:
             self._release_transport_egress(transport)
+        else:
+            self._defer_transport_egress(transport)
         return receipt
+
+    def _defer_transport_egress(self, transport: MCPTransport) -> None:
+        with self._state_lock:
+            generation = self._source_egress
+            if (generation is None or generation[1].netns_handle is None
+                    or not (generation[0] is transport or generation[0] is None and self._transport is transport)):
+                return
+        managed = transport.binding.managed
+        if managed is not None:
+            hosted = managed.hosted
+            process_registry.retain_managed_egress(hosted.record, hosted.process, generation[1])
 
     def _release_transport_egress(self, transport: MCPTransport) -> None:
         with self._state_lock:
@@ -1440,14 +1476,19 @@ class PluginMCPClient(MCPStdioClient):
 
     def _terminal_cleanup_observer(self) -> Callable[[MCPTransport], None] | None:
         with self._state_lock:
-            if self._source_egress is None:
+            generation = self._source_egress
+            if generation is None:
                 return None
         client_ref = weakref.ref(self)
+        # Reader 可晚于客户端对象退出。观察者仍持有这一物理代的规划。
+        plan = generation[1]
 
         def release(transport: MCPTransport) -> None:
             client = client_ref()
             if client is not None:
                 client._release_transport_egress(transport)
+            else:
+                plan.release()
 
         return release
 
@@ -1488,7 +1529,12 @@ class PluginMCPClient(MCPStdioClient):
         except BaseException:
             with self._state_lock:
                 transport = self._transport
-                settled = transport is None and self._launch_failure is None
+                failure = self._launch_failure
+                settled = transport is None and failure is None
+            if transport is None and failure is not None:
+                process_registry.retain_managed_egress(failure.record, getattr(failure, "process", None), plan)
+            elif transport is not None:
+                self._defer_transport_egress(transport)
             # 已建立 transport 的握手失败由原清理通知认领。没有 transport 时核对启动回执。
             self._finish_source_egress_start(generation, transport, settled=settled)
             raise
@@ -1514,13 +1560,20 @@ class PluginMCPClient(MCPStdioClient):
         argv = list(self._source_raw_argv)
         plan = None
         if spec is not None:
-            record = (plugin_owner_egress_record(self.activation_ref.owner(), ceiling=self._source_egress_record)
+            record = (plugin_owner_egress_record(self.activation_ref.owner(), ceiling=self._source_egress_record,
+                                                config=getattr(self, "_source_egress_config", None))
                       if spec.network_access else None)
             launch_spec, plan = plugin_egress_plan(spec, record)
         else:
             launch_spec = None
         try:
             if launch_spec is not None:
+                if plan is not None and plan.netns_plan is not None:
+                    try:
+                        plan.provision_netns()
+                    except NetnsEgressError as exc:
+                        raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {exc.code}: {exc.detail}") from exc
+                    launch_spec = replace(launch_spec, netns_egress_plan=plan.effective_netns_plan())
                 argv = sandboxed_plugin_argv(argv, launch_spec)
             self.config = replace(self.config, command=argv[0], args=argv[1:])
         except BaseException:

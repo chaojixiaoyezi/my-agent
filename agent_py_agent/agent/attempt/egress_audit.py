@@ -160,6 +160,12 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS egress_by_decision ON egress_events(decision, id);
         CREATE INDEX IF NOT EXISTS egress_by_owner_decision ON egress_events(owner_id, decision, id);
         CREATE TABLE IF NOT EXISTS egress_cursor_key (id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS egress_netns_counters (
+            generation TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            packets INTEGER NOT NULL,
+            PRIMARY KEY (generation, rule_id)
+        ) WITHOUT ROWID;
     """).close()
     db.execute("INSERT OR IGNORE INTO egress_cursor_key VALUES (1, ?)", (secrets.token_bytes(32),)).close()
 
@@ -189,6 +195,73 @@ def _cursor_position(cursor: str, secret: bytes, scope: str) -> int:
         return position
     except (UnicodeError, ValueError):
         raise EgressAuditCursorError("审计游标无效；请按原筛选条件从第一页重新获取。") from None
+
+
+def _broker_decision_payload(
+    *, decision: str, code: str, policy_mode: str, host: str = "", port: int = 0,
+    protocol: str = "", attempt_id: str = "", policy_sha256: str = "",
+    packets: int | None = None, direction: str = "", operation_id: str | None = None,
+    rule_id: str = "", transport_protocol: str = "",
+) -> tuple[dict[str, object], str | None]:
+    # C/W 宿主 broker 只从自己的真实监听及裁决点追加，不能经此入口更新策略或执行维护。
+    if decision not in _DECISIONS or policy_mode not in _MODES:
+        raise ValueError("不合法的出站判定")
+    if protocol and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
+        raise ValueError("不合法的出站协议")
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code):
+        raise ValueError("不合法的出站判定原因码")
+    if attempt_id and (not isinstance(attempt_id, str) or len(attempt_id) > 128 or not attempt_id.isascii()):
+        raise ValueError("不合法的 attempt_id")
+    if policy_sha256 and (not isinstance(policy_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_sha256)):
+        raise ValueError("不合法的策略摘要")
+    if packets is not None and (type(packets) is not int or packets < 0):
+        raise ValueError("不合法的数据包计数")
+    if direction and (not isinstance(direction, str) or direction not in _DIRECTIONS):
+        raise ValueError("不合法的流量方向")
+    if operation_id is not None:
+        if not isinstance(operation_id, str) or len(operation_id) not in (32, 36):
+            raise ValueError("操作编号必须为 UUID")
+        operation_id = uuid.UUID(operation_id).hex
+    payload: dict[str, object] = {"code": code, "policy_mode": policy_mode}
+    if protocol:
+        payload["protocol"] = protocol
+    if attempt_id:
+        payload["attempt_id"] = attempt_id
+    if policy_sha256:
+        payload["policy_sha256"] = policy_sha256
+    if packets is not None:
+        payload["packets"] = packets
+    if direction:
+        payload["direction"] = direction
+    safe_host = _audit_host(host)
+    if safe_host and type(port) is int and 1 <= port <= 65535:
+        payload.update(host=safe_host, port=port)
+    if rule_id:
+        if not re.fullmatch(r"[0-9a-f]{64}", rule_id):
+            raise ValueError("不合法的规则摘要")
+        payload["rule_id"] = rule_id
+    if transport_protocol:
+        if transport_protocol not in ("tcp", "udp"):
+            raise ValueError("不合法的传输协议")
+        payload["transport_protocol"] = transport_protocol
+    return payload, operation_id
+
+
+def _insert_event(db, kind, owner_id, decision, payload, operation_id) -> None:
+    packed = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    with closing(db.execute(
+        "INSERT INTO egress_events(kind, owner_id, decision, recorded_at, payload, operation_id) "
+        "VALUES (?,?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
+        (kind, owner_id, decision, time.time(), packed, operation_id),
+    )) as write:
+        inserted = write.rowcount == 1
+    if not inserted:
+        with closing(db.execute(
+            "SELECT kind, owner_id, decision, payload FROM egress_events WHERE operation_id=?",
+            (operation_id,),
+        )) as prior:
+            if prior.fetchone() != (kind, owner_id, decision, packed):
+                raise ValueError("审计操作编号已绑定其他事件")
 
 
 class EgressAuditStore:
@@ -223,59 +296,82 @@ class EgressAuditStore:
                                attempt_id: str = "", policy_sha256: str = "",
                                packets: int | None = None, direction: str = "",
                                operation_id: str | None = None) -> None:
-        # C/W 宿主 broker 只从自己的真实监听及裁决点追加，不能经此入口更新策略或执行维护。
-        if decision not in _DECISIONS or policy_mode not in _MODES:
-            raise ValueError("不合法的出站判定")
-        if protocol and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
-            raise ValueError("不合法的出站协议")
-        if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code):
-            raise ValueError("不合法的出站判定原因码")
-        if attempt_id and (not isinstance(attempt_id, str) or len(attempt_id) > 128 or not attempt_id.isascii()):
-            raise ValueError("不合法的 attempt_id")
-        if policy_sha256 and (not isinstance(policy_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", policy_sha256)):
-            raise ValueError("不合法的策略摘要")
-        if packets is not None and (type(packets) is not int or packets < 0):
-            raise ValueError("不合法的数据包计数")
-        if direction and (not isinstance(direction, str) or direction not in _DIRECTIONS):
-            raise ValueError("不合法的流量方向")
-        if operation_id is not None:
-            if not isinstance(operation_id, str) or len(operation_id) not in (32, 36):
-                raise ValueError("操作编号必须为 UUID")
-            operation_id = uuid.UUID(operation_id).hex
-        payload: dict[str, object] = {"code": code, "policy_mode": policy_mode}
-        if protocol:
-            payload["protocol"] = protocol
-        if attempt_id:
-            payload["attempt_id"] = attempt_id
-        if policy_sha256:
-            payload["policy_sha256"] = policy_sha256
-        if packets is not None:
-            payload["packets"] = packets
-        if direction:
-            payload["direction"] = direction
-        safe_host = _audit_host(host)
-        if safe_host and type(port) is int and 1 <= port <= 65535:
-            payload.update(host=safe_host, port=port)
-        self._append("broker_decision", owner_id, decision, payload, operation_id=operation_id)
+        payload, op_id = _broker_decision_payload(
+            decision=decision, code=code, policy_mode=policy_mode, host=host, port=port,
+            protocol=protocol, attempt_id=attempt_id, policy_sha256=policy_sha256,
+            packets=packets, direction=direction, operation_id=operation_id,
+        )
+        self._append("broker_decision", owner_id, decision, payload, operation_id=op_id)
 
     def _append(self, kind: str, owner_id: str, decision: str | None, payload: dict[str, object],
                 *, operation_id: str | None = None) -> None:
-        owner_id = _safe_owner_id(owner_id)
-        packed = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        _safe_owner_id(owner_id)
         try:
             with _writer(self.path) as db:
-                with closing(db.execute(
-                    "INSERT INTO egress_events(kind, owner_id, decision, recorded_at, payload, operation_id) "
-                    "VALUES (?,?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
-                    (kind, owner_id, decision, time.time(), packed, operation_id),
-                )) as write:
-                    inserted = write.rowcount == 1
-                if not inserted:
-                    with closing(db.execute("SELECT kind, owner_id, payload FROM egress_events WHERE operation_id=?",
-                                            (operation_id,))) as prior:
-                        current = prior.fetchone()
-                    if current != (kind, owner_id, packed):
-                        raise ValueError("审计操作编号已绑定其他事件")
+                _insert_event(db, kind, owner_id, decision, payload, operation_id)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            raise _unavailable("append", exc) from exc
+
+    def netns_counter_positions(self, generation: str) -> tuple[dict[str, int], bool]:
+        try:
+            with _writer(self.path) as db, closing(db.execute(
+                "SELECT rule_id, packets FROM egress_netns_counters WHERE generation = ?", (generation,),
+            )) as cursor:
+                positions = dict(cursor)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            raise _unavailable("read", exc) from exc
+        finalized = positions.pop("", None) is not None
+        return positions, finalized
+
+    def append_netns_counter_batch(self, generation: str, batch) -> None:
+        """原事件和该规则新水位在同一个事务提交。"""
+        try:
+            with _writer(self.path) as db:
+                for rule_id, previous, current, record in batch:
+                    owner_id = _safe_owner_id(record["owner_id"])
+                    decision = record["decision"]
+                    fields = {key: value for key, value in record.items() if key != "owner_id"}
+                    payload, op_id = _broker_decision_payload(protocol="netns", **fields)
+                    if (
+                        not op_id or payload.get("rule_id") != rule_id
+                        or type(previous) is not int or type(current) is not int
+                        or not 0 <= previous < current or payload.get("packets") != current - previous
+                    ):
+                        raise ValueError("计数批次的规则身份或包数量与水位不一致")
+                    with closing(db.execute(
+                        "SELECT packets FROM egress_netns_counters WHERE generation=? AND rule_id=?",
+                        (generation, rule_id),
+                    )) as cursor:
+                        row = cursor.fetchone()
+                    persisted = row[0] if row is not None else 0
+                    if persisted == current:
+                        _insert_event(db, "broker_decision", owner_id, decision, payload, op_id)
+                        continue
+                    if persisted != previous:
+                        raise ValueError("计数批次的原水位已变化")
+                    _insert_event(db, "broker_decision", owner_id, decision, payload, op_id)
+                    db.execute(
+                        "INSERT INTO egress_netns_counters(generation, rule_id, packets) VALUES (?,?,?) "
+                        "ON CONFLICT(generation, rule_id) DO UPDATE SET packets=excluded.packets",
+                        (generation, rule_id, current),
+                    ).close()
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            raise _unavailable("append", exc) from exc
+
+    def finalize_netns_counters(self, generation: str) -> None:
+        try:
+            with _writer(self.path) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO egress_netns_counters(generation, rule_id, packets) VALUES (?, '', 0)",
+                    (generation,),
+                ).close()
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            raise _unavailable("append", exc) from exc
+
+    def retire_netns_counters(self, generation: str) -> None:
+        try:
+            with _writer(self.path) as db:
+                db.execute("DELETE FROM egress_netns_counters WHERE generation=?", (generation,)).close()
         except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
             raise _unavailable("append", exc) from exc
 
@@ -351,7 +447,8 @@ def _event_row(row: tuple) -> dict:
     payload = json.loads(raw)
     if not isinstance(payload, dict) or kind not in {"broker_decision", "policy_update"}:
         raise ValueError("invalid egress audit row")
-    fields = ({"code", "policy_mode", "host", "port", "protocol", "attempt_id", "policy_sha256", "packets", "direction"}
+    fields = ({"code", "policy_mode", "host", "port", "protocol", "attempt_id", "policy_sha256", "packets", "direction",
+               "rule_id", "transport_protocol"}
               if kind == "broker_decision" else {
         "actor_owner_id", "old_sha256", "new_sha256", "network_enabled", "policy_mode",
     })

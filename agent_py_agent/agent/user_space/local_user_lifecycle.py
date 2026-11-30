@@ -330,19 +330,23 @@ class LocalUserLifecycle:
     def seed_policies(self, uid):
         policies = {
             "permissions.json": {"schema_version": "permissions.v1", "filesystem": {"access_mode": "workspace-write"},
-                                 "network": {"enabled": False}},
+                                 "network": {"enabled": False, "egress": {"mode": "public_only", "allow": []}}},
             "tool_policy.json": {"schema_version": "tool-policy.v1", "disabled_tools": []},
             "skill_policy.json": {"schema_version": "skill-policy.v1", "disabled_skills": []},
             "owner_status.json": {"schema_version": "owner-status.v1", "status": "active"},
         }
         for name, policy in policies.items():
             parts = ("owners", "local", uid, name)
+            accepted = (policy,)
+            if name == "permissions.json":
+                # 已写入旧骨架但未完成登记的用户仍可按原字节恢复。
+                accepted += (policy | {"network": {"enabled": False}},)
             existing = self.store.read_json(parts)
             if existing is None:
                 self.store.write_json(parts, policy)
-            elif existing != policy:
+            elif existing not in accepted:
                 raise HostAPIError("STORE_UNAVAILABLE", 503)
-            if self.store.read_json(parts) != policy:
+            if self.store.read_json(parts) != (policy if existing is None else existing):
                 raise HostAPIError("STORE_UNAVAILABLE", 503)
 
     # LLM: 可省CAS仅供已授权宿主管理，原插件传入int不变；停用修订仍先于锁外取消。

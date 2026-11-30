@@ -29,6 +29,14 @@ from ...backends.structured_output_mode import STRUCTURED_OUTPUT_MODES
 from ...path_access_policy import normalize_path_access_mode
 from ..defaults import default_agent_config
 from ..model_provider_schema import ModelProfileError, parse_temperature
+from ..netns_egress_config import (
+    NETNS_AGENT_FIELDS,
+    NetnsEgressConfig,
+    NetnsEgressConfigError,
+    netns_config_record,
+    parse_netns_setting_text,
+    validate_netns_setting,
+)
 from ..user_config_capability import is_credential_key
 from ._coercion import CoercionService
 from .runtime_tool_field_specs import TOOL_INT_FIELDS
@@ -831,6 +839,7 @@ def validate_central_parameters(config: object) -> None:
         if item.type in (float, "float"):
             setattr(config, item.name, float(value))
     config.runner_role_limits = validate_runner_role_limits(config.runner_role_limits)
+    NetnsEgressConfig(**netns_config_record(config))
     if config.gateway_http_max_outstanding_requests < config.gateway_http_max_request_workers:
         raise ValueError("gateway_http_max_outstanding_requests: 必须不小于gateway_http_max_request_workers")
 
@@ -863,6 +872,24 @@ def _normalize_central_parameters(data: dict[str, object], defaults: object,
         out[outstanding] = max(getattr(defaults, outstanding), out[workers])
         warnings.append(f"{outstanding}: 小于{workers}；回落到满足联合约束的容量")
     return out, warnings
+
+
+def _normalize_netns_parameters(out: dict[str, object]) -> list[str]:
+    warnings = []
+    ipv6 = out.get("netns_ipv6_enabled", NETNS_AGENT_FIELDS["ipv6_enabled"])
+    enabled = ipv6 if type(ipv6) is bool else NETNS_AGENT_FIELDS["ipv6_enabled"]
+    for name, default in NETNS_AGENT_FIELDS.items():
+        key = f"netns_{name}"
+        value = out.get(key, default)
+        try:
+            if name == "command_timeout_seconds" and isinstance(value, str):
+                value = parse_netns_setting_text(name, key, value)
+            validate_netns_setting(name, value, ipv6_enabled=enabled)
+        except NetnsEgressConfigError as error:
+            value = default
+            warnings.append(f"{key}: {error}；使用随包默认值")
+        out[key] = value
+    return warnings
 
 
 _NORMALIZE_SERVICES = (
@@ -908,5 +935,6 @@ class AgentConfigNormalizer:
         omitted = frozenset(AUTO_CAPACITY_KEYS) - frozenset(data)
         out, central_warnings = _normalize_central_parameters(out, defaults, auto_keys | omitted)
         warnings.extend(central_warnings)
+        warnings.extend(_normalize_netns_parameters(out))
         out.update(dict.fromkeys(auto_keys, CAPACITY_AUTO))
         return out, warnings

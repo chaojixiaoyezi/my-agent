@@ -35,6 +35,7 @@ from ..contracts.gates.network_safety import (
     resolve_network_egress_policy,
     validate_network_egress,
 )
+from ..settings.netns_egress_config import netns_config_record
 from .home_layout import MyAgentHomePaths
 from .owner_access import is_local_admin_owner
 from .owner_quota import (
@@ -343,16 +344,24 @@ def resolve_staging_owner_network(
 # 函数用途: 把 owner 出站策略转成出站规划记录。
 def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
                         include_open: bool = False) -> dict[str, object] | None:
-    if policy is None or not (policy.restricts or include_open):
+    home = getattr(agent, "home_paths", None)
+    owner_id = getattr(home, "owner_id", "")
+    if policy is None:
+        return None
+    managed_open = (policy.source != "default" and isinstance(owner_id, str)
+                    and bool(owner_id) and owner_id != "local/main")
+    if not (policy.restricts or include_open or managed_open):
         return None
     record: dict[str, object] = dict(policy.to_record())
-    owner_id = getattr(getattr(agent, "home_paths", None), "owner_id", "")
     record["owner_id"] = owner_id if isinstance(owner_id, str) else ""
-    home_root = getattr(getattr(agent, "home_paths", None), "root", None)
+    home_root = getattr(home, "root", None)
     if isinstance(home_root, Path) and home_root.is_absolute():
         record["host_root"] = str(home_root)
-    hosts = getattr(getattr(agent, "config", None), "allowed_private_hosts", None) or ()
+    config = getattr(agent, "config", None)
+    hosts = getattr(config, "allowed_private_hosts", None) or ()
     record["private_grants"] = list(dict.fromkeys(item for item in hosts if isinstance(item, str) and item))
+    if (settings := netns_config_record(config)) is not None:
+        record["netns_config"] = settings
     return record
 
 

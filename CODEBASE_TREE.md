@@ -2992,6 +2992,8 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/agent/attempt/egress_broker.py # Layer 3：宿主出站代理（CONNECT/绝对形式、单次解析+钉住连接、上游链、审计、并发上限、干净关闭）与沙箱强制路由规划；不可强制时失败关闭 egress=unavailable:<原因>
 |-- agent_py_agent/agent/attempt/egress_forwarder.py # Layer 3：Linux 私有网络命名空间内的回环→本路由 UDS 转发器（仅标准库，随命令退出），沙箱流量只能经出站代理
 |-- agent_py_agent/agent/attempt/netns_egress.py # Issue #195 L2：可选 Linux netns/veth/nftables 按 Owner 出站管控与默认零入站规划执行（fail-closed）
+|-- agent_py_agent/agent/attempt/netns_recovery.py # Linux 出站资源的原代次清单、重启接手及内核身份复核
+|-- agent_py_agent/agent/settings/netns_egress_config.py # Linux 出站部署设置、校验及旧环境变量覆盖
 |-- agent_py_agent/tests/test_network_egress_policy.py # Layer 3：出站条目解析、判定顺序与原因码、Option B 身份默认、owner 策略文件及宿主工具（web/watch/notify）对齐
 |-- agent_py_agent/tests/test_egress_broker.py # Layer 3：真实出站代理 403/407/400/503、钉住解析、上游链、路由隔离、审计与关闭
 |-- agent_py_agent/tests/test_egress_sandbox_e2e.py # Layer 3：真实 Seatbelt+代理端到端、L1/L2 argv/profile 逐字节不变、Linux 路由模拟、Phase A1 插件失败关闭、插件 owner 记录

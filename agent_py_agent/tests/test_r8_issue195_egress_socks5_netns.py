@@ -1016,9 +1016,10 @@ def test_netns_manager_provision_rollback_and_bounded_teardown():
     assert ["/sbin/ip", "netns", "del", topo.netns_name] in seen_fail
 
 
-def test_sandbox_with_netns_plan_fails_closed_when_unavailable_without_affecting_l1(tmp_path, monkeypatch):
+@pytest.fixture
+def sandbox_with_netns_plan(tmp_path):
     plan = plan_netns_egress(NetworkEgressPolicy("public_only", source="explicit"))
-    spec_l2 = AttemptSandboxSpec(
+    return AttemptSandboxSpec(
         attempt_view=tmp_path,
         staging_root=tmp_path,
         shared_workspace=tmp_path,
@@ -1027,8 +1028,29 @@ def test_sandbox_with_netns_plan_fails_closed_when_unavailable_without_affecting
         bwrap_path="/fake/bwrap",
         netns_egress_plan=plan,
     )
+
+
+def test_sandbox_with_netns_plan_reports_baseline_unavailable_first(sandbox_with_netns_plan):
+    from agent_py_agent.agent.tooling.sandbox import SandboxReadiness
+
+    sandbox = AttemptExecutionSandbox(sandbox_with_netns_plan)
+    sandbox._platform = "Darwin"
+    sandbox._ready = SandboxReadiness(False, "SEATBELT_NOT_FOUND", "baseline fixture")
+    with pytest.raises(SandboxUnavailableError, match="SEATBELT_NOT_FOUND"):
+        sandbox.require_ready()
+
+
+def test_sandbox_with_netns_plan_fails_closed_when_unavailable_without_affecting_l1(
+    sandbox_with_netns_plan, monkeypatch,
+):
+    from agent_py_agent.agent.attempt import netns_egress
+    from agent_py_agent.agent.tooling import sandbox as linux_sandbox
+
+    spec_l2 = sandbox_with_netns_plan
+    plan = spec_l2.netns_egress_plan
     sb_l2 = AttemptExecutionSandbox(spec_l2)
     sb_l2._platform = "Darwin"
+    sb_l2._ready = linux_sandbox.SandboxReadiness(True, "SANDBOX_READY", "ok")
     with pytest.raises(SandboxUnavailableError, match="NETNS_NOT_LINUX"):
         sb_l2.require_ready()
 
@@ -1037,9 +1059,6 @@ def test_sandbox_with_netns_plan_fails_closed_when_unavailable_without_affecting
     assert AttemptExecutionSandbox(spec_l1).spec.netns_egress_plan is None
 
     # 模拟 Linux 就绪：确认 _linux_argv 包装 ip netns exec 并把 bwrap --share-net 放入同一命名空间
-    from agent_py_agent.agent.attempt import netns_egress
-    from agent_py_agent.agent.tooling import sandbox as linux_sandbox
-
     monkeypatch.setattr(linux_sandbox, "_proc_mount_args", lambda: ["--dir", "/proc"])
     monkeypatch.setattr(
         netns_egress,
@@ -1052,7 +1071,7 @@ def test_sandbox_with_netns_plan_fails_closed_when_unavailable_without_affecting
     argv = sb_lin._linux_argv(["/bin/true"])
     assert argv[:4] == ["/sbin/ip", "netns", "exec", plan.topology.netns_name]
     assert "--share-net" in argv and "--unshare-net" not in argv
-    assert sb_lin.gateway_isolation_fact() == "applied" or True
+    assert sb_lin.gateway_isolation_fact() == "not_applicable"
     sb_lin_gw = AttemptExecutionSandbox(replace(spec_l2, deny_gateway_ports=(8420,)))
     sb_lin_gw._platform = "Linux"
     assert sb_lin_gw.gateway_isolation_fact() == "applied"
@@ -1145,7 +1164,11 @@ def test_n1_plan_sandbox_egress_l2_netns_and_fail_closed_no_downgrade(monkeypatc
 
 def test_n1_shell_pty_and_plugin_sandbox_l2_netns_wiring(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling import pty_sessions, shell
-    from agent_py_agent.agent.tooling.background_process_launch import HostedBackgroundProcess
+    from agent_py_agent.agent.tooling.background_process_launch import (
+        BackgroundLaunchError,
+        HostedBackgroundProcess,
+    )
+    from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
     from agent_py_agent.agent.tooling.pty_sessions import PtyHostPolicy, PtySessionRegistry
     from agent_py_agent.agent.tooling.shell import ShellTool, ShellToolOptions
 
@@ -1228,7 +1251,11 @@ def test_n1_shell_pty_and_plugin_sandbox_l2_netns_wiring(tmp_path, monkeypatch):
     # 3) ShellTool 后台启动失败立即释放 netns；成功启动则绑定到进程生命周期
     tool.sandbox_factory = _RecordingSandbox
     tool._background_launcher = None
-    tool.launcher = lambda _req: (_ for _ in ()).throw(OSError("bg spawn fail"))
+
+    def refuse_before_spawn(_req, **_kwargs):
+        raise BackgroundLaunchError(OSError("bg spawn fail"), {}, True)
+
+    tool.launcher = refuse_before_spawn
     access_scope = SimpleNamespace(owner_home=str(tmp_path), conversation_id="conv-1")
     bg_fail = tool._start_background_command(
         "echo bg", tmp_path, (None, None, None), access_scope=access_scope
@@ -1237,12 +1264,16 @@ def test_n1_shell_pty_and_plugin_sandbox_l2_netns_wiring(tmp_path, monkeypatch):
 
     bg_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
     try:
+        birth = capture_process_birth_token(bg_proc.pid)
+        assert birth
         tool.launcher = lambda req, **_kw: HostedBackgroundProcess(
             process=bg_proc,
             record={
                 "session_id": "bg-1",
                 "pid": bg_proc.pid,
+                "pid_birth_token": birth,
                 "child_pid": bg_proc.pid,
+                "child_pid_birth_token": birth,
                 "command": "echo bg",
                 "started_at": time.time(),
                 "cwd": str(tmp_path),
@@ -1462,9 +1493,9 @@ def test_n3_netns_audit_counter_delta_flush_before_teardown_and_cap(tmp_path):
     )
     handle = mgr.provision(plan)
 
-    # 首次 flush 限制 max_events=1 -> 仅记录 1 条，dropped=1 且未发射规则计数不变
+    # 首次 flush 限制 max_events=1，另一条留待下拍，原计数来源仍在。
     s1 = handle.flush_netns_audit(max_events=1)
-    assert s1 == {"emitted": 1, "dropped": 1, "errors": 0, "pending": 0}
+    assert s1 == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 1}
     s2 = handle.flush_netns_audit()
     assert s2 == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 0}
     # 计数未增长 -> 零新增
@@ -1793,8 +1824,9 @@ def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotent
         assert r1.audit_errors >= 1
         assert any("flush_netns_audit:pending=1" in err for err in r1.errors)
         assert mgr.active_count() == 1
-        assert handle._kernel_cleaned_locked() and handle._lease_released
-        assert json.loads((lease_dir / "leases.json").read_text(encoding="utf-8")) == {}
+        assert not handle._kernel_cleaned_locked() and not handle._lease_released
+        leases = json.loads((lease_dir / "leases.json").read_text(encoding="utf-8"))
+        assert len(leases) == 1 and next(iter(leases.values()))["netns_name"] == handle.topology.netns_name
         assert handle._spool_path is not None and handle._spool_path.exists()
         return mgr, handle
 
@@ -1808,6 +1840,7 @@ def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotent
     assert reports[0].errors == ()
     assert h1.torn_down
     assert mgr1.active_count() == 0
+    assert json.loads((lease_dir / "leases.json").read_text(encoding="utf-8")) == {}
     assert h1._spool_path is not None and not h1._spool_path.exists()
 
     # 重复 teardown & flush_netns_audit 均不得产生重复审计行
@@ -1822,6 +1855,7 @@ def test_p1_6_audit_sqlite_lock_contention_freezes_batch_and_recovers_idempotent
     assert flush_stats == {"emitted": 1, "dropped": 0, "errors": 0, "pending": 0}
     assert h2.torn_down
     assert mgr2.active_count() == 0
+    assert json.loads((lease_dir / "leases.json").read_text(encoding="utf-8")) == {}
     assert h2._spool_path is not None and not h2._spool_path.exists()
     entries2 = [e for e in store.page(owner_id=owner.owner_id)["entries"] if e.get("attempt_id") == "att-p16-flush"]
     assert len(entries2) == 1 and entries2[0]["packets"] == 9

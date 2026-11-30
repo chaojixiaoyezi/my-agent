@@ -23,7 +23,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
@@ -40,6 +40,9 @@ from .process_session_store import (
     ProcessSessionStore,
     process_session_error_report,
 )
+
+if TYPE_CHECKING:
+    from ..attempt.egress_broker import SandboxEgressPlan
 
 HOST_STATE_SCHEMA = "background_process_host.v1"  # 仅供已发布 v1 记录读取旧终态文件。
 _IS_WINDOWS = os.name == "nt"
@@ -508,6 +511,18 @@ if hasattr(os, "register_at_fork"):
 # LLM: 只缓存原Store记录和本进程句柄；指纹比较共用旧locale复核门，观察未知不复用句柄，锁仍registry到Store。
 #   移除缓存不放弃host回收责任；最多64个未退出Popen等后续操作非阻塞poll，不改变业务终态或发送信号。
 # 类用途: 按精确范围查询、等待和停止后台会话，兼容旧出生指纹但不新建权威或改写持久记录。
+@dataclass(frozen=True)
+class _ManagedEgressExit:
+    process: subprocess.Popen | None
+    instances: tuple[tuple[int, str], ...]
+    plan: SandboxEgressPlan
+
+    def physically_exited(self) -> bool:
+        if self.process is not None and self.process.poll() is None:
+            return False
+        return all(_process_instance_terminated(pid, birth) for pid, birth in self.instances)
+
+
 class ProcessRegistry:
     # LLM: key 同时包含规范目录和 session ID；不同 owner 的同名句柄不会复用进程对象。
     # 函数用途: 初始化本进程缓存、互斥和仅保存外层host句柄的待回收列表。
@@ -515,7 +530,9 @@ class ProcessRegistry:
         self._processes: dict[tuple[str, str], BackgroundProcess] = {}
         self._lock = threading.Lock()
         self._root_locks: WeakValueDictionary[str, Any] = WeakValueDictionary()
+        self._active_hosts: dict[int, subprocess.Popen] = {}
         self._pending_reap: list[subprocess.Popen[str]] = []
+        self._pending_egress: dict[int, _ManagedEgressExit] = {}
         # 后台回收线程所属进程号；0 表示未运行。fork 后子进程里号不相等，按未运行重新拉起。
         self._reaper_pid = 0
         _LIVE_REGISTRIES.add(self)
@@ -528,7 +545,9 @@ class ProcessRegistry:
     def _reset_after_fork_in_child(self) -> None:
         self._lock = threading.Lock()
         self._root_locks = WeakValueDictionary()
+        self._active_hosts = {}
         self._pending_reap = []
+        self._pending_egress = {}
         self._reaper_pid = 0
         for record in self._processes.values():
             record.process = None
@@ -577,8 +596,8 @@ class ProcessRegistry:
     # LLM: 已交接的后台 host 是本进程有意不前台等待的直接子进程；原先只在有人查询该会话或登记新会话时才 poll，
     #   无人再问的已退出 host 会在网关整个寿命里停成 <defunct>（60-TUI 2026-11-27：两只僵尸存活 1 小时以上）。
     #   后台回收线程只对本进程持有的 Popen 句柄做非阻塞 poll（WNOHANG，经 Popen 自带 waitpid 锁与其它 wait 串行），
-    #   不发信号、不读写持久记录、不改业务终态；PID 复用仍由出生标识判定，与 _refresh_locked 的终态回收同一语义。
-    #   没有未回收句柄时线程在锁内撤销运行标记后退出，下一次登记再拉起，不会漏掉并发登记。
+    #   不发信号、不读写持久记录、不改业务终态；同代进程退出后仅移交 L2 清理，不在回收线程做内核或审计写入。
+    #   没有活跃句柄和待交接资源时线程在锁内撤销运行标记后退出，下一次登记再拉起。
     # 函数用途: 确保持有未回收子进程句柄时后台回收线程在运行。
     def _ensure_child_reaper(self) -> None:
         with self._lock:
@@ -599,18 +618,52 @@ class ProcessRegistry:
     def _child_reaper_loop(self) -> None:
         while True:
             with self._lock:
-                held = [record.process for record in self._processes.values()
-                        if getattr(record, "process", None) is not None]
-                held.extend(self._pending_reap)
-                live = [proc for proc in held if getattr(proc, "returncode", None) is None]
-                if not live:
+                hosts = tuple(self._active_hosts.items())
+                pending = tuple(self._pending_egress.items())
+                if not hosts and not self._pending_reap and not pending:
                     self._reaper_pid = 0
                     return
-            for proc in live:
+            ended = []
+            for key, proc in hosts:
                 with contextlib.suppress(Exception):  # 探不到不等于已退出；下一轮再试
-                    proc.poll()
+                    if proc.poll() is not None:
+                        ended.append(key)
+            if ended:
+                with self._lock:
+                    for key in ended:
+                        self._active_hosts.pop(key, None)
             self._drain_pending_reap()
+            for key, operation in pending:
+                try:
+                    if operation.physically_exited() and operation.plan.handoff_netns_cleanup():
+                        with self._lock:
+                            self._pending_egress.pop(key, None)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _LOGGER.warning("MANAGED_PROCESS_EGRESS_CLEANUP_DEFERRED: %s", type(exc).__name__)
             time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS * random.uniform(0.5, 1.5))
+
+    def retain_managed_egress(self, record: dict[str, object], process: subprocess.Popen | None,
+                              plan: SandboxEgressPlan) -> None:
+        """以原宿主和子进程出生身份确认退出，再将 L2 资源交给清理服务。"""
+        if plan.netns_handle is None:
+            return
+        host = record.get("pid")
+        child = record.get("child_pid")
+        if (process is not None and host and process.pid != host) or (
+            process is None and not (type(host) is int and host > 0 and record.get("pid_birth_token"))
+        ):
+            return  # 无法证明身份，保留持久化资源交冷恢复。
+        instances = []
+        if process is None:
+            instances.append((host, str(record["pid_birth_token"])))
+        if type(child) is int and child > 0 and child != host:
+            birth = record.get("child_pid_birth_token")
+            if not birth:
+                return
+            instances.append((child, str(birth)))
+        with self._lock:
+            self._pending_egress.setdefault(id(plan), _ManagedEgressExit(process, tuple(instances), plan))
+        self._ensure_child_reaper()
 
     def retain_child_reap(self, process: subprocess.Popen) -> None:
         """保留本进程的直接子进程句柄；后台核验只回收该句柄，不重发信号。"""
@@ -639,6 +692,8 @@ class ProcessRegistry:
             if process.pid != record.pid:
                 raise ValueError("managed process handle conflict")
             record.process = process
+            with self._lock:
+                self._active_hosts[id(process)] = process
             self._ensure_child_reaper()
             try:
                 self._prune_finished_locked(store_root)

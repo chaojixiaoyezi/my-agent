@@ -18,6 +18,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE
 from .config_io import load_simple_yaml
+from .netns_egress_config import (
+    NETNS_DEPLOYMENT_KEYS,
+    NetnsEgressConfig,
+    NetnsEgressConfigError,
+    netns_env_source,
+)
 
 # 生效时机（如实报告，不夸大）
 EFFECT_NEXT_SESSION = "next_session"
@@ -375,6 +381,7 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
 #   要么属于宿主控制面。模型永远不能自行改；用户要改就走宿主入口或人工编辑。
 # 常量用途: 声明模型不可自行修改的配置项与原因。
 BOUNDARY_KEYS: dict[str, str] = {
+    **dict.fromkeys(NETNS_DEPLOYMENT_KEYS, "宿主出站部署项；由部署者编辑实际启动配置后重启，不能从会话覆盖"),
     "force_compact_trigger_percent": "管理员压缩强制策略；模型不能自助解除或伪造管理员锁，须走宿主管理入口",
     "im_group_authorization_required": "群能力显式授权的部署安全边界；模型不能关闭或绕过",
     "feishu_bot_subscriptions_enabled": "群机器人消息订阅的部署安全边界；模型不能自行扩大接收范围",
@@ -711,6 +718,8 @@ def read_config_fact(
     from .parameter_registry import parameter_registry
 
     spec = parameter_registry().get(name)
+    if spec is not None and name in NETNS_DEPLOYMENT_KEYS:
+        return _netns_config_fact(spec, config, default_path=default_path)
     from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
     if spec is not None and spec.source == "runtime_guard":
         return _guard_config_fact(spec, config)
@@ -742,6 +751,29 @@ def read_config_fact(
         "packaged_default": mask_value(name, default_value) if default_value is not None else None,
         "boundary_reason": BOUNDARY_KEYS.get(name, ""),
     }
+
+
+def _netns_config_fact(spec: object, config: object | None, *, default_path: Path) -> dict[str, object]:
+    name = spec.key
+    field = name.removeprefix("netns_")
+    data = {"key": name, "source_scope": "deployment", "source_readonly": True,
+            "user_config_path": "", "effective": "unknown", "source": "unknown",
+            "user_value": None, "packaged_default": spec.default,
+            "boundary_reason": BOUNDARY_KEYS[name]}
+    if config is None:
+        return data
+    configured = getattr(config, name, spec.default)
+    source = getattr(config, "config_sources", {}).get(name, {}).get("source", "")
+    packaged = source in ("schema_default", str(default_path))
+    data["user_value"] = configured if source and not packaged else None
+    try:
+        effective = NetnsEgressConfig.from_agent_config(config)
+    except NetnsEgressConfigError as error:
+        data.update(error_code="NETNS_CONFIG_INVALID", field=error.field)
+        return data
+    data.update(effective=getattr(effective, field), source=netns_env_source(field) or (
+        "packaged_default" if packaged else "deployment_config"))
+    return data
 
 
 # LLM: 只认实际运行配置中的宿主根；无可信来源报 unknown，不查 owner 同名 YAML，不把缺省说成显式 JSON。

@@ -29,6 +29,7 @@ from ..common.capacity_profile import (
 from .config import AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import effective_max_output_tokens
+from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
 from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
 from .user_config_capability import (
     BOUNDARY_KEYS,
@@ -70,7 +71,7 @@ _HOST_CAPACITY_KEYS = frozenset({
     # 60TUI-W1：SQLite 每库连接上限按宿主 FD 预算截断，只由部署者配置。
     "sqlite_connections_per_db",
 })
-DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | frozenset({
+DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | frozenset({
     # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。
     "gateway_control_operation_retention_days", "gateway_stop_late_proof_window_seconds",
     "llm_call_records_max_rows", "acp_bridge_agents", "background_dispatch_log_max_bytes",
@@ -178,6 +179,7 @@ COMMON_KEYS = (
     "timezone", "tui_mouse_capture_default",
 )
 _CATEGORIES = (
+    (("netns_",), "宿主出站"),
     (("max_background_agents", "background_agent_idle_retire_hours"), "后台主Agent"),
     (("business_",), "业务空间"),
     (("prompt_runtime_",), "运行时快照"),
@@ -444,6 +446,12 @@ def parameter_registry() -> dict[str, ParameterSpec]:
 # 函数用途: 按来源取得参数运行值，守卫缺少冻结快照时明确返回未知。
 def running_value(spec: ParameterSpec, config: object | None = None, *, capability_path: Path | None = None,
                   policy: object | None = None) -> object:
+    if spec.key in NETNS_DEPLOYMENT_KEYS and config is not None:
+        try:
+            snapshot = NetnsEgressConfig.from_agent_config(config)
+        except NetnsEgressConfigError:
+            return "unknown"
+        return getattr(snapshot, spec.key.removeprefix("netns_"))
     if spec.source in {SOURCE_AGENT, SOURCE_MODEL_PROFILE}:
         return getattr(config, spec.key, spec.default) if config is not None else spec.default
     if spec.source == SOURCE_CAPABILITY:

@@ -12,6 +12,25 @@ agent_name: "myagent"
 # 云元数据（169.254.0.0/16 等）及本机 Gateway 端口（8420 / 实际绑定或配置端口）永久禁止，白名单不能绕过。
 allowed_private_hosts: []
 
+# Linux L2 veth 的 IPv4 子网池。部署者修改后重启；旧 MY_AGENT_NETNS_VETH_POOL 仍可覆盖。
+netns_veth_ipv4_pool: "10.200.0.0/16"
+# Linux L2 veth 的 IPv6 子网池，启用 IPv6 时生效；MY_AGENT_NETNS_VETH_V6_POOL 可覆盖。
+netns_veth_ipv6_pool: "fd42:195::/48"
+# Linux L2 的 nftables 表名前缀；MY_AGENT_NETNS_TABLE 可覆盖。
+netns_table_name: "my_agent_egress"
+# 单次 L2 宿主命令等待秒数，包括建立和清理；MY_AGENT_NETNS_TIMEOUT_SECONDS 可覆盖。
+netns_command_timeout_seconds: 5.0
+# L2 点对点链路是否配置 IPv6；MY_AGENT_NETNS_IPV6 可覆盖。
+netns_ipv6_enabled: true
+# 是否允许 L2 规划使用宿主已核验的测试网段解析结果。
+netns_benchmark_resolution_allowed: true
+# Gateway 端口阻断范围，strict 覆盖目的端口，local_only 只覆盖宿主地址；MY_AGENT_NETNS_GATEWAY_DROP_MODE 可覆盖。
+netns_gateway_port_drop_mode: "strict"
+# 租约目录，空值使用宿主数据目录；MY_AGENT_NETNS_LEASE_DIR 可覆盖。
+netns_lease_dir: ""
+# 单次 L2 用量归档提交最多处理的记录数；MY_AGENT_NETNS_AUDIT_MAX_EVENTS 可覆盖。
+netns_audit_flush_max_events: 256
+
 # TUI 默认是否接管鼠标：
 # - true（推荐）：终端交互 式 TUI 鼠标；滚轮直接浏览历史，左键拖选松手和右键都复制应用内选区。
 #   远程终端会同时尝试写 tmux buffer/OSC52；外层系统剪贴板是否接受仍取决于终端配置。

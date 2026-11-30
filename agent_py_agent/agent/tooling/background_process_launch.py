@@ -145,12 +145,15 @@ class BackgroundLaunchError(RuntimeError):
         record: dict[str, object],
         confirmed: bool,
         cleanup_error: dict[str, object] | None = None,
+        *,
+        process: subprocess.Popen | None = None,
     ) -> None:
         super().__init__(f"managed background launch failed: {type(cause).__name__}")
         self.cause = cause
         self.record = record
         self.cleanup_confirmed = confirmed
         self.cleanup_error = cleanup_error
+        self.process = process
 
 
 # LLM: 准入与交接在原 Store 锁内；Popen 只执行一次，提交后异常恢复原 session；未交出的 stdio 由本入口关闭。
@@ -178,9 +181,10 @@ def start_background_process(
                 cleanup = stop_process_session(ProcessSessionStore(request.store_root), hosted.record,
                                                host_process=hosted.process)
             except ProcessSessionCleanupError as cleanup_exc:
-                raise BackgroundLaunchError(exc, cleanup_exc.record, False, cleanup_exc.report) from exc
+                raise BackgroundLaunchError(exc, cleanup_exc.record, False, cleanup_exc.report,
+                                            process=hosted.process) from exc
             except Exception:
-                raise BackgroundLaunchError(exc, hosted.record, False) from exc
+                raise BackgroundLaunchError(exc, hosted.record, False, process=hosted.process) from exc
             finally:
                 if request.io_mode == "stdio":
                     _close_unhanded_pipes(hosted.process)
@@ -291,8 +295,8 @@ def start_background_process(
         try:
             record, confirmed = _abort_launch(store, report.record or record, process, birth)
         except ProcessSessionCleanupError as cleanup_exc:
-            raise BackgroundLaunchError(exc, cleanup_exc.record, False, cleanup_exc.report) from exc
-        raise BackgroundLaunchError(exc, record, confirmed) from exc
+            raise BackgroundLaunchError(exc, cleanup_exc.record, False, cleanup_exc.report, process=process) from exc
+        raise BackgroundLaunchError(exc, record, confirmed, process=process) from exc
     finally:
         for descriptor in (redaction_read, redaction_write):
             if descriptor is not None:
