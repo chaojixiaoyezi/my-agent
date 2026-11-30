@@ -190,6 +190,64 @@ def test_unavailable_first_capture_keeps_unstable_original_scope_unverified(cold
     assert (paths.inbox / f"{siblings[0]}.json").is_file()
 
 
+@pytest.mark.parametrize("outcome", ["same-generation", "persistent", "replaced"])
+def test_stop_waits_for_native_frontier_overflow_without_using_incomplete_names(cold_queue, monkeypatch, outcome):
+    paths, database, scope, original, ask = cold_queue
+    while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+        pass
+    original_path = paths.inbox / f"{original}.json"
+    payload = read_json_file(original_path)
+    limit = 4
+    with private_projection_connection(database) as db:
+        intents = [request_active_index.register_active_intent(db, original_path, payload) for _ in range(limit + 1)]
+    shards = control_service._stop_queue_shards(scope)
+    ordinary = request_active_index.read_active_shards(paths.inbox, shards, limit=limit)
+    assert ordinary.gap == "STATUS_ACTIVE_INDEX_FRONTIER_GAP" and not ordinary.names
+    native = request_active_index._read_active_shards
+    observations, added = [], []
+    stamps = control_service._stop_spool_stamps
+
+    def resolve_intents():
+        with private_projection_connection(database) as db:
+            for intent in intents:
+                request_active_index.resolve_active_intent(db, original_path, intent, payload)
+            if outcome == "replaced":
+                db.execute("UPDATE active_coverage SET generation='replacement' WHERE id=1")
+
+    def concurrent_peer(folders):
+        before = stamps(folders)
+        if not added:
+            added.append(ask("other-session", "queued-during-fallback"))
+        return before
+
+    with ThreadPoolExecutor(1) as writer:
+        def inspect_snapshot(*args, **kwargs):
+            view = native(*args, **kwargs)
+            if kwargs["include_cold"]:
+                observations.append(view)
+                if len(observations) == 1 and outcome != "persistent":
+                    writer.submit(resolve_intents).result(timeout=5)
+            return view
+
+        monkeypatch.setattr(request_active_index, "_read_active_shards", inspect_snapshot)
+        monkeypatch.setattr(control_service, "_stop_spool_stamps", concurrent_peer)
+        deadline = time.monotonic() + stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS
+        records, complete, pending = control_service._stop_queue_report(paths, scope, limit, deadline=deadline)
+
+    first, last = observations[0], observations[-1]
+    assert first.gap == "STATUS_ACTIVE_INDEX_FRONTIER_GAP" and not first.names and first.generation == intents[0][2]
+    assert len(observations) > 1 and [record.payload["id"] for record in records] == [original]
+    assert pending is None and complete is (outcome == "same-generation")
+    if complete:
+        assert last.generation == first.generation and not last.gap and not added
+    else:
+        assert added and (paths.inbox / f"{added[0]}.json").is_file()
+        if outcome == "persistent":
+            assert last.gap == first.gap and not last.names
+        else:
+            assert last.generation != first.generation
+
+
 @pytest.mark.parametrize("seed", ["native", "uuid-only", "legacy-removed"])
 def test_partial_old_generation_requires_original_members_and_stable_spool(cold_queue, monkeypatch, seed):
     paths, database, scope, original, ask = cold_queue

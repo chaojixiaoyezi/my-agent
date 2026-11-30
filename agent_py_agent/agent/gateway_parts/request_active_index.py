@@ -362,17 +362,21 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
     view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
                                include_cold=include_cold)
-    if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
-        return view
     if stop_deadline is None:
+        if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
+            return view
         return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending, include_cold=include_cold,
                                    deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
-    # 首次冻结尚无可用快照，先在停止原预算内等容量或短写锁。
+    # 首次冻结尚无可用快照，在原预算内等待短争用或写前意图落到单页内。
+    generation = view.generation
     while view.retryable and time.monotonic() < stop_deadline:
         view = _read_active_shards(inbox, shards, limit=limit, deadline=stop_deadline, include_pending=include_pending,
                                    include_cold=include_cold)
+        if generation and view.generation and generation != view.generation:
+            return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
+        generation = generation or view.generation
         if view.retryable and (remaining := stop_deadline - time.monotonic()) > 0:
-            # SQLITE_LOCKED 等即时拒绝不能在并发停止时形成忙等。
+            # 即时拒绝和未结意图均沿原读间隔让出，避免连续扫描。
             time.sleep(min(remaining, _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS))
     return view
 
@@ -413,7 +417,8 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                         f"SELECT name FROM active_intents WHERE shard IN ({placeholders}) LIMIT ?",
                         (*shards, limit + 1))]
                     if len(intents) > limit:
-                        return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
+                        return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP", generation,
+                                               retryable=True)
                     names = tuple(sorted(set(names).union(intents))[:limit + 1])
                 if not complete and (not names or not any(committed)):
                     # 代次编号本身不能证明在这个范围已经登记过原件或写前意图。
