@@ -496,8 +496,6 @@ def test_first_watermark_identity_error_is_repairable_with_cas(tmp_path, monkeyp
 def test_rotated_attempt_is_bound_before_cold_reserved_recovery(tmp_path):
     from dataclasses import replace
 
-    from agent_py_agent.agent.workflows.governance import WorkflowEffectPhase
-
     engine = WorkflowEngine(tmp_path)
     original = StepExecutionRecord("effect", "effect", "tool_call", "running", 1, 0, 0, False,
                                    escalation_result={"attempt_id": "first", "effect_state": "reserved", "effect_reservation_id": "dispatch"})
@@ -507,9 +505,17 @@ def test_rotated_attempt_is_bound_before_cold_reserved_recovery(tmp_path):
     worker_step = replace(original, escalation_result=dict(original.escalation_result))
     worker = dag_scheduler._worker_with_effect_admission(engine, run.workflow_run_id, worker_step)
     worker_step.escalation_result["attempt_id"] = "rotated"
-    worker._authorize_run(run, WorkflowEffectPhase("effect"))
+    worker_run = replace(run)
+    worker_run._batch_worker = True
+    # 走实际 worker 准入，停在工具派发前，协调线程仍保存原尝试。
+    assert not engine.store.reservation_effect_marker(run.workflow_run_id, original)
+    worker._admit_effect(worker_run, worker_step)
 
-    recovered = WorkflowRunStore(tmp_path).load_run(run.workflow_run_id)
+    cold_store = WorkflowRunStore(tmp_path)
+    assert cold_store.reservation_effect_marker(run.workflow_run_id, original)
+    assert not cold_store.step_effect_marker(run.workflow_run_id, original)
+    assert cold_store.step_effect_marker(run.workflow_run_id, worker_step)
+    recovered = cold_store.load_run(run.workflow_run_id)
     assert recovered.steps[0].escalation_result["attempt_id"] == "first"
     assert recovered.steps[0].escalation_result["effect_outcome"] == recovered.effect_outcome == "unknown"
 

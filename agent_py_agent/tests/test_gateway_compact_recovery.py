@@ -398,7 +398,9 @@ def test_gateway_no_compact_source_does_not_mask_real_storage_failure(monkeypatc
     from agent_py_agent.agent.runtime_errors import fallback_error_code
 
     current = SimpleNamespace(compact_generation=3)
-    refreshed = SimpleNamespace(compact_generation=3, compact_source=None, thread_id="thread", load_errors=load_errors)
+    refreshed = request_context.GatewayConversationContext(
+        compact_generation=3, thread_id="thread", load_errors=tuple(load_errors),
+    )
     context = SimpleNamespace(request={"conversation": {}}, request_id="request")
     # dataclasses.replace需要真实load request；此处只冻结本测试无需其它宿主准备的两个字段。
     from dataclasses import make_dataclass

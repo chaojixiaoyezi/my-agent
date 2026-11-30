@@ -172,16 +172,30 @@ def test_retirement_unlink_budget_and_symlink_protection(tmp_path, small_volumes
 
 # LLM: 只故障注入本模块的目录fsync，不影响已提交追加及原nofollow辅助的文件同步。
 # 函数用途: 验证封卷rename成功后目录同步失败也留下可查询的新活动卷。
+@pytest.mark.skipif(not module._RENAME_BY_DIR_FD, reason='seal directory fsync requires dir_fd rename')
 def test_directory_fsync_failure_preserves_active_after_seal(tmp_path, small_volumes, monkeypatch, caplog):
     import stat
     from types import SimpleNamespace
 
     original = module.os
+    sealed = False
+    failed_syncs = []
+
+    def rename_active(source, target, **kwargs):
+        nonlocal sealed
+        original.rename(source, target, **kwargs)
+        sealed = source == 'tool_calls.jsonl'
+
     def fail_directory_sync(descriptor):
         assert stat.S_ISDIR(original.fstat(descriptor).st_mode)
+        if not sealed:
+            return original.fsync(descriptor)
+        failed_syncs.append(descriptor)
         raise OSError('synthetic directory fsync failure')
 
-    monkeypatch.setattr(module, 'os', SimpleNamespace(**{**vars(original), 'fsync': fail_directory_sync}))
+    monkeypatch.setattr(module, 'os', SimpleNamespace(**{
+        **vars(original), 'rename': rename_active, 'fsync': fail_directory_sync,
+    }))
     monkeypatch.setattr(module, 'TELEMETRY_VOLUME_MAX_BYTES', 1)
     ledger = ToolTelemetryLedger(tmp_path)
     assert _record(ledger, 'committed').call_id == 'committed'
@@ -189,4 +203,5 @@ def test_directory_fsync_failure_preserves_active_after_seal(tmp_path, small_vol
     assert active.is_file()
     assert module.require_complete(ledger.query_tool_calls_page())['total_count'] == 0
     assert [row['call_id'] for row in _rows(tmp_path)] == ['committed']
+    assert len(failed_syncs) == 1
     assert '遥测' in caplog.text
