@@ -233,22 +233,21 @@ def test_503_before_admission_retries_the_same_message_once(gateway, monkeypatch
 
 
 def test_claim_winning_the_race_gets_a_durable_stop_fence(gateway, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
+    from agent_py_agent.agent.gateway_parts import stop_convergence
 
     path = _queued(gateway, _thread(gateway), "about-to-claim")
     _, paths, _ = gateway
     picked, release = threading.Event(), threading.Event()
-    original = control_service._matching_requests
+    original = stop_convergence._fence_request_bindings
 
-    def paused(folder, scope):
-        rows = original(folder, scope)
-        # S1-4：首次受理先只读冻结目标；竞态点是停止执行（冻结过滤器内）对 inbox 的那次扫描。
-        if folder == paths.inbox and stop_convergence.allowed_stop_process_ids() is not None:
+    def paused(stop_paths, scope, manifest, stop_id):
+        # 清单已选中原请求，但停止方尚未在原 T 内发表围栏。
+        if path.stem in manifest["stop_requests"] and not picked.is_set():
             picked.set()
             assert release.wait(5)
-        return rows
+        return original(stop_paths, scope, manifest, stop_id)
 
-    monkeypatch.setattr(control_service, "_matching_requests", paused)
+    monkeypatch.setattr(stop_convergence, "_fence_request_bindings", paused)
     result = []
     stopping = threading.Thread(target=lambda: result.append(_post(
         gateway, "/client/turn-stop", {"message_id": "claim-race"},
@@ -257,15 +256,18 @@ def test_claim_winning_the_race_gets_a_durable_stop_fence(gateway, monkeypatch):
     try:
         assert picked.wait(5)
         claim = claim_request(paths, path)
-        assert claim is not None
+        assert claim is not None and claim.lease_epoch == 1
+        assert not read_json_file(claim.path).get("tool_stop_fence")
     finally:
         release.set()
         stopping.join(8)
     assert not stopping.is_alive()
     # 领取方没有真实执行体退出，终态与容量证明留给后台车道：首次应答为进行中（202，D-4）。
-    assert result[0][0] == 202 and result[0][1]["queued_cancelled"] == 1
-    assert result[0][1]["control_state"] == "stop_convergence_pending"
+    code, receipt = result[0]
+    assert code == 202 and receipt["control_state"] == "stop_convergence_pending", receipt
+    assert receipt["queued_cancelled"] == 0 and receipt["active_stopped"] == 1, receipt
     processing = read_json_file(claim.path)
+    assert processing["tool_stop_fence"] == receipt["operation_id"]
     assert processing["cancel_requested"] is True
     assert processing["execution_attempt_id"] == claim.execution_attempt_id
     assert processing["turn_phase"] == "closing"

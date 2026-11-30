@@ -6,6 +6,7 @@ import base64
 import json
 import socket
 import socketserver
+import ssl
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from threading import Event, Thread
@@ -112,6 +113,9 @@ def transport(monkeypatch):
             return getattr(self.sock, name)
 
     class RecordingTLS:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock, *, server_hostname, do_handshake_on_connect=True):
             sni.append(server_hostname)
             return sock if do_handshake_on_connect else RecordingTLSSocket(sock)

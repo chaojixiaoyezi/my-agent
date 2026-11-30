@@ -330,12 +330,12 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
 def test_stop_while_queued_keeps_claim_until_worker_acknowledges(case, monkeypatch, sender):
     pool = case.service.monitor_pool
     release, submitted = Event(), Event()
-    started = [Event() for _ in range(4)]
-    futures, bindings = [], []
+    started = Event()
+    bindings = []
     submit = pool.submit
 
-    def occupied(index):
-        started[index].set()
+    def occupied():
+        started.set()
         assert release.wait(20)
 
     def observed_submit(*args, **kwargs):
@@ -345,12 +345,10 @@ def test_stop_while_queued_keeps_claim_until_worker_acknowledges(case, monkeypat
         return future
 
     run = _schedule(case, 'queued')
+    # 夹具固定单工位；真实占满后，本次业务才会留在原有界队列。
+    worker = submit(case.home, 'occupied', 'occupied-run', occupied)
     try:
-        # 保留生产池的四个worker和容量；用真实占位将本次业务留在原有界队列。
-        for index, event in enumerate(started):
-            futures.append(submit(case.home, f'occupied-{index}', f'occupied-run-{index}',
-                lambda index=index: occupied(index)))
-            assert event.wait(5)
+        assert started.wait(5)
         monkeypatch.setattr(pool, 'submit', observed_submit)
         thread, errors = _start(case, run)
         assert submitted.wait(10)
@@ -371,8 +369,7 @@ def test_stop_while_queued_keeps_claim_until_worker_acknowledges(case, monkeypat
         assert not case.channels.attempts
     finally:
         release.set()
-        for future in futures:
-            future.result(timeout=20)
+        worker.result(timeout=20)
 
 
 def test_stop_after_worker_exit_is_rechecked_before_parent_records_or_delivers(case, monkeypatch):
