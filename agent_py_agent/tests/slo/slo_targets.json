@@ -30,6 +30,7 @@
         "p99_ms": 100
       },
       "config": {
+        "gateway_http_max_request_workers": 32,
         "gateway_http_control_lane_workers": 4,
         "gateway_native_stream_max": 256,
         "gateway_global_inflight_limit": 512
@@ -54,6 +55,7 @@
         "p99_ms": 100
       },
       "config": {
+        "gateway_http_max_request_workers": 32,
         "gateway_http_control_lane_workers": 4,
         "gateway_global_inflight_limit": 512
       }
