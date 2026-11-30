@@ -814,6 +814,10 @@ class EgressBroker:
             audit.update(bytes_up=sent + len(buffered), bytes_down=received)
         except _ProxyError as exc:
             with self._lock:
+                if self._closed:
+                    # 主动关闭也会让上游读到 EOF，沿已有的关闭状态记账。
+                    audit.update(decision="error", code="EGRESS_BROKER_CLOSED")
+                    return False
                 self._counters["errors_total" if exc.status != 403 else "denied_total"] += 1
             audit.update(decision="error", code=exc.code)
             _send_reply(conn, exc.status, f"my-agent egress error: {exc.code}", exc.message,

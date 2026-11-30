@@ -131,12 +131,44 @@ def test_broker_close_cancels_blocking_plain_http(broker, monkeypatch, wait_phas
         with broker._lock:
             sockets = tuple(broker._active)
         assert len(sockets) == 2
+        upstream, = (sock for sock in sockets if sock.getpeername() == origin.getsockname())
+        close_listener = broker._close_listener
+
+        def close_upstream_first(listener):
+            close_listener(listener)
+            assert broker.closed
+            # 关闭已发布，先用真实上游 EOF 唤醒 worker，客户端由 worker 正常收尾。
+            egress._shutdown_socket(upstream)
+            assert worker_done.wait(4), "上游关闭后明文 HTTP worker 未退出"
+            assert listener.tunnels == 0
+
+        monkeypatch.setattr(broker, "_close_listener", close_upstream_first)
         broker.close()
         assert client.recv(1) == b""
         assert origin.recv(1) == b""
-        assert worker_done.wait(4), "broker 关闭后明文 HTTP worker 未退出"
         assert [sock.fileno() for sock in sockets] == [-1, -1]
-        assert broker.snapshot()["active_sockets"] == 0
+        state = broker.snapshot()
+        assert state["active_sockets"] == state["errors_total"] == 0
+
+
+@pytest.mark.parametrize("wait_phase", ["response", "upload"])
+@pytest.mark.parametrize("invalid_response", [False, True], ids=["eof", "malformed"])
+def test_running_broker_reports_invalid_origin_response(broker, wait_phase, invalid_response):
+    options = {"method": "POST", "length": 2} if wait_phase == "upload" else {}
+    with _exchange(broker, **options) as (client, origin), origin.makefile("rb") as request:
+        assert _head(request).endswith(b"\r\n\r\n")
+        if wait_phase == "upload":
+            client.sendall(b"x")
+            assert request.read(1) == b"x"
+        if invalid_response:
+            origin.sendall(b"malformed response\r\n\r\n")
+        origin.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as response:
+            head = _head(response)
+            assert head.startswith(b"HTTP/1.1 502 "), head
+            assert b"X-My-Agent-Egress: EGRESS_UPSTREAM_CONNECT_FAILED\r\n" in head
+            assert b"[EGRESS_UPSTREAM_CONNECT_FAILED]" in response.read()
+        assert broker.snapshot()["errors_total"] == 1
 
 
 def test_connect_half_close_is_unchanged(broker):

@@ -696,6 +696,8 @@ def test_supports_dir_fd_throughput_with_sixteen_threads(request):
     if not getattr(sys, "_is_gil_enabled", lambda: True)():
         if (os.cpu_count() or 1) >= 4:
             assert reference_speedup > 1.5, control
-            assert speedup >= max(2.0, reference_speedup / 2), (actual, control)
+            # 同机无锁对照达到 2 倍时保留原下限，否则仍要求至少 1.5 倍加速。
+            absolute_floor = 2.0 if reference_speedup >= 2.0 else 1.5
+            assert speedup >= max(absolute_floor, reference_speedup / 2), (actual, control)
         else:
             assert speedup >= reference_speedup / 2, (actual, control)

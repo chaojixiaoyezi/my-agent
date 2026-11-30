@@ -17,6 +17,37 @@ from agent_py_agent.tests.slo.load import GatewayProcess, durable_receipt, json_
 from .normalize import normalize
 from .recorder import Recorder
 
+_STOP_EXIT_PROOFS = ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")
+
+
+def _stop_receipt(row, target, *, operation_id=None, bound=False):
+    """核对原停止操作身份。等待中的回执可以拿不到目标或尚未送达。"""
+    operation = row.get("operation_id")
+    assert isinstance(operation, str) and operation and row.get("receipt_id") == operation, row
+    assert operation_id is None or operation == operation_id, row
+    assert row.get("kind") == "stop" and type(row.get("ok")) is bool, row
+    state, delivery = row.get("control_state"), row.get("delivery_status")
+    assert state in {"prepared", "executing", "stop_convergence_pending", "completed"}, row
+    assert delivery in {"unknown", "accepted"}, row
+    convergence = row.get("details", {}).get("convergence", {})
+    proofs = convergence.get("proofs", {})
+    request = row.get("request_id", "")
+    if state in {"prepared", "executing"}:
+        assert row["ok"] and delivery == "unknown" and not convergence, row
+    if request != target:
+        assert not bound and request == "" and delivery == "unknown", row
+        if state not in {"prepared", "executing"}:
+            assert state == "stop_convergence_pending" and convergence.get("manifest_complete") is False, row
+            assert not any(proofs.get(key) is True for key in _STOP_EXIT_PROOFS), row
+    if not row["ok"]:
+        assert state == "stop_convergence_pending" and delivery == "unknown", row
+    if state == "completed":
+        assert request == target and row["ok"] and delivery == "accepted", row
+        count = convergence.get("pending_count")
+        assert convergence.get("manifest_complete") is True and type(count) is int and count == 0, row
+        assert all(proofs.get(key) is True for key in _STOP_EXIT_PROOFS), row
+    return operation, request == target, state, convergence
+
 
 def _completed_child_session(child):
     attributes = child.get("attributes")
@@ -225,7 +256,7 @@ class Replayer:
 
     # LLM: HTTP is the only ingress; complete wire bodies are retained separately from semantic trace fields.
     # 函数用途: Send one authenticated client action and record its actual response and receipt.
-    def call(self, path, body, *, session="main"):
+    def call(self, path, body, *, session="main", stop_target=None):
         self.recorder.raw("client_request", {"path": path, "body": body})
         self.recorder.event("client", "request_sent", method="POST", path=path, session_id=session,
             client_message_id=body.get("metadata", {}).get("message_id"),
@@ -233,12 +264,17 @@ class Replayer:
         status, result = json_request(self.gateway.base_url, path, body, headers=self.gateway.headers(),
                                       timeout=self.bounds["condition_seconds"])
         self.recorder.raw("client_response", {"status": status, "body": result})
+        assert status in {200, 202}, result
+        if stop_target is not None:
+            op, _, state, _ = _stop_receipt(result, stop_target)
+            assert status == 202 or state == "completed", result
+            self.recorder.event("client", "stop_operation_accepted", receipt_id=op, session_id=session)
+            return result
         self.recorder.event("client", "response", request_id=result.get("request_id") or None,
             receipt_id=result.get("receipt_id"), session_id=session, status_code=status, ok=result.get("ok"),
             delivery_status=result.get("delivery_status"), input_state=result.get("input_state"),
             disposition=result.get("disposition"), control_state=result.get("control_state"),
             error_code=result.get("error_code"), control_kind=result.get("kind"))
-        assert status in {200, 202}, result
         return result
 
     # LLM: IDs and epochs come from an actually read queue record, not from scenario expectations.
@@ -373,31 +409,18 @@ class Replayer:
 
     def _wait_stop(self, initial, target, session, *, exit_required):
         """按最初受理的身份查询。投递确认与四证收口分开，先保留真实首回包。"""
-        op = initial.get("operation_id")
-        assert isinstance(op, str) and op and isinstance(target, str) and target, initial
+        assert isinstance(target, str) and target, initial
+        op, _, _, _ = _stop_receipt(initial, target)
         route = "/control-status/" + op
         headers = {**self.gateway.headers(), "X-Conversation-Id": session}
         bound = False
 
         def proven(row):
             nonlocal bound
-            assert row.get("operation_id") == row.get("receipt_id") == op, row
-            assert row.get("kind") == "stop" and row.get("ok") is True, row
-            state = row.get("control_state")
-            assert state in {"prepared", "executing", "stop_convergence_pending", "completed"}, row
-            convergence = row.get("details", {}).get("convergence", {})
-            if row.get("request_id") != target:
-                # 首次围栏尚未绑定回合时只有原 operation 的回执，绝不把它当投递或结束证明。
-                assert (not bound and row.get("request_id") == "" and state in {"prepared", "executing"}
-                        and row.get("delivery_status") == "unknown" and not convergence), row
-                return None
-            bound = True
-            proofs = convergence.get("proofs", {})
-            if state == "completed":
-                assert convergence.get("manifest_complete") is True and convergence.get("pending_count") == 0, row
-                assert all(proofs.get(key) is True for key in
-                           ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")), row
-            if (convergence.get("manifest_complete") is True and proofs.get("cancel_delivered") is True
+            _, bound, state, convergence = _stop_receipt(row, target, operation_id=op, bound=bound)
+            if (bound and state in {"stop_convergence_pending", "completed"}
+                    and row["ok"] and convergence.get("manifest_complete") is True
+                    and convergence.get("proofs", {}).get("cancel_delivered") is True
                     and not (exit_required and state != "completed")):
                 assert row.get("delivery_status") == "accepted", row
                 return row
@@ -415,6 +438,7 @@ class Replayer:
     # 函数用途: Execute a typed control and retain acknowledgement separately from exit proof.
     def control(self, step):
         session = step.get("session", "main")
+        stop_target = self.aliases[step["target"]] if step["action"] == "stop" else None
         hold_turn = step.get("hold_original_turn_lock", False)
         transition = nullcontext()
         if hold_turn:
@@ -424,15 +448,14 @@ class Replayer:
             transition = gateway_turn_transition(self.gateway.paths(), self.aliases[step["target"]])
         with transition:
             result = self.call("/control", {"command": "/" + step["action"], "conversation_id": session,
-                "metadata": {"message_id": step["ref"]}}, session=session)
+                "metadata": {"message_id": step["ref"]}}, session=session, stop_target=stop_target)
         if hold_turn:
             assert (result.get("control_state"), result.get("delivery_status"), result.get("request_id")) == (
                 "prepared", "unknown", ""), result
-        if step["action"] == "stop":
-            request_id = self.aliases[step["target"]]
-            row = self.observe_start(request_id)
-            delivered = self._wait_stop(result, request_id, session, exit_required=False)
-            self.requests[request_id]["stop"] = (delivered, session, self.fence(row))
+        if stop_target is not None:
+            row = self.observe_start(stop_target)
+            delivered = self._wait_stop(result, stop_target, session, exit_required=False)
+            self.requests[stop_target]["stop"] = (delivered, session, self.fence(row))
             self.recorder.event("client", "stop_ack", **self.fence(row), receipt_id=result.get("receipt_id"))
         if step["action"] == "new":
             assert result.get("ok") and result.get("delivery_status") == "accepted", result
@@ -659,13 +682,54 @@ class Replayer:
                 if not calls[-1].get("waiting"):
                     return None
                 candidate = self.payload(request_id)
-                assert candidate and candidate["status"] == "processing"
+                assert candidate and candidate["id"] == request_id and candidate["status"] == "processing"
                 assert candidate["conversation_claim"]["thread_id"] == row["conversation_claim"]["thread_id"]
                 assert candidate["execution_attempt_id"] != row["execution_attempt_id"]
                 assert candidate["lease_epoch"] > row["lease_epoch"]
                 return calls[-1]["gate_name"]
 
-        gate_name = wait_until(replacement_claim, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        try:
+            gate_name = wait_until(replacement_claim, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        except AssertionError as failure:
+            # 缺少 POST 时保留原回队、认领和 provider 的分段证据，不改变等待或证明条件。
+            files = {}
+            paths = self.gateway.paths()
+            for name in ("inbox", "processing", "terminal"):
+                path = getattr(paths, name) / f"{request_id}.json"
+                try:
+                    current = json.loads(path.read_bytes())
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as error:
+                    files[name] = {"read_error": type(error).__name__}
+                else:
+                    if not isinstance(current, dict):
+                        files[name] = {"read_error": "invalid_request_json_shape", "actual_type": type(current).__name__}
+                        continue
+                    files[name] = {key: current[key] for key in (
+                        "status", "execution_attempt_id", "lease_epoch", "conversation_claim", "active_turn_recovery",
+                        "not_before_at", "request_stage_timing", "model_wait_closeout",
+                    ) if key in current}
+            before = self.requests[request_id]["provider_count_before"]
+            with self.provider.condition:
+                calls = [record for record in self.provider.records if not record["is_probe"]]
+                observed = [{key: row.get(key) for key in ("turn", "gate_name", "waiting", "body_hash")}
+                            for row in calls[before:]]
+            evidence = {
+                "original": self.fence(row), "replacement_gateway_pid": self.gateway.proc.pid,
+                "request_files": files, "prior_provider_count": before, "provider_calls": observed,
+            }
+            summary = {"replacement_gateway_pid": evidence["replacement_gateway_pid"],
+                       "request_files": {name: {key: value for key, value in state.items() if key in (
+                           "status", "execution_attempt_id", "lease_epoch", "not_before_at", "read_error", "actual_type",
+                       )} for name, state in files.items()},
+                       "provider_count": len(calls), "prior_provider_count": before,
+                       "provider_calls": [{key: row[key] for key in ("turn", "gate_name", "waiting")} for row in observed]}
+            try:
+                self.recorder.raw("restart_replacement_unproven", evidence)
+            except OSError as error:
+                summary["raw_write_error"] = type(error).__name__
+            raise AssertionError(f"replacement provider POST unproven: {json.dumps(summary, sort_keys=True)}") from failure
         self.observe_start(request_id)
         self.provider.release_phase(gate_name)
 

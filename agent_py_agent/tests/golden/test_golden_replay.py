@@ -512,7 +512,9 @@ def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim)
 @pytest.mark.parametrize("fault", [
     None, "other_operation", "other_request", "missing_proof", "unconfirmed", "deadline", "forbidden",
     "partial_manifest", "missing_manifest", "partial_manifest_deadline", "partial_completed",
-    "unbound_prepared", "unbound_claims_delivery", "binding_regressed",
+    "unbound_prepared", "unbound_pending", "bound_pending_not_delivered", "unbound_claims_delivery",
+    "unbound_pending_claims_exit", "bound_executing_claims_delivery", "rejected_pending", "wrong_initial_receipt",
+    "binding_regressed",
 ])
 def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fault):
     from . import replayer
@@ -545,12 +547,25 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
             convergence["manifest_complete"] = False
     delivered = receipt("stop_convergence_pending", "accepted", {**proofs, "cancel_delivered": True})
     complete = receipt("completed", "accepted", dict.fromkeys(proofs, True))
-    unbound = fault in {"unbound_prepared", "unbound_claims_delivery"}
-    if unbound:
+    unbound_prepared = fault in {"unbound_prepared", "unbound_claims_delivery"}
+    if unbound_prepared:
         pending.update(control_state="prepared", request_id="")
         pending.pop("details")
         if fault == "unbound_claims_delivery":
             pending["delivery_status"] = "accepted"
+    if fault in {"unbound_pending", "unbound_pending_claims_exit", "bound_pending_not_delivered"}:
+        pending["ok"] = False
+        pending["details"]["convergence"]["manifest_complete"] = False
+        if fault != "bound_pending_not_delivered":
+            pending["request_id"] = ""
+        if fault == "unbound_pending_claims_exit":
+            pending["details"]["convergence"]["proofs"] = {**proofs, "physical_exit": True}
+    if fault == "rejected_pending":
+        pending["delivery_status"] = "rejected"
+    if fault == "wrong_initial_receipt":
+        pending["receipt_id"] = "another"
+    if fault == "bound_executing_claims_delivery":
+        pending = receipt("executing", "accepted", dict.fromkeys(proofs, True))
     if fault == "other_operation":
         complete.update(operation_id="another", receipt_id="another")
     elif fault == "other_request":
@@ -565,7 +580,7 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         complete.update(control_state="executing", request_id="", delivery_status="unknown")
         complete.pop("details")
     responses = [(202, pending)]
-    if unbound:
+    if unbound_prepared:
         responses.append((200, {**pending, "control_state": "executing"}))
     responses = iter([*responses, (200, delivered), (200, complete)])
     routes = []
@@ -584,7 +599,8 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
 
     monkeypatch.setattr(replayer, "json_request", request)
     step = {"action": "stop", "target": "one", "ref": "stop-one"}
-    if fault == "unbound_claims_delivery":
+    if fault in {"unbound_claims_delivery", "unbound_pending_claims_exit", "bound_executing_claims_delivery",
+                 "rejected_pending", "wrong_initial_receipt"}:
         with pytest.raises(AssertionError):
             player.control(step)
         assert routes == ["/control"] and not player.requests["req"]
@@ -593,17 +609,19 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
         player.bounds["condition_seconds"] = 0.025
         with pytest.raises(AssertionError, match="observable condition deadline expired"):
             player.control(step)
-        assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response"]
+        assert [event["kind"] for event in player.recorder.events] == ["request_sent", "stop_operation_accepted"]
         assert len(routes) > 1 and set(routes[1:]) == {"/control-status/op"}
         assert json.loads((player.stop_observations.root / "raw.jsonl").read_text().splitlines()[-1])["payload"]["body"] == pending
         return
     player.control(step)
-    acknowledgement_routes = ["/control"] + ["/control-status/op"] * (2 if unbound else 1)
+    acknowledgement_routes = ["/control"] + ["/control-status/op"] * (2 if unbound_prepared else 1)
     assert routes == acknowledgement_routes
-    assert [event["kind"] for event in player.recorder.events] == ["request_sent", "response", "stop_ack"]
+    assert [event["kind"] for event in player.recorder.events] == ["request_sent", "stop_operation_accepted", "stop_ack"]
     first = player.recorder.events[1]
-    assert (first["status_code"], first["control_state"], first["delivery_status"]) == (
-        202, "prepared" if unbound else "stop_convergence_pending", "accepted" if untrusted else "unknown")
+    assert first["receipt_id"] == "op" and first["session_id"] == "main" and first["request_id"] is None
+    assert {"status_code", "control_state", "ok", "delivery_status"}.isdisjoint(first)
+    raw = json.loads((player.recorder.root / "raw.jsonl").read_text().splitlines()[1])
+    assert raw["source"] == "client_response" and raw["payload"] == {"status": 202, "body": pending}
     ack, session, frozen = player.requests["req"]["stop"]
     assert ack == delivered and frozen == player.fence(row)
     if fault == "deadline":
@@ -612,7 +630,7 @@ def test_stop_ack_and_exit_follow_the_original_receipt(tmp_path, monkeypatch, fa
             player._wait_stop(ack, "req", session, exit_required=True)
         assert len(routes) > 3 and set(routes[1:]) == {"/control-status/op"}
         return
-    if fault and not (untrusted or unbound):
+    if fault and not (untrusted or unbound_prepared or fault in {"unbound_pending", "bound_pending_not_delivered"}):
         with pytest.raises(AssertionError):
             player._wait_stop(ack, "req", session, exit_required=True)
     else:

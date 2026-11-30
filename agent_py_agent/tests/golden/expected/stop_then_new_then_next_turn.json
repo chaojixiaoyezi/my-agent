@@ -70,23 +70,15 @@
   {
     "source": "client",
     "seq": 4,
-    "kind": "response",
-    "request_id": "request_id#1",
+    "kind": "stop_operation_accepted",
+    "request_id": null,
     "thread_id": null,
     "execution_attempt_id": null,
     "lease_epoch": 0,
     "tool_call_id": null,
     "receipt_id": "receipt_id#1",
     "timestamp": 4,
-    "session_id": "session_id#1",
-    "status_code": 202,
-    "ok": true,
-    "delivery_status": "unknown",
-    "input_state": null,
-    "disposition": "system_command",
-    "control_state": "stop_convergence_pending",
-    "error_code": null,
-    "control_kind": "stop"
+    "session_id": "session_id#1"
   },
   {
     "source": "client",
