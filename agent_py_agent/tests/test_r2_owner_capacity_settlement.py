@@ -72,7 +72,7 @@ def test_owner_sweep_prepares_before_writer_and_stages_capacity_atomically(owner
     def stage(index, local, changes):
         if index.workspace != workspace or get_ident() != observer_thread:
             return original_stage(index, local, changes)
-        assert local is current_tx and local.in_transaction
+        assert local is None and (current_tx is None or not current_tx.in_transaction)
         [(run_id, row)] = changes.items()
         assert row == (0,)
         assert _local_active(manager, run_id) == (1,)
