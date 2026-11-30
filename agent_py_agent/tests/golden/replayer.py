@@ -154,6 +154,20 @@ def _before_model_post_gate(path, alias):
         yield
 
 
+@contextmanager
+def _hold_background_main_ticks():
+    """保持子代理完成事件真实入队，同时让本场景的前台调用独占 provider 脚本。"""
+    from unittest.mock import patch
+
+    from agent_py_agent.cli import gateway_loops
+
+    def hold(_supervisor, stop_event, _poll_interval):
+        stop_event.wait()
+
+    with patch.object(gateway_loops, "_run_background_main_ticks", hold):
+        yield
+
+
 def _gateway_main():
     """在真实 Gateway 入口前安装测试日历，重启也从同一启动参数恢复。"""
     import runpy
@@ -161,15 +175,22 @@ def _gateway_main():
     calendar_day = sys.argv.pop(1)
     gate_path = sys.argv.pop(1)
     gate_alias = sys.argv.pop(1)
-    with _gateway_calendar(calendar_day), (_before_model_post_gate(gate_path, gate_alias) if gate_path else nullcontext()):
+    hold_background_main = sys.argv.pop(1) == "hold"
+    with ExitStack() as gates:
+        gates.enter_context(_gateway_calendar(calendar_day))
+        if gate_path:
+            gates.enter_context(_before_model_post_gate(gate_path, gate_alias))
+        if hold_background_main:
+            gates.enter_context(_hold_background_main_ticks())
         runpy.run_module("agent_py_agent", run_name="__main__", alter_sys=True)
 
 
 class ReplayGatewayProcess(GatewayProcess):
-    def __init__(self, root, provider, parameters, overrides=None, *, before_model_post_alias=""):
+    def __init__(self, root, provider, parameters, overrides=None, *, before_model_post_alias="", hold_background_main=False):
         super().__init__(root, provider, parameters, overrides)
         self.before_model_post = Path(root) / "before-model-post.json" if before_model_post_alias else None
         self.before_model_post_alias = before_model_post_alias
+        self.hold_background_main = hold_background_main
         from agent_py_agent.tests.support.ci_authenticated_gateway import seed_gateway_credential
 
         # 回放宿主先沿正式生成入口准备私有凭据，客户端不能仅凭匿名/status成功推断它已存在。
@@ -181,7 +202,7 @@ class ReplayGatewayProcess(GatewayProcess):
         calendar_day = self.parameters["calendar_day"]
         bootstrap = "from agent_py_agent.tests.golden.replayer import _gateway_main; _gateway_main()"
         return [command[0], "-c", bootstrap, calendar_day, str(self.before_model_post or ""),
-                self.before_model_post_alias, *command[3:]]
+                self.before_model_post_alias, "hold" if self.hold_background_main else "", *command[3:]]
 
 
 class Replayer:
@@ -701,7 +722,8 @@ class Replayer:
             assert len(before_model_post) <= 1
             self.gateway = ReplayGatewayProcess(self.root / "gateway", self.provider, self.bounds,
                                                 self.scenario.get("config", {}),
-                                                before_model_post_alias=before_model_post[0] if before_model_post else "")
+                                                before_model_post_alias=before_model_post[0] if before_model_post else "",
+                                                hold_background_main=self.scenario.get("hold_background_main", False))
             self.recorder.gateway_origin = self.gateway.base_url
             self.provider.replacements = {"OWNER_HOME": str(self.gateway.home / "owners" / "local" / "main"),
                                           "PYTHON": _shell_python()}

@@ -38,6 +38,7 @@
       "ref": "two",
       "session": "second",
       "text": "fixture-question",
+      "release_provider_after_child": "parent-closeout",
       "wait": "completed"
     },
     {
@@ -106,8 +107,14 @@
         }
       ]
     },
-    {},
-    {},
+    {
+      "wait_for_release": "parent-closeout",
+      "after_tool_call": "fixture-spawn"
+    },
+    {
+      "wait_for_release": "parent-closeout",
+      "after_tool_call": "fixture-spawn"
+    },
     {
       "tool_calls": [
         {
@@ -140,6 +147,7 @@
   ],
   "repetitions": 3,
   "deadline_seconds": 90,
+  "hold_background_main": true,
   "config": {
     "enable_subagents": true
   }
