@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,13 +29,71 @@ from ..user_space.persona_templates import (
 )
 from .agents_source_contract import AgentsContractError, AgentsSourceSnapshot
 from .agents_source_limits import enforce_agents_write_limit
+from .agents_source_read_lock import source_read_boundary
+from .persona_snapshot_transaction import (
+    rollback_snapshots,
+    snapshot_transaction,
+    verify_snapshots,
+    write_version_snapshot,
+)
 from .persona_storage_io import (
     PersonaRecovery,
     planned_recovery_names,
     versions_lock,
 )
 from .persona_storage_io import append_version_records as append_private_jsonl_records
-from .persona_version_ledger import _ledger_image, read_version_records
+from .persona_version_ledger import (
+    PersonaLedgerPublishedError,
+    _ledger_image,
+    append_persona_versions,
+    read_version_records,
+    retained_ledger_bytes,
+)
+
+# 人设文档内存缓存最大条目数上限。
+_PERSONA_DOC_CACHE_MAX_ENTRIES = 1024
+_PERSONA_DOC_CACHE: OrderedDict[tuple[object, ...], PersonaDocumentSnapshot] = OrderedDict()
+_PERSONA_DOC_CACHE_LOCK = threading.Lock()
+_LAZY_IMPORT_LOCK = threading.Lock()
+_SCAN_MEMORY_CONTENT: Any = None
+_MANAGED_GOVERNANCE_FNS: tuple[Any, Any] | None = None
+
+
+def _get_scan_memory_content():
+    fn = _SCAN_MEMORY_CONTENT
+    if fn is None:
+        with _LAZY_IMPORT_LOCK:
+            fn = _SCAN_MEMORY_CONTENT
+            if fn is None:
+                from ..memory_store.security import scan_memory_content
+
+                fn = scan_memory_content
+                globals()["_SCAN_MEMORY_CONTENT"] = fn
+    return fn
+
+
+def _get_managed_governance() -> tuple[Any, Any]:
+    fns = _MANAGED_GOVERNANCE_FNS
+    if fns is None:
+        with _LAZY_IMPORT_LOCK:
+            fns = _MANAGED_GOVERNANCE_FNS
+            if fns is None:
+                from ..user_space.managed_user_governance import (
+                    _persona_governance,
+                    prepend_managed_persona_base,
+                )
+
+                fns = (_persona_governance, prepend_managed_persona_base)
+                globals()["_MANAGED_GOVERNANCE_FNS"] = fns
+    return fns
+
+
+def _invalidate_persona_doc_cache(path: Path) -> None:
+    resolved_key = str(path.resolve(strict=False))
+    with _PERSONA_DOC_CACHE_LOCK:
+        stale_keys = [key for key in _PERSONA_DOC_CACHE if key[0] == resolved_key]
+        for key in stale_keys:
+            _PERSONA_DOC_CACHE.pop(key, None)
 
 _TARGET_ATTR = {
     "soul": "owner_soul_md",
@@ -281,8 +342,7 @@ class PersonaRepository:
             raise ValueError(f"unknown persona target: {target}")
         path = self.paths[target]
         if target == "agents":
-            from ..user_space.managed_user_governance import _persona_governance
-
+            _persona_governance, _ = _get_managed_governance()
             context = _persona_governance(self.owner_home)
             if context is not None and context[0].policy()["persona_mode"] == "admin_locked":
                 path = self.owner_home / "AGENTS.md"
@@ -306,16 +366,58 @@ class PersonaRepository:
     # LLM: 安全加载和原IO拒绝不变；受管用户再从宿主权威前置管理员底线，不读取可篡改镜像。
     # 函数用途: 加载当前人格并合并受管用户的管理员基础约束。
     def load(self, target: str) -> PersonaDocumentSnapshot:
-        from ..user_space.managed_user_governance import prepend_managed_persona_base
+        _, prepend_managed_persona_base = _get_managed_governance()
 
         if target == "agents" and self.agents_source is not None:
             return prepend_managed_persona_base(self, target, _load_agents_source_document(self))
         try:
             path = self.path_for(target)
-            if not path.exists():
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
+            resolved_key = str(path.resolve(strict=False))
+            max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                cache_key = (
+                    resolved_key,
+                    target,
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    max_chars_key,
+                )
+                with _PERSONA_DOC_CACHE_LOCK:
+                    cached = _PERSONA_DOC_CACHE.get(cache_key)
+                    if cached is not None:
+                        _PERSONA_DOC_CACHE.move_to_end(cache_key)
+                        return prepend_managed_persona_base(self, target, cached)
             with locked_json_path(path):
-                return prepend_managed_persona_base(self, target, _load_persona_unlocked(self, target))
+                snapshot = _load_persona_unlocked(self, target)
+                if snapshot.diagnostic.state not in {"io", "security"}:
+                    try:
+                        post_info = path.lstat()
+                    except OSError:
+                        post_info = None
+                    if post_info is not None and stat.S_ISREG(post_info.st_mode) and post_info.st_nlink == 1:
+                        post_key = (
+                            resolved_key,
+                            target,
+                            post_info.st_dev,
+                            post_info.st_ino,
+                            post_info.st_size,
+                            post_info.st_mtime_ns,
+                            post_info.st_ctime_ns,
+                            max_chars_key,
+                        )
+                        with _PERSONA_DOC_CACHE_LOCK:
+                            _PERSONA_DOC_CACHE[post_key] = snapshot
+                            _PERSONA_DOC_CACHE.move_to_end(post_key)
+                            while len(_PERSONA_DOC_CACHE) > _PERSONA_DOC_CACHE_MAX_ENTRIES:
+                                _PERSONA_DOC_CACHE.popitem(last=False)
+                return prepend_managed_persona_base(self, target, snapshot)
         except (PersonaSecurityError, OSError) as exc:
             state = "security" if isinstance(exc, PersonaSecurityError) else "io"
             return PersonaDocumentSnapshot(target, "", PersonaLoadDiagnostic(target=target, state=state, detail=str(exc)))
@@ -443,7 +545,6 @@ class PersonaRepository:
         sha256: str,
         content: str,
     ) -> Path:
-        from .persona_snapshot_transaction import write_version_snapshot
         return write_version_snapshot(self._version_snapshot_path(target, version, sha256), content)
 
     def _version_snapshot_path(self, target: str, version: int, sha256: str) -> Path:
@@ -724,7 +825,7 @@ def _prepare_persona_rollback(
         next_text = _resolve_user_pre_dream_rollback_content(repository)
     else:
         next_text = repository._content_for_version(request.target, request.rollback_version)
-    from ..memory_store.security import scan_memory_content
+    scan_memory_content = _get_scan_memory_content()
 
     if not scan_memory_content(next_text).safe:
         raise PersonaSecurityError("rollback snapshot failed persona threat scan")
@@ -808,7 +909,7 @@ def _consolidate_user_profile_document(
     source_quote: str = "",
 ) -> dict[str, object]:
     """Commit consolidated USER.md under persona target lock, quota, threat scan, and dual CAS."""
-    from ..memory_store.security import scan_memory_content
+    scan_memory_content = _get_scan_memory_content()
 
     text = str(consolidated_content or "")
     if text and not text.endswith("\n"):
@@ -996,7 +1097,6 @@ def _admit_persona_mutation(
     admission, path = context.admission, context.path
     if prepared.record["target"] == "agents":
         enforce_agents_write_limit(prepared.previous, prepared.next_text, repository.prompt_max_chars)
-    from .persona_version_ledger import retained_ledger_bytes
 
     version_records = [prepared.record]
     changes = [
@@ -1050,9 +1150,6 @@ def _commit_persona_mutation(
     prepared: _PreparedPersonaMutation,
     context: _PersonaCommitContext,
 ) -> None:
-    from .persona_snapshot_transaction import snapshot_transaction
-    from .persona_version_ledger import PersonaLedgerPublishedError, append_persona_versions
-
     path, document_existed = context.path, context.document_existed
     with planned_recovery_names(), snapshot_transaction() as snapshots, _persona_mutation_writer(
         repository, path, prepared.previous, document_existed,
@@ -1071,12 +1168,13 @@ def _commit_persona_mutation(
             _note_persona_preimage(error, repository, recovery)
             _restore_persona_mutation_files(path, prepared, (document_existed, snapshots), write_content)
             raise
+        finally:
+            _invalidate_persona_doc_cache(path)
 
 
 def _retain_persona_preimage(repository, prepared, original):
     if not original:
         return None
-    from .persona_snapshot_transaction import write_version_snapshot
     recovery = _persona_preimage_path(repository, prepared, original)
     write_version_snapshot(recovery, original.decode('utf-8'), retain_on_failure=True)
     return recovery
@@ -1179,10 +1277,10 @@ def _persona_entries_for_output(
 ) -> list[dict[str, str | bool]]:
     """Return model-visible entries without replaying poisoned source text."""
 
+    scan_memory_content = _get_scan_memory_content()
     entries: list[dict[str, str | bool]] = []
     for entry in _persona_entries_from_text(text, target):
         content = entry["content"]
-        from ..memory_store.security import scan_memory_content
         if scan_memory_content(content).safe:
             entries.append(entry)
             continue
@@ -1208,8 +1306,7 @@ def _apply_operation_to_text(
         content = str(content or "").strip()
         if not content:
             raise ValueError("persona content is required")
-        from ..memory_store.security import scan_memory_content
-        scan = scan_memory_content(content)
+        scan = _get_scan_memory_content()(content)
         if not scan.safe:
             raise PersonaSecurityError(scan.reason())
     entries = _persona_entries_from_text(existing, target)
@@ -1286,7 +1383,7 @@ def _same_key_entries(text: str, target: str, content: str) -> list[dict[str, st
     incoming = _persona_key_value(str(content or "").strip()) if target == "user" else None
     if incoming is None or not incoming[1]:
         return []
-    from ..memory_store.security import scan_memory_content
+    scan_memory_content = _get_scan_memory_content()
 
     key = incoming[0].casefold()
     rows: list[dict[str, str]] = []
@@ -1303,6 +1400,7 @@ def _same_key_entries(text: str, target: str, content: str) -> list[dict[str, st
 
 
 def _sanitize_persona_text(content: str) -> tuple[str, int]:
+    scan_memory_content = _get_scan_memory_content()
     lines: list[str] = []
     blocked = 0
     for line in content.splitlines(keepends=True):
@@ -1311,7 +1409,6 @@ def _sanitize_persona_text(content: str) -> tuple[str, int]:
             stripped[2:].strip()
         ):
             continue
-        from ..memory_store.security import scan_memory_content
         scan = scan_memory_content(line)
         if scan.safe:
             lines.append(line)
@@ -1397,10 +1494,6 @@ def _factory_agents_prompt(repository, raw: str, raw_sha256: str) -> str:
 # LLM: Strict ledger reads fail closed; USER/SOUL history cannot revoke unchanged factory AGENTS projection.
 # 函数用途: 区分无关人格历史与AGENTS历史，不将坏账本当空账本。
 def _only_other_persona_history(path: Path) -> bool:
-    import json
-
-    from .persona_version_ledger import _ledger_image
-
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
@@ -1477,16 +1570,15 @@ def _write_persona_mutation_versions(repository: PersonaRepository, prepared: _P
 # LLM: 三种正文写入器都提供身份/字节核验；快照核验也覆盖复用的既有对象。
 # 函数用途: 在私有账本已写好后，最后复核即将登记的正文和快照。
 def _verify_persona_commit(writer, snapshots):
-    from .persona_snapshot_transaction import verify_snapshots
     writer.verify()
     verify_snapshots(snapshots)
 
 
 def _restore_persona_mutation_files(path: Path, prepared: _PreparedPersonaMutation, state: tuple, write_content) -> None:
-    from .persona_snapshot_transaction import rollback_snapshots
     try:
         write_content.restore()
     finally:
+        _invalidate_persona_doc_cache(path)
         rollback_snapshots(state[1])
 
 
@@ -1591,6 +1683,5 @@ def _persona_source_read_boundary(repository, target):
     if target != 'agents' or repository.agents_source is None:
         yield
         return
-    from .agents_source_read_lock import source_read_boundary
     with source_read_boundary(repository.owner_home):
         yield

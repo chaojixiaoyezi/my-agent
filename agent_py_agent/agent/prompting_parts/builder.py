@@ -15,6 +15,7 @@ from __future__ import annotations
 - 已经有工具记录时，最后放工具记录和继续指令，让模型从最新工具结果往下走
 """
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -54,6 +55,8 @@ _BUILTIN_PROMPT_TEXT_CACHE: dict[str, str] = {}
 _BUILTIN_PROMPT_CACHE_LOCK = threading.Lock()
 # 内置提示词文本缓存最大条目数上限
 _BUILTIN_PROMPT_CACHE_MAX_ENTRIES = 64
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _SKILL_CATALOG_DEGRADED = "# Available Skills\n- catalog_state: degraded (skill_search 仍可按需检索与读取)"
 # 沟通节奏只交给主模型判断；不创建计时器、额外采样或机器完成门，也不要求逐工具重复说明。
 _ASSISTANT_PROGRESS_GUIDANCE = (
@@ -1107,10 +1110,8 @@ def _render_persona_sections(snapshots: dict, persona_epoch: int | None = None) 
 def _strip_injection_comments(text: str) -> str:
     """注入系统提示词前剥离 HTML 注释：注释供维护者查看，Read 原文件时仍可见。
     让人格/记忆模板里的引导注释零 token——模板可带丰富填写提示,却不占每轮上下文。"""
-    import re
-
-    stripped = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    stripped = re.sub(r"\n{3,}", "\n\n", stripped)  # 注释删掉后收敛多余空行
+    stripped = _HTML_COMMENT_RE.sub("", text)
+    stripped = _MULTI_NEWLINE_RE.sub("\n\n", stripped)  # 注释删掉后收敛多余空行
     return stripped.strip("\n")
 
 
