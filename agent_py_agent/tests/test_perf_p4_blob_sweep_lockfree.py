@@ -6,7 +6,7 @@ import os
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from agent_py_agent.agent.local_storage.tool_operations import (
@@ -16,10 +16,20 @@ from agent_py_agent.agent.local_storage.tool_operations import (
 )
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db import history_retention as hr
+from agent_py_agent.agent.runtime_db import managed_operation_store as managed
+from agent_py_agent.agent.runtime_db import recovery_guard
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings.defaults import default_config_int
+from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
+from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+from agent_py_agent.agent.tooling.tool_operation_coordinator import (
+    ToolOperationExecutionRequest,
+    _result_payload,
+    execute_tool_operation,
+)
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
 
@@ -424,3 +434,284 @@ def test_shard_max_files_selection_skips_full_sort_and_advances_cursor(tmp_path,
         assert second["deleted_result_blobs"] == 4
         assert second["cursor"] == int(target_shard, 16) + 1
         assert list(shard_dir.glob("*.json")) == []
+
+
+def test_same_shard_settlement_during_slow_sweep_unlink_never_blocks_unrelated_tool(tmp_path, monkeypatch):
+    """R2-04 三方交错：清扫在 _unlink_stale 暂停删 B，同分片工具 A 结算等待分片锁期间，无关工具 C 零阻塞零重试立即成功。"""
+    repo, store, attempt_id = _seed_chain(tmp_path)
+    threshold = default_config_int("tool_output_externalize_min_chars")
+    payload_text = "A" * max(2048, threshold + 300)
+    data = _result_payload(ToolHandlerOutcome("synthetic_write", True, payload_text, handler_executed=True))
+    _, live_blob = blobs.externalize_tool_result(data)
+    assert live_blob is not None
+
+    orphan_blob = None
+    for idx in range(10000):
+        _, candidate = blobs.externalize_tool_result({"output": f"orphan.{idx}"}, min_chars=1)
+        if candidate is not None and candidate.digest[:2] == live_blob.digest[:2] and candidate.digest != live_blob.digest:
+            orphan_blob = candidate
+            break
+    assert orphan_blob is not None
+
+    blobs.write_tool_result_blob(tmp_path, orphan_blob)
+    orphan_path = tmp_path.joinpath(*blobs._parts(orphan_blob.digest))
+    old_stamp = time.time() - blobs.TOOL_RESULT_BLOB_GRACE_SECONDS - 80
+    os.utime(orphan_path, (old_stamp, old_stamp))
+    with repo.transaction() as cx:
+        cx.execute(
+            "INSERT INTO tool_operation_result_blob_orphans(blob_ref, orphaned_at) VALUES(?, ?)",
+            (orphan_blob.ref, old_stamp),
+        )
+
+    prewritten = threading.Event()
+    sweep_in_unlink = threading.Event()
+    tool_a_at_shard_lock = threading.Event()
+    release_sweep = threading.Event()
+
+    orig_write = managed.write_tool_result_blob
+    orig_lock = blobs._blob_shard_lock
+    orig_unlink_stale = blobs._unlink_stale
+
+    def ordered_write(owner_home, blob):
+        orig_write(owner_home, blob)
+        prewritten.set()
+        assert sweep_in_unlink.wait(timeout=10.0)
+
+    @contextmanager
+    def traced_shard_lock(owner_home: Path, shard: str):
+        if threading.current_thread().name == "tool-a-settle" and prewritten.is_set() and shard == live_blob.digest[:2]:
+            tool_a_at_shard_lock.set()
+        with orig_lock(owner_home, shard):
+            yield
+
+    def paused_unlink_stale(home: Path, digest: str, cutoff: float):
+        if digest == orphan_blob.digest:
+            sweep_in_unlink.set()
+            assert release_sweep.wait(timeout=15.0)
+        return orig_unlink_stale(home, digest, cutoff)
+
+    monkeypatch.setattr(managed, "write_tool_result_blob", ordered_write)
+    monkeypatch.setattr(blobs, "_blob_shard_lock", traced_shard_lock)
+    monkeypatch.setattr(blobs, "_unlink_stale", paused_unlink_stale)
+
+    sweep_errors: list[BaseException] = []
+    sweep_receipt: dict = {}
+    tool_a_errors: list[BaseException] = []
+    tool_a_result: dict = {}
+
+    def run_sweep():
+        try:
+            assert prewritten.wait(timeout=10.0)
+            with closing(sqlite3.connect(repo.db_path)) as conn:
+                sweep_receipt.update(
+                    hr.sweep_tool_result_blobs_step(
+                        conn,
+                        cutoff=0,
+                        max_rows=8,
+                        owner_home=tmp_path,
+                        now=time.time(),
+                    )
+                )
+        except BaseException as exc:
+            sweep_errors.append(exc)
+
+    def run_tool_a():
+        try:
+            settled = _claim_and_settle_same_payload(store, attempt_id, "op-tool-a", data)
+            tool_a_result["status"] = settled.status
+        except BaseException as exc:
+            tool_a_errors.append(exc)
+
+    t_sweep = threading.Thread(target=run_sweep, name="sweep-blob-b")
+    t_tool_a = threading.Thread(target=run_tool_a, name="tool-a-settle")
+    t_sweep.start()
+    t_tool_a.start()
+
+    try:
+        assert tool_a_at_shard_lock.wait(timeout=10.0), (sweep_errors, tool_a_errors)
+        # 给工具 A 一点时间推进到 flock 等待，确认它未持 runtime.db BEGIN IMMEDIATE 写锁。
+        time.sleep(0.05)
+        assert _admit_independent_write(repo.db_path) == "admitted"
+
+        claim_attempts = 0
+        busy_checks = 0
+        real_claim = store.claim_tool_operation
+        real_busy_check = coordinator.is_transient_sqlite_busy_error
+
+        def counted_claim(req):
+            nonlocal claim_attempts
+            claim_attempts += 1
+            return real_claim(req)
+
+        def counted_busy_check(exc):
+            nonlocal busy_checks
+            busy_checks += 1
+            return real_busy_check(exc)
+
+        monkeypatch.setattr(store, "claim_tool_operation", counted_claim)
+        monkeypatch.setattr(coordinator, "is_transient_sqlite_busy_error", counted_busy_check)
+
+        invoked: list[int] = []
+        request_c = ToolOperationExecutionRequest(
+            store=store,
+            store_required=True,
+            owner_id="owner-r4",
+            run_id="run-r4",
+            task_id="task-r4",
+            operation_id=f"tool_call:{attempt_id}:other",
+            tool_name="synthetic_write",
+            args_hash="sha256:other",
+            idempotency_key="unrelated-tool-c",
+            idempotency_scope="operation",
+            idempotency_namespace="ns",
+            timeout_seconds=30,
+            invoke=lambda: (
+                invoked.append(1),
+                ToolHandlerOutcome("synthetic_write", True, "ok", handler_executed=True),
+            )[1],
+            attempt_id=attempt_id,
+        )
+        result_c = execute_tool_operation(request_c)
+        assert result_c.ok is True
+        assert result_c.output == "ok"
+        assert result_c.error_code == ""
+        assert result_c.handler_executed is True
+        assert invoked == [1]
+        assert claim_attempts == 1
+        assert busy_checks == 0
+    finally:
+        release_sweep.set()
+        t_sweep.join(timeout=10.0)
+        t_tool_a.join(timeout=10.0)
+
+    assert not t_sweep.is_alive() and not t_tool_a.is_alive()
+    assert not sweep_errors, sweep_errors
+    assert not tool_a_errors, tool_a_errors
+    assert sweep_receipt.get("deleted_result_blobs") == 1
+    assert not orphan_path.exists()
+    assert tool_a_result.get("status") == "succeeded"
+
+    with closing(sqlite3.connect(repo.db_path)) as check_conn:
+        ref_count = check_conn.execute(
+            "SELECT COUNT(*) FROM tool_operation_result_blobs WHERE blob_ref = ?",
+            (live_blob.ref,),
+        ).fetchone()[0]
+    assert ref_count == 1
+    live_path = tmp_path.joinpath(*blobs._parts(live_blob.digest))
+    assert live_path.is_file()
+
+    rehydrated = store.get_tool_operation(owner_id="owner-r4", run_id="run-r4", operation_id="op-tool-a")
+    assert rehydrated is not None
+    assert rehydrated.result["output"] == payload_text
+
+    replay = execute_tool_operation(
+        ToolOperationExecutionRequest(
+            store=store,
+            store_required=True,
+            owner_id="owner-r4",
+            run_id="run-r4",
+            task_id="task-r4",
+            operation_id="op-tool-a",
+            tool_name="synthetic_write",
+            args_hash="args-op-tool-a",
+            idempotency_key="key-op-tool-a",
+            idempotency_scope="operation",
+            idempotency_namespace="ns",
+            timeout_seconds=30,
+            invoke=lambda: (_ for _ in ()).throw(AssertionError("replay must not rerun handler")),
+            attempt_id=attempt_id,
+        )
+    )
+    assert replay.ok is True
+    assert replay.handler_executed is False
+    assert replay.output == payload_text
+
+
+def test_settlement_releases_shard_lock_across_admission_retry_backoff(tmp_path, monkeypatch):
+    """R2-04：BEGIN IMMEDIATE 遇 SQLITE_BUSY / 准入延后时，每次尝试退出即释放分片锁，绝不持锁睡眠退避。"""
+    repo, store, attempt_id = _seed_chain(tmp_path)
+    threshold = default_config_int("tool_output_externalize_min_chars")
+    payload_text = "B" * max(2048, threshold + 300)
+    data = {"ok": True, "output": payload_text}
+    _, live_blob = blobs.externalize_tool_result(data)
+    assert live_blob is not None
+
+    claim = store.claim_tool_operation(
+        ToolOperationClaimRequest(
+            owner_id="owner-r4",
+            run_id="run-r4",
+            task_id="task-r4",
+            operation_id="op-retry-lock",
+            tool="synthetic_write",
+            args_hash="args-op-retry-lock",
+            idempotency_key="key-op-retry-lock",
+            idempotency_scope="operation",
+            idempotency_namespace="ns",
+            holder=new_tool_operation_holder(),
+            lease_expires_at=time.time() + 300,
+            attempt_id=attempt_id,
+        )
+    )
+    assert claim.action == "execute"
+
+    active_locks = 0
+    lock_events: list[str] = []
+    orig_lock = blobs._blob_shard_lock
+
+    @contextmanager
+    def tracked_lock(owner_home: Path, shard: str):
+        nonlocal active_locks
+        with orig_lock(owner_home, shard):
+            active_locks += 1
+            lock_events.append("enter")
+            try:
+                yield
+            finally:
+                active_locks -= 1
+                lock_events.append("exit")
+
+    real_conn_fn = repo._runtime_connection
+    injected = {"done": False}
+    seen_lock_depth_during_sleep: list[int] = []
+
+    @contextmanager
+    def busy_once_conn():
+        with real_conn_fn() as conn:
+            if not injected["done"]:
+                # 模拟连接准入延后（同 SQLITE_BUSY 触发 retry_settlement_admission 退避路径）。
+                injected["done"] = True
+                raise RuntimeDatabaseDeferred(
+                    "sqlite_connection_capacity_database",
+                    effect_scope="database_connection_admission",
+                    effect_outcome="not_started",
+                )
+            yield conn
+
+    orig_sleep = recovery_guard.time.sleep
+
+    def spy_sleep(seconds: float):
+        seen_lock_depth_during_sleep.append(active_locks)
+        orig_sleep(min(seconds, 0.01))
+
+    monkeypatch.setattr(blobs, "_blob_shard_lock", tracked_lock)
+    monkeypatch.setattr(repo, "_runtime_connection", busy_once_conn)
+    monkeypatch.setattr(recovery_guard.time, "sleep", spy_sleep)
+
+    settled = store.finish_tool_operation(
+        ToolOperationCompletionRequest(
+            owner_id="owner-r4",
+            run_id="run-r4",
+            operation_id="op-retry-lock",
+            holder_id=claim.record.holder_id,
+            generation=claim.record.generation,
+            status="succeeded",
+            result=data,
+        )
+    )
+    assert settled.status == "succeeded"
+    assert seen_lock_depth_during_sleep == [0]
+    assert active_locks == 0
+    assert lock_events.count("enter") == lock_events.count("exit")
+    rehydrated = store.get_tool_operation(owner_id="owner-r4", run_id="run-r4", operation_id="op-retry-lock")
+    assert rehydrated is not None
+    assert rehydrated.result["output"] == payload_text

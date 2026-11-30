@@ -35,6 +35,7 @@ import sqlite3
 import stat
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,7 @@ from .tool_result_blobs import (
     commit_tool_result_blob,
     externalize_tool_result,
     forget_tool_result_blobs,
+    locked_tool_result_blob_commit,
     rehydrate_tool_result,
     write_tool_result_blob,
 )
@@ -1734,11 +1736,22 @@ def _settle_operation_via_repo(
     expected_holder = str(details.pop("_holder_id", "") or "")
     expected_generation = details.pop("_expected_generation", None)
     result_blob = details.pop("_result_blob", None)
+    owner_home = _owner_home(repo)
     # 效果后结算：断电丢失时行停在 EXECUTING，恢复按 UNKNOWN 收口，不需要逐次同步。
+    # P1-04 / R2-04：全局唯一锁序为 分片锁(_blob_shard_lock) -> 短写事务(BEGIN IMMEDIATE)；
+    # 先在事务外持分片锁确认/补写 blob，再进入短写事务，避免持 runtime.db 写锁等待清扫删文件。
     committed = False
-    with (sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
-          repo._runtime_connection() as conn,
-          sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS)):
+    blob_scope = (
+        locked_tool_result_blob_commit(owner_home, result_blob)
+        if (result_blob is not None and owner_home is not None)
+        else nullcontext()
+    )
+    with (
+        blob_scope,
+        sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
+        repo._runtime_connection() as conn,
+        sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS),
+    ):
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -1841,8 +1854,18 @@ def _settle_operation_via_repo(
                     f"gen={current['current_attempt_generation'] if current else '?'})"
                 )
             if result_blob is not None:
-                # S2-5：清扫只在持写锁时删 blob；这里同样持写锁，确认回执引用的正文仍在（缺失则补写），引用行同事务提交。
-                commit_tool_result_blob(conn, _owner_home(repo), operation_id, result_blob)
+                if owner_home is None:
+                    raise ToolOperationStateError(
+                        f"externalized result blob requires owner_home: {operation_id}"
+                    )
+                # P1-04 / R2-04：分片锁与正文文件确认/补写已在开启 BEGIN IMMEDIATE 前完成，事务内只写引用行。
+                commit_tool_result_blob(
+                    conn,
+                    owner_home,
+                    operation_id,
+                    result_blob,
+                    shard_locked=True,
+                )
             # 同事务收尾：终态 CAS 成功才删锁 + mutation 终态 STABLE。
             scopes = _scopes_from_payload(_outcome_payload(row))
             _delete_locks_in_tx(conn, scopes)

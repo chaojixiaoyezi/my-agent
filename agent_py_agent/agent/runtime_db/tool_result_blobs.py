@@ -1,9 +1,10 @@
 # LLM: S2-5：tool_operations 结果里的大字段（output、result_envelope、redacted_input）超过阈值时外置成不可变 blob。
 #   blob 按内容 sha256 命名，写入并 fsync 之后，结算事务才提交只带回执（引用、长度、摘录）的小结果，并在同一事务登记
-#   引用行（tool_operation_result_blobs）；复用/补写（write_tool_result_blob、commit_tool_result_blob）与清扫删除
+#   引用行（tool_operation_result_blobs）；复用/补写（write_tool_result_blob、locked_tool_result_blob_commit）与清扫删除
 #   （sweep_tool_result_blobs）通过同一按分片跨进程锁（_blob_shard_lock）串行化，清扫目录扫描与文件删除不持 runtime.db
-#   BEGIN IMMEDIATE 写锁。所有同时触及两层锁的路径严格遵循单一锁序（SQLite 写事务 -> 分片文件锁），清扫持分片锁期间
-#   只执行只读 SELECT 复查引用与 lstat/unlink，释放分片锁后再开短写事务更新孤儿队列。
+#   BEGIN IMMEDIATE 写锁。所有同时触及两层锁的路径严格遵循单一锁序（分片文件锁 _blob_shard_lock -> 短 SQLite 写事务），
+#   结算先持分片锁确认/补写正文再开启短写事务；清扫持分片锁期间只执行只读 SELECT 复查引用与 lstat/unlink，释放分片锁后
+#   再开短写事务更新孤儿队列。
 # 模块用途: 外置、写入、还原与清扫工具操作结果 blob。
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,7 @@ def _parts(digest: str) -> tuple[str, ...]:
 
 
 def _blob_shard_lock(owner_home: Path, shard: str):
-    """同一分片（256 桶）共用一把跨进程文件锁；与写事务共用时严格遵守 SQLite 写锁 -> 分片锁，绝不反向。"""
+    """同一分片（256 桶）共用一把跨进程文件锁；与写事务共用时严格遵守 分片锁 -> SQLite 写锁，绝不反向。"""
     return locked_private_directory(owner_home, lock_name=f"{shard}.lock", relative_parts=(*_DIRECTORY, ".locks"))
 
 
@@ -106,29 +108,54 @@ def write_tool_result_blob(owner_home: str | Path, blob: ToolResultBlob) -> None
         write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
 
 
-# LLM: 只在持 runtime.db 写锁的结算事务里调用：先执行引用行写（保证先占 SQLite 写锁，维持全仓唯一锁序 SQLite -> 分片锁），
-#   再在分片锁内确认正文仍在并续期（缺失则补写）。异常上抛时由调用方事务回滚引用行，不提交悬空引用。
-# 函数用途: 结算提交前登记该操作的引用，并在分片锁内确认回执引用的 blob 仍在。
-def commit_tool_result_blob(conn, owner_home: str | Path, operation_id: str, blob: ToolResultBlob) -> None:
-    home = Path(owner_home)
+def _ensure_tool_result_blob_present(home: Path, blob: ToolResultBlob) -> None:
+    """在已持有 _blob_shard_lock 的前提下确认正文仍在盘并续期（缺失或长度不符则补写）。"""
     blob_path = home.joinpath(*_parts(blob.digest))
+    try:
+        present = os.stat(blob_path).st_size == len(blob.data)
+    except FileNotFoundError:
+        present = False
+    if present:
+        try:
+            os.utime(blob_path)
+        except OSError:
+            pass
+    else:
+        write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
+
+
+# LLM: 结算路径在开启 BEGIN IMMEDIATE 之前调用：先占分片跨进程锁并在写事务外确认/补写正文，
+#   再保持分片锁进入短 SQLite 写事务原子登记引用与终态；遇忙或异常退出即释放分片锁，不带锁退避睡眠。
+# 函数用途: 为外置结果结算提供“先分片锁、后短写事务”的上下文守卫。
+@contextmanager
+def locked_tool_result_blob_commit(owner_home: str | Path, blob: ToolResultBlob):
+    home = Path(owner_home)
+    with _blob_shard_lock(home, blob.digest[:2]):
+        _ensure_tool_result_blob_present(home, blob)
+        yield
+
+
+# LLM: 推荐由调用方在开启 BEGIN IMMEDIATE 之前先用 locked_tool_result_blob_commit 持分片锁并完成文件确认/补写，
+#   事务内传 shard_locked=True 只写引用行（零文件 I/O、零分片锁等待）。保留 shard_locked=False 默认分支兼容旧直调方。
+# 函数用途: 结算提交前登记该操作的引用；未预先持锁时补做分片锁下的正文确认。
+def commit_tool_result_blob(
+    conn,
+    owner_home: str | Path,
+    operation_id: str,
+    blob: ToolResultBlob,
+    *,
+    shard_locked: bool = False,
+) -> None:
     conn.execute(
         "INSERT INTO tool_operation_result_blobs(operation_id, blob_ref, bytes) VALUES (?, ?, ?) "
         "ON CONFLICT(operation_id) DO UPDATE SET blob_ref=excluded.blob_ref, bytes=excluded.bytes",
         (operation_id, blob.ref, len(blob.data)),
     )
+    if shard_locked:
+        return
+    home = Path(owner_home)
     with _blob_shard_lock(home, blob.digest[:2]):
-        try:
-            present = os.stat(blob_path).st_size == len(blob.data)
-        except FileNotFoundError:
-            present = False
-        if present:
-            try:
-                os.utime(blob_path)
-            except OSError:
-                pass
-        else:
-            write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
+        _ensure_tool_result_blob_present(home, blob)
 
 
 def _restore(result: dict, receipt: dict, owner_home: Path) -> str:
