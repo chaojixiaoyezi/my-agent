@@ -1121,6 +1121,48 @@ def _interpreter_runtime(interpreter: str) -> tuple[str | None, tuple[Path, ...]
     return executable, roots
 
 
+def _linux_python_loader_argv(argv, env, executable, runtime_roots):
+    """空 proc 下用原沙箱已只读挂载的解释器库目录补足 ELF 查找。"""
+    from sysconfig import get_config_var
+
+    from ..tooling.sandbox import _bwrap_mount_limit, _effective_mount, _mount_snapshot
+
+    limit = _bwrap_mount_limit(argv)
+    mounts_argv = argv[:limit]
+    if not any(mounts_argv[index:index + 2] == ['--dir', '/proc'] for index in range(limit - 1)):
+        return argv
+    env.pop('LD_LIBRARY_PATH', None)
+    soname = get_config_var('INSTSONAME') or get_config_var('LDLIBRARY')
+    if not isinstance(soname, str) or not soname.startswith('libpython') or '/' in soname or '.so' not in soname:
+        return argv
+    base = Path(sys.base_prefix).resolve(strict=False)
+    if base not in runtime_roots or Path(executable).resolve(strict=False) != Path(sys.executable).resolve(strict=False):
+        return argv
+    mounts = _mount_snapshot(mounts_argv)
+
+    def readonly(path):
+        mount = _effective_mount(path, mounts)
+        return mount is not None and not mount.alias and not mount.writable and mount.source == mount.target
+
+    for candidate in (get_config_var('LIBDIR'), base / 'lib'):
+        if not candidate or not Path(candidate).is_absolute():
+            continue
+        try:
+            directory = Path(candidate).resolve(strict=True)
+            library = (directory / soname).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if (not directory.is_relative_to(base) or any(char in str(directory) for char in ':;$')
+                or not library.is_relative_to(directory) or not library.is_file()):
+            continue
+        if all(readonly(path) for path in (directory, directory / soname, library)) and not any(
+            mount.target.is_relative_to(directory) and (mount.writable or mount.alias or mount.source != mount.target)
+            for mount in mounts
+        ):
+            return [*mounts_argv, '--setenv', 'LD_LIBRARY_PATH', str(directory), *argv[limit:]]
+    return argv
+
+
 @lru_cache(maxsize=1)
 def _sdk_native_read_files(executable: str) -> tuple[Path, ...]:
     """只在新鲜隔离解释器内预载可信SDK，冻结其实际原生依赖叶，绝不枚举长驻宿主插件。"""
@@ -1582,6 +1624,8 @@ class ScriptRunner:
             clock = time.monotonic()
             if applied_sandbox:
                 command = sandbox.build_argv(command)
+                if sys.platform == 'linux' and interpreter == 'python3':
+                    command = _linux_python_loader_argv(command, env, executable, runtime_read_roots)
             timings['directory_discovery_ms'] += (time.monotonic() - clock) * 1000
             yield metadata, sources, (command, str(folder), env, input_json, timeout)
         except ToolCancelled as exc:
