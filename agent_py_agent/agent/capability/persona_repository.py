@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import (
     locked_json_path,
 )
@@ -378,7 +379,11 @@ class PersonaRepository:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
             resolved_key = str(path.resolve(strict=False))
             max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns))
+            ):
                 cache_key = (
                     resolved_key,
                     target,
@@ -401,7 +406,12 @@ class PersonaRepository:
                         post_info = path.lstat()
                     except OSError:
                         post_info = None
-                    if post_info is not None and stat.S_ISREG(post_info.st_mode) and post_info.st_nlink == 1:
+                    if (
+                        post_info is not None
+                        and stat.S_ISREG(post_info.st_mode)
+                        and post_info.st_nlink == 1
+                        and cache_entry_trustworthy(max(post_info.st_mtime_ns, post_info.st_ctime_ns))
+                    ):
                         post_key = (
                             resolved_key,
                             target,

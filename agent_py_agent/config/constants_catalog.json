@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1973,
+  "count": 1976,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3050,6 +3050,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "人设文件最大字节数，防止损坏文件拖垮加载。"
+    },
+    {
+      "name": "_PERSONA_DOC_CACHE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/capability/persona_repository.py",
+      "value": 1024,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "人设文档内存缓存最大条目数上限。"
     },
     {
       "name": "_SAME_KEY_ENTRIES_MAX_ENTRIES",
@@ -7468,6 +7476,14 @@
       "description": ""
     },
     {
+      "name": "_INPROC_SCAN_CURSORS_MAX",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_PROJECTION_JOURNAL_LIMIT",
       "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
       "value": 1048576,
@@ -11330,6 +11346,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "三个合法 2 MiB 人格文件经 JSON 转义与元数据包裹后的有界读回上限。"
+    },
+    {
+      "name": "_SNAPSHOT_CACHE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/prompting_parts/thread_persona.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "线程人格快照内存缓存最大条目数上限。"
     },
     {
       "name": "DEFAULT_EMBED_DIM",

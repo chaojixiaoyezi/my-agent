@@ -404,7 +404,9 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         return original(*args, **kwargs)
     monkeypatch.setattr(agent, 'run', observed)
     steps = []
+    ro_steps = []
     actual_catch_up = GatewayHistoryLedger.catch_up
+    actual_append_ready = GatewayHistoryLedger.append_index_ready
     def measured_catch_up(*args, **kwargs):
         import sys
         ready = actual_catch_up(*args, **kwargs)
@@ -413,7 +415,15 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
                           'caller': sys._getframe(1).f_code.co_name,
                           'progress': dict(kwargs.get('progress') or {})})
         return ready
+    def measured_append_ready(*args, **kwargs):
+        import sys
+        ready = actual_append_ready(*args, **kwargs)
+        if ready and kwargs.get('read_only') is True and args[0].path == ledger.path:
+            ro_steps.append({'business_started': bool(calls), 'ready': ready,
+                             'caller': sys._getframe(1).f_code.co_name})
+        return ready
     monkeypatch.setattr(GatewayHistoryLedger, 'catch_up', measured_catch_up)
+    monkeypatch.setattr(GatewayHistoryLedger, 'append_index_ready', measured_append_ready)
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
     from agent_py_agent.agent.gateway_parts.request_context import maintain_gateway_history_repairs
@@ -442,6 +452,7 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
             # 手动派发没有宿主的独立历史维护车道，逐拍驱动原生产维护入口。
             maintain_gateway_history_repairs(limit=4)
         step_start = len(steps)
+        ro_start = len(ro_steps)
         processed = _process_gateway_requests(agent, paths)
         if response.exists():
             break
@@ -498,8 +509,8 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         progress = step['progress']
         assert 0 < progress['cursor_after'] - progress['cursor_before'] <= 1024 * 1024
         assert progress['cursor_after'] <= progress['source_end']
-    # 历史维护先追平，最终 append 仍经原写入预检。
-    final_steps = steps[step_start:]
+    # 历史维护先追平，最终 append 仍经原写入预检（写追平或无锁只读就绪校验）。
+    final_steps = steps[step_start:] + ro_steps[ro_start:]
     assert final_steps and all(step['ready'] for step in final_steps)
     record_property('ready_prebusiness_callers', json.dumps(
         [step['caller'] for step in repaired]))

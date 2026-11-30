@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from agent_py_agent.agent.capability import persona_repository as persona_repository_mod
 from agent_py_agent.agent.capability.persona_repository import (
     PersonaMutationRequest,
     PersonaRepository,
@@ -105,6 +106,7 @@ def test_snapshot_cache_hits_and_returns_isolated_copies(
         return orig_read(path, log_invalid=log_invalid)
 
     monkeypatch.setattr(thread_persona_mod, "_read_snapshot", counting_read)
+    monkeypatch.setattr(thread_persona_mod, "cache_entry_trustworthy", lambda _ns: True)
 
     # 首次走 _read_snapshot 写入缓存，之后连续命中缓存不重复解析 JSON。
     first = thread_persona_mod._read_snapshot_cached(snap_path)
@@ -123,12 +125,20 @@ def test_snapshot_cache_hits_and_returns_isolated_copies(
 
 
 def test_persona_doc_cache_bypasses_target_lock_and_invalidates_on_edit_and_mutate(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     owner_home = tmp_path / "owner"
     repo = _make_repo(owner_home)
     user_path = repo.path_for("user")
+    resolved_user = str(user_path.resolve(strict=False))
 
+    # 刚写入 (<2s) 的 USER.md 不得提前信任或入缓存，遵守 2 秒粗粒度保护窗口。
+    fresh = repo.load("user")
+    assert fresh.diagnostic.state == "ok"
+    assert "先给结论" in fresh.content
+    assert not any(key[0] == resolved_user for key in persona_repository_mod._PERSONA_DOC_CACHE)
+
+    monkeypatch.setattr(persona_repository_mod, "cache_entry_trustworthy", lambda _ns: True)
     warmed = repo.load("user")
     assert warmed.diagnostic.state == "ok"
     assert "先给结论" in warmed.content

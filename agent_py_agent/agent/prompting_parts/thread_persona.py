@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..capability.agents_source_network import source_request_budget
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.opaque_id import validate_path_segment
@@ -305,19 +306,20 @@ def _read_snapshot_cached(path: Path, *, log_invalid: bool = True) -> dict | Non
     if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
         return _invalid_snapshot(path) if log_invalid else None
     resolved_key = str(path.resolve(strict=False))
-    cache_key = (
-        resolved_key,
-        info.st_dev,
-        info.st_ino,
-        info.st_size,
-        info.st_mtime_ns,
-        info.st_ctime_ns,
-    )
-    with _SNAPSHOT_CACHE_LOCK:
-        cached = _SNAPSHOT_CACHE.get(cache_key)
-        if cached is not None:
-            _SNAPSHOT_CACHE.move_to_end(cache_key)
-            return _copy_snapshot(cached)
+    if cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
+        cache_key = (
+            resolved_key,
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                _SNAPSHOT_CACHE.move_to_end(cache_key)
+                return _copy_snapshot(cached)
     saved = _read_snapshot(path, log_invalid=log_invalid)
     if saved is not None:
         try:
@@ -330,6 +332,7 @@ def _read_snapshot_cached(path: Path, *, log_invalid: bool = True) -> dict | Non
             and stat.S_ISREG(post_info.st_mode)
             and post_info.st_nlink == 1
             and post_info.st_size <= _MAX_PERSONA_SNAPSHOT_BYTES
+            and cache_entry_trustworthy(max(post_info.st_mtime_ns, post_info.st_ctime_ns))
         ):
             post_key = (
                 resolved_key,
