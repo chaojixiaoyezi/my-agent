@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,9 @@ from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import EchoBackend, _utc_now_iso
 from agent_py_agent.agent.capability.package_build import build_capability_pack
 from agent_py_agent.agent.conversation import FakeDeliveryService
+from agent_py_agent.agent.conversation.background_history_seed import (
+    BackgroundHistoryUnavailableError,
+)
 from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
 from agent_py_agent.agent.plugin_management import PluginManagement, plugin_management_context
 from agent_py_agent.agent.runtime_context import current_subagent_run_id
@@ -308,9 +312,35 @@ print(json.dumps(dict(value=result['grand_total_cents'],counter_path=str(counter
         'scope':{'scope_mode':'spaces','space_ids':[case.context.space_id]}})
 
 
-def test_same_order_composed_release_smoke(native, monkeypatch):  # noqa: F811
-    import time
+def _original_review_retry(wakes, error, case, sampled_at):
+    if not error.load_errors or any(
+        problem.get("context") != "subagents.load_root_index"
+        or problem.get("error_code") != "SUBAGENT_RUN_INDEX_UNAVAILABLE"
+        or problem.get("effect_outcome") != "not_started"
+        or problem.get("root_task_id") != case.task.task_id
+        for problem in error.load_errors
+    ):
+        raise error
+    pending, errors = wakes.pending_report()
+    assert not errors
+    review_wakes = [wake for wake in pending if wake.thread_id == case.task.target_thread_id]
+    assert review_wakes and all(
+        wake.root_task_id == case.task.task_id
+        and wake.reason == "subagent_runner_finished"
+        and wake.source_agent_id in case.review_dispatch["child_run_ids"]
+        for wake in review_wakes
+    )
+    retry_at = []
+    for wake in review_wakes:
+        state, state_error = wakes.attempts.state_report(wake.wake_signal_id)
+        assert state_error is None and state.total_count == 0
+        assert state.uncounted_reason_code == "error:BACKGROUND_HISTORY_UNAVAILABLE"
+        assert state.next_attempt_at > sampled_at
+        retry_at.append(state.next_attempt_at)
+    return review_wakes, max(retry_at)
 
+
+def test_same_order_composed_release_smoke(native, monkeypatch):  # noqa: F811
     from agent_py_agent.agent.conversation.runtime import COMPLETION_COALESCE_WINDOW_SECONDS
     from agent_py_agent.cli.gateway_loops import _build_background_scheduler
     from agent_py_agent.tests.test_business_v12_background_scheduling import add_echo_profile
@@ -321,26 +351,53 @@ def test_same_order_composed_release_smoke(native, monkeypatch):  # noqa: F811
     _install_offline_driver(case, monkeypatch)
     delivery = FakeDeliveryService()
     scheduler = _build_background_scheduler(case.agent, delivery)
+    manager = case.agent.subagents
     scheduler.tick_thread(case.task.target_thread_id)
     # 仅等待实际child生命周期；不手动设DONE，不替孩子登记审核。
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        rows = case.agent.subagents.list_runs_for_root_report(case.task.task_id).runs
-        if rows and all(row.status in {'DONE','FAILED','CANCELLED'} for row in rows):
+        source = manager.list_runs_for_root_report(case.task.task_id)
+        rows = source.runs
+        if source.complete and rows and all(row.status in {'DONE','FAILED','CANCELLED'} for row in rows):
             break
         time.sleep(0.02)
     assert set(case.review_dispatch['child_run_ids']) == {row.id for row in rows}
     assert rows and all(row.status == 'DONE' for row in rows), {'children':[(row.id,row.status) for row in rows],
         'main_calls':case.main_calls,'workflow_run_id':case.workflow_run_id,'failures':case.failures}
+    assert source.complete, source.load_errors
     resumed = []
+    wakes = scheduler.store.wakes
+    run, release, _ = _pending_candidate(case)
+    retry = None
+    last_read_error = None
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        resumed.extend(scheduler.tick_thread(case.task.target_thread_id, now=time.time()+COMPLETION_COALESCE_WINDOW_SECONDS+1))
+        sampled_at = time.time() + COMPLETION_COALESCE_WINDOW_SECONDS + 1
+        if retry is not None:
+            original, retry_at = retry
+            source = manager.list_runs_for_root_report(case.task.task_id)
+            if not source.complete:
+                time.sleep(0.02)
+                continue
+            # 只跨过这批原审核完成唤醒的耐久退避边界。
+            pending, errors = wakes.pending_report()
+            assert not errors
+            assert [wake for wake in pending if wake.thread_id == case.task.target_thread_id] == original
+            sampled_at = max(sampled_at, retry_at)
+        try:
+            resumed.extend(scheduler.tick_thread(case.task.target_thread_id, now=sampled_at))
+        except BackgroundHistoryUnavailableError as exc:
+            retry = _original_review_retry(wakes, exc, case, sampled_at)
+            last_read_error = exc.load_errors
+            time.sleep(0.02)
+            continue
+        retry = None
         run, release, _ = _pending_candidate(case)
         if run.status == 'succeeded' or case.failures:
             break
         time.sleep(0.02)
-    assert run.status == 'succeeded', {'status':run.status, 'tick':repr(resumed), 'main_calls':case.main_calls, 'child_calls':case.child_calls, 'failures':case.failures}
+    assert run.status == 'succeeded', {'status':run.status, 'tick':repr(resumed), 'main_calls':case.main_calls,
+        'child_calls':case.child_calls, 'failures':case.failures, 'history_error':last_read_error}
     assert not case.failures, case.failures
     raw = _assert_original_artifact(case, run, release.output_artifacts[0]['artifact_id'])
     assert json.loads(raw) == _ORACLE

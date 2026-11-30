@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -22,6 +23,9 @@ from agent_py_agent.agent.subagents.manager import SubAgentManager, creation_cap
 from agent_py_agent.agent.subagents.models import SubAgentTask
 from agent_py_agent.agent.subagents.services.base import CreateRunParams
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
+from agent_py_agent.agent.subagents.services.persistence.run_index import (
+    SubagentRunIndexUnavailable,
+)
 
 
 def _manager(tmp_path, project: str) -> SubAgentManager:
@@ -266,19 +270,33 @@ def test_capacity_reads_and_reservations_never_wait_on_held_creation_guards(tmp_
     a.persistence.run_index.upsert(_task("run-a1"))
     a.persistence.run_index.mark_pending("run-a2")  # 在途提交：按占用保守计入
     b.persistence.run_index.upsert(_task("run-b1"))
+
+    def count(manager, reservation_ids=()):
+        try:
+            return creation_capacity_counts(_agent(manager), "")
+        except SubagentRunIndexUnavailable as error:
+            cause = error.__cause__
+            if not isinstance(cause, sqlite3.OperationalError) or (
+                getattr(cause, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY_RECOVERY
+            ):
+                raise
+            # 原读未完成，不能预留。仅原生 WAL 恢复争用允许立即重读一次，仍计入原锁等待上限。
+            assert set(_reservations(manager)) == set(reservation_ids)
+            return creation_capacity_counts(_agent(manager), "")
+
     with _holding_guard(a, b):
         started = time.monotonic()
-        counts_a = creation_capacity_counts(_agent(a), "")
-        counts_b = creation_capacity_counts(_agent(b), "")
+        counts_a = count(a)
+        counts_b = count(b)
         decision = oc.reserve_owner_batch(a, count=1, run_ids=["run-a3"], caps={"owner_cap": 10})
         elapsed = time.monotonic() - started
         assert a.persistence.run_index.readiness()["pending"], "读路径不在锁外点修 pending"
     assert elapsed < 1.0, f"容量读或 owner 预留排在了创建锁后面 {elapsed:.2f}s"
     assert counts_a[0] == counts_b[0] == 3, "owner 级占用跨项目合计，pending 按活跃计入"
     assert decision.admitted and decision.owner_active == 3
-    assert creation_capacity_counts(_agent(b), "")[0] == 4, "未发表的预留名额计入 owner 占用"
+    assert count(b, (decision.reservation.reservation_id,))[0] == 4, "未发表的预留名额计入 owner 占用"
     assert oc.release_owner_reservation(decision.reservation)
-    assert creation_capacity_counts(_agent(b), "")[0] == 3
+    assert count(b)[0] == 3
     _join_maintenance(a, b)
 
 
