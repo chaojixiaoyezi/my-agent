@@ -37,6 +37,7 @@ from ..conversation.control_commands import (
 from ..conversation.verbose import tui_streaming_client
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space.owner_resolver import OwnerIdentity
+from . import http_lanes
 from .control_service import (
     GatewayControlScope,
     bind_gateway_control_scope_owner,
@@ -58,7 +59,6 @@ from .io import (
 )
 from .paths import GatewayPaths
 from .queue_service import QueuedStopCleanupPending
-from .request_active_index import _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS
 
 _CONTROL_OPERATION_SCHEMA = "gateway_control_operation.v2"
 _CONTROL_INPUT_DIGEST_LEGACY_VERSION = 1
@@ -912,16 +912,17 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         stop_targets_scope,
     )
 
+    backlogged = bool(http_lanes.http_lane_queued_requests())
     # 首次准备草案只附加目标；展示线程随 executing 发布，保留原 prepared 的逐字段见证。
     execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     now = time.monotonic()
     wait_until = now + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
     fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
-    # 原清单尚未冻结时，复用索引短重读预算。收敛预留不能使尚有 HTTP 余量的首次读取直接降级。
-    queue_deadline = max(wait_until, now + _first_stop_wait_seconds(
-        _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS, reserve_response_margin=False,
-    )) if fence else None
+    # 原清单尚未冻结时，权威读取用实际 HTTP 余量，仍受原首次等待上限约束。
+    queue_deadline = now + _first_stop_wait_seconds(
+        STOP_FIRST_CONVERGENCE_WAIT_SECONDS, reserve_response_margin=False,
+    ) if fence else None
     manifest = receipt.stop_manifest or freeze_stop_manifest(
         agent, paths, effect_scope, prepare_fence=fence, queue_deadline=queue_deadline)
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
@@ -970,7 +971,7 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
             unproven_stop_convergence,
         )
 
-        if stop_handoff_available(paths, acted):
+        if stop_handoff_available(paths, acted, backlogged=backlogged):
             # 同步发表已经取得原代取消标记的排队项，真实 runner 与四项证据由 stop 车道核证。
             settle_marked_queued_stops(agent, paths, effect_scope, manifest)
             return _converge_stop_locked(agent, paths, acted, result.to_dict(), wait_seconds=0.0, first=True,
@@ -1222,7 +1223,6 @@ def _redriven_stop_result(receipt, outcome, acted):
 #   这段等待只为省调用方一次 GET：本 HTTP 车道有其它请求排队时立即让出 worker，回执按进行中交后台车道收敛。
 # 函数用途: 按退出证明把 stop 回执收为 completed、stop_convergence_pending 或 physical_exit_unconfirmed。
 def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, observed=None, automatic=False):
-    from .http_lanes import http_lane_queued_requests
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
         STOP_CONVERGENCE_POLL_SECONDS,
@@ -1241,7 +1241,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     convergence = observed if observed is not None else _settle_and_evaluate_stop(agent, paths, scope, manifest)
     yielded = False
     while not convergence["converged"] and time.monotonic() + STOP_CONVERGENCE_POLL_SECONDS <= until:
-        if http_lane_queued_requests():
+        if http_lanes.http_lane_queued_requests():
             yielded = True
             break
         time.sleep(STOP_CONVERGENCE_POLL_SECONDS)

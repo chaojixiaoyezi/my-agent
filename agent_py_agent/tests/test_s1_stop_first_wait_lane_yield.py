@@ -129,6 +129,36 @@ def test_first_stop_post_yields_its_worker_when_the_lane_has_a_backlog(gateway, 
     assert _settled(gateway, path) and _obligations(gateway) == []
 
 
+def test_stop_lane_backlog_hands_off_first_proof_after_original_manifest_is_durable(gateway, monkeypatch):
+    agent, paths, _ = gateway
+    path = _queued(gateway, _thread(gateway), "q-proof-handoff")
+    evaluated, woken = [], []
+    native = operations._settle_and_evaluate_stop
+
+    def evaluate(*args):
+        evaluated.append(True)
+        return native(*args)
+
+    monkeypatch.setattr(http_lanes, "http_lane_queued_requests", lambda: 1)
+    monkeypatch.setattr(operations, "_settle_and_evaluate_stop", evaluate)
+    unregister = stop_convergence.register_stop_obligation_waker(paths, lambda: woken.append(True))
+    try:
+        code, body = _stop(gateway, "stop-proof-handoff")
+        assert code == 202 and body["control_state"] == "stop_convergence_pending", body
+        operation_id = body["operation_id"]
+        assert not evaluated and woken and _obligations(gateway) == [operation_id]
+        receipt = operations.read_gateway_control_operation(paths, operation_id)
+        assert receipt.stop_manifest["stop_requests"] == [path.stem]
+
+        operations.drain_stop_obligations(agent, paths)
+        code, settled = _request(gateway, "GET", f"/control-status/{operation_id}")
+        assert code == 200 and settled["control_state"] == "completed"
+        assert all(value is True for value in settled["details"]["convergence"]["proofs"].values())
+        assert evaluated and _settled(gateway, path) and _obligations(gateway) == []
+    finally:
+        unregister()
+
+
 def test_first_stop_post_without_backlog_keeps_waiting_until_converged(gateway, monkeypatch):
     monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 5.0)
     path = _queued(gateway, _thread(gateway), "q-wait")

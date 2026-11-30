@@ -2320,10 +2320,11 @@ def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None 
     return restored
 
 
-def stop_handoff_available(paths, receipt) -> bool:
+def stop_handoff_available(paths, receipt, *, backlogged: bool = False) -> bool:
     from .http_lanes import stop_handoff_allowed
 
-    if not stop_handoff_allowed.get():
+    # 首次进停止处理器时已有排队者也能先让出工位。原义务和正常唤醒必须都已可用。
+    if not stop_handoff_allowed.get() and not backlogged:
         return False
     key = _root_key(paths)
     with _LOCK:
