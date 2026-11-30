@@ -13,9 +13,11 @@ permissions:
 jobs:
   ubuntu:
     runs-on: ubuntu-latest
-    # 两个平台实测均在 30 分钟时被中止。156 个串行 G1 用例各允许子进程运行
-    # 50 秒，约 130 分钟。180 分钟为安装及其余测试留余量，单用例仍限 60 秒。
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       PYTHONPATH: .:agent_py_agent
       PYTHONDONTWRITEBYTECODE: "1"
@@ -42,21 +44,64 @@ jobs:
       - name: Verify free-threaded runtime
         run: |
           python -c 'import sys; assert not sys._is_gil_enabled(); from psycopg import pq; assert pq.__impl__ == "python"; assert not sys._is_gil_enabled(); print(sys.version, pq.version())'
-      - name: Run runtime probes and core gateway tests from the fast suite
+      - &run_ft_shard
+        name: Run free-threaded node shard
+        env:
+          FT_SHARD_INDEX: ${{ strategy.job-index }}
+          FT_SHARD_COUNT: ${{ strategy.job-total }}
         run: |
-          python -m pytest -o addopts='' -q --tb=short -p no:cacheprovider --timeout=60 -m "not slow and not e2e" \
-            agent_py_agent/tests/ft \
-            agent_py_agent/tests/test_gateway_http.py \
-            agent_py_agent/tests/test_gateway_auth_hardening.py \
-            agent_py_agent/tests/test_owner_scoped_pool.py \
-            agent_py_agent/tests/test_archive_tokens.py \
-            agent_py_agent/tests/test_self_install_switches.py
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          pytest = [
+              sys.executable, "-m", "pytest", "-o", "addopts=",
+              "-p", "no:cacheprovider", "-m", "not slow and not e2e",
+          ]
+          targets = [
+              "agent_py_agent/tests/ft",
+              "agent_py_agent/tests/test_gateway_http.py",
+              "agent_py_agent/tests/test_gateway_auth_hardening.py",
+              "agent_py_agent/tests/test_owner_scoped_pool.py",
+              "agent_py_agent/tests/test_archive_tokens.py",
+              "agent_py_agent/tests/test_self_install_switches.py",
+          ]
+          collection = subprocess.run(
+              [*pytest, "--collect-only", "-q", *targets],
+              stdout=subprocess.PIPE, text=True,
+          )
+          if collection.returncode:
+              sys.stderr.write(collection.stdout)
+              raise SystemExit(collection.returncode)
+
+          nodes = []
+          for line in collection.stdout.splitlines():
+              path, separator, _ = line.partition("::")
+              if separator and path.startswith("agent_py_agent/tests/") and path.endswith(".py"):
+                  nodes.append(line)
+          nodes.sort()
+          if not nodes or len(nodes) != len(set(nodes)):
+              raise SystemExit("pytest collection produced empty or duplicate node IDs")
+          index = int(os.environ["FT_SHARD_INDEX"])
+          count = int(os.environ["FT_SHARD_COUNT"])
+          if not 0 <= index < count:
+              raise SystemExit(f"Invalid node shard {index + 1}/{count}")
+          # G1 参数化用例按节点分散到不同 VM，每台机器只运行一个 pytest 进程。
+          selected = nodes[index::count]
+          if not selected:
+              raise SystemExit(f"Node shard {index + 1}/{count} is empty")
+          print(f"Node shard {index + 1}/{count}: {len(selected)} of {len(nodes)} nodes", flush=True)
+          raise SystemExit(subprocess.call([*pytest, "-q", "--tb=short", "--timeout=60", *selected]))
+          PY
 
   macos:
     runs-on: macos-latest
-    # 两个平台实测均在 30 分钟时被中止。156 个串行 G1 用例各允许子进程运行
-    # 50 秒，约 130 分钟。180 分钟为安装及其余测试留余量，单用例仍限 60 秒。
-    timeout-minutes: 180
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     env:
       PYTHONPATH: .:agent_py_agent
       PYTHONDONTWRITEBYTECODE: "1"
@@ -81,12 +126,4 @@ jobs:
       - name: Verify free-threaded runtime
         run: |
           python -c 'import sys; assert not sys._is_gil_enabled(); from psycopg import pq; assert pq.__impl__ == "python"; assert not sys._is_gil_enabled(); print(sys.version, pq.version())'
-      - name: Run runtime probes and core gateway tests from the fast suite
-        run: |
-          python -m pytest -o addopts='' -q --tb=short -p no:cacheprovider --timeout=60 -m "not slow and not e2e" \
-            agent_py_agent/tests/ft \
-            agent_py_agent/tests/test_gateway_http.py \
-            agent_py_agent/tests/test_gateway_auth_hardening.py \
-            agent_py_agent/tests/test_owner_scoped_pool.py \
-            agent_py_agent/tests/test_archive_tokens.py \
-            agent_py_agent/tests/test_self_install_switches.py
+      - *run_ft_shard
