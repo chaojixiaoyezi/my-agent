@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import json
-import os
 import time
+from collections import Counter
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread, get_ident
@@ -23,6 +23,7 @@ from agent_py_agent.agent.concurrency.interrupt import (
     is_interrupted,
     is_interruptible_registered,
 )
+from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -30,41 +31,69 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.conversation.claim_execution_binding import current_claim_execution
 from agent_py_agent.agent.conversation.control_commands import conversation_request_interrupt_name
 from agent_py_agent.agent.conversation.run_claim import conversation_claim_interrupt_name
+from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db, retire_idle_connections
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.scheduler.control import cancel_monitor
 from agent_py_agent.agent.scheduler.execution import _run_with_claim_interrupts
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.subagents.services.persistence.owner_capacity import owner_capacity_dir
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.agent.workflows.run_artifacts import current_run_out_target
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
+from agent_py_agent.tests.support.fd_lifetime import (
+    capture_fd_snapshot,
+    close_owner_quota_scan,
+    fd_baseline,
+)
 from agent_py_agent.tests.test_schedule_control import _agent
 from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 
-def _fd_count():
-    root = '/proc/self/fd' if Path('/proc/self/fd').is_dir() else '/dev/fd'
-    return len(os.listdir(root))
-
-
-def _retire_idle_projections(case):
-    # 等原用量投影追加结束，再退役两个精确派生库的闲置连接。
+def _retire_idle_databases(case):
+    # 等本次投影落定。取消监控还会访问本 owner 的容量和子代理索引。
     usage = case.store.model_usage
     assert usage.wait_window_sources(5)
-    retire_parked_runtime_connections(usage._source_index().path)
-    retire_parked_runtime_connections(case.store.observations._index.path)
+    paths = [usage._source_index().path, case.store.observations._index.path,
+             case.agent.subagents.persistence.run_index.path]
+    capacity = owner_capacity_dir(case.agent)
+    if capacity is not None:
+        paths.append(capacity / OWNER_CAPACITY_DATABASE_NAME)
+    held = held_connections_by_db()
+    for path in paths:
+        assert not held.get(str(path.resolve()), {}).get("in_use"), (path, held.get(str(path.resolve())))
+        retire_idle_connections(now=float("inf"), path=path)
+        retire_parked_runtime_connections(path)
+
+
+def _case_fd_resources(case, snapshot):
+    # 只排除已定位到同一 pytest 根下其他用例的资源。匿名管道和套接字仍参加比较。
+    root = case.root.resolve()
+    resources = Counter()
+    for target in snapshot.targets.values():
+        path = Path(target[3])
+        if path.is_absolute() and path.is_relative_to(root.parent) and not path.is_relative_to(root):
+            continue
+        resources[target] += 1
+    return resources
+
+
+def _case_fd_baseline(case):
+    _retire_idle_databases(case)
+    return _case_fd_resources(case, fd_baseline(case.home))
+
+
+def _assert_case_fd_unchanged(case, before):
+    _retire_idle_databases(case)
+    close_owner_quota_scan(case.home)
+    after = _case_fd_resources(case, capture_fd_snapshot())
+    assert after == before, {"added": dict(after - before), "removed": dict(before - after)}
 
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
-    from agent_py_agent.agent.contracts.owner_capacity_residual import OWNER_CAPACITY_DATABASE_NAME
-    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
     from agent_py_agent.agent.scheduler import monitor_pool
-    from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
-        owner_capacity_dir,
-    )
 
     # 此处验证同一物理 worker 清除取消标志；固定真实单工位池，排除宿主自动扩容和线程分派顺序。
     pool = monitor_pool.MonitorPool(max_workers=1)
@@ -86,7 +115,8 @@ from pathlib import Path
 inputs = json.load(sys.stdin)
 root = Path(os.environ['MY_AGENT_RUN_OUT'])
 (root / 's{index}.started').write_text('started')
-time.sleep(1.2)
+# 停止分支必须由真实清理结束，给观察工位占用保留一个有界窗口。
+time.sleep(25 if inputs.get('run_label') == 'stopped' and {index} == 1 else 1.2)
 (root / 's{index}').write_text('finished')
 if inputs.get('fail') and {index} == 1:
     sys.exit(3)
@@ -105,8 +135,12 @@ print(json.dumps({{'step': {index}}}))
     execute_process = script_runner._execute
     cleanup_process = script_runner._cleanup_process
     process_exits = []
+    hold_cleanup, cleanup_entered, release_cleanup = Event(), Event(), Event()
 
     def observed_cleanup(process):
+        if hold_cleanup.is_set():
+            cleanup_entered.set()
+            assert release_cleanup.wait(20), 'test did not release the real script cleanup'
         result = cleanup_process(process)
         # 只记录原执行器持有的 Popen；不补信号、不用 PID 消失替代原 wait。
         process_exits.append((process.pid, process.returncode, process.poll(), result))
@@ -147,7 +181,8 @@ print(json.dumps({{'step': {index}}}))
         repo=agent.scheduler_repository, scheduler=scheduler, channels=channels,
         workflows=WorkflowStore(home, workspace_root=tmp_path), runs=WorkflowRunStore(home),
         root=tmp_path, calls=calls, threads=threads, markers=markers, completed=completed,
-        process_exits=process_exits, monitor_workers=monitor_workers)
+        process_exits=process_exits, monitor_workers=monitor_workers,
+        hold_cleanup=hold_cleanup, cleanup_entered=cleanup_entered, release_cleanup=release_cleanup)
     try:
         yield value
     finally:
@@ -268,24 +303,29 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
-    _retire_idle_projections(case)
-    fd_before, delivery_before, call_before = fd_baseline(case.home), len(case.channels.attempts), len(case.calls)
+    fd_before, delivery_before, call_before = _case_fd_baseline(case), len(case.channels.attempts), len(case.calls)
     run = _schedule(case, 'stopped')
     thread, errors = _start(case, run)
     _await_step(run, thread, errors)
     binding = case.calls[-1][2]
     _assert_occupied(case, run, binding)
-    if sender == 'cancel_monitor':
-        current = case.repo.get_job(run.job['job_id'])
-        receipt = cancel_monitor(case.agent, case.repo, current['job_id'], current['version'])
-        assert receipt['cancellation_status'] == 'cancel_requested', receipt
-        assert case.store.tasks.load(run.signal.root_task_id).status == 'cancelled'
-    else:
-        name = (conversation_request_interrupt_name(run.signal.root_task_id) if sender == 'request'
-            else conversation_claim_interrupt_name(binding.claim_id))
-        assert interrupt_by_name(name)
-    # 接受停止不是物理退出证明；当前脚本仍在途时，原 claim 和同监控占位不能提前释放。
-    _assert_occupied(case, run, binding)
+    case.hold_cleanup.set()
+    try:
+        if sender == 'cancel_monitor':
+            current = case.repo.get_job(run.job['job_id'])
+            receipt = cancel_monitor(case.agent, case.repo, current['job_id'], current['version'])
+            assert receipt['cancellation_status'] == 'cancel_requested', receipt
+            assert case.store.tasks.load(run.signal.root_task_id).status == 'cancelled'
+        else:
+            name = (conversation_request_interrupt_name(run.signal.root_task_id) if sender == 'request'
+                else conversation_claim_interrupt_name(binding.claim_id))
+            assert interrupt_by_name(name)
+        # 在执行器进入实际 wait/回收前取证，给并发的 claim 与 worker 两次读取固定同一阶段。
+        assert case.cleanup_entered.wait(5), 'stopped script did not reach cleanup'
+        _assert_occupied(case, run, binding)
+    finally:
+        case.hold_cleanup.clear()
+        case.release_cleanup.set()
     _join(thread, errors)
     records = case.runs.list_runs(workflow_id=run.workflow_id)
     history, load_errors = case.repo.history(job_id=run.job['job_id'])
@@ -305,8 +345,7 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     assert _claim(binding)['status'] == 'cancelled'
     assert not is_interruptible_registered(conversation_request_interrupt_name(run.signal.root_task_id))
     assert not is_interruptible_registered(conversation_claim_interrupt_name(binding.claim_id))
-    _retire_idle_projections(case)
-    assert_fd_unchanged(fd_before, case.home)
+    _assert_case_fd_unchanged(case, fd_before)
 
     # C：原 worker 必须清旗；取消操作仅在 worker 退出后结为 UNKNOWN 并释放 scope 锁。
     stopped_worker = case.monitor_workers[run.job['job_id']]
@@ -322,8 +361,7 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     assert case.monitor_workers[next_run.job['job_id']] == stopped_worker
     assert case.store.tasks.load(run.signal.root_task_id).status == ('cancelled' if sender == 'cancel_monitor' else 'active')
     assert len(case.channels.attempts) == delivery_before + 1
-    _retire_idle_projections(case)
-    assert_fd_unchanged(fd_before, case.home)
+    _assert_case_fd_unchanged(case, fd_before)
 
 
 @pytest.mark.parametrize('sender', ['request', 'claim'])
@@ -412,8 +450,7 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
-    _retire_idle_projections(case)
-    fd_before, delivery_before = fd_baseline(case.home), len(case.channels.attempts)
+    fd_before, delivery_before = _case_fd_baseline(case), len(case.channels.attempts)
     run = _schedule(case, 'failed', fail=True)
     _join(*_start(case, run))
     records = case.runs.list_runs(workflow_id=run.workflow_id)
@@ -431,8 +468,7 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     assert receipt.delivery_status == 'sent'
     assert 'SCRIPT' in envelope.content
     assert history[0]['error_code']
-    _retire_idle_projections(case)
-    assert_fd_unchanged(fd_before, case.home)
+    _assert_case_fd_unchanged(case, fd_before)
 
 
 def test_interrupt_names_follow_real_claim_binding_and_bound_turn_precedence(case):

@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -258,12 +259,14 @@ def test_guidance_retirement_survives_projection_damage(tmp_path, damage):
     entries = [store.guidance.append({'target_type': 'thread', 'target_id': 'target', 'message': str(n)}) for n in range(150)]
     store.guidance.ledger.mark_delivered([item.guidance_id for item in entries[:-1]], now=10)
     index = store.guidance.ledger.pending_index()
+    # 模拟停机后损坏投影；新建 Store 不会关闭同进程停放的 SQLite 连接。
+    recovery_guard.retire_parked_runtime_connections(index.path)
     if damage == 'delete':
         index.path.unlink()
     elif damage == 'corrupt':
         index.path.write_bytes(b'not a database')
     else:
-        with sqlite3.connect(index.path) as conn:
+        with closing(sqlite3.connect(index.path)) as conn, conn:
             conn.execute("UPDATE meta SET value='old-generation' WHERE key='generation'")
     reopened = ConversationStore(store.storage.root)
     for _ in range(10):
@@ -272,7 +275,7 @@ def test_guidance_retirement_survives_projection_damage(tmp_path, damage):
             break
         assert not found
     else:
-        pytest.fail('bounded guidance rebuild did not converge')
+        pytest.fail(f'bounded guidance rebuild did not converge: {errors!r}')
     assert [item.guidance_id for item in found] == [entries[-1].guidance_id]
     assert len(reopened.guidance.recent('thread', 'target', limit=0)) == len(entries)
     assert not store.storage.guidance_delivered_path.exists()

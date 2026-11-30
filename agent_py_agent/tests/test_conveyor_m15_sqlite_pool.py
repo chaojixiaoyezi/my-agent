@@ -23,12 +23,12 @@ from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndexUnavailable,
 )
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
-
-@pytest.fixture(autouse=True)
-def _retire_test_connections():
-    yield
-    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+# 独立账本保留真实 SQLite 连接，避免前序用例占用进程级缓存额度。
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 def _seed_running(manager, count):
@@ -69,14 +69,21 @@ def _database_fd_count(path):
     return count
 
 
+def _opens_database(database, path):
+    address = os.fsdecode(database)
+    return address == str(path) or address.partition("?")[0] == path.as_uri()
+
+
 def test_reuses_one_sqlite_open_for_500_checkouts(tmp_path, monkeypatch):
     index = SubagentRunIndex(tmp_path)
+    path = index.path.absolute()
     real_connect = sqlite3.connect
     opens = []
 
-    def observed_connect(*args, **kwargs):
-        opens.append(args[0])
-        return real_connect(*args, **kwargs)
+    def observed_connect(database, *args, **kwargs):
+        if _opens_database(database, path):
+            opens.append(database)
+        return real_connect(database, *args, **kwargs)
 
     def checkouts():
         for _ in range(500):
@@ -195,15 +202,15 @@ def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkey
         try:
             assert leased.wait(15)
             now[0] += idle_window
-            sqlite_pool.retire_idle_connections()
+            sqlite_pool.retire_idle_connections(path=index.path)
             if (count := _database_fd_count(index.path)) is not None:
                 assert count == 1
             release.set()
             assert returned.wait(15)
             assert not future.done()
-            assert sqlite_pool.retire_idle_connections(now=now[0] + idle_window - 1) == 0
+            assert sqlite_pool.retire_idle_connections(path=index.path, now=now[0] + idle_window - 1) == 0
             now[0] += idle_window
-            assert sqlite_pool.retire_idle_connections() == 1
+            assert sqlite_pool.retire_idle_connections(path=index.path) == 1
             if (count := _database_fd_count(index.path)) is not None:
                 assert count == 0
             with pytest.raises(sqlite3.ProgrammingError, match="closed"):
@@ -227,14 +234,16 @@ def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
         assert fds["headroom"] >= workers * sqlite_pool.SQLITE_FDS_PER_CONNECTION_COUNT + sqlite_pool.SQLITE_FD_RESERVE_COUNT
     index = SubagentRunIndex(tmp_path)
     sqlite_pool.invalidate(index.path)
+    path = index.path.absolute()
     real_connect = sqlite3.connect
     guard = Lock()
     opens = []
 
-    def observed_connect(*args, **kwargs):
-        with guard:
-            opens.append(args[0])
-        return real_connect(*args, **kwargs)
+    def observed_connect(database, *args, **kwargs):
+        if _opens_database(database, path):
+            with guard:
+                opens.append(database)
+        return real_connect(database, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", observed_connect)
     ready = Barrier(workers)
@@ -252,7 +261,9 @@ def test_128_workers_open_at_most_one_connection_each(tmp_path, monkeypatch):
     assert 1 <= len(opens) <= workers
     if (count := _database_fd_count(index.path)) is not None:
         assert 0 < count <= workers
-    assert sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS) == len(opens)
+    assert sqlite_pool.retire_idle_connections(
+        path=index.path, now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+    ) == len(opens)
     if (count := _database_fd_count(index.path)) is not None:
         assert count == 0
 

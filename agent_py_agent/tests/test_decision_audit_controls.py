@@ -214,10 +214,13 @@ def test_admin_tool_lists_and_sets_and_the_change_takes_effect_immediately(tmp_p
     assert not denied.ok and denied.error_code == "AUDIT_ACCESS_DENIED" and body["reason"] == "audit_disabled_by_admin"
     for params, code in (({"action": "set", "owner_id": ALICE, "changes": {"cross_owner_audit_allowed": True}}, "ADMIN_CONTROL_DENIED"),
                          ({"action": "set", "owner_id": "providers/feishu/users/ou-nobody", "changes": {"audit_allowed": True}},
-                          "TOOL_INVALID_ARGUMENTS"),
+                          "OWNER_IDENTITY_NOT_FOUND"),
                          ({"action": "drop"}, "TOOL_INVALID_ARGUMENTS")):
-        refused, _ = _call(main, "admin_controls", params)
+        refused, body = _call(main, "admin_controls", params)
         assert not refused.ok and refused.error_code == code and refused.effect_outcome == "not_started"
+        if code == "OWNER_IDENTITY_NOT_FOUND":
+            assert body["error_code"] == code and body["effect_outcome"] == "not_started"
+            assert "list_owners" in refused.next_action
     # 替身绕过注册直接调用也按 home 复核管理员身份
     refused, body = _call(SimpleNamespace(tools=SimpleNamespace(tools={"admin_controls": AdminControlsTool(alice)})),
                           "admin_controls", {"action": "list"})
@@ -366,12 +369,24 @@ def test_all_owners_scope_needs_admin_and_explicit_cross_owner_permission(tmp_pa
         assert not refused.ok and refused.error_code == "AUDIT_ACCESS_DENIED" and body["reason"] == "cross_owner_not_allowed"
     set_owner_admin_controls(main.home_paths, main.home_paths, {"cross_owner_audit_allowed": True}, actor="local/main")
     _in_gateway_turn(main, queue, "")
-    outcome, report = _call(main, "audit_records", {"topic": "decision", "scope": "all_owners"})
-    assert outcome.ok, outcome.output
+    query = {"topic": "decision", "scope": "all_owners"}
+    for _ in range(3):
+        outcome, report = _call(main, "audit_records", query)
+        assert outcome.ok, outcome.output
+        observations = report["observations"]
+        coverage_reason = observations["coverage"]["reason"]
+        read_error = observations.get("read_error", {})
+        # 此处验证授权和归属。只在只读查询的短预算耗尽时，原样重查同一范围。
+        deadline_exceeded = coverage_reason == "source_budget_exhausted" or (
+            coverage_reason == "projection_unavailable:ProjectionReadUnavailableError"
+            and read_error.get("cause_type") == "BlockingIOError" and "errno" not in read_error
+        )
+        if observations["entries"] or not deadline_exceeded:
+            break
     by_owner = {row["owner_id"]: row for row in report["owners"]}
     assert set(by_owner) == {"local/main", ALICE}
     assert by_owner[ALICE]["usage"]["calls"] == 2 and by_owner["local/main"]["usage"]["calls"] == 0
-    assert [entry["owner_id"] for entry in report["observations"]["entries"]][:1] == [ALICE]
+    assert [entry["owner_id"] for entry in observations["entries"]][:1] == [ALICE], observations
     # 用户那边即使手写跨用户许可也仍被拒
     refused, _ = _call(alice, "audit_records", {"topic": "decision", "scope": "all_owners"})
     assert not refused.ok

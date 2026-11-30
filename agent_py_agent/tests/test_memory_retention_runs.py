@@ -65,9 +65,17 @@ def task(root: Path, task_id: str, status: str, updated_at: str) -> Path:
 
 
 def plan_paths(service, home) -> list[str]:
-    report = service.plan(now=NOW)
-    assert report.ok is True, [error.code for error in report.errors]
-    return [str(action.path) for action in report.actions]
+    # 完整收集分片，避免未扫描到的受保护路径让负向断言提前通过。
+    paths = []
+    cursor = None
+    for _ in range(8):
+        report = service.plan(now=NOW, scan_cursor=cursor)
+        assert report.ok is True, [(error.error_code, error.path) for error in report.errors]
+        paths.extend(str(action.path) for action in report.actions)
+        if not report.scan_partial:
+            return paths
+        cursor = report.scan_cursor
+    raise AssertionError(f"保留规划经过 8 片仍未完成，扫描游标：{cursor}")
 
 
 # LLM: 这是缺口本身：runs 下的超期终态必须进入计划。

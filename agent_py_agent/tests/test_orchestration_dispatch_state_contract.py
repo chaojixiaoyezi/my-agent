@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent_py_agent.agent.action_protocol import decode_action_envelope
+from agent_py_agent.agent.agent_core.orchestration.background import dispatch_pool
 from agent_py_agent.agent.agent_core.orchestration.dispatch.state_contract import (
     dispatch_state_contract_payload,
 )
@@ -18,6 +19,28 @@ from agent_py_agent.agent.agent_core.orchestration.run_scope import (
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
+
+
+def _join_run_index_maintenance(agent):
+    worker = agent.subagents.persistence._run_index_maintenance_thread
+    if worker is not None:
+        worker.join(timeout=8)
+        assert not worker.is_alive(), "本用例的运行索引维护未在清理期限内退出"
+
+
+@pytest.fixture
+def dispatch_agent(tmp_path, monkeypatch):
+    pool = dispatch_pool.ManagedBackgroundDispatchPool()
+    monkeypatch.setattr(dispatch_pool, "managed_background_dispatch_pool", lambda: pool)
+    agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
+    try:
+        yield agent
+    finally:
+        # 断言仍观察实时派工状态，退出当前用例前再等本用例启动的写者收尾。
+        drained = pool.wait_idle(timeout=30)
+        pool.shutdown(wait=drained)
+        assert drained, "本用例的后台派工未在清理期限内退出"
+        _join_run_index_maintenance(agent)
 
 
 def _agent_with_state(tasks: dict[str, SimpleNamespace]):
@@ -76,8 +99,8 @@ def test_dispatch_state_reports_load_errors_instead_of_empty_state():
     assert "next_action" not in state
 
 
-def test_create_payload_includes_current_turn_run_state(tmp_path):
-    agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
+def test_create_payload_includes_current_turn_run_state(dispatch_agent):
+    agent = dispatch_agent
 
     payload = json.loads(CreateSubagentsTool(agent).execute({
         "items": [{"goal": "写一个高端现代家具品牌首页 index.html", "role": "worker"}],
@@ -139,11 +162,22 @@ def test_dispatch_state_completed_alias_does_not_suggest_closeout():
     assert state["recovery_recommendations"][0]["recommended_action"] == "manual_review"
 
 
-def test_create_payload_includes_stable_operation_contract(tmp_path):
-    agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
+def test_create_payload_includes_stable_operation_contract(dispatch_agent):
+    agent = dispatch_agent
     params = {"items": [{"goal": "写一个高端现代家具品牌首页 index.html", "role": "worker"}]}
-    first = json.loads(CreateSubagentsTool(agent).execute(params).output)
-    second = json.loads(CreateSubagentsTool(agent).execute(params).output)
+    first_result = CreateSubagentsTool(agent).execute(params)
+    if not first_result.ok:
+        pytest.fail(f"{first_result.error_code} [{first_result.effect_outcome}] {first_result.output}", pytrace=False)
+    first = json.loads(first_result.output)
+    assert first["created_run_ids"]
+    # 首轮真实派工和索引维护收尾后再发第二次创建，比较两次独立创建的操作身份。
+    assert dispatch_pool.managed_background_dispatch_pool().wait_idle(timeout=30)
+    _join_run_index_maintenance(agent)
+    assert agent.subagents.persistence.run_index.readiness() == {"complete": True, "pending": False}
+    second_result = CreateSubagentsTool(agent).execute(params)
+    if not second_result.ok:
+        pytest.fail(f"{second_result.error_code} [{second_result.effect_outcome}] {second_result.output}", pytrace=False)
+    second = json.loads(second_result.output)
 
     assert first["operation_contract"]["operation"] == "create_subagents"
     assert first["operation_contract"]["idempotency_key"] == second["operation_contract"]["idempotency_key"]
@@ -152,8 +186,8 @@ def test_create_payload_includes_stable_operation_contract(tmp_path):
     assert second["created_run_ids"]
 
 
-def test_nested_create_payload_includes_current_turn_run_state(tmp_path):
-    agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
+def test_nested_create_payload_includes_current_turn_run_state(dispatch_agent):
+    agent = dispatch_agent
     root = agent.subagents.create_run(goal="root", thought="root", plan=["root"])
     parent = agent.subagents.create_run(goal="parent", thought="parent", plan=["parent"], parent_id=root.id, root_id=root.id)
     agent._current_subagent_run_id = parent.id

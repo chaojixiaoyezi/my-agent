@@ -221,6 +221,9 @@ def _settled_status(g, headers, conversation, tag, since):
 def test_sample1_status_survives_non_json_entries(sample_gateway):
     g = sample_gateway
     headers = g.web("s06-status")
+    # 先用另一个会话等活动索引就绪，避免把冷启动缺口当成非 JSON 目录项退化。
+    ready = _settled_status(g, headers, "s06-index-ready", "s1a-ready", time.time())
+    assert _status_state(ready) == "idle", ready
     junk = [folder / f"s06-junk-{index:03d}.lock" for folder in (g.paths.inbox, g.paths.processing)
             for index in range(130)]
     since = time.time()
@@ -228,6 +231,8 @@ def test_sample1_status_survives_non_json_entries(sample_gateway):
         path.write_text("")
     try:
         body = _fresh_status(g, headers, "s06-status-a", "s1a", since)
+        assert all(path.is_file() for path in junk)
+        assert not any(path for folder in (g.paths.inbox, g.paths.processing) for path in folder.glob("*.json"))
     finally:
         for path in junk:
             path.unlink(missing_ok=True)

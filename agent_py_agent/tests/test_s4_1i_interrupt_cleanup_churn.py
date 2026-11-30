@@ -53,16 +53,30 @@ def _cancelled_cycle(name, callback):
     return handle
 
 
+def _wait_for_idle_cleanup_worker(pool):
+    # Future 回执早于 worker 回到队列等待。下一轮串行测量从工位真正可用时开始。
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with pool._shutdown_lock:
+            if pool._waiting_workers:
+                return
+        time.sleep(0.001)
+    raise AssertionError("cleanup worker did not return to the idle queue")
+
+
 # LLM: 基线每个被取消句柄出生一条 interrupt-handle-cleanup 线程；共享常驻池的工位出生与句柄数无关，只补到同时在途的作业数。
 # 函数用途: 证明 N 个被取消句柄的线程出生是 O(1)。
 def test_cancelled_handles_reuse_shared_cleanup_workers(monkeypatch):
     _cancelled_cycle("s4-1i-warm", lambda: None)
+    pool = interrupt._handle_cleanups()
+    _wait_for_idle_cleanup_worker(pool)
     started = _count_starts(monkeypatch)
     calls = []
     for index in range(50):
         _cancelled_cycle(f"s4-1i-churn-{index}", lambda index=index: calls.append(index))
+        _wait_for_idle_cleanup_worker(pool)
     assert calls == list(range(50))
-    # O(1)：与句柄数无关，只取决于同时在途的作业数（作业结束到工位回到等待之间提交下一作业会多补一个）；基线每句柄 1 条（共 50 条）。
+    # 每个串行周期都复用已可用工位，按句柄新建线程的实现仍会超过原上限。
     assert len(started) <= 8, started
 
 

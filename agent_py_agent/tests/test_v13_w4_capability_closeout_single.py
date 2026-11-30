@@ -1,7 +1,7 @@
 """在单进程宿主上验证能力请求的关闭、结算及冷启动补交。"""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -571,32 +571,20 @@ def test_retry_never_replaces_already_durable_original_terminal_response(tmp_pat
 
 @pytest.mark.parametrize("inventory", ["empty", "open", "pending"])
 def test_terminal_preserves_result_while_creation_guard_is_held(tmp_path, inventory):
+    from sqlite3 import SQLITE_BUSY_RECOVERY
     from threading import Event, Thread
+    from time import monotonic, sleep
 
+    from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
-
-    @contextmanager
-    def hold_project_creation(manager):
-        acquired, release = Event(), Event()
-
-        def hold():
-            with manager.creation_guard():
-                if inventory == "pending":
-                    index.mark_pending(child, task=manager.load(child))
-                acquired.set()
-                release.wait(20)
-
-        thread = Thread(target=hold, daemon=True)
-        thread.start()
-        try:
-            assert acquired.wait(10)
-            yield
-        finally:
-            release.set()
-            thread.join(10)
-            assert not thread.is_alive()
+    from agent_py_agent.agent.subagents.services.persistence.run_index import (
+        SubagentRunIndexUnavailable,
+    )
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        _canonical_state_guard_path,
+    )
 
     agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), model_backend="echo",
                                     gateway_per_user_owner_scoping=False), tmp_path / "workspace")
@@ -628,9 +616,29 @@ def test_terminal_preserves_result_while_creation_guard_is_held(tmp_path, invent
         finally:
             finished.set()
 
-    with hold_project_creation(agent.subagents):
+    def assert_pending_child():
+        # WAL 恢复时只重试同一只读事务。成功读到不同的库存立即报错。
+        deadline = monotonic() + 2
+        while True:
+            try:
+                ids = index.request_ids_with_pending((request_id,), "", None)
+            except SubagentRunIndexUnavailable as error:
+                if getattr(error.__cause__, "sqlite_errorcode", None) != SQLITE_BUSY_RECOVERY or monotonic() >= deadline:
+                    raise
+                sleep(0.02)
+            else:
+                assert ids == ([], [child])
+                return
+
+    with ExitStack() as guards:
+        guards.enter_context(agent.subagents.creation_guard())
         if inventory == "pending":
-            assert agent.subagents.list_runs_for_root_report(request_id).pending_ids == [child]
+            # 模拟真实规范写者尚未提交。在本线程持创建锁时直接只读索引，
+            # 避免高层库存入口在同线程点修，提前完成测试要保留的 pending。
+            task = agent.subagents.load(child)
+            guards.enter_context(locked_json_path(_canonical_state_guard_path(agent.subagents.workspace, task)))
+            index.mark_pending(child, task=task)
+            assert_pending_child()
         worker = Thread(target=finish, daemon=True)
         worker.start()
         assert finished.wait(5), "parent completion waited for the held creation guard"
@@ -646,6 +654,7 @@ def test_terminal_preserves_result_while_creation_guard_is_held(tmp_path, invent
         assert proof["snapshot_pending"] is (inventory != "empty")
         if inventory == "pending":
             assert proof["selection_boundary"] is None
+            assert_pending_child()
         else:
             assert set(proof["selection_boundary"]["children"]) == ({child} if inventory == "open" else set())
 

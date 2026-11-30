@@ -113,7 +113,7 @@ def test_file_replacement_reopens_and_does_not_write_old_inode(path, opens):
 def test_retirement_returns_capacity_and_next_write_reopens(path, opens):
     _append(path, 1)
     retired = sqlite_pool.retire_idle_connections(
-        now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS + 1,
+        path=path, now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS + 1,
     )
     if _HAS_CHECKPOINT_CONTROL:
         assert retired >= 1
@@ -154,7 +154,7 @@ def test_invalidate_during_lease_leaves_writer_open_until_commit(path, opens):
                 assert sqlite_pool.physical_sqlite_close_confirmed(opens[0])
                 assert not sqlite_pool.physical_sqlite_close_confirmed(opens[1])
             assert not sqlite_pool.thread_holds_sqlite_transaction()
-            sqlite_pool.retire_idle_connections(now=float("inf"))
+            sqlite_pool.retire_idle_connections(path=path, now=float("inf"))
             sqlite_pool.invalidate(path)
             assert sqlite_pool.sqlite_health_snapshot()["by_db"][str(path)]["in_use"] == 1
         finally:
@@ -412,7 +412,7 @@ def test_wal_survives_commit_until_writer_retires(path, opens):
     assert wal.is_file()
     assert len(opens) == 1
     assert _rows(path) == [(1,)]
-    sqlite_pool.retire_idle_connections(now=float("inf"))
+    sqlite_pool.retire_idle_connections(path=path, now=float("inf"))
     assert not wal.exists()
 
 
@@ -456,7 +456,7 @@ def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens,
         assert all(not sidecar.exists() for sidecar in leaves[1:])
         before = _snapshot_sqlite_files([old])
         if retire_first:
-            assert sqlite_pool.retire_idle_connections(now=float("inf")) == 0
+            assert sqlite_pool.retire_idle_connections(path=path, now=float("inf")) == 0
         for value in ("next-1", "next-2"):
             _append(path, value)
         assert len(opens) == 3
@@ -468,7 +468,7 @@ def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens,
         return
     before = _snapshot_sqlite_files(leaves)
     if retire_first:
-        sqlite_pool.retire_idle_connections(now=float("inf"))
+        sqlite_pool.retire_idle_connections(path=path, now=float("inf"))
 
     for _ in range(2):
         with pytest.raises(RuntimeDatabaseRecoveryRequired) as error:
@@ -538,7 +538,7 @@ def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypat
     monkeypatch.setattr(projection, "_request_projection_generation_review", pause)
     with ThreadPoolExecutor(max_workers=1) as executor:
         if _HAS_CHECKPOINT_CONTROL:
-            first = executor.submit(sqlite_pool.retire_idle_connections, now=float("inf"))
+            first = executor.submit(sqlite_pool.retire_idle_connections, path=path, now=float("inf"))
         else:
             first = executor.submit(_append, path, "unexpected")
         try:

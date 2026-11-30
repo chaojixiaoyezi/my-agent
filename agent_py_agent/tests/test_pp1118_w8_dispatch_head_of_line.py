@@ -312,8 +312,12 @@ def test_background_supervisor_tick_logs_slow_phases(monkeypatch, caplog) -> Non
 
 
 def test_reconcile_inputs_once_passes_should_yield_callback(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: 100.0, time=time.time))
     paths = _paths(tmp_path)
     paths.inbox.mkdir(parents=True, exist_ok=True)
+    # 文件系统可能给紧邻的 mkdir 和入队分配同一个目录时间戳。
+    stale = time.time() - 10.0
+    os.utime(paths.inbox, (stale, stale))
     dispatcher = _stub_dispatcher(paths, [], threading.Event())
     dispatcher._tick_inbox_stamp = dispatcher._current_inbox_stamp()
     assert dispatcher._inbox_changed_since_tick_start() is False
@@ -369,6 +373,8 @@ def _write_consumed_receipt(paths, request_id: str) -> None:
 def test_claim_at_tick_start_does_not_cause_spurious_reconcile_yield(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
+    # 固定派发器的单调时钟，单独验证收件箱变化是否触发让出。
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: 100.0, time=time.time))
     paths = _paths(tmp_path)
     _enqueue(paths, "req-claimed-at-start", "user-a")
     _write_consumed_receipt(paths, "gwreq-msg-w8-1")

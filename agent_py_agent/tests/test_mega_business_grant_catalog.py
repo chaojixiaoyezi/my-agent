@@ -21,6 +21,8 @@ from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.plugin_host.schemas import (
     canonical_json,
     closed,
+    integer,
+    text,
     validate_object,
 )
 from agent_py_agent.agent.plugin_manifest_host_v9 import (
@@ -423,6 +425,25 @@ def test_legacy_143_actions_remain_byte_equivalent():
                   "any_capabilities": sorted(spec.any_capabilities)}
            for name, spec in specs.items() if not name.startswith("business.") and name not in added_actions}
     assert len(old) == 143
+    # 飞书账号名是原合同唯一批准的变化，先核对完整新 schema，再以原 schema 校验冻结摘要。
+    password = {"password": text(4096, 1)}
+    user_id = {"user_id": text(256, 1)}
+    username = {"login_username": {**text(256, 1),
+                                    "description": "飞书登录账号名，不区分大小写；与 user_id 二选一。"}}
+    login_options = {
+        "tenant_or_app_key": {**text(256), "default": ""},
+        "ttl_seconds": {**integer(604800, 1), "default": 86400},
+        "totp_code": text(64, 1),
+    }
+    account_source = {"account_source": {"enum": ["local", "feishu"], "default": "local"}}
+    frozen_login = closed({**user_id, **password}, {**account_source, **login_options})
+    expected_login = closed(password, {**login_options, **account_source, **user_id, **username})
+    expected_login["oneOf"] = [
+        closed({**password, **user_id}, {**login_options, **account_source}),
+        closed({**password, **username, "account_source": {"const": "feishu"}}, login_options),
+    ]
+    assert canonical_json(old["users.auth.login"]["schema"]) == canonical_json(expected_login)
+    old["users.auth.login"]["schema"] = frozen_login
     assert digest(old) == "d3160bf300b61ec2142131bd4bf7822934e44feda0f43217119865249bdab924"
     assert action_spec("tasks.list").validate_payload({"thread_id": "thread-one"}) == {
         "thread_id": "thread-one", "limit": 50}

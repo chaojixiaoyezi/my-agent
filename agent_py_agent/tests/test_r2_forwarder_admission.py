@@ -229,6 +229,15 @@ proc = Path('/proc') / forwarder
 def fds():
     return len(list((proc / 'fd').iterdir()))
 
+def fd_targets():
+    result = {}
+    for entry in (proc / 'fd').iterdir():
+        try:
+            result[entry.name] = os.readlink(entry)
+        except FileNotFoundError:
+            result[entry.name] = 'closed during observation'
+    return result
+
 address = ('127.0.0.1', urlsplit(os.environ['HTTP_PROXY']).port)
 request = b'GET / HTTP/1.1\\r\\nHost: local.test\\r\\nConnection: close\\r\\n\\r\\n'
 response = b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok'
@@ -237,17 +246,17 @@ with socket.create_connection(address, timeout=5) as first:
     first.sendall(request)
     assert sys.stdin.readline().strip() == 'held'
     held = fds()
-    assert held == baseline + 3
+    assert held == baseline + 3, {'baseline': baseline, 'held': held, 'fds': fd_targets()}
     with socket.create_connection(address, timeout=5) as excess:
         assert excess.recv(1) == b''
-    assert fds() == held
+    assert fds() == held, {'held': held, 'fds': fd_targets()}
     print('excess refused', flush=True)
     finish = first.makefile('rb')
     with finish:
         assert finish.read() == response
 deadline = time.monotonic() + 5
 while fds() != baseline or len(list((proc / 'task').iterdir())) != 1:
-    assert time.monotonic() < deadline
+    assert time.monotonic() < deadline, {'baseline': baseline, 'fds': fd_targets()}
 with socket.create_connection(address, timeout=5) as recovered:
     recovered.sendall(request)
     with recovered.makefile('rb') as stream:

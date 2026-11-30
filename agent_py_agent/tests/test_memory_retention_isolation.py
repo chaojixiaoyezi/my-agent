@@ -21,6 +21,19 @@ from agent_py_agent.agent.memory_store.retention_models import (
 )
 
 NOW = datetime(2026, 9, 28, tzinfo=timezone.utc)
+MAX_SCAN_SLICES = 32
+
+
+def _plan_slices(service):
+    # 按真实回执续扫，直到完整覆盖，或由正向用例确认已找到目标。
+    cursor = None
+    for _ in range(MAX_SCAN_SLICES):
+        report = service.plan(now=NOW, scan_cursor=cursor)
+        yield report
+        if not report.scan_partial:
+            return
+        cursor = report.scan_cursor
+    raise AssertionError(f"保留规划经过 {MAX_SCAN_SLICES} 片仍未完成，扫描游标：{cursor}")
 
 
 def action(path: str, category: str = "completed_task") -> MemoryRetentionAction:
@@ -120,7 +133,8 @@ def test_unreadable_task_root_yields_no_actions_underneath(tmp_path):
     task_root = Path(home.owner_tasks_dir) / "2026-01-01" / "broken-task"
     work = task_root / "work"
     work.mkdir(parents=True)
-    (work / "state.json").write_text("{broken", encoding="utf-8")
+    state_path = work / "state.json"
+    state_path.write_text("{broken", encoding="utf-8")
 
     # 健康且超期的子代理运行，带 scratch 与大输出——两个类别在别处都会命中。
     run_root = work / "agents" / "sub-1"
@@ -136,20 +150,30 @@ def test_unreadable_task_root_yields_no_actions_underneath(tmp_path):
         encoding="utf-8",
     )
 
-    report = service.plan(now=NOW)
+    plan_errors = []
+    for report in _plan_slices(service):
+        plan_errors.extend((error.error_code, error.path) for error in report.errors)
+        # 坏任务根的任何后代都不能进入清理计划。
+        assert not [a for a in report.actions if str(a.path).startswith(str(task_root))]
+    expected_error = ("MEMORY_RETENTION_TASK_STATE_INVALID", str(state_path))
+    assert expected_error in plan_errors
 
-    # 坏状态被如实记下。
-    assert "MEMORY_RETENTION_TASK_STATE_INVALID" in {
-        error.error_code for error in report.errors
-    }
-    # 关键断言：坏任务根之下一个动作都没有（父状态读不懂即整棵不规划）。
-    assert not [a for a in report.actions if str(a.path).startswith(str(task_root))]
-
-    applied = service.apply(now=NOW)
-    # 原件全部原地保留。
-    assert scratch.exists() and (scratch / "data.txt").read_text(encoding="utf-8") == "payload"
-    assert blobs.exists() and (blobs / "big.txt").exists()
-    assert not [a for a in applied.actions if str(a.path).startswith(str(task_root))]
+    # apply 从同一 owner 的磁盘游标恢复，每一片都要保护原件。
+    apply_errors = []
+    for _ in range(MAX_SCAN_SLICES):
+        applied = service.apply(now=NOW)
+        apply_errors.extend((error.error_code, error.path) for error in applied.errors)
+        assert not [a for a in applied.actions if str(a.path).startswith(str(task_root))]
+        assert state_path.read_text(encoding="utf-8") == "{broken"
+        assert scratch.exists() and (scratch / "data.txt").read_text(encoding="utf-8") == "payload"
+        assert blobs.exists() and (blobs / "big.txt").read_text(encoding="utf-8") == "x" * 100
+        if not applied.scan_partial:
+            break
+        cursor_path = home.owner_data_dir / "retention_scan_cursor.json"
+        assert json.loads(cursor_path.read_text(encoding="utf-8")) == applied.scan_cursor
+    else:
+        raise AssertionError(f"保留执行经过 {MAX_SCAN_SLICES} 片仍未完成，扫描游标：{applied.scan_cursor}")
+    assert expected_error in apply_errors
 
 
 # LLM: MR2（9b 复审 2026-09-29）：_iter_task_states 的规范深度过滤不能去掉。运行中任务的 output
@@ -184,12 +208,10 @@ def test_nested_task_like_dir_is_not_treated_as_task_root(tmp_path, monkeypatch)
     (nested / "work" / "blobs" / "tool_outputs").mkdir(parents=True)
     (nested / "work" / "blobs" / "tool_outputs" / "big.txt").write_text("x" * 50, encoding="utf-8")
 
-    report = service.plan(now=NOW)
-
-    # 嵌套的那棵绝不能被规划成任务根移走。
-    assert not [a for a in report.actions if str(a.path).startswith(str(nested))], (
-        "非规范深度的「像任务」目录不能被当成任务根"
-    )
+    for report in _plan_slices(service):
+        assert not [a for a in report.actions if str(a.path).startswith(str(nested))], (
+            "非规范深度的「像任务」目录不能被当成任务根"
+        )
     assert nested.exists()
 
 
@@ -214,11 +236,11 @@ def test_audits_root_is_scanned_for_terminal_tasks(tmp_path):
         encoding="utf-8",
     )
 
-    report = service.plan(now=NOW)
-
-    assert [a for a in report.actions if str(a.path) == str(audit_task)], (
-        "audits 下的终态任务必须进入计划"
-    )
+    assert any(
+        str(a.path) == str(audit_task)
+        for report in _plan_slices(service)
+        for a in report.actions
+    ), "audits 下的终态任务必须进入计划"
 
 
 # LLM: MR5（9b 复审）：audits 的规范深度是 1（audits/<audit_id>），不是 2。深一层不算任务根。
@@ -241,10 +263,10 @@ def test_audits_root_deeper_level_is_not_a_task_root(tmp_path):
         encoding="utf-8",
     )
 
-    report = service.plan(now=NOW)
-    assert not [a for a in report.actions if str(a.path).startswith(str(deeper))], (
-        "audits 深一层不是规范任务根"
-    )
+    for report in _plan_slices(service):
+        assert not [a for a in report.actions if str(a.path).startswith(str(deeper))], (
+            "audits 深一层不是规范任务根"
+        )
 
 
 # LLM: 接上一条：写死成 2 时同一情形会被误判为任务根，所以这两条一起把深度锁住。
@@ -328,11 +350,10 @@ def test_nested_agents_dir_is_not_treated_as_subagent_scratch(tmp_path):
         encoding="utf-8",
     )
 
-    report = service.plan(now=NOW)
-
-    assert not [a for a in report.actions if str(a.path).startswith(str(nested))], (
-        "非规范深度的嵌套任务根下，子代理材料不能被规划移走"
-    )
+    for report in _plan_slices(service):
+        assert not [a for a in report.actions if str(a.path).startswith(str(nested))], (
+            "非规范深度的嵌套任务根下，子代理材料不能被规划移走"
+        )
     assert inbox.exists()
 
 
