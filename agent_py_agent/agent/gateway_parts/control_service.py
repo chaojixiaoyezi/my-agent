@@ -2828,14 +2828,12 @@ def _stop_queue_original(paths, path, scope):
 
 def _stop_queue_report(paths, scope, limit):
     from .recovery_pending_index import projection_key
-    from .request_active_index import read_active_frontiers, read_active_shards, status_scope_shards
+    from .request_active_index import read_active_shards
 
     folders = (paths.inbox, paths.processing)
-    shards = status_scope_shards(scope) if scope.resolved_owner is not None else None
-    if shards:
-        # 旧正文与尚未能归属的坏原件都必须包括；分片缺行只有在已证覆盖下才有意义。
-        shards = (*shards, "unreadable:", "corrupt:")
+    shards = _stop_queue_shards(scope)
     index = read_active_shards(paths.inbox, shards, limit=limit) if shards else None
+    stable, pending_coverage = True, None
     if index is not None and not index.gap:
         complete = len(index.names) <= limit
         names = {}
@@ -2852,10 +2850,6 @@ def _stop_queue_report(paths, scope, limit):
             names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
     else:
         names, complete, stable = _stop_spool_inventory(folders, limit)
-        if not stable and complete:
-            # 只核对最初的名字集合。两目录之间重排队若漏了一个名字，不能在第二轮补签新目标。
-            verified, covered, stable = _stop_spool_inventory(folders, limit)
-            complete = covered and stable and verified.keys() <= names.keys()
     records = []
     for path in names.values():
         try:
@@ -2865,9 +2859,77 @@ def _stop_queue_report(paths, scope, limit):
         if record is not None:
             records.append(record)
         complete = complete and certain
-    if complete and index is not None and not index.gap:
-        complete = read_active_frontiers(paths.inbox, shards) == (index.generation, index.committed)
-    return records, complete
+    if complete:
+        if index is not None and not index.gap:
+            witness = {"generation": index.generation, "frontiers": list(index.committed), "names": sorted(names)}
+            verified = verify_frozen_stop_queue_coverage(paths, scope, witness, limit)
+            if verified is None:
+                pending_coverage = witness
+            else:
+                complete = verified
+        elif not stable:
+            # 冷读无初始水位，不能跨请求重验。原件核读后只用另一个有界视图确认原名字集合。
+            complete = _stop_queue_members_covered(paths, scope, shards, names, limit) is True
+    return records, complete, pending_coverage
+
+
+def _stop_queue_shards(scope):
+    from .request_active_index import status_scope_shards
+
+    shards = status_scope_shards(scope) if scope.resolved_owner is not None else None
+    # 分片缺行只在已证覆盖下有意义。旧正文和归属不明的坏原件都必须包含。
+    return (*shards, "unreadable:", "corrupt:") if shards else None
+
+
+def verify_frozen_stop_queue_coverage(paths, scope, witness, limit):
+    from .request_active_index import read_active_frontiers
+
+    shards = _stop_queue_shards(scope)
+    if shards is None or len(shards) != len(witness["frontiers"]):
+        return False
+    current = read_active_frontiers(paths.inbox, shards)
+    if current == (witness["generation"], tuple(witness["frontiers"])):
+        return True
+    if current is not None and current[0] != witness["generation"]:
+        return False
+    return _stop_queue_members_covered(paths, scope, shards, witness["names"], limit,
+                                       generation=witness["generation"])
+
+
+def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, generation=None):
+    from .recovery_pending_index import projection_key
+    from .request_active_index import read_active_shards
+
+    original_names = frozenset(original_names)
+    current = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True) if shards else None
+    if generation and current is not None and current.gap == "STATUS_ACTIVE_INDEX_REBUILDING":
+        # 冷重启后的索引尚未完成本进程启动核对。原冻结水位仍归原回执，等后台恢复覆盖。
+        return None
+    if current is None or current.gap == "STATUS_ACTIVE_INDEX_UNREADABLE" or (current.gap and not generation):
+        # 连接槽忙时由一次受限的原目录快照复核，不能根据过期索引判空。
+        names, covered, stable = _stop_spool_inventory((paths.inbox, paths.processing), limit)
+        if not covered:
+            return False
+        if not stable:
+            return None
+        records = ((name, path) for name, path in names.items() if name not in original_names)
+    else:
+        if current.gap or (generation and current.generation != generation) or len(current.names) > limit:
+            return False
+        records = ((name, paths.inbox / name) for name in current.names if name not in original_names)
+    for name, path in records:
+        try:
+            projection_key(name)
+            if not name.endswith(".json"):
+                return False
+            if path.parent == paths.inbox and _spool_folder_absent(path) is True:
+                path = paths.processing / name
+            record, certain = _stop_queue_original(paths, path, scope)
+        except (OSError, ValueError, DataCorruptionError):
+            return False
+        if not certain or record is not None:
+            return False
+    return True
 
 
 # LLM: 损坏请求记录不能证明归属，必须按失败关闭原则排除。

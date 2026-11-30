@@ -8,6 +8,7 @@ from threading import Event
 
 import pytest
 
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import (
     control_operation_service as operations,
 )
@@ -15,7 +16,12 @@ from agent_py_agent.agent.gateway_parts import (
     control_service,
     io,
     request_active_index,
+    request_ready_index,
     stop_convergence,
+)
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
 )
 from agent_py_agent.agent.gateway_parts.input_delivery_service import (
     read_gateway_input_receipt,
@@ -25,19 +31,25 @@ from agent_py_agent.agent.gateway_parts.io import (
     read_json_file,
     write_json_file_atomic,
 )
-from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery import (
     ProviderTransientResume,
     requeue_provider_transient_processing,
 )
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.support.ci_authenticated_gateway import authenticated_middleware
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as case
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import post
+from agent_py_agent.tests.test_gateway_delegated_scope_contract import _post
 from agent_py_agent.tests.test_r4_c14_stop_queue_freeze import _ask
+from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
 from agent_py_agent.tests.test_s5_1_status_active_index import _drain
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
+    _obligations,
     _receipt_path,
     _request,
     _settled,
@@ -207,8 +219,9 @@ def test_lock_busy_with_active_index_and_unrelated_owner_lock(case):
     try:
         alice_fd = _hold_independent_sidecar_flock(alice_req)
         try:
-            records, complete = control_service._stop_queue_report(paths, scope, 64)
+            records, complete, pending = control_service._stop_queue_report(paths, scope, 64)
             assert complete is True
+            assert pending is None
             assert [r.payload["id"] for r in records] == [alice_req.stem]
             code, first = send("alice", "/client/turn-stop", {"message_id": "alice-stop-f01"})
             assert code in {200, 202}, first
@@ -231,6 +244,202 @@ def test_lock_busy_with_active_index_and_unrelated_owner_lock(case):
         assert not io.read_json_snapshot(bob_req, trusted_root=paths.root).payload.get("cancel_requested")
     finally:
         _release_independent_flock(bob_fd)
+
+
+@pytest.mark.parametrize("new_conversation", ["other", "original"])
+@pytest.mark.parametrize("publication_pending", [False, True])
+def test_stop_coverage_checks_new_names_without_expanding_frozen_scope(
+    case, monkeypatch, new_conversation, publication_pending,
+):
+    paths = case.server.paths
+
+    def send(conversation_id, path, body):
+        return post(case, {"conversation_id": conversation_id, **body}, path=path,
+                    headers=(("X-Conversation-Id", conversation_id),), timeout=10)
+
+    def ask(conversation_id, message_id):
+        code, body = send(conversation_id, "/ask", {
+            "goal": message_id, "message_id": message_id, "delivery_intent": "queue",
+        })
+        assert code == 202, body
+        return paths.inbox / f"{body['request_id']}.json"
+
+    target = ask("original", "first-target")
+    _drain(paths)
+    read_frontiers = request_active_index.read_active_frontiers
+    admitted = []
+
+    def add_after_selection(inbox, shards):
+        if not admitted:
+            before = read_frontiers(inbox, shards)
+            with monkeypatch.context() as patch:
+                if publication_pending:
+                    def lose_confirmation(*_args):
+                        raise OSError("canonical committed but active confirmation deferred")
+
+                    patch.setattr(request_ready_index, "resolve_active_intent", lose_confirmation)
+                    patch.setattr(request_ready_index, "wake_active_index", lambda _inbox: None)
+                admitted.append(ask(new_conversation, "new-request"))
+            assert read_frontiers(inbox, shards) != before
+            if publication_pending:
+                pending = request_active_index.read_active_shards(inbox, shards, limit=64)
+                assert pending.gap == "STATUS_ACTIVE_INDEX_FRONTIER_GAP"
+        return read_frontiers(inbox, shards)
+
+    monkeypatch.setattr(request_active_index, "read_active_frontiers", add_after_selection)
+    _, receipt = send("original", "/client/turn-stop", {"message_id": "stop-frozen-original"})
+    gw = (case.server.agent, paths, case.server)
+    manifest = read_json_file(_receipt_path(gw, receipt["operation_id"]))["stop_manifest"]
+    assert manifest["candidates"]["requests"] == [target.stem]
+    assert not read_json_file(admitted[0]).get("cancel_requested")
+    assert _settled(gw, target)
+    if new_conversation == "original":
+        assert not manifest["complete"]
+        assert receipt["control_state"] != "completed"
+    else:
+        assert manifest["complete"]
+        assert receipt["control_state"] == "completed"
+        assert receipt["details"]["convergence"]["proofs"] == _ALL_PROVEN
+
+
+@pytest.mark.parametrize("outcome", ["advance", "expired", "empty"])
+def test_pending_queue_coverage_retains_original_watermark_until_late_review(gateway, monkeypatch, outcome):
+    agent, paths, _server = gateway
+    clock = _Clock()
+    monkeypatch.setattr(stop_convergence, "time", clock)
+    monkeypatch.setattr(operations, "time", clock)
+    monkeypatch.setattr(stop_convergence, "_INDEXES", {})
+    original_path = _ask(gateway, "original-with-pending-coverage",
+                         conversation="c-other" if outcome == "empty" else "c-1")
+    _drain(paths)
+    verify = control_service.verify_frozen_stop_queue_coverage
+    waiting = Event()
+    waiting.set()
+    monkeypatch.setattr(control_service, "verify_frozen_stop_queue_coverage",
+                        lambda *args: None if waiting.is_set() else verify(*args))
+    message_id = "pending-queue-watermark"
+    code, first = _stop(gateway, message_id)
+    assert code == 202 and first["delivery_status"] == "unknown", first
+    op = first["operation_id"]
+    path = _receipt_path(gateway, op)
+    frozen = read_json_file(path)["stop_manifest"]
+    witness = frozen["pending_queue_coverage"]
+    assert witness["generation"] and witness["frontiers"] and witness["names"] == [original_path.name]
+    assert _obligations(gateway) == [op]
+
+    monkeypatch.setattr(stop_convergence, "_INDEXES", {})
+    clock.now += 3
+    operations.drain_stop_obligations(agent, paths)
+    _, pending = _request(gateway, "GET", f"/control-status/{op}")
+    convergence = pending["details"]["convergence"]
+    assert convergence["manifest_complete"] is False and not any(convergence["proofs"].values())
+    assert _settled(gateway, original_path) is (outcome != "empty")
+
+    clock.now = frozen["stop_started_at"] + stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS + 1
+    operations.drain_stop_obligations(agent, paths)
+    interim = read_json_file(path)
+    assert interim["state"] == "physical_exit_unconfirmed" and _obligations(gateway) == [op]
+    assert interim["stop_manifest"]["pending_queue_coverage"] == witness
+    assert interim["result"]["delivery_status"] == "unknown"
+
+    other_path = _ask(gateway, "later-other-session", conversation="c-other")
+    other_before = other_path.read_bytes()
+    clock.now += 3
+    if outcome == "expired":
+        clock.now = frozen["stop_started_at"] + frozen["late_proof_window_seconds"] + 1
+    waiting.clear()
+    operations.drain_stop_obligations(agent, paths)
+    final = read_json_file(path)
+    assert not _obligations(gateway) and "pending_queue_coverage" not in final["stop_manifest"]
+    assert final["stop_manifest"]["candidates"] == frozen["candidates"]
+    assert other_path.read_bytes() == other_before
+    if outcome != "advance":
+        assert final["state"] == "physical_exit_unconfirmed"
+        reason = "window_expired" if outcome == "expired" else "original_targets_unproven"
+        assert final["stop_manifest"]["fence_errors"]["queue_coverage"] == reason
+        assert final["result"]["delivery_status"] == "unknown"
+    else:
+        assert final["state"] == "completed" and final["result"]["delivery_status"] == "accepted"
+        assert final["result"]["details"]["convergence"]["proofs"] == _ALL_PROVEN
+        assert final["result"]["details"]["convergence"]["late_proof_at"] == clock.now
+
+
+@pytest.mark.slow
+def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_path, monkeypatch):
+    home = tmp_path / "eighty-sessions"
+    monkeypatch.setenv("MY_AGENT_HOME", str(home))
+    count = 80
+    config = AgentConfig(my_agent_home=str(home), model_backend="echo", enable_plugins=False,
+                         enable_self_learning=False, enable_subagents=False, gateway_per_user_owner_scoping=False,
+                         gateway_http_max_outstanding_requests=256, gateway_http_max_request_workers=128,
+                         gateway_inbox_owner_pending_limit=128, gateway_inbox_global_pending_limit=256)
+    agent = SimpleAgent(config, tmp_path / "workspace")
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(
+        agent=agent, auth_middleware=authenticated_middleware(home),
+    ))
+    ready_to_stop, shutdown = Event(), Event()
+
+    def send(conversation, endpoint, body, *, method="POST"):
+        return _post(server, agent, endpoint, body, conversation=conversation, method=method)
+
+    def admit(index):
+        conversation = f"stop-scope-{index}"
+        code, result = send(conversation, "/ask", {"prompt": "queued only", "conversation_id": conversation,
+                                                   "metadata": {"message_id": f"q-{index}"}})
+        assert code == 202, result
+        return conversation, result["request_id"]
+
+    def maintain():
+        while not shutdown.is_set():
+            delay = operations.drain_stop_obligations(agent, paths)
+            shutdown.wait(0.1 if delay is None else max(0.04, min(0.5, delay)))
+
+    def stop(original):
+        conversation, request_id = original
+        assert ready_to_stop.wait(20)
+        deadline, operation_id = time.monotonic() + 85, ""
+        body = {"conversation_id": conversation, "message_id": f"stop-{request_id}", "scope": "thread"}
+        while time.monotonic() < deadline:
+            if operation_id:
+                code, result = send(conversation, f"/control-status/{operation_id}", None, method="GET")
+            else:
+                code, result = send(conversation, "/client/turn-stop", body)
+                operation_id = result.get("operation_id", "")
+            assert code in {200, 202, 503}, (conversation, code, result)
+            if result.get("control_state") == "completed":
+                proof = result["details"]["convergence"]
+                assert result["operation_id"] == operation_id and result["delivery_status"] == "accepted"
+                assert proof["manifest_complete"] and proof["proofs"] == _ALL_PROVEN
+                return operation_id
+            shutdown.wait(0.25)
+        pytest.fail(f"{conversation}/{request_id} has no complete receipt: {code} {result}")
+
+    try:
+        server.start()
+        with ThreadPoolExecutor(8) as admission:
+            originals = list(admission.map(admit, range(count)))
+        _drain(paths)
+        with ThreadPoolExecutor(count + 1) as workers:
+            maintenance = workers.submit(maintain)
+            stops = [workers.submit(stop, original) for original in originals]
+            ready_to_stop.set()
+            try:
+                operation_ids = [future.result() for future in stops]
+            finally:
+                shutdown.set()
+            maintenance.result()
+        assert len(set(operation_ids)) == count
+        for (_, request_id), operation_id in zip(originals, operation_ids, strict=True):
+            receipt = operations.read_gateway_control_operation(paths, operation_id)
+            assert receipt.stop_manifest["candidates"]["requests"] == [request_id]
+            assert receipt.stop_manifest["acted"]["requests"] == [request_id]
+            assert _settled((agent, paths, server), paths.inbox / f"{request_id}.json")
+        assert _obligations((agent, paths, server)) == []
+        assert not list(paths.inbox.glob("*.json")) and not list(paths.processing.glob("*.json"))
+    finally:
+        server.stop()
 
 
 def test_generation_changed_after_snapshot_discovery_protects_successor(gateway):

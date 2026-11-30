@@ -306,11 +306,12 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 # LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按
 #   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
-def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int) -> ActiveShardRead:
-    view = _read_active_shards(inbox, shards, limit=limit, deadline=None)
+def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
+                       include_pending: bool = False) -> ActiveShardRead:
+    view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending)
     if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
         return view
-    return _read_active_shards(inbox, shards, limit=limit,
+    return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending,
                                deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
 
 
@@ -319,26 +320,39 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int) -> A
 #   否则阻塞到该绝对截止（锁等待与 SQLite 忙等共用）。
 # 函数用途: 按给定截止做一次活动索引分片快照读。
 def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
-                        deadline: float | None) -> ActiveShardRead:
+                        deadline: float | None, include_pending: bool) -> ActiveShardRead:
     placeholders = ",".join("?" for _ in shards)
     db_path = _database(inbox)
     try:
         with private_projection_connection(db_path, blocking=deadline is not None, deadline=deadline,
                                            read_only=True) as db:
-            if len(_present_tables(db)) != len(_TABLES):
-                return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
-            complete, generation = db.execute(
-                "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
-            if not complete or _pass_state(db_path).covered != generation:
-                return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
-            frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
-                f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
-            committed = tuple(frontiers.get(shard, (0, 0))[0] for shard in shards)
-            if any(done != applied for done, applied in frontiers.values()):
-                return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
-            names = tuple(name for name, in db.execute(
-                f"SELECT name FROM active_members WHERE shard IN ({placeholders}) ORDER BY name LIMIT ?",
-                (*shards, limit + 1)))
+            db.execute("BEGIN").close()
+            try:
+                if len(_present_tables(db)) != len(_TABLES):
+                    return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
+                complete, generation = db.execute(
+                    "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
+                if not complete or _pass_state(db_path).covered != generation:
+                    return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
+                frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
+                    f"SELECT shard, committed, applied FROM active_frontiers WHERE shard IN ({placeholders})", shards)}
+                committed = tuple(frontiers.get(shard, (0, 0))[0] for shard in shards)
+                pending = any(done != applied for done, applied in frontiers.values())
+                if pending and not include_pending:
+                    return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
+                names = tuple(name for name, in db.execute(
+                    f"SELECT name FROM active_members WHERE shard IN ({placeholders}) ORDER BY name LIMIT ?",
+                    (*shards, limit + 1)))
+                if pending and len(names) <= limit:
+                    # 仅停止完整性复核消费这个超集。意图也按行数限页，避免未决重写放大读量。
+                    intents = [name for name, in db.execute(
+                        f"SELECT name FROM active_intents WHERE shard IN ({placeholders}) LIMIT ?",
+                        (*shards, limit + 1))]
+                    if len(intents) > limit:
+                        return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
+                    names = tuple(sorted(set(names).union(intents))[:limit + 1])
+            finally:
+                db.rollback()
     except _READ_FAILURES as error:
         return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING" if _database_missing(error, db_path)
                                else "STATUS_ACTIVE_INDEX_UNREADABLE")
@@ -372,9 +386,12 @@ def _read_active_frontiers(inbox: Path, shards: tuple[str, ...], *,
     try:
         with private_projection_connection(_database(inbox), blocking=deadline is not None, deadline=deadline,
                                            read_only=True) as db:
-            generation, = db.execute("SELECT generation FROM active_coverage WHERE id=1").fetchone() or ("",)
-            frontiers = dict(db.execute(
-                f"SELECT shard, committed FROM active_frontiers WHERE shard IN ({placeholders})", shards).fetchall())
+            rows = db.execute(f"""SELECT generation, shard, committed FROM active_coverage
+                LEFT JOIN active_frontiers ON shard IN ({placeholders}) WHERE id=1""", shards).fetchall()
+            if not rows:
+                return None
+            generation = rows[0][0]
+            frontiers = {shard: committed for _, shard, committed in rows}
     except _READ_FAILURES:
         return None
     return generation, tuple(frontiers.get(shard, 0) for shard in shards)

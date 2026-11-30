@@ -291,7 +291,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     for turn_id in (_steer_expected_turn_id(scope), expected.turn_id if expected is not None else ""):
         if turn_id:
             requests.add(turn_id)
-    records, complete = _stop_queue_report(paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
+    records, complete, queue_pending = _stop_queue_report(paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
     for record in records:
         if request_id := _record_id(record):
             requests.add(request_id)
@@ -340,6 +340,10 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
                 "late_proof_window_seconds": window,
                 "thread_ids": sorted(thread_ids), "candidates": candidates, "acted": None,
                 **({"turn_claims": turn_claims} if turn_claims else {})}
+    if prepare_fence and complete and queue_pending is not None:
+        manifest["pending_queue_coverage"] = queue_pending
+    elif queue_pending is not None:
+        manifest["complete"] = False
     if prepare_fence:
         # 先持久化原代。进程在 DB 提交后、执行回执写入前退出，重试也不会另选新回合。
         roots, selected = set(), set()
@@ -859,6 +863,21 @@ def stop_runner_freeze_expired(manifest):
     return bool(manifest.get("pending_runner_freeze") and time.time() >= stop_runner_freeze_deadline(manifest))
 
 
+def refresh_stop_queue_coverage(paths, scope, manifest, *, expired):
+    from .control_service import verify_frozen_stop_queue_coverage
+
+    witness = manifest["pending_queue_coverage"]
+    verified = (verify_frozen_stop_queue_coverage(paths, scope, witness, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
+                if manifest["complete"] and not expired else False)
+    if verified is None:
+        return manifest
+    result = {**manifest}
+    result.pop("pending_queue_coverage")
+    if not verified:
+        return _with_delivery_failure(result, "queue_coverage", "window_expired" if expired else "original_scope_unverified")
+    return result
+
+
 def refresh_stop_runner_freeze(agent, scope, manifest):
     from .control_service import _request_agent_for_scope
 
@@ -1119,7 +1138,7 @@ _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids"
                                  "acted_partial", "turn_claims", "runner_refs", "stop_attempts", "stop_requests", "fence_errors",
                                  "pending_database_fence", "stop_started_at", "pending_runner_freeze", "stop_request_generations",
                                  "stop_roots", "pending_first_delivery", "stop_processes", "pty_refs", "pty_acted", "pty_exited",
-                                 "late_proof_window_seconds"})
+                                 "late_proof_window_seconds", "pending_queue_coverage"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -1160,6 +1179,14 @@ def validate_stop_manifest(value: object) -> None:
         raise DataCorruptionError("gateway stop deadline origin is invalid")
     if "pending_runner_freeze" in value and (value["pending_runner_freeze"] is not True or not started):
         raise DataCorruptionError("gateway pending runner freeze is invalid")
+    if "pending_queue_coverage" in value:
+        queue = value["pending_queue_coverage"]
+        if (not started or type(queue) is not dict or set(queue) != {"generation", "frontiers", "names"}
+                or not _string_list([queue["generation"]]) or type(queue["frontiers"]) is not list
+                or not 1 <= len(queue["frontiers"]) <= 4
+                or not all(type(counter) is int and counter >= 0 for counter in queue["frontiers"])
+                or not _string_list(queue["names"]) or len(queue["names"]) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS):
+            raise DataCorruptionError("gateway pending queue coverage is invalid")
     waiting = value.get("pending_database_fence")
     if waiting is not None:
         if (type(waiting) is not dict or set(waiting) != {"inventory_complete", "roots"}
@@ -1580,7 +1607,8 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
 
 def whole_stop_proofs(manifest, known_proofs):
     """有漏读或截断的原清单不能证明全范围；已知目标的 acted 和逐项缺证仍保留。"""
-    return known_proofs if manifest["complete"] else dict.fromkeys(STOP_PROOF_NAMES, False)
+    return (known_proofs if manifest["complete"] and not manifest.get("pending_queue_coverage")
+            else dict.fromkeys(STOP_PROOF_NAMES, False))
 
 
 # LLM: 四项证明只读耐久事实与本进程登记：请求看终态、processing/inbox 记录与中断名；根任务看任务链接、RuntimeDB 执行锁、受管后台
@@ -1631,6 +1659,8 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
             pending.append(("manifest", "runner_refs", ["physical_exit", "capacity_released"]))
     if manifest.get("pending_database_fence"):
         pending.append(("manifest", "database_fence", ["physical_exit", "capacity_released"]))
+    if manifest.get("pending_queue_coverage"):
+        pending.append(("manifest", "queue_coverage", list(STOP_PROOF_NAMES)))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
     details = []
     for kind, target_id, missing in pending[:_STOP_PENDING_DETAIL_RECORDS]:
