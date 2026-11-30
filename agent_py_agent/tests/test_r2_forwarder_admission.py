@@ -217,6 +217,7 @@ def test_native_namespace_admission_and_fd_return():
     child = """
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import time
@@ -238,18 +239,27 @@ def fd_targets():
             result[entry.name] = 'closed during observation'
     return result
 
+def libffi_fds(targets):
+    return {fd: target for fd, target in targets.items()
+            if target.startswith('/') and re.fullmatch(r'libffi[.]so(?:[.][0-9]+)*', Path(target).name)}
+
 address = ('127.0.0.1', urlsplit(os.environ['HTTP_PROXY']).port)
 request = b'GET / HTTP/1.1\\r\\nHost: local.test\\r\\nConnection: close\\r\\n\\r\\n'
 response = b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok'
-baseline = 4  # 标准流和监听器，转发端另外持有 TCP、Unix socket 与 selector。
 with socket.create_connection(address, timeout=5) as first:
     first.sendall(request)
     assert sys.stdin.readline().strip() == 'held'
-    held = fds()
-    assert held == baseline + 3, {'baseline': baseline, 'held': held, 'fds': fd_targets()}
+    held_targets = fd_targets()
+    # ctypes 初始化发生在 accept 前。启用静态跳板的 libffi 会保留一个库文件 FD。
+    runtime_fds = libffi_fds(held_targets)
+    assert len(runtime_fds) <= 1, held_targets
+    baseline = 4 + len(runtime_fds)  # 标准流、监听器与进程级库文件。
+    held = len(held_targets)
+    assert held == baseline + 3, {'baseline': baseline, 'held': held, 'fds': held_targets}
     with socket.create_connection(address, timeout=5) as excess:
         assert excess.recv(1) == b''
-    assert fds() == held, {'held': held, 'fds': fd_targets()}
+    after_excess = fd_targets()
+    assert after_excess == held_targets, {'held': held_targets, 'after_excess': after_excess}
     print('excess refused', flush=True)
     finish = first.makefile('rb')
     with finish:
@@ -257,6 +267,8 @@ with socket.create_connection(address, timeout=5) as first:
 deadline = time.monotonic() + 5
 while fds() != baseline or len(list((proc / 'task').iterdir())) != 1:
     assert time.monotonic() < deadline, {'baseline': baseline, 'fds': fd_targets()}
+returned = fd_targets()
+assert libffi_fds(returned) == runtime_fds, {'held': held_targets, 'returned': returned}
 with socket.create_connection(address, timeout=5) as recovered:
     recovered.sendall(request)
     with recovered.makefile('rb') as stream:

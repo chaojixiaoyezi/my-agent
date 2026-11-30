@@ -91,6 +91,21 @@ def test_request_ids_with_pending_splits_committed_pending_and_unknown_scope(tmp
 
 def test_root_listing_reports_pending_without_waiting_for_creation_guard(tmp_path, monkeypatch):
     manager, run_id = _published_pending_run(tmp_path, monkeypatch)
+    first_page_done = threading.Event()
+    resume_maintenance = threading.Event()
+    original = manager.persistence._maintain_run_index_page
+    first_errors = []
+
+    def observe_first_page():
+        page = original()
+        if not first_page_done.is_set():
+            first_errors.extend(page["errors"])
+            first_page_done.set()
+            # 保留实际锁冲突，等持锁线程退出后再让原维护循环消耗下一次重试。
+            assert resume_maintenance.wait(10)
+        return page
+
+    monkeypatch.setattr(manager.persistence, "_maintain_run_index_page", observe_first_page)
     release, holder = _hold_creation_guard(manager)
     try:
         started = time.monotonic()
@@ -101,10 +116,16 @@ def test_root_listing_reports_pending_without_waiting_for_creation_guard(tmp_pat
         assert [error["run_ids"] for error in pending] == [[run_id]]
         assert pending[0]["error_type"] == "SubagentRunIndexUnavailable"
         assert manager.persistence.run_index.readiness()["pending"], "读路径不在锁外点修"
+        assert first_page_done.wait(5)
+        assert first_errors == [{"run_id": run_id, "error_type": "SubagentCreationGuardBusy"}]
     finally:
-        release.set()
-        holder.join(5)
-    _join_maintenance(manager)
+        try:
+            release.set()
+            holder.join(5)
+            assert not holder.is_alive()
+        finally:
+            resume_maintenance.set()
+            _join_maintenance(manager)
     assert not manager.persistence.run_index.readiness()["pending"], "单飞后台维护在锁空出后完成点修"
     assert not [error for error in manager.list_runs_for_root_report(run_id).load_errors if error.get("pending")]
 

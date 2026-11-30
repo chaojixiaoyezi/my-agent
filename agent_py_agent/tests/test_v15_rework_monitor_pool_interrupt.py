@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread, get_ident
@@ -51,12 +52,21 @@ from agent_py_agent.tests.test_schedule_control import _agent
 from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 
-def _retire_idle_databases(case):
-    # 等本次投影落定。取消监控还会访问本 owner 的容量和子代理索引。
+def _retire_idle_projections(case):
+    # 等待原用量写者退出，再退役两个派生库的停放连接。
     usage = case.store.model_usage
     assert usage.wait_window_sources(5)
-    paths = [usage._source_index().path, case.store.observations._index.path,
-             case.agent.subagents.persistence.run_index.path]
+    paths = (usage._source_index().path, case.store.observations._index.path)
+    held = held_connections_by_db()
+    for path in paths:
+        assert not held.get(str(path.resolve()), {}).get("in_use"), (path, held.get(str(path.resolve())))
+        retire_parked_runtime_connections(path)
+
+
+def _retire_idle_databases(case):
+    _retire_idle_projections(case)
+    # 取消监控还会访问本 owner 的容量和子代理索引。
+    paths = [case.agent.subagents.persistence.run_index.path]
     capacity = owner_capacity_dir(case.agent)
     if capacity is not None:
         paths.append(capacity / OWNER_CAPACITY_DATABASE_NAME)
@@ -196,6 +206,17 @@ print(json.dumps({{'step': {index}}}))
             retire_idle_connections(now=float('inf'), path=capacity_directory / OWNER_CAPACITY_DATABASE_NAME)
 
 
+@contextmanager
+def _hold_script_cleanup(case):
+    # 检查取消后的占位时，阻止当前 worker 越过真正的进程回收边界。
+    case.hold_cleanup.set()
+    try:
+        yield
+    finally:
+        case.hold_cleanup.clear()
+        case.release_cleanup.set()
+
+
 def _schedule(case, name, *, fail=False):
     now = time.time()
     markers = case.markers[name] = []
@@ -309,8 +330,7 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
     _await_step(run, thread, errors)
     binding = case.calls[-1][2]
     _assert_occupied(case, run, binding)
-    case.hold_cleanup.set()
-    try:
+    with _hold_script_cleanup(case):
         if sender == 'cancel_monitor':
             current = case.repo.get_job(run.job['job_id'])
             receipt = cancel_monitor(case.agent, case.repo, current['job_id'], current['version'])
@@ -323,9 +343,6 @@ def test_stop_during_real_script_prevents_later_steps_and_delivery(case, sender)
         # 在执行器进入实际 wait/回收前取证，给并发的 claim 与 worker 两次读取固定同一阶段。
         assert case.cleanup_entered.wait(5), 'stopped script did not reach cleanup'
         _assert_occupied(case, run, binding)
-    finally:
-        case.hold_cleanup.clear()
-        case.release_cleanup.set()
     _join(thread, errors)
     records = case.runs.list_runs(workflow_id=run.workflow_id)
     history, load_errors = case.repo.history(job_id=run.job['job_id'])

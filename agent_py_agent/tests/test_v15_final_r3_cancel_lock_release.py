@@ -26,6 +26,7 @@ from agent_py_agent.tests.test_v15_rework_monitor_pool_interrupt import (
     _assert_done,
     _assert_occupied,
     _await_step,
+    _hold_script_cleanup,
     _join,
     _retire_idle_projections,
     _schedule,
@@ -125,13 +126,15 @@ def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_complet
     assert before['tool_operations'][0]['status'] == 'EXECUTING'
     assert before['resource_locks'] and before['resource_mutations'][0]['state'] == 'MUTATING'
     job = case.repo.get_job(stopped.job['job_id'])
-    receipt = cancel_monitor(case.agent, case.repo, job['job_id'], job['version'])
-    assert receipt['cancellation_status'] == 'cancel_requested'
-    # 接受撤权不等于 worker 退出；当前工具锁不能提前消失。
-    _assert_occupied(case, stopped, binding)
-    in_flight = _rows(repo, attempt_id)
-    assert in_flight['resource_locks']
-    assert repo.get_agent_run_exec_lock(str(run['agent_run_id'])) is None
+    with _hold_script_cleanup(case):
+        receipt = cancel_monitor(case.agent, case.repo, job['job_id'], job['version'])
+        assert receipt['cancellation_status'] == 'cancel_requested'
+        # 接受撤权不等于 worker 退出；当前工具锁不能提前消失。
+        assert case.cleanup_entered.wait(5), 'stopped script did not reach cleanup'
+        _assert_occupied(case, stopped, binding)
+        in_flight = _rows(repo, attempt_id)
+        assert in_flight['resource_locks']
+        assert repo.get_agent_run_exec_lock(str(run['agent_run_id'])) is None
     _join(thread, errors)
     worker_exited_at = time.monotonic()
     assert case.store.tasks.load(stopped.signal.root_task_id).status == 'cancelled'

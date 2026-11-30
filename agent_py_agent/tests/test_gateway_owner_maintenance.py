@@ -277,7 +277,9 @@ def test_h10_h11_cleanup_failure_isolated_before_retention(tmp_path, monkeypatch
 def test_h10_loaded_runtime_cleanup_uses_gateway_commit(
     tmp_path, monkeypatch, maintenance_clock, retention_slice_clock, policy_state,
 ):
+    from agent_py_agent.agent.common.heartbeat import process_start_time
     from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+    from agent_py_agent.agent.runtime_db.operations import holder_is_alive
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -286,6 +288,27 @@ def test_h10_loaded_runtime_cleanup_uses_gateway_commit(
     home = ensure_my_agent_home(tmp_path)
     repo = RuntimeRepository(runtime_db_path(home.owner_home_dir))
     run, attempt, unstarted, executing = _selfheal_unknown(repo)
+    # 原 fixture 的固定 PID 可能属于 CI 上的活进程；用本用例可证明退出的真实持主。
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+    ) as holder:
+        try:
+            start_token = process_start_time(holder.pid) or ""
+            assert holder_is_alive(holder.pid, start_token)
+            holder.communicate(timeout=5)
+            assert holder.returncode == 0
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+    assert not holder_is_alive(holder.pid, start_token)
+    with repo.transaction() as conn:
+        changed = conn.execute(
+            "UPDATE resource_locks SET pid=?, start_token=? WHERE attempt_id=?",
+            (holder.pid, start_token, attempt),
+        )
+        assert changed.rowcount == 1
     policy = json.loads(home.owner_retention_json.read_text())
     policy.update(cache_days=1, legal_hold=policy_state == "legal_hold")
     home.owner_retention_json.write_text(json.dumps(policy))

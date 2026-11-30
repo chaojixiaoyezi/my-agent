@@ -102,7 +102,8 @@ def _assert_event(event, expected_tids):
     assert event["event"] == "gw_exec_low_cpu_saturation"
     assert event["busy"] == event["cap"] == 2
     assert event["cpu_cores"] == 0
-    assert event["low_cpu_seconds"] == event["threshold_seconds"] == 60
+    assert event["threshold_seconds"] == 60
+    assert event["low_cpu_seconds"] == pytest.approx(60)
     rows = event["workers"]
     assert len(rows) == 2 and {row["tid"] for row in rows} == expected_tids
     assert {row["kind"] for row in rows} == {"json.thread"}

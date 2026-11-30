@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,11 +79,36 @@ def test_budget_failure_never_publishes_partial_projection(tmp_path, monkeypatch
     cache = store_module._PROCESS_RECORDS_PROJECTION_CACHE
     assert key not in cache
 
+    caller = threading.current_thread()
+    scan_context = ContextVar("process_projection_budget_probe", default=False)
+    scanner_started = threading.Event()
+    scanner_expired = threading.Event()
+    wait_limit = time.monotonic() + 5.0
+
+    def scan_clock():
+        # 只控制本次提交及其复制上下文中的读者，避免影响共享池里的其他扫描。
+        if not scan_context.get():
+            return time.monotonic()
+        # 提交线程等实际扫描结果，扫描线程独立耗尽预算。
+        if threading.current_thread() is caller:
+            assert time.monotonic() < wait_limit, "等待预算扫描返回超时"
+            return 0.0
+        if scanner_started.is_set():
+            scanner_expired.set()
+            return 1.0
+        scanner_started.set()
+        return 0.0
+
     with monkeypatch.context() as patch:
         if "max_ms" in budget:
-            clock = iter((0.0, 1.0))
-            patch.setattr(store_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
-        records, errors = store.list_records(**budget)
+            patch.setattr(store_module, "time", SimpleNamespace(time=time.time, monotonic=scan_clock))
+        token = scan_context.set(True)
+        try:
+            records, errors = store.list_records(**budget)
+        finally:
+            scan_context.reset(token)
+        if "max_ms" in budget:
+            assert scanner_expired.is_set()
     assert records == [] and len(errors) == 1
     assert errors[0]["error_code"] == "PROCESS_SESSION_LIST_INCOMPLETE"
     assert errors[0]["reason"] == ("deadline" if "max_ms" in budget else "entry_limit")
@@ -90,7 +116,13 @@ def test_budget_failure_never_publishes_partial_projection(tmp_path, monkeypatch
 
     assert store.list_records() == (expected, [])
     cached = cache[key]
-    assert store.list_records(**budget) == (expected, [])
+    with monkeypatch.context() as patch:
+        if "max_ms" in budget:
+            def hot_clock():
+                return 0.0 if threading.current_thread() is caller else time.monotonic()
+
+            patch.setattr(store_module, "time", SimpleNamespace(time=time.time, monotonic=hot_clock))
+        assert store.list_records(**budget) == (expected, [])
     assert cache[key] is cached
 
     expected.append(store.write(_reservation("bg-new")))
