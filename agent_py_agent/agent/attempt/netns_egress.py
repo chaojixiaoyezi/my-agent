@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
@@ -94,6 +95,7 @@ _ABSENT_ERR_MARKERS = (
     "does not exist",
 )
 _AUDIT_COMMENT_PREFIX = "myagent:"
+_NETNS_AUDIT_OP_NAMESPACE = uuid.UUID("c4b7f83e-6b44-4d30-9f5c-88e9b5c64f10")
 
 NetnsCommandRunner = Callable[..., subprocess.CompletedProcess]
 NetnsHostAddrsProbe = Callable[[], str]
@@ -773,21 +775,21 @@ def _nft_port_set(ports: tuple[int, ...]) -> str:
     return "{ " + ", ".join(str(port) for port in ports) + " }"
 
 
-def _safe_comment(decision: str, code: str, rule_label: str) -> str:
+def _audit_action(verdict: str, decision: str, code: str, rule_label: str) -> str:
     clean_rule = re.sub(r"[^a-zA-Z0-9_.:/\[\]-]", "_", rule_label)[:64]
-    return f'counter comment "{_AUDIT_COMMENT_PREFIX}{decision}:{code}:{clean_rule}"'
+    return f'counter {verdict} comment "{_AUDIT_COMMENT_PREFIX}{decision}:{code}:{clean_rule}"'
 
 
 def _emit_cidr_rule(rule: _CompiledCidrRule, verdict: str, *, code: str, prefix: str = "") -> list[str]:
     head = f"{prefix} " if prefix else ""
     base = rule.nft_match()
     decision = "allow" if verdict == "accept" else "deny"
-    comment = _safe_comment(decision, code, rule.label())
+    action = _audit_action(verdict, decision, code, rule.label())
     if rule.port is None:
-        return [f"{head}{base} {comment} {verdict}"]
+        return [f"{head}{base} {action}"]
     return [
-        f"{head}{base} tcp dport {rule.port} {comment} {verdict}",
-        f"{head}{base} udp dport {rule.port} {comment} {verdict}",
+        f"{head}{base} tcp dport {rule.port} {action}",
+        f"{head}{base} udp dport {rule.port} {action}",
     ]
 
 
@@ -798,33 +800,33 @@ def _baseline_drop_lines(*, include_non_lo_guard: bool, gateway_ports: tuple[int
     non_lo = 'oifname != "lo" ' if include_non_lo_guard else ""
     lines = [
         "# Permanent non-overridable metadata & link-local blocklist",
-        f"{head}ip daddr 169.254.0.0/16 {_safe_comment('deny', 'EGRESS_METADATA_BLOCKED', '169.254.0.0/16')} drop",
-        f"{head}ip6 daddr ::ffff:169.254.0.0/112 {_safe_comment('deny', 'EGRESS_METADATA_BLOCKED', '::ffff:169.254.0.0/112')} drop",
-        f"{head}ip6 daddr fe80::/10 {_safe_comment('deny', 'EGRESS_METADATA_BLOCKED', 'fe80::/10')} drop",
-        f"{head}ip daddr 100.100.100.200/32 {_safe_comment('deny', 'EGRESS_METADATA_BLOCKED', '100.100.100.200/32')} drop",
-        f"{head}ip6 daddr fd00:ec2::254/128 {_safe_comment('deny', 'EGRESS_METADATA_BLOCKED', 'fd00:ec2::254/128')} drop",
+        f"{head}ip daddr 169.254.0.0/16 {_audit_action('drop', 'deny', 'EGRESS_METADATA_BLOCKED', '169.254.0.0/16')}",
+        f"{head}ip6 daddr ::ffff:169.254.0.0/112 {_audit_action('drop', 'deny', 'EGRESS_METADATA_BLOCKED', '::ffff:169.254.0.0/112')}",
+        f"{head}ip6 daddr fe80::/10 {_audit_action('drop', 'deny', 'EGRESS_METADATA_BLOCKED', 'fe80::/10')}",
+        f"{head}ip daddr 100.100.100.200/32 {_audit_action('drop', 'deny', 'EGRESS_METADATA_BLOCKED', '100.100.100.200/32')}",
+        f"{head}ip6 daddr fd00:ec2::254/128 {_audit_action('drop', 'deny', 'EGRESS_METADATA_BLOCKED', 'fd00:ec2::254/128')}",
         "# Permanent non-overridable loopback & unspecified blocklist",
-        f"{head}{non_lo}ip daddr 127.0.0.0/8 {_safe_comment('deny', 'EGRESS_LOOPBACK_BLOCKED', '127.0.0.0/8')} drop",
-        f"{head}{non_lo}ip6 daddr ::1/128 {_safe_comment('deny', 'EGRESS_LOOPBACK_BLOCKED', '::1/128')} drop",
-        f"{head}{non_lo}ip6 daddr ::ffff:127.0.0.0/104 {_safe_comment('deny', 'EGRESS_LOOPBACK_BLOCKED', '::ffff:127.0.0.0/104')} drop",
-        f"{head}{non_lo}ip daddr 0.0.0.0/8 {_safe_comment('deny', 'EGRESS_LOOPBACK_BLOCKED', '0.0.0.0/8')} drop",
-        f"{head}{non_lo}ip6 daddr ::/128 {_safe_comment('deny', 'EGRESS_LOOPBACK_BLOCKED', '::/128')} drop",
+        f"{head}{non_lo}ip daddr 127.0.0.0/8 {_audit_action('drop', 'deny', 'EGRESS_LOOPBACK_BLOCKED', '127.0.0.0/8')}",
+        f"{head}{non_lo}ip6 daddr ::1/128 {_audit_action('drop', 'deny', 'EGRESS_LOOPBACK_BLOCKED', '::1/128')}",
+        f"{head}{non_lo}ip6 daddr ::ffff:127.0.0.0/104 {_audit_action('drop', 'deny', 'EGRESS_LOOPBACK_BLOCKED', '::ffff:127.0.0.0/104')}",
+        f"{head}{non_lo}ip daddr 0.0.0.0/8 {_audit_action('drop', 'deny', 'EGRESS_LOOPBACK_BLOCKED', '0.0.0.0/8')}",
+        f"{head}{non_lo}ip6 daddr ::/128 {_audit_action('drop', 'deny', 'EGRESS_LOOPBACK_BLOCKED', '::/128')}",
     ]
     if gateway_ports:
         port_set = _nft_port_set(gateway_ports)
         port_tag = ",".join(str(p) for p in gateway_ports[:4])
-        gw_comment = _safe_comment("deny", "EGRESS_GATEWAY_PORT_BLOCKED", f"gw:{port_tag}")
+        gw_action = _audit_action("drop", "deny", "EGRESS_GATEWAY_PORT_BLOCKED", f"gw:{port_tag}")
         lines.append("# Permanent non-overridable my-agent Gateway bound port drops")
         if gateway_port_drop_mode == "strict":
-            lines.append(f"{head}{non_lo}tcp dport {port_set} {gw_comment} drop")
-            lines.append(f"{head}{non_lo}udp dport {port_set} {gw_comment} drop")
+            lines.append(f"{head}{non_lo}tcp dport {port_set} {gw_action}")
+            lines.append(f"{head}{non_lo}udp dport {port_set} {gw_action}")
         else:
             if host_veth_ip4:
-                lines.append(f"{head}ip daddr {host_veth_ip4} tcp dport {port_set} {gw_comment} drop")
-                lines.append(f"{head}ip daddr {host_veth_ip4} udp dport {port_set} {gw_comment} drop")
+                lines.append(f"{head}ip daddr {host_veth_ip4} tcp dport {port_set} {gw_action}")
+                lines.append(f"{head}ip daddr {host_veth_ip4} udp dport {port_set} {gw_action}")
             if host_veth_ip6:
-                lines.append(f"{head}ip6 daddr {host_veth_ip6} tcp dport {port_set} {gw_comment} drop")
-                lines.append(f"{head}ip6 daddr {host_veth_ip6} udp dport {port_set} {gw_comment} drop")
+                lines.append(f"{head}ip6 daddr {host_veth_ip6} tcp dport {port_set} {gw_action}")
+                lines.append(f"{head}ip6 daddr {host_veth_ip6} udp dport {port_set} {gw_action}")
     return lines
 
 
@@ -838,14 +840,14 @@ def render_netns_nftables_policy(plan: NetnsEgressPlan) -> str:
             f"table inet {topo.table_name} {{",
             "    chain inbound {",
             "        type filter hook input priority filter; policy drop;",
-            f"        {_safe_comment('deny', 'EGRESS_INBOUND_DENIED', 'default')} drop",
+            f"        {_audit_action('drop', 'deny', 'EGRESS_INBOUND_DENIED', 'default')}",
             "    }",
             "    chain forward {",
             "        type filter hook forward priority filter; policy drop;",
             "    }",
             "    chain outbound {",
             "        type filter hook output priority filter; policy drop;",
-            f"        {_safe_comment('deny', 'NETWORK_DISABLED', 'default')} drop",
+            f"        {_audit_action('drop', 'deny', 'NETWORK_DISABLED', 'default')}",
             "    }",
             "}",
             "",
@@ -862,9 +864,9 @@ def render_netns_nftables_policy(plan: NetnsEgressPlan) -> str:
     outbound.append("ct state invalid drop")
     if plan.denied_ports:
         port_set = _nft_port_set(plan.denied_ports)
-        pcomment = _safe_comment("deny", "EGRESS_PORT_DENIED", ",".join(str(p) for p in plan.denied_ports[:4]))
-        outbound.append(f"tcp dport {port_set} {pcomment} drop")
-        outbound.append(f"udp dport {port_set} {pcomment} drop")
+        paction = _audit_action("drop", "deny", "EGRESS_PORT_DENIED", ",".join(str(p) for p in plan.denied_ports[:4]))
+        outbound.append(f"tcp dport {port_set} {paction}")
+        outbound.append(f"udp dport {port_set} {paction}")
     for rule in plan.deny_rules:
         outbound.extend(_emit_cidr_rule(rule, "drop", code="EGRESS_DENYLISTED"))
     outbound.append("ct state established,related accept")
@@ -874,16 +876,16 @@ def render_netns_nftables_policy(plan: NetnsEgressPlan) -> str:
 
     if plan.mode == "public_only":
         for net in _PRIVATE_AND_RESERVED_V4:
-            outbound.append(f"ip daddr {net} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(net))} drop")
+            outbound.append(f"ip daddr {net} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(net))}")
         if not plan.config.benchmark_resolution_allowed:
-            outbound.append(f"ip daddr {_BENCHMARK_V4} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(_BENCHMARK_V4))} drop")
+            outbound.append(f"ip daddr {_BENCHMARK_V4} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(_BENCHMARK_V4))}")
         for net in _PRIVATE_AND_RESERVED_V6:
-            outbound.append(f"ip6 daddr {net} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(net))} drop")
-        outbound.append(f"{_safe_comment('allow', 'EGRESS_ALLOWED', 'public_only')} accept")
+            outbound.append(f"ip6 daddr {net} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(net))}")
+        outbound.append(_audit_action("accept", "allow", "EGRESS_ALLOWED", "public_only"))
     elif plan.mode == "open":
-        outbound.append(f"{_safe_comment('allow', 'EGRESS_ALLOWED', 'open')} accept")
+        outbound.append(_audit_action("accept", "allow", "EGRESS_ALLOWED", "open"))
     else:
-        outbound.append(f"{_safe_comment('deny', 'EGRESS_NOT_ALLOWLISTED', 'default')} drop")
+        outbound.append(_audit_action("drop", "deny", "EGRESS_NOT_ALLOWLISTED", "default"))
 
     indented_outbound = "\n".join(f"        {line}" for line in outbound)
     return "\n".join([
@@ -893,7 +895,7 @@ def render_netns_nftables_policy(plan: NetnsEgressPlan) -> str:
         '        iifname "lo" accept',
         "        ct state established,related accept",
         "        ct state invalid drop",
-        f"        {_safe_comment('deny', 'EGRESS_INBOUND_DENIED', 'default')} drop",
+        f"        {_audit_action('drop', 'deny', 'EGRESS_INBOUND_DENIED', 'default')}",
         "    }",
         "    chain forward {",
         "        type filter hook forward priority filter; policy drop;",
@@ -921,15 +923,15 @@ def render_host_nftables_policy(plan: NetnsEgressPlan) -> str:
             gateway_port_drop_mode="strict",
         ),
         "ct state established,related accept",
-        f"{_safe_comment('deny', 'EGRESS_HOST_INBOUND_DENIED', 'veth_host')} drop",
+        _audit_action("drop", "deny", "EGRESS_HOST_INBOUND_DENIED", "veth_host"),
     ]
     forward: list[str] = [
         f"oifname {veth} ct state established,related accept",
-        f"oifname {veth} {_safe_comment('deny', 'EGRESS_INBOUND_DENIED', 'veth_host')} drop",
+        f"oifname {veth} {_audit_action('drop', 'deny', 'EGRESS_INBOUND_DENIED', 'veth_host')}",
         f"iifname != {veth} return",
     ]
     if not plan.network_access:
-        forward.append(f"{_safe_comment('deny', 'NETWORK_DISABLED', 'veth_host')} drop")
+        forward.append(_audit_action("drop", "deny", "NETWORK_DISABLED", "veth_host"))
     else:
         forward.extend(_baseline_drop_lines(
             include_non_lo_guard=False,
@@ -941,9 +943,9 @@ def render_host_nftables_policy(plan: NetnsEgressPlan) -> str:
         forward.append("ct state invalid drop")
         if plan.denied_ports:
             port_set = _nft_port_set(plan.denied_ports)
-            pcomment = _safe_comment("deny", "EGRESS_PORT_DENIED", ",".join(str(p) for p in plan.denied_ports[:4]))
-            forward.append(f"tcp dport {port_set} {pcomment} drop")
-            forward.append(f"udp dport {port_set} {pcomment} drop")
+            paction = _audit_action("drop", "deny", "EGRESS_PORT_DENIED", ",".join(str(p) for p in plan.denied_ports[:4]))
+            forward.append(f"tcp dport {port_set} {paction}")
+            forward.append(f"udp dport {port_set} {paction}")
         for rule in plan.deny_rules:
             forward.extend(_emit_cidr_rule(rule, "drop", code="EGRESS_DENYLISTED"))
         forward.append("ct state established,related accept")
@@ -951,16 +953,16 @@ def render_host_nftables_policy(plan: NetnsEgressPlan) -> str:
             forward.extend(_emit_cidr_rule(rule, "accept", code="EGRESS_ALLOWLISTED"))
         if plan.mode == "public_only":
             for net in _PRIVATE_AND_RESERVED_V4:
-                forward.append(f"ip daddr {net} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(net))} drop")
+                forward.append(f"ip daddr {net} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(net))}")
             if not plan.config.benchmark_resolution_allowed:
-                forward.append(f"ip daddr {_BENCHMARK_V4} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(_BENCHMARK_V4))} drop")
+                forward.append(f"ip daddr {_BENCHMARK_V4} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(_BENCHMARK_V4))}")
             for net in _PRIVATE_AND_RESERVED_V6:
-                forward.append(f"ip6 daddr {net} {_safe_comment('deny', 'EGRESS_PRIVATE_BLOCKED', str(net))} drop")
-            forward.append(f"{_safe_comment('allow', 'EGRESS_ALLOWED', 'public_only')} accept")
+                forward.append(f"ip6 daddr {net} {_audit_action('drop', 'deny', 'EGRESS_PRIVATE_BLOCKED', str(net))}")
+            forward.append(_audit_action("accept", "allow", "EGRESS_ALLOWED", "public_only"))
         elif plan.mode == "open":
-            forward.append(f"{_safe_comment('allow', 'EGRESS_ALLOWED', 'open')} accept")
+            forward.append(_audit_action("accept", "allow", "EGRESS_ALLOWED", "open"))
         else:
-            forward.append(f"{_safe_comment('deny', 'EGRESS_NOT_ALLOWLISTED', 'default')} drop")
+            forward.append(_audit_action("drop", "deny", "EGRESS_NOT_ALLOWLISTED", "default"))
 
     return "\n".join([
         f"table inet {topo.host_table_name} {{",
@@ -1198,6 +1200,38 @@ class NetnsTeardownReport:
     errors: tuple[str, ...] = ()
     audit_flushed: int = 0
     audit_dropped: int = 0
+    audit_errors: int = 0
+    audit_pending: int = 0
+
+
+@dataclass(frozen=True)
+class _PendingAuditEvent:
+    operation_id: str
+    owner_id: str
+    decision: str
+    code: str
+    policy_mode: str
+    host: str
+    port: int
+    attempt_id: str
+    policy_sha256: str
+    packets: int
+    direction: str
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "operation_id": self.operation_id,
+            "owner_id": self.owner_id,
+            "decision": self.decision,
+            "code": self.code,
+            "policy_mode": self.policy_mode,
+            "host": self.host,
+            "port": self.port,
+            "attempt_id": self.attempt_id,
+            "policy_sha256": self.policy_sha256,
+            "packets": self.packets,
+            "direction": self.direction,
+        }
 
 
 def _is_already_absent_error(stderr: str) -> bool:
@@ -1296,7 +1330,16 @@ class NetnsEgressHandle:
         self._host_nft_cleaned = False
         self._veth_cleaned = False
         self._netns_cleaned = False
+        self._lease_released = subnet_lease is None
+        self._teardown_attempted = False
         self._last_packet_counts: dict[tuple[str, str, str], int] = {}
+        self._pending_audit: list[_PendingAuditEvent] = []
+        spool_suffix = plan.topology.netns_name if plan.topology is not None else secrets.token_hex(4)
+        self._spool_path: Path | None = (
+            Path(plan.host_root) / "data" / "egress-audit" / f"netns-pending-{spool_suffix}.jsonl"
+            if plan.host_root
+            else None
+        )
         self._finalizer = weakref.finalize(self, self._finalize_cleanup)
 
     def _finalize_cleanup(self) -> None:
@@ -1348,17 +1391,54 @@ class NetnsEgressHandle:
                     docs.append(parsed)
         return docs
 
-    def flush_netns_audit(
+    def _kernel_cleaned_locked(self) -> bool:
+        return (
+            (not self.host_nft_loaded or self._host_nft_cleaned)
+            and (not self.veth_created or self._veth_cleaned)
+            and (not self.netns_created or self._netns_cleaned)
+        )
+
+    def _sync_audit_spool_locked(self) -> None:
+        spool_path = self._spool_path
+        if spool_path is None:
+            return
+        max_spool_records = 256
+        try:
+            if not self._pending_audit:
+                if spool_path.exists():
+                    spool_path.unlink()
+                return
+            spool_path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [
+                json.dumps(event.to_record(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                for event in self._pending_audit[:max_spool_records]
+            ]
+            fd, tmp_name = tempfile.mkstemp(prefix=".netns-audit-spool-", dir=str(spool_path.parent))
+            try:
+                os.chmod(tmp_name, 0o600)
+                os.write(fd, ("\n".join(lines) + "\n").encode("utf-8"))
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_name, spool_path)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+        except OSError:
+            return
+
+    def _flush_netns_audit_locked(
         self,
         *,
         counter_source: NetnsCounterSource | None = None,
         max_events: int | None = None,
     ) -> dict[str, int]:
-        """增量读取 nftables 规则数据包计数并写入 EgressAuditStore。"""
         if not self.plan.host_root or not self.plan.owner_id:
-            return {"emitted": 0, "dropped": 0, "errors": 0}
+            return {"emitted": 0, "dropped": 0, "errors": 0, "pending": len(self._pending_audit)}
         policy_mode = self.plan.mode if self.plan.mode in ("open", "public_only", "allowlist") else "allowlist"
         cap = self.plan.config.audit_flush_max_events if max_events is None else max(1, int(max_events))
+        spool_cap = 256
         prev_source = self._counter_source
         if counter_source is not None:
             self._counter_source = counter_source
@@ -1367,7 +1447,7 @@ class NetnsEgressHandle:
         finally:
             self._counter_source = prev_source
 
-        deltas: list[tuple[tuple[str, str, str], int, str, str, str]] = []
+        deltas: list[tuple[tuple[str, str, str], int, int, str, str, str]] = []
         for doc in docs:
             for table, chain, comment, packets in _extract_nft_rule_counters(doc):
                 key = (table, chain, comment)
@@ -1379,125 +1459,227 @@ class NetnsEgressHandle:
                 if parsed is None:
                     continue
                 decision, code, rule_label = parsed
-                deltas.append((key, delta, decision, code, rule_label))
+                deltas.append((key, previous, packets, decision, code, rule_label))
 
-        if not deltas:
-            return {"emitted": 0, "dropped": 0, "errors": 0}
-
-        from .egress_audit import EgressAuditStore, EgressAuditUnavailable
-
-        store = EgressAuditStore(Path(self.plan.host_root))
-        emitted = 0
+        netns_name = self.topology.netns_name if self.topology is not None else ""
         dropped = 0
-        errors = 0
-        for key, delta, decision, code, rule_label in deltas:
-            if emitted >= cap:
+        admitted = 0
+        for key, previous, packets, decision, code, rule_label in deltas:
+            if admitted >= cap or len(self._pending_audit) >= spool_cap:
                 dropped += 1
                 continue
-            _table, chain, _comment = key
+            table, chain, comment = key
             direction = "inbound" if chain == "inbound" else ("forward" if chain == "forward" else "outbound")
             host, port = _extract_host_port_from_rule(rule_label)
-            try:
-                store.append_broker_decision(
+            op_seed = (
+                f"{self.plan.owner_id}|{netns_name}|{self.plan.attempt_id}|"
+                f"{table}|{chain}|{comment}|{previous}|{packets}"
+            )
+            op_id = uuid.uuid5(_NETNS_AUDIT_OP_NAMESPACE, op_seed).hex
+            self._pending_audit.append(
+                _PendingAuditEvent(
+                    operation_id=op_id,
                     owner_id=self.plan.owner_id,
                     decision=decision,
                     code=code,
                     policy_mode=policy_mode,
                     host=host,
                     port=port,
-                    protocol="netns",
                     attempt_id=self.plan.attempt_id,
                     policy_sha256=self.plan.policy_sha256,
-                    packets=delta,
+                    packets=packets - previous,
                     direction=direction,
                 )
-                self._last_packet_counts[key] = self._last_packet_counts.get(key, 0) + delta
+            )
+            self._last_packet_counts[key] = packets
+            admitted += 1
+
+        if not self._pending_audit:
+            self._sync_audit_spool_locked()
+            return {"emitted": 0, "dropped": dropped, "errors": 0, "pending": 0}
+
+        from .egress_audit import EgressAuditStore, EgressAuditUnavailable
+
+        store = EgressAuditStore(Path(self.plan.host_root))
+        emitted = 0
+        errors = 0
+        remaining: list[_PendingAuditEvent] = []
+        for event in self._pending_audit:
+            try:
+                store.append_broker_decision(
+                    owner_id=event.owner_id,
+                    decision=event.decision,
+                    code=event.code,
+                    policy_mode=event.policy_mode,
+                    host=event.host,
+                    port=event.port,
+                    protocol="netns",
+                    attempt_id=event.attempt_id,
+                    policy_sha256=event.policy_sha256,
+                    packets=event.packets,
+                    direction=event.direction,
+                    operation_id=event.operation_id,
+                )
                 emitted += 1
             except (EgressAuditUnavailable, ValueError):
                 errors += 1
+                remaining.append(event)
+        self._pending_audit = remaining
+        self._sync_audit_spool_locked()
         if dropped:
             _LOGGER.warning("netns_audit_flush_capped owner=%s emitted=%d dropped=%d", self.plan.owner_id, emitted, dropped)
-        return {"emitted": emitted, "dropped": dropped, "errors": errors}
+        return {"emitted": emitted, "dropped": dropped, "errors": errors, "pending": len(self._pending_audit)}
+
+    def flush_netns_audit(
+        self,
+        *,
+        counter_source: NetnsCounterSource | None = None,
+        max_events: int | None = None,
+    ) -> dict[str, int]:
+        """增量读取 nftables 规则数据包计数并写入 EgressAuditStore（支持故障冻结重放）。"""
+        finalize_cb: Callable[[NetnsEgressHandle], None] | None = None
+        with self._lock:
+            stats = self._flush_netns_audit_locked(counter_source=counter_source, max_events=max_events)
+            if (
+                self._teardown_attempted
+                and not self._torn_down
+                and self._kernel_cleaned_locked()
+                and self._lease_released
+                and not self._pending_audit
+                and stats["errors"] == 0
+            ):
+                self._torn_down = True
+                self._finalizer.detach()
+                if self.topology is not None:
+                    self._report = NetnsTeardownReport(
+                        ok=True,
+                        netns_name=self.topology.netns_name,
+                        veth_host=self.topology.veth_host,
+                        steps=("flush_netns_audit",),
+                        errors=(),
+                        audit_flushed=stats["emitted"],
+                        audit_dropped=stats["dropped"],
+                        audit_errors=0,
+                        audit_pending=0,
+                    )
+                finalize_cb = self._on_close
+        if finalize_cb is not None:
+            finalize_cb(self)
+        return stats
 
     def teardown(self) -> NetnsTeardownReport:
+        finalize_cb: Callable[[NetnsEgressHandle], None] | None = None
         with self._lock:
             if self._torn_down and self._report is not None:
                 return self._report
+            self._teardown_attempted = True
             topo = self.topology
             if topo is None:
+                steps_no_topo: list[str] = []
+                errors_no_topo: list[str] = []
+                if not self._lease_released and self._subnet_lease is not None:
+                    steps_no_topo.append("release_subnet_lease")
+                    try:
+                        self._subnet_lease.release()
+                        self._lease_released = True
+                    except OSError as exc:
+                        errors_no_topo.append(f"release_subnet_lease:{type(exc).__name__}:{exc}")
+                all_cleaned = self._lease_released
+                self._report = NetnsTeardownReport(
+                    ok=all_cleaned,
+                    netns_name="",
+                    veth_host="",
+                    steps=tuple(steps_no_topo),
+                    errors=tuple(errors_no_topo),
+                )
+                if not all_cleaned:
+                    return self._report
                 self._torn_down = True
                 self._finalizer.detach()
-                if self._subnet_lease is not None:
-                    self._subnet_lease.release()
-                self._report = NetnsTeardownReport(True, "", "")
-                return self._report
+                finalize_cb = self._on_close
+            else:
+                audit_stats = {"emitted": 0, "dropped": 0, "errors": 0, "pending": len(self._pending_audit)}
+                if (
+                    (self.host_nft_loaded and not self._host_nft_cleaned)
+                    or (self.ns_nft_loaded and not self._netns_cleaned)
+                    or self._pending_audit
+                ):
+                    try:
+                        audit_stats = self._flush_netns_audit_locked()
+                    except Exception:  # noqa: BLE001 - 审计异常不阻断内核资源与租约回收
+                        audit_stats["errors"] += 1
+                        audit_stats["pending"] = len(self._pending_audit)
 
-            audit_stats = {"emitted": 0, "dropped": 0, "errors": 0}
-            if (self.host_nft_loaded and not self._host_nft_cleaned) or (self.ns_nft_loaded and not self._netns_cleaned):
-                try:
-                    audit_stats = self.flush_netns_audit()
-                except Exception:  # noqa: BLE001 - 审计刷新失败不阻断内核资源回收
-                    audit_stats["errors"] += 1
+                steps: list[str] = []
+                errors: list[str] = []
 
-            steps: list[str] = []
-            errors: list[str] = []
+                if self.host_nft_loaded and not self._host_nft_cleaned:
+                    steps.append("delete_host_nft")
+                    ok, err = self._run_cleanup_step(
+                        "delete_host_nft",
+                        [self._nft_path, "delete", "table", "inet", topo.host_table_name],
+                    )
+                    if ok:
+                        self._host_nft_cleaned = True
+                    else:
+                        errors.append(err)
 
-            if self.host_nft_loaded and not self._host_nft_cleaned:
-                steps.append("delete_host_nft")
-                ok, err = self._run_cleanup_step(
-                    "delete_host_nft",
-                    [self._nft_path, "delete", "table", "inet", topo.host_table_name],
+                if self.veth_created and not self._veth_cleaned:
+                    steps.append("delete_veth_host")
+                    ok, err = self._run_cleanup_step(
+                        "delete_veth_host",
+                        [self._ip_path, "link", "del", topo.veth_host],
+                    )
+                    if ok:
+                        self._veth_cleaned = True
+                    else:
+                        errors.append(err)
+
+                if self.netns_created and not self._netns_cleaned:
+                    steps.append("delete_netns")
+                    ok, err = self._run_cleanup_step(
+                        "delete_netns",
+                        [self._ip_path, "netns", "del", topo.netns_name],
+                    )
+                    if ok:
+                        self._netns_cleaned = True
+                    else:
+                        errors.append(err)
+
+                kernel_cleaned = self._kernel_cleaned_locked()
+                if kernel_cleaned and not self._lease_released and self._subnet_lease is not None:
+                    steps.append("release_subnet_lease")
+                    try:
+                        self._subnet_lease.release()
+                        self._lease_released = True
+                    except OSError as exc:
+                        errors.append(f"release_subnet_lease:{type(exc).__name__}:{exc}")
+
+                audit_pending = len(self._pending_audit)
+                audit_errors = int(audit_stats.get("errors", 0))
+                if audit_pending > 0 or audit_errors > 0:
+                    errors.append(f"flush_netns_audit:pending={audit_pending}:errors={audit_errors}")
+
+                all_cleaned = kernel_cleaned and self._lease_released and audit_pending == 0 and audit_errors == 0
+                self._report = NetnsTeardownReport(
+                    ok=all_cleaned,
+                    netns_name=topo.netns_name,
+                    veth_host=topo.veth_host,
+                    steps=tuple(steps),
+                    errors=tuple(errors),
+                    audit_flushed=int(audit_stats.get("emitted", 0)),
+                    audit_dropped=int(audit_stats.get("dropped", 0)),
+                    audit_errors=audit_errors,
+                    audit_pending=audit_pending,
                 )
-                if ok:
-                    self._host_nft_cleaned = True
-                else:
-                    errors.append(err)
+                if not all_cleaned:
+                    return self._report
 
-            if self.veth_created and not self._veth_cleaned:
-                steps.append("delete_veth_host")
-                ok, err = self._run_cleanup_step(
-                    "delete_veth_host",
-                    [self._ip_path, "link", "del", topo.veth_host],
-                )
-                if ok:
-                    self._veth_cleaned = True
-                else:
-                    errors.append(err)
-
-            if self.netns_created and not self._netns_cleaned:
-                steps.append("delete_netns")
-                ok, err = self._run_cleanup_step(
-                    "delete_netns",
-                    [self._ip_path, "netns", "del", topo.netns_name],
-                )
-                if ok:
-                    self._netns_cleaned = True
-                else:
-                    errors.append(err)
-
-            all_cleaned = (
-                (not self.host_nft_loaded or self._host_nft_cleaned)
-                and (not self.veth_created or self._veth_cleaned)
-                and (not self.netns_created or self._netns_cleaned)
-            )
-            self._report = NetnsTeardownReport(
-                ok=all_cleaned,
-                netns_name=topo.netns_name,
-                veth_host=topo.veth_host,
-                steps=tuple(steps),
-                errors=tuple(errors),
-                audit_flushed=audit_stats["emitted"],
-                audit_dropped=audit_stats["dropped"],
-            )
-            if not all_cleaned:
-                return self._report
-
-            self._torn_down = True
-            self._finalizer.detach()
-            if self._subnet_lease is not None:
-                self._subnet_lease.release()
-        if self._on_close is not None:
-            self._on_close(self)
+                self._torn_down = True
+                self._finalizer.detach()
+                finalize_cb = self._on_close
+        if finalize_cb is not None:
+            finalize_cb(self)
         return self._report
 
     def _run_cleanup_step(self, label: str, argv: list[str]) -> tuple[bool, str]:
@@ -1690,6 +1872,19 @@ class NetnsEgressManager:
         with self._lock:
             handles = list(self._handles)
         return tuple(handle.teardown() for handle in handles)
+
+    def flush_pending_audit(self) -> dict[str, int]:
+        """重试所有待清理或运行中句柄的冻结审计批次，并在收口条件满足时完成注销。"""
+        with self._lock:
+            handles = list(self._handles)
+        totals = {"emitted": 0, "dropped": 0, "errors": 0, "pending": 0}
+        for handle in handles:
+            stats = handle.flush_netns_audit()
+            totals["emitted"] += int(stats.get("emitted", 0))
+            totals["dropped"] += int(stats.get("dropped", 0))
+            totals["errors"] += int(stats.get("errors", 0))
+            totals["pending"] += int(stats.get("pending", 0))
+        return totals
 
 
 _DEFAULT_NETNS_LOCK = threading.Lock()
