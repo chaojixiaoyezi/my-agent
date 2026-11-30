@@ -133,7 +133,7 @@ def test_requeue_with_a_deferred_registration_between_the_lookups_is_never_idle(
     payload, source, target = _running_request(paths)
     requeued = _requeue_payload(payload, source)
     assert _state(_snapshot(paths, root)[0]) == "running"
-    fired = _straddle_stamp(monkeypatch, recovery_pending_index, source,
+    fired = _straddle_stamp(monkeypatch, control_service, source,
                             lambda: _deferred_requeue(monkeypatch, source, target, requeued))
     result, _coverage = _snapshot(paths, root)
     assert fired and target.is_file() and not source.exists()
@@ -149,7 +149,7 @@ def test_requeue_whose_intent_the_lane_already_applied_is_never_idle(spool, monk
         # 写者已登记意图、尚未 rename；后台此时把意图转成成员并追平已应用前沿。
         request_active_index.reconcile_active_slice(paths.inbox, wait=True)
         assert _rows(paths, "SELECT name FROM active_intents") == []
-        fired = _straddle_stamp(monkeypatch, recovery_pending_index, source, lambda: source.replace(target))
+        fired = _straddle_stamp(monkeypatch, control_service, source, lambda: source.replace(target))
         result, _coverage = _snapshot(paths, root)
     assert fired and target.is_file()
     assert result["ok"] is True and _state(result) == "queued", result

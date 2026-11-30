@@ -59,6 +59,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     close_runtime_connection,
     guarded_runtime_connect,
+    retire_parked_runtime_connections,
 )
 from agent_py_agent.agent.runtime_schema import (
     apply_runtime_migrations,
@@ -1103,6 +1104,8 @@ def _case(tmp_path, kind):
         index = SessionListIndex(root, kind='thread', reader=lambda path: ({}, None))
     with index._connection() as conn:
         conn.execute('SELECT 1').fetchone()
+    # 先关闭种子连接，再注入冷库故障，避免 SQLite 清理旧 WAL 或回写缓存页改变测试物证。
+    retire_parked_runtime_connections(index.path)
     return index
 
 

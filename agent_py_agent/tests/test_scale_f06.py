@@ -171,6 +171,8 @@ def test_usage_corrupt_projection_rebuilds_exact_totals(tmp_path):
         _request(thread, f"old-{n}")).to_dict()) + "\n" for n in range(300)))
     for _ in range(4):
         assert store.model_usage.summary(thread.thread_id)["event_count"] == 300
+    # 模拟重开前的冷库损坏，先退役摘要读取留下的物理连接。
+    _retire_idle_usage_indexes(store, thread.thread_id)
     store.model_usage._index(thread.thread_id).path.write_bytes(b"not sqlite")
     reopened = ConversationStore(store.storage.root)
     for _ in range(4):
