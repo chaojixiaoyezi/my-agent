@@ -407,6 +407,13 @@ def _anchor_matches(descriptor: int, offset: int, anchor: bytes) -> bool:
     return os.read(descriptor, len(anchor)) == anchor
 
 
+def _anchors_match(descriptor: int, snapshot: _Snapshot) -> bool:
+    tail_offset = snapshot.generation.size - len(snapshot.tail_anchor)
+    return _anchor_matches(descriptor, 0, snapshot.head_anchor) and (
+        tail_offset == 0 or _anchor_matches(descriptor, tail_offset, snapshot.tail_anchor)
+    )
+
+
 def _can_resume(descriptor: int, old: _Snapshot, new: _Generation) -> bool:
     previous = old.generation
     if new.size <= previous.size or (
@@ -415,10 +422,7 @@ def _can_resume(descriptor: int, old: _Snapshot, new: _Generation) -> bool:
         return False
     # 宿主写者持原账本锁，只向当前 inode 追加。边界见证可发现封尾截断、
     # 前缀重建和旧文件脱链，任意外部原地改写中段后增大文件不属于此协议。
-    return (
-        _anchor_matches(descriptor, 0, old.head_anchor)
-        and _anchor_matches(descriptor, previous.size - len(old.tail_anchor), old.tail_anchor)
-    )
+    return _anchors_match(descriptor, old)
 
 
 def _scan(descriptor: int, generation: _Generation, old: _Snapshot | None, provider: str) -> _Snapshot:
@@ -480,7 +484,8 @@ def _load(root, parts, provider, cached: _Snapshot | None) -> _Snapshot | None:
     except FileNotFoundError:
         return None
     try:
-        if cached is not None and cached.generation == before:
+        # 部分文件系统的同一时间刻度可包含多次同长度写入。
+        if cached is not None and cached.generation == before and _anchors_match(descriptor, cached):
             candidate = cached
         else:
             resume = cached if cached is not None and _can_resume(descriptor, cached, before) else None
@@ -500,7 +505,7 @@ def _load(root, parts, provider, cached: _Snapshot | None) -> _Snapshot | None:
 
 
 def read_provider_identity_projection(root: Path, provider: str) -> ProviderIdentityProjection:
-    """安全读取同一账本。稳定投影无正文读，追加只读边界见证和新字节。"""
+    """安全读取同一账本。复用时核验固定边界，追加时仅续读新字节。"""
     if not _safe_id(provider):
         raise ValueError("invalid provider identity ledger name")
     root = Path(root).expanduser().absolute()

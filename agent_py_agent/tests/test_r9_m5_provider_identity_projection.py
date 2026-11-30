@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -65,9 +66,10 @@ def test_large_ledger_incremental_append_and_unchanged_snapshot(tmp_path, monkey
     assert original.errors == ()
     read_sizes.clear()
     assert _read(tmp_path) is original
-    assert not read_sizes
+    assert sum(read_sizes) == 2 * projection._ANCHOR_BYTES
 
     suffix = _encode(_record("ou_00000", "新名字", owner_id="ou_other"))
+    read_sizes.clear()
     _append(path, suffix)
     updated = _read(tmp_path)
     assert sum(read_sizes) == len(suffix) + 2 * projection._ANCHOR_BYTES
@@ -176,6 +178,23 @@ def test_same_size_rewrite_shrink_anchor_break_growth_and_new_inode(tmp_path):
     rotated = _read(tmp_path)
     assert rotated.latest("ou_Short") is None
     assert rotated.latest("ou_Replacement") is not None
+
+
+def test_equal_metadata_rewrite_does_not_reuse_stale_projection(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, _encode(_record(name="before")))
+    original_stat = path.stat()
+    make_generation = projection._generation
+
+    def same_file_timestamp(info, parents, changed_ns):
+        generation = make_generation(info, parents, changed_ns)
+        return replace(generation, mtime_ns=original_stat.st_mtime_ns, ctime_ns=original_stat.st_ctime_ns)
+
+    monkeypatch.setattr(projection, "_generation", same_file_timestamp)
+    previous = _read(tmp_path)
+    path.write_bytes(_encode(_record(name="change")))
+    assert (path.stat().st_ino, path.stat().st_size) == (original_stat.st_ino, original_stat.st_size)
+    assert _read(tmp_path).latest("ou_One")["display_name"] == "change"
+    assert previous.latest("ou_One")["display_name"] == "before"
 
 
 def test_reopens_exact_parent_chain_during_concurrent_atomic_replace(tmp_path, monkeypatch):
