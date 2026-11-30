@@ -464,6 +464,76 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
         server.stop()
 
 
+@pytest.mark.parametrize("retained_claim", [False, True])
+def test_published_queue_stop_fence_prevents_claim_before_control_delivery(gateway, monkeypatch, retained_claim):
+    from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.gateway_parts.recovery import requeue_current_processing_request
+    from agent_py_agent.agent.gateway_parts.request_binding import (
+        GatewayActiveTurnTransition,
+        GatewayTaskBindingWriter,
+    )
+    from agent_py_agent.tests.test_stop_convergence_state_machine import _thread
+
+    agent, paths, _ = gateway
+    original = _ask(gateway, "queued-before-fence")
+    if retained_claim:
+        claimed = claim_request(paths, original)
+        assert claimed is not None and claimed.lease_epoch == 1
+        thread = _thread(gateway)
+        writer = GatewayTaskBindingWriter(claimed.path, original.stem, execution_attempt_id=claimed.execution_attempt_id)
+        assert writer.bind_conversation_claim(thread.thread_id)
+        transition = GatewayActiveTurnTransition(claimed.path, original.stem, claimed.execution_attempt_id)
+        assert requeue_current_processing_request(
+            paths, claimed, transition, preserve_priority=True, deferred_reason="GATEWAY_HISTORY_INDEX_PENDING",
+            conversation_store=agent.conversation_store,
+            history_preparation={"thread_id": thread.thread_id, "owner_id": agent.home_paths.owner_id},
+        )
+        pending = read_json_file(original)
+        assert pending.get("conversation_claim") and not pending.get("execution_attempt_id")
+        monkeypatch.setattr(queue_service, "_claim_wall_now", lambda: pending["not_before_at"] + 1)
+
+    fence_published, release_control = Event(), Event()
+    publish = stop_convergence.publish_stop_manifest
+    observed = []
+
+    def pause(agent, paths, scope, manifest, stop_id, **kwargs):
+        frozen = publish(agent, paths, scope, manifest, stop_id, **kwargs)
+        stored = read_json_file(_receipt_path(gateway, stop_id))
+        assert stored["state"] == "prepared"
+        assert stored["stop_manifest"]["stop_requests"] == [original.stem]
+        assert read_json_file(original)["tool_stop_fence"] == stop_id
+        observed.append(stop_id)
+        fence_published.set()
+        assert release_control.wait(6)
+        return frozen
+
+    monkeypatch.setattr(stop_convergence, "publish_stop_manifest", pause)
+    with ThreadPoolExecutor(1) as worker:
+        operation = worker.submit(_stop, gateway, "stop-before-dispatch-claim")
+        try:
+            assert fence_published.wait(6)
+            assert claim_request(paths, original) is None
+            assert not (paths.processing / original.name).exists()
+            if retained_claim:
+                pending = read_json_file(original)
+                assert pending["lease_epoch"] == 1 and pending["cancel_requested"] is True
+                assert pending["turn_phase"] == "closing"
+                assert not (paths.terminal / original.name).exists()
+            else:
+                assert _settled(gateway, original)
+        finally:
+            release_control.set()
+        code, final = operation.result(timeout=10)
+    assert code == 200 and final["operation_id"] == observed[0], final
+    assert final["control_state"] == "completed"
+    assert final["details"]["convergence"]["proofs"] == _ALL_PROVEN
+    assert _settled(gateway, original)
+    terminal = read_json_file(paths.terminal / original.name)
+    assert terminal["tool_stop_fence"] == observed[0]
+    assert terminal.get("lease_epoch", 0) == int(retained_claim)
+    assert not terminal.get("execution_attempt_id")
+
+
 @pytest.mark.parametrize("claimed_before_freeze,reclaimed,with_pty", [
     (False, False, False), (False, True, False),
     pytest.param(True, False, False, id="frozen-first-transport"),

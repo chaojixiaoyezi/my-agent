@@ -276,6 +276,19 @@ class QueuedStopCleanupPending(RecoverableRuntimeError):
     error_code = "GATEWAY_QUEUED_STOP_CLEANUP_PENDING"
 
 
+def mark_request_stopping_payload(payload: dict, *, user_id: str, now: float) -> dict:
+    """生成原取消记录，由各调用者在原回合锁内核对身份并提交。"""
+    return {
+        **payload,
+        "cancel_requested": True,
+        "cancel_requested_at": now,
+        "cancel_requested_by": user_id,
+        "control_status": "stopping",
+        "turn_phase": "closing",
+        "updated_at": now,
+    }
+
+
 def finish_settled_pending_stop_locked(payload: dict, request_id: str, conversation_store: object | None) -> None:
     """以调用方在原 T 内核实的排队终态重试原车道清理。"""
     from .recovery import _finish_gateway_conversation_claim
@@ -402,6 +415,10 @@ def claim_request(
             if observation['status'] == 'protected':
                 return None
             if settle_pending_stop_locked(paths, request_path, pending_payload):
+                return None
+            if (pending_payload.get("tool_stop_fence") and pending_payload.get("cancel_requested") is True
+                    and pending_payload.get("turn_phase") == "closing"):
+                # 需要原会话存储的排队取消由原停止车道结清；不能因结清暂缓而开启新租约。
                 return None
             from .recovery import history_preparation_waiting
 

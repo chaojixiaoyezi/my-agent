@@ -3850,6 +3850,7 @@ def _mark_request_stopping_locked(
     scope: GatewayControlScope,
     *, queued_paths: GatewayPaths | None = None, conversation_store=None,
 ) -> tuple[bool, str, dict]:
+    from .queue_service import mark_request_stopping_payload, settle_pending_stop_locked
 
     request_id = _record_id(active)
     updated_ref = [False]
@@ -3875,26 +3876,13 @@ def _mark_request_stopping_locked(
                     return current
         if not _request_matches_scope(current, scope) or not _request_accepts_active_input(fresh):
             return current
-        now = time.time()
-        current.update(
-            {
-                "cancel_requested": True,
-                "cancel_requested_at": now,
-                "cancel_requested_by": scope.user_id,
-                "control_status": "stopping",
-                "turn_phase": "closing",
-                "updated_at": now,
-            }
-        )
         updated_ref[0] = True
-        return current
+        return mark_request_stopping_payload(current, user_id=scope.user_id, now=time.time())
 
     try:
         if active.path is None:
             raise FileNotFoundError(request_id)
         if queued_paths is not None:
-            from .queue_service import settle_pending_stop_locked
-
             # 已有取消标记的原排队记录可由同一 owner 补交其终态。
             committed = dict(active.payload)
             if not stop_request_generation_allowed(request_id, committed):

@@ -804,6 +804,7 @@ def _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots):
     from .control_service import _stop_request_owner_matches, _stop_request_thread_id
     from .io import update_json_file_atomic
     from .owner_retention import gateway_terminal_exists
+    from .queue_service import mark_request_stopping_payload
     from .request_binding import gateway_runtime_authority
 
     name = f"{request_id}.json"
@@ -826,7 +827,13 @@ def _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots):
         binding = gateway_runtime_authority(payload, request_id)
         if binding:
             roots.add((thread, binding["agent_run_id"], binding["attempt_id"]))
-        return {**payload, "tool_stop_fence": stop_id}
+        fenced = {**payload, "tool_stop_fence": stop_id}
+        if (path.parent == paths.inbox and payload.get("status", "pending") == "pending"
+                and not payload.get("execution_attempt_id")
+                and not (payload.get("cancel_requested") is True and payload.get("turn_phase") == "closing")):
+            # 在同一个 T 内完成原待领项的取消写入，领取车道只能结清这个原件。
+            return mark_request_stopping_payload(fenced, user_id=scope.user_id, now=time.time())
+        return fenced
 
     try:
         update_json_file_atomic(path, fence, require_existing=True, blocking=False)
