@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import contextvars
 import inspect
-import random
-import sys
 import threading
 import time
 import types
@@ -35,10 +33,6 @@ BURST_ITEM_COUNT = 600
 BURST_POOL_MAX_THREADS = 64
 # 中断/完成竞争轮数（10^4）。
 INTERRUPT_RACE_ROUNDS = 10_000
-# 竞争用例里中断方与工作项各自随机空转的最大迭代数，用来把中断打在开始前、运行中、结束后三个时段。
-RACE_SPIN_MAX_ITERATIONS = 3000
-# 竞争用例期间的解释器线程切换间隔（1 µs）：有 GIL 的构建默认 5 ms 才切换，两侧空转无法交错；无 GIL 构建不受影响。
-RACE_SWITCH_INTERVAL_SECONDS = 1e-6
 # 阻塞等待的上限秒数。
 WAIT_SECONDS = 10
 # 观察预备态工作项“确实没人运行”的等待秒数。
@@ -69,12 +63,6 @@ def _wait_waiters(queue: CancellableWorkQueue, count: int) -> None:
 # 函数用途: 等到池里至少 count 个 worker 空闲挂起（可接手）。
 def _wait_parked(pool: WorkItemPool, count: int = 1) -> None:
     _wait_waiters(pool._queue, count)
-
-
-# 函数用途: 忙等指定迭代数，制造亚毫秒级的时序差。
-def _spin(iterations: int) -> None:
-    for _ in range(iterations):
-        pass
 
 
 def test_public_surface_and_module_pools():
@@ -204,66 +192,120 @@ def test_burst_items_all_start_promptly_without_queueing():
     assert all(handle.done() for handle in handles)
 
 
-# 函数用途: 竞争用例的主体：逐轮预备并交付、随机空转后中断或取消，记录各时段结果、漏旗轮次与同线程复用次数。
-def _race_rounds(pool: WorkItemPool, rng: random.Random, outcomes: dict, leaked: list) -> int:
-    same_thread = 0
-    for round_index in range(INTERRUPT_RACE_ROUNDS):
-        if round_index:
-            _wait_parked(pool)
-        work = rng.randrange(RACE_SPIN_MAX_ITERATIONS)
-        delay = rng.randrange(RACE_SPIN_MAX_ITERATIONS)
-        use_cancel = round_index % 2 == 1
-        seen: list = []
-        box: list = []
-
-        def first(work: int = work, seen: list = seen, box: list = box) -> None:
-            seen.append((threading.get_ident(), box[0].ident))
-            _spin(work)
-            seen.append(is_interrupted())
-
-        handle = pool.prepare(first, context=contextvars.Context())
-        box.append(handle)
-        handle.start()
-        _spin(delay)
-        if use_cancel:
-            cancelled = handle.cancel_if_not_started()
-            if not cancelled:
-                handle.interrupt()
-        else:
-            handle.interrupt()
-            cancelled = None
-        assert handle.join(WAIT_SECONDS)
-        assert not handle.is_alive() and handle.ident is None
-        if handle.proven_not_started():
-            assert not seen and not handle.done() and cancelled in (True, None)
-            outcomes["not_started"] += 1
-        else:
-            ident, own_ident = seen[0]
-            assert len(seen) == 2 and own_ident == ident and handle.done() and cancelled in (False, None)
-            outcomes["interrupted" if seen[1] else "after_finish"] += 1
-        _wait_parked(pool)
-        probe: list = []
-        assert pool.submit(lambda probe=probe: probe.append((threading.get_ident(), is_interrupted())),
-                           context=contextvars.Context()).join(WAIT_SECONDS)
-        ident, flagged = probe[0]
-        if flagged:
-            leaked.append(round_index)
-        if seen and ident == seen[0][0]:
-            same_thread += 1
-    return same_thread
-
-
-def test_interrupt_never_leaks_into_the_next_item_on_the_same_thread():
+def test_interrupt_never_leaks_into_the_next_item_on_the_same_thread(monkeypatch):
     pool = WorkItemPool("m00-race", max_threads=1)
-    rng = random.Random(10_000)
     outcomes = {"not_started": 0, "interrupted": 0, "after_finish": 0}
-    leaked: list = []
-    previous_interval = sys.getswitchinterval()
-    sys.setswitchinterval(RACE_SWITCH_INTERVAL_SECONDS)
+    leaked = []
+    executor_submit = pool._executor.submit
+    preclaim_gate = None
+
+    def submit_before_claim(run_item, handle):
+        gate = preclaim_gate
+        if gate is None:
+            return executor_submit(run_item, handle)
+
+        def run_after_gate(handle):
+            entered, proceed = gate
+            entered.set()
+            if proceed.wait(WAIT_SECONDS):
+                run_item(handle)
+
+        return executor_submit(run_after_gate, handle)
+
+    # 只在当前池的 worker 认领前暂停，覆盖已交付、尚未执行的真实句柄。
+    monkeypatch.setattr(pool._executor, "submit", submit_before_claim)
+    worker_parked = threading.Event()
+    condition = pool._queue.not_empty
+    condition_wait = condition.wait
+
+    def wait_with_park_signal(timeout=None):
+        # 持队列 mutex 发出信号；下一次 submit 取得同一把锁时，worker 已登记为等待者。
+        worker_parked.set()
+        return condition_wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", wait_with_park_signal)
+
+    def wait_for_worker() -> None:
+        assert worker_parked.wait(WAIT_SECONDS), "queue consumer never parked"
+        worker_parked.clear()
+
+    same_thread = 0
     try:
-        same_thread = _race_rounds(pool, rng, outcomes, leaked)
+        for round_index in range(INTERRUPT_RACE_ROUNDS):
+            if round_index:
+                wait_for_worker()
+            phase = ("not_started", "interrupted", "after_finish")[round_index % 3]
+            use_cancel = round_index % 2 == 1
+            entered = threading.Event()
+            proceed = threading.Event()
+            seen = []
+
+            def first() -> None:
+                seen.append((threading.get_ident(), handle.ident))
+                if phase == "interrupted":
+                    entered.set()
+                    if not proceed.wait(WAIT_SECONDS):
+                        return
+                seen.append(is_interrupted())
+
+            handle = pool.prepare(first, context=contextvars.Context())
+            preclaim_gate = (entered, proceed) if phase == "not_started" else None
+            cancelled = None
+            try:
+                handle.start()
+                if phase != "after_finish":
+                    assert entered.wait(WAIT_SECONDS), (round_index, phase)
+                    if use_cancel:
+                        cancelled = handle.cancel_if_not_started()
+                    if not cancelled:
+                        handle.interrupt()
+            finally:
+                proceed.set()
+            assert handle.join(WAIT_SECONDS)
+            assert not handle.is_alive() and handle.ident is None
+            if handle.proven_not_started():
+                assert not seen and not handle.done() and cancelled in (True, None)
+                actual_phase = "not_started"
+            else:
+                assert len(seen) == 2, (round_index, phase, seen)
+                ident, own_ident = seen[0]
+                assert own_ident == ident and handle.done() and cancelled in (False, None)
+                actual_phase = "interrupted" if seen[1] else "after_finish"
+            assert actual_phase == phase, (round_index, phase, actual_phase)
+            outcomes[actual_phase] += 1
+
+            wait_for_worker()
+            preclaim_gate = None
+            probe = []
+            probe_started = threading.Event()
+            probe_proceed = threading.Event()
+
+            def next_item() -> None:
+                # 在同一 worker 已经执行下一项时，中断结束句柄也不能给该 worker 立旗。
+                if phase == "after_finish":
+                    probe_started.set()
+                    if not probe_proceed.wait(WAIT_SECONDS):
+                        return
+                probe.append((threading.get_ident(), is_interrupted()))
+
+            next_handle = pool.submit(next_item, context=contextvars.Context())
+            try:
+                if phase == "after_finish":
+                    assert probe_started.wait(WAIT_SECONDS), round_index
+                    if use_cancel:
+                        assert not handle.cancel_if_not_started()
+                    handle.interrupt()
+            finally:
+                probe_proceed.set()
+            assert next_handle.join(WAIT_SECONDS)
+            assert len(probe) == 1, (round_index, phase)
+            ident, flagged = probe[0]
+            if flagged:
+                leaked.append(round_index)
+            if seen and ident == seen[0][0]:
+                same_thread += 1
     finally:
-        sys.setswitchinterval(previous_interval)
+        pool._executor.shutdown(wait=True)
     assert not leaked
     assert all(outcomes.values()), outcomes
     # 复用同一线程的轮次才真正检验“不漏旗”；单线程池在 worker 挂起后提交，几乎每轮都应复用。

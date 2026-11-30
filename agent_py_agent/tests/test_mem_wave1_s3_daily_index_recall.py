@@ -138,8 +138,10 @@ def test_deleted_daily_shard_hides_rows_at_once_and_maintenance_removes_them(tmp
     service, store, _thread, _result = _committed(tmp_path)
     tool = _tool(tmp_path, store)
     [hit] = _daily_rows(_call(tool, mode="search", query="uv"))
-    content_file = store.files_dir / f"{hit['around_id']}.txt"
-    assert content_file.exists()
+    record = store.get_record(hit["around_id"])
+    assert record is not None
+    content_file = store.root / record.content_path
+    assert content_file.is_file()
 
     (tmp_path / "memory" / "daily" / f"{_DAY}.jsonl").unlink()
 

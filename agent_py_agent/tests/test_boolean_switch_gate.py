@@ -120,6 +120,12 @@ def test_clean_synthetic_repo_has_no_violations(tmp_path):
      ("B-PARAM", "include_archives")),
     ("agent_py_agent/agent/feature.py", "def run(store):\n    return store.list_records(cheap_checks=False)\n",
      ("B-CALL", "cheap_checks")),
+    ("agent_py_agent/agent/feature.py", "class ScanOptions:\n    cheap_checks: bool = False\n",
+     ("B-FIELD", "cheap_checks")),
+    ("agent_py_agent/agent/feature.py", "def scan(fn):\n    return 'cheap_checks' in inspect.signature(fn).parameters\n",
+     ("B-PROBE", "cheap_checks")),
+    ("agent_py_agent/agent/feature.py", r"KEY = 'decision_connection_reuse_\x65nabled'" + "\n",
+     ("B-READ", "decision_connection_reuse_enabled")),
     ("agent_py_agent/agent/feature.py", "LOOKUP_CACHE_ENABLED = True\n", ("B-MODCONST", "LOOKUP_CACHE_ENABLED")),
     ("agent_py_agent/agent/feature.py",
      "class Backend:\n    def __init__(self, config):\n        self.stream = config.stream_enabled\n",
@@ -164,6 +170,35 @@ def test_imported_deployment_key_declaration_is_still_static(tmp_path, declarati
     else:
         with pytest.raises(gate.GateError, match="must stay a static literal"):
             gate.module_literal(gate.Repo(root), registry, "DEPLOYMENT_ONLY_KEYS")
+
+
+def test_sibling_literal_aliases_share_the_binding_at_the_point_of_assignment(tmp_path):
+    settings = "agent_py_agent/agent/settings/"
+    root = _repo(tmp_path, **{
+        settings + "base_keys.py": """
+            KEYS = {'first'}
+            BEFORE = KEYS
+            KEYS = {'second'}
+        """,
+        settings + "left_keys.py": """
+            from .base_keys import BEFORE, KEYS
+            LEFT = BEFORE | KEYS
+        """,
+        settings + "right_keys.py": """
+            from .base_keys import KEYS
+            RIGHT = KEYS | {'right'}
+        """,
+        settings + "combined_keys.py": """
+            from .left_keys import LEFT
+            from .right_keys import RIGHT
+            COMBINED = LEFT | RIGHT
+            ONLY_LEFT = LEFT
+        """,
+    })
+    gate = _gate()
+    repo = gate.Repo(root)
+    assert gate.module_literal(repo, settings + "combined_keys.py", "COMBINED") == {"first", "second", "right"}
+    assert gate.module_literal(repo, settings + "combined_keys.py", "ONLY_LEFT") == {"first", "second"}
 
 
 @pytest.mark.parametrize(("deployment", "tunable"), [(True, False), (False, False), (True, True)])

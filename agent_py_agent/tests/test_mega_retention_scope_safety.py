@@ -1,6 +1,7 @@
 """维护仅触碰该owner规范会话树；坏文件和其它owner均不得被顺手清掉。"""
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -19,9 +20,25 @@ def test_session_pair_retention_is_owner_isolated(tmp_path):
         limiter = ConversationStore(workspace).session_pair_rate
         limiter.record("old", "target", now=now - 14400)
         paths.append(limiter._path("old", "target"))
-    run_owner_retention_if_due(homes[0], now=now, quota_max_entries=128, quota_max_ms=100)
-    assert not paths[0].exists()
-    assert paths[1].exists()
+    assert paths[0].is_file()
+    other_owner_body = paths[1].read_bytes()
+    state_path = homes[0].owner_data_dir / "maintenance.json"
+    # owner 维护按预算分片。未清理时从磁盘确认待续状态，再走原到期入口。
+    for step in range(8):
+        result = run_owner_retention_if_due(
+            homes[0], now=now + step, quota_max_entries=128, quota_max_ms=100)
+        assert result.ran, result.to_dict()
+        assert paths[1].read_bytes() == other_owner_body
+        state = json.loads(state_path.read_text())
+        storage = state["storage_maintenance"]
+        assert storage["errors"] == []
+        if not paths[0].exists():
+            assert storage["cursors"]["session_pair_rate"]["last_slice"]["deleted"] == 1
+            break
+        assert state["maintenance_partial"], storage
+        if storage.get("retention_deletion_safe") is True:
+            assert "session_pair_rate" in storage["pending_kinds"], storage
+    assert not paths[0].exists(), storage
 
 
 def test_bad_bucket_and_link_are_preserved_without_touching_link_target(tmp_path):

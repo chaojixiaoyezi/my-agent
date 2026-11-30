@@ -199,22 +199,30 @@ def test_event_switch_off_never_reads_optional_routing_or_assembler(monkeypatch,
 
 
 def test_enabled_tool_gateway_import_fault_warns_and_returns_none(monkeypatch, event_warning_log):
-    import builtins
-
     from agent_py_agent.agent.agent_core import tool_call_runtime
+    from agent_py_agent.agent.gateway_parts import event_points
 
-    original, attempts = builtins.__import__, []
-    def fail_gateway_import(name, *args, **kwargs):
-        if name == 'gateway_parts.event_points':
-            attempts.append(True)
-            raise ImportError('private import failure marker')
-        return original(name, *args, **kwargs)
-    monkeypatch.setattr(builtins, '__import__', fail_gateway_import)
-    request = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(plugin_events_enabled=True)))
-    assert tool_call_runtime._tool_event_context(request, object()) is None
-    assert attempts == [True]
+    attempts = []
+
+    def fail_gateway_assembly(agent, routing):
+        attempts.append((agent, routing))
+        raise ImportError('private import failure marker')
+
+    # Gateway 模块已在启动时导入，观察装配仍可能遇到依赖导入失败。
+    monkeypatch.setattr(event_points, 'gateway_event_context', fail_gateway_assembly)
+    agent = SimpleNamespace(config=SimpleNamespace(plugin_events_enabled=True))
+    request = SimpleNamespace(
+        agent=agent,
+        request=SimpleNamespace(actor='main', params=SimpleNamespace(task_attributes={})),
+    )
+    scope = SimpleNamespace(agent_kind='main', session_id='event-thread')
+    assert tool_call_runtime._tool_event_context(request, scope) is None
+    assert attempts == [(agent, {'actor': 'main', 'thread_id': 'event-thread', 'channel': 'local'})]
     records = [r for r in event_warning_log.records if r.name.endswith('plugin_events.points')]
-    assert len(records) == 1 and records[0].reason_code == 'PLUGIN_EVENT_TOOL_CONTEXT_FAILED'
+    assert len(records) == 1
+    assert records[0].event == 'plugin_events.assembly_failed'
+    assert records[0].reason_code == 'PLUGIN_EVENT_TOOL_CONTEXT_FAILED'
+    assert 'private import failure marker' not in records[0].getMessage()
 
 
 def test_registry_optional_event_context_read_failure_does_not_abort_real_handler(gateway):

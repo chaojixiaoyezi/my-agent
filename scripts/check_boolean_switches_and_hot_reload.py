@@ -29,14 +29,15 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 PKG = "agent_py_agent"
-TESTS_PREFIX = "agent_py_agent/tests/"
 BASELINE_REL = "agent_py_agent/tests/fixtures/boolean_switch_pending_fixes.json"
 BASELINE_SCHEMA = "boolean_switch_pending_fixes.v1"
 
@@ -174,82 +175,94 @@ def slow_named(name: str) -> bool:
     return name in SLOW_NAMES or bool(parts & SLOW_TOKENS) or {"full", "scan"} <= parts
 
 
+LiteralBinding = tuple[int, ast.expr | tuple[str, str] | None]
+
+
 class Repo:
     def __init__(self, root: Path):
         self.root = root
         self._trees: dict[str, ast.Module | None] = {}
+        self._bindings: dict[str, dict[str, list[LiteralBinding]]] = {}
+        self._literals: dict[tuple[str, str, int], set[str] | None] = {}
+        self._resolving: set[tuple[str, str, int]] = set()
 
     def exists(self, rel: str) -> bool:
         return (self.root / rel).is_file()
 
-    def tree(self, rel: str) -> ast.Module | None:
-        if rel not in self._trees:
-            path = self.root / rel
-            try:
-                self._trees[rel] = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-            except (OSError, SyntaxError, UnicodeDecodeError):
-                self._trees[rel] = None
-        return self._trees[rel]
+    def tree(self, rel: str, *, keep: bool = True) -> ast.Module | None:
+        if rel in self._trees:
+            return self._trees[rel]
+        try:
+            tree = ast.parse((self.root / rel).read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            tree = None
+        if keep:
+            self._trees[rel] = tree
+        return tree
 
     def production_files(self) -> list[str]:
-        base = self.root / PKG
         out = []
-        for path in sorted(base.rglob("*.py")):
-            rel = path.relative_to(self.root).as_posix()
-            if rel.startswith(TESTS_PREFIX) or "/tests/" in rel:
-                continue
-            out.append(rel)
-        return out
+        for directory, subdirs, files in os.walk(self.root / PKG):
+            subdirs[:] = [name for name in subdirs if name != "tests"]
+            prefix = Path(directory).relative_to(self.root).as_posix()
+            out.extend(f"{prefix}/{name}" for name in files if name.endswith(".py"))
+        return sorted(out)
 
+    def _module_bindings(self, rel: str) -> dict[str, list[LiteralBinding]]:
+        if rel in self._bindings:
+            return self._bindings[rel]
+        bindings: dict[str, list[LiteralBinding]] = {}
+        self._bindings[rel] = bindings
+        tree = self.tree(rel)
+        if tree is None:
+            return bindings
+        for i, node in enumerate(tree.body):
+            if isinstance(node, ast.ImportFrom):
+                sibling = None
+                if node.level == 1 and node.module and "." not in node.module:
+                    sibling = Path(rel).with_name(f"{node.module}.py").as_posix()
+                for alias in node.names:
+                    bound = (sibling, alias.name) if sibling and alias.name != "*" else None
+                    bindings.setdefault(alias.asname or alias.name, []).append((i, bound))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        bindings.setdefault(target.id, []).append((i, node.value))
+        return bindings
 
-def module_literal(repo: Repo, rel: str, name: str, *, required: bool = True,
-                   resolving: frozenset[tuple[str, str]] = frozenset()) -> set[str] | None:
-    declaration = (rel, name)
-    if declaration in resolving:
-        return None
-    tree = repo.tree(rel)
-    if tree is None:
-        if required:
-            raise GateError(f"cannot parse {rel}")
-        return None
-    resolving = resolving | {declaration}
-    env: dict[str, set[str] | tuple[str, str]] = {}
-
-    def lookup(reference: str) -> set[str] | None:
-        bound = env.get(reference)
-        if isinstance(bound, tuple):
-            return module_literal(repo, *bound, required=False, resolving=resolving)
-        return bound
-
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                local = alias.asname or alias.name
-                if node.level == 1 and node.module and "." not in node.module and alias.name != "*":
-                    # Read a sibling's original declaration as AST; never import or evaluate runtime code.
-                    env[local] = (Path(rel).with_name(f"{node.module}.py").as_posix(), alias.name)
+    def resolve_literal(self, rel: str, name: str, before: int | None = None) -> set[str] | None:
+        bindings = self._module_bindings(rel).get(name)
+        if not bindings:
+            return None
+        # 本地表达式只可引用当前赋值之前的绑定，兄弟模块导入读取对方的最终绑定。
+        index = len(bindings) - 1 if before is None else bisect_left(bindings, before, key=lambda b: b[0]) - 1
+        if index < 0:
+            return None
+        position, bound = bindings[index]
+        key = (rel, name, position)
+        if key in self._resolving:
+            return None
+        if key not in self._literals:
+            self._resolving.add(key)
+            try:
+                if isinstance(bound, tuple):
+                    result = self.resolve_literal(*bound)
                 else:
-                    env.pop(local, None)
-            continue
-        targets: list[ast.expr] = []
-        value = None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        for target in targets:
-            if isinstance(target, ast.Name):
-                resolved = _resolve_literal(value, lookup)
-                if resolved is None:
-                    env.pop(target.id, None)
-                else:
-                    env[target.id] = resolved
-    resolved = lookup(name)
-    if resolved is not None:
-        return resolved
-    if required:
+                    result = _resolve_literal(bound, lambda ref: self.resolve_literal(rel, ref, position))
+                self._literals[key] = result
+            finally:
+                self._resolving.remove(key)
+        return self._literals[key]
+
+
+def module_literal(repo: Repo, rel: str, name: str) -> set[str]:
+    if repo.tree(rel) is None:
+        raise GateError(f"cannot parse {rel}")
+    resolved = repo.resolve_literal(rel, name)
+    if resolved is None:
         raise GateError(f"{rel}:{name} must stay a static literal (frozenset/set/dict/tuple of str, or | of such)")
-    return None
+    return resolved.copy()
 
 
 def _resolve_literal(node: ast.expr | None, lookup: Callable[[str], set[str] | None]) -> set[str] | None:
@@ -273,40 +286,41 @@ def _resolve_literal(node: ast.expr | None, lookup: Callable[[str], set[str] | N
     return None
 
 
-def class_bool_fields(repo: Repo, rel: str, class_names: tuple[str, ...] | None) -> list[dict]:
-    tree = repo.tree(rel)
+def class_bool_fields(tree: ast.Module | None, class_names: tuple[str, ...]) -> list[dict]:
     if tree is None:
         return []
+    return [
+        field
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name in class_names
+        for field in _bool_fields(node)
+    ]
+
+
+def _bool_fields(node: ast.ClassDef) -> list[dict]:
     out = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
+    for item in node.body:
+        if not (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)):
             continue
-        if class_names is not None and node.name not in class_names:
-            continue
-        if class_names is None and not PARAM_CLASS_RE.search(node.name):
-            continue
-        for item in node.body:
-            if not (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)):
-                continue
-            ann = ast.unparse(item.annotation)
-            default, host_only, restart_required = None, False, False
-            value = item.value
-            if isinstance(value, ast.Call) and getattr(value.func, "id", "") == "field":
-                for kw in value.keywords:
-                    if kw.arg == "default" and isinstance(kw.value, ast.Constant):
-                        default = kw.value.value
-                    if kw.arg == "metadata":
-                        host_only = "host_only" in ast.unparse(kw.value)
-                        if isinstance(kw.value, ast.Dict) and all(isinstance(key, ast.Constant) for key in kw.value.keys):
-                            metadata = {key.value: item for key, item in zip(kw.value.keys, kw.value.values, strict=True)}
-                            effect = metadata.get("effect")
-                            restart_required = isinstance(effect, ast.Constant) and effect.value == "restart_gateway"
-            elif isinstance(value, ast.Constant):
-                default = value.value
-            if ann in {"bool", "bool | None", "Optional[bool]"} or isinstance(default, bool):
-                out.append({"class": node.name, "name": item.target.id, "line": item.lineno,
-                            "annotation": ann, "default": default, "host_only": host_only,
-                            "restart_required": restart_required})
+        ann = ast.unparse(item.annotation)
+        default, host_only, restart_required = None, False, False
+        value = item.value
+        if isinstance(value, ast.Call) and getattr(value.func, "id", "") == "field":
+            for kw in value.keywords:
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant):
+                    default = kw.value.value
+                if kw.arg == "metadata":
+                    host_only = "host_only" in ast.unparse(kw.value)
+                    if isinstance(kw.value, ast.Dict) and all(isinstance(key, ast.Constant) for key in kw.value.keys):
+                        metadata = {key.value: item for key, item in zip(kw.value.keys, kw.value.values, strict=True)}
+                        effect = metadata.get("effect")
+                        restart_required = isinstance(effect, ast.Constant) and effect.value == "restart_gateway"
+        elif isinstance(value, ast.Constant):
+            default = value.value
+        if ann in {"bool", "bool | None", "Optional[bool]"} or isinstance(default, bool):
+            out.append({"class": node.name, "name": item.target.id, "line": item.lineno,
+                        "annotation": ann, "default": default, "host_only": host_only,
+                        "restart_required": restart_required})
     return out
 
 
@@ -329,6 +343,15 @@ class ScopeVisitor(ast.NodeVisitor):
     def __init__(self):
         self.stack: list[str] = []
         self.class_stack: list[ast.ClassDef] = []
+        self._visitors: dict[type[ast.AST], Callable[[ScopeVisitor, ast.AST], None]] = {}
+
+    def visit(self, node):
+        node_type = type(node)
+        visitor = self._visitors.get(node_type)
+        if visitor is None:
+            visitor = getattr(type(self), f"visit_{node_type.__name__}", type(self).generic_visit)
+            self._visitors[node_type] = visitor
+        visitor(self, node)
 
     @property
     def scope(self) -> str:
@@ -372,18 +395,6 @@ def key_reads(node: ast.AST, keys: set[str]) -> list[tuple[str, int, str]]:
     return found
 
 
-def string_mentions(tree: ast.AST, keys: set[str]) -> list[tuple[str, int]]:
-    out = []
-    for sub in ast.walk(tree):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in keys:
-            out.append((sub.value, sub.lineno))
-        elif isinstance(sub, ast.Attribute) and sub.attr in keys:
-            out.append((sub.attr, sub.lineno))
-        elif isinstance(sub, ast.keyword) and sub.arg in keys:
-            out.append((sub.arg, getattr(sub, "lineno", 0) or 0))
-    return out
-
-
 def run_gate(root: Path) -> tuple[list[Violation], dict]:
     repo = Repo(root)
     v: list[Violation] = []
@@ -392,7 +403,7 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     # ---- inventory of config bools ---------------------------------------------------------------
     cfg_fields: dict[str, dict] = {}
     for rel, classes in CONFIG_CLASSES.items():
-        for f in class_bool_fields(repo, rel, classes):
+        for f in class_bool_fields(repo.tree(rel), classes):
             f = {**f, "file": rel, "family": FAMILY[rel]}
             cfg_fields.setdefault(f["name"], f)
     if not cfg_fields:
@@ -427,43 +438,27 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     for k in sorted(state_b_present):
         f = cfg_fields[k]
         add("B-CFG", f["file"], f["class"], k, "State-B config switch: " + STATE_B_CONFIG_KEYS.get(k, "fast-path vocabulary"))
-    param_fields = class_bool_fields(repo, "agent_py_agent/agent/tooling/registry.py", ("ToolRegistryParams",))
+    param_fields = class_bool_fields(repo.tree("agent_py_agent/agent/tooling/registry.py"), ("ToolRegistryParams",))
     for f in param_fields:
         if f["name"] in STATE_B_CONFIG_KEYS:
             add("B-CFG", "agent_py_agent/agent/tooling/registry.py", f["class"], f["name"],
                 "State-B params switch: " + STATE_B_CONFIG_KEYS[f["name"]])
-    for family, rel in YAML_FILES.items():
-        for k in sorted(yaml_top_keys(repo, rel) & set(STATE_B_CONFIG_KEYS)):
-            add("B-YAML", rel, "<yaml>", k, "State-B key shipped in YAML")
-    state_b_all = set(STATE_B_CONFIG_KEYS)
-    for rel in repo.production_files():
-        tree = repo.tree(rel)
-        if tree is None:
-            continue
-        if rel in CONFIG_CLASSES:
-            continue  # the declaration itself is reported by B-CFG
-        seen = set()
-        for key, line in sorted(string_mentions(tree, state_b_all), key=lambda item: item[1]):
-            if key in seen:
-                continue
-            seen.add(key)
-            add("B-READ", rel, "<file>", key, f"production code still names State-B switch (first at line {line})")
+    shipped_keys = {family: yaml_top_keys(repo, rel) for family, rel in YAML_FILES.items()}
+    for family, keys in shipped_keys.items():
+        for k in sorted(keys & STATE_B_CONFIG_KEYS.keys()):
+            add("B-YAML", YAML_FILES[family], "<yaml>", k, "State-B key shipped in YAML")
+    if not _registry_wired(repo):
+        add("A-REGISTRY-EFFECT", REGISTRY, "parameter_registry", "LIVE_SWITCH_KEYS",
+            "no registry function maps LIVE_SWITCH_KEYS to EFFECT_IMMEDIATE")
+    for rel, func in HOOKS:
+        if not _hook_present(repo, rel, func):
+            add("A-HOOK", rel, func or "<module>", HOOK_NAME, f"{HOOK_NAME}() not called here")
 
-    # ---- State B: dataclass fields / function parameters / calls / probes / module constants -------
     for rel in repo.production_files():
-        tree = repo.tree(rel)
+        tree = repo.tree(rel, keep=False)
         if tree is None:
             continue
-        for f in class_bool_fields(repo, rel, None):
-            if rel in CONFIG_CLASSES and f["class"] in CONFIG_CLASSES[rel]:
-                continue
-            name, default = f["name"], f["default"]
-            if name in SEMANTIC_NAME_EXCEPTIONS or name in STATE_B_CONFIG_KEYS:
-                continue
-            if (fast_named(name) and default is False) or (slow_named(name) and default is True):
-                if (rel, f["class"], name) not in SEMANTIC_PARAM_ALLOWLIST:
-                    add("B-FIELD", rel, f["class"], name, f"field defaults to the slow path ({default})")
-        _scan_functions(repo, rel, tree, add)
+        _scan_production(rel, tree, scan_live, add)
         _scan_modconsts(rel, tree, add)
 
     # ---- State A: classification / registry / yaml / deploy writers --------------------------------
@@ -473,7 +468,7 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
             add("A-UNCLASSIFIED", f["file"], f["class"], k, "State-A bool not declared in LIVE_SWITCH_KEYS")
         if f["host_only"]:
             add("A-UNREGISTERED", f["file"], f["class"], k, "host_only bool is invisible to parameter_registry")
-        if f["family"] in YAML_FILES and k not in yaml_top_keys(repo, YAML_FILES[f["family"]]):
+        if f["family"] in shipped_keys and k not in shipped_keys[f["family"]]:
             add("A-YAML", YAML_FILES[f["family"]], "<yaml>", k, "State-A bool missing from shipped YAML")
     for k in sorted(live_keys - set(cfg_fields)):
         add("A-LIVE-STALE", LIVE_MODULE, "LIVE_SWITCH_KEYS", k, "declared live key is not a config bool field")
@@ -490,19 +485,6 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
         add("A-DEPLOY-WRITER", UCC, "TUNABLE_KEYS|USER_SETTINGS_BOUNDARY_KEYS", k, "deploy-live bool writable by /settings or the model")
     for k in sorted(k for k in deploy_tier - restart_only if cfg_fields[k]["family"] == "agent" and k not in cli_writable):
         add("A-DEPLOY-CLI", CHANGES, "CLI_DEPLOYMENT_WRITABLE_KEYS", k, "agent deploy-live bool not writable by `my-agent config set`")
-    if not _registry_wired(repo):
-        add("A-REGISTRY-EFFECT", REGISTRY, "parameter_registry", "LIVE_SWITCH_KEYS",
-            "no registry function maps LIVE_SWITCH_KEYS to EFFECT_IMMEDIATE")
-    for rel, func in HOOKS:
-        if not _hook_present(repo, rel, func):
-            add("A-HOOK", rel, func or "<module>", HOOK_NAME, f"{HOOK_NAME}() not called here")
-
-    # ---- State A: construction-time snapshots --------------------------------------------------------
-    for rel in repo.production_files():
-        tree = repo.tree(rel)
-        if tree is None or rel == LIVE_MODULE:
-            continue
-        _scan_snapshots(rel, tree, scan_live, cfg_fields, add)
 
     facts = {
         "config_bools": len(cfg_fields), "state_b_present": sorted(state_b_present), "state_a": len(state_a),
@@ -515,9 +497,39 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     return sorted(uniq.values(), key=lambda x: (x.rule, x.file, x.scope, x.name)), facts
 
 
-def _scan_functions(repo: Repo, rel: str, tree: ast.Module, add) -> None:
+def _scan_production(rel: str, tree: ast.Module, live: set[str], add) -> None:
     class V(ScopeVisitor):
-        param_stack: list[set[str]] = []
+        def __init__(self):
+            super().__init__()
+            self.param_stack: list[set[str]] = []
+            self.first_state_b_lines: dict[str, int] = {}
+
+        def mention(self, name: str | None, line: int) -> None:
+            if rel not in CONFIG_CLASSES and name in STATE_B_CONFIG_KEYS:
+                self.first_state_b_lines[name] = min(line, self.first_state_b_lines.get(name, line))
+
+        def visit_Constant(self, node):
+            if isinstance(node.value, str):
+                self.mention(node.value, node.lineno)
+
+        def visit_Attribute(self, node):
+            self.mention(node.attr, node.lineno)
+            self.generic_visit(node)
+
+        def visit_keyword(self, node):
+            self.mention(node.arg, getattr(node, "lineno", 0) or 0)
+            self.generic_visit(node)
+
+        def visit_ClassDef(self, node):
+            if PARAM_CLASS_RE.search(node.name) and node.name not in CONFIG_CLASSES.get(rel, ()):
+                for field in _bool_fields(node):
+                    name, default = field["name"], field["default"]
+                    if name in SEMANTIC_NAME_EXCEPTIONS or name in STATE_B_CONFIG_KEYS:
+                        continue
+                    if (fast_named(name) and default is False) or (slow_named(name) and default is True):
+                        if (rel, node.name, name) not in SEMANTIC_PARAM_ALLOWLIST:
+                            add("B-FIELD", rel, node.name, name, f"field defaults to the slow path ({default})")
+            super().visit_ClassDef(node)
 
         def visit_FunctionDef(self, node):
             a = node.args
@@ -542,6 +554,29 @@ def _scan_functions(repo: Repo, rel: str, tree: ast.Module, add) -> None:
                 if (fast_named(name) and default.value is False) or (slow_named(name) and default.value is True):
                     add("B-PARAM", rel, qual, name, f"parameter defaults to the slow path ({default.value}) at line {node.lineno}")
 
+            self.scan_constructor(node, qual)
+
+        def scan_constructor(self, node, qual):
+            is_ctor = node.name in {"__init__", "__post_init__"} or (rel, node.name) in CONSTRUCTION_FUNCS
+            if rel == LIVE_MODULE or not is_ctor:
+                return
+            own_fields = set()
+            if self.class_stack:
+                cls = self.class_stack[-1]
+                own_fields = {i.target.id for i in cls.body if isinstance(i, ast.AnnAssign) and isinstance(i.target, ast.Name)}
+                if rel in CONFIG_CLASSES and cls.name in CONFIG_CLASSES[rel]:
+                    return
+            for key, line, kind in key_reads(node, live):
+                if kind == "attr:self" and key in own_fields:
+                    continue
+                if (rel, qual, key) in SNAP_ALLOWLIST:
+                    continue
+                add("A-SNAP", rel, qual, key, f"live switch read at construction time ({kind}, line {line})")
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in SNAP_HELPERS:
+                    if (rel, qual, sub.func.id) not in SNAP_ALLOWLIST:
+                        add("A-SNAP", rel, qual, sub.func.id, f"switch helper evaluated at construction time (line {sub.lineno})")
+
         def visit_Call(self, node):
             for kw in node.keywords:
                 if kw.arg not in PURE_FAST_PARAMS or (isinstance(kw.value, ast.Constant) and kw.value.value is True):
@@ -565,7 +600,10 @@ def _scan_functions(repo: Repo, rel: str, tree: ast.Module, add) -> None:
                 add("B-PROBE", rel, self.scope, node.left.value, f"signature probe keeps a slow fallback (line {node.lineno})")
             self.generic_visit(node)
 
-    V().visit(tree)
+    visitor = V()
+    visitor.visit(tree)
+    for key, line in visitor.first_state_b_lines.items():
+        add("B-READ", rel, "<file>", key, f"production code still names State-B switch (first at line {line})")
 
 
 def _scan_modconsts(rel: str, tree: ast.Module, add) -> None:
@@ -579,33 +617,6 @@ def _scan_modconsts(rel: str, tree: ast.Module, add) -> None:
                 if isinstance(t, ast.Name) and t.id.isupper() and (MODCONST_RE.search(t.id) or fast_named(t.id.lower())):
                     if (rel, t.id) not in MODCONST_ALLOWLIST:
                         add("B-MODCONST", rel, "<module>", t.id, f"module-level bool switch constant = {value.value} (line {node.lineno})")
-
-
-def _scan_snapshots(rel: str, tree: ast.Module, live: set[str], cfg_fields: dict, add) -> None:
-    class V(ScopeVisitor):
-        def on_function(self, node):
-            qual = ".".join([*self.stack, node.name])
-            is_ctor = node.name in {"__init__", "__post_init__"} or (rel, node.name) in CONSTRUCTION_FUNCS
-            if not is_ctor:
-                return
-            own_fields = set()
-            if self.class_stack:
-                cls = self.class_stack[-1]
-                own_fields = {i.target.id for i in cls.body if isinstance(i, ast.AnnAssign) and isinstance(i.target, ast.Name)}
-                if rel in CONFIG_CLASSES and cls.name in CONFIG_CLASSES[rel]:
-                    return
-            for key, line, kind in key_reads(node, live):
-                if kind == "attr:self" and key in own_fields:
-                    continue
-                if (rel, qual, key) in SNAP_ALLOWLIST:
-                    continue
-                add("A-SNAP", rel, qual, key, f"live switch read at construction time ({kind}, line {line})")
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in SNAP_HELPERS:
-                    if (rel, qual, sub.func.id) not in SNAP_ALLOWLIST:
-                        add("A-SNAP", rel, qual, sub.func.id, f"switch helper evaluated at construction time (line {sub.lineno})")
-
-    V().visit(tree)
 
 
 def _registry_wired(repo: Repo) -> bool:

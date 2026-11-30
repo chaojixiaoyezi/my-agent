@@ -203,11 +203,29 @@ def test_home_doctor_uses_live_config_for_its_read_only_plan(tmp_path):
     path = tmp_path / "agent.yaml"
     _write_switch(path, False)
     config = load_config(path)
+    # 诊断只执行一片扫描。给真实文件系统读取留足有限预算，避免在读取开关前耗尽时间。
+    config.retention_scan_slice_ms = 5000
     thread, _ = _old_thread(home, _ROWS)
+
+    def snapshot():
+        return {
+            entry.relative_to(tmp_path): (entry.stat().st_mtime_ns, entry.read_bytes() if entry.is_file() else None)
+            for entry in tmp_path.rglob("*")
+        }
+
+    before = snapshot()
+    disabled = build_home_doctor_report(home, config=config)["retention"]
+    assert disabled["curator_switch"]["state"] == "disabled"
+    assert any(row["record_id"] == thread.thread_id for row in disabled["actions"] if row["category"] == "conversation")
+    assert snapshot() == before
+
     _write_switch(path, True)
+    assert config.memory_curator_enabled is False
+    before = snapshot()
     report = build_home_doctor_report(home, config=config)["retention"]
     assert report["curator_switch"]["state"] == "enabled"
     assert not any(row["record_id"] == thread.thread_id for row in report["actions"] if row["category"] == "conversation")
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("stage", ["_begin_trash", "_write_tombstone"])
