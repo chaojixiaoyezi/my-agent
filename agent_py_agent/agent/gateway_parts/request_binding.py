@@ -43,6 +43,7 @@ from .recovery import _ACTIVE_TURN_RECOVERY_SCHEMA
 from .request_errors import (
     ConversationPersistenceError,
     GatewayHistoryRecoveryProofUnavailable,
+    GatewayStoppedBeforeRuntimeBinding,
 )
 from .request_event_hub import subscribe_request_wake
 
@@ -249,7 +250,16 @@ class GatewayTaskBindingWriter:
         # 函数用途: 在当前回合锁内只更新执行绑定，不覆盖租约、停止标记或展示任务。
         def persist() -> bool:
             def update(current: dict) -> dict:
-                if current.get("tool_stop_fence"):
+                stop_operation_id = current.get("tool_stop_fence")
+                if stop_operation_id:
+                    epoch = current.get("lease_epoch")
+                    if (type(stop_operation_id) is str and type(epoch) is int and epoch > 0
+                            and self.execution_attempt_id and "runtime_authority" not in current
+                            and current.get("id") == self.request_id
+                            and current.get("execution_attempt_id") == self.execution_attempt_id):
+                        raise GatewayStoppedBeforeRuntimeBinding(
+                            self.request_id, self.execution_attempt_id, epoch, stop_operation_id,
+                        )
                     raise InterruptedError("此请求已由停止回执冻结，尚未进入模型或工具")
                 previous = current.get("runtime_authority")
                 if isinstance(previous, dict):

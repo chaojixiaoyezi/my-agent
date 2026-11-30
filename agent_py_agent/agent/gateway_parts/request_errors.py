@@ -32,6 +32,17 @@ class GatewayHistoryRecoveryProofUnavailable(ConversationPersistenceError):
     error_code = "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE"
 
 
+class GatewayStoppedBeforeRuntimeBinding(InterruptedError):
+    """原运输尚未发布执行权，在原回合锁内见到已提交的停止围栏。"""
+
+    def __init__(self, request_id: str, execution_attempt_id: str, lease_epoch: int, stop_operation_id: str):
+        super().__init__("此请求已由停止回执冻结，尚未进入模型或工具")
+        self.request_id = request_id
+        self.execution_attempt_id = execution_attempt_id
+        self.lease_epoch = lease_epoch
+        self.stop_operation_id = stop_operation_id
+
+
 # LLM: 只在已运行模型/工具的同轮重载里使用：历史修复每片都有推进但到时限仍未追平。错误码不变；
 #   user_message 是固定公开文案（不含路径/异常正文），告诉用户已做的工作保留、下一条消息会先完成整理。
 # 类用途: 区分“仍在推进的历史整理”与真正读写失败，让界面给出可行动的继续提示而不是空回复。

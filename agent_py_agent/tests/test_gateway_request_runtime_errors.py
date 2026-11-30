@@ -4,6 +4,7 @@ from agent_py_agent.agent.gateway_parts import request_binding, request_context,
 
 """Gateway request execution should surface bad request files as runtime errors."""
 
+import errno
 import io
 import json
 import urllib.error
@@ -639,6 +640,62 @@ def test_cancelled_request_preserves_structured_tool_progress_in_terminal_respon
     assert response["status"] == "interrupted"
     assert response["error_code"] == "INTERRUPTED"
     assert response["tool_rounds"] == 4
+
+
+@pytest.mark.parametrize("fault", [
+    "exact", "ordinary-eintr", "ordinary-io", "prior-runtime", "wrong-transport",
+    "wrong-epoch", "wrong-owner", "missing-owner", "wrong-stop", "missing-stop",
+])
+def test_stop_before_binding_projects_only_the_original_fenced_transport(tmp_path, monkeypatch, fault):
+    from agent_py_agent.agent.gateway_parts.request_errors import GatewayStoppedBeforeRuntimeBinding
+
+    agent, paths = _make_agent(tmp_path)
+    request_id, transport, stop_id = "gw-fenced", "gateway-attempt-first", "gwctl-msg-stop"
+    path = paths.processing / f"{request_id}.json"
+    original = {"id": request_id, "kind": "ask", "prompt": "work", "status": "processing",
+                "execution_attempt_id": transport, "lease_epoch": 1, "lease_owner": transport}
+    if fault == "missing-owner":
+        del original["lease_owner"]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    writer = request_binding.GatewayTaskBindingWriter(path, request_id, execution_attempt_id=transport)
+    authority = {"invocation_run_id": request_id, "task_id": request_id, "run_id": request_id,
+                 "agent_run_id": "main-run", "attempt_id": "main-attempt"}
+    if fault == "prior-runtime":
+        assert writer.bind_runtime_authority(authority)
+    persisted = {**read_json_file(path), "tool_stop_fence": stop_id}
+    path.write_text(json.dumps(persisted), encoding="utf-8")
+
+    def try_binding(_context, _on_chunk):
+        if fault in {"ordinary-eintr", "ordinary-io"}:
+            raise OSError(errno.EINTR if fault == "ordinary-eintr" else errno.EIO, "unrelated system error")
+        try:
+            writer.bind_runtime_authority(authority)
+        except GatewayStoppedBeforeRuntimeBinding as stopped:
+            assert (stopped.request_id, stopped.execution_attempt_id, stopped.lease_epoch, stopped.stop_operation_id) == (
+                request_id, transport, 1, stop_id,
+            )
+            current = read_json_file(path)
+            if fault == "wrong-transport":
+                current["execution_attempt_id"] = "gateway-attempt-successor"
+            elif fault == "wrong-epoch":
+                current["lease_epoch"] = 2
+            elif fault == "wrong-owner":
+                current["lease_owner"] = "successor-lease"
+            elif fault == "wrong-stop":
+                current["tool_stop_fence"] = "gwctl-msg-other"
+            elif fault == "missing-stop":
+                del current["tool_stop_fence"]
+            path.write_text(json.dumps(current), encoding="utf-8")
+            raise
+
+    monkeypatch.setattr(request_execution, "_execute_gateway_request_body", try_binding)
+    response = _handle_gateway_request(agent, path)
+    if fault == "exact":
+        assert (response["ok"], response["status"], response["error_code"]) == (True, "interrupted", "INTERRUPTED")
+        assert response["interruption_reason"] == "request_cancelled" and not response.get("user_error")
+    else:
+        assert response["ok"] is False and response["status"] == "failed"
+        assert response["error_code"] != "INTERRUPTED" and "interruption_reason" not in response
 
 
 def test_process_gateway_requests_preserves_bad_request_diagnostic(tmp_path: Path) -> None:

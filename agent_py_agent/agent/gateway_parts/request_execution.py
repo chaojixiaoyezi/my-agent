@@ -2213,6 +2213,10 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     if request_resource_exit_unconfirmed(error) or debt is not None:
         # 外层错误不冒充原native写诊断/收口；只保原异常链与Future，不能将清理故障洗成ordinary终态。
         return True
+    if type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding and _matches_original_runtime_stop(context, error):
+        _apply_cancelled_gateway_response(response)
+        response["interruption_reason"] = "request_cancelled"
+        return False
     if isinstance(error, InterruptedError) and _apply_model_wait_interruption(context, response):
         return False
     _apply_gateway_request_failure(agent, context, response, error)
@@ -2221,6 +2225,26 @@ def _observe_gateway_execution_failure(agent, context, response, error):
         if marker is not None and marker["phase"] == "timeout":
             response["interruption_reason"] = "provider_wall_deadline"
     return False
+
+
+def _matches_original_runtime_stop(context, error: request_errors.GatewayStoppedBeforeRuntimeBinding) -> bool:
+    # 围栏来自原运输的规范文件；重新核对它仍在原租约上，旧 worker 不为后继签发终态。
+    request = context["request"]
+    lease_owner = request.get("lease_owner")
+    expected = (error.request_id, error.execution_attempt_id, error.lease_epoch)
+    if (type(error.execution_attempt_id) is not str or not error.execution_attempt_id
+            or type(error.stop_operation_id) is not str or not error.stop_operation_id
+            or type(error.lease_epoch) is not int
+            or error.lease_epoch <= 0 or context["request_id"] != error.request_id
+            or (request.get("id"), request.get("execution_attempt_id"), request.get("lease_epoch")) != expected
+            or type(request.get("lease_epoch")) is not int or type(lease_owner) is not str or not lease_owner):
+        return False
+    report = read_json_snapshot(context["request_path"], context="gateway.binding.stop_fence")
+    current = report.payload
+    return (report.load_error is None and current.get("status") == "processing"
+            and (current.get("id"), current.get("execution_attempt_id"), current.get("lease_epoch")) == expected
+            and type(current.get("lease_epoch")) is int and current.get("lease_owner") == lease_owner
+            and current.get("tool_stop_fence") == error.stop_operation_id and "runtime_authority" not in current)
 
 
 def _matching_model_wait_closeout(context) -> dict | None:
