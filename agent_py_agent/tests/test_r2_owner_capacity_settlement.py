@@ -322,3 +322,133 @@ with idx.connect(write=True) as db:
     assert oc.owner_active_count(manager) == 1
     assert _project_row(manager) == (1, "")
     assert stage_locals and all(item is None for item in stage_locals)
+
+
+def test_r2_01_late_maintenance_snapshot_cannot_resurrect_discarded_run_and_tombstone_prunes_safely(
+    tmp_path, monkeypatch,
+):
+    """Astra R2-01 回归：V4 维护快照晚于 V5 discard_unpublished 到达时绝不重新占位；安全期后可清理墓碑。"""
+    import threading
+    import time
+
+    manager = _manager(tmp_path, "r2-01-project")
+    index = manager.persistence.run_index
+    projection = _projection(manager)
+
+    # 1) 已有 2 条真实活跃运行，先收敛项目与 owner 容量至 2。
+    manager.create_run(goal="live-1", root_id="root", parent_id="root")
+    manager.create_run(goal="live-2", root_id="root", parent_id="root")
+    for _ in range(2):
+        oc._seed_project_capacity(projection, index)
+    assert index.active_counts()[0] == 2
+    assert oc.owner_active_count(manager) == 2
+    assert _project_row(manager) == (1, "")
+
+    # 2) 创建第 3 条运行：模拟在 .run-index 提交 V4 active=1 outbox 后退出（canonical 从未发表），
+    #    owner 库中保留 pre-stage intent。
+    run3_id = "subagent-r201-run3"
+    run3_ws = tmp_path / "r2-01-project" / "r3-ws"
+    run3_task = SubAgentTask(
+        id=run3_id,
+        goal="r201-pending",
+        thought="",
+        plan=[],
+        status="RUNNING",
+        root_id="root",
+        parent_id="root",
+        task_dir=str(manager.workspace / run3_id),
+        task_workspace_dir=str(run3_ws),
+        agent_run_workspace_dir=str(run3_ws),
+    )
+
+    def skip_settle(_intent):
+        return None
+
+    with monkeypatch.context() as patches:
+        patches.setattr(oc, "settle_capacity_changes", skip_settle)
+        index.mark_pending(run3_id, task=run3_task)
+
+    assert _local_active(manager, run3_id) == (1,)
+    assert _occupancy(manager, run3_id)[0] == 1 and _occupancy(manager, run3_id)[1]
+    outbox_before = _outbox_rows(manager)
+    assert len(outbox_before) == 1 and outbox_before[0][0] == run3_id and outbox_before[0][2] == 1
+    v_stale = outbox_before[0][1]
+
+    # 3) 维护线程读到 V4 快照（Step 2 完成）后、获取 capacity.sqlite3 写锁（Step 3）之前暂停。
+    snapshot_taken = threading.Event()
+    resume_maintenance = threading.Event()
+    orig_connect = projection.connect
+
+    def pause_before_step3(*, write: bool = False):
+        if write and not snapshot_taken.is_set():
+            snapshot_taken.set()
+            assert resume_maintenance.wait(10.0), "timed out waiting to resume stale maintenance"
+        return orig_connect(write=write)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(projection, "connect", pause_before_step3)
+        maint_thread = threading.Thread(target=oc._seed_project_capacity, args=(projection, index), daemon=True)
+        maint_thread.start()
+        try:
+            assert snapshot_taken.wait(10.0)
+
+            # 4) 在维护持有 V4 快照期间，另一恢复路径确认 run3 从未发表并在 V5 执行 discard_unpublished。
+            recovery = manager.persistence.recover_pending_run_index()
+            assert recovery == {"recovered": 0, "discarded": 1, "errors": []}
+            assert _local_active(manager, run3_id) is None
+            assert _outbox_rows(manager) == []
+            with index.committed() as ldb:
+                v_discard = ldb.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()[0]
+            assert v_discard > v_stale
+
+            # 即使在 V4 维护快照仍挂起期间推进时钟超过保留期并跑额外维护，也不能过早删掉墓碑。
+            real_time = time.time
+            with monkeypatch.context() as time_patch:
+                time_patch.setattr(oc.time, "time", lambda: real_time() + oc._TOMBSTONE_RETENTION_SECONDS + 30.0)
+                oc._seed_project_capacity(projection, index)
+            with projection.committed() as db:
+                tomb = db.execute(
+                    "SELECT active, intent, version, deleted FROM occupancy WHERE project=? AND run_id=?",
+                    (str(index.workspace.resolve()), run3_id),
+                ).fetchone()
+            assert tomb == (0, None, v_discard, 1)
+        finally:
+            # 5) 放行持 V4 快照的陈旧维护线程，它必须被 V5 墓碑版本护栏拒绝，绝不重新激活 run3。
+            resume_maintenance.set()
+            maint_thread.join(10.0)
+            assert not maint_thread.is_alive()
+
+    # 6) 再跑 3 轮常规对账维护，断言两库活跃均为 2、outbox 为空、且 occupancy 保持非活跃。
+    for _ in range(3):
+        oc._seed_project_capacity(projection, index)
+    assert index.active_counts()[0] == 2
+    assert oc.owner_active_count(manager) == 2
+    assert _outbox_rows(manager) == []
+    assert _project_row(manager) == (1, "")
+    occ_after = _occupancy(manager, run3_id)
+    assert occ_after == (0, None), occ_after
+
+    # 7) 当证明已无在途维护快照且超过保留期、outbox 为空后，墓碑被安全分批清理，计数仍精确为 2。
+    real_time = time.time
+    with monkeypatch.context() as time_patch:
+        time_patch.setattr(oc.time, "time", lambda: real_time() + oc._TOMBSTONE_RETENTION_SECONDS + 60.0)
+        oc._seed_project_capacity(projection, index)
+    assert _occupancy(manager, run3_id) is None
+    assert index.active_counts()[0] == 2
+    assert oc.owner_active_count(manager) == 2
+
+    # 8) 同理验证：V5 落盘后即便再收到迟到的 V4 post-commit stage+settle 重放，也绝不复活。
+    with projection.connect(write=True) as db:
+        oc._set_run_occupancy(
+            db, str(index.workspace.resolve()), oc._index_generation(index), run3_id, None, version=v_discard,
+        )
+    with oc._bind_stage_versions({run3_id: v_stale}):
+        stale_intent = oc.stage_capacity_changes(index, None, {run3_id: (1,)})
+    assert _occupancy(manager, run3_id) == (0, None)
+    with oc._bind_settlement_versions({run3_id: v_stale}, {}):
+        oc.settle_capacity_changes(stale_intent)
+    assert oc.owner_active_count(manager) == 2
+    assert _occupancy(manager, run3_id) == (0, None)
+
+    with projection.committed() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)

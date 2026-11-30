@@ -750,19 +750,24 @@ class SubagentRunIndex:
         if remaining_changes:
             from .owner_capacity import (
                 _bind_settlement_versions,
+                _bind_stage_versions,
                 _defer_capacity_settlement,
+                _track_capacity_snapshot,
                 settle_capacity_changes,
             )
 
-            try:
-                intent = self._stage_capacity_outside_tx(remaining_changes)
-            except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
-                _defer_capacity_settlement(self, exc)
-                intent = None
-            if intent is not None:
-                remaining_versions = {rid: post_versions[rid] for rid in remaining_changes if rid in post_versions}
-                with _bind_settlement_versions(remaining_versions, confirmed_versions):
-                    settle_capacity_changes(intent)
+            remaining_versions = {rid: post_versions[rid] for rid in remaining_changes if rid in post_versions}
+            project_key = str(self.workspace.resolve())
+            with _track_capacity_snapshot(project_key):
+                try:
+                    with _bind_stage_versions(remaining_versions):
+                        intent = self._stage_capacity_outside_tx(remaining_changes)
+                except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
+                    _defer_capacity_settlement(self, exc)
+                    intent = None
+                if intent is not None:
+                    with _bind_settlement_versions(remaining_versions, confirmed_versions):
+                        settle_capacity_changes(intent)
         if confirmed_versions:
             self._ack_capacity_outbox(confirmed_versions)
         if changed:
@@ -1938,33 +1943,84 @@ class SubagentRunIndex:
                     db.run_creation_basis_changed = True
             return {**self.coverage(), "loaded": loaded, "errors": errors}
 
+    @staticmethod
+    def _is_permanent_missing_stop_source(exc: Exception) -> bool:
+        return (
+            isinstance(exc, (FileNotFoundError, NotADirectoryError, InventoryCanonicalMismatch))
+            or (isinstance(exc, NoFollowPathError) and not exc.transient_open_race)
+        )
+
     def _repair_stop_obligation_row(self, loader, run_id: str, *, observed_dirty_rev: int | None) -> None:
         from .service import _canonical_state_guard_path
 
         validate_opaque_id(run_id, kind="run_id")
         with locked_json_path(_canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))):
-            task = loader(run_id)
-            if task.id != run_id:
-                raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
-            projection = self._prepare_projection(task)
+            missing_source = False
+            projection = None
+            try:
+                task = loader(run_id)
+                if task.id != run_id:
+                    raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
+                projection = self._prepare_projection(task)
+            except Exception as exc:  # noqa: BLE001 确定缺失的历史规范文件只清陈旧行或跳过，不卡死回填
+                if not self._is_permanent_missing_stop_source(exc):
+                    raise
+                missing_source = True
+
+            desired_rows = set(projection.stop_obligations) if projection is not None else set()
+            with self.committed() as db:
+                db.execute("BEGIN")
+                pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if pending_now is not None and pending_now[0] == 1:
+                    raise _PendingStopBackfillCommit("pending canonical commit")
+                if pending_now is None or missing_source:
+                    desired_rows = set()
+                existing_rows = set(db.execute(
+                    "SELECT scope_id, kind, run_id, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
+                    (run_id,),
+                ))
+                needs_obligation_write = existing_rows != desired_rows
+                needs_dirty_ack = (
+                    observed_dirty_rev is not None
+                    and db.execute(
+                        "SELECT 1 FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",
+                        (run_id, observed_dirty_rev),
+                    ).fetchone() is not None
+                )
+            if not needs_obligation_write and not needs_dirty_ack:
+                return
+
             with self.connect(write=True) as db:
                 pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                if pending_now is None:
-                    db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
-                    if observed_dirty_rev is not None:
-                        db.execute(
-                            "DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",
-                            (run_id, observed_dirty_rev),
-                        )
-                    return
-                if pending_now[0] == 1:
+                if pending_now is not None and pending_now[0] == 1:
                     raise _PendingStopBackfillCommit("pending canonical commit")
-                db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
-                if projection.stop_obligations:
-                    db.executemany(
-                        "INSERT INTO stop_obligations VALUES (?,?,?,?,?)",
-                        projection.stop_obligations,
-                    )
+                if pending_now is None or missing_source:
+                    desired_rows = set()
+                existing_rows = set(db.execute(
+                    "SELECT scope_id, kind, run_id, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
+                    (run_id,),
+                ))
+                if existing_rows != desired_rows:
+                    if not desired_rows:
+                        db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))
+                    else:
+                        removed_keys = (
+                            {(s, k, r) for s, k, r, _, _ in existing_rows}
+                            - {(s, k, r) for s, k, r, _, _ in desired_rows}
+                        )
+                        if removed_keys:
+                            db.executemany(
+                                "DELETE FROM stop_obligations WHERE scope_id=? AND kind=? AND run_id=?",
+                                sorted(removed_keys),
+                            )
+                        added_rows = sorted(desired_rows - existing_rows)
+                        if added_rows:
+                            db.executemany(
+                                "INSERT INTO stop_obligations VALUES (?,?,?,?,?) "
+                                "ON CONFLICT(scope_id,kind,run_id) DO UPDATE SET "
+                                "stop_open=excluded.stop_open,stop_exit_at=excluded.stop_exit_at",
+                                added_rows,
+                            )
                 if observed_dirty_rev is not None:
                     db.execute(
                         "DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?",

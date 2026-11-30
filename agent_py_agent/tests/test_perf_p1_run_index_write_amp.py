@@ -367,3 +367,108 @@ def test_condition_backed_wait_replaces_sleep_polling_and_trims_pre_upsert_selec
     finally:
         h_release.set()
         h_holder.join(2.0)
+
+
+def test_backfill_stop_obligations_skips_missing_historical_files_and_unchanged_rows(tmp_path, monkeypatch):
+    """缺 canonical_state.json / task.json 的历史记录不卡死 backfill_stop_obligations，且已匹配行零冗余写 WAL。"""
+    from pathlib import Path
+
+    from agent_py_agent.agent.subagents.services.agent_run_state import CANONICAL_STATE_FILENAME
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        SubAgentPersistenceService,
+    )
+
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda *_a, **_kw: None)
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    service = manager.persistence
+    index = service.run_index
+
+    runs = []
+    for idx in range(5):
+        task = manager.create_run(goal=f"hist-{idx}", parent_id="root-bf", root_id="root-bf", depth=1)
+        if idx != 4:
+            manager.mutate(
+                task.id,
+                lambda t, i=idx: (
+                    setattr(t, "status", "DONE"),
+                    setattr(t, "runner_active_attempt_id", ""),
+                    setattr(t, "ended_at", 100.0 + i),
+                ),
+            )
+        runs.append(manager.load(task.id))
+
+    # 让第 2 条记录保留 locator task.json 但缺失 canonical_state.json；第 3 条缺失 task.json（并制造一条陈旧 stop_obligations）。
+    missing_canonical = runs[1]
+    canonical_file = Path(missing_canonical.agent_run_workspace_dir) / CANONICAL_STATE_FILENAME
+    if canonical_file.exists():
+        canonical_file.unlink()
+    else:
+        (manager.workspace / missing_canonical.id / "task.json").unlink()
+    missing_locator = runs[2]
+    (manager.workspace / missing_locator.id / "task.json").unlink()
+
+    with index.connect(write=True) as db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready', 0)")
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_projection_revision', 0)")
+        db.execute("INSERT OR REPLACE INTO stop_index_backfill(id, after_run_id, had_errors) VALUES (1, '', 0)")
+        # 故意为已缺失的历史运行留一条陈旧 stop_open=1，验证回填会清理陈旧行而不报错卡死。
+        db.execute(
+            "INSERT OR REPLACE INTO stop_obligations VALUES ('root-bf', 'lineage', ?, 1, 0.0)",
+            (missing_locator.id,),
+        )
+
+    sqlite_pool.retire_idle_connections(now=float("inf"))
+    reopened = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    reopened_idx = reopened.persistence.run_index
+
+    write_sql_statements: list[str] = []
+    orig_connect = reopened_idx.connect
+
+    @contextmanager
+    def spy_connect(*, write: bool = False):
+        with orig_connect(write=write) as db:
+            if write:
+                db.set_trace_callback(write_sql_statements.append)
+            try:
+                yield db
+            finally:
+                if write:
+                    db.set_trace_callback(None)
+
+    monkeypatch.setattr(reopened_idx, "connect", spy_connect)
+
+    cursors: list[str] = []
+    steps = 0
+    while steps < 10:
+        steps += 1
+        report = reopened_idx.backfill_stop_obligations(reopened.persistence.load, batch_size=2)
+        assert report["errors"] == [], report
+        cursors.append(str(report["cursor"]))
+        if report["stop_ready"]:
+            break
+    assert steps <= 4
+    assert reopened_idx.stop_readiness()["stop_ready"] is True
+    # 游标必须单调推进到收口，不得因 FileNotFoundError 重置回 '' 后重复扫描。
+    assert all(a < b for a, b in zip(cursors[:-1], cursors[1:]) if b), cursors
+
+    # 已有匹配 stop_obligations 的运行（runs[0], runs[3], runs[4]）不应触发 DELETE/INSERT stop_obligations 写放大；
+    # 唯一允许的 stop_obligations 写是清理 missing_canonical 与 missing_locator 的陈旧行。
+    stop_writes = [
+        stmt for stmt in write_sql_statements
+        if "stop_obligations" in stmt.lower() and stmt.lstrip().lower().startswith(("delete", "insert", "update"))
+    ]
+    assert len(stop_writes) == 2, stop_writes
+    assert all(
+        stmt.startswith("DELETE FROM stop_obligations WHERE run_id=")
+        for stmt in stop_writes
+    ), stop_writes
+    assert {missing_canonical.id, missing_locator.id}.issubset(
+        {stmt.split("'")[-2] for stmt in stop_writes},
+    )
+
+    # 就绪后再次调用 prepare_run_index_for_read / backfill_stop_obligations 不得再触发任何写锁。
+    write_sql_statements.clear()
+    assert reopened_idx.backfill_stop_obligations(reopened.persistence.load, batch_size=2)["stop_ready"] is True
+    assert write_sql_statements == []
+    sel = reopened_idx.stop_candidate_ids({"root-bf": ({"root-bf"}, "root-bf", None)}, window=None, limit=64)
+    assert sel.unique_run_ids == (runs[4].id,)

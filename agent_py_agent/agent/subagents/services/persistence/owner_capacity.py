@@ -88,8 +88,13 @@ _PRE_STAGE_COLLECTOR: ContextVar[list[tuple[str, str, str]] | None] = ContextVar
     "subagent_capacity_pre_stage_collector", default=None,
 )
 _PRE_STAGE_STALE_SECONDS = 30.0
+# 已删除占位的版本墓碑保留期：超过该窗口且确认无在途维护快照与未决 outbox 时才分批清理。
+_TOMBSTONE_RETENTION_SECONDS = 300.0
+_STAGE_VERSIONS: ContextVar[dict[str, int] | None] = ContextVar("subagent_capacity_stage_versions", default=None)
 _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
 _IN_FLIGHT_INTENTS: dict[tuple[str, str, str], int] = {}
+_ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
+_ACTIVE_CAPACITY_SNAPSHOTS: dict[str, int] = {}
 
 
 @contextmanager
@@ -101,6 +106,30 @@ def _bind_settlement_versions(versions: dict[str, int], confirmed: dict[str, int
     finally:
         _SETTLEMENT_CONFIRMED.reset(t_conf)
         _SETTLEMENT_VERSIONS.reset(t_ver)
+
+
+@contextmanager
+def _bind_stage_versions(versions: dict[str, int] | None):
+    token = _STAGE_VERSIONS.set(versions)
+    try:
+        yield
+    finally:
+        _STAGE_VERSIONS.reset(token)
+
+
+@contextmanager
+def _track_capacity_snapshot(project: str):
+    with _ACTIVE_SNAPSHOTS_LOCK:
+        _ACTIVE_CAPACITY_SNAPSHOTS[project] = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0) + 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_SNAPSHOTS_LOCK:
+            count = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0)
+            if count <= 1:
+                _ACTIVE_CAPACITY_SNAPSHOTS.pop(project, None)
+            else:
+                _ACTIVE_CAPACITY_SNAPSHOTS[project] = count - 1
 
 
 @contextmanager
@@ -359,7 +388,7 @@ class _CapacityIndex(SubagentRunIndex):
 
     @staticmethod
     def schema_current(db):
-        return db.execute("PRAGMA user_version").fetchone() == (3,)
+        return db.execute("PRAGMA user_version").fetchone() == (4,)
 
     def _ensure_schema(self, db):
         if self.schema_current(db):
@@ -381,6 +410,8 @@ class _CapacityIndex(SubagentRunIndex):
                 version INTEGER NOT NULL DEFAULT 0,
                 intent_pid INTEGER NOT NULL DEFAULT 0,
                 intent_at REAL NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                tombstone_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (project,run_id)
             );
             CREATE INDEX IF NOT EXISTS occupancy_active ON occupancy(active,project) WHERE active=1;
@@ -405,6 +436,8 @@ class _CapacityIndex(SubagentRunIndex):
             ("version", "INTEGER NOT NULL DEFAULT 0"),
             ("intent_pid", "INTEGER NOT NULL DEFAULT 0"),
             ("intent_at", "REAL NOT NULL DEFAULT 0"),
+            ("deleted", "INTEGER NOT NULL DEFAULT 0"),
+            ("tombstone_at", "REAL NOT NULL DEFAULT 0"),
         ):
             if name not in occ_columns:
                 db.execute(f"ALTER TABLE occupancy ADD COLUMN {name} {declaration}")
@@ -420,6 +453,8 @@ class _CapacityIndex(SubagentRunIndex):
                 db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
         db.executescript("""
             CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project,run_id) WHERE active=1;
+            CREATE INDEX IF NOT EXISTS occupancy_tombstones ON occupancy(project,tombstone_at,run_id)
+                WHERE deleted=1 AND active=0 AND intent IS NULL;
             CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path)
                 WHERE complete=0 AND capacity_slots IS NULL;
             CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL);
@@ -439,7 +474,7 @@ class _CapacityIndex(SubagentRunIndex):
                 retry_pass INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1);
-            PRAGMA user_version=3;
+            PRAGMA user_version=4;
         """)
         return True
 
@@ -514,24 +549,50 @@ def _register_project(db, project, generation):
     )
 
 
-def _set_run_occupancy(db, project, generation, run_id, row, *, version=None):
+def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, now=None):
     if row is None:
         if version is None:
-            db.execute("DELETE FROM occupancy WHERE project=? AND run_id=?", (project, run_id))
+            existing = db.execute(
+                "SELECT version FROM occupancy WHERE project=? AND run_id=?",
+                (project, run_id),
+            ).fetchone()
+            if existing is not None and existing[0] > 0:
+                ts = float(time.time() if now is None else now)
+                db.execute(
+                    "UPDATE occupancy SET active=0,intent=NULL,intent_pid=0,intent_at=0,"
+                    "deleted=1,tombstone_at=CASE WHEN tombstone_at>0 THEN tombstone_at ELSE ? END "
+                    "WHERE project=? AND run_id=? AND version>0",
+                    (ts, project, run_id),
+                )
+            else:
+                db.execute("DELETE FROM occupancy WHERE project=? AND run_id=?", (project, run_id))
         else:
+            ver = int(version)
+            ts = float(time.time() if now is None else now)
             db.execute(
-                "DELETE FROM occupancy WHERE project=? AND run_id=? AND (generation!=? OR version<=?)",
-                (project, run_id, generation, version),
+                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "deleted,tombstone_at) VALUES (?,?,0,?,NULL,?,0,0,1,?) "
+                "ON CONFLICT(project,run_id) DO UPDATE SET "
+                "active=0,generation=excluded.generation,intent=NULL,"
+                "version=CASE WHEN occupancy.generation=excluded.generation "
+                "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
+                "intent_pid=0,intent_at=0,deleted=1,tombstone_at=excluded.tombstone_at "
+                "WHERE occupancy.generation!=excluded.generation "
+                "OR occupancy.version<excluded.version "
+                "OR (occupancy.version=excluded.version AND "
+                "(occupancy.deleted=0 OR occupancy.active!=0 OR occupancy.intent IS NOT NULL))",
+                (project, run_id, generation, ver, ts),
             )
     else:
         ver = int(version) if version is not None else 0
         db.execute(
-            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at) "
-            "VALUES (?,?,?,?,NULL,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
+            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+            "deleted,tombstone_at) VALUES (?,?,?,?,NULL,?,0,0,0,0) "
+            "ON CONFLICT(project,run_id) DO UPDATE SET "
             "active=excluded.active,generation=excluded.generation,intent=NULL,"
             "version=CASE WHEN occupancy.generation=excluded.generation "
             "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
-            "intent_pid=0,intent_at=0 "
+            "intent_pid=0,intent_at=0,deleted=0,tombstone_at=0 "
             "WHERE occupancy.generation!=excluded.generation "
             "OR occupancy.version<excluded.version "
             "OR (occupancy.version=excluded.version AND occupancy.intent IS NOT NULL) "
@@ -560,24 +621,59 @@ def stage_capacity_changes(index, local, changes):
     generation = _index_generation(index)
     now = time.time()
     pid = os.getpid()
+    stage_versions = _STAGE_VERSIONS.get() or {}
+    unversioned_rows = [
+        (project, run_id, row[0] if row is not None else 0, generation, token, pid, now)
+        for run_id, row in changes.items()
+        if run_id not in stage_versions
+    ]
+    versioned_rows = [
+        (project, run_id, row[0] if row is not None else 0, generation, token, pid, now, stage_versions[run_id])
+        for run_id, row in changes.items()
+        if run_id in stage_versions
+    ]
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
         # 新代的本地写入不得消去旧代活跃占用，旧 intent 也只能由其代次结清。
-        db.executemany(
-            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at) "
-            "VALUES (?,?,?,?,?,0,?,?) ON CONFLICT(project,run_id) DO UPDATE SET "
-            "active=max(occupancy.active,excluded.active),"
-            "generation=CASE WHEN occupancy.generation=excluded.generation OR "
-            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
-            "intent=CASE WHEN occupancy.generation=excluded.generation OR "
-            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
-            "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
-            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
-            "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
-            "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END",
-            ((project, run_id, row[0] if row is not None else 0, generation, token, pid, now)
-             for run_id, row in changes.items()),
-        )
+        if unversioned_rows:
+            db.executemany(
+                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
+                "active=max(occupancy.active,excluded.active),"
+                "generation=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
+                "intent=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
+                "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
+                "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END,"
+                "deleted=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.deleted END,"
+                "tombstone_at=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.tombstone_at END",
+                unversioned_rows,
+            )
+        if versioned_rows:
+            db.executemany(
+                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
+                "active=max(occupancy.active,excluded.active),"
+                "generation=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
+                "intent=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
+                "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
+                "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END,"
+                "deleted=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.deleted END,"
+                "tombstone_at=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
+                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.tombstone_at END "
+                "WHERE occupancy.generation!=excluded.generation OR occupancy.version<?",
+                versioned_rows,
+            )
     intent = (projection, project, generation, token, changes)
     collector = _PRE_STAGE_COLLECTOR.get()
     if collector is not None:
@@ -602,35 +698,36 @@ def settle_capacity_changes(intent):
 
 def _apply_versioned_occupancy(db, project, generation, run_id, row, version, now, *, expected_token=None):
     existing = db.execute(
-        "SELECT active,generation,intent,version,intent_pid,intent_at FROM occupancy WHERE project=? AND run_id=?",
+        "SELECT active,generation,intent,version,intent_pid,intent_at,deleted FROM occupancy "
+        "WHERE project=? AND run_id=?",
         (project, run_id),
     ).fetchone()
     if existing is None:
-        if row is not None:
-            _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        if row is not None or version is not None:
+            _set_run_occupancy(db, project, generation, run_id, row, version=version, now=now)
         return True
-    occ_active, occ_gen, occ_intent, occ_ver, occ_pid, occ_at = existing
+    occ_active, occ_gen, occ_intent, occ_ver, occ_pid, occ_at, occ_deleted = existing
     if expected_token is not None and (occ_gen, occ_intent) == (generation, expected_token):
-        if occ_ver > version:
+        if occ_ver > version or (occ_ver == version and occ_deleted and row is not None):
             return True
-        _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        _set_run_occupancy(db, project, generation, run_id, row, version=version, now=now)
         return True
     if occ_gen != generation:
         if occ_active != 0 or occ_intent is not None:
             return False
-        if row is not None:
-            _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        if row is not None or version is not None:
+            _set_run_occupancy(db, project, generation, run_id, row, version=version, now=now)
         return True
     if occ_ver >= version and occ_intent is None:
         return True
     if occ_intent is None:
-        _set_run_occupancy(db, project, generation, run_id, row, version=version)
+        _set_run_occupancy(db, project, generation, run_id, row, version=version, now=now)
         return True
     if occ_ver >= version:
         return False
     if _is_in_flight_pre_stage(project, run_id, occ_intent, occ_pid, occ_at, now):
         return False
-    _set_run_occupancy(db, project, generation, run_id, row, version=version)
+    _set_run_occupancy(db, project, generation, run_id, row, version=version, now=now)
     return True
 
 
@@ -1003,13 +1100,23 @@ def _apply_seed_entries(db, project, generation, entries):
             # 同一个已提交的活动 ID 可以移交代次。旧代 intent、未证终态或已有 versioned 确认保留原占用。
             _set_run_occupancy(db, project, generation, run_id, (active,))
         elif current[0] != generation and active:
-            db.execute("UPDATE occupancy SET active=1 WHERE project=? AND run_id=? AND active=0",
-                       (project, run_id))
+            db.execute(
+                "UPDATE occupancy SET active=1,deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND active=0",
+                (project, run_id),
+            )
 
 
 def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
     project = _workspace_key(index.workspace)
+    if _recheck_depth == 0:
+        with _track_capacity_snapshot(project):
+            return _seed_project_capacity_impl(projection, index, project=project, _recheck_depth=_recheck_depth)
+    return _seed_project_capacity_impl(projection, index, project=project, _recheck_depth=_recheck_depth)
+
+
+def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_depth: int = 0):
     generation = _index_generation(index)
+    tombstone_cutoff = time.time() - _TOMBSTONE_RETENTION_SECONDS
 
     # 1) 只读快照读取 capacity.sqlite3 中的未决 intent 与项目进度。
     with projection.committed() as db:
@@ -1024,6 +1131,12 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
             "WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, generation, _MIGRATION_PAGE),
         ).fetchall()
+        has_expired_tombstones = db.execute(
+            "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
+            "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
+            "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
+            (project, tombstone_cutoff),
+        ).fetchone() is not None
         if proj_row is not None and proj_row[0] == generation:
             step1_state = proj_row[1:]
         else:
@@ -1097,6 +1210,7 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
     seed_entries_applied = False
     more_intents = False
     inventory_more = False
+    more_tombstones = False
     seeded_out = bool(seeded)
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
@@ -1116,7 +1230,7 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
                     "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                     (project, run_id),
                 ).fetchone() == (generation, token):
-                    _set_run_occupancy(db, project, generation, run_id, run_row)
+                    _set_run_occupancy(db, project, generation, run_id, run_row, now=now)
                 continue
             if _is_in_flight_pre_stage(project, run_id, token, intent_pid, intent_at, now):
                 preserved_in_flight += 1
@@ -1125,7 +1239,7 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
                 "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                 (project, run_id),
             ).fetchone() == (generation, token):
-                _set_run_occupancy(db, project, generation, run_id, None)
+                _set_run_occupancy(db, project, generation, run_id, None, now=now)
                 deleted_orphaned_intents.append(run_id)
 
         for run_id, out_ver, out_active in outbox_rows:
@@ -1188,6 +1302,24 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
         elif previous != step1_state:
             seeded_out = False
 
+        if has_expired_tombstones and not outbox_rows and not intents:
+            with _ACTIVE_SNAPSHOTS_LOCK:
+                concurrent_snapshot = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0) > 1
+            if not concurrent_snapshot:
+                db.execute(
+                    "DELETE FROM occupancy WHERE project=? AND run_id IN ("
+                    "SELECT run_id FROM occupancy INDEXED BY occupancy_tombstones "
+                    "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
+                    "AND tombstone_at>0 AND tombstone_at<=? ORDER BY tombstone_at, run_id LIMIT ?)",
+                    (project, project, tombstone_cutoff, _MIGRATION_PAGE),
+                )
+                more_tombstones = db.execute(
+                    "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
+                    "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
+                    "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
+                    (project, tombstone_cutoff),
+                ).fetchone() is not None
+
     # 4) 独立写事务核销已确认的 outbox 版本；并复核交错边界。
     if confirmed_outbox:
         index._ack_capacity_outbox(confirmed_outbox)
@@ -1225,7 +1357,7 @@ def _seed_project_capacity(projection, index, *, _recheck_depth: int = 0):
                 )
         return _seed_project_capacity(projection, index, _recheck_depth=_recheck_depth + 1)
     more_outbox = len(outbox_rows) == _MIGRATION_PAGE and bool(confirmed_outbox)
-    return more_intents or more_outbox or not seeded_out or inventory_more
+    return more_intents or more_outbox or not seeded_out or inventory_more or more_tombstones
 
 
 
@@ -1754,6 +1886,7 @@ def _reset_capacity_after_fork():
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
     global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS
+    global _ACTIVE_SNAPSHOTS_LOCK, _ACTIVE_CAPACITY_SNAPSHOTS
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
     _MIGRATION_LOCK = threading.Condition()
@@ -1768,6 +1901,8 @@ def _reset_capacity_after_fork():
     _SUPERVISION_CHECKED = OrderedDict()
     _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
     _IN_FLIGHT_INTENTS = {}
+    _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
+    _ACTIVE_CAPACITY_SNAPSHOTS = {}
 
 
 atexit.register(shutdown_owner_capacity_maintenance, timeout=0)
