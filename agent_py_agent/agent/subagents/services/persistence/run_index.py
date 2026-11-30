@@ -170,6 +170,7 @@ class _RunIndexPool(PooledSqlite):
     def __init__(self, index):
         self.read_only = index.read_only
         self._schema_current = index.schema_current
+        self._runtime_schema_current = getattr(index, "_runtime_schema_current", None)
         self._check_meta = type(index) is SubagentRunIndex
         self._check_stop_index = self._check_meta and not index.read_only
         self.workspace = index.workspace
@@ -245,6 +246,8 @@ class _RunIndexPool(PooledSqlite):
 
     def _cached_schema_current(self, db):
         if not self._schema_current(db):
+            return False
+        if self._runtime_schema_current is not None and not self._runtime_schema_current(db):
             return False
         if not self._check_meta:
             return True
@@ -786,16 +789,56 @@ class SubagentRunIndex:
         except SubagentRunIndexUnavailable:
             return None
 
+    def _capacity_directory_for_index(self) -> Path | None:
+        if self.read_only or type(self).filename != SubagentRunIndex.filename:
+            return None
+        from .owner_capacity import _capacity_for_workspace
+
+        directory = self.capacity_directory
+        if directory is not None:
+            return Path(directory)
+        directory = _capacity_for_workspace(self.workspace.resolve())
+        if directory is not None:
+            return directory
+        try:
+            with self.committed() as rdb:
+                if rdb.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='owner_capacity_binding' AND type='table'",
+                ).fetchone():
+                    binding = rdb.execute("SELECT directory FROM owner_capacity_binding").fetchone()
+                    if binding and binding[0]:
+                        return Path(binding[0])
+        except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+            return None
+        return None
+
+    def _sample_owner_prune_epoch(self) -> None:
+        from .owner_capacity import _read_project_prune_epoch
+
+        directory = self._capacity_directory_for_index()
+        _PRE_STAGED_CAPACITY.prune_epoch = _read_project_prune_epoch(
+            directory, str(self.workspace.resolve()),
+        )
+
     @contextmanager
     def _pre_stage_capacity(self, changes):
         if not changes:
-            yield
+            try:
+                yield
+            finally:
+                _PRE_STAGED_CAPACITY.prune_epoch = None
             return
-        from .owner_capacity import _bind_pre_stage_collector, _unregister_in_flight_intent
+        from .owner_capacity import (
+            _bind_pre_stage_collector,
+            _bind_stage_prune_epoch,
+            _unregister_in_flight_intent,
+        )
 
+        prune_epoch = getattr(_PRE_STAGED_CAPACITY, "prune_epoch", None)
+        _PRE_STAGED_CAPACITY.prune_epoch = None
         registered: list[tuple[str, str, str]] = []
         try:
-            with _bind_pre_stage_collector(registered):
+            with _bind_pre_stage_collector(registered), _bind_stage_prune_epoch(prune_epoch):
                 intent = self._stage_capacity_outside_tx(changes)
             stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
             if stack is None:
@@ -812,36 +855,44 @@ class SubagentRunIndex:
     def _pre_stage_changes_for_active(self, run_id: str, active: int) -> dict[str, tuple[int] | None]:
         if self.read_only or type(self).filename != SubagentRunIndex.filename:
             return {}
+        self._sample_owner_prune_epoch()
         try:
             with self.committed() as rdb:
                 prev = rdb.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
         except SubagentRunIndexUnavailable:
+            _PRE_STAGED_CAPACITY.prune_epoch = None
             return {}
         if (prev == (1,) and active == 0) or (prev != (1,) and active == 1):
             return {run_id: (active,)}
+        _PRE_STAGED_CAPACITY.prune_epoch = None
         return {}
 
     def _pre_stage_changes_for_pending(self, run_id: str, *, can_reactivate: bool) -> dict[str, tuple[int] | None]:
         if self.read_only or type(self).filename != SubagentRunIndex.filename:
             return {}
+        self._sample_owner_prune_epoch()
         try:
             with self.committed() as rdb:
                 prior = rdb.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
         except SubagentRunIndexUnavailable:
+            _PRE_STAGED_CAPACITY.prune_epoch = None
             return {}
         if prior is None or (not prior[0] and can_reactivate):
             return {run_id: (1,)}
+        _PRE_STAGED_CAPACITY.prune_epoch = None
         return {}
 
     def _pre_stage_changes_for_discard(self, run_id: str) -> dict[str, tuple[int] | None]:
         if self.read_only or type(self).filename != SubagentRunIndex.filename:
             return {}
+        self._sample_owner_prune_epoch()
         try:
             with self.committed() as rdb:
                 if rdb.execute("SELECT 1 FROM runs WHERE run_id=? AND pending=1", (run_id,)).fetchone() is not None:
                     return {run_id: None}
         except SubagentRunIndexUnavailable:
             pass
+        _PRE_STAGED_CAPACITY.prune_epoch = None
         return {}
 
     def bind_capacity_directory(self, directory):
@@ -1950,6 +2001,34 @@ class SubagentRunIndex:
             or (isinstance(exc, NoFollowPathError) and not exc.transient_open_race)
         )
 
+    @staticmethod
+    def _missing_source_stop_obligations(
+        db,
+        run_id: str,
+        active_flag: int,
+        existing_rows: set[tuple[str, str, str, int, float]],
+    ) -> set[tuple[str, str, str, int, float]]:
+        member_rows = db.execute(
+            "SELECT scope_id, kind FROM membership WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+        is_active = bool(active_flag) or any(
+            kind == "status" and not task_status_in(scope_id, SUBAGENT_ENDED_STATUSES)
+            for scope_id, kind in member_rows
+        )
+        if not is_active:
+            return set()
+        preserved: dict[tuple[str, str], tuple[str, str, str, int, float]] = {}
+        for scope_id, kind, row_run_id, stop_open, _stop_exit_at in existing_rows:
+            if stop_open == 1:
+                preserved[(scope_id, kind)] = (scope_id, kind, row_run_id, 1, 0.0)
+        for scope_id, kind in member_rows:
+            if kind in ("lineage", "request") and scope_id:
+                preserved.setdefault((scope_id, kind), (scope_id, kind, run_id, 1, 0.0))
+        if not preserved:
+            raise FileNotFoundError(f"active subagent run missing locator and stop scopes: {run_id}")
+        return set(preserved.values())
+
     def _repair_stop_obligation_row(self, loader, run_id: str, *, observed_dirty_rev: int | None) -> None:
         from .service import _canonical_state_guard_path
 
@@ -1962,23 +2041,27 @@ class SubagentRunIndex:
                 if task.id != run_id:
                     raise InventoryCanonicalMismatch("stop obligation backfill canonical identity mismatch")
                 projection = self._prepare_projection(task)
-            except Exception as exc:  # noqa: BLE001 确定缺失的历史规范文件只清陈旧行或跳过，不卡死回填
+            except Exception as exc:  # noqa: BLE001 缺源时按运行行与成员活跃证据分类：已证终态清陈旧行，活跃/未结保留开放责任
                 if not self._is_permanent_missing_stop_source(exc):
                     raise
                 missing_source = True
 
-            desired_rows = set(projection.stop_obligations) if projection is not None else set()
+            loaded_rows = set(projection.stop_obligations) if projection is not None else set()
             with self.committed() as db:
                 db.execute("BEGIN")
-                pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                if pending_now is not None and pending_now[0] == 1:
+                run_row = db.execute("SELECT active, pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if run_row is not None and run_row[1] == 1:
                     raise _PendingStopBackfillCommit("pending canonical commit")
-                if pending_now is None or missing_source:
-                    desired_rows = set()
                 existing_rows = set(db.execute(
                     "SELECT scope_id, kind, run_id, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
                     (run_id,),
                 ))
+                if run_row is None:
+                    desired_rows = set()
+                elif missing_source:
+                    desired_rows = self._missing_source_stop_obligations(db, run_id, run_row[0], existing_rows)
+                else:
+                    desired_rows = loaded_rows
                 needs_obligation_write = existing_rows != desired_rows
                 needs_dirty_ack = (
                     observed_dirty_rev is not None
@@ -1991,15 +2074,19 @@ class SubagentRunIndex:
                 return
 
             with self.connect(write=True) as db:
-                pending_now = db.execute("SELECT pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                if pending_now is not None and pending_now[0] == 1:
+                run_row = db.execute("SELECT active, pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                if run_row is not None and run_row[1] == 1:
                     raise _PendingStopBackfillCommit("pending canonical commit")
-                if pending_now is None or missing_source:
-                    desired_rows = set()
                 existing_rows = set(db.execute(
                     "SELECT scope_id, kind, run_id, stop_open, stop_exit_at FROM stop_obligations WHERE run_id=?",
                     (run_id,),
                 ))
+                if run_row is None:
+                    desired_rows = set()
+                elif missing_source:
+                    desired_rows = self._missing_source_stop_obligations(db, run_id, run_row[0], existing_rows)
+                else:
+                    desired_rows = loaded_rows
                 if existing_rows != desired_rows:
                     if not desired_rows:
                         db.execute("DELETE FROM stop_obligations WHERE run_id=?", (run_id,))

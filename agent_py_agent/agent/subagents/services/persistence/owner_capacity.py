@@ -91,8 +91,15 @@ _PRE_STAGE_STALE_SECONDS = 30.0
 # 已删除占位的版本墓碑保留期：超过该窗口且确认无在途维护快照与未决 outbox 时才分批清理。
 _TOMBSTONE_RETENTION_SECONDS = 300.0
 _STAGE_VERSIONS: ContextVar[dict[str, int] | None] = ContextVar("subagent_capacity_stage_versions", default=None)
+_STAGE_PRUNE_EPOCH: ContextVar[tuple[str, int] | None] = ContextVar(
+    "subagent_capacity_stage_prune_epoch", default=None,
+)
+_SETTLE_PRUNE_EPOCH: ContextVar[tuple[str, int] | None] = ContextVar(
+    "subagent_capacity_settle_prune_epoch", default=None,
+)
 _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
 _IN_FLIGHT_INTENTS: dict[tuple[str, str, str], int] = {}
+_INTENT_PRUNE_EPOCHS: OrderedDict[str, tuple[str, int]] = OrderedDict()
 _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
 _ACTIVE_CAPACITY_SNAPSHOTS: dict[str, int] = {}
 
@@ -115,6 +122,24 @@ def _bind_stage_versions(versions: dict[str, int] | None):
         yield
     finally:
         _STAGE_VERSIONS.reset(token)
+
+
+@contextmanager
+def _bind_stage_prune_epoch(epoch: tuple[str, int] | None):
+    token = _STAGE_PRUNE_EPOCH.set(epoch)
+    try:
+        yield
+    finally:
+        _STAGE_PRUNE_EPOCH.reset(token)
+
+
+@contextmanager
+def _bind_settlement_prune_epoch(epoch: tuple[str, int] | None):
+    token = _SETTLE_PRUNE_EPOCH.set(epoch)
+    try:
+        yield
+    finally:
+        _SETTLE_PRUNE_EPOCH.reset(token)
 
 
 @contextmanager
@@ -390,9 +415,27 @@ class _CapacityIndex(SubagentRunIndex):
     def schema_current(db):
         return db.execute("PRAGMA user_version").fetchone() == (4,)
 
+    def _runtime_schema_current(self, db):
+        if self.read_only:
+            return True
+        return db.execute(
+            "SELECT count(*) FROM pragma_table_info('projects') WHERE name IN ('prune_epoch','pruned_version_floor')",
+        ).fetchone() == (2,)
+
     def _ensure_schema(self, db):
         if self.schema_current(db):
-            return False
+            if self.read_only:
+                return False
+            columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
+            added = False
+            for name, declaration in (
+                ("prune_epoch", "INTEGER NOT NULL DEFAULT 0"),
+                ("pruned_version_floor", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
+                    added = True
+            return added
         if self.read_only:
             raise OwnerCapacityUnavailable("owner 容量库存尚未初始化")
         db.executescript("""
@@ -448,6 +491,8 @@ class _CapacityIndex(SubagentRunIndex):
             ("inventory_after", "INTEGER NOT NULL DEFAULT 0"),
             ("inventory_slots", "INTEGER NOT NULL DEFAULT 0"),
             ("inventory_complete_basis", "INTEGER NOT NULL DEFAULT 0"),
+            ("prune_epoch", "INTEGER NOT NULL DEFAULT 0"),
+            ("pruned_version_floor", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
@@ -543,10 +588,50 @@ def _register_project(db, project, generation):
     db.execute(
         "INSERT INTO projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
         "generation=excluded.generation,complete=0,after_run='',issue='',capacity_slots=NULL,"
-        "capacity_seeded=0,inventory_after=0,inventory_slots=0,inventory_complete_basis=0 "
+        "capacity_seeded=0,inventory_after=0,inventory_slots=0,inventory_complete_basis=0,"
+        "prune_epoch=projects.prune_epoch+1,pruned_version_floor=0 "
         "WHERE projects.generation!=excluded.generation",
         (project, generation),
     )
+
+
+def _project_prune_fences(db, project: str) -> tuple[str, int, int]:
+    row = db.execute(
+        "SELECT generation,prune_epoch,pruned_version_floor FROM projects WHERE path=?",
+        (project,),
+    ).fetchone()
+    if row is None:
+        return "", 0, 0
+    return str(row[0] or ""), int(row[1] or 0), int(row[2] or 0)
+
+
+def _read_project_prune_epoch(directory: Path | None, project: str) -> tuple[str, int] | None:
+    if directory is None:
+        return None
+    db_path = Path(os.path.abspath(directory)) / _CapacityIndex.filename
+    if not db_path.exists():
+        return None
+    try:
+        projection = _capacity_index(directory, read_only=True)
+        with projection.committed() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT prune_epoch FROM projects WHERE path=?", (project,)).fetchone()
+            return (project, int(row[0])) if row is not None else (project, 0)
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+        return None
+
+
+def _record_intent_prune_epoch(token: str, project: str, prune_epoch: int) -> None:
+    with _IN_FLIGHT_INTENTS_LOCK:
+        _INTENT_PRUNE_EPOCHS[token] = (project, int(prune_epoch))
+        _INTENT_PRUNE_EPOCHS.move_to_end(token)
+        if len(_INTENT_PRUNE_EPOCHS) > _MIGRATION_PAGE * _MIGRATION_PAGE:
+            _INTENT_PRUNE_EPOCHS.popitem(last=False)
+
+
+def _pop_intent_prune_epoch(token: str) -> tuple[str, int] | None:
+    with _IN_FLIGHT_INTENTS_LOCK:
+        return _INTENT_PRUNE_EPOCHS.pop(token, None)
 
 
 def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, now=None):
@@ -622,6 +707,7 @@ def stage_capacity_changes(index, local, changes):
     now = time.time()
     pid = os.getpid()
     stage_versions = _STAGE_VERSIONS.get() or {}
+    bound_prune_epoch = _STAGE_PRUNE_EPOCH.get()
     unversioned_rows = [
         (project, run_id, row[0] if row is not None else 0, generation, token, pid, now)
         for run_id, row in changes.items()
@@ -632,10 +718,26 @@ def stage_capacity_changes(index, local, changes):
         for run_id, row in changes.items()
         if run_id in stage_versions
     ]
+    staged_changes: dict[str, tuple[int] | None] = {}
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
+        proj_gen, current_prune_epoch, current_pruned_floor = _project_prune_fences(db, project)
+        epoch_mismatch = (
+            bound_prune_epoch is not None
+            and bound_prune_epoch[0] == project
+            and int(bound_prune_epoch[1]) != current_prune_epoch
+        )
+        if epoch_mismatch:
+            unversioned_rows = []
+            versioned_rows = []
+        elif versioned_rows and proj_gen == generation:
+            versioned_rows = [row for row in versioned_rows if int(row[7]) > current_pruned_floor]
+        if not unversioned_rows and not versioned_rows:
+            return None
         # 新代的本地写入不得消去旧代活跃占用，旧 intent 也只能由其代次结清。
         if unversioned_rows:
+            for row in unversioned_rows:
+                staged_changes[row[1]] = changes[row[1]]
             db.executemany(
                 "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
@@ -655,6 +757,8 @@ def stage_capacity_changes(index, local, changes):
                 unversioned_rows,
             )
         if versioned_rows:
+            for row in versioned_rows:
+                staged_changes[row[1]] = changes[row[1]]
             db.executemany(
                 "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
@@ -674,7 +778,8 @@ def stage_capacity_changes(index, local, changes):
                 "WHERE occupancy.generation!=excluded.generation OR occupancy.version<?",
                 versioned_rows,
             )
-    intent = (projection, project, generation, token, changes)
+    _record_intent_prune_epoch(token, project, current_prune_epoch)
+    intent = (projection, project, generation, token, staged_changes)
     collector = _PRE_STAGE_COLLECTOR.get()
     if collector is not None:
         collector.extend(_register_in_flight_intent(intent))
@@ -682,7 +787,10 @@ def stage_capacity_changes(index, local, changes):
 
 
 def settle_capacity_changes(intent):
+    if intent is None:
+        return
     projection, project, generation, token, changes = intent
+    _pop_intent_prune_epoch(token)
     try:
         with projection.connect(write=True) as db:
             for run_id, row in changes.items():
@@ -696,7 +804,15 @@ def settle_capacity_changes(intent):
             _start_owner_capacity_maintenance(projection.workspace, ensure_followup=True)
 
 
-def _apply_versioned_occupancy(db, project, generation, run_id, row, version, now, *, expected_token=None):
+def _apply_versioned_occupancy(
+    db, project, generation, run_id, row, version, now, *,
+    expected_token=None, expected_prune_epoch=None,
+):
+    proj_gen, current_prune_epoch, current_pruned_floor = _project_prune_fences(db, project)
+    if expected_prune_epoch is not None and current_prune_epoch != expected_prune_epoch:
+        return False
+    if proj_gen == generation and version is not None and int(version) <= current_pruned_floor:
+        return False
     existing = db.execute(
         "SELECT active,generation,intent,version,intent_pid,intent_at,deleted FROM occupancy "
         "WHERE project=? AND run_id=?",
@@ -734,11 +850,22 @@ def _apply_versioned_occupancy(db, project, generation, run_id, row, version, no
 def _settle_run_intent(db, project, generation, run_id, token, row):
     versions = _SETTLEMENT_VERSIONS.get() or {}
     confirmed = _SETTLEMENT_CONFIRMED.get()
+    bound_prune_epoch = _SETTLE_PRUNE_EPOCH.get()
+    expected_prune_epoch = (
+        int(bound_prune_epoch[1])
+        if bound_prune_epoch is not None and bound_prune_epoch[0] == project
+        else None
+    )
     version = versions.get(run_id)
     if version is not None:
-        if _apply_versioned_occupancy(db, project, generation, run_id, row, version, time.time(), expected_token=token):
+        if _apply_versioned_occupancy(
+            db, project, generation, run_id, row, version, time.time(),
+            expected_token=token, expected_prune_epoch=expected_prune_epoch,
+        ):
             if confirmed is not None:
                 confirmed[run_id] = version
+        return
+    if expected_prune_epoch is not None and _project_prune_fences(db, project)[1] != expected_prune_epoch:
         return
     if db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                   (project, run_id)).fetchone() == (generation, token):
@@ -1118,14 +1245,22 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
     generation = _index_generation(index)
     tombstone_cutoff = time.time() - _TOMBSTONE_RETENTION_SECONDS
 
-    # 1) 只读快照读取 capacity.sqlite3 中的未决 intent 与项目进度。
+    # 1) 只读快照读取 capacity.sqlite3 中的未决 intent、项目进度与跨进程清理代次。
     with projection.committed() as db:
         db.execute("BEGIN")
-        proj_row = db.execute(
-            "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
-            "inventory_after,inventory_slots,inventory_complete_basis FROM projects WHERE path=?",
-            (project,),
-        ).fetchone()
+        try:
+            proj_row = db.execute(
+                "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
+                "inventory_after,inventory_slots,inventory_complete_basis,prune_epoch FROM projects WHERE path=?",
+                (project,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            proj_row = db.execute(
+                "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
+                "inventory_after,inventory_slots,inventory_complete_basis FROM projects WHERE path=?",
+                (project,),
+            ).fetchone()
+        step1_prune_epoch = int(proj_row[9] or 0) if proj_row is not None and len(proj_row) > 9 else 0
         intents = db.execute(
             "SELECT run_id,intent,version,intent_pid,intent_at FROM occupancy INDEXED BY occupancy_intents "
             "WHERE project=? AND generation=? AND intent IS NOT NULL "
@@ -1138,7 +1273,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
             (project, tombstone_cutoff),
         ).fetchone() is not None
         if proj_row is not None and proj_row[0] == generation:
-            step1_state = proj_row[1:]
+            step1_state = proj_row[1:9]
         else:
             step1_state = (0, "", "", None, 0, 0, 0, 0)
         complete, after_run, issue, bound, seeded, cursor, slots, complete_basis = step1_state
@@ -1202,7 +1337,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
         if _index_generation(index) != generation:
             raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
 
-    # 3) 独立写事务提交 capacity.sqlite3，严格按版本幂等更新与保护创建中预占。
+    # 3) 独立写事务提交 capacity.sqlite3，严格按版本与清理代次幂等更新并保护创建中预占。
     now = time.time()
     confirmed_outbox: dict[str, int] = {}
     preserved_in_flight = 0
@@ -1212,113 +1347,131 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
     inventory_more = False
     more_tombstones = False
     seeded_out = bool(seeded)
+    stale_prune_epoch = False
     with projection.connect(write=True) as db:
         _register_project(db, project, generation)
-        for run_id, token, _occ_ver, intent_pid, intent_at in intents:
-            out_entry = local_intent_outbox.get(run_id)
-            if out_entry is not None:
-                out_ver, out_active = out_entry
-                row_to_set = (out_active,) if out_active is not None else None
-                if _apply_versioned_occupancy(
-                    db, project, generation, run_id, row_to_set, out_ver, now, expected_token=token,
-                ):
-                    confirmed_outbox[run_id] = out_ver
-                continue
-            run_row = local_intent_runs.get(run_id)
-            if run_row is not None:
+        _proj_gen, current_prune_epoch, _current_pruned_floor = _project_prune_fences(db, project)
+        if current_prune_epoch != step1_prune_epoch:
+            stale_prune_epoch = True
+        else:
+            for run_id, token, _occ_ver, intent_pid, intent_at in intents:
+                out_entry = local_intent_outbox.get(run_id)
+                if out_entry is not None:
+                    out_ver, out_active = out_entry
+                    row_to_set = (out_active,) if out_active is not None else None
+                    if _apply_versioned_occupancy(
+                        db, project, generation, run_id, row_to_set, out_ver, now, expected_token=token,
+                    ):
+                        confirmed_outbox[run_id] = out_ver
+                    continue
+                run_row = local_intent_runs.get(run_id)
+                if run_row is not None:
+                    if db.execute(
+                        "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                        (project, run_id),
+                    ).fetchone() == (generation, token):
+                        _set_run_occupancy(db, project, generation, run_id, run_row, now=now)
+                    continue
+                if _is_in_flight_pre_stage(project, run_id, token, intent_pid, intent_at, now):
+                    preserved_in_flight += 1
+                    continue
                 if db.execute(
                     "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                     (project, run_id),
                 ).fetchone() == (generation, token):
-                    _set_run_occupancy(db, project, generation, run_id, run_row, now=now)
-                continue
-            if _is_in_flight_pre_stage(project, run_id, token, intent_pid, intent_at, now):
-                preserved_in_flight += 1
-                continue
-            if db.execute(
-                "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
-                (project, run_id),
-            ).fetchone() == (generation, token):
-                _set_run_occupancy(db, project, generation, run_id, None, now=now)
-                deleted_orphaned_intents.append(run_id)
+                    _set_run_occupancy(db, project, generation, run_id, None, now=now)
+                    deleted_orphaned_intents.append(run_id)
 
-        for run_id, out_ver, out_active in outbox_rows:
-            row_to_set = (out_active,) if out_active is not None else None
-            if _apply_versioned_occupancy(db, project, generation, run_id, row_to_set, out_ver, now):
-                confirmed_outbox[run_id] = max(confirmed_outbox.get(run_id, 0), out_ver)
+            for run_id, out_ver, out_active in outbox_rows:
+                row_to_set = (out_active,) if out_active is not None else None
+                if _apply_versioned_occupancy(db, project, generation, run_id, row_to_set, out_ver, now):
+                    confirmed_outbox[run_id] = max(confirmed_outbox.get(run_id, 0), out_ver)
 
-        previous = db.execute(
-            "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
-            "inventory_complete_basis FROM projects WHERE path=?", (project,),
-        ).fetchone()
-        more_intents = len(intents) == _MIGRATION_PAGE and preserved_in_flight < len(intents)
-        if meta.get("inventory_ready") != 1:
-            if previous[0] or previous[4] or previous[5] or previous[3] is not None:
-                db.execute("UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
-                           "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=?", (project,))
-            seeded_out = True
-        elif previous == step1_state and not (previous[0] and local_complete):
-            cur_complete, cur_after, cur_issue, cur_bound, cur_seeded = (
-                complete, new_after if not seed_was_seeded else seed_after, issue, bound, int(new_seeded),
-            )
-            if not local_complete and (complete or complete_basis):
-                cur_complete, cur_bound = 0, None
-            cur_cursor, cur_slots, cur_complete_basis = seed_cursor, seed_slots, seed_complete_basis
-            if not seed_was_seeded:
-                _apply_seed_entries(db, project, generation, seed_entries)
-                seed_entries_applied = bool(seed_entries)
-            if cur_cursor != -1:
-                if next_cursor is None:
-                    cur_bound = None
-                    cur_issue = "project_capacity_bound_unavailable"
-                else:
-                    cur_cursor = next_cursor
-                    cur_slots += page_slots
-                    inventory_more = cur_cursor != -1
-            if _index_generation(index) != generation:
-                raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
-            if new_seeded and cur_cursor == -1:
-                # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
-                uncovered_prior = db.execute(
-                    "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
-                    "WHERE project=? AND generation!=? AND active=1 UNION ALL "
-                    "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
-                    "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
-                    (project, generation, project, generation),
-                ).fetchone()
-                cur_bound = cur_slots
-                cur_complete = local_complete and not uncovered_prior
-                if local_complete:
-                    cur_issue = "previous_generation_active_unconfirmed" if uncovered_prior else ""
-            current = (
-                int(cur_complete), cur_after, cur_issue, cur_bound,
-                cur_seeded, cur_cursor, cur_slots, cur_complete_basis,
-            )
-            if current != previous:
-                db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
-                           "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?",
-                           (*current, project))
-            seeded_out = bool(cur_seeded)
-        elif previous != step1_state:
-            seeded_out = False
-
-        if has_expired_tombstones and not outbox_rows and not intents:
-            with _ACTIVE_SNAPSHOTS_LOCK:
-                concurrent_snapshot = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0) > 1
-            if not concurrent_snapshot:
-                db.execute(
-                    "DELETE FROM occupancy WHERE project=? AND run_id IN ("
-                    "SELECT run_id FROM occupancy INDEXED BY occupancy_tombstones "
-                    "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
-                    "AND tombstone_at>0 AND tombstone_at<=? ORDER BY tombstone_at, run_id LIMIT ?)",
-                    (project, project, tombstone_cutoff, _MIGRATION_PAGE),
+            previous = db.execute(
+                "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
+                "inventory_complete_basis FROM projects WHERE path=?", (project,),
+            ).fetchone()
+            more_intents = len(intents) == _MIGRATION_PAGE and preserved_in_flight < len(intents)
+            if meta.get("inventory_ready") != 1:
+                if previous[0] or previous[4] or previous[5] or previous[3] is not None:
+                    db.execute("UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+                               "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=?", (project,))
+                seeded_out = True
+            elif previous == step1_state and not (previous[0] and local_complete):
+                cur_complete, cur_after, cur_issue, cur_bound, cur_seeded = (
+                    complete, new_after if not seed_was_seeded else seed_after, issue, bound, int(new_seeded),
                 )
-                more_tombstones = db.execute(
-                    "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
-                    "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
-                    "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
-                    (project, tombstone_cutoff),
-                ).fetchone() is not None
+                if not local_complete and (complete or complete_basis):
+                    cur_complete, cur_bound = 0, None
+                cur_cursor, cur_slots, cur_complete_basis = seed_cursor, seed_slots, seed_complete_basis
+                if not seed_was_seeded:
+                    _apply_seed_entries(db, project, generation, seed_entries)
+                    seed_entries_applied = bool(seed_entries)
+                if cur_cursor != -1:
+                    if next_cursor is None:
+                        cur_bound = None
+                        cur_issue = "project_capacity_bound_unavailable"
+                    else:
+                        cur_cursor = next_cursor
+                        cur_slots += page_slots
+                        inventory_more = cur_cursor != -1
+                if _index_generation(index) != generation:
+                    raise OwnerCapacityUnavailable("核实容量上界时项目索引代次已变化")
+                if new_seeded and cur_cursor == -1:
+                    # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
+                    uncovered_prior = db.execute(
+                        "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
+                        "WHERE project=? AND generation!=? AND active=1 UNION ALL "
+                        "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
+                        "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
+                        (project, generation, project, generation),
+                    ).fetchone()
+                    cur_bound = cur_slots
+                    cur_complete = local_complete and not uncovered_prior
+                    if local_complete:
+                        cur_issue = "previous_generation_active_unconfirmed" if uncovered_prior else ""
+                current = (
+                    int(cur_complete), cur_after, cur_issue, cur_bound,
+                    cur_seeded, cur_cursor, cur_slots, cur_complete_basis,
+                )
+                if current != previous:
+                    db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
+                               "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?",
+                               (*current, project))
+                seeded_out = bool(cur_seeded)
+            elif previous != step1_state:
+                seeded_out = False
+
+            if has_expired_tombstones and not outbox_rows and not intents:
+                with _ACTIVE_SNAPSHOTS_LOCK:
+                    concurrent_snapshot = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0) > 1
+                if not concurrent_snapshot:
+                    prune_targets = db.execute(
+                        "SELECT run_id,version FROM occupancy INDEXED BY occupancy_tombstones "
+                        "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
+                        "AND tombstone_at>0 AND tombstone_at<=? ORDER BY tombstone_at, run_id LIMIT ?",
+                        (project, tombstone_cutoff, _MIGRATION_PAGE),
+                    ).fetchall()
+                    if prune_targets:
+                        pruned_max_ver = max(int(ver or 0) for _run_id, ver in prune_targets)
+                        db.executemany(
+                            "DELETE FROM occupancy WHERE project=? AND run_id=?",
+                            [(project, run_id) for run_id, _ver in prune_targets],
+                        )
+                        db.execute(
+                            "UPDATE projects SET prune_epoch=prune_epoch+1,"
+                            "pruned_version_floor=max(pruned_version_floor, ?) WHERE path=?",
+                            (pruned_max_ver, project),
+                        )
+                        more_tombstones = db.execute(
+                            "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
+                            "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
+                            "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
+                            (project, tombstone_cutoff),
+                        ).fetchone() is not None
+
+    if stale_prune_epoch:
+        return True
 
     # 4) 独立写事务核销已确认的 outbox 版本；并复核交错边界。
     if confirmed_outbox:
@@ -1885,7 +2038,7 @@ def _reset_capacity_after_fork():
     global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
     global _MIGRATION_STOP, _MIGRATION_CURRENT, _MIGRATION_GATEWAY_ROOTS, _PROJECT_DEFERRALS
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
-    global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS
+    global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS, _INTENT_PRUNE_EPOCHS
     global _ACTIVE_SNAPSHOTS_LOCK, _ACTIVE_CAPACITY_SNAPSHOTS
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
@@ -1901,6 +2054,7 @@ def _reset_capacity_after_fork():
     _SUPERVISION_CHECKED = OrderedDict()
     _IN_FLIGHT_INTENTS_LOCK = threading.Lock()
     _IN_FLIGHT_INTENTS = {}
+    _INTENT_PRUNE_EPOCHS = OrderedDict()
     _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
     _ACTIVE_CAPACITY_SNAPSHOTS = {}
 

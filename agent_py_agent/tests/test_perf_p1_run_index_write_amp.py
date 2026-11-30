@@ -472,3 +472,117 @@ def test_backfill_stop_obligations_skips_missing_historical_files_and_unchanged_
     assert write_sql_statements == []
     sel = reopened_idx.stop_candidate_ids({"root-bf": ({"root-bf"}, "root-bf", None)}, window=None, limit=64)
     assert sel.unique_run_ids == (runs[4].id,)
+
+
+def test_backfill_stop_obligations_preserves_active_run_missing_locator_and_converges_after_restore(
+    tmp_path, monkeypatch,
+):
+    """F1 回归：仅定位 task.json 缺失但项目行仍活跃时，回填必须保留开放停止责任且不阻断游标，恢复定位后可正常核销。"""
+    import json
+    from pathlib import Path
+
+    from agent_py_agent.agent.subagents.manager import stop_scope_runs
+    from agent_py_agent.agent.subagents.services.agent_run_state import CANONICAL_STATE_FILENAME
+    from agent_py_agent.agent.subagents.services.persistence.run_index import (
+        SubagentRunIndexUnavailable,
+    )
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        SubAgentPersistenceService,
+    )
+
+    monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda *_a, **_kw: None)
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    service = manager.persistence
+    index = service.run_index
+
+    active_missing = manager.create_run(goal="active-missing-locator", root_id="stop-scope", parent_id="stop-scope", depth=1)
+    manager.mutate(
+        active_missing.id,
+        lambda t: (setattr(t, "status", "RUNNING"), setattr(t, "runner_active_attempt_id", "real-active-attempt")),
+    )
+    active_wiped = manager.create_run(goal="active-wiped-obligations", root_id="stop-scope", parent_id="stop-scope", depth=1)
+    manager.mutate(
+        active_wiped.id,
+        lambda t: (setattr(t, "status", "RUNNING"), setattr(t, "runner_active_attempt_id", "real-active-attempt-2")),
+    )
+    healthy_active = manager.create_run(goal="healthy-active", root_id="other-scope", parent_id="other-scope", depth=1)
+    manager.mutate(
+        healthy_active.id,
+        lambda t: (setattr(t, "status", "RUNNING"), setattr(t, "runner_active_attempt_id", "healthy-attempt")),
+    )
+    terminal_missing = manager.create_run(goal="terminal-missing", root_id="stop-scope", parent_id="stop-scope", depth=1)
+    manager.mutate(
+        terminal_missing.id,
+        lambda t: (
+            setattr(t, "status", "DONE"),
+            setattr(t, "runner_active_attempt_id", ""),
+            setattr(t, "ended_at", 200.0),
+        ),
+    )
+
+    loaded_active = manager.load(active_missing.id)
+    locator_path = manager.workspace / active_missing.id / "task.json"
+    locator_backup = locator_path.read_text(encoding="utf-8")
+    canonical_path = Path(loaded_active.agent_run_workspace_dir) / CANONICAL_STATE_FILENAME
+    assert canonical_path.exists() and locator_path.exists() and not canonical_path.samefile(locator_path)
+
+    # 触发 dirty 账本并删掉两个活跃 run 与一个终态历史 run 的 locator，且模拟其中一个活跃 run 的 stop_obligations 被擦除。
+    with index.connect(write=True) as db:
+        db.execute("DELETE FROM stop_obligations WHERE run_id=?", (active_wiped.id,))
+        db.execute(
+            "INSERT OR REPLACE INTO stop_obligations VALUES ('stop-scope', 'lineage', ?, 1, 0.0)",
+            (terminal_missing.id,),
+        )
+        db.execute(
+            "UPDATE runs SET active=active WHERE run_id IN (?,?,?,?)",
+            (active_missing.id, active_wiped.id, healthy_active.id, terminal_missing.id),
+        )
+    locator_path.unlink()
+    (manager.workspace / active_wiped.id / "task.json").unlink()
+    (manager.workspace / terminal_missing.id / "task.json").unlink()
+
+    reports = []
+    for _ in range(5):
+        report = index.backfill_stop_obligations(service.load, batch_size=2)
+        reports.append(report)
+        if report["stop_ready"]:
+            break
+    assert reports[-1]["stop_ready"] is True
+    assert all(r["errors"] == [] for r in reports)
+
+    with index.committed() as db:
+        assert db.execute(
+            "SELECT stop_open FROM stop_obligations WHERE run_id=?", (active_missing.id,),
+        ).fetchall() == [(1,), (1,)]
+        assert db.execute(
+            "SELECT stop_open FROM stop_obligations WHERE run_id=?", (active_wiped.id,),
+        ).fetchall() == [(1,), (1,)]
+        assert db.execute(
+            "SELECT 1 FROM stop_obligations WHERE run_id=?", (terminal_missing.id,),
+        ).fetchone() is None
+
+    sel = index.stop_candidate_ids({"stop-scope": ({"stop-scope"}, "stop-scope", None)}, window=None, limit=64)
+    assert sel.complete is True
+    assert set(sel.unique_run_ids) == {active_missing.id, active_wiped.id}
+
+    # 健康无关根同样不受阻塞。
+    other_sel = index.stop_candidate_ids({"other-scope": ({"other-scope"}, "other-scope", None)}, window=None, limit=64)
+    assert other_sel.complete is True and other_sel.unique_run_ids == (healthy_active.id,)
+
+    # 生产选择入口必须 fail-closed（绝不能把缺失定位的活跃 run 吞成空列表）。
+    with pytest.raises(SubagentRunIndexUnavailable):
+        stop_scope_runs(manager, {"stop-scope"}, "stop-scope", None, window=None, limit=64)
+
+    # 恢复定位文件后：可正常加载；一旦任务终态退出，即可彻底核销停止责任。
+    locator_path.write_text(locator_backup, encoding="utf-8")
+    assert json.loads(canonical_path.read_text(encoding="utf-8"))["status"] == "RUNNING"
+    manager.mutate(
+        active_missing.id,
+        lambda t: (setattr(t, "status", "DONE"), setattr(t, "runner_active_attempt_id", ""), setattr(t, "ended_at", 300.0)),
+    )
+    with index.committed() as db:
+        assert db.execute(
+            "SELECT stop_open FROM stop_obligations WHERE run_id=?", (active_missing.id,),
+        ).fetchall() == [(0,), (0,)]
+    sel_after = index.stop_candidate_ids({"stop-scope": ({"stop-scope"}, "stop-scope", None)}, window=None, limit=64)
+    assert sel_after.unique_run_ids == (active_wiped.id,)

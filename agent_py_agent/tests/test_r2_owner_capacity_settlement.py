@@ -452,3 +452,116 @@ def test_r2_01_late_maintenance_snapshot_cannot_resurrect_discarded_run_and_tomb
 
     with projection.committed() as db:
         assert db.execute("PRAGMA user_version").fetchone() == (4,)
+
+
+def test_f2_cross_process_tombstone_prune_epoch_blocks_late_reader_and_post_prune_replay(tmp_path, monkeypatch):
+    """F2 回归：跨进程读者持 V4 快照跨越墓碑清理期后，清理代次护栏使其失效并重采样，且清理后旧 stage/settle 重放绝不复活。"""
+    import time
+
+    manager = _manager(tmp_path, "f2-cross-proc")
+    index = manager.persistence.run_index
+    projection = _projection(manager)
+    project = str(index.workspace.resolve())
+
+    for goal in ("active-one", "active-two"):
+        manager.create_run(goal=goal, root_id="root", parent_id="root")
+    oc._seed_project_capacity(projection, index)
+
+    # 子进程 1：提交本地 V4 active=1 outbox 后、owner settle 前退出，留下待恢复占位与 pre-stage intent。
+    child_code = """
+import os, sys
+from pathlib import Path
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
+from agent_py_agent.tests.test_rf_w8_owner_capacity_unsupervised import _manager
+
+p = Path(sys.argv[1])
+m = _manager(p, "f2-cross-proc")
+def stop_at_local_commit(intent):
+    (p / "runid").write_text(next(iter(intent[-1])))
+    os._exit(75)
+oc.settle_capacity_changes = stop_at_local_commit
+m.create_run(goal="not-yet-published", root_id="root", parent_id="root")
+"""
+    res_child = subprocess.run(
+        [sys.executable, *_subproc_flags(), "-c", child_code, str(tmp_path)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert res_child.returncode == 75, res_child.stderr
+    rid = (tmp_path / "runid").read_text()
+    v_stale = _outbox_rows(manager)[0][1]
+
+    # 子进程 2：独立进程读到 V4 快照后，在 Step 3 获取 capacity.sqlite3 写锁之前暂停。
+    reader_code = """
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
+from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
+
+idx = SubagentRunIndex(Path(sys.argv[1]), capacity_directory=Path(sys.argv[2]))
+pr = oc._capacity_index(Path(sys.argv[2]))
+orig = pr.connect
+@contextmanager
+def wait_write(*args, **kwargs):
+    if kwargs.get("write"):
+        print("snapshot-ready", flush=True)
+        assert sys.stdin.readline().strip() == "resume"
+    with orig(*args, **kwargs) as conn:
+        yield conn
+with patch.object(pr, "connect", wait_write):
+    oc._seed_project_capacity(pr, idx)
+"""
+    with subprocess.Popen(
+        [sys.executable, *_subproc_flags(), "-c", reader_code, str(index.workspace), str(oc.owner_capacity_dir(manager))],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            assert proc.stdout.readline().strip() == "snapshot-ready", proc.stderr.read()
+
+            # 恢复方撤销未发表运行并写入 V5 墓碑，随后跨过保留期清理该墓碑并推进 prune_epoch。
+            recovery = manager.persistence.recover_pending_run_index()
+            assert recovery == {"recovered": 0, "discarded": 1, "errors": []}
+            with index.committed() as ldb:
+                v_discard = ldb.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()[0]
+            assert v_discard > v_stale
+
+            real_time = time.time
+            with monkeypatch.context() as time_patch:
+                time_patch.setattr(oc.time, "time", lambda: real_time() + oc._TOMBSTONE_RETENTION_SECONDS + 1.0)
+                oc._seed_project_capacity(projection, index)
+            assert _occupancy(manager, rid) is None
+
+            stdout, stderr = proc.communicate("resume\n", timeout=30)
+            assert proc.returncode == 0, stderr
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    for _ in range(3):
+        oc._seed_project_capacity(projection, index)
+    assert index.active_counts()[0] == 2
+    assert oc.owner_active_count(manager) == 2
+    assert _outbox_rows(manager) == []
+    assert _occupancy(manager, rid) is None
+
+    # 清理后（occupancy 行已彻底删除）收到迟到的 V4 post-commit stage / settle 重放，也绝不复活。
+    with oc._bind_stage_versions({rid: v_stale}):
+        stale_intent = oc.stage_capacity_changes(index, None, {rid: (1,)})
+    assert stale_intent is None
+    assert _occupancy(manager, rid) is None
+    with oc._bind_settlement_versions({rid: v_stale}, {}):
+        oc.settle_capacity_changes((projection, project, oc._index_generation(index), "stale-tok", {rid: (1,)}))
+    assert _occupancy(manager, rid) is None
+    assert oc.owner_active_count(manager) == 2
+
+    # 校验 unversioned pre-stage 携带过期 prune_epoch 时被拒绝；新提交的高版本 V_new > floor 仍正常结清。
+    with oc._bind_stage_prune_epoch((project, 0)):
+        rejected_pre_stage = oc.stage_capacity_changes(index, None, {"late-pre-stage": (1,)})
+    assert rejected_pre_stage is None
+    assert _occupancy(manager, "late-pre-stage") is None
+
+    fresh = manager.create_run(goal="fresh-after-prune", root_id="root", parent_id="root")
+    assert _occupancy(manager, fresh.id) == (1, None)
+    assert index.active_counts()[0] == 3
+    assert oc.owner_active_count(manager) == 3
