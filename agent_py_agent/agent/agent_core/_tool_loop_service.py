@@ -18,13 +18,15 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from .. import model_request_selection
 from ..assets.asset_metadata import normalize_member_of
 from ..assets.mutation_ledger import AssetMutationLedger, evolution_receipt
-from ..backends import ModelResponse
+from ..backends import ModelResponse, tool_ir
 from ..backends.errors import (
     ProviderResponseError,
     is_empty_provider_response_error,
 )
+from ..capability import method_carry, package_selection_runtime, subagent_package_entries
 from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.gates.tool_guardrail import (
@@ -32,7 +34,15 @@ from ..contracts.gates.tool_guardrail import (
     failure_class_of_result,
 )
 from ..contracts.required_actions import settle_required_action
-from ..conversation import task_rejected_actions, tool_discovery
+from ..conversation import (
+    compact_calibration,
+    compact_request_budget,
+    goal_prompting,
+    im_delegation,
+    task_rejected_actions,
+    technical_continuation,
+    tool_discovery,
+)
 from ..conversation.compact_guard import raise_if_compact_interrupted
 from ..conversation.compact_progress import (
     COMPACT_AUTHORITY_CONVERSATION,
@@ -60,21 +70,26 @@ from ..prompting_parts.runtime_injection import (
 )
 from ..runtime_context import current_task_attributes
 from ..runtime_db.operations import exec_lock_scope
+from ..subagents import capability_updates
 from ..subagents.services.session_progress import record_runtime_subagent_tool_progress
 from ..subagents.tool_failure_ledger import (
     REPEATED_TOOL_AUTHORIZATION_FAILURE,
     archive_tool_call_facts,
     authorization_failure_streak,
 )
+from ..tooling import runtime_contracts, tool_search_state
 from ..tooling.operation_verification import render_current_turn_execution_facts
 from ..tooling.registry_workspace import effective_registry_cwd
+from . import compact_request_recovery, tool_request_projection
 from ._runtime_params import ToolLoopExecuteParams
 from .delivery_contract_prompting import render_delivery_contract_section
+from .model import context_estimate_cache, context_pressure, response_provenance, selection_refresh
 from .native_tool_protocol import native_tool_use_active
 from .readonly_stall_guard import is_readonly_stall_halt, record_readonly_stall
 from .runner.stage_trace import (
     trace_runner_tool_call_started,
 )
+from .runtime import capability_refresh, context_compactor, turn_trigger
 from .runtime.conversation_state import (
     conversation_runtime_state_section,
     record_conversation_compact_generation,
@@ -92,11 +107,18 @@ from .runtime.live_archive import (
     archive_tool_call_if_enabled,
     update_runtime_fact_progress_if_enabled,
 )
+from .subagent import model_selection
 from .subagent.attempt_guard import stale_subagent_attempt_message
 from .tool_call_archive_record import archive_tool_call_record
 from .tool_call_runtime import (
     ToolCallRuntimeRequest,
     execute_traced_tool_call,
+)
+from .tool_context import (
+    decision_action_candidate,
+    decision_delivery_quality,
+    external_material_order,
+    ptl_retry,
 )
 from .tool_context.call_reducer import render_tool_payload_for_live_prompt
 from .tool_context.reducer import render_tool_result_for_live_prompt
@@ -131,6 +153,7 @@ from .tool_ir_compact import (
     reduce_native_compact_candidate,
 )
 from .tool_ir_history import record_tool_call_ir
+from .tool_loop import background_public_receipt, reply_diagnostic, response_decision
 from .tool_loop.closeout import generate_tool_loop_closeout, unknown_outcome_runtime_reason
 from .tool_loop.completion import (
     ToolRoundCompletionRequest,
@@ -442,13 +465,11 @@ def build_tool_loop_prompt(agent, params: ToolLoopExecuteParams) -> str:
     # native 下文本 tool_context 不发往 provider（IR messages 才发）。真正决定整个请求
     # 大小的是 prompt + tools schema + 完整 IR；按这份统一 token 口径整对回收旧往返，
     # 避免大 edit/write 参数被字符近似漏算后触发同 turn 重启。
-    from ..model_request_selection import request_owns_compact
 
-    if not request_owns_compact(agent, params):
+    if not model_request_selection.request_owns_compact(agent, params):
         _fit_native_ir_to_shared_budget(agent, params, prompt)
-    from .model.context_estimate_cache import estimate_memo_for
 
-    memo = estimate_memo_for(params)
+    memo = context_estimate_cache.estimate_memo_for(params)
     if memo is not None:
         memo.remember_prompt_timings({"started_at": preparation_started,
             "assembly_ms": (time.monotonic() - assembly_started) * 1000,
@@ -464,10 +485,8 @@ def _dedup_native_recommendations_section(agent: object, params: ToolLoopExecute
     text = str(getattr(tools_sec, "tool_recommendations_section", "") or "")
     if not text.startswith("# Recommended Tools\n"):
         return request
-    from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
-    from .runtime.turn_trigger import turn_trigger_recommendation
 
-    if turn_trigger_recommendation(getattr(params, "turn_trigger", None)) is not None:
+    if turn_trigger.turn_trigger_recommendation(getattr(params, "turn_trigger", None)) is not None:
         return request
     registry = getattr(agent, "tools", None)
     snapshot = getattr(params, "tool_runtime_snapshot", None)
@@ -477,7 +496,7 @@ def _dedup_native_recommendations_section(agent: object, params: ToolLoopExecute
         spec.name
         for spec in registry.model_visible_specs(
             allowed_tools=getattr(params, "allowed_tools", None),
-            loaded_tool_names=ordered_loop_loaded_tool_names(params),
+            loaded_tool_names=tool_search_state.ordered_loop_loaded_tool_names(params),
             runtime_snapshot=snapshot,
         )
     }
@@ -522,9 +541,8 @@ def _render_tool_loop_prompt(agent, params: ToolLoopExecuteParams) -> str:
         clock_context=params.clock_context_snapshot,
     )
     request = _dedup_native_recommendations_section(agent, params, request)
-    from ..model_request_selection import render_selected_request
 
-    return render_selected_request(agent, params, request)
+    return model_request_selection.render_selected_request(agent, params, request)
 
 
 # LLM: Workspace Context must mirror the same cwd used by ToolRegistry.  For
@@ -649,24 +667,14 @@ def _fit_native_ir_to_shared_budget(
     """
     if not native_tool_use_active(params):
         return 0
-    from ..conversation.compact_calibration import calibrated_compact_request_tokens
-    from ..conversation.compact_request_budget import CompactAttemptExhausted
-    from .compact_request_recovery import (
-        complete_request_fits,
-        record_lossless_compact_continuation,
-    )
-    from .model.context_pressure import (
-        compact_request_calibration_for_request,
-        model_visible_context_snapshot,
-    )
 
-    calibration = compact_request_calibration_for_request(agent, params, prompt)
+    calibration = context_pressure.compact_request_calibration_for_request(agent, params, prompt)
 
     # LLM: 闭包绑定本次校准及参数，仅测量当前模型可见上下文，不提交模型请求。
     # 函数用途: 给压缩策略提供本次校准后的token估值。
     def estimator() -> int:
-        raw = model_visible_context_snapshot(agent, params, prompt).raw_estimated_tokens
-        return calibrated_compact_request_tokens(raw, calibration)
+        raw = context_pressure.model_visible_context_snapshot(agent, params, prompt).raw_estimated_tokens
+        return compact_calibration.calibrated_compact_request_tokens(raw, calibration)
 
     raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
     if params.compact_degradation_latched:
@@ -677,7 +685,7 @@ def _fit_native_ir_to_shared_budget(
             if params.live_archive_state.get("compact_lossless_continuation") is not True:
                 return _continue_after_compact_failure(agent, params, estimator, reason=params.compact_degradation_reason,
                                                        force=force, fresh_failure=False, calibration=calibration, prompt=prompt)
-            if not force and complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
+            if not force and compact_request_recovery.complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
                 return 0
         params.live_archive_state.pop("compact_lossless_continuation", None)
         object.__setattr__(params, "compact_degradation_latched", False)
@@ -686,15 +694,15 @@ def _fit_native_ir_to_shared_budget(
         plan = _prepare_native_compact_plan(
             agent, params, prompt, estimator=estimator, force=force,
         )
-    except CompactAttemptExhausted as exc:
+    except compact_request_budget.CompactAttemptExhausted as exc:
         # 供应商已经明确拒绝原请求时，估算不能签发相同请求的重发资格。
         if force or params.compact_degradation_stubs:
             raise
         current = estimator()
-        if not complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
+        if not compact_request_recovery.complete_request_fits(agent, params, current, _native_compact_policy(agent, params).context_window_tokens):
             raise
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-        record_lossless_compact_continuation(params, current, exc)
+        compact_request_recovery.record_lossless_compact_continuation(params, current, exc)
         return 0
     except Exception as exc:
         from ..conversation.compact_guard import compact_failure_is_degradable
@@ -774,12 +782,11 @@ def _continue_after_compact_failure(agent, params, estimator, *, reason: str, fo
 # LLM: Policy resolution stays identical for preflight and provider-overflow entrypoints.
 # 函数用途: 依据本回合 save/context scope 生成唯一运行中 Compact 策略。
 def _native_compact_policy(agent: object, params: ToolLoopExecuteParams) -> object:
-    from .runtime.context_compactor import runtime_compact_policy
 
     save = params.save
     if save is None:
         save = bool(getattr(getattr(agent, "config", None), "auto_save_memory", True))
-    return runtime_compact_policy(
+    return context_compactor.runtime_compact_policy(
         agent,
         save=bool(save),
         context_scope=str(params.context_scope or "default"),
@@ -798,10 +805,9 @@ def _prepare_native_compact_plan(
     estimator: Callable[[], int],
     force: bool,
 ) -> _NativeCompactPlan | None:
-    from .tool_request_projection import text_request_capacity_known
 
     raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-    if not text_request_capacity_known(params):
+    if not tool_request_projection.text_request_capacity_known(params):
         return None
     policy = _native_compact_policy(agent, params)
     limit = int(
@@ -1679,12 +1685,11 @@ def _native_tool_result_count(params: ToolLoopExecuteParams) -> int:
 # LLM: Exact ordered call ids are structural compact boundaries and must come from ToolResult IR.
 # 函数用途: 按真实执行顺序列出当前原生工具往返编号，供 checkpoint 精确记录移除与保留范围。
 def _native_tool_call_ids(params: ToolLoopExecuteParams) -> tuple[str, ...]:
-    from ..backends.tool_ir import ToolResult
 
     return tuple(
         item.call_id
         for item in list(getattr(params, "tool_ir_history", None) or [])
-        if isinstance(item, ToolResult) and str(item.call_id or "").strip()
+        if isinstance(item, tool_ir.ToolResult) and str(item.call_id or "").strip()
     )
 
 
@@ -1809,7 +1814,6 @@ def _native_compact_summary_surface(
 # append current Goal facts without mutating the original seed/message containers.
 # 函数用途: 按本次摘要视图组装文本历史、投递要求与本轮 Goal 归属，前后台和原生工具协议共用。
 def _runtime_injections_with_delivery_contract(params: ToolLoopExecuteParams, *, agent: object | None = None) -> list[InjectionValue]:
-    from .tool_loop.background_public_receipt import public_receipt_contract_prompt
 
     injections = list(params.runtime_injections)
     if not native_tool_use_active(params):
@@ -1823,12 +1827,11 @@ def _runtime_injections_with_delivery_contract(params: ToolLoopExecuteParams, *,
         if runtime_state:
             injections.append(runtime_state)
     delivery = render_delivery_contract_section(params.delivery_contract) if isinstance(params.delivery_contract, dict) else None
-    receipt = public_receipt_contract_prompt(params) or None
+    receipt = background_public_receipt.public_receipt_contract_prompt(params) or None
     goal_scope = None
     if agent is not None:
-        from ..conversation.goal_prompting import current_goal_scope_prompt
 
-        goal_scope = current_goal_scope_prompt(agent, params) or None
+        goal_scope = goal_prompting.current_goal_scope_prompt(agent, params) or None
     # 原 base/recovery 位置不动；每个宿主来源保存完整值，None 只撤回该来源的可用快照。
     injections.extend((RuntimeInjectionFragment(delivery, RUNTIME_DELIVERY_CONTRACT_SOURCE),
                        RuntimeInjectionFragment(receipt, RUNTIME_PUBLIC_RECEIPT_SOURCE),
@@ -1903,15 +1906,6 @@ def next_tool_loop_model_response(
 def next_tool_loop_model_response_steps(
     agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool = True,
 ):
-    from ..model_request_selection import (
-        ModelRequestSelectionRejected,
-        committed_request_selection,
-        prepare_request_context,
-        reject_request_selection,
-        select_request_model,
-    )
-    from .model.selection_refresh import refresh_selected_model
-    from .subagent.model_selection import select_first_request_model
 
     def request_steps(
         agent_arg,
@@ -1937,17 +1931,16 @@ def next_tool_loop_model_response_steps(
     request_prepare_started_at = time.monotonic()
     assembly_duration = 0.0
     assembly_started_at = request_prepare_started_at
-    committed = committed_request_selection(agent, params)
+    committed = model_request_selection.committed_request_selection(agent, params)
     if committed is not None:
         # 恢复候选已提交：重试原样复用，旧请求不再发送；新插话留到下一轮由新参数送出。
         prepared, prompt = committed
     else:
-        params = refresh_selected_model(agent, params)
+        params = selection_refresh.refresh_selected_model(agent, params)
         _discard_stale_natural_reply_for_pending_turn_input(agent, params)
-        from ..conversation.im_delegation import prepare_delegated_execution, prepare_dispatch_ack
 
         if tool_rounds == 0:
-            prepare_dispatch_ack(params)
+            im_delegation.prepare_dispatch_ack(params)
         model_params = natural_user_reply_model_params(params)
         if model_params is not params:
             prompt, response = yield from request_steps(
@@ -1956,11 +1949,8 @@ def next_tool_loop_model_response_steps(
             )
             return ModelTurnRequest(prompt, response, params)
         if tool_rounds == 0:
-            from ..capability.method_carry import prepare_conversation_method_carry
-            from ..capability.package_selection_runtime import prepare_capability_package_selection
-            from ..capability.subagent_package_entries import prepare_subagent_package_entries
 
-            params = prepare_delegated_execution(agent, params) or params
+            params = im_delegation.prepare_delegated_execution(agent, params) or params
             model_params = natural_user_reply_model_params(params)
             if model_params is not params:
                 prompt, response = yield from request_steps(
@@ -1968,15 +1958,15 @@ def next_tool_loop_model_response_steps(
                     timings=supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
                 )
                 return ModelTurnRequest(prompt, response, params)
-            prepare_capability_package_selection(agent, params)
-            prepare_conversation_method_carry(agent, params)
-            prepare_subagent_package_entries(agent, params)
+            package_selection_runtime.prepare_capability_package_selection(agent, params)
+            method_carry.prepare_conversation_method_carry(agent, params)
+            subagent_package_entries.prepare_subagent_package_entries(agent, params)
         assembly_started_at = time.monotonic()
         prompt = build_tool_loop_prompt(agent, params)
         assembly_duration = time.monotonic() - assembly_started_at
-        prepared, prompt = prepare_request_context(agent, params, prompt)
-    baseline, baseline_prompt = select_first_request_model(agent, prepared, prompt)
-    selected, selected_prompt = select_request_model(agent, baseline, baseline_prompt)
+        prepared, prompt = model_request_selection.prepare_request_context(agent, params, prompt)
+    baseline, baseline_prompt = model_selection.select_first_request_model(agent, prepared, prompt)
+    selected, selected_prompt = model_request_selection.select_request_model(agent, baseline, baseline_prompt)
     assembly_started_at = time.monotonic() - assembly_duration
     timings = supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at,
                                        request_prepare_started_at=request_prepare_started_at)
@@ -1985,9 +1975,9 @@ def next_tool_loop_model_response_steps(
             agent, selected, tool_rounds, first_prompt=selected_prompt, timings=timings,
         )
         return ModelTurnRequest(prompt, response, selected)
-    except ModelRequestSelectionRejected:
+    except model_request_selection.ModelRequestSelectionRejected:
         # 宿主只在候选首次发送前拒绝；撤销候选后沿同一次准备的原参数与原 prompt 执行一次。
-        reject_request_selection(agent, selected)
+        model_request_selection.reject_request_selection(agent, selected)
         prompt, response = yield from request_steps(
             agent, baseline, tool_rounds, first_prompt=baseline_prompt, timings=timings,
         )
@@ -2022,7 +2012,6 @@ def _request_tool_loop_model_response_steps(
     request_prepare_started_at: float = 0.0,
     park: bool = True,
 ):
-    from .tool_context.ptl_retry import DEFAULT_PTL_RETRY_MAX_COUNT
 
     started_box = [assembly_started_at or time.monotonic()]
     prepare_box = [request_prepare_started_at or started_box[0]]
@@ -2036,10 +2025,9 @@ def _request_tool_loop_model_response_steps(
     # LLM: 只借当前线程、本次准备开始后的实际计时；无观测时保留未知，不伪造零耗时。
     # 函数用途: 为真实生成传递纯组装与总准备起点及前置工作耗时。
     def _generate_prepared(prompt):
-        from .model.context_estimate_cache import estimate_memo_for
 
         generate_started = time.monotonic()
-        memo = estimate_memo_for(model_params)
+        memo = context_estimate_cache.estimate_memo_for(model_params)
         phase = memo.prompt_timings() if memo is not None else None
         phase = phase if phase is not None and phase["started_at"] >= prepare_box[0] else {}
         assembly_start = time.monotonic() - phase["assembly_ms"] / 1000 if phase else started_box[0]
@@ -2059,7 +2047,7 @@ def _request_tool_loop_model_response_steps(
         ),
         recover_context=lambda prompt: _ptl_reclaim_oldest(agent, model_params, prompt=prompt),
         # 单轮 PTL 自救重试次数是内部容错参数，用具名常量（2026-09-28 参数减量）。
-        read_overflow_retry_limit=lambda: DEFAULT_PTL_RETRY_MAX_COUNT,
+        read_overflow_retry_limit=lambda: ptl_retry.DEFAULT_PTL_RETRY_MAX_COUNT,
     )
     if park:
         return (yield from request_model_response_steps(**request_options))
@@ -2154,8 +2142,7 @@ def _ptl_reclaim_oldest(
 # LLM: 执行期间暂存本轮参数，并在finally恢复先前值；实际调用沿原追踪及权限链执行。
 # 函数用途: 在正确工具轮上下文中运行一条工具调用。
 def execute_one_tool_call(agent, request: ToolCallExecuteParams):
-    from .runtime.capability_refresh import refresh_subagent_capabilities
-    request = replace(request, params=refresh_subagent_capabilities(agent, request.params, tool_name=request.call.tool_name))
+    request = replace(request, params=capability_refresh.refresh_subagent_capabilities(agent, request.params, tool_name=request.call.tool_name))
     sentinel = object()
     previous = getattr(agent, "_current_tool_loop_params", sentinel)
     agent._current_tool_loop_params = request.params
@@ -2361,7 +2348,7 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 ):
                     from .tool_loop.response_decision import _finalize_assistant_delivery
 
-                    _finalize_assistant_delivery(params)
+                    response_decision._finalize_assistant_delivery(params)
                     continue
                 if queue_reply_for_audit_prepare(
                     agent,
@@ -2371,7 +2358,7 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 ):
                     from .tool_loop.response_decision import _finalize_assistant_delivery
 
-                    _finalize_assistant_delivery(params)
+                    response_decision._finalize_assistant_delivery(params)
                     continue
                 # 会话运行时 式自然收口：模型看过本轮真实工具结果后给出 plain final，
                 # 当前 turn 就结束。operation/task_progress 继续作为审计和工作记忆，
@@ -2402,20 +2389,16 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                     text=f"系统已结束本轮：{tool_name} 连续执行失败（{err_code}）。任务和目标已保留，请调整后重试。",
                 )
 
-        from .tool_loop.reply_diagnostic import ReplyLoopFacts, attach_user_reply_diagnostic
 
-        attach_user_reply_diagnostic(params, final_response, ReplyLoopFacts(repair_counters, tool_rounds))
-        from .tool_loop.response_decision import _finalize_assistant_delivery
+        reply_diagnostic.attach_user_reply_diagnostic(params, final_response, reply_diagnostic.ReplyLoopFacts(repair_counters, tool_rounds))
 
-        _finalize_assistant_delivery(params, final_response)
+        response_decision._finalize_assistant_delivery(params, final_response)
         return ToolLoopRunResult(final_prompt, final_response, tool_rounds, params)
     finally:
         try:
-            from .tool_loop.response_decision import _discard_output_limit_segments
 
-            _discard_output_limit_segments(params, final_response)
-            from ..subagents.capability_updates import release_capability_updates
-            release_capability_updates(params._capability_update_source)
+            response_decision._discard_output_limit_segments(params, final_response)
+            capability_updates.release_capability_updates(params._capability_update_source)
             params.live_archive_state.pop("_defer_assistant_delivery_confirmation", None)
             _clear_first_turn_empty_repair(params)
         finally:
@@ -2536,9 +2519,8 @@ def _model_turn_or_retry_steps(
         )
 
     # 已收口的attempt先走原停止回执，不能让能力刷新抢先把正常收口变成身份异常。
-    from .runtime.capability_refresh import refresh_subagent_capabilities
 
-    loop_params = refresh_subagent_capabilities(agent, loop_params)
+    loop_params = capability_refresh.refresh_subagent_capabilities(agent, loop_params)
     state = getattr(loop_params, "live_archive_state", None)
     if isinstance(state, dict) and state.get("_first_turn_empty_repair"):
         if _native_compact_interrupted(loop_params):
@@ -2643,10 +2625,9 @@ def _model_turn_or_retry_steps(
 # LLM: 原裁决之前核对真实响应与本次请求/运行/用途；模型metadata不能替代来源，普通JSON和工具协议沿原解析。
 # 函数用途: 让主/子/无工具回合共享来源检查，再交原恢复与安全裁决决定下一步。
 def _response_action(agent, loop_params: ToolLoopExecuteParams, response, repair_counters: ToolLoopRepairCounters):
-    from .model.response_provenance import response_provenance_error
 
     if str(getattr(response, "runtime_status", "ok") or "ok") == "ok":
-        if origin_error := response_provenance_error(loop_params, response):
+        if origin_error := response_provenance.response_provenance_error(loop_params, response):
             response = replace(response, text="", runtime_status="failed", runtime_reason=origin_error,
                                runtime_source="model_response_provenance", tool_use_blocks=[])
     state = loop_params.live_archive_state
@@ -2752,9 +2733,8 @@ def _tool_step_or_limit_steps(agent, request: _ToolStepRequest, *, park):
 def _yield_lane_to_user_input(agent, params: ToolLoopExecuteParams) -> bool:
     if pending_natural_user_reply(params) is not None:
         return False
-    from ..conversation.technical_continuation import park_for_user_input, yields_to_user_input
 
-    return yields_to_user_input(agent, params) and park_for_user_input(agent, params)
+    return technical_continuation.yields_to_user_input(agent, params) and technical_continuation.park_for_user_input(agent, params)
 
 
 # LLM: 宿主自写的让出结束，不调用模型、不带正文；unfinished 保持任务 active，续跑由定时收口发表的唤醒接着做。
@@ -3428,14 +3408,11 @@ def _observe_turn_asset_mutations(agent, record, archive_record):
 # 交付复核写入与命令共用每条记录一次约束。只追加 text/native 共用后缀，不改结果、归档、refs 或收口，取消上抛。
 # 函数用途: 在唯一展示钩子交付原信封及可忽略建议；不加新通道，改动须核对两种协议展示与原事实保持测试。
 def _optional_result_hints(agent, record: ToolCallRecordParams, archive_record: dict[str, object]) -> str:
-    from .tool_context.decision_action_candidate import action_candidate_hint
-    from .tool_context.decision_delivery_quality import delivery_quality_hint
-    from .tool_context.external_material_order import external_material_order_hint
 
     hints = (
-        external_material_order_hint(agent, record, archive_record),
-        delivery_quality_hint(agent, record, archive_record),
-        action_candidate_hint(agent, record, archive_record),
+        external_material_order.external_material_order_hint(agent, record, archive_record),
+        decision_delivery_quality.delivery_quality_hint(agent, record, archive_record),
+        decision_action_candidate.action_candidate_hint(agent, record, archive_record),
     )
     return "".join("\n" + hint for hint in hints if hint)
 
@@ -3444,16 +3421,12 @@ def _optional_result_hints(agent, record: ToolCallRecordParams, archive_record: 
 # 函数用途: 在下一模型调用前按首次发现顺序追加Schema，不让集合排序改写既有前缀。
 def _load_discovered_tools(params: ToolLoopExecuteParams, archive_record: dict[str, object], *,
                            agent: object = None) -> None:
-    from ..tooling.tool_search_state import (
-        ordered_carried_loaded_tool_names,
-        ordered_loop_loaded_tool_names,
-    )
 
-    names = ordered_carried_loaded_tool_names([archive_record])
+    names = tool_search_state.ordered_carried_loaded_tool_names([archive_record])
     if names and discovery_cache_pinned(agent):
         # 缓存钉住：本段不改下一次请求的原生工具表，定义已随 tool_search 结果给出；线程发现账照旧在归档后登记。
         return
-    existing = ordered_loop_loaded_tool_names(params)
+    existing = tool_search_state.ordered_loop_loaded_tool_names(params)
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
         state = {}
@@ -3516,7 +3489,6 @@ def _executed_subagent_orchestration(params: ToolLoopExecuteParams) -> bool:
 # LLM: 从本轮状态取走延后调用，按当前工具/协议快照逐条重建；无效项记原错误，不扩张工具权限。
 # 函数用途: 恢复可继续执行的延后规范工具调用。
 def _pop_pending_deferred_tool_calls(params: ToolLoopExecuteParams) -> list:
-    from ..tooling.runtime_contracts import canonical_tool_call_from_persisted_payload
 
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
@@ -3530,7 +3502,7 @@ def _pop_pending_deferred_tool_calls(params: ToolLoopExecuteParams) -> list:
             continue
         try:
             calls.append(
-                canonical_tool_call_from_persisted_payload(
+                runtime_contracts.canonical_tool_call_from_persisted_payload(
                     item,
                     runtime_snapshot=params.tool_runtime_snapshot,
                     protocol_snapshot=params.tool_protocol_snapshot,

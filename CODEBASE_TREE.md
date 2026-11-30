@@ -3000,6 +3000,7 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/tests/test_pack_verification_cancellation.py # 块 6a：预取消零启动、真实父子组回收、取消入账和不返工，保留平台外复跑
 |-- agent_py_agent/tests/test_gateway_client_credentials.py # G3：随机端口假服务验证三类客户端、插件流、故障拒绝、单token与不泄漏
 |-- agent_py_agent/tests/test_gateway_local_trust_enforcement.py # G2b：强制档回环无凭据匿名、启动 fail-closed、插件令牌豁免、未知对端不可信、TUI 预检与五项变异
+|-- agent_py_agent/tests/test_r9_http_hot_imports.py # R9 隔离鉴权 HTTP 热路径的实际运行时导入回归
 |-- agent_py_agent/tests/test_plugin_tool_gate_logic.py # B5 第一段七组合、严格回复、安全参数投影与稳定最严合并；未替代执行链验收
 |-- agent_py_agent/tests/test_plugin_tool_gate_execution.py # B5 执行器/共用池、预算和引用到Gateway审批隔离联测；不启用真实插件
 |-- agent_py_agent/tests/test_plugin_gate_approval.py # B5 消费端四审批入口与自主提供者反绕过；隔离标记请求，不代替完整执行链

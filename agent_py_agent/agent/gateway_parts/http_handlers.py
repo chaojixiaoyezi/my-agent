@@ -26,9 +26,11 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -51,6 +53,7 @@ from ..common.memory_headroom import memory_admission_status
 from ..common.opaque_id import is_opaque_id
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..common.runtime_manifest import runtime_manifest_status
+from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest, approval_deadline
 from ..conversation import agent_tool_approval
 from ..conversation.agent_activity import (
     PROJECTION_REASON_PREFIX,
@@ -67,6 +70,7 @@ from ..conversation.agent_control import (
     send_agent_guidance,
 )
 from ..conversation.background_transcript import read_background_transcript_events
+from ..conversation.business_access import BusinessError
 from ..conversation.channels import (
     PROACTIVE_PUSH_CHANNELS,
     host_paths_visible_to_viewer,
@@ -74,25 +78,46 @@ from ..conversation.channels import (
     project_user_reply,
     redact_host_absolute_paths,
 )
+from ..conversation.continuation_refs import read_continuation_projection
 from ..conversation.control_commands import (
     ConversationControlCommand,
     ConversationControlResult,
     parse_conversation_control,
     parse_conversation_task_command,
 )
+from ..conversation.goal_control import execute_agent_goal_control
 from ..conversation.message_stream import NoticeDisplayCapabilities
 from ..conversation.store import ConversationStore
 from ..conversation.store_usage import unknown_purpose_key_counts
+from ..io.sqlite_pool import sqlite_capacity_class
+from ..observability.concurrency_metrics import gateway_request_enqueued
+from ..owner_scoped_pool import _config_with_owner
 from ..owner_wake_discovery import existing_conversation_store_roots
 from ..plugin_host.errors import HostAPIError
+from ..plugin_host.owner_context import require_unmanaged_pool_owner
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.config import AgentConfig
 from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
-from ..user_space.owner_resolver import _owner_id, resolve_owner_home
-from . import bounded_http_server, control_service, request_worker
+from ..user_space.owner_resolver import (
+    OwnerIdentity,
+    _owner_id,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
+from . import (
+    agents_control_service,
+    bounded_http_server,
+    control_service,
+    memory_candidate_control,
+    request_worker,
+)
+from . import client_inflight_projection as inflight_projection
 from . import status_health as status_health_module
+from .admin_control_service import pending_tool_approvals
+from .background_approval_view import resolve_view_permission
 from .channel_health import adapter_process_facts
 from .client_service import execute_gateway_client_memory, read_gateway_client_history
+from .client_session_list import handle_client_history_by_thread, handle_client_session_list
 from .control_operation_service import (
     GatewayControlOperationConflict,
     GatewayControlOperationIdentityRequired,
@@ -119,6 +144,7 @@ from .conversation_status_view import (
     _view,
     admin_binding_read_view,
     is_snapshot_conversation_control,
+    note_accepted_conversation_status_input,
     notice_page_read_view,
     read_snapshot_conversation_control,
     request_admin_binding_refresh,
@@ -130,7 +156,7 @@ from .daemon_control import (
 )
 from .event_points import prompt_queued
 from .execution_target import GatewayExecutionTarget, execution_target_payload
-from .http_input_receipt import gateway_http_input_status_payload
+from .http_input_receipt import gateway_http_input_status_payload, gateway_http_workspace_projection
 from .http_lanes import http_enqueued_at, lane_queue_ms
 from .idle_notice_page import (
     capture_notice_watch,
@@ -164,7 +190,12 @@ from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_sta
 from .notice_page_delivery import NoticePage, NoticePageDelivery
 from .owner_retention import GatewayArchiveCoveragePending
 from .paths import GatewayPaths
-from .progress_reader import read_progress_lines
+from .permission_bridge import write_gateway_permission_decision
+from .progress_reader import (
+    ProgressArchiveUnavailable,
+    read_progress_lines,
+    read_request_progress_lines,
+)
 from .read_views import (
     READ_VIEW_FIRST_WAIT_SECONDS,
     ReadView,
@@ -172,7 +203,13 @@ from .read_views import (
     register_gateway_read_view,
 )
 from .request_client import GatewayAskExecutionOptions
-from .request_context import GatewayDelegatedScopeError, gateway_delegated_read_only
+from .request_context import (
+    GATEWAY_DELEGATED_SCOPE_KEY,
+    GatewayDelegatedScopeError,
+    gateway_delegated_read_only,
+)
+from .request_continuation import read_model_wait_closeout
+from .request_history import gateway_request_preserves_host_paths
 from .request_owner_binding import bind_request_owner, frozen_request_owner
 from .request_space import REQUEST_SPACE_KEY
 from .request_worker import (
@@ -182,7 +219,12 @@ from .request_worker import (
 )
 from .response_renderer import read_gateway_terminal_envelope_report
 from .status_model_summary import status_model_summary
-from .workspace_scope import GatewayWorkspaceScopeError
+from .stream_events import workflow_step_event
+from .workspace_scope import (
+    GATEWAY_WORKSPACE_RECEIPT_KEY,
+    GatewayWorkspaceScopeError,
+    prepare_gateway_workspace_receipt,
+)
 
 # wait=0 即时通知在 socket 超时前留出的 503 JSON 序列化与回写余量（秒）。
 _IMMEDIATE_NOTICE_RESPONSE_MARGIN_SECONDS = 0.25
@@ -678,8 +720,6 @@ def _archived_result_body(server, access: _ResultAccessContext, terminal_respons
 def _continuation_result_projection(agent: object | None, request_id: str) -> dict | None:
     if agent is None:
         return None
-    from ..conversation.continuation_refs import read_continuation_projection
-
     try:
         return read_continuation_projection(agent, request_id)
     except Exception:
@@ -727,8 +767,6 @@ def handle_progress(handler, server) -> None:
         channel, can_access_all_users=permission is None or permission.can_access_all_users,
         chat_type=(getattr(handler, "headers", {}) or {}).get("X-Channel-Chat-Type", "")
     ) or _progress_viewer_keeps_frozen_host_paths(server.paths, request_id, user_id, channel)
-    from .progress_reader import ProgressArchiveUnavailable, read_request_progress_lines
-
     try:
         lines, next_cursor = read_request_progress_lines(server.paths, request_id, since)
     except ProgressArchiveUnavailable:
@@ -749,8 +787,6 @@ def handle_progress(handler, server) -> None:
 #   不继承历史请求资格。记录缺失、读不出或身份不同一律按否；读取 ACL 不变。
 # 函数用途: 判断一次进度读取是否沿用请求冻结的完整路径展示。
 def _progress_viewer_keeps_frozen_host_paths(paths, request_id: str, user_id: str, channel: str) -> bool:
-    from .request_history import gateway_request_preserves_host_paths
-
     if str(channel or "").strip().lower() not in PROACTIVE_PUSH_CHANNELS:
         return False
     for folder in (paths.processing, paths.inbox, paths.terminal, paths.done, paths.failed):
@@ -829,8 +865,6 @@ def _project_public_progress_rows(lines, *, channel="", include=frozenset(), pre
         if row.get("kind") == "permission_resolved":
             # 与完整请求 DTO 使用同一私有通道判据；决议只关闭原等待框，不创建授权。
             if host_paths_visible_to_viewer(channel, can_access_all_users=False):
-                from ..contracts.tool_approval import ToolApprovalDecision
-
                 try:
                     events.append({"kind": "permission_resolved", **ToolApprovalDecision.from_mapping(row).to_dict()})
                 except (TypeError, ValueError, OverflowError):
@@ -874,8 +908,6 @@ def _public_committed_call(row: dict, *, include: frozenset[str]) -> dict:
 def _public_progress_extension(row: dict, *, include: frozenset[str], channel: str, preserve_host_paths: bool = False) -> dict | None:
     kind = row.get("kind")
     if kind == "workflow_step_progress":
-        from .stream_events import workflow_step_event
-
         step = workflow_step_event(row.get("workflow_step"))
         if kind not in include or not step:
             return None
@@ -914,8 +946,6 @@ def _progress_preview_limit(row: dict[str, object]) -> dict[str, int]:
 # LLM: 更新时间来自宿主 chunk 事件，不采纳模型文字；合法带时区 ISO 时间才能进入公开投影。
 # 函数用途: 将实际执行侧更新时间交给短窗口，避免用适配器的轮询时间伪装执行端活动。
 def _progress_update_time(row: dict[str, object]) -> dict[str, str]:
-    from datetime import datetime
-
     value = row.get("updated_at")
     if not isinstance(value, str) or len(value) > 40:
         return {}
@@ -943,8 +973,6 @@ def _public_permission_request_event(row: dict, channel: str, *, preserve_host_p
     summary = " ".join(summary.split())[:200] or tool
     event = {"kind": "permission_requested", "tool": tool, "summary": summary}
     if host_paths_visible_to_viewer(channel, can_access_all_users=False):
-        from ..contracts.tool_approval import ToolApprovalRequest
-
         try:
             event["permission"] = ToolApprovalRequest.from_mapping(permission).to_dict()
         except (TypeError, ValueError, OverflowError):
@@ -976,8 +1004,6 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
             if key in payload:
                 response[key] = payload[key]
         if "model_wait_closeout" in payload:
-            from .request_continuation import read_model_wait_closeout
-
             model_wait = read_model_wait_closeout(payload)
             phase = model_wait["phase"] if model_wait else None
             if phase in {"stop", "timeout"}:
@@ -1162,8 +1188,6 @@ def _deny_delegated_http_control(handler) -> None:
 @contextmanager
 def native_control_scope(handler, body: dict, permits_read: Callable[[], bool] | None = None):
     """原生控制先验证请求范围，再将只读约束传入原处理链，退出时还原 worker。"""
-    from ..tooling.delegated_scope import delegated_read_only_scope
-
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
         yield False
@@ -1191,9 +1215,6 @@ def _delegated_control_allowed(command) -> bool:
 def _require_general_ask_owner(server, user_id: str, channel: str) -> None:
     if channel.casefold() != "local" or user_id.casefold() in {"local-agent", "main"}:
         return
-    from ..plugin_host.owner_context import require_unmanaged_pool_owner
-    from ..user_space.owner_resolver import OwnerIdentity
-
     host = getattr(server, "agent", None)
     if host is not None:
         root = getattr(host, "home_root", None) or getattr(getattr(host, "home_paths", None), "root", None)
@@ -1401,8 +1422,6 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
         with reserve_gateway_inbox(server.paths, request_data, source="request"):
             write_json_file_atomic(pending_path, request_data, sort_keys=False, durability="admission")
         bind_gateway_http_effect_reference(GatewayHTTPEffectReference("request", request_id, "gateway_dispatch"))
-        from ..observability.concurrency_metrics import gateway_request_enqueued
-
         gateway_request_enqueued()
     except GatewayInboxRefused as exc:
         _send_inbox_refused(handler, exc)
@@ -1415,12 +1434,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
     except (DataCorruptionError, ValueError, OSError) as exc:
         handler._send_json(500, {"error": f"failed to write request: {exc}"})
         return
-    from .conversation_status_view import note_accepted_conversation_status_input
-
     prompt_queued(server, request_data)
     note_accepted_conversation_status_input(server, request_data)
-    from .http_input_receipt import gateway_http_workspace_projection
-
     handler._send_json(202, {"request_id": request_id, "status": "queued",
                              **gateway_http_workspace_projection(request_data)})
 
@@ -1462,9 +1477,6 @@ def _handle_idempotent_ordinary_ask(
             preserve_host_paths=scope.metadata["host_path_display"] == "full",
             allow_active_turn=allow_active_turn)
     )
-    from .im_dispatch_policy import IM_DISPATCH_KEY
-    from .request_owner_binding import frozen_request_owner
-
     guidance_key = active_turn_guidance_dedupe_key(scope)
     try:
         with gateway_input_transition(server.paths, request_id):
@@ -1494,9 +1506,7 @@ def _handle_idempotent_ordinary_ask(
                     guidance_binding = None
                     binding_unreadable = False
                     try:
-                        from .request_worker import _resolve_request_agent
-
-                        owner_agent = _resolve_request_agent(
+                        owner_agent = request_worker._resolve_request_agent(
                             server.agent,
                             receipt.prepared_request,
                         )
@@ -1562,9 +1572,7 @@ def _handle_idempotent_ordinary_ask(
         return
     if receipt.state in {"pending", "active_pending", "terminal_unknown"}:
         try:
-            from .request_worker import _resolve_request_agent
-
-            owner_agent = _resolve_request_agent(server.agent, receipt.prepared_request)
+            owner_agent = request_worker._resolve_request_agent(server.agent, receipt.prepared_request)
             reconcile_gateway_input_request(
                 server.paths,
                 request_id=request_id,
@@ -1579,8 +1587,6 @@ def _handle_idempotent_ordinary_ask(
     if created and receipt.state == 'queued':
         prompt_queued(server, receipt.prepared_request)
     if receipt.state == "queued":
-        from .conversation_status_view import note_accepted_conversation_status_input
-
         note_accepted_conversation_status_input(server, receipt.prepared_request)
     handler._send_json(202, gateway_http_input_status_payload(receipt))
 
@@ -1588,13 +1594,6 @@ def _handle_idempotent_ordinary_ask(
 def _freeze_http_ask_workspace(agent, prepared):
     if "workspace" not in prepared:
         return prepared
-    from types import SimpleNamespace
-
-    from ..owner_scoped_pool import _config_with_owner
-    from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-    from .request_owner_binding import frozen_request_owner
-    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, prepare_gateway_workspace_receipt
-
     owner = frozen_request_owner(prepared)
     host = agent
     home = getattr(host, "home_paths", None)
@@ -1713,8 +1712,6 @@ def _authenticated_control_capacity(handler, *, enabled=True):
     """只在原鉴权后为明确的生命周期控制使用短时预留。"""
     if not enabled or getattr(handler, "_auth_middleware", None) is None:
         return nullcontext()
-    from ..io.sqlite_pool import sqlite_capacity_class
-
     return sqlite_capacity_class("control")
 
 
@@ -1848,17 +1845,15 @@ def _handle_persistent_control_operation(
     scope: GatewayControlScope,
 ) -> None:
     try:
-        from .agents_control_service import agents_http_ingress
         prepared = fast_replace(scope, event_hub=getattr(server, "plugin_event_hub", None))
-        from .memory_candidate_control import memory_control_failure, memory_http_ingress
         permission = _request_identity(handler)[1] if command.kind in {"agents", "memory"} else None
         if command.kind in {"agents", "memory"} and permission is None:
-            from .agents_control_service import _failure
-            failure = (_failure("AGENTS_WRITE_NOT_USER_REQUEST") if command.kind == "agents"
-                       else memory_control_failure("MEMORY_CONTROL_NOT_USER_REQUEST"))
+            failure = (agents_control_service._failure("AGENTS_WRITE_NOT_USER_REQUEST") if command.kind == "agents"
+                       else memory_candidate_control.memory_control_failure("MEMORY_CONTROL_NOT_USER_REQUEST"))
             handler._send_json(403, {"status": "control", **failure.to_dict()})
             return
-        factory = {"agents": agents_http_ingress, "memory": memory_http_ingress}.get(command.kind)
+        factory = {"agents": agents_control_service.agents_http_ingress,
+                   "memory": memory_candidate_control.memory_http_ingress}.get(command.kind)
         boundary = factory(prepared, command, permission) if factory else nullcontext(prepared)
         with boundary as issued_scope:
             receipt = execute_gateway_control_operation(
@@ -2399,8 +2394,6 @@ def handle_client_agent_guidance(handler, server) -> None:
 # LLM: Reuse authenticated client owner resolution, then the transport-neutral Goal controller; raw thread IDs are not accepted.
 # 函数用途: 接收目标查看与明确保存操作，不在 HTTP 线程调用模型或改变权限。
 def handle_client_goal(handler, server) -> None:
-    from ..conversation.goal_control import execute_agent_goal_control
-
     body = _read_agent_control_body(
         handler, server, allow_delegated=lambda item: str(item.get("operation") or "view") == "view",
     )
@@ -2432,8 +2425,6 @@ def handle_client_agent_permission(handler, server) -> None:
     try:
         owner_agent, scope = _agent_control_context(handler, server, body)
         if body.get('background_view') is not None:
-            from ..conversation.business_access import BusinessError
-            from .background_approval_view import resolve_view_permission
             try:
                 result = resolve_view_permission(owner_agent, scope, body)
             except (ValueError, PermissionError, BusinessError) as error:
@@ -2457,12 +2448,6 @@ def handle_client_agent_permission(handler, server) -> None:
 
 def _renew_notice_approval_consumer(handler, server, body):
     """明确续租当前认证会话接收能力；不接受外来任务或线程标识。"""
-    from ..conversation.agent_tool_approval import (
-        AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS,
-        _consumer_seen_at,
-        renew_agent_tool_approval_consumer,
-    )
-
     idle = {"ok": True, "state": "idle"}
     if any(key in body for key in ("root_task_id", "task_id", "thread_id", "run_id", "decision", "request")):
         handler._send_json(400, {
@@ -2477,22 +2462,17 @@ def _renew_notice_approval_consumer(handler, server, body):
             "next_action": "在原 chat 会话的客户端续接审批。",
         })
         return
-    from .request_worker import (
-        _resolve_loaded_request_agent_for_owner,
-        _resolve_request_agent_for_owner,
-    )
-
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
     stage = "not_started"
     state = "idle"
     try:
         owner = resolve_gateway_scope_owner(server.agent, scope)
         # 只为已驻留会话续租；写入阶段按原 owner writer 租约固定同一宿主。
-        if _resolve_loaded_request_agent_for_owner(server.agent, owner) is None:
+        if request_worker._resolve_loaded_request_agent_for_owner(server.agent, owner) is None:
             handler._send_json(200, idle)
             return
         with ExitStack() as leases:
-            owner_agent = _resolve_request_agent_for_owner(server.agent, owner, lease_stack=leases)
+            owner_agent = request_worker._resolve_request_agent_for_owner(server.agent, owner, lease_stack=leases)
             store = owner_agent.conversation_store
             thread = _resolve_gateway_notice_thread(store, scope)
             root_id = getattr(thread, "workspace_task_id", "")
@@ -2502,9 +2482,9 @@ def _renew_notice_approval_consumer(handler, server, body):
             if (link is not None and link.thread_id == thread.thread_id and link.status == "active"
                     and thread.owner_id == owner_agent.home_paths.owner_id and owner_agent.home_paths.owner_kind != "group"):
                 stage = "unknown"
-                lease = renew_agent_tool_approval_consumer(owner_agent, root_task_id=root_id)
-                seen_at = _consumer_seen_at(lease.parent, root_id)
-                if not seen_at or not 0 <= time.time() - seen_at <= AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS:
+                lease = agent_tool_approval.renew_agent_tool_approval_consumer(owner_agent, root_task_id=root_id)
+                seen_at = agent_tool_approval._consumer_seen_at(lease.parent, root_id)
+                if not seen_at or not 0 <= time.time() - seen_at <= agent_tool_approval.AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS:
                     raise LookupError("approval consumer lease was not published")
                 state = "renewed"
     except GatewayLockDeadlineExpired:
@@ -2522,10 +2502,6 @@ def _renew_notice_approval_consumer(handler, server, body):
 # LLM: pending_tool_approvals owns current owner/session/lease discovery; only its exact validated DTO plus binding.run_id may address the original file waiter.
 # 函数用途: 为匹配的前台审批核对有限选项与原截止后写原决定文件；未匹配返回None保留后台链。
 def _resolve_foreground_tool_permission(server, scope, body):
-    from ..contracts.tool_approval import ToolApprovalDecision, approval_deadline
-    from .admin_control_service import pending_tool_approvals
-    from .permission_bridge import write_gateway_permission_decision
-
     for pending in pending_tool_approvals(server.agent, server.paths, scope):
         request = pending.request
         if (body["request"] != request.to_dict()
@@ -3096,8 +3072,6 @@ def handle_client_history(handler, server) -> None:
         return
     user_id, channel = _request_channel(handler)
     if body.get("operation") == "list":
-        from .client_session_list import handle_client_session_list
-
         handle_client_session_list(handler, server, body, user_id=user_id, channel=channel)
         return
     if not _http_conversation_id(body):
@@ -3109,8 +3083,6 @@ def handle_client_history(handler, server) -> None:
         return
     scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
     if "target_thread_id" in body:
-        from .client_session_list import handle_client_history_by_thread
-
         handle_client_history_by_thread(handler, server, body, scope, before=before)
         return
     result = read_gateway_client_history(
@@ -3118,9 +3090,7 @@ def handle_client_history(handler, server) -> None:
     )
     # 只有显式成功且带线程身份的结果才补充活动投影；精简结果仍按原合同序列化。
     if getattr(result, "ok", False) and getattr(result, "thread_id", ""):
-        from .client_inflight_projection import client_inflight_projection
-
-        result = replace(result, **client_inflight_projection(server, scope, result.thread_id))
+        result = replace(result, **inflight_projection.client_inflight_projection(server, scope, result.thread_id))
     handler._send_json(200, result.to_dict())
 
 
@@ -3176,8 +3146,6 @@ def _gateway_control_scope(
 # validating host paths here; the shared worker gate is the one filesystem authority.
 # 函数用途: 将 HTTP 请求整理成和文件队列客户端一致的 Gateway ask 载荷。
 def _build_ask_request(context: _AskRequestContext) -> dict:
-    from .request_context import GATEWAY_DELEGATED_SCOPE_KEY, gateway_delegated_read_only
-
     raw_metadata = context.body.get("metadata")
     metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
     metadata.pop(GATEWAY_DELEGATED_SCOPE_KEY, None)

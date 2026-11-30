@@ -72,6 +72,12 @@ from .._runtime_params import MAX_PROTOCOL_REPAIRS, ToolLoopExecuteParams
 from .._tool_loop_service import ToolLoopRunResult, execute_tool_loop
 from ..parameters import _one_shot_tool_call_keys
 from ..tool_context.call_reducer import render_tool_payload_for_live_prompt
+from ..tool_ir_history import (
+    _applied_compact_context,
+    _native_provider_history_messages,
+    _native_user_task_text,
+    _view_provider_compaction,
+)
 from .live_archive import write_runtime_fact_start_if_enabled
 from .loop_models import (
     PreparedRuntimeContext,
@@ -1478,27 +1484,6 @@ def _current_turn_opener_count(history: list[object]) -> int:
     return 1 if isinstance(first, UserTurn) or host_event else 0
 
 
-# LLM: The transient view must be typed; an arbitrary caller object cannot silently enable
-# source hiding or replace a provider-visible summary.
-# 函数用途: 校验本片显式Compact载体，缺失时沿原线程路径，不猜测视图。
-def _applied_compact_context(value: object):
-    from ...conversation.compact_summary_view import AppliedCompactContext
-
-    if value is None:
-        return None
-    if not isinstance(value, AppliedCompactContext):
-        raise TypeError("Compact 应用上下文类型无效")
-    return value
-
-
-# LLM: 视图带服务端压缩记录时取它的密文（compact_remote.provider_compaction_content），摘要项据此发压缩项而不是占位文本。
-# 函数用途: 从本次适用视图取服务端压缩项密文，没有返回空串。
-def _view_provider_compaction(view: object) -> str:
-    from ...conversation.compact_remote import provider_compaction_content
-
-    return provider_compaction_content(getattr(view, "provider_compaction", None))
-
-
 # LLM: 显式视图优先，缺视图才读种子摘要；typed applied 摘要是出站布局权威，不重复进入 provider 历史。
 # 函数用途: 开轮安装同代标准摘要，不移动 opener/媒体/独立交接；出站投影时摘要前置。
 def _native_ir_with_applied_summary(
@@ -1519,57 +1504,6 @@ def _native_ir_with_applied_summary(
     )
     history.insert(_current_turn_opener_count(history), summary)
     return history
-
-
-# LLM: Explicit applied Compact context selects the initial prefix summary. After a native Compact,
-# the new current-turn IR summary owns that view, so callers may omit only this synthetic prefix.
-# A read-only seed source is replayed here once (the native preparation boundary); the result is a
-# concrete list exactly like the concrete seed path, so capture/projector contracts stay unchanged.
-# The legacy text fallback serves only concrete seeds without canonical messages; a source seed is
-# read once, because its native and text views come from the same rows.
-# 函数用途: 生成原生历史，按本次视图选择或省略前置摘要，同时保留原消息与媒体块；只读来源在此解析。
-def _native_provider_history_messages(
-    params: RuntimeLoopParams | ToolLoopExecuteParams,
-    *,
-    include_compact_summary: bool = True,
-) -> list[dict[str, object]]:
-    from ...backends.message_adapter import AnthropicMessageAdapter
-    from ...backends.tool_ir import AssistantTurn, CompactionSummary, UserTurn
-
-    seed = params.conversation_history_seed
-    if seed is None:
-        return []
-    prefix_items: list[object] = []
-    context = _applied_compact_context(getattr(params, "compact_context", None))
-    summary = str(context.view.summary if context is not None else getattr(seed, "compact_summary", "") or "").strip()
-    generation = max(0, int(context.view.generation if context is not None else getattr(seed, "compact_generation", 0) or 0))
-    if summary and include_compact_summary:
-        prefix_items.append(
-            CompactionSummary(
-                f"# Earlier Conversation Summary (generation {generation})\n{summary}",
-                provider_compaction=_view_provider_compaction(context.view) if context is not None else "",
-            )
-        )
-    adapter = AnthropicMessageAdapter()
-    prefix = adapter.to_provider_messages(prefix_items) if prefix_items else []
-    from ...conversation.history_seed import seed_provider_history_messages, seed_text_messages
-
-    # 只读来源只在这里按原 native 规则一次性重放；具体种子沿原深拷贝隔离。
-    canonical = seed_provider_history_messages(seed)
-    # 只读来源的 native 与 text 同源：native 为空时 text 也为空，不再为旧文本回退二次读行。
-    if canonical or getattr(seed, "source", None) is not None:
-        return [*prefix, *canonical]
-    legacy: list[object] = []
-    for item in seed_text_messages(seed):
-        if not isinstance(item, (tuple, list)) or len(item) != 2:
-            continue
-        role = str(item[0] or "").strip().lower()
-        content = str(item[1] or "")
-        if role == "user" and content:
-            legacy.append(UserTurn(_native_user_task_text(content)))
-        elif role == "assistant" and content:
-            legacy.append(AssistantTurn(text=content))
-    return [*prefix, *adapter.to_provider_messages(legacy)]
 
 
 # LLM: 原媒体初始化器仍拥有用户IR；以结构类型定位交接并标记source，已覆盖工具隐藏前必须注入同view摘要。
@@ -1729,13 +1663,6 @@ def _replayable_turn_history(history: list[object], trigger: object) -> list[obj
         item for item in history
         if not (isinstance(item, RuntimeFactsTurn) and is_runtime_injection_source(item.source))
     ]
-
-
-# LLM: Historical and current ordinary user turns use one deterministic provider representation;
-# do not mix recalled memory, workspace clocks, or tool recommendations into this cache identity.
-# 函数用途: 给普通用户消息加固定任务标题，使下一轮重建出的历史与上一轮缓存前缀完全一致。
-def _native_user_task_text(value: object) -> str:
-    return f"# User Task\n{str(value or '')}"
 
 
 # LLM: 只在存在IM媒体来源或媒体声明时恢复；typed快照/原TaskLink/子档是权威，attrs只承载投影，旧无图执行不新增资格门。

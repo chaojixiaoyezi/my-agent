@@ -52,6 +52,14 @@ _CHUNK_STREAM_FLUSH_INTERVAL_SECONDS = 0.08
 _CHUNK_STREAM_FLUSH_CHARS = 128
 
 
+# LLM: Gateway execution 只调用 writer 的显式 typed 接口；普通 callable/IM sink 没有该能力时保持静默而不写自然语言 fallback。
+# 函数用途: 将 canonical compact generation 前进投影到支持该事件的客户端流。
+def publish_gateway_compact_boundary(on_chunk: object, generation: int) -> None:
+    writer = getattr(on_chunk, "write_compact_boundary", None)
+    if callable(writer):
+        writer(generation)
+
+
 # LLM: 仅准备原请求的 chunk 目录；事件文件由首次追加创建，结束后须保留供客户端补读。
 #   目录缺失时经统一私有原语逐级按 0700 新建（pbfix 口径：中间层同样 0700）；已存在的目录一律不动。
 # 函数用途: 建立流文件所在目录并返回既有路径和创建时刻。

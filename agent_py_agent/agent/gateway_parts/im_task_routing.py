@@ -14,6 +14,7 @@ from ..conversation.auxiliary_model_call import (
     generate_auxiliary_model_response,
 )
 from ..conversation.execution_threads import IM_TASK_EXECUTION_KEY, ensure_execution_thread
+from ..conversation.quoted_context import gateway_message_references
 from ..runtime_errors import DataCorruptionError
 from .im_dispatch_policy import IM_DISPATCH_KEY
 from .io import update_json_file_atomic
@@ -173,9 +174,7 @@ def _message_context(context, conversation):
         return None
     from ..conversation.host_actor import actor_from_scope
     from ..conversation.host_message_context import context_for_input
-    from .request_execution import _gateway_message_references
-
-    refs = _gateway_message_references(context.request, conversation)
+    refs = gateway_message_references(context.request, conversation)
     actor = actor_from_scope(context.agent, conversation.scope, conversation.thread_id, context.request_id)
     return context_for_input(context.agent, actor, refs, context.request.get('input_media') or ())
 

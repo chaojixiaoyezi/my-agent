@@ -18,7 +18,15 @@ from functools import partial
 from operator import attrgetter
 from typing import ClassVar, Literal
 
+from ...common import cancellation
 from ...common.mapping_types import is_mapping
+from ...contracts import model_call_ledger
+from ...conversation import agent_tool_approval
+from ...gateway_parts import private_approval_control
+from ...tooling import mcp_client
+from ...user_space import approval_mode
+from ..model import visible_response
+from ..runtime import capability_refresh, guidance
 from .tool_wait_input import await_tool_futures_steps, flush_resume_inputs, submit_wait_item
 from .tool_wait_input import enabled as wait_input_reply_enabled
 
@@ -59,20 +67,17 @@ def _must_propagate_round_exception(exc: BaseException) -> bool:
     if isinstance(exc, _MUST_PROPAGATE_TOOL_EXCEPTIONS):
         return True
     try:
-        from ...contracts.model_call_ledger import find_model_call_admission_error
-        if find_model_call_admission_error(exc) is not None:
+        if model_call_ledger.find_model_call_admission_error(exc) is not None:
             return True
     except ImportError:
         pass
     try:
-        from ...conversation.agent_tool_approval import find_approval_retirement_error
-        if find_approval_retirement_error(exc) is not None:
+        if agent_tool_approval.find_approval_retirement_error(exc) is not None:
             return True
     except ImportError:
         pass
     try:
-        from ...gateway_parts.private_approval_control import is_private_approval_transport_error
-        if is_private_approval_transport_error(exc):
+        if private_approval_control.is_private_approval_transport_error(exc):
             return True
     except ImportError:
         pass
@@ -282,8 +287,7 @@ def execute_tool_round(request: ToolRoundExecutionRequest) -> bool:
 
 
 def execute_tool_round_steps(request: ToolRoundExecutionRequest, *, park=True):
-    from ..runtime.capability_refresh import refresh_subagent_capabilities
-    request = fast_replace(request, params=refresh_subagent_capabilities(request.agent, request.params))
+    request = fast_replace(request, params=capability_refresh.refresh_subagent_capabilities(request.agent, request.params))
     before_context_count = len(getattr(request.params, "tool_context", []) or [])
     _append_assistant_tool_round_context(request)
     calls = list(request.calls)
@@ -463,10 +467,9 @@ def _defer_unstarted_calls_if_needed(
     # 已执行段的结果先保留；新输入到达后，不再启动按旧模型上下文计划的下一段。
     # 本段已启动的并行调用仍正常结清，下一模型安全点才消费输入。
     if position > 0 and getattr(request.params, "consume_pending_turn_input", True):
-        from ..runtime.guidance import has_pending_turn_input
 
         try:
-            pending = has_pending_turn_input(request.agent, request.params)
+            pending = guidance.has_pending_turn_input(request.agent, request.params)
         except BaseException as error:
             # 输入失源/取消仍交原宿主处理；先配对已获准但尚未启动的后缀，绝不重做已完成前缀。
             _record_unstarted_calls(request, calls, start_idx=idx,
@@ -684,12 +687,11 @@ def _build_runtime_approval_request(
         require_human=execution.decision.evidence.get("human_confirmation_required") is True,
         owner_id=getattr(getattr(request.agent, "home_paths", None), "owner_id", ""),
     )
-    from ...user_space.approval_mode import deployment_approval_config
     valid = True
     try:
         home = getattr(request.agent, "home_paths", None)
         if home is not None:
-            timeout = deployment_approval_config(home).tool_approval_timeout_seconds
+            timeout = approval_mode.deployment_approval_config(home).tool_approval_timeout_seconds
             approval_request = fast_replace(approval_request, expires_at=approval_request.requested_at + timeout)
     except (OSError, ValueError):
         valid = False
@@ -767,11 +769,8 @@ def _consume_tool_approval(request, execution, approval_request, consumer):
     except ModelCallAdmissionClosedError:
         raise  # 宿主安全重启仍交原耐久恢复，不能伪造成用户拒绝并清理活 claim。
     except (OSError, RuntimeError, TypeError, ValueError) as error:
-        from ...conversation.agent_tool_approval import capture_approval_retirement_call
-        from ...gateway_parts.private_approval_control import raise_private_approval_transport_error
-
-        capture_approval_retirement_call(error, approval_request, execution, agent=request.agent, params=request.params)
-        raise_private_approval_transport_error(error)
+        agent_tool_approval.capture_approval_retirement_call(error, approval_request, execution, agent=request.agent, params=request.params)
+        private_approval_control.raise_private_approval_transport_error(error)
         decision = ToolApprovalDecision(approval_request.permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE")
     return decision
 
@@ -1926,13 +1925,10 @@ def _append_compact_deferred_notice(
 
 
 def _input_probe_failed_result(call: ToolCall, *, error: BaseException) -> ToolResult:
-    from ...common.cancellation import ToolCancelled
-    from ...tooling.mcp_client import sanitize_credentials
-
-    cancelled = isinstance(error, (ToolCancelled, InterruptedError, KeyboardInterrupt))
+    cancelled = isinstance(error, (cancellation.ToolCancelled, InterruptedError, KeyboardInterrupt))
     cause_code = str(getattr(error, "error_code", "") or "TURN_INPUT_PROBE_FAILED")
     payload = {"error_code": cause_code, "error_type": type(error).__name__,
-        "cause": sanitize_credentials(str(error))[:500], "effect_outcome": "not_started",
+        "cause": mcp_client.sanitize_credentials(str(error))[:500], "effect_outcome": "not_started",
         "error": "输入安全点核验中断，本工具尚未启动；已完成工具的原结果保持不变。",
         "next_action": "先按原输入异常核验执行上下文，再判断是否需要未启动调用；禁止重做已完成前缀。"}
     return ToolResult.failed(call, hot_json.dumps(payload, ensure_ascii=False),
@@ -2082,9 +2078,8 @@ def _persistent_compact_enabled(agent: object, params: object) -> bool:
 # 函数用途: 在原工具进度出口顺序显示模型说明和工具状态，不改变工具执行与计数。
 def _emit_tool_progress(event: ToolProgressEvent) -> None:
     if event.phase == "started":
-        from ..model.visible_response import commit_visible_response
 
-        commit_visible_response(event.request.params, event.request.response, boundary="tools")
+        visible_response.commit_visible_response(event.request.params, event.request.response, boundary="tools")
     on_chunk = getattr(event.request.params, "effective_on_chunk", None)
     tool_name = getattr(event.call, "tool_name", None) or getattr(event.call, "name", None) or "unknown"
     detail = _payload_progress_detail(event.call)
@@ -2317,9 +2312,7 @@ def _public_progress_text(
     *,
     max_chars: int | None,
 ) -> str:
-    from ...tooling.mcp_client import sanitize_credentials
-
-    text = sanitize_credentials(str(value or ""))
+    text = mcp_client.sanitize_credentials(str(value or ""))
     if any(marker in text for marker in INTERNAL_SIGNAL_PREFIXES):
         return "（内部运行状态已省略）"
     owner_home = str(

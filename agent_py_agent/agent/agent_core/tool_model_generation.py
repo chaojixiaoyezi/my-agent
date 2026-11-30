@@ -17,7 +17,7 @@ from functools import partial
 from queue import Empty, Queue
 from threading import Event, Lock, local
 
-from ..backends import ModelResponse, ProviderRequestOptions
+from ..backends import ModelResponse, ProviderRequestOptions, tool_ir
 from ..backends.errors import ProviderTimeoutError
 from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
@@ -37,7 +37,7 @@ from ..concurrency.interrupt import (
     register_interrupt_wakeup,
 )
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, register_item_local_reset
-from ..conversation import background_shutdown
+from ..conversation import background_shutdown, input_media
 from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
 from ..io.sqlite_scope import release_idle_scope_connections
@@ -61,8 +61,9 @@ from ..settings.reasoning_effort import (
 from ..subagents import runner_control
 from ..tooling.content_transport_policy import MAX_INLINE_WRITE_CONTENT_CHARS
 from ..tooling.runtime_contracts import ToolChoice
+from . import _finalization_service, tool_ir_history
 from ._runtime_params import ToolLoopExecuteParams
-from .model import llm_metrics, response_provenance
+from .model import context_pressure, llm_metrics, response_provenance
 from .model.call_runtime import (
     ModelCallTimeoutFacts,
     logical_model_call_id,
@@ -110,12 +111,14 @@ from .runtime.guidance import (
     mark_injected_turn_input_submitted,
     restore_turn_input_after_failed_provider_call,
 )
+from .subagent import model_selection
 from .tool_ir_guidance import unforwarded_runtime_guidance
 from .tool_ir_history import (
     native_tool_ir_history,
     project_native_provider_messages,
     record_runtime_facts_turn_ir,
 )
+from .tool_loop import response_decision
 from .tool_loop.model_turn import (
     ModelTurnRequest,
     _stream_incomplete_retryable,
@@ -340,14 +343,13 @@ def generate_model_response(request: ModelGenerateParams):
 
 
 def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = True):
-    from .subagent.model_selection import capture_first_request_input
 
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
     if request.context_assembly_started_at <= 0.0:
         request = fast_replace(request, context_assembly_started_at=time.monotonic())
-    capture_first_request_input(request.agent, request.params, request.prompt)
+    model_selection.capture_first_request_input(request.agent, request.params, request.prompt)
     request = _materialize_native_prompt_facts(request)
     try:
         request = _freeze_model_request_budget(request)
@@ -401,7 +403,6 @@ def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = 
 def _materialize_native_prompt_facts(request: ModelGenerateParams) -> ModelGenerateParams:
     if not native_tool_use_active(request.params):
         return request
-    from .model.context_pressure import project_request_prompt_history
 
     materialization_params = request.params
     if getattr(request.params, "compact_degradation_stubs", None):
@@ -409,7 +410,7 @@ def _materialize_native_prompt_facts(request: ModelGenerateParams) -> ModelGener
 
         materialization_params = copy(request.params)
         object.__setattr__(materialization_params, "compact_degradation_stubs", {})
-    provider_prompt, history = project_request_prompt_history(materialization_params, request.prompt)
+    provider_prompt, history = context_pressure.project_request_prompt_history(materialization_params, request.prompt)
     native_tool_ir_history(request.params)[:] = history
     return replace(request, prompt=provider_prompt)
 
@@ -561,7 +562,6 @@ def arm_output_limit_resume_segment(params: object, response: object) -> bool:
 # LLM: pop 后不能再次交付；只接受当前模型轮之前的有界候选，保持原产生顺序。
 # 函数用途: 一次性取出长度续写候选及其真实来源。
 def take_output_limit_resume_segments(params: object) -> tuple[ProviderTimeoutProbeRollback, ...]:
-    from .tool_loop.response_decision import _TRUNCATED_OUTPUT_RESUME_COUNT
 
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
@@ -572,7 +572,7 @@ def take_output_limit_resume_segments(params: object) -> tuple[ProviderTimeoutPr
     current = _model_turn_sequence(params)
     return tuple(ProviderTimeoutProbeRollback(response=row["response"], turn_id=str(row.get("turn_id") or ""),
                                              sequence=row["sequence"])
-                 for row in entries[:_TRUNCATED_OUTPUT_RESUME_COUNT]
+                 for row in entries[:response_decision._TRUNCATED_OUTPUT_RESUME_COUNT]
                  if isinstance(row, dict) and type(row.get("sequence")) is int
                  and 0 < row["sequence"] <= current and row.get("response") is not None)
 
@@ -1077,10 +1077,8 @@ def _native_provider_messages(agent: object, params: object) -> list[dict] | Non
 #   未知模态（空列表）沿用原生多模态发送，与 _validate_native_input_media 保持一致。
 # 函数用途: 阻止用户图片在不支持的协议或模型上被悄悄丢弃。
 def _require_user_image_capability(agent, params):
-    from ..backends.tool_ir import UserTurn
-    from ..conversation.input_media import InputMediaError
 
-    media = [ref for item in getattr(params, "tool_ir_history", ()) or () if isinstance(item, UserTurn)
+    media = [ref for item in getattr(params, "tool_ir_history", ()) or () if isinstance(item, tool_ir.UserTurn)
              for ref in item.media if str(ref.get("media_type", "")).startswith("image/")]
     packets = getattr(params, "active_turn_user_inputs", ()) or ()
     media.extend(ref for packet in packets for ref in packet.get("input_media", ())
@@ -1091,7 +1089,7 @@ def _require_user_image_capability(agent, params):
     modalities = tuple(str(item).strip().lower() for item in declared)
     if media and (not native_tool_use_active(params)
             or bool(modalities) and "image" not in modalities):
-        raise InputMediaError("当前模型或协议不支持图片，已拒绝丢图发送；请切换支持图片的模型。")
+        raise input_media.InputMediaError("当前模型或协议不支持图片，已拒绝丢图发送；请切换支持图片的模型。")
 
 
 # 注入观察截图时给模型的固定说明：说明这是宿主补充的视觉材料，不是用户消息。
@@ -1104,19 +1102,17 @@ _OBSERVATION_SCREENSHOT_HINT = "（宿主补充：这是刚才 observe_window �
 #   注入前再按当前档案复核一次：落盘时支持图、注入时已换到不支持图的模型 → pending 丢弃（已 pop），不再注入。
 # 函数用途: 把待注入的观察截图作为消息列表尾部的一条 user 消息附加给本次模型请求。
 def _with_pending_observation_screenshot(messages: list[dict], params: object, agent: object) -> list[dict]:
-    from ..conversation.input_media import input_media_blocks, model_accepts_images
-    from .tool_ir_history import OBSERVATION_SCREENSHOT_PENDING_KEY
 
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
         return messages
-    ref = state.pop(OBSERVATION_SCREENSHOT_PENDING_KEY, None)
+    ref = state.pop(tool_ir_history.OBSERVATION_SCREENSHOT_PENDING_KEY, None)
     if not isinstance(ref, dict) or not str(ref.get("sha256") or ""):
         return messages
-    if not model_accepts_images(agent):
+    if not input_media.model_accepts_images(agent):
         return messages
     content = [{"type": "text", "text": _OBSERVATION_SCREENSHOT_HINT}]
-    content.extend(input_media_blocks([ref]))
+    content.extend(input_media.input_media_blocks([ref]))
     return [*messages, {"role": "user", "content": content}]
 
 
@@ -1168,9 +1164,8 @@ def _finish_model_generation(request: ModelGenerateParams, state: _ModelGenerati
         record_model_call_finished(state.ledger, state.call_id, response)
 
         response_provenance.stamp_response_provenance(request.params, state.ledger, state.call_id, response)
-        from ._finalization_service import FinalizationService
 
-        FinalizationService(request.agent).checkpoint_model_usage(request.params)
+        _finalization_service.FinalizationService(request.agent).checkpoint_model_usage(request.params)
         publish_model_metrics(request.agent, request.params, pending=False, response=response, call_id=state.call_id)
     record_provider_context_observation(
         request.agent,
@@ -2007,11 +2002,10 @@ def _register_call_before_send(backend, prompt: str, state: _ModelGenerationStat
 #   失败即 provider I/O 未开始；只在 _CallLiveness 复核通过时被调用。
 # 函数用途: 在真正发出请求前完成本次调用的登记与插话提交。
 def _mark_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
-    from .subagent.model_selection import mark_subagent_business_request_submitted
 
     # 受管原代次在任何登记/插话提交前复核；失效时provider I/O未开始。
     require_agent_managed_owner_generation(state.agent, "model_generation")
-    mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
+    model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
     before_model_request_send(backend, prompt, state)
     mark_injected_turn_input_submitted(state.agent, state.params, provider_call_id=state.call_id)
 

@@ -16,9 +16,31 @@ from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
 
-from ..common import hot_json
+from .. import runtime_errors
+from ..capability import pack_verification_hooks, skill_learning_host_feedback
+from ..common import audit_activation, hot_json, log_redaction
 from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..conversation import (
+    authority,
+    business_access,
+    business_context,
+    input_media,
+    process_events,
+    task_promotion,
+)
+from ..gateway_parts import event_points
+from ..plugin_events import points
+from ..plugin_host import errors as tool_errors
+from ..runtime_db import recovery_guard
+from ..tooling import (
+    _persona_write_guard,
+    action_policy,
+    executor,
+    runtime_contracts,
+    segment_planning,
+)
+from ..tooling import write_boundary as tool_write_boundary
 from ..tooling.delegated_scope import delegated_tool_denial, is_delegated_read_only
 from ..tooling.models import (
     ToolFailureStage,
@@ -30,17 +52,20 @@ from ..tooling.runtime_contracts import ToolCall, ToolResult
 from ..verification import runtime as verification_runtime
 from . import tool_call_archive_record
 from .audit_dispatch import audit_privileged_tool_call
+from .orchestration import create_payload
 from .parameters import (
     _one_shot_tool_call_is_duplicate,
     _one_shot_tool_call_key,
     _one_shot_tool_call_keys,
 )
 from .runner.stage_trace import RunnerToolStageTraceRequest, trace_runner_tool_call_finished
+from .runtime import guidance, minimal_tool_audit
 from .subagent.attempt_guard import stale_subagent_attempt_result
 from .tool_guard.agent_budget_stage import (
     ToolAgentBudgetStageRequest,
     maybe_block_tool_agent_budget,
 )
+from .tool_loop import deliverable_closeout, recovery, round_execution
 from .tool_loop.round_execution import ToolCallExecuteParams
 from .tool_runtime_ledger import write_boundary_with_runtime_ledger
 
@@ -143,14 +168,10 @@ def _audit_source_worker_tool_scope_result(
     """Recheck a source worker's least-privilege scope at the final tool seam."""
     if not isinstance(payload, dict):
         return None
-    from ..common.audit_activation import (
-        audit_worker_tool_scope,
-        current_audit_attributes,
-    )
 
-    attrs = current_audit_attributes(agent)
+    attrs = audit_activation.current_audit_attributes(agent)
     tool_name = str(payload.get("tool") or "").strip()
-    allowed_tools = audit_worker_tool_scope(attrs)
+    allowed_tools = audit_activation.audit_worker_tool_scope(attrs)
     if not allowed_tools or tool_name in allowed_tools:
         return None
     return ToolHandlerOutcome(
@@ -163,21 +184,16 @@ def _audit_source_worker_tool_scope_result(
 
 def _business_scope_preflight(runtime_request):
     """授权装配尚未进入工具；显式写前拒绝送回原executor，不让外层猜副作用。"""
-    from ..common.log_redaction import redact_sensitive_value
-    from ..conversation.business_access import BusinessError
-    from ..conversation.business_context import business_execution_policy_scope
-    from ..plugin_host.errors import HostAPIError
-
     try:
-        return business_execution_policy_scope(runtime_request.agent), None
-    except (HostAPIError, BusinessError) as error:
-        effect = error.outcome if isinstance(error, HostAPIError) else error.effect_outcome
+        return business_context.business_execution_policy_scope(runtime_request.agent), None
+    except (tool_errors.HostAPIError, business_access.BusinessError) as error:
+        effect = error.outcome if isinstance(error, tool_errors.HostAPIError) else error.effect_outcome
         if effect != 'not_started':
             raise
         code = error.code
-        message = redact_sensitive_value(getattr(error, 'message', code))
+        message = log_redaction.redact_sensitive_value(getattr(error, 'message', code))
         next_action = '核对原执行来源与已认证会话；取得原宿主授权后再调用，不替换owner或目标来绕过。'
-        status = error.status if isinstance(error, HostAPIError) else 403
+        status = error.status if isinstance(error, tool_errors.HostAPIError) else 403
         return {}, ToolHandlerOutcome(runtime_request.call.tool_name, False,
             hot_json.dumps({'error_code': code, 'reason': message, 'next_action': next_action,
                 'effect_outcome': 'not_started', 'stage': 'authorization'}, ensure_ascii=False),
@@ -190,11 +206,6 @@ def _business_scope_preflight(runtime_request):
 # 首个工作工具在权限快照前登记运行身份，供归档与停止查询使用；晋升前后 cwd 和 owner 文件范围不变。
 # 函数用途: 执行并审计一个已追踪工具调用，连接可选 IM 展示心跳，归档后把完整正文交给可选宿主观察者，再生成模型投影。
 def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
-    from ..conversation.input_media import model_accepts_images
-    from ..conversation.process_events import process_completion_target
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
-    from .tool_loop.recovery import runtime_run_scope
-
     delegated = is_delegated_read_only(getattr(runtime_request.request.params, "delegated_read_only", False))
     runtime_request, prepared_promotion_outcome = _prepare_traced_tool_runtime_request(
         runtime_request
@@ -232,7 +243,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
         )
 
     one_shot_keys = _one_shot_tool_call_keys(runtime_request.payload)
-    run_scope = runtime_run_scope(runtime_request.agent, runtime_request.request.params)
+    run_scope = recovery.runtime_run_scope(runtime_request.agent, runtime_request.request.params)
 
     boundary_started_at = time.monotonic()
     try:
@@ -242,7 +253,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
             for_attachment_lookup=(not delegated and runtime_request.call.tool_name == "send_message"
                                    and bool(runtime_request.call.arguments.get("attachments"))),
         )
-    except RuntimeDatabaseDeferred as error:
+    except recovery_guard.RuntimeDatabaseDeferred as error:
         if error.effect_outcome != "not_started":
             raise
         return _finish_traced_tool_call(
@@ -258,7 +269,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
             "interactive": not delegated and _interactive_approvals(runtime_request),
             **({"delegated_read_only": True} if delegated else {}),
             **_tool_program_context(runtime_request),
-            "process_completion_target": process_completion_target(runtime_request.agent, runtime_request.request.params),
+            "process_completion_target": process_events.process_completion_target(runtime_request.agent, runtime_request.request.params),
             "task_attributes": dict(
                 runtime_request.request.params.task_attributes
                 if isinstance(runtime_request.request.params.task_attributes, dict)
@@ -268,7 +279,7 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
             "plugin_event_context": _tool_event_context(runtime_request, run_scope),
             # 观察截图意愿（J16 第 9 节 vision2）：宿主按当前模型档案的结构化模态决定，经内部参数传给观察工具，
             # 由绑定层转成 _meta 协商字段；只读 model_input_modalities，不按模型名猜。
-            "observation_screenshot": model_accepts_images(runtime_request.agent),
+            "observation_screenshot": input_media.model_accepts_images(runtime_request.agent),
             **_tool_liveness_context(runtime_request),
         },
         cancellation_token=getattr(runtime_request.request.params, "cancellation_token", None),
@@ -289,10 +300,6 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
 #   失败不经过这里，不得标 not_started。
 # 函数用途: 把工具前账本求值的运行库拒绝转成已分型、未执行的工具结果。
 def _runtime_ledger_deferred_execution(call: ToolCall, error, started_at: float):
-    from ..tooling.action_policy import ActionDecision
-    from ..tooling.executor import ToolExecution
-    from ..tooling.runtime_contracts import ToolFailureFacts
-
     code, reason, retryable = error.error_code, str(error.reason or ""), bool(error.retryable)
     next_action = ("工具尚未开始执行；保留现有状态，短暂退避后可用相同参数重试。" if retryable
                    else "工具尚未开始执行；运行库需要恢复，先按恢复指引处理，不要原样重试。")
@@ -302,14 +309,14 @@ def _runtime_ledger_deferred_execution(call: ToolCall, error, started_at: float)
     }, ensure_ascii=False)
     result = ToolResult.failed(
         call, content, error_code=code, failure_stage=ToolFailureStage.RUNTIME_GATE.value,
-        facts=ToolFailureFacts(
+        facts=runtime_contracts.ToolFailureFacts(
             effect_outcome="not_started", handler_executed=False,
             duration_ms=max(0, int((time.monotonic() - started_at) * 1000)),
             metadata={"reported_error_code": code, "retryable": retryable, "deferred_reason": reason},
         ),
     )
-    decision = ActionDecision("deny", (code,), {"failure_stage": ToolFailureStage.RUNTIME_GATE.value})
-    return ToolExecution(call, decision, result, ("received", "normalized", "failed", "persisted", "projected"))
+    decision = action_policy.ActionDecision("deny", (code,), {"failure_stage": ToolFailureStage.RUNTIME_GATE.value})
+    return executor.ToolExecution(call, decision, result, ("received", "normalized", "failed", "persisted", "projected"))
 
 
 # 函数用途: 对已产生的工具执行做被动校验、写后校验、特权审计、技能编辑记录、一次性键消费与收尾追踪。
@@ -344,12 +351,10 @@ def _finish_traced_tool_call(runtime_request: ToolCallRuntimeRequest, execution,
     except Exception as exc:
         _LOGGER.warning("audit privileged tool call failed: %s", exc, exc_info=True)
 
-    from ..tooling.write_boundary import WRITE_TOOL_NAMES
-    if execution.call.tool_name in WRITE_TOOL_NAMES and getattr(result, "ok", False):
+    if execution.call.tool_name in tool_write_boundary.WRITE_TOOL_NAMES and getattr(result, "ok", False):
         try:
-            from ..capability.skill_learning_host_feedback import record_user_skill_edit_after_tool
             written_path = execution.call.arguments.get("path")
-            record_user_skill_edit_after_tool(runtime_request.agent, written_path)
+            skill_learning_host_feedback.record_user_skill_edit_after_tool(runtime_request.agent, written_path)
         except (InterruptedError, KeyboardInterrupt):
             raise
         except Exception as exc:
@@ -375,9 +380,8 @@ def _pending_input_wait_context(runtime_request: ToolCallRuntimeRequest) -> dict
             or runtime_request.call.arguments.get("action") != "wait"
             or getattr(runtime_request.request.params, "consume_pending_turn_input", True) is False):
         return {}
-    from .runtime.guidance import has_pending_turn_input
 
-    return {"pending_input_probe": lambda: has_pending_turn_input(
+    return {"pending_input_probe": lambda: guidance.has_pending_turn_input(
         runtime_request.agent, runtime_request.request.params)}
 
 
@@ -410,11 +414,10 @@ def _tool_liveness_context(runtime_request: ToolCallRuntimeRequest) -> dict[str,
 def _archive_runtime_tool_output(runtime_request, call, outcome):
 
     if call.tool_name == "business_assets_versions_accept" and outcome.ok:
-        from .tool_loop.deliverable_closeout import adopted_delivery_receipts
 
         adoption = call.arguments.get("params")
         if isinstance(adoption, dict) and not cancellation_requested():
-            landing = adopted_delivery_receipts(runtime_request.agent, runtime_request.request.params, adoption)
+            landing = deliverable_closeout.adopted_delivery_receipts(runtime_request.agent, runtime_request.request.params, adoption)
             if landing:
                 outcome = fast_replace(outcome, result_envelope={**outcome.result_envelope, "landing": landing})
     parent = runtime_request.call
@@ -453,17 +456,15 @@ def _tool_event_context(runtime_request: ToolCallRuntimeRequest, scope):
         agent = runtime_request.agent
         if getattr(getattr(agent, "config", None), "plugin_events_enabled", False) is not True:
             return None
-        from ..plugin_events.points import warn_event_assembly_failure
 
-        warn = warn_event_assembly_failure
-        from ..gateway_parts.event_points import gateway_event_context
+        warn = points.warn_event_assembly_failure
 
         request = runtime_request.request
         attrs = request.params.task_attributes or {}
         actor = "subagent" if scope.agent_kind in {"subagent", "child_agent", "grandchild_agent"} else "main"
         if request.actor == "decision":
             actor = "decision"
-        return gateway_event_context(agent, {"actor": actor, "thread_id": scope.session_id,
+        return event_points.gateway_event_context(agent, {"actor": actor, "thread_id": scope.session_id,
             "channel": attrs.get("plugin_event_channel") or "local"})
     except Exception:  # noqa: BLE001 只隔离可选观察，权限、核验与 handler 异常不在此范围
         if warn is not None:
@@ -510,8 +511,6 @@ def _record_passive_verification(
 # LLM: 局部导入，和 _record_passive_verification 一样让通用工具运行时不在模块初始化时依赖能力包子系统。
 # 函数用途: 返回能力包宿主核验的工具钩子模块（执行前记基线、写后核验）。
 def _pack_verification_hooks():
-    from ..capability import pack_verification_hooks
-
     return pack_verification_hooks
 
 
@@ -526,10 +525,9 @@ def _promote_conversation_task_for_work_tool(
     runtime = snapshot.runtime(tool_name) if snapshot is not None else None
     if runtime is None or not tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments):
         return None
-    from ..tooling._persona_write_guard import _persona_runtime_redirect_error
 
     handler_root = getattr(runtime.handler, "workspace_root", None)
-    persona_error = _persona_runtime_redirect_error(
+    persona_error = _persona_write_guard._persona_runtime_redirect_error(
         runtime_request.agent,
         runtime_request.payload,
         workspace_root=(
@@ -552,15 +550,9 @@ def _promote_conversation_task_for_work_tool(
         if isinstance(attrs, dict)
         else ""
     )
-    from ..conversation.task_promotion import promote_conversation_task_for_run
-    from ..runtime_db.recovery_guard import (
-        classify_sqlite_operational_error,
-        is_retryable_projection_read,
-    )
-    from ..runtime_errors import DataCorruptionError
 
     try:
-        promoted = promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
+        promoted = task_promotion.promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
     except (InterruptedError, KeyboardInterrupt, ToolCancelled):
         return ToolHandlerOutcome(
             tool_name or "conversation_task_binding",
@@ -571,8 +563,8 @@ def _promote_conversation_task_for_work_tool(
         )
     except Exception as exc:
         # 这个步骤尚未进入工具处理器。交给原请求收口核已有账本，保留读取阶段和完整性事实。
-        if (is_retryable_projection_read(exc) or isinstance(exc, DataCorruptionError)
-                or classify_sqlite_operational_error(exc) == "integrity_review"):
+        if (recovery_guard.is_retryable_projection_read(exc) or isinstance(exc, runtime_errors.DataCorruptionError)
+                or recovery_guard.classify_sqlite_operational_error(exc) == "integrity_review"):
             raise
         _LOGGER.warning("promote conversation task failed: %s", exc, exc_info=True)
         promoted = None
@@ -595,15 +587,12 @@ def _promote_conversation_task_for_work_tool(
 #   不另写一套判断。全部写明接替关系的照常走原去重，非一次性工具不受影响。只读结构化字段，不看正文。
 # 函数用途: 判断本次一次性编排调用是否因为本轮工具历史没读全而必须拦下。
 def _one_shot_blocked_by_incomplete_carry(params: object, payload: dict[str, object]) -> bool:
-    from ..conversation.authority import CONVERSATION_ACTIVE_TURN_CARRY_INCOMPLETE_ATTR
-    from .orchestration.create_payload import effective_replacement_ids_per_child
-
     attributes = getattr(params, "task_attributes", None)
-    if not isinstance(attributes, dict) or not attributes.get(CONVERSATION_ACTIVE_TURN_CARRY_INCOMPLETE_ATTR):
+    if not isinstance(attributes, dict) or not attributes.get(authority.CONVERSATION_ACTIVE_TURN_CARRY_INCOMPLETE_ATTR):
         return False
     if not _one_shot_tool_call_key(payload):
         return False
-    return any(not ids for ids in effective_replacement_ids_per_child(payload))
+    return any(not ids for ids in create_payload.effective_replacement_ids_per_child(payload))
 
 
 # LLM: 本轮工具历史没读全时的一次性编排拦截结果；拦截只由结构化事实决定，这里的文字只是软引导。
@@ -670,30 +659,24 @@ def _orchestration_result_is_blocked(output: object) -> bool:
 def _tool_program_context(runtime_request):
     if runtime_request.call.tool_name != 'tool_program':
         return {}
-    from ..tooling.segment_planning import parse_optional_batch_limit, resolve_parallel_batch_limit
-    from .runtime.minimal_tool_audit import archive_minimal_tool_audit
-    from .tool_loop.round_execution import (
-        _capture_parallel_thread_context,
-        run_with_parallel_thread_context,
-    )
-    thread_context = _capture_parallel_thread_context(runtime_request.agent)
+    thread_context = round_execution._capture_parallel_thread_context(runtime_request.agent)
     # LLM: 只继承当前宿主已验证身份，不从子参数重建线程权限。
     # 函数用途: 在原并行线程协议中执行一次嵌套子调用并对称恢复。
     def run_child(invoke):
-        return run_with_parallel_thread_context(runtime_request.agent, thread_context, invoke)
+        return round_execution.run_with_parallel_thread_context(runtime_request.agent, thread_context, invoke)
     params = runtime_request.request.params
     attributes = params.task_attributes if isinstance(params.task_attributes, dict) else {}
-    limit = parse_optional_batch_limit(attributes.get('max_parallel_tool_calls'))
+    limit = segment_planning.parse_optional_batch_limit(attributes.get('max_parallel_tool_calls'))
     if limit is None:
-        limit = parse_optional_batch_limit(getattr(runtime_request.agent.config, 'max_parallel_tool_calls', None))
+        limit = segment_planning.parse_optional_batch_limit(getattr(runtime_request.agent.config, 'max_parallel_tool_calls', None))
     # LLM: 原执行器回调的call/result是事实，绝不把模型自报状态或参数正文写成审计。
     # 函数用途: 写一次内部调用最小事件，和原程序外层记录分别定位。
     def observe(call, result):
-        archive_minimal_tool_audit(runtime_request.agent, params, {
+        minimal_tool_audit.archive_minimal_tool_audit(runtime_request.agent, params, {
             'tool':call.tool_name, 'call_id':call.call_id, 'operation_id':call.operation_id,
             'ok':result.ok, 'handler_executed':result.handler_executed,
             'error_code':result.error_code, 'reported_error_code':result.reported_error_code,
             'effect_outcome':result.effect_outcome, 'failure_stage':result.failure_stage,
             'parameters':dict(call.arguments), 'tool_result_envelope':result.metadata.get('handler_details', {})})
-    return {'nested_tool_thread_runner':run_child, 'nested_tool_result_sink':observe, 'max_parallel_tool_calls':resolve_parallel_batch_limit(
-        limit, parse_optional_batch_limit(attributes.get('max_tool_calls_per_round')))}
+    return {'nested_tool_thread_runner':run_child, 'nested_tool_result_sink':observe, 'max_parallel_tool_calls':segment_planning.resolve_parallel_batch_limit(
+        limit, segment_planning.parse_optional_batch_limit(attributes.get('max_tool_calls_per_round')))}

@@ -50,7 +50,7 @@ from .model.context_pressure import (
     request_projection_surface_fingerprint,
 )
 from .runtime.conversation_state import conversation_runtime_state_section
-from .runtime.loop_support import _native_provider_history_messages
+from .tool_ir_history import _native_provider_history_messages
 from .tool_request_capture import capture_tool_loop_request
 from .tool_request_projection import (
     ToolLoopRequestInput,

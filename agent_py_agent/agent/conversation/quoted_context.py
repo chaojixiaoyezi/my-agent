@@ -11,6 +11,36 @@ from .models import ConversationThread, MessageLogEntry
 from .outbound_message_index import OutboundMessageIndex
 
 
+# LLM: 原引用只取本次认证scope与请求metadata，绑定当前消息/群且复算ref；不从prompt、attrs、历史或外部ID恢复。
+# 函数用途: 把已核入站引用变成当前RunParams专有的不可变映射，坏映射在模型和工具前拒绝。
+def gateway_message_references(request, conversation):
+    scope = conversation.scope
+    metadata = request.get('metadata') or {}
+    quoted = metadata.get('quoted_message_references')
+    if quoted is None:
+        return ()
+    if (scope is None or scope.channel != 'feishu' or metadata.get('channel_chat_type') not in {'group', 'p2p'}
+            or not isinstance(quoted, dict) or set(quoted) != {'schema', 'channel', 'chat_id', 'current_message_id', 'references'}
+            or quoted.get('schema') != 'quoted_message_references.v1' or quoted.get('channel') != scope.channel
+            or quoted.get('chat_id') != metadata.get('channel_chat_id')
+            or quoted.get('current_message_id') != metadata.get('message_id')
+            or not quoted.get('current_message_id')):
+        raise ValueError('本请求引用身份无效')
+    references = quoted.get('references')
+    if not isinstance(references, list) or not 1 <= len(references) <= 256:
+        raise ValueError('本请求引用集合无效')
+    result = []
+    for row in references:
+        if (not isinstance(row, dict) or set(row) != {'ref', 'message_id'}
+                or not isinstance(row.get('message_id'), str) or not row['message_id'].startswith('om_')
+                or row.get('ref') != provider_message_reference(row['message_id'])):
+            raise ValueError('本请求引用绑定无效')
+        result.append((row['ref'], row['message_id']))
+    if len({key for key, _value in result}) != len(result):
+        raise ValueError('本请求引用重复')
+    return tuple(result)
+
+
 def _identifier(value: object, *, max_bytes: int = 2048) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
