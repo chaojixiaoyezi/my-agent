@@ -21,7 +21,17 @@ from ..conversation.message_scan import (
     transcript_manifest,
 )
 from ..conversation.models import MessageLogEntry
-from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
+from ..io.sqlite_pool import open_budgeted_sqlite
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    retire_borrowed_connection,
+    scoped_connection,
+    sqlite_connection_factory,
+)
+from ..runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    runtime_db_corruption_recovery_pending,
+)
 from ..runtime_errors import DataCorruptionError
 from ..turn_end import normalize_turn_end_reason
 
@@ -37,6 +47,43 @@ class HistoryLedgerChanged(BlockingIOError):
 
 
 _LEDGER_CORE_TABLES = frozenset({"coverage", "facts", "repairs"})
+_LEDGER_SCHEMA_LOCK = threading.Lock()
+_LEDGER_SCHEMA_INSTALLED: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+_LEDGER_SCHEMA_MAX_ENTRIES = 2048
+
+
+def _ledger_schema_key(path: Path, info: os.stat_result) -> tuple[str, int, int]:
+    return (str(path.absolute()), info.st_dev, info.st_ino)
+
+
+def _ledger_schema_cached(path: Path, info: os.stat_result) -> int | None:
+    if not info.st_size and not Path(str(path.absolute()) + "-wal").exists():
+        return None
+    key = _ledger_schema_key(path, info)
+    with _LEDGER_SCHEMA_LOCK:
+        version = _LEDGER_SCHEMA_INSTALLED.get(key)
+        if version is not None:
+            _LEDGER_SCHEMA_INSTALLED.move_to_end(key)
+        return version
+
+
+def _remember_ledger_schema(path: Path, info: os.stat_result, schema_version: int) -> None:
+    key = _ledger_schema_key(path, info)
+    with _LEDGER_SCHEMA_LOCK:
+        _LEDGER_SCHEMA_INSTALLED[key] = schema_version
+        _LEDGER_SCHEMA_INSTALLED.move_to_end(key)
+        while len(_LEDGER_SCHEMA_INSTALLED) > _LEDGER_SCHEMA_MAX_ENTRIES:
+            _LEDGER_SCHEMA_INSTALLED.popitem(last=False)
+
+
+def _forget_ledger_schema(path: Path, info: os.stat_result | None = None) -> None:
+    abs_path = str(path.absolute())
+    with _LEDGER_SCHEMA_LOCK:
+        if info is not None:
+            _LEDGER_SCHEMA_INSTALLED.pop((abs_path, info.st_dev, info.st_ino), None)
+        else:
+            for key in [k for k in _LEDGER_SCHEMA_INSTALLED if k[0] == abs_path]:
+                del _LEDGER_SCHEMA_INSTALLED[key]
 
 
 def _prepare_history_schema(conn, *, empty_birth):
@@ -72,11 +119,177 @@ class GatewayHistoryLedger:
         self.path = Path(store.storage.root) / '.gateway-history.sqlite3'
 
     @contextmanager
-    def connection(self, *, blocking=True, sqlite_timeout=5.0, repair_thread=None):
+    def read_connection(self, *, blocking=True, sqlite_timeout=5.0):
+        """无文件锁借用只读 WAL 快照连接；库未建好或 WAL 过渡中时返回 None，不写盘、不提交。"""
+        abs_path = self.path.absolute()
+        wait_s = 0.0 if not blocking else max(0.0, float(sqlite_timeout))
+
+        def _sidecar(suffix: str):
+            try:
+                s_info = Path(str(abs_path) + suffix).lstat()
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(s_info.st_mode) or s_info.st_nlink != 1:
+                raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+            return s_info
+
+        for _attempt in range(3):
+            try:
+                info = abs_path.lstat()
+            except FileNotFoundError:
+                yield None
+                return
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+            wal_info = _sidecar("-wal")
+            shm_info = _sidecar("-shm")
+            journal_info = _sidecar("-journal")
+            if not info.st_size and wal_info is None:
+                yield None
+                return
+
+            def _verify_schema_ro(ro_conn, *, db_info=info) -> bool:
+                cached_version = _ledger_schema_cached(abs_path, db_info)
+                current_version = ro_conn.execute("PRAGMA schema_version").fetchone()[0]
+                if cached_version is not None and cached_version == current_version:
+                    return True
+                tables = {row[0] for row in ro_conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+                if not (tables >= _LEDGER_CORE_TABLES and "coverage_revision" in tables):
+                    return False
+                _remember_ledger_schema(abs_path, db_info, current_version)
+                return True
+
+            if wal_info is None and shm_info is None and journal_info is None:
+                if runtime_db_corruption_recovery_pending(abs_path):
+                    yield None
+                    return
+                uri = abs_path.as_uri() + "?mode=ro&immutable=1"
+                conn = None
+                retry = False
+                try:
+                    conn = open_budgeted_sqlite(
+                        abs_path, uri, uri=True, timeout=wait_s, factory=sqlite_connection_factory()
+                    )
+                    conn.execute("PRAGMA query_only=ON")
+                    conn.execute("BEGIN")
+                    if not _verify_schema_ro(conn):
+                        conn.rollback()
+                        conn.close()
+                        conn = None
+                    else:
+                        current = abs_path.lstat()
+                        if (
+                            (current.st_dev, current.st_ino, current.st_size,
+                             current.st_mtime_ns, current.st_ctime_ns, current.st_nlink)
+                            != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, 1)
+                            or any(_sidecar(s) is not None for s in ("-wal", "-shm", "-journal"))
+                            or runtime_db_corruption_recovery_pending(abs_path)
+                        ):
+                            conn.rollback()
+                            conn.close()
+                            conn = None
+                            retry = not runtime_db_corruption_recovery_pending(abs_path)
+                except RuntimeDatabaseDeferred:
+                    if conn is not None:
+                        conn.close()
+                    if not runtime_db_corruption_recovery_pending(abs_path):
+                        raise
+                    conn = None
+                except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        conn.close()
+                    if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        raise
+                    _forget_ledger_schema(abs_path, info)
+                    conn = None
+                if retry:
+                    continue
+                try:
+                    yield conn
+                finally:
+                    if conn is not None:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                        finally:
+                            conn.close()
+                return
+
+            if wal_info is None or shm_info is None:
+                if _attempt < 2:
+                    time.sleep(0.001)
+                    continue
+                yield None
+                return
+
+            conn = None
+            with ExitStack() as stack:
+                def connect_ro():
+                    return connect_projection_sqlite(
+                        abs_path, read_only=True, timeout=max(0.0, float(sqlite_timeout)), reusable=True
+                    )
+
+                def begin(ro_conn):
+                    ro_conn.execute(f"PRAGMA busy_timeout={int(wait_s * 1000)}")
+                    ro_conn.execute("PRAGMA query_only=ON")
+                    ro_conn.execute("BEGIN")
+                    if not _verify_schema_ro(ro_conn):
+                        raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair")
+
+                try:
+                    conn = stack.enter_context(
+                        scoped_connection(
+                            abs_path, True, connect_ro, admission_wait_seconds=wait_s,
+                            shared=(type(self).__qualname__, "read"), prepare=begin,
+                        )
+                    )
+                    current = abs_path.lstat()
+                    if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
+                        retire_borrowed_connection(conn, DataCorruptionError("GATEWAY_LEDGER_PATH_REPLACED: read retired"))
+                        stack.close()
+                        conn = None
+                except RuntimeDatabaseDeferred:
+                    if not runtime_db_corruption_recovery_pending(abs_path):
+                        raise
+                    conn = None
+                except DataCorruptionError:
+                    _forget_ledger_schema(abs_path, info)
+                    conn = None
+                except sqlite3.DatabaseError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0) & 255
+                    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        _forget_ledger_schema(abs_path, info)
+                        conn = None
+                    elif code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) and _attempt < 2:
+                        continue
+                    else:
+                        raise
+                yield conn
+                return
+        yield None
+
+    @contextmanager
+    def connection(self, *, blocking=True, sqlite_timeout=5.0, repair_thread=None, read_only=False):
+        if read_only:
+            with self.read_connection(blocking=blocking, sqlite_timeout=sqlite_timeout) as conn:
+                yield conn
+            return
         ensure_private_dir(self.path.parent)
-        # 旧包迁移和旧包发表继续共用 owner 锁。已迁移线程的索引读取可并行，
-        # SQLite 自身负责短事务的写者仲裁，旧 API 仍在写前取得保留锁。
-        scope = locked_json_path(self.path, blocking=blocking) if repair_thread is None else nullcontext()
+        abs_path = self.path.absolute()
+        needs_birth_lock = False
+        if repair_thread is None:
+            try:
+                pre_info = abs_path.lstat()
+            except FileNotFoundError:
+                needs_birth_lock = True
+            else:
+                if (not stat.S_ISREG(pre_info.st_mode) or pre_info.st_nlink != 1
+                        or (not pre_info.st_size and not Path(str(abs_path) + "-wal").exists())
+                        or stat.S_IMODE(pre_info.st_mode) != 0o600
+                        or _ledger_schema_cached(abs_path, pre_info) is None):
+                    needs_birth_lock = True
+        # 仅在建库出生/权限修复/表结构升级时取文件锁；稳态调用跳过路径锁，由 SQLite WAL 短事务仲裁。
+        scope = locked_json_path(self.path, blocking=blocking) if needs_birth_lock else nullcontext()
         with scope:
             if repair_thread is None:
                 try:
@@ -93,19 +306,31 @@ class GatewayHistoryLedger:
                 os.chmod(self.path, 0o600, follow_symlinks=False)
 
             def connect():
-                uri = self.path.absolute().as_uri() + "?mode=rw"
+                uri = abs_path.as_uri() + "?mode=rw"
                 conn = sqlite3.connect(uri, uri=True, timeout=sqlite_timeout, factory=sqlite_connection_factory())
                 try:
-                    conn.execute('PRAGMA synchronous=FULL')
+                    conn.execute('PRAGMA synchronous=NORMAL')
                     conn.execute('PRAGMA journal_size_limit=1048576')
-                    if repair_thread is None:
-                        _prepare_history_schema(conn, empty_birth=not info.st_size)
                     return conn
                 except BaseException:
                     conn.close()
                     raise
 
-            with scoped_connection(self.path, False, connect, admission_wait_seconds=sqlite_timeout) as conn:
+            def prepare(conn):
+                busy_ms = 0 if not blocking else int(max(0.0, float(sqlite_timeout)) * 1000)
+                conn.execute(f'PRAGMA busy_timeout={busy_ms}')
+                if repair_thread is None:
+                    cached_version = _ledger_schema_cached(abs_path, info)
+                    current_version = conn.execute('PRAGMA schema_version').fetchone()[0]
+                    if cached_version is None or cached_version != current_version:
+                        _forget_ledger_schema(abs_path, info)
+                        _prepare_history_schema(conn, empty_birth=not info.st_size)
+                        post_info = self.path.lstat()
+                        post_version = conn.execute('PRAGMA schema_version').fetchone()[0]
+                        _remember_ledger_schema(abs_path, post_info, post_version)
+
+            with scoped_connection(self.path, False, connect, admission_wait_seconds=sqlite_timeout,
+                                   prepare=prepare) as conn:
                 try:
                     current = self.path.lstat()
                     if (current.st_dev, current.st_ino, current.st_nlink) != (info.st_dev, info.st_ino, 1):
@@ -226,9 +451,15 @@ class GatewayHistoryLedger:
         current_identity, current_end, current_stamp = self._snapshot(thread)
         if identity != current_identity or current_end < end or (current_end == end and current_stamp != stamp):
             raise DataCorruptionError('GATEWAY_HISTORY_SOURCE_CHANGED: canonical changed during indexing')
-        conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, identity, cursor, current_stamp))
         current_revision = self.store.messages.history_revision(thread)
         covered = cursor == current_end and current_revision == revision
+        if (valid and not rows and covered and previous == (identity, cursor, current_stamp)
+                and self.covered_revision(conn, thread, previous) == json.dumps(revision)):
+            if progress is not None:
+                progress.update(cursor_before=cursor_before, cursor_after=cursor, source_end=current_end,
+                                reset_removed=removed, source_advanced=current_end > end or current_revision != revision)
+            return True
+        conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, identity, cursor, current_stamp))
         if covered:
             proof = {"revision": revision, "coverage": (identity, cursor, current_stamp)}
             conn.execute('INSERT OR REPLACE INTO coverage_revision VALUES(?,?)', (thread, json.dumps(proof)))

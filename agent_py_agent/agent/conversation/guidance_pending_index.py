@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,6 +64,7 @@ class GuidancePendingIndex(ObservationIndex):
         self.dirty_dir = storage.root / '.guidance-dirty'
         self.last_work = {}
         self._quiet = None
+        self._state_lock = threading.Lock()
 
     # LLM: 所有新增等待共享原blocking/deadline；busy不是损坏，不得截断；每个出口结束借用。S3-11b：工厂只做固定设置，
     #   busy_timeout 与安装核对在 prepare 里按次执行，物理连接在作用域里复用、可跨线程停放（按类区分开启方）。
@@ -465,39 +467,44 @@ class GuidancePendingIndex(ObservationIndex):
             return [], []
 
         queue_path = self.storage.guidance_path(target_type, target_id)
-        dirty_has_entries = False
-        if self.dirty_dir.exists():
-            try:
-                with os.scandir(self.dirty_dir) as it:
-                    dirty_has_entries = any(True for _ in it)
-            except OSError:
-                dirty_has_entries = True
+        try:
+            with os.scandir(self.dirty_dir) as it:
+                dirty_has_entries = any(True for _ in it)
+        except FileNotFoundError:
+            dirty_has_entries = False
+        except OSError:
+            dirty_has_entries = True
 
         # 纯读快速通道：SQLite 索引已就绪且队列无未提交漂移时，通过只读连接查询，避免 exclusive flock
         if self.path.exists() and not dirty_has_entries:
             try:
                 with self._read_connection(blocking=False, deadline=None) as conn:
                     if conn is not None and self._acks_current(conn):
-                        queue_synced = False
-                        if not queue_path.exists():
-                            queue_synced = True
+                        queue_identity = _identity(queue_path)
+                        if queue_identity is None:
+                            queue_synced = conn.execute(
+                                'SELECT 1 FROM sources WHERE path=? LIMIT 1', (str(queue_path),)
+                            ).fetchone() is None
                         else:
-                            row = conn.execute("SELECT stamp, offset FROM sources WHERE path=?", (str(queue_path),)).fetchone()
-                            if row is not None and row["stamp"] == _identity(queue_path):
-                                queue_synced = True
+                            row = conn.execute(
+                                'SELECT stamp, offset FROM sources WHERE path=?', (str(queue_path),)
+                            ).fetchone()
+                            queue_synced = (
+                                row is not None
+                                and row['stamp'] == json.dumps(queue_identity)
+                                and row['offset'] == queue_identity[2]
+                            )
+                        if queue_synced and not include_delivered:
+                            if conn.execute(
+                                "SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='unknown' LIMIT 1",
+                                (target_type, target_id),
+                            ).fetchone() is not None:
+                                queue_synced = False
                         if queue_synced:
-                            args = [target_type, target_id]
-                            if include_delivered:
-                                sql = 'SELECT * FROM entries WHERE target_type=? AND target_id=? ORDER BY sequence DESC'
-                            else:
-                                sql = "SELECT e.* FROM pending p JOIN entries e ON e.id=p.id WHERE p.target_type=? AND p.target_id=? AND p.status='pending' ORDER BY p.sequence DESC"
-                            if limit > 0:
-                                sql += ' LIMIT ?'
-                                args.append(limit)
-                            read_rows = conn.execute(sql, args).fetchall()
-                            errors = [{'code': 'GUIDANCE_QUEUE_INVALID', 'context': 'conversation.guidance.read',
-                                       'path': str(queue_path), 'offset': r[0], 'message': r[1]}
-                                      for r in conn.execute('SELECT offset,error FROM errors WHERE path=? ORDER BY offset', (str(queue_path),))]
+                            read_rows, errors = self._target_rows(
+                                conn, target_type, target_id, limit, include_delivered
+                            )
+                            self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
                             if not read_rows and not errors:
                                 self._remember_quiet(scope, signature, math.inf)
                             else:

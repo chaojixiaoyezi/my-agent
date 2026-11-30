@@ -11,16 +11,19 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
+from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
     retire_borrowed_connection,
     scoped_connection,
+    sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
@@ -180,6 +183,7 @@ class ObservationIndex:
         self.last_work = {}
         self._probe_after = ""
         self._quiet = None
+        self._state_lock = threading.Lock()
 
     # LLM: busy/磁盘写错不是损坏，只允许 CORRUPT/NOTADB 重建投影，且保留 ack 日志。
     # 函数用途: 在原路径锁内打开、提交和关闭连接。
@@ -253,63 +257,134 @@ class ObservationIndex:
     # 函数用途: 借出一条已安装投影的只读快照连接；不满足快路前提时给 None。
     @contextmanager
     def _read_connection(self, *, blocking=True, deadline=None):
-        """已安装且 WAL 设施齐备时只读；返回 None 由调用方在退出后进入原写路径。"""
+        """已安装且 WAL 设施齐备或冷 WAL 静止时只读；返回 None 由调用方在退出后进入原写路径。"""
         check_io_deadline(deadline)
-        try:
-            identity = _identity(self.path)
-        except ObservationIndexError:
-            # 投影库正经历同目录硬链接出生的瞬时双链接；只读快路让给持锁写路径按原规则核验。
-            yield None
-            return
-        key = (str(self.path), *identity[:2]) if identity else None
-        with _INSTALLED_LOCK:
-            installed = key in _INSTALLED
-        if not installed or not identity[2] or any(
-            _identity(Path(str(self.path) + suffix)) is None for suffix in ("-wal", "-shm")
-        ):
-            yield None
-            return
         seconds = 5 if blocking else 0
         if deadline is not None:
             seconds = min(seconds, max(0, deadline - time.monotonic()))
-        conn = None
-        with ExitStack() as stack:
-            def connect():
-                raw = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
-                try:
-                    raw.row_factory = sqlite3.Row
-                    return raw
-                except BaseException as error:
-                    _close_failed_factory(raw, error)
-                    raise
-
-            def begin(conn):
-                conn.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
-                conn.execute("BEGIN")
-                conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+        for _attempt in range(3):
             try:
-                conn = stack.enter_context(scoped_connection(
-                    self.path, True, connect, admission_wait_seconds=seconds,
-                    shared=(type(self).__qualname__, "read"), prepare=begin))
-                current = _identity(self.path)
-                if current is None or current[:2] != identity[:2]:
-                    # T4-10：借用前后库身份不同，这条连接可能拿着旧库：标为借用失败再退出，归还路径关闭它而不是停放。
-                    retire_borrowed_connection(conn, ObservationIndexError("observation index replaced while borrowing"))
-                    stack.close()
+                identity = _identity(self.path)
+            except ObservationIndexError:
+                yield None
+                return
+            key = (str(self.path), *identity[:2]) if identity else None
+            with _INSTALLED_LOCK:
+                installed = key in _INSTALLED
+            if not installed or not identity[2]:
+                yield None
+                return
+            try:
+                wal_id = _identity(Path(str(self.path) + "-wal"))
+                shm_id = _identity(Path(str(self.path) + "-shm"))
+                journal_id = _identity(Path(str(self.path) + "-journal"))
+            except ObservationIndexError:
+                yield None
+                return
+            if wal_id is None and shm_id is None and journal_id is None:
+                if runtime_db_corruption_recovery_pending(self.path):
+                    yield None
+                    return
+                uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
+                conn = None
+                retry = False
+                try:
+                    conn = open_budgeted_sqlite(self.path, uri, uri=True, timeout=seconds,
+                                                factory=sqlite_connection_factory())
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA query_only=ON")
+                    conn.execute("BEGIN")
+                    conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                    current = _identity(self.path)
+                    if (current is None or current != identity
+                            or any(_identity(Path(str(self.path) + suffix)) is not None for suffix in ("-wal", "-shm", "-journal"))
+                            or runtime_db_corruption_recovery_pending(self.path)):
+                        conn.rollback()
+                        conn.close()
+                        conn = None
+                        retry = not runtime_db_corruption_recovery_pending(self.path)
+                except RuntimeDatabaseDeferred:
+                    if conn is not None:
+                        conn.close()
+                    if not runtime_db_corruption_recovery_pending(self.path):
+                        raise
                     conn = None
-            except RuntimeDatabaseDeferred:
-                if not runtime_db_corruption_recovery_pending(self.path):
-                    raise
-                # 原只读快路退出后由既有写/prepare路径消费损坏意图，不把blocked误当空结果。
-                conn = None
-            except sqlite3.DatabaseError as exc:
-                if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                    raise
-                with _INSTALLED_LOCK:
-                    _INSTALLED.discard(key)
-                conn = None
-            yield conn
-            check_io_deadline(deadline)
+                except ObservationIndexError:
+                    if conn is not None:
+                        conn.close()
+                    conn = None
+                except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        conn.close()
+                    if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        raise
+                    with _INSTALLED_LOCK:
+                        _INSTALLED.discard(key)
+                    conn = None
+                if retry:
+                    continue
+                try:
+                    yield conn
+                    check_io_deadline(deadline)
+                finally:
+                    if conn is not None:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                        finally:
+                            conn.close()
+                return
+            if wal_id is None or shm_id is None:
+                if _attempt < 2:
+                    time.sleep(0.001)
+                    continue
+                yield None
+                return
+            conn = None
+            with ExitStack() as stack:
+                def connect():
+                    raw = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
+                    try:
+                        raw.row_factory = sqlite3.Row
+                        return raw
+                    except BaseException as error:
+                        _close_failed_factory(raw, error)
+                        raise
+
+                def begin(conn):
+                    conn.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
+                    conn.execute("PRAGMA query_only=ON")
+                    conn.execute("BEGIN")
+                    conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                try:
+                    conn = stack.enter_context(scoped_connection(
+                        self.path, True, connect, admission_wait_seconds=seconds,
+                        shared=(type(self).__qualname__, "read"), prepare=begin))
+                    current = _identity(self.path)
+                    if current is None or current[:2] != identity[:2]:
+                        # T4-10：借用前后库身份不同，这条连接可能拿着旧库：标为借用失败再退出，归还路径关闭它而不是停放。
+                        retire_borrowed_connection(conn, ObservationIndexError("observation index replaced while borrowing"))
+                        stack.close()
+                        conn = None
+                except RuntimeDatabaseDeferred:
+                    if not runtime_db_corruption_recovery_pending(self.path):
+                        raise
+                    # 原只读快路退出后由既有写/prepare路径消费损坏意图，不把blocked误当空结果。
+                    conn = None
+                except sqlite3.DatabaseError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0) & 255
+                    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        with _INSTALLED_LOCK:
+                            _INSTALLED.discard(key)
+                        conn = None
+                    elif code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) and _attempt < 2:
+                        continue
+                    else:
+                        raise
+                yield conn
+                check_io_deadline(deadline)
+                return
+        yield None
 
     def _journal_current(self, conn):
         """只比较持久游标与权威字节身份，不在查询事务中回放或改写。"""
@@ -334,8 +409,10 @@ class ObservationIndex:
     #   投影库只比 dev/inode：任一 scope 的空刷新都会改库的 ctime/mtime，重建换 inode 仍失效，内容变化由来源签名覆盖。
     #   只整份替换、从不原地改；来源已稳定的条目按签名长期有效，未稳定的出窗口即丢，总数按最早记住淘汰有界。
     def _quiet_hit(self, scope, signature):
-        current = self._quiet
-        quiet = current.get(scope) if isinstance(current, dict) else None
+        lock = getattr(self, "_state_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            current = self._quiet
+            quiet = current.get(scope) if isinstance(current, dict) else None
         if not quiet or signature is None or time.time() >= quiet[1]:
             return False
         try:
@@ -360,14 +437,18 @@ class ObservationIndex:
             after, database = self._quiet_signature(scope), (_identity(self.path) or ())[:2]
         except ObservationIndexError:
             after = database = None
-        now, current = time.monotonic(), self._quiet
-        quiet = {key: value for key, value in current.items()
-                 if key != scope and (value[3] or 0 <= now - value[2] < CACHE_TRUST_AGE_SECONDS)} if isinstance(current, dict) else {}
-        if before is not None and before == after:
-            while len(quiet) >= _QUIET_SCOPE_CACHE_MAX_ENTRIES_COUNT:
-                del quiet[next(iter(quiet))]
-            quiet[scope] = ((after, database), earliest_due, now, self._quiet_settled(after))
-        self._quiet = quiet
+        now = time.monotonic()
+        settled = self._quiet_settled(after) if before is not None and before == after else False
+        lock = getattr(self, "_state_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            current = self._quiet
+            quiet = {key: value for key, value in current.items()
+                     if key != scope and (value[3] or 0 <= now - value[2] < CACHE_TRUST_AGE_SECONDS)} if isinstance(current, dict) else {}
+            if before is not None and before == after:
+                while len(quiet) >= _QUIET_SCOPE_CACHE_MAX_ENTRIES_COUNT:
+                    del quiet[next(iter(quiet))]
+                quiet[scope] = ((after, database), earliest_due, now, settled)
+            self._quiet = quiet
 
     # LLM: 观察签名只含目录代次，已有线程账本的追加不改签名，空结果只能在单片信任期内命中；子类签名覆盖追加时可覆写。
     # 函数用途: 判断一次空结果能否超出单片信任期继续命中。
@@ -377,9 +458,11 @@ class ObservationIndex:
     # LLM: 某一 scope 查到待处理项只说明该 scope 不再安静；其他 scope 的条目仍由各自签名把关。
     # 函数用途: 只撤下一个 scope 的空结果记录。
     def _forget_quiet(self, scope):
-        current = self._quiet
-        if isinstance(current, dict) and scope in current:
-            self._quiet = {key: value for key, value in current.items() if key != scope}
+        lock = getattr(self, "_state_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            current = self._quiet
+            if isinstance(current, dict) and scope in current:
+                self._quiet = {key: value for key, value in current.items() if key != scope}
 
     # LLM: 标量元数据不复制整个历史。
     # 函数用途: 精确读取一个持久游标。
@@ -608,15 +691,52 @@ class ObservationIndex:
         self.last_work = work
         return complete
 
+    def _directory_stamp_str(self):
+        directory = self.storage.observations_dir
+        try:
+            info = directory.stat()
+            return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        except FileNotFoundError:
+            return "missing"
+
+    def _sources_current_readonly(self, conn, *, thread_id=None):
+        if not self._journal_current(conn):
+            return False
+        if self._get(conn, "directory", "") != self._directory_stamp_str():
+            return False
+        if self._get(conn, "directory_complete") != "1":
+            return False
+        if conn.execute("SELECT 1 FROM sources WHERE complete=0 LIMIT 1").fetchone() is not None:
+            return False
+        directory = self.storage.observations_dir
+        lock = getattr(self, "_state_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            after = self._probe_after
+        rows = conn.execute("SELECT path, stamp FROM sources WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
+        if not rows:
+            rows = conn.execute("SELECT path, stamp FROM sources ORDER BY path LIMIT 2").fetchall()
+        checked = {row["path"]: row["stamp"] for row in rows}
+        if thread_id is not None:
+            target_name = self.storage.observation_path(thread_id).name
+            if target_name not in checked:
+                target_row = conn.execute("SELECT stamp FROM sources WHERE path=?", (target_name,)).fetchone()
+                checked[target_name] = target_row["stamp"] if target_row is not None else None
+        for name, expected_stamp in checked.items():
+            actual = _identity(directory / name)
+            if expected_stamp is None:
+                if actual is not None:
+                    return False
+            elif actual is None or json.dumps(actual) != expected_stamp:
+                return False
+        with (lock if lock is not None else nullcontext()):
+            self._probe_after = rows[-1]["path"] if rows else ""
+        return True
+
     # LLM: 文件目录只发现来源引用，正文下一阶段按独立持久字节游标读取。
     # 函数用途: 每轮最多发现1024个目录项并抽查两个已知来源身份，常见目录变化可一拍覆盖。
     def _discover(self, conn):
         directory = self.storage.observations_dir
-        try:
-            info = directory.stat()
-            stamp = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-        except FileNotFoundError:
-            stamp = "missing"
+        stamp = self._directory_stamp_str()
         if self._get(conn, "directory", "") != stamp:
             self._put(conn, "directory", stamp)
             self._put(conn, "directory_offset", 0)
@@ -632,13 +752,16 @@ class ObservationIndex:
                         self._source(conn, Path(entry.path))
             self._put(conn, "directory_offset", offset + min(len(selected), _DISCOVER_ENTRIES_COUNT))
             self._put(conn, "directory_complete", int(len(selected) <= _DISCOVER_ENTRIES_COUNT))
-        after = self._probe_after
+        lock = getattr(self, "_state_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            after = self._probe_after
         rows = conn.execute("SELECT path FROM sources WHERE path>? ORDER BY path LIMIT 2", (after,)).fetchall()
         if not rows:
             rows = conn.execute("SELECT path FROM sources ORDER BY path LIMIT 2").fetchall()
         for row in rows:
             self._source(conn, directory / row[0])
-        self._probe_after = rows[-1][0] if rows else ""
+        with (lock if lock is not None else nullcontext()):
+            self._probe_after = rows[-1][0] if rows else ""
 
     # LLM: 观察账按追加协议增长；替换/缩短/等长改写丢弃引用及未完成行，删除源也清理片段。
     # 函数用途: 更新一个来源的身份与待回填位置。
@@ -728,6 +851,22 @@ class ObservationIndex:
     # LLM: 显式维护与普通查询使用相同固定预算；恢复进度在返回 partial 前已经提交。
     # 函数用途: 推进一次恢复并返回真实覆盖与 IO 计数。
     def maintenance(self):
+        try:
+            with self._read_connection(blocking=False) as conn:
+                if (conn is not None and self._sources_current_readonly(conn)
+                        and self._legacy_current(conn, self.storage.observation_handled_path)):
+                    work = {
+                        "bytes_read": 0, "bytes_written": 0, "json_decodes": 0,
+                        "load_errors": [], "legacy_offset": int(self._get(conn, "legacy_offset")),
+                        "coverage": "complete",
+                    }
+                    self.last_work = work
+                    return work
+        except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
+            pass
+        except sqlite3.OperationalError as exc:
+            if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+                raise
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0, "load_errors": []}
         complete = False
         with self._connection() as conn:
@@ -780,6 +919,58 @@ class ObservationIndex:
         if quiet:
             self.last_work = {**work, "candidate_rows": 0}
             return [], None
+        try:
+            with self._read_connection(blocking=False) as conn:
+                if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
+                    probe = self._candidates(conn, 1, wake, thread_id)
+                    if not probe or self._legacy_current(conn, self.storage.observation_handled_path):
+                        rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
+                        fast_cursor = None
+                        if paging and len(rows) > limit:
+                            rows = rows[:limit]
+                            fast_cursor = (rows[-1]["due"], rows[-1]["id"])
+                        fast_result = []
+                        fast_ok = True
+                        for row in rows:
+                            ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
+                            if ack and ack[0] > 0:
+                                continue
+                            path = self.storage.observations_dir / row["path"]
+                            try:
+                                with _reader(path) as handle:
+                                    handle.seek(row["offset"])
+                                    raw = handle.read(row["length"])
+                                work["bytes_read"] += len(raw)
+                                work["json_decodes"] += 1
+                                event = ObservationEvent.from_dict(json.loads(raw))
+                            except (FileNotFoundError, ObservationIndexError, ValueError, TypeError, KeyError):
+                                fast_ok = False
+                                break
+                            if (event.observation_id != row["id"]
+                                    or (thread_id is not None and event.thread_id != thread_id)):
+                                fast_ok = False
+                                break
+                            if event.handled_at <= 0 and ((wake is not None and event.wake_signal_id == wake) or
+                                                           (wake is None and (event.requires_main_agent or event.requires_llm_report))):
+                                fast_result.append(event)
+                            else:
+                                fast_ok = False
+                                break
+                        if fast_ok:
+                            work["candidate_rows"] = len(rows)
+                            self.last_work = work
+                            if not paging:
+                                if not fast_result:
+                                    self._remember_quiet(scope, signature, min((row["due"] for row in rows), default=math.inf))
+                                else:
+                                    self._forget_quiet(scope)
+                            return fast_result, fast_cursor
+        except (BlockingIOError, RuntimeDatabaseDeferred, ObservationIndexError):
+            pass
+        except sqlite3.OperationalError as exc:
+            if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+                raise
+        work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         result, complete, cursor = [], False, None
         with self._connection() as conn:
             synced = self._sync(conn, work)
