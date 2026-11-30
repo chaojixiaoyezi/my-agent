@@ -49,9 +49,13 @@ def _record(number):
         metadata={'owner_id': 'local/main'}, created_at=1.0, updated_at=1.0)
 
 
-def _family(path):
+def _family(path, *, move_to=None):
     for suffix in ('', '-wal', '-shm', '-journal'):
-        Path(str(path) + suffix).unlink(missing_ok=True)
+        member = Path(str(path) + suffix)
+        if move_to is None:
+            member.unlink(missing_ok=True)
+        elif member.exists():
+            member.rename(move_to / member.name)
 
 
 def _tables(path):
@@ -294,6 +298,9 @@ def test_run_projection_does_not_create_main_with_retained_sidecar(tmp_path):
     index = SubagentRunIndex(tmp_path)
     invalidate(index.path)
     retained = Path(f'{index.path}-wal')
+    # Python 3.11 没有 NO_CKPT_ON_CLOSE。最后一次关闭可能已清掉 WAL，因此显式布置残留边车。
+    if not retained.exists():
+        retained.touch(mode=0o600)
     assert retained.exists()
     before = retained.stat()
     index.path.unlink()
@@ -405,7 +412,14 @@ def test_projection_reinstall_precedes_first_read_transaction(tmp_path, monkeypa
             source.mkdir()
         else:
             source.write_text('{}')
-    _family(path)
+    if kind == 'subagent_run_index':
+        # 模拟一整代投影文件消失，保留旧 inode，避免重装误撞仍有历史绑定的边车身份。
+        invalidate(path)
+        previous_generation = tmp_path / 'previous-generation'
+        previous_generation.mkdir()
+        _family(path, move_to=previous_generation)
+    else:
+        _family(path)
     if kind == 'subagent_run_index':
         with pytest.raises(SubagentRunIndexUnavailable, match='FileNotFoundError'):
             read()

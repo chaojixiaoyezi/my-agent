@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+from collections import OrderedDict
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
@@ -10,6 +11,8 @@ from time import monotonic, sleep
 import pytest
 
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io.sqlite_scope import adopt_connection_scope
+from agent_py_agent.agent.runtime_db import recovery_guard
 from agent_py_agent.agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     close_runtime_connection,
@@ -25,6 +28,22 @@ def _open(path, factory=sqlite3.Connection):
 
 def _lanes():
     return sqlite_pool.connection_budget_snapshot()["fds"]["sqlite_by_lane"]
+
+
+@pytest.fixture
+def isolated_sqlite_admission(monkeypatch):
+    """本用例独占逻辑容量和闲置回收范围，真实进程 FD 仍照常计入。"""
+    registry, capacity = sqlite_pool._Registry(), sqlite_pool._CapacityLedger()
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", registry)
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", capacity)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    monkeypatch.setattr(recovery_guard, "_PARKED", OrderedDict())
+    with adopt_connection_scope(None):
+        try:
+            yield
+        finally:
+            registry.retire_idle(float("inf"))
+            assert not registry.entries and not capacity.by_type
 
 
 def test_sqlite_physical_budget_keeps_separate_renewal_and_control(monkeypatch, tmp_path):
@@ -109,12 +128,8 @@ def test_failed_physical_close_retains_capacity_until_original_confirmation(monk
     close_runtime_connection(_open(path))
 
 
-def test_real_pipe_pressure_preserves_both_fd_reserves(monkeypatch, tmp_path):
+def test_real_pipe_pressure_preserves_both_fd_reserves(monkeypatch, tmp_path, isolated_sqlite_admission):
     resource = pytest.importorskip("resource")
-    # 测试的压力来自真实 pipe。隔离相邻用例的可清退空闲连接和容量画像。
-    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
-    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
-    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
     initial = sqlite_pool.connection_budget_snapshot()["fds"]
     if initial["total"] is None:
         pytest.skip("host has no actual FD enumeration")
@@ -131,7 +146,7 @@ def test_real_pipe_pressure_preserves_both_fd_reserves(monkeypatch, tmp_path):
                 for fd in os.pipe():
                     close.callback(os.close, fd)
             with pytest.raises(RuntimeDatabaseDeferred, match="fd_reserve_exhausted"):
-                _open(tmp_path / "ordinary.sqlite")
+                close.callback(close_runtime_connection, _open(tmp_path / "ordinary.sqlite"))
             for lane in ("renewal", "control"):
                 with sqlite_pool.sqlite_capacity_class(lane):
                     conn = _open(tmp_path / f"{lane}.sqlite")
@@ -287,7 +302,7 @@ def test_postgres_one_engine_gate_and_autonomous_idle_return(monkeypatch):
         pool.dispose()
 
 
-def test_default_sqlite_pool_handles_128_callers_without_unbounded_opens(tmp_path):
+def test_default_sqlite_pool_handles_128_callers_without_unbounded_opens(tmp_path, isolated_sqlite_admission):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
 
