@@ -329,11 +329,14 @@ def test_schema_change_between_ddl_and_cookie_read_is_never_memoized(tmp_path, m
     index.publish(record)
     # 写事务持有期间他处改表只能 BUSY（timeout=0 即刻失败），不会落在建表与 cookie 读取之间。
     assert interloper == ["SQLITE_BUSY"]
-    # 提交之后他处改表成功：schema_version 变化令下一次 page 重跑建表并重建；再下一次打开照常跳过建表。
+    # 提交之后他处改表成功：schema_version 变化令下一次 page 重跑建表并重建；稳态只读 page 走无锁读不触发可写建表，随后的 writable open 命中 memo 跳过建表。
     assert _drop_meta(index.path) == "dropped"
     assert [item["owner_id"] for item in index.page(limit=10)["items"]] == ["u1"]
     assert _ddl(opened[-1])
+    opens_after_rebuild = len(opened)
     assert [item["owner_id"] for item in index.page(limit=10)["items"]] == ["u1"]
+    assert len(opened) == opens_after_rebuild
+    index.publish(record)
     assert not _ddl(opened[-1])
 
 
