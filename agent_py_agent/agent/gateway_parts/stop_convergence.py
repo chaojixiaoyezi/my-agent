@@ -1303,16 +1303,20 @@ def validate_stop_manifest(value: object) -> None:
         queue = value["pending_queue_coverage"]
         base = {"generation", "frontiers", "names"}
         if (not started or type(queue) is not dict
-                or set(queue) not in (base, base | {"cold"}, base | {"unverified_names"})
+                or set(queue) not in (base, base | {"cold"}, base | {"cold", "source_peers"},
+                                      base | {"unverified_names"})
                 or queue.get("cold", True) is not True
                 or not _string_list([queue["generation"]]) or type(queue["frontiers"]) is not list
                 or not 1 <= len(queue["frontiers"]) <= 4
                 or not all(type(counter) is int and counter >= 0 for counter in queue["frontiers"])
                 or not _string_list(queue["names"]) or len(queue["names"]) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS):
             raise DataCorruptionError("gateway pending queue coverage is invalid")
-        if "unverified_names" in queue:
-            names = queue["unverified_names"]
-            if not _string_list(names) or not names or not set(names) <= set(queue["names"]):
+        for field in ("unverified_names", "source_peers"):
+            if field not in queue:
+                continue
+            names = queue[field]
+            if (not _string_list(names) or not 0 < len(names) <= len(queue["names"])
+                    or len(set(names)) != len(names) or not set(names) <= set(queue["names"])):
                 raise DataCorruptionError("gateway pending queue peer exclusions are invalid")
     if "pending_input_cleanup" in value:
         inputs = value["pending_input_cleanup"]

@@ -289,6 +289,58 @@ def test_partial_old_generation_requires_original_members_and_stable_spool(cold_
     assert control_service.verify_frozen_stop_queue_coverage(paths, scope, pending, 64) is True
 
 
+@pytest.mark.parametrize("motion", ["native-peer", "stamp-only", "unregistered-extra", "unexplained-frontier",
+                                    "same-scope", "replaced-generation"])
+def test_partial_old_generation_accounts_for_named_changes_in_both_scans(cold_queue, monkeypatch, motion):
+    paths, database, scope, original, ask = cold_queue
+    with private_projection_connection(database) as db:
+        db.execute("UPDATE active_coverage SET complete=0")
+    old_stamps = control_service._stop_spool_stamps
+    stamps, peers, claims = [], [], []
+    original_path = paths.inbox / f"{original}.json"
+    legacy = paths.inbox / "unregistered-legacy.json"
+    if motion == "unregistered-extra":
+        legacy.write_bytes(original_path.read_bytes())
+
+    def publish_and_move(folders):
+        stamp = old_stamps(folders)
+        stamps.append(stamp)
+        if motion == "stamp-only" and len(stamps) <= len(folders):
+            (folders[len(stamps) - 1] / ".directory-stamp-only").touch()
+        elif len(stamps) == 1:
+            peers.append(ask("c-1" if motion == "same-scope" else "other-session", "peer-arrival"))
+        elif len(stamps) == 2:
+            claims.append(claim_request(paths, paths.inbox / f"{peers[0]}.json"))
+            assert claims[0] is not None
+            if motion == "unregistered-extra":
+                legacy.unlink()
+            elif motion == "unexplained-frontier":
+                payload = read_json_file(original_path)
+                with private_projection_connection(database) as db:
+                    intent = request_active_index.register_active_intent(db, original_path, payload)
+                    request_active_index.resolve_active_intent(db, original_path, intent, payload)
+            elif motion == "replaced-generation":
+                with private_projection_connection(database) as db:
+                    db.execute("UPDATE active_coverage SET generation='replacement'")
+        return stamp
+
+    monkeypatch.setattr(control_service, "_stop_spool_stamps", publish_and_move)
+    deadline = time.monotonic() + 10
+    records, complete, witness = control_service._stop_queue_report(paths, scope, 64, deadline=deadline)
+    assert len(stamps) == 3 and stamps[0] != stamps[1] and stamps[1] != stamps[2]
+    assert [record.payload["id"] for record in records] == [original]
+    if claims:
+        assert claims[0].path.is_file() and not read_json_file(claims[0].path).get("cancel_requested")
+    if motion != "native-peer":
+        assert not complete and witness is None
+        return
+    assert complete and witness["cold"] and witness["source_peers"] == [f"{peers[0]}.json"]
+    assert control_service.verify_frozen_stop_queue_coverage(paths, scope, witness, 64) is None
+    while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+        pass
+    assert control_service.verify_frozen_stop_queue_coverage(paths, scope, witness, 64) is True
+
+
 @pytest.mark.parametrize("scope_case", ["other", "same", "late-same", "missing-receipt"])
 def test_warm_peer_busy_defers_exclusion_without_borrowing_new_targets(tmp_path, monkeypatch, scope_case):
     with _gateway(tmp_path, monkeypatch) as (server, agent, paths):

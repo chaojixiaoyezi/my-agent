@@ -2773,12 +2773,25 @@ def _stop_spool_stamps(folders):
     return tuple(stamps)
 
 
+class _StopSpoolInventory(NamedTuple):
+    names: dict[str, Path]
+    covered: bool
+    stable: bool
+    moving_names: frozenset[str]
+
+
 def _stop_spool_inventory(folders, limit, *, require_same_directories=False, confirm_stable=False, deadline=None):
     """名称只从两份热目录取一页；连同非 JSON 目录项也受枚举预算约束。"""
     names, complete = {}, True
     initial = before = _stop_spool_stamps(folders)
+    first_names = None
+    changed_folders = set()
+    moving_names = frozenset()
     for _ in range(2 if confirm_stable else 1):
+        folder_names = [] if confirm_stable else None
         for folder in folders:
+            if folder_names is not None:
+                folder_names.append(set())
             try:
                 with os.scandir(folder) as entries:
                     for index, entry in enumerate(entries):
@@ -2787,6 +2800,8 @@ def _stop_spool_inventory(folders, limit, *, require_same_directories=False, con
                             break
                         if entry.name.endswith(".json"):
                             names.setdefault(entry.name, folder / entry.name)
+                            if folder_names is not None:
+                                folder_names[-1].add(entry.name)
             except FileNotFoundError:
                 pass
             except OSError:
@@ -2798,11 +2813,18 @@ def _stop_spool_inventory(folders, limit, *, require_same_directories=False, con
                 for left, right in zip(initial, after, strict=True)
             )
         stable = before is not None and before == after
+        if folder_names is not None and complete and before is not None and after is not None:
+            changed_folders.update(i for i, (left, right) in enumerate(zip(before, after, strict=True)) if left != right)
+            if first_names is not None and not stable:
+                changes = [left ^ right for left, right in zip(first_names, folder_names, strict=True)]
+                if changed_folders and all(changes[i] for i in changed_folders):
+                    moving_names = frozenset().union(*changes)
+            first_names = folder_names
         if stable or not complete or deadline is None or time.monotonic() >= deadline:
             break
         # 两次清点保留所见名字的并集；第二次不能换目录，也不能补选原目标。
         before = after
-    return names, complete, stable
+    return _StopSpoolInventory(names, complete, stable, moving_names)
 
 
 def _stop_queue_original(paths, path, scope):
@@ -2860,15 +2882,21 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
     warm = index is not None and not index.gap
     pending_coverage = None
     witnessed = set()
+    source_peers = ()
     if index is not None and (not index.gap or cold):
         complete = len(index.names) <= limit
         spool, source_readable = {}, True
         if cold:
-            spool, covered, stable = _stop_spool_inventory(
+            inventory = _stop_spool_inventory(
                 folders, limit, require_same_directories=True, confirm_stable=index.needs_stable_spool, deadline=deadline)
+            spool = inventory.names
             witnessed = set(index.names).union(spool)
-            source_readable = covered and (not index.needs_stable_spool or (
-                stable and (deadline is None or time.monotonic() < deadline)))
+            within_budget = deadline is None or time.monotonic() < deadline
+            if (index.needs_stable_spool and not inventory.stable and inventory.moving_names
+                    and inventory.covered and within_budget and len(witnessed) <= limit):
+                source_peers = _cold_stop_source_peers(paths, scope, shards, index, inventory, limit, deadline)
+            source_readable = inventory.covered and (not index.needs_stable_spool or (
+                (inventory.stable or bool(source_peers)) and (deadline is None or time.monotonic() < deadline)))
             complete = complete and source_readable and len(witnessed) <= limit
         names = {}
         for name in index.names[:limit]:
@@ -2887,9 +2915,10 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
                 pending = paths.inbox / name
                 names[name] = paths.processing / name if _spool_folder_absent(pending) is True else pending
     else:
-        names, covered, stable = _stop_spool_inventory(folders, limit)
+        inventory = _stop_spool_inventory(folders, limit)
+        names = inventory.names
         # 没有原索引水位时，后来的队列子集不能证明首扫时没跨目录漏掉原目标。
-        complete = covered and stable
+        complete = inventory.covered and inventory.stable
     records, unverified_names = [], []
     for path in names.values():
         try:
@@ -2914,6 +2943,8 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
             # 原已受理成员和写前意图均在第一次索引读中冻结。冷扫后来发现的名字只证明不属本范围，绝不成为停止目标。
             pending_coverage = {"generation": index.generation, "frontiers": list(index.committed),
                                 "names": sorted(witnessed), "cold": True}
+            if source_peers:
+                pending_coverage["source_peers"] = list(source_peers)
             wake_active_index_after_failure(paths.inbox)
         else:
             complete = False
@@ -2931,19 +2962,55 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
     return records, complete, pending_coverage
 
 
-def _stop_peer_exclusion(paths, name, scope):
+def _cold_stop_source_peers(paths, scope, shards, original, source, limit, deadline):
+    from .request_active_index import active_request_shard, read_active_shards
+
+    initial_names = frozenset(original.names)
+    if not initial_names.intersection(source.names):
+        return ()
+    current = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True,
+                                 stop_deadline=deadline)
+    if (current.gap not in {"", "STATUS_ACTIVE_INDEX_REBUILDING"}
+            or current.generation != original.generation or len(current.names) > limit):
+        return ()
+    current_names = frozenset(current.names)
+    added = current_names - initial_names
+    if not added <= source.names.keys() or not source.names.keys() <= initial_names | current_names:
+        return ()
+    peers = source.moving_names | added
+    admissions = Counter()
+    for name in peers:
+        try:
+            receipt = _stop_peer_input(paths, name, scope)
+        except (OSError, ValueError, DataCorruptionError):
+            return ()
+        if receipt is None:
+            return ()
+        if name in added:
+            # 首次 native 入队推进一次写前登记和一次新成员确认；同一名字的首次领取不推进该水位。
+            admissions[active_request_shard(receipt.prepared_request)] += 2
+    expected = tuple(frontier + admissions[shard] for shard, frontier in zip(shards, original.committed, strict=True))
+    return tuple(sorted(peers)) if current.committed == expected else ()
+
+
+def _stop_peer_input(paths, name, scope):
     from .input_delivery_service import read_gateway_input_receipt
     from .recovery_pending_index import projection_key
 
-    try:
-        if not projection_key(name).endswith(".json"):
-            return False
+    if projection_key(name).endswith(".json"):
         receipt = read_gateway_input_receipt(paths, Path(name).stem, snapshot_only=True)
+        if receipt is not None and _stop_queue_scope_matches(receipt.prepared_request, scope) is False:
+            return receipt
+    return None
+
+
+def _stop_peer_exclusion(paths, name, scope):
+    try:
+        return _stop_peer_input(paths, name, scope) is not None
     except BlockingIOError:
         return None
     except (OSError, ValueError, DataCorruptionError):
         return False
-    return receipt is not None and _stop_queue_scope_matches(receipt.prepared_request, scope) is False
 
 
 def _stop_queue_shards(scope):
@@ -2961,7 +3028,7 @@ def verify_frozen_stop_queue_coverage(paths, scope, witness, limit):
     if shards is None or len(shards) != len(witness["frontiers"]):
         return False
     unverified_names = witness.get("unverified_names", ())
-    for name in unverified_names:
+    for name in (*unverified_names, *witness.get("source_peers", ())):
         excluded = _stop_peer_exclusion(paths, name, scope)
         if excluded is not True:
             return excluded
@@ -2993,12 +3060,12 @@ def _stop_queue_members_covered(paths, scope, shards, original_names, limit, *, 
             # 冷证据只有同一索引代次实际核完启动库存后才能确认。
             return None
         # 连接槽忙时由一次受限的原目录快照复核，不能根据过期索引判空。
-        names, covered, stable = _stop_spool_inventory((paths.inbox, paths.processing), limit)
-        if not covered:
+        inventory = _stop_spool_inventory((paths.inbox, paths.processing), limit)
+        if not inventory.covered:
             return False
-        if not stable:
+        if not inventory.stable:
             return None
-        records = ((name, path) for name, path in names.items() if name not in original_names)
+        records = ((name, path) for name, path in inventory.names.items() if name not in original_names)
     else:
         if current.gap or current.generation != generation or len(current.names) > limit:
             return False
