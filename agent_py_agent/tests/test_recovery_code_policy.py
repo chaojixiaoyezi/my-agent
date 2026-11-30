@@ -158,6 +158,22 @@ def test_plugin_argument_and_availability_errors_never_automatically_retry():
         assert contract.recommended_action == RecoveryAction.CHANGE_STRATEGY.value
 
 
+def test_feishu_login_username_errors_require_manual_card_actions():
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    expected = (
+        ("FEISHU_PASSWORD_CARD_USERNAME_FIELD_STALE", "state", RecoveryAction.CHANGE_STRATEGY, "新密码卡"),
+        ("LOGIN_USERNAME_REQUIRED", "validation", RecoveryAction.REQUEST_USER_INPUT, "原飞书密码卡"),
+        ("UNEXPECTED_LOGIN_USERNAME", "validation", RecoveryAction.CHANGE_STRATEGY, "/account set"),
+    )
+    for code, category, action, next_step in expected:
+        contract = error_contract(code)
+        assert contract.code == code and contract.category == category
+        assert contract.recommended_action == action.value and contract.retryable is False
+        assert not repairable_code(code) and not recovering_code(code)
+        assert next_step in contract.recovery_hint and "凭据和锁状态未变" in contract.recovery_hint
+
+
 def test_declared_recovery_action_overrides_derivation():
     """finding 显式声明的 recommended_action（当前协议枚举值）优先于注册表推导。"""
     envelope = recovery_envelope_from_gate_payload(

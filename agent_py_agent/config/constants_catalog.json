@@ -257,7 +257,7 @@
       "value": 1048576,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "从飞书原始分发报文提取姓名时允许解析的最大帧大小。"
     },
     {
       "name": "_RECONNECT_INITIAL_BACKOFF_SECONDS",
@@ -11732,12 +11732,12 @@
       "description": "连续失败超过 5 次进入退避（个数）：手误通常不会连续 5 次，超过就该怀疑是暴破。"
     },
     {
-      "name": "MAX_LOGIN_USERNAME_LOOKUP",
+      "name": "MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT",
       "file": "agent_py_agent/agent/session_lock/store.py",
       "value": 200,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "单次只读查询登录账号名允许传入的用户数。"
     },
     {
       "name": "DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES",
@@ -14249,7 +14249,7 @@
       "value": 2097152,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "单条身份记录正文大小上限，不含换行。"
     },
     {
       "name": "_ANCHOR_BYTES",
@@ -14257,23 +14257,31 @@
       "value": 256,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "账本首尾各保留的代次核验采样字节数。"
     },
     {
-      "name": "_ERROR_LIMIT",
-      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
-      "value": 64,
-      "unit": "",
-      "category": "上限预算",
-      "description": ""
-    },
-    {
-      "name": "_MEMBERSHIP_SHARDS",
+      "name": "_MAX_CACHED_SCOPE_COUNT",
       "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
       "value": 16,
-      "unit": "",
+      "unit": "个",
+      "category": "上限预算",
+      "description": "内存投影缓存最多保留的作用域数。"
+    },
+    {
+      "name": "_MAX_ERROR_SAMPLE_COUNT",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每份投影最多保留的单条损坏样本数。"
+    },
+    {
+      "name": "_MEMBERSHIP_SHARD_COUNT",
+      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
+      "value": 16,
+      "unit": "个",
       "category": "其它",
-      "description": ""
+      "description": "同值反查集合按主体划分的哈希分片数。"
     },
     {
       "name": "_READ_BYTES",
@@ -14281,15 +14289,7 @@
       "value": 65536,
       "unit": "字节",
       "category": "其它",
-      "description": ""
-    },
-    {
-      "name": "_SCOPE_LIMIT",
-      "file": "agent_py_agent/agent/user_space/provider_identity_projection.py",
-      "value": 16,
-      "unit": "",
-      "category": "上限预算",
-      "description": ""
+      "description": "投影增量读取的分块上限，也用于压实的最小可回收量。"
     },
     {
       "name": "_SHARD_COUNT",
@@ -14297,7 +14297,7 @@
       "value": 64,
       "unit": "个",
       "category": "其它",
-      "description": ""
+      "description": "主体投影映射的哈希分片数。"
     },
     {
       "name": "OWNER_RETENTION_OVERRIDE_MAX_DAYS",

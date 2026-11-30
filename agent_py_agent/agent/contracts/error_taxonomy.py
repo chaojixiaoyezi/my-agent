@@ -12272,6 +12272,11 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
         recovery_hint="未找到该用户，未执行操作。请从用户管理列表核对登录账号名或规范 owner_id。",
     ),
+    "IDENTITY_OWNER_MISMATCH": ErrorContract(
+        code="IDENTITY_OWNER_MISMATCH", category="permission", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="目标渠道或 open_id 的绑定与飞书用户空间不符，未开始凭据操作。请核对规范飞书 owner_id、open_id 及身份索引后再提交。",
+    ),
     "INVALID_OWNER_IDENTITY": ErrorContract(
         code="INVALID_OWNER_IDENTITY", category="validation", retryable=False,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
@@ -12291,6 +12296,21 @@ ERROR_CONTRACTS.update({
         code="INVALID_LOGIN_USERNAME", category="validation", retryable=False,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
         recovery_hint="账号名须为 2–32 位 ASCII 字母、数字、点、下划线或连字符，且以字母或数字开头。请修正后重提。",
+    ),
+    "FEISHU_PASSWORD_CARD_USERNAME_FIELD_STALE": ErrorContract(
+        code="FEISHU_PASSWORD_CARD_USERNAME_FIELD_STALE", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="旧飞书密码卡缺少当前必填的登录账号名字段，凭据和锁状态未变。请重新发送一条飞书私聊消息打开新密码卡。",
+    ),
+    "LOGIN_USERNAME_REQUIRED": ErrorContract(
+        code="LOGIN_USERNAME_REQUIRED", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
+        recovery_hint="本次提交缺少必填的登录账号名，凭据和锁状态未变。请本人在原飞书密码卡填写登录账号名后提交。",
+    ),
+    "UNEXPECTED_LOGIN_USERNAME": ErrorContract(
+        code="UNEXPECTED_LOGIN_USERNAME", category="validation", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="本次提交包含原飞书密码卡未提供的登录账号名字段，凭据和锁状态未变。请在飞书私聊发送 /account set 打开账号设置卡。",
     ),
     "RESERVED_LOGIN_USERNAME": ErrorContract(
         code="RESERVED_LOGIN_USERNAME", category="validation", retryable=False,

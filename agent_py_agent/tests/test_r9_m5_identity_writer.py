@@ -7,6 +7,7 @@ import stat
 import pytest
 
 from agent_py_agent.agent.audit_group.owner_catalog import feishu_owners, registered_owners
+from agent_py_agent.agent.user_space import provider_identity_projection
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import (
     lookup_provider_identity_report,
@@ -140,6 +141,78 @@ def test_audit_owner_catalog_retains_tenant_precedence_above_old_file_cap(tmp_pa
     assert registered_owners(home.root, include_local=False) == (
         [], [{"owner_id": "", "source": "feishu_accounts", "code": "SOURCE_UNAVAILABLE"}],
     )
+
+
+def test_repeated_names_compact_without_losing_history_or_tenant_order(tmp_path):
+    home = home_paths(tmp_path)
+    names = {f"ou_stable_{i}": f"姓名不变{i}" for i in range(100)}
+    assert remember_provider_display_names(home, provider="feishu", names=names, observed_at_ms=1) == len(names)
+    path = home.provider_identity_dir / "feishu.jsonl"
+    initial_size = path.stat().st_size
+    base = {"provider": "feishu", "provider_subject_id": "ou_shared", "owner_kind": "user"}
+    authority_rows = [
+        {**base, "owner_id": "ou_a", "tenant_or_app_key": "app-a", "display_name": "甲原名", "extension": {"v": [1]}},
+        {**base, "owner_id": "ou_b", "tenant_or_app_key": "app-b", "display_name": "乙姓名"},
+        {**base, "owner_id": "ou_a", "tenant_or_app_key": "app-a", "display_name": "甲新名",
+         "extension": {"v": [1]}, "display_name_observed_at_ms": 2},
+        {**base, "owner_id": "ou_a", "tenant_or_app_key": "app-a", "display_name": "甲新名",
+         "extension": {"v": [True]}, "display_name_observed_at_ms": 3},
+    ]
+    exact_lines = [json.dumps(row, ensure_ascii=False).encode() for row in authority_rows]
+    with path.open("ab") as ledger:
+        ledger.write(b"\n".join(exact_lines) + "\n\u3000\n".encode())
+    sizes = [path.stat().st_size]
+
+    for tick in range(2, 49):
+        assert remember_provider_display_names(home, provider="feishu", names=names, observed_at_ms=tick) == len(names)
+        sizes.append(path.stat().st_size)
+    assert any(before > after for before, after in zip(sizes, sizes[1:]))
+    assert max(sizes) < 6 * initial_size
+    before = path.read_bytes()
+    assert all(line in before.splitlines() for line in exact_lines)
+    assert "\n\u3000\n".encode() in before
+    assert remember_provider_display_names(home, provider="feishu", names={"ou_stable_0": "迟到的旧名"},
+                                          observed_at_ms=47) == 0
+    assert path.read_bytes() == before
+    view = read_provider_identity_projection(home.root, "feishu")
+    assert not view.errors and view.latest("ou_stable_0")["display_name_observed_at_ms"] == 48
+    assert view.latest("ou_shared")["owner_id"] == "ou_a"
+    assert [row["owner_id"] for row in view.tenant_rows_in_ledger_order()
+            if row["provider_subject_id"] == "ou_shared"] == ["ou_a", "ou_b"]
+    assert view.tenant_rows("ou_shared")["app-a"]["extension"]["v"] == (True,)
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_compaction_cannot_replace_a_different_source_generation(tmp_path, monkeypatch):
+    home = home_paths(tmp_path)
+    names = {f"ou_stable_{i}": "固定姓名" for i in range(200)}
+    for tick in range(1, 15):
+        remember_provider_display_names(home, provider="feishu", names=names, observed_at_ms=tick)
+        if read_provider_identity_projection(home.root, "feishu").should_compact_observations():
+            break
+    else:
+        pytest.fail("测试须抵达实际压实条件")
+    path = home.provider_identity_dir / "feishu.jsonl"
+    before = path.read_bytes()
+    late_row = b'{"provider":"feishu","provider_subject_id":"ou_later","owner_id":"ou_later"}\n'
+    write = provider_identity_projection.write_chunks_atomic_beneath
+
+    def interleave(root, parts, chunks, *, before_replace):
+        def verify_after_append():
+            with path.open("ab") as ledger:
+                ledger.write(late_row)
+            before_replace()
+
+        return write(root, parts, chunks, before_replace=verify_after_append)
+
+    monkeypatch.setattr(provider_identity_projection, "write_chunks_atomic_beneath", interleave)
+    with pytest.raises(BlockingIOError, match="changed before compaction publish"):
+        remember_provider_display_names(home, provider="feishu", names={"ou_stable_0": "尚未发布"},
+                                        observed_at_ms=1000)
+    assert path.read_bytes() == before + late_row
+    assert not list(path.parent.glob("*.tmp-*"))
+    assert read_provider_identity_projection(home.root, "feishu").latest("ou_later") is not None
 
 
 def test_display_observation_watermark_advances_with_same_name_and_rejects_older_events(tmp_path):

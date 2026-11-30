@@ -158,6 +158,7 @@ def _suppress_lark_processor_not_found() -> None:
 # 只在同次 SDK 分发栈传递三个已筛选字段。SDK 的类型模型会丢弃可选的姓名扩展字段。
 _ACTOR_NAME_EVENT = "im.message.receive_v1"
 _ACTOR_NAME_CARD = "card.action.trigger"
+# 从飞书原始分发报文提取姓名时允许解析的最大帧大小。
 _MAX_ACTOR_NAME_FRAME_BYTES = 1024 * 1024
 _DISPATCH_ACTOR_NAME: ContextVar[tuple[str, str, str] | None] = ContextVar("feishu_dispatch_actor_name", default=None)
 

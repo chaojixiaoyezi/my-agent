@@ -13,7 +13,7 @@ from ..common.path_segments import safe_path_segment
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import validate_local_user_id
 from ..session_lock.store import (
-    MAX_LOGIN_USERNAME_LOOKUP,
+    MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT,
     CredentialUpdateError,
     SessionLockStore,
     normalize_login_username,
@@ -82,8 +82,8 @@ class ManagedOwnerIdentitySnapshot:
         subjects = sorted({
             owner_id.removeprefix(_FEISHU_PREFIX) for owner_id in owner_ids if owner_id.startswith(_FEISHU_PREFIX)
         } - self._usernames.keys())
-        for start in range(0, len(subjects), MAX_LOGIN_USERNAME_LOOKUP):
-            batch = subjects[start:start + MAX_LOGIN_USERNAME_LOOKUP]
+        for start in range(0, len(subjects), MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT):
+            batch = subjects[start:start + MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT]
             try:
                 store = self._lock_store
                 names = store.login_usernames(batch) if store is not None else dict.fromkeys(batch)

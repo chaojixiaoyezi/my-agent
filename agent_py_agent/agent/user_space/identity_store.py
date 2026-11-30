@@ -27,6 +27,7 @@ from .home_layout import MyAgentHomePaths
 from .local_user_channel_policy import require_local_user_channel
 from .provider_identity_projection import (
     PROVIDER_IDENTITY_MAX_RECORD_BYTES,
+    compact_provider_identity_observations,
     provider_identity_row_to_dict,
     read_provider_identity_projection,
     validate_provider_identity_row,
@@ -194,7 +195,9 @@ def remember_provider_display_names(
                 "姓名未写入，请检查原身份账本后重试。"
             )
         changed = _display_name_rows(home, provider, wanted, snapshot, observed_at_ms)
-        if changed:
+        if changed and snapshot.should_compact_observations():
+            compact_provider_identity_observations(home.root, provider, snapshot, changed)
+        elif changed:
             if snapshot.unterminated_blank_tail:
                 # 通用追加器会隔离不完整对象。旧账尾的纯空白是合法分隔，应保留原字节。
                 append_private_text_unlocked(path, "\n")

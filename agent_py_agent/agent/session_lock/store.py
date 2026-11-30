@@ -62,7 +62,8 @@ class CredentialSnapshot:
     username_revision: int
 
 
-MAX_LOGIN_USERNAME_LOOKUP = 200
+# 单次只读查询登录账号名允许传入的用户数。
+MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT = 200
 
 
 class CredentialUpdateError(ValueError):
@@ -289,7 +290,7 @@ class SessionLockStore:
 
     def login_usernames(self, user_ids: Sequence[str]) -> dict[str, str | None]:
         """以一次只读连接投影当前管理页的账号名，兼容旧库且不取密码列。"""
-        if len(user_ids) > MAX_LOGIN_USERNAME_LOOKUP:
+        if len(user_ids) > MAX_LOGIN_USERNAME_LOOKUP_USER_COUNT:
             raise ValueError("登录账号名单次查询最多 200 位用户。")
         names = dict.fromkeys(user_ids)
         if not names:

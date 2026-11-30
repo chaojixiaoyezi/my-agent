@@ -13,6 +13,7 @@ import errno
 import os
 import secrets
 import stat
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ def last_append_pre_stamp() -> tuple[int, int, int, int, int] | None:
 # LLM: All structural failures use one typed OS error so callers can fail closed without parsing text.
 # 类用途: 表示受管相对路径包含符号链接、非目录组件或打开期间发生身份变化。
 class NoFollowPathError(OSError):
-    # LLM: transient_open_race 仅在 before/after 均为单链接普通文件且仅 inode 发生原子替换时置真，不凭文案判断。
+    # 瞬态标记要求可信的普通文件换代见证，已脱链旧 inode 不参与读取。
     # 函数用途: 构造受管路径异常并携带结构化瞬态替换标记。
     def __init__(self, message: str = "", *, transient_open_race: bool = False) -> None:
         super().__init__(message)
@@ -597,9 +598,25 @@ def write_bytes_atomic_beneath(
     file_mode: int = 0o600,
     durable: bool = True,
 ) -> None:
+    write_chunks_atomic_beneath(
+        root, relative_parts, (payload,), directory_mode=directory_mode, file_mode=file_mode, durable=durable,
+    )
+
+
+def write_chunks_atomic_beneath(
+    root: str | Path,
+    relative_parts: tuple[str, ...],
+    chunks: Iterable[bytes],
+    *,
+    directory_mode: int = 0o700,
+    file_mode: int = 0o600,
+    durable: bool = True,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """同目录流式生成私有文件，落盘后、替换前可复核调用方的原数据代次。"""
     _validate_relative_parts(relative_parts)
     if not _supports_dir_fd():
-        _write_bytes_portable(root, relative_parts, payload, file_mode, durable=durable)
+        _write_chunks_portable(root, relative_parts, chunks, file_mode, durable, before_replace)
         return
     parent_fd = open_directory_beneath(
         root,
@@ -616,17 +633,20 @@ def write_bytes_atomic_beneath(
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             file_mode,
         )
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while replacing managed file")
-            view = view[written:]
+        for chunk in chunks:
+            view = memoryview(chunk)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise OSError("short write while replacing managed file")
+                view = view[written:]
         if durable:
             os.fsync(descriptor)
         os.close(descriptor)
         descriptor = -1
         _reject_unsafe_existing_leaf(parent_fd, relative_parts[-1])
+        if before_replace is not None:
+            before_replace()
         os.rename(
             temporary_name,
             relative_parts[-1],
@@ -1102,7 +1122,20 @@ def _openat_file(
         or not stat.S_ISREG(before.st_mode)
         or int(before.st_nlink) != 1
     ):
-        raise NoFollowPathError("managed file is not a regular file")
+        transient = False
+        # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
+        if stat.S_ISREG(before.st_mode) and before.st_nlink == 0:
+            try:
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                pass
+            else:
+                transient = (
+                    stat.S_ISREG(current.st_mode)
+                    and current.st_nlink == 1
+                    and not _same_identity(before, current)
+                )
+        raise NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
     descriptor = os.open(
         name,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
@@ -1270,20 +1303,24 @@ def _read_descriptor(descriptor: int, max_bytes: int | None) -> bytes:
 
 # LLM: 临时文件创建即为指定私有权限；原子替换前拒绝链接，异常可能发生在替换后，不能推断未提交。
 # 函数用途: 在没有 dir_fd 的平台保存完整二进制内容并清理暂存文件。
-def _write_bytes_portable(
-    root: str | Path, parts: tuple[str, ...], payload: bytes, file_mode: int, *, durable: bool = True
+def _write_chunks_portable(
+    root: str | Path, parts: tuple[str, ...], chunks: Iterable[bytes], file_mode: int,
+    durable: bool, before_replace: Callable[[], None] | None,
 ) -> None:
     target = _portable_path(root, parts, create=True)
     temporary = target.with_name(f".{target.name}.tmp-{secrets.token_hex(16)}")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode)
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            stream.write(payload)
+            for chunk in chunks:
+                stream.write(chunk)
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise NoFollowPathError("managed destination is not a regular file")
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -1321,4 +1358,5 @@ __all__ = [
     "unlink_file_beneath",
     "write_text_atomic_beneath",
     "write_bytes_atomic_beneath",
+    "write_chunks_atomic_beneath",
 ]

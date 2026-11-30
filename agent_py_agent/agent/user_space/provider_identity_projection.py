@@ -8,7 +8,8 @@ import os
 import stat
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
@@ -19,19 +20,29 @@ from ..common.nofollow_fs import (
     file_descriptor_change_ns,
     inspect_file_snapshot_beneath,
     open_readonly_file_beneath,
+    write_chunks_atomic_beneath,
 )
 from ..common.path_segments import safe_path_segment
 from ..plugin_host.schemas import freeze, thaw
 
+# 单条身份记录正文大小上限，不含换行。
 PROVIDER_IDENTITY_MAX_RECORD_BYTES = 2 * 1024 * 1024
+# 投影增量读取的分块上限，也用于压实的最小可回收量。
 _READ_BYTES = 64 * 1024
+# 账本首尾各保留的代次核验采样字节数。
 _ANCHOR_BYTES = 256
+# 主体投影映射的哈希分片数。
 _SHARD_COUNT = 64
-_MEMBERSHIP_SHARDS = 16
-_SCOPE_LIMIT = 16
-_ERROR_LIMIT = 64
+# 同值反查集合按主体划分的哈希分片数。
+_MEMBERSHIP_SHARD_COUNT = 16
+# 内存投影缓存最多保留的作用域数。
+_MAX_CACHED_SCOPE_COUNT = 16
+# 每份投影最多保留的单条损坏样本数。
+_MAX_ERROR_SAMPLE_COUNT = 64
 _WINDOWS = os.name == "nt"
 _EMPTY = MappingProxyType({})
+_OBSERVED_AT = "display_name_observed_at_ms"
+_OBSERVATION_FIELDS = frozenset({_OBSERVED_AT, "updated_at"})
 _Row = Mapping[str, object]
 _Scope = tuple[Path, str]
 _Members = tuple[str, str, int]
@@ -87,6 +98,9 @@ class _ShardChanges:
 class _Tenant:
     row: _Row
     first_offset: int
+    last_offset: int
+    record_bytes: int
+    repeated_observation: bool
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -121,6 +135,8 @@ class ProviderIdentityProjection:
     errors: tuple[_Row, ...] = ()
     unterminated_blank_tail: bool = False
     present: bool = True
+    _source: _Generation | None = field(default=None, compare=False, repr=False)
+    _discardable_bytes: int = field(default=0, compare=False, repr=False)
 
     def latest(self, subject: str) -> _Row | None:
         entry = self._subjects.get(subject)
@@ -132,7 +148,7 @@ class ProviderIdentityProjection:
 
     def _matching(self, field: str, value: str) -> tuple[str, ...]:
         return tuple(sorted(
-            subject for shard in range(_MEMBERSHIP_SHARDS)
+            subject for shard in range(_MEMBERSHIP_SHARD_COUNT)
             for subject in self._membership.get((field, value, shard), ())
         ))
 
@@ -155,13 +171,18 @@ class ProviderIdentityProjection:
         )
         return (entry.row for entry in sorted(entries, key=lambda item: item.first_offset))
 
+    def should_compact_observations(self) -> bool:
+        # 至少收回一次顺序读取的工作量；删除过半才重写，摊薄每次追加的成本。
+        return (self._source is not None and self._discardable_bytes >= _READ_BYTES
+                and 2 * self._discardable_bytes >= self._source.size)
+
 
 _EMPTY_PROJECTION = ProviderIdentityProjection(present=False)
 
 
 def _membership_keys(row: _Row) -> tuple[_Members, ...]:
     subject = row["provider_subject_id"]
-    shard = hash(subject) % _MEMBERSHIP_SHARDS
+    shard = hash(subject) % _MEMBERSHIP_SHARD_COUNT
     keys = [
         ("normalized_id", subject.lower(), shard),
         ("owner_id", row["owner_id"], shard),
@@ -171,6 +192,26 @@ def _membership_keys(row: _Row) -> tuple[_Members, ...]:
     return tuple(keys)
 
 
+def _same_json_value(left, right) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        return left.keys() == right.keys() and all(_same_json_value(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _repeat_observation(previous: _Row, current: _Row) -> bool:
+    old_time, new_time = previous.get(_OBSERVED_AT, -1), current.get(_OBSERVED_AT)
+    return (
+        type(old_time) is int and type(new_time) is int and new_time >= 0 and new_time > old_time
+        and previous.get("display_name") == current.get("display_name")
+        and previous.keys() - _OBSERVATION_FIELDS == current.keys() - _OBSERVATION_FIELDS
+        and all(_same_json_value(previous[key], current[key]) for key in current.keys() - _OBSERVATION_FIELDS)
+    )
+
+
 class _Changes:
     def __init__(self, baseline: ProviderIdentityProjection, provider: str):
         self.provider = provider
@@ -178,12 +219,13 @@ class _Changes:
         self.membership = _ShardChanges(baseline._membership)
         self.member_changes: dict[_Members, set[str]] = {}
         self.subject_changes: dict[str, tuple[_Row, _ShardChanges]] = {}
-        self.error_samples = list(baseline.errors[:_ERROR_LIMIT])
+        self.error_samples = list(baseline.errors[:_MAX_ERROR_SAMPLE_COUNT])
+        self.discardable_bytes = baseline._discardable_bytes
         self.error_count = len(self.error_samples)
-        if len(baseline.errors) > _ERROR_LIMIT:
+        if len(baseline.errors) > _MAX_ERROR_SAMPLE_COUNT:
             self.error_count += baseline.errors[-1]["omitted"]
 
-    def add_row(self, row: _Row, offset: int):
+    def add_row(self, row: _Row, offset: int, record_bytes: int):
         subject = row["provider_subject_id"]
         if subject in self.subject_changes:
             old_row, tenants = self.subject_changes[subject]
@@ -202,12 +244,17 @@ class _Changes:
                 self.member_changes[key].discard(subject)
         tenant_key = row.get("tenant_or_app_key", "")
         old_tenant = tenants.get(tenant_key)
-        tenants.set(tenant_key, _Tenant(row, old_tenant.first_offset if old_tenant else offset))
+        if old_tenant is not None and old_tenant.repeated_observation:
+            self.discardable_bytes += old_tenant.record_bytes
+        tenants.set(tenant_key, _Tenant(
+            row, old_tenant.first_offset if old_tenant else offset, offset, record_bytes,
+            old_tenant is not None and _repeat_observation(old_tenant.row, row),
+        ))
         self.subject_changes[subject] = row, tenants
 
     def add_error(self, line_number, byte_offset, code, error_type):
         self.error_count += 1
-        if len(self.error_samples) < _ERROR_LIMIT:
+        if len(self.error_samples) < _MAX_ERROR_SAMPLE_COUNT:
             self.error_samples.append(MappingProxyType({
                 "line_number": line_number, "byte_offset": byte_offset,
                 "code": code, "error_type": error_type,
@@ -218,13 +265,14 @@ class _Changes:
             self.subjects.set(subject, _Subject(row, _TenantRows(tenants.finish())))
         for key, subjects in self.member_changes.items():
             self.membership.set(key, frozenset(subjects))
-        if self.error_count > _ERROR_LIMIT:
+        if self.error_count > _MAX_ERROR_SAMPLE_COUNT:
             self.error_samples.append(MappingProxyType({
                 "code": "more_invalid_records", "error_type": "ValueError",
-                "omitted": self.error_count - _ERROR_LIMIT,
+                "omitted": self.error_count - _MAX_ERROR_SAMPLE_COUNT,
             }))
         return ProviderIdentityProjection(
             self.subjects.finish(), self.membership.finish(), tuple(self.error_samples),
+            _discardable_bytes=self.discardable_bytes,
         )
 
 
@@ -308,7 +356,7 @@ def _add_line(changes: _Changes, raw: bytearray, oversized: bool, line: int, off
         except (ValueError, RecursionError) as exc:
             changes.add_error(line, offset, "invalid_identity_record", type(exc).__name__)
         else:
-            changes.add_row(frozen_row, offset)
+            changes.add_row(frozen_row, offset, len(raw))
     return False
 
 
@@ -466,6 +514,7 @@ def _scan(descriptor: int, generation: _Generation, old: _Snapshot | None, provi
         tail_changes = _Changes(complete, provider)
         blank = _add_line(tail_changes, raw, oversized, line, offset)
         view = replace(tail_changes.finish(), unterminated_blank_tail=blank)
+    view = replace(view, _source=generation)
     return _Snapshot(generation, complete, view, line, offset, bytes(raw), oversized, head, anchor)
 
 
@@ -504,6 +553,66 @@ def _load(root, parts, provider, cached: _Snapshot | None) -> _Snapshot | None:
         os.close(descriptor)
 
 
+def _compacted_lines(root, parts, snapshot, additions):
+    replacements = {(row["provider_subject_id"], row.get("tenant_or_app_key", "")) for row in additions}
+    previous = {}
+    try:
+        descriptor, generation = _open_generation(root, parts)
+    except FileNotFoundError as exc:
+        raise BlockingIOError("provider identity ledger disappeared before compaction read") from exc
+    with os.fdopen(descriptor, "rb") as stream:
+        if generation != snapshot._source:
+            raise BlockingIOError("provider identity ledger changed before compaction read")
+        offset = 0
+        while raw := stream.readline(PROVIDER_IDENTITY_MAX_RECORD_BYTES + 2):
+            if len(raw.rstrip(b"\n")) > PROVIDER_IDENTITY_MAX_RECORD_BYTES:
+                raise ValueError("provider identity record too large during compaction")
+            keep = True
+            text = raw.decode("utf-8")
+            if text.strip():
+                row = json.loads(text, object_pairs_hook=_unique_object,
+                                 parse_constant=_reject_constant, parse_float=_finite_float)
+                subject = row["provider_subject_id"]
+                tenant = row.get("tenant_or_app_key", "")
+                key = subject, tenant
+                entry = snapshot._subjects.get(subject)
+                observed = entry.tenants.entries.get(tenant) if entry is not None else None
+                if observed is None:
+                    raise BlockingIOError("provider identity scope changed during compaction read")
+                old = previous.get(key)
+                keep = (old is None or not _repeat_observation(old, row)
+                        or (observed.last_offset == offset and key not in replacements))
+                previous[key] = row
+            if keep:
+                yield raw if raw.endswith(b"\n") else raw + b"\n"
+            offset += len(raw)
+        if offset != generation.size or generation != _read_generation(descriptor, generation.parents):
+            raise BlockingIOError("provider identity ledger changed during compaction read")
+    for row in additions:
+        yield (json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
+def compact_provider_identity_observations(
+    root: Path, provider: str, snapshot: ProviderIdentityProjection, additions: list[dict[str, object]],
+) -> None:
+    """持原写锁只折叠重复观察，保留真实姓名、权限变化与最新时间水位。"""
+    parts = ("identity", "provider_identity", f"{provider}.jsonl")
+
+    def verify_current() -> None:
+        try:
+            descriptor, generation = _open_generation(root, parts)
+        except FileNotFoundError as exc:
+            raise BlockingIOError("provider identity ledger disappeared before compaction publish") from exc
+        try:
+            if generation != snapshot._source:
+                raise BlockingIOError("provider identity ledger changed before compaction publish")
+        finally:
+            os.close(descriptor)
+
+    with closing(_compacted_lines(root, parts, snapshot, additions)) as lines:
+        write_chunks_atomic_beneath(root, parts, lines, before_replace=verify_current)
+
+
 def read_provider_identity_projection(root: Path, provider: str) -> ProviderIdentityProjection:
     """安全读取同一账本。复用时核验固定边界，追加时仅续读新字节。"""
     if not _safe_id(provider):
@@ -534,6 +643,6 @@ def read_provider_identity_projection(root: Path, provider: str) -> ProviderIden
                 return _EMPTY_PROJECTION
             _CACHE[key] = snapshot
             _CACHE.move_to_end(key)
-            while len(_CACHE) > _SCOPE_LIMIT:
+            while len(_CACHE) > _MAX_CACHED_SCOPE_COUNT:
                 _CACHE.popitem(last=False)
         return snapshot.view

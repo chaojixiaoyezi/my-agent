@@ -306,6 +306,77 @@ def test_policy_digest_retries_real_atomic_replace(tmp_path, monkeypatch, window
     assert len(reads) == 2
 
 
+
+@pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX dir_fd 来控制真实原子替换窗口')
+@pytest.mark.parametrize('new_leaf', ['regular', 'symlink', 'hardlink', 'missing'])
+def test_policy_digest_rejects_detached_stat_then_rechecks_leaf(tmp_path, monkeypatch, new_leaf):
+    import hashlib
+
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+    from agent_py_agent.agent.user_space import owner_policy
+
+    path, replacement = tmp_path / 'tool_policy.json', tmp_path / 'replacement.json'
+    _write_json(path, {'disabled_tools': []})
+    _write_json(replacement, {'disabled_tools': ['web_fetch']})
+    expected = hashlib.sha256(replacement.read_bytes()).hexdigest()
+    if new_leaf == 'symlink':
+        link = tmp_path / 'replacement-link'
+        link.symlink_to(replacement)
+    elif new_leaf == 'hardlink':
+        os.link(replacement, tmp_path / 'replacement-hardlink')
+    ready, replaced = threading.Event(), threading.Event()
+    failures, samples, sleeps = [], [], []
+    original_stat = os.stat
+
+    def writer():
+        try:
+            assert ready.wait(10)
+            if new_leaf == 'missing':
+                path.unlink()
+            else:
+                os.replace(link if new_leaf == 'symlink' else replacement, path)
+        except BaseException as error:
+            failures.append(error)
+        finally:
+            replaced.set()
+
+    def interleaved_stat(name, *args, **kwargs):
+        if name == path.name and kwargs.get('dir_fd') is not None:
+            samples.append(name)
+            if len(samples) == 1:
+                # 复现 Linux 已找到旧 inode、但复制 stat 元数据前被替换的窗口。
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=kwargs['dir_fd'])
+                try:
+                    ready.set()
+                    assert replaced.wait(10)
+                    detached = os.fstat(descriptor)
+                    assert detached.st_nlink == 0
+                    return detached
+                finally:
+                    os.close(descriptor)
+        return original_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'supports_dir_fd', {*os.supports_dir_fd, interleaved_stat})
+    monkeypatch.setattr(os, 'stat', interleaved_stat)
+    monkeypatch.setattr(owner_policy.time, 'sleep', sleeps.append)
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        if new_leaf != 'regular':
+            with pytest.raises(NoFollowPathError) as caught:
+                owner_policy.owner_policy_document_sha256(path)
+            assert not caught.value.transient_open_race
+            assert sleeps == []
+        else:
+            assert owner_policy.owner_policy_document_sha256(path) == expected
+            assert sleeps == [0.001]
+    finally:
+        ready.set()
+        thread.join(10)
+    assert not thread.is_alive() and not failures
+    assert len(samples) == (3 if new_leaf == 'regular' else 2)
+
+
 def test_policy_read_transient_retries_are_bounded(tmp_path, monkeypatch):
     from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
     from agent_py_agent.agent.user_space import owner_policy
