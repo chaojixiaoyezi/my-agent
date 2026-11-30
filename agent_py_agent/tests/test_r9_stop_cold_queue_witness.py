@@ -1,10 +1,21 @@
 """停止只以首次捕获的队列身份为目标，旧索引的启动缺口单独核实。"""
 
+import sqlite3
+import time
+from contextlib import contextmanager
+
 import pytest
 
-from agent_py_agent.agent.gateway_parts import control_service, request_active_index
+from agent_py_agent.agent.gateway_parts import (
+    control_service,
+    request_active_index,
+    stop_convergence,
+)
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+    ProjectionReadUnavailableError,
+    private_projection_connection,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
 
@@ -110,3 +121,66 @@ def test_reconciliation_cannot_certify_an_unseen_same_scope_candidate(cold_queue
         pass
     assert control_service.verify_frozen_stop_queue_coverage(paths, scope, witness, 64) is False
     assert witness["names"] == [f"{original}.json"] and (paths.inbox / f"{late}.json").is_file()
+
+
+def test_first_stop_retries_typed_index_pressure_until_the_first_readable_snapshot(cold_queue, monkeypatch):
+    paths, _, scope, original, _ = cold_queue
+    while request_active_index.reconcile_active_slice(paths.inbox, wait=True):
+        pass
+    calls = []
+    busy = sqlite3.OperationalError("database is locked")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    deadline = time.monotonic() + stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS
+
+    @contextmanager
+    def transient_connection(path, **options):
+        calls.append(options["deadline"])
+        if len(calls) == 1:
+            raise ProjectionReadUnavailableError("control FD quota", reason="control_fd_capacity", retryable=True)
+        if len(calls) == 2:
+            raise busy
+        with private_projection_connection(path, **options) as db:
+            yield db
+
+    monkeypatch.setattr(request_active_index, "private_projection_connection", transient_connection)
+
+    def no_spool(*args, **kwargs):
+        pytest.fail("停止仍有等待预算时不应退回全目录枚举")
+
+    monkeypatch.setattr(control_service, "_stop_spool_inventory", no_spool)
+    records, complete, witness = control_service._stop_queue_report(paths, scope, 64, deadline=deadline)
+    assert [item.payload["id"] for item in records] == [original]
+    assert complete and witness is None
+    assert calls[:3] == [None, deadline, deadline]
+
+    calls.clear()
+    status = request_active_index.read_active_shards(paths.inbox, control_service._stop_queue_shards(scope), limit=64)
+    assert status.gap == "STATUS_ACTIVE_INDEX_UNREADABLE" and len(calls) == 2
+    assert calls[0] is None and calls[1] < deadline
+
+
+@pytest.mark.parametrize("retryable", [True, False], ids=["expired", "unverified"])
+def test_unavailable_first_capture_keeps_unstable_original_scope_unverified(cold_queue, monkeypatch, retryable):
+    paths, _, scope, original, ask = cold_queue
+    deadlines, siblings = [], []
+    old_stamps = control_service._stop_spool_stamps
+
+    @contextmanager
+    def denied_connection(path, **options):
+        deadlines.append(options["deadline"])
+        raise ProjectionReadUnavailableError("projection read unverified", retryable=retryable)
+        yield
+
+    def stamp_and_publish(folders):
+        stamp = old_stamps(folders)
+        if not siblings:
+            siblings.append(ask("another-session", "peer"))
+        return stamp
+
+    monkeypatch.setattr(request_active_index, "private_projection_connection", denied_connection)
+    monkeypatch.setattr(control_service, "_stop_spool_stamps", stamp_and_publish)
+    wait = 0 if retryable else stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS
+    records, complete, witness = control_service._stop_queue_report(paths, scope, 64, deadline=time.monotonic() + wait)
+    assert [item.payload["id"] for item in records] == [original]
+    assert not complete and witness is None and deadlines == [None]
+    assert (paths.inbox / f"{siblings[0]}.json").is_file()

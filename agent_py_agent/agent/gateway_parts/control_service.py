@@ -2840,13 +2840,14 @@ def _stop_queue_original(paths, path, scope):
     return None, settled
 
 
-def _stop_queue_report(paths, scope, limit):
+def _stop_queue_report(paths, scope, limit, *, deadline=None):
     from .recovery_pending_index import projection_key
     from .request_active_index import read_active_shards, wake_active_index_after_failure
 
     folders = (paths.inbox, paths.processing)
     shards = _stop_queue_shards(scope)
-    index = read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True) if shards else None
+    index = (read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True,
+                                stop_deadline=deadline) if shards else None)
     cold = index is not None and index.gap == "STATUS_ACTIVE_INDEX_REBUILDING" and bool(index.generation)
     pending_coverage = None
     if index is not None and (not index.gap or cold):

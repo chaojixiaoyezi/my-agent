@@ -916,7 +916,8 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     wait_until = time.monotonic() + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
     fence = command.operation != "interrupt" and not effect_scope.metadata.get("target_control_message_id")
-    manifest = receipt.stop_manifest or freeze_stop_manifest(agent, paths, effect_scope, prepare_fence=fence)
+    manifest = receipt.stop_manifest or freeze_stop_manifest(
+        agent, paths, effect_scope, prepare_fence=fence, queue_deadline=wait_until if fence else None)
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
     keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
     if keep_prepared:

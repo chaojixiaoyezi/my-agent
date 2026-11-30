@@ -285,7 +285,8 @@ def merge_acted(first: dict, second: dict) -> dict[str, list[str]]:
 #   客户端在首次受理前给出的精确回合（expected_turn_id / expected_execution）直接计入。任一来源读错或超上限只把
 #   清单标为不完整（未知部分最终如实报 physical_exit_unconfirmed），不阻止停止本身。
 # 函数用途: 在首次受理时冻结本次停止的候选目标清单。
-def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = False) -> dict:
+def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = False,
+                         queue_deadline: float | None = None) -> dict:
     from ..settings.defaults import default_config_int
     from ..settings.model_scope import deployment_model_config
     from .background_resource_report import (
@@ -320,7 +321,8 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     for turn_id in (_steer_expected_turn_id(scope), expected.turn_id if expected is not None else ""):
         if turn_id:
             requests.add(turn_id)
-    records, complete, queue_pending = _stop_queue_report(paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS)
+    records, complete, queue_pending = _stop_queue_report(
+        paths, scope, _STOP_MANIFEST_TARGET_LIMIT_RECORDS, deadline=queue_deadline)
     inventory_errors = {} if complete else {"queue_inventory": "original_scope_unverified"}
     for record in records:
         if request_id := _record_id(record):

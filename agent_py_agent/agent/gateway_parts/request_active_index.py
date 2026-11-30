@@ -20,6 +20,7 @@ from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..runtime_errors import DataCorruptionError
 from .io import read_json_snapshot
 from .recovery_pending_index import (
@@ -81,6 +82,7 @@ class ActiveShardRead:
     committed: tuple[int, ...]
     gap: str = ""
     generation: str = ""
+    retryable: bool = False
 
 
 # LLM: 状态只在本进程内有效；键是库路径字面，不同拼写各算一份（只会多核对一轮，不会误判覆盖）。
@@ -354,14 +356,24 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 #   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
 def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
-                       include_pending: bool = False, include_cold: bool = False) -> ActiveShardRead:
+                       include_pending: bool = False, include_cold: bool = False,
+                       stop_deadline: float | None = None) -> ActiveShardRead:
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
     view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
                                include_cold=include_cold)
     if view.gap != "STATUS_ACTIVE_INDEX_UNREADABLE":
         return view
-    return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending, include_cold=include_cold,
-                               deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
+    if stop_deadline is None:
+        return _read_active_shards(inbox, shards, limit=limit, include_pending=include_pending, include_cold=include_cold,
+                                   deadline=time.monotonic() + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS)
+    # 首次冻结尚无可用快照，先在停止原预算内等容量或短写锁。
+    while view.retryable and time.monotonic() < stop_deadline:
+        view = _read_active_shards(inbox, shards, limit=limit, deadline=stop_deadline, include_pending=include_pending,
+                                   include_cold=include_cold)
+        if view.retryable and (remaining := stop_deadline - time.monotonic()) > 0:
+            # SQLITE_LOCKED 等即时拒绝不能在并发停止时形成忙等。
+            time.sleep(min(remaining, _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS))
+    return view
 
 
 # LLM: 一次只读快照内依次核：表齐全、覆盖完成且该代次已被本进程启动核对过、每个分片提交前沿等于已应用前沿，
@@ -405,8 +417,11 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
             finally:
                 db.rollback()
     except _READ_FAILURES as error:
-        return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING" if _database_missing(error, db_path)
-                               else "STATUS_ACTIVE_INDEX_UNREADABLE")
+        if _database_missing(error, db_path):
+            return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
+        retryable = ((isinstance(error, ProjectionReadUnavailableError) and error.retryable)
+                     or classify_sqlite_operational_error(error) == "bounded_backoff")
+        return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_UNREADABLE", retryable=retryable)
     # 停止可冻结上一代覆盖内的原成员与写前意图；启动核对实际完成前仍是缺口。
     return ActiveShardRead(names, committed, "STATUS_ACTIVE_INDEX_REBUILDING" if cold else "", generation)
 
