@@ -1447,8 +1447,8 @@ def repair_gateway_terminal_projections(
     slice_ms: int | None = None,
 ) -> tuple[int, list[dict]]:
     deadline = None if slice_ms is None else time.monotonic() + slice_ms / 1000
-    # 与 gateway_terminal_cleanup_scope 单项收尾期限一致，防止连续未投影 settle 累计跨越整片预算。
-    settle_deadline = None if deadline is None else deadline + 2.0
+    # 严格贴合本片时间预算，禁止在单拍结尾额外滞留 +2s 拖慢投影车道与锁竞争。
+    settle_deadline = deadline
     index = RecoveryPendingIndex(paths.root, blocking=deadline is None)
     projected = 0
     errors: list[dict] = []
@@ -1480,13 +1480,13 @@ def repair_gateway_terminal_projections(
     versions = dict(_terminal_page_versions.get())
     settlement_pending = False
     entered_settle = False
+    acked = 0
     last_name = ""
     for canonical in selected:
-        # 只有重结算跨业务边界；纯确认页按原有界条数非阻塞排空，保留健康积压吞吐。
-        # 若跳过忙条目（outcome == ""）耗时极短仍继续尝试后续健康条目；一旦未投影 settle 耗尽收尾上限立即停止。
+        # 只有重结算或慢确认超时时才让出本片；至少尝试首条以保留有界进展，但绝不超出片预算滞留。
         now_mono = time.monotonic()
         if deadline is not None and (
-            ((projected or errors) and now_mono >= deadline)
+            ((projected or errors or acked) and now_mono >= deadline)
             or (entered_settle and settle_deadline is not None and now_mono >= settle_deadline)
         ):
             break
@@ -1498,6 +1498,7 @@ def repair_gateway_terminal_projections(
         if observed_stamp == "missing" or marker_matches:
             with segment_stage("ack"):
                 _ack_terminal_projection(paths, canonical, index, version)
+            acked += 1
             continue
         try:
             with segment_stage("read"):

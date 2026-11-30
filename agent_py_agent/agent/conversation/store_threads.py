@@ -912,75 +912,80 @@ class ThreadStore:
         from .store_messages import canonical_message_tail_marker
 
         path = self.storage.message_path(thread_id)
-        with locked_json_path(path):
-            recover_transcript_transition(path)
-            if idle_compact:
+        if idle_compact:
+            # 闲置提交仅在“复核消息尾 + 原子写 thread head”窗口内持消息锁，避免把索引/冷转 I/O 拖进外层锁。
+            with locked_json_path(path):
+                recover_transcript_transition(path)
                 try:
                     unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
                 except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
                     raise IdleCompactActivityChanged("canonical messages unreadable before idle commit") from exc
                 if not unchanged:
                     raise IdleCompactActivityChanged("canonical messages changed before idle commit")
+                updated = self.update_atomic(thread_id, apply)
+        else:
             updated = self.update_atomic(thread_id, apply)
-            if compact_root is not None:
-                try:
-                    from .compact_index_lifecycle import commit_index_checkpoint
+        if compact_root is not None:
+            try:
+                from .compact_index_lifecycle import commit_index_checkpoint
 
-                    commit_index_checkpoint(compact_root, updated)
-                except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
-                    # CAS 已提交；索引登记失败只能留下待恢复事实，不能倒称摘要提交失败。
-                    error_type = type(exc).__name__
+                commit_index_checkpoint(compact_root, updated)
+            except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                # CAS 已提交；索引登记失败只能留下待恢复事实，不能倒称摘要提交失败。
+                error_type = type(exc).__name__
 
-                    def index_maintenance_pending(latest):
-                        if latest.compact_checkpoint_id != updated.compact_checkpoint_id:
-                            return latest
-                        metadata = dict(latest.metadata)
-                        metadata['compact_index_maintenance'] = {
-                            'status': 'pending', 'error_type': error_type,
-                            'checkpoint_id': updated.compact_checkpoint_id,
-                        }
-                        return replace(latest, metadata=metadata)
+                def index_maintenance_pending(latest):
+                    if latest.compact_checkpoint_id != updated.compact_checkpoint_id:
+                        return latest
+                    metadata = dict(latest.metadata)
+                    metadata['compact_index_maintenance'] = {
+                        'status': 'pending', 'error_type': error_type,
+                        'checkpoint_id': updated.compact_checkpoint_id,
+                    }
+                    return replace(latest, metadata=metadata)
 
-                    updated = self.update_atomic(thread_id, index_maintenance_pending)
-            if commit.publish_thread_view:
-                try:
+                updated = self.update_atomic(thread_id, index_maintenance_pending)
+        if commit.publish_thread_view:
+            try:
+                # 仅在物理冷转替换热文件期间持有消息锁；提交后的元数据维护写回放在锁外原子完成。
+                with locked_json_path(path):
                     rotation = rotate_committed_transcript(self.storage, updated, compact_root=compact_root)
-                except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
-                    # 已发布CAS不可伪装失败；热文件或prepared布局仍完整可读，显式留下维护待重试事实。
-                    error_type = type(exc).__name__
-                    # LLM: 只给同一获胜head记录维护错误，不覆盖后来提交，也不再次推进generation。
-                    # 函数用途: 将冷转I/O故障与已成功摘要提交分开报告。
-                    def maintenance_pending(latest):
+            except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+                # 已发布CAS不可伪装失败；热文件或prepared布局仍完整可读，显式留下维护待重试事实。
+                error_type = type(exc).__name__
+                # LLM: 只给同一获胜head记录维护错误，不覆盖后来提交，也不再次推进generation。
+                # 函数用途: 将冷转I/O故障与已成功摘要提交分开报告。
+                def maintenance_pending(latest):
+                    if latest.compact_checkpoint_id != updated.compact_checkpoint_id:
+                        return latest
+                    metadata = dict(latest.metadata)
+                    metadata['compact_transcript_maintenance'] = {
+                        'status': 'pending', 'error_type': error_type,
+                        'checkpoint_id': updated.compact_checkpoint_id,
+                    }
+                    return replace(latest, metadata=metadata)
+
+                updated = self.update_atomic(thread_id, maintenance_pending)
+            else:
+                # 缺少维护回执不代表成功，不能据此清除先前状态。
+                blocked = rotation['blocked'] if rotation else None
+                if rotation and (blocked is not None or (rotation['rotated_rows'] and 'compact_transcript_maintenance' in updated.metadata)):
+                    # 沿用维护记录的三个字段；原因码放入现有error_type，不扩张持久化协议。
+                    def maintenance_result(latest):
                         if latest.compact_checkpoint_id != updated.compact_checkpoint_id:
                             return latest
                         metadata = dict(latest.metadata)
-                        metadata['compact_transcript_maintenance'] = {
-                            'status': 'pending', 'error_type': error_type,
-                            'checkpoint_id': updated.compact_checkpoint_id,
-                        }
+                        if blocked is not None:
+                            metadata['compact_transcript_maintenance'] = {
+                                'status': 'blocked', 'error_type': blocked['reason_code'],
+                                'checkpoint_id': updated.compact_checkpoint_id,
+                            }
+                        else:
+                            metadata.pop('compact_transcript_maintenance', None)
                         return replace(latest, metadata=metadata)
 
-                    updated = self.update_atomic(thread_id, maintenance_pending)
-                else:
-                    # 缺少维护回执不代表成功，不能据此清除先前状态。
-                    blocked = rotation['blocked'] if rotation else None
-                    if rotation and (blocked is not None or (rotation['rotated_rows'] and 'compact_transcript_maintenance' in updated.metadata)):
-                        # 沿用维护记录的三个字段；原因码放入现有error_type，不扩张持久化协议。
-                        def maintenance_result(latest):
-                            if latest.compact_checkpoint_id != updated.compact_checkpoint_id:
-                                return latest
-                            metadata = dict(latest.metadata)
-                            if blocked is not None:
-                                metadata['compact_transcript_maintenance'] = {
-                                    'status': 'blocked', 'error_type': blocked['reason_code'],
-                                    'checkpoint_id': updated.compact_checkpoint_id,
-                                }
-                            else:
-                                metadata.pop('compact_transcript_maintenance', None)
-                            return replace(latest, metadata=metadata)
-
-                        updated = self.update_atomic(thread_id, maintenance_result)
-            return updated
+                    updated = self.update_atomic(thread_id, maintenance_result)
+        return updated
 
     # LLM: 供应商用量校准只是少量数值线程遥测，以压缩代为CAS边界；模型活动不是用户可见活跃时间，因此不得推进 updated_at。
     # 压缩提交在自己的原子转换中清除该字段。

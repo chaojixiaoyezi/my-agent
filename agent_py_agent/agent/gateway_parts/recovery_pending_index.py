@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -40,6 +41,33 @@ _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
 _CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
 _CHANGE_WAKERS_LOCK = threading.Lock()
+# P3：进程内有界审计轮转游标，稳态无变更时免除每拍 SQLite 写事务。
+_INPROC_AUDIT_CURSORS_LOCK = threading.Lock()
+_INPROC_AUDIT_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], str] = OrderedDict()
+_INPROC_AUDIT_CURSORS_MAX = 512
+
+
+def _get_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str, fallback: str) -> str:
+    if db_identity is None:
+        return fallback
+    key = (str(path.absolute()), db_identity, kind)
+    with _INPROC_AUDIT_CURSORS_LOCK:
+        value = _INPROC_AUDIT_CURSORS.get(key)
+        if value is not None:
+            _INPROC_AUDIT_CURSORS.move_to_end(key)
+            return value
+    return fallback
+
+
+def _set_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str, value: str) -> None:
+    if db_identity is None:
+        return
+    key = (str(path.absolute()), db_identity, kind)
+    with _INPROC_AUDIT_CURSORS_LOCK:
+        _INPROC_AUDIT_CURSORS[key] = value
+        _INPROC_AUDIT_CURSORS.move_to_end(key)
+        while len(_INPROC_AUDIT_CURSORS) > _INPROC_AUDIT_CURSORS_MAX:
+            _INPROC_AUDIT_CURSORS.popitem(last=False)
 
 
 # LLM: 钩子只能做常数时间、不抛异常的事（如 Event.set）：它在 JSON 写者的写前登记之后、canonical 写入之前同步调用。
@@ -537,21 +565,54 @@ class RecoveryPendingIndex:
                           f"WHERE kind=? AND request_id IN ({slots})", (kind, *keys))
         return {key: (version, pending, stamp) for key, version, pending, stamp in rows}
 
-    def refresh(self, kind: str, directory: Path, *, force: bool = False) -> tuple[tuple[str, int, int], ...]:
-        """锁外扫描一个目录页及一页已知键，用原位置和逐行版本核验后发布。"""
-        if kind not in {"terminal", "receipt"}:
-            raise ValueError("invalid recovery projection kind")
-        directory = Path(directory)
-        with self.connect() as db:
+    def _read_refresh_snapshot(self, kind: str):
+        """优先走只读连接读取刷新游标与待审计页，缺库或待迁移时再回退单次写连接。"""
+        progress_key = f"progress_{kind}"
+
+        def read_from(db):
             database_identity = _regular_identity(self.path)
             position = self._refresh_position(db, kind)
             sequence = self._get(db, "sequence", "0")
-            after, previous_identity, cookie, directory_stamp, pass_stamp, scan_after = position
+            progress = self._get(db, progress_key, "0")
+            after = _get_inproc_audit_cursor(self.path, database_identity, kind, position[0])
             rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
                               "WHERE kind=? AND request_id>? ORDER BY request_id LIMIT 128", (kind, after)).fetchall()
             if not rows and after:
                 rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
                                   "WHERE kind=? ORDER BY request_id LIMIT 128", (kind,)).fetchall()
+            return database_identity, position, sequence, progress, after, rows
+
+        try:
+            with private_projection_connection(
+                self.path, blocking=self.blocking, deadline=self.deadline, read_only=True,
+            ) as db:
+                try:
+                    db.execute("BEGIN")
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                except sqlite3.Error as exc:
+                    name = getattr(exc, "sqlite_errorname", type(exc).__name__)
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                    busy = code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                    raise _recovery_read_failure(
+                        "sqlite_read_busy" if busy else "projection_query_unavailable", name, retryable=busy
+                    ) from exc
+                if version == 1:
+                    return read_from(db)
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason not in {"projection_file_missing", "projection_permission_repair_required"}:
+                if exc.retryable and not self.blocking:
+                    raise BlockingIOError(errno.EBUSY, str(exc)) from exc
+                raise
+        with self.connect() as db:
+            return read_from(db)
+
+    def refresh(self, kind: str, directory: Path, *, force: bool = False) -> tuple[tuple[str, int, int], ...]:
+        """锁外扫描一个目录页及一页已知键，仅在有实际变更或目录游标推进时才开单次写事务。"""
+        if kind not in {"terminal", "receipt"}:
+            raise ValueError("invalid recovery projection kind")
+        directory = Path(directory)
+        database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
+        db_after, previous_identity, cookie, directory_stamp, pass_stamp, scan_after = position
 
         try:
             info = directory.lstat()
@@ -577,7 +638,7 @@ class RecoveryPendingIndex:
             check_io_deadline(self.deadline)
             return ()
 
-        known = {projection_key(row[0]): row[1:] for row in rows}
+        row_known = {projection_key(row[0]): row[1:] for row in rows}
         discovered = set()
         for name in names:
             if name.endswith(".json"):
@@ -585,15 +646,44 @@ class RecoveryPendingIndex:
                     discovered.add(projection_key(name[:-5]))
                 except ValueError:
                     invalid.append(name)
-        fresh_keys = discovered.difference(known)
+        fresh_keys = discovered.difference(row_known)
+        unindexed_fresh: set[str] = set()
         if fresh_keys:
             with self._read_connection() as db:
                 sequence = self._get(db, "sequence", "0")
+                progress = self._get(db, f"progress_{kind}", "0")
                 existing = self._page_entries(db, kind, fresh_keys)
                 for key in sorted(fresh_keys):
-                    known[key] = existing.get(key)
+                    if existing.get(key) is None:
+                        unindexed_fresh.add(key)
+        known = dict(row_known)
+        for key in sorted(unindexed_fresh):
+            known[key] = None
         observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
         check_io_deadline(self.deadline)
+
+        def _needs_observe(key: str, original) -> bool:
+            stamp_val = observed[key]
+            if original is None:
+                return stamp_val not in {"missing", "invalid"}
+            indexed_stamp = _TERMINAL_QUARANTINE_RULE + stamp_val if kind == "terminal" and original[1] == 2 else stamp_val
+            return original[2] != indexed_stamp
+
+        entries_need_write = any(_needs_observe(key, original) for key, original in known.items())
+        next_after = rows[-1][0] if rows else ""
+        if not entries_need_write and not scan:
+            current_rows = None
+            if rows:
+                with self._read_connection() as db:
+                    if (self._get(db, "sequence", "0"), self._get(db, f"progress_{kind}", "0")) != (sequence, progress):
+                        current_rows = self._page_entries(db, kind, row_known)
+            audited = []
+            for key, original in row_known.items():
+                if current_rows is not None and current_rows.get(key) != original:
+                    continue
+                audited.append((key, original[0], original[1]))
+            _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
+            return tuple(audited)
 
         with self.connect() as db:
             # 先复核原目录及游标，避免重建或并发读页回退维护水位。
@@ -615,13 +705,15 @@ class RecoveryPendingIndex:
                 current_row = current_rows.get(key)
                 if original != current_row or (original is None and not new_row_safe):
                     continue
-                if key in fresh_keys and observed[key] in {"missing", "invalid"}:
+                if key in unindexed_fresh and observed[key] in {"missing", "invalid"}:
                     continue
-                version, pending = self._observe(db, kind, key, observed[key], current_row)
-                if key not in fresh_keys:
+                if _needs_observe(key, current_row):
+                    version, pending = self._observe(db, kind, key, observed[key], current_row)
+                else:
+                    version, pending = current_row[0], current_row[1]
+                if key not in unindexed_fresh:
                     audited.append((key, version, pending))
-            next_after = rows[-1][0] if rows else ""
-            if after != next_after:
+            if db_after != next_after:
                 self._set(db, f"audit_{kind}", next_after)
             if scan and new_row_safe:
                 if invalid:
@@ -633,6 +725,7 @@ class RecoveryPendingIndex:
                 if complete:
                     self._set(db, f"directory_{kind}", pass_stamp)
                     self._set(db, f"scan_after_{kind}", time.time() + 3600)
+        _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
         return tuple(audited)

@@ -49,6 +49,81 @@ _TIMING_UPPER_NS = (10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_0
                     50_000_000, 100_000_000, 500_000_000, 1_000_000_000, 5_000_000_000)
 _TIMING_SHARDS = tuple((threading.Lock(), {}) for _ in range(8))
 _TIMING_LEVELS = frozenset(LockLevel)
+_MAX_TIMING_KEYS_PER_SHARD = 256
+_MAX_TIMING_LABEL_CHARS = 48
+
+
+def _lock_level_for_rank(level) -> LockLevel | None:
+    """只把合法的 LockLevel 枚举或对应整型值纳入锁序比较，字符串域标签保持无序诊断。"""
+    if isinstance(level, LockLevel):
+        return level
+    if type(level) is int and level in _TIMING_LEVELS:
+        return LockLevel(level)
+    return None
+
+
+def _timing_level_label(level) -> str:
+    """保留结构化域标签（严禁含原始文件名或路径），仅无有效标签时回退 UNCATEGORISED。"""
+    rank = _lock_level_for_rank(level)
+    if rank is not None:
+        return rank.name
+    if isinstance(level, str):
+        cleaned = "".join(ch if (ch.isalnum() or ch in "_.:-") else "_" for ch in level.strip())
+        if cleaned:
+            return cleaned[:_MAX_TIMING_LABEL_CHARS]
+    return "UNCATEGORISED"
+
+
+def _classify_path_domain(path) -> str:
+    """把未显式分级的路径锁归入有限的领域标签集，绝不暴露文件名、请求号或用户路径。"""
+    from pathlib import Path
+
+    p = path if isinstance(path, Path) else Path(path)
+    parts = p.parts
+    name = p.name
+    if name.endswith((".sqlite3", ".sqlite", ".db")):
+        return "DOMAIN:SQLITE_PROJECTION" if "projection_state" in parts else "DOMAIN:SQLITE_RUNTIME"
+    if "input_receipts" in parts:
+        return "DOMAIN:INPUT_RECEIPT_CURSOR" if ("state" in parts or name == "reconcile_cursor.json") else "DOMAIN:INPUT_RECEIPT"
+    if "requests" in parts:
+        if "terminal" in parts:
+            return "DOMAIN:GW_TERMINAL"
+        if "processing" in parts:
+            return "DOMAIN:GW_PROCESSING"
+        if "inbox" in parts:
+            return "DOMAIN:GW_INBOX"
+        if "done" in parts or "failed" in parts:
+            return "DOMAIN:GW_ARCHIVE"
+        if "chunks" in parts:
+            return "DOMAIN:GW_CHUNKS"
+        return "DOMAIN:GW_REQUESTS"
+    if "projection_state" in parts:
+        return "DOMAIN:GW_PROJECTION"
+    if "control_ops" in parts or "control_operations" in parts:
+        return "DOMAIN:GW_CONTROL"
+    if "conversations" in parts:
+        if name.endswith(".jsonl"):
+            return "DOMAIN:CONV_TRANSCRIPT"
+        if "threads" in parts or name in {"channel_bindings.json", "user_latest.json"}:
+            return "DOMAIN:CONV_THREAD"
+        if "tasks" in parts or "claims" in parts or "goals" in parts:
+            return "DOMAIN:CONV_TASK"
+        if "guidance" in parts:
+            return "DOMAIN:CONV_GUIDANCE"
+        return "DOMAIN:CONV_OTHER"
+    if "compact" in parts:
+        return "DOMAIN:COMPACT"
+    if "subagents" in parts or "runs" in parts:
+        return "DOMAIN:SUBAGENT"
+    if "scheduler" in parts:
+        return "DOMAIN:SCHEDULER"
+    if "memory" in parts:
+        return "DOMAIN:MEMORY"
+    if "archive" in parts:
+        return "DOMAIN:ARCHIVE"
+    if "gateway" in parts:
+        return "DOMAIN:GATEWAY_OTHER"
+    return "DOMAIN:JSON_OTHER"
 
 
 def lock_wait_start(kind: str = "thread") -> int | None:
@@ -88,12 +163,17 @@ def record_lock_timing(level, kind: str, started_at: int | None, acquired_at: in
     if started_at is None or kind not in ("thread", "file"):
         return
     ended_at = time.monotonic_ns()
-    key = (LockLevel(level).name if level in _TIMING_LEVELS else "UNCATEGORISED", kind)
+    label = _timing_level_label(level)
+    key = (label, kind)
     guard, rows = _TIMING_SHARDS[threading.get_native_id() % len(_TIMING_SHARDS)]
     with guard:
         distributions = rows.get(key)
         if distributions is None:
-            distributions = rows[key] = (_TimingDistribution(), _TimingDistribution(), _TimingDistribution())
+            if len(rows) >= _MAX_TIMING_KEYS_PER_SHARD:
+                key = ("OTHER", kind)
+                distributions = rows.get(key)
+            if distributions is None:
+                distributions = rows[key] = (_TimingDistribution(), _TimingDistribution(), _TimingDistribution())
         wait, hold, failed_wait = distributions
         if acquired_at is None:
             failed_wait.observe(max(0, ended_at - started_at))
@@ -129,7 +209,11 @@ def path_category(path, level):
 
 def category_for_path(path, category):
     selected = _PATH_CATEGORY.get()
-    return selected[1] if category is None and selected is not None and str(path.absolute()) == selected[0] else category
+    if category is None and selected is not None and str(path.absolute()) == selected[0]:
+        return selected[1]
+    if category is not None:
+        return category
+    return _classify_path_domain(path)
 
 
 @dataclass
@@ -187,7 +271,8 @@ def _stack() -> tuple[str, ...]:
 
 def _violation(reason: str, level, held: HeldLock | None = None) -> None:
     global _LAST
-    detail = {"reason": reason, "level": int(level) if level is not None else None,
+    rank = _lock_level_for_rank(level)
+    detail = {"reason": reason, "level": int(rank) if rank is not None else None,
               "held_level": int(held.level) if held is not None and held.level is not None else None,
               "acquire_stack": _stack(), "held_stack": held.stack if held is not None else ()}
     with _STATS_LOCK:
@@ -198,23 +283,25 @@ def _violation(reason: str, level, held: HeldLock | None = None) -> None:
 
 
 def check_order(level, lock_id: int, *, try_acquire: bool) -> None:
-    if try_acquire or level is None:
+    rank = _lock_level_for_rank(level)
+    if try_acquire or rank is None:
         return
     entries = held_locks()
     if any(entry.lock_id == lock_id for entry in entries):
         return
     other = max((entry for entry in entries if entry.level is not None),
                 key=lambda entry: entry.level, default=None)
-    if other is not None and level <= other.level:
-        _violation("blocking_lock_order", level, other)
+    if other is not None and rank <= other.level:
+        _violation("blocking_lock_order", rank, other)
 
 
 def note_acquired(level, lock_id: int, *, try_acquire: bool) -> None:
-    check_order(level, lock_id, try_acquire=try_acquire)
+    rank = _lock_level_for_rank(level)
+    check_order(rank, lock_id, try_acquire=try_acquire)
     entries = getattr(_LOCAL, "held", None)
     if entries is None:
         entries = _LOCAL.held = []
-    entry = HeldLock(lock_id, level, try_acquire, _stack() if _STRICT else ())
+    entry = HeldLock(lock_id, rank, try_acquire, _stack() if _STRICT else ())
     if _STRICT:
         try:
             loop = asyncio.get_running_loop()
@@ -230,7 +317,7 @@ def note_acquired(level, lock_id: int, *, try_acquire: bool) -> None:
         counters = _register_thread_counters()
     counters[0] += 1
     counters[1] += int(try_acquire)
-    counters[2] += int(level is None)
+    counters[2] += int(rank is None)
 
 
 def note_released(lock_id: int) -> None:
