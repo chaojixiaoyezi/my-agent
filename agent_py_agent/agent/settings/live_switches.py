@@ -84,7 +84,9 @@ LIVE_SWITCH_KEYS = frozenset({
 }) | DEPLOY_LIVE_SWITCH_KEYS
 
 _BACKGROUND_IDLE_POLICY_KEY = "background_agent_idle_retire_hours"
-_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | frozenset({_BACKGROUND_IDLE_POLICY_KEY})
+_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | frozenset({
+    _BACKGROUND_IDLE_POLICY_KEY, "feishu_login_username_policy",
+})
 
 _AUTH_KEYS = frozenset({"auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
                         "gateway_edge_identity_required"})

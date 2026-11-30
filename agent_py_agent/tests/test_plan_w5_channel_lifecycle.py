@@ -161,6 +161,7 @@ def test_local_and_scale_read_same_store_and_recheck_before_business(tmp_path, m
     with pytest.raises(RuntimeError, match='FEISHU_SESSION'):
         pool._run_conversation_turn(agent, message, TraceContext('1' * 32, '2' * 16))
     assert len(calls) == 2 and all(not item.allowed and item.locked for item in calls)
+    adapter._unlock.store.write_credentials('ou_one', login_username='resume-one')
     adapter._unlock.store.record_activity('ou_one')
     assert admission.admission_from_config(config, 'ou_one').allowed
     assert admission.admission_from_config(config, 'ou_other', is_group=True).allowed
@@ -232,6 +233,7 @@ def test_scale_admission_uses_canonical_environment_and_expanded_home(tmp_path, 
     root = tmp_path / '.w5-lock' if configured else tmp_path / 'env-root'
     store = SessionLockStore(root / 'session_lock' / 'private_chat_locks.db')
     store.set_password_hash('ou_canonical', 'synthetic-hash')
+    store.write_credentials('ou_canonical', login_username='canonical')
     store.record_activity('ou_canonical')
     config = SimpleNamespace(my_agent_home=configured, feishu_session_lock_enabled=True)
     assert admission_from_config(config, 'ou_canonical').allowed

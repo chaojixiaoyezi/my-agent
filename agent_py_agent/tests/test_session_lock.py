@@ -152,13 +152,13 @@ def test_build_password_card_modes():
         assert submit["value"][PWD_ACTION_FIELD] == action
         assert submit["value"]["user_id"] == "u1"
         # 所有密码输入框必须是密文模式(input_type=password → 显示 • 圆点,不明文)。
-        pwd_inputs = [e for e in form["elements"] if e.get("tag") == "input"]
+        pwd_inputs = [e for e in form["elements"] if e.get("name") in {"pwd", "old_pwd", "new_pwd"}]
         assert pwd_inputs and all(e.get("input_type") == "password" for e in pwd_inputs)
     # change 卡有旧+新两个输入框
     change = build_password_card(mode="change", user_id="u1")
     form = next(e for e in change["elements"] if e.get("tag") == "form")
     names = {e.get("name") for e in form["elements"] if e.get("tag") == "input"}
-    assert names == {"old_pwd", "new_pwd"}
+    assert names == {"old_pwd", "new_pwd", "login_username"}
 
 
 def test_is_password_action():
@@ -224,7 +224,8 @@ def test_adapter_first_contact_requires_setup_then_resumes_message(tmp_path):
     assert sent == [("ou_x", "set")]
     assert received == []
     response = _signed_password_action(adapter,{"value": {"session_lock_action": "pwd_set", "user_id": "ou_x"},
-                                           "form_value": {"pwd": "Abcd1234"}, "operator_open_id": "ou_x"})
+                                           "form_value": {"pwd": "Abcd1234", "login_username": "test-user"},
+                                           "operator_open_id": "ou_x"})
     assert response["toast"]["type"] == "success"
     assert ready.wait(2)
     assert received == [original]
@@ -250,7 +251,7 @@ def test_card_action_returns_inplace_replacement_not_new_message(tmp_path):
 
     a = FeishuAdapter(config={"feishu_session_lock_enabled": True, "my_agent_home": tempfile.mkdtemp()})
     norm = {"value": {"session_lock_action": "pwd_set", "user_id": "ou_x"},
-            "form_value": {"pwd": "Abcd1234"}, "operator_open_id": "ou_x"}
+            "form_value": {"pwd": "Abcd1234", "login_username": "test-user"}, "operator_open_id": "ou_x"}
     resp = _signed_password_action(a,norm)
     # 返回就地替换响应(dict),而不是 None(None → 另发消息老路 → 原卡残留)
     assert isinstance(resp, dict)
@@ -310,6 +311,7 @@ def _locked_adapter(tmp_path):
 
     adapter = FeishuAdapter(config={"my_agent_home": str(tmp_path)})
     adapter._unlock.set_password("ou_owner", "Abcd1234")
+    adapter._unlock.store.write_credentials("ou_owner", login_username="existing-owner")
     adapter._unlock.store.record_activity(
         "ou_owner",
         now=time.time() - 4 * 60 * 60,

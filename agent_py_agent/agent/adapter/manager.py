@@ -573,13 +573,12 @@ class _ChannelIngressCoordinator:
             return submit_channel_observation(self._manager, record.gateway_payload)
         # 入站与队列执行有时间差，业务提交前从原 Store 再查一次，不能沿用受理时的放行结论。
         if record.channel == 'feishu':
-            from ..session_lock.admission import check_session_admission
+            from .feishu import feishu_session_admission
 
             adapter = self._manager._adapters.get(record.channel)
-            metadata = record.metadata
-            admission = check_session_admission(getattr(adapter, '_unlock', None), record.user_id,
-                is_group=metadata.get('feishu_chat_type') == 'group',
-                enabled=getattr(adapter, '_session_lock_enabled', True))
+            admission = feishu_session_admission(
+                adapter, record.user_id, is_group=record.metadata.get('feishu_chat_type') == 'group',
+            )
             if not admission.allowed:
                 raise RuntimeError(admission.reason_code)
         try:

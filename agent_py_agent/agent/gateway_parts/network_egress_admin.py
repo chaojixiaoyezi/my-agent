@@ -18,6 +18,12 @@ from ..contracts.gates.network_safety import (
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import validate_local_user_id
 from ..user_space.local_user_store import LocalUserStore, parse_local_user
+from ..user_space.managed_owner_identity import (
+    ManagedOwnerIdentityError,
+    ManagedOwnerIdentitySnapshot,
+    managed_owner_identity_view,
+    resolve_managed_owner_target,
+)
 from ..user_space.owner_policy import (
     OwnerNetworkUpdateError,
     cas_update_owner_network_permissions,
@@ -30,24 +36,41 @@ MAX_EGRESS_ADMIN_PAGE_SIZE = 100
 
 
 class NetworkEgressAdminError(RuntimeError):
-    def __init__(self, status, code, next_action, *, effect="not_started", digest="", retry=False, field=""):
+    def __init__(self, status, code, next_action, *, effect="not_started", digest="", retry=False, field="", details=None):
         super().__init__(code)
         self.status, self.code, self.effect = status, code, effect
         self.next_action, self.digest, self.retry, self.field = next_action, digest, retry, field
+        self.details = details or {}
 
 
 def invalid_request(field, next_action, *, code="INVALID_NETWORK_POLICY_REQUEST"):
     return NetworkEgressAdminError(422, code, next_action, field=field)
 
 
-def checked_owner_id(owner_id):
+def _identity_error(exc):
+    return NetworkEgressAdminError(
+        exc.status, exc.code, exc.next_action, effect=exc.outcome, field="owner_id",
+        retry=exc.status == 503 and exc.outcome == "not_started", details=exc.details,
+    )
+
+
+def _resolve_owner_target(root, target, *, ordinary_user_only=False):
+    if type(target) is not str or not target.strip():
+        raise invalid_request("owner_id", "请传有效的 owner_id、login_username、open_id 或唯一显示名。")
     try:
-        if type(owner_id) is not str:
-            raise ValueError
-        owner_identity_from_owner_id(owner_id)
-    except (TypeError, ValueError) as exc:
-        raise invalid_request("owner_id", "请从列表复制规范 owner_id，不能使用目录路径。") from exc
+        owner_id = resolve_managed_owner_target(root, target)
+    except ManagedOwnerIdentityError as exc:
+        raise _identity_error(exc) from exc
+    if ordinary_user_only and owner_identity_from_owner_id(owner_id).owner_kind != "user":
+        raise invalid_request("owner_id", "请指定普通用户的 owner_id、login_username、open_id 或唯一显示名。")
     return owner_id
+
+
+def _owner_view(root, owner_id, *, snapshot=None):
+    try:
+        return {**managed_owner_identity_view(root, owner_id, snapshot=snapshot), "owner_id": owner_id}
+    except ManagedOwnerIdentityError as exc:
+        raise _identity_error(exc) from exc
 
 
 def _explicit_policy(raw):
@@ -58,7 +81,7 @@ def _explicit_policy(raw):
             for key in raw}
 
 
-def _policy_view(owner_id, snapshot, policy):
+def _policy_view(identity, snapshot, policy):
     # 内容只按出站投影白名单发布，无权限文档全文、路径、凭据或私钥。
     report = snapshot.report
     network = report.payload.get("network")
@@ -66,7 +89,7 @@ def _policy_view(owner_id, snapshot, policy):
     enabled = policy is not None and (not isinstance(network, dict) or network["enabled"])
     effect = policy.to_record() if policy is not None else {}
     return {
-        "owner_id": owner_id,
+        **identity,
         "network": {"enabled": enabled, "egress": explicit},
         "effective_mode": effect.get("mode") if enabled else "disabled",
         "allow": effect.get("allow", ()) if enabled else (),
@@ -101,11 +124,16 @@ def _local_account(root, owner_id):
         raise NetworkEgressAdminError(503, "OWNER_PERMISSIONS_UNAVAILABLE", "请核对受管 owner 的登记和目录身份。") from exc
 
 
-def get_owner_network(root, owner_id):
-    checked_owner_id(owner_id)
+def get_owner_network(root, owner_id, *, ordinary_user_only=False):
+    owner_id = _resolve_owner_target(root, owner_id, ordinary_user_only=ordinary_user_only)
+    return _get_canonical_owner_network(root, owner_id)
+
+
+def _get_canonical_owner_network(root, owner_id, *, identity_snapshot=None):
     account, diagnostic = _local_account(root, owner_id)
     if diagnostic is not None:
-        return {"owner_id": owner_id, "owner_status": account.status,
+        identity = _owner_view(root, owner_id, snapshot=identity_snapshot)
+        return {**identity, "owner_status": account.status,
                 "network": {"enabled": False, "egress": None}, "effective_mode": "disabled",
                 "allow": (), "deny": (), "denied_ports": (), "source": "unavailable", "permissions_sha256": None,
                 "diagnostics": [{"error_code": diagnostic, "field": "owner_id"}]}
@@ -115,7 +143,8 @@ def get_owner_network(root, owner_id):
         raise NetworkEgressAdminError(404, "OWNER_NOT_FOUND", "请从网络策略列表选择已建立的 owner。") from exc
     except OSError as exc:
         raise NetworkEgressAdminError(503, "OWNER_PERMISSIONS_UNAVAILABLE", "请核对原 owner 目录的身份和可读性。") from exc
-    view = _policy_view(owner_id, snapshot, policy)
+    identity = _owner_view(root, owner_id, snapshot=identity_snapshot)
+    view = _policy_view(identity, snapshot, policy)
     if account is not None:
         view["owner_status"] = account.status
     return view
@@ -193,9 +222,10 @@ def list_owner_network(root, *, limit, cursor):
 
     after = _decode_owner_cursor(cursor)
     rows = []
+    identities = ManagedOwnerIdentitySnapshot(root)
     if after is None:
         try:
-            rows.append(get_owner_network(root, "local/main"))
+            rows.append(_get_canonical_owner_network(root, "local/main", identity_snapshot=identities))
         except NetworkEgressAdminError as exc:
             if exc.status != 404:
                 raise
@@ -207,7 +237,7 @@ def list_owner_network(root, *, limit, cursor):
         ids, marker, scanning = _registered_page(root, after, remaining)
         for uid in ids:
             try:
-                rows.append(get_owner_network(root, f"local/{uid}"))
+                rows.append(_get_canonical_owner_network(root, f"local/{uid}", identity_snapshot=identities))
             except NetworkEgressAdminError as exc:
                 if exc.status != 404:
                     raise
@@ -217,12 +247,16 @@ def list_owner_network(root, *, limit, cursor):
     if len(rows) == limit:
         return _list_result(rows, after)
     page = discover_owner_home_page(root / "owners", limit=limit - len(rows), after_cursor=after)
-    for target in page.targets:
-        if target.identity.provider == "local" and target.identity.owner_kind == "user":
-            continue  # 本地普通用户仅以原登记投影。
-        owner = resolve_owner_home(root, target.identity)
+    # 本地普通用户仅以原登记投影，飞书账号名按当前页批量读取。
+    owners = [
+        resolve_owner_home(root, target.identity)
+        for target in page.targets
+        if (target.identity.provider, target.identity.owner_kind) != ("local", "user")
+    ]
+    identities.prefetch(owner.owner_id for owner in owners)
+    for owner in owners:
         try:
-            rows.append(get_owner_network(root, owner.owner_id))
+            rows.append(_get_canonical_owner_network(root, owner.owner_id, identity_snapshot=identities))
         except NetworkEgressAdminError as exc:
             if exc.status != 404:
                 raise
@@ -244,15 +278,16 @@ def _broker_view():
     return out
 
 
-def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authorize=None):
+def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authorize=None, ordinary_user_only=False):
     from ..attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
 
     if type(data) is not dict or set(data) != {"owner_id", "expected_sha256", "enabled", "egress"}:
         raise invalid_request("body", "请求必须且只能含 owner_id、expected_sha256、enabled 和 egress。")
-    owner_id = checked_owner_id(data["owner_id"])
+    if authorize is not None:
+        authorize()
+    owner_id = _resolve_owner_target(root, data["owner_id"], ordinary_user_only=ordinary_user_only)
+
     def verify_owner():
-        if authorize is not None:
-            authorize()
         _account, diagnostic = _local_account(root, owner_id)
         if diagnostic is not None:
             raise NetworkEgressAdminError(503, diagnostic, "请通过原账号生命周期核对或恢复 owner 目录。")
@@ -283,6 +318,14 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authori
                     raise invalid_request(f"egress.{field}", hint, code="OWNER_NETWORK_EGRESS_INVALID") from exc
         raise invalid_request("egress", "请只使用 mode、allow、deny、denied_ports。",
                               code="OWNER_NETWORK_EGRESS_INVALID") from exc
+    # 在文件锁外先准备公开身份投影，以固定目标执行 CAS 和持久审计。
+    identity = _owner_view(root, owner_id)
+
+    def verify_commit_authority():
+        if authorize is not None:
+            authorize()
+        verify_owner()
+
     def append_audit(intent):
         try:
             EgressAuditStore(root).append_policy_update(**{
@@ -296,7 +339,7 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authori
     try:
         after, changed, recovered = cas_update_owner_network_permissions(
             root, owner_id, expected_sha256=expected, enabled=enabled, egress=egress,
-            actor_owner_id=actor_owner_id, append_audit=append_audit, verify_owner=verify_owner, deadline_s=deadline_s,
+            actor_owner_id=actor_owner_id, append_audit=append_audit, verify_owner=verify_commit_authority, deadline_s=deadline_s,
         )
     except FileNotFoundError as exc:
         raise NetworkEgressAdminError(404, "OWNER_NOT_FOUND", "请从网络策略列表选择已建立的 owner。") from exc
@@ -316,7 +359,7 @@ def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authori
         raise invalid_request("egress", "无法保存出站策略，请核对字段和条目大小后重新读取摘要再提交。") from exc
 
     policy = resolve_network_egress_policy(after.report.payload["network"].get("egress"), local_admin=owner_id == "local/main")
-    return {"policy": _policy_view(owner_id, after, policy), "changed": changed, "audit_recovered": recovered,
+    return {"policy": _policy_view(identity, after, policy), "changed": changed, "audit_recovered": recovered,
             "effect_outcome": "committed" if changed or recovered else "not_started"}
 
 
@@ -328,7 +371,7 @@ def list_egress_audit(root, *, owner_id, decision, limit, cursor):
     )
 
     if owner_id is not None:
-        checked_owner_id(owner_id)
+        owner_id = _resolve_owner_target(root, owner_id)
     if decision not in {None, "allow", "deny", "error"}:
         raise invalid_request("decision", "请使用 allow、deny 或 error。")
     try:

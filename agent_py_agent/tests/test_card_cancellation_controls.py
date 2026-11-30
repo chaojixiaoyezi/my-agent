@@ -79,13 +79,15 @@ def test_password_nonce_replacement_and_cancel_submit_race(tmp_path):
     bind_password_card(adapter,payload,{'message_id':'om_new','chat_id':'oc_private'})
     assert adapter._handle_card_action(norm)['toast']['type']=='error'
     cancel={**norm,'message_id':'om_new','value':{**norm['value'],'reference':reference}}
-    submit={**cancel,'value':{**cancel['value'],'session_lock_action':'pwd_set'},'form_value':{'pwd':'SyntheticPassword123'}}
+    submit={**cancel,'value':{**cancel['value'],'session_lock_action':'pwd_set'},
+        'form_value':{'pwd':'SyntheticPassword123','login_username':'test-owner'}}
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(adapter._handle_card_action,[cancel,submit]))
     assert sum(result['toast']['type']=='success' for result in results)==1
     with adapter._unlock.store._connect() as connection:
-        row=connection.execute('SELECT card_status,password_hash FROM private_chat_locks WHERE user_id=?',('ou_owner',)).fetchone()
+        row=connection.execute('SELECT card_status,password_hash,login_username FROM private_chat_locks WHERE user_id=?',('ou_owner',)).fetchone()
     assert bool(row['password_hash'])==(row['card_status']=='completed')
+    assert row['login_username']==('test-owner' if row['card_status']=='completed' else None)
 
 
 def test_approval_cancel_is_distinct_from_denial_and_replays_without_unlock(background):

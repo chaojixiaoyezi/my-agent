@@ -30,6 +30,7 @@ EFFECT_NEXT_SESSION = "next_session"
 EFFECT_GATEWAY_RESTART = "restart_gateway"
 # 用到时按文件现读的项（如 learnpack 两个自动装开关）：保存即生效。
 EFFECT_IMMEDIATE = "immediate"
+FEISHU_LOGIN_USERNAME_POLICIES = ("required", "on_unlock", "optional")
 
 _EFFECT_TEXT = {
     EFFECT_NEXT_SESSION: "保存后对**下一次新建会话**生效；当前正在跑的会话仍用已加载的值。",
@@ -180,6 +181,12 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
         key="enable_self_learning",
         describe="自学习与后台生命周期维护总开关（默认 true）；关闭后暂停后台自动总结与自动维护，人工显式操作仍可用",
         validate=lambda value: (True, "", value),
+        effect=EFFECT_IMMEDIATE,
+    ),
+    "feishu_login_username_policy": TunableSpec(
+        key="feishu_login_username_policy",
+        describe="飞书私聊已设密码的用户补设登录账号名的时机",
+        validate=_choice(FEISHU_LOGIN_USERNAME_POLICIES),
         effect=EFFECT_IMMEDIATE,
     ),
     "self_learning_maintenance_mode": TunableSpec(

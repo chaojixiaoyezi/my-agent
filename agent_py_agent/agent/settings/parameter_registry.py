@@ -416,6 +416,9 @@ def parameter_registry() -> dict[str, ParameterSpec]:
             item.default_factory() if item.default_factory is not MISSING else None)
         value_type = _value_type(default, item.type)
         owner_module, reader = readers.get(item.name, ("", ""))
+        value_range = _range_text(*item.metadata["bounds"]) if "bounds" in item.metadata else range_texts.get(item.name, "")
+        if "choices" in item.metadata:
+            value_range = "|".join(item.metadata["choices"])
         registry[item.name] = ParameterSpec(
             key=item.name, default=default, value_type=value_type,
             description=descriptions.get(item.name, ""), category=category_for(item.name),
@@ -423,7 +426,7 @@ def parameter_registry() -> dict[str, ParameterSpec]:
             effect=item.metadata.get("effect", TUNABLE_KEYS[item.name].effect if item.name in TUNABLE_KEYS else EFFECT_GATEWAY_RESTART),
             common=item.name in COMMON_KEYS,
             unit=item.metadata.get("unit", unit_for_key(item.name)),
-            range=item.metadata.get("range", _range_text(*item.metadata["bounds"]) if "bounds" in item.metadata else range_texts.get(item.name, "")),
+            range=item.metadata.get("range", value_range),
             owner_module="adapter" if item.name in _CHANNEL_PRESENTATION_KEYS else owner_module,
             reader="宿主通道首发策略（冻结后不迁移展示类型）" if item.name in _CHANNEL_PRESENTATION_KEYS else reader,
         )

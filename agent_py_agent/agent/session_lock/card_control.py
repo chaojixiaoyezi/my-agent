@@ -16,6 +16,7 @@ from ..user_space.interaction_actor_audit import (
 )
 from ..user_space.interaction_refs import sign_interaction_reference, verify_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from .feishu_cards import PASSWORD_MODE_ACTIONS, password_card_username_field
 
 _COLUMNS={'card_nonce':"TEXT NOT NULL DEFAULT ''",'card_mode':"TEXT NOT NULL DEFAULT ''",
     'card_status':"TEXT NOT NULL DEFAULT ''",'card_expires_at':'REAL NOT NULL DEFAULT 0',
@@ -41,20 +42,31 @@ def _lock(store,user):
 
 # LLM: 新卡替换同用户旧nonce，签名固定个人owner/actor/mode；不自动解锁、首设或记录活跃。
 # 函数用途: 在原用户行登记一张待输入卡并返回签名，不发送网络请求。
-def prepare_password_card(adapter,user,mode):
-    if mode not in {'set','unlock','change'} or not user:
+def prepare_password_card(adapter,user,mode,*,username_field=None):
+    if mode not in PASSWORD_MODE_ACTIONS or not user:
         raise ValueError('密码卡模式无效')
     store=adapter._unlock.store
     owner={'provider':'feishu','owner_kind':'user','owner_id':user}
     home=resolve_owner_home(adapter.my_agent_home,OwnerIdentity(**owner)).home_dir
-    payload={'kind':'session_password','channel':'feishu','owner':owner,'actor_id':user,
-             'nonce':uuid.uuid4().hex,'mode':mode,'expires_at':time.time()+600}
-    reference=sign_interaction_reference(home,payload)
-    with _lock(store,user),store._connect() as conn:
-        conn.execute("INSERT INTO private_chat_locks(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING",(user,))
-        conn.execute("UPDATE private_chat_locks SET card_nonce=?,card_mode=?,card_status='pending',card_expires_at=?,card_message_id='',card_chat_id='',card_actor_json='{}' WHERE user_id=?",
-            (payload['nonce'],mode,payload['expires_at'],user))
-        conn.commit()
+    payload = {
+        'kind': 'session_password', 'channel': 'feishu', 'owner': owner, 'actor_id': user,
+        'nonce': uuid.uuid4().hex, 'mode': mode, 'expires_at': time.time() + 600,
+        'username_field': password_card_username_field(mode, username_field),
+    }
+    with _lock(store, user):
+        if mode == 'set_username':
+            # 绑定后又清空时，即使账号名再次为空，旧的免密补设卡也必须重新打开。
+            payload['username_revision'] = store.credential_snapshot(user).username_revision
+        reference = sign_interaction_reference(home, payload)
+        with store._connect() as conn:
+            conn.execute("INSERT INTO private_chat_locks(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (user,))
+            conn.execute(
+                """UPDATE private_chat_locks
+                   SET card_nonce=?, card_mode=?, card_status='pending', card_expires_at=?,
+                       card_message_id='', card_chat_id='', card_actor_json='{}'
+                   WHERE user_id=?""",
+                (payload['nonce'], mode, payload['expires_at'], user),
+            )
     return reference,payload
 
 
@@ -63,7 +75,7 @@ def prepare_password_card(adapter,user,mode):
 def bind_password_card(adapter,payload,receipt):
     store=adapter._unlock.store
     with _lock(store,payload['actor_id']),store._connect() as conn:
-        conn.execute('UPDATE private_chat_locks SET card_message_id=?,card_chat_id=?,card_status=? WHERE user_id=? AND card_nonce=?',
+        conn.execute("UPDATE private_chat_locks SET card_message_id=?,card_chat_id=?,card_status=? WHERE user_id=? AND card_nonce=? AND card_status='pending' AND card_message_id='' AND card_chat_id=''",
             (str(receipt.get('message_id') or ''),str(receipt.get('chat_id') or ''),
              'pending' if receipt.get('message_id') and receipt.get('chat_id') else 'failed',payload['actor_id'],payload['nonce']))
         conn.commit()
@@ -71,7 +83,7 @@ def bind_password_card(adapter,payload,receipt):
 
 # LLM: SDK身份、MAC及真实卡回执先核对；取消可过期且只退休本nonce，提交与取消同锁，不能取消已完成密码动作。
 # 函数用途: 处理密码卡一次明确动作，密码值仅瞬时交原服务，不落状态/审计/回复。
-def resolve_password_card(adapter,norm,value):
+def resolve_password_card(adapter, norm, value, *, require_username=False, require_username_if_unbound=False):
     from .feishu_cards import PasswordActionOutcome, password_action_outcome
     actor=str(norm.get('operator_open_id') or '')
     decision='cancel' if value.get('session_lock_action')=='pwd_cancel' else 'submit'
@@ -79,7 +91,8 @@ def resolve_password_card(adapter,norm,value):
         channel='feishu',actor_id=actor,decision=decision)
     if payload.get('kind')!='session_password' or value.get('user_id')!=actor:
         raise ValueError('密码卡身份不匹配')
-    expected={'set':'pwd_set','unlock':'pwd_unlock','change':'pwd_change'}.get(payload.get('mode'))
+    mode=payload.get('mode')
+    expected=PASSWORD_MODE_ACTIONS.get(mode)
     if decision!='cancel' and value.get('session_lock_action')!=expected:
         raise ValueError('密码动作不匹配')
     store=adapter._unlock.store
@@ -94,8 +107,16 @@ def resolve_password_card(adapter,norm,value):
             return PasswordActionOutcome(False,'原卡已处理，取消没有撤销或修改已完成的操作。')
         host=interaction_audit_host(adapter.my_agent_home,payload['owner'])
         facts=record_interaction_actor(host,payload,decision='cancel' if decision=='cancel' else expected,actor=actor)
-        result=(PasswordActionOutcome(True,interaction_actor_text(facts)+' 已取消这张输入卡；锁和密码未改变。')
-            if decision=='cancel' else password_action_outcome(adapter._unlock,value,norm.get('form_value') or {}))
+        if decision=='cancel':
+            result=PasswordActionOutcome(True,interaction_actor_text(facts)+' 已取消这张输入卡；锁和密码未改变。')
+        else:
+            username_field=password_card_username_field(mode,payload.get('username_field','none'))
+            result=password_action_outcome(
+                adapter._unlock,value,norm.get('form_value') or {},username_field=username_field,
+                username_revision=payload.get('username_revision'),
+                require_username=require_username and mode in {'set','unlock'},
+                require_username_if_unbound=require_username_if_unbound,
+            )
         status='cancelled' if decision=='cancel' else 'completed' if result.ok else 'pending'
         with store._connect() as conn:
             conn.execute('UPDATE private_chat_locks SET card_status=?,card_actor_json=? WHERE user_id=? AND card_nonce=?',

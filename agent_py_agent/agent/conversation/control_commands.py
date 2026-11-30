@@ -626,17 +626,30 @@ _APPROVE_USAGE = "用法：/approve <管理员密码> 批准本会话当前唯�
 _DENY_USAGE = "用法：/deny（拒绝本会话当前唯一等待确认的操作，不需要密码）"
 _REDACTED_SECRET = "******"
 _USERS_USAGE = ("用法（仅管理员）：/users list；/users info <用户名>；/users create <用户名> <密码> [显示名称]；"
-                "/users password <用户名> <新密码>；/users enable <用户名>；/users disable <用户名> [原因]。密码不能含空白。")
+                "/users password <用户名> <新密码>；/users enable <用户名>；/users disable <用户名> [原因]。密码不能含空白。"
+                "飞书登录账号名：/users feishu-info <目标>；/users feishu-bind <目标> <账号名>；"
+                "/users feishu-clear <目标>。目标支持规范 Owner ID、open_id、登录账号名或唯一显示名，含空格时加引号。")
 
 
 # LLM: 密码仅在 value 中保留；无效 create/password 也保留操作标记以确保回执脱敏，别名统一到标准动作。
-# 函数用途: 解析用户管理的六种语法，不执行或推断管理员身份。
+# 函数用途: 解析本地用户和飞书登录账号名管理，不推断管理员身份。
 def _users_command(raw_arg: str | None) -> ConversationControlCommand:
     raw = str(raw_arg or "").strip()
     parts = raw.split()
     head = parts[0].casefold() if parts else "list"
     operation = {"get": "info", "show": "info", "passwd": "password", "set-password": "password",
                  "reset-password": "password"}.get(head, head)
+    if operation in {"feishu-info", "feishu-bind", "feishu-clear"}:
+        try:
+            quoted = shlex.split(raw)
+        except ValueError:
+            quoted = []
+        required = 3 if operation == "feishu-bind" else 2
+        valid = len(quoted) == required and all(quoted[1:]) and "\n" not in raw and "\r" not in raw
+        return ConversationControlCommand(
+            "users", value=shlex.join([operation, *quoted[1:]]) if valid else "",
+            operation=operation, name=quoted[1] if valid else "", valid=valid, usage=_USERS_USAGE,
+        )
     count = len(parts)
     valid = {"list": count <= 1, "info": count == 2, "create": count >= 3, "password": count == 3,
              "enable": count == 2, "disable": count >= 2}.get(operation, False)

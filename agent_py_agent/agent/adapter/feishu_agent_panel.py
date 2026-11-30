@@ -1207,22 +1207,28 @@ def _fetch_panel_data(
 
 
 def _check_session_lock(adapter: Any, actor: str) -> dict[str, Any] | None:
-    """检查私聊会话锁状态；锁定则发送密码卡并阻断面板操作。"""
+    """面板执行前应用与私聊入站相同的认证和账号名政策。"""
     try:
-        if not getattr(adapter, "_session_lock_enabled", True):
-            return None
-        from ..session_lock import admission
+        from .feishu import (
+            _send_session_password_card,
+            feishu_session_admission,
+            session_password_card_mode,
+        )
 
-        status = admission.check_session_admission(getattr(adapter, "_unlock", None), actor)
-        if status.locked or status.requires_password_setup:
-            mode = "set" if status.requires_password_setup else "unlock"
+        status = feishu_session_admission(adapter, actor)
+        mode = session_password_card_mode(status)
+        if mode:
             send_pwd = getattr(adapter, "_send_password_card", None)
             if callable(send_pwd):
                 send_pwd(actor, mode)
             else:
-                from .feishu import _send_session_password_card
                 _send_session_password_card(adapter, actor, mode)
-            return {"toast": {"type": "warning", "content": "当前私聊已锁定，请先在密码卡完成解锁后再操作面板。"}}
+            text = "当前私聊已锁定，请先在密码卡完成解锁后再操作面板。"
+            if mode == "set_username":
+                text = "请先在私聊完成登录账号名设置，再操作面板。"
+            elif mode == "set":
+                text = "请先在私聊密码卡设置解锁密码，再操作面板。"
+            return {"toast": {"type": "warning", "content": text}}
         if status.allowed:
             return None
     except Exception as exc:

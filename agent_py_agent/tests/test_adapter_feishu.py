@@ -343,7 +343,7 @@ class TestFeishuLifecycle:
                             "user_id": "ou_webhook",
                             "reference": reference,
                         },
-                        "form_value": {"pwd": "Abcd1234"},
+                        "form_value": {"pwd": "Abcd1234", "login_username": "webhook-user"},
                     },
                 },
             }
@@ -357,6 +357,7 @@ class TestFeishuLifecycle:
                 body = json.loads(response.read().decode("utf-8"))
             assert body["card"]["data"]["header"]["template"] == "green"
             assert adapter._unlock.store.has_password("ou_webhook") is True
+            assert adapter._unlock.store.login_username("ou_webhook") == "webhook-user"
             with adapter._unlock.store._connect() as conn:
                 row = conn.execute("SELECT card_nonce,card_status FROM private_chat_locks WHERE user_id=?", ("ou_webhook",)).fetchone()
             assert row["card_nonce"] == pending["nonce"]

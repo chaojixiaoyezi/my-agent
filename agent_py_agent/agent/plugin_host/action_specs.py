@@ -107,6 +107,17 @@ def _conversation_specs() -> list[ActionSpec]:
 def _user_specs() -> list[ActionSpec]:
     uid = {"user_id": text(64, 3, r"^[a-z][a-z0-9_-]{2,63}$")}
     revision = {"expected_revision": integer(2**63 - 1, 1)}
+    password = {"password": text(4096, 1)}
+    login_fields = {"tenant_or_app_key": {**text(256), "default": ""},
+                    "ttl_seconds": {**integer(604800, 1), "default": 86400}, "totp_code": text(64, 1)}
+    source = {"enum": ["local", "feishu"], "default": "local"}
+    user_id = {"user_id": text(256, 1)}
+    name = {"login_username": {**text(256, 1), "description": "飞书登录账号名，不区分大小写；与 user_id 二选一。"}}
+    auth_login = closed(password, {**login_fields, "account_source": source, **user_id, **name})
+    auth_login["oneOf"] = [
+        closed({**password, **user_id}, {**login_fields, "account_source": source}),
+        closed({**password, **name, "account_source": {"const": "feishu"}}, login_fields),
+    ]
     return [
         _spec("users.local.create", "write", "users.manage", closed(uid, {
             "display_name": {**text(80), "default": ""}, "quota": quota_schema(), "password": text(4096)}), "creatable_user manageable_user"),
@@ -119,10 +130,7 @@ def _user_specs() -> list[ActionSpec]:
         _spec("users.local.quota.get", "read", "users.manage", closed(uid), "manageable_user"),
         _spec("users.local.password.set", "write", "users.manage", closed({**uid, **revision,
                "password": text(4096, 1)}), "manageable_user"),
-        _spec("users.auth.login", "read", "users.manage", closed({"user_id": text(256, 1), "password": text(4096, 1)}, {
-            "account_source": {"enum": ["local", "feishu"], "default": "local"},
-            "tenant_or_app_key": {**text(256), "default": ""}, "ttl_seconds": {**integer(604800, 1), "default": 86400},
-            "totp_code": text(64, 1)})),
+        _spec("users.auth.login", "read", "users.manage", auth_login),
         _spec("users.auth.verify", "read", "users.manage", closed({"session_token": text(8192, 1)})),
     ]
 

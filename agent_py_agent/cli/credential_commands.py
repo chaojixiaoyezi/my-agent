@@ -10,7 +10,7 @@ from pathlib import Path
 # LLM: 只注册参数与处理器，解析阶段不读任何凭据。
 # 函数用途: 添加 credentials 子命令组。
 def add_credential_subcommands(sub: argparse._SubParsersAction) -> None:
-    credentials = sub.add_parser("credentials", help="列出、查询或撤销私人凭据记录（只显示元数据，不显示秘密）")
+    credentials = sub.add_parser("credentials", help="管理私人凭据记录及飞书登录账号名（只显示公开元数据）")
     actions = credentials.add_subparsers(dest="credentials_action", required=True)
     for name, text in (("list", "列出 owner 的全部凭据记录元数据"), ("status", "查询一条凭据记录"),
                        ("revoke", "撤销一条凭据：删除全部密文并标记 revoked")):
@@ -20,6 +20,55 @@ def add_credential_subcommands(sub: argparse._SubParsersAction) -> None:
         action.add_argument("--owner", default="", help="目标 owner（默认 local/main），如 providers/feishu/users/<id>")
         action.add_argument("--json", action="store_true", help="输出 JSON")
         action.set_defaults(func=cmd_credentials)
+    for name, text in (
+        ("feishu-info", "查看飞书登录账号名"),
+        ("feishu-bind", "绑定或修改飞书登录账号名"),
+        ("feishu-clear", "清除飞书登录账号名"),
+    ):
+        action = actions.add_parser(name, help=text)
+        action.add_argument("target", help="规范 owner_id、open_id、登录账号名或唯一显示名，含空格时加引号")
+        if name == "feishu-bind":
+            action.add_argument("login_username", help="新的登录账号名")
+        action.add_argument("--json", action="store_true", help="输出 JSON")
+        action.set_defaults(func=cmd_feishu_login_username)
+
+
+def cmd_feishu_login_username(args) -> int:
+    from ..agent.gateway_parts.users_control_service import (
+        FEISHU_LOGIN_USERNAME_OPERATIONS,
+        manage_feishu_login_username,
+        render_feishu_login_username,
+    )
+    from ..agent.plugin_host.errors import HostAPIError
+    from ..agent.user_space.home_layout import home_paths
+    from ..agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
+
+    action = FEISHU_LOGIN_USERNAME_OPERATIONS[args.credentials_action]
+    params = {"owner_id": args.target}
+    if args.credentials_action == "feishu-bind":
+        params["login_username"] = args.login_username
+    root_home = home_paths()
+    admin_home = home_paths_with_owner(root_home, resolve_owner_home(root_home.root, OwnerIdentity.local_main()))
+    try:
+        report = manage_feishu_login_username(admin_home, action, params)
+    except HostAPIError as error:
+        report = {"ok": False, "error_code": error.code, "message": error.message, "effect_outcome": error.outcome,
+                  **getattr(error, "details", {})}
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    elif report["ok"]:
+        print(render_feishu_login_username(report))
+    else:
+        print(f"{report['error_code']} · {report['effect_outcome']} · {report['message']}")
+        if "next_action" in report:
+            print(report["next_action"])
+        for candidate in report.get("candidates", ()):
+            print(f"- {candidate['owner_id']} · {candidate.get('login_username') or '未绑定'}")
+    return 0 if report["ok"] else 1
 
 
 # LLM: owner 只经原 resolver 解析且必须已存在，不新建目录；错误只输出固定码与异常类型，不回显路径或秘密。

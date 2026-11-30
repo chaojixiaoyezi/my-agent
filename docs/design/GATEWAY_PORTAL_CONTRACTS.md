@@ -1,5 +1,19 @@
 # 受信任门户的会话与出站管理接口
 
+## 飞书登录账号名
+
+飞书普通用户在机器人私聊用 `/account` 查看登录账号名，用 `/account set` 管理账号名，用 `/account password` 更改解锁密码。账号名取 2–32 位 ASCII 字母、数字、点、下划线或连字符，以字母或数字开头，去除首尾空白后统一存为小写。`admin`、`main`、`root`、`system`、`local`、`feishu`、`websoc`、`apagent`、`auditor` 和 `ingest` 为保留词。同名检测忽略大小写，且与本地普通账号互斥。已有账号名的修改要在卡片中验证当前解锁密码。密码只在密码框输入。
+
+`feishu_login_username_policy` 可经配置热更新。默认 `required` 在普通用户下次私聊时暂存消息。已解锁存量用户补设账号名，已锁定存量用户在同一张卡填写原密码和账号名，成功后续送原消息。`on_unlock` 在下一次闲置解锁时要求补设。`optional` 的解锁卡可以留空，仍可主动补设。已绑定的飞书管理员沿用纯密码卡。解除绑定后适用普通用户规则。
+
+受信任的门户调用插件宿主 `users.auth.login`，提交 `account_source="feishu"`、`password` 以及 `login_username` 或 `user_id` 中的一项。门户账号名表单用 `login_username`，由宿主忽略大小写匹配。既有 `user_id` 支持原 `open_id`、显式的 `providers/feishu/users/<open_id>` 和无冲突账号名。裸字符串与原 `open_id` 重合时，`user_id` 优先保留精确原 ID 的行为。未知账号名和错密统一返回 HTTP 401 `INVALID_CREDENTIALS`。登录页提示用户用飞书私聊设置的登录账号名与解锁密码登录，尚未设置时可先发私聊消息或 `/account`。
+
+`users.auth.login` 和 `users.auth.verify` 返回 `owner_id`、`open_id`、`login_username`、`display_name`、`revision` 及原有会话字段。门户已验证该会话后，转发业务请求时使用 `X-Channel: feishu` 和 `X-User-Id: <open_id>`，并保留原有传输凭据。门户应对飞书来源隐藏本地改密按钮，引导用户回飞书私聊。账号名存于 `session_lock/private_chat_locks.db`，不改变飞书 owner、历史、工作区或记忆目录。账号名修改或清空、密码修改均撤销旧 Web 会话。Web `admin` 使用原独立凭据，已绑定的飞书管理员通过普通飞书登录时仍返回 HTTP 403 `ADMIN_OWNER_FORBIDDEN`。
+
+管理员可以用 `my-agent credentials feishu-info|feishu-bind|feishu-clear`，或在原 `/users` 命令使用 `feishu-info <目标>`、`feishu-bind <目标> <登录账号名>`、`feishu-clear <目标>`。`admin_controls` 提供 `get_feishu_login_username`、`set_feishu_login_username` 和 `clear_feishu_login_username`。目标可以是规范 owner ID、飞书 `open_id`、账号名或全局唯一显示名，含空格的命令行目标使用引号。绑定与清除仅处理指定的既有飞书密码记录。
+
+飞书可信入站、卡片点击者及既有资料接口提供的显示名写入 `identity/provider_identity/feishu.jsonl`。账号名仍由原 SQLite 提供。管理列表、单条读取和策略回执只组合返回公开身份字段。重名或不同标识同字时返回 `OWNER_IDENTITY_AMBIGUOUS`、`effect_outcome="not_started"` 和可供核对的 `candidates`。管理员可用规范 owner ID 重试，也可用 `login_username:<账号名>`、`open_id:<飞书ID>` 或 `display_name:<显示名>` 明确指定标识类型。显示名匹配需要完整读到原身份来源，超出核验预算或来源损坏时仍可使用已知规范 owner ID。
+
 ## 受托只读
 
 门户先按自己的身份系统验证用户及 API Key。对审计角色或只读 Key，在原 Gateway 请求中显式提交 `"delegated_scope":{"mode":"read_only"}`。Gateway 的 G1／部署凭据校验传输来源。原生 Gateway 角色为 USER 和 ADMIN，上游 Key 到只读标记的绑定由受信任门户负责。应由门户按已验证身份构造委托字段和身份头。
@@ -48,6 +62,8 @@
 | `GET /admin/network-policies/get?owner_id=local%2Falice` | 查看指定 owner 的校验结果、策略来源与当前 `permissions_sha256`。 |
 | `POST /admin/network-policies/update` | 按当前权限文件指纹核验并原子更新 `enabled`、`egress`；保留其它权限字段。 |
 | `GET /admin/network-policies/audit` | 按可选 `owner_id`、`decision` 筛选，单页 `limit` 上限为 100，原样传回 `cursor` 续页。 |
+
+策略管理接收的 `owner_id` 参数也支持上述账号名、`open_id` 和全局唯一显示名。写入前解析并固定原规范 owner，继续核验前台管理员和 `expected_sha256`。成功回执带真实解析后的公开身份，出现歧义时保持权限文件及原审计账未动。
 
 管理员应先读取指定 owner，复制其 `permissions_sha256` 到更新体的 `expected_sha256`。权限文件此前不存在时取返回的 `absent`。例如停用一个已纳管 owner 的出站权限时，提交 `owner_id`、`expected_sha256`、`enabled=false` 和 `egress=null`。冲突返回 409，先复核最新值；无效策略返回 422，按字段诊断修正。云元数据和 Gateway 已绑定端口继续受运行时拒绝规则保护。出站已经建立的传输与后续的策略判定有不同的生效时点。
 

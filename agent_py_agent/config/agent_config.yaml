@@ -842,6 +842,10 @@ feishu_ws_proxy: ""
 # 个人私聊会话锁：默认开启；未设置密码先发设置卡并暂存原消息，设置成功后按顺序继续。
 # 设置后闲置 3 小时要求解锁；卡片/锁服务异常不放行。群聊不锁，显式 false 关闭个人密码门。
 feishu_session_lock_enabled: true
+# 飞书私聊存量用户补设登录账号名的时机。保存后热更新，无需重启 Gateway。
+# required：下次私聊补设，锁定时与解锁合卡；on_unlock：仅下次闲置解锁必填；optional：解锁时选填，也可用 /account 自助设置。
+# 新用户首设密码时一并设置账号名，已绑定飞书管理员沿原密码流程。仅启用私聊会话锁时生效。
+feishu_login_username_policy: "required"
 # 个人私聊连续 3 小时没有用户新消息后锁定；群聊不锁。
 feishu_personal_idle_lock_seconds: 10800
 

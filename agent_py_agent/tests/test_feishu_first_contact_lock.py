@@ -42,7 +42,7 @@ def submit(adapter, action="pwd_set", password="Abcd1234", operator="ou_new_user
         adapter._test_password_reference=reference
     return adapter._handle_card_action({"value": {"session_lock_action": action, "user_id": "ou_new_user",
         'reference':adapter._test_password_reference},'message_id':'om_setup','chat_id':'oc_test_private',
-                                       "form_value": {"pwd": password}, "operator_open_id": operator})
+        "form_value": {"pwd": password, "login_username": "new-user"}, "operator_open_id": operator})
 
 
 def test_invalid_setup_and_foreign_operator_never_dispatch(tmp_path):

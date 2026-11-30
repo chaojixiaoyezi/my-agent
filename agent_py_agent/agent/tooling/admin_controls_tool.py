@@ -7,7 +7,12 @@
 from __future__ import annotations
 
 import json
+import os
 
+from ..gateway_parts.users_control_service import (
+    FEISHU_LOGIN_USERNAME_OPERATIONS,
+    FEISHU_LOGIN_USERNAME_READ_ACTION,
+)
 from ..runtime_context import current_subagent_run_id
 from ..user_space.managed_user_governance import (
     GOVERNANCE_READ_ACTIONS,
@@ -112,9 +117,13 @@ def _control_switch_properties() -> dict[str, dict]:
 
 # LLM: 回执仅含 owner、控制及本地账号公开视图，不含路径、密码散列或其它策略；非管理员不展示跨用户审计项。
 # 函数用途: 整理 owner 控制，本地已登记用户附加不含密码散列的公开状态。
-def _owner_row(owner_id: str, home: object) -> dict:
+def _owner_row(owner_id: str, home: object, *, snapshot=None, identity=None) -> dict:
+    from ..user_space.managed_owner_identity import managed_owner_identity_view
+
     controls = read_owner_admin_controls(home)
-    row = {"owner_id": owner_id, "owner_kind": getattr(home, "owner_kind", ""), **controls}
+    if identity is None:
+        identity = managed_owner_identity_view(home.root, owner_id, snapshot=snapshot)
+    row = {"owner_id": owner_id, "owner_kind": getattr(home, "owner_kind", ""), **controls, **identity}
     if owner_id != "local/main":
         row.pop("cross_owner_audit_allowed")
     if owner_id.startswith("local/") and owner_id != "local/main":
@@ -137,10 +146,14 @@ class AdminControlsTool(BaseTool):
             "以及是否允许 my-agent 跨用户审计（cross_owner_audit_allowed，只能写在 owner_id=local/main 名下）。"
             "list_owners/get 查询；set_controls 修改 controls，旧 list/set/changes 仍可用。"
             "create_user/list_users/get_user/set_user_password/enable_user/disable_user 管理本地账号。"
+            "get_feishu_login_username/set_feishu_login_username/clear_feishu_login_username 管理飞书登录账号名，"
+            "绑定动作还须提供新的 login_username。"
+            "get/set/list_owners、网络策略和飞书账号名管理的 owner_id 可填写规范 Owner ID、open_id、"
+            "登录账号名（如 zhangsan，忽略大小写）或唯一显示名（如 张三）；显示名重名时按候选改用规范 Owner ID。"
             "user_overview/set_governance_policy/get_user_persona/set_user_persona/list_user_memories/mutate_user_memory、"
             "provision_user_assets/toggle_user_asset/dispatch_user_task/list_user_tasks/list_governance_reviews/decide_governance_review"
             "只管理已登记的普通本地用户，支持人格锁、记忆审核、资产配发、任务派单和带CAS批复。"
-            "user_id 是准确用户名，owner_id 支持 local/alice、local/users/alice 或 alice；输出不含密码或散列。"
+            "本地账号专用动作的 user_id 是准确用户名；输出不含密码或散列。"
             "resources 查看指定 owner 的云资源许可；resource_grant/resource_revoke 按 resource 精确登记/撤销。"
             "resource 含 provider、resource_type、resource_token、operations；飞书 sheet 操作为 sheet_meta/sheet_read/sheet_append/sheet_update/sheet_add/sheet_rename，"
             "docx 操作为 document_read/document_append，wiki 定位为 wiki_resolve；不填写密钥。"
@@ -154,9 +167,9 @@ class AdminControlsTool(BaseTool):
                 "action": {"type": "string", "enum": ["get", "list_owners", "set_controls", "grant_resource", "revoke_resource",
                     "create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user",
                     "list", "set", "resources", "resource_grant", "resource_revoke", "get_network_policy", "update_network_policy",
-                    *GOVERNANCE_TOOL_ACTIONS], "description": "管理账号、控制、受管治理、网络策略和准确资源许可，兼容旧动作。"},
+                    *GOVERNANCE_TOOL_ACTIONS, *FEISHU_LOGIN_USERNAME_OPERATIONS.values()], "description": "管理账号、控制、受管治理、网络策略和准确资源许可，兼容旧动作。"},
                 **_described_governance_schema(),
-                "owner_id": {"type": "string", "description": "set 和网络策略动作必填，填写 list 返回的规范 owner_id；网络策略仅接受普通用户，例如 local/alice。"},
+                "owner_id": {"type": "string", "description": "get/set、网络策略、飞书账号名管理的目标，可填规范 Owner ID、open_id、登录账号名或唯一显示名；list_owners 可选填以筛选单一目标。网络策略仅接受普通用户。"},
                 "expected_sha256": {"type": "string", "description": "update_network_policy 必填，复制 get_network_policy 返回的 permissions_sha256（64 位摘要或 absent）。"},
                 "enabled": {"type": "boolean", "description": "更新网络策略、切换用户资产等动作的目标启用状态。网络总开关为 false 时阻止普通用户工具出站。"},
                 "egress": {
@@ -173,6 +186,8 @@ class AdminControlsTool(BaseTool):
                     "additionalProperties": False,
                 },
                 "user_id": {"type": "string", "description": "本地普通用户名，可由 owner_id 推导。"},
+                "open_id": {"type": "string", "description": "飞书登录账号名管理可用准确的 ou_ 开头的 open_id，与 owner_id 二选一。"},
+                "login_username": {"type": "string", "description": "set_feishu_login_username 必填，目标的新登录账号名。"},
                 "password": {"type": "string", "description": "初始或新密码，至少8位且含大小写字母与数字，不回显。"},
                 "display_name": {"type": "string", "description": "创建时的可选显示名称。"},
                 "quotas": {"type": "object", "description": "创建时的原用户配额。"},
@@ -224,6 +239,7 @@ class AdminControlsTool(BaseTool):
             avoid_when=("普通用户问自己的设置时（用 user_config 或 audit_records）",),
             examples=(
                 '{"action":"list_owners","limit":50}',
+                '{"action":"set_feishu_login_username","open_id":"ou_example_001","login_username":"alice"}',
                 '{"action":"set_controls","owner_id":"local/alice","controls":{"decision_model_allowed":true,"audit_allowed":false}}',
                 '{"action":"grant_resource","owner_id":"local/alice","resource":{"provider":"feishu","resource_type":"docx","resource_token":"doccnExampleToken","operations":["document_read"]}}',
                 '{"action":"get_network_policy","owner_id":"local/alice"}',
@@ -234,7 +250,7 @@ class AdminControlsTool(BaseTool):
     )
     runtime_policy = ToolRuntimePolicy(
         effect_resolver=EffectResolverPolicy("mutating", by_parameter=(("action", tuple((action, "read_only") for action in
-            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", *GOVERNANCE_READ_ACTIONS))),)),
+            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", FEISHU_LOGIN_USERNAME_READ_ACTION, *GOVERNANCE_READ_ACTIONS))),)),
         approval_policy=ApprovalPolicy("never"),
         sandbox_policy=SandboxPolicy("none"),
         concurrency_policy=ConcurrencyPolicy("serial"),
@@ -265,6 +281,11 @@ class AdminControlsTool(BaseTool):
     # 函数用途: 在主代理权限门后执行原控制与本地账号管理，返回不含凭据的回执。
     def execute(self, params: dict) -> ToolHandlerOutcome:
         from ..user_space.approval_mode import is_permission_admin
+        from ..user_space.managed_owner_identity import (
+            ManagedOwnerIdentityError,
+            ManagedOwnerIdentitySnapshot,
+            managed_owner_identity_view,
+        )
 
         home = getattr(self._agent, "home_paths", None)
         action = params.get("action")
@@ -273,6 +294,10 @@ class AdminControlsTool(BaseTool):
         if (current_subagent_run_id(self._agent)
                 or getattr(getattr(self._agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
             return _refuse("not_admin", "用户授权只能由管理员主会话管理。")
+        if action in FEISHU_LOGIN_USERNAME_OPERATIONS.values():
+            return _feishu_login_username_control(home, params)
+        if {"open_id", "login_username"} & params.keys():
+            return _refuse("invalid_changes", "open_id 与 login_username 仅用于飞书登录账号名管理。")
         if action in _NETWORK_ACTIONS:
             return _network_control(self._agent, home, params)
         if action in _USER_ACTIONS:
@@ -286,25 +311,42 @@ class AdminControlsTool(BaseTool):
                 return _refuse("invalid_changes", "controls 与 changes 不可同时填写。")
             params["changes"] = params.pop("controls")
         if action == "get":
-            target = _target_home(home, params.get("owner_id"))
-            if target is None or set(params) - {"action", "owner_id"}:
-                return _refuse("owner_not_found", "目标不存在或参数不合法。")
-            return ToolHandlerOutcome(TOOL_NAME, True, json.dumps({"action": "get", "owner": _owner_row(target.owner_id, target)}, ensure_ascii=False))
+            if set(params) != {"action", "owner_id"}:
+                return _refuse("invalid_changes", "get 只接受 action 与 owner_id。")
+            try:
+                target = _resolve_control_target(home, params["owner_id"])
+                row = _owner_row(target.owner_id, target)
+            except ManagedOwnerIdentityError as error:
+                return _identity_error(error)
+            return ToolHandlerOutcome(TOOL_NAME, True, json.dumps({"action": "get", "owner": row}, ensure_ascii=False))
         if action in {"resources", "resource_grant", "resource_revoke"}:
             return _resource_control(home, params)
         if action == "list":
+            if set(params) - {"action", "limit", "owner_id"}:
+                return _refuse("invalid_changes", "list_owners 只接受 action、可选 owner_id 和 limit。")
             limit = params.get("limit", 50)
             if type(limit) is not int or not 1 <= limit <= _MAX_OWNERS_COUNT:
                 return _refuse("invalid_changes", f"limit 须为 1 到 {_MAX_OWNERS_COUNT} 的整数。")
-            owners, truncated = list_owner_home_paths(home, limit=limit)
-            report = {"action": "list", "owners": [_owner_row(owner_id, owner_home) for owner_id, owner_home in owners],
-                      "truncated": truncated}
+            try:
+                if "owner_id" in params:
+                    target = _resolve_control_target(home, params["owner_id"])
+                    owners, truncated = [(target.owner_id, target)], False
+                else:
+                    owners, truncated = list_owner_home_paths(home, limit=limit)
+                snapshot = ManagedOwnerIdentitySnapshot(home.root)
+                snapshot.prefetch(owner_id for owner_id, _ in owners)
+                rows = [_owner_row(owner_id, owner_home, snapshot=snapshot) for owner_id, owner_home in owners]
+            except ManagedOwnerIdentityError as error:
+                return _identity_error(error)
+            report = {"action": "list", "owners": rows, "truncated": truncated}
             return ToolHandlerOutcome(TOOL_NAME, True, json.dumps(report, ensure_ascii=False))
         if action != "set" or set(params) - {"action", "owner_id", "changes"}:
             return _refuse("invalid_changes", "action 须为 list 或 set；set 只接受 owner_id 与 changes。")
-        target = _target_home(home, params.get("owner_id"))
-        if target is None:
-            return _refuse("owner_not_found", "找不到这个 owner_id；请先 action=list 取得规范编号。")
+        try:
+            target = _resolve_control_target(home, params.get("owner_id"))
+            identity = managed_owner_identity_view(home.root, target.owner_id)
+        except ManagedOwnerIdentityError as error:
+            return _identity_error(error)
         try:
             set_owner_admin_controls(home, target, params.get("changes"), actor=str(home.owner_id or "local/main"))
         except OwnerAdminControlsError as exc:
@@ -312,9 +354,54 @@ class AdminControlsTool(BaseTool):
         except OSError:
             return ToolHandlerOutcome(TOOL_NAME, False, "用户策略文件写入失败，请重新 list 核对是否已保存。",
                                       error_code="TOOL_PERSISTENCE_FAILED", effect_outcome="unknown")
-        report = {"action": "set", "owner": _owner_row(target.owner_id, target),
+        report = {"action": "set", "owner": _owner_row(target.owner_id, target, identity=identity),
                   "effective": "下一次决策调用或审计调用即按新值生效，不需要重启。"}
         return ToolHandlerOutcome(TOOL_NAME, True, json.dumps(report, ensure_ascii=False))
+
+
+def _feishu_login_username_control(home, params):
+    from ..gateway_parts.users_control_service import manage_feishu_login_username
+    from ..plugin_host.errors import HostAPIError
+
+    try:
+        report = manage_feishu_login_username(
+            home, params["action"], {key: value for key, value in params.items() if key != "action"},
+        )
+    except HostAPIError as error:
+        return _identity_error(error)
+    return ToolHandlerOutcome(TOOL_NAME, True, json.dumps(report, ensure_ascii=False))
+
+
+def _resolve_control_target(home, target):
+    from ..common.nofollow_fs import open_directory_beneath
+    from ..user_space.managed_owner_identity import (
+        ManagedOwnerIdentityError,
+        resolve_managed_owner_target,
+    )
+
+    owner_id = resolve_managed_owner_target(home.root, target)
+    resolved = owner_home_paths_by_id(home, owner_id)
+    if resolved is None:
+        raise ManagedOwnerIdentityError("OWNER_IDENTITY_NOT_FOUND", 404,
+                                        "找不到已建档的目标用户。", "通过 list_owners 核对规范 Owner ID。")
+    try:
+        os.close(open_directory_beneath(home.root, resolved.owner_home_dir.relative_to(home.root).parts,
+                                        require_dir_fd=True))
+    except OSError as exc:
+        raise ManagedOwnerIdentityError("OWNER_IDENTITY_STORE_UNAVAILABLE", 503,
+                                        f"无法核验目标用户目录（{type(exc).__name__}）。",
+                                        "请核对该规范 Owner ID 对应的用户目录。") from None
+    return resolved
+
+
+def _identity_error(error):
+    report = {"error_code": error.code, "effect_outcome": error.outcome, "message": error.message,
+              **getattr(error, "details", {})}
+    return ToolHandlerOutcome(
+        TOOL_NAME, False, json.dumps(report, ensure_ascii=False), error_code=error.code,
+        effect_outcome=error.outcome, result_envelope={TOOL_NAME: report},
+        next_action=getattr(error, "next_action", error.message),
+    )
 
 
 # LLM: execute已核真实管理员主代理；领域服务再核登记目标/CAS，不能从参数传actor/root。
@@ -422,13 +509,11 @@ def _network_control(agent, home, params) -> ToolHandlerOutcome:
     from ..contracts.error_taxonomy import error_contract
     from ..gateway_parts.network_egress_admin import (
         NetworkEgressAdminError,
-        checked_owner_id,
         get_owner_network,
         invalid_request,
         update_owner_network,
     )
     from ..user_space.owner_access import is_foreground_admin_interactive
-    from ..user_space.owner_resolver import owner_identity_from_owner_id
     from .delegated_scope import is_delegated_read_only
 
     action = params["action"]
@@ -448,19 +533,17 @@ def _network_control(agent, home, params) -> ToolHandlerOutcome:
 
     try:
         authorize()
-        owner_id = checked_owner_id(params.get("owner_id"))
-        if owner_identity_from_owner_id(owner_id).owner_kind != "user":
-            raise invalid_request("owner_id", "请使用普通用户的规范 owner_id，例如 local/alice。")
         if action == "get_network_policy":
             if set(params) != {"action", "owner_id"}:
                 raise invalid_request("action", "get_network_policy 只接受 action 和 owner_id。")
-            report = {"policy": get_owner_network(home.root, owner_id)}
+            report = {"policy": get_owner_network(home.root, params["owner_id"], ordinary_user_only=True)}
             authorize()
         else:
             data = {key: value for key, value in params.items() if key != "action"}
-            report = update_owner_network(home.root, data, actor_owner_id=home.owner_id, authorize=authorize)
+            report = update_owner_network(home.root, data, actor_owner_id=home.owner_id, authorize=authorize,
+                                          ordinary_user_only=True)
     except NetworkEgressAdminError as exc:
-        error = {"error_code": exc.code, "effect_outcome": exc.effect, "next_action": exc.next_action}
+        error = {"error_code": exc.code, "effect_outcome": exc.effect, "next_action": exc.next_action, **exc.details}
         if exc.field:
             error["field"] = exc.field
         if exc.digest:

@@ -106,7 +106,8 @@ class LocalUsersDomain:
             "users.local.disable": ({"user_id", "expected_revision"}, {"reason"}),
             "users.local.enable": ({"user_id", "expected_revision"}, set()),
             "users.local.password.set": ({"user_id", "password", "expected_revision"}, set()),
-            "users.auth.login": ({"user_id", "password"}, {"account_source", "tenant_or_app_key", "ttl_seconds", "totp_code"}),
+            "users.auth.login": ({"password"}, {"user_id", "login_username", "account_source", "tenant_or_app_key",
+                                               "ttl_seconds", "totp_code"}),
             "users.auth.verify": ({"session_token"}, set()),
         }
         if call.action not in schemas:
@@ -244,9 +245,12 @@ class LocalUsersDomain:
     # LLM: 原安装/能力必须已核；第二因素只传原唯一认证服务，不缓存secret或把验证码当作密码替代。
     # 函数用途: 为插件入口提交密码及可选TOTP，返回原有限普通用户会话。
     def auth_login(self, call, payload):
-        session = authenticate_user(self.factory.store.root, account_source=payload.get("account_source", "local"),
-            user_id=payload["user_id"], password=payload["password"], tenant_or_app_key=payload.get("tenant_or_app_key", ""),
-            ttl_seconds=payload.get("ttl_seconds", 86400), **({'totp_code': payload['totp_code']} if 'totp_code' in payload else {}))
+        session = authenticate_user(
+            self.factory.store.root, account_source=payload.get("account_source", "local"),
+            user_id=payload.get("user_id"), login_username=payload.get("login_username"), password=payload["password"],
+            tenant_or_app_key=payload.get("tenant_or_app_key", ""), ttl_seconds=payload.get("ttl_seconds", 86400),
+            totp_code=payload.get("totp_code"),
+        )
         return LocalUserDomainResult(session.public_view())
 
     # LLM: token只读验证当前账号与凭据，不绑定as_user、不初始化执行器或继承安装者权限。

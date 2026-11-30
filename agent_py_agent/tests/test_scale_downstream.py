@@ -173,6 +173,7 @@ def test_scale_turn_reuses_gateway_transcript_and_isolates_other_conversation(tm
 
     locks = SessionLockStore(home_root / "session_lock" / "private_chat_locks.db")
     locks.set_password_hash("ou_user", "synthetic-hash")
+    locks.write_credentials("ou_user", login_username="scale-user")
     locks.record_activity("ou_user")
 
     first_result = pool._run_conversation_turn(

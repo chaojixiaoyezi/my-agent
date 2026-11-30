@@ -21,9 +21,11 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
+from ..user_space.identity_store import feishu_actor_display_name
 from .feishu_ws_observation import card_response_stage, install_ws_observation, log_card_stage
 from .protocol import FeishuEventDisposition, FeishuRetryableEventError, provider_message_reference
 
@@ -153,6 +155,73 @@ def _suppress_lark_processor_not_found() -> None:
     _lark_noise_filtered = True
 
 
+# 只在同次 SDK 分发栈传递三个已筛选字段。SDK 的类型模型会丢弃可选的姓名扩展字段。
+_ACTOR_NAME_EVENT = "im.message.receive_v1"
+_ACTOR_NAME_CARD = "card.action.trigger"
+_MAX_ACTOR_NAME_FRAME_BYTES = 1024 * 1024
+_DISPATCH_ACTOR_NAME: ContextVar[tuple[str, str, str] | None] = ContextVar("feishu_dispatch_actor_name", default=None)
+
+
+def _raw_dispatch_actor_name(payload: bytes) -> tuple[str, str, str] | None:
+    if not isinstance(payload, bytes) or len(payload) > _MAX_ACTOR_NAME_FRAME_BYTES:
+        return None
+    # 标准报文缺少姓名字段时无需再次解析。含 Unicode 转义的键仍走正常 JSON 解析。
+    if b'"display_name"' not in payload and b'"name"' not in payload and b"\\u" not in payload:
+        return None
+    try:
+        envelope = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    header = envelope.get("header")
+    event = envelope.get("event")
+    if not isinstance(header, dict) or not isinstance(event, dict):
+        return None
+    event_type = header.get("event_type")
+    if event_type == _ACTOR_NAME_EVENT:
+        actor = event.get("sender")
+        if not isinstance(actor, dict) or actor.get("sender_type") not in (None, "", "user"):
+            return None
+        actor_id = actor.get("sender_id")
+        open_id = actor_id.get("open_id") if isinstance(actor_id, dict) else None
+    elif event_type == _ACTOR_NAME_CARD:
+        actor = event.get("operator")
+        if not isinstance(actor, dict):
+            return None
+        open_id = actor.get("open_id")
+    else:
+        return None
+    name = feishu_actor_display_name(actor)
+    return (event_type, open_id, name) if isinstance(open_id, str) and open_id and name else None
+
+
+def _install_ws_actor_name_capture(handler: Any) -> None:
+    """在已认证 WS 的原 SDK 分发入口保留姓名扩展字段，原 dispatch 和 ACK 仍由 SDK 处理。"""
+    original = getattr(handler, "_do_without_validation", None)
+    if not callable(original):
+        return
+
+    def dispatch(payload: bytes) -> Any:
+        token = _DISPATCH_ACTOR_NAME.set(_raw_dispatch_actor_name(payload))
+        try:
+            return original(payload)
+        finally:
+            _DISPATCH_ACTOR_NAME.reset(token)
+
+    handler._do_without_validation = dispatch
+
+
+def _dispatch_actor_display_name(event_type: str, open_id: str, actor: object) -> str | None:
+    name = feishu_actor_display_name(actor)
+    if name:
+        return name
+    if facts := _DISPATCH_ACTOR_NAME.get():
+        if facts[:2] == (event_type, open_id):
+            return facts[2]
+    return None
+
+
 # LLM: WS 必须保留 provider mention 的 key/open_id，与 webhook 走同一入站和群聊授权门；不按姓名识别机器人。
 # 函数用途: 把 SDK 事件转换成共享消息结构，保留话题、发送人和直接提及字段。
 def lark_event_to_webhook_payload(data: Any) -> dict[str, Any] | None:
@@ -168,6 +237,11 @@ def lark_event_to_webhook_payload(data: Any) -> dict[str, Any] | None:
         sender = getattr(event, "sender", None)
         sender_id = getattr(sender, "sender_id", None) if sender is not None else None
         open_id = str(getattr(sender_id, "open_id", "") or "") if sender_id is not None else ""
+        sender_type = str(getattr(sender, "sender_type", "") or "")
+        display_name = (
+            _dispatch_actor_display_name(_ACTOR_NAME_EVENT, open_id, sender)
+            if open_id and sender_type in {"", "user"} else None
+        )
         header = getattr(data, 'header', None)
         return {
             'header': {key: str(getattr(header, key, '') or '') for key in ('app_id', 'tenant_key', 'event_id', 'event_type', 'create_time')},
@@ -188,8 +262,10 @@ def lark_event_to_webhook_payload(data: Any) -> dict[str, Any] | None:
                     "create_time": str(getattr(msg, "create_time", "") or ""),
                 },
                 "sender": {"sender_id": {"open_id": open_id},
-                    'sender_type': str(getattr(sender, 'sender_type', '') or ''),
-                    'tenant_key': str(getattr(sender, 'tenant_key', '') or '')},
+                    'sender_type': sender_type,
+                    'tenant_key': str(getattr(sender, 'tenant_key', '') or ''),
+                    **({"display_name": display_name} if display_name is not None else {}),
+                },
             }
         }
     except Exception:
@@ -199,8 +275,10 @@ def lark_event_to_webhook_payload(data: Any) -> dict[str, Any] | None:
 # LLM: 去重只使用已验证运输身份与 typed 引用，不读取表单秘密；密码提交与未知卡留给原业务幂等入口。
 # 函数用途: 给每张审批或凭据卡的准确按钮生成独立缓存键，避免不同卡片撞成 None:None。
 def _card_action_key(norm: dict) -> str:
+    from ..session_lock.feishu_cards import is_password_action
+
     value = norm.get("value") or {}
-    if value.get("session_lock_action") in {"pwd_set", "pwd_unlock", "pwd_change"}:
+    if is_password_action(value):
         return ""
     kind = value.get("kind")
     if kind == "my_agent_panel_action":
@@ -364,6 +442,13 @@ class FeishuWsClient:
             if norm is None:
                 log_card_stage(self._client, 'invalid')
                 return None
+            if norm["operator_open_id"]:
+                event = getattr(data, "event", None)
+                name = _dispatch_actor_display_name(
+                    _ACTOR_NAME_CARD, norm["operator_open_id"], getattr(event, "operator", None),
+                )
+                if name is not None:
+                    norm["operator_display_name"] = name
             value = norm.get("value") or {}
             key = _card_action_key(norm)
             if key:
@@ -438,6 +523,7 @@ class FeishuWsClient:
         if self.on_card_action is not None and hasattr(builder, "register_p2_card_action_trigger"):
             builder = builder.register_p2_card_action_trigger(self._handle_card_action)
         handler = builder.build()
+        _install_ws_actor_name_capture(handler)
         self._client = lark.ws.Client(
             self.app_id, self.app_secret, event_handler=handler, log_level=lark.LogLevel.INFO,
         )

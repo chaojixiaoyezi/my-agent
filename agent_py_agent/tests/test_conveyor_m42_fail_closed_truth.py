@@ -188,6 +188,7 @@ def test_condition_budget_is_registered_and_reaches_process_reader(tmp_path, mon
 def test_panel_uses_the_existing_dm_decision(mode):
     cards = []
     adapter = SimpleNamespace(
+        _login_username_policy="optional",
         _unlock=SimpleNamespace(
             status=lambda actor, *, is_group: SimpleNamespace(
                 locked=mode == "unlock", requires_password_setup=mode == "set",

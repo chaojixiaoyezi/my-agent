@@ -9,6 +9,7 @@ import hmac
 import inspect
 import json
 import logging
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -25,6 +26,9 @@ from urllib.parse import quote
 from ..common.authenticated_http import open_authenticated_request
 from ..common.nofollow_fs import write_bytes_atomic_beneath
 from ..gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
+from ..settings.config import AgentConfig
+from ..settings.live_switches import refresh_live_switches
+from ..user_space.home_layout import home_paths
 from .base import BaseChannelAdapter
 from .feishu_attachment import FeishuAttachmentMixin
 from .feishu_media import (
@@ -509,6 +513,7 @@ def _reply_after_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
     - persona 人设确认卡:落写/取消后另发一条确认消息给发起人,返回 None(不走就地替换)。
     - 工具审批卡:只提交 SDK actor/消息/聊天和签名引用，Gateway 核对原审批后原地返回回执。
     fail-open,绝不抛回长连。"""
+    _remember_feishu_actor_name(adapter, norm.get("operator_open_id"), norm.get("operator_display_name"))
     value = norm.get("value") or {}
     password_matched, password_result = _password_card_action(adapter, norm, value)
     if password_matched:
@@ -565,19 +570,36 @@ def _password_card_action(
         expected_user = str(value.get("user_id") or "").strip()
         if not operator or operator != expected_user:
             return True, _password_operator_mismatch_response()
+        from ..session_lock.admission import username_setup_exempt
         from ..session_lock.card_control import resolve_password_card
-        result = resolve_password_card(adapter,norm,value)
-        resolved = build_password_resolved_card(ok=result.ok, message=result.message)
-        ok = result.ok
-        if ok and str(value.get("session_lock_action") or "") in {"pwd_set", "pwd_unlock"}:
+
+        _refresh_feishu_live_config(adapter)
+        action = value.get("session_lock_action")
+        subject_to_policy = action in {"pwd_set", "pwd_unlock"} and not username_setup_exempt(
+            getattr(adapter, "my_agent_home", None) or None, expected_user,
+        )
+        policy = getattr(adapter, "_login_username_policy", AgentConfig.feishu_login_username_policy)
+        result = resolve_password_card(
+            adapter, norm, value, require_username=subject_to_policy and action == "pwd_set",
+            require_username_if_unbound=subject_to_policy and policy != "optional",
+        )
+        if result.resume_pending and feishu_session_admission(adapter, expected_user).allowed:
             adapter._resume_pending_unlock_messages(expected_user)
+        if result.pending:
+            return True, {"toast": {"type": "error", "content": result.message}}
+        resolved = build_password_resolved_card(ok=result.ok, message=result.message)
         return True, {
-            "toast": {"type": "success" if ok else "error", "content": "已处理" if ok else "未通过"},
+            "toast": {"type": "success" if result.ok else "error", "content": "已处理" if result.ok else "未通过"},
             "card": {"type": "raw", "data": resolved},
         }
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning('密码卡状态暂不可读 error_type=%s', type(exc).__name__)
+        return True, {"toast": {"type": "error", "content": "暂时无法确认卡片结果。请先用 /account 核实绑定状态，再在原私聊重试。"}}
+    except ValueError:
+        return True, {"toast": {"type": "error", "content": "这张密码卡已失效或来源不匹配，请重新请求原私人卡。"}}
     except Exception as exc:
         logger.error('密码卡回调处理异常(不影响长连) error_type=%s', type(exc).__name__)
-        return True, {'toast':{'type':'error','content':'这张密码卡已失效或来源不匹配，请重新请求原私人卡。'}}
+        return True, {"toast": {"type": "error", "content": "卡片结果暂无法确认。请用 /account 核实，再回原私聊打开所需卡片。"}}
 
 
 def _password_operator_mismatch_response() -> dict[str, Any]:
@@ -601,36 +623,107 @@ def _password_operator_mismatch_response() -> dict[str, Any]:
 # 函数用途: 在正常分发前核对私聊认证状态，拦截时暂存原消息并发卡，不因卡片或数据库异常放行。
 # LLM: 私聊认证和原解锁队列是唯一受理事实；服务不可读返回 retryable，只有保留消息或稳定拒绝才完成运输受理。
 # 函数用途: 复用原密码门，区分待解锁、已放行与认证暂不可用，不让运输提前吞掉消息。
-def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> FeishuEventDisposition | None:
+def _refresh_feishu_live_config(adapter: Any) -> None:
+    config = getattr(adapter, "_live_config", None)
+    if config is not None:
+        refresh_live_switches(config)
+
+
+def feishu_session_admission(adapter: Any, user_id: str, *, is_group: bool = False):
     from ..session_lock import admission
 
-    chat_type = str((getattr(msg, "metadata", {}) or {}).get("feishu_chat_type", ""))
-    if chat_type == "group" or not getattr(adapter, "_session_lock_enabled", True):
-        return None
-    ensure_lock = getattr(adapter, '_ensure_session_lock', None)
+    if not is_group:
+        _refresh_feishu_live_config(adapter)
+    enabled = getattr(adapter, "_session_lock_enabled", True)
+    if not enabled or is_group:
+        return admission.SessionAdmission(True)
+    ensure_lock = getattr(adapter, "_ensure_session_lock", None)
     if callable(ensure_lock):
         ensure_lock()
+    return admission.check_session_admission(
+        getattr(adapter, "_unlock", None), user_id,
+        root=getattr(adapter, "my_agent_home", None) or None,
+        username_policy=getattr(adapter, "_login_username_policy", AgentConfig.feishu_login_username_policy),
+    )
+
+
+def session_password_card_mode(status) -> str | None:
+    if status.requires_password_setup:
+        return "set"
+    if status.locked:
+        return "unlock"
+    if status.requires_username_setup:
+        return "set_username"
+    return None
+
+
+def _account_disposition(adapter: Any, user_id: str, argument: str) -> FeishuEventDisposition:
+    from ..session_lock.admission import username_setup_exempt
+
+    def reply(text: str) -> FeishuEventDisposition:
+        token = adapter._get_tenant_access_token()
+        sent = bool(token) and _send_feishu_rendered(user_id, text, token)
+        return FeishuEventDisposition("accepted" if sent else "retryable", "" if sent else "FEISHU_INGRESS_UNAVAILABLE")
+
+    if argument not in {"", "set", "password"}:
+        return reply("用 /account 查看、/account set 管理账号名、/account password 改密。密码只在卡片密码框输入。")
+    status = feishu_session_admission(adapter, user_id)
     unlock = getattr(adapter, "_unlock", None)
-    if unlock is None:
-        logger.warning("私聊会话锁不可用，消息未分发")
-        return FeishuEventDisposition('retryable', 'FEISHU_SESSION_LOCK_UNAVAILABLE')
+    if unlock is None or not getattr(adapter, "_session_lock_enabled", True):
+        return reply("私聊账号设置暂不可用。请确认私聊会话锁已启用，再发送 /account。")
+    mode = session_password_card_mode(status)
+    if not status.allowed and mode is None:
+        return FeishuEventDisposition("retryable", status.reason_code)
+    current = unlock.store.login_username(user_id)
+    if not argument:
+        text = f"已绑定登录账号名：{current}。" if current else "尚未绑定登录账号名。"
+        return reply(text + "发送 /account set 可管理账号名，发送 /account password 可更改解锁密码。")
+    if argument == "password":
+        card = "set" if status.requires_password_setup else "change"
+        if status.locked and status.requires_username_setup:
+            sent = adapter._send_password_card(user_id, card, require_username=True)
+        else:
+            sent = adapter._send_password_card(user_id, card)
+        return FeishuEventDisposition("accepted" if sent else "retryable", "" if sent else "FEISHU_INGRESS_UNAVAILABLE")
+    if username_setup_exempt(adapter.my_agent_home, user_id):
+        return reply("此飞书号已绑定管理员身份。解除管理员绑定后可管理普通飞书登录账号名。")
+    if current and not status.requires_password_setup:
+        mode = "change_username"
+    elif mode is None:
+        mode = "set_username"
+    if mode == "unlock":
+        sent = adapter._send_password_card(user_id, mode, require_username=True)
+    else:
+        sent = adapter._send_password_card(user_id, mode)
+    if sent:
+        return FeishuEventDisposition("accepted")
+    return FeishuEventDisposition("retryable", "FEISHU_INGRESS_UNAVAILABLE")
+
+
+def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> FeishuEventDisposition | None:
+    chat_type = str((getattr(msg, "metadata", {}) or {}).get("feishu_chat_type", ""))
     try:
         user_id = str(getattr(msg, "user_id", "") or "")
+        command = str(msg.content or "").strip().split(maxsplit=1)
+        if command and command[0].casefold() == "/account":
+            if chat_type != "p2p" or not user_id:
+                return FeishuEventDisposition("ignored", "COMMAND_PRIVATE_CHAT_REQUIRED")
+            return _account_disposition(adapter, user_id, command[1].strip().casefold() if len(command) == 2 else "")
+        if chat_type == "group" or not getattr(adapter, "_session_lock_enabled", True):
+            return None
         if not user_id:
             return FeishuEventDisposition('ignored', 'FEISHU_EVENT_INVALID')
-        status = admission.check_session_admission(unlock, user_id)
-        if not status.allowed and not (status.locked or status.requires_password_setup):
+        status = feishu_session_admission(adapter, user_id)
+        mode = session_password_card_mode(status)
+        if not status.allowed and mode is None:
             return FeishuEventDisposition('retryable', status.reason_code)
-        mode = "set" if status.requires_password_setup else "unlock"
-        from ..conversation.control_commands import parse_conversation_control
-
-        control = parse_conversation_control(msg.content)
-        if (status.locked or status.requires_password_setup) and control is not None and control.kind == "help":
+        if mode and command and command[0].casefold() == "/help":
             from ..command_catalog import CommandAccessContext, render_command_help
 
             token = adapter._get_tenant_access_token()
             sent = bool(token) and _send_feishu_rendered(user_id, render_command_help(
-                    CommandAccessContext("im", False, private_chat=True, locked=True), control.value), token)
+                    CommandAccessContext("im", False, private_chat=True, locked=True),
+                    command[1] if len(command) == 2 else ""), token)
             return FeishuEventDisposition('accepted' if sent else 'retryable', '' if sent else 'FEISHU_INGRESS_UNAVAILABLE')
         pending = getattr(adapter, "_pending_unlock_messages", None)
         if pending is not None and pending.was_resumed(msg):
@@ -639,14 +732,17 @@ def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> Fei
         if pending_status != "inactive":
             adapter._report_unlock_queue_status(msg, pending_status)
             if not pending.is_draining(user_id):
-                adapter._send_password_card(user_id, mode)
+                if mode:
+                    adapter._send_password_card(user_id, mode)
+                else:
+                    adapter._resume_pending_unlock_messages(user_id)
             return _unlock_queue_disposition(pending_status)
-        if status.locked or status.requires_password_setup:
+        if mode:
             queued = adapter._queue_locked_message(msg)
             adapter._report_unlock_queue_status(msg, queued)
             adapter._send_password_card(user_id, mode)
             return _unlock_queue_disposition(queued)
-        unlock.record_activity(user_id)
+        adapter._unlock.record_activity(user_id)
         return None
     except Exception as exc:
         logger.warning("私聊会话锁状态不可读，消息未分发: %s", type(exc).__name__)
@@ -682,6 +778,18 @@ def _feishu_event_message(payload: object) -> dict[str, Any]:
     return message if isinstance(message, dict) else {}
 
 
+def _remember_feishu_actor_name(adapter: Any, open_id: object, display_name: object) -> None:
+    root = getattr(adapter, "my_agent_home", None)
+    if not root or not isinstance(open_id, str) or not isinstance(display_name, str) or not display_name.strip():
+        return
+    from ..user_space.identity_store import remember_feishu_display_name
+
+    try:
+        remember_feishu_display_name(home_paths(root), open_id=open_id, display_name=display_name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("飞书显示名暂未写入身份索引 error_type=%s", type(exc).__name__)
+
+
 # LLM: 此处只接原解析、认证、派发入口；受理以 callback 正常返回为准，显式 False 必须允许供应商重投。
 # 函数用途: 完成一条已验证飞书事件的受理判断，把暂时失败留给原运输和入站幂等恢复。
 def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, object]) -> FeishuEventDisposition:
@@ -697,12 +805,18 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
     bot = adapter._resolve_bot_open_id() if message.get('chat_type') == 'group' else ''
     facts['bot_known'] = bool(bot)
     facts['bot_retry_in_seconds'] = max(0, round(getattr(adapter, '_bot_identity_retry_at', 0.0) - time.monotonic())) if not bot else 0
-    sender_type = ((payload.get('event') or {}).get('sender') or {}).get('sender_type')
+    sender = (payload.get('event') or {}).get('sender') or {}
+    sender_type = sender.get('sender_type')
     if sender_type in {'bot', 'app'}:
         from .feishu_observations import admit_bot_observation
         return admit_bot_observation(adapter, payload, bot)
     if sender_type != 'user':
         return FeishuEventDisposition('ignored', 'FEISHU_SENDER_TYPE_UNVERIFIED')
+    sender_id = sender.get("sender_id")
+    if isinstance(sender_id, dict) and (sender.get("display_name") or sender.get("name")):
+        from ..user_space.identity_store import feishu_actor_display_name
+
+        _remember_feishu_actor_name(adapter, sender_id.get("open_id"), feishu_actor_display_name(sender))
     if message.get('chat_type') == 'group' and adapter.group_require_bot_mention:
         decision = bot_mention_decision(message, bot)
         facts.update(mention_gate='matched' if decision.allowed else 'unmatched' if decision.verified else 'unverified',
@@ -732,16 +846,36 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
 
 # LLM: 密码卡发送失败只能影响 onboarding/解锁提示，不得抛异常破坏 adapter 消息循环。
 # 函数用途: 构造并发送设置或解锁密码卡，返回飞书是否接收成功。
-def _send_session_password_card(adapter: Any, user_id: str, mode: str) -> bool:
+def _password_card_username_field(adapter: Any, user_id: str, mode: str, current: str | None) -> str:
+    from ..session_lock.admission import username_setup_exempt
+
+    if username_setup_exempt(getattr(adapter, "my_agent_home", None) or None, user_id):
+        return "none"
+    if mode in {"set", "set_username", "change_username"}:
+        return "required"
+    if mode == "change":
+        return "optional"
+    if mode == "unlock" and not current:
+        policy = getattr(adapter, "_login_username_policy", AgentConfig.feishu_login_username_policy)
+        return "optional" if policy == "optional" else "required"
+    return "none"
+
+
+def _send_session_password_card(adapter: Any, user_id: str, mode: str, *, require_username: bool = False) -> bool:
     try:
         from ..session_lock.card_control import bind_password_card, prepare_password_card
         from ..session_lock.feishu_cards import build_password_card
-        reference,payload=prepare_password_card(adapter,user_id,mode)
-        receipt=_send_feishu_control_card(adapter,user_id,build_password_card(mode=mode,user_id=user_id,reference=reference),
+        current = adapter._unlock.store.login_username(user_id)
+        username_field = _password_card_username_field(adapter, user_id, mode, current)
+        if require_username and username_field == "optional":
+            username_field = "required"
+        reference, payload = prepare_password_card(adapter, user_id, mode, username_field=username_field)
+        receipt=_send_feishu_control_card(adapter,user_id,build_password_card(mode=mode,user_id=user_id,reference=reference,
+            username_field=username_field, login_username=current),
             idempotency_key=payload['nonce'])
         bind_password_card(adapter,payload,receipt)
         return bool(receipt.get('message_id') and receipt.get('chat_id'))
-    except (OSError,RuntimeError,TypeError,ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
         logger.error('发送密码卡失败，未修改密码或解锁状态')
         return False
 
@@ -951,6 +1085,11 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
     def _session_lock_enabled(self) -> bool:
         return str(self._switch_value('feishu_session_lock_enabled')).strip().lower() not in {'0', 'false', 'no', 'off'}
 
+    @property
+    def _login_username_policy(self) -> str:
+        key = 'feishu_login_username_policy'
+        return getattr(self._live_config, key, self.config.get(key, AgentConfig.feishu_login_username_policy))
+
     # LLM: 仅在私聊锁已开启且服务尚未装配时重试原初始化；失败保留不可用事实，由原锁门拒绝派发。
     # 函数用途: 支持关闭启动后首次启用会话锁，不要求重建适配器。
     def _ensure_session_lock(self) -> None:
@@ -1133,10 +1272,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         message = _feishu_event_message(payload)
         facts = _feishu_admission_facts(message if isinstance(message, dict) else {})
         try:
-            if self._live_config is not None:
-                from ..settings.live_switches import refresh_live_switches
-
-                refresh_live_switches(self._live_config)
+            _refresh_feishu_live_config(self)
             result = _admit_feishu_event(self, payload, facts)
         except Exception as exc:
             facts['error_type'] = type(exc).__name__
@@ -1177,8 +1313,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         """
         return _session_message_lock_disposition(self, msg) is not None
 
-    def _send_password_card(self, user_id: str, mode: str) -> bool:
-        return _send_session_password_card(self, user_id, mode)
+    def _send_password_card(self, user_id: str, mode: str, *, require_username: bool = False) -> bool:
+        return _send_session_password_card(self, user_id, mode, require_username=require_username)
 
     def _handle_card_action(self, norm: dict[str, Any]) -> dict[str, Any] | None:
         """飞书卡片按钮回调(长连):逻辑在模块级 _reply_after_card_action。密码卡返回就地替换响应

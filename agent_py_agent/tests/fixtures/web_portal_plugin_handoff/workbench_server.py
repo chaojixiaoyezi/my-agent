@@ -138,7 +138,6 @@ if os.environ.get('MY_AGENT_PORTAL_LEGACY_WORKBENCH') == '1':
         hash_password,
         verify_password,
     )
-    from agent_py_agent.agent.session_lock.service import UnlockService  # noqa: E402
     from agent_py_agent.agent.session_lock.store import SessionLockStore  # noqa: E402
     from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool  # noqa: E402
     from agent_py_agent.agent.user_space.home_layout import home_paths  # noqa: E402
@@ -158,7 +157,6 @@ if os.environ.get('MY_AGENT_PORTAL_LEGACY_WORKBENCH') == '1':
     )
     from agent_py_agent.agent.user_space.user_auth import (  # noqa: E402
         authenticate_user,
-        bind_feishu_auth_service,
         verify_user_session,
     )
     from agent_py_agent.cli.chat_parts.control_runtime import (  # noqa: E402
@@ -401,7 +399,7 @@ def install_and_activate_v9_plugin(
     return owner_home, store, entry, token
 
 
-# LLM: 在指定宿主根目录下种入飞书 IM 用户、身份映射索引与 SessionLockStore 密码，并绑定 UnlockService。
+# LLM: 在指定宿主根目录下种入飞书 IM 用户、身份映射索引与 SessionLockStore 密码。
 # 函数用途: 构造真实可用的飞书账号供双来源登录和跨用户隔离测试使用。
 def seed_feishu_account(
     root: Path,
@@ -455,8 +453,6 @@ def seed_feishu_account(
     lock_store = SessionLockStore(root / "session_lock/private_chat_locks.db")
     if password:
         lock_store.set_password_hash(user_id, hash_password(password))
-    unlock_service = UnlockService(lock_store)
-    bind_feishu_auth_service(root, unlock_service)
     return {
         "user_id": user_id,
         "owner_id": f"providers/feishu/users/{user_id}" if bound_identity is None else f"{identity.provider}/{identity.owner_id}",
@@ -480,7 +476,6 @@ class WorkbenchRuntime:
         self.active_sessions: list[dict[str, Any]] = []
         self.plugin_tokens: dict[str, str] = {}
         self.composition: Any = None
-        self.unlock_service: UnlockService | None = None
         self._captchas: dict[str, dict[str, Any]] = {}
         self._portal_cache: dict[str, tuple[Any, Any]] = {}
         self._state_cache: tuple[float, dict[str, Any]] | None = None
@@ -664,9 +659,6 @@ class WorkbenchRuntime:
                     display_name="飞书首连演示用户",
                     password="FeishuPass123",
                 )
-            lock_store = SessionLockStore(self.home_root / "session_lock/private_chat_locks.db")
-            self.unlock_service = UnlockService(lock_store)
-            bind_feishu_auth_service(self.home_root, self.unlock_service)
 
             _, _, pub_entry, pub_token = install_and_activate_v9_plugin(
                 self.home_root,
@@ -1405,7 +1397,7 @@ class WorkbenchRuntime:
                 },
             }
 
-    # LLM: 在线种入飞书账号并刷新沙箱的 UnlockService 绑定。
+    # LLM: 在线种入飞书账号。
     # 函数用途: 响应 POST /api/seed-feishu 请求。
     def seed_feishu(self, body: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
@@ -2237,8 +2229,6 @@ class WorkbenchRuntime:
             if username.startswith("ou_") or str(body.get("account_source") or "") == "feishu":
                 lock_store = SessionLockStore(self.home_root / "session_lock/private_chat_locks.db")
                 lock_store.set_password_hash(username, hash_password(new_password))
-                self.unlock_service = UnlockService(lock_store)
-                bind_feishu_auth_service(self.home_root, self.unlock_service)
                 portal_users[username] = {"password_hash": hash_password(new_password), "updated_at": time.time()}
                 self._save_portal_auth_store(portal_auth)
                 self._invalidate_cache()

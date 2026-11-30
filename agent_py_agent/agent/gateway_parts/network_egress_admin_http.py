@@ -134,7 +134,7 @@ def _dispatch(handler, server, action, *, mutating=False):
                     503, "GATEWAY_HTTP_READ_DEADLINE_EXPIRED", "只读查询超过请求时限，未提交变更，请重新发起查询。", retry=True,
                 ) from exc
     except service.NetworkEgressAdminError as error:
-        body = {"ok": False, "error_code": error.code, "effect_outcome": error.effect,
+        body = {**error.details, "ok": False, "error_code": error.code, "effect_outcome": error.effect,
                 "next_action": error.next_action, "retry": error.retry}
         if error.digest:
             body["permissions_sha256"] = error.digest

@@ -10,11 +10,10 @@ import json
 import os
 import secrets
 import sqlite3
-import stat
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
+from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,9 +26,8 @@ from ..common.nofollow_fs import (
 from ..common.path_segments import safe_path_segment
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
-from ..session_lock.passwords import verify_password
 from ..session_lock.service import UnlockService
-from ..session_lock.store import SessionLockStore
+from ..session_lock.store import CredentialSnapshot, SessionLockStore
 from .admin_channel_identity import AdminIdentityStoreError, list_admin_channel_identities
 from .identity_store import ProviderIdentityRecord
 from .local_user_channel_policy import require_local_user_channel
@@ -41,45 +39,44 @@ from .owner_resolver import OwnerIdentity, resolve_owner_home
 _SECRET_PARTS = ("local_users", ".auth_session_secret")
 _TOKEN_FIELDS = frozenset({"schema", "principal_id", "account_source", "owner_provider", "owner_kind", "owner_id",
                            "revision", "issued_at", "expires_at", "credential_fingerprint", "tenant_or_app_key"})
-_FEISHU_SERVICES = OrderedDict()
 _SERVICE_LOCK = threading.Lock()
+_FEISHU_PRINCIPAL_PREFIX = "providers/feishu/users/"
+_FEISHU_LOGIN_GUIDANCE = (
+    "飞书用户请使用在飞书私聊设置的『登录账号名 + 飞书解锁密码』登录；"
+    "如尚未设置账号名，请先在飞书私聊发送任意消息或 /account 完成设置。"
+)
+_FEISHU_OWNER_DENIALS = frozenset({
+    "USER_DISABLED", "USER_NOT_FOUND", "IDENTITY_NOT_FOUND", "MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED",
+})
 
 
-# LLM: 仅可信宿主组合根绑定已运行IM的原UnlockService，注册表只持引用不复制失败账；None撤销，最多保留64根。
-# 函数用途: 将新登录入口连接到原飞书锁定窗，缺接线必须失败关闭而不是另造空锁。
-def bind_feishu_auth_service(root, service):
-    root = Path(root).resolve()
-    if service is not None:
-        if type(service) is not UnlockService or type(service.store) is not SessionLockStore:
-            raise HostAPIError("SOURCE_INVALID", 403)
-        if Path(service.store._path).resolve() != root / "session_lock/private_chat_locks.db":
-            raise HostAPIError("SOURCE_INVALID", 403)
+def _require_feishu_unlocked(service, uid):
+    remaining = service.lockout_remaining(uid)
+    if remaining > 0:
+        raise HostAPIError("ACCOUNT_LOCKED", 403,
+                           message=f"飞书解锁密码尝试次数过多。请等待 {ceil(remaining)} 秒后重试。")
+
+
+def _check_feishu_lockout(root, uid):
     with _SERVICE_LOCK:
-        _FEISHU_SERVICES.pop(str(root), None)
-        if service is not None:
-            _FEISHU_SERVICES[str(root)] = service
-            while len(_FEISHU_SERVICES) > 64:
-                _FEISHU_SERVICES.popitem(last=False)
+        try:
+            service = UnlockService(SessionLockStore.open_existing(root))
+            _require_feishu_unlocked(service, uid)
+        except (OSError, sqlite3.Error) as exc:
+            raise _feishu_store_unavailable(exc) from None
 
 
-# LLM: 只认已由宿主绑定的原实例；逐次核原库路径和实时monotonic锁定窗，不创建或清空IM锁。
-# 函数用途: 获取当前飞书认证原服务，未接线或仍锁定时拒绝登录和旧会话。
-def _feishu_service(root, uid):
+def _unlock_feishu_user(root, uid, password, *, expected, verify_only=False):
+    """Gateway 与飞书各自运行，原私聊锁库提供同一份失败计数和凭据。"""
     with _SERVICE_LOCK:
-        service = _FEISHU_SERVICES.get(str(root))
-    if service is None or Path(service.store._path).resolve() != root / "session_lock/private_chat_locks.db":
-        raise HostAPIError("HOST_NOT_READY", 503)
-    if service.lockout_remaining(uid) > 0:
-        raise HostAPIError("ACCOUNT_LOCKED", 403)
-    return service
-
-
-# LLM: 与_im_password共用_SERVICE_LOCK串行访问原SQLite密码库，防止并发unlock写活跃与只读timeout=0读取冲突。
-# 函数用途: 持有服务锁执行原飞书UnlockService密码核验与活跃写入，保留原暴破锁定窗语义。
-def _unlock_feishu_user(root, uid, password):
-    service = _feishu_service(root, uid)
-    with _SERVICE_LOCK:
-        return service.unlock(uid, password)
+        try:
+            service = UnlockService(SessionLockStore.open_existing(root, read_only=False))
+            _require_feishu_unlocked(service, uid)
+            if verify_only:
+                return service.verify_only(uid, password, expected=expected)
+            return service.unlock(uid, password, expected=expected)
+        except (OSError, sqlite3.Error) as exc:
+            raise _feishu_store_unavailable(exc) from None
 
 
 # LLM: DTO不提供管理员标志或执行许可，token不进入repr；公开会话仅供新入口运输，再由原授权链求交。
@@ -95,13 +92,18 @@ class AuthenticatedUserSession:
     issued_at: int
     expires_at: int
     session_token: str = field(repr=False)
+    open_id: str | None = None
+    login_username: str | None = None
 
     # LLM: 仅显式会话字段可公开，不含密码散列、HMAC密钥或owner目录。
     # 函数用途: 给插件登录响应提供闭合的安全投影。
     def public_view(self):
-        return {"principal_id": self.principal_id, "account_source": self.account_source, "owner_id": self.owner_id,
+        data = {"principal_id": self.principal_id, "account_source": self.account_source, "owner_id": self.owner_id,
                 "display_name": self.display_name, "revision": self.revision, "issued_at": self.issued_at,
                 "expires_at": self.expires_at, "session_token": self.session_token}
+        if self.account_source == "feishu":
+            data.update(open_id=self.open_id, login_username=self.login_username)
+        return data
 
 
 # LLM: 私有凭据快照不进入返回或日志；current每次重新读取，不能作为长期授权缓存。
@@ -110,9 +112,10 @@ class AuthenticatedUserSession:
 class _Credential:
     principal_id: str
     owner: OwnerIdentity
-    display_name: str
+    display_name: str = field(compare=False)
     revision: int
     password_hash: str = field(repr=False)
+    im_snapshot: CredentialSnapshot | None = field(default=None, repr=False)
 
 
 # LLM: 仅密码散列的指纹进入签名载荷，用于检测原IM库改密；不是密码明文或快速密码摘要。
@@ -126,13 +129,46 @@ def _fingerprint(value):
 def _subject(account_source, user_id):
     if type(account_source) is not str or account_source not in {"local", "feishu"} or type(user_id) is not str:
         raise HostAPIError("INVALID_SCHEMA")
-    prefix = "local/" if account_source == "local" else "providers/feishu/users/"
+    prefix = "local/" if account_source == "local" else _FEISHU_PRINCIPAL_PREFIX
     uid = user_id.removeprefix(prefix)
     if account_source == "local":
         return validate_local_user_id(uid)
     if not uid or safe_path_segment(uid) != uid:
         raise HostAPIError("INVALID_SCHEMA")
     return uid
+
+
+def _invalid_feishu_credentials():
+    return HostAPIError("INVALID_CREDENTIALS", 401, message=_FEISHU_LOGIN_GUIDANCE)
+
+
+def _feishu_store_unavailable(error):
+    return HostAPIError("STORE_UNAVAILABLE", 503,
+                        message=f"无法核验飞书凭据库（{type(error).__name__}）。请联系管理员检查私聊锁数据库后重试。")
+
+
+def _feishu_login_subject(root, value, *, alias_only=False):
+    """解析 Web 输入并冻结别名归属。已签发会话始终按稳定主体复核。"""
+    if type(value) is not str:
+        raise HostAPIError("INVALID_SCHEMA")
+    if not alias_only and value.startswith(_FEISHU_PRINCIPAL_PREFIX):
+        return _subject("feishu", value), None
+    direct = not alias_only and len(value) > 3 and value.startswith("ou_") and safe_path_segment(value) == value
+    try:
+        with _SERVICE_LOCK:
+            store = SessionLockStore.open_existing(root)
+            if direct and store.credential_snapshot(value).password_hash:
+                return value, None
+            uid = store.user_id_for_login_username(value)
+    except FileNotFoundError:
+        uid = None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise _feishu_store_unavailable(exc) from None
+    if uid:
+        return _subject("feishu", uid), value.strip().lower()
+    if direct:
+        return value, None
+    raise _invalid_feishu_credentials()
 
 
 # LLM: 不创建目录，目录链使用原no-follow打开；原维护状态及当前admin_controls任一拒绝均阻止认证。
@@ -222,39 +258,51 @@ def _feishu_owner(root, uid, row):
 
 # LLM: 原SessionLockStore构造为read_only，不迁移/创建密码库；修订绑定原凭据及身份，不维护第二密码账。
 # 函数用途: 读取飞书原IM密码和已绑定owner，形成仅供本次验证的内部快照。
-def _feishu_credential(root, uid, tenant):
+def _feishu_credential(root, uid, tenant, *, login_username=None):
+    # 别名必须与同一凭据快照相符，避免在换绑后检查旧主体的状态或尝试次数。
+    stored = _im_credential_snapshot(root, uid) if login_username is not None else None
+    if stored is not None and (stored.login_username != login_username or not stored.password_hash):
+        raise _invalid_feishu_credentials()
     row = _feishu_record(root, uid, tenant)
     owner = _feishu_owner(root, uid, row)
     _require_live_owner(root, owner)
     local_revision = 0
     if owner.provider == "local":
         local_revision = LocalUserStore(root).require_enabled(owner.owner_id).revision
-    stored = _im_password(root, uid)
-    if not stored:
+    if stored is None:
+        stored = _im_credential_snapshot(root, uid)
+    if not stored.password_hash:
         raise HostAPIError("PASSWORD_NOT_CONFIGURED", 401)
-    _feishu_service(root, uid)
-    binding = json.dumps([row, local_revision, _fingerprint(stored)], sort_keys=True, separators=(",", ":"))
+    _check_feishu_lockout(root, uid)
+    facts = [row, local_revision, _fingerprint(stored.password_hash)]
+    # 已清空的别名也带代次，防止旧 token 在清空或改回原名后恢复有效。
+    if stored.login_username is not None or stored.username_revision:
+        observed = row or {}
+        facts[0] = [
+            uid, observed.get("tenant_or_app_key", ""), owner.provider, owner.owner_kind, owner.owner_id,
+            observed.get("canonical_user_id", ""), observed.get("status", "active"),
+        ]
+        facts.extend((stored.login_username, stored.username_revision))
+    binding = json.dumps(facts, sort_keys=True, separators=(",", ":"))
     revision = int.from_bytes(hashlib.sha256(binding.encode()).digest()[:8], "big") & (2**63 - 1)
-    return _Credential("providers/feishu/users/" + uid, owner, str((row or {}).get("display_name") or uid), revision or 1, stored)
+    return _Credential(_FEISHU_PRINCIPAL_PREFIX + uid, owner, str((row or {}).get("display_name") or uid),
+                       revision or 1, stored.password_hash, stored)
 
 
 # LLM: 原库读取前只核父链与普通单链接元数据；实际hash及库格式由原只读Store核验，缺库与坏库分别报告。
 # 函数用途: 安全读取原IM密码，不跟随密码库符号链接或创建数据库。
-def _im_password(root, uid):
+def _im_credential_snapshot(root, uid):
     try:
-        parent = open_directory_beneath(root, ("session_lock",), require_dir_fd=True)
-        try:
-            info = os.stat("private_chat_locks.db", dir_fd=parent, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("invalid password database")
-        finally:
-            os.close(parent)
         with _SERVICE_LOCK:
-            return SessionLockStore(root / "session_lock/private_chat_locks.db", read_only=True).password_hash(uid)
+            return SessionLockStore.open_existing(root).credential_snapshot(uid)
     except FileNotFoundError:
         raise HostAPIError("PASSWORD_NOT_CONFIGURED", 401) from None
-    except (OSError, ValueError, sqlite3.Error):
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise _feishu_store_unavailable(exc) from None
+
+
+def _im_password(root, uid):
+    return _im_credential_snapshot(root, uid).password_hash
 
 
 # LLM: 仅可信SSO或已验签session可读无本地密码账号，默认密码登录仍拒绝；账号启停及Owner门不变。
@@ -312,22 +360,60 @@ def _decode(text):
 
 # LLM: 密码先验证，当前MFA由唯一签发端强制核验；不因增加SSO入口而放宽原账号和凭据门。
 # 函数用途: 验证主因素，再经第二因素和认证版本栅栏签发普通会话。
-def authenticate_user(root: Path, *, account_source: str, user_id: str, password: str,
-                      tenant_or_app_key: str = "", ttl_seconds: int = 86400, totp_code: str | None = None) -> AuthenticatedUserSession:
+def authenticate_user(root: Path, *, account_source: str, password: str, user_id: str | None = None,
+                      login_username: str | None = None, tenant_or_app_key: str = "", ttl_seconds: int = 86400,
+                      totp_code: str | None = None) -> AuthenticatedUserSession:
     root = Path(root).resolve()
-    uid = _subject(account_source, user_id)
+    if ((user_id is None) == (login_username is None)
+            or type(account_source) is not str
+            or (login_username is not None and account_source != "feishu")):
+        raise HostAPIError("INVALID_SCHEMA", message="请只填写 user_id 或 login_username；login_username 仅用于飞书登录。")
     if type(tenant_or_app_key) is not str or len(tenant_or_app_key) > 256:
         raise HostAPIError("INVALID_SCHEMA")
     if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 604800:
         raise HostAPIError("INVALID_SCHEMA")
-    current = _current_credential(root, account_source, uid, tenant_or_app_key)
-    if account_source == "local":
+    if account_source == "feishu":
+        if login_username is None:
+            uid, username = _feishu_login_subject(root, user_id)
+        else:
+            uid, username = _feishu_login_subject(root, login_username, alias_only=True)
+        try:
+            current = _feishu_credential(root, uid, tenant_or_app_key, login_username=username)
+        except HostAPIError as exc:
+            if username is not None and exc.code == "PASSWORD_NOT_CONFIGURED":
+                raise _invalid_feishu_credentials() from None
+            if exc.code in _FEISHU_OWNER_DENIALS:
+                _verify_feishu_denial_password(
+                    root, uid, username, password, allow_missing_credential=exc.status == 404 and username is None,
+                )
+            raise
+        if not isinstance(password, str) or not _unlock_feishu_user(root, uid, password, expected=current.im_snapshot):
+            raise _invalid_feishu_credentials()
+    else:
+        uid = _subject(account_source, user_id)
+        current = _current_credential(root, account_source, uid, tenant_or_app_key)
         LocalUserLifecycle(LocalUserStore(root)).verify_user_password(uid, password)
-    elif not isinstance(password, str) or not _unlock_feishu_user(root, uid, password):
-        raise HostAPIError("INVALID_CREDENTIALS", 401, message="invalid user_id or password")
     if _current_credential(root, account_source, uid, tenant_or_app_key) != current:
         raise HostAPIError("SESSION_REVOKED", 401)
     return _issue_session(root, current, account_source, tenant_or_app_key, ttl_seconds, totp_code=totp_code)
+
+
+def _verify_feishu_denial_password(root, uid, username, password, *, allow_missing_credential):
+    """已登记用户只有正确验密后才可看到当前空间状态。拒绝访问时不记录会话活跃。"""
+    try:
+        snapshot = _im_credential_snapshot(root, uid)
+    except HostAPIError as exc:
+        if allow_missing_credential and exc.code == "PASSWORD_NOT_CONFIGURED":
+            return  # 保留原先无身份且无现有凭据的准确 open_id 响应。
+        if exc.code == "PASSWORD_NOT_CONFIGURED":
+            raise _invalid_feishu_credentials() from None
+        raise
+    if allow_missing_credential and not snapshot.password_hash:
+        return
+    if (not snapshot.password_hash or (username is not None and snapshot.login_username != username)
+            or not isinstance(password, str)
+            or not _unlock_feishu_user(root, uid, password, expected=snapshot, verify_only=True)):
+        raise _invalid_feishu_credentials() from None
 
 
 # LLM: 认证版本只进入原credential_fingerprint，无配置仍保留旧指纹口径，不增加token字段或会话账。
@@ -369,9 +455,11 @@ def _issue_session(root, current, account_source, tenant_or_app_key, ttl_seconds
 # LLM: 固定公开DTO与规范resolver产生owner_id；不把内部密码或指纹复制进结果。
 # 函数用途: 为签发和验证构造同一种安全会话返回值。
 def _session(current, source, issued, expires, token, root):
+    open_id = current.principal_id.removeprefix(_FEISHU_PRINCIPAL_PREFIX) if source == "feishu" else None
+    username = current.im_snapshot.login_username if current.im_snapshot is not None else None
     return AuthenticatedUserSession(current.principal_id, source, current.owner,
                                     resolve_owner_home(root, current.owner).owner_id, current.display_name,
-                                    current.revision, issued, expires, token)
+                                    current.revision, issued, expires, token, open_id, username)
 
 
 # LLM: HMAC先于解析身份，严格闭合载荷和类型，拒绝重复键/非有限数；失败不生成密钥或owner。

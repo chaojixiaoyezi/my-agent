@@ -167,10 +167,16 @@ def extract_webhook_card_action(payload: object) -> dict[str, Any] | None:
     option_str = str(action.get("option") or "")
     header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
     event_id = str(header.get("event_id") or "")
+    display_name = None
+    if operator.get("open_id") or operator_id.get("open_id"):
+        from ..user_space.identity_store import feishu_actor_display_name
+
+        display_name = feishu_actor_display_name(operator)
     return {
         "value": value,
         "operator_open_id": operator_open_id,
         "form_value": form_value,
+        **({"operator_display_name": display_name} if display_name else {}),
         **(identity if any(identity.values()) else {}),
         **({"option": option_str} if option_str else {}),
         **({"event_id": event_id} if event_id and value.get("kind") == "my_agent_panel_action" else {}),

@@ -49,6 +49,7 @@ from .normalize import (
     _coerce_int_config,
     normalize_agent_config,
 )
+from .user_config_capability import FEISHU_LOGIN_USERNAME_POLICIES
 
 # 后台资源报告每轮最多读入的已终结工作流运行条数。
 DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES = 256
@@ -758,6 +759,9 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 正常收口不新增模型请求；公开形态缺失最多借原零工具阶段修复一次，关闭时拒绝该策略。
     background_public_receipt_contract_enabled: bool = True
     feishu_session_lock_enabled: bool = True  # 私聊锁默认开启；首设/闲置锁定都暂存消息，验证成功后续送，异常不放行；群聊不锁
+    feishu_login_username_policy: str = field(
+        default="required", kw_only=True, metadata={"choices": FEISHU_LOGIN_USERNAME_POLICIES},
+    )
     feishu_personal_idle_lock_seconds: int = 10800  # 私聊闲置多久后锁定(秒,默认 3h);feishu_session_lock_enabled 开启时生效
     # QQ 适配器配置
     qq_app_id: str = field(default="", metadata={"secret_ref": True})

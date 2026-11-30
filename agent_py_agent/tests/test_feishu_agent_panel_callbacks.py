@@ -524,7 +524,7 @@ def test_personal_dm_session_lock_gate(tmp_path) -> None:
         monkeypatch.setattr(
             admission,
             "check_session_admission",
-            lambda unlock, uid: SimpleNamespace(allowed=False, locked=True, requires_password_setup=False, reason_code="LOCKED"),
+            lambda unlock, uid, **kwargs: admission.SessionAdmission(False, "LOCKED", locked=True),
         )
 
         res = adapter._handle_card_action({

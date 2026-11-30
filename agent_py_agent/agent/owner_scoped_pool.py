@@ -241,7 +241,8 @@ def _maybe_seed_feishu_call_name(base_config: Any, owner: Any, agent: Any) -> No
     try:
         if getattr(owner, "provider", "") != "feishu":
             return
-        user_md = getattr(getattr(agent, "home_paths", None), "owner_user_md", None)
+        home = getattr(agent, "home_paths", None)
+        user_md = getattr(home, "owner_user_md", None)
         from .adapter.feishu_profile import (
             call_name_is_empty,
             fetch_feishu_display_name,
@@ -254,8 +255,13 @@ def _maybe_seed_feishu_call_name(base_config: Any, owner: Any, agent: Any) -> No
 
         app_id = resolve_secret_ref(getattr(base_config, "feishu_app_id", "") or "")
         app_secret = resolve_secret_ref(getattr(base_config, "feishu_app_secret", "") or "")
-        name = fetch_feishu_display_name(app_id, app_secret, str(getattr(owner, "owner_id", "")))
+        open_id = str(getattr(owner, "owner_id", ""))
+        name = fetch_feishu_display_name(app_id, app_secret, open_id)
         if name:
+            if getattr(owner, "owner_kind", "") == "user":
+                from .user_space.identity_store import remember_feishu_display_name
+
+                remember_feishu_display_name(home, open_id=open_id, display_name=name)
             seed_call_name(
                 user_md,
                 name,

@@ -12262,6 +12262,41 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
         recovery_hint="管理请求格式或字段无效，尚未提交权限变更。按 field 修正结构和类型，再读取最新权限摘要。",
     ),
+    "OWNER_IDENTITY_AMBIGUOUS": ErrorContract(
+        code="OWNER_IDENTITY_AMBIGUOUS", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="目标对应多个用户，未执行操作。查看候选清单，改用准确的 owner_id 或唯一登录账号名。",
+    ),
+    "OWNER_IDENTITY_NOT_FOUND": ErrorContract(
+        code="OWNER_IDENTITY_NOT_FOUND", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="未找到该用户，未执行操作。请从用户管理列表核对登录账号名或规范 owner_id。",
+    ),
+    "INVALID_OWNER_IDENTITY": ErrorContract(
+        code="INVALID_OWNER_IDENTITY", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="目标标识的格式无效，未执行操作。请复制规范 owner_id 或提供准确的用户标识。",
+    ),
+    "OWNER_IDENTITY_STORE_UNAVAILABLE": ErrorContract(
+        code="OWNER_IDENTITY_STORE_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="当前不能完整核对身份来源，未开始目标操作。请检查用户目录、身份索引及账号名库后重新核实目标。",
+    ),
+    "LOGIN_USERNAME_TAKEN": ErrorContract(
+        code="LOGIN_USERNAME_TAKEN", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="登录账号名已被占用，未修改原账号。请选择其他账号名后重试。",
+    ),
+    "INVALID_LOGIN_USERNAME": ErrorContract(
+        code="INVALID_LOGIN_USERNAME", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="账号名须为 2–32 位 ASCII 字母、数字、点、下划线或连字符，且以字母或数字开头。请修正后重提。",
+    ),
+    "RESERVED_LOGIN_USERNAME": ErrorContract(
+        code="RESERVED_LOGIN_USERNAME", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="账号名属于系统保留词，未修改原账号。请换一个非保留账号名后重试。",
+    ),
     "MEMORY_RETENTION_CANDIDATES_UNREADABLE": ErrorContract(
         code="MEMORY_RETENTION_CANDIDATES_UNREADABLE", category="storage", retryable=False,
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,

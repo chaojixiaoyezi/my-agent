@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import os
+import shlex
+import sqlite3
 import uuid
+from pathlib import Path
 
 from ..conversation.control_commands import ConversationControlResult
 from ..plugin_host.errors import HostAPIError
@@ -17,11 +21,17 @@ from ..user_space.owner_admin_controls import (
     read_owner_admin_controls,
     set_owner_admin_controls,
 )
-from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner
+from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
 
 _PUBLIC_FIELDS = frozenset({"user_id", "status", "revision", "display_name", "created_at", "updated_at",
                             "quota_revision", "has_running_work", "has_password", "owner"})
 _USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"})
+FEISHU_LOGIN_USERNAME_OPERATIONS = {
+    "feishu-info": "get_feishu_login_username",
+    "feishu-bind": "set_feishu_login_username",
+    "feishu-clear": "clear_feishu_login_username",
+}
+FEISHU_LOGIN_USERNAME_READ_ACTION = FEISHU_LOGIN_USERNAME_OPERATIONS["feishu-info"]
 
 
 # LLM: 仅在 create 已成功返回后构造；后续写入失败不代表账号未创建，不删除账号或猜测失败步骤是否已经提交。
@@ -193,6 +203,109 @@ def _change_user_status(lifecycle, home, target, uid, action, params):
         set_owner_admin_controls(home, target, {"disabled": False}, actor="local/main")
 
 
+def manage_feishu_login_username(home, action, params):
+    """管理员精确定位一名已建档飞书用户并管理其登录别名。"""
+    from ..common.nofollow_fs import open_directory_beneath
+    from ..user_space.managed_owner_identity import (
+        managed_owner_identity_view,
+        resolve_managed_owner_target,
+    )
+    from ..user_space.user_auth import _feishu_owner, _feishu_record
+
+    if not is_permission_admin(home):
+        raise HostAPIError("COMMAND_ADMIN_REQUIRED", 403, message="请从本机管理员主会话执行。")
+    if action not in FEISHU_LOGIN_USERNAME_OPERATIONS.values():
+        raise HostAPIError("TOOL_INVALID_ARGUMENTS", message="请选择查看、绑定或清除飞书登录账号名。")
+    binding = action == FEISHU_LOGIN_USERNAME_OPERATIONS["feishu-bind"]
+    fields = set(params)
+    target_fields = fields & {"owner_id", "open_id"}
+    if (len(target_fields) != 1 or fields - target_fields != ({"login_username"} if binding else set())
+            or binding and type(params["login_username"]) is not str):
+        raise HostAPIError("TOOL_INVALID_ARGUMENTS",
+                           message="请填写一个目标（owner_id 或 open_id），绑定时同时填写新的 login_username。")
+    read_only = action == FEISHU_LOGIN_USERNAME_READ_ACTION
+    root = Path(home.root)
+    target_key = next(iter(target_fields))
+    selector = params[target_key]
+    if target_key == "open_id":
+        if type(selector) is not str:
+            raise HostAPIError("TOOL_INVALID_ARGUMENTS", message="open_id 须为准确的飞书用户 ID 字符串。")
+        selector = "open_id:" + selector
+    owner_id = resolve_managed_owner_target(root, selector)
+    prefix = "providers/feishu/users/"
+    if not owner_id.startswith(prefix):
+        raise HostAPIError("IDENTITY_OWNER_MISMATCH", 409,
+                           message="此目标归属其他渠道，请使用飞书用户的规范 owner_id 或 open_id。")
+    uid = owner_id.removeprefix(prefix)
+    expected_owner = OwnerIdentity.provider_user("feishu", uid)
+    try:
+        owner = _feishu_owner(root, uid, _feishu_record(root, uid, ""))
+    except HostAPIError as error:
+        guidance = {
+            "ADMIN_OWNER_FORBIDDEN": "目标已绑定管理员身份，请核对飞书管理员绑定。",
+            "IDENTITY_AMBIGUOUS": "目标 open_id 有多个身份绑定，请先核对飞书身份索引。",
+            "USER_DISABLED": "目标飞书身份已停用，请先核对飞书身份索引。",
+        }
+        raise HostAPIError(error.code, error.status,
+                           message=guidance.get(error.code, "无法核验飞书身份，请核对飞书身份索引。")) from None
+    if owner != expected_owner:
+        raise HostAPIError("IDENTITY_OWNER_MISMATCH", 409,
+                           message="此 open_id 未绑定到同一飞书用户空间，请核对飞书身份索引。")
+    owner_home = resolve_owner_home(root, owner).home_dir
+    try:
+        os.close(open_directory_beneath(root, owner_home.relative_to(root).parts, require_dir_fd=True))
+    except FileNotFoundError:
+        raise HostAPIError("IDENTITY_NOT_FOUND", 404,
+                           message="找不到目标飞书用户空间，请核对 open_id 或请用户先发起飞书私聊。") from None
+    except OSError as error:
+        raise HostAPIError("STORE_UNAVAILABLE", 503,
+                           message=f"无法核验目标飞书用户空间（{type(error).__name__}），请检查目录。") from None
+    identity = managed_owner_identity_view(root, owner_id)
+    snapshot = _manage_feishu_credential(root, uid, read_only=read_only, binding=binding,
+                                         login_username=params.get("login_username"))
+    return {
+        "ok": True, "action": action, "account_source": "feishu", "owner_id": owner_id, **identity,
+        "login_username": snapshot.login_username if snapshot else None,
+        "has_password": bool(snapshot and snapshot.password_hash),
+    }
+
+
+def _manage_feishu_credential(root, uid, *, read_only, binding, login_username):
+    from ..session_lock.store import CredentialUpdateError, SessionLockStore
+
+    write_started = False
+    try:
+        try:
+            snapshot = SessionLockStore.open_existing(root).credential_snapshot(uid)
+        except FileNotFoundError:
+            snapshot = None
+        if not read_only:
+            if snapshot is None or not snapshot.password_hash:
+                raise HostAPIError("PASSWORD_NOT_CONFIGURED", 409,
+                                   message="目标尚未设置飞书解锁密码，请让用户先完成飞书私聊首设。")
+            write_started = True
+            snapshot = SessionLockStore.open_existing(root, read_only=False).write_credentials(
+                uid, expected=snapshot, login_username=login_username,
+                clear_username=not binding, require_existing=True,
+            )
+    except HostAPIError:
+        raise
+    except CredentialUpdateError as error:
+        raise HostAPIError(error.code, 409, message=str(error)) from None
+    except (OSError, ValueError, sqlite3.Error) as error:
+        raise HostAPIError(
+            "STORE_UNAVAILABLE", 503, outcome="unknown" if write_started else "not_started",
+            message=f"飞书凭据库操作失败（{type(error).__name__}），请先查看当前账号名并核对凭据库。",
+        ) from None
+    return snapshot
+
+
+def render_feishu_login_username(result):
+    username = result["login_username"] or "未绑定"
+    title = result["display_name"] or "未获取显示名"
+    return f"{title} · {result['open_id']} · {result['owner_id']} · 登录账号名 {username}"
+
+
 # LLM: Gateway 权限只取已认证 scope，不借 base agent 的管理员身份；入口不加载目标用户 Agent 或模型。
 # 函数用途: 处理 Gateway/IM 用户管理命令。
 def execute_users_control(agent, paths, command, scope):
@@ -214,7 +327,7 @@ def execute_users_direct(agent, command):
 # LLM: 拒绝在任何读写之前返回稳定错误码，不含用户输入。
 # 函数用途: 统一非管理员命令回执。
 def _admin_required():
-    return ConversationControlResult("users", False, "只有本机管理员能管理本地用户。", error_code="COMMAND_ADMIN_REQUIRED")
+    return ConversationControlResult("users", False, "请从本机管理员主会话管理用户。", error_code="COMMAND_ADMIN_REQUIRED")
 
 
 # LLM: 错误文案不拼接原异常和参数；部分创建必须返回补完信息；成功只用公开视图，停用不承诺资源已物理退出。
@@ -222,6 +335,21 @@ def _admin_required():
 def _execute_users(home, command, gateway_root):
     if not command.valid:
         return ConversationControlResult("users", False, command.usage)
+    if command.operation in FEISHU_LOGIN_USERNAME_OPERATIONS:
+        params = {"owner_id": command.name}
+        if command.operation == "feishu-bind":
+            params["login_username"] = shlex.split(command.value)[2]
+        try:
+            result = manage_feishu_login_username(home, FEISHU_LOGIN_USERNAME_OPERATIONS[command.operation], params)
+        except HostAPIError as error:
+            details = {"effect_outcome": error.outcome, **getattr(error, "details", {})}
+            message = error.message
+            if "next_action" in details:
+                message += "\n" + details["next_action"]
+            for candidate in details.get("candidates", ()):
+                message += f"\n- {candidate['owner_id']} · {candidate.get('login_username') or '未绑定'}"
+            return ConversationControlResult("users", False, message, error_code=error.code, details=details)
+        return ConversationControlResult("users", True, render_feishu_login_username(result), details=result)
     mapping = {"list": "list_users", "info": "get_user", "create": "create_user", "password": "set_user_password",
                "enable": "enable_user", "disable": "disable_user"}
     parts = command.value.split(maxsplit=3)

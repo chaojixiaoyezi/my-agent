@@ -69,9 +69,6 @@ def feishu_user(root, uid="ou_first", *, display="同名", bound=None, status="a
         handle.write(json.dumps(row) + "\n")
     store = SessionLockStore(root / "session_lock/private_chat_locks.db")
     store.set_password_hash(uid, hash_password(PASSWORD))
-    module = auth_module()
-    if hasattr(module, "bind_feishu_auth_service"):
-        module.bind_feishu_auth_service(root, UnlockService(store))
     return home, store, row
 
 
@@ -334,10 +331,15 @@ def test_feishu_materialized_identity_without_index_and_explicit_local_binding(t
     assert bound.home_dir == tmp_path / "owners/providers/feishu/users/ou_canonical"
     assert linked.effective_owner == canonical
     assert module.verify_user_session(tmp_path, linked.session_token).effective_owner == canonical
+    _, managed_store, _ = feishu_user(tmp_path, "ou_managed", bound=OwnerIdentity.local_user("alice"))
+    before = managed_store.last_activity("ou_managed")
+    with pytest.raises(HostAPIError) as wrong:
+        module.authenticate_user(tmp_path, account_source="feishu", user_id="ou_managed", password=NEW_PASSWORD)
+    assert (wrong.value.code, wrong.value.status) == ("INVALID_CREDENTIALS", 401)
     with pytest.raises(HostAPIError) as denied:
-        feishu_user(tmp_path, "ou_managed", bound=OwnerIdentity.local_user("alice"))
         module.authenticate_user(tmp_path, account_source="feishu", user_id="ou_managed", password=PASSWORD)
     assert denied.value.code == "MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED" and denied.value.status == 403
+    assert managed_store.last_activity("ou_managed") == before
 
 
 # LLM: 同根并发首次发token必须共用一个32字节密钥，不能相互覆盖导致刚发即失效。
@@ -459,14 +461,11 @@ def test_feishu_tenant_selection_is_explicit(tmp_path):
     assert module.verify_user_session(tmp_path, session.session_token).owner_id == "providers/feishu/users/ou_first"
 
 
-# LLM: 原IM锁定窗只在实际UnlockService内存中；新入口必须共用原实例，不能新造空失败账来绕过锁。
-# 函数用途: 验证共享锁定窗和缺原实例时的失败关闭，正确密码也不能跳过暴破锁。
-def test_feishu_auth_requires_original_lockout_service(tmp_path):
+# 验证另一服务实例使用相同的私聊锁定窗，正确密码也不能绕过已建立的锁定。
+def test_feishu_auth_reuses_persisted_unlock_window(tmp_path):
     module = auth_module()
     _, store, _ = feishu_user(tmp_path)
-    assert callable(getattr(module, "bind_feishu_auth_service", None))
     service = UnlockService(store)
-    module.bind_feishu_auth_service(tmp_path, service)
     for _ in range(5):
         assert service.unlock("ou_first", NEW_PASSWORD) is False
     with pytest.raises(HostAPIError, match="ACCOUNT_LOCKED"):
@@ -474,16 +473,17 @@ def test_feishu_auth_requires_original_lockout_service(tmp_path):
     assert not (tmp_path / "local_users/.auth_session_secret").exists()
 
 
-# LLM: 有现成目录和密码也不能假定IM锁定窗为空；缺少原实例的宿主接线必须显式未就绪。
-# 函数用途: 证明未知锁定状态不降级成可登录。
-def test_feishu_unbound_lockout_source_is_not_ready(tmp_path):
+# Gateway 可以独立读取原锁库，密码校验失败不得创建会话或改写原密码。
+def test_feishu_auth_with_no_adapter_in_process_uses_original_password(tmp_path):
     module = auth_module()
     _, store, _ = feishu_user(tmp_path)
-    assert callable(getattr(module, "bind_feishu_auth_service", None))
-    module.bind_feishu_auth_service(tmp_path, None)
-    with pytest.raises(HostAPIError, match="HOST_NOT_READY"):
-        module.authenticate_user(tmp_path, account_source="feishu", user_id="ou_first", password=PASSWORD)
-    assert store.has_password("ou_first")
+    before = store.credential_snapshot("ou_first")
+    with pytest.raises(HostAPIError, match="INVALID_CREDENTIALS"):
+        module.authenticate_user(tmp_path, account_source="feishu", user_id="ou_first", password=NEW_PASSWORD)
+    assert not (tmp_path / "local_users/.auth_session_secret").exists()
+    assert store.credential_snapshot("ou_first") == before
+    session = module.authenticate_user(tmp_path, account_source="feishu", user_id="ou_first", password=PASSWORD)
+    assert module.verify_user_session(tmp_path, session.session_token) == session
 
 
 # LLM: 私有序列化新增凭据时不能丢失原已知运行状态字段；公开投影仍不得出现散列。

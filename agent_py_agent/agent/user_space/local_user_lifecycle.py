@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import validate_local_user_id
 from ..session_lock.passwords import hash_password, validate_password_policy, verify_password
+from ..session_lock.store import SessionLockStore
 from .local_user_channel_policy import reject_if_local_user_has_im_binding
 from .local_user_store import LocalUser, parse_local_user
 from .owner_quota import LocalUserQuotaLimits, OwnerQuotaUnavailable, seed_local_user_quota
@@ -257,6 +259,7 @@ class LocalUserLifecycle:
             if record["provision"].get("operation_id") != op_id:
                 raise HostAPIError("USER_EXISTS", 409)
             return record
+        self._check_feishu_login_username(uid)
         homes = (self.store.owner_home(uid).home_dir, self.store.root / "owners" / "providers" / "local" / "users" / uid)
         if any(home.exists() or home.is_symlink() for home in homes):
             raise HostAPIError("USER_UNMANAGED", 409)
@@ -270,6 +273,25 @@ class LocalUserLifecycle:
         self.check_authority()
         self.store.save(uid, record)
         return record
+
+    def _check_feishu_login_username(self, uid: str) -> None:
+        # 调用者已持本地用户锁，飞书写入同名别名前必须先取得这把锁。
+        try:
+            db = SessionLockStore.open_existing(self.store.root)
+            owner = db.user_id_for_login_username(uid)
+        except FileNotFoundError:
+            return
+        except (OSError, sqlite3.Error) as exc:
+            code = getattr(exc, "sqlite_errorname", type(exc).__name__)
+            raise HostAPIError(
+                "STORE_UNAVAILABLE", 503,
+                message=f"无法核验飞书账号名（{code}），本地账号尚未创建。请联系管理员检查原密码库后重试。",
+            ) from None
+        if owner is not None:
+            raise HostAPIError(
+                "LOGIN_USERNAME_TAKEN", 409,
+                message="该账号名已被飞书用户使用，本地账号尚未创建。请换一个账号名。",
+            )
 
     # LLM: 逐项物化/读回后且初始审计资格再次通过IM门才发布enabled；失败保留原操作和半成品，不删除目录。
     # 函数用途: 发布已完成目录、策略和配额的账号；晚到历史绑定保留原失败恢复语义。

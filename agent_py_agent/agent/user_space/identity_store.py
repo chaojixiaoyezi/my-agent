@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -182,6 +184,37 @@ def remember_provider_display_names(home: MyAgentHomePaths, *, provider: str, na
         return len(changed)
 
 
+def _bounded_feishu_display_name(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 256:
+        return None
+    if any(unicodedata.category(char) in {"Cc", "Cs"} for char in value):
+        return None
+    return " ".join(value.split())[:80] or None
+
+
+def feishu_actor_display_name(actor: object) -> str | None:
+    """仅从已认证的飞书发送者或点击者对象读取可选姓名字段。"""
+    for key in ("display_name", "name"):
+        value = actor.get(key) if isinstance(actor, Mapping) else getattr(actor, key, None)
+        name = _bounded_feishu_display_name(value)
+        if name is not None:
+            return name
+    return None
+
+
+def remember_feishu_display_name(home: MyAgentHomePaths, *, open_id: str, display_name: object) -> bool:
+    """把已认证飞书用户的姓名写入原索引。姓名缺失或索引不可写时继续受理原事件。"""
+    name = _bounded_feishu_display_name(display_name)
+    if name is None or not isinstance(open_id, str) or not 3 < len(open_id) <= 128:
+        return False
+    if not open_id.startswith("ou_") or safe_path_segment(open_id) != open_id:
+        return False
+    try:
+        return bool(remember_provider_display_names(home, provider="feishu", names={open_id: name}))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 # LLM: 既有身份只改display_name/updated_at；缺索引的展示行仅等价原provider默认user解析，名称不生成管理员或canonical关联。
 # 函数用途: 构造确实变化的展示行供同一索引事务保存，不做IO或姓名授权判断。
 def _display_name_rows(home, provider, wanted, latest):
@@ -201,7 +234,14 @@ def _display_name_rows(home, provider, wanted, latest):
     return changed
 
 
-def lookup_provider_identity(home: MyAgentHomePaths, *, provider: str, provider_subject_id: str) -> ProviderIdentityRecord | None:
+def lookup_provider_identity(
+    home: MyAgentHomePaths, *, provider: str, provider_subject_id: str,
+    snapshot: Mapping[str, ProviderIdentityRecord] | None = None,
+) -> ProviderIdentityRecord | None:
+    """查同一身份索引，管理列表可复用本次请求已核验的索引快照。"""
+    if snapshot is not None:
+        record = snapshot.get(provider_subject_id)
+        return record if record and record.provider == provider else None
     return lookup_provider_identity_report(home, provider=provider, provider_subject_id=provider_subject_id).record
 
 
@@ -375,6 +415,8 @@ __all__ = [
     "list_canonical_identity_links",
     "lookup_provider_identity",
     "lookup_provider_identity_report",
+    "feishu_actor_display_name",
+    "remember_feishu_display_name",
     "remember_provider_display_names",
     "resolve_owner_from_provider_identity",
     "resolve_owner_from_provider_identity_report",

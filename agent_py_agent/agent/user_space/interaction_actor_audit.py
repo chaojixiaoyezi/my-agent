@@ -25,7 +25,7 @@ def interaction_audit_host(root, owner):
 # LLM: 可选blocking仅传原审计文件锁；记录的是已验证点击而非业务成功，不添加第二audit账或授权。
 # 函数用途: 保留原点击者事实，C可在锁忙时明确失败。
 def record_interaction_actor(agent,payload,*,decision,actor,blocking=True):
-    if not isinstance(actor,str) or not actor or decision not in {'cancel','approved','denied','confirm','decline','save','select','set','pwd_set','pwd_unlock','pwd_change'}:
+    if not isinstance(actor,str) or not actor or decision not in {'cancel','approved','denied','confirm','decline','save','select','set','pwd_set','pwd_unlock','pwd_change','pwd_set_username','pwd_change_username'}:
         raise ValueError('点击身份或动作无效')
     channel=str(payload.get('channel') or 'feishu')
     name=''

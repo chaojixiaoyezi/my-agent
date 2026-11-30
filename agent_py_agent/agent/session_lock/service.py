@@ -3,20 +3,24 @@
 """个人私聊闲置锁 + 密码解锁服务(
 
 个人私聊闲置超过阈值(默认 3h)后锁定,需密码解锁;群聊不锁。首次没密码时引导设置。
-暴破防护:连续失败超阈值后每次失败指数退避锁定(monotonic 计时,防墙钟前跳绕过)。
+暴破防护：飞书和 Web 共用原 SQLite 中的单调时钟退避窗口。
 解锁失败/成功都发事件(经 events 回调),但绝不携带密码内容。
 """
 
 from __future__ import annotations
 
-import threading
+import math
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from uuid import UUID
 
 from ..settings.config import AgentConfig
 from .passwords import PasswordPolicyError, hash_password, verify_password
-from .store import SessionLockStore
+from .store import CredentialSnapshot, CredentialUpdateError, SessionLockStore
 
 # 会话闲置 3 小时自动锁定：不影响活跃使用，又避免离开后会话长期暴露。
 DEFAULT_IDLE_SECONDS = AgentConfig.feishu_personal_idle_lock_seconds
@@ -28,8 +32,47 @@ UNLOCK_MAX_FAILURES_COUNT = 5
 UNLOCK_LOCKOUT_BASE_SECONDS = 30.0
 # 解锁失败退避上限 15 分钟：防长时间锁死，同时保证暴破窗口成本足够高。
 UNLOCK_LOCKOUT_CAP_SECONDS = 900.0
-# 失败账最多 8192 条（个数）：防大量不同用户撑爆内存，满则淘汰最老。
-MAX_FAILURE_ENTRIES_COUNT = 8192
+
+
+@cache
+def _host_boot_id() -> str:
+    """取得进程间一致的启动代次，用于核对 SQLite 里的单调时钟读数。"""
+    try:
+        if sys.platform.startswith("linux"):
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            return "linux:" + str(UUID(boot_id))
+        if sys.platform == "darwin":
+            import ctypes
+
+            sysctl = ctypes.CDLL(None).sysctlbyname
+            sysctl.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                               ctypes.c_void_p, ctypes.c_size_t]
+            sysctl.restype = ctypes.c_int
+            value = ctypes.create_string_buffer(64)
+            size = ctypes.c_size_t(len(value))
+            if sysctl(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0) == 0:
+                return "darwin:" + str(UUID(value.value.decode("ascii")))
+        if sys.platform == "win32":
+            import winreg
+
+            path = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                boot_id, value_type = winreg.QueryValueEx(key, "BootId")
+            if value_type == winreg.REG_DWORD:
+                return f"win32:{boot_id}"
+    except (AttributeError, OSError, ValueError):
+        pass
+    # 系统未暴露启动代次时，SQLite 仍使用跨进程共享的有界单调退避。
+    return f"fallback:{sys.platform}"
+
+
+def _next_unlock_deadline(now: float, failures: int) -> float:
+    if failures < UNLOCK_MAX_FAILURES_COUNT:
+        return 0.0
+    # 在计算指数前收紧上界，极端失败次数也不会导致浮点溢出。
+    upper_exponent = math.ceil(math.log2(UNLOCK_LOCKOUT_CAP_SECONDS / UNLOCK_LOCKOUT_BASE_SECONDS))
+    exponent = min(failures - UNLOCK_MAX_FAILURES_COUNT, upper_exponent)
+    return now + min(UNLOCK_LOCKOUT_CAP_SECONDS, UNLOCK_LOCKOUT_BASE_SECONDS * (2 ** exponent))
 
 
 @dataclass(frozen=True)
@@ -37,6 +80,7 @@ class UnlockStatus:
     locked: bool
     idle_seconds: float
     requires_password_setup: bool
+    login_username: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -60,11 +104,8 @@ class UnlockService:
         self.store = store
         self._idle_limit_seconds = max(60, int(idle_limit_seconds or DEFAULT_IDLE_SECONDS))
         self._events = events
-        # 暴破锁定窗用 monotonic:墙钟前跳(NTP/容器迁移/DST)会让 locked_until 瞬间过期→绕过。
-        # _failures 内存态、重启即空,monotonic 同样进程级、重启同步重置 → 二者一致;锁定本不跨重启。
         self._monotonic = monotonic
-        self._fail_lock = threading.Lock()
-        self._failures: dict[str, tuple[int, float]] = {}  # user_id → (失败数, 锁定至[mono])
+        self._boot_id = _host_boot_id() if monotonic is time.monotonic else "injected:monotonic"
 
     def _emit(self, kind: str, payload: dict) -> None:
         if self._events is None:
@@ -88,18 +129,13 @@ class UnlockService:
         """群聊永不闲置锁;个人私聊闲置超阈值后锁定。"""
         if is_group or not user_id:
             return UnlockStatus(locked=False, idle_seconds=0.0, requires_password_setup=False)
-        requires_setup = not self.store.has_password(user_id)
-        last = self.store.last_activity(user_id)
-        if last is None:
-            # 首次接触:还没锁,活跃从现在起算。
-            return UnlockStatus(locked=False, idle_seconds=0.0, requires_password_setup=requires_setup)
-        idle = time.time() - last
-        if idle <= self._idle_limit_seconds:
-            return UnlockStatus(locked=False, idle_seconds=idle, requires_password_setup=requires_setup)
+        has_password, last, login_username = self.store.admission_snapshot(user_id)
+        idle = time.time() - last if last is not None else 0.0
         return UnlockStatus(
-            locked=True,
+            locked=idle > self._idle_limit_seconds,
             idle_seconds=idle,
-            requires_password_setup=requires_setup,
+            requires_password_setup=not has_password,
+            login_username=login_username,
         )
 
     # -- 暴破防护 --------------------------------------------------------------
@@ -107,72 +143,146 @@ class UnlockService:
     def lockout_remaining(self, user_id: str, *, now: float | None = None) -> float:
         """当前暴破锁定窗内的剩余秒数(>0 表示此刻应拒绝尝试)。now 为 monotonic 时刻。"""
         current = now if now is not None else self._monotonic()
-        with self._fail_lock:
-            _count, locked_until = self._failures.get(user_id, (0, 0.0))
-        return max(0.0, locked_until - current)
-
-    def _record_failure(self, user_id: str, now: float) -> None:
-        """now 为 monotonic 时刻;locked_until 也按 monotonic 存(防墙钟前跳绕过)。"""
-        with self._fail_lock:
-            count = self._failures.get(user_id, (0, 0.0))[0] + 1
-            locked_until = 0.0
-            if count >= UNLOCK_MAX_FAILURES_COUNT:  # 超阈值后每次失败指数退避(封顶)
-                over = count - UNLOCK_MAX_FAILURES_COUNT
-                backoff = min(UNLOCK_LOCKOUT_CAP_SECONDS, UNLOCK_LOCKOUT_BASE_SECONDS * (2.0**over))
-                locked_until = now + backoff
-            # LRU 封顶:满且是新 user 时淘汰最老(dict 保插入序,首个即最老)。
-            if len(self._failures) >= MAX_FAILURE_ENTRIES_COUNT and user_id not in self._failures:
-                self._failures.pop(next(iter(self._failures)), None)
-            self._failures[user_id] = (count, locked_until)
+        _, deadline = self.store.unlock_failure_state(user_id, boot_id=self._boot_id, now=current)
+        return max(0.0, deadline - current)
 
     # -- 密码 set / change / unlock --------------------------------------------
 
-    def set_password(self, user_id: str, password: str) -> tuple[bool, str]:
-        """首次设解锁密码。已设过的不能直接覆盖(防有人趁会话未锁改你密码反锁你)——改密码走
-        change_password。返回 (是否成功, 中文提示)。打字命令与卡片输入共用此逻辑。"""
-        if self.store.has_password(user_id):
-            return False, "你已设过解锁密码,不能直接覆盖;改密码请用「更改密码」(先输旧密码再输新的)。"
+    def set_password(
+        self, user_id: str, password: str, *, login_username: str | None = None,
+    ) -> tuple[bool, str]:
+        """首次设置密码，可同时绑定账号名。两项通过校验后与活跃时间一起提交。"""
+        current = self.store.credential_snapshot(user_id)
+        if current.password_hash:
+            return False, "你已设过解锁密码，改密码请使用「更改密码」并输入旧密码。"
         try:
-            self.store.set_password_hash(user_id, hash_password(password))
+            updated = self.store.write_credentials(
+                user_id, expected=current, password_hash=hash_password(password),
+                login_username=login_username, record_activity=True,
+            )
         except PasswordPolicyError:
-            return False, "密码不符合要求(需 ≥8 位、含大小写字母和数字),请重设。"
-        self.record_activity(user_id)
+            return False, "密码不符合要求，请输入至少 8 位且包含大小写字母和数字的密码。"
+        except CredentialUpdateError as exc:
+            return False, str(exc)
         self._emit("session_lock.password.set", {"user_id": user_id})
-        return True, "✅ 解锁密码已设置。以后会话闲置锁定后用它解锁。"
+        return True, self._username_confirmation("✅ 解锁密码已设置。", updated, login_username)
 
-    def change_password(self, user_id: str, old_password: str, new_password: str) -> tuple[bool, str]:
-        """改密码:必须先验旧密码(复用 unlock 的验证 + 防爆破锁定),再设新。返回 (成功, 提示)。"""
-        if not self.store.has_password(user_id):
-            return False, "你还没设过解锁密码;请先设置(不用改)。"
-        if not self.unlock(user_id, old_password):  # 验旧密码(失败计入防爆破锁定)
-            return False, "旧密码不正确(多次错误会临时锁定)。"
+    def change_password(
+        self, user_id: str, old_password: str, new_password: str, *, login_username: str | None = None,
+    ) -> tuple[bool, str]:
+        """核验当前密码，原子更新新密码、可选账号名及活跃时间。"""
+        current = self.store.credential_snapshot(user_id)
+        if not current.password_hash:
+            return False, "你还没设过解锁密码，请先设置。"
+        if not self._verify_current_password(user_id, old_password, current):
+            return False, "当前密码验证未通过。请检查密码，或等待临时锁定结束后重试。"
         try:
-            self.store.set_password_hash(user_id, hash_password(new_password))
+            updated = self.store.write_credentials(
+                user_id, expected=current, password_hash=hash_password(new_password),
+                login_username=login_username, record_activity=True,
+            )
         except PasswordPolicyError:
-            return False, "新密码不符合要求(需 ≥8 位、含大小写字母和数字)。"
-        self.record_activity(user_id)
+            return False, "新密码不符合要求，请输入至少 8 位且包含大小写字母和数字的密码。"
+        except CredentialUpdateError as exc:
+            return False, str(exc)
+        self._emit("session_lock.unlock.succeeded", {"user_id": user_id})
         self._emit("session_lock.password.changed", {"user_id": user_id})
-        return True, "✅ 密码已修改。"
+        return True, self._username_confirmation("✅ 密码已修改。", updated, login_username)
 
-    def unlock(self, user_id: str, password: str) -> bool:
-        """/unlock <密码>:验证并恢复被锁的个人会话。"""
-        now = self._monotonic()  # 锁定窗用 monotonic,免墙钟前跳绕过
+    def set_login_username(
+        self, user_id: str, login_username: str, *, expected_username_revision: int | None = None,
+    ) -> tuple[bool, str]:
+        """已解锁用户只可补设账号名。事务内复核快照和闲置时间。"""
+        current = self.store.credential_snapshot(user_id)
+        if expected_username_revision is not None and current.username_revision != expected_username_revision:
+            return False, "账号名状态已更新，请通过「/account set」重新打开账号设置卡。"
+        if current.login_username:
+            return False, "账号名已绑定，请使用「/account set」打开改名卡并验证当前密码。"
+        try:
+            updated = self.store.write_credentials(
+                user_id, expected=current, login_username=login_username, require_existing=True,
+                idle_limit_seconds=self._idle_limit_seconds, record_activity=True,
+            )
+        except CredentialUpdateError as exc:
+            return False, str(exc)
+        return True, self._username_confirmation("✅ 设置成功。", updated, login_username)
+
+    def change_login_username(self, user_id: str, password: str, login_username: str) -> tuple[bool, str]:
+        """已有账号名时沿同一密码锁定窗验证后更名。"""
+        current = self.store.credential_snapshot(user_id)
+        if not current.login_username:
+            return False, "账号名已清空，请使用「/account set」重新打开账号设置卡。"
+        if not self._verify_current_password(user_id, password, current):
+            return False, "当前密码验证未通过。请检查密码，或等待临时锁定结束后重试。"
+        try:
+            updated = self.store.write_credentials(
+                user_id, expected=current, login_username=login_username, record_activity=True,
+            )
+        except CredentialUpdateError as exc:
+            return False, str(exc)
+        self._emit("session_lock.unlock.succeeded", {"user_id": user_id})
+        return True, self._username_confirmation("✅ 修改成功。", updated, login_username)
+
+    def unlock_with_login_username(
+        self, user_id: str, password: str, login_username: str | None, *, expected: CredentialSnapshot | None = None,
+    ) -> tuple[bool, str]:
+        """解锁合卡只补设首次账号名。格式或冲突失败时保留原闲置状态。"""
+        current = expected if expected is not None else self.store.credential_snapshot(user_id)
+        if login_username is not None and current.login_username:
+            return False, "账号名已绑定，请重新打开解锁卡。修改账号名请使用「/account set」。"
+        return self._unlock_credentials(user_id, password, current, login_username=login_username)
+
+    def unlock(self, user_id: str, password: str, *, expected: CredentialSnapshot | None = None) -> bool:
+        """共享的密码验证。Web 可传入解析后的凭据快照，以事务复核身份。"""
+        current = self.store.credential_snapshot(user_id)
+        if expected is not None and expected != current:
+            return False
+        ok, _ = self._unlock_credentials(user_id, password, current)
+        return ok
+
+    def verify_only(self, user_id: str, password: str, *, expected: CredentialSnapshot) -> bool:
+        """沿同一密码锁定窗核验，无权访问的账号不刷新私聊活跃时间。"""
+        return self._verify_current_password(user_id, password, expected)
+
+    def _unlock_credentials(
+        self, user_id: str, password: str, current: CredentialSnapshot, *, login_username: str | None = None,
+    ) -> tuple[bool, str]:
+        if not self._verify_current_password(user_id, password, current):
+            return False, "解锁密码验证未通过。请检查密码，或等待临时锁定结束后重试。"
+        try:
+            updated = self.store.write_credentials(
+                user_id, expected=current, login_username=login_username, record_activity=True,
+            )
+        except CredentialUpdateError as exc:
+            return False, str(exc)
+        self._emit("session_lock.unlock.succeeded", {"user_id": user_id})
+        return True, self._username_confirmation("✅ 已解锁，会话恢复。", updated, login_username)
+
+    def _verify_current_password(self, user_id: str, password: str, current: CredentialSnapshot) -> bool:
+        now = self._monotonic()
         remaining = self.lockout_remaining(user_id, now=now)
         if remaining > 0:
-            # 锁定窗内:直接拒(不验密码、不增计数),给暴破上硬约束。
             self._emit("session_lock.unlock.throttled", {"user_id": user_id, "retry_after": round(remaining, 1)})
             return False
-        stored = self.store.password_hash(user_id)
-        ok = bool(stored) and verify_password(password, stored)
-        if ok:
-            with self._fail_lock:  # 成功即清零,合法用户偶尔手误不受影响
-                self._failures.pop(user_id, None)
-            self.record_activity(user_id)
-            self._emit("session_lock.unlock.succeeded", {"user_id": user_id})
-        else:
-            self._record_failure(user_id, now)
+        ok = bool(current.password_hash) and verify_password(password, current.password_hash)
+        accepted = self.store.update_unlock_failure(
+            user_id, boot_id=self._boot_id, now=self._monotonic, expected=current, failed=not ok,
+            next_deadline=lambda failures: _next_unlock_deadline(self._monotonic(), failures),
+        )
+        if not accepted:
+            remaining = self.lockout_remaining(user_id)
+            if remaining > 0:
+                self._emit("session_lock.unlock.throttled", {"user_id": user_id, "retry_after": round(remaining, 1)})
+            return False
+        if not ok:
             self._emit("session_lock.unlock.failed", {"user_id": user_id})
         return ok
+
+    @staticmethod
+    def _username_confirmation(message: str, updated: CredentialSnapshot, submitted: str | None) -> str:
+        if submitted is None:
+            return message
+        return f"{message} 已绑定登录账号名：`{updated.login_username}`（可用于登录外部 Web 平台）。"
 
 
 __all__ = ["UnlockService", "UnlockStatus", "DEFAULT_IDLE_SECONDS"]

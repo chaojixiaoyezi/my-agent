@@ -477,11 +477,11 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 233, "deployment": 177}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 234, "deployment": 177}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
     assert len(DEPLOYMENT_ONLY_KEYS) == 154
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 424
+    assert len(registry) == 425
     stream_wall = registry["model_call_max_seconds"]
     assert stream_wall.tier == "advanced" and stream_wall.writable and stream_wall.user_editable
     assert stream_wall.default == AgentConfig().model_call_max_seconds == 900

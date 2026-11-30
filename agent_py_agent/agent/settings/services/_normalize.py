@@ -37,7 +37,7 @@ from ..netns_egress_config import (
     parse_netns_setting_text,
     validate_netns_setting,
 )
-from ..user_config_capability import is_credential_key
+from ..user_config_capability import FEISHU_LOGIN_USERNAME_POLICIES, is_credential_key
 from ._coercion import CoercionService
 from .runtime_tool_field_specs import TOOL_INT_FIELDS
 
@@ -483,6 +483,9 @@ def _normalize_runtime_choices(out: dict[str, object], defaults: object) -> list
     maintenance_warnings = _apply_choice_field(out, defaults, "self_learning_maintenance_mode", ("observe","autonomous"))
     maintenance_warnings.extend(_apply_choice_field(out, defaults, "scale_owner_snapshot_mode", ("full", "delta_compat", "delta")))
     maintenance_warnings.extend(_apply_choice_field(out, defaults, "gateway_restart_mode", ("fast", "graceful")))
+    maintenance_warnings.extend(_apply_choice_field(
+        out, defaults, "feishu_login_username_policy", FEISHU_LOGIN_USERNAME_POLICIES,
+    ))
     value, warn = CoercionService.coerce_choice(
         "log_level", out.get("log_level"), defaults.log_level,
         choices=("debug", "info", "warning", "error", "critical"),
