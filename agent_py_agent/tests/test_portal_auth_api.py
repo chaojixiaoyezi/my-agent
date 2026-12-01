@@ -342,6 +342,22 @@ def test_local_user_lockout_order_fences_audit_and_token_cache(portal, monkeypat
     assert portal.request(_STATUS, headers={"X-My-Agent-Portal-Token": rotated})[0] == 401
 
 
+# 函数用途: 正确密码的 scrypt（账本锁外）进行中被并发失败推到锁定时，成功登记读到锁定余量即 429，不签出主体。
+def test_local_user_lockout_raised_during_password_check_refuses_success(portal, monkeypatch):
+    create_user(portal.root, "dora")
+    real = portal_identity.verify_password
+
+    # 函数用途: 在验密期间模拟同一门户+账号的并发错误尝试触发锁定。
+    def racing(password, password_hash):
+        for _ in range(ADMIN_PASSWORD_MAX_FAILURES_COUNT):
+            portal_identity._local_user_attempt(portal.root, "portal-auth:websoc:dora", False)
+        return real(password, password_hash)
+
+    monkeypatch.setattr(portal_identity, "verify_password", racing)
+    status, body = portal.verify("dora", PASSWORD)
+    assert status == 429 and body["error_code"] == "AUTH_LOCKED_OUT" and body["retry_after_seconds"] > 0
+
+
 # 函数用途: 本地账号启用第二因素后，只给密码的核验失败关闭，不绕过原 MFA。
 def test_local_user_second_factor_is_not_bypassed(portal, monkeypatch):
     create_user(portal.root, "alice")

@@ -274,7 +274,10 @@ class LocalUserProvider:
             if remaining > 0:
                 raise portal_error("AUTH_LOCKED_OUT", retry_after_seconds=remaining)
             raise portal_error("INVALID_CREDENTIALS")
-        _local_user_attempt(root, key, True)
+        # scrypt 在账本锁外跑：期间并发失败已触发锁定时，成功登记读到剩余锁定即拒绝，不签出主体。
+        remaining = _local_user_attempt(root, key, True)
+        if remaining > 0:
+            raise portal_error("AUTH_LOCKED_OUT", retry_after_seconds=remaining)
         try:
             credential = user_auth._current_credential(root, "local", username, "")
             stamp = authentication_stamp(root, username)

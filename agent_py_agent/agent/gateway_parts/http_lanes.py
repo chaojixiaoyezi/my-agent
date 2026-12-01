@@ -78,13 +78,6 @@ def http_status_lane_workers() -> int:
     return derived_at_least("http_status_lane_workers", HTTP_FAST_LANE_WORKERS_COUNT)
 
 
-# LLM: B1：回调车道与停止车道同一派生 clamp(C/4, 2, 16)（复用停止车道的画像值，不新增调参键），无画像时沿用现值下限；
-#   回调是短的查询/调用，长回调只会排在其它回调之后，不再排在等待它的外层命令之后。
-# 函数用途: 返回宿主回调车道（/plugin-host/query、/plugin-host/v2/call）的工作线程数。
-def http_callback_lane_workers() -> int:
-    return http_stop_lane_workers()
-
-
 # LLM: S5-5：读就绪分片取 max(冻结合约的现值 min(8, max(1, 普通worker/32)), clamp(C/4, 1, 16))；
 #   原 8 片封顶只约束现值那一项，派生项的上界是 §2.2 的 16。无画像时等于现值。
 # 函数用途: 返回读就绪选择器分片数。
@@ -513,8 +506,10 @@ class HTTPLaneRouter:
         server._request_executor._work_queue = _CancellableWorkQueue()
         independent = (('control', control_workers), ('status', http_status_lane_workers()),
                        ('stop', http_stop_lane_workers())) if control_workers else ()
-        # 回调车道不随控制车道开关：只要有就绪路由器，回调就有自己的执行池与席位。
-        for lane, workers in (*independent, ('callback', http_callback_lane_workers())):
+        # 回调车道不随控制车道开关：只要有就绪路由器，回调就有自己的执行池与席位。B1：与普通车道同宽（max_workers，
+        #   按需起线程、空闲退休，不新增调参键）——/plugin-host 回调含长动作（compact、workflow debug），按停止车道
+        #   2–4 席会在并发长回调时排队过期（HTTP_QUEUE_EXPIRED）；独立执行池仍保证回调不排在等待它的外层命令之后。
+        for lane, workers in (*independent, ('callback', max_workers)):
             executor = DurableDaemonThreadPoolExecutor(
                 max_workers=workers,
                 thread_name_prefix=f'gateway-http-{lane}',

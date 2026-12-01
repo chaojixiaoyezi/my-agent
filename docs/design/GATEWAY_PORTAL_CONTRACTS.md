@@ -103,7 +103,7 @@ Linux L2 部署项可在参数中心查询。宿主修改 `netns_*` 设置后重
 | `POST /portal-auth/introspect` | `owner_id`、`username`、`auth_source`、`revision`、`pwd_fp`（均取自上次核验的 principal） | `{"ok": true, "active": true/false, "reason_code": "...", "principal": {...} 或 null}` |
 | `GET /portal-auth/status` | 无 | `{"ok": true, "initialized", "multi_user", "supported_sources": ["admin", "local_user", "feishu_portal"]}` |
 
-`verify-password` 按来源依次认领用户名：`admin` 用原管理员密码与失败节流（每个门户单独计数，10 分钟内错 5 次锁 10 分钟）；已登记的本地账号先按门户与账号单独计数的失败节流（同为 10 分钟内错 5 次锁 10 分钟）验原账号密码，密码正确后才做停用与 owner 检查（账号状态不向错误密码公开），账号启用了 TOTP 时须同时提交 `totp_code`；其余用户名按飞书登录账号名解析，沿 #200 私聊锁库的解锁密码与飞书卡片共享的失败退避，只核验不刷新私聊活跃时间。飞书账号的停用、未接入或已绑定管理员等状态只在密码正确后才公开。
+`verify-password` 按来源依次认领用户名：`admin` 用原管理员密码与失败节流（每个门户单独计数，10 分钟内错 5 次锁 10 分钟）；已登记的本地账号先按门户与账号单独计数的失败节流（同为 10 分钟内错 5 次锁 10 分钟）验原账号密码（验密期间并发失败已触发锁定时，正确密码同样返回 429 `AUTH_LOCKED_OUT`），密码正确后才做停用与 owner 检查（账号状态不向错误密码公开），账号启用了 TOTP 时须同时提交 `totp_code`；其余用户名按飞书登录账号名解析，沿 #200 私聊锁库的解锁密码与飞书卡片共享的失败退避，只核验不刷新私聊活跃时间。飞书账号的停用、未接入或已绑定管理员等状态只在密码正确后才公开。
 
 `principal` 只含 `username`、`display_name`、`role`（`admin`、`user` 或 `auditor`）、`owner_id`、`auth_source`、`status`、`revision`、`pwd_fp`、`can_write`、`read_only` 与 `in_audit_group`，不含密码散列、盐或宿主路径。审计组本地账号的 `role` 为 `auditor`、`read_only=true`，门户转发其请求时应按前文"受托只读"提交只读委托。`pwd_fp` 是宿主会话密钥下对原凭据指纹的 HMAC 截断值，改密、启停第二因素后改变；它不是散列，门户只应原样保存和回传。`revision` 始终在 JSON 安全整数内（小于 2^53；飞书账号取原 63 位修订的低 53 位），JS/TS 与 Go 解码后原样回传即可复核。主体由验密时的同一份凭据构造；验密过程中凭据或认证设置被改动时本次返回 401 `PASSWORD_CHANGED`，让用户重新登录。
 
