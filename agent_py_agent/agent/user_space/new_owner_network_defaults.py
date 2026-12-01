@@ -107,7 +107,7 @@ def packaged_network_templates() -> dict[str, dict]:
 
 
 # LLM: 审计组账号的最小权限下限：关网且出站只到公网，与改动前本地种子逐字节相同；任何普通用户模板都不能放宽它。
-#   本地账号登记缺失、不可读或未启用时的重建也取这一块（失败关闭）。
+#   本地账号登记不可读或未启用时的种子也取这一块（失败关闭）；没有账号登记的本地 owner 取 external 模板，不走这里。
 # 函数用途: 返回审计组账号首次种子使用的 network 块（每次新副本）。
 def audit_group_network_block() -> dict[str, object]:
     return {"enabled": False, "egress": {"mode": "public_only", "allow": []}}
@@ -288,19 +288,28 @@ def local_user_network_block(root: str | Path, *, in_audit_group: bool) -> dict:
     return read_network_defaults(root).template("local")
 
 
-# LLM: 本地普通账号的 permissions.json 被删后经 ensure_owner_home 重建时与 LocalUserLifecycle 同口径：审计组固定最小权限，
-#   已启用的普通账号取当前本地模板；账号登记缺失、不可读或不是 enabled 一律按最小权限（关网）重建，绝不回落成开网。
-#   只读账号登记，不取账号锁、不改登记；模板文档不可读时与外部来源同样抛 NetworkDefaultsUnavailable 拒绝初始化。
-# 函数用途: 返回本地普通账号重建 permissions.json 时的 network 块。
+# LLM: local/<uid> 首次种子按 owner 的来历分三类：uid 不可能是登记账号（validate_local_user_id 拒绝）或账号登记不存在
+#   （如瘦 TUI 以自己的 uid 首次连入）取管理员 external 模板，随包默认 {"enabled": true} 与 #203 前的种子逐字节相同；
+#   账号登记不可读或不是 enabled 按最小权限（关网）；已启用账号与 LocalUserLifecycle 同口径（审计组最小权限，其余取本地模板）。
+#   先校验 uid 再读登记，才能区分“不可能登记”与“登记不可读”；只读账号登记，不取账号锁、不改登记；
+#   模板文档不可读时与外部来源同样抛 NetworkDefaultsUnavailable 拒绝初始化。
+# 函数用途: 返回本地普通账号首次或重建 permissions.json 时的 network 块。
 def reseeded_local_user_network_block(root: str | Path, user_id: str) -> dict:
     from ..plugin_host.errors import HostAPIError
+    from ..plugin_host.owner_context import validate_local_user_id
     from .local_user_store import LocalUserStore
 
     try:
+        validate_local_user_id(user_id)
+    except HostAPIError:
+        return external_owner_network_block(root)
+    try:
         user = LocalUserStore(root).get(user_id)
     except (HostAPIError, OSError, ValueError, TypeError):
-        user = None
-    if user is None or user.status != "enabled":
+        return audit_group_network_block()
+    if user is None:
+        return external_owner_network_block(root)
+    if user.status != "enabled":
         return audit_group_network_block()
     return local_user_network_block(root, in_audit_group=user.in_audit_group)
 

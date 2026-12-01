@@ -28,6 +28,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
     home_paths_with_owner,
+    resolve_owner_home,
 )
 from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
 
@@ -219,10 +220,8 @@ def test_local_permissions_reseed_never_falls_back_to_open_network(gateway):
         path.unlink()
         ensure_owner_home(gateway.root, OwnerIdentity.local_user(uid))
     assert _network(regular) == _MODES["allowlist"] and _network(auditor) == _BASE_LOCAL_NETWORK
-    # 登记缺失、未启用或登记损坏时一律按关网重建。
+    # 账号未启用或登记损坏时一律按关网重建（本地模板放行也不例外）。
     _switch(gateway, local=_MODES["default_open"])
-    unregistered = ensure_owner_home(gateway.root, OwnerIdentity.local_user("unregistered")).permissions_json
-    assert _network(unregistered) == _BASE_LOCAL_NETWORK
     lifecycle = LocalUserLifecycle(LocalUserStore(gateway.root))
     lifecycle.disable("regular", idempotency_key="disable_regular_0001")
     regular.unlink()
@@ -233,6 +232,94 @@ def test_local_permissions_reseed_never_falls_back_to_open_network(gateway):
     ensure_owner_home(gateway.root, OwnerIdentity.local_user("auditor"))
     assert _network(auditor) == _BASE_LOCAL_NETWORK
     assert _network(gateway.main.permissions_json) == _BASE_EXTERNAL_NETWORK
+
+
+# 无模板文档时，没有账号登记的本地 owner（含 validate_local_user_id 拒绝、但路径段合法的 uid）与 #203 前逐字节相同：开网。
+@pytest.mark.parametrize("uid", ["bob", "a"])
+def test_unregistered_local_owner_seed_matches_pre_203_default(tmp_path, uid):
+    root = tmp_path / "isolated"
+    ensure_owner_home(root)
+    seeded = ensure_owner_home(root, OwnerIdentity.provider_user("local", uid)).permissions_json
+    assert json.loads(seeded.read_text(encoding="utf-8")) == dict(default_permissions_payload(), network={"enabled": True})
+
+
+# 没有账号登记的本地 owner 跟随 external 模板、不受 local 模板影响；切换前已建的 owner 权限文件不被改写。
+def test_unregistered_local_owner_follows_external_template_only(gateway):
+    created = []
+    for index, (mode, block) in enumerate(_MODES.items()):
+        _switch(gateway, external=block)
+        path = ensure_owner_home(gateway.root, OwnerIdentity.local_user(f"thin-{index}")).permissions_json
+        assert _network(path) == block, mode
+        created.append((path, path.read_bytes()))
+    _switch(gateway, local=_MODES["default_closed"])
+    latest = ensure_owner_home(gateway.root, OwnerIdentity.local_user("thin-local")).permissions_json
+    assert _network(latest) == _MODES["allowlist"] == _view(gateway)["templates"]["external"]["network"]
+    _switch(gateway, external=_MODES["default_closed"], local=_MODES["default_open"])
+    after = ensure_owner_home(gateway.root, OwnerIdentity.local_user("thin-after")).permissions_json
+    assert _network(after) == _MODES["default_closed"]
+    for path, before in created:
+        assert path.read_bytes() == before
+
+
+# A3：首次写权限种子时注入一次 ENOSPC，最终路径不得留下空/半截文件；故障解除后再初始化即得到完整种子与可读网络策略。
+def test_seed_write_failure_leaves_no_partial_permissions_and_retry_succeeds(tmp_path, monkeypatch):
+    import errno
+    import os as real_os
+
+    from agent_py_agent.agent.user_space import owner_resolver
+    from agent_py_agent.agent.user_space.owner_policy import read_owner_network_permissions
+
+    class _FailFirstWrite:
+        """只替换 owner_resolver 模块里的 os：首次写入权限种子正文（os.write 或 fdopen 句柄写）抛 ENOSPC，其余原样。"""
+
+        failures = 1
+
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def _maybe_fail(self, data):
+            text = bytes(data).decode("utf-8", "replace") if not isinstance(data, str) else data
+            if self.failures and '"network"' in text:
+                self.failures -= 1
+                raise OSError(errno.ENOSPC, "injected ENOSPC")
+
+        def write(self, descriptor, data):
+            self._maybe_fail(data)
+            return real_os.write(descriptor, data)
+
+        def fdopen(self, descriptor, mode="r", encoding=None):
+            inner, outer = real_os.fdopen(descriptor, mode, encoding=encoding), self
+
+            class _Handle:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc_info):
+                    inner.close()
+                    return False
+
+                def write(self, data):
+                    outer._maybe_fail(data)
+                    return inner.write(data)
+
+            return _Handle()
+
+    root = tmp_path / "isolated"
+    ensure_owner_home(root)
+    identity = OwnerIdentity.provider_user("feishu", "ou-enospc")
+    injected = _FailFirstWrite()
+    monkeypatch.setattr(owner_resolver, "os", injected)
+    with pytest.raises(OSError):
+        ensure_owner_home(root, identity)
+    monkeypatch.undo()
+    target = resolve_owner_home(root, identity).permissions_json
+    assert injected.failures == 0  # 故障确实打在权限种子正文上
+    assert not target.exists()
+    assert not [path.name for path in target.parent.iterdir() if path.name.endswith(".seed")]
+    ensure_owner_home(root, identity)
+    assert json.loads(target.read_text(encoding="utf-8")) == dict(default_permissions_payload(), network={"enabled": True})
+    snapshot, policy = read_owner_network_permissions(root, "providers/feishu/users/ou-enospc")
+    assert snapshot.report.load_error is None and policy is not None
 
 
 @pytest.mark.parametrize("crash_after_seed", [True, False])

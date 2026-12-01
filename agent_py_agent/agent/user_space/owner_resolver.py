@@ -2,8 +2,10 @@
 # 模块用途: 解析各用户规范目录；显式初始化时从规范根私有创建目录/种子，拒子链接，不给W补建权限。
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -366,10 +368,10 @@ def _owner_seed_files(result: OwnerHomeResult) -> tuple[tuple[Path, str], ...]:
     )
 
 
-# LLM: 外部来源（providers/<p>/users|groups/<id>）的首次 network 块取管理员网络默认模板（缺文档即随包默认，逐字节等于
-#   旧种子）；本地普通账号（local/<uid>）的权限文件被删后在这里重建，与 LocalUserLifecycle 同口径（审计组最小权限、
-#   普通账号取本地模板，登记缺失/不可读/未启用按关网）；只有 local/main 保持原管理员种子。新本地账号的首次种子仍由
-#   LocalUserLifecycle 写入。只在 permissions.json 缺失时调用，既有 owner 的权限文件从不重写。
+# LLM: 外部来源（providers/<p>/users|groups/<id>）与其它非 local/main 身份的首次 network 块取管理员 external 模板（缺文档即
+#   随包默认，逐字节等于旧种子）；local 普通用户（local/<uid>）交给 reseeded_local_user_network_block：无账号登记取
+#   external 模板，已启用账号与 LocalUserLifecycle 同口径（审计组最小权限、其余取本地模板），登记不可读/未启用按关网；
+#   只有 local/main 保持原管理员种子。只在 permissions.json 缺失时调用，既有 owner 的权限文件从不重写。
 # 函数用途: 渲染新 owner 首次 permissions.json 的内容。
 def _permissions_seed_payload(result: OwnerHomeResult) -> dict[str, object]:
     payload = default_permissions_payload()
@@ -381,7 +383,7 @@ def _permissions_seed_payload(result: OwnerHomeResult) -> dict[str, object]:
         reseeded_local_user_network_block,
     )
 
-    if identity.provider == "local":
+    if identity.provider == "local" and identity.owner_kind == "user":
         payload["network"] = reseeded_local_user_network_block(result.root, identity.owner_id)
     else:
         payload["network"] = external_owner_network_block(result.root)
@@ -442,19 +444,30 @@ def _upgrade_untouched_group_persona(result: OwnerHomeResult) -> None:
             continue
 
 
-# LLM: 种子文件只在「不存在」时创建；存在性检查与写入之间的竞态窗口用 O_EXCL 兜底，
-#   并发 append（如学习排除名单）先创建文件时放弃写入，绝不覆盖（mc4-3107）。
-# 函数用途: 不存在时写入种子 JSON（O_EXCL 防并发覆盖）。
+# LLM: 种子文件只在「不存在」时创建，绝不覆盖（mc4-3107：并发 append 如学习排除名单先建文件时放弃写入）。
+#   先在同目录写完整私有临时文件并刷盘，再用 os.link 原子“仅在目标不存在时发布”：最终路径一出现即为完整 JSON，
+#   写入/刷盘中途失败（如 ENOSPC）只留下自己的临时文件并清掉，下次初始化可重试，不会留下 0 字节或半截的最终文件。
+# 函数用途: 不存在时原子发布种子 JSON（不覆盖既有文件）。
 def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
     if path.exists():
         return
-    content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    content = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(content)
+        try:
+            view = memoryview(content)
+            while view:
+                view = view[os.write(descriptor, view):]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
 
 
 __all__ = [

@@ -485,7 +485,7 @@ def _network_defaults_view(snapshot):
             "templates": templates, "last_change": snapshot.last_change,
             "audit": {"route": "/admin/network-policies/audit", "kind": NETWORK_DEFAULTS_AUDIT_KIND,
                       "owner_id": NETWORK_DEFAULTS_AUDIT_OWNER},
-            "applies_to": {"external": "providers/<provider>/users|groups/<id> 首次初始化",
+            "applies_to": {"external": "providers/<provider>/users|groups/<id> 及无账号登记的 local/<uid> 首次初始化",
                            "local": "新建本地普通用户 local/<uid>", "audit_group": "新建审计组本地用户（固定最小权限）"},
             "existing_owners": "不改写既有 owner 的 permissions.json"}
 
