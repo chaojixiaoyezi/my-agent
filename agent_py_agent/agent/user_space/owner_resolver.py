@@ -140,16 +140,18 @@ def resolve_owner_home(root: str | Path, identity: OwnerIdentity | None = None) 
 
 
 # LLM: 仅原C/默认owner物化者调用；规范根内子目录显式no-follow新建0700，种子排他0600，既有目录不chmod，不给W补建能力。
+#   permissions.json 缺失时先渲染种子（外部来源读管理员网络默认模板），模板不可读即在创建任何目录之前失败关闭。
 # 函数用途: 初始化可信owner的缺失目录与种子，拒绝受管子链接，不修改其它owner或用户工作区。
 def ensure_owner_home(root: str | Path, identity: OwnerIdentity | None = None) -> OwnerHomeResult:
     result = resolve_owner_home(root, identity)
+    permissions = None if result.permissions_json.exists() else _permissions_seed_payload(result)
     ensure_private_dir(result.root)
     for directory in _owner_directories(result):
         ensure_private_dir(directory, canonical_root=result.root)
     for path, content in _owner_seed_files(result):
         _write_seed_file(path, content, canonical_root=result.root)
     _upgrade_untouched_group_persona(result)
-    for path, payload in _owner_seed_jsons(result):
+    for path, payload in _owner_seed_jsons(result, permissions):
         _write_seed_json(path, payload)
     return result
 
@@ -364,9 +366,32 @@ def _owner_seed_files(result: OwnerHomeResult) -> tuple[tuple[Path, str], ...]:
     )
 
 
-def _owner_seed_jsons(result: OwnerHomeResult) -> tuple[tuple[Path, dict[str, object]], ...]:
-    return (
-        (result.permissions_json, default_permissions_payload()),
+# LLM: 外部来源（providers/<p>/users|groups/<id>）的首次 network 块取管理员网络默认模板（缺文档即随包默认，逐字节等于
+#   旧种子）；本地普通账号（local/<uid>）的权限文件被删后在这里重建，与 LocalUserLifecycle 同口径（审计组最小权限、
+#   普通账号取本地模板，登记缺失/不可读/未启用按关网）；只有 local/main 保持原管理员种子。新本地账号的首次种子仍由
+#   LocalUserLifecycle 写入。只在 permissions.json 缺失时调用，既有 owner 的权限文件从不重写。
+# 函数用途: 渲染新 owner 首次 permissions.json 的内容。
+def _permissions_seed_payload(result: OwnerHomeResult) -> dict[str, object]:
+    payload = default_permissions_payload()
+    identity = result.identity
+    if identity.provider == "local" and identity.owner_kind == "main":
+        return payload
+    from .new_owner_network_defaults import (
+        external_owner_network_block,
+        reseeded_local_user_network_block,
+    )
+
+    if identity.provider == "local":
+        payload["network"] = reseeded_local_user_network_block(result.root, identity.owner_id)
+    else:
+        payload["network"] = external_owner_network_block(result.root)
+    return payload
+
+
+def _owner_seed_jsons(result: OwnerHomeResult,
+                      permissions: dict[str, object] | None) -> tuple[tuple[Path, dict[str, object]], ...]:
+    seeds = () if permissions is None else ((result.permissions_json, permissions),)
+    return seeds + (
         (result.quota_json, default_quota_payload()),
         (result.retention_json, default_retention_payload()),
         (result.memory_policy_json, default_memory_policy_payload()),

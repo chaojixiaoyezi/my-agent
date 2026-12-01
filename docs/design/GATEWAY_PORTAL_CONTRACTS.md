@@ -66,6 +66,8 @@
 | `GET /admin/network-policies/get?owner_id=local%2Falice` | 查看指定 owner 的校验结果、策略来源与当前 `permissions_sha256`。 |
 | `POST /admin/network-policies/update` | 按当前权限文件指纹核验并原子更新 `enabled`、`egress`；保留其它权限字段。 |
 | `GET /admin/network-policies/audit` | 按可选 `owner_id`、`decision` 筛选，单页 `limit` 上限为 100，原样传回 `cursor` 续页。 |
+| `GET /admin/network-policies/defaults` | 查看新 owner 网络默认模板（`external`、`local` 与固定的 `audit_group`）、当前 `revision`、来源和最近一次修改 `last_change`。 |
+| `POST /admin/network-policies/defaults/update` | 按 `expected_revision` 核验后原子替换 `external` 和/或 `local` 模板，每次修改在出站审计账本记一条 `kind=defaults_update`。 |
 
 策略管理接收的 `owner_id` 参数也支持上述账号名、`open_id` 和全局唯一显示名。写入前解析并固定原规范 owner，继续核验前台管理员和 `expected_sha256`。用账号名或显示名写入时，更新体还须带读取回执中的规范 owner_id 作为 `expected_owner_id`；该名字已改指其他 owner 时返回 409，不写入。成功回执带真实解析后的公开身份，出现歧义时保持权限文件及原审计账未动。
 
@@ -76,6 +78,8 @@
 更新返回的 `changed` 和 `audit_recovered` 分别表示写入了新权限、补齐了先前已生效变更的审计。若 503 带 `effect_outcome=committed`，权限已经生效，应保留原请求全部字段和原摘要，照回执原样补记审计。若返回 `unknown`，先读取当前权限和审计记录核对。忽略副作用状态直接用新摘要再次更新可能提交另一项变更。
 
 管理员查询策略、列表或审计时若超过读取期限，Gateway 返回 HTTP 503 和 `GATEWAY_HTTP_READ_DEADLINE_EXPIRED`，可重试同一查询。下一次根代理执行按当前策略生成网络工具列表，显式禁用和子代理已有的授权上限仍然生效。
+
+新 owner 网络默认模板只影响之后首次初始化的 `permissions.json`：飞书等外部来源首条消息建档时取 `external`，新建本地普通用户取 `local`，审计组账号固定关网（`audit_group`，不可修改）；本地普通账号的权限文件被删后重建时同样按 `local` 或审计组下限，账号登记缺失、不可读或未启用时按关网。三种模式只用 #195 `network` 字段表达：`default_open` 为 `{"enabled": true}`，`default_closed` 为 `{"enabled": false}`，`allowlist` 为 `{"enabled": true, "egress": {"mode": "allowlist", "allow": [...]}}`。修改后下一个新 owner 立即生效，无需重启；既有 owner 的权限文件不会被改写，批量改既有 owner 不在此入口。更新体为 `expected_revision`（GET 回执的 `revision`，随包默认时为 0）加至少一个模板；修订号已变返回 409 `NEW_OWNER_NETWORK_DEFAULTS_CONFLICT`，allow 覆盖云元数据、回环、未指定地址或 localhost 时返回 422 `NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED`，均未写入。503 `NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING`（`effect_outcome=committed`）表示模板已生效、审计待补记，原样重发同一请求即补记且不会再次修改。入口与上述四个入口同一管理员核验，参数在核验通过后才读取；`agent_config.yaml` 的 `new_owner_network_template_external/local` 只登记随包默认，参数中心、`/settings` 与模型都只读。
 
 管理员可在已绑定的私聊主会话用 `admin_controls(action="get_network_policy", owner_id="local/alice")` 查看策略，再用 `update_network_policy` 传入同一个 owner、原摘要、`enabled` 与目标 `egress`。身份沿现有管理员绑定核验，更新提交前再核验一次。群聊、子代理与受托调用会在执行前拒绝。
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 这里坚持只用标准库，目的是让项目在 Windows / Linux / macOS 上都能轻装运行。
 """
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -61,6 +62,9 @@ DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS = 4096
 
 # 工作流 foreach 批和 DAG 节点共用的默认并发上限。
 DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT = 8
+
+# 新 owner 网络默认模板键：唯一写入口是管理员接口，配置文件只登记随包默认值。
+NEW_OWNER_NETWORK_TEMPLATE_KEYS = frozenset({"new_owner_network_template_external", "new_owner_network_template_local"})
 
 __all__ = [
     "AgentConfig",
@@ -882,6 +886,14 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     acp_bridge_agents: dict[str, Any] = field(default_factory=dict, kw_only=True)
     # 浏览器终端默认关闭，仍沿原 PTY 生命周期及本人权限边界。
     web_terminal_enabled: bool = field(default=False, kw_only=True)
+    # 新外部来源 owner（providers/<p>/users|groups/<id>）首次 permissions.json 的 network 随包默认，逐字节等于改动前种子；
+    #   生效值以管理员文档 <my_agent_home>/config/new_owner_network_defaults.json 为准，用到时现读。
+    new_owner_network_template_external: dict[str, Any] = field(
+        default_factory=lambda: {"enabled": True}, kw_only=True, metadata={"effect": "immediate"})
+    # 新本地普通用户首次 permissions.json 的 network 随包默认（审计组固定最小权限，不取此值）；生效值同上。
+    new_owner_network_template_local: dict[str, Any] = field(
+        default_factory=lambda: {"enabled": False, "egress": {"mode": "public_only", "allow": []}},
+        kw_only=True, metadata={"effect": "immediate"})
     # 容量键解析记录（requested/effective/source/reason，供 /status 与参数中心）。宿主内部事实，不进 YAML 或参数中心；
     #   做成字段是为了随 replace() 带进新实例（B5A），值未变的 auto 键沿用原记录，不被当成显式值重记。
     _capacity_resolution: dict[str, dict] = field(
@@ -901,6 +913,18 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "layers": list(self.config_layers),
             "sources": dict(self.config_sources),
         }
+
+# LLM: 简化 YAML 只把 Python 字面量的行内映射解析成字典；模板按 #195 network 块的 JSON 写法（小写 true/false）登记，
+#   这里再按 JSON 解一次。解不出时原样返回，由调用方按"与随包默认不同"告警，不猜内容。
+# 函数用途: 把 YAML 中的新 owner 网络模板值还原为 JSON 对象。
+def _template_yaml_value(value: object) -> object:
+    if type(value) is not str:
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
 
 # LLM: 只加载正式部署字段；旧决策不在此转换或提供默认，管理员强制别名仍沿原可信配置规范化。
 # 函数用途: 加载部署配置与来源，不隐式导入模型目录或发网络请求。
@@ -925,6 +949,13 @@ def load_config(config_path: str | Path) -> AgentConfig:
         raw["force_compact_trigger_percent"] = normalize_memory_settings(raw)[0].force_compact_trigger_percent
     # 先做类型验证和默认值归一（在过滤未知 key 之前）
     normalized, config_warnings = normalize_agent_config(raw)
+    # 新 owner 网络默认模板只由管理员接口写入宿主文档；YAML 只登记随包默认（JSON 写法，小写 true/false），写其它值不生效，
+    #   给出具体告警。
+    for key in sorted(NEW_OWNER_NETWORK_TEMPLATE_KEYS & raw.keys()):
+        if _template_yaml_value(raw.pop(key)) != AgentConfig.__dataclass_fields__[key].default_factory():
+            config_warnings.append(
+                f"{key}: 配置文件中的值未生效；新 owner 网络默认模板只由管理员经 /admin/network-policies/defaults"
+                "（<my_agent_home>/config/new_owner_network_defaults.json）维护，当前按该文档或随包默认执行")
 
     # 过滤未知字段。运行时诊断字段只由 loader 写入，不能从 YAML 注入。
     allowed = _public_config_keys()

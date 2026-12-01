@@ -172,6 +172,27 @@ def _update(root, handler):
     return service.update_owner_network(root, data, actor_owner_id="local/main", deadline_s=deadline)
 
 
+# LLM: 与逐 owner 修改同一授权门（_dispatch 先 _authorize 后读参数）；默认模板 GET 不收任何查询参数。
+# 函数用途: 读取新 owner 网络默认模板与审计历史。
+def _defaults_get(root, handler):
+    _query(handler, set())
+    return service.get_network_defaults(root)
+
+
+# LLM: 带委托范围的请求一律按非完整管理员拒绝；截止时间沿当前 Gateway 请求剩余时限，锁等待不越过请求寿命。
+# 函数用途: 以修订号 CAS 修改新 owner 网络默认模板。
+def _defaults_update(root, handler):
+    from .io import gateway_request_remaining_seconds
+
+    _query(handler, set())
+    data = _json_body(handler)
+    if isinstance(data, dict) and "delegated_scope" in data:
+        raise _deny()
+    remaining = gateway_request_remaining_seconds()
+    deadline = None if remaining is None else time.monotonic() + remaining
+    return service.update_network_defaults(root, data, actor_owner_id="local/main", deadline_s=deadline)
+
+
 def _audit(root, handler):
     from ..attempt.egress_audit import EGRESS_AUDIT_PAGE_MAX
 
@@ -194,3 +215,11 @@ def handle_network_egress_update(handler, server):
 
 def handle_network_egress_audit(handler, server):
     _dispatch(handler, server, _audit)
+
+
+def handle_network_defaults_get(handler, server):
+    _dispatch(handler, server, _defaults_get)
+
+
+def handle_network_defaults_update(handler, server):
+    _dispatch(handler, server, _defaults_update, mutating=True)

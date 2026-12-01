@@ -291,6 +291,25 @@ class EgressAuditStore:
             operation_id=operation_id,
         )
 
+    # LLM: 新 owner 网络默认模板修改与逐 owner 修改同一账本；owner_id 记宿主管理员（模板属宿主级配置），operation_id 取模板
+    #   文档 last_change 的同一编号，重复补记按原编号幂等、内容不同即拒绝。只存修订号、变化来源与前后模式摘要，不存 allow 原文。
+    # 函数用途: 追加一条新 owner 网络默认模板修改审计。
+    def append_defaults_update(self, *, owner_id: str, actor_owner_id: str, operation_id: str, previous_revision: int,
+                               revision: int, changed: list, before: dict, after: dict) -> None:
+        _safe_owner_id(actor_owner_id)
+        if not isinstance(operation_id, str) or len(operation_id) not in (32, 36):
+            raise ValueError("操作编号必须为 UUID")
+        if (type(previous_revision) is not int or type(revision) is not int or not 0 <= previous_revision < revision
+                or type(changed) is not list or not changed or not set(changed) <= {"external", "local"}
+                or not all(_defaults_summary_valid(side) for side in (before, after))):
+            raise ValueError("不合法的默认模板审计值")
+        self._append(
+            "defaults_update", owner_id, None,
+            {"actor_owner_id": actor_owner_id, "previous_revision": previous_revision, "revision": revision,
+             "changed": changed, "before": before, "after": after},
+            operation_id=uuid.UUID(operation_id).hex,
+        )
+
     def append_broker_decision(self, *, owner_id: str, decision: str, code: str, policy_mode: str,
                                host: str = "", port: int = 0, protocol: str = "",
                                attempt_id: str = "", policy_sha256: str = "",
@@ -442,14 +461,26 @@ class EgressAuditStore:
         return {"state": "preserved", **result}
 
 
+# 函数用途: 校验默认模板审计的一侧摘要：两个来源各含模式、开关、有效出站模式与 SHA-256。
+def _defaults_summary_valid(side: object) -> bool:
+    return type(side) is dict and side.keys() == {"external", "local"} and all(
+        type(item) is dict and item.keys() == {"mode", "enabled", "egress_mode", "sha256"}
+        and item["mode"] in {"default_open", "default_closed", "allowlist"} and type(item["enabled"]) is bool
+        and item["egress_mode"] in _MODES and isinstance(item["sha256"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) is not None
+        for item in side.values())
+
+
 def _event_row(row: tuple) -> dict:
     row_id, kind, owner_id, decision, recorded_at, raw = row
     payload = json.loads(raw)
-    if not isinstance(payload, dict) or kind not in {"broker_decision", "policy_update"}:
+    if not isinstance(payload, dict) or kind not in {"broker_decision", "policy_update", "defaults_update"}:
         raise ValueError("invalid egress audit row")
     fields = ({"code", "policy_mode", "host", "port", "protocol", "attempt_id", "policy_sha256", "packets", "direction",
                "rule_id", "transport_protocol"}
-              if kind == "broker_decision" else {
+              if kind == "broker_decision" else
+              {"actor_owner_id", "previous_revision", "revision", "changed", "before", "after"}
+              if kind == "defaults_update" else {
         "actor_owner_id", "old_sha256", "new_sha256", "network_enabled", "policy_mode",
     })
     entry = {field: payload[field] for field in fields if field in payload}

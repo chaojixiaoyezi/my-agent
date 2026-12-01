@@ -31,6 +31,16 @@ netns_lease_dir: ""
 # 单次 L2 用量归档提交最多处理的记录数；MY_AGENT_NETNS_AUDIT_MAX_EVENTS 可覆盖。
 netns_audit_flush_max_events: 256
 
+# 新外部来源 owner（飞书等 providers/<p>/users|groups/<id>）首次初始化 permissions.json 时写入的 network 块（随包默认，JSON 写法）。
+# 三种模式只用 #195 网络字段表达：默认放行 {"enabled": true}；默认关网 {"enabled": false}；
+# 白名单 {"enabled": true, "egress": {"mode": "allowlist", "allow": ["example.com"]}}。只影响之后首次初始化的 owner，既有 owner 不改写。
+# 生效值以管理员 GET/POST /admin/network-policies/defaults 维护的 <my_agent_home>/config/new_owner_network_defaults.json 为准，
+# 切换后下一个新 owner 立即生效、无需重启，每次修改记入 /admin/network-policies/audit；在本文件改成其它值不生效，加载时给出告警。
+# 云元数据、回环、未指定地址与 localhost 永久禁止，模板不能放行。
+new_owner_network_template_external: {"enabled": true}
+# 新本地普通用户首次初始化 permissions.json 时写入的 network 块（随包默认，写法与生效规则同上）；审计组账号固定关网，不受此项影响。
+new_owner_network_template_local: {"enabled": false, "egress": {"mode": "public_only", "allow": []}}
+
 # TUI 默认是否接管鼠标：
 # - true（推荐）：终端交互 式 TUI 鼠标；滚轮直接浏览历史，左键拖选松手和右键都复制应用内选区。
 #   远程终端会同时尝试写 tmux buffer/OSC52；外层系统剪贴板是否接受仍取决于终端配置。

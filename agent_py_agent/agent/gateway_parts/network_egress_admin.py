@@ -412,3 +412,126 @@ def list_egress_audit(root, *, owner_id, decision, limit, cursor):
         raise invalid_request("cursor", "请沿用上一页游标或从第一页重新读取。", code=exc.error_code) from exc
     except EgressAuditUnavailable as exc:
         raise NetworkEgressAdminError(503, exc.error_code, "请检查宿主出站审计存储后重试。", retry=True) from exc
+
+
+
+# 新 owner 网络默认模板各错误码的 HTTP 状态与下一步；副作用状态由错误本身携带（拒绝类恒为 not_started）。
+_NETWORK_DEFAULTS_ERRORS = {
+    "NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID": (
+        422, "请求体只能含 expected_revision（GET 回执中的 revision）以及 external、local 中至少一个模板；"
+             "模板形如 {\"enabled\": true 或 false, \"egress\": 出站对象或省略}。按 field 修正后重新提交。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID": (
+        422, "请按 field 修正：mode 只能是 open、public_only 或 allowlist；allow/deny 是合法主机、通配、IP 或网段列表；"
+             "denied_ports 是 1 到 65535 的整数列表。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED": (
+        422, "该 allow 条目覆盖永久基线（云 metadata 地址或域名、回环或未指定地址、localhost），任何模板都不能放行；"
+             "请删除该条目，或把网段缩小到不含这些地址后重新提交。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_CONFLICT": (
+        409, "模板已被其他请求修改。请重新 GET /admin/network-policies/defaults，核对当前模板后用新的 revision 提交。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_BUSY": (503, "另一项模板修改正在提交，本次未开始；稍后用同一请求重试。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE": (
+        503, "无法读取宿主模板文档，未作任何修改；请检查宿主 config 目录权限与磁盘后重试。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_INVALID": (
+        503, "宿主模板文档内容不合法，新 owner 初始化会失败关闭；请从备份恢复该文件，或删除它回到随包默认后重新提交模板。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE": (
+        503, "上一次模板修改的审计尚未确认入账，本次修改未开始；请检查宿主出站审计存储（GET /admin/network-policies/audit）"
+             "可用后用同一请求重试。"),
+    "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING": (
+        503, "模板已生效，但本次修改的审计尚未确认入账；请检查宿主出站审计存储后原样重发同一请求补记（不会再次修改模板），"
+             "不要换用新的 expected_revision。"),
+}
+_WRITE_UNCERTAIN_NEXT = {
+    "committed": "新模板已生效；请 GET 核对 revision，再原样重发同一请求补记审计，不要用旧 expected_revision 提交其它内容。",
+    "not_started": "新模板未写入；可用同一请求重试。",
+    "unknown": "无法确认是否写入；请先 GET 核对当前 revision 与 last_change，再决定是否重新提交。",
+}
+
+
+# 函数用途: 把模板读取/修改异常转换为带 HTTP 状态、副作用状态与下一步的管理错误。
+def _network_defaults_error(exc):
+    from ..user_space.new_owner_network_defaults import NetworkDefaultsUnavailable
+
+    if isinstance(exc, NetworkDefaultsUnavailable):
+        status, next_action = _NETWORK_DEFAULTS_ERRORS[exc.code]
+        return NetworkEgressAdminError(status, exc.code, next_action,
+                                       retry=exc.code == "NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE")
+    if exc.code == "NEW_OWNER_NETWORK_DEFAULTS_WRITE_UNCERTAIN":
+        return NetworkEgressAdminError(503, exc.code, _WRITE_UNCERTAIN_NEXT[exc.effect], effect=exc.effect,
+                                       retry=exc.effect == "not_started", details=exc.details)
+    status, next_action = _NETWORK_DEFAULTS_ERRORS[exc.code]
+    retry = exc.code in {"NEW_OWNER_NETWORK_DEFAULTS_BUSY", "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE",
+                         "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING"}
+    return NetworkEgressAdminError(status, exc.code, next_action, effect=exc.effect, field=exc.field,
+                                   retry=retry, details=exc.details)
+
+
+# LLM: 只投影模板、模式摘要与最近一次修改；完整审计轨迹在出站审计账本（kind=defaults_update）。审计组下限固定展示，
+#   不可由本入口修改。文档位置只给模板路径。
+# 函数用途: 生成新 owner 网络默认模板的管理视图。
+def _network_defaults_view(snapshot):
+    from ..user_space.new_owner_network_defaults import (
+        NETWORK_DEFAULTS_AUDIT_KIND,
+        NETWORK_DEFAULTS_AUDIT_OWNER,
+        NETWORK_DEFAULTS_DOCUMENT,
+        audit_group_network_block,
+        template_summary,
+    )
+
+    templates = {source: {"network": snapshot.template(source), **template_summary(snapshot.templates[source])}
+                 for source in ("external", "local")}
+    audit = audit_group_network_block()
+    templates["audit_group"] = {"network": audit, **template_summary(audit), "fixed": True}
+    return {"revision": snapshot.revision, "source": snapshot.source, "document": NETWORK_DEFAULTS_DOCUMENT,
+            "templates": templates, "last_change": snapshot.last_change,
+            "audit": {"route": "/admin/network-policies/audit", "kind": NETWORK_DEFAULTS_AUDIT_KIND,
+                      "owner_id": NETWORK_DEFAULTS_AUDIT_OWNER},
+            "applies_to": {"external": "providers/<provider>/users|groups/<id> 首次初始化",
+                           "local": "新建本地普通用户 local/<uid>", "audit_group": "新建审计组本地用户（固定最小权限）"},
+            "existing_owners": "不改写既有 owner 的 permissions.json"}
+
+
+# 函数用途: 读取新 owner 网络默认模板的管理视图。
+def get_network_defaults(root):
+    from ..user_space.new_owner_network_defaults import (
+        NetworkDefaultsUnavailable,
+        read_network_defaults,
+    )
+
+    try:
+        return {"defaults": _network_defaults_view(read_network_defaults(root))}
+    except NetworkDefaultsUnavailable as exc:
+        raise _network_defaults_error(exc) from exc
+
+
+# LLM: 授权已在 HTTP 入口完成；这里只做请求校验、文档锁内 CAS 与出站审计账本入账。入账按模板 last_change 的
+#   operation_id 幂等，账本不可用时返回 False，由模板层报 AUDIT_UNAVAILABLE（未开始）或 AUDIT_PENDING（已生效待补记）。
+# 函数用途: 修改新 owner 网络默认模板并返回新视图与提交结局。
+def update_network_defaults(root, data, *, actor_owner_id, deadline_s=None):
+    from ..attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
+    from ..user_space.new_owner_network_defaults import (
+        NETWORK_DEFAULTS_AUDIT_OWNER,
+        NetworkDefaultsUnavailable,
+        NetworkDefaultsUpdateError,
+    )
+    from ..user_space.new_owner_network_defaults import (
+        update_network_defaults as update_defaults,
+    )
+
+    def publish_audit(entry):
+        try:
+            EgressAuditStore(root).append_defaults_update(owner_id=NETWORK_DEFAULTS_AUDIT_OWNER, **entry)
+            return True
+        except (EgressAuditUnavailable, OSError, ValueError):
+            return False
+
+    try:
+        snapshot, changed, replayed = update_defaults(root, data, actor_owner_id=actor_owner_id,
+                                                      publish_audit=publish_audit, deadline_s=deadline_s)
+    except (NetworkDefaultsUnavailable, NetworkDefaultsUpdateError) as exc:
+        raise _network_defaults_error(exc) from exc
+    except OSError as exc:
+        raise NetworkEgressAdminError(503, "NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE",
+                                      _NETWORK_DEFAULTS_ERRORS["NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE"][1],
+                                      retry=True) from exc
+    return {"defaults": _network_defaults_view(snapshot), "changed": changed, "replayed": replayed,
+            "effect_outcome": "committed" if changed or replayed else "not_started"}

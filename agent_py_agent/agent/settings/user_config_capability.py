@@ -424,6 +424,9 @@ BOUNDARY_KEYS: dict[str, str] = {
     "my_agent_owner_provider": "owner 身份解析，属于宿主控制面",
     "my_agent_owner_kind": "owner 身份解析，属于宿主控制面",
     "my_agent_owner_id": "owner 身份解析，属于宿主控制面",
+    **dict.fromkeys(("new_owner_network_template_external", "new_owner_network_template_local"),
+                    "新 owner 首次网络权限模板；只由完整宿主管理员经 GET/POST /admin/network-policies/defaults 维护，"
+                    "模型、/settings 与配置文件都不能修改"),
 }
 
 # LLM: 边界项仍对模型不可写；只有已认证管理员 /settings 的短生命周期授权能写这些项，不以 actor 标签授权。
@@ -732,6 +735,8 @@ def read_config_fact(
         return _guard_config_fact(spec, config)
     if spec is not None and name in DEPLOYMENT_CAPABILITY_KEYS:
         return _deployment_config_fact(spec, config)
+    if spec is not None and spec.key in ("new_owner_network_template_external", "new_owner_network_template_local"):
+        return _network_template_config_fact(spec, config)
     user_path, default_path = _fact_paths(spec, user_path=user_path, default_path=default_path,
                                           capability_path=capability_path)
     if spec is not None and getattr(spec, "source", "agent") != "agent":
@@ -826,6 +831,27 @@ def _deployment_config_fact(spec: object, config: object | None) -> dict[str, ob
             "deployment_config_path": "<my_agent_home>/config/capability_config.yaml",
             "user_value": mask_value(spec.key, effective) if configured else None,
             "packaged_default": mask_value(spec.key, spec.default), "boundary_reason": BOUNDARY_KEYS.get(spec.key, "")}
+
+
+# LLM: 新 owner 网络模板只认宿主根下管理员文档；文档缺失即随包默认，读取失败报 unknown，不回落用户 YAML（写了也不生效）。
+#   值按 #195 network 块的 JSON 写法展示（与管理接口、agent_config.yaml 同一写法）；展示路径用模板，不暴露宿主私有位置。
+# 函数用途: 投影新 owner 网络默认模板的生效值、来源和唯一写入口。
+def _network_template_config_fact(spec: object, config: object | None) -> dict[str, object]:
+    from ..user_space.new_owner_network_defaults import (
+        NETWORK_DEFAULTS_DOCUMENT,
+        template_config_value,
+    )
+
+    effective, source = template_config_value(config, spec.key)
+
+    def shown(value: object) -> str:
+        return mask_value(spec.key, json.dumps(value, ensure_ascii=False, sort_keys=True) if type(value) is dict else value)
+
+    return {"key": spec.key, "effective": shown(effective), "source": source,
+            "source_scope": "deployment", "source_readonly": True, "user_config_path": "",
+            "deployment_config_path": NETWORK_DEFAULTS_DOCUMENT,
+            "user_value": shown(effective) if source == "admin_document" else None,
+            "packaged_default": shown(spec.default), "boundary_reason": BOUNDARY_KEYS.get(spec.key, "")}
 
 
 # LLM: 用户配置＝当前进程实际加载的配置文件（config.config_path；Gateway 由 --config 指定，本机是

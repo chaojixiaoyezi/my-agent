@@ -12511,3 +12511,59 @@ ERROR_CONTRACTS.update({
         recovery_hint="子代理或隔离调用只能查看本调用冻结边界（self_map permissions 的 current 条目）；owner 级实时快照仅主会话与 GET /client/my-permissions 可读。",
     ),
 })
+
+
+# #203 新 owner 网络默认模板管理（/admin/network-policies/defaults）与首次种子读取的错误码。拒绝类均未开始；
+# 写入未确认与审计待补记按回执 effect_outcome 区分，已生效的修改只允许原样重发同一请求补记审计。
+ERROR_CONTRACTS.update({
+    "NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="模板修改请求形状不合法，未写入。按 field 修正 expected_revision 或 external/local 模板后重新提交。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="模板 egress 未通过 #195 规范校验，未写入。按 field 修正 mode、allow、deny 或 denied_ports 后重新提交。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="模板 allow 条目覆盖云 metadata、回环、未指定地址或 localhost 永久基线，未写入。删除或缩小该条目后重新提交。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_CONFLICT": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_CONFLICT", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="模板修订号已变化，本次未写入。重新读取 /admin/network-policies/defaults，核对后用新的 revision 提交。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_BUSY": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_BUSY", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="另一项模板修改正在提交，本次未开始。稍后用同一请求重试。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE", category="storage", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="宿主模板文档无法读取，新 owner 未初始化、模板未修改。检查宿主 config 目录权限与磁盘后重试。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_INVALID": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_INVALID", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="宿主模板文档内容不合法，新 owner 初始化失败关闭。从备份恢复该文件，或删除后回到随包默认再重新提交模板。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_WRITE_UNCERTAIN": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_WRITE_UNCERTAIN", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="模板替换结果按 effect_outcome 报告。先读取当前 revision 与 last_change 核对，不用旧修订号提交其它内容。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="上一次模板修改的审计尚未确认入账，本次修改未开始。检查宿主出站审计存储可用后用同一请求重试。",
+    ),
+    "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING": ErrorContract(
+        code="NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="模板已生效，审计尚未确认入账。检查宿主出站审计存储后原样重发同一请求补记，不会再次修改模板。",
+    ),
+})

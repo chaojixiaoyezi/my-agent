@@ -26,7 +26,7 @@ from ..common.capacity_profile import (
     effective_capacity_value,
     is_capacity_auto,
 )
-from .config import AgentConfig
+from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import effective_max_output_tokens
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
@@ -71,7 +71,8 @@ _HOST_CAPACITY_KEYS = frozenset({
     # 60TUI-W1：SQLite 每库连接上限按宿主 FD 预算截断，只由部署者配置。
     "sqlite_connections_per_db",
 })
-DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | frozenset({
+# 新 owner 网络默认模板只由管理员 /admin/network-policies/defaults 维护（宿主文档），参数中心、/settings 与模型均只读。
+DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | NEW_OWNER_NETWORK_TEMPLATE_KEYS | frozenset({
     # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。
     "gateway_control_operation_retention_days", "gateway_stop_late_proof_window_seconds",
     "llm_call_records_max_rows", "acp_bridge_agents", "background_dispatch_log_max_bytes",
@@ -446,6 +447,7 @@ def parameter_registry() -> dict[str, ParameterSpec]:
 # LLM: 主配置取调用方持有的启动值；capability 沿原运行路径读取，部署 capability 忽略 owner 路径且缺可信宿主根报 unknown。
 #   runtime_guard 只认显式 policy 或 config.runtime_guard_policy 的 typed 冻结快照，显式对象优先且必须合法；
 #   没快照即 unknown，不重读磁盘或环境，不把 Python 默认当成运行事实。磁盘持久值需由展示层另列并提示重载。
+#   新 owner 网络默认模板按配置的宿主根现读管理员文档（缺文档即随包默认），无可信根或读取失败报 unknown。
 # 函数用途: 按来源取得参数运行值，守卫缺少冻结快照时明确返回未知。
 def running_value(spec: ParameterSpec, config: object | None = None, *, capability_path: Path | None = None,
                   policy: object | None = None) -> object:
@@ -455,6 +457,10 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
         except NetnsEgressConfigError:
             return "unknown"
         return getattr(snapshot, spec.key.removeprefix("netns_"))
+    if spec.key in NEW_OWNER_NETWORK_TEMPLATE_KEYS:
+        from ..user_space.new_owner_network_defaults import template_config_value
+
+        return template_config_value(config, spec.key)[0]
     if spec.source in {SOURCE_AGENT, SOURCE_MODEL_PROFILE}:
         return getattr(config, spec.key, spec.default) if config is not None else spec.default
     if spec.source == SOURCE_CAPABILITY:

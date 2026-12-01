@@ -298,6 +298,7 @@ class LocalUserLifecycle:
     def provision(self, record, limits, op_id):
         uid = record["user"]["user_id"]
         try:
+            self.pin_network_seed(record)
             self.materialize_home(record)
             home = self.store.owner_home(uid).home_dir
             self.check_authority()
@@ -347,12 +348,60 @@ class LocalUserLifecycle:
         for name in ("workspace", "tasks", "memory", "data", "config", "tmp"):
             ensure_private_dir(home / name, canonical_root=self.store.root)
 
+    # LLM: 先于目录物化把本次首次 network 块写进账号记录：管理员中途切换模板后，恢复只认当时钉住的块，不改写已写文件。
+    #   审计组固定最小权限（不读模板）；旧版本未钉住而 permissions.json 已在时，按旧代码唯一会写的随包本地块钉住（旧骨架
+    #   另由 seed_policies 接受）。模板不可读时在任何目录副作用之前失败，账号留 provision_failed，修复后同一幂等键重试。
+    # 函数用途: 确定并持久化本次创建的 permissions.json network 块。
+    def pin_network_seed(self, record):
+        from .new_owner_network_defaults import (
+            NetworkDefaultsUnavailable,
+            local_user_network_block,
+            packaged_network_templates,
+        )
+
+        provision = record["provision"]
+        if "network_seed" in provision:
+            return
+        uid = record["user"]["user_id"]
+        if self.store.read_json(("owners", "local", uid, "permissions.json")) is not None:
+            block = packaged_network_templates()["local"]
+        else:
+            try:
+                block = local_user_network_block(self.store.root, in_audit_group=record["user"].get("in_audit_group") is True)
+            except NetworkDefaultsUnavailable as exc:
+                raise HostAPIError(exc.code, 503, message=(
+                    "新用户网络默认模板不可读，账号未启用、未写 permissions.json。"
+                    "请管理员修复或经 /admin/network-policies/defaults/update 重写模板后，用同一幂等键重试创建。")) from None
+        provision["network_seed"] = block
+        self.store.save(uid, record)
+
+    # LLM: 账号记录里钉住的块须仍是规范模板（篡改即按存储不可用失败）；缺钉住的旧调用沿用改动前的随包本地块。
+    # 函数用途: 读出本次创建应写入的 permissions.json network 块。
+    def _pinned_network_seed(self, uid):
+        from .new_owner_network_defaults import (
+            NetworkDefaultsUpdateError,
+            normalize_network_template,
+            packaged_network_templates,
+        )
+
+        record = self.store.read_record(uid)
+        block = None if record is None else record["provision"].get("network_seed")
+        if block is None:
+            return packaged_network_templates()["local"]
+        try:
+            if normalize_network_template(block, "network_seed") == block:
+                return block
+        except NetworkDefaultsUpdateError:
+            pass
+        raise HostAPIError("STORE_UNAVAILABLE", 503)
+
     # LLM: 只种当前普通用户策略，已有不同策略不覆盖；权限不继承local/main或全局full-access。
+    #   network 块取本次创建钉住的模板块（审计组恒为最小权限），恢复时只接受这一块或旧骨架，不按当前模板改写。
     # 函数用途: 物化并核对受限权限、工具策略和独立维护状态。
     def seed_policies(self, uid):
         policies = {
             "permissions.json": {"schema_version": "permissions.v1", "filesystem": {"access_mode": "workspace-write"},
-                                 "network": {"enabled": False, "egress": {"mode": "public_only", "allow": []}}},
+                                 "network": self._pinned_network_seed(uid)},
             "tool_policy.json": {"schema_version": "tool-policy.v1", "disabled_tools": []},
             "skill_policy.json": {"schema_version": "skill-policy.v1", "disabled_skills": []},
             "owner_status.json": {"schema_version": "owner-status.v1", "status": "active"},
