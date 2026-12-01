@@ -305,9 +305,11 @@ def test_authenticated_network_tool_uses_same_permissions_for_four_selectors(tmp
                 payload = json.loads(read.output)["policy"]
                 assert payload["open_id"] == _UID and payload["owner_id"] == owner.owner_id
                 assert payload["login_username"] == "alice.example" and payload["display_name"] == "Alice Example"
+                # 可变标识写入须绑定读取回执的规范 owner_id，防止账号名/显示名改指他人后误写。
                 updated = execute({
                     "action": "update_network_policy", "owner_id": target,
                     "expected_sha256": payload["permissions_sha256"], "enabled": bool(index % 2), "egress": None,
+                    "expected_owner_id": payload["owner_id"],
                 })
                 assert updated.ok, updated.output
                 assert json.loads(updated.output)["policy"]["owner_id"] == owner.owner_id

@@ -171,6 +171,7 @@ class AdminControlsTool(BaseTool):
                 **_described_governance_schema(),
                 "owner_id": {"type": "string", "description": "get/set、网络策略、飞书账号名管理的目标，可填规范 Owner ID、open_id、登录账号名或唯一显示名；list_owners 可选填以筛选单一目标。网络策略仅接受普通用户。"},
                 "expected_sha256": {"type": "string", "description": "update_network_policy 必填，复制 get_network_policy 返回的 permissions_sha256（64 位摘要或 absent）。"},
+                "expected_owner_id": {"type": "string", "description": "update_network_policy 用登录账号名或显示名指定目标时必填，复制 get_network_policy 返回的 policy.owner_id；该名字已改指他人时拒绝写入。"},
                 "enabled": {"type": "boolean", "description": "更新网络策略、切换用户资产等动作的目标启用状态。网络总开关为 false 时阻止普通用户工具出站。"},
                 "egress": {
                     "type": ["object", "null"],

@@ -67,7 +67,7 @@
 | `POST /admin/network-policies/update` | 按当前权限文件指纹核验并原子更新 `enabled`、`egress`；保留其它权限字段。 |
 | `GET /admin/network-policies/audit` | 按可选 `owner_id`、`decision` 筛选，单页 `limit` 上限为 100，原样传回 `cursor` 续页。 |
 
-策略管理接收的 `owner_id` 参数也支持上述账号名、`open_id` 和全局唯一显示名。写入前解析并固定原规范 owner，继续核验前台管理员和 `expected_sha256`。成功回执带真实解析后的公开身份，出现歧义时保持权限文件及原审计账未动。
+策略管理接收的 `owner_id` 参数也支持上述账号名、`open_id` 和全局唯一显示名。写入前解析并固定原规范 owner，继续核验前台管理员和 `expected_sha256`。用账号名或显示名写入时，更新体还须带读取回执中的规范 owner_id 作为 `expected_owner_id`；该名字已改指其他 owner 时返回 409，不写入。成功回执带真实解析后的公开身份，出现歧义时保持权限文件及原审计账未动。
 
 管理员应先读取指定 owner，复制其 `permissions_sha256` 到更新体的 `expected_sha256`。权限文件此前不存在时取返回的 `absent`。例如停用一个已纳管 owner 的出站权限时，提交 `owner_id`、`expected_sha256`、`enabled=false` 和 `egress=null`。冲突返回 409，先复核最新值；无效策略返回 422，按字段诊断修正。云元数据和 Gateway 已绑定端口继续受运行时拒绝规则保护。出站已经建立的传输与后续的策略判定有不同的生效时点。
 

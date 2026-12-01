@@ -278,14 +278,46 @@ def _broker_view():
     return out
 
 
+_UPDATE_FIELDS = frozenset({"owner_id", "expected_sha256", "enabled", "egress"})
+# 规范 owner_id 与 open_id 直接确定目标；登录账号名、显示名及无类型标识可随改名或改绑指向别人。
+_FIXED_TARGET_PREFIXES = ("local/", "providers/", "open_id:")
+
+
+# LLM: 摘要 CAS 只证明内容未变，不证明目标未变（absent 和默认策略的摘要在不同 owner 间常相同）。
+#   可变标识写入时须带读取回执里的规范 owner_id，解析结果不同即冲突，绝不改写另一个 owner。
+#   expected_owner_id 只收规范形式（local/… 或 providers/…，按解析器同一规则规范化），
+#   填成账号名、open_id 或 null 属于请求形状错误，报字段 422，不能误报成"目标已改指"让调用方原样重试。
+# 函数用途: 把本次写入的可变标识绑定到管理员读取时看到的那个规范 owner。
+def _require_bound_target(root, data, owner_id):
+    if "expected_owner_id" not in data:
+        if data["owner_id"].strip().startswith(_FIXED_TARGET_PREFIXES):
+            return
+        raise invalid_request("expected_owner_id",
+                              "按登录账号名或显示名修改时，请把读取回执中的规范 owner_id 填入 expected_owner_id。")
+    expected = data["expected_owner_id"]
+    try:
+        if type(expected) is not str or not expected.strip().startswith(("local/", "providers/")):
+            raise ValueError("expected_owner_id is not canonical")
+        expected = resolve_managed_owner_target(root, expected)
+    except (ValueError, ManagedOwnerIdentityError):
+        raise invalid_request("expected_owner_id",
+                              "请复制读取回执中的规范 owner_id（local/… 或 providers/… 形式）。") from None
+    if expected != owner_id:
+        raise NetworkEgressAdminError(409, "OWNER_PERMISSIONS_CONFLICT",
+                                      "该标识当前指向的 owner 与读取时不同，请重新读取目标策略和摘要后再提交。",
+                                      field="owner_id")
+
+
 def update_owner_network(root, data, *, actor_owner_id, deadline_s=None, authorize=None, ordinary_user_only=False):
     from ..attempt.egress_audit import EgressAuditStore, EgressAuditUnavailable
 
-    if type(data) is not dict or set(data) != {"owner_id", "expected_sha256", "enabled", "egress"}:
-        raise invalid_request("body", "请求必须且只能含 owner_id、expected_sha256、enabled 和 egress。")
+    if type(data) is not dict or not _UPDATE_FIELDS <= set(data) <= _UPDATE_FIELDS | {"expected_owner_id"}:
+        raise invalid_request("body", "请求必须含 owner_id、expected_sha256、enabled 和 egress；"
+                                      "按登录账号名或显示名修改时另含 expected_owner_id。")
     if authorize is not None:
         authorize()
     owner_id = _resolve_owner_target(root, data["owner_id"], ordinary_user_only=ordinary_user_only)
+    _require_bound_target(root, data, owner_id)
 
     def verify_owner():
         _account, diagnostic = _local_account(root, owner_id)
