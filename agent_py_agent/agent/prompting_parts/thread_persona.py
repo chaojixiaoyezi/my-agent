@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import os
@@ -295,21 +296,33 @@ def _source_diff_denied(current, repository) -> bool:
 
 
 # LLM: 内容损坏等价于缺失，调用方须在原锁内重建；链接/非普通文件和IO安全错误仍抛出，不含正文日志。
+#   只有打开时明确的 ENOENT 才算缺失：类型、大小与正文都取自同一个不跟随链接打开的描述符，元数据或读取的其它
+#   OSError（EIO 等）原样抛出，失效遍历因此保留屏障、不签完成（Path.exists/is_file 会把这类错误折成假）。
 # 函数用途: 有界读回快照，内容不合法记录原因码后返回None，不让缓存优化卡死回合。
 def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
     def _invalid() -> None:
         return _invalid_snapshot(path) if log_invalid else None
 
-    if path.is_symlink():
-        raise ValueError("PERSONA_PREFIX_SYMLINK")
-    if not path.exists():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
         return None
-    if not path.is_file():
-        raise ValueError("PERSONA_PREFIX_INVALID")
-    if path.stat().st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("PERSONA_PREFIX_SYMLINK") from None
+        raise
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("PERSONA_PREFIX_INVALID")
+        if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
+            return _invalid()
+        raw = handle.read(_MAX_PERSONA_SNAPSHOT_BYTES + 1)
+    if len(raw) > _MAX_PERSONA_SNAPSHOT_BYTES:
         return _invalid()
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return _invalid()
     if not isinstance(saved, dict) or saved.get("schema_version") != 1 or not isinstance(saved.get("epoch"), dict):
@@ -363,7 +376,9 @@ def _read_snapshot_cached(path: Path, *, log_invalid: bool = True) -> dict | Non
         return None
     if stat.S_ISLNK(info.st_mode):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("PERSONA_PREFIX_INVALID")
+    if info.st_nlink != 1:
         return _read_snapshot(path, log_invalid=log_invalid)
     if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
         return _invalid_snapshot(path) if log_invalid else None

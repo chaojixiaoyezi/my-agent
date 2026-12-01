@@ -856,3 +856,43 @@ def test_cli_dispatch_background_records_birth_token_via_process_control(tmp_pat
     expected_birth = process_control.capture_process_birth_token(os.getpid())
     if expected_birth:
         assert record["pid_birth_token"] == expected_birth
+
+
+# LLM: Fable HB-2：前台准入名额被占时排队的 shell 命令，其自身超时从子进程启动时起算：排队约 1.5 秒后仍拿到完整
+#   2 秒运行预算，1 秒的命令正常完成（旧实现只剩约 0.5 秒而报 TOOL_TIMEOUT）。既有调用截止仍封顶运行超时。
+# 函数用途: 验证准入排队不再消耗命令自身的运行超时，且运行超时仍受既有调用截止约束。
+def test_admission_queue_wait_does_not_consume_the_command_run_timeout(tmp_path, monkeypatch):
+    gate = reset_global_subprocess_admission_for_tests(capacity=1)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tool = shell_module.ShellTool(workspace)
+    monkeypatch.setattr(
+        shell_module, "_sandbox_exec",
+        lambda *_a, **_kw: ([sys.executable, "-c", "import time; time.sleep(1.0); print('done')"], False),
+    )
+    with capacity_profile.gateway_hosted_scope():
+        held = threading.Event()
+
+        def hold_slot_briefly() -> None:
+            lease = gate.acquire("owner/blocker", kind="shell", timeout_seconds=1.0)
+            held.set()
+            time.sleep(1.5)
+            gate.release(lease, exit_confirmed=True)
+
+        blocker = _start_context_thread(hold_slot_briefly)
+        assert held.wait(timeout=2.0)
+        started = time.monotonic()
+        output, ok, error_code, _facts = shell_module._run_shell_process_text(
+            tool, "sleep-one-second", workspace, 2, None, None, None
+        )
+        blocker.join(timeout=3.0)
+    assert time.monotonic() - started >= 1.4
+    assert ok is True and not error_code, output
+    assert "done" in output
+    assert gate.snapshot()["active"] == 0
+
+    monkeypatch.setenv("MY_AGENT_TOOL_DEADLINE_MARGIN_SECONDS", "0")
+    monkeypatch.setenv("MY_AGENT_TOOL_DEADLINE_UNIX", str(time.time() + 3))
+    assert 2.0 < shell_module._run_timeout_after_admission(30) <= 3.0
+    monkeypatch.setenv("MY_AGENT_TOOL_DEADLINE_UNIX", str(time.time() - 1))
+    assert shell_module._run_timeout_after_admission(30) == 0.0

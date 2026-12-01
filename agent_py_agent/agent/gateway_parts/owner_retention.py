@@ -155,7 +155,8 @@ def _memory_pressure_candidates(gate, pool, seconds: float, examined: set) -> li
 # LLM: 只在本轮确实逐出空闲实例后执行；同一 supervisor 距上次归还不足 seconds 秒时跳过。按上次归还时刻判（B5B），
 #   不存“下次可归还时刻”：平时传 owner_agent_idle_seconds，内存压力下有提前逐出时传更短的
 #   OWNER_MEMORY_PRESSURE_TRIM_SECONDS，常规归还不会把压力下的归还再挡一整个空闲周期。
-#   非 Linux/glibc（无 malloc_trim）或调用失败时静默跳过，回收结果与返回值不变，不读写任何业务状态。
+#   非 Linux/glibc（无 malloc_trim）时连显式全量回收也跳过：那里它只是一次全停顿、不归还任何内存，循环引用留给自动
+#   回收；调用失败时静默跳过，回收结果与返回值不变，不读写任何业务状态。
 # 函数用途: 先回收被逐出实例的循环引用，再让 glibc 把各 arena 中已释放的整页还给系统（实测 10 个长任务后约 20 MB）。
 def _trim_heap_after_release(supervisor, seconds: float) -> None:
     now = time.monotonic()
@@ -163,10 +164,11 @@ def _trim_heap_after_release(supervisor, seconds: float) -> None:
     if last is not None and now - last < seconds:
         return
     supervisor._last_heap_trim_at = now
-    gc.collect()
     trim = _glibc_malloc_trim()
-    if trim is not None:
-        trim(0)
+    if trim is None:
+        return
+    gc.collect()
+    trim(0)
 
 
 # 函数用途: 返回 glibc 的 malloc_trim；非 Linux、musl（无此符号）或动态库加载失败时返回 None。

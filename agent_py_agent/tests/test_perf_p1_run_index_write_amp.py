@@ -1,11 +1,13 @@
 """Perf-P1 回归测试：消除 .run-index.sqlite3 心跳/进度双写放大、收窄触发器、解嵌套容量投影与条件等待。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -103,6 +105,40 @@ def test_runner_heartbeat_skips_run_index_writes_until_stop_obligation_changes(t
             (task.id,),
         ).fetchall()
         assert rows and all(stop_open == 0 and stop_exit_at >= exit_at for stop_open, stop_exit_at in rows)
+
+
+# LLM: Fable P2-2 locator 抖动：task.json/run.json 只是指向 canonical 的定位记录；同会话稳态心跳与只推进 updated_at 的
+#   进度保存不得重写（每次重写都 fsync）任何一份 locator，状态变化仍刷新 status_mirror，列表照样看到最新心跳。
+# 函数用途: 验证稳态心跳与进度保存不改写 locator 文件。
+def test_steady_heartbeats_and_progress_saves_keep_locators_unchanged(tmp_path):
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    task = manager.create_run(goal="locator-stable")
+    task.status = "RUNNING"
+    task.runner_active_attempt_id = "att-1"
+    manager.save(task)
+    session = _active_running_session(task.id)
+    assert manager.save_runner_session(task.id, session, now=float(session["heartbeat_at"])) is True
+    loaded = manager.load(task.id)
+    locators = list(dict.fromkeys([
+        manager.workspace / task.id / "task.json", manager.workspace / task.id / "run.json",
+        Path(loaded.task_dir) / "task.json", Path(loaded.task_dir) / "run.json",
+    ]))
+    before = {path: (path.stat().st_ino, path.read_bytes()) for path in locators}
+    now = time.time()
+    for step in range(1, 4):
+        now = time.time() + step * 5.0
+        assert manager.save_runner_session(task.id, {**session, "heartbeat_at": now}, now=now) is True
+    progressed = manager.load(task.id)
+    progressed.updated_at = now + 1.0
+    manager.save(progressed)
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in locators} == before
+    listed = [run for run in manager.persistence.list_runs_report().runs if run.id == task.id]
+    assert listed and listed[0].heartbeat_at >= now - 0.001
+
+    blocked = manager.load(task.id)
+    blocked.status = "BLOCKED"
+    manager.save(blocked)
+    assert all(json.loads(path.read_text(encoding="utf-8"))["status_mirror"] == "BLOCKED" for path in locators)
 
 
 def test_tool_progress_saves_skip_run_index_writes_unless_projection_changes(tmp_path, monkeypatch):

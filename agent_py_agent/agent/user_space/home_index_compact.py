@@ -787,11 +787,11 @@ def _compact_index_page_held(target, staging, output, state, receipt, original, 
                 state['phase'] = 'write'
             return receipt
         if state['phase'] == 'write':
-            if not output.exists():
+            if not _output_covers(output, int(state.get('output_bytes', 0))):
                 state.update(written=-1, output_bytes=0)
             fd = os.open(output, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(fd)
-            # 每拍先恢复已确认长度；崩溃留下的未提交输出尾部不重复拼入。
+            # 每拍先恢复已确认长度（只截短、不补零）；崩溃留下的未提交输出尾部不重复拼入。
             with output.open('r+b') as sink:
                 sink.truncate(int(state.get('output_bytes', 0)))
                 sink.seek(0, os.SEEK_END)
@@ -809,8 +809,21 @@ def _compact_index_page_held(target, staging, output, state, receipt, original, 
                     state['output_bytes'] = sink.tell()
                 else:
                     state['phase'] = 'commit'
+                # 游标随回执发布之前本页输出先落盘：已确认长度只会落后、不会超前于暂存的耐久内容。
+                sink.flush()
+                os.fsync(sink.fileno())
             return receipt
     return receipt
+
+
+# LLM: 已确认长度之后的未确认尾部可以截掉；暂存比已确认长度短（崩溃丢了已确认的页）时前缀已不可信，绝不能 truncate
+#   补零续用，只能由可信的暂存库从头重写。只 stat 不读正文，不在共享追加锁内做整文件校验。
+# 函数用途: 判断暂存输出是否仍覆盖已确认长度；输出缺失视为不覆盖。
+def _output_covers(output: Path, confirmed: int) -> bool:
+    try:
+        return os.stat(output, follow_symlinks=False).st_size >= confirmed
+    except FileNotFoundError:
+        return False
 
 
 # LLM: 提交阶段发现源已被替换或截短到已接位置之前：本轮作废，游标清空让调用方从新快照重扫（整组暂存由 compact_index_page 收尾）。
@@ -836,6 +849,9 @@ def _append_complete_lines(target: Path, output: Path, identity, tail: int, conf
         with output.open('r+b') as sink:
             sink.seek(confirmed)
             sink.write(memoryview(chunk)[:cut])
+            # 推进后的 tail/output_bytes 随回执发布之前先落盘，与写出阶段同一耐久边界。
+            sink.flush()
+            os.fsync(sink.fileno())
     return cut
 
 
@@ -854,10 +870,15 @@ def _commit_compacted_page(target, staging, output, state, receipt, original, bu
         _discard(staging)
         _discard(output)
         return dict(cursor={}, complete=True, items=0, bytes=0)
+    if not _output_covers(output, confirmed):
+        # 暂存输出短于已确认长度：退回写出阶段由暂存库重新生成前缀，源偏移与输出偏移一起回退，源与目标都不动。
+        state.pop('tail', None)
+        state.update(phase='write', written=-1, output_bytes=0)
+        return receipt
     slice_bytes = budget.max_bytes if budget.max_bytes is not None else STORAGE_LANE_SLICE_BYTES
     identity = _CompactIndexPageSourceIdentity(original)
     tail = int(state.get('tail', original[2]))
-    # 每页先恢复已确认长度；上一页失败或崩溃留下的未确认输出尾部不重复拼入。
+    # 每页先恢复已确认长度（只截短、不补零）；上一页失败或崩溃留下的未确认输出尾部不重复拼入。
     with output.open('r+b') as sink:
         sink.truncate(confirmed)
     while True:

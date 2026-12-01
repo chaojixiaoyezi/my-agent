@@ -78,8 +78,8 @@ def test_queued_request_shows_in_depth_and_its_forced_wait_in_the_window(server,
     assert general['wait']['p95_ms'] == general['wait']['max_ms']
     assert general['wait']['p50_ms'] < 100
     assert (general['expired_total'], general['rejected_total']) == (0, 0)
-    assert list(lanes) == ['control', 'status', 'stop', 'general', 'stream']
-    assert all(lanes[lane]['workers'] >= 2 and lanes[lane]['queued'] == 0 for lane in ('control', 'status', 'stop'))
+    assert list(lanes) == ['control', 'status', 'stop', 'callback', 'general', 'stream']
+    assert all(lanes[lane]['workers'] >= 2 and lanes[lane]['queued'] == 0 for lane in ('control', 'status', 'stop', 'callback'))
     assert lanes['stream']['pool'] == 'general' and lanes['stream']['wait']['count'] == 0
     assert http_lane_status(server)['window_seconds'] == health_metrics.HTTP_LANE_WAIT_WINDOW_SECONDS
 

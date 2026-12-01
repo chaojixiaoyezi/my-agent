@@ -551,3 +551,83 @@ def test_idle_cli_calls_skip_the_lane_lock_and_directory_scans(tmp_path, monkeyp
     monkeypatch.setattr(compact, "COMPACT_MIN_BYTES", 1)
     maybe_run_cli_owner_maintenance(agent, now=now + 5)
     assert len(elections) == 2 and _lane(home)["file"] == "owners.jsonl"
+
+
+# 函数用途: 按序列化后再读回的游标推进分拍压缩，直到游标进入指定阶段且已确认输出超过 min_bytes；返回该游标。
+def _advance_to(path: Path, phase: str, min_bytes: int) -> dict:
+    cursor: dict = {}
+    for _ in range(200):
+        receipt = compact.compact_index_page(path, cursor=json.loads(json.dumps(cursor)),
+                                             budget=StorageLaneBudget(None, SLICE, None))
+        assert not receipt.get("errors") and not receipt["complete"], receipt
+        cursor = receipt["cursor"]
+        if cursor.get("phase") == phase and cursor.get("output_bytes", 0) > min_bytes:
+            return cursor
+    pytest.fail(f"分拍压缩未进入 {phase} 阶段")
+
+
+# LLM: Astra A4：崩溃恢复盘态里暂存输出比已确认游标短（末页 4 KiB 未落盘、游标已落盘）。写出与提交阶段都不能
+#   truncate 补零续用：恢复成功前目标文件字节不变，前缀由可信暂存库重新生成，最终与期望压缩逐字节相同、无零字节。
+# 函数用途: 验证短于已确认游标的暂存输出被重新生成而不是补零发布。
+@pytest.mark.parametrize("phase", ["write", "commit"])
+def test_staging_shorter_than_confirmed_cursor_is_regenerated_not_zero_filled(tmp_path, phase):
+    home = replace(ensure_my_agent_home(tmp_path / "home"), owner_id="local/main")
+    seed = _history("active_runs.jsonl", ["local/main"], 128, 2)
+    path = _seed(home, "active_runs.jsonl", seed)
+    cursor = _advance_to(path, phase, 4096)
+    output = path.with_name(f".{path.name}.{cursor['token']}.stage.jsonl")
+    confirmed = cursor["output_bytes"]
+    assert output.stat().st_size == confirmed
+    with output.open("r+b") as sink:
+        sink.truncate(confirmed - 4096)
+    for _ in range(200):
+        receipt = compact.compact_index_page(path, cursor=json.loads(json.dumps(cursor)),
+                                             budget=StorageLaneBudget(None, SLICE, None))
+        assert not receipt.get("errors"), receipt
+        cursor = receipt["cursor"]
+        if receipt["complete"]:
+            break
+        assert path.read_bytes() == seed
+    else:
+        pytest.fail("分拍压缩未完成")
+    final = path.read_bytes()
+    assert b"\0" not in final
+    assert final == _compacted(seed, "active_runs.jsonl")
+    assert len([json.loads(line) for line in final.splitlines()]) == 128
+
+
+# LLM: Astra A4 耐久边界：游标（output_bytes/tail）随回执发布给调用方持久化之前，本页写出或续接的暂存输出必须已
+#   fsync，掉电后游标不会超前于暂存的耐久内容。
+# 函数用途: 验证每页推进已确认输出前都 fsync 了暂存输出。
+def test_confirmed_output_is_fsynced_before_the_cursor_is_published(tmp_path, monkeypatch):
+    home = replace(ensure_my_agent_home(tmp_path / "home"), owner_id="local/main")
+    seed = _history("active_runs.jsonl", ["local/main"], 64, 2)
+    path = _seed(home, "active_runs.jsonl", seed)
+    synced: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    # 函数用途: 记录被 fsync 的文件身份后透传。
+    def spy_fsync(fd):
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    cursor: dict = {}
+    advanced = 0
+    for _ in range(200):
+        before = (cursor.get("output_bytes", 0), cursor.get("tail"))
+        synced.clear()
+        receipt = compact.compact_index_page(path, cursor=cursor, budget=StorageLaneBudget(None, SLICE, None))
+        assert not receipt.get("errors"), receipt
+        if receipt["complete"]:
+            break
+        cursor = receipt["cursor"]
+        if (cursor.get("output_bytes", 0), cursor.get("tail")) != before and cursor.get("output_bytes", 0):
+            info = path.with_name(f".{path.name}.{cursor['token']}.stage.jsonl").stat()
+            assert (info.st_dev, info.st_ino) in synced, cursor
+            advanced += 1
+    else:
+        pytest.fail("分拍压缩未完成")
+    assert advanced >= 2
+    assert path.read_bytes() == _compacted(seed, "active_runs.jsonl")

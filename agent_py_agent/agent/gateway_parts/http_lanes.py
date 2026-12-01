@@ -45,6 +45,11 @@ HTTP_STATUS_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({('GET', '/statu
 HTTP_STOP_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ('POST', '/stop'), ('POST', '/client/agent-stop'), ('POST', '/client/turn-stop'),
 })
+# 宿主回调路由（插件与 MCP 子进程经回环回调网关，含 MCP 身份解析）走独立回调执行池：等待回调的外层命令占满普通池时，
+#   回调仍有自己的线程与席位，不与等待它的调用者争同一池；/plugin-host/v2/stream 仍走普通路径。
+HTTP_CALLBACK_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ('POST', '/plugin-host/query'), ('POST', '/plugin-host/v2/call'),
+})
 # 状态与停止执行池的工作线程数下限（两池按容量画像派生，S5-5）：慢 /control（如手动 /compact）占满控制池时它们仍有独立线程。
 HTTP_FAST_LANE_WORKERS_COUNT = 2
 # 状态车道（/status、/metrics）一次请求从入车道起到开工前取锁的单调截止秒数（L07）。
@@ -73,6 +78,13 @@ def http_status_lane_workers() -> int:
     return derived_at_least("http_status_lane_workers", HTTP_FAST_LANE_WORKERS_COUNT)
 
 
+# LLM: B1：回调车道与停止车道同一派生 clamp(C/4, 2, 16)（复用停止车道的画像值，不新增调参键），无画像时沿用现值下限；
+#   回调是短的查询/调用，长回调只会排在其它回调之后，不再排在等待它的外层命令之后。
+# 函数用途: 返回宿主回调车道（/plugin-host/query、/plugin-host/v2/call）的工作线程数。
+def http_callback_lane_workers() -> int:
+    return http_stop_lane_workers()
+
+
 # LLM: S5-5：读就绪分片取 max(冻结合约的现值 min(8, max(1, 普通worker/32)), clamp(C/4, 1, 16))；
 #   原 8 片封顶只约束现值那一项，派生项的上界是 §2.2 的 16。无画像时等于现值。
 # 函数用途: 返回读就绪选择器分片数。
@@ -81,7 +93,7 @@ def http_ready_shard_count(max_workers: int) -> int:
 
 
 # /status 车道观测的固定顺序（S5-5）；general 与 stream 共用普通执行器。
-_STATUS_LANES = ('control', 'status', 'stop', 'general', 'stream')
+_STATUS_LANES = ('control', 'status', 'stop', 'callback', 'general', 'stream')
 
 
 # LLM: S5-5：每次出队只调用一次且不在任何锁内；开工与排队过期都算出队，过期另计 <车道>:expired，
@@ -149,7 +161,8 @@ def control_sublane(data) -> str:
     return 'control'
 
 
-# LLM: 只窥视而不消费首行；不完整、未知或无法解析的输入保持普通处理路径。
+# LLM: 只窥视而不消费首行；不完整、未知或无法解析的输入保持普通处理路径。宿主回调路由单独归入回调车道，
+#   只按方法与路由模板选择执行池，不授予任何身份（插件令牌仍由原处理器校验）。
 # 函数用途: 通过原运行时路由表选择车道，空输入单独表示连接已关闭。
 def classify_peeked_request(data: bytes) -> str:
     if not data:
@@ -164,7 +177,11 @@ def classify_peeked_request(data: bytes) -> str:
     except UnicodeDecodeError:
         return 'general'
     route = match_gateway_http_route(method, target.split('?', 1)[0])
-    return 'control' if route is not None and (method, route.template) in HTTP_CONTROL_ROUTES else 'general'
+    if route is None:
+        return 'general'
+    if (method, route.template) in HTTP_CONTROL_ROUTES:
+        return 'control'
+    return 'callback' if (method, route.template) in HTTP_CALLBACK_LANE_ROUTES else 'general'
 
 
 # LLM: 状态锁只执行CAS；关闭标记先在锁内领取，套接字操作在锁外执行。
@@ -407,6 +424,10 @@ class _ReadinessShard:
         if item.lane == 'control':
             self._handoff(key, item, control_sublane(prefix))
             return
+        if item.lane == 'callback':
+            # 回调来自回环子进程、正文很小：与控制类一样在首行后交给独立回调池，不占普通池的正文席位。
+            self._handoff(key, item, 'callback')
+            return
         # 单 worker 下不留完整请求专用容量，保留原先首行分类后尽早交给处理器的行为。
         if not self.router.body_readiness:
             self._handoff(key, item, 'general')
@@ -490,20 +511,21 @@ class HTTPLaneRouter:
         self._lane_slots = {}
         self.queue_capacity = server.max_outstanding_requests
         server._request_executor._work_queue = _CancellableWorkQueue()
-        if control_workers:
-            for lane, workers in (('control', control_workers), ('status', http_status_lane_workers()),
-                                  ('stop', http_stop_lane_workers())):
-                executor = DurableDaemonThreadPoolExecutor(
-                    max_workers=workers,
-                    thread_name_prefix=f'gateway-http-{lane}',
-                    idle_timeout_seconds=worker_idle_timeout,
-                    account_worker_start=True,
-                    resident_core=True,
-                )
-                executor._work_queue = _CancellableWorkQueue()
-                self._lane_executors[lane] = executor
-                self._lane_slots[lane] = threading.BoundedSemaphore(control_capacity)
-                self.queue_capacity += control_capacity
+        independent = (('control', control_workers), ('status', http_status_lane_workers()),
+                       ('stop', http_stop_lane_workers())) if control_workers else ()
+        # 回调车道不随控制车道开关：只要有就绪路由器，回调就有自己的执行池与席位。
+        for lane, workers in (*independent, ('callback', http_callback_lane_workers())):
+            executor = DurableDaemonThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix=f'gateway-http-{lane}',
+                idle_timeout_seconds=worker_idle_timeout,
+                account_worker_start=True,
+                resident_core=True,
+            )
+            executor._work_queue = _CancellableWorkQueue()
+            self._lane_executors[lane] = executor
+            self._lane_slots[lane] = threading.BoundedSemaphore(control_capacity)
+            self.queue_capacity += control_capacity
         self._control_executor = self._lane_executors.get('control')
         self._status_executor = self._lane_executors.get('status')
         self._stop_executor = self._lane_executors.get('stop')

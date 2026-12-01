@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import threading
 from pathlib import Path
 
@@ -432,3 +433,89 @@ def test_fence_bookkeeping_io_failure_defers_publication_without_failing_save(tm
     assert _published(manager, task.id) == committed.state_revision
     assert _owner_projection(tmp_path, task.id)["status"] == "BLOCKED"
     assert _markers(manager) == []
+
+
+# LLM: Astra A2：终态提交的 owner state.json 写入失败（步骤记录为 failed、不抛给调用方）时，发表水位不能越过该版本、
+#   登记不能撤销；故障持续时随后安排的重放与公开重建同样不写水位。故障解除后下一入口的重放把 owner 投影补到终态、
+#   推进水位并清账。
+# 函数用途: 验证必需投影步骤失败不推进发表水位，由既有重放重试收敛。
+def test_failed_owner_projection_step_keeps_marker_until_replay_converges(tmp_path, monkeypatch):
+    manager, _home = _manager(tmp_path)
+    persistence = manager.persistence
+    task = manager.create_run(goal="terminal projection", thought="t", plan=["a"])
+    task.status = "RUNNING"
+    manager.save(task)
+    _settle(persistence)
+    before = _published(manager, task.id)
+    state_path = tmp_path / "owner" / "agents" / task.id / "state.json"
+    original = projections.write_private_json_file_atomic
+    fault = {"on": True, "hits": 0}
+
+    # 函数用途: 故障开启时 owner state.json 写入报 EIO，其余透传。
+    def failing_write(path, *args, **kwargs):
+        if fault["on"] and Path(path) == state_path:
+            fault["hits"] += 1
+            raise OSError(errno.EIO, "owner state write failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(projections, "write_private_json_file_atomic", failing_write)
+    task.status = "COMPLETED"
+    manager.save(task)
+    _settle(persistence)
+    committed = manager.load(task.id)
+    assert committed.status == "COMPLETED"
+    assert fault["hits"] == 2
+    assert _published(manager, task.id) == before
+    assert _markers(manager) == [f"{task.id}.{committed.state_revision}"]
+    assert _owner_projection(tmp_path, task.id)["status"] == "RUNNING"
+    records = projections.rebuild_derived_projections(manager, task.id)
+    assert projections.failed_projection_steps(records) == ("owner_agent_projection",)
+    assert _published(manager, task.id) == before
+
+    fault["on"] = False
+    persistence.prepare_run_index()
+    assert _settle(persistence) == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
+    assert _published(manager, task.id) == committed.state_revision
+    assert _owner_projection(tmp_path, task.id)["status"] == "COMPLETED"
+    assert _markers(manager) == []
+
+
+# LLM: Astra A2 内层吞错：全局 run 引用写入的 OSError 不能被吞成 ok；步骤记为 failed、水位与登记保留，故障解除后
+#   重放把引用补到新状态。
+# 函数用途: 验证全局索引写错在投影警告中可见并由重放补齐。
+def test_global_index_write_error_is_visible_and_replayed(tmp_path, monkeypatch):
+    manager, home = _manager(tmp_path)
+    persistence = manager.persistence
+    task = manager.create_run(goal="index error", thought="t", plan=["a"])
+    task.status = "RUNNING"
+    manager.save(task)
+    _settle(persistence)
+    before = _published(manager, task.id)
+    original = projections.register_run_ref
+    fault = {"on": True}
+
+    # 函数用途: 故障开启时全局 run 引用写入报 EIO，其余透传。
+    def failing_register(*args, **kwargs):
+        if fault["on"]:
+            raise OSError(errno.EIO, "global run index append failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(projections, "register_run_ref", failing_register)
+    task.status = "BLOCKED"
+    manager.save(task)
+    _settle(persistence)
+    committed = manager.load(task.id)
+    warnings_path = Path(committed.agent_run_workspace_dir) / "projection_warnings.json"
+    warnings = json.loads(warnings_path.read_text(encoding="utf-8"))["warnings"]
+    assert [(item["step"], item["error_type"]) for item in warnings] == [("owner_runtime_indexes", "OSError")]
+    assert _published(manager, task.id) == before
+    assert _markers(manager) == [f"{task.id}.{committed.state_revision}"]
+    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "RUNNING"
+
+    fault["on"] = False
+    persistence.prepare_run_index()
+    assert _settle(persistence) == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
+    assert _published(manager, task.id) == committed.state_revision
+    assert latest_run_refs(home, owner_id=home.owner_id)[0]["status"] == "BLOCKED"
+    assert _markers(manager) == []
+    assert not warnings_path.exists()

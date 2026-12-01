@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -187,3 +188,83 @@ def test_unreadable_epoch_state_never_serves_a_snapshot_owing_invalidation(tmp_p
     sections, _updates = freeze_thread_persona(home, _scope("thread-hb"), _render(repo))
     text = _joined(sections)
     assert retired not in text and "current-hot-rule" in text
+
+
+# LLM: Astra A1 故障注入：快照文件在缓存外的下一次存在性/打开检查（跟随链接的 os.stat 或 os.open）报一次 EIO；
+#   lstat 与其它文件照常。旧实现经 Path.exists 把它折成“缺失”，新实现经同一描述符打开时原样抛出。
+# 函数用途: 只对指定快照文件注入一次存在性检查 EIO，返回命中记录。
+def _fail_next_snapshot_probe(monkeypatch, path: Path) -> list[str]:
+    hits: list[str] = []
+    real_stat, real_open = os.stat, os.open
+
+    def failing_stat(target, *args, **kwargs):
+        if not hits and kwargs.get("follow_symlinks", True) and os.fspath(target) == os.fspath(path):
+            hits.append("stat")
+            raise OSError(errno.EIO, "injected EIO on snapshot existence check")
+        return real_stat(target, *args, **kwargs)
+
+    def failing_open(target, *args, **kwargs):
+        if not hits and not isinstance(target, int) and os.fspath(target) == os.fspath(path):
+            hits.append("open")
+            raise OSError(errno.EIO, "injected EIO on snapshot open")
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing_stat)
+    monkeypatch.setattr(os, "open", failing_open)
+    return hits
+
+
+# LLM: Astra A1：全量失效遍历读含被清理条目的既有快照时遇到一次 EIO，不能当作“快照缺失”签完成；
+#   屏障保留、错误原样抛出，下一次冻结（含清空进程缓存后）只能拿到现行来源，重试遍历后屏障关闭。
+# 函数用途: 验证快照存在性检查的 EIO 保留失效屏障且不放行已清理内容。
+def test_snapshot_probe_eio_keeps_full_invalidation_barrier(tmp_path, monkeypatch):
+    home = tmp_path / "owner"
+    retired, current = "old-preference", "new-preference"
+    repo = _make_repo(home, agents=f"# AGENTS\n- {retired}\n")
+    freeze_thread_persona(home, _scope("thread-io"), _render(repo))
+    _atomic_write_text(home / "AGENTS.md", f"# AGENTS\n- {current}\n")
+    snapshot = _snapshot(home, "thread-io")
+    _drop_snapshot_cache()
+    with monkeypatch.context() as patch:
+        hits = _fail_next_snapshot_probe(patch, snapshot)
+        with pytest.raises(OSError) as raised:
+            expire_thread_personas_containing(home, [retired])
+    assert raised.value.errno == errno.EIO and len(hits) == 1
+    state = tp._read_persona_epoch_state(home)
+    assert state.barrier_active and state.completed_epoch < state.epoch
+    assert snapshot.exists()
+
+    for attempt in range(2):
+        if attempt:
+            _drop_snapshot_cache()
+        sections, updates = freeze_thread_persona(home, _scope("thread-io"), _render(repo))
+        text = _joined(sections)
+        assert retired not in text and retired not in updates and current in text, attempt
+
+    assert expire_thread_personas_containing(home, [retired]) == 0
+    assert not tp._read_persona_epoch_state(home).barrier_active
+
+
+# LLM: Astra A1 USER 刷新：清空 user 段的遍历读快照遇到一次 EIO 时同样保留屏障并抛出；下一次冻结只采用新 USER，
+#   agents 冻结段保留。
+# 函数用途: 验证 USER 刷新遇到快照存在性检查 EIO 时不签完成、不放行旧 USER。
+def test_snapshot_probe_eio_keeps_user_refresh_barrier(tmp_path, monkeypatch):
+    home = tmp_path / "owner"
+    repo = _make_repo(home, agents="# AGENTS\n- kept-agents-rule\n", user="# USER\n- OLD_USER_PREF\n")
+    freeze_thread_persona(home, _scope("thread-uio"), _render(repo))
+    _atomic_write_text(home / "USER.md", "# USER\n- NEW_USER_PREF\n")
+    _drop_snapshot_cache()
+    with monkeypatch.context() as patch:
+        hits = _fail_next_snapshot_probe(patch, _snapshot(home, "thread-uio"))
+        with pytest.raises(OSError) as raised:
+            expire_thread_user_persona_prefixes(home)
+    assert raised.value.errno == errno.EIO and len(hits) == 1
+    assert tp._read_persona_epoch_state(home).barrier_active
+
+    for attempt in range(2):
+        if attempt:
+            _drop_snapshot_cache()
+        sections, _updates = freeze_thread_persona(home, _scope("thread-uio"), _render(repo))
+        text = _joined(sections)
+        assert "NEW_USER_PREF" in text and "OLD_USER_PREF" not in text, attempt
+        assert "kept-agents-rule" in text, attempt

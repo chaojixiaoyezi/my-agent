@@ -43,11 +43,12 @@ def test_trim_runs_once_per_idle_window(monkeypatch):
     assert (probe.gc_calls, probe.trim_args) == (2, [0, 0])
 
 
-# 函数用途: 没有可用的 malloc_trim 时只做 gc，不抛异常。
-def test_without_malloc_trim_only_collects(monkeypatch):
+# LLM: Fable P2-7：没有 malloc_trim 的平台（macOS、musl）上显式 gc.collect 只是一次全停顿、不归还内存，必须跳过。
+# 函数用途: 没有可用的 malloc_trim 时既不 trim 也不做显式 gc，不抛异常。
+def test_without_malloc_trim_skips_the_explicit_collection(monkeypatch):
     probe = _Probe(monkeypatch, trim_available=False)
     owner_retention._trim_heap_after_release(types.SimpleNamespace(), 60.0)
-    assert (probe.gc_calls, probe.trim_args) == (1, [])
+    assert (probe.gc_calls, probe.trim_args) == (0, [])
 
 
 # LLM: 只替换 owner_retention 模块看到的 sys/ctypes 名称，不改全局 sys.platform（全局改会打断 zoneinfo 等导入）。

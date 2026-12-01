@@ -1,6 +1,7 @@
 """真实回环连接验证就绪分类、独立容量、排队过期及票据交错。"""
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import socket
@@ -21,6 +22,7 @@ from agent_py_agent.agent.gateway_parts.http_lanes import (
     HTTP_CONTROL_ROUTES,
     _LaneTicket,
     classify_peeked_request,
+    http_lane_status,
 )
 from agent_py_agent.agent.gateway_parts.http_routes import (
     GATEWAY_HTTP_ROUTES,
@@ -290,11 +292,14 @@ def test_classification_matches_runtime_route_table():
         ('POST', '/client/agent-permission'), ('POST', '/stop'), ('POST', '/client/turn-stop'),
         ('GET', '/portal-auth/status'), ('POST', '/portal-auth/verify-password'), ('POST', '/portal-auth/introspect')})
     assert expected == HTTP_CONTROL_ROUTES
+    callbacks = frozenset({('POST', '/plugin-host/query'), ('POST', '/plugin-host/v2/call')})
+    assert callbacks == http_lanes.HTTP_CALLBACK_LANE_ROUTES
     for method, routes in GATEWAY_HTTP_ROUTES.items():
         for route in routes:
             path = route.template.replace('*', 'sample')
             assert match_gateway_http_route(method, path) is route
-            lane = 'control' if (method, route.template) in expected else 'general'
+            lane = ('control' if (method, route.template) in expected
+                    else 'callback' if (method, route.template) in callbacks else 'general')
             assert classify_peeked_request(f'{method} {path}?q=1 HTTP/1.1\r\n'.encode()) == lane
     for raw, lane in [(b'', 'eof'), (b'GET /status', 'general'), (b'\xff /status HTTP/1.1\n', 'general'),
             (b'GET  /status HTTP/1.1\n', 'general'), (b'GET /new-route HTTP/1.1\n', 'general'),
@@ -964,3 +969,59 @@ def test_replay_file_reference_preserves_original_native_lifetime():
         reader.close()
         wrapped.close()
         right.close()
+
+
+# 函数用途: 从处理器内经回环向同一监听器发一次宿主回调（/plugin-host/query），返回状态码；连接失败记 0。
+def _host_callback(server) -> int:
+    host, port = server.server_address[:2]
+    connection = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        connection.request('POST', '/plugin-host/query', body=b'{}', headers={'Content-Type': 'application/json'})
+        return connection.getresponse().status
+    except OSError:
+        return 0
+    finally:
+        connection.close()
+
+
+class CallbackHandler(Handler):
+    def do_POST(self):
+        if self.path == '/client/plugins':
+            # 所有普通 worker 都被外层命令占住后才发回调，复现“等待者占满普通池”的重叠。
+            self.server.outer_barrier.wait(2)
+            body = json.dumps({'callback': _host_callback(self.server)}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_POST()
+
+
+# LLM: GPT-6 B1：外层普通请求在普通池里同步等待一个发往同一监听器的宿主回调；普通池被这样的外层请求占满时，回调必须
+#   走独立回调车道完成（200），而不是排在等待它的外层请求之后直到排队过期（503）。
+# 函数用途: 验证普通池被等待回调的请求占满时宿主回调仍能完成。
+def test_host_callback_completes_while_general_workers_wait_on_it():
+    srv = TinyServer(('127.0.0.1', 0), CallbackHandler, control_lane_workers=2,
+                     pending_connection_limit=TinyServer.max_request_workers + 8)
+    srv.release, srv.handled, srv.test_lock, srv.started = threading.Event(), threading.Event(), threading.Lock(), 0
+    srv.outer_barrier = threading.Barrier(srv.max_request_workers)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+    thread.start()
+    try:
+        clients = [request(srv, 'POST', '/client/plugins') for _ in range(srv.max_request_workers)]
+        results = []
+        for client in clients:
+            with client:
+                raw = response(client)
+            assert b'200 OK' in raw, raw
+            results.append(json.loads(raw.partition(b'\r\n\r\n')[2])['callback'])
+        assert results == [200] * srv.max_request_workers
+        assert http_lane_status(srv)['lanes']['callback']['workers'] >= 2
+    finally:
+        srv.outer_barrier.abort()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(1)
+    assert not thread.is_alive()

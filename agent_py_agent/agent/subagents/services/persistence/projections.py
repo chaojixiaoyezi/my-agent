@@ -13,7 +13,9 @@ later replay converge a commit whose publication was interrupted.  The replay ho
 the run's canonical guard (try-acquired) through load and publication and defers a
 run whose run_index commit is still pending, so it only publishes fully committed
 revisions; I/O failures of the fence bookkeeping defer the publication to the
-replay instead of failing the already committed save.
+replay instead of failing the already committed save.  The watermark only advances
+when every required projection step succeeded; a failed step keeps the revision's
+pending marker so the replay retries it.
 """
 
 from __future__ import annotations
@@ -88,6 +90,11 @@ class ProjectionAwaitingIndexRecovery(BlockingIOError):
     pass
 
 
+# 重放同步时有必需投影步骤失败：水位不前进、登记保留，按重放失败计入 errors，由既有重放节奏重试。
+class ProjectionStepsFailed(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class ProjectionRecord:
     step: str
@@ -108,6 +115,11 @@ class ProjectionRecord:
         if self.message:
             payload["message"] = self.message
         return payload
+
+
+# 函数用途: 列出一次派生投影同步中失败的必需步骤名；元数据声明过期的 skipped 不算失败。
+def failed_projection_steps(records) -> tuple[str, ...]:
+    return tuple(record.step for record in records if record.status == TOOL_STATUS_FAILED)
 
 
 # LLM: canonical保存早于本入口；过期终态不再回填全文，轻量注册和非索引人类投影仍可重建，异常保原warnings。
@@ -175,6 +187,7 @@ def rebuild_derived_projections(manager: Any, run_id: str) -> tuple[ProjectionRe
 #   内（canonical 与登记已写、locator 或 run_index 未写）时让路给提交者（锁忙 BlockingIOError）；run_index 仍有该 run 的
 #   未结提交（提交中途失败或崩溃）时让路给索引恢复（ProjectionAwaitingIndexRecovery），恢复后重新武装重放。重放因此
 #   只发表已完整提交的版本，不会先于 run_index 发表。公开重建可能在调用方已持 guard 时进入，不取 guard。
+#   任一必需步骤失败时水位不前进：重放抛 ProjectionStepsFailed（登记保留、计入 errors），公开重建原样返回步骤记录。
 # 函数用途: 从 canonical 重建派生投影，返回 (重建后的水位, 各步骤记录)；blocking=False 时锁正忙抛 BlockingIOError，
 #   须让给索引恢复时抛其子类 ProjectionAwaitingIndexRecovery。
 def _rebuild_published(
@@ -216,6 +229,11 @@ def _rebuild_published(
         if not force and _awaiting_index_recovery(manager, workspace, key):
             raise ProjectionAwaitingIndexRecovery(f"subagent run awaits pending run index recovery: {key}")
         records = _sync_task_projections(manager, task)
+        failed = failed_projection_steps(records)
+        if failed:
+            if force:
+                return published, records
+            raise ProjectionStepsFailed(f"subagent projection steps failed: {', '.join(failed)}")
         _record_published_revision(workspace, key, revision)
         return revision, records
 
@@ -249,8 +267,9 @@ def note_projection_pending(workspace: Path, key: str, revision: int) -> None:
 #   与 canonical 仍在，再按水位栅栏：版本高于水位才同步；等于水位说明已发表；低于水位只在 canonical 现值正是本版本时
 #   发表（canonical 曾被改写回退，水位随之回落），否则有更新版本负责发表。较旧提交因此不会在较新提交之后覆盖文件或
 #   追加全局索引；run 已被移除时只撤销登记。栅栏簿记（取锁、读版本、写水位）的 I/O 失败抛
-#   ProjectionFenceUnavailable 且保留登记，由调用方重新武装重放；派生投影同步自身的异常照原样抛出。
-# 函数用途: 在 canonical guard 之外按版本栅栏发表一次提交的派生投影，然后撤销该提交的待发表登记。
+#   ProjectionFenceUnavailable 且保留登记，由调用方重新武装重放；派生投影同步自身的异常照原样抛出。任一必需步骤
+#   失败（记录为 failed）时不写水位、不撤销登记，原样返回步骤记录，由调用方重新武装重放重试该版本。
+# 函数用途: 在 canonical guard 之外按版本栅栏发表一次提交的派生投影，全部必需步骤完成后撤销该提交的待发表登记。
 def publish_derived_projections(
     manager: Any,
     task: SubAgentTask,
@@ -273,6 +292,8 @@ def publish_derived_projections(
             raise ProjectionFenceUnavailable(f"subagent projection fence unavailable: {type(exc).__name__}") from exc
         if due:
             records = sync_derived_projections(manager, task, task_dir, owner_projection)
+            if failed_projection_steps(records):
+                return records
             try:
                 _record_published_revision(workspace, key, revision)
             except OSError as exc:
@@ -555,7 +576,8 @@ def _write_owner_agent_projection(manager: Any, task: SubAgentTask, projection: 
 
 # LLM: A descendant owns only its run/agent projections. A standalone manager
 # root (id == root_id) may seed its own task row, but child goals/statuses must
-# never race to overwrite the shared parent task's title or lifecycle.
+# never race to overwrite the shared parent task's title or lifecycle. Index
+# write errors propagate so the projection step is recorded as failed and replayed.
 # 函数用途: 登记子代理运行和代理引用；只有独立根运行才登记自己的任务行。
 def register_owner_runtime_indexes(manager: Any, task: SubAgentTask) -> None:
     home_paths = getattr(manager, "home_paths", None)
@@ -565,41 +587,38 @@ def register_owner_runtime_indexes(manager: Any, task: SubAgentTask) -> None:
     task_id = str(task.root_id or task.id)
     task_path = str(getattr(task, "task_workspace_dir", "") or "").strip()
     run_path = str(getattr(task, "agent_run_workspace_dir", "") or task.task_dir or "").strip()
-    try:
-        if task.id == task_id and task_path:
-            register_task_ref(
-                home_paths,
-                TaskIndexRef(
-                    owner_id=owner_id,
-                    task_id=task_id,
-                    task_path=task_path,
-                    status=task.status,
-                    title=task.goal,
-                ),
-            )
-        if run_path:
-            register_run_ref(
-                home_paths,
-                RunIndexRef(
-                    owner_id=owner_id,
-                    run_id=task.id,
-                    task_id=task_id,
-                    run_path=run_path,
-                    status=task.status,
-                ),
-            )
-        register_agent_ref(
+    if task.id == task_id and task_path:
+        register_task_ref(
             home_paths,
-            AgentIndexRef(
+            TaskIndexRef(
                 owner_id=owner_id,
-                agent_id=task.id,
+                task_id=task_id,
+                task_path=task_path,
+                status=task.status,
+                title=task.goal,
+            ),
+        )
+    if run_path:
+        register_run_ref(
+            home_paths,
+            RunIndexRef(
+                owner_id=owner_id,
+                run_id=task.id,
                 task_id=task_id,
                 run_path=run_path,
                 status=task.status,
             ),
         )
-    except OSError:
-        return
+    register_agent_ref(
+        home_paths,
+        AgentIndexRef(
+            owner_id=owner_id,
+            agent_id=task.id,
+            task_id=task_id,
+            run_path=run_path,
+            status=task.status,
+        ),
+    )
 
 
 def _append_projection_ledger(task_dir: Path, records: list[ProjectionRecord]) -> None:

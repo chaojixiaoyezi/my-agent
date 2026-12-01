@@ -337,6 +337,18 @@ def _tool_deadline_margin_seconds() -> float:
     return margin if margin >= 0 else 10.0
 
 
+# LLM: HB-2：命令自身的运行超时从子进程真正启动时起算，排队等准入名额不再吃掉它；准入等待仍以本次调用的超时为界
+#   （_timeout_from_params 已并入既有调用截止）。启动前只再按既有调用截止（MY_AGENT_TOOL_DEADLINE_UNIX 减余量）封顶，
+#   未设置调用截止时不封顶；调用截止在排队中耗尽时返回 0，由调用方按未启动报准入超时。
+# 函数用途: 返回准入之后、启动之前本次命令可用的运行超时秒数。
+def _run_timeout_after_admission(budget: float) -> float:
+    run_timeout = max(0.0, float(budget))
+    deadline = _float_env(_TOOL_DEADLINE_UNIX_ENV)
+    if deadline > 0:
+        run_timeout = min(run_timeout, max(0.0, deadline - time.time() - _tool_deadline_margin_seconds()))
+    return run_timeout
+
+
 def _float_env(name: str) -> float:
     try:
         return float(os.environ.get(name, "0") or 0)
@@ -2629,7 +2641,6 @@ def _run_shell_command(
                                                     host_credential_env_names=tool.host_credential_env_names,
                                          foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access)))
         owner_key = foreground_admission_owner_key(tool.path_access_policy.owner_scope_root)
-        deadline = time.monotonic() + max(0.0, float(timeout))
 
         def _check_win_cancelled() -> None:
             if is_interrupted() or cancellation_requested():
@@ -2643,7 +2654,7 @@ def _run_shell_command(
         ) as lease:
             proc = None
             try:
-                run_timeout = timeout if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                run_timeout = _run_timeout_after_admission(timeout)
                 if lease.state == "active" and timeout > 0 and run_timeout <= 0:
                     raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
                 proc = subprocess.Popen(
@@ -2716,7 +2727,8 @@ def _run_attempt_sandboxed_shell_command(
             credential_file=cred_runtime.cred_file if cred_runtime is not None else None,
             **({"sandbox_factory": getattr(tool, "sandbox_factory", None)} if getattr(tool, "sandbox_factory", None) is not None else {}),
         )
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        # 运行预算在首个子进程启动（或执行器首次运行）时起算，bwrap 挂载重试共用同一预算；准入排队不计入。
+        deadline = None
         completed = None
 
         def _check_shell_cancelled() -> None:
@@ -2729,12 +2741,14 @@ def _run_attempt_sandboxed_shell_command(
                 raise CommandInterruptedError(command, not_started=True)
             if attempt > 0 and cred_runtime is not None:
                 cred_runtime.cred_file.rewind()
-            remaining = timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
+            remaining = timeout if deadline is None else max(0.0, deadline - time.monotonic())
             if completed is not None and remaining <= 0:
                 return completed
             if getattr(tool, "executor", None) is not None:
                 if cred_runtime is not None:
                     raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_EXECUTOR_UNSUPPORTED")
+                if deadline is None:
+                    deadline = time.monotonic() + max(0.0, float(timeout))
                 completed = getattr(tool, "executor", None).run(ShellCommandRequest(command, exec_arg, target, remaining,
                     _subprocess_text_env(owner_home, hidden_roots=tool.host_private_roots, sandboxed=True,
                                          host_credential_env_names=tool.host_credential_env_names,
@@ -2748,7 +2762,11 @@ def _run_attempt_sandboxed_shell_command(
                 ) as lease:
                     proc = None
                     try:
-                        run_timeout = remaining if lease.state != "active" else max(0.0, deadline - time.monotonic())
+                        if deadline is None:
+                            deadline = time.monotonic() + max(0.0, float(timeout))
+                            run_timeout = _run_timeout_after_admission(timeout)
+                        else:
+                            run_timeout = _run_timeout_after_admission(deadline - time.monotonic())
                         if lease.state == "active" and remaining > 0 and run_timeout <= 0:
                             raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
                         if cred_runtime is not None:

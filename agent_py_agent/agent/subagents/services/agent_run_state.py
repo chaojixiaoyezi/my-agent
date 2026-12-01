@@ -36,6 +36,10 @@ def build_agent_run_state(task: SubAgentTask) -> AgentRunState:
     return AgentRunState(run_id=task.id, canonical_path=path, payload=asdict(task))
 
 
+# LLM: locator 只是指向 canonical 的定位记录，内容随身份、路径与状态镜像变化；不放 updated_at 这类每拍都变的时间戳，
+#   稳态心跳与进度保存因此不再重写（并 fsync）四份 locator。读者一律经 canonical_state_ref 取 canonical 的时间字段，
+#   list_runs 缓存同时核 locator 与 canonical 的指纹，canonical 改写即失效。
+# 函数用途: 构造子代理定位记录（内容稳定，不含逐拍时间戳）。
 def build_agent_state_locator(task: SubAgentTask, state: AgentRunState) -> dict[str, Any]:
     return {
         "schema_version": STATE_LOCATOR_SCHEMA_VERSION,
@@ -48,7 +52,6 @@ def build_agent_state_locator(task: SubAgentTask, state: AgentRunState) -> dict[
         "canonical_state_ref": str(state.canonical_path or ""),
         "task_workspace_dir": task.task_workspace_dir,
         "agent_run_workspace_dir": task.agent_run_workspace_dir,
-        "updated_at": task.updated_at,
         "status_mirror": task.status,
     }
 

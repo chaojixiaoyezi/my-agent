@@ -101,6 +101,7 @@ from .model_normalizers import (
 )
 from .projections import (
     ProjectionFenceUnavailable,
+    failed_projection_steps,
     note_projection_pending,
     pending_projection_names,
     projection_locks_held,
@@ -1241,12 +1242,7 @@ class SubAgentPersistenceService:
             if needs_run_index:
                 self.run_index.mark_pending(run_id, task=initial_task)
             write_private_json_file_atomic(Path(canonical_ref), payload)
-            # list_runs 的文件指纹来自 locator；只刷新这个轻量文件，
-            # 让列表入口及时看到新 heartbeat，不重建其余派生投影。
-            locator = read_json_object_report(locator_path).payload
-            if locator:
-                locator["updated_at"] = now
-                _write_private_locator_if_changed(locator_path, locator)
+            # locator 内容稳定（不含逐拍时间戳），心跳不再改写它；list_runs 缓存同时核 canonical 指纹，照样看到新心跳。
             if needs_run_index:
                 self.run_index.upsert(after_task)
         return True
@@ -1420,7 +1416,8 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
                 raise OSError("existing child locator unavailable")
             locator = report.payload
             if is_agent_state_locator(locator):
-                updated = dict(locator, status_mirror=task.status, updated_at=task.updated_at)
+                updated = dict(locator, status_mirror=task.status)
+                updated.pop("updated_at", None)
                 if updated != locator:
                     write_private_json_file_atomic(path, updated)
         final_task = task_from_payload(payload)
@@ -1517,14 +1514,15 @@ def _rearm_replay_on_commit_failure(service: SubAgentPersistenceService):
 #   在释放 canonical guard 后发表：跨 owner 的 global_index 锁与 SQLite 投影不再拉长 guard 持有。
 #   发表按 state_revision 栅栏并撤销本次待发表登记；与原先一样在本调用返回前完成。派生投影同步自身的异常照旧抛给
 #   调用方（登记保留并重新武装）；栅栏簿记的 I/O 失败与安排重放失败不抛：canonical 已提交，只记日志并重新武装，
-#   由重放补发表，避免调用方重试把非幂等归约再提交一次。
+#   由重放补发表，避免调用方重试把非幂等归约再提交一次。必需步骤失败（水位未前进、登记保留）同样只记日志并重新武装，
+#   由随后安排的重放重试该版本。
 # 函数用途: 在 canonical guard 之外发表一次提交的派生投影，并安排一次遗留登记的重放检查。
 def _publish_task_projections(service: SubAgentPersistenceService, publication: _ProjectionPublication) -> None:
     from ....io.sqlite_scope import sqlite_connection_reuse
 
     try:
         with sqlite_connection_reuse():
-            publish_derived_projections(
+            records = publish_derived_projections(
                 service.manager, publication.task, publication.task_dir, publication.owner_projection,
                 workspace=service.workspace, key=publication.key,
             )
@@ -1535,6 +1533,11 @@ def _publish_task_projections(service: SubAgentPersistenceService, publication: 
     except BaseException:
         service._rearm_projection_replay()
         raise
+    failed = failed_projection_steps(records)
+    if failed:
+        logging.getLogger(__name__).warning(
+            "subagent projection steps failed, publication deferred to replay: %s", ", ".join(failed))
+        service._rearm_projection_replay()
     service._ensure_projection_replay()
 
 
