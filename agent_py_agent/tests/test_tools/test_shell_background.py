@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -289,6 +290,7 @@ def test_w16_monitor_adapts_sleep_without_reaping_or_reparsing_each_tick(tmp_pat
     from agent_py_agent.tests.test_process_session_store import _running
 
     clock, sleeps, reads, terminations = [0.0], [], [], []
+    monitor_thread, real_monotonic, real_sleep = threading.current_thread(), time.monotonic, time.sleep
     store = ProcessSessionStore(tmp_path)
     store.write(_running(handoff_confirmed=True))
     original_load = store.load
@@ -299,9 +301,12 @@ def test_w16_monitor_adapts_sleep_without_reaping_or_reparsing_each_tick(tmp_pat
         reads.append(clock[0])
         return original_load(session_id)
 
-    # LLM: 只推进单调时钟，最多400次以便旧固定50ms实现也有界退出。
+    # LLM: 只推进单调时钟，最多400次以便旧固定50ms实现也有界退出。host.time 即全进程 time 模块：
+    #   同进程常驻线程（如 process-registry-reaper 的抖动睡眠）照常真睡，不混进 monitor 的间隔或推进假时钟。
     # 函数用途: 采集monitor真正选择的间隔。
     def sleep(interval):
+        if threading.current_thread() is not monitor_thread:
+            return real_sleep(interval)
         assert len(sleeps) < 400
         sleeps.append((clock[0], interval))
         clock[0] += interval
@@ -315,7 +320,8 @@ def test_w16_monitor_adapts_sleep_without_reaping_or_reparsing_each_tick(tmp_pat
 
     child = SimpleNamespace(pid=102, poll=lambda: pytest.fail("提前poll"), wait=lambda **kw: pytest.fail("提前wait"))
     monkeypatch.setattr(store, "load", load)
-    monkeypatch.setattr(host.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(host.time, "monotonic",
+                        lambda: clock[0] if threading.current_thread() is monitor_thread else real_monotonic())
     monkeypatch.setattr(host.time, "sleep", sleep)
     monkeypatch.setattr(host, "_direct_child_exited_unreaped", lambda child: clock[0] >= 11)
     monkeypatch.setattr(host, "_process_instance_terminated", lambda *args: pytest.fail("不得代替未回收观察"))

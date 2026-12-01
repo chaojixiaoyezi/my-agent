@@ -8,11 +8,19 @@ from contextvars import copy_context
 
 import pytest
 
-from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection, sqlite_connection_scope
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+
+# LLM: Q-26：进程级 SQLite 缓存额度与跨线程停放栈在同一进程的测试之间共用；先跑的测试留下的闲置连接会占满缓存名额，
+#   overflow 用例就凑不满作用域的 8 个缓存项。每个用例开始前按闲置期限到期回收一遍。
+# 函数用途: 用例开始前回收同进程别的测试留下的闲置与停放连接。
+@pytest.fixture(autouse=True)
+def _retire_leftover_idle_connections():
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 
 def observed_factory(foreign):

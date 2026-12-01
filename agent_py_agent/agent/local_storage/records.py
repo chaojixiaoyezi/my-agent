@@ -43,6 +43,7 @@ from ..common.nofollow_fs import (
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
 from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
+from .schema import _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
@@ -892,6 +893,8 @@ def _upsert_record_serialized(store, params):
             _RecordIdLock,
         )
         locks.enter_context(record_lock.lock)
+        # 补目录和建锁文件会改变正文目录代次；须先等本进程影子切换围栏，否则切换会把等待中的写者判为 source_changed。
+        _wait_for_local_shadow_fence(store.db_path)
         # 先补齐分桶目录再获取规范正文路径的跨进程排他锁，覆盖读取旧行、写正文与 SQL/FTS/event 提交全临界区。
         _ensure_body_parent_dir(store, content_path)
         locks.enter_context(locked_json_path(content_path))

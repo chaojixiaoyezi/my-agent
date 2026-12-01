@@ -138,7 +138,8 @@ def _business_entry(native):
     assert task.target_thread_id == controller['thread_id']
     return SimpleNamespace(wire=wire, agent=agent, task=task, context=context, installed=installed,
         binding=bound, model_lock=threading.Lock(), main_calls=0, child_calls={}, workflow_run_id='', failures=[],
-        review_outputs={}, observed_turn=threading.local(), sender_calls=0, review_dispatch={})
+        review_outputs={}, observed_turn=threading.local(), sender_calls=0, review_dispatch={},
+        workflow_codes=[])
 
 
 def _tool_reply(backend, actor, index, name, arguments):
@@ -266,6 +267,7 @@ def _observe_original_workflow(case, monkeypatch):
                 case.workflow_run_id = identifier
             payload = json.loads(result.output)
             case.review_dispatch = payload.get('review_dispatch') or result.result_envelope.get('review_dispatch') or {}
+        case.workflow_codes.append((params.get('action'), result.ok, result.error_code))
         if not result.ok and result.error_code != 'WORKFLOW_REVIEW_REQUIRED':
             case.failures.append(result.output)
         return result
@@ -396,8 +398,11 @@ def test_same_order_composed_release_smoke(native, monkeypatch):  # noqa: F811
         if run.status == 'succeeded' or case.failures:
             break
         time.sleep(0.02)
-    assert run.status == 'succeeded', {'status':run.status, 'tick':repr(resumed), 'main_calls':case.main_calls,
-        'child_calls':case.child_calls, 'failures':case.failures, 'history_error':last_read_error}
+    assert run.status == 'succeeded', {'status':run.status,
+        'codes':sorted({str(code) for code in case.workflow_codes}),
+        'turns':[(r.runtime_status, r.runtime_reason, r.turn_end_reason) for r in resumed],
+        'main_calls':case.main_calls, 'child_calls':case.child_calls, 'failures':case.failures,
+        'history_error':last_read_error, 'tick':repr(resumed)}
     assert not case.failures, case.failures
     raw = _assert_original_artifact(case, run, release.output_artifacts[0]['artifact_id'])
     assert json.loads(raw) == _ORACLE
