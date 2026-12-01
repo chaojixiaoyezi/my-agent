@@ -278,7 +278,7 @@ def test_active_turn_compaction_registers_pre_compact_after_its_commit(tmp_path,
     plan = SimpleNamespace(binding=binding, source_call_ids=("call-1",),
                            source_tool_refs=({"run_id": "run", "attempt_id": "att",
                                               "turn_id": "turn-1", "call_id": "call-1"},),
-                           retained_tool_refs=(), retained_call_ids=(), projected_tokens_before=10,
+                           retained_tool_refs=(), retained_call_ids=(), projected_tokens_before=10, visible_records=(),
                            policy=SimpleNamespace(context_window_tokens=100, trigger_percent=90,
                                                   trigger_tokens=90, recovery_target_tokens=50), progress={})
     request = SimpleNamespace(request_id="req", attempt_id="att", compact_context=None,
