@@ -1,4 +1,5 @@
 # LLM: HTTP唯一路由表；remote push独立push_token只入队，不能成为宿主/插件凭据；OAuth与插件仍沿各自原鉴权。
+#   portal_token 档（/portal-auth/*）只认管理员签发的门户令牌，由处理器先核传输与令牌，不进入宿主凭据门。
 # 模块用途: 声明Gateway路由及有界观察档位，私人交互、本人OAuth与Plugin Host v2由各自处理器验证准确身份。
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/admin/network-policies/get", "handle_network_egress_get", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/audit", "handle_network_egress_audit", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/defaults", "handle_network_defaults_get", "admin", ".network_egress_admin_http"),
+        GatewayHTTPRoute("/portal-auth/status", "handle_portal_auth_status", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/metrics", "_handle_metrics", "public"),
     ),
     "HEAD": _BUSINESS_UI_ROUTES,
@@ -80,6 +82,8 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/client/turn-stop", "handle_client_turn_stop", "credential", ".http_handlers"),
         GatewayHTTPRoute("/admin/network-policies/update", "handle_network_egress_update", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/defaults/update", "handle_network_defaults_update", "admin", ".network_egress_admin_http"),
+        GatewayHTTPRoute("/portal-auth/verify-password", "handle_portal_auth_verify_password", "portal_token", ".portal_auth_http"),
+        GatewayHTTPRoute("/portal-auth/introspect", "handle_portal_auth_introspect", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/stop", "_handle_stop", "admin"),
         GatewayHTTPRoute("/sessions/*/bind", "_handle_session_bind", "admin"),
     ),

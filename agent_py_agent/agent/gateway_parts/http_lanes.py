@@ -32,10 +32,12 @@ _lane_backlog: ContextVar[Callable[[], int] | None] = ContextVar('gateway_http_l
 # 就绪分类时最多窥视的请求首行字节数：只用于选择车道，首行更长时按普通车道处理，不影响请求本身。
 HTTP_CONTROL_PEEK_BYTES = 8192
 # 控制车道只识别原路由模板，不赋予调用者身份或业务权限。
+# 门户认证（/portal-auth/*）同走控制执行池，不排在普通请求、模型推理或会话执行之后；门户令牌仍由处理器核验。
 HTTP_CONTROL_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ('GET', '/status'), ('GET', '/metrics'), ('GET', '/control-status/*'),
     ('POST', '/control'), ('POST', '/client/agent-stop'), ('POST', '/client/agent-guidance'),
     ('POST', '/client/agent-permission'), ('POST', '/stop'), ('POST', '/client/turn-stop'),
+    ('GET', '/portal-auth/status'), ('POST', '/portal-auth/verify-password'), ('POST', '/portal-auth/introspect'),
 })
 # 公开只读状态在控制类内另走独立执行池，不排在慢 /control 处理器之后。
 HTTP_STATUS_LANE_ROUTES: frozenset[tuple[str, str]] = frozenset({('GET', '/status'), ('GET', '/metrics')})

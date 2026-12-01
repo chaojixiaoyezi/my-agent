@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1979,
+  "count": 1984,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7268,6 +7268,14 @@
       "description": "审批轮询间隔 0.05 秒：及时看到用户批复，轮询成本可忽略。"
     },
     {
+      "name": "PORTAL_USERNAME_MAX_CHARS",
+      "file": "agent_py_agent/agent/gateway_parts/portal_auth_http.py",
+      "value": 128,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "用户名最长 128 个字符：远长于管理员、本地账号与飞书登录账号名的合法长度，同时约束审计记录体积。"
+    },
+    {
       "name": "COMPAT_LEASE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/process_lease.py",
       "value": 60.0,
@@ -14418,6 +14426,38 @@
       "unit": "条",
       "category": "其它",
       "description": "核验一个目录时每层nofollow打开按这么多次lstat计入额度；打开比单项lstat贵一个数量级。"
+    },
+    {
+      "name": "PORTAL_CREDENTIAL_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/portal_credentials.py",
+      "value": 64,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "单个宿主最多登记 64 个门户凭据（条）：门户是少量受信任服务，上限防止凭据文件无界增长。"
+    },
+    {
+      "name": "PORTAL_SECRET_BYTES",
+      "file": "agent_py_agent/agent/user_space/portal_credentials.py",
+      "value": 32,
+      "unit": "字节",
+      "category": "其它",
+      "description": "门户密钥的随机字节数 32：与 HMAC-SHA256 密钥等长，在线猜测不可行。"
+    },
+    {
+      "name": "PORTAL_AUTH_AUDIT_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/portal_identity.py",
+      "value": 5000,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "门户认证审计账每段最多保留 5000 条：按原分段轮转，账本总量有界。"
+    },
+    {
+      "name": "PORTAL_PWD_FP_HEX_CHARS",
+      "file": "agent_py_agent/agent/user_space/portal_identity.py",
+      "value": 32,
+      "unit": "字符",
+      "category": "其它",
+      "description": "pwd_fp 取 HMAC-SHA256 十六进制前 32 个字符：128 位足以识别改密，又不公开完整摘要。"
     },
     {
       "name": "PROVIDER_IDENTITY_MAX_RECORD_BYTES",

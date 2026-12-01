@@ -132,6 +132,7 @@ agent_py_agent/agent/
 |-- attempt/egress_audit.py                       # 宿主出站判定账、幂等策略审计与分页读取
 |-- gateway_parts/network_egress_admin.py         # 查询和更新 owner 出站策略
 |-- gateway_parts/network_egress_admin_http.py    # 管理员身份与传输边界、分页和更新回执
+|-- gateway_parts/portal_auth_http.py             # 门户认证 /portal-auth/* 的传输、门户令牌与审计入口（控制车道）
 |-- gateway_parts/managed_workspace_submit.py     # 受管个人工作区会话及原受理记录验证
 `-- tooling/delegated_scope.py                   # 受托只读上下文与工具效果检查
 
@@ -3523,6 +3524,8 @@ agent_py_agent/
 |   |   |-- owner_access.py            # 完整代理与冷管理共用的 owner 目录墙及权限裁决
 |   |   |-- approval_mode.py           # owner 显式审批模式与权限快照映射，子代理同源读取
 |   |   |-- admin_password.py          # 管理员密码 scrypt 记录与按渠道身份的失败节流（config/，0600）
+|   |   |-- portal_credentials.py      # 受信任门户令牌的签发/轮换/吊销与散列核验（config/，0600）
+|   |   |-- portal_identity.py         # 门户统一核验：admin/本地账号/飞书登录名来源、pwd_fp、复核与审计账
 |   |   |-- admin_channel_identity.py  # 已绑定为管理员的 IM 私聊 (channel, user_id) 精确绑定表
 |   |   |-- task_credentials.py        # 私人任务凭据的加密和 task/job/origin 校验
 |   |   |-- interaction_refs.py         # 群转私聊的 owner/actor/channel/expiry 签名引用；不授予工具权限

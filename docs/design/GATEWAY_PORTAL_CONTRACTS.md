@@ -88,3 +88,34 @@
 Linux L2 部署项可在参数中心查询。宿主修改 `netns_*` 设置后重启，现有对应环境变量仍可覆盖。规则编译前先核验 owner 权限以及本次调用上界。域名使用宿主解析结果，通配允许只包含能核验的具体名称与地址。物理代次退出后，现有维护按原租约补账并回收资源；内核身份不明或审计未提交时保留待处理记录。实际后端可用性和所用配置来源由状态接口分别报告。
 
 宿主审计只记录 owner、时间、判定、原因、已验证的主机和端口，策略更新另记操作者及前后权限指纹。审计读取用与筛选范围绑定的游标。Broker 写审计异常时通过本进程的 `audit_write_failures_total` 报告缺口。分页的覆盖范围仅为已落盘事件；该计数的作用域是返回状态的 broker 进程。新请求按当前权限与原路由授权上限重新裁决，已经批准并传输的响应可正常结束。
+
+## 门户统一认证（/portal-auth/*）
+
+受信任门户不再直接读取宿主的管理员密码文件、`local_users/<uid>.json` 或 `session_lock/private_chat_locks.db`，改为调用 Gateway 的只读身份接口。三个入口登记在独立控制车道，不排在普通请求、模型推理或会话执行之后。
+
+**门户凭据。** 宿主管理员在本机主用户配置下运行 `my-agent credentials portal-create <portal_id>`，命令只在这一次输出中显示门户令牌 `<portal_id>.<secret>`，管理员把它存入门户的密钥存储。宿主只在 `config/portal-credentials.json`（0600）保存 scrypt 加盐散列与公开元数据，之后任何命令或接口都不能取回明文。`portal-rotate` 换发新令牌并让旧令牌立即失效，`portal-revoke` 吊销，`portal-list` 只列编号、修订与时间。`portal_id` 只取自已验证的令牌，请求体不能自报。门户令牌不能访问其它 Gateway 路由，宿主客户端凭据 `X-Gateway-Token` 也不能代替门户令牌。
+
+**调用要求。** 每个请求携带唯一的 `X-My-Agent-Portal-Token` 头。只接受本机回环或直接 TLS 连接；当前 Gateway 没有 TLS 监听，跨主机部署应在门户所在侧经同机反向代理以回环访问，跨主机明文调用返回 403 `PORTAL_TRANSPORT_FORBIDDEN`。带 `Origin` 头的浏览器请求返回 403 `PORTAL_ORIGIN_FORBIDDEN`。缺少、错误或已吊销的令牌返回 401 `PORTAL_AUTH_REQUIRED`。传输与令牌核验先于读取请求体；正文须为长度明确的 `application/json`，字段集合闭合，不合规返回 400 `PORTAL_AUTH_REQUEST_INVALID`。
+
+| 方法与路径 | 请求 | 成功回执 |
+| --- | --- | --- |
+| `POST /portal-auth/verify-password` | `username`、`password`、`client_ip`（终端用户 IP），可选 `totp_code` | `{"ok": true, "principal": {...}}` |
+| `POST /portal-auth/introspect` | `owner_id`、`username`、`auth_source`、`revision`、`pwd_fp`（均取自上次核验的 principal） | `{"ok": true, "active": true/false, "reason_code": "...", "principal": {...} 或 null}` |
+| `GET /portal-auth/status` | 无 | `{"ok": true, "initialized", "multi_user", "supported_sources": ["admin", "local_user", "feishu_portal"]}` |
+
+`verify-password` 按来源依次认领用户名：`admin` 用原管理员密码与失败节流（每个门户单独计数，10 分钟内错 5 次锁 10 分钟）；已登记的本地账号用原账号密码、停用与 owner 检查，账号启用了 TOTP 时须同时提交 `totp_code`；其余用户名按飞书登录账号名解析，沿 #200 私聊锁库的解锁密码与飞书卡片共享的失败退避，只核验不刷新私聊活跃时间。飞书账号的停用、未接入或已绑定管理员等状态只在密码正确后才公开。
+
+`principal` 只含 `username`、`display_name`、`role`（`admin`、`user` 或 `auditor`）、`owner_id`、`auth_source`、`status`、`revision`、`pwd_fp`、`can_write`、`read_only` 与 `in_audit_group`，不含密码散列、盐或宿主路径。审计组本地账号的 `role` 为 `auditor`、`read_only=true`，门户转发其请求时应按前文"受托只读"提交只读委托。`pwd_fp` 是宿主会话密钥下对原凭据指纹的 HMAC 截断值，改密、启停第二因素后改变；它不是散列，门户只应原样保存和回传。
+
+`introspect` 不需要密码，按当前事实重建主体。`active=false` 时 `principal` 为 `null`，门户应结束本地会话并要求用户重新核验。`reason_code` 为 `ACTIVE`、`PASSWORD_CHANGED`（改密或认证设置变化）、`REVISION_CHANGED`（启停、审计组角色或 owner 变化）、`ACCOUNT_DISABLED`、`AUTH_LOCKED_OUT`、`ADMIN_CHANNEL_BOUND_FORBIDDEN` 或 `PRINCIPAL_NOT_FOUND`（账号删除或登录名变更）。`initialized` 表示管理员密码已设置；`multi_user` 表示已有本地账号或飞书私聊锁库。
+
+| 错误码 | HTTP | 含义 |
+| --- | --- | --- |
+| `INVALID_CREDENTIALS` | 401 | 用户名或密码不正确（未知用户名同样返回此码）。 |
+| `ACCOUNT_DISABLED` | 403 | 账号已停用或不可在此通道登录。 |
+| `AUTH_LOCKED_OUT` | 429 | 失败次数过多，按 `retry_after_seconds` 等待后再试。 |
+| `ADMIN_CHANNEL_BOUND_FORBIDDEN` | 403 | 飞书账号已绑定为管理员，应改用 `admin` 登录。 |
+| `TOTP_REQUIRED` / `TOTP_INVALID` / `TOTP_RATE_LIMITED` | 401/401/429 | 本地账号已启用第二因素。 |
+| `PORTAL_AUTH_UNAVAILABLE` | 503 | 宿主身份存储或审计账不可用，本次未完成核验，可稍后重试。 |
+
+每次核验、复核以及门户凭据失败都追加到 `data/portal-auth/audit.jsonl`（0600，按段轮转，每段最多 5000 条），只记录门户编号、对端 IP、门户报告的 `client_ip`、目标用户名、来源与结果码，不记录密码、散列或令牌。成功结论无法入账时返回 503，不把未留痕的结果交给门户。原有同机文件读取方式在过渡期保持可用，本接口不改变上述文件格式。

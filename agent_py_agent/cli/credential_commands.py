@@ -10,7 +10,7 @@ from pathlib import Path
 # LLM: 只注册参数与处理器，解析阶段不读任何凭据。
 # 函数用途: 添加 credentials 子命令组。
 def add_credential_subcommands(sub: argparse._SubParsersAction) -> None:
-    credentials = sub.add_parser("credentials", help="管理私人凭据记录及飞书登录账号名（只显示公开元数据）")
+    credentials = sub.add_parser("credentials", help="管理私人凭据记录、飞书登录账号名及门户凭据（只显示公开元数据）")
     actions = credentials.add_subparsers(dest="credentials_action", required=True)
     for name, text in (("list", "列出 owner 的全部凭据记录元数据"), ("status", "查询一条凭据记录"),
                        ("revoke", "撤销一条凭据：删除全部密文并标记 revoked")):
@@ -31,6 +31,17 @@ def add_credential_subcommands(sub: argparse._SubParsersAction) -> None:
             action.add_argument("login_username", help="新的登录账号名")
         action.add_argument("--json", action="store_true", help="输出 JSON")
         action.set_defaults(func=cmd_feishu_login_username)
+    for name, text in (
+        ("portal-list", "列出受信任门户凭据（只显示编号、修订与时间）"),
+        ("portal-create", "为门户签发 /portal-auth/* 凭据；令牌只在本次输出中显示一次"),
+        ("portal-rotate", "轮换门户凭据；旧令牌立即失效，新令牌只显示一次"),
+        ("portal-revoke", "吊销门户凭据"),
+    ):
+        action = actions.add_parser(name, help=text)
+        if name != "portal-list":
+            action.add_argument("portal_id", help="门户编号：2–32 位小写字母、数字、下划线或连字符")
+        action.add_argument("--json", action="store_true", help="输出 JSON")
+        action.set_defaults(func=cmd_portal_credentials)
 
 
 def cmd_feishu_login_username(args) -> int:
@@ -68,6 +79,55 @@ def cmd_feishu_login_username(args) -> int:
             print(report["next_action"])
         for candidate in report.get("candidates", ()):
             print(f"- {candidate['owner_id']} · {candidate.get('login_username') or '未绑定'}")
+    return 0 if report["ok"] else 1
+
+
+# LLM: 只在本机主用户配置下管理宿主根 config/portal-credentials.json；令牌只在 create/rotate 的这一次输出里出现，
+#   管理员据此交给门户的密钥存储，宿主只留 scrypt 散列，之后任何命令或接口都不能再取回明文。
+# 函数用途: 执行 credentials portal-list/portal-create/portal-rotate/portal-revoke。
+def cmd_portal_credentials(args) -> int:
+    from ..agent.user_space.portal_credentials import (
+        PortalCredentialError,
+        issue_portal_credential,
+        list_portal_credentials,
+        revoke_portal_credential,
+    )
+    from .admin_identity_commands import _local_admin_home
+
+    home_root = _local_admin_home(args)
+    if home_root is None:
+        return 2
+    action = args.credentials_action
+    token = None
+    try:
+        if action == "portal-list":
+            report = {"ok": True, "portals": list_portal_credentials(home_root)}
+        elif action == "portal-revoke":
+            revoked = revoke_portal_credential(home_root, args.portal_id)
+            report = {"ok": revoked, "portal_id": args.portal_id, "revoked": revoked}
+            if not revoked:
+                report["error_code"] = "PORTAL_CREDENTIAL_NOT_FOUND"
+        else:
+            token, portal = issue_portal_credential(home_root, args.portal_id, rotate=action == "portal-rotate")
+            report = {"ok": True, "portal": portal}
+    except PortalCredentialError as error:
+        report = {"ok": False, "error_code": error.code, "message": str(error)}
+    except OSError as error:
+        report = {"ok": False, "error_code": "PORTAL_CREDENTIAL_STORE_INVALID", "error_type": type(error).__name__}
+    if args.json:
+        print(json.dumps({**report, "token": token} if token else report, ensure_ascii=False, sort_keys=True))
+    elif not report["ok"]:
+        print(f"credentials {action} error={report['error_code']} {report.get('message', '')}".rstrip())
+    elif action == "portal-list":
+        print(f"credentials portal-list count={len(report['portals'])}")
+        for row in report["portals"]:
+            print(f"- {row['portal_id']} revision={row['revision']} rotated_at={row['rotated_at']}")
+    elif action == "portal-revoke":
+        print(f"credentials portal-revoke portal_id={args.portal_id} revoked=true")
+    else:
+        print(f"credentials {action} portal_id={report['portal']['portal_id']} revision={report['portal']['revision']}")
+        print("门户令牌（只显示这一次，请立即存入门户的密钥存储，并在 X-My-Agent-Portal-Token 头中携带）：")
+        print(token)
     return 0 if report["ok"] else 1
 
 
@@ -136,4 +196,4 @@ def _render(action: str, result: dict) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["add_credential_subcommands", "cmd_credentials"]
+__all__ = ["add_credential_subcommands", "cmd_credentials", "cmd_portal_credentials"]

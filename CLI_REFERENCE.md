@@ -57,7 +57,7 @@ python -m agent_py_agent --help
 | `collaboration` | `my-agent collaboration` | 原协作控制 |
 | `config` | `my-agent config` | 受限配置读取与设置 |
 | `context` | `my-agent context` | 上下文包 |
-| `credentials` | `my-agent credentials` | 私人凭据记录的列出、查询与撤销（只显示元数据，不解密、不显示秘密） |
+| `credentials` | `my-agent credentials` | 私人凭据记录的列出、查询与撤销（只显示元数据，不解密、不显示秘密）；`portal-*` 管理受信任门户凭据，令牌只在签发/轮换时显示一次 |
 | `dev` | `my-agent dev` | 开发探针、合同与隔离场景 |
 | `feishu` | `my-agent feishu` | 飞书接入 |
 | `gateway` | `my-agent gateway` | Gateway 与监督进程控制 |
@@ -354,6 +354,10 @@ Probe 输出每次样本、时间、Python 峰值内存与列明文件的源码�
 | `my-agent credentials list` | `--help`, `--json`, `--owner`, `-h` |
 | `my-agent credentials status` | `--help`, `--json`, `--owner`, `-h` |
 | `my-agent credentials revoke` | `--help`, `--json`, `--owner`, `-h` |
+| `my-agent credentials portal-list` | `--help`, `--json`, `-h` |
+| `my-agent credentials portal-create` | `--help`, `--json`, `-h` |
+| `my-agent credentials portal-rotate` | `--help`, `--json`, `-h` |
+| `my-agent credentials portal-revoke` | `--help`, `--json`, `-h` |
 | `my-agent space` | `--help`, `-h` |
 | `my-agent team` | `--help`, `-h` |
 | `my-agent workflow` | `--help`, `-h` |

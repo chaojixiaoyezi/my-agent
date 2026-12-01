@@ -176,12 +176,12 @@ def test_auth_disabled_keeps_explicit_single_machine_behavior(tmp_path, monkeypa
 
 
 # LLM: 直接遍历规范路由表并经真实HTTP分发逐条验证；固定数量、唯一性与安全档位，不运行真实业务处理器。
-# 函数用途: 确认55条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
+# 函数用途: 确认58条已审路由共用唯一注册表，新增HEAD仅限两个业务UI入口，安全档位不变。
 def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, monkeypatch):
     routes = getattr(http_service, "GATEWAY_HTTP_ROUTES", None)
     assert routes is not None, "分发和观察须复用同一张结构化路由表"
     pairs = [(method, route.template, route.access_tier) for method, group in routes.items() for route in group]
-    assert len(pairs) == 55 and len({(method, template) for method, template, _ in pairs}) == 55
+    assert len(pairs) == 58 and len({(method, template) for method, template, _ in pairs}) == 58
     # #201 本人只读权限视图：GET 读本人快照，POST 只给结构化只读拒绝；均需宿主凭据。
     assert {(method, path, tier) for method, path, tier in pairs if path == "/client/my-permissions"} == {
         ("GET", "/client/my-permissions", "credential"), ("POST", "/client/my-permissions", "credential"),
@@ -220,6 +220,10 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
     }
     assert {(method, path) for method, path, tier in pairs if tier == "push_token"} == {
         ("POST", "/remote-agent/push"),
+    }
+    # #204 门户认证只认管理员签发的门户令牌，不进入宿主凭据门。
+    assert {(method, path) for method, path, tier in pairs if tier == "portal_token"} == {
+        ("GET", "/portal-auth/status"), ("POST", "/portal-auth/verify-password"), ("POST", "/portal-auth/introspect"),
     }
     assert {path for _, path, tier in pairs if tier == "admin"} == {
         "/sessions/*/channels",
@@ -267,7 +271,7 @@ def test_dispatch_registry_is_single_source_and_tiers_match_review(tmp_path, mon
             else:
                 assert _request(port, method, template.replace("*", "fixture-id")) == (200, {"route": template})
             assert called[-1] == template
-        assert len(called) == len(pairs) == 55
+        assert len(called) == len(pairs) == 58
         assert _request(port, "GET", "/no-route")[0] == 404
     finally:
         server.stop()

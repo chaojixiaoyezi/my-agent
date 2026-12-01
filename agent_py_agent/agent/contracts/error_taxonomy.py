@@ -12567,3 +12567,87 @@ ERROR_CONTRACTS.update({
         recovery_hint="模板已生效，审计尚未确认入账。检查宿主出站审计存储后原样重发同一请求补记，不会再次修改模板。",
     ),
 })
+
+# 受信任门户统一认证（#204）：门户凭据、传输与账号核验各自给出可行动的恢复码；失败均未开始任何副作用。
+ERROR_CONTRACTS.update({
+    "PORTAL_AUTH_REQUIRED": ErrorContract(
+        code="PORTAL_AUTH_REQUIRED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
+        recovery_hint="缺少或无效的门户凭据。请向宿主管理员申请经 my-agent credentials portal-create 签发的门户令牌。",
+    ),
+    "PORTAL_TRANSPORT_FORBIDDEN": ErrorContract(
+        code="PORTAL_TRANSPORT_FORBIDDEN", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="跨主机门户调用须经 TLS；请改经本机回环（如同机反向代理）调用门户认证接口。",
+    ),
+    "PORTAL_ORIGIN_FORBIDDEN": ErrorContract(
+        code="PORTAL_ORIGIN_FORBIDDEN", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="门户认证接口只供门户后端调用，不接受浏览器跨源请求；请从门户服务端发起。",
+    ),
+    "PORTAL_AUTH_REQUEST_INVALID": ErrorContract(
+        code="PORTAL_AUTH_REQUEST_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="门户认证请求格式不符合合同；按文档补齐字段、修正类型后重新提交。",
+    ),
+    "PORTAL_AUTH_UNAVAILABLE": ErrorContract(
+        code="PORTAL_AUTH_UNAVAILABLE", category="storage", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="宿主身份存储或审计账暂不可用，本次未完成核验；稍后重试，持续失败请管理员检查宿主存储。",
+    ),
+    "ACCOUNT_DISABLED": ErrorContract(
+        code="ACCOUNT_DISABLED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
+        recovery_hint="账号已停用或不可在此通道登录；请联系管理员核对账号状态，不要反复尝试密码。",
+    ),
+    "AUTH_LOCKED_OUT": ErrorContract(
+        code="AUTH_LOCKED_OUT", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="密码尝试次数过多，账号暂时锁定；按 retry_after_seconds 等待后再试。",
+    ),
+    "ADMIN_CHANNEL_BOUND_FORBIDDEN": ErrorContract(
+        code="ADMIN_CHANNEL_BOUND_FORBIDDEN", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="该飞书账号已绑定为管理员，不能以普通飞书账号登录门户；请改用 admin 账号和管理员密码。",
+    ),
+    "PRINCIPAL_NOT_FOUND": ErrorContract(
+        code="PRINCIPAL_NOT_FOUND", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="门户会话对应的账号已不存在或登录名已变更；请让用户重新登录。",
+    ),
+    "PASSWORD_CHANGED": ErrorContract(
+        code="PASSWORD_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="账号密码或认证设置已变化，旧门户会话失效；请让用户重新验证密码。",
+    ),
+    "REVISION_CHANGED": ErrorContract(
+        code="REVISION_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="账号状态、角色或归属已变化，旧门户会话失效；请让用户重新登录以取得最新主体。",
+    ),
+    "PORTAL_ID_INVALID": ErrorContract(
+        code="PORTAL_ID_INVALID", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="门户编号须为 2–32 位小写字母、数字、下划线或连字符；修正后重新执行。",
+    ),
+    "PORTAL_CREDENTIAL_EXISTS": ErrorContract(
+        code="PORTAL_CREDENTIAL_EXISTS", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="该门户已登记；要更换密钥请使用 my-agent credentials portal-rotate。",
+    ),
+    "PORTAL_CREDENTIAL_NOT_FOUND": ErrorContract(
+        code="PORTAL_CREDENTIAL_NOT_FOUND", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="该门户尚未登记；先用 my-agent credentials portal-create 签发。",
+    ),
+    "PORTAL_CREDENTIAL_LIMIT_REACHED": ErrorContract(
+        code="PORTAL_CREDENTIAL_LIMIT_REACHED", category="resource", retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="门户凭据已达上限；先吊销不再使用的门户再签发。",
+    ),
+    "PORTAL_CREDENTIAL_STORE_INVALID": ErrorContract(
+        code="PORTAL_CREDENTIAL_STORE_INVALID", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="门户凭据文件无法读取或格式无效，所有门户调用失败关闭；请管理员检查宿主 config 目录或从备份恢复。",
+    ),
+})
