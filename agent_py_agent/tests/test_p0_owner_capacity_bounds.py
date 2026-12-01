@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -248,6 +249,32 @@ def test_classified_missing_preserves_current_run_and_pending_occupancy(tmp_path
     assert oc.owner_active_count(manager) == 2
     assert not _reserve(manager, cap=2).admitted
     assert _reserve(manager, cap=3).admitted
+
+
+def test_own_generation_registration_is_not_a_concurrent_prune(tmp_path, monkeypatch):
+    _manager, aggregate, legacy = _indexes(tmp_path)
+    project = str(legacy.workspace)
+    with aggregate.committed() as db:
+        assert db.execute("SELECT generation FROM projects WHERE path=?", (project,)).fetchone() == ("",), "发现只登记占位代次"
+    assert not oc._seed_project_capacity(aggregate, legacy), "首轮种子登记真实代次的清理代次自增不是并发清理"
+    with aggregate.committed() as db:
+        assert db.execute("SELECT generation,complete FROM projects WHERE path=?",
+                          (project,)).fetchone() == (oc._index_generation(legacy), 1)
+
+    real_connect = aggregate.connect
+
+    @contextmanager
+    def connect_after_concurrent_prune(*, write=False):
+        if write:  # 步骤 1 快照之后、步骤 3 写事务之前，另一写者清理墓碑并推进清理代次
+            monkeypatch.setattr(aggregate, "connect", real_connect)
+            with real_connect(write=True) as other:
+                other.execute("UPDATE projects SET prune_epoch=prune_epoch+1 WHERE path=?", (project,))
+        with real_connect(write=write) as db:
+            yield db
+
+    monkeypatch.setattr(aggregate, "connect", connect_after_concurrent_prune)
+    assert oc._seed_project_capacity(aggregate, legacy), "真实并发清理仍使本轮快照作废并重试"
+    assert not oc._seed_project_capacity(aggregate, legacy)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="需要 POSIX 移走已打开的 SQLite 文件")

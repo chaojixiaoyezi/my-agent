@@ -1350,8 +1350,9 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
     seeded_out = bool(seeded)
     stale_prune_epoch = False
     with projection.connect(write=True) as db:
-        _register_project(db, project, generation)
+        # 只比较登记前的清理代次：本事务登记新代次的自增不是并发清理，否则首轮种子永远判为过期。
         _proj_gen, current_prune_epoch, _current_pruned_floor = _project_prune_fences(db, project)
+        _register_project(db, project, generation)
         if current_prune_epoch != step1_prune_epoch:
             stale_prune_epoch = True
         else:

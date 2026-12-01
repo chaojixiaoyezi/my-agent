@@ -81,7 +81,29 @@ def test_concurrent_guarded_transaction_forces_reprepare_under_guard(tmp_path, m
     _wire(monkeypatch, manager, calls, on_prepare=other_transaction)
     outcome = module.execute_create_subagents_service(SimpleNamespace(subagents=manager), {"items": []})
     assert outcome.ok
-    assert calls == [("prepare", False), ("prepare", True), ("materialize", True)], "代次变了必须在锁内重新准备"
+    # 541b91dfb 收窄创建锁：代次变了先退出锁、重钉代次后在锁外重新准备，再进锁核对代次后物化。
+    assert calls == [("prepare", False), ("prepare", False), ("materialize", True)], "代次变了必须重新准备，且只在锁内物化"
+
+
+def test_persistent_concurrent_transactions_force_reprepare_under_guard(tmp_path, monkeypatch):
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    with manager.creation_guard():
+        pass
+    calls = []
+
+    def other_transaction(count):
+        if count <= 3:  # 每次锁外准备期间都有别的事务真实提交，锁外重备次数用尽
+            def commit():
+                with manager.creation_guard():
+                    manager.persistence.run_index.upsert(_child(f"run-other-{count}"))
+            worker = threading.Thread(target=commit)
+            worker.start()
+            worker.join(5)
+
+    _wire(monkeypatch, manager, calls, on_prepare=other_transaction)
+    outcome = module.execute_create_subagents_service(SimpleNamespace(subagents=manager), {"items": []})
+    assert outcome.ok
+    assert calls == [("prepare", False)] * 3 + [("prepare", True), ("materialize", True)], "锁外重备有界，最终在锁内重新准备"
 
 
 def test_parent_closeout_never_queues_behind_create_preparation(tmp_path, monkeypatch):

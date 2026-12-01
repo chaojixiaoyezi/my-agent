@@ -331,7 +331,9 @@ def _resolve_create_run_unlocked(
     )
     if not already_persisted_scope:
         _persist_delegation_scope(manager, task)
-    persisted = int(getattr(task, "state_revision", 0) or 0) > 0
+    # 只有真实整数修订号才证明 create_run 已落盘；其他类型一律视为未落盘，由后续幂等保存兜底。
+    revision = getattr(task, "state_revision", 0)
+    persisted = type(revision) is int and revision > 0
     return CreateTaskResolution(task=task, reused=False, persisted=persisted)
 
 
