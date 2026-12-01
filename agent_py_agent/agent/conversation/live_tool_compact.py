@@ -68,6 +68,8 @@ class LiveToolCompactCommitRequest:
     interrupt_check: CompactInterruptCheck | None = None
     # 服务端压缩记录（compact_remote.provider_compaction_record），写进检查点；None = 普通文字摘要。
     provider_compaction: dict[str, object] | None = None
+    # 本活动回合已调用过的工具名（来源与保留区）；提交时按容量收缩已发现工具也不删它们。
+    turn_tool_names: tuple[str, ...] = ()
 
 
 # LLM: Only a policy-approved transcript-authoritative turn may persist a live-tool Compact.
@@ -168,10 +170,16 @@ def commit_live_tool_compact(
     # Check after the durable candidate exists but before it receives live authority. An orphan
     # checkpoint is recoverable evidence; advancing generation after /stop is not.
     raise_if_compact_interrupted(request.interrupt_check)
-    from .tool_discovery import compact_tool_selector
+    from .tool_discovery import compact_tool_selector, recent_used_tool_names_from_messages
 
     recent_rows = binding.store.messages.recent(binding.thread.thread_id, limit=20)
-    selector = compact_tool_selector(binding.thread, recent_rows)
+    # 提交后投影仍超恢复目标时按 schema 体积收缩已发现工具；游标后原文与本回合用过的工具不删。
+    selector = compact_tool_selector(
+        binding.thread, recent_rows, agent=agent, projected_tokens=request.projected_tokens_after,
+        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
+            *recent_used_tool_names_from_messages(_rows_after_compact_cursor(recent_rows, binding.thread)),
+            *request.turn_tool_names,
+        ))
     updated = binding.store.threads.update_compact_state(
         binding.thread.thread_id,
         commit=ConversationCompactCommit(
@@ -201,6 +209,16 @@ def commit_live_tool_compact(
 
     wake_compact_curator(agent, updated)
     return updated
+
+
+# LLM: 只按消息身份定位线程压缩游标；游标不在近期窗口内（更早或尚未压缩）时整段近期行都在游标之后，只读无副作用。
+# 函数用途: 取近期行中提交后仍以原文留给模型的部分，供容量收缩判断哪些工具仍在保留窗口使用。
+def _rows_after_compact_cursor(rows: list, thread: ConversationThread) -> list:
+    cursor = str(getattr(thread, "compacted_through_message_id", "") or "")
+    ids = [str(getattr(row, "message_id", "") or "") for row in rows]
+    if cursor and cursor in ids:
+        return rows[len(ids) - ids[::-1].index(cursor):]
+    return rows
 
 
 # LLM: 只检查四元来源与保留区交集，不能用call_id展示别名拒绝合法跨轮调用；写候选前必须通过。

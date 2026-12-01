@@ -124,9 +124,8 @@ def measure_compaction(agent, thread, monkeypatch, rows: int = 20_000):
     def summarize(_request):
         from agent_py_agent.agent.io.sqlite_scope import _SQLITE_ACTIVE_SCOPE
 
-        scope = _SQLITE_ACTIVE_SCOPE.get()
-        assert scope is not None
-        assert all(not entry.in_use and not entry.conn.in_transaction for entry in scope.entries.values())
+        # 三阶段合同：网络摘要期间不持有任何 SQLite 连接作用域（与 test_perf_p2_gw_exec_and_curators 同一合同）。
+        assert _SQLITE_ACTIVE_SCOPE.get() is None
         return ModelResponse(text='保留合成测试工作及其原始来源。', backend='fake')
 
     monkeypatch.setattr(compact_request_budget, 'generate_auxiliary_model_response', summarize)
@@ -205,11 +204,12 @@ def _assert_compaction_work_bounded(tmp_path, monkeypatch, count: int, min_sourc
     violations = {
         'full_parse_passes': counts['full_parse_passes'] > 44,
         'canonical_json_calls': counts['canonical_json_calls'] > count * 50,
-        # local.db 原批次预算不变；两节点库各有ro/rw租约，线程列表投影仅一条连接。
+        # local.db 原批次预算不变；两节点库各有ro/rw租约。准备与CAS提交是两段短作用域（网络摘要期间不持连接），
+        #   线程列表投影每段一条连接，共两条。
         'sqlite_connects': counts['connect_paths'][str(tmp_path / 'local.db')] > 1,
         'compact_sqlite_connects': any(
             (not path.endswith(('/indexes/.nodes.sqlite3', '/timeline/.nodes.sqlite3', '.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3'))
-             or calls > (1 if path.endswith(('.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3')) else 2))
+             or calls > (1 if path.endswith('.jsonl.offsets.sqlite3') else 2))
             for path, calls in counts['connect_paths'].items() if path != str(tmp_path / 'local.db')
         ),
         'compact_database_count': len(counts['connect_paths']) > 5,

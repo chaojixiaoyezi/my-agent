@@ -1719,7 +1719,15 @@ def _commit_compact_candidate(
     # 原CAS可能切换热inode；返回尾部须在切换前物化，不能在已提交后重放旧物理地址。
     retained_tail = tuple(candidate.retained_tail)
     from . import tool_discovery
-    selector = tool_discovery.compact_tool_selector(request.thread, request.pending)
+    # 提交后投影仍超恢复目标时按 schema 体积收缩已发现工具；保留尾部与本轮工具来源里用过的工具不删。
+    tool_source = candidate.tool_source
+    selector = tool_discovery.compact_tool_selector(
+        request.thread, request.pending, agent=request.agent, projected_tokens=candidate.projected_tokens_after,
+        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
+            *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
+            *tool_discovery.archived_tool_names(() if tool_source is None else (
+                *tool_source.source_records, *tool_source.retained_records)),
+        ))
     from contextlib import nullcontext
 
     from .run_claim import user_input_turn_gate

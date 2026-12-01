@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 # 单会话活跃保留的已发现工具名称数量上限
 MAX_SESSION_DISCOVERED_TOOLS_COUNT = 32
@@ -101,17 +101,45 @@ def resolve_active_loaded_tool_names(
     if type(max_active_discovered) is not int or max_active_discovered < 0:
         raise ValueError("max_active_discovered must be a non-negative integer")
     history = ordered_tool_names(discovered_names)
-    recency = tuple(reversed(ordered_tool_names(list(reversed(discovered_names)))))
     pins = ordered_tool_names(pinned_tool_names)
     selected = set(pins)
+    for name in _retention_priority(discovered_names, recent_used_tool_names):
+        if len(selected) >= max_active_discovered:
+            break
+        selected.add(name)
+    return tuple(name for name in ordered_tool_names([*history, *pins]) if name in selected)
+
+
+# LLM: 与 resolve_active_loaded_tool_names 同一口径：近期实际使用在前，其余按发现新近性；纯计算，可含重复名。
+# 函数用途: 给出已发现工具从高到低的保留优先级，供按数量与按容量两种收缩共用同一顺序。
+def _retention_priority(discovered_names: Sequence[str], recent_used_tool_names: Collection[str]) -> list[str]:
+    history = ordered_tool_names(discovered_names)
+    recency = tuple(reversed(ordered_tool_names(list(reversed(discovered_names)))))
     if isinstance(recent_used_tool_names, (set, frozenset)):
         priority = [name for name in reversed(history) if name in recent_used_tool_names]
     else:
         recent = ordered_tool_names(list(reversed(tuple(recent_used_tool_names))))
         priority = [name for name in recent if name in history]
     priority.extend(reversed(recency))
-    for name in priority:
-        if len(selected) >= max_active_discovered:
+    return priority
+
+
+# LLM: 仅 Compact 提交边界调用；未超出恢复目标时原样返回（同名同序），超出时按同一优先级从低到高去掉不受保护、
+#   有已知schema权重的项，直到装得下或无可删项。不新增名字、不改相对顺序、不改授权，被删名仍留在发现史可重搜。
+# 函数用途: 让 Compact 后的工具表按 schema 体积回到恢复目标以内，钉住项与保留窗口在用的工具不删。
+def fit_active_loaded_tool_names(
+    selected: Sequence[str], *, discovered_names: Sequence[str], recent_used_tool_names: Collection[str] = (),
+    protected_tool_names: Collection[str] = (), tool_schema_tokens: Mapping[str, int], over_target_tokens: int,
+) -> tuple[str, ...]:
+    kept = ordered_tool_names(list(selected))
+    if over_target_tokens <= 0:
+        return kept
+    remaining = set(kept)
+    for name in reversed(tuple(dict.fromkeys(_retention_priority(discovered_names, recent_used_tool_names)))):
+        if over_target_tokens <= 0:
             break
-        selected.add(name)
-    return tuple(name for name in ordered_tool_names([*history, *pins]) if name in selected)
+        weight = tool_schema_tokens.get(name, 0)
+        if name in remaining and name not in protected_tool_names and type(weight) is int and weight > 0:
+            remaining.discard(name)
+            over_target_tokens -= weight
+    return tuple(name for name in kept if name in remaining)

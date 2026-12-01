@@ -38,6 +38,7 @@ from .live_tool_compact import (
     commit_live_tool_compact,
 )
 from .models import ConversationThread
+from .tool_discovery import archived_tool_names
 
 if TYPE_CHECKING:
     from .compact_provider_surface import ConversationCompactProviderSurface
@@ -836,6 +837,7 @@ def _commit_active_turn_compact(
         LiveToolCompactCommitRequest(
             summary=replacement,
             provider_compaction=provider_compaction,
+            turn_tool_names=archived_tool_names(plan.visible_records),
             source_tool_call_ids=plan.source_call_ids,
             source_tool_refs=plan.source_tool_refs,
             retained_tool_refs=plan.retained_tool_refs,

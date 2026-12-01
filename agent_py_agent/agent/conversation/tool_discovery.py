@@ -1,8 +1,8 @@
 # LLM: 加载名是线程展示事实，不是权限；只读正式搜索信封或宿主资产库存并原子并入线程，不从正文反推或写Agent全局状态。
 # 模块用途: 压缩后恢复同线程工具表，并从当前授权快照提供不改原生定义的参数速查。
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ..settings.reasoning_effort import run_thread_id
 from ..tooling.tool_search_state import (
@@ -402,14 +402,29 @@ def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[st
     return refresh_discovery_recency((), recent)
 
 
+# LLM: 只在 Compact 提交前于锁外冻结；超出量按提交前工具表计量，权重与上下文计量同一 schema 估算，不含授权。
+# 类用途: 携带一次 Compact 提交的容量事实，让锁内选择在投影超出恢复目标时按 schema 体积收缩已发现工具。
+@dataclass(frozen=True)
+class CompactToolBudget:
+    over_target_tokens: int
+    tool_schema_tokens: Mapping[str, int]
+    baseline_loaded_tool_names: tuple[str, ...]
+    retained_used_tool_names: frozenset[str] = frozenset()
+
+
 # LLM: CAS内纯计算；默认容量沿唯一32项常量，显式小限额和基线后重搜保护不变；pins须已发现，不扩权。
-# 函数用途: 压缩时保持会话内已发现工具的wire顺序，按明确限额才收缩。
+#   budget 为 None 或提交后投影装得下恢复目标时结果与按数量选择逐项相同；超出时只删未钉住、保留窗口未用的项。
+# 函数用途: 压缩时保持会话内已发现工具的wire顺序，按明确限额或容量超出才收缩。
 def active_tools_for_compact(
     thread: object, *, recent_used_tool_names: tuple[str, ...] = (),
     baseline_discovery_revisions: dict[str, int] | None = None,
     max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
+    budget: CompactToolBudget | None = None,
 ) -> tuple[str, ...]:
-    from ..tooling.tool_search_state import resolve_active_loaded_tool_names
+    from ..tooling.tool_search_state import (
+        fit_active_loaded_tool_names,
+        resolve_active_loaded_tool_names,
+    )
 
     loaded = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
     metadata = dict(getattr(thread, "metadata", {}) or {})
@@ -420,17 +435,73 @@ def active_tools_for_compact(
     pins = tuple(name for name in normalized_loaded_tools([
         *normalized_loaded_tools(metadata.get("pinned_tool_names", ())), *fresh,
     ]) if name in history)
-    return resolve_active_loaded_tool_names([*loaded, *history], recent_used_tool_names=recent_used_tool_names,
-                                          pinned_tool_names=pins, max_active_discovered=max_active_discovered)
+    selected = resolve_active_loaded_tool_names([*loaded, *history], recent_used_tool_names=recent_used_tool_names,
+                                                pinned_tool_names=pins, max_active_discovered=max_active_discovered)
+    if budget is None:
+        return selected
+    weights, baseline = budget.tool_schema_tokens, set(budget.baseline_loaded_tool_names)
+    # 计量用的是提交前工具表；按数量选择新并入或移出的名字先折算进提交后投影。
+    over = (budget.over_target_tokens + sum(weights.get(name, 0) for name in selected if name not in baseline)
+            - sum(weights.get(name, 0) for name in baseline if name not in selected))
+    if over <= 0:
+        return selected
+    return fit_active_loaded_tool_names(
+        selected, discovered_names=[*loaded, *history], recent_used_tool_names=recent_used_tool_names,
+        protected_tool_names={*pins, *budget.retained_used_tool_names}, tool_schema_tokens=weights,
+        over_target_tokens=over,
+    )
 
 
 # LLM: 调用方在CAS前调用；锁外冻结消息使用序列和发现版本，返回的selector锁内只读最新线程，无I/O。
-# 函数用途: 给普通和live Compact共用并发基线，不把锁外准备散落到提交函数。
-def compact_tool_selector(thread: object, messages: Iterable[object]) -> Callable[[object], tuple[str, ...]]:
+#   传入 agent 与提交后投影时，仅当投影超出恢复目标或按数量选择会并入新名，才在锁外按当前注册表估算 schema 权重。
+# 函数用途: 给普通和live Compact共用并发基线及容量事实，不把锁外准备散落到提交函数。
+def compact_tool_selector(
+    thread: object, messages: Iterable[object], *, agent: object = None, projected_tokens: int | None = None,
+    target_tokens: int = 0, retained_used_tool_names: Iterable[str] = (),
+) -> Callable[[object], tuple[str, ...]]:
     from functools import partial
 
-    return partial(active_tools_for_compact, recent_used_tool_names=recent_used_tool_names_from_messages(messages),
-                   baseline_discovery_revisions=discovery_revisions(thread))
+    recent = recent_used_tool_names_from_messages(messages)
+    revisions = discovery_revisions(thread)
+    budget = None
+    if agent is not None and type(projected_tokens) is int and type(target_tokens) is int and target_tokens > 0:
+        loaded = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
+        selected = active_tools_for_compact(thread, recent_used_tool_names=recent, baseline_discovery_revisions=revisions)
+        metadata = dict(getattr(thread, "metadata", {}) or {})
+        names = normalized_loaded_tools([*loaded, *metadata.get("discovered_tool_history", ())])
+        if names and (projected_tokens > target_tokens or not set(selected) <= set(loaded)):
+            budget = CompactToolBudget(projected_tokens - target_tokens, tool_schema_tokens(agent, names), loaded,
+                                       frozenset(ordered_tool_names(list(retained_used_tool_names))))
+    return partial(active_tools_for_compact, recent_used_tool_names=recent, baseline_discovery_revisions=revisions,
+                   budget=budget)
+
+
+# LLM: 与上下文计量同一口径（tool_model_specs_to_anthropic_tools + estimate_tokens）逐个估算；只读当前注册表快照，
+#   未注册或不可见的名字没有权重（容量收缩不会删它），不授予或撤销任何工具权限。
+# 函数用途: 返回各工具原生 schema 的 token 估算，供 Compact 提交时按体积收缩已发现工具。
+def tool_schema_tokens(agent: object, names: Iterable[str]) -> dict[str, int]:
+    from ..backends.tool_schema import tool_model_specs_to_anthropic_tools
+    from ..memory_archive import estimate_tokens
+
+    factory = getattr(getattr(agent, "tools", None), "runtime_snapshot", None)
+    snapshot = factory() if callable(factory) else None
+    runtime = getattr(snapshot, "runtime", None)
+    if not callable(runtime):
+        return {}
+    weights = {}
+    for name in ordered_tool_names(list(names)):
+        found = runtime(name)
+        spec = getattr(found, "model_spec", None)
+        if spec is not None:
+            weights[name] = estimate_tokens(tool_model_specs_to_anthropic_tools([spec]))
+    return weights
+
+
+# LLM: 只读结构化归档记录的工具名（与活动回合缓存分叉同一读法），不看正文；无副作用。
+# 函数用途: 列出当前活动回合已调用过的工具名，供 Compact 容量收缩把它们当保留窗口在用而不删。
+def archived_tool_names(records: Iterable[object]) -> tuple[str, ...]:
+    return ordered_tool_names([str(record.get("tool_name") or record.get("tool") or "").strip()
+                               for record in records if isinstance(record, dict)])
 
 
 # LLM: 仅在Compact CAS边界收缩；保留基线后新发现的成员及完整新近性历史，不能凭空新增工具。

@@ -1431,6 +1431,7 @@ def _commit_native_ir_generation(
         LiveToolCompactCommitRequest,
         commit_live_tool_compact,
     )
+    from ..conversation.tool_discovery import archived_tool_names
 
     retained_refs = _native_tool_refs(params)
     retained_keys = {compact_tool_ref_key(ref) for ref in retained_refs}
@@ -1443,6 +1444,7 @@ def _commit_native_ir_generation(
         LiveToolCompactCommitRequest(
             summary=plan.semantic_summary,
             provider_compaction=plan.provider_compaction,
+            turn_tool_names=archived_tool_names(getattr(params, "archive_tool_calls", None) or ()),
             source_tool_call_ids=tuple(ref["call_id"] for ref in source_refs),
             retained_tool_call_ids=tuple(ref["call_id"] for ref in retained_refs),
             source_tool_refs=source_refs,
