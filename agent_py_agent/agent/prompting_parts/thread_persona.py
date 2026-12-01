@@ -90,6 +90,8 @@ def _snapshot_path(home: Path, thread_id: str) -> Path:
 #   同epoch差分消费独立复核当前来源的完整metadata，与旧active共享一个网络期限；拒绝不撤销合法旧前缀。
 #   渲染之后发生过受控失效（清理迁移推进了持久代次）时，禁止把旧渲染写回快照：返回空固定段，
 #   让调用方下一轮按当前人格重新渲染，旧约定不再从固定前缀注入（2905）。
+#   批量失效在推进代次后、遍历完成前会立起持久失效屏障；Phase 1 在屏障活跃时对尚未更新到当期
+#   owner_epoch 的旧快照绝不放行，退回 Phase 2 排队或做中断兜底恢复，消除清理窗口内的旧前缀泄漏。
 # 函数用途: 原子维护唯一固定人格，按同次截断事实计算增量；安全路径/写入错误仍暴露。
 def freeze_thread_persona(home: Path, scope: ThreadPersonaScope, current: RenderedPersonaSections,
                           *, source_repository=None) -> tuple[list[str], str]:
@@ -99,11 +101,14 @@ def freeze_thread_persona(home: Path, scope: ThreadPersonaScope, current: Render
     # Phase 1: 稳态读命中仅持单线程快照锁，不争抢全局 thread_prefix.lock；退出锁后再算增量。
     sections: dict[str, str] | None = None
     with source_request_budget(), locked_json_path(path):
-        if current.persona_epoch is not None and current.persona_epoch != _read_persona_epoch(home):
+        state = _read_persona_epoch_state(home)
+        if current.persona_epoch is not None and current.persona_epoch != state.epoch:
             return [], ""
         saved = _read_snapshot_cached(path, log_invalid=False)
+        snapshot_fresh = not state.barrier_active or _snapshot_owner_epoch(saved) == state.epoch
         if (
             saved is not None
+            and snapshot_fresh
             and saved["epoch"] == epoch
             and not (saved.get("user_refresh_pending") is True and "user" not in current.unavailable_targets)
         ):
@@ -114,32 +119,61 @@ def freeze_thread_persona(home: Path, scope: ThreadPersonaScope, current: Render
                 except (ValueError, OSError):
                     source_ok = False
             if source_ok:
-                sections = saved["sections"]
-                if source_repository is not None and (
-                    _source_is_pending(saved, current)
-                    or _source_diff_denied(current, source_repository)
-                ):
-                    current = replace(
-                        current,
-                        sections=current.sections | {"agents": sections["agents"], "diagnostics": sections["diagnostics"]},
-                    )
+                # 退出快照锁前再核一次代次屏障，拦截与读取交错启动的全局清理。
+                state_after = _read_persona_epoch_state(home)
+                if state_after == state:
+                    sections = saved["sections"]
+                    if source_repository is not None and (
+                        _source_is_pending(saved, current)
+                        or _source_diff_denied(current, source_repository)
+                    ):
+                        current = replace(
+                            current,
+                            sections=current.sections | {"agents": sections["agents"], "diagnostics": sections["diagnostics"]},
+                        )
+                elif current.persona_epoch is not None and current.persona_epoch != state_after.epoch:
+                    return [], ""
     if sections is not None:
         updates = "" if sections == current.sections else persona_updates(sections, current)
         return [value for value in sections.values() if value], updates
 
-    # Phase 2: 首次建档、换代、user 刷新或撤权走全局 thread_prefix.lock（严格保持 global -> per-thread 锁序）。
+    # Phase 2: 首次建档、换代、user 刷新、撤权或失效屏障期间走全局 thread_prefix.lock（严格保持 global -> per-thread 锁序）。
     with source_request_budget(), locked_json_path(_thread_prefix_lock_path(home)):
-        if current.persona_epoch is not None and current.persona_epoch != _read_persona_epoch(home):
+        state = _read_persona_epoch_state(home)
+        if current.persona_epoch is not None and current.persona_epoch != state.epoch:
             return [], ""
-        saved = _read_snapshot_cached(path, log_invalid=False) if source_repository is not None else None
-        if saved is not None and _revoke_source_locked(home, path, saved, source_repository):
+        saved = _read_snapshot_cached(path, log_invalid=False)
+        saved_owner_epoch = _snapshot_owner_epoch(saved)
+        # 若此前清理进程在遍历中异常中断，持有全局锁后对未升至当期 owner_epoch 的旧快照执行兜底失效/刷新。
+        stale_by_crash = saved is not None and state.barrier_active and saved_owner_epoch < state.epoch
+        crash_full_invalidate = (
+            stale_by_crash
+            and state.full_epoch > state.completed_epoch
+            and state.full_epoch > saved_owner_epoch
+        )
+        crash_user_invalidate = stale_by_crash and not crash_full_invalidate
+        if crash_full_invalidate:
+            saved = None
+        elif crash_user_invalidate and saved is not None:
+            saved = dict(saved)
+            saved["sections"] = saved["sections"] | {"user": ""}
+            saved["user_refresh_pending"] = True
+
+        if source_repository is not None and saved is not None and _revoke_source_locked(home, path, saved, source_repository):
             return [value for value in saved["sections"].values() if value], ""
-        candidate = _snapshot_record(epoch, current)
+        candidate = _snapshot_record(epoch, current, owner_epoch=state.epoch)
         revoke_candidate = (source_repository is not None and current.agents_source_metadata is not None
                             and (saved is None or saved["epoch"] != epoch))
         if revoke_candidate and _revoke_source_locked(home, path, candidate, source_repository):
             return [value for value in candidate["sections"].values() if value], ""
-        sections, saved_after = _read_or_freeze_snapshot_record(path, epoch, current)
+        sections, saved_after = _read_or_freeze_snapshot_record(
+            path,
+            epoch,
+            current,
+            owner_epoch=state.epoch,
+            force_rebuild=crash_full_invalidate,
+            force_user_refresh=crash_user_invalidate,
+        )
         if source_repository is not None and (
             _source_is_pending(saved_after, current)
             or _source_diff_denied(current, source_repository)
@@ -151,29 +185,47 @@ def freeze_thread_persona(home: Path, scope: ThreadPersonaScope, current: Render
 
 # LLM: 快照「读或首次写」收成单层小函数（mc4-3102 拆平）：调用方已持线程前缀锁，
 #   这里再拿快照文件锁并用原子替换写入；返回本次生效的 sections 与完整记录。
-# 函数用途: 读快照；缺失或代次不一致时按当前渲染写一份并返回 (sections, saved)。
+# 函数用途: 读快照；缺失、代次不一致或中断清理兜底时按当前渲染写一份并返回 (sections, saved)。
 def _read_or_freeze_snapshot_record(
-    path: Path, epoch: dict[str, object], current: RenderedPersonaSections
+    path: Path,
+    epoch: dict[str, object],
+    current: RenderedPersonaSections,
+    *,
+    owner_epoch: int | None = None,
+    force_rebuild: bool = False,
+    force_user_refresh: bool = False,
 ) -> tuple[dict, dict]:
     with locked_json_path(path):
         saved = _read_snapshot_cached(path)
-        if saved is None or saved["epoch"] != epoch:
+        if saved is None or force_rebuild or saved["epoch"] != epoch:
             carry_user_refresh = (
                 saved is not None and saved.get("user_refresh_pending") is True
                 and "user" in current.unavailable_targets
             )
-            saved = _snapshot_record(epoch, current)
+            saved = _snapshot_record(epoch, current, owner_epoch=owner_epoch)
             if carry_user_refresh:
                 saved["user_refresh_pending"] = True
             write_private_text_file_atomic_unlocked(path, json.dumps(saved, ensure_ascii=False))
             _invalidate_snapshot_cache(path)
         elif (
-            saved.get("user_refresh_pending") is True
+            (saved.get("user_refresh_pending") is True or force_user_refresh)
             and "user" not in current.unavailable_targets
         ):
             # 做梦仅使 user 失效时，同代次下轮仅把新 user 刷新回固定前缀，不改 agents/soul/来源元数据。
             updated = {key: value for key, value in saved.items() if key != "user_refresh_pending"}
             updated["sections"] = saved["sections"] | {"user": str(current.sections.get("user") or "")}
+            if owner_epoch is not None:
+                updated["owner_epoch"] = owner_epoch
+            write_private_text_file_atomic_unlocked(path, json.dumps(updated, ensure_ascii=False))
+            _invalidate_snapshot_cache(path)
+            saved = updated
+        elif force_user_refresh and "user" in current.unavailable_targets:
+            # user 本轮不可读时持久化 pending 标记与新 owner_epoch，避免继续放行旧 user 正文。
+            updated = dict(saved)
+            updated["sections"] = saved["sections"] | {"user": ""}
+            updated["user_refresh_pending"] = True
+            if owner_epoch is not None:
+                updated["owner_epoch"] = owner_epoch
             write_private_text_file_atomic_unlocked(path, json.dumps(updated, ensure_ascii=False))
             _invalidate_snapshot_cache(path)
             saved = updated
@@ -189,8 +241,12 @@ def _read_or_freeze_snapshot(
 
 # LLM: 无I/O；来源元数据属于同次渲染，首帧及正常换代共用同一记录形状。
 # 函数用途: 构造待冻结记录，元数据缺失时保持旧版本格式。
-def _snapshot_record(epoch: dict, current: RenderedPersonaSections) -> dict:
-    saved = {"schema_version": 1, "epoch": epoch, "sections": current.sections}
+def _snapshot_record(
+    epoch: dict, current: RenderedPersonaSections, *, owner_epoch: int | None = None
+) -> dict:
+    saved: dict[str, Any] = {"schema_version": 1, "epoch": epoch, "sections": current.sections}
+    if owner_epoch is not None:
+        saved["owner_epoch"] = owner_epoch
     if current.agents_source_metadata is not None:
         saved["agents_source"] = current.agents_source_metadata
     return saved
@@ -205,9 +261,10 @@ def _revoke_source_locked(home, path, saved, repository) -> bool:
         repository.require_active_permission(saved.get("agents_source"))
         return False
     except (ValueError, OSError):
-        _bump_persona_epoch(home)
+        next_epoch = _bump_persona_epoch(home)
         saved["sections"] = saved["sections"] | {"agents": "", "diagnostics": ""}
         saved["agents_source_revoked"] = True
+        saved["owner_epoch"] = next_epoch
         with locked_json_path(path):
             write_private_text_file_atomic_unlocked(path, json.dumps(saved, ensure_ascii=False))
             _invalidate_snapshot_cache(path)
@@ -259,6 +316,12 @@ def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
     if not isinstance(saved, dict) or saved.get("schema_version") != 1 or not isinstance(saved.get("epoch"), dict):
         return _invalid()
     if "user_refresh_pending" in saved and not isinstance(saved["user_refresh_pending"], bool):
+        return _invalid()
+    if "owner_epoch" in saved and (
+        isinstance(saved["owner_epoch"], bool)
+        or not isinstance(saved["owner_epoch"], int)
+        or saved["owner_epoch"] < 0
+    ):
         return _invalid()
     sections = saved.get("sections")
     if not isinstance(sections, dict) or list(sections) != ["agents", "soul", "user", "diagnostics"]:
@@ -410,9 +473,9 @@ def _change_counts(target: str, rows: list[str], additions_only: bool) -> str:
     return f"- {target}: 新增 {added} 行，删除 {removed} 行"
 
 
-# LLM: 清理迁移后的受控失效：先推进持久失效代次（锁内递增），再删除命中快照；在途渲染的
-#   旧代次冻结会被 freeze_thread_persona 拒绝，不会把已清理的旧约定写回固定前缀（2905）。
-#   锁外预筛减少锁竞争，锁内复核保证与冻结写入不竞态；失效=删除快照文件，下轮重建时用当前人格。
+# LLM: 清理迁移后的受控失效：先推进持久失效代次并立起失效屏障（锁内递增），再删除命中快照；
+#   在途渲染的旧代次冻结会被 freeze_thread_persona 拒绝，同时 Phase 1 在屏障活跃时对尚未升至
+#   当期 owner_epoch 的旧快照绝不放行，退回 Phase 2 等待遍历完成或执行中断恢复。
 # 函数用途: 让包含被清理条目的线程快照受控失效，返回实际删除的快照数。
 def expire_thread_personas_containing(home: Path, contents: list[str], *, admission: OwnerQuotaAdmission | None = None) -> int:
     needles = _content_needles(contents)
@@ -421,11 +484,18 @@ def expire_thread_personas_containing(home: Path, contents: list[str], *, admiss
     directory = home / "persona" / "thread_prefix"
     if any(part.is_symlink() for part in (home, home / "persona", directory)):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
-    # LLM: 「推进代次→失效快照」与 freeze 的「核对代次→写快照」共用同一把线程前缀锁：
-    #   在途渲染的旧代次冻结要么发生在失效前（会被失效清掉）、要么发生在推进后（核对拒绝）。
     with _expiration_lock(_thread_prefix_lock_path(home), admission):
-        _bump_persona_epoch(home, admission=admission)
-        return _expire_snapshots_locked(directory, needles, admission)
+        prev_state = _read_persona_epoch_state(home)
+        new_epoch = _bump_persona_epoch(
+            home,
+            admission=admission,
+            start_invalidation=True,
+            full_invalidation=True,
+        )
+        expired = _expire_snapshots_locked(directory, needles, admission)
+        if not prev_state.barrier_active:
+            _complete_persona_invalidation(home, expected_epoch=new_epoch, admission=admission)
+        return expired
 
 
 def _expiration_lock(path, admission):
@@ -466,25 +536,99 @@ def _persona_epoch_path(home: Path) -> Path:
     return home / "persona" / "thread_prefix_epoch.json"
 
 
-# 函数用途: 读取当前人格失效代次；缺失、链接或坏内容按 0 处理（首次渲染不核对）。
-def _read_persona_epoch(home: Path) -> int:
+# LLM: 记录代次、已完成遍历代次、失效中屏障与全量清理代次，兼容旧版仅含 {"epoch": N} 的文件。
+# 类用途: 表达人格代次与跨快照批量失效屏障状态，供 Phase 1 快速路径与 Phase 2 中断恢复共用。
+@dataclass(frozen=True)
+class _PersonaEpochState:
+    epoch: int
+    completed_epoch: int
+    invalidation_in_progress: bool
+    full_epoch: int
+
+    @property
+    def barrier_active(self) -> bool:
+        return self.invalidation_in_progress or self.completed_epoch < self.epoch
+
+
+def _parse_nonneg_int(value: object, *, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _snapshot_owner_epoch(saved: dict[str, Any] | None) -> int:
+    if saved is None:
+        return 0
+    return _parse_nonneg_int(saved.get("owner_epoch"), default=0)
+
+
+# 函数用途: 读取当前人格失效代次与屏障状态；缺失、链接或坏内容按 0/无屏障处理。
+def _read_persona_epoch_state(home: Path) -> _PersonaEpochState:
     path = _persona_epoch_path(home)
     if path.is_symlink():
-        return 0
+        return _PersonaEpochState(0, 0, False, 0)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return 0
+        return _PersonaEpochState(0, 0, False, 0)
     if not isinstance(payload, dict):
-        return 0
-    try:
-        return max(0, int(payload.get("epoch") or 0))
-    except (TypeError, ValueError):
-        return 0
+        return _PersonaEpochState(0, 0, False, 0)
+    epoch = _parse_nonneg_int(payload.get("epoch"), default=0)
+    if "invalidation_in_progress" in payload:
+        raw_flag = payload["invalidation_in_progress"]
+        invalidation_in_progress = raw_flag if isinstance(raw_flag, bool) else True
+    else:
+        invalidation_in_progress = False
+    if "completed_epoch" in payload:
+        completed_epoch = min(epoch, _parse_nonneg_int(payload["completed_epoch"], default=0))
+    else:
+        completed_epoch = 0 if invalidation_in_progress else epoch
+    barrier_active = invalidation_in_progress or completed_epoch < epoch
+    if "full_epoch" in payload:
+        full_epoch = min(epoch, _parse_nonneg_int(payload["full_epoch"], default=epoch))
+    else:
+        full_epoch = epoch if barrier_active else 0
+    return _PersonaEpochState(
+        epoch=epoch,
+        completed_epoch=completed_epoch,
+        invalidation_in_progress=invalidation_in_progress,
+        full_epoch=full_epoch,
+    )
 
 
-# 函数用途: 在文件锁内把人格失效代次 +1，返回新代次。
-def _bump_persona_epoch(home: Path, *, admission=None) -> int:
+# 函数用途: 读取当前人格失效代次；缺失、链接或坏内容按 0 处理（首次渲染不核对）。
+def _read_persona_epoch(home: Path) -> int:
+    return _read_persona_epoch_state(home).epoch
+
+
+def _write_persona_epoch_state_locked(
+    path: Path, state: _PersonaEpochState, *, admission=None
+) -> None:
+    text = json.dumps(
+        {
+            "epoch": state.epoch,
+            "completed_epoch": state.completed_epoch,
+            "invalidation_in_progress": state.invalidation_in_progress,
+            "full_epoch": state.full_epoch,
+        }
+    )
+    if admission is not None:
+        size = len(text.encode("utf-8"))
+        admission.check([OwnerQuotaChange(path, size)], staging_bytes=size)
+    write_private_text_file_atomic_unlocked(path, text)
+
+
+# 函数用途: 在文件锁内把人格失效代次 +1（可选开启批量失效屏障），返回新代次。
+def _bump_persona_epoch(
+    home: Path,
+    *,
+    admission=None,
+    start_invalidation: bool = False,
+    full_invalidation: bool = False,
+) -> int:
     if any(part.is_symlink() for part in (home, home / "persona")):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     ensure_private_dir(home / "persona")
@@ -492,13 +636,55 @@ def _bump_persona_epoch(home: Path, *, admission=None) -> int:
     if path.is_symlink():
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     with _expiration_lock(path, admission):
-        next_value = _read_persona_epoch(home) + 1
-        text = json.dumps({"epoch": next_value})
-        if admission is not None:
-            size = len(text.encode("utf-8"))
-            admission.check([OwnerQuotaChange(path, size)], staging_bytes=size)
-        write_private_text_file_atomic_unlocked(path, text)
+        prev = _read_persona_epoch_state(home)
+        next_value = prev.epoch + 1
+        if start_invalidation:
+            next_state = _PersonaEpochState(
+                epoch=next_value,
+                completed_epoch=prev.completed_epoch,
+                invalidation_in_progress=True,
+                full_epoch=next_value if full_invalidation else prev.full_epoch,
+            )
+        elif prev.barrier_active:
+            # 保留未收口的历史中断屏障，防止单线程来源撤权把未清理完的旧快照重新放行。
+            next_state = _PersonaEpochState(
+                epoch=next_value,
+                completed_epoch=prev.completed_epoch,
+                invalidation_in_progress=True,
+                full_epoch=prev.full_epoch,
+            )
+        else:
+            next_state = _PersonaEpochState(
+                epoch=next_value,
+                completed_epoch=next_value,
+                invalidation_in_progress=False,
+                full_epoch=prev.full_epoch,
+            )
+        _write_persona_epoch_state_locked(path, next_state, admission=admission)
     return next_value
+
+
+# 函数用途: 批量失效遍历全部快照完成后落盘关闭失效屏障并推进 completed_epoch。
+def _complete_persona_invalidation(
+    home: Path, *, expected_epoch: int, admission=None
+) -> None:
+    path = _persona_epoch_path(home)
+    if path.is_symlink():
+        raise ValueError("PERSONA_PREFIX_SYMLINK")
+    with _expiration_lock(path, admission):
+        current = _read_persona_epoch_state(home)
+        if current.epoch != expected_epoch:
+            return
+        _write_persona_epoch_state_locked(
+            path,
+            _PersonaEpochState(
+                epoch=expected_epoch,
+                completed_epoch=expected_epoch,
+                invalidation_in_progress=False,
+                full_epoch=current.full_epoch,
+            ),
+            admission=admission,
+        )
 
 
 # LLM: 复核与删除在同一把快照锁内完成，避免预筛后快照被冻结刷新导致误删新快照。
@@ -545,29 +731,36 @@ def expire_thread_user_persona_prefixes(owner_home: Path) -> int:
     if any(part.is_symlink() for part in (home, home / "persona", directory)):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     with locked_json_path(_thread_prefix_lock_path(home)):
-        _bump_persona_epoch(home)
-        if not directory.is_dir():
-            return 0
+        prev_state = _read_persona_epoch_state(home)
+        new_epoch = _bump_persona_epoch(
+            home,
+            start_invalidation=True,
+            full_invalidation=False,
+        )
         expired = 0
-        for path in sorted(directory.glob("*.json")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            with locked_json_path(path):
-                try:
-                    saved = _read_snapshot_cached(path)
-                except ValueError:
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.json")):
+                if path.is_symlink() or not path.is_file():
                     continue
-                if saved is None:
-                    continue
-                sections = saved["sections"]
-                if saved.get("user_refresh_pending") is True and not str(sections.get("user") or ""):
-                    continue
-                updated = dict(saved)
-                updated["sections"] = sections | {"user": ""}
-                updated["user_refresh_pending"] = True
-                write_private_text_file_atomic_unlocked(
-                    path, json.dumps(updated, ensure_ascii=False)
-                )
-                _invalidate_snapshot_cache(path)
-                expired += 1
+                with locked_json_path(path):
+                    try:
+                        saved = _read_snapshot_cached(path)
+                    except ValueError:
+                        continue
+                    if saved is None:
+                        continue
+                    sections = saved["sections"]
+                    if saved.get("user_refresh_pending") is True and not str(sections.get("user") or ""):
+                        continue
+                    updated = dict(saved)
+                    updated["sections"] = sections | {"user": ""}
+                    updated["user_refresh_pending"] = True
+                    updated["owner_epoch"] = new_epoch
+                    write_private_text_file_atomic_unlocked(
+                        path, json.dumps(updated, ensure_ascii=False)
+                    )
+                    _invalidate_snapshot_cache(path)
+                    expired += 1
+        if not (prev_state.barrier_active and prev_state.full_epoch > prev_state.completed_epoch):
+            _complete_persona_invalidation(home, expected_epoch=new_epoch)
         return expired
