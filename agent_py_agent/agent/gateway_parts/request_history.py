@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import errno
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -84,6 +85,12 @@ class _ThreadAppendLock:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        return self.lock.acquire(blocking=False)
+
+    def release(self) -> None:
+        self.lock.release()
 
     def __enter__(self) -> threading.Lock:
         self.lock.acquire()
@@ -705,6 +712,28 @@ def _validate_first_user_append_preflight(
         raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
 
 
+def _append_message_with_revision(store: object, payload: dict, expected_revision: object) -> object:
+    """在持有规范修订时透传 CAS 期望版本，同时兼容无 kwargs 的单参测试替身。"""
+    append_fn = store.messages.append
+    if expected_revision is not None:
+        try:
+            params = inspect.signature(append_fn).parameters
+            accepts_cas = "expected_history_revision" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cas = True
+        if accepts_cas:
+            return append_fn(payload, expected_history_revision=expected_revision)
+    return append_fn(payload)
+
+
+def _merge_ledger_progress(target: dict, source: dict) -> None:
+    for key, value in source.items():
+        if key != "verified_revision":
+            target[key] = value
+
+
 def append_gateway_conversation_message(
     agent: SimpleAgent,
     request: dict,
@@ -748,112 +777,145 @@ def append_gateway_conversation_message(
         source_progress = getattr(conversation, "history_repair_progress", {}) if is_first else {}
         repair_dir = Path(store.storage.root) / "message_repairs"
 
+        entry_metadata: dict[str, object] = {
+            "conversation_request_id": request_id,
+            "gateway_request_id": request_id,
+            "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
+        }
+        entry_metadata.update(request_binding.gateway_message_work_scope(request))
+        if role == "user":
+            # 当前用户消息的消息级来源=回合冻结事实（显式不可学原样保留）；旧线程上下文无来源时
+            # 只给本条补用户对话来源，不追认历史；后台/派活唤醒不经过本入口。
+            frozen = thread_source_projection(getattr(conversation, "learning_source", None))
+            entry_metadata[LEARNING_SOURCE_KEY] = frozen or user_dialogue_projection()
+        if role == "assistant":
+            entry_metadata["assistant_part_id"] = normalized_part_id
+            if request.get("execution_attempt_id"):
+                entry_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
+        if role == "assistant" and operation_verification is not None:
+            entry_metadata["operation_verification"] = public_operation_verification(
+                operation_verification
+            )
+        if role == "assistant" and isinstance(terminal_tool_fold, dict):
+            fold = dict(terminal_tool_fold)
+            if fold:
+                entry_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
+        if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
+            entry_metadata.update(assistant_turn.metadata())
+
         with _thread_append_lock(store, conversation.thread_id):
-            ready = False
-            already_matched = False
-            ro_verified = False
-            # 先走无锁只读快照检查；稳态已追平线程无需对 .gateway-history.sqlite3 加写锁。
-            try:
-                with ledger.read_connection() as ro_conn:
-                    if ro_conn is not None:
+            entry = None
+            max_cas_attempts = 1 if defer_index_pending else 3
+            total_passes = max_cas_attempts if defer_index_pending else max_cas_attempts + 1
+            for attempt in range(total_passes):
+                ready = False
+                already_matched = False
+                ro_verified = False
+                verify_progress: dict[str, object] = {}
+                # 先走无锁只读快照检查；稳态已追平线程无需对 .gateway-history.sqlite3 加写锁。
+                try:
+                    with ledger.read_connection() as ro_conn:
+                        if ro_conn is not None:
+                            if is_first:
+                                _validate_first_user_append_preflight(
+                                    ro_conn, store, request, conversation,
+                                    revision=revision, needs_revision=needs_revision,
+                                    source_progress=source_progress, repair_dir=repair_dir,
+                                )
+                            if ledger.append_index_ready(
+                                ro_conn, conversation.thread_id, progress=verify_progress, read_only=True
+                            ):
+                                ro_verified = True
+                                ready = True
+                                already_matched = ledger.matches(
+                                    ro_conn, conversation.thread_id, role=role, request_id=request_id,
+                                    channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
+                                    execution_attempt_id=execution_attempt_id,
+                                    turn_end_reason=turn_end_reason,
+                                )
+                except HistoryLedgerChanged:
+                    ro_verified = False
+                    ready = False
+                    already_matched = False
+                    verify_progress.clear()
+
+                if not ro_verified:
+                    with ledger.connection() as ledger_conn:
                         if is_first:
                             _validate_first_user_append_preflight(
-                                ro_conn, store, request, conversation,
+                                ledger_conn, store, request, conversation,
                                 revision=revision, needs_revision=needs_revision,
                                 source_progress=source_progress, repair_dir=repair_dir,
                             )
-                        if ledger.append_index_ready(ro_conn, conversation.thread_id, read_only=True):
-                            ro_verified = True
-                            ready = True
+                            if needs_revision:
+                                ready = ledger.append_index_ready(
+                                    ledger_conn, conversation.thread_id, progress=verify_progress
+                                )
+                            else:
+                                ready = ledger.catch_up(
+                                    ledger_conn, conversation.thread_id, progress=verify_progress
+                                )
+                            if not ready and needs_revision:
+                                if request_context._schedule_history_repair(store, conversation.thread_id):
+                                    raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
+                                        **source_progress, "preflight_reason": "background_repair_pending",
+                                    })
+                                raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
+                        else:
+                            ready = ledger.catch_up(
+                                ledger_conn, conversation.thread_id, progress=verify_progress
+                            )
+                        if ready:
                             already_matched = ledger.matches(
-                                ro_conn, conversation.thread_id, role=role, request_id=request_id,
+                                ledger_conn, conversation.thread_id, role=role, request_id=request_id,
                                 channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
                                 execution_attempt_id=execution_attempt_id,
                                 turn_end_reason=turn_end_reason,
                             )
-            except HistoryLedgerChanged:
-                ro_verified = False
-                ready = False
-                already_matched = False
 
-            if not ro_verified:
-                with ledger.connection() as ledger_conn:
-                    if is_first:
-                        _validate_first_user_append_preflight(
-                            ledger_conn, store, request, conversation,
-                            revision=revision, needs_revision=needs_revision,
-                            source_progress=source_progress, repair_dir=repair_dir,
-                        )
-                        if needs_revision:
-                            ready = ledger.append_index_ready(ledger_conn, conversation.thread_id, progress=progress)
-                        else:
-                            ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
-                        if not ready and needs_revision:
-                            if request_context._schedule_history_repair(store, conversation.thread_id):
-                                raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-                                    **source_progress, "preflight_reason": "background_repair_pending",
-                                })
-                            raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
-                    else:
-                        ready = ledger.catch_up(ledger_conn, conversation.thread_id, progress=progress)
-                    if ready:
-                        already_matched = ledger.matches(
-                            ledger_conn, conversation.thread_id, role=role, request_id=request_id,
-                            channel_message_id=channel_message_id, assistant_part_id=normalized_part_id,
-                            execution_attempt_id=execution_attempt_id,
-                            turn_end_reason=turn_end_reason,
-                        )
+                if not ready:
+                    _merge_ledger_progress(progress, verify_progress)
+                    # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
+                    if defer_index_pending and role == 'user':
+                        pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
+                        if pending.progressed:
+                            raise pending
+                        raise HistoryIndexPending('GATEWAY_HISTORY_INDEX_STALLED: no proven progress; no append or automatic replay')
+                    logger.warning('GATEWAY_HISTORY_INDEX_PENDING thread=%s; append not_started, retry repair', conversation.thread_id)
+                    return False
 
-            if not ready:
-                # 正常退出原事务后才抛准备中，避免回滚刚推进的有界水位；正文尚未追加。
-                if defer_index_pending and role == 'user':
-                    pending = GatewayHistoryPreparationPending(request, conversation.thread_id, progress)
-                    if pending.progressed:
-                        raise pending
-                    raise HistoryIndexPending('GATEWAY_HISTORY_INDEX_STALLED: no proven progress; no append or automatic replay')
-                logger.warning('GATEWAY_HISTORY_INDEX_PENDING thread=%s; append not_started, retry repair', conversation.thread_id)
-                return False
+                if already_matched:
+                    return True
 
-            if already_matched:
-                return True
+                if attempt >= max_cas_attempts:
+                    # 跨进程 CAS 连续碰撞耗尽后交由 repair 队列兜底，避免重复落盘或直接丢失。
+                    logger.warning(
+                        "会话消息 CAS 重试耗尽，转入延迟修复(thread=%s, role=%s)",
+                        conversation.thread_id,
+                        role,
+                    )
+                    return False
 
-            entry_metadata: dict[str, object] = {
-                "conversation_request_id": request_id,
-                "gateway_request_id": request_id,
-                "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
-            }
-            entry_metadata.update(request_binding.gateway_message_work_scope(request))
-            if role == "user":
-                # 当前用户消息的消息级来源=回合冻结事实（显式不可学原样保留）；旧线程上下文无来源时
-                # 只给本条补用户对话来源，不追认历史；后台/派活唤醒不经过本入口。
-                frozen = thread_source_projection(getattr(conversation, "learning_source", None))
-                entry_metadata[LEARNING_SOURCE_KEY] = frozen or user_dialogue_projection()
-            if role == "assistant":
-                entry_metadata["assistant_part_id"] = normalized_part_id
-                if request.get("execution_attempt_id"):
-                    entry_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
-            if role == "assistant" and operation_verification is not None:
-                entry_metadata["operation_verification"] = public_operation_verification(
-                    operation_verification
+                expected_revision = (
+                    revision if needs_revision else verify_progress.get("verified_revision")
                 )
-            if role == "assistant" and isinstance(terminal_tool_fold, dict):
-                fold = dict(terminal_tool_fold)
-                if fold:
-                    entry_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
-            if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
-                entry_metadata.update(assistant_turn.metadata())
-            # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O。
-            entry = store.messages.append(
-                {
+                payload = {
                     "thread_id": conversation.thread_id,
                     "role": role,
                     "content": content,
                     "channel": gateway_request_channel(request) or thread_channel(store, conversation.thread_id),
                     "channel_message_id": channel_message_id,
                     "metadata": entry_metadata,
-                },
-                **({"expected_history_revision": revision} if needs_revision else {}),
-            )
+                }
+                # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O。
+                try:
+                    entry = _append_message_with_revision(store, payload, expected_revision)
+                    break
+                except ConversationHistoryChanged:
+                    if defer_index_pending:
+                        raise
+        if entry is None:
+            return False
         try:
             index_conversation_message(agent, store, entry)
         except Exception as exc:
@@ -1007,6 +1069,8 @@ def _repair_gateway_conversation_messages(
     max_bytes=None, deadline=None, migrate_only=False, connection=None, blocking=True,
     legacy_verified=False, expected_legacy_stamp=None,
 ):
+    from ..conversation.store_messages import ConversationHistoryChanged
+
     report = dict(repair_thread_id=thread_id, legacy_complete=False,
                   legacy_source_stamp=None, legacy_entries_advanced=0, repairs_imported=0,
                   repairs_consumed=0, transcript_appended=0, repairs_remaining=True,
@@ -1027,7 +1091,33 @@ def _repair_gateway_conversation_messages(
     repair_dir = Path(root) / "message_repairs"
     ledger = GatewayHistoryLedger(store)
     append_attempted = False
+    thread_lock_holder = None
+    thread_lock_acquired = False
     try:
+        # 所有非 migrate_only 的线程修复必须以 per-thread append lock 为最外层锁，严禁在持 ledger 连接时等待该锁。
+        if connection is None and thread_id and not migrate_only:
+            thread_lock_holder = _thread_append_lock(store, thread_id)
+            if blocking:
+                thread_lock_holder.lock.acquire()
+                thread_lock_acquired = True
+            elif not thread_lock_holder.try_acquire():
+                report.update(
+                    repair_error=True,
+                    repair_error_code="GATEWAY_HISTORY_THREAD_APPEND_BUSY",
+                    repair_retryable=True,
+                )
+                _degrade(
+                    load_errors,
+                    {
+                        "error_code": "GATEWAY_HISTORY_THREAD_APPEND_BUSY",
+                        "code": "GATEWAY_HISTORY_THREAD_APPEND_BUSY",
+                        "retryable": True,
+                        "transcript_side_effects": "not_started",
+                        "next_action": "Retry thread history repair after concurrent append completes",
+                        "context": "gateway.conversation.repair.thread_lock",
+                    },
+                )
+                return
         if thread_id and not migrate_only:
             try:
                 store.messages.seal_torn_tail(thread_id, **({} if blocking else {"blocking": False}))
@@ -1104,7 +1194,10 @@ def _repair_gateway_conversation_messages(
                     return
             if migrate_only:
                 return
-            report["index_ready"] = ledger.catch_up(conn, thread_id, progress=report)
+            initial_progress: dict[str, object] = {}
+            report["index_ready"] = ledger.catch_up(conn, thread_id, progress=initial_progress)
+            _merge_ledger_progress(report, initial_progress)
+            verified_revision = initial_progress.get("verified_revision")
             if not report["index_ready"]:
                 return
             pending = conn.execute(
@@ -1122,23 +1215,75 @@ def _repair_gateway_conversation_messages(
                 raw = conn.execute('SELECT payload FROM repairs WHERE id=?', (repair_id,)).fetchone()[0]
                 payload = json.loads(raw)
                 metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-                if not ledger.matches(
-                    conn, thread_id, role=str(payload.get("role") or ""),
-                    request_id=str(metadata.get("gateway_request_id") or ""),
-                    channel_message_id=str(payload.get("channel_message_id") or ""),
-                    assistant_part_id=str(metadata.get("assistant_part_id") or "final"),
-                    execution_attempt_id=str(metadata.get("gateway_execution_attempt_id") or ""),
-                    turn_end_reason=str(metadata.get("turn_end_reason") or ""),
-                ):
-                    append_attempted = True
+                role = str(payload.get("role") or "")
+                req_id = str(metadata.get("gateway_request_id") or "")
+                channel_msg_id = str(payload.get("channel_message_id") or "")
+                part_id = str(metadata.get("assistant_part_id") or "final")
+                attempt_id = str(metadata.get("gateway_execution_attempt_id") or "")
+                end_reason = str(metadata.get("turn_end_reason") or "")
+                max_cas_attempts = 3
+                row_resolved = False
+                for _cas_attempt in range(max_cas_attempts):
+                    if ledger.matches(
+                        conn, thread_id, role=role, request_id=req_id,
+                        channel_message_id=channel_msg_id, assistant_part_id=part_id,
+                        execution_attempt_id=attempt_id, turn_end_reason=end_reason,
+                    ):
+                        row_resolved = True
+                        break
                     # 先提交并释放 SQLite 写锁，避免在最多 100 条补交的 transcript I/O 期间长持写锁。
                     if getattr(conn, "in_transaction", False):
                         conn.commit()
-                    store.messages.append(payload)
-                    report["transcript_appended"] += 1
-                    _rebegin_ledger_transaction(conn, immediate=(connection is None), blocking=blocking)
-                    if not ledger.catch_up(conn, thread_id):
-                        raise HistoryIndexPending("GATEWAY_HISTORY_INDEX_PENDING: append committed, indexing pending; retry safely")
+                    prev_append_attempted = append_attempted
+                    append_attempted = True
+                    try:
+                        _append_message_with_revision(store, payload, verified_revision)
+                        report["transcript_appended"] += 1
+                        _rebegin_ledger_transaction(conn, immediate=(connection is None), blocking=blocking)
+                        step_progress: dict[str, object] = {}
+                        if not ledger.catch_up(conn, thread_id, progress=step_progress):
+                            raise HistoryIndexPending("GATEWAY_HISTORY_INDEX_PENDING: append committed, indexing pending; retry safely")
+                        _merge_ledger_progress(report, step_progress)
+                        verified_revision = step_progress.get("verified_revision")
+                        row_resolved = True
+                        break
+                    except ConversationHistoryChanged as exc:
+                        # CAS 失败代表写入前即被跨进程推进，本条并未发生 transcript 副作用。
+                        append_attempted = prev_append_attempted
+                        _rebegin_ledger_transaction(conn, immediate=(connection is None), blocking=blocking)
+                        step_progress = {}
+                        caught_up = ledger.catch_up(conn, thread_id, progress=step_progress)
+                        _merge_ledger_progress(report, step_progress)
+                        verified_revision = step_progress.get("verified_revision")
+                        if ledger.matches(
+                            conn, thread_id, role=role, request_id=req_id,
+                            channel_message_id=channel_msg_id, assistant_part_id=part_id,
+                            execution_attempt_id=attempt_id, turn_end_reason=end_reason,
+                        ):
+                            row_resolved = True
+                            break
+                        if not caught_up:
+                            report["index_ready"] = False
+                            if (
+                                step_progress.get("cursor_after", 0) > step_progress.get("cursor_before", 0)
+                                or step_progress.get("source_advanced")
+                            ):
+                                break
+                            err = HistoryIndexPending(
+                                "GATEWAY_HISTORY_INDEX_PENDING: canonical history changed during repair; retry safely"
+                            )
+                            err.retryable = True
+                            err.effect_outcome = "not_started"
+                            raise err from exc
+                if not row_resolved:
+                    if not report["index_ready"]:
+                        break
+                    err = HistoryIndexPending(
+                        "GATEWAY_HISTORY_CAS_RETRY_EXHAUSTED: canonical history changed during repair; retry safely"
+                    )
+                    err.retryable = True
+                    err.effect_outcome = "not_started"
+                    raise err
                 conn.execute("DELETE FROM repairs WHERE id=?", (repair_id,))
                 consumed += 1
                 report['visited_bytes'] = used
@@ -1156,6 +1301,8 @@ def _repair_gateway_conversation_messages(
                      next_action='Reconcile canonical history and queue; do not rerun model or tools')
         load_errors.append(error)
     finally:
+        if thread_lock_acquired and thread_lock_holder is not None:
+            thread_lock_holder.release()
         if progress is not None:
             progress.update(report)
 

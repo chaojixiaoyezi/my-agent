@@ -485,6 +485,10 @@ def _transcript_revision(path: Path) -> tuple:
     return identity(path.with_suffix(".manifest.json")), identity(path)
 
 
+def _normalize_history_revision(revision: tuple | list) -> tuple:
+    return tuple(tuple(item) if isinstance(item, list) else item for item in revision)
+
+
 class MessageStore:
     def history_revision(self, thread_id: str) -> tuple:
         """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。"""
@@ -528,9 +532,15 @@ class MessageStore:
     def append(self, request: dict, *, expected_history_revision: tuple | None = None) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
         with locked_json_path(path):
-            if expected_history_revision is not None and _transcript_revision(path) != expected_history_revision:
-                raise ConversationHistoryChanged(
-                    "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history")
+            if expected_history_revision is not None:
+                expected = (
+                    _normalize_history_revision(expected_history_revision)
+                    if isinstance(expected_history_revision, (tuple, list))
+                    else expected_history_revision
+                )
+                if _transcript_revision(path) != expected:
+                    raise ConversationHistoryChanged(
+                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history")
             recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             entry = self._append_unlocked(request)

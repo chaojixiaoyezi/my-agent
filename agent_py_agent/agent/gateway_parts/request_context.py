@@ -856,20 +856,33 @@ def _catch_up_history_index(store, thread_id):
                         if len(_HISTORY_LEGACY_VERIFIED) > _HISTORY_REPAIR_LIMIT:
                             _HISTORY_LEGACY_VERIFIED.popitem(last=False)
     # 已有旧账本也要先增量安装覆盖修订表，不能令缺表变成成功。
-    with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, repair_thread=thread_id) as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='coverage_revision'").fetchone():
-            conn.rollback()
-            with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS):
-                pass
-            conn.execute("BEGIN")
-        # 首次 owner 迁移有自己的切片；耗时不能吃掉本线程的首个索引切片。
-        if migrated_owner:
-            deadline = time.monotonic() + _HISTORY_REPAIR_SLICE_SECONDS
-        request_history._repair_gateway_conversation_messages(
-            store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,
-            deadline=deadline, connection=conn, blocking=False, legacy_verified=True,
-            expected_legacy_stamp=stamp,
+    # 线程级 append lock 必须早于 per-thread ledger.connection() 获取，确保与请求/空闲修复同序。
+    thread_lock = request_history._thread_append_lock(store, thread_id)
+    if not thread_lock.try_acquire():
+        progress.update(
+            repair_error=True,
+            repair_error_code="GATEWAY_HISTORY_THREAD_APPEND_BUSY",
+            repair_retryable=True,
+            slice_deadline_reached=False,
         )
+        return progress
+    try:
+        with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, repair_thread=thread_id) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='coverage_revision'").fetchone():
+                conn.rollback()
+                with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS):
+                    pass
+                conn.execute("BEGIN")
+            # 首次 owner 迁移有自己的切片；耗时不能吃掉本线程的首个索引切片。
+            if migrated_owner:
+                deadline = time.monotonic() + _HISTORY_REPAIR_SLICE_SECONDS
+            request_history._repair_gateway_conversation_messages(
+                store, thread_id, [], progress=progress, limit=_HISTORY_REPAIR_ENTRIES,
+                deadline=deadline, connection=conn, blocking=False, legacy_verified=True,
+                expected_legacy_stamp=stamp,
+            )
+    finally:
+        thread_lock.release()
     if not progress.get("repair_error") and not request_history.history_repair_ready(progress):
         progress["slice_deadline_reached"] = time.monotonic() >= deadline
     return progress

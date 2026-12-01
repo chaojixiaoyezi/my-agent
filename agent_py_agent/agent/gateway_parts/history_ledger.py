@@ -460,8 +460,14 @@ class GatewayHistoryLedger:
         if row is not None and tuple(row) == (identity, end, stamp):
             revision = self.store.messages.history_revision(thread)
             if self.covered_revision(conn, thread, row) == json.dumps(revision):
+                if progress is not None:
+                    progress["verified_revision"] = revision
                 return True
+            if progress is not None:
+                progress.pop("verified_revision", None)
             return False if read_only else self.catch_up(conn, thread, progress=progress)
+        if progress is not None:
+            progress.pop("verified_revision", None)
         if read_only:
             return False
         if end == 0:
@@ -491,6 +497,7 @@ class GatewayHistoryLedger:
             conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, 'reset', 0, ''))
             if progress is not None:
                 progress.update(cursor_before=0, cursor_after=0, source_end=end, reset_removed=removed)
+                progress.pop("verified_revision", None)
             return False
         cursor_before = cursor
         rows = []
@@ -547,7 +554,8 @@ class GatewayHistoryLedger:
                 and self.covered_revision(conn, thread, previous) == json.dumps(revision)):
             if progress is not None:
                 progress.update(cursor_before=cursor_before, cursor_after=cursor, source_end=current_end,
-                                reset_removed=removed, source_advanced=current_end > end or current_revision != revision)
+                                reset_removed=removed, source_advanced=current_end > end or current_revision != revision,
+                                verified_revision=revision)
             return True
         conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, identity, cursor, current_stamp))
         if covered:
@@ -558,6 +566,10 @@ class GatewayHistoryLedger:
         if progress is not None:
             progress.update(cursor_before=cursor_before, cursor_after=cursor, source_end=current_end,
                             reset_removed=removed, source_advanced=current_end > end or current_revision != revision)
+            if covered:
+                progress["verified_revision"] = revision
+            else:
+                progress.pop("verified_revision", None)
         return covered
 
     def matches(self, conn, thread, *, role, request_id, channel_message_id,
