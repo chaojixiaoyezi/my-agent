@@ -4,7 +4,7 @@ import sqlite3
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
-from threading import Event
+from threading import Event, local
 
 import pytest
 
@@ -238,7 +238,8 @@ def _hold_pending_write(manager, child, monkeypatch):
     """在规范写者持锁时截停提交，后台索引自修复也不能提前抹掉 pending。"""
     pending, release = Event(), Event()
     index = manager.persistence.run_index
-    mark = index.mark_pending
+    mark, published = index.mark_pending, index.has_published_projection
+    writer = local()
 
     def hold_commit(run_id, **kwargs):
         mark(run_id, **kwargs)
@@ -246,9 +247,19 @@ def _hold_pending_write(manager, child, monkeypatch):
             pending.set()
             assert release.wait(10)
 
+    # 函数用途: 投影已发表且未变的进度写不再登记 run-index pending；仅本写者按投影尚未发表走真实 mark_pending，其余写者照产品规则。
+    def unpublished_for_held_writer(projection):
+        return not getattr(writer, "held", False) and published(projection)
+
+    # 函数用途: 在截停线程内提交原进度写。
+    def held_write():
+        writer.held = True
+        return manager.mutate(child.id, lambda item: item.attributes.update(progress="working"))
+
     with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
         patch.setattr(index, "mark_pending", hold_commit)
-        write = pool.submit(manager.mutate, child.id, lambda item: item.attributes.update(progress="working"))
+        patch.setattr(index, "has_published_projection", unpublished_for_held_writer)
+        write = pool.submit(held_write)
         def finish():
             release.set()
             write.result(5)
