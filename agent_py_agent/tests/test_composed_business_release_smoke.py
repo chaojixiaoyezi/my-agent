@@ -280,6 +280,8 @@ def _observe_original_workflow(case, monkeypatch):
     def observe_provenance(tool, params, invocation):
         result = original_provenance(tool, params, invocation)
         actor = current_subagent_run_id(tool.agent)
+        # 诊断：评审写入被拒与写入后不被门认可在 CI 上表现相同（15 次 WORKFLOW_REVIEW_REQUIRED），记下评审工具结果码以区分。
+        case.workflow_codes.append(('provenance:' + str(params.get('action')), result.ok, result.error_code))
         if actor and params.get('action') == 'query_provenance' and result.ok:
             case.review_outputs[actor] = json.loads(result.output)
         return result
@@ -398,11 +400,12 @@ def test_same_order_composed_release_smoke(native, monkeypatch):  # noqa: F811
         if run.status == 'succeeded' or case.failures:
             break
         time.sleep(0.02)
-    assert run.status == 'succeeded', {'status':run.status,
+    # 诊断以字符串给出：pytest 对非字符串断言消息按约 240 字符截断（CI 的 --tb=short 即如此），字符串原样完整显示。
+    assert run.status == 'succeeded', str({'status':run.status,
         'codes':sorted({str(code) for code in case.workflow_codes}),
         'turns':[(r.runtime_status, r.runtime_reason, r.turn_end_reason) for r in resumed],
         'main_calls':case.main_calls, 'child_calls':case.child_calls, 'failures':case.failures,
-        'history_error':last_read_error, 'tick':repr(resumed)}
+        'history_error':last_read_error, 'tick':repr(resumed)})
     assert not case.failures, case.failures
     raw = _assert_original_artifact(case, run, release.output_artifacts[0]['artifact_id'])
     assert json.loads(raw) == _ORACLE
