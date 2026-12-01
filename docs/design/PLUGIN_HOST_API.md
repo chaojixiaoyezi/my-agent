@@ -29,6 +29,26 @@
 插件把令牌放进自己的网页时必须留在服务端（浏览器只拿插件自己的会话令牌），不能把宿主令牌下发给浏览器。
 将来如需写入或控制类权限，另加权限名并单独设计审批，不扩大 `"read"` 的含义。
 
+## 全局 MCP 调用者身份凭据（#202）
+
+- **开关**：只有管理员全局 `desktop.yaml` 的 `mcp_servers.<name>.host_identity_mode` 能开启，取值只认带引号的字符串
+  `"off"`（缺省）或 `"owner_readonly"`（区分大小写）；其它任何值（布尔、空值、大小写变体）整条服务 `MCP_CONFIG_INVALID`
+  不启动。开启时该条目的 `env` 不得自带 `MY_AGENT_HOST_API_URL` / `MY_AGENT_HOST_API_TOKEN`。参数中心对 `mcp_servers`
+  按安全边界拒绝模型/子代理；管理员业务入口 `mcp_servers.create` 先核管理员再用同一解析器严格校验；插件/能力包客户端
+  直接构造配置，永远是 `off`。
+- **缺省关闭**：未开启的条目子进程环境与原来逐字节相同（`build_safe_env`），不会得到任何宿主身份变量，父进程里有也不继承。
+- **发放**：开启后，每个 owner 自己的 `SimpleAgent` 启动该条目的子进程时，由注册层把本注册表冻结的规范 owner（`core`
+  按本 Agent 配置解析）绑定到客户端，在同一令牌表（`plugin_host_api._GRANTS`）登记一枚与（该 owner, 该客户端/子进程）
+  绑定的身份凭据，地址固定为回环 `/plugin-host/v2/call`。群 owner、未绑定 owner 或 HTTP 服务未运行时不发放、不注入。
+- **唯一能力**：只允许 `user_space.identity.resolve`，且 payload 必须为空对象：结果是绑定 owner 本人的规范 `owner_id`、
+  `identity`、只读 `role`（`admin` / `user`）与 `in_audit_group`（管理员与审计组本地账号为 true）。非空 payload、`as_user`、
+  `X-Plugin-User-Session` 一律 403 `HOST_IDENTITY_TARGET_DENIED`；其它 v2 动作、`/plugin-host/v2/stream`、`/plugin-host/query`
+  任一主题一律 403 `HOST_IDENTITY_SCOPE_DENIED`；全部 `outcome=not_started`。非回环来源不查身份凭据，与无效令牌同一拒绝。
+- **失效**：每次请求现读账号启用状态、维护状态和管理员停用标记，停用后下一次请求即 403 `USER_DISABLED`；客户端 `stop`、
+  子进程断开/替换（重连）、子进程退出（读端 EOF）、客户端被回收，以及 Gateway HTTP 服务停止（`set_host_api_base(None)`）都会
+  使旧令牌立即失效。不设额外 TTL；令牌表大小只随存活客户端增长（每客户端至多一枚）。实现见 `plugin_host/mcp_identity.py`，
+  测试见 `test_mcp_host_identity_credential.py`。
+
 ## 样本
 
 `plugins/harness-console`（本地，待发布）是首个使用本 API 的界面型插件：网页与桌面应用窗口共用插件进程内只绑回环的服务，

@@ -12458,3 +12458,17 @@ ERROR_CONTRACTS.update({
         recovery_hint="工作流运行快照无法核验。核对原 run_id 和返回的 error_type，再读同一状态页。",
     ),
 })
+
+# #202 全局 MCP 身份凭据：只能解析绑定 owner 本人；越出唯一动作或指定目标时均未开始，不能换用身份凭据重试其它能力。
+ERROR_CONTRACTS.update({
+    "HOST_IDENTITY_SCOPE_DENIED": ErrorContract(
+        code="HOST_IDENTITY_SCOPE_DENIED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="MCP 身份凭据只允许调用 user_space.identity.resolve，本次请求未开始。其它宿主能力须使用插件授权令牌，不要用身份凭据重试。",
+    ),
+    "HOST_IDENTITY_TARGET_DENIED": ErrorContract(
+        code="HOST_IDENTITY_TARGET_DENIED", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="MCP 身份凭据只能解析绑定账号本人，本次请求未开始。改用空 payload，并去掉 as_user 与 X-Plugin-User-Session 后重试。",
+    ),
+})

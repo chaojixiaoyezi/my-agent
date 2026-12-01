@@ -1,6 +1,8 @@
 # LLM: 插件宿主只读 API 的唯一实现：令牌只发给包描述声明了 host_api=["read"] 的插件激活，按激活绑定、每次请求复核激活仍是
 #   同一代（停用、卸载、换代即失效）；只返回公开白名单投影（线程列表、活动/上下文数字、插件列表），不含消息正文、路径、配置或密钥，
 #   不提供任何写入或控制。地址只在 Gateway HTTP 服务运行时存在（只绑回环）。修改须同步 PLUGIN_HOST_API.md 与 test_plugin_host_api。
+#   部署者给全局 mcp_servers 条目显式写 host_identity_mode: owner_readonly 时，同表另发 MCP 身份凭据，只能解析绑定owner本人
+#   （plugin_host/mcp_identity.py），随客户端/子进程关闭或本表清空失效，修改须同步 test_mcp_host_identity_credential。
 # 模块用途: 让网页控制台、桌面窗口这类界面型插件能读取宿主运行状态，而不需要拿到 owner 身份或直接调用 Gateway 内部接口。
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ _TITLE_CHARS = 60
 
 _LOCK = threading.Lock()
 _BASE_URL: str | None = None
-_GRANTS: dict[str, _Grant] = {}
+_GRANTS: dict[str, _Grant | _IdentityGrant] = {}
 
 
 # LLM: 令牌绑定固定激活；v9额外冻结原批准JSON，不缓存有效性或owner实例。
@@ -44,6 +46,14 @@ class _Grant:
         if self.host_api_grant_json is not None:
             return {"host_api": ()}
         return {'host_api': getattr(getattr(current, 'manifest', None), 'host_api', ())}
+
+
+# LLM: MCP身份凭据与插件令牌同表但类型不同：插件令牌校验永不返回它；只绑定规范owner与发放它的客户端租约，有效性逐次现查不缓存。
+# 类用途: 记录一枚只能解析绑定owner本人身份的全局MCP凭据。
+@dataclass(frozen=True)
+class _IdentityGrant:
+    owner: object
+    lease: object
 
 
 # LLM: 只由 Gateway HTTP 服务在启动/停止时调用；None 表示当前进程没有可用的宿主 API（例如直连模式）。
@@ -79,12 +89,49 @@ def issue_host_api_env(activation_ref, plugin_id: str) -> dict[str, str]:
         return {HOST_API_URL_ENV: _BASE_URL + path, HOST_API_TOKEN_ENV: token}
 
 
-# LLM: 停用/卸载/换代/授权修订/到期即不可逆删除令牌；每次读原安装，不追随同名新授权。
+# LLM: 仅宿主MCP注册层在启动子进程前调用；只给管理员与普通用户owner发放，群owner或服务未开返回空，不注入任何变量。
+#   地址固定v2调用入口；租约由调用方持有，撤销即从本表删除，表大小只随存活客户端增长。
+# 函数用途: 为一个全局MCP子进程发放只读身份凭据，返回要叠加到子进程环境的变量。
+def issue_identity_env(owner, lease) -> dict[str, str]:
+    if getattr(getattr(owner, "identity", None), "owner_kind", None) not in ("main", "user"):
+        return {}
+    with _LOCK:
+        if _BASE_URL is None:
+            return {}
+        token = secrets.token_urlsafe(32)
+        _GRANTS[token] = _IdentityGrant(owner, lease)
+        return {HOST_API_URL_ENV: _BASE_URL + "/plugin-host/v2/call", HOST_API_TOKEN_ENV: token}
+
+
+# LLM: 客户端关闭、子进程断开或替换时调用；只删MCP身份凭据，插件令牌不受影响；重复调用和未知令牌均无副作用。
+# 函数用途: 立即从令牌表删除一枚MCP身份凭据。
+def revoke_identity_token(token: str) -> None:
+    with _LOCK:
+        if type(_GRANTS.get(token)) is _IdentityGrant:
+            del _GRANTS[token]
+
+
+# LLM: 只认本表登记的MCP身份凭据；租约已撤销、客户端已关闭或子进程读端EOF即删除并返回None，按未知令牌处理。
+# 函数用途: 返回仍然存活的MCP身份凭据授权，供HTTP入口在插件授权前分流。
+def identity_grant(token: str) -> _IdentityGrant | None:
+    with _LOCK:
+        grant = _GRANTS.get(token)
+    if type(grant) is not _IdentityGrant:
+        return None
+    if grant.lease.alive():
+        return grant
+    with _LOCK:
+        if _GRANTS.get(token) is grant:
+            del _GRANTS[token]
+    return None
+
+
+# LLM: 停用/卸载/换代/授权修订/到期即不可逆删除令牌；每次读原安装，不追随同名新授权。MCP身份凭据不是插件授权，一律不返回。
 # 函数用途: 校验令牌并返回仍然有效的授权。
 def verify_host_api_token(token: str) -> _Grant | None:
     with _LOCK:
         grant = _GRANTS.get(token)
-    if grant is None:
+    if type(grant) is not _Grant:
         return None
     try:
         current = grant.activation_ref.require()
@@ -183,12 +230,22 @@ def query_host(base_agent, grant: _Grant, body: dict, *, gateway_status: dict | 
 
 # LLM: 插件令牌档（G2b）：有效令牌必须同时来自本机回环（插件进程从 127.0.0.1 连入），开关开、关同一口径；
 #   令牌无效时才回落原来源检查（非回环来源仍被拒）；令牌只在头部，不接受查询参数；错误不回显令牌。
+#   MCP身份凭据不能读任何主题：只对回环来源先于正文读取返回403及not_started，原响应形状只追加code/outcome；
+#   非回环来源不查身份凭据，与无效令牌走同一拒绝，不形成令牌有效性旁证。
 # 函数用途: 处理 POST /plugin-host/query。
 def handle_plugin_host_query(handler, server) -> None:
     from .auth.middleware import _handler_peer_ip, _is_loopback_peer
     from .gateway_parts.http_handlers import require_trusted_source
 
-    grant = verify_host_api_token(str(handler.headers.get("X-Plugin-Host-Token") or ""))
+    token = str(handler.headers.get("X-Plugin-Host-Token") or "")
+    if _is_loopback_peer(_handler_peer_ip(handler) or "") and identity_grant(token) is not None:
+        from .plugin_host.mcp_identity import scope_denied
+
+        error = scope_denied()
+        handler._send_json(error.status, {"ok": False, "error": error.message, "code": error.code,
+                                          "outcome": error.outcome})
+        return
+    grant = verify_host_api_token(token)
     if grant is None:
         if require_trusted_source(handler):
             return

@@ -231,6 +231,18 @@ def _portal_binds(signature, args_tuple=(), kwargs_dict=None):
         return False
 
 
+# LLM: 门户读口与MCP身份凭据共用唯一身份解析；owner home与身份只取调用方已核上下文，参数不能改选owner，名称解析不写任何状态。
+# 函数用途: 组装 user_space.identity.resolve 的规范身份与展示名结果。
+def identity_resolve_result(owner_home, identity, payload, credentials=None):
+    from dataclasses import asdict
+
+    from ..adapter.feishu_profile import resolve_user_space_identity
+
+    data = resolve_user_space_identity(owner_home.home_dir, targets=payload.get("targets"),
+        id_value=payload.get("id", ""), id_type=payload.get("id_type", "auto"), feishu_credentials=credentials)
+    return {"identity": asdict(identity), "owner_id": owner_home.owner_id, **data}
+
+
 # LLM: 门户只复用当前owner资源和现有线程范围；没有对应函数明确HOST_NOT_READY，不动态构造Agent。
 # 类用途: 为四域组合根适配W4/W5兄弟处理器。
 class GatewayPortalDomain:
@@ -250,8 +262,6 @@ class GatewayPortalDomain:
     # LLM: 参数不能选择Owner；有thread_id必须先核B1范围，兄弟只接当前owner；返回仍由组合根末核。
     # 函数用途: 把门户动作接到准确Owner与兄弟领域的公开函数。
     def call(self, authorized):
-        from dataclasses import asdict
-
         from .action_specs import action_spec
         from .contracts import DomainResult
         from .conversations import read_context
@@ -263,13 +273,9 @@ class GatewayPortalDomain:
         if "thread_id" in payload:
             self.conversation.require_thread(store, payload["thread_id"], authorized, context)
         if action == "user_space.identity.resolve":
-            from ..adapter.feishu_profile import resolve_user_space_identity
-
             creds = getattr(self.resources, "identity_credentials", None) or getattr(
                 getattr(self.resources, "server", None), "identity_credentials", None)
-            data = resolve_user_space_identity(context.owner_home.home_dir, targets=payload.get("targets"),
-                id_value=payload.get("id", ""), id_type=payload.get("id_type", "auto"), feishu_credentials=creds)
-            return DomainResult(200, {"identity": asdict(context.identity), "owner_id": context.owner_home.owner_id, **data})
+            return DomainResult(200, identity_resolve_result(context.owner_home, context.identity, payload, creds))
         target = portal_target(action)
         if target is None:
             raise HostAPIError("HOST_NOT_READY", 503)

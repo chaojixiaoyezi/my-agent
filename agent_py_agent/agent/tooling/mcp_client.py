@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import re
 import subprocess
@@ -51,6 +52,7 @@ from .process_session_cleanup import ProcessSessionCleanupError
 if TYPE_CHECKING:
     from ..plugin_activation_ref import PluginActivationRef
     from ..plugin_observation import PluginToolObservation, PluginToolObservationRef
+    from ..user_space.owner_resolver import OwnerHomeResult
 
 # my-agent 侧协商的 MCP 协议版本。2024-11-05 是稳定且被绝大多数 server 接受的版本；
 # server 在 initialize 回包里必须返回已支持版本；未知版本不能按成功握手继续。
@@ -75,6 +77,10 @@ _SAFE_ENV_KEYS = frozenset(
 
 # server env 里键名命中这些子串时，日志只打 ``<redacted>``，不打值。
 _SECRET_ENV_HINT = re.compile(r"(?:token|key|secret|password|passwd|pwd|auth|credential)", re.IGNORECASE)
+
+# 全局 mcp_servers 条目的调用者身份凭据模式：off（缺省，环境与原行为一致）或 owner_readonly（只读解析绑定 owner 本人）。
+HOST_IDENTITY_OWNER_READONLY = "owner_readonly"
+_HOST_IDENTITY_MODES = frozenset({"off", HOST_IDENTITY_OWNER_READONLY})
 
 
 def sanitize_credentials(text: str) -> str:
@@ -165,6 +171,10 @@ class MCPServerConfig:
     tool_observations: dict[str, PluginToolObservation | PluginToolObservationRef] = field(default_factory=dict)
     # 只由 Root config/Registry/插件宿主构造注入，from_mapping 不读取这个内部字段。
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # 部署者在全局 mcp_servers 条目显式写 owner_readonly 才发放调用者身份凭据；缺省 off，不注入任何宿主身份变量。
+    host_identity_mode: str = "off"
+    # 只由宿主 MCP 注册层按本 Agent 的规范 owner 注入；from_mapping 不读取，配置、插件与模型都不能指定。
+    host_identity_owner: OwnerHomeResult | None = field(default=None, repr=False)
 
     # LLM: Parse deployment-owned structure only. Reject malformed catalog categories instead of
     # silently changing whether a server's tools are direct or deferred.
@@ -202,11 +212,12 @@ class MCPServerConfig:
             if default_timeout is not None and float(default_timeout) > 0
             else _DEFAULT_TOOL_TIMEOUT_SECONDS
         )
+        env = {str(k): str(v) for k, v in env_raw.items()}
         return cls(
             name=name,
             command=command,
             args=[str(item) for item in args_raw],
-            env={str(k): str(v) for k, v in env_raw.items()},
+            env=env,
             timeout=_coerce_timeout(raw.get("timeout"), effective_default_timeout),
             connect_timeout=_coerce_timeout(raw.get("connect_timeout"), _DEFAULT_CONNECT_TIMEOUT_SECONDS),
             cwd=str(raw.get("cwd") or "").strip(),
@@ -220,6 +231,8 @@ class MCPServerConfig:
             tool_effects=tool_effects,
             tool_approvals=tool_approvals,
             tool_observations=tool_observations,
+            host_identity_mode=_configured_host_identity_mode(
+                raw.get("host_identity_mode", "off"), server_name=name, env=env),
         )
 
     def effect_for_tool(self, tool_name: str) -> str:
@@ -247,6 +260,29 @@ def _configured_catalog_category(value: object, *, server_name: str) -> str:
             code="MCP_CONFIG_INVALID",
         )
     return category
+
+
+# LLM: 安全边界字段严格解析：只接受缺省或精确字符串 off / owner_readonly，大小写、空白、布尔都拒绝，整条服务不启动。
+#   开启时 env 不得自带宿主 API 地址或令牌，凭据只能由宿主逐子进程发放。
+# 函数用途: 校验全局 MCP 条目的调用者身份凭据模式。
+def _configured_host_identity_mode(value: object, *, server_name: str, env: dict[str, str]) -> str:
+    if type(value) is not str or value not in _HOST_IDENTITY_MODES:
+        raise MCPError(
+            f"MCP server '{server_name}' 的 host_identity_mode 无效（实际类型 {type(value).__name__}）："
+            "只接受带引号的字符串 \"off\" 或 \"owner_readonly\"（区分大小写，不接受布尔、空值或其它写法）。"
+            "该服务未启动（not_started），请修正 desktop.yaml 的这一项后重启 Gateway",
+            code="MCP_CONFIG_INVALID",
+        )
+    if value == HOST_IDENTITY_OWNER_READONLY:
+        from ..plugin_host_api import HOST_API_TOKEN_ENV, HOST_API_URL_ENV
+
+        if HOST_API_URL_ENV in env or HOST_API_TOKEN_ENV in env:
+            raise MCPError(
+                f"MCP server '{server_name}' 开启 host_identity_mode 时 env 不能自带 {HOST_API_URL_ENV} 或 "
+                f"{HOST_API_TOKEN_ENV}；身份凭据只由宿主为每个子进程发放。该服务未启动，请删除这两项后重启 Gateway",
+                code="MCP_CONFIG_INVALID",
+            )
+    return value
 
 
 def _configured_effect(value: object, *, server_name: str, field_name: str) -> str:
@@ -408,6 +444,38 @@ def _stop_live_mcp_clients() -> None:
             pass
 
 
+# LLM: 每次启动子进程各一份，撤销不可恢复；存活只看租约未撤销、客户端未永久关闭、本连接读端未EOF，不poll/wait子进程，
+#   以免提前回收组长破坏原进程树清理。客户端未经stop即被回收时，终结器同样把令牌从原令牌表删除。
+# 类用途: 把一枚MCP身份凭据绑定到发放它的客户端实例与子进程连接。
+class _HostIdentityLease:
+    # 函数用途: 弱引用发放凭据的客户端，连接与令牌在启动过程中补登记。
+    def __init__(self, client: MCPStdioClient):
+        self._client = weakref.ref(client)
+        self.transport: MCPTransport | None = None
+        self._revoked = False
+        self._finalizer: weakref.finalize | None = None
+
+    # 函数用途: 登记宿主发放的令牌，并让客户端被回收时自动撤销。
+    def bind_token(self, client: MCPStdioClient, token: str) -> None:
+        from ..plugin_host_api import revoke_identity_token
+
+        self._finalizer = weakref.finalize(client, revoke_identity_token, token)
+
+    # 函数用途: 判断凭据当前仍属于未关闭客户端的未断开子进程。
+    def alive(self) -> bool:
+        client = self._client()
+        transport = self.transport
+        return (not self._revoked and client is not None and not client.is_closed()
+                and (transport is None or not transport.inbox.closed.is_set()))
+
+    # 函数用途: 永久撤销凭据并立即从原令牌表删除，重复调用无副作用。
+    def revoke(self) -> None:
+        self._revoked = True
+        finalizer = self._finalizer
+        if finalizer is not None:
+            finalizer()
+
+
 # LLM: 客户端持有唯一当前连接和永久关闭状态；所有 IO 绑定固定 transport，永久关闭不能被运行边界恢复。
 # 类用途: 管理 MCP 的启动、握手、临时重连和最终关闭，供注册层发布同连接的工具目录。
 class MCPStdioClient:
@@ -422,6 +490,8 @@ class MCPStdioClient:
         self._closed = threading.Event()
         self._starting = False
         self._launch_failure: BackgroundLaunchError | ProcessSessionCleanupError | None = None
+        # 当前子进程的调用者身份凭据租约；只有宿主注册层绑定 owner 且部署者显式开启时才存在。
+        self._identity_lease: _HostIdentityLease | None = None
         # 最近一次目录发布的结构化结果（published / rejected / unavailable），由注册层写，状态投影只读
         self.publication: MCPPublication | None = None
 
@@ -485,10 +555,12 @@ class MCPStdioClient:
         return None
 
     # LLM: 插件只走原托管启动；两种进程都先擦洗 host 默认继承再叠加原 native env，来源不从 RPC 参数读取。
+    #   普通 MCP 仅在显式开启身份模式且注册层绑定 owner 时，于擦洗后再叠加本子进程专属身份凭据；启动失败即撤销。
     # 函数用途: 启动固定来源的进程和读线程，完成握手并保留未知清理事实。
     def _start_transport(self) -> MCPTransport:
         transport = None
         managed = None
+        lease = None
         try:
             if self._activation is not None:
                 from .mcp_managed_process import ManagedMCPProcess
@@ -499,14 +571,18 @@ class MCPStdioClient:
                 )
                 process = managed.hosted.process
             else:
+                env = build_safe_env(self.config.env, host_credential_env_names=self.config.host_credential_env_names)
+                lease = self._issue_host_identity(env)
                 process = subprocess.Popen(
                     [self.config.command, *self.config.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, env=build_safe_env(self.config.env, host_credential_env_names=self.config.host_credential_env_names), cwd=self.config.cwd or None,
+                    stderr=subprocess.PIPE, env=env, cwd=self.config.cwd or None,
                     text=True, encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
                 )
             transport = MCPTransport(process, self.config.name, max_line_chars=self.config.max_line_chars,
                                      connect_timeout=self.config.connect_timeout, managed=managed,
                                      terminal_cleanup_observer=self._terminal_cleanup_observer())
+            if lease is not None:
+                lease.transport = transport
             with self._state_lock:
                 self._transport = transport
                 self._starting = False
@@ -519,6 +595,8 @@ class MCPStdioClient:
             return transport
         except BaseException as exc:
             failure = exc
+            if lease is not None:
+                lease.revoke()
             try:
                 if transport is not None:
                     transport.terminate(grace_seconds=0)
@@ -536,6 +614,44 @@ class MCPStdioClient:
             if isinstance(exc, OSError):
                 raise MCPError(f"MCP server '{self.config.name}' 启动失败：{exc}", code="MCP_SERVER_START_FAILED") from exc
             raise
+
+    # LLM: 只有注册层绑定规范owner且部署者显式owner_readonly才发放；未绑定owner、群owner或宿主API未运行均不注入任何变量。
+    #   每次启动都先换下并撤销旧租约（重连替换子进程即作废旧令牌），同一客户端任何时刻至多一枚有效凭据。
+    #   换租约与 stop 共用状态锁：stop 已先关闭时立即撤销新租约并中止启动，不再启动子进程；否则由 stop 撤销已登记的租约。
+    # 函数用途: 为本次子进程签发只读身份凭据，把回环地址和令牌叠加到已擦洗的环境。
+    def _issue_host_identity(self, env: dict[str, str]) -> _HostIdentityLease | None:
+        owner = self.config.host_identity_owner
+        if self.config.host_identity_mode != HOST_IDENTITY_OWNER_READONLY:
+            return None
+        from ..plugin_host_api import HOST_API_TOKEN_ENV, issue_identity_env
+
+        lease = _HostIdentityLease(self)
+        issued = issue_identity_env(owner, lease) if owner is not None else {}
+        if issued:
+            lease.bind_token(self, issued[HOST_API_TOKEN_ENV])
+        else:
+            logging.getLogger(__name__).warning(
+                "MCP server '%s' 已开启 host_identity_mode=owner_readonly，但本次没有可绑定的单一用户 owner 或宿主 API 未运行，"
+                "子进程未注入身份凭据（其余启动照常）；请在单一用户 owner 的 Gateway 会话中使用该服务", self.config.name)
+        with self._state_lock:
+            closed = self.is_closed()
+            previous, self._identity_lease = self._identity_lease, (lease if issued and not closed else None)
+        if previous is not None:
+            previous.revoke()
+        if not issued:
+            return None
+        if closed:
+            lease.revoke()
+            raise MCPError("MCP 客户端已在启动期间永久关闭，身份凭据已撤销，子进程未启动", code="MCP_CONNECTION_CLOSED")
+        env.update(issued)
+        return lease
+
+    # LLM: 只撤销属于传入连接的租约；未知连接或无租约不动当前凭据。
+    # 函数用途: 在连接被撤销或清理前同步作废它的身份凭据。
+    def _revoke_host_identity(self, transport: MCPTransport | None) -> None:
+        lease = self._identity_lease
+        if lease is not None and (transport is None or lease.transport is transport):
+            lease.revoke()
 
     # LLM: 只接受支持的协议及对象能力；initialize 和 initialized 始终使用同一候选连接。
     # 函数用途: 完成三步握手，把返回的服务信息保存在本连接。
@@ -557,6 +673,7 @@ class MCPStdioClient:
         with self._state_lock:
             self._closed.set()
             transport, starting, failure = self._transport, self._starting, self._launch_failure
+            self._revoke_host_identity(None)
             if transport is not None:
                 transport.revoke()
         if transport is not None:
@@ -576,6 +693,7 @@ class MCPStdioClient:
     # 函数用途: 清理一次失败的握手后发现或调用连接，保留客户端在下轮重连的资格。
     def disconnect(self, *, transport: MCPTransport) -> MCPCleanupReceipt:
         with self._state_lock:
+            self._revoke_host_identity(transport)
             transport.revoke()
         return transport.terminate()
 

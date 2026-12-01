@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from functools import partial
 
 from ..concurrency import DurableDaemonThreadPoolExecutor
+from ..plugin_host_api import identity_grant
 from .action_specs import action_spec
 from .authorization import authorize_call, revalidate_call
 from .composition import HostComposition, dispatch_call, domain_ready, stream_events
@@ -311,13 +312,14 @@ class HostTransport:
         return authorized
 
 
-# LLM: 所有身份信息只来自已授权DTO；鉴权失败meta不得返回owner，trace为无意义随机值。
+# LLM: 所有身份信息只来自已授权DTO或宿主已核的MCP身份凭据绑定；鉴权失败meta不得返回owner，trace为无意义随机值。
 # 函数用途: 构造固定的成功或错误信封。
-def envelope(authorized=None, result=None, error=None):
-    meta = {"trace_id": secrets.token_hex(16), "action": authorized.call.action if authorized else "",
+def envelope(authorized=None, result=None, error=None, *, action="", effective_owner=None):
+    owner = authorized.effective_owner if authorized is not None else effective_owner
+    meta = {"trace_id": secrets.token_hex(16), "action": authorized.call.action if authorized else action,
             "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-    if authorized is not None:
-        meta["effective_owner"] = asdict(authorized.effective_owner)
+    if owner is not None:
+        meta["effective_owner"] = asdict(owner)
         meta.update(provenance="canonical", warnings=[])
     if result is not None:
         meta.update(provenance=result.provenance, warnings=list(result.warnings))
@@ -325,14 +327,20 @@ def envelope(authorized=None, result=None, error=None):
     return {"schema": "plugin_host_result.v2", "ok": False, "error": error.to_payload(), "meta": meta}
 
 
-# LLM: 不接受Origin/Cookie/Gateway身份；可选用户会话必须唯一ASCII，身份由issuer原认证口决定。
-# 函数用途: 核验回环连接、唯一安装头及可选会话头，不从正文或自报owner授权。
-def _validate_headers(handler):
+# LLM: 只认连接对端地址，不读任何转发头；地址无法解析按非回环处理。
+# 函数用途: 判断本次请求是否来自本机回环。
+def _loopback_peer(handler) -> bool:
     try:
         peer = ipaddress.ip_address(handler.client_address[0])
     except ValueError:
-        raise HostAPIError("PLUGIN_TOKEN_INVALID", 401) from None
-    if not (peer.is_loopback or getattr(peer, "ipv4_mapped", None) and peer.ipv4_mapped.is_loopback):
+        return False
+    return bool(peer.is_loopback or getattr(peer, "ipv4_mapped", None) and peer.ipv4_mapped.is_loopback)
+
+
+# LLM: 不接受Origin/Cookie/Gateway身份；可选用户会话必须唯一ASCII，身份由issuer原认证口决定。
+# 函数用途: 核验回环连接、唯一安装头及可选会话头，不从正文或自报owner授权。
+def _validate_headers(handler):
+    if not _loopback_peer(handler):
         raise HostAPIError("PLUGIN_TOKEN_INVALID", 401)
     forbidden = {"origin", "cookie", "authorization", "x-user-id", "x-channel", "x-owner-id", "forwarded"}
     for name in handler.headers.keys():
@@ -369,9 +377,48 @@ def _read_body(handler):
     return raw
 
 
-# LLM: 唯一路由适配器不含业务分支；未知异常按是否已入域区分，绝不泄露原错误。
+# LLM: MCP身份凭据在安装发行器之前分流，沿同一回环与头部校验；流入口及identity.resolve以外的动作一律403且未开始，
+#   不进入四域组合、插件限流或任何写入。成功信封的owner只取凭据绑定，不取请求内容。
+# 函数用途: 处理MCP身份凭据的v2同步调用或流请求。
+def _handle_identity(handler, server, grant, streaming):
+    from .contracts import DomainResult
+    from .mcp_identity import IDENTITY_ACTION, check_identity_call, resolve_identity, scope_denied
+
+    try:
+        _validate_headers(handler)
+        if streaming:
+            raise scope_denied()
+        check_identity_call(_read_body(handler), user_session=handler.headers.get("X-Plugin-User-Session"))
+        data = resolve_identity(grant, getattr(server, "identity_credentials", None))
+        handler._send_json(200, envelope(result=DomainResult(200, data), action=IDENTITY_ACTION,
+                                         effective_owner=grant.owner.identity))
+    except HostAPIError as error:
+        handler._send_json(error.status, envelope(error=error))
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        error = HostAPIError("HOST_NOT_READY", 503, message=(
+            f"身份解析暂时失败（{type(exc).__name__}）；本次请求未执行（not_started），只读请求可稍后原样重试。"))
+        handler._send_json(error.status, envelope(error=error))
+
+
+# LLM: 非回环来源不查身份凭据，与无效令牌走同一插件路径拒绝，不形成令牌有效性旁证；对端地址缺失或形状异常时同样
+#   不查，交回原插件路径按原样处理，非身份请求的行为与原来逐字节一致。
+# 函数用途: 仅为回环来源查找仍然存活的MCP身份凭据。
+def _loopback_identity(handler):
+    try:
+        loopback = _loopback_peer(handler)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+    return identity_grant(str(handler.headers.get("X-Plugin-Host-Token") or "")) if loopback else None
+
+
+# LLM: 唯一路由适配器不含业务分支；未知异常按是否已入域区分，绝不泄露原错误。MCP身份凭据只对回环来源先行分流、
+#   不进入安装授权。
 # 函数用途: 完成同步或流请求的真实HTTP运输。
 def _handle(handler, server, streaming):
+    identity = _loopback_identity(handler)
+    if identity is not None:
+        _handle_identity(handler, server, identity, streaming)
+        return
     authorized, entered = None, False
     try:
         transport = getattr(server, "plugin_host", None)

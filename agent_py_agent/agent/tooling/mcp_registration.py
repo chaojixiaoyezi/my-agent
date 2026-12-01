@@ -38,6 +38,7 @@ from ..common.log_redaction import redact_sensitive_value
 from ..plugin_observation import OBSERVATION_CANDIDATE_UNKNOWN, OBSERVATION_STALE
 from .input_schema import canonicalize_tool_input_schema
 from .mcp_client import (
+    HOST_IDENTITY_OWNER_READONLY,
     MCPError,
     MCPServerConfig,
     MCPStdioClient,
@@ -509,6 +510,18 @@ def parse_mcp_servers(raw: object, *, default_timeout: float | None = None) -> l
     return configs
 
 
+# LLM: 身份owner只取宿主构造注册表时冻结的规范owner（core 按本 Agent 配置解析的 plugin_owner），不读 raw 配置、插件、
+#   模型或子代理参数；条目未显式 owner_readonly 时不绑定，客户端也就不发放任何凭据；取不到规范owner即不发放（失败关闭）。
+# 函数用途: 为显式开启身份模式的全局 MCP 条目取得本注册表的规范 owner。
+def _host_identity_owner(registry: Any, config: MCPServerConfig) -> Any:
+    from ..user_space.owner_resolver import OwnerHomeResult
+
+    if config.host_identity_mode != HOST_IDENTITY_OWNER_READONLY:
+        return None
+    owner = getattr(registry, "_plugin_owner", None)
+    return owner if type(owner) is OwnerHomeResult else None
+
+
 # LLM: 初次发现/恢复共用原 transport；工厂只由可信宿主注入，raw server 配置不能伪造内部字段或绕过权限链。
 # 函数用途: 用宿主工厂启动声明的 MCP 服务并注册工具，保留暂时失败的客户端供后续运行恢复。
 def register_mcp_servers(
@@ -534,7 +547,8 @@ def register_mcp_servers(
     factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
     clients: list[MCPStdioClient] = []
     for config in configs:
-        config = replace(config, host_credential_env_names=frozenset(host_credential_env_names))
+        config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
+                         host_identity_owner=_host_identity_owner(registry, config))
         try:
             client = factory(config)
         except Exception as exc:

@@ -1299,6 +1299,11 @@ tool_vector_search_enabled: true
 # - tool_observations：逐工具观察声明（和插件 manifest v5 同形）：{tool: {"observation": {"target_kind": ..., "max_candidates": ...}}}
 #   或 {tool: {"observation_ref": {"target_kind": ..., "param": ...}}}；observation 只能挂只读工具，发布前按发现到的工具核对，
 #   对不上整个 server 不发布（结果记在该 server 的发布状态里，不连带别的 server），声明了但没发现的工具只记提醒。
+# - host_identity_mode：调用者身份凭据，缺省 "off"（子进程环境与未写该项时完全一致，不注入任何宿主身份变量）。
+#   写 "owner_readonly" 时，每个 owner 启动该服务的子进程会拿到只读身份凭据（MY_AGENT_HOST_API_URL /
+#   MY_AGENT_HOST_API_TOKEN），只能调用 user_space.identity.resolve 解析该 owner 本人（规范 owner_id、角色、审计组）；
+#   凭据随客户端关闭、子进程替换、账号停用或 Gateway 重启立即失效。只认这两个带引号的字符串，其它取值整条服务不启动；
+#   开启时 env 不能自带上述两个变量。只有部署者的全局配置能开启，插件、普通用户与模型都不能设置。
 # - 默认空 = 不连任何 server、不启动任何子进程（零开销）。某 server 连不上只记日志跳过，
 #   不影响其他工具与主流程。
 # 注意：本仓配置用的是精简 YAML 解析器，dict 值必须写成单行 inline（flow）形式，
