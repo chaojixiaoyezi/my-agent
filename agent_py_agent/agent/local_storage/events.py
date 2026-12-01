@@ -15,7 +15,6 @@ import sqlite3
 import threading
 import time
 import uuid
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -199,7 +198,9 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
         return None
     identity = (info.st_dev, info.st_ino)
     same_day_due = info.st_size >= EVENT_JSONL_SAME_DAY_ROTATE_BYTES
-    today = date.today().isoformat()
+    # 行日期键由 _date_key 生成（数值时间按 UTC），"今天"必须同一口径；混用本地日期会在本地日与
+    #   UTC 日不同的时段把同日活动流当作跨日，在 8 MiB 处提前封存。
+    today = _date_key(time.time())
     with _EVENT_FIRST_DAY_CACHE_LOCK:
         first_day = _event_first_day_cache.get(identity)
     if not same_day_due and first_day == today:
@@ -225,8 +226,8 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
             )
             last_day = _event_line_day(tail_line) if tail_line is not None else None
             if last_day is None:
-                # 单行超大或尾部残缺时仍必须按字节上限封存，保守取不早于今日的日期以免误过期。
-                last_day = max(today, _date_key(time.time()))
+                # 单行超大或尾部残缺时仍必须按字节上限封存，取同口径的今日以免误过期。
+                last_day = today
     segment_dir = event_segments_dir(events_path)
     ensure_private_dir(segment_dir)
     target = _next_event_segment_target_unlocked(

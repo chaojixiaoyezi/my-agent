@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,13 +30,7 @@ from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYT
 
 @pytest.fixture
 def fixed_event_clock(monkeypatch):
-    class Today(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 11, 7)
-
     now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr(events_module, "date", Today)
     monkeypatch.setattr(events_module, "time", SimpleNamespace(time=lambda: now))
     with events_module._EVENT_FIRST_DAY_CACHE_LOCK:
         events_module._event_first_day_cache = {}

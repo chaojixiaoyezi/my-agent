@@ -5,7 +5,7 @@ import json
 import os
 import stat
 import threading
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,14 +28,8 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 
 @pytest.fixture(autouse=True)
 def event_clock(monkeypatch):
-    class Today(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 11, 7)
-
     now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc).timestamp()
     # 只替换事件模块的时钟引用，不污染锁和其它测试使用的全局 time 模块。
-    monkeypatch.setattr(events_module, "date", Today)
     monkeypatch.setattr(events_module, "time", SimpleNamespace(time=lambda: now))
     monkeypatch.setattr(events_module, "_event_first_day_cache", {})
 
@@ -124,12 +118,8 @@ def test_cached_first_day_is_rechecked_after_midnight(tmp_path, monkeypatch):
     _seed_large(path, first=_line({"created_at": "2026-11-07"}), last=_line({"created_at": "2026-11-07"}))
     assert _rotate(path) is None
 
-    class Tomorrow(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 11, 8)
-
-    monkeypatch.setattr(events_module, "date", Tomorrow)
+    tomorrow = datetime(2026, 11, 8, 12, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(events_module, "time", SimpleNamespace(time=lambda: tomorrow))
     assert _rotate(path) == event_segments_dir(path) / "2026-11-07.jsonl"
 
 

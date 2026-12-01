@@ -164,13 +164,7 @@ def test_large_tail_segment_age_check_and_unproven_manifest_conservative_retenti
 
 def test_same_day_rotation_continues_past_128_segments_without_dir_scan_or_overwrite(tmp_path, monkeypatch):
     """复现 Astra rotation_slots 探针：129 个同日段占满后继续 O(log N) 无扫描轮转到 .129+ 且不覆盖旧段。"""
-    class Today(date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 12, 1)
-
     fixed_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr(events_module, "date", Today)
     monkeypatch.setattr(events_module, "time", SimpleNamespace(time=lambda: fixed_now))
     with events_module._EVENT_FIRST_DAY_CACHE_LOCK:
         events_module._event_first_day_cache = {}
