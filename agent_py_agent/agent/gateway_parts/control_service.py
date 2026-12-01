@@ -3951,6 +3951,9 @@ def _redo_stop_authority_close(owner_agent: object, entry: dict, attempts: set) 
             if row is None or not exact:
                 raise RuntimeCancellationConflict(target, "original_attempt_changed")
             link, error = store.tasks.load_report(task_id)
+            if error is not None and error.get("category") == "io":
+                # 链接文件一时读不出（如描述符耗尽）不是链接变化，也还没有任何改动：留到下一拍重读，原补证窗口约束重试。
+                raise BlockingIOError(f"task link read unavailable: {error.get('error_type')}")
             if error is not None or link is not None and link.thread_id != thread_id:
                 raise RuntimeCancellationConflict(target, "task_link_unverified")
             if entry["mode"] == "promoted":
@@ -4419,8 +4422,9 @@ def _prepare_main_task_stop(
                     resources = freeze_task_resources(
                         owner_agent, resource_scope, task_id, related_request_ids=(_record_id(active.linked_request),),
                     )
-                    if resource_scope is None and not authority_deferred:
-                        # 延后关闭的主链仍是受管主链，其 PTY 随重做冻结主资源处理，不走无受管主链的旧入口。
+                    if resource_scope is None:
+                        # 执行权关闭延后时同样立即按原 task/thread 请求回收终端（不访问数据库）：重做可能整窗都拿不到准入，
+                        #   不能把终端停止押在重做上。重做冻结主资源时按原 run/attempt 再请求一次，重复请求沿注册表原合同处理。
                         preparation_errors.extend(_request_unmanaged_pty_stop(owner_agent, thread_id, task_id))
             try:
                 _pause_goal_for_stopped_task(store, stopped)

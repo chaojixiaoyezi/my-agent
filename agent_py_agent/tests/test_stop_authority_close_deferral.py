@@ -1,22 +1,28 @@
 """C1：/stop 关闭原执行权时遇到可重试的连接准入拒绝，登记为停止义务，由停止车道按冻结的精确代次重做并收敛。"""
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 import time
 from collections import OrderedDict
 from contextvars import Context
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import input_dependencies, task_resources
+from agent_py_agent.agent.conversation import input_dependencies, store_tasks, task_resources
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import control_service, stop_convergence
-from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_binding import (
+    GatewayTaskBindingWriter,
     gateway_runtime_authority,
     persist_gateway_request_task_binding,
 )
@@ -29,8 +35,10 @@ from agent_py_agent.agent.runtime_db.run_cancellation import (
     RuntimeCancellationTarget,
     cancel_runtime_run,
 )
+from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import process_resource_stop
 from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
+from agent_py_agent.agent.tooling.pty_sessions import pty_session_registry
 from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
@@ -500,3 +508,161 @@ def test_a_refused_runner_inventory_read_stays_pending_instead_of_failing(hot, m
     assert "runner_freeze" not in manifest.get("fence_errors", {})
     retried = stop_convergence.refresh_stop_runner_freeze(hot.agent, hot.control_scope, manifest)
     assert "pending_runner_freeze" not in retried and "runner_freeze" not in retried.get("fence_errors", {})
+
+
+# 以下三项是 C1 独立复核后的补正（A6b）。
+
+
+@pytest.mark.parametrize("refusals", [1, None])
+def test_a_deferred_close_requests_the_task_terminal_stop_at_first_delivery(env, monkeypatch, refusals):
+    hot = env
+    _link_task(hot)
+    _write(hot.store, hot.scope, "bg-main")
+    terminals = []
+    monkeypatch.setattr(pty_session_registry, "request_stop", lambda **kwargs: terminals.append(kwargs) or ())
+    clock = _Clock()
+    if refusals is None:
+        monkeypatch.setattr(stop_convergence, "time", clock)
+        monkeypatch.setattr(operations, "time", clock)
+    closes = _refuse(monkeypatch, task_resources, "close_main_task_authority", times=refusals)
+
+    first = _stop(hot)
+    assert first.stop_manifest["pending_authority_close"] and "acted_partial" not in first.stop_manifest
+    assert _redo_keys(first.result) == ["task/authority_close"]
+    # 重做可能整窗拿不到准入：首次投递就按原 task/thread 请求回收终端，不访问数据库。
+    assert [(call["thread_id"], call["task_id"], call.get("run_id", "")) for call in terminals] == [
+        (hot.scope.thread_id, "task", "")]
+    _commit_terminal(hot)
+
+    if refusals is None:
+        clock.now = operations._stop_first_delivery_deadline(first.stop_manifest) + 1
+        operations.drain_stop_obligations(hot.agent, hot.paths)
+        final = operations.read_gateway_control_operation(hot.paths, first.operation_id)
+        assert final.stop_manifest["fence_errors"]["authority_close"] == "window_expired"
+        assert final.state == "physical_exit_unconfirmed" and len(terminals) == 1
+        return
+    final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
+    assert final.state == "completed" and final.result["ok"] is True, final.result
+    assert len(closes) == 2 and hot.cleaned == ["bg-main"] and _attempt_status(hot) == "cancelled"
+    # 重做冻结主资源时按原 run/attempt 再请求一次；首次的请求不影响收敛。
+    assert len(terminals) == 2 and terminals[1]["task_id"] == "task" and terminals[1]["run_id"]
+
+
+@pytest.fixture
+def same_id(tmp_path, monkeypatch):
+    """请求以自身 ID 绑定主执行身份，尚未晋升持久任务（冻结时只是请求候选）。"""
+    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    agent = SimpleAgent(AgentConfig(
+        model_backend="echo", my_agent_home=str(tmp_path / "home"), gateway_per_user_owner_scoping=False,
+    ), tmp_path)
+    paths = gateway_paths(agent)
+    paths.processing.mkdir(parents=True, exist_ok=True)
+    ensure_gateway_folders(paths)
+    conversation = {"channel": "chat", "channel_conversation_id": "session", "channel_user_id": "tester",
+                    "canonical_user_id": "tester"}
+    thread = agent.conversation_store.threads.get_or_create(conversation)
+    path = paths.processing / "message.json"
+    write_json_file(path, {
+        "id": "message", "status": "processing", "turn_phase": "open", "user_id": "tester",
+        "execution_attempt_id": "transport", "conversation": conversation,
+        "metadata": {"user_id": "tester", "channel": "chat"},
+    })
+    repo = agent.subagents.runtime_db
+    record = repo.record_run_creation(
+        owner_id=agent.home_paths.owner_id, conversation_task_id="message", run_id="main",
+        thread_id=thread.thread_id, role="main",
+    )
+    assert GatewayTaskBindingWriter(path, "message", execution_attempt_id="transport").bind_runtime_authority({
+        "invocation_run_id": "message", "task_id": "message", "run_id": "main",
+        "agent_run_id": record["agent_run_id"], "attempt_id": record["attempt_id"],
+    })
+    return SimpleNamespace(agent=agent, paths=paths, path=path, record=record, repo=repo, thread=thread,
+                           control_scope=control_service.GatewayControlScope("tester", "chat", "session"))
+
+
+def test_a_request_promoted_to_the_same_task_after_the_freeze_defers_its_refused_close(same_id, monkeypatch):
+    hot = same_id
+    freeze = stop_convergence.freeze_stop_manifest
+
+    def freeze_then_promote(*args, **kwargs):
+        manifest = freeze(*args, **kwargs)
+        # 原 worker 在冻结之后、关闭之前把请求以同一 ID 晋升为持久任务。
+        hot.agent.conversation_store.tasks.bind({"task_id": "message", "thread_id": hot.thread.thread_id,
+                                                 "status": "active"})
+        return manifest
+
+    monkeypatch.setattr(stop_convergence, "freeze_stop_manifest", freeze_then_promote)
+    closes = _refuse(monkeypatch, task_resources, "close_main_task_authority")
+    scope = replace(hot.control_scope, metadata={**hot.control_scope.metadata, "message_id": "stop-same-id"})
+    first = operations.execute_gateway_control_operation(
+        hot.agent, hot.paths, parse_conversation_control("/stop"), scope, command_text="/stop",
+    )
+    manifest = first.stop_manifest
+    assert manifest["candidates"]["roots"] == [] and "message" in manifest["candidates"]["requests"]
+    assert "acted_partial" not in manifest, first.result
+    assert manifest["pending_authority_close"] == [{
+        "target": "message", "mode": "promoted", "thread_id": hot.thread.thread_id, "task_id": "message",
+        "agent_run_id": hot.record["agent_run_id"], "attempt_id": hot.record["attempt_id"],
+        "link_status": "cancelled", "input_cleanup": False, "process_session_ids": None,
+    }]
+    assert _redo_keys(first.result) == ["message/authority_close"]
+
+    _commit_terminal(hot)
+    final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
+    assert final.state == "completed" and final.result["ok"] is True, final.result
+    assert len(closes) == 2 and hot.repo.get_attempt(hot.record["attempt_id"])["status"] == "cancelled"
+    assert hot.agent.conversation_store.tasks.load("message").status == "cancelled"
+
+
+def test_a_request_candidate_entry_without_an_exact_frozen_attempt_is_rejected(same_id):
+    hot = same_id
+    manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope, prepare_fence=True)
+    thread, run, attempt = hot.thread.thread_id, hot.record["agent_run_id"], hot.record["attempt_id"]
+    assert [thread, run, attempt] in manifest["stop_attempts"] and "message" in manifest["candidates"]["requests"]
+    entry = {"target": "message", "mode": "promoted", "thread_id": thread, "task_id": "message",
+             "agent_run_id": run, "attempt_id": attempt, "link_status": "cancelled", "input_cleanup": False,
+             "process_session_ids": None}
+    assert stop_convergence._valid_authority_close_entry(manifest, entry)
+    # 请求候选不能像已冻结的根那样留空代次，也不能带冻结范围之外的代次。
+    assert not stop_convergence._valid_authority_close_entry(manifest, {**entry, "agent_run_id": "", "attempt_id": ""})
+    assert not stop_convergence._valid_authority_close_entry(manifest, {**entry, "attempt_id": "other-attempt"})
+    assert not stop_convergence._valid_authority_close_entry(manifest, {**entry, "target": "other", "task_id": "other"})
+
+
+def test_a_transient_task_link_read_failure_in_the_redo_stays_pending(env, monkeypatch):
+    hot = env
+    _link_task(hot)
+    _write(hot.store, hot.scope, "bg-main")
+    closes = _refuse(monkeypatch, task_resources, "close_main_task_authority")
+    first = _stop(hot)
+    assert first.stop_manifest["pending_authority_close"]
+    _commit_terminal(hot)
+
+    link_path = hot.agent.conversation_store.tasks.storage.task_path("task")
+    real_read_text, redo = Path.read_text, control_service._redo_stop_authority_close
+    armed, faults = [], []
+
+    def read_text(self, *args, **kwargs):
+        if armed and self == link_path:
+            armed.clear()
+            faults.append(self)
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_read_text(self, *args, **kwargs)
+
+    def redo_with_cold_link(owner, entry, attempts):
+        if not faults:
+            # 链接缓存已被淘汰，本次重做须回盘读取，正好遇上描述符耗尽。
+            store_tasks._TASK_LINK_CACHE.pop(str(link_path), None)
+            armed.append(True)
+        try:
+            return redo(owner, entry, attempts)
+        finally:
+            armed.clear()
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(control_service, "_redo_stop_authority_close", redo_with_cold_link)
+    final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
+    assert faults == [link_path]
+    assert final.state == "completed" and final.result["ok"] is True, final.result
+    assert "authority_close" not in final.stop_manifest.get("fence_errors", {})
+    assert len(closes) == 2 and hot.cleaned == ["bg-main"] and _attempt_status(hot) == "cancelled"

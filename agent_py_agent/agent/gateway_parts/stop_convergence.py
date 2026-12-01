@@ -303,8 +303,10 @@ def defer_stop_authority_close(exc, *, target_id, mode, thread_id, task_id, bind
         if not run_id or not attempt_id or (run_id, attempt_id) not in targets.stop_attempts:
             return False
     if mode == "promoted":
-        if (task_id != target_id or target_id not in targets.candidates["roots"]
-                or link_status not in {"interrupted", "cancelled"} or process_session_ids is not None):
+        # 冻结时还只是请求候选、随后被原 worker 以同一 ID 晋升的根，只在带有冻结的精确代次时登记。
+        if (task_id != target_id or link_status not in {"interrupted", "cancelled"} or process_session_ids is not None
+                or target_id not in targets.candidates["roots"]
+                and not (run_id and target_id in targets.candidates["requests"])):
             return False
     elif mode != "unpromoted" or not run_id or target_id not in targets.candidates["requests"]:
         return False
@@ -350,10 +352,14 @@ def _valid_authority_close_entry(manifest, entry) -> bool:
         return False
     attempts = {tuple(row) for row in manifest.get("stop_attempts", ())}
     if entry["mode"] == "promoted":
-        return (target == task_id and target in manifest["candidates"]["roots"] and ids is None
-                and thread_id in manifest["thread_ids"] and entry["link_status"] in {"interrupted", "cancelled"}
-                and ((thread_id, run_id, attempt_id) in attempts if run_id
-                     else any(row[0] == thread_id for row in attempts)))
+        if not (target == task_id and ids is None and thread_id in manifest["thread_ids"]
+                and entry["link_status"] in {"interrupted", "cancelled"}):
+            return False
+        if target in manifest["candidates"]["roots"]:
+            return ((thread_id, run_id, attempt_id) in attempts if run_id
+                    else any(row[0] == thread_id for row in attempts))
+        # 冻结时的请求候选在冻结后以同一 ID 晋升：只认冻结 stop_attempts 里的精确代次，不接受留空代次。
+        return bool(run_id) and target in manifest["candidates"]["requests"] and (thread_id, run_id, attempt_id) in attempts
     claim = manifest.get("activated_first_claims", {}).get(target)
     return (entry["mode"] == "unpromoted" and bool(run_id) and target in manifest["candidates"]["requests"]
             and entry["link_status"] == "" and not entry["input_cleanup"]
