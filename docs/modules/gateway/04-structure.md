@@ -1067,6 +1067,17 @@ cli 目录内缺单位/缺说明的常数统一按生成器后缀表改名并补
 四份索引的键定义只有一处权威：`home_indexes.INDEX_KEY_FIELDS_BY_FILE`，写入侧与压缩侧都从它派生。
 手动 `home-index-rebuild --apply` 仍是权威修复工具，不变。
 
+**宿主级唯一压缩者**（WB-P1，2026-11-30）：四份共享索引的物理压缩不再挂在任何 owner 的维护里。各 owner 的
+`global_indexes` 存储通道（`home_index_rebuild.maintain_home_indexes_lane`）只做本 owner 的位置引用对账，对账走完即本轮完成；
+升级前留下的压缩游标（`{'compact': ..., 'file': 0|1}`）按完成收尾。压缩由 `home_index_compact.run_global_index_compaction_slice`
+承担：状态与选举锁在 `global_index/compaction_lane.json`（及其 `.lock`），非阻塞拿锁者推进同一份游标、拿不到只回
+`compactor_busy` 回执；`_GatewayOwnerMaintenanceController._tick_maintenance` 每拍在任何 owner 的 `maintenance.json` 锁之外、
+经同一后台提交门推进一页（不受 local/main 的 `retention.json` 到期约束），`maybe_run_cli_owner_maintenance` 在 CLI 准入后同样推进一页。
+开新一轮沿用 `should_compact`（64 MiB 下限、2 倍增长、6 小时冷却）；每页预算取 `retention_scan_slice_bytes` / `retention_scan_slice_ms`，
+不设条数上限；同一时刻至多一份文件在压。提交阶段不再因窗口期追加超过一片就整轮重扫：锁外按片把快照之后追加的完整行原字节接到输出，
+剩余尾差不超过一片才进共享追加锁核身份、接尾差并原子替换。某份文件的页出错时整组暂存删除、该文件按冷却期退避，其它文件照常轮到；
+陈旧暂存（含旧版各 owner 漂下的组）按原锁+年龄双门一次 scandir 清扫，最多每个冷却期一次；空闲调用只做 stat/sidecar 预检，不取锁、不扫目录。
+
 **维护状态只加键、不改旧键含义**（2026-09-29，基于 step16l、待合并）：`O/data/maintenance.json` 的 `status` / `last_success_at` 仍是旧汇总口径
 （有任何错误就 `policy_unavailable`）。「到底执行了没有」看三个新键：
 - `apply_outcome`：`applied` / `refused` / `legal_hold`，只由 `report.applied` 与 `legal_hold` 推出，不看错误列表；

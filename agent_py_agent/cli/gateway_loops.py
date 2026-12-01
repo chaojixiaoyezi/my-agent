@@ -5061,6 +5061,7 @@ class _GatewayOwnerMaintenanceController:
         )
         started = time.monotonic()
         deadline = started + _OWNER_MAINTENANCE_TICK_BUDGET_SECONDS
+        self._advance_global_index_compaction(current)
         self._fts_hint_not_before = None
         with fts_upgrade_tick_scope(deadline=deadline) as fts_budget:
             try:
@@ -5110,6 +5111,35 @@ class _GatewayOwnerMaintenanceController:
                     exhausted = True
                 if exhausted:
                     self._fts_hint_not_before = current + max(self.interval, FTS_UPGRADE_INTERVAL_SECONDS)
+
+    # LLM: 共享 global_index 的物理压缩是宿主级唯一通道（选举、游标与预算见 run_global_index_compaction_slice），每拍只推进一页：
+    #   在本拍任何 owner 的 maintenance.json 锁之外、不受 local/main 的 retention.json 到期约束，走与基础维护同一后台提交门。
+    #   提交门拒绝（重启/交接中）照原样上抛给 tick，其它失败只打印，不影响本拍 owner 维护；页出错（该文件已退避）打印回执错误。
+    # 函数用途: 推进一页宿主级共享索引压缩。
+    def _advance_global_index_compaction(self, current: float) -> None:
+        home = getattr(self, "_base_home", None)
+        if not isinstance(getattr(home, "global_index_dir", None), Path):
+            return
+        from ..agent.user_space.home_index_compact import run_global_index_compaction_slice
+
+        try:
+            receipt = self._commit_base_maintenance(
+                lambda: run_global_index_compaction_slice(
+                    home, now=current, config=getattr(self._base_agent, "config", None)),
+                watermark="global_index_compaction",
+            )
+        except BackgroundCommitRefused:
+            raise
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_owner_maintenance.global_index_compaction", "owner-maintenance", exc)
+            return
+        if receipt.get("errors"):
+            try:
+                print("[gateway-global-index-compaction] " + hot_json.dumps(
+                    {"errors": receipt["errors"], "deferred_reason": receipt.get("deferred_reason", "")},
+                    ensure_ascii=False, sort_keys=True), flush=True)
+            except Exception as print_exc:
+                loop_health.note_print_failure("gateway_owner_maintenance.global_index_compaction", print_exc)
 
     def _maintain_base_owner(self, current, reports, deadline):
         """原base入口共享一次机会，retention与idle两阶段轮转，均不在期限后新开。"""

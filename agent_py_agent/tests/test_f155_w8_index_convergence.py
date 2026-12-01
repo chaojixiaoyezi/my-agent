@@ -95,8 +95,10 @@ def test_sparse_long_history_bounds_visited_work(tmp_path):
     path.write_text((json.dumps(row) + '\n') * 36500)
     report = reconcile_home_index_page(home, owner_id=home.owner_id,
                                       budget=StorageLaneBudget(7, 4096, None))
-    assert report['items'] == 7
+    # 其它 owner 的行不占本 owner 的条数上限，本页只受字节预算约束（WB-P1）。
+    assert report['items'] == 0
     assert report['bytes'] <= 4096
+    assert json.loads(report['next_cursor'])['offset'] > 7 * len(json.dumps(row) + '\n')
     assert report['partial'] and report['next_cursor']
     second = reconcile_home_index_page(home, owner_id=home.owner_id, cursor=report['next_cursor'],
                                       budget=StorageLaneBudget(7, 4096, None))

@@ -101,10 +101,26 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
         require_agent_managed_owner_generation(agent, "request_admission")
     except Exception:
         return None
+    _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
         workflow_service=getattr(agent, 'business_workflow_scope_service', None), config=getattr(agent, "config", None))
+
+
+# LLM: 共享 global_index 的物理压缩是宿主级唯一通道：没有 Gateway 的 CLI 也要能把它推完，所以每次到点都在任何 owner 的
+#   maintenance.json 锁之外推进一页，与 Gateway 共用同一份游标和同一把非阻塞选举锁（拿不到即跳过，不重复做），不受本 owner
+#   retention.json 到期约束。普通失败只隔离，不改变 owner 维护的到期判断与返回值；两类执行合同错误照原规矩上抛。
+# 函数用途: CLI 维护入口推进一页宿主级共享索引压缩。
+def _advance_cli_global_index_compaction(home: MyAgentHomePaths, *, now: float | None, config: object) -> None:
+    from .home_index_compact import run_global_index_compaction_slice
+
+    try:
+        run_global_index_compaction_slice(home, now=now, config=config)
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        raise
+    except Exception:
+        return
 
 
 # LLM: status 保持旧口径；apply_outcome（applied / refused / legal_hold）、isolated_error_count 与 failed_action_count
@@ -346,7 +362,8 @@ def run_owner_retention_if_due(
         dropped_cache_keys, reclaim_error = ((0, "MEMORY_RETENTION_POLICY_MISSING")
                                              if _retention_policy_missing(retention)
                                              else _reclaim_text_vector_cache_orphans(home))
-        # 共享索引改走原storage lane的有界游标，不在维护热路径同步耗尽整文件。
+        # 共享索引的物理压缩由宿主级唯一通道（home_index_compact.run_global_index_compaction_slice）在任何 owner 的
+        #   维护锁之外分页推进，这里不再压缩；两个键保留旧口径（恒为空）。
         compacted, compact_failed = [], []
         # memory_archive 的已有文件靠 S2/S3 的"下次写入收紧"覆盖不到，挂进这里在 owner 维护
         # （默认每天一次）里收口；只收紧不放松、不跟随符号链接，结果原样写进维护状态。

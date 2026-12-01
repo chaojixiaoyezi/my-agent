@@ -480,10 +480,13 @@ def test_compact_state_survives_restart(tmp_path) -> None:
 
 
 def test_maintenance_compacts_oversized_index(tmp_path) -> None:
-    """经真实入口 run_owner_retention_if_due 压缩全局索引（不是只测模块函数）。"""
+    """经真实 CLI 维护入口压缩全局索引（不是只测模块函数）。共享索引的物理压缩由宿主级唯一通道承担，
+    不再挂在 owner 维护的 global_indexes 通道里（WB-P1）；完成记录在宿主通道状态与原 compact_state.json。"""
+    from types import SimpleNamespace
+
     from agent_py_agent.agent.io import append_jsonl as _append
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.owner_maintenance import maybe_run_cli_owner_maintenance
 
     home = ensure_my_agent_home(tmp_path / "home")
     tasks_path = home.global_index_active_tasks_jsonl
@@ -507,13 +510,15 @@ def test_maintenance_compacts_oversized_index(tmp_path) -> None:
         policy_path.write_text(json.dumps(policy), encoding="utf-8")
 
         marker_before = _latest_unique_refs(tasks_path, key_fields=TASK_KEY, limit=0)
+        lane_state = home.global_index_dir / "compaction_lane.json"
+        agent = SimpleNamespace(home_paths=home)
         for _ in range(256):
-            run_owner_retention_if_due(home, now=200_000, include_global_indexes=True)
-            marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
-            if "global_indexes" not in marker["storage_maintenance"].get("pending_kinds", []):
+            maybe_run_cli_owner_maintenance(agent, now=200_000)
+            if (tasks_path.stat().st_size < before_size and lane_state.exists()
+                    and not json.loads(lane_state.read_text(encoding="utf-8"))["cursor"]):
                 break
         else:
-            raise AssertionError("共享索引原预算续扫未完成")
+            raise AssertionError("宿主级共享索引压缩未完成")
         marker_after = _latest_unique_refs(tasks_path, key_fields=TASK_KEY, limit=0)
     finally:
         mod.COMPACT_MIN_BYTES = original_min
@@ -521,8 +526,8 @@ def test_maintenance_compacts_oversized_index(tmp_path) -> None:
     assert tasks_path.stat().st_size < before_size, "维护没有压缩这份索引"
     assert marker_after == marker_before, "压缩改变了读取结果"
 
-    state = json.loads((home.owner_data_dir / "maintenance.json").read_text(encoding="utf-8"))
-    assert state["storage_maintenance"]["lane_reports"]["global_indexes"]["complete"], "维护状态没有记录压缩完成"
+    recorded = json.loads((home.global_index_dir / "compact_state.json").read_text(encoding="utf-8"))
+    assert recorded["entries"][str(tasks_path)]["bytes"] == tasks_path.stat().st_size, "没有记录压缩完成"
 
 
 # ------------------------------------------------------------------ 内存上限（子进程实测）

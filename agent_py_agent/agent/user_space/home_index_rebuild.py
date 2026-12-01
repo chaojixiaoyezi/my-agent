@@ -311,9 +311,13 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
         result['errors'] = [{'code': 'INVALID_INDEX_CURSOR'}]
         return result
     paths = (home.global_index_active_tasks_jsonl, home.global_index_active_runs_jsonl)
+    # 条数上限只计本 owner 的行（以及跨页丢弃的超长行、撕裂尾行）：两份共享文件里其它 owner 的行与解析失败的坏行解析即跳过，
+    #   旧实现也计条数，让每个 owner 每 128 行就切一页（百 MB 级共享文件每 owner 每轮上千页）。它们照计字节，本页仍受字节与时间片约束。
     # 预算只在本页已前进至少一行后生效；否则时间片在首行前耗尽会让同一游标永远原样返回。
+    advanced = 0
+
     def spent():
-        return bool(result['items']) and budget.exhausted(result['items'], result['bytes'])
+        return bool(advanced) and budget.exhausted(result['items'], result['bytes'])
 
     while phase < len(paths) and result['items'] < cap and not spent():
         path = paths[phase]
@@ -350,6 +354,7 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
                     if progress.get('discard'):
                         # 上页遇到超整页预算的单行：只丢弃到下一个换行，不解析、不当删除证明。
                         offset += len(raw)
+                        advanced += 1
                         result['items'] += 1
                         if raw.endswith(b'\n'):
                             progress = {key: value for key, value in progress.items() if key != 'discard'}
@@ -358,23 +363,25 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
                         if raw and offset + len(raw) >= end:
                             # 冻结 end 处没有换行的尾行（撕裂写或写入中）：越过它，留给下一轮新游标重读。
                             code, offset = 'INDEX_TAIL_INCOMPLETE', end
-                        elif result['items'] == 0:
+                        elif advanced == 0:
                             # 单行超过整页字节预算：跨页丢弃到换行，保证游标前进。
                             code, offset = 'INDEX_ROW_EXCEEDS_SLICE', offset + len(raw)
                             progress = dict(progress, discard=True)
                         else:
                             break  # 本页剩余字节不够读完下一行；下页从同一偏移继续，不算错误。
+                        advanced += 1
                         result['items'] += 1
                         result['unknown'] += 1
                         if len(result['errors']) < 16:
                             result['errors'].append({'code': code, 'phase': phase, 'offset': offset})
                         continue
                     offset = source.tell()
-                    result['items'] += 1
+                    advanced += 1
                     try:
                         row = json.loads(raw)
                         if row.get('owner_id') != owner_id:
                             continue
+                        result['items'] += 1
                         root = Path(row['task_path']) if phase == 0 else Path(row['run_path']).parent
                         root.resolve().relative_to(owner_root.resolve())
                         state_path = root / 'work' / 'state.json'
@@ -449,34 +456,24 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
     return result
 
 
+# LLM: 本通道只做本 owner 的位置引用对账，对账走完即本轮完成。四份共享文件的物理压缩改由宿主级唯一通道
+#   home_index_compact.run_global_index_compaction_slice 承担：各 owner 不再各开分拍暂存、各自全量扫并替换同一份共享文件。
+#   升级前留下的压缩游标（{'compact': ..., 'file': 0|1}，只在对账走完后才会出现）按本轮已完成收尾；它引用的暂存组由宿主通道
+#   沿原锁+年龄双门清扫。旧对账游标（{'page': ...}）原样续扫。
 def maintain_home_indexes_lane(request) -> dict:
     """协调器沿原提交门处理当前 owner；不枚举其它 owner 或启动 Agent。"""
     if request.kind != 'global_indexes' or request.include_global_indexes is not True:
         return dict(cursor=request.cursor, complete=False, items=0, bytes=0,
                     deferred_reason='global_indexes_not_enabled')
     if 'compact' in request.cursor:
-        from .home_index_compact import compact_index_page
-        phase = int(request.cursor.get('file', 0))
-        paths = (request.home.global_index_active_tasks_jsonl, request.home.global_index_active_runs_jsonl)
-        if phase not in (0, 1):
-            return dict(cursor={}, complete=False, items=0, bytes=0,
-                        errors=[{'code': 'INVALID_COMPACT_FILE_CURSOR'}])
-        receipt = request.run_write(lambda: compact_index_page(
-            paths[phase], cursor=request.cursor.get('compact') or {}, budget=request.budget,
-        ))
-        if receipt['complete']:
-            receipt['complete'] = phase == 1
-            receipt['cursor'] = {} if phase == 1 else {'compact': {}, 'file': 1}
-        else:
-            receipt['cursor'] = {'compact': receipt['cursor'], 'file': phase}
-        return receipt
+        return dict(cursor={}, complete=True, items=0, bytes=0)
     report = reconcile_home_index_page(
         request.home, owner_id=request.home.owner_id, apply=True,
         cursor=str(request.cursor.get('page') or ''), budget=request.budget,
         commit_transition=request.run_write,
     )
-    return dict(cursor={'page': report['next_cursor']} if report['next_cursor'] else {'compact': {}, 'file': 0},
-                complete=False, items=report['items'], bytes=report['bytes'],
+    return dict(cursor={'page': report['next_cursor']} if report['next_cursor'] else {},
+                complete=not report['next_cursor'], items=report['items'], bytes=report['bytes'],
                 protected=report['protected'], errors=report['errors'])
 
 

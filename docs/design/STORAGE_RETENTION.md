@@ -242,6 +242,9 @@ RD-01 的未接线 `common/rotating_log.py` 和专用测试已物理退役，历
   不再误删。
 - 方向 2 的一部分：global_index 的 active_tasks / active_runs / active_agents / owners 四个只追加索引，在维护里按 key 重写压缩
   （`home_index_compact`）：文件不小于 64 MiB、且不小于上次压缩后大小的 2 倍、距上次压缩满 6 小时才动。
+  2026-11-30（WB-P1）起压缩只有一个宿主级压缩者 `run_global_index_compaction_slice`（状态与选举锁在
+  `global_index/compaction_lane.json`），由 Gateway 维护拍与 CLI 维护入口分页推进，四份文件都覆盖；各 owner 的 `global_indexes`
+  通道只做本 owner 的引用对账。
   生产首次压缩（09-29 03:57，owner `5324eb9ef8b6` 的维护）：三份索引 355/282/284 MB → 41/56/55 MB，读取侧逐 key 核对 0 差异，派发未受影响
   （证据 `~/.my-agent/releases/step16i-df0114f2/first-maintenance/`）。
 - 首跑积压的处理方式：`tmp`（7 天）、`cache`（30 天）、`curator_run`（90 天）、`daily`（365 天）、`compact`（365 天）按 mtime 直接删除；
