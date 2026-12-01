@@ -47,7 +47,9 @@ def handle_client_my_permissions(handler, server) -> None:
     reader = tools.runtime_snapshot if callable(getattr(tools, "runtime_snapshot", None)) else None
     config = getattr(agent, "config", None) if agent is not None else None
     try:
-        snapshot = build_effective_permissions(home, config if config is not None else base.config,
+        if config is None:
+            config = _cold_owner_config(base, owner)
+        snapshot = build_effective_permissions(home, config,
                                                tool_snapshot_reader=reader,
                                                owner_policy=getattr(agent, "owner_policy", None) if agent is not None else None)
     except (OSError, RuntimeError, TypeError, AttributeError, ValueError, KeyError) as error:
@@ -100,6 +102,20 @@ def _resident_owner_agent(base, owner):
         return _resolve_loaded_request_agent_for_owner(base, owner)
     except (HostAPIError, PermissionError, RuntimeError, ValueError, AttributeError, TypeError):
         return None
+
+
+# LLM: 冷 owner 不构造 Agent，按运行时同口径取配置：已登记的本地普通用户用受管运行配置（白名单字段，不继承宿主的
+#   allowed_private_hosts / access_mode / path_access_mode），其余 owner 的运行配置只替换 owner 字段，沿用宿主配置即可；
+#   账号登记不可读时 HostAPIError（ValueError 子类）上抛，由调用方回 503 SELF_MAP_SOURCE_UNAVAILABLE，不用宿主配置推测。
+# 函数用途: 返回冷 owner 的有效权限快照应使用的配置。
+def _cold_owner_config(base, owner):
+    from ..settings.model_scope import deployment_model_config
+    from .managed_owner_runtime import managed_local_user_id, managed_owner_config
+
+    root = base.home_paths.root
+    if managed_local_user_id(root, owner) is not None:
+        return managed_owner_config(root, owner, deployment_model_config(base))
+    return base.config
 
 
 # LLM: 拒绝回执统一带原因码、未开始副作用与下一步；不回显参数值、路径或异常正文。

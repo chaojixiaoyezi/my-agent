@@ -310,6 +310,51 @@ def test_secrets_admin_paths_and_cold_owner_state_are_not_disclosed(env):
     assert not (env.root / "owners" / "providers" / "feishu" / "users" / "ou-cold").exists()
 
 
+# 冷的已登记本地普通用户：快照按其受管运行配置构建（不继承宿主 allowed_private_hosts / access_mode / path_access_mode），
+#   与常驻时一致；账号登记不可读时不回落成宿主配置。
+def test_cold_registered_local_user_uses_its_managed_runtime_config(env):
+    import dataclasses
+
+    from agent_py_agent.agent.gateway_parts.managed_owner_runtime import managed_owner_config
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    env.base.config = dataclasses.replace(env.base.config, access_mode="full-access", path_access_mode="full")
+    env.lifecycle.create("carol", idempotency_key="wi201-create-carol")
+    cold = _route(env, "carol", "local")
+    assert cold["private_hosts"]["count"] == 0 and _PRIVATE_HOST not in json.dumps(cold)
+    assert cold["filesystem"]["owner_wall"] is True and cold["filesystem"]["access_mode"] == "workspace-write"
+    assert cold["filesystem"]["path_access_mode"] == "normal"
+    permissions_json = env.lifecycle.store.owner_home("carol").permissions_json
+    permissions = json.loads(permissions_json.read_text())
+    permissions["network"] = {"enabled": True, "egress": {"mode": "public_only", "allow": []}}
+    _write_json(permissions_json, permissions)
+    cold = _route(env, "carol", "local")
+    assert cold["private_hosts"]["applies_to_owner"] is True and cold["private_hosts"]["entries"] == []
+    assert _PRIVATE_HOST not in json.dumps(cold)
+    owner = OwnerIdentity.local_user("carol")
+    config = dataclasses.replace(managed_owner_config(env.root, owner, env.base.config), model_backend="echo",
+                                 execution_mode="local_unmanaged")
+    resident = SimpleAgent(config, env.root.parent / "workspace-carol")
+    try:
+        env.base._managed_owner_pool.agents[("local", "user", "carol")] = resident
+        warm = _route(env, "carol", "local")
+        assert warm["capabilities"]["state"] != "not_observed"
+        # 只有能力分块（常驻才可观测）与 owner 策略来源标注（常驻冻结 / 冷读文件）按设计不同。
+        assert warm["filesystem"].pop("owner_policy_source") == "resident_agent"
+        cold["filesystem"].pop("owner_policy_source")
+        assert {key: value for key, value in warm.items() if key != "capabilities"} == {
+            key: value for key, value in cold.items() if key != "capabilities"}
+    finally:
+        env.base._managed_owner_pool.agents.pop(("local", "user", "carol"), None)
+        close = getattr(resident, "close", None)
+        if callable(close):
+            close()
+    (env.root / "local_users" / "carol.json").write_text("{", encoding="utf-8")
+    status, body = env.request("GET", user="carol", channel="local")
+    assert status != 200 or _PRIVATE_HOST not in json.dumps(body), body
+    assert status in {403, 503}, body
+
+
 def test_child_caller_sees_only_the_frozen_boundary_item(env):
     agent = env.agent("feishu", "user", "ou-parent")
     agent._current_run_params = RunParams(task_attributes={"parent_run_id": "run-parent-201"})
