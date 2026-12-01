@@ -636,7 +636,9 @@ def test_w21_digest_work_is_outside_cache_lock_and_concurrent_results_match(dige
     def checked(value):
         lock = getattr(digest_cache, "_CACHE_LOCK", None)
         assert lock is not None, "缺少LRU锁"
-        assert lock.acquire(blocking=False), "不能在LRU锁内做JSON/SHA256"
+        # LLM: 4 线程并发时别的线程可合法短暂持锁；非阻塞探测在 3.14t 上必误报。限时阻塞获取只在本线程已持有
+        #   该不可重入锁时超时失败，仍能抓住“锁内做摘要”的错误接线。
+        assert lock.acquire(timeout=2.0), "不能在LRU锁内做JSON/SHA256"
         lock.release()
         return original(value)
 
