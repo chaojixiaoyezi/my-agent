@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import stat
 import threading
 import time
@@ -14,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common.cache_freshness import cache_entry_trustworthy
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import (
     locked_json_path,
 )
@@ -58,6 +60,7 @@ _PERSONA_DOC_CACHE_LOCK = threading.Lock()
 _LAZY_IMPORT_LOCK = threading.Lock()
 _SCAN_MEMORY_CONTENT: Any = None
 _MANAGED_GOVERNANCE_FNS: tuple[Any, Any] | None = None
+_STDLIB_PATH_READ_BYTES = Path.read_bytes
 
 
 def _get_scan_memory_content():
@@ -379,55 +382,60 @@ class PersonaRepository:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
             resolved_key = str(path.resolve(strict=False))
             max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
+            factory_stamp: tuple[object, ...] | None = _agents_factory_cache_stamp(self) if target == "agents" else ()
+            cached: PersonaDocumentSnapshot | None = None
             if (
-                stat.S_ISREG(info.st_mode)
+                factory_stamp is not None
+                and stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1
                 and cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns))
             ):
                 cache_key = (
                     resolved_key,
                     target,
-                    info.st_dev,
-                    info.st_ino,
-                    info.st_size,
-                    info.st_mtime_ns,
-                    info.st_ctime_ns,
+                    *cache_stat_signature(info),
                     max_chars_key,
+                    factory_stamp,
                 )
+                # 锁内只做纯内存缓存命中与LRU维护，严禁在持锁期间做任何治理或文件I/O。
                 with _PERSONA_DOC_CACHE_LOCK:
                     cached = _PERSONA_DOC_CACHE.get(cache_key)
                     if cached is not None:
                         _PERSONA_DOC_CACHE.move_to_end(cache_key)
-                        return prepend_managed_persona_base(self, target, cached)
+            if cached is not None:
+                return prepend_managed_persona_base(self, target, cached)
             with locked_json_path(path):
-                snapshot = _load_persona_unlocked(self, target)
-                if snapshot.diagnostic.state not in {"io", "security"}:
+                factory_stamp_before = _agents_factory_cache_stamp(self) if target == "agents" else ()
+                snapshot, read_stat = _load_persona_unlocked_with_stat(self, target)
+                if snapshot.diagnostic.state not in {"io", "security"} and read_stat is not None:
                     try:
                         post_info = path.lstat()
                     except OSError:
                         post_info = None
+                    post_factory_stamp = _agents_factory_cache_stamp(self) if target == "agents" else ()
+                    # 仅当真正读取的FD代次指纹与读后路径lstat、工厂账本印记完全一致且离开2秒窗口时才入缓存。
                     if (
                         post_info is not None
                         and stat.S_ISREG(post_info.st_mode)
                         and post_info.st_nlink == 1
+                        and cache_stat_signature(read_stat) == cache_stat_signature(post_info)
                         and cache_entry_trustworthy(max(post_info.st_mtime_ns, post_info.st_ctime_ns))
+                        and factory_stamp_before is not None
+                        and post_factory_stamp == factory_stamp_before
                     ):
                         post_key = (
                             resolved_key,
                             target,
-                            post_info.st_dev,
-                            post_info.st_ino,
-                            post_info.st_size,
-                            post_info.st_mtime_ns,
-                            post_info.st_ctime_ns,
+                            *cache_stat_signature(post_info),
                             max_chars_key,
+                            post_factory_stamp,
                         )
                         with _PERSONA_DOC_CACHE_LOCK:
                             _PERSONA_DOC_CACHE[post_key] = snapshot
                             _PERSONA_DOC_CACHE.move_to_end(post_key)
                             while len(_PERSONA_DOC_CACHE) > _PERSONA_DOC_CACHE_MAX_ENTRIES:
                                 _PERSONA_DOC_CACHE.popitem(last=False)
-                return prepend_managed_persona_base(self, target, snapshot)
+            return prepend_managed_persona_base(self, target, snapshot)
         except (PersonaSecurityError, OSError) as exc:
             state = "security" if isinstance(exc, PersonaSecurityError) else "io"
             return PersonaDocumentSnapshot(target, "", PersonaLoadDiagnostic(target=target, state=state, detail=str(exc)))
@@ -1592,29 +1600,107 @@ def _restore_persona_mutation_files(path: Path, prepared: _PreparedPersonaMutati
         rollback_snapshots(state[1])
 
 
+# 函数用途: 采样影响出厂AGENTS投影的来源配置与版本账本指纹；任一状态处于2秒窗口内或不可核验时返回None以跳过缓存。
+def _agents_factory_cache_stamp(repository: PersonaRepository) -> tuple[object, ...] | None:
+    if repository.paths["agents"] != repository.owner_home / "AGENTS.md":
+        return ("non_default_path",)
+    persona_dir = repository.versions_path.parent
+    try:
+        dir_info = persona_dir.lstat()
+    except FileNotFoundError:
+        return ("no_persona_dir",)
+    except OSError:
+        return None
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        return None
+    try:
+        src_info = (persona_dir / "agents_source.json").lstat()
+    except FileNotFoundError:
+        src_part: tuple[object, ...] = ("missing",)
+    except OSError:
+        return None
+    else:
+        if not cache_entry_trustworthy(max(src_info.st_mtime_ns, src_info.st_ctime_ns)):
+            return None
+        src_part = ("present", cache_stat_signature(src_info))
+    try:
+        versions_info = repository.versions_path.lstat()
+    except FileNotFoundError:
+        versions_part: tuple[object, ...] = ("missing",)
+    except OSError:
+        return None
+    else:
+        if not stat.S_ISREG(versions_info.st_mode) or versions_info.st_nlink != 1:
+            return None
+        if not cache_entry_trustworthy(max(versions_info.st_mtime_ns, versions_info.st_ctime_ns)):
+            return None
+        versions_part = ("present", cache_stat_signature(versions_info))
+    return ("default_path", (dir_info.st_dev, dir_info.st_ino), src_part, versions_part)
+
+
 # LLM: 调用者持目标锁；原始字节摘要只用于已知工厂投影，诊断/CAS保留旧换行口径，来源服务仍走原同步。
-# 函数用途: 在一致原件上安全加载并可选投影工厂种子，不修改文件或重复取锁。
-def _load_persona_unlocked(self, target: str) -> PersonaDocumentSnapshot:
+# 函数用途: 在一致原件上安全加载并可选投影工厂种子，并返回实际读取FD的stat身份供缓存一致性核验。
+def _load_persona_unlocked_with_stat(self, target: str) -> tuple[PersonaDocumentSnapshot, os.stat_result | None]:
     if target == "agents" and self.agents_source is not None:
-        return _load_agents_source_document(self)
+        return _load_agents_source_document(self), None
     try:
         path = self.path_for(target)
     except PersonaSecurityError as exc:
-        return _empty_persona_snapshot(target, "security", str(exc))
-    if not path.exists():
-        return _empty_persona_snapshot(target, "missing")
+        return _empty_persona_snapshot(target, "security", str(exc)), None
     try:
-        if path.is_symlink() or not path.is_file():
-            return _empty_persona_snapshot(target, "security", "persona source must be a regular file, not a symlink")
-        stat = path.stat()
-        if stat.st_size > _MAX_PERSONA_FILE_BYTES:
-            return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", int(stat.st_size))
-        data = path.read_bytes()
-        raw = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        return _empty_persona_snapshot(target, "io", str(exc))
+        lstat_info = path.lstat()
+    except FileNotFoundError:
+        return _empty_persona_snapshot(target, "missing"), None
+    except OSError as exc:
+        return _empty_persona_snapshot(target, "io", str(exc)), None
+    if stat.S_ISLNK(lstat_info.st_mode) or not stat.S_ISREG(lstat_info.st_mode):
+        return _empty_persona_snapshot(target, "security", "persona source must be a regular file, not a symlink"), None
+    if lstat_info.st_size > _MAX_PERSONA_FILE_BYTES:
+        return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", int(lstat_info.st_size)), None
+    if getattr(type(path), "read_bytes", None) is not _STDLIB_PATH_READ_BYTES:
+        try:
+            data = path.read_bytes()
+            if len(data) > _MAX_PERSONA_FILE_BYTES:
+                return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", len(data)), None
+            post_fstat = path.lstat()
+            raw = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeDecodeError) as exc:
+            return _empty_persona_snapshot(target, "io", str(exc)), None
+        pre_fstat = lstat_info
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return _empty_persona_snapshot(target, "missing"), None
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.EMLINK}:
+                return _empty_persona_snapshot(target, "security", "persona source must be a regular file, not a symlink"), None
+            return _empty_persona_snapshot(target, "io", str(exc)), None
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                pre_fstat = os.fstat(handle.fileno())
+                if not stat.S_ISREG(pre_fstat.st_mode):
+                    return _empty_persona_snapshot(target, "security", "persona source must be a regular file, not a symlink"), None
+                if pre_fstat.st_size > _MAX_PERSONA_FILE_BYTES:
+                    return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", int(pre_fstat.st_size)), None
+                data = handle.read(_MAX_PERSONA_FILE_BYTES + 1)
+                if len(data) > _MAX_PERSONA_FILE_BYTES:
+                    return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", len(data)), None
+                post_fstat = os.fstat(handle.fileno())
+            raw = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeDecodeError) as exc:
+            return _empty_persona_snapshot(target, "io", str(exc)), None
+    read_stat = post_fstat if cache_stat_signature(pre_fstat) == cache_stat_signature(post_fstat) else None
     projected = _factory_agents_prompt(self, raw, hashlib.sha256(data).hexdigest()) if target == "agents" else raw
-    return _loaded_persona_snapshot(target, raw, stat, getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars), prompt_content=projected)
+    snapshot = _loaded_persona_snapshot(target, raw, post_fstat, getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars), prompt_content=projected)
+    return snapshot, read_stat
+
+
+# LLM: 调用者持目标锁；原始字节摘要只用于已知工厂投影，诊断/CAS保留旧换行口径，来源服务仍走原同步。
+# 函数用途: 在一致原件上安全加载并可选投影工厂种子，不修改文件或重复取锁。
+def _load_persona_unlocked(self, target: str) -> PersonaDocumentSnapshot:
+    return _load_persona_unlocked_with_stat(self, target)[0]
 
 
 # LLM: 保持缺失/拒绝/I/O诊断不返回正文，尺寸字段只在已读stat时提供。
