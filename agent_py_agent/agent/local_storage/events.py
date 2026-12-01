@@ -91,23 +91,36 @@ def _event_line_day(line: bytes) -> str | None:
     return _event_line_facts(line)[0]
 
 
-def _tail_complete_line(handle, size: int) -> bytes | None:
-    """只在尾部 64 KiB 窗口内找最后一个完整行；被窗口截断的行返回 None。"""
-    offset = max(0, size - 64 * 1024)
+def _tail_complete_line(handle, size: int, *, max_scan_bytes: int = 64 * 1024) -> bytes | None:
+    """在有界尾部窗口内找最后一个完整行；超过窗口上限仍无完整行返回 None。"""
+    cap = min(size, max_scan_bytes)
+    if cap <= 0:
+        return None
+    step = min(64 * 1024, cap)
+    offset = size - step
     handle.seek(offset)
-    tail = handle.read(64 * 1024)
-    end = tail.rfind(b"\n")
-    if end < 0:
-        return None
-    start = tail.rfind(b"\n", 0, end) + 1
-    if start == 0 and offset > 0:
-        return None
-    return tail[start:end]
+    buf = handle.read(step)
+    scanned = len(buf)
+    while True:
+        end = buf.rfind(b"\n")
+        if end >= 0:
+            start = buf.rfind(b"\n", 0, end) + 1
+            if start > 0 or offset == 0:
+                return buf[start:end]
+        if offset == 0 or scanned >= cap:
+            return None
+        chunk_size = min(64 * 1024, offset, cap - scanned)
+        offset -= chunk_size
+        handle.seek(offset)
+        prefix = handle.read(chunk_size)
+        if not prefix:
+            return None
+        scanned += len(prefix)
+        buf = prefix + buf
 
 
-# LLM: S2-1：调用方持原 JSONL 锁、刚 rename 完；只读新封存段的首行与尾窗（各至多 64KiB）。失败只少一份按量证明
-#   （该段只走按龄规则），绝不让事件写入失败。整段行数与校验和不在这里算：那要在事件写路径里多读一遍整段；
-#   按量证明由维护通道逐行读一次，核对这里记下的身份、字节数、mtime 和首尾 event_id。
+# LLM: S2-1：调用方持原 JSONL 锁、刚 rename 完；只读新封存段的首尾有界窗口（常见 <=64KiB，单行超大时至多读到片预算）。
+#   边界不可证时不猜边界（写 boundary_proven=False 保守 manifest，禁止按量删除、仅允许按龄整段扫描），绝不让写入失败。
 # 函数用途: 为刚封存的段写同目录小 manifest；没有本库身份时不写。
 def write_event_segment_manifest_unlocked(segment: Path, identity: str) -> None:
     if not identity:
@@ -115,12 +128,18 @@ def write_event_segment_manifest_unlocked(segment: Path, identity: str) -> None:
     try:
         info = os.stat(segment, follow_symlinks=False)
         with segment.open("rb") as handle:
-            first_day, first_event_id = _event_line_facts(handle.readline(64 * 1024))
-            tail_line = _tail_complete_line(handle, info.st_size)
-        if tail_line is None:
-            return
-        last_day, last_event_id = _event_line_facts(tail_line)
+            first_line = handle.readline(STORAGE_LANE_SLICE_BYTES)
+            first_day, first_event_id = (
+                _event_line_facts(first_line) if first_line.endswith(b"\n") else (None, "")
+            )
+            tail_line = _tail_complete_line(
+                handle, info.st_size, max_scan_bytes=STORAGE_LANE_SLICE_BYTES,
+            )
+        last_day, last_event_id = (
+            _event_line_facts(tail_line) if tail_line is not None else (None, "")
+        )
         if first_day is None or last_day is None or not first_event_id or not last_event_id:
+            # 边界超过有界读窗或缺少可验证身份/时间时，不写按量 manifest；该段保守走按龄规则，不误删也不阻塞目录清理。
             return
         write_private_json_file_atomic_unlocked(event_segment_manifest_path(segment), {
             "schema": EVENT_SEGMENT_MANIFEST_SCHEMA, "db_identity": identity, "segment": segment.name,
@@ -129,6 +148,44 @@ def write_event_segment_manifest_unlocked(segment: Path, identity: str) -> None:
             "rotated_at": time.time()})
     except OSError:
         return
+
+
+def _segment_target_path(segment_dir: Path, day: str, number: int) -> Path:
+    suffix = f".{number}" if number else ""
+    return segment_dir / f"{day}{suffix}.jsonl"
+
+
+def _next_event_segment_target_unlocked(
+    segment_dir: Path, day: str, *, allow_unbounded: bool,
+) -> Path | None:
+    """不枚举历史目录，分配未占用的同日封存文件名；达到同日字节上限时突破 128 后缀限制。"""
+    for number in range(STORAGE_LANE_SLICE_ENTRIES + 1):
+        target = _segment_target_path(segment_dir, day, number)
+        if not os.path.lexists(target):
+            return target
+    if not allow_unbounded:
+        return None
+    # 129 个基础槽位已满时，用指数+二分探测 O(log N) 找空闲数字后缀，避免扫目录或线性探测。
+    start = STORAGE_LANE_SLICE_ENTRIES + 1
+    first_extra = _segment_target_path(segment_dir, day, start)
+    if not os.path.lexists(first_extra):
+        return first_extra
+    lo = start
+    step = 2
+    while True:
+        probe = lo + step
+        if not os.path.lexists(_segment_target_path(segment_dir, day, probe)):
+            hi = probe
+            break
+        lo = probe
+        step *= 2
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if os.path.lexists(_segment_target_path(segment_dir, day, mid)):
+            lo = mid
+        else:
+            hi = mid
+    return _segment_target_path(segment_dir, day, hi)
 
 
 def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
@@ -158,26 +215,33 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
                     _event_first_day_cache = {identity: first_day}
             if first_day == today:
                 return None
-        tail_line = _tail_complete_line(handle, info.st_size)
-        last_day = _event_line_day(tail_line) if tail_line is not None else None
-    if last_day is None:
-        return None
+            tail_line = _tail_complete_line(handle, info.st_size)
+            last_day = _event_line_day(tail_line) if tail_line is not None else None
+            if last_day is None:
+                return None
+        else:
+            tail_line = _tail_complete_line(
+                handle, info.st_size, max_scan_bytes=STORAGE_LANE_SLICE_BYTES,
+            )
+            last_day = _event_line_day(tail_line) if tail_line is not None else None
+            if last_day is None:
+                # 单行超大或尾部残缺时仍必须按字节上限封存，保守取不早于今日的日期以免误过期。
+                last_day = max(today, _date_key(time.time()))
     segment_dir = event_segments_dir(events_path)
     ensure_private_dir(segment_dir)
-    # 不扫封存历史，只探测固定数量的同日名字，锁保持在活动文件旁车上。
-    for number in range(STORAGE_LANE_SLICE_ENTRIES + 1):
-        suffix = f".{number}" if number else ""
-        target = segment_dir / f"{last_day}{suffix}.jsonl"
-        if not os.path.lexists(target):
-            # 沿用原追加的权限收紧，避免宽权限旧流被 rename 后跳过这一步。
-            _tighten_private_file(events_path)
-            os.rename(events_path, target)
-            with _EVENT_FIRST_DAY_CACHE_LOCK:
-                _event_first_day_cache = {
-                    key: value for key, value in _event_first_day_cache.items() if key != identity
-                }
-            return target
-    return None
+    target = _next_event_segment_target_unlocked(
+        segment_dir, last_day, allow_unbounded=same_day_due,
+    )
+    if target is None:
+        return None
+    # 沿用原追加的权限收紧，避免宽权限旧流被 rename 后跳过这一步。
+    _tighten_private_file(events_path)
+    os.rename(events_path, target)
+    with _EVENT_FIRST_DAY_CACHE_LOCK:
+        _event_first_day_cache = {
+            key: value for key, value in _event_first_day_cache.items() if key != identity
+        }
+    return target
 
 
 # LLM: 默认追加自取锁不变；C内部append固定原events_path/已持原锁，维护仅由显式有界周期调用。

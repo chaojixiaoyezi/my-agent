@@ -93,7 +93,8 @@ def open_segment(path: Path):
     return handle, info
 
 
-# LLM: 只读尾窗；尾窗不足本拍余量时返回 (None, 0) 留给下一拍。缺换行、坏 JSON、缺 event_id 或时间都按坏段处理。
+# LLM: 优先只读 64KiB 尾窗；合法大事件行超过 64KiB 时在预算与片上限内续读找完整行起始，
+#   预算不足返回 (None, scanned) 保守留给下拍，绝不把大事件误判为坏段隔离。
 # 函数用途: 返回段尾一行的 (event_id, created_at 秒) 与本次读取字节数。
 def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | None, int]:
     handle, info = open_segment(path)
@@ -103,20 +104,47 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
             return None, 0
         offset = info.st_size - amount
         handle.seek(offset)
-        tail = handle.read(amount)
+        buf = handle.read(amount)
+        scanned = len(buf)
+        end = buf.rfind(b"\n")
+        if end < 0 or end != len(buf) - 1:
+            error = EventSegmentCorrupt("incomplete event segment tail")
+            error.scanned_bytes = scanned
+            raise error
+        start = buf.rfind(b"\n", 0, end) + 1
+        cap = min(max_bytes, STORAGE_LANE_SLICE_BYTES)
+        while offset > 0 and start == 0:
+            if scanned >= cap:
+                if max_bytes < STORAGE_LANE_SLICE_BYTES:
+                    return None, scanned
+                error = EventSegmentCorrupt("event segment line exceeds the slice byte budget")
+                error.scanned_bytes = scanned
+                raise error
+            step = min(EVENT_SEGMENT_TAIL_WINDOW_BYTES, offset, cap - scanned)
+            offset -= step
+            handle.seek(offset)
+            prefix = handle.read(step)
+            if not prefix:
+                break
+            scanned += len(prefix)
+            buf = prefix + buf
+            end = len(buf) - 1
+            start = buf.rfind(b"\n", 0, end) + 1
+        if offset > 0 and start == 0:
+            if max_bytes < STORAGE_LANE_SLICE_BYTES:
+                return None, scanned
+            error = EventSegmentCorrupt("incomplete event segment tail")
+            error.scanned_bytes = scanned
+            raise error
     try:
-        end = tail.rfind(b"\n")
-        start = tail.rfind(b"\n", 0, end) + 1
-        if end < 0 or end != len(tail) - 1 or (offset and start == 0):
-            raise EventSegmentCorrupt("incomplete event segment tail")
-        event_id, created_at = _line_facts(tail[start:end])
+        event_id, created_at = _line_facts(buf[start:end])
         if created_at is None:
             raise EventSegmentCorrupt("event segment tail has no valid created_at")
     except EventSegmentCorrupt as error:
         # 坏尾也计入本次有界读取量，不把解析失败当作零成本。
-        error.scanned_bytes = amount
+        error.scanned_bytes = scanned
         raise
-    return (event_id, created_at), amount
+    return (event_id, created_at), scanned
 
 
 # LLM: Q-16：段尾在窗口内就足以保留整段，尾已过期还要整段扫描。只对大于尾窗、且不在续扫中的段先读尾窗：
@@ -129,7 +157,7 @@ def segment_tail_precheck(
         return "scan", 0
     facts, scanned = segment_tail_facts(path, max_bytes)
     if facts is None:
-        return "partial", 0
+        return "partial", scanned
     return ("retained" if facts[1] >= age_before else "scan"), scanned
 
 
@@ -159,6 +187,8 @@ def read_segment_manifest(segment: Path) -> dict | None:
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
     if not isinstance(manifest, dict) or manifest.get("schema") != EVENT_SEGMENT_MANIFEST_SCHEMA:
+        return None
+    if manifest.get("boundary_proven") is False:
         return None
     if manifest.get("segment") != segment.name:
         return None
