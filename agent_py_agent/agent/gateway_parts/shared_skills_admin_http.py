@@ -13,7 +13,7 @@ from .network_egress_admin_http import _dispatch
 #   存储失败可能已写部分派生文件，effect 记 unknown；刷新幂等，可直接重试。
 # 函数用途: 执行一次共享技能刷新并写审计，返回回执；存储失败映射为可重试的结构化错误。
 def _refresh(server, root, handler):
-    from ..agent_core.audit_dispatch import audit_admin_action
+    from ..audit.logger import audit_admin_action
     from ..user_space.home_layout import home_paths, refresh_shared_skill_index
 
     middleware = handler._auth_middleware

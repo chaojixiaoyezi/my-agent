@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import threading
-
 # 特权工具 → 取作审计 target 的候选参数键(按序取第一个存在的)
 _PRIVILEGED_TARGETS = {
     "run_command": ("command",),
@@ -21,10 +19,6 @@ _PRIVILEGED_TARGETS = {
     "apply_patch": ("path", "patch"),
     "web_fetch": ("url", "urls"),
 }
-
-_LOGGERS: dict[str, object] = {}
-_LOCK = threading.Lock()
-
 
 def audit_privileged_tool_call(agent: object, payload: dict, result: object) -> None:
     """特权工具调用后落一条审计。非特权工具 / 缺 config / 异常一律静默跳过,绝不影响工具执行。"""
@@ -80,39 +74,15 @@ def _write_tool_audit(config: object, tool: str, payload: dict, result: object) 
     ))
 
 
-# LLM: 管理员动作与特权工具共用同一 AuditLogger 文件账（config.audit_log_path）；未配置审计路径或写入失败时返回
-#   False 由调用方如实回报，不改变已提交动作的结果，也不把审计当成授权。details 只放计数/摘要，不放凭据。
+# LLM: 实现在 audit 包（gateway_parts 等不能依赖 agent_core 的层也可直接调用）；这里沿本模块 _logger_for，
+#   使既有测试替身与按路径共享的记录器保持同一入口。
 # 函数用途: 为一次管理员操作写一条 ADMIN_ACCESS 审计，返回是否已入账。
-def audit_admin_action(
-    config: object,
-    *,
-    user_id: str,
-    channel: str,
-    target_type: str,
-    target_id: str,
-    ok: bool,
-    details: dict,
-) -> bool:
-    try:
-        if config is None or not str(getattr(config, "audit_log_path", "") or ""):
-            return False
-        logger = _logger_for(config)
-        if logger is None or not logger.enabled:
-            return False
-        from ..audit.records import AuditAction, AuditStatus, LogParams
+def audit_admin_action(config: object, *, user_id: str, channel: str, target_type: str, target_id: str,
+                       ok: bool, details: dict) -> bool:
+    from ..audit.logger import audit_admin_action as _audit_admin_action
 
-        logger.log(LogParams(
-            action=AuditAction.ADMIN_ACCESS,
-            user_id=user_id or "admin",
-            channel=channel or "admin",
-            target_type=target_type,
-            target_id=target_id,
-            status=AuditStatus.SUCCESS if ok else AuditStatus.ERROR,
-            details=details,
-        ))
-        return True
-    except Exception:  # noqa: BLE001 - 审计失败如实回报给调用方，不覆盖已提交的动作结果
-        return False
+    return _audit_admin_action(config, user_id=user_id, channel=channel, target_type=target_type,
+                               target_id=target_id, ok=ok, details=details, logger_for=_logger_for)
 
 
 def _tool_target(tool: str, payload: dict) -> str:
@@ -125,19 +95,15 @@ def _tool_target(tool: str, payload: dict) -> str:
     return ""
 
 
+# 函数用途: 取按审计路径共享的进程内 AuditLogger（缓存在 audit 包，管理员入口共用同一实例）。
 def _logger_for(config: object) -> object | None:
-    key = str(getattr(config, "audit_log_path", "") or "")
-    with _LOCK:
-        logger = _LOGGERS.get(key)
-        if logger is None:
-            from ..audit.logger import AuditLogger
+    from ..audit.logger import shared_audit_logger
 
-            logger = AuditLogger(config)
-            _LOGGERS[key] = logger
-        return logger
+    return shared_audit_logger(config)
 
 
 def reset_for_test() -> None:
     """测试钩子:清掉缓存的 AuditLogger(换 tmp 审计路径时用)。"""
-    with _LOCK:
-        _LOGGERS.clear()
+    from ..audit.logger import reset_shared_audit_loggers
+
+    reset_shared_audit_loggers()

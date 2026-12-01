@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -458,4 +460,62 @@ AuditLogger.log_update_task = _log_update_task
 AuditLogger.log_access_denied = _log_access_denied
 AuditLogger.log_error = _log_error
 
-__all__ = ["AuditLogger", "AuditEntry", "AuditAction", "AuditStatus", "LogParams"]
+_SHARED_LOGGERS: dict[str, AuditLogger] = {}
+_SHARED_LOGGERS_LOCK = threading.Lock()
+
+
+# LLM: 同一审计路径在进程内只保留一个 AuditLogger（按日分段等实例状态不分裂）；特权工具审计与管理员入口共用。
+# 函数用途: 按 config.audit_log_path 取进程内共享的审计记录器。
+def shared_audit_logger(config: object) -> AuditLogger:
+    key = str(getattr(config, "audit_log_path", "") or "")
+    with _SHARED_LOGGERS_LOCK:
+        logger = _SHARED_LOGGERS.get(key)
+        if logger is None:
+            logger = AuditLogger(config)
+            _SHARED_LOGGERS[key] = logger
+        return logger
+
+
+# 函数用途: 测试钩子，清掉进程内共享的审计记录器（换临时审计路径时用）。
+def reset_shared_audit_loggers() -> None:
+    with _SHARED_LOGGERS_LOCK:
+        _SHARED_LOGGERS.clear()
+
+
+# LLM: 管理员动作与特权工具共用同一 AuditLogger 文件账（config.audit_log_path）；未配置审计路径或写入失败时返回
+#   False 由调用方如实回报，不改变已提交动作的结果，也不把审计当成授权。details 只放计数/摘要，不放凭据。
+#   logger_for 只供调用方注入同一共享记录器入口（agent_core 的 _logger_for 测试替身沿用）。
+# 函数用途: 为一次管理员操作写一条 ADMIN_ACCESS 审计，返回是否已入账。
+def audit_admin_action(
+    config: object,
+    *,
+    user_id: str,
+    channel: str,
+    target_type: str,
+    target_id: str,
+    ok: bool,
+    details: dict,
+    logger_for: Callable[[object], object | None] = shared_audit_logger,
+) -> bool:
+    try:
+        if config is None or not str(getattr(config, "audit_log_path", "") or ""):
+            return False
+        logger = logger_for(config)
+        if logger is None or not logger.enabled:
+            return False
+        logger.log(LogParams(
+            action=AuditAction.ADMIN_ACCESS,
+            user_id=user_id or "admin",
+            channel=channel or "admin",
+            target_type=target_type,
+            target_id=target_id,
+            status=AuditStatus.SUCCESS if ok else AuditStatus.ERROR,
+            details=details,
+        ))
+        return True
+    except Exception:  # noqa: BLE001 - 审计失败如实回报给调用方，不覆盖已提交的动作结果
+        return False
+
+
+__all__ = ["AuditLogger", "AuditEntry", "AuditAction", "AuditStatus", "LogParams", "audit_admin_action",
+           "reset_shared_audit_loggers", "shared_audit_logger"]
