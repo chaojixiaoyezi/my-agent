@@ -167,6 +167,7 @@ def test_short_page_keeps_cursor_and_orphan_settlement(tmp_path):
 # 函数用途: 验证10万终态在Gateway首拍和重启后均不进入候选工作集。
 def test_real_gateway_maintenance_tick_and_restart(tmp_path, monkeypatch):
     from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.cli.gateway_loops import _GatewayOwnerMaintenanceController
     from agent_py_agent.cli.models import GatewayRunContext
@@ -177,6 +178,8 @@ def test_real_gateway_maintenance_tick_and_restart(tmp_path, monkeypatch):
     _seed(repo, 100000, 0)
     totals, _queries = _meter(monkeypatch)
     measurements = []
+    # 池里按需缓存的空闲连接不是泄漏（首次装配是否已缓存取决于之前走过哪条写路径）；两次快照前都先回收空闲连接，只比真正留下的 FD。
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
     fd_before = len(os.listdir("/dev/fd"))
     for current in (agent, SimpleAgent(config, tmp_path)):
         context = GatewayRunContext(agent=current, paths=None, config_path=tmp_path / "config.yaml")
@@ -188,5 +191,6 @@ def test_real_gateway_maintenance_tick_and_restart(tmp_path, monkeypatch):
         with current.subagents.runtime_db._runtime_connection() as conn:
             assert conn.execute("SELECT count(*) FROM agent_runs WHERE status='done'").fetchone()[0] == 100000
     assert all(0 < steps < 20000 for steps in measurements)
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
     assert len(os.listdir("/dev/fd")) - fd_before == 0
     print("gateway_tick_restart", measurements)
