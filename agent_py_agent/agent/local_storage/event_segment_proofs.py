@@ -5,12 +5,15 @@ from __future__ import annotations
 #   （Q-16），不依赖 SQL。
 #   按量：轮转时的 manifest 记下的 DB 身份与当前库一致，且逐行读完整段、段内全部 event_id 都已不在表中。
 #   读不出或损坏的段移入隔离目录并留记录，不阻塞其后的段；隔离段只按龄删除。活动文件从不打开、截断或替换。
+#   合法事件行可以长于单拍字节预算：读不完的行把已读位置与解析状态记进绑定段身份的游标，下拍接着读，整行读完才裁决。
 # 模块用途: 提供封存事件段的按龄判定、manifest 读取、按量续读证明与坏段隔离。
+import codecs
 import json
 import math
 import os
 import re
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -44,9 +47,9 @@ EVENT_SEGMENT_SQL_BATCH_COUNT = 900
 _SEGMENT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\.\d+)?\.jsonl")
 
 
-# 类用途: 段内容无法证明（坏行、缺换行、超长行）；调用方隔离该段。
+# 类用途: 段内容无法证明（坏行、缺换行）；调用方隔离该段。合法长行跨拍续读，不属于此类。
 class EventSegmentCorrupt(ValueError):
-    """段内容无法证明（坏行、缺换行、超长行）；调用方隔离该段。"""
+    """段内容无法证明（坏行、缺换行）；调用方隔离该段。"""
 
 
 # LLM: 普通（非协调者）本地事件维护在破坏性提交前复读策略被否决时抛出；携带结构化原因、可续游标与已提交计数。
@@ -94,7 +97,7 @@ def open_segment(path: Path):
 
 
 # LLM: 优先只读 64KiB 尾窗；合法大事件行超过 64KiB 时在预算与片上限内续读找完整行起始，
-#   预算不足返回 (None, scanned) 保守留给下拍，绝不把大事件误判为坏段隔离。
+#   本拍读窗内找不到行起点返回 (None, scanned)，由调用方转入可续的整段扫描逐行读完再裁决，绝不把大事件误判为坏段隔离。
 # 函数用途: 返回段尾一行的 (event_id, created_at 秒) 与本次读取字节数。
 def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | None, int]:
     handle, info = open_segment(path)
@@ -115,11 +118,7 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
         cap = min(max_bytes, STORAGE_LANE_SLICE_BYTES)
         while offset > 0 and start == 0:
             if scanned >= cap:
-                if max_bytes < STORAGE_LANE_SLICE_BYTES:
-                    return None, scanned
-                error = EventSegmentCorrupt("event segment line exceeds the slice byte budget")
-                error.scanned_bytes = scanned
-                raise error
+                return None, scanned
             step = min(EVENT_SEGMENT_TAIL_WINDOW_BYTES, offset, cap - scanned)
             offset -= step
             handle.seek(offset)
@@ -131,11 +130,7 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
             end = len(buf) - 1
             start = buf.rfind(b"\n", 0, end) + 1
         if offset > 0 and start == 0:
-            if max_bytes < STORAGE_LANE_SLICE_BYTES:
-                return None, scanned
-            error = EventSegmentCorrupt("incomplete event segment tail")
-            error.scanned_bytes = scanned
-            raise error
+            return None, scanned
     try:
         event_id, created_at = _line_facts(buf[start:end])
         if created_at is None:
@@ -148,17 +143,16 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
 
 
 # LLM: Q-16：段尾在窗口内就足以保留整段，尾已过期还要整段扫描。只对大于尾窗、且不在续扫中的段先读尾窗：
-#   小段直接整段扫描只读一遍；续扫中的段上一拍已判过尾窗过期，不重读，尾窗吃光预算时也不会原地空转。
-# 函数用途: 按龄判定前的段尾预检，返回 ("retained" | "scan" | "partial", 已读字节)。
+#   小段直接整段扫描只读一遍；续扫中的段上一拍已判过尾窗过期，不重读。尾行超出本拍读窗（或余量不够一个尾窗）时
+#   不留原游标空转，同样转入整段续扫：下一拍起按续扫游标前进，尾窗只读这一次。
+# 函数用途: 按龄判定前的段尾预检，返回 ("retained" | "scan", 已读字节)。
 def segment_tail_precheck(
     path: Path, info: os.stat_result, max_bytes: int, age_before: float, *, resuming: bool,
 ) -> tuple[str, int]:
     if resuming or info.st_size <= EVENT_SEGMENT_TAIL_WINDOW_BYTES:
         return "scan", 0
     facts, scanned = segment_tail_facts(path, max_bytes)
-    if facts is None:
-        return "partial", scanned
-    return ("retained" if facts[1] >= age_before else "scan"), scanned
+    return ("retained" if facts is not None and facts[1] >= age_before else "scan"), scanned
 
 
 def _line_facts(line: bytes) -> tuple[str, float | None]:
@@ -171,6 +165,383 @@ def _line_facts(line: bytes) -> tuple[str, float | None]:
         raise EventSegmentCorrupt("event segment line has no event_id")
     parsed = _coerce_datetime(record.get("created_at"))
     return event_id, parsed.timestamp() if parsed is not None else None
+
+
+# 跨拍长行的逐块判定所用词法表：与 json.loads 同口径（严格控制字符、NaN/Infinity/-Infinity、ASCII 数字）。
+_JSON_SPACE = re.compile(r"[ \t\n\r]*")
+_JSON_STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+')
+_JSON_DIGITS = re.compile(r"[0-9]*")
+_JSON_ESCAPE_PREFIX = re.compile(r"\\(?:u[0-9a-fA-F]{0,3})?")
+_JSON_DIGIT_CHARS = frozenset("0123456789")
+_JSON_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_JSON_ESCAPE_CHARS = frozenset('"\\/bfnrt')
+_JSON_LITERALS = {"t": "true", "f": "false", "n": "null", "N": "NaN", "I": "Infinity", "-": "-Infinity"}
+# 只为裁决保留的两个顶层字段；其余内容只核语法，不留原文。
+_LONG_LINE_FIELDS = ("event_id", "created_at")
+# 解析位置：v 待值、a 数组首值或 ]、k 待键、o 对象首键或 }、: 待冒号、, 待逗号或收尾、e 顶层值已完、
+#   s 值字符串内、K 键字符串内、n 数字内（子状态见 num）、l 字面量内（已读前缀见 pend）。
+_LONG_LINE_MODES = frozenset("vako:,esKnl")
+# 数字子状态：- 负号后、0 整数部为 0、i 整数位、. 小数点后、f 小数位、e 指数符后、E 指数符号后、x 指数位。
+_NUMBER_STATES = frozenset("-0i.feEx")
+_NUMBER_ENDS = frozenset("0ifx")
+_NUMBER_RUNS = frozenset("ifx")
+_NUMBER_INTS = frozenset("0i")
+_NUMBER_WAITS = frozenset("-.eE")
+_NUMBER_EXPONENTS = frozenset("0if")
+
+
+# 函数用途: 构造与 _line_facts 同文的坏行诊断。
+def _invalid_line() -> EventSegmentCorrupt:
+    return EventSegmentCorrupt("invalid event segment line")
+
+
+# 函数用途: 解析续读时截下的顶层字段原文；缺失或无法解析时按缺字段处理。
+def _captured_value(raw: bytes | None):
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+# LLM: 一条长于单拍预算的事件行逐块喂入，块间状态可存进游标并在下拍（含进程重启后）原样恢复，整行读完才 finish 裁决。
+#   判定与 _line_facts 的 json.loads 同口径：UTF-8 按 surrogatepass 增量解码，块内已完整的值交给标准库 C 扫描器
+#   （同层成串的小元素/成员按读窗整批核验），跨块的外层结构由状态机接续；每个读窗至多一次整批、一次逐值 C 扫描落空，
+#   最坏退回状态机，不重复扫描。
+#   只留顶层 event_id/created_at 原文；嵌套深度与截取原文都以 manifest 上限为界，超出按坏行/缺字段处理，状态始终是小记录。
+# 类用途: 跨拍续读并核验一条事件行的 JSON 结构，输出与 _line_facts 相同的 (event_id, created_at) 或坏行诊断。
+class _LongLineScan:
+    __slots__ = ("mode", "stack", "pend", "num", "digits", "field", "cap", "values", "top", "utf8")
+
+    # 函数用途: 从行首开始的空状态：待顶层值、无未决字节。
+    def __init__(self) -> None:
+        self.mode, self.stack, self.pend, self.num, self.digits = "v", [], "", "", 0
+        self.field, self.cap, self.values, self.top = "", None, {}, ""
+        self.utf8 = codecs.getincrementaldecoder("utf-8")("surrogatepass")
+
+    # 函数用途: 喂入本行接下来的一块字节（不含换行）；块内已能判定的语法错误立即抛出。
+    def feed(self, data: bytes) -> None:
+        try:
+            text = (data.decode("ascii") if data.isascii() and not self.utf8.getstate()[0]
+                    else self.utf8.decode(data))
+        except UnicodeDecodeError as error:
+            raise _invalid_line() from error
+        index, size = 0, len(text)
+        window_end, window, base, fast, batch, scan_once = 0, "", 0, False, False, None
+        while index < size:
+            mode = self.mode
+            if mode == "s" or mode == "K":
+                index = self._string(text, index, size)
+                continue
+            if mode == "n":
+                index = self._number(text, index, size)
+                continue
+            if mode == "l":
+                index = self._literal(text, index, size)
+                continue
+            index = _JSON_SPACE.match(text, index).end()
+            if index == size:
+                break
+            char = text[index]
+            stack = self.stack
+            element = (mode == "v" or mode == "a" and char != "]") and stack and not self.field
+            member = (mode == "k" or mode == "o" and char != "}") and len(stack) > 1
+            if element or member:
+                if index >= window_end:
+                    window_end = min(size, index + EVENT_SEGMENT_TAIL_WINDOW_BYTES)
+                    window, base, fast, batch = text[index:window_end], index, True, True
+                # 同层成串的标量元素或嵌套对象成员（顶层对象的成员要截取字段，不在此列）：以读窗内最后一个逗号为界整批
+                #   交给 json.loads，解析成功即证明这一段是该容器内完整的逗号分隔序列；每窗至多试一次，失败退回逐值处理。
+                if batch and (member or stack[-1] == "[" and char != "{" and char != "["):
+                    batch = False
+                    comma = window.rfind(",", index - base)
+                    if comma > index - base:
+                        try:
+                            json.loads(stack[-1] + window[index - base:comma] + ("]" if stack[-1] == "[" else "}"))
+                        except (ValueError, RecursionError):
+                            pass
+                        else:
+                            index = base + comma
+                            self.mode = ","
+                            continue
+                if fast and element:
+                    scan_once = scan_once or json.JSONDecoder().scan_once
+                    try:
+                        end = scan_once(window, index - base)[1]
+                    except (StopIteration, ValueError, RecursionError):
+                        end = len(window)
+                    # 数字的终点要再看两个字符（小数点、指数）；离读窗末尾不足两个字符时交给状态机。
+                    if end + 2 < len(window):
+                        index = base + end
+                        self._value_done()
+                        continue
+                    fast = False
+            self._structure(char)
+            index += 1
+        if len(self.stack) > EVENT_SEGMENT_MANIFEST_MAX_BYTES:
+            raise _invalid_line()
+
+    # 函数用途: 整行喂完后裁决，返回 (event_id, created_at 秒)；与 _line_facts 抛同样的诊断。
+    def finish(self) -> tuple[str, float | None]:
+        try:
+            self.utf8.decode(b"", True)
+        except UnicodeDecodeError as error:
+            raise _invalid_line() from error
+        if self.mode == "n":
+            if self.num not in _NUMBER_ENDS:
+                raise _invalid_line()
+            self._number_done()
+        if self.mode != "e":
+            raise _invalid_line()
+        event_id = _captured_value(self.values.get("event_id")) if self.top == "{" else None
+        if not isinstance(event_id, str) or not event_id:
+            raise EventSegmentCorrupt("event segment line has no event_id")
+        parsed = _coerce_datetime(_captured_value(self.values.get("created_at")))
+        return event_id, parsed.timestamp() if parsed is not None else None
+
+    # 函数用途: 导出可 JSON 持久化的续读状态；原文按 latin-1 承载 UTF-8 字节，写入不受孤立代理字符影响。
+    def state(self) -> dict:
+        return {"mode": self.mode, "stack": "".join(self.stack), "pend": self.pend, "num": self.num,
+                "digits": self.digits, "field": self.field,
+                "cap": None if self.cap is None else self.cap.decode("latin-1"),
+                "values": {key: value.decode("latin-1") for key, value in self.values.items()},
+                "top": self.top, "utf8": self.utf8.getstate()[0].decode("latin-1")}
+
+    # LLM: 游标来自本库 metadata 或 owner 维护回执；类型、取值与结构互相不符时返回 None，调用方从行首重读，绝不带坏状态续读。
+    # 函数用途: 从持久化状态恢复续读器。
+    @classmethod
+    def restore(cls, state: object) -> _LongLineScan | None:
+        if type(state) is not dict:
+            return None
+        scan = cls()
+        try:
+            mode, stack, pend, num, digits = (state[key] for key in ("mode", "stack", "pend", "num", "digits"))
+            field, cap, values, top, utf8 = (state[key] for key in ("field", "cap", "values", "top", "utf8"))
+            if (type(mode) is not str or mode not in _LONG_LINE_MODES or type(stack) is not str
+                    or len(stack) > EVENT_SEGMENT_MANIFEST_MAX_BYTES or stack.strip("{[") or type(pend) is not str
+                    or type(num) is not str or type(digits) is not int or digits < 0
+                    or field not in ("", *_LONG_LINE_FIELDS) or type(top) is not str or len(top) > 1
+                    or type(values) is not dict or type(utf8) is not str or len(utf8) > 3
+                    or (cap is not None and (type(cap) is not str or len(cap) > EVENT_SEGMENT_MANIFEST_MAX_BYTES))):
+                return None
+            if (num not in _NUMBER_STATES) if mode == "n" else num or mode == "e" and stack:
+                return None
+            if (mode in "ko:K," and not stack or mode in "ko:K" and stack[-1] != "{"
+                    or mode == "a" and stack[-1:] != "["):
+                return None
+            if mode == "l":
+                target = _JSON_LITERALS.get(pend[:1])
+                if target is None or not 0 < len(pend) < len(target) or not target.startswith(pend):
+                    return None
+            elif pend and (mode not in "sK" or _JSON_ESCAPE_PREFIX.fullmatch(pend) is None):
+                return None
+            for key, value in values.items():
+                if key not in _LONG_LINE_FIELDS or type(value) is not str or len(value) > EVENT_SEGMENT_MANIFEST_MAX_BYTES:
+                    return None
+                scan.values[key] = value.encode("latin-1")
+            if scan.utf8.decode(utf8.encode("latin-1")):
+                return None
+            scan.mode, scan.stack, scan.pend, scan.num, scan.digits = mode, list(stack), pend, num, digits
+            scan.field, scan.top = field, top
+            scan.cap = None if cap is None else bytearray(cap.encode("latin-1"))
+        except (KeyError, UnicodeError):
+            return None
+        return scan
+
+    # 函数用途: 处理一个结构字符（值起始、括号、冒号、逗号），不合语法即抛坏行。
+    def _structure(self, char: str) -> None:
+        mode = self.mode
+        if mode == "v" or mode == "a":
+            if char == "]" and mode == "a":
+                self._close()
+            else:
+                self._value(char)
+        elif (mode == "k" or mode == "o") and char == '"':
+            self.mode = "K"
+            self.cap = bytearray(b'"') if self.stack == ["{"] else None
+        elif mode == "o" and char == "}":
+            self._close()
+        elif mode == ":" and char == ":":
+            self.mode = "v"
+        elif mode == "," and char == ",":
+            self.mode = "k" if self.stack[-1] == "{" else "v"
+        elif mode == "," and char == ("}" if self.stack[-1] == "{" else "]"):
+            self._close()
+        else:
+            raise _invalid_line()
+
+    # 函数用途: 按首字符进入一个值；顶层对象的 event_id/created_at 值开始截取原文。
+    def _value(self, char: str) -> None:
+        if char == "{" or char == "[":
+            mode = "o" if char == "{" else "a"
+        elif char == '"':
+            mode = "s"
+        elif char == "-" or char in _JSON_DIGIT_CHARS:
+            mode, self.num = "n", "-" if char == "-" else "0" if char == "0" else "i"
+            self.digits = 0 if char == "-" else 1
+        elif char in _JSON_LITERALS:
+            mode, self.pend = "l", char
+        else:
+            raise _invalid_line()
+        member = self.field if self.stack == ["{"] else ""
+        if not self.stack:
+            self.top = char
+        if mode == "o" or mode == "a":
+            if member:
+                # 顶层字段的值是对象或数组：与 json.loads 后取字段一样视作不可用（null）。
+                self.values[member], self.field = b"null", ""
+            self.stack.append(char)
+        elif member:
+            self.cap = bytearray(char.encode("ascii"))
+        self.mode = mode
+
+    # 函数用途: 一个值结束：落下截取的字段原文（超界记为 null），回到逗号或顶层结束状态。
+    def _value_done(self) -> None:
+        if self.field:
+            self.values[self.field] = b"null" if self.cap is None else bytes(self.cap)
+            self.field = ""
+        self.cap = None
+        self.mode = "," if self.stack else "e"
+
+    # 函数用途: 关闭当前对象或数组。
+    def _close(self) -> None:
+        self.stack.pop()
+        self._value_done()
+
+    # 函数用途: 追加截取原文（UTF-8 字节）；超过上限即放弃截取。
+    def _capture(self, text: str, start: int, end: int) -> None:
+        if self.cap is not None:
+            piece = (text[start:end].encode("utf-8", "surrogatepass")
+                     if end - start <= EVENT_SEGMENT_MANIFEST_MAX_BYTES else None)
+            if piece is None or len(self.cap) + len(piece) > EVENT_SEGMENT_MANIFEST_MAX_BYTES:
+                self.cap = None
+            else:
+                self.cap += piece
+
+    # 函数用途: 续读字符串体到引号、转义或块尾，返回新位置；键名结束时判定是否为关注字段。
+    def _string(self, text: str, index: int, size: int) -> int:
+        if self.pend:
+            index = self._escape(text, index, size)
+            if self.pend:
+                return index
+        end = _JSON_STRING_BODY.match(text, index).end()
+        self._capture(text, index, end)
+        if end == size:
+            return end
+        char = text[end]
+        if char == '"':
+            self._capture(text, end, end + 1)
+            if self.mode == "s":
+                self._value_done()
+                return end + 1
+            name = _captured_value(None if self.cap is None else bytes(self.cap))
+            self.field = name if name in _LONG_LINE_FIELDS else ""
+            self.cap = None
+            self.mode = ":"
+            return end + 1
+        if char != "\\":
+            raise _invalid_line()
+        self._capture(text, end, end + 1)
+        self.pend = "\\"
+        return self._escape(text, end + 1, size)
+
+    # 函数用途: 续读跨块的转义序列（\x 或 \uXXXX）。
+    def _escape(self, text: str, index: int, size: int) -> int:
+        pend = self.pend
+        while pend and index < size:
+            char = text[index]
+            if len(pend) == 1 and char == "u":
+                pend = "\\u"
+            elif len(pend) == 1 and char in _JSON_ESCAPE_CHARS or len(pend) == 5 and char in _JSON_HEX_CHARS:
+                pend = ""
+            elif len(pend) > 1 and char in _JSON_HEX_CHARS:
+                pend += char
+            else:
+                raise _invalid_line()
+            self._capture(text, index, index + 1)
+            index += 1
+        self.pend = pend
+        return index
+
+    # 函数用途: 按 JSON 数字文法续读数字（含 -Infinity 分支），遇到非数字字符时结束该值。
+    def _number(self, text: str, index: int, size: int) -> int:
+        while index < size:
+            state = self.num
+            if state in _NUMBER_RUNS:
+                end = _JSON_DIGITS.match(text, index).end()
+                self._capture(text, index, end)
+                if state == "i":
+                    self.digits += end - index
+                index = end
+                if index == size:
+                    return index
+            char = text[index]
+            if char in _JSON_DIGIT_CHARS and state in _NUMBER_WAITS:
+                following = "f" if state == "." else "x" if state == "e" or state == "E" else "0" if char == "0" else "i"
+                self.digits = 1 if state == "-" else self.digits
+            elif char == "." and state in _NUMBER_INTS:
+                following = "."
+            elif (char == "e" or char == "E") and state in _NUMBER_EXPONENTS:
+                following = "e"
+            elif (char == "+" or char == "-") and state == "e":
+                following = "E"
+            elif char == "I" and state == "-":
+                self._capture(text, index, index + 1)
+                self.mode, self.num, self.pend = "l", "", "-I"
+                return index + 1
+            elif state in _NUMBER_ENDS:
+                self._number_done()
+                return index
+            else:
+                raise _invalid_line()
+            self._capture(text, index, index + 1)
+            self.num = following
+            index += 1
+        return index
+
+    # 函数用途: 数字结束；整数位数超过解释器上限按坏行处理。
+    def _number_done(self) -> None:
+        # 与 json.loads 一样受解释器整数位数上限约束（小数、指数形式不受限）。
+        limit = sys.get_int_max_str_digits()
+        if self.num in _NUMBER_INTS and limit and self.digits > limit:
+            raise _invalid_line()
+        self.num = ""
+        self._value_done()
+
+    # 函数用途: 续读 true/false/null/NaN/Infinity/-Infinity 字面量。
+    def _literal(self, text: str, index: int, size: int) -> int:
+        pend = self.pend
+        target = _JSON_LITERALS[pend[0]]
+        take = text[index:index + len(target) - len(pend)]
+        if not target.startswith(take, len(pend)):
+            raise _invalid_line()
+        self._capture(text, index, index + len(take))
+        pend += take
+        if len(pend) == len(target):
+            self.pend = ""
+            self._value_done()
+        else:
+            self.pend = pend
+        return index + len(take)
+
+
+# LLM: 续读状态只对游标当前位置起头的那一行有效：in-progress 记 (start, read, scan)；按量证明里已读完仍在表中的长行
+#   另记 (start, end, event_id)，下拍只查表不重读。位置、类型或解析状态不符一律丢弃，调用方从行首重读。
+# 函数用途: 取回与游标位置相符的长行续读记录；没有或不可信时返回 None。
+def _cursor_line(cursor: dict, offset: int, size: int, *, allow_live: bool) -> dict | None:
+    line = cursor.get("line")
+    if type(line) is not dict or type(line.get("start")) is not int or line["start"] != offset:
+        return None
+    if "event_id" in line:
+        end, event_id = line.get("end"), line.get("event_id")
+        if allow_live and type(end) is int and offset < end <= size and type(event_id) is str and event_id:
+            return {"start": offset, "end": end, "event_id": event_id}
+        return None
+    read = line.get("read")
+    if type(read) is not int or not offset < read < size or _LongLineScan.restore(line.get("scan")) is None:
+        return None
+    return {"start": offset, "read": read, "scan": line["scan"]}
 
 
 # LLM: manifest 缺失、过大、坏 JSON、版本或字段不符都返回 None：该段只走按龄规则（更保守），不视为坏段。
@@ -211,6 +582,7 @@ def segment_file_identity(path: Path) -> tuple[os.stat_result, tuple[int, int, i
 
 
 # LLM: 游标绑定 (segment, dev, ino, bytes, mtime_ns)；任一项变化都重置为 0，绝不跨文件版本沿用已扫前缀。
+#   读到一半的长行另记 line（行起点须等于 offset），随同一文件身份一起恢复或一起丢弃。
 # 函数用途: 校验并恢复封存段的按龄续扫位置。
 def age_scan_cursor(cursor: object, segment: Path, info: os.stat_result) -> dict:
     fresh = {
@@ -232,16 +604,30 @@ def age_scan_cursor(cursor: object, segment: Path, info: os.stat_result) -> dict
     if type(offset) is not int or type(lines) is not int or not 0 <= offset <= info.st_size or lines < 0:
         return fresh
     max_created_at = cursor.get("max_created_at")
+    line = _cursor_line(cursor, offset, info.st_size, allow_live=False)
     if offset == 0:
-        return fresh
+        return fresh if line is None else {**fresh, "line": line}
     if lines <= 0 or type(max_created_at) not in (int, float) or not math.isfinite(max_created_at):
         return fresh
-    return {**fresh, "offset": offset, "lines": lines, "max_created_at": float(max_created_at)}
+    resumed = {**fresh, "offset": offset, "lines": lines, "max_created_at": float(max_created_at)}
+    if line is not None:
+        resumed["line"] = line
+    return resumed
+
+
+# 函数用途: 把一行的 created_at 并入按龄扫描的最大值，返回 (新最大值, 该行是否仍在保留窗口内)；缺时间视为坏段。
+def _age_line_fact(created_at: float | None, max_ts: float | None, age_before: float | None) -> tuple[float, bool]:
+    if created_at is None or not math.isfinite(created_at):
+        raise EventSegmentCorrupt("event segment line has no valid created_at")
+    return (created_at if max_ts is None or created_at > max_ts else max_ts,
+            age_before is not None and created_at >= age_before)
 
 
 # LLM: Q-16：在现有字节预算内按 64KiB 块流式续扫整段，求真实 max_created_at；遇到窗口内记录立即返回 retained，
 #   预算耗尽返回 partial 并保留续点，绝不回退到尾行删除。扫描前后核对同一文件身份 (dev, ino, size, mtime_ns)。
 #   调用方先读段尾：段尾仍在窗口内直接保留，只有段尾已过期的段才走这里。
+#   R2-03/R2-04：本拍从行首读起仍读不完的行交给 _LongLineScan，已读位置与解析状态记进游标 line，下拍接着读，
+#   整行读完才取 created_at 裁决；本拍读过完整行后剩下的半行照旧丢弃，下拍它位于行首、可用整拍预算，每字节至多读两遍。
 # 函数用途: 对段尾已过期的封存段执行有界可续扫描，返回 (状态, 游标, 已读字节, 文件身份)。
 def scan_segment_max_created_at(
     segment: Path, cursor: object, max_bytes: int, *, age_before: float | None = None,
@@ -249,58 +635,77 @@ def scan_segment_max_created_at(
     handle, info = open_segment(segment)
     file_id = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     scanned = 0
+    retained = False
     with handle:
         if info.st_size == 0:
             error = EventSegmentCorrupt("empty event segment")
             error.scanned_bytes = 0
             raise error
         position = age_scan_cursor(cursor, segment, info)
+        line = position.pop("line", None)
+        long_line = None if line is None else _LongLineScan.restore(line["scan"])
         initial_offset = position["offset"]
-        read_pos = initial_offset
+        read_pos = initial_offset if line is None else line["read"]
         handle.seek(read_pos)
-        carry = b""
+        # 半行按块暂存，找到换行时一次拼接，长行不做逐块重拼。
+        carry: list[bytes] = []
         max_ts = position["max_created_at"]
         try:
-            while scanned < max_bytes and read_pos < info.st_size:
+            while not retained and scanned < max_bytes and read_pos < info.st_size:
                 amount = min(EVENT_SEGMENT_TAIL_WINDOW_BYTES, max_bytes - scanned, info.st_size - read_pos)
                 chunk = handle.read(amount)
                 if not chunk:
                     break
                 scanned += len(chunk)
                 read_pos += len(chunk)
-                buf = carry + chunk
-                cut = buf.rfind(b"\n") + 1
+                if long_line is not None:
+                    end = chunk.find(b"\n")
+                    long_line.feed(chunk if end < 0 else chunk[:end])
+                    if end < 0:
+                        continue
+                    max_ts, retained = _age_line_fact(long_line.finish()[1], max_ts, age_before)
+                    long_line = None
+                    position.update(offset=read_pos - len(chunk) + end + 1, lines=position["lines"] + 1,
+                                    max_created_at=max_ts)
+                    chunk = chunk[end + 1:]
+                    if retained:
+                        break
+                cut = chunk.rfind(b"\n") + 1
                 if cut == 0:
-                    carry = buf
+                    if chunk:
+                        carry.append(chunk)
                     continue
+                buf = b"".join((*carry, chunk))
+                cut += len(buf) - len(chunk)
                 start = 0
                 parsed_lines = 0
                 while start < cut:
                     end = buf.index(b"\n", start)
-                    _event_id, created_at = _line_facts(buf[start:end])
-                    if created_at is None or not math.isfinite(created_at):
-                        raise EventSegmentCorrupt("event segment line has no valid created_at")
-                    if max_ts is None or created_at > max_ts:
-                        max_ts = created_at
+                    max_ts, retained = _age_line_fact(_line_facts(buf[start:end])[1], max_ts, age_before)
                     parsed_lines += 1
-                    if age_before is not None and created_at >= age_before:
-                        after = os.fstat(handle.fileno())
-                        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != file_id:
-                            return "changed", {}, scanned, None
-                        return "retained", {}, scanned, file_id
+                    if retained:
+                        break
                     start = end + 1
                 position["offset"] += cut
                 position["lines"] += parsed_lines
                 position["max_created_at"] = max_ts
-                carry = buf[cut:]
+                carry = [buf[cut:]] if cut < len(buf) else []
+            if (not retained and long_line is None and carry and position["offset"] == initial_offset
+                    and read_pos < info.st_size):
+                long_line = _LongLineScan()
+                for piece in carry:
+                    long_line.feed(piece)
+                carry = []
         except EventSegmentCorrupt as error:
             error.scanned_bytes = scanned
             raise
         after = os.fstat(handle.fileno())
         if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != file_id:
             return "changed", {}, scanned, None
+    if retained:
+        return "retained", {}, scanned, file_id
     if read_pos >= info.st_size:
-        if carry:
+        if carry or long_line is not None:
             error = EventSegmentCorrupt("event segment does not end with a newline")
             error.scanned_bytes = scanned
             raise error
@@ -311,14 +716,13 @@ def scan_segment_max_created_at(
         if age_before is not None and position["max_created_at"] < age_before:
             return "expired", position, scanned, file_id
         return "retained", {}, scanned, file_id
-    if position["offset"] == initial_offset and carry and max_bytes >= STORAGE_LANE_SLICE_BYTES:
-        error = EventSegmentCorrupt("event segment line exceeds the slice byte budget")
-        error.scanned_bytes = scanned
-        raise error
+    if long_line is not None:
+        position["line"] = {"start": position["offset"], "read": read_pos, "scan": long_line.state()}
     return "partial", position, scanned, file_id
 
 
 # LLM: 游标只对同名段、同一 DB 身份、同 inode/大小/mtime 有效；任何一项变了都从头读（已证明的前缀不跨文件身份继承）。
+#   读到一半或已读完仍在表中的长行另记 line（行起点须等于 offset），与同一文件身份一起恢复或一起丢弃。
 # 函数用途: 取得本段可续读的位置，没有可用游标时返回从 0 开始的新游标。
 def segment_cursor(cursor: object, segment: Path, info: os.stat_result, identity: str) -> dict:
     fresh = {"segment": segment.name, "identity": identity, "ino": info.st_ino, "bytes": info.st_size,
@@ -332,10 +736,16 @@ def segment_cursor(cursor: object, segment: Path, info: os.stat_result, identity
     first, last = cursor.get("first_event_id"), cursor.get("last_event_id")
     if not isinstance(first, str) or not isinstance(last, str) or (offset and not (first and last)):
         return fresh
-    return {**fresh, "offset": offset, "lines": lines, "first_event_id": first, "last_event_id": last}
+    resumed = {**fresh, "offset": offset, "lines": lines, "first_event_id": first, "last_event_id": last}
+    line = _cursor_line(cursor, offset, info.st_size, allow_live=True)
+    if line is not None:
+        resumed["line"] = line
+    return resumed
 
 
 # LLM: 只执行 SELECT；表里仍有的 ID 才算活。同一 DB 身份下行一旦删除不会再出现，所以已证明的前缀可以跨拍保留。
+#   R2-03/R2-04：本拍从行首读起仍读不完的行交给 _LongLineScan 续读（游标 line 记已读位置与解析状态），整行读完才
+#   取 event_id 查表；读完仍在表中的长行记下 (start, end, event_id)，之后每拍只查表不重读。
 # 函数用途: 逐行读一段 [offset, 预算) 的完整行并查表，返回 (状态, 游标, 读取字节数)。
 #   状态：absent（整段证毕）、live（遇到仍在表中的 ID）、partial（预算用尽）、mismatch（文件已不是 manifest 描述的那份）。
 def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cursor: object,
@@ -345,24 +755,44 @@ def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cu
         if info.st_size != manifest["bytes"] or info.st_mtime_ns != manifest["mtime_ns"]:
             return "mismatch", {}, 0
         position = segment_cursor(cursor, segment, info, identity)
+        line = position.pop("line", None)
         offset = position["offset"]
-        amount = min(max_bytes, info.st_size - offset)
-        handle.seek(offset)
+        rows = []
+        if line is not None and "event_id" in line:
+            if _first_live_row(conn, [line["event_id"]]) is not None:
+                return "live", {**position, "line": line}, 0
+            rows.append((line["event_id"], line["end"] - offset))
+        long_line = None if line is None or "scan" not in line else _LongLineScan.restore(line["scan"])
+        read_from = line["end"] if rows else offset if long_line is None else line["read"]
+        amount = min(max_bytes, info.st_size - read_from)
+        handle.seek(read_from)
         data = handle.read(amount) if amount > 0 else b""
     scanned = len(data)
+    at_end = read_from + scanned >= info.st_size
+    finished_long = False
     try:
-        if offset + scanned < info.st_size:
-            cut = data.rfind(b"\n") + 1
-            if cut == 0:
-                if max_bytes >= STORAGE_LANE_SLICE_BYTES:
-                    # 一整拍的默认预算都装不下这一行：它永远证明不了。
-                    raise EventSegmentCorrupt("event segment line exceeds the slice byte budget")
-                return "partial", position, scanned
-            data = data[:cut]
-        elif data and not data.endswith(b"\n"):
-            raise EventSegmentCorrupt("event segment does not end with a newline")
-        rows = []
         start = 0
+        if long_line is not None:
+            end = data.find(b"\n")
+            long_line.feed(data if end < 0 else data[:end])
+            if end < 0:
+                if at_end:
+                    raise EventSegmentCorrupt("event segment does not end with a newline")
+                position["line"] = {"start": offset, "read": read_from + scanned, "scan": long_line.state()}
+                return "partial", position, scanned
+            rows.append((long_line.finish()[0], read_from + end + 1 - offset))
+            finished_long = True
+            start = end + 1
+        if not at_end:
+            cut = data.rfind(b"\n") + 1
+            if cut == 0 and not rows:
+                long_line = _LongLineScan()
+                long_line.feed(data)
+                position["line"] = {"start": offset, "read": read_from + scanned, "scan": long_line.state()}
+                return "partial", position, scanned
+            data = data[:max(cut, start)]
+        elif len(data) > start and not data.endswith(b"\n"):
+            raise EventSegmentCorrupt("event segment does not end with a newline")
         while start < len(data):
             end = data.index(b"\n", start)
             rows.append((_line_facts(data[start:end])[0], end + 1 - start))
@@ -378,6 +808,8 @@ def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cu
         position.update(offset=position["offset"] + sum(size for _event_id, size in proven),
                         lines=position["lines"] + len(proven), last_event_id=proven[-1][0])
     if live_at is not None:
+        if live_at == 0 and finished_long:
+            position["line"] = {"start": offset, "end": offset + rows[0][1], "event_id": rows[0][0]}
         return "live", position, scanned
     if position["offset"] < info.st_size:
         return "partial", position, scanned

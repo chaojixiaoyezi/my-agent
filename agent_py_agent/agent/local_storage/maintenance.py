@@ -1089,11 +1089,10 @@ def _segment_step(conn, path, identity, cursor, remaining, age_before, result):
     if segment_name_expired(segment_day(path.name), age_before):
         resuming = isinstance(cursor, dict) and cursor.get("kind") == "age_max" and cursor.get("segment") == path.name
         info, _file_id = segment_file_identity(path)
+        # 预检只给 retained 或 scan：段尾行读不完时转入可续的整段扫描，不留原游标空转（R2-03）。
         age_state, scanned = segment_tail_precheck(path, info, remaining, age_before, resuming=resuming)
         result["scanned_bytes"] += scanned
         remaining -= scanned
-        if age_state == "partial":
-            return "partial", cursor, None
         if age_state == "scan":
             age_state, age_pos, scanned, scan_id = scan_segment_max_created_at(
                 path, cursor, remaining, age_before=age_before,

@@ -116,7 +116,9 @@ def test_large_tail_segment_age_check_and_unproven_manifest_conservative_retenti
     seg_dir = event_segments_dir(store.events_path)
     seg_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 96 KiB 尾行段：64 KiB 预算下保守返回 partial 不误报坏段；足额预算下识别真实时间戳。
+    # 1. 96 KiB 尾行段：64 KiB 预算下不误报坏段；足额预算下识别真实时间戳。
+    #    Perf3 #13c（R2-03）：预检读不完尾行时原先返回 partial 并让调用方留原游标，每拍重读同一尾窗、永不前进；
+    #    现改为 scan，转入可续的整段扫描（续读长行、整行读完才裁决），"不误隔离"的原意不变。
     recent_large = seg_dir / "2020-01-01.jsonl"
     recent_large.write_bytes(
         _line("e-old", old_ts, {"p": "a" * 1024})
@@ -127,7 +129,7 @@ def test_large_tail_segment_age_check_and_unproven_manifest_conservative_retenti
     pre_state, pre_scanned = segment_tail_precheck(
         recent_large, recent_large.stat(), 64 * 1024, cutoff, resuming=False,
     )
-    assert pre_state == "partial" and pre_scanned == 64 * 1024
+    assert pre_state == "scan" and pre_scanned == 64 * 1024
 
     pre_ok, pre_ok_scanned = segment_tail_precheck(
         recent_large, recent_large.stat(), STORAGE_LANE_SLICE_BYTES, cutoff, resuming=False,
