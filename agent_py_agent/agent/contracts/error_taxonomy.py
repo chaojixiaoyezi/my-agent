@@ -12472,3 +12472,17 @@ ERROR_CONTRACTS.update({
         recovery_hint="MCP 身份凭据只能解析绑定账号本人，本次请求未开始。改用空 payload，并去掉 as_user 与 X-Plugin-User-Session 后重试。",
     ),
 })
+
+# 两个已在代码里返回、但此前未登记的码：线程追加锁忙（非阻塞历史修复让路）与全局索引单页压缩失败（主机级压缩器）。
+ERROR_CONTRACTS.update({
+    "GATEWAY_HISTORY_THREAD_APPEND_BUSY": ErrorContract(
+        code="GATEWAY_HISTORY_THREAD_APPEND_BUSY", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="同一会话正有追加写入持有线程追加锁，本次历史修复未开始（not_started）、转写未改动；等该追加完成后按原线程重试修复，不要强取该锁。",
+    ),
+    "INDEX_COMPACTION_PAGE_FAILED": ErrorContract(
+        code="INDEX_COMPACTION_PAGE_FAILED", category="storage", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="共享全局索引的一页压缩失败（reason 为异常类型），候选暂存已丢弃、规范索引保持原样；该索引进入冷却，到期后由同一压缩器自动重试。反复出现时按 reason 核对该索引文件与磁盘状态。",
+    ),
+})
