@@ -965,7 +965,7 @@ def _conversation_event_response(message_id: str) -> dict[str, object]:
 
 def test_p1_live_effective_config_honored_across_run_backlog_and_status(tmp_path: Path) -> None:
     owner, service, conversations, thread, candidates, long_term, lessons, hot = _setup_owner(tmp_path)
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     msg = conversations.messages.append(
         {
             "thread_id": thread.thread_id,
@@ -1064,7 +1064,7 @@ def test_p1_maintenance_deterministic_failure_partial_progress_and_uncertain_pro
     tmp_path: Path,
 ) -> None:
     owner, _service, conversations, thread, candidates, long_term, lessons, hot = _setup_owner(tmp_path)
-    t0 = datetime.now(timezone.utc)
+    t0 = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     msg = conversations.messages.append(
         {
             "thread_id": thread.thread_id,

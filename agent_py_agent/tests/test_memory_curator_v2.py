@@ -1329,15 +1329,16 @@ def test_curator_owner_lease_allows_only_one_running_model_call(tmp_path: Path):
 def test_curator_success_preserves_distinct_reason_requested_during_run(
     tmp_path: Path,
 ) -> None:
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     store, thread, message = _conversation(tmp_path)
     backend = _BlockingBackend(
         _valid_output(thread.thread_id, message.message_id, message.content)
     )
-    service = _service(tmp_path, backend, store)
+    service = _service(tmp_path, backend, store, timezone_name="UTC")
     results: list[object] = []
 
     worker = threading.Thread(
-        target=lambda: results.append(service.run(reason="turn_threshold"))
+        target=lambda: results.append(service.run(reason="turn_threshold", now=now))
     )
     worker.start()
     assert backend.started.wait(timeout=30)
@@ -1351,7 +1352,7 @@ def test_curator_success_preserves_distinct_reason_requested_during_run(
     assert state_after_first.pending_reasons == ["task_complete"]
     assert state_after_first.pending_requested_at
 
-    follow_up = service.run_if_due()
+    follow_up = service.run_if_due(now=now + timedelta(seconds=1))
 
     assert follow_up.status == "succeeded"
     assert follow_up.reason == "task_complete"
@@ -1364,15 +1365,16 @@ def test_curator_success_preserves_distinct_reason_requested_during_run(
 def test_curator_success_preserves_same_reason_generation_requested_during_run(
     tmp_path: Path,
 ) -> None:
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     store, thread, message = _conversation(tmp_path)
     backend = _BlockingBackend(
         _valid_output(thread.thread_id, message.message_id, message.content)
     )
-    service = _service(tmp_path, backend, store)
+    service = _service(tmp_path, backend, store, timezone_name="UTC")
     results: list[object] = []
 
     worker = threading.Thread(
-        target=lambda: results.append(service.run(reason="task_complete"))
+        target=lambda: results.append(service.run(reason="task_complete", now=now))
     )
     worker.start()
     assert backend.started.wait(timeout=30)
@@ -1386,7 +1388,7 @@ def test_curator_success_preserves_same_reason_generation_requested_during_run(
     assert state_after_first.pending_reasons == ["task_complete"]
     assert state_after_first.pending_reason_generations["task_complete"] == 2
 
-    follow_up = service.run_if_due()
+    follow_up = service.run_if_due(now=now + timedelta(seconds=1))
 
     assert follow_up.status == "succeeded"
     assert follow_up.reason == "task_complete"

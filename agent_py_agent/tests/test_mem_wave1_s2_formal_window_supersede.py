@@ -6,7 +6,7 @@ import hashlib
 import re
 import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -353,11 +353,11 @@ class _RecordingFormalSource:
 
 
 def test_curator_reads_the_formal_window_once_with_the_user_query(tmp_path):
-    now = datetime.now(timezone.utc)
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     store, thread, message = _conversation(tmp_path, message_at=now.timestamp() - 1)
     backend = _StaticStructuredBackend(_valid_output(thread.thread_id, message.message_id, message.content))
     source = _RecordingFormalSource()
-    service = _service(tmp_path, backend, store, formal_memory_source=source)
+    service = _service(tmp_path, backend, store, formal_memory_source=source, timezone_name="UTC")
     service.request("task_complete")
 
     assert service.run_if_due(now=now).status == "succeeded"
@@ -406,6 +406,7 @@ def test_conflict_pin_update_requires_the_active_lease(tmp_path):
 
 
 def test_curator_pins_conflict_targets_into_later_windows_until_they_disappear(tmp_path):
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     store, thread, message = _conversation(tmp_path)
     memory = _memory(tmp_path)
     target = _fact(memory, "公司服务器统一使用 HTTPS 部署。", "ops.deploy")
@@ -413,26 +414,26 @@ def test_curator_pins_conflict_targets_into_later_windows_until_they_disappear(t
     output = _valid_output(thread.thread_id, message.message_id, message.content)
     output["candidates"][0]["conflicts_with"] = [target.entry_id]
     backend = _StaticStructuredBackend(output)
-    service = _service(tmp_path, backend, store, formal_memory_source=source)
+    service = _service(tmp_path, backend, store, formal_memory_source=source, timezone_name="UTC")
 
-    assert service.run(reason="admin").status == "succeeded"
+    assert service.run(reason="admin", now=now).status == "succeeded"
     assert service.candidate_service.list()[0].status == "blocked_conflict"
     assert service.state_store.load().conflict_pin_ids == [target.entry_id]
     # 置顶只影响下一轮窗口，自己不会触发运行。
-    assert service.run_if_due().status == "not_due" and backend.calls == 1
+    assert service.run_if_due(now=now).status == "not_due" and backend.calls == 1
 
     unrelated = "今天中午吃了牛肉面。"
     assert target.entry_id not in [item.authority_id for item in source.read(query=unrelated)]
     second = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": unrelated, "now": 12.0})
     backend.payload = _empty_extraction(thread.thread_id, second.message_id)
-    assert service.run(reason="admin").status == "succeeded"
+    assert service.run(reason="admin", now=now + timedelta(seconds=1)).status == "succeeded"
     assert target.entry_id in backend.prompts[-1]
     assert service.state_store.load().conflict_pin_ids == [target.entry_id]
 
     memory.apply_batch([{"action": "remove", "entry_id": target.entry_id, "source": "fixture"}])
     third = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "晚上去跑步。", "now": 13.0})
     backend.payload = _empty_extraction(thread.thread_id, third.message_id)
-    assert service.run(reason="admin").status == "succeeded"
+    assert service.run(reason="admin", now=now + timedelta(seconds=2)).status == "succeeded"
     assert service.state_store.load().conflict_pin_ids == []
 
 
