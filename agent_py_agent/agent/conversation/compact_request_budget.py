@@ -10,7 +10,8 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cache
@@ -315,6 +316,68 @@ def _single_request_source(
         extra={"compact_shrunk_tool_outputs": shrunk.replaced, "compact_single_budget": budget.tokens},
     )
     return _SingleRequestSource(shrunk.source)
+
+
+# LLM: 只在 _record_compact_attempt 一处累加物理发送事实（阶段、本侧计量输入、供应方上报的输入/输出/思考 token），
+#   不含正文或提示词；未上报的计数按 0 累加。观察者属于发起这次摘要调用的执行上下文，不跨线程共享。
+# 类用途: 汇总一次摘要调用（缓存首发、形状纠正、分段及分段纠正、传输重发）的发送次数与 token 计数。
+@dataclass(slots=True)
+class CompactSummaryCallStats:
+    sends_by_stage: dict[str, int] = field(default_factory=dict)
+    input_tokens: int = 0
+    reported_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    failed_sends: int = 0
+
+    # 函数用途: 记下一次物理发送；failed 表示这次发送没有成为最终回复（异常或被底层重发取代）。
+    def note_send(self, stage: str, *, input_tokens: object, reported: dict[str, object], failed: bool) -> None:
+        self.sends_by_stage[stage] = self.sends_by_stage.get(stage, 0) + 1
+        self.input_tokens += _stat_count(input_tokens)
+        self.reported_input_tokens += _stat_count(reported.get("prompt_tokens"))
+        self.output_tokens += _stat_count(reported.get("output_tokens"))
+        self.reasoning_tokens += _stat_count(reported.get("reasoning_tokens"))
+        self.failed_sends += int(bool(failed))
+
+    # LLM: repair_sends 是形状纠正与独立重发（auxiliary）及分段纠正（segment_repair，上限 _SEGMENT_REPAIR_LIMIT_COUNT），
+    #   transient_retries 是瞬时错误按退避阶梯的原地重发；segment 首发属于覆盖推进，不算纠正。
+    # 函数用途: 投影成日志可用的纯数字字段。
+    def as_fields(self) -> dict[str, object]:
+        stages = dict(self.sends_by_stage)
+        return {
+            "sends": sum(stages.values()),
+            "sends_by_stage": stages,
+            "repair_sends": stages.get("auxiliary", 0) + stages.get("segment_repair", 0),
+            "transient_retries": stages.get("transient", 0),
+            "failed_sends": self.failed_sends,
+            "input_tokens": self.input_tokens,
+            "reported_input_tokens": self.reported_input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+        }
+
+
+# 函数用途: 计数只接受非负整数，其余值（None、布尔、异常形状）按 0 处理。
+def _stat_count(value: object) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+_SUMMARY_CALL_OBSERVERS: ContextVar[tuple[CompactSummaryCallStats, ...]] = ContextVar(
+    "compact_summary_call_observers", default=(),
+)
+
+
+# LLM: 嵌套作用域各得一份同样的发送事实（单次摘要调用记录与运行中 Compact 完成记录共用同一组物理发送）；
+#   只观察，不改变预算、重试或任何判定。isolated=True 供复制了调用方 Context 的后台线程使用，不向外层观察者累加。
+# 函数用途: 在当前执行上下文里收集本作用域内全部摘要物理发送的计数。
+@contextmanager
+def observe_compact_summary_calls(*, isolated: bool = False) -> Iterator[CompactSummaryCallStats]:
+    stats = CompactSummaryCallStats()
+    token = _SUMMARY_CALL_OBSERVERS.set((stats,) if isolated else (*_SUMMARY_CALL_OBSERVERS.get(), stats))
+    try:
+        yield stats
+    finally:
+        _SUMMARY_CALL_OBSERVERS.reset(token)
 
 
 @dataclass
@@ -889,6 +952,9 @@ def _record_compact_attempt(request, dispatch, stage, attempt_id, *, response=No
         finish_reason=stop_reason, completion_tokens=reported.get("output_tokens"),
         reasoning_tokens=reported.get("reasoning_tokens"), content_chars=content_chars,
     )
+    for stats in _SUMMARY_CALL_OBSERVERS.get():
+        stats.note_send(stage, input_tokens=token_budget.input_tokens if token_budget is not None else dispatch.input_tokens,
+                        reported=reported, failed=response is None)
 
 
 # LLM: Count the same complete surface sent by AuxiliaryModelCallRequest, including schemas and

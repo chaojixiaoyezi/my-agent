@@ -10,13 +10,13 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 from .. import model_request_selection
 from ..assets.asset_metadata import normalize_member_of
@@ -326,6 +326,39 @@ class _NativeCompactPlan:
     provider_compaction: dict[str, object] | None = None
     calibration: object | None = None
     prompt: object = ""
+    # 预先摘要覆盖的工具对四元身份；None = 同步摘要覆盖当前全部来源。非 None 时候选只回收这些工具对。
+    covered_tool_identities: frozenset[tuple[str, str, str, str]] | None = None
+    # 本次摘要调用的计量（_LiveCompactSummaryUse）；只进完成日志，不参与判定。
+    summary_call: object | None = None
+
+
+# LLM: 只在 _prepare_native_compact_plan 内经 ContextVar 交给 _summarize_live_compact，不改变任何函数签名；
+#   source 为 synchronous / precomputed，covered 只在采用预先摘要时有值。数字只供完成日志。
+# 类用途: 记下本次运行中 Compact 采用的摘要来源、覆盖范围及其调用计量。
+@dataclass(slots=True)
+class _LiveCompactSummaryUse:
+    forced: bool = False
+    source: str = ""
+    covered: frozenset[tuple[str, str, str, str]] | None = None
+    stats: object | None = None
+    wall_ms: int = 0
+    wait_ms: int = 0
+
+    # 函数用途: 投影成完成日志里的纯数字/类型字段。
+    def fields(self) -> dict[str, object]:
+        as_fields = getattr(self.stats, "as_fields", None)
+        return {
+            "summary_source": self.source,
+            "summary_wall_ms": self.wall_ms,
+            "summary_wait_ms": self.wait_ms,
+            "covered_pairs": len(self.covered) if self.covered is not None else None,
+            **(as_fields() if callable(as_fields) else {}),
+        }
+
+
+_LIVE_COMPACT_SUMMARY_USE: ContextVar[_LiveCompactSummaryUse | None] = ContextVar(
+    "live_compact_summary_use", default=None,
+)
 
 
 # LLM: 仅承载一次已赢得原线程 CAS 的提交事实；调用方在提交后阶段用它刷新同范围视图与投影，
@@ -715,7 +748,19 @@ def _fit_native_ir_to_shared_budget(
     if plan is None:
         return 0
     plan = replace(plan, calibration=calibration, prompt=prompt)
-    return _apply_native_compact_plan(agent, params, estimator, plan)
+    dropped = _apply_native_compact_plan(agent, params, estimator, plan)
+    if dropped or getattr(plan, "covered_tool_identities", None) is None:
+        return dropped
+    # 预先摘要候选只回收覆盖范围内的工具对，仍未降到触发线以下时已恢复原 IR；此时预先摘要已取出，
+    # 再进一次本入口即按原同步路径完整摘要（至多一次）。
+    _LOGGER.info("live compact precomputed candidate discarded", extra={"compact_live_precompute": {
+        "event": "discarded",
+        "reason": "above_trigger",
+        "thread_id": str(plan.binding.thread.thread_id) if plan.binding is not None else "",
+        "request_id": str(params.request_id or ""),
+        "covered_pairs": len(plan.covered_tool_identities),
+    }})
+    return _fit_native_ir_to_shared_budget(agent, params, prompt, force=force)
 
 
 # LLM: 仅在提交前软失败或同轮锁存调用；estimator计量完整校准请求。新失败才更新失败压力，
@@ -817,7 +862,10 @@ def _prepare_native_compact_plan(
     )
     before_tokens = estimator()
     before_call_ids = _native_tool_call_ids(params)
-    if limit <= 0 or (before_tokens < limit and not force) or len(before_call_ids) <= 1:
+    if limit <= 0 or len(before_call_ids) <= 1:
+        return None
+    if before_tokens < limit and not force:
+        _maybe_start_live_compact_flight(agent, params, prompt, policy, before_tokens=before_tokens, limit=limit)
         return None
     base_tokens = _native_compact_floor_tokens(agent, params, prompt)
     recent_tail_tokens = max(1, int(policy.recent_tail_tokens or 0))
@@ -834,23 +882,28 @@ def _prepare_native_compact_plan(
     before_tool_refs = _native_tool_refs(params)
     target = min(recovery_target, base_tokens + recent_tail_tokens)
     provider_outcome: list[dict[str, object]] = []
-    (
-        binding,
-        summary,
-        progress_generation,
-        progress_operation_id,
-        progress_source_kind,
-        progress_commit_authority,
-    ) = _live_compact_binding_and_summary(
-        agent,
-        params,
-        policy,
-        provider_prompt=prompt,
-        before_tokens=before_tokens,
-        trigger_tokens=limit,
-        source_messages=len(before_call_ids) * 2,
-        provider_outcome=provider_outcome,
-    )
+    summary_use = _LiveCompactSummaryUse(forced=bool(force))
+    summary_use_token = _LIVE_COMPACT_SUMMARY_USE.set(summary_use)
+    try:
+        (
+            binding,
+            summary,
+            progress_generation,
+            progress_operation_id,
+            progress_source_kind,
+            progress_commit_authority,
+        ) = _live_compact_binding_and_summary(
+            agent,
+            params,
+            policy,
+            provider_prompt=prompt,
+            before_tokens=before_tokens,
+            trigger_tokens=limit,
+            source_messages=len(before_call_ids) * 2,
+            provider_outcome=provider_outcome,
+        )
+    finally:
+        _LIVE_COMPACT_SUMMARY_USE.reset(summary_use_token)
     return _NativeCompactPlan(
         policy=policy,
         binding=binding,
@@ -867,6 +920,8 @@ def _prepare_native_compact_plan(
         progress_commit_authority=progress_commit_authority,
         provider_compaction=provider_outcome[-1] if provider_outcome else None,
         forced=force,
+        covered_tool_identities=summary_use.covered,
+        summary_call=summary_use if summary_use.source else None,
     )
 
 
@@ -1034,13 +1089,15 @@ def _summarize_live_compact(
 
             _request_memory_curator(agent, "pre_compact")
         previous_summary = _live_compact_previous_summary(params, binding)
-        summary = _native_tool_history_summary(
-            agent,
-            params,
-            previous_summary=previous_summary,
-            provider_prompt=provider_prompt,
-            provider_outcome=provider_outcome,
-        )
+        summary = _precomputed_live_compact_summary(agent, params, binding, previous_summary, provider_outcome)
+        if not summary:
+            summary = _synchronous_live_compact_summary(
+                agent,
+                params,
+                previous_summary=previous_summary,
+                provider_prompt=provider_prompt,
+                provider_outcome=provider_outcome,
+            )
         raise_if_compact_interrupted(interrupt_check)
         return _carry_native_live_landmarks(agent, params, binding, summary, previous_summary)
     except InterruptedError:
@@ -1143,6 +1200,7 @@ def _apply_native_compact_plan(
         timing = params.live_archive_state.get("_compact_progress_timing", {}).get("clock")
         if timing is not None:
             timing.enter_stage("measuring")
+        covered = getattr(plan, "covered_tool_identities", None)
         candidate = reduce_native_compact_candidate(
             NativeCompactWindow(
                 params.tool_ir_history, params.tool_context, params.archive_tool_calls,
@@ -1150,6 +1208,8 @@ def _apply_native_compact_plan(
             summary=NativeCompactSummary(summary.text, summary.provider_compaction) if summary is not None else "",
             target_tokens=plan.target_tokens,
             estimate_tokens=estimator,
+            # 预先摘要只覆盖开始时的工具对；之后长出的工具对必须原样保留。同步摘要保持原调用形状。
+            **({"covered_identities": covered} if covered is not None else {}),
         )
         dropped, after_tokens = candidate.dropped_pairs, candidate.after_tokens
         if not dropped:
@@ -1312,6 +1372,7 @@ def _publish_native_compact_result(
 
 # LLM: Logging receives only numeric counters, the structured summary kind and summary length; summary
 # content never enters logs. landmark_tokens 是摘要里原话备份段约占的 token（续带的失败事实块在段前，不计入）。
+#   compact_live_summary 结构化字段带摘要来源（同步/预先）、摘要调用墙钟、前台等待、发送/纠正/重发次数与 token 计数。
 # 函数用途: 记录一次已完成工具历史 Compact 的计量结果，便于性能和成本排查。
 def _log_native_compact(
     plan: _NativeCompactPlan,
@@ -1328,6 +1389,8 @@ def _log_native_compact(
             else "mechanical" if summary else "none")
     summary_tokens = estimate_tokens(summary) if summary else 0
     landmark_tokens = max(0, summary_tokens - estimate_tokens(semantic_summary_text(summary))) if summary else 0
+    summary_call = getattr(plan, "summary_call", None)
+    summary_fields = getattr(summary_call, "fields", None)
     _LOGGER.info(
         "native tool history compacted: before_tokens=%d after_tokens=%d "
         "trigger_tokens=%d target_tokens=%d recovery_target_tokens=%d "
@@ -1345,6 +1408,7 @@ def _log_native_compact(
         kind,
         summary_tokens,
         landmark_tokens,
+        extra={"compact_live_summary": summary_fields()} if callable(summary_fields) else None,
     )
 
 
@@ -1740,39 +1804,64 @@ def _native_tool_history_summary(
     provider_prompt: str = "",
     provider_outcome: list[dict[str, object]] | None = None,
 ) -> str:
+    from ..memory_archive.compact_semantic_summary import summarize_live_tool_history
+
+    request = _native_live_summary_request(
+        agent,
+        params,
+        list(getattr(params, "tool_ir_history", None) or []),
+        previous_summary=previous_summary,
+        provider_prompt=provider_prompt,
+        provider_outcome=provider_outcome,
+        interrupt_check=partial(_native_compact_interrupted, params),
+    )
+    return summarize_live_tool_history(request) if request is not None else ""
+
+
+# LLM: 同步摘要与预先摘要共用同一请求组装：history 由调用方给出（同步为当前 IR 浅拷贝，预先摘要为冻结深拷贝），
+#   线程、缓存面、system、工具 schema 与校准都在调用线程从当前回合取值，后台线程不再读取回合容器。
+# 函数用途: 组装一次 live 工具历史摘要请求；工具结果不足两条或语义摘要关闭时返回 None。
+def _native_live_summary_request(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    history: list[object],
+    *,
+    previous_summary: str,
+    provider_prompt: str,
+    provider_outcome: list[dict[str, object]] | None,
+    interrupt_check: Callable[[], bool],
+    precomputed: bool = False,
+) -> object | None:
     from ..memory_archive.compact_semantic_summary import (
         LiveToolHistorySummaryRequest,
         semantic_summary_config,
-        summarize_live_tool_history,
     )
 
-    history = list(getattr(params, "tool_ir_history", None) or [])
-    if _native_tool_result_count(params) <= 1:
-        return ""
+    if sum(isinstance(item, tool_ir.ToolResult) for item in history) <= 1:
+        return None
     config = semantic_summary_config(agent)
     if not config.enabled:
-        return ""
+        return None
     surface = _native_compact_summary_surface(agent, params)
-    return summarize_live_tool_history(
-        LiveToolHistorySummaryRequest(
-            history=history,
-            backend=getattr(agent, "backend", None),
-            agent=agent,
-            request_id=str(getattr(params, "request_id", "") or ""),
-            run_id=str(getattr(params, "run_id", "") or ""),
-            task_id=str(getattr(params, "task_id", "") or ""),
-            thread_id=surface.thread_id,
-            task_prompt=str(getattr(params, "user_prompt", "") or ""),
-            previous_summary=str(previous_summary or ""),
-            max_output_chars=config.max_input_chars,
-            provider_prompt=provider_prompt,
-            provider_history_messages=surface.provider_history_messages,
-            tools=surface.tools,
-            system_instruction=surface.system_instruction,
-            interrupt_check=partial(_native_compact_interrupted, params),
-            provider_outcome=provider_outcome,
-            calibration=_native_compact_calibration(agent, params, provider_prompt),
-        )
+    return LiveToolHistorySummaryRequest(
+        history=history,
+        backend=getattr(agent, "backend", None),
+        agent=agent,
+        request_id=str(getattr(params, "request_id", "") or ""),
+        run_id=str(getattr(params, "run_id", "") or ""),
+        task_id=str(getattr(params, "task_id", "") or ""),
+        thread_id=surface.thread_id,
+        task_prompt=str(getattr(params, "user_prompt", "") or ""),
+        previous_summary=str(previous_summary or ""),
+        max_output_chars=config.max_input_chars,
+        provider_prompt=provider_prompt,
+        provider_history_messages=surface.provider_history_messages,
+        tools=surface.tools,
+        system_instruction=surface.system_instruction,
+        interrupt_check=interrupt_check,
+        provider_outcome=provider_outcome,
+        calibration=_native_compact_calibration(agent, params, provider_prompt),
+        precomputed=precomputed,
     )
 
 
@@ -1807,6 +1896,471 @@ def _native_compact_summary_surface(
         provider_history_messages=provider_messages,
         tools=tools,
         system_instruction=provider_system_instruction(getattr(agent, "backend", None)),
+    )
+
+
+# LLM: 原同步摘要路径不变，只在外层观察本次调用的物理发送计数与墙钟，交给完成日志。
+# 函数用途: 对当前完整 IR 同步生成摘要并登记调用计量。
+def _synchronous_live_compact_summary(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    *,
+    previous_summary: str,
+    provider_prompt: str,
+    provider_outcome: list[dict[str, object]] | None,
+) -> str:
+    started = time.monotonic()
+    with compact_request_budget.observe_compact_summary_calls() as stats:
+        summary = _native_tool_history_summary(
+            agent,
+            params,
+            previous_summary=previous_summary,
+            provider_prompt=provider_prompt,
+            provider_outcome=provider_outcome,
+        )
+    use = _LIVE_COMPACT_SUMMARY_USE.get()
+    if use is not None:
+        use.source, use.stats = "synchronous", stats
+        use.wall_ms = max(0, int((time.monotonic() - started) * 1000))
+    return summary
+
+
+# LLM: 预先摘要登记表：键为会话线程，同一线程同时至多一份（含“本周期不预先摘要”的判定）；owner 表记录正在运行的
+#   工具循环（会话线程、请求、尝试）及嵌套计数，只有循环生命周期内才允许启动。两表只在同一把锁内增删。
+_LIVE_COMPACT_FLIGHTS: dict[str, _LiveCompactFlight] = {}
+_LIVE_COMPACT_FLIGHT_OWNERS: dict[tuple[str, str, str], int] = {}
+_LIVE_COMPACT_FLIGHTS_LOCK = Lock()
+
+
+# LLM: 前台在启动前写完全部绑定与冻结请求；worker 只写结果字段并最后置 settled，前台只在 settled 之后读结果。
+#   绑定：会话线程、摘要范围、Compact 代次、摘要基础检查点与上一代摘要、本轮已提交事实、模型后端、冻结前缀的
+#   原 IR 项与覆盖的工具对四元身份。declined 非空表示本周期判定不预先摘要，不启动 worker。
+# 类用途: 承载一次运行中 Compact 预先摘要的绑定、冻结请求、后台工作项与结果。
+class _LiveCompactFlight:
+    __slots__ = (
+        "owner", "marker", "declined", "scope", "compact_generation", "summary_base_checkpoint_id",
+        "previous_summary", "backend", "source_items", "covered", "snapshot_tokens", "token", "request",
+        "worker", "token_scope", "settled", "cancelled", "raw_summary", "error_code", "provider_outcome",
+        "stats", "wall_ms",
+    )
+
+    def __init__(self, owner: tuple[str, str, str], marker: tuple[object, str]) -> None:
+        self.owner = owner
+        self.marker = marker
+        self.declined = ""
+        self.scope: object = None
+        self.compact_generation = 0
+        self.summary_base_checkpoint_id: str | None = None
+        self.previous_summary = ""
+        self.backend: object = None
+        self.source_items: tuple[object, ...] = ()
+        self.covered: frozenset[tuple[str, str, str, str]] = frozenset()
+        self.snapshot_tokens = 0
+        self.token: object = None
+        self.request: object = None
+        self.worker: object = None
+        self.token_scope: ExitStack | None = None
+        self.settled = Event()
+        self.cancelled = Event()
+        self.raw_summary = ""
+        self.error_code = ""
+        self.provider_outcome: list[dict[str, object]] = []
+        self.stats: object = None
+        self.wall_ms = 0
+
+    @property
+    def thread_id(self) -> str:
+        return self.owner[0]
+
+    # 函数用途: 预先摘要自己的停止检查：被前台取消、本工作线程被中断或回合取消令牌已取消。
+    def interrupted(self) -> bool:
+        token = self.token
+        return self.cancelled.is_set() or is_interrupted() or bool(token is not None and token.cancelled)
+
+    # 函数用途: 工作项已结束（含开始前被取消）或从未创建时为 True。
+    def finished(self) -> bool:
+        worker = self.worker
+        return worker is None or self.settled.is_set() or worker.proven_not_started()
+
+    # LLM: 只置取消事件并中断本工作项：运行中由线程中断关闭阻塞连接，未开始则直接取消；可重复调用，不等待退出。
+    # 函数用途: 取消预先摘要。
+    def cancel(self) -> None:
+        self.cancelled.set()
+        worker = self.worker
+        if worker is not None:
+            worker.interrupt()
+
+    # 函数用途: 撤销登记在回合取消令牌上的取消回调。
+    def close(self) -> None:
+        scope, self.token_scope = self.token_scope, None
+        if scope is not None:
+            scope.close()
+
+    # LLM: 运行在 MODEL_CALL_POOL 工作线程：只听本线程中断（不继承前台执行片的续接句柄），不占调用方 SQLite 作用域，
+    #   计量只记本次调用；失败只留类型码，不保留异常对象，也不触碰 Compact 熔断或进度。
+    # 函数用途: 对冻结前缀发出一次完整摘要调用并保存结果。
+    def run(self) -> None:
+        from ..concurrency.interrupt import continuation_interrupt_scope
+        from ..conversation.compact_guard import compact_exception_code
+        from ..io.sqlite_scope import sqlite_connection_scope
+        from ..memory_archive.compact_semantic_summary import summarize_live_tool_history
+
+        request, self.request = self.request, None
+        started = time.monotonic()
+        try:
+            with (
+                continuation_interrupt_scope(None),
+                sqlite_connection_scope(enabled=False),
+                compact_request_budget.observe_compact_summary_calls(isolated=True) as stats,
+            ):
+                self.stats = stats
+                if request is None or self.interrupted():
+                    raise InterruptedError("live compact precompute cancelled")
+                self.raw_summary = summarize_live_tool_history(request)
+        except Exception as exc:
+            self.raw_summary = ""
+            self.error_code = compact_exception_code(exc)
+        finally:
+            self.wall_ms = max(0, int((time.monotonic() - started) * 1000))
+            self.settled.set()
+
+
+# 函数用途: 由会话线程与本次请求/尝试身份组成预先摘要的 owner；没有会话线程时返回 None。
+def _live_compact_flight_owner(params: object) -> tuple[str, str, str] | None:
+    from ..conversation.authority import AGENT_THREAD_ID_ATTR
+
+    attrs = getattr(params, "task_attributes", None)
+    attrs = attrs if isinstance(attrs, dict) else {}
+    thread_id = str(attrs.get(AGENT_THREAD_ID_ATTR) or attrs.get("conversation_thread_id") or "").strip()
+    if not thread_id:
+        return None
+    return thread_id, str(getattr(params, "request_id", "") or ""), str(getattr(params, "attempt_id", "") or "")
+
+
+# LLM: 本轮已提交 Compact 的两项内存事实：适用摘要视图对象（提交后整体替换）与运行时代次投影；任一变化即新周期。
+# 函数用途: 取当前回合的 Compact 周期标记。
+def _live_compact_local_marker(params: ToolLoopExecuteParams) -> tuple[object, str]:
+    return params.compact_context, conversation_runtime_state_section(params)
+
+
+# 函数用途: 判断两个周期标记是否属于同一 Compact 周期。
+def _live_compact_marker_matches(left: tuple[object, str], right: tuple[object, str]) -> bool:
+    return left[0] is right[0] and left[1] == right[1]
+
+
+# 函数用途: 取本次提交要使用的摘要基础检查点（与 _commit_native_ir_generation 同一来源）。
+def _live_compact_summary_base_id(params: ToolLoopExecuteParams) -> str | None:
+    return params.compact_context.view.checkpoint_id if params.compact_context is not None else None
+
+
+# LLM: 工具循环入口登记 owner；同一 owner 嵌套进入时计数，最后一次退出才结束该 owner 的预先摘要。
+# 函数用途: 开启本工具循环允许预先摘要的生命周期，返回 owner（没有会话线程时为 None）。
+def _open_live_compact_flights(params: ToolLoopExecuteParams) -> tuple[str, str, str] | None:
+    owner = _live_compact_flight_owner(params)
+    if owner is not None:
+        with _LIVE_COMPACT_FLIGHTS_LOCK:
+            _LIVE_COMPACT_FLIGHT_OWNERS[owner] = _LIVE_COMPACT_FLIGHT_OWNERS.get(owner, 0) + 1
+    return owner
+
+
+# LLM: 回合结束（正常收口、/stop、中断、异常、生成器关闭）都经工具循环 finally 到这里：取消并撤销本 owner 仍持有的
+#   预先摘要，不等待后台线程；收尾自身的错误只记调试日志，不能盖掉原结果或原异常。
+# 函数用途: 结束本工具循环的预先摘要生命周期。
+def _close_live_compact_flights(owner: tuple[str, str, str] | None) -> None:
+    if owner is None:
+        return
+    try:
+        with _LIVE_COMPACT_FLIGHTS_LOCK:
+            remaining = _LIVE_COMPACT_FLIGHT_OWNERS.get(owner, 0) - 1
+            if remaining > 0:
+                _LIVE_COMPACT_FLIGHT_OWNERS[owner] = remaining
+                return
+            _LIVE_COMPACT_FLIGHT_OWNERS.pop(owner, None)
+            flight = _LIVE_COMPACT_FLIGHTS.get(owner[0])
+            if flight is None or flight.owner != owner:
+                return
+            del _LIVE_COMPACT_FLIGHTS[owner[0]]
+        _finish_live_compact_flight(flight, "turn_end")
+    except Exception:
+        _LOGGER.debug("live compact precompute cleanup failed", exc_info=True)
+
+
+# LLM: 起点只取既有策略值：请求越过 trigger_tokens - recent_tail_tokens 时冻结当时全部历史；此后到触发线前长出的部分
+#   正是同步 Compact 要保留的近期尾部，触发时原样保留。每个 Compact 周期（同一 owner、同一周期标记）至多判定一次；
+#   只在工具循环生命周期内、持久绑定的会话线程上启动。任何异常都只放弃预先摘要，不影响本次请求。
+# 函数用途: 请求接近 Compact 触发线时为当前稳定前缀启动后台预先摘要。
+def _maybe_start_live_compact_flight(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    prompt: str,
+    policy: object,
+    *,
+    before_tokens: int,
+    limit: int,
+) -> None:
+    try:
+        if not getattr(policy, "allow_persistent_apply", False) or limit != int(policy.trigger_tokens or 0):
+            return
+        if before_tokens < limit - max(1, int(policy.recent_tail_tokens or 0)):
+            return
+        owner = _live_compact_flight_owner(params)
+        if owner is None:
+            return
+        marker = _live_compact_local_marker(params)
+        with _LIVE_COMPACT_FLIGHTS_LOCK:
+            if owner not in _LIVE_COMPACT_FLIGHT_OWNERS:
+                return
+            current = _LIVE_COMPACT_FLIGHTS.get(owner[0])
+            if current is not None:
+                if current.owner != owner and current.owner in _LIVE_COMPACT_FLIGHT_OWNERS:
+                    return
+                if current.owner == owner and _live_compact_marker_matches(current.marker, marker):
+                    return
+                del _LIVE_COMPACT_FLIGHTS[owner[0]]
+        if current is not None:
+            _finish_live_compact_flight(current, "superseded")
+        flight = _LiveCompactFlight(owner, marker)
+        flight.declined = _prepare_live_compact_flight(agent, params, prompt, policy, flight, before_tokens=before_tokens)
+        with _LIVE_COMPACT_FLIGHTS_LOCK:
+            registered = owner in _LIVE_COMPACT_FLIGHT_OWNERS and owner[0] not in _LIVE_COMPACT_FLIGHTS
+            if registered:
+                _LIVE_COMPACT_FLIGHTS[owner[0]] = flight
+        if not registered or flight.declined:
+            _log_live_compact_flight(flight, "declined", flight.declined or "superseded")
+            return
+        _launch_live_compact_flight(flight)
+    except Exception:
+        _LOGGER.debug("live compact precompute skipped", exc_info=True)
+
+
+# LLM: 资格与同步路径一致：未锁存降级、可解析持久绑定（熔断打开等错误只放弃预先摘要，不记失败）、地板低于恢复目标、
+#   语义摘要开启且至少两条工具结果。全部在前台线程读取并冻结：深拷贝历史交给 worker，原 IR 项引用只用于触发时逐项核对。
+# 函数用途: 冻结预先摘要的前缀与绑定，返回不预先摘要的原因（空串表示可以启动）。
+def _prepare_live_compact_flight(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    prompt: str,
+    policy: object,
+    flight: _LiveCompactFlight,
+    *,
+    before_tokens: int,
+) -> str:
+    from ..conversation.live_tool_compact import resolve_live_tool_compact_binding
+    from .tool_ir_history import tool_pair_retirement_plan
+
+    if params.compact_degradation_latched:
+        return "degraded"
+    try:
+        binding = resolve_live_tool_compact_binding(
+            agent,
+            task_attributes=params.task_attributes,
+            policy=policy,
+            compact_context=params.compact_context,
+        )
+    except Exception:
+        return "binding_unavailable"
+    if binding is None:
+        return "turn_local"
+    if str(binding.thread.thread_id) != flight.thread_id:
+        return "thread"
+    if _native_compact_floor_tokens(agent, params, prompt) >= max(1, int(policy.recovery_target_tokens or 0)):
+        return "floor"
+    source_items = tuple(params.tool_ir_history)
+    history = deepcopy(list(source_items))
+    covered = frozenset(entry.identity for entry in tool_pair_retirement_plan(history).entries)
+    previous_summary = _live_compact_previous_summary(params, binding)
+    request = _native_live_summary_request(
+        agent,
+        params,
+        history,
+        previous_summary=previous_summary,
+        provider_prompt=prompt,
+        provider_outcome=flight.provider_outcome,
+        interrupt_check=flight.interrupted,
+        precomputed=True,
+    )
+    if request is None or len(covered) <= 1:
+        return "summary_unavailable"
+    flight.scope = binding.scope
+    flight.compact_generation = max(0, int(getattr(binding.thread, "compact_generation", 0) or 0))
+    flight.summary_base_checkpoint_id = _live_compact_summary_base_id(params)
+    flight.previous_summary = previous_summary
+    flight.backend = getattr(agent, "backend", None)
+    flight.source_items = source_items
+    flight.covered = covered
+    flight.snapshot_tokens = before_tokens
+    flight.token = getattr(params, "cancellation_token", None)
+    flight.request = request
+    return ""
+
+
+# LLM: 复用辅助模型调用的停泊工作池与后台关停登记；回合取消令牌（显式取消的宿主令牌）直接取消预先摘要。
+#   启动失败只把本周期记为不预先摘要，触发线照原同步路径执行。
+# 函数用途: 把已冻结的预先摘要交给 MODEL_CALL_POOL 执行。
+def _launch_live_compact_flight(flight: _LiveCompactFlight) -> None:
+    from ..common.cancellation import CancellationToken
+    from ..concurrency.work_item_pool import MODEL_CALL_POOL
+    from ..conversation import background_shutdown
+
+    try:
+        flight.worker = MODEL_CALL_POOL.prepare(flight.run, context=copy_context())
+        if isinstance(flight.token, CancellationToken):
+            scope = ExitStack()
+            scope.enter_context(flight.token.register_callback(flight.cancel))
+            flight.token_scope = scope
+        background_shutdown.start_background_model_work_item(flight.worker)
+    except Exception:
+        flight.declined = "start_failed"
+        flight.cancel()
+        flight.close()
+        _LOGGER.debug("live compact precompute start failed", exc_info=True)
+        return
+    _log_live_compact_flight(flight, "started", "")
+
+
+# LLM: 触发线处只认同一 owner 的预先摘要：线程、范围、Compact 代次、本轮周期标记、摘要基础、模型后端、冻结前缀
+#   （逐项同一 IR 对象，之后没有新的用户输入）与覆盖四元身份全部仍成立才采用，否则丢弃并走原同步摘要。仍在运行时
+#   只在绑定成立后等待；预先摘要失败、为空或被取消只丢弃候选，不记熔断、不发失败进度。
+#   供应商超限的强制路径一律走同步摘要。
+# 函数用途: 取出并核验本线程的预先摘要，可用时返回原始摘要正文并登记覆盖范围，否则返回空串。
+def _precomputed_live_compact_summary(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    binding: object | None,
+    previous_summary: str,
+    provider_outcome: list[dict[str, object]] | None,
+) -> str:
+    use = _LIVE_COMPACT_SUMMARY_USE.get()
+    owner = _live_compact_flight_owner(params)
+    if use is None or binding is None or owner is None:
+        return ""
+    with _LIVE_COMPACT_FLIGHTS_LOCK:
+        flight = _LIVE_COMPACT_FLIGHTS.get(owner[0])
+        if flight is None or flight.owner != owner:
+            return ""
+        del _LIVE_COMPACT_FLIGHTS[owner[0]]
+    try:
+        reason = flight.declined or (
+            "forced" if use.forced else _live_compact_flight_mismatch(agent, params, binding, flight, previous_summary)
+        )
+    except Exception:
+        # 核对本身出错只放弃候选，由原同步路径按今天的合同处理同一状态，不能在这里计成 Compact 失败。
+        _LOGGER.debug("live compact precompute validation failed", exc_info=True)
+        reason = "validation_failed"
+    if reason:
+        _finish_live_compact_flight(flight, reason)
+        return ""
+    wait_ms = _await_live_compact_flight(params, flight)
+    reason = "cancelled" if flight.cancelled.is_set() else flight.error_code or ("" if flight.raw_summary else "empty")
+    if reason:
+        _finish_live_compact_flight(flight, reason)
+        return ""
+    _finish_live_compact_flight(flight, "consumed")
+    if provider_outcome is not None:
+        provider_outcome.extend(flight.provider_outcome)
+    use.source, use.covered, use.stats = "precomputed", flight.covered, flight.stats
+    use.wall_ms, use.wait_ms = flight.wall_ms, wait_ms
+    return flight.raw_summary
+
+
+# 函数用途: 逐项核对预先摘要的绑定，返回第一个不一致项的原因码（空串表示全部一致）。
+def _live_compact_flight_mismatch(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    binding: object,
+    flight: _LiveCompactFlight,
+    previous_summary: str,
+) -> str:
+    from .tool_ir_history import tool_pair_retirement_plan
+
+    if str(binding.thread.thread_id) != flight.thread_id:
+        return "thread"
+    if binding.scope != flight.scope:
+        return "scope"
+    if max(0, int(getattr(binding.thread, "compact_generation", 0) or 0)) != flight.compact_generation:
+        return "generation"
+    if not _live_compact_marker_matches(flight.marker, _live_compact_local_marker(params)):
+        return "generation"
+    if (_live_compact_summary_base_id(params) != flight.summary_base_checkpoint_id
+            or previous_summary != flight.previous_summary):
+        return "summary_base"
+    if getattr(agent, "backend", None) is not flight.backend:
+        return "model"
+    history = params.tool_ir_history
+    frozen_count = len(flight.source_items)
+    if len(history) < frozen_count or any(
+        current is not frozen for current, frozen in zip(history, flight.source_items)
+    ):
+        return "source"
+    # 冻结之后到达的用户输入（运行中插话等）候选摘要没有看到；采用后摘要排在它之后，会把旧计划当成最新状态，
+    #   所以放弃候选，由原同步摘要连同这条输入一起摘要。
+    if any(isinstance(item, tool_ir.UserTurn) for item in history[frozen_count:]):
+        return "source"
+    if not flight.covered <= {entry.identity for entry in tool_pair_retirement_plan(history).entries}:
+        return "source"
+    return ""
+
+
+# LLM: 前台只在绑定核对通过后等待已领先启动的预先摘要；登记本线程中断唤醒、回合取消令牌回调与工作项结算回调，
+#   等待前归还闲置 SQLite 作用域连接。被停止时取消预先摘要并照原合同抛出 InterruptedError。
+#   不另设等待上限：预先摘要受它自己的供应商首包与流护栏约束，和同步摘要调用相同。可见正文出现前（推理阶段、
+#   非流式后端）模型账没有首个事件，不能据此放弃仍健康的预先摘要。
+# 函数用途: 可中断地等待预先摘要结束，返回前台实际等待的毫秒数。
+def _await_live_compact_flight(params: ToolLoopExecuteParams, flight: _LiveCompactFlight) -> int:
+    if flight.finished():
+        return 0
+    from ..common.cancellation import CancellationToken
+    from ..concurrency.interrupt import register_interrupt_wakeup
+    from ..io.sqlite_scope import release_idle_scope_connections
+
+    started = time.monotonic()
+    wake = Event()
+    token = getattr(params, "cancellation_token", None)
+    interrupt_check = partial(_native_compact_interrupted, params)
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(register_interrupt_wakeup(wake))
+            if isinstance(token, CancellationToken):
+                stack.enter_context(token.register_callback(wake.set))
+            flight.worker.add_settled_callback(wake.set)
+            release_idle_scope_connections()
+            while not flight.finished():
+                raise_if_compact_interrupted(interrupt_check)
+                wake.wait()
+                wake.clear()
+    except BaseException:
+        _finish_live_compact_flight(flight, "interrupted")
+        raise
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+# LLM: 未被采用的结局都先取消（运行中中断工作项、未开始直接取消）再撤销令牌回调；记录只含类型码与数字。
+# 函数用途: 结束一份预先摘要的登记责任并输出一条结构化记录。
+def _finish_live_compact_flight(flight: _LiveCompactFlight, reason: str) -> None:
+    if reason != "consumed":
+        flight.cancel()
+    flight.close()
+    _log_live_compact_flight(flight, "consumed" if reason == "consumed" else "discarded", reason)
+
+
+# 函数用途: 输出预先摘要生命周期记录；未启动 worker 的周期判定只记调试级别。
+def _log_live_compact_flight(flight: _LiveCompactFlight, event: str, reason: str) -> None:
+    settled = flight.settled.is_set()
+    _LOGGER.log(
+        logging.INFO if flight.worker is not None else logging.DEBUG,
+        "live compact precomputed summary %s",
+        event,
+        extra={"compact_live_precompute": {
+            "event": event,
+            "reason": reason,
+            "thread_id": flight.thread_id,
+            "request_id": flight.owner[1],
+            "covered_pairs": len(flight.covered),
+            "snapshot_tokens": flight.snapshot_tokens,
+            "finished": settled,
+            "wall_ms": flight.wall_ms if settled else None,
+            "error_code": flight.error_code if settled else "",
+        }},
     )
 
 
@@ -2306,6 +2860,8 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
     tool_rounds = params.tool_rounds
     params.live_archive_state["_defer_assistant_delivery_confirmation"] = True
     repair_counters, provider_response_repairs = ToolLoopRepairCounters(), 0
+    # 运行中 Compact 的预先摘要只活在本循环内；下面 finally 覆盖收口、停止、异常与生成器关闭。
+    live_compact_owner = _open_live_compact_flights(params)
 
     try:
         # T6-18：入口同步拒绝记录也放在 try 里，入口中断或坏账上抛同样走下面的收尾与 memo 释放。
@@ -2435,6 +2991,8 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
             params.live_archive_state.pop("_defer_assistant_delivery_confirmation", None)
             _clear_first_turn_empty_repair(params)
         finally:
+            # 取消本循环仍持有的预先摘要；本调用不抛错、不等待后台线程。
+            _close_live_compact_flights(live_compact_owner)
             # S6-2：循环退出时版本栅栏释放瞬时上下文估算与投影缓存，不影响恢复/归档权威状态。
             #   T6-18：放在内层 finally，前面的收尾抛错也照样释放；释放本身不抛错，不会盖掉原异常。
             memo = getattr(params, "_context_estimate_memo", None)

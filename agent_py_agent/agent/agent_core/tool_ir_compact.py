@@ -148,6 +148,7 @@ def stub_old_native_tool_results(params: object, *, target_tokens: int, estimate
 
 # LLM: 修改原列表而不持久化；先回收、安装摘要，再把窗口提示计入同一估算器。异常由调用方恢复快照。
 #   summary 既接受纯文本（旧调用方/测试），也接受 NativeCompactSummary（带压缩项密文）。
+#   covered_identities 非 None 时摘要只覆盖这些四元身份的工具对（预先摘要的冻结前缀），其余工具对原样保留。
 # 函数用途: 形成配对完整的压缩候选；有完整摘要时允许继续回收最后一对，始终保留用户原话与当前事实。
 def reduce_native_compact_candidate(
     window: NativeCompactWindow,
@@ -155,6 +156,7 @@ def reduce_native_compact_candidate(
     summary: str | NativeCompactSummary,
     target_tokens: int,
     estimate_tokens: Callable[[], int],
+    covered_identities: frozenset[tuple[str, str, str, str]] | None = None,
 ) -> NativeCompactCandidate:
     text = summary.text if isinstance(summary, NativeCompactSummary) else str(summary or "")
     provider_compaction = summary.provider_compaction if isinstance(summary, NativeCompactSummary) else ""
@@ -163,6 +165,7 @@ def reduce_native_compact_candidate(
         max_tokens=max(1, target_tokens),
         token_estimator=estimate_tokens,
         drop_completed_tool_turns=bool(text),
+        covered_identities=covered_identities,
     )
     if not dropped:
         return NativeCompactCandidate(dropped_pairs=0, after_tokens=0)
@@ -182,6 +185,7 @@ def reduce_native_compact_candidate(
             token_estimator=estimate_tokens,
             preserve_newest_pair=not bool(text),
             drop_completed_tool_turns=bool(text),
+            covered_identities=covered_identities,
         )
         if additional <= 0:
             break
@@ -216,6 +220,7 @@ def compact_native_ir_to_token_budget(
     token_estimator: Callable[[], int],
     preserve_newest_pair: bool = True,
     drop_completed_tool_turns: bool = False,
+    covered_identities: frozenset[tuple[str, str, str, str]] | None = None,
 ) -> int:
     """按完整 provider 可见 token 预算从最旧开始整对回收 native 工具历史。
 
@@ -230,6 +235,8 @@ def compact_native_ir_to_token_budget(
     正文及连续退休前缀中的旧运行状态，最新状态始终保留。返回实际删除的配对数。
     完整请求估算器必须对退休前缀单调不增。二分寻找最少删除数，取整平台不会卡死；
     每次试探使用同一原历史，估算失败则恢复原历史，不做额外模型请求或落盘。
+    ``covered_identities`` 非 None 时只在这些四元身份的工具对里选退休前缀（摘要只覆盖它们），
+    其余工具对无论新旧都原样保留。
     """
     if max_tokens <= 0:
         return 0
@@ -238,6 +245,8 @@ def compact_native_ir_to_token_budget(
     if not entries or _nonnegative_estimate(token_estimator) <= max_tokens:
         return 0
     candidates = entries[:-1] if preserve_newest_pair else entries
+    if covered_identities is not None:
+        candidates = tuple(entry for entry in candidates if entry.identity in covered_identities)
     if not candidates:
         return 0
     original = list(history)

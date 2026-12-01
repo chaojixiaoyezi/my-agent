@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -196,6 +197,8 @@ class LiveToolHistorySummaryRequest:
     # 主请求的校准事实（conversation.compact_calibration.CompactRequestCalibration）：单次缓存面与服务端压缩的预算
     #   检查按它换算；None 按原始上界。
     calibration: Any = None
+    # 运行中 Compact 的预先摘要（后台冻结前缀）为 True；只进计量记录，不改变请求或接受规则。
+    precomputed: bool = False
 
 
 # LLM: 只从 agent.config 读 enabled；首尾保护、中段阈值和输入预算已是本模块常量（2026-09-28 参数减量），
@@ -231,9 +234,55 @@ def summarize_carried_tool_context(
         return None
 
 
-# LLM: live摘要共用主请求前置布局及原动态尾项的完整字节，摘要规则只能独立追加；原IR不变，预算与运输使用同一数组。
-# 函数用途: 对完整原生历史生成可续接摘要；原请求正常结束并复核停止后才返回候选，由外层容量门裁决大小。
+# LLM: 每次 live 摘要调用（运行中 Compact 的同步或预先摘要、活动回合替换摘要）各落一条只含数字和类型码的记录：
+#   路由、结果形状、物理发送/纠正/传输重发次数、计量与上报 token、墙钟耗时；正文、提示词和工具内容不进日志。
+#   计量只观察，返回值与异常原样交回调用方。
+# 函数用途: 计量一次 live 摘要调用并保留原返回与失败合同。
 def summarize_live_tool_history(request: LiveToolHistorySummaryRequest) -> str:
+    from ..conversation.compact_request_budget import observe_compact_summary_calls
+
+    started = time.monotonic()
+    facts: dict[str, str] = {"route": "none"}
+    with observe_compact_summary_calls() as stats:
+        try:
+            summary = _summarize_live_tool_history(request, facts)
+        except BaseException as exc:
+            _log_live_summary_call(request, stats, facts, started, failure=exc)
+            raise
+    _log_live_summary_call(request, stats, facts, started, summary=summary)
+    return summary
+
+
+# LLM: 停止与真实失败分开记；错误码复用 Compact 的类型化编码，不把异常文本写进日志。
+# 函数用途: 输出一次 live 摘要调用的结构化计量记录，日志失败不影响摘要结果。
+def _log_live_summary_call(request, stats, facts, started, *, summary: str = "", failure: BaseException | None = None) -> None:
+    from ..common.cancellation import ToolCancelled
+    from ..conversation.compact_guard import compact_exception_code
+
+    if failure is not None:
+        stopped = isinstance(failure, (InterruptedError, ToolCancelled))
+        outcome, error_code = ("interrupted", "") if stopped else ("failed", compact_exception_code(failure))
+    else:
+        outcome, error_code = ("completed" if summary else "empty"), ""
+    kind = ("provider" if facts.get("route") == "provider_compaction" else "semantic" if is_live_semantic_handoff(summary)
+            else "mechanical" if summary else "none")
+    try:
+        _LOGGER.info("live tool history summary call finished", extra={"compact_live_summary_call": {
+            "request_id": str(request.request_id or ""), "run_id": str(request.run_id or ""),
+            "thread_id": str(request.thread_id or ""), "route": facts.get("route", "none"),
+            "outcome": outcome, "error_code": error_code, "summary_kind": kind, "summary_chars": len(summary),
+            "history_items": len(request.history or ()), "precomputed": bool(getattr(request, "precomputed", False)),
+            "wall_ms": max(0, int((time.monotonic() - started) * 1000)),
+            **stats.as_fields(),
+        }})
+    except Exception:
+        _LOGGER.debug("live summary call record failed", exc_info=True)
+
+
+# LLM: live摘要共用主请求前置布局及原动态尾项的完整字节，摘要规则只能独立追加；原IR不变，预算与运输使用同一数组。
+#   facts 只回填本次走的路由（服务端压缩 / 摘要模型），供计量记录使用，不参与判定。
+# 函数用途: 对完整原生历史生成可续接摘要；原请求正常结束并复核停止后才返回候选，由外层容量门裁决大小。
+def _summarize_live_tool_history(request: LiveToolHistorySummaryRequest, facts: dict[str, str]) -> str:
     from ..conversation.compact_guard import raise_if_compact_interrupted
 
     raise_if_compact_interrupted(request.interrupt_check)
@@ -267,6 +316,7 @@ def summarize_live_tool_history(request: LiveToolHistorySummaryRequest) -> str:
     # 服务端压缩（compact_remote）：只在缓存安全路径（主请求同一份前缀 + 当前 IR）上做；成功就不再发摘要请求。
     marker = _remote_live_summary(request, messages) if cache_safe is not None else ""
     if marker:
+        facts["route"] = "provider_compaction"
         return marker
     generate = _resolve_generate_with_messages(
         request,
@@ -275,6 +325,7 @@ def summarize_live_tool_history(request: LiveToolHistorySummaryRequest) -> str:
     )
     if generate is None or not messages:
         return ""
+    facts["route"] = "summary_model"
     # 会话运行时 mid-turn compact is part of the current turn: wait for the
     # backend request itself (which already has a bounded request_timeout).
     # A second daemon-thread deadline cannot cancel blocking HTTP and would
