@@ -75,6 +75,20 @@ _PROCESS_ROOT_CACHE_MAX_PATHS = 65536
 _SERVICE_CACHE_MAX_ENTRIES = owner_agent_slot_count(None)
 # 旧宿主可替换 guard 读口；这类显式钩子继续保留原来的即时复核语义。
 _STATIC_SKILL_GUARD = evaluate_skill_guard_gate
+# 进程级公开技能代次：管理员刷新或索引重建时递增；各服务下一次发现时比对，不同则立即复核 builtin/shared 根。
+_public_skill_generation = 0
+
+
+# LLM: 只清可重建的公开进程缓存并递增代次，不遍历各服务；服务私有状态在下一次发现时按代次自行复核公开根，
+#   磁盘未变则签名不变、仍复用原快照（提示词逐字节不变），变了则下一轮即可见，不等可信时间窗。
+# 函数用途: 让所有活跃 SkillsService 在下一轮重新核对共享/内置技能根，返回新代次。
+def bump_public_skill_generation() -> int:
+    global _public_skill_generation
+    with _PROCESS_SKILL_CACHE_LOCK:
+        _public_skill_generation += 1
+        _PROCESS_BUILTIN_ROOT_CACHE.clear()
+        _PROCESS_SKILL_DIR_CACHE.clear()
+        return _public_skill_generation
 
 
 # LLM: 根路径与来源共同参与发现优先级和缓存身份；该值对象不自行解析路径或授予读取权限。
@@ -177,6 +191,8 @@ class SkillsService:
         # 同键发现/快照构建合流；换代(clear/force/改根)后开始的构建才登记结果。
         self._builds: dict[tuple, Future] = {}
         self._generation = 0
+        # 本服务已核对到的进程公开技能代次；落后时下一次发现复核 builtin/shared 根。
+        self._public_generation = _public_skill_generation
         self._force_manifest_reload = False
         self._learning_state: str | None = None
         self._learning_policy: tuple[int, int] | None = None
@@ -405,12 +421,16 @@ class SkillsService:
     def _manifest_for(self, roots: tuple[SkillRoot, ...], *, force_reload: bool):
         generations = getattr(self.home_paths, 'immutable_skill_root_generations', {})
         generations = generations if isinstance(generations, dict) else {}
+        public_generation = _public_skill_generation
         with self._lock:
             force = force_reload or self._force_manifest_reload
             if force:
                 self._force_manifest_reload = False
                 self._reset_locked()
             generation = self._generation
+            # 先记下所读代次再复核：复核期间的新递增会让下一次发现再核一遍，不会漏掉。
+            public_stale = self._public_generation != public_generation
+            self._public_generation = public_generation
         if force:
             _invalidate_public_skill_cache(roots)
         immediate_roots = set(self._extra_roots)
@@ -418,7 +438,8 @@ class SkillsService:
         # 未接能力包版本读口的旧插件宿主，维持逐轮现场发现的原合同。
         legacy_plugin_host = self.plugin_roots is not None and self.package_provider is None
         parts = {root: _root_signature_part(root, generations, self._root_states,
-                 validate=custom_guard or legacy_plugin_host or root.path in immediate_roots) for root in roots}
+                 validate=custom_guard or legacy_plugin_host or root.path in immediate_roots
+                 or (public_stale and root.source in {"builtin", "shared"})) for root in roots}
         signature = hashlib.sha256(b"".join(parts.values())).hexdigest()
         with self._lock:
             self._trim_caches_locked()

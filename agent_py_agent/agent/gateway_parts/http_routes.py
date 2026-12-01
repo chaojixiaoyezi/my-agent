@@ -82,6 +82,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/client/turn-stop", "handle_client_turn_stop", "credential", ".http_handlers"),
         GatewayHTTPRoute("/admin/network-policies/update", "handle_network_egress_update", "admin", ".network_egress_admin_http"),
         GatewayHTTPRoute("/admin/network-policies/defaults/update", "handle_network_defaults_update", "admin", ".network_egress_admin_http"),
+        GatewayHTTPRoute("/admin/skills/shared/refresh", "handle_shared_skills_refresh", "admin", ".shared_skills_admin_http"),
         GatewayHTTPRoute("/portal-auth/verify-password", "handle_portal_auth_verify_password", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/portal-auth/introspect", "handle_portal_auth_introspect", "portal_token", ".portal_auth_http"),
         GatewayHTTPRoute("/stop", "_handle_stop", "admin"),

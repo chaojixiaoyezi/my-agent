@@ -12262,6 +12262,11 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
         recovery_hint="管理请求格式或字段无效，尚未提交权限变更。按 field 修正结构和类型，再读取最新权限摘要。",
     ),
+    "SHARED_SKILL_REFRESH_FAILED": ErrorContract(
+        code="SHARED_SKILL_REFRESH_FAILED", category="storage", retryable=True,
+        recommended_action=RecoveryAction.RETRY.value,
+        recovery_hint="共享技能刷新未完成，派生索引可能只更新了一部分。检查共享目录与磁盘后重新发起刷新；刷新幂等。",
+    ),
     "OWNER_IDENTITY_AMBIGUOUS": ErrorContract(
         code="OWNER_IDENTITY_AMBIGUOUS", category="validation", retryable=False,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,

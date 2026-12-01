@@ -233,14 +233,27 @@ def _sync_skill_index(paths: MyAgentHomePaths) -> None:
     try:
         from ..capability.builtin_seed import sync_skill_index
 
-        sync_skill_index(
-            paths.shared_builtin_dir,
-            paths.shared_skills_dir,
-            paths.shared_indexes_skills_jsonl,
-            paths.cache_dir / "skill_index.fingerprint",
-        )
+        sync_skill_index(*_skill_index_paths(paths))
     except Exception:  # noqa: BLE001 - home 初始化健壮性优先于 seed,失败可回退源码加载
         pass
+
+
+# 函数用途: 返回技能索引同步与管理员刷新共用的四个规范路径（内置镜像、共享技能、索引、指纹）。
+def _skill_index_paths(paths: MyAgentHomePaths) -> tuple[Path, Path, Path, Path]:
+    return (
+        paths.shared_builtin_dir,
+        paths.shared_skills_dir,
+        paths.shared_indexes_skills_jsonl,
+        paths.cache_dir / "skill_index.fingerprint",
+    )
+
+
+# LLM: 管理员刷新与启动同步共用同一组规范路径；与初始化不同，异常原样上抛给 HTTP/CLI 入口如实报告。
+# 函数用途: 对已有 Home 强制重扫共享/内置技能，原子重写索引与指纹并返回结构化回执。
+def refresh_shared_skill_index(paths: MyAgentHomePaths) -> dict[str, object]:
+    from ..capability.builtin_seed import refresh_skill_index
+
+    return refresh_skill_index(*_skill_index_paths(paths))
 
 
 # 已废弃、代码不再读写的 legacy 目录(顶层规范位置已迁到 shared/ 和 owners/)。ensure 时

@@ -1,7 +1,8 @@
 # LLM: 本机管理员专用 CLI：只在配置的 base owner 为 local/main 时运行，只读写 home/config 下的管理员密码与 IM 身份绑定。
 #   密码只经 getpass 无回显读取；修改/清除先验证原口令，不接受命令行参数或环境变量，不打印、不写日志。
 #   改动时同步 CLI_REFERENCE.md 与 test_admin_identity_store.py。
-# 模块用途: 提供 `my-agent admin-password set|status|clear` 与 `my-agent admin-identities list|remove`。
+# 模块用途: 提供 `my-agent admin-password set|status|clear`、`my-agent admin-identities list|remove`
+#   与 `my-agent admin skills refresh`（共享技能索引重扫）。
 
 from __future__ import annotations
 
@@ -60,6 +61,18 @@ def add_admin_identity_subcommands(sub: argparse._SubParsersAction) -> None:
     remove = identities_sub.add_parser("remove", help="解除一个 IM 私聊身份的管理员绑定")
     remove.add_argument("identity", help="渠道:用户ID，例如 feishu:ou_xxx")
     remove.set_defaults(func=cmd_admin_identities_remove)
+
+    # 规范树里 admin 是 admin-password 注册时合成的命名空间；skills 直接挂在它下面，不新增历史别名。
+    admin_actions = getattr(sub, "choices", {}).get("admin")
+    if admin_actions is not None:
+        skills = admin_actions.add_subparsers().add_parser("skills", help="共享技能目录 shared/skills 的管理员操作")
+        skills.set_defaults(func=partial(_print_group_help, skills))
+        skills_sub = skills.add_subparsers(dest="admin_skills_command")
+        refresh = skills_sub.add_parser(
+            "refresh", help="重扫 shared/builtin 与 shared/skills，原子重写技能索引与指纹；坏条目列入 skipped_invalid"
+        )
+        refresh.add_argument("--json", action="store_true", help="输出机器可读 JSON 回执")
+        refresh.set_defaults(func=cmd_admin_skills_refresh)
 
 
 def cmd_admin_password_set(args, *, prompt: PasswordPrompt = getpass.getpass) -> int:
@@ -183,9 +196,50 @@ def cmd_admin_identities_remove(args) -> int:
     return 0 if removed else 1
 
 
+# LLM: 本机进程内刷新：原子重写索引与指纹；运行中的 Gateway 是另一进程，其活跃服务按自身目录签名在下一轮看到变化，
+#   需要立即让网关递增代次时用 POST /admin/skills/shared/refresh。只在 local/main 配置下运行，审计沿通用审计账。
+# 函数用途: 处理 `my-agent admin skills refresh`，打印结构化回执；失败返回 1。
+def cmd_admin_skills_refresh(args) -> int:
+    from ..agent.agent_core.audit_dispatch import audit_admin_action
+    from ..agent.user_space.home_layout import home_paths, refresh_shared_skill_index
+
+    resolved = _local_main_config(args, "共享技能刷新")
+    if resolved is None:
+        return 2
+    config, home_root = resolved
+    try:
+        receipt = refresh_shared_skill_index(home_paths(home_root))
+    except (OSError, ValueError) as exc:
+        audit_admin_action(config, user_id="local/main", channel="cli", target_type="shared_skills", target_id="refresh",
+                           ok=False, details={"error_code": "SHARED_SKILL_REFRESH_FAILED", "exception": type(exc).__name__})
+        payload = {"ok": False, "error_code": "SHARED_SKILL_REFRESH_FAILED", "exception": type(exc).__name__}
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        return 1
+    details = {key: receipt[key] for key in ("total_skills", "shared_skills", "generation", "fingerprint")}
+    details["skipped_invalid"] = len(receipt["skipped_invalid"])
+    receipt = {**receipt, "audit_recorded": audit_admin_action(
+        config, user_id="local/main", channel="cli", target_type="shared_skills", target_id="refresh", ok=True,
+        details=details)}
+    if getattr(args, "json", False):
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return 0
+    print(f"共享技能索引已刷新：共 {receipt['total_skills']} 个，其中共享 {receipt['shared_skills']} 个；"
+          f"指纹 {str(receipt['fingerprint'])[:12]}。")
+    for entry in receipt["skipped_invalid"]:
+        print(f"已跳过 {entry['path']}（{entry['code']}）：{entry['message']}")
+    return 0
+
+
 # LLM: 只接受配置里 base owner 为 local/main 的部署；home 根沿与 Gateway 相同的 configured_home_root 解析。
 # 函数用途: 读取配置并返回管理员身份文件所在的 home 根；不是本机主用户配置时打印原因并返回 None。
 def _local_admin_home(args) -> Path | None:
+    resolved = _local_main_config(args, "管理员密码和 IM 管理员身份")
+    return None if resolved is None else resolved[1]
+
+
+# LLM: 与 _local_admin_home 同一 local/main 判定与 home 根解析，另把已加载配置交给需要审计路径的命令。
+# 函数用途: 读取配置并返回 (配置, home 根)；不是本机主用户配置时按 subject 打印原因并返回 None。
+def _local_main_config(args, subject: str) -> tuple[object, Path] | None:
     from ..agent.settings import load_config
     from ..agent.user_space.home_layout import home_paths
     from ..agent.user_space.home_root import configured_home_root
@@ -193,9 +247,9 @@ def _local_admin_home(args) -> Path | None:
 
     config = load_config(args.config)
     if owner_identity_from_config(config) != OwnerIdentity.local_main():
-        print("管理员密码和 IM 管理员身份只能在本机主用户（local/main）配置下管理。", file=sys.stderr)
+        print(f"{subject}只能在本机主用户（local/main）配置下管理。", file=sys.stderr)
         return None
-    return home_paths(configured_home_root(config)).root
+    return config, home_paths(configured_home_root(config)).root
 
 
 # LLM: 纯展示；缺失或非法时间显示为“未知”。
@@ -222,4 +276,5 @@ __all__ = [
     "cmd_admin_password_clear",
     "cmd_admin_password_set",
     "cmd_admin_password_status",
+    "cmd_admin_skills_refresh",
 ]

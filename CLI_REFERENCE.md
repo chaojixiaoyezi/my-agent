@@ -147,6 +147,10 @@ TUI `/model` 打开新增模型、选择模型（对话/决策/向量）、管�
 
 适配器不将这些敏感控制写进持久入站队列，Gateway 仅存脱敏回执；渠道自身可能保留原消息，应撤回。终端 TUI/plain 已是本机管理员，会本地拒绝这类 IM 认证命令。`/admin logout` 撤销本人绑定，不退出界面；本机管理用 `my-agent admin identities list` / `my-agent admin identities remove`。边界与开关见[IM 管理员身份](docs/design/ADMIN_CHANNEL_IDENTITY.md)，实际部署开关值另核。
 
+## 共享技能刷新
+
+管理员把团队技能放进 `<MY_AGENT_HOME>/shared/skills/<名称>/SKILL.md` 后，运行中的 Gateway 不必重启：各 owner 在下一轮按目录签名看到增删改。需要立即生效并重写管理员索引时，本机用 `my-agent admin skills refresh [--json]`（仅 local/main 配置），或以具名管理员调用 `POST /admin/skills/shared/refresh`（与出站策略管理同一授权：宿主凭据、本机或直连 TLS、管理员密码；普通用户、审计组、子代理一律 403）。刷新原子重写 `shared/indexes/skills.jsonl` 与 `cache/skill_index.fingerprint`，回执为 `{ok, total_skills, shared_skills, generation, fingerprint, skipped_invalid}`；符号链接、超限及头部损坏的条目列入 `skipped_invalid`，不影响其它技能。owner 的 `skill_policy.json` `enabled_shared_skills` 过滤照旧生效。
+
 ## 配置 CLI 与错误口径
 
 `config set` 保留原五键白名单：`feishu_app_id`、`feishu_app_secret`、`feishu_verification_token`、`feishu_encrypt_key`、`feishu_callback_port`。CLI 委托现有 typed 参数写服务与全局写门，原验证、正式回读和脱敏账本生效；没有新增直接 YAML 写入或 Slash 身份旁路。读取使用统一配置事实并脱敏。实际账号秘密优先使用宿主安全卡入口，不在普通聊天或示例命令中填写。
@@ -350,6 +354,8 @@ Probe 输出每次样本、时间、Python 峰值内存与列明文件的源码�
 | `my-agent admin identities` | `--help`, `-h` |
 | `my-agent admin identities list` | `--help`, `--json`, `-h` |
 | `my-agent admin identities remove` | `--help`, `-h` |
+| `my-agent admin skills` | `--help`, `-h` |
+| `my-agent admin skills refresh` | `--help`, `--json`, `-h` |
 | `my-agent credentials` | `--help`, `-h` |
 | `my-agent credentials list` | `--help`, `--json`, `--owner`, `-h` |
 | `my-agent credentials status` | `--help`, `--json`, `--owner`, `-h` |

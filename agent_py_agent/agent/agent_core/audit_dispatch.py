@@ -80,6 +80,41 @@ def _write_tool_audit(config: object, tool: str, payload: dict, result: object) 
     ))
 
 
+# LLM: 管理员动作与特权工具共用同一 AuditLogger 文件账（config.audit_log_path）；未配置审计路径或写入失败时返回
+#   False 由调用方如实回报，不改变已提交动作的结果，也不把审计当成授权。details 只放计数/摘要，不放凭据。
+# 函数用途: 为一次管理员操作写一条 ADMIN_ACCESS 审计，返回是否已入账。
+def audit_admin_action(
+    config: object,
+    *,
+    user_id: str,
+    channel: str,
+    target_type: str,
+    target_id: str,
+    ok: bool,
+    details: dict,
+) -> bool:
+    try:
+        if config is None or not str(getattr(config, "audit_log_path", "") or ""):
+            return False
+        logger = _logger_for(config)
+        if logger is None or not logger.enabled:
+            return False
+        from ..audit.records import AuditAction, AuditStatus, LogParams
+
+        logger.log(LogParams(
+            action=AuditAction.ADMIN_ACCESS,
+            user_id=user_id or "admin",
+            channel=channel or "admin",
+            target_type=target_type,
+            target_id=target_id,
+            status=AuditStatus.SUCCESS if ok else AuditStatus.ERROR,
+            details=details,
+        ))
+        return True
+    except Exception:  # noqa: BLE001 - 审计失败如实回报给调用方，不覆盖已提交的动作结果
+        return False
+
+
 def _tool_target(tool: str, payload: dict) -> str:
     params = payload.get("params")
     source = params if isinstance(params, dict) else payload
