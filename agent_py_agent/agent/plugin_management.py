@@ -128,6 +128,8 @@ class PluginManagementContext:
     capability_pack_mcp_enabled: bool = False
     capability_pack_mcp_idle_stop_seconds: int = 600
     host_exclusive_roots: tuple[Path, ...] = field(default=(), kw_only=True, repr=False)
+    # 宿主配置只交给插件客户端承运部署参数（netns_* 出站、运行包连接预算），不参与授权判定。
+    config: object | None = field(default=None, kw_only=True, repr=False)
 
 
 # LLM: 冷热共用原权限；宿主独占来源只从可信布局及原配置 schema 投影，管理员仍须显式标记及完整 local/main。
@@ -190,7 +192,7 @@ def plugin_management_context(
                                    approval_timeout_seconds=approval_timeout_seconds,
                                    capability_pack_mcp_enabled=getattr(config, "capability_pack_mcp_enabled", False) is True,
                                    capability_pack_mcp_idle_stop_seconds=getattr(config, "capability_pack_mcp_idle_stop_seconds", 600),
-                                   host_exclusive_roots=host_exclusive_paths(home, config))
+                                   host_exclusive_roots=host_exclusive_paths(home, config), config=config)
 
 
 # LLM: 当前路径策略沿确认与授权落盘传递；宿主来源复用原声明，不以整个数据根误伤 owner 的业务目录。
@@ -209,7 +211,8 @@ def _enable_policy(context, arguments) -> PluginEnablePolicy:
                               legacy_arguments=arguments,
                               legacy_sandbox_default=context.legacy_sandbox_default,
                               legacy_forbidden_roots=roots, host_credential_env_names=context.host_credential_env_names,
-                              scope_ceiling=context.path_policy, host_exclusive_roots=context.host_exclusive_roots)
+                              scope_ceiling=context.path_policy, host_exclusive_roots=context.host_exclusive_roots,
+                              config=context.config)
 
 
 # LLM: 普通 owner 的管理员 HTTP 角色不能撤墙；保留已有更窄上界，不把窄授权扩大到整个 owner home。

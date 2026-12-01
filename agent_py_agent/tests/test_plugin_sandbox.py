@@ -257,11 +257,13 @@ def test_config_reaches_model_registry_and_panel_clients(tmp_path, monkeypatch, 
         plugin_process_sandbox=sandbox, api_key_env="CI_G5_PLUGIN_HOST_SECRET")))
     service = plugin_panels_http.plugin_display_service(server)
     try:
-        # 沙箱配置要真的落到共用的通道池上：池建客户端时带上 process_sandbox，面板服务用的是同一个池
+        # 沙箱配置要真的落到共用的通道池上：池建客户端时带上 process_sandbox，面板服务用的是同一个池；
+        # 宿主配置随 factory 冻结，插件 L2 出站沿用部署 netns_* 设置。
         pool = plugin_panels_http.plugin_channel_pool(server)
         assert service._pool is pool
         assert pool._client_factory.keywords == {
             "process_sandbox": sandbox, "host_credential_env_names": frozenset({"CI_G5_PLUGIN_HOST_SECRET"}),
+            "config": server.agent.config,
         }
     finally:
         service.close()

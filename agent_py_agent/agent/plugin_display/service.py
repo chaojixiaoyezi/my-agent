@@ -474,12 +474,13 @@ def _enabled_installations(owner) -> tuple | None:
 # 函数用途: 为一个固定激活创建插件客户端（不启动进程）。
 def plugin_display_client(owner, installation, *, process_sandbox: bool = False,
                           host_credential_env_names: frozenset[str] = frozenset(),
-                          host_exclusive_roots: tuple[Path, ...] = ()):
+                          host_exclusive_roots: tuple[Path, ...] = (), config: object | None = None):
     from ..plugin_runtime import PluginMCPClient
 
+    # 宿主配置随 factory 冻结注入：L2 出站沿用部署 netns_* 设置，与网关维护扫描同一租约目录。
     return PluginMCPClient(owner, installation, process_sandbox=process_sandbox,
                            host_credential_env_names=host_credential_env_names,
-                           host_exclusive_roots=host_exclusive_roots)
+                           host_exclusive_roots=host_exclusive_roots, config=config)
 
 
 # LLM: 非整数或布尔一律视为 0，不从字符串猜数。

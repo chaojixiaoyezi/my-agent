@@ -73,7 +73,7 @@ def execute_plugin_invocation(
             token.raise_if_cancelled()
             client = PluginMCPClient(context.owner, selected.installation, process_sandbox=context.process_sandbox,
                                      host_credential_env_names=context.host_credential_env_names,
-                                     host_exclusive_roots=context.host_exclusive_roots)
+                                     host_exclusive_roots=context.host_exclusive_roots, config=context.config)
             client.require_settled_previous_resources()
             callbacks.enter_context(token.register_callback(client.stop))
             with bind_cancellation_token(token):

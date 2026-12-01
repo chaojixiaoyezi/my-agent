@@ -94,6 +94,8 @@ class PluginEnablePolicy:
     host_exclusive_roots: tuple[Path, ...] = field(default=(), kw_only=True, repr=False)
     pack_mcp_enabled: bool = field(default=False, kw_only=True)
     pack_mcp_idle_stop_seconds: int = field(default=600, kw_only=True)
+    # 宿主配置只供候选客户端承运部署参数（netns_* 出站、运行包连接预算），不参与启用裁决。
+    config: object | None = field(default=None, kw_only=True, repr=False)
 
 
 class _PackCatalogInvalid(ValueError):
@@ -119,6 +121,7 @@ class PluginEnableTool(BaseTool):
         self.pack_mcp_enabled = policy.pack_mcp_enabled is True
         self.pack_mcp_idle_stop_seconds = policy.pack_mcp_idle_stop_seconds
         self.host_credential_env_names = policy.host_credential_env_names
+        self.config = policy.config
         # 宿主独占来源在这里冻结，不依赖只有老格式才有的 context；v8 与宽读候选同样消费。
         self.host_exclusive_roots = tuple(Path(path) for path in policy.host_exclusive_roots)
         # v8 事件/收紧插件（permissions 非空）强制进沙箱，不管全局 plugin_process_sandbox 开没开（B7 安全底座）。
@@ -280,7 +283,7 @@ class PluginEnableTool(BaseTool):
         self._require_authorization()
         client = PluginMCPClient(self.owner, installation, process_sandbox=self.process_sandbox,
                                  host_credential_env_names=self.host_credential_env_names,
-                                 host_exclusive_roots=self.host_exclusive_roots)
+                                 host_exclusive_roots=self.host_exclusive_roots, config=self.config)
         pinned_mode = (installation.manifest.has_mcp_runtime
                        and installation.manifest.mcp_servers[0].tool_catalog == "pinned_on_enable")
         pinned = None

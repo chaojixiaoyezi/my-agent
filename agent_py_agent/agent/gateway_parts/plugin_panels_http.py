@@ -185,7 +185,8 @@ def _locked_shared_pool(server, process_sandbox: bool | None):
         # 同一 factory 冻结 host config 的宿主独占文件来源，面板与事件中心的插件进程都隐藏它们，不另读配置。
         pool = PluginChannelPool(client_factory=partial(plugin_display_client, process_sandbox=process_sandbox,
                                                        host_credential_env_names=managed_secret_environment_names(config),
-                                                       **host_source_arguments(configured_host_source_paths(config))))
+                                                       **host_source_arguments(configured_host_source_paths(config)),
+                                                       config=config))
         server.plugin_channel_pool = pool
     return pool
 

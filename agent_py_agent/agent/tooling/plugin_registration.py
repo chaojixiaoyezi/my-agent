@@ -182,7 +182,8 @@ def synchronize_plugin_clients(registry) -> None:
                                      process_sandbox=sandbox,
                                      host_credential_env_names=registry._construction_params.host_credential_env_names,
                                      host_exclusive_roots=tuple(
-                                         getattr(registry._construction_params, "host_exclusive_paths", ()) or ()))
+                                         getattr(registry._construction_params, "host_exclusive_paths", ()) or ()),
+                                     config=config)
             client._registry_process_sandbox = sandbox
             client.require_settled_previous_resources()
             registry._mcp_clients.append(client)
