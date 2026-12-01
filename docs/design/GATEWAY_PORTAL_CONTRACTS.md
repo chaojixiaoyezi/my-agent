@@ -103,9 +103,9 @@ Linux L2 部署项可在参数中心查询。宿主修改 `netns_*` 设置后重
 | `POST /portal-auth/introspect` | `owner_id`、`username`、`auth_source`、`revision`、`pwd_fp`（均取自上次核验的 principal） | `{"ok": true, "active": true/false, "reason_code": "...", "principal": {...} 或 null}` |
 | `GET /portal-auth/status` | 无 | `{"ok": true, "initialized", "multi_user", "supported_sources": ["admin", "local_user", "feishu_portal"]}` |
 
-`verify-password` 按来源依次认领用户名：`admin` 用原管理员密码与失败节流（每个门户单独计数，10 分钟内错 5 次锁 10 分钟）；已登记的本地账号用原账号密码、停用与 owner 检查，账号启用了 TOTP 时须同时提交 `totp_code`；其余用户名按飞书登录账号名解析，沿 #200 私聊锁库的解锁密码与飞书卡片共享的失败退避，只核验不刷新私聊活跃时间。飞书账号的停用、未接入或已绑定管理员等状态只在密码正确后才公开。
+`verify-password` 按来源依次认领用户名：`admin` 用原管理员密码与失败节流（每个门户单独计数，10 分钟内错 5 次锁 10 分钟）；已登记的本地账号先按门户与账号单独计数的失败节流（同为 10 分钟内错 5 次锁 10 分钟）验原账号密码，密码正确后才做停用与 owner 检查（账号状态不向错误密码公开），账号启用了 TOTP 时须同时提交 `totp_code`；其余用户名按飞书登录账号名解析，沿 #200 私聊锁库的解锁密码与飞书卡片共享的失败退避，只核验不刷新私聊活跃时间。飞书账号的停用、未接入或已绑定管理员等状态只在密码正确后才公开。
 
-`principal` 只含 `username`、`display_name`、`role`（`admin`、`user` 或 `auditor`）、`owner_id`、`auth_source`、`status`、`revision`、`pwd_fp`、`can_write`、`read_only` 与 `in_audit_group`，不含密码散列、盐或宿主路径。审计组本地账号的 `role` 为 `auditor`、`read_only=true`，门户转发其请求时应按前文"受托只读"提交只读委托。`pwd_fp` 是宿主会话密钥下对原凭据指纹的 HMAC 截断值，改密、启停第二因素后改变；它不是散列，门户只应原样保存和回传。
+`principal` 只含 `username`、`display_name`、`role`（`admin`、`user` 或 `auditor`）、`owner_id`、`auth_source`、`status`、`revision`、`pwd_fp`、`can_write`、`read_only` 与 `in_audit_group`，不含密码散列、盐或宿主路径。审计组本地账号的 `role` 为 `auditor`、`read_only=true`，门户转发其请求时应按前文"受托只读"提交只读委托。`pwd_fp` 是宿主会话密钥下对原凭据指纹的 HMAC 截断值，改密、启停第二因素后改变；它不是散列，门户只应原样保存和回传。`revision` 始终在 JSON 安全整数内（小于 2^53；飞书账号取原 63 位修订的低 53 位），JS/TS 与 Go 解码后原样回传即可复核。主体由验密时的同一份凭据构造；验密过程中凭据或认证设置被改动时本次返回 401 `PASSWORD_CHANGED`，让用户重新登录。
 
 `introspect` 不需要密码，按当前事实重建主体。`active=false` 时 `principal` 为 `null`，门户应结束本地会话并要求用户重新核验。`reason_code` 为 `ACTIVE`、`PASSWORD_CHANGED`（改密或认证设置变化）、`REVISION_CHANGED`（启停、审计组角色或 owner 变化）、`ACCOUNT_DISABLED`、`AUTH_LOCKED_OUT`、`ADMIN_CHANNEL_BOUND_FORBIDDEN` 或 `PRINCIPAL_NOT_FOUND`（账号删除或登录名变更）。`initialized` 表示管理员密码已设置；`multi_user` 表示已有本地账号或飞书私聊锁库。
 
@@ -115,7 +115,8 @@ Linux L2 部署项可在参数中心查询。宿主修改 `netns_*` 设置后重
 | `ACCOUNT_DISABLED` | 403 | 账号已停用或不可在此通道登录。 |
 | `AUTH_LOCKED_OUT` | 429 | 失败次数过多，按 `retry_after_seconds` 等待后再试。 |
 | `ADMIN_CHANNEL_BOUND_FORBIDDEN` | 403 | 飞书账号已绑定为管理员，应改用 `admin` 登录。 |
-| `TOTP_REQUIRED` / `TOTP_INVALID` / `TOTP_RATE_LIMITED` | 401/401/429 | 本地账号已启用第二因素。 |
+| `TOTP_REQUIRED` / `TOTP_INVALID` / `TOTP_RATE_LIMITED` | 401/401/429 | 本地账号已启用第二因素；限速时附 `retry_after_seconds`。 |
+| `PASSWORD_CHANGED` | 401 | 核验过程中凭据或认证设置被并发改动，请重新登录。 |
 | `PORTAL_AUTH_UNAVAILABLE` | 503 | 宿主身份存储或审计账不可用，本次未完成核验，可稍后重试。 |
 
-每次核验、复核以及门户凭据失败都追加到 `data/portal-auth/audit.jsonl`（0600，按段轮转，每段最多 5000 条），只记录门户编号、对端 IP、门户报告的 `client_ip`、目标用户名、来源与结果码，不记录密码、散列或令牌。成功结论无法入账时返回 503，不把未留痕的结果交给门户。原有同机文件读取方式在过渡期保持可用，本接口不改变上述文件格式。
+每次核验、复核以及门户凭据失败都追加到 `data/portal-auth/audit.jsonl`（0600，按段轮转，每段最多 5000 条），只记录门户编号、对端 IP、门户报告的 `client_ip`、目标用户名、来源与结果码，不记录密码、散列或令牌。目标用户名只记能解析为现存账号的规范名；解析不到的输入（例如误填进用户名框的密码）不记原文，只记宿主会话密钥下的截断 HMAC `target_digest` 供关联。门户令牌仍按 scrypt 散列存放；同一进程内验过的令牌按（门户、当前散列、令牌 HMAC）缓存，轮换与吊销立即生效。成功结论无法入账时返回 503，不把未留痕的结果交给门户。原有同机文件读取方式在过渡期保持可用，本接口不改变上述文件格式。

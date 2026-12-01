@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -155,6 +156,8 @@ def ensure_owner_home(root: str | Path, identity: OwnerIdentity | None = None) -
     _upgrade_untouched_group_persona(result)
     for path, payload in _owner_seed_jsons(result, permissions):
         _write_seed_json(path, payload)
+    if permissions is None:
+        _release_interrupted_seed_link(result.permissions_json)
     return result
 
 
@@ -450,6 +453,7 @@ def _upgrade_untouched_group_persona(result: OwnerHomeResult) -> None:
 # 函数用途: 不存在时原子发布种子 JSON（不覆盖既有文件）。
 def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
     if path.exists():
+        _release_interrupted_seed_link(path)
         return
     content = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
@@ -468,6 +472,31 @@ def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+# LLM: 发布在 os.link 之后、删临时名之前被强杀时，最终文件多出一个同目录临时名（st_nlink==2），no-follow 读取方按
+#   多链接拒绝且下次初始化见文件已存在不再重写。只在目标是普通文件且链接数>1 时扫描同目录 _write_seed_json 自己的
+#   临时名（.<name>.*.seed），删掉与目标同 (st_dev, st_ino) 的普通文件；外部硬链接与其它名字不动，仍按原规则拒绝。
+# 函数用途: 清理种子原子发布中断后残留的同 inode 临时名，恢复最终文件的单一链接。
+def _release_interrupted_seed_link(path: Path) -> None:
+    try:
+        target = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(target.st_mode) or target.st_nlink < 2:
+        return
+    prefix = "." + path.name + "."
+    with os.scandir(path.parent) as entries:
+        for entry in entries:
+            if not (entry.name.startswith(prefix) and entry.name.endswith(".seed")):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(entry.path)
 
 
 __all__ = [

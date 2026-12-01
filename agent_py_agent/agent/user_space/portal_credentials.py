@@ -4,9 +4,12 @@
 # 模块用途: 管理受信任门户的独立访问凭据，并为 /portal-auth/* 入口核验门户令牌。
 from __future__ import annotations
 
+import hmac
 import re
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
@@ -30,6 +33,10 @@ _PORTAL_ID = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 PORTAL_SECRET_BYTES = 32
 # 单个宿主最多登记 64 个门户凭据（条）：门户是少量受信任服务，上限防止凭据文件无界增长。
 PORTAL_CREDENTIAL_MAX_ENTRIES = 64
+# 进程内已验令牌缓存：键为 (portal_id, 当前登记散列, 进程随机密钥下的令牌 HMAC)，不存明文；条数沿凭据上限。
+_VERIFIED_TOKEN_KEY = secrets.token_bytes(32)
+_VERIFIED_TOKENS: OrderedDict[tuple[str, str, bytes], None] = OrderedDict()
+_VERIFIED_TOKENS_LOCK = threading.Lock()
 
 
 # LLM: code 供 CLI 与调用方分支，文案固定且不含令牌、散列或宿主路径。
@@ -139,6 +146,8 @@ def list_portal_credentials(home_root: str | Path) -> list[dict[str, object]]:
 
 
 # LLM: 令牌为 <portal_id>.<secret>；格式不符、未登记或散列不匹配都返回 None，不区分原因。凭据文件损坏时抛错由调用方失败关闭。
+#   每次都重读凭据文件：吊销即删条目、轮换即换散列，缓存键含当前散列，二者都立即生效。256 位随机令牌验过一次后
+#   按缓存命中放行，免去每请求一次 scrypt（约 40 ms CPU + 16 MiB）占用控制车道；缓存只存 HMAC，不存明文或散列原文以外的秘密。
 # 函数用途: 核验门户令牌并返回经认证的 portal_id。
 def authenticate_portal_token(home_root: str | Path, token: object) -> str | None:
     if type(token) is not str:
@@ -147,8 +156,19 @@ def authenticate_portal_token(home_root: str | Path, token: object) -> str | Non
     if not dot or not secret or _PORTAL_ID.fullmatch(portal) is None:
         return None
     entry = _read_portals(home_root).get(portal)
-    if entry is None or not verify_password(secret, entry["secret_hash"]):
+    if entry is None:
         return None
+    key = (portal, entry["secret_hash"], hmac.digest(_VERIFIED_TOKEN_KEY, secret.encode("utf-8"), "sha256"))
+    with _VERIFIED_TOKENS_LOCK:
+        if key in _VERIFIED_TOKENS:
+            _VERIFIED_TOKENS.move_to_end(key)
+            return portal
+    if not verify_password(secret, entry["secret_hash"]):
+        return None
+    with _VERIFIED_TOKENS_LOCK:
+        _VERIFIED_TOKENS[key] = None
+        while len(_VERIFIED_TOKENS) > PORTAL_CREDENTIAL_MAX_ENTRIES:
+            _VERIFIED_TOKENS.popitem(last=False)
     return portal
 
 

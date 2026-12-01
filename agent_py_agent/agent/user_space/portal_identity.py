@@ -12,21 +12,27 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
-from ..common.json_io import append_private_jsonl_capped
+from ..common.json_io import append_private_jsonl_capped, locked_json_path
 from ..plugin_host.errors import HostAPIError
+from ..session_lock.passwords import verify_password
 from ..session_lock.service import UnlockService
 from ..session_lock.store import SessionLockStore
 from . import user_auth
 from .admin_password import (
+    ADMIN_PASSWORD_FAILURE_WINDOW_SECONDS,
+    ADMIN_PASSWORD_LOCK_SECONDS,
+    ADMIN_PASSWORD_MAX_FAILURES_COUNT,
+    CONFIG_DIR_NAME,
     AdminPasswordError,
     admin_password_revision,
     admin_password_status,
+    read_private_config_json,
     verify_admin_password,
+    write_private_config_json,
 )
-from .local_user_lifecycle import LocalUserLifecycle
 from .local_user_store import LocalUserStore
 from .owner_resolver import resolve_owner_home
-from .totp_sso_auth import TotpSSOAuthService
+from .totp_sso_auth import TotpSSOAuthService, authentication_stamp
 
 ADMIN_USERNAME = "admin"
 # 门户认证审计账每段最多保留 5000 条：按原分段轮转，账本总量有界。
@@ -35,6 +41,9 @@ PORTAL_AUTH_AUDIT_MAX_ENTRIES = 5000
 PORTAL_PWD_FP_HEX_CHARS = 32
 _AUDIT_PARTS = ("data", "portal-auth", "audit.jsonl")
 _PWD_FP_LABEL = "portal-auth.pwd_fp.v1"
+_AUDIT_TARGET_LABEL = "portal-auth.audit-target.v1"
+_LOCAL_ATTEMPTS_FILE = "portal-local-user-attempts.json"
+_LOCAL_ATTEMPTS_SCHEMA = "portal_local_user_attempts.v1"
 _FEISHU_STATE_DENIALS = frozenset({
     "USER_DISABLED", "USER_NOT_FOUND", "IDENTITY_NOT_FOUND", "MANAGED_USER_WEB_ONLY_CHANNEL_RESTRICTED",
     "ADMIN_OWNER_FORBIDDEN",
@@ -50,7 +59,7 @@ _MESSAGES = {
     "PORTAL_AUTH_UNAVAILABLE": (503, "宿主身份存储暂不可读，本次未完成核验。请稍后重试或联系管理员检查存储。"),
     "TOTP_REQUIRED": (401, "该账号已启用两步验证。请在 totp_code 字段提交验证器中的当前动态码后重试。"),
     "TOTP_INVALID": (401, "动态码不正确或已使用。请提交验证器中最新的动态码后重试。"),
-    "TOTP_RATE_LIMITED": (429, "动态码错误次数过多，已暂时限制。请稍后再试。"),
+    "TOTP_RATE_LIMITED": (429, "动态码错误次数过多，已暂时限制。请在 retry_after_seconds 秒后重试。"),
 }
 # 原认证链的错误码 → 门户合同错误码（第二因素码沿原码、补可行动文案）；其余已登记码（如 IDENTITY_AMBIGUOUS）原样透出。
 _HOST_CODES = {
@@ -131,6 +140,45 @@ def _pwd_fp(root: Path, source: str, principal_id: str, material: str, *, create
     return hmac.new(key, message, "sha256").hexdigest()[:PORTAL_PWD_FP_HEX_CHARS]
 
 
+# LLM: 本地账号门户验密的失败节流，阈值、窗口与锁定时长沿管理员密码常量（10 分钟内错 5 次锁 10 分钟），按
+#   portal-auth:<portal_id>:<账号> 分账（与管理员按门户分账同口径）。账只在文件锁内读改写，scrypt 验密在锁外，
+#   并发猜测至多多出并发数次。outcome=None 只读剩余锁定秒数，True 清零，False 记一次失败；过期条目顺带清理。
+#   账内只有时间戳，不含密码或散列；文件损坏或不可写时失败关闭（503），不放行。
+# 函数用途: 读取或更新本地账号门户验密失败节流账，返回锁定剩余秒数。
+def _local_user_attempt(root: Path, key: str, outcome: bool | None) -> float:
+    path = root / CONFIG_DIR_NAME / _LOCAL_ATTEMPTS_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with locked_json_path(path):
+            moment = time.time()
+            payload = read_private_config_json(root, _LOCAL_ATTEMPTS_FILE) or {}
+            ledger = payload.get("attempts") or {}
+            if type(ledger) is not dict:
+                raise ValueError("portal attempts ledger")
+            locked_until = float((ledger.get(key) or {}).get("locked_until") or 0.0)
+            if outcome is None or locked_until > moment:
+                return max(0.0, locked_until - moment)
+            if outcome:
+                if ledger.pop(key, None) is None:
+                    return 0.0
+            else:
+                failures = [value for value in (ledger.get(key) or {}).get("failures") or ()
+                            if moment - ADMIN_PASSWORD_FAILURE_WINDOW_SECONDS < float(value) <= moment]
+                failures.append(moment)
+                ledger[key] = ({"failures": [], "locked_until": moment + ADMIN_PASSWORD_LOCK_SECONDS}
+                               if len(failures) >= ADMIN_PASSWORD_MAX_FAILURES_COUNT
+                               else {"failures": failures, "locked_until": 0.0})
+            live = {name: entry for name, entry in ledger.items()
+                    if float(entry.get("locked_until") or 0.0) > moment
+                    or any(moment - ADMIN_PASSWORD_FAILURE_WINDOW_SECONDS < float(value)
+                           for value in entry.get("failures") or ())}
+            write_private_config_json(root, _LOCAL_ATTEMPTS_FILE,
+                                      {"schema": _LOCAL_ATTEMPTS_SCHEMA, "attempts": live})
+            return max(0.0, float((live.get(key) or {}).get("locked_until") or 0.0) - moment)
+    except (AdminPasswordError, OSError, ValueError, TypeError, AttributeError):
+        raise portal_error("PORTAL_AUTH_UNAVAILABLE") from None
+
+
 # LLM: owns 只判断用户名归属（不验密）；verify 验密并返回主体；current 不验密、只按现存事实重建主体供复核。
 # 类用途: 门户身份来源的最小接口，供后续 LDAP/OIDC 等来源接入。
 class PortalIdentityProvider(Protocol):
@@ -156,18 +204,24 @@ class AdminProvider:
     def owns(self, root: Path, username: str) -> bool:
         return username == ADMIN_USERNAME
 
+    # LLM: 验密前后各读一次密码记录修订；中间被改密则拒绝（PASSWORD_CHANGED），主体只由验密所用的那份修订构造，
+    #   不会给旧密码的登录签出新凭据的 pwd_fp。
     # 函数用途: 校验管理员密码，锁定期内返回剩余秒数。
     def verify(self, root: Path, username: str, password: str, *, portal_id: str,
                totp_code: str | None) -> PortalPrincipal:
         try:
+            before = admin_password_revision(root)
             check = verify_admin_password(root, password, attempt_key=f"portal-auth:{portal_id}")
+            after = admin_password_revision(root) if check.ok else before
         except (AdminPasswordError, OSError, ValueError):
             raise portal_error("PORTAL_AUTH_UNAVAILABLE") from None
         if not check.ok:
             if check.retry_after_seconds > 0:
                 raise portal_error("AUTH_LOCKED_OUT", retry_after_seconds=check.retry_after_seconds)
             raise portal_error("INVALID_CREDENTIALS")
-        return self.current(root, username, create_key=True)
+        if after != before or after == "missing":
+            raise portal_error("PASSWORD_CHANGED")
+        return self._principal(root, after, create_key=True)
 
     # 函数用途: 按当前管理员密码记录重建主体；未设置密码视为不存在。
     def current(self, root: Path, username: str, *, create_key: bool) -> PortalPrincipal:
@@ -179,12 +233,17 @@ class AdminProvider:
             raise portal_error("PORTAL_AUTH_UNAVAILABLE") from None
         if material == "missing":
             raise portal_error("PRINCIPAL_NOT_FOUND")
+        return self._principal(root, material, create_key=create_key)
+
+    # 函数用途: 由一份密码记录修订构造管理员主体。
+    def _principal(self, root: Path, material: str, *, create_key: bool) -> PortalPrincipal:
         return PortalPrincipal(ADMIN_USERNAME, ADMIN_USERNAME, "admin", "local/main", self.source, "active", 1,
                                _pwd_fp(root, self.source, "local/main", material, create_key=create_key),
                                can_write=True, read_only=False, in_audit_group=True)
 
 
-# LLM: 与原 authenticate_user 的本地分支同序：账号/停用/owner 检查→验密→第二因素；审计组成员即 auditor，只读。
+# LLM: 先查门户失败节流、再验密，验对后才做停用/owner 检查与第二因素（与飞书分支一致：账号状态只在密码正确后公开）；
+#   主体由验密时的同一份账号记录与凭据构造，验证期间被改密、改认证设置或改记录即拒绝。审计组成员即 auditor，只读。
 # 类用途: 受管本地账号来源（local_users/<uid>.json）。
 class LocalUserProvider:
     source = "local_user"
@@ -198,28 +257,66 @@ class LocalUserProvider:
                 return False
             raise _from_host_error(error) from None
 
-    # 函数用途: 校验本地账号密码与已启用的第二因素。
+    # 函数用途: 校验本地账号密码与已启用的第二因素，失败按门户与账号节流。
     def verify(self, root: Path, username: str, password: str, *, portal_id: str,
                totp_code: str | None) -> PortalPrincipal:
+        key = f"portal-auth:{portal_id}:{username}"
+        remaining = _local_user_attempt(root, key, None)
+        if remaining > 0:
+            raise portal_error("AUTH_LOCKED_OUT", retry_after_seconds=remaining)
         try:
-            user_auth._current_credential(root, "local", username, "")
-            LocalUserLifecycle(LocalUserStore(root)).verify_user_password(username, password)
-            TotpSSOAuthService(root).require_second_factor(username, totp_code)
+            user = LocalUserStore(root).read_user(username)
         except HostAPIError as error:
             raise _from_host_error(error) from None
-        return self.current(root, username, create_key=True)
-
-    # 函数用途: 按当前账号记录重建主体，停用或缺失时报错。
-    def current(self, root: Path, username: str, *, create_key: bool) -> PortalPrincipal:
+        if (user is None or not user.password_hash or not isinstance(password, str)
+                or not verify_password(password, user.password_hash)):
+            remaining = _local_user_attempt(root, key, False)
+            if remaining > 0:
+                raise portal_error("AUTH_LOCKED_OUT", retry_after_seconds=remaining)
+            raise portal_error("INVALID_CREDENTIALS")
+        _local_user_attempt(root, key, True)
         try:
             credential = user_auth._current_credential(root, "local", username, "")
+            stamp = authentication_stamp(root, username)
+            if credential.revision != user.revision or credential.password_hash != user.password_hash:
+                raise portal_error("PASSWORD_CHANGED")
+            TotpSSOAuthService(root).require_second_factor(username, totp_code)
+            if (authentication_stamp(root, username) != stamp
+                    or user_auth._current_credential(root, "local", username, "") != credential):
+                raise portal_error("PASSWORD_CHANGED")
+        except HostAPIError as error:
+            if error.code == "TOTP_RATE_LIMITED":
+                raise portal_error("TOTP_RATE_LIMITED", retry_after_seconds=self._totp_remaining(root, username)) from None
+            raise _from_host_error(error) from None
+        return self._principal(root, username, credential, user, stamp, create_key=True)
+
+    # 函数用途: 按当前账号记录重建主体，停用或缺失时报错；账号记录与凭据须是同一修订。
+    def current(self, root: Path, username: str, *, create_key: bool) -> PortalPrincipal:
+        try:
             user = LocalUserStore(root).read_user(username)
+            credential = user_auth._current_credential(root, "local", username, "")
+            stamp = authentication_stamp(root, username)
         except HostAPIError as error:
             raise _from_host_error(error) from None
         if user is None:
             raise portal_error("PRINCIPAL_NOT_FOUND")
+        if credential.revision != user.revision:
+            raise portal_error("PASSWORD_CHANGED")
+        return self._principal(root, username, credential, user, stamp, create_key=create_key)
+
+    # 函数用途: 读取第二因素限速剩余秒数；读不到时按 1 秒给出，仍保持 429。
+    @staticmethod
+    def _totp_remaining(root: Path, username: str) -> float:
+        try:
+            return TotpSSOAuthService(root).rate_limit_remaining(username)
+        except HostAPIError:
+            return 1.0
+
+    # 函数用途: 由同一份账号记录、凭据与认证戳构造本地账号主体。
+    def _principal(self, root: Path, username: str, credential, user, stamp: str, *,
+                   create_key: bool) -> PortalPrincipal:
         auditor = user.in_audit_group is True
-        material = user_auth._credential_fingerprint(root, credential)
+        material = user_auth._credential_fingerprint(root, credential, stamp=stamp)
         return PortalPrincipal(username, credential.display_name or username, "auditor" if auditor else "user",
                                resolve_owner_home(root, credential.owner).owner_id, self.source, "active",
                                credential.revision,
@@ -286,12 +383,14 @@ class FeishuPortalProvider:
                 return portal_error("AUTH_LOCKED_OUT", retry_after_seconds=remaining)
         return _from_host_error(error)
 
+    # LLM: 飞书凭据修订是 63 位整数，超过 JSON 数在 JS/TS 与 Go any 里的安全整数（2^53）会被舍入，复核即误判
+    #   REVISION_CHANGED；门户可见修订只取低 53 位（核验与复核同一投影），Web 会话令牌里的原修订不变。
     # 函数用途: 由同一凭据快照构造飞书主体。
     def _principal(self, root: Path, alias: str, credential, *, create_key: bool) -> PortalPrincipal:
         material = user_auth._credential_fingerprint(root, credential)
         return PortalPrincipal(alias, credential.display_name, "user",
                                resolve_owner_home(root, credential.owner).owner_id, self.source, "active",
-                               credential.revision,
+                               credential.revision % (1 << 53),
                                _pwd_fp(root, self.source, credential.principal_id, material, create_key=create_key),
                                can_write=True, read_only=False, in_audit_group=False)
 
@@ -345,7 +444,27 @@ def portal_auth_status(home_root: str | Path) -> dict[str, object]:
             "supported_sources": list(PORTAL_AUTH_SOURCES)}
 
 
-# LLM: 记录只含门户、来源 IP、目标用户名、来源与结果码；密码、散列、令牌一律不入账。分段有界轮转，0600 私有。
+# LLM: 用户名能被某来源解析为现存账号时原样记录；解析不到的输入（可能是误填进用户名框的密码）不写原文，只记宿主
+#   会话密钥下的截断 HMAC 供关联，密钥尚未生成时两者都留空。只读，不创建文件、不计失败。
+# 函数用途: 返回审计账可记录的目标用户名或其带密钥摘要。
+def portal_audit_target(home_root: str | Path, username: str) -> tuple[str | None, str | None]:
+    root = Path(home_root).resolve()
+    try:
+        if username == ADMIN_USERNAME or LocalUserProvider().owns(root, username):
+            return username, None
+        return user_auth._feishu_login_subject(root, username, alias_only=True)[1], None
+    except (HostAPIError, PortalAuthError, OSError, ValueError, sqlite3.Error):
+        pass
+    try:
+        key = user_auth._session_secret(root, create=False)
+    except (HostAPIError, OSError, ValueError):
+        return None, None
+    message = "\n".join((_AUDIT_TARGET_LABEL, username)).encode("utf-8")
+    return None, hmac.new(key, message, "sha256").hexdigest()[:PORTAL_PWD_FP_HEX_CHARS]
+
+
+# LLM: 记录只含门户、来源 IP、目标用户名（或未解析输入的带密钥摘要）、来源与结果码；密码、散列、令牌一律不入账。
+#   分段有界轮转，0600 私有。
 # 函数用途: 追加一条门户认证审计记录。
 def record_portal_auth_event(home_root: str | Path, record: dict[str, object]) -> None:
     entry = {"at": round(time.time(), 3), **record}
@@ -368,6 +487,7 @@ __all__ = [
     "PortalIdentityProvider",
     "PortalPrincipal",
     "introspect_portal_session",
+    "portal_audit_target",
     "portal_auth_audit_path",
     "portal_auth_status",
     "portal_error",

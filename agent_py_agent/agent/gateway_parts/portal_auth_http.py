@@ -106,7 +106,8 @@ def _verify(handler, root: Path, portal_id: str, audit: dict) -> tuple[dict, str
         raise _refuse("PORTAL_AUTH_REQUEST_INVALID")
     principal = identity.verify_portal_password(root, data["username"], data["password"], portal_id=portal_id,
                                                 totp_code=data.get("totp_code"))
-    audit["auth_source"] = principal.auth_source
+    audit["auth_source"], audit["target"] = principal.auth_source, principal.username
+    audit["target_resolved"] = True
     return {"ok": True, "principal": principal.to_dict()}, "OK"
 
 
@@ -151,6 +152,12 @@ def _dispatch(handler, server, route: str, action) -> None:
         error = _refuse("PORTAL_AUTH_REQUEST_INVALID")
         status, body, result_code = error.status, error.body(), error.code
     if root is not None and result_code:
+        # 未经核验解析的输入用户名不入账原文（可能是误填的密码），只记现存账号名或带密钥摘要。
+        if not audit.pop("target_resolved", False) and audit["target"] is not None:
+            try:
+                audit["target"], audit["target_digest"] = identity.portal_audit_target(root, audit["target"])
+            except (HostAPIError, OSError, ValueError, TypeError, sqlite3.Error):
+                audit["target"], audit["target_digest"] = None, None
         try:
             identity.record_portal_auth_event(root, {**audit, "result_code": result_code})
         except OSError:

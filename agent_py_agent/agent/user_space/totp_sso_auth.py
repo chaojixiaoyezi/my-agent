@@ -251,6 +251,12 @@ class TotpSSOAuthService:
                     raise HostAPIError('TOTP_REQUIRED', 401)
                 self._verify_locked(uid, code)
 
+    # LLM: 只读、不取锁、不改计数；仅在调用方刚收到 TOTP_RATE_LIMITED 后用来给出剩余等待秒数，判据仍由 _verify_locked 决定。
+    # 函数用途: 返回该账号动态码失败限速窗口的剩余秒数，未限速为 0。
+    def rate_limit_remaining(self, user_id):
+        row = _read(self.root, self._user(user_id) + '.json')
+        return max(0, int(row.get('failure_until', 0)) - int(self.clock()))
+
     # LLM: 默认关闭；只给出secret掩码，原配置revision用于state和session撤销，不返回内部密钥或文件位置。
     # 函数用途: 读取当前通用SSO配置的公开投影。
     def get_sso_config(self):

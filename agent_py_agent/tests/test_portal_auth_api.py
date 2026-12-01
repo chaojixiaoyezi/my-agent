@@ -24,7 +24,7 @@ from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.session_lock.passwords import hash_password
 from agent_py_agent.agent.session_lock.service import UNLOCK_MAX_FAILURES_COUNT
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.user_space import portal_identity, user_auth
+from agent_py_agent.agent.user_space import portal_credentials, portal_identity, user_auth
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.admin_password import (
     ADMIN_PASSWORD_MAX_FAILURES_COUNT,
@@ -39,6 +39,7 @@ from agent_py_agent.agent.user_space.portal_credentials import (
     revoke_portal_credential,
 )
 from agent_py_agent.agent.user_space.totp_sso_auth import TotpSSOAuthService
+from agent_py_agent.agent.user_space.totp_sso_auth import _write as _totp_write
 from agent_py_agent.cli import credential_commands
 from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
 from agent_py_agent.tests.test_local_user_auth_and_password_api import (
@@ -159,6 +160,8 @@ def test_verify_and_introspect_roundtrip_for_all_sources(portal):
         status, body = portal.introspect(principal)
         assert status == 200 and body == {"ok": True, "active": True, "reason_code": "ACTIVE", "principal": principal}
     assert len({principal["pwd_fp"] for principal in principals.values()}) == 4
+    # M1-ADV-3：飞书修订在 JS/TS 与 Go any 的安全整数内（2^53），门户原样回传即可复核。
+    assert all(0 <= principal["revision"] < 2**53 for principal in principals.values())
     # 只读核验：飞书密码核验不刷新私聊活跃时间（verify_only），不会顺带解除闲置锁。
     assert carol_store.last_activity("ou_carol") == carol_activity
     # pwd_fp 是带密钥摘要，不是原凭据指纹或散列的片段。
@@ -171,9 +174,10 @@ def test_verify_and_introspect_roundtrip_for_all_sources(portal):
     assert status == 200 and body == {"ok": True, "initialized": True, "multi_user": True,
                                       "supported_sources": ["admin", "local_user", "feishu_portal"]}
     records = _audit(root)
+    # 审计目标记规范账号名（CAROL.WEB 登录记为 carol.web），不记调用方输入原文。
     assert [(item["route"], item["portal_id"], item["target"], item["result_code"]) for item in records] == [
-        row for login, (username, *_rest) in expected.items()
-        for row in (("verify-password", "websoc", login, "OK"), ("introspect", "websoc", username, "ACTIVE"))
+        row for username, *_rest in expected.values()
+        for row in (("verify-password", "websoc", username, "OK"), ("introspect", "websoc", username, "ACTIVE"))
     ]
     assert {item["client_ip"] for item in records if item["route"] == "verify-password"} == {_CLIENT_IP}
     assert {item["peer_ip"] for item in records} == {"127.0.0.1"}
@@ -250,6 +254,92 @@ def test_failures_lockout_and_revocation(portal):
     assert portal.introspect(admin)[1]["reason_code"] == "PASSWORD_CHANGED"
     results = [(item["target"], item["result_code"]) for item in _audit(root)]
     assert ("dave", "AUTH_LOCKED_OUT") in results and ("boss", "ADMIN_CHANNEL_BOUND_FORBIDDEN") in results
+
+
+# LLM: M1 门户复核建议（ADV-1/2/4/5）：本地账号失败节流与锁定、先验密再公开停用、第二因素限速附剩余秒数、
+#   验证期间改密不签出新凭据指纹、未解析用户名不以原文入审计账、门户令牌验过一次后不再每请求 scrypt。
+# 函数用途: 钉住本地账号门户核验的节流、顺序、并发改密栅栏、审计脱敏与令牌核验缓存。
+def test_local_user_lockout_order_fences_audit_and_token_cache(portal, monkeypatch):
+    root = portal.root
+    create_user(root, "alice")
+    create_user(root, "carl")
+    create_user(root, "tina")
+
+    # 本地账号按门户+账号分账：第 5 次失败起 429 并附剩余秒数，锁定期内正确密码也拒绝；别的账号不受牵连。
+    codes = [portal.verify("alice", "Wrong-password-1") for _ in range(ADMIN_PASSWORD_MAX_FAILURES_COUNT)]
+    assert [status for status, _ in codes[:-1]] == [401] * (ADMIN_PASSWORD_MAX_FAILURES_COUNT - 1)
+    status, body = codes[-1]
+    assert status == 429 and body["error_code"] == "AUTH_LOCKED_OUT" and body["retry_after_seconds"] > 0
+    status, body = portal.verify("alice", PASSWORD)
+    assert status == 429 and body["error_code"] == "AUTH_LOCKED_OUT"
+    assert portal.verify("carl", PASSWORD)[0] == 200
+
+    # 停用状态只在密码正确后公开。
+    LocalUserLifecycle(LocalUserStore(root)).disable("carl", idempotency_key="portal_disable_carl_01")
+    assert portal.verify("carl", "Wrong-password-1")[1]["error_code"] == "INVALID_CREDENTIALS"
+    assert portal.verify("carl", PASSWORD)[1]["error_code"] == "ACCOUNT_DISABLED"
+
+    # 第二因素限速：429 附剩余秒数（读原 TOTP 状态的失败窗口）。
+    # 函数用途: 模拟原 MFA 链处于限速窗口。
+    def limited(self, user_id, code=None):
+        raise HostAPIError("TOTP_RATE_LIMITED", 429)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TotpSSOAuthService, "require_second_factor", limited)
+        patch.setattr(TotpSSOAuthService, "rate_limit_remaining", lambda self, user_id: 120)
+        status, body = portal.verify("tina", PASSWORD, totp_code="000000")
+    assert (status, body["error_code"], body["retry_after_seconds"]) == (429, "TOTP_RATE_LIMITED", 120)
+    _totp_write(root, "tina.json", {"failure_until": 1120, "failures": 10})
+    assert TotpSSOAuthService(root, clock=lambda: 1000).rate_limit_remaining("tina") == 120
+    assert TotpSSOAuthService(root, clock=lambda: 2000).rate_limit_remaining("tina") == 0
+
+    # 验密之后、签出主体之前被改密：拒绝（PASSWORD_CHANGED），不给旧密码的登录签出新凭据的 pwd_fp。
+    # 函数用途: 在第二因素检查处并发改掉本地账号密码。
+    def reset_during_mfa(self, user_id, code=None):
+        LocalUserLifecycle(LocalUserStore(root)).set_password(
+            "tina", password=NEW_PASSWORD, idempotency_key="portal_reset_tina_01")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TotpSSOAuthService, "require_second_factor", reset_during_mfa)
+        status, body = portal.verify("tina", PASSWORD)
+    assert (status, body["error_code"]) == (401, "PASSWORD_CHANGED")
+    assert portal.verify("tina", NEW_PASSWORD)[0] == 200
+    real_verify_admin = portal_identity.verify_admin_password
+
+    # 函数用途: 管理员验密成功后立即被改密。
+    def admin_reset(home_root, password, **options):
+        check = real_verify_admin(home_root, password, **options)
+        set_admin_password(home_root, NEW_PASSWORD, old_password=_ADMIN_PASSWORD)
+        return check
+
+    with monkeypatch.context() as patch:
+        patch.setattr(portal_identity, "verify_admin_password", admin_reset)
+        status, body = portal.verify("admin", _ADMIN_PASSWORD)
+    assert (status, body["error_code"]) == (401, "PASSWORD_CHANGED")
+    assert portal.verify("admin", NEW_PASSWORD)[0] == 200
+
+    # 未解析的用户名（可能是误填的密码）不以原文入账，只记带密钥摘要；现存账号仍记账号名。
+    typed = "Typed-secret-in-username-9!"
+    assert portal.verify(typed, "Wrong-password-1")[1]["error_code"] == "INVALID_CREDENTIALS"
+    record = _audit(root)[-1]
+    assert record["target"] is None and len(record["target_digest"]) == portal_identity.PORTAL_PWD_FP_HEX_CHARS
+    assert typed not in portal_identity.portal_auth_audit_path(root).read_text(encoding="utf-8")
+    assert ("alice", "AUTH_LOCKED_OUT") in [(item["target"], item["result_code"]) for item in _audit(root)]
+
+    # 门户令牌：验过一次后按缓存放行（不再每请求 scrypt）；轮换与吊销立即生效。
+    calls = []
+    real_verify = portal_credentials.verify_password
+    monkeypatch.setattr(portal_credentials, "verify_password",
+                        lambda secret, hashed: calls.append(hashed) or real_verify(secret, hashed))
+    with portal_credentials._VERIFIED_TOKENS_LOCK:
+        portal_credentials._VERIFIED_TOKENS.clear()
+    assert [portal.request(_STATUS)[0] for _ in range(3)] == [200, 200, 200] and len(calls) == 1
+    rotated, _ = issue_portal_credential(root, "websoc", rotate=True)
+    assert portal.request(_STATUS)[0] == 401
+    portal.secrets.extend([rotated, rotated.split(".", 1)[1]])
+    assert portal.request(_STATUS, headers={"X-My-Agent-Portal-Token": rotated})[0] == 200
+    assert revoke_portal_credential(root, "websoc") is True
+    assert portal.request(_STATUS, headers={"X-My-Agent-Portal-Token": rotated})[0] == 401
 
 
 # 函数用途: 本地账号启用第二因素后，只给密码的核验失败关闭，不绕过原 MFA。

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -320,6 +321,32 @@ def test_seed_write_failure_leaves_no_partial_permissions_and_retry_succeeds(tmp
     assert json.loads(target.read_text(encoding="utf-8")) == dict(default_permissions_payload(), network={"enabled": True})
     snapshot, policy = read_owner_network_permissions(root, "providers/feishu/users/ou-enospc")
     assert snapshot.report.load_error is None and policy is not None
+
+
+# M1-ADV-6：原子发布在 os.link 之后、删临时名之前被强杀，权限文件留下同 inode 的 .seed 临时名（st_nlink==2），
+#   no-follow 读取方拒绝。再次初始化须只删这个临时名恢复单链接、策略可读；外部硬链接不动，仍按原规则拒绝。
+def test_interrupted_seed_publish_second_link_is_released_on_next_init(tmp_path):
+    from agent_py_agent.agent.user_space.owner_policy import read_owner_network_permissions
+
+    root = tmp_path / "home"
+    ensure_owner_home(root)
+    identity = OwnerIdentity.provider_user("feishu", "ou-crash-window")
+    target = ensure_owner_home(root, identity).permissions_json
+    leftover = target.parent / f".{target.name}.k3x9q2.seed"
+    os.link(target, leftover)
+    assert os.lstat(target).st_nlink == 2
+    snapshot, _policy = read_owner_network_permissions(root, "providers/feishu/users/ou-crash-window")
+    assert snapshot.report.load_error is not None  # 中断窗口的残留确实让读取失败
+
+    ensure_owner_home(root, identity)
+    assert os.lstat(target).st_nlink == 1 and not leftover.exists()
+    snapshot, policy = read_owner_network_permissions(root, "providers/feishu/users/ou-crash-window")
+    assert snapshot.report.load_error is None and policy is not None
+
+    external = tmp_path / "external-link.json"
+    os.link(target, external)
+    ensure_owner_home(root, identity)
+    assert os.lstat(target).st_nlink == 2 and external.exists()
 
 
 @pytest.mark.parametrize("crash_after_seed", [True, False])
