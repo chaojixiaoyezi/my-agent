@@ -28,7 +28,9 @@ SCHEMA_VERSION = "conversation_thread.v10"
 # 线程记录里只给界面和宿主用、不进模型上下文的字段：状态条遥测与待送达的宿主提示。拼上下文包的地方都按它剔除。
 MODEL_HIDDEN_THREAD_FIELDS = ("model_context_usage", "model_metrics", "pending_host_notices", "conversation_methods", "loaded_tool_names", "metadata", "business_context",
     # 全线程最后用户指针是宿主续跑/CAS事实，可能指向兄弟任务；不能越过已筛选历史进入模型。
-    "last_user_message_id", "last_user_request_id")
+    "last_user_message_id", "last_user_request_id",
+    # 已中断标记只是状态查询跳过停放链接的宿主提示；活动集原样进入模型，标记变化不改变上下文字节。
+    "interrupted_task_ids")
 _MODEL_SELECTION_FIELDS = (
     "model_selection_revision", "model_selection_source", "model_selection_last_explicit_revision",
 )
@@ -594,6 +596,10 @@ class ConversationThread:
     task_ids: tuple[str, ...] = ()
     task_history_version: int = 0
     active_task_ids: tuple[str, ...] = ()
+    # LLM: active_task_ids 里链接已核为 interrupted 的有序子集，只由 TaskStore 在线程锁内随链接维护（停放先写链接再标记，
+    #   重开先摘标记再写链接）；读者一律与 active_task_ids 取交集，活动集成员与保留/命名/退役语义不变。
+    # 字段用途: 让状态查询不必逐条核读大量已停放链接；空时不写 JSON，保持旧记录字节。
+    interrupted_task_ids: tuple[str, ...] = field(default=(), kw_only=True, metadata={"omit_empty": True})
     workspace_task_id: str = ""
     # The trusted client cwd is thread state. workspace_task_id is the latest task projection for
     # status/navigation; only an exact bound request, Goal, or active link may turn it into cwd.
@@ -647,6 +653,7 @@ class ConversationThread:
         payload["channel_bindings"] = [item.to_dict() for item in self.channel_bindings]
         payload["task_ids"] = list(self.task_ids)
         payload["active_task_ids"] = list(self.active_task_ids)
+        payload["interrupted_task_ids"] = list(self.interrupted_task_ids)
         # 只把相同摘要存为同一线程头内的内容引用；逻辑证据与 checkpoint 账本不变。
         evidence = payload["compact_operation_evidence"]
         if evidence.get("summary") == self.summary:
@@ -657,6 +664,7 @@ class ConversationThread:
             ("conversation_methods", self.conversation_methods),
             ("loaded_tool_names", self.loaded_tool_names),
             ("learning_source", self.learning_source),
+            ("interrupted_task_ids", self.interrupted_task_ids),
             ("last_user_message_id", self.last_user_message_id),
             ("last_user_request_id", self.last_user_request_id),
         ):
@@ -757,6 +765,7 @@ class ConversationThread:
             active_task_ids=tuple(
                 str(item) for item in (active_task_ids if isinstance(active_task_ids, list) else [])
             ),
+            interrupted_task_ids=_interrupted_task_ids(data.get("interrupted_task_ids")),
             workspace_task_id=str(data.get("workspace_task_id") or ""),
             cwd=str(data.get("cwd") or ""),
             workspace_root=str(data.get("workspace_root") or data.get("cwd") or ""),
@@ -775,6 +784,14 @@ class ConversationThread:
                 else {}
             ),
         )
+
+
+# LLM: 旧记录没有这个键时为空；只接受非空字符串列表，形状不符整体按空处理（状态查询回落为逐条核读），不从活动集推断。
+# 函数用途: 读取线程记录里的已中断任务标记。
+def _interrupted_task_ids(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        return ()
+    return tuple(value)
 
 
 # LLM: 旧记录没有这个字段时为空；只保留四个键都是字符串的条目，可选的 details 是字典时原样带上（没有就不出现这个键），

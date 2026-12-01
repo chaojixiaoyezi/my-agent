@@ -237,7 +237,10 @@ class AuditStore:
             if self._active_named_work_conflict(initial, task_id):
                 return None
             with self.tasks.transition_guard(task_id):
+                released = self._release_interrupted_mark(task_id)
                 payload = update_json_file_atomic(path, updater, require_existing=True)
+                if released and not updated:
+                    self.tasks.update_thread_index(initial.thread_id, task_id, "interrupted", current_time)
         return self._indexed_link(task_id, current_time, payload, updated)
 
     # LLM: store_audits 的持久化合同：在命名锁和任务锁内开始新运行 epoch，保持原发布修订与任务身份；修改须同步本领域调用方与存储回归。
@@ -283,8 +286,19 @@ class AuditStore:
             if self._active_named_work_conflict(initial, task_id):
                 return None
             with self.tasks.transition_guard(task_id):
+                released = self._release_interrupted_mark(task_id)
                 payload = update_json_file_atomic(path, updater, require_existing=True)
+                if released and not updated:
+                    self.tasks.update_thread_index(initial.thread_id, task_id, "interrupted", current_time)
         return self._indexed_link(task_id, current_time, payload, updated)
+
+    # LLM: 只在命名锁和任务锁内、链接写入前调用：锁内重读的链接仍为 interrupted 才先摘线程标记（重开顺序：摘标记→写链接→更新索引）；
+    #   读不到或坏账时不摘，原写入与错误合同不变。未写入链接时由调用方按链接现状补回标记。
+    # 函数用途: 重开已中断 Audit 前释放线程上的已中断标记，返回是否摘除。
+    def _release_interrupted_mark(self, task_id: str) -> bool:
+        link, _error = self.tasks.load_report(task_id)
+        return bool(link is not None and link.status == "interrupted"
+                    and self.tasks.release_interrupted_index(link.thread_id, task_id))
 
     # LLM: store_audits 的持久化合同：按权威任务关联检查同名非终态冲突，损坏列表不能当成无冲突；修改须同步本领域调用方与存储回归。
     # 函数用途: 按权威任务关联检查同名非终态冲突，损坏列表不能当成无冲突。

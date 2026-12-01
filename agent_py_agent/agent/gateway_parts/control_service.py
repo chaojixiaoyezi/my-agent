@@ -4870,12 +4870,15 @@ def _status_view_indexed_tasks(
     owner_id: str = "",
 ) -> tuple[bool, tuple[tuple[object, dict[str, object]], ...]]:
     """读取活动链接，使用已核实的子代源状态消解终态发表与关联更新之间的时间差。"""
-    if len(thread.active_task_ids) > _STATUS_VIEW_MAX_TASK_LINKS:
+    # 已标记的已中断链接是停放的待续工作，不在执行：与活动集取交集后不再核读；上限只作用于其余候选。
+    marked = frozenset(getattr(thread, "interrupted_task_ids", ()))
+    candidates = tuple(task_id for task_id in thread.active_task_ids if task_id not in marked)
+    if len(candidates) > _STATUS_VIEW_MAX_TASK_LINKS:
         return False, ()
     unsettled = False
     live_subagents: list[tuple[object, dict[str, object]]] = []
     expected_owner = owner_id or getattr(thread, "owner_id", "")
-    for task_id in thread.active_task_ids:
+    for task_id in candidates:
         link, error = store.tasks.link_report(thread.thread_id, task_id)
         if error is not None or link is None:
             return False, ()

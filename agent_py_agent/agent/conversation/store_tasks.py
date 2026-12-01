@@ -129,6 +129,14 @@ def _thread_without_task(
     )
 
 
+# LLM: 已中断标记只能是活动集里链接已核为 interrupted 的有序子集；按活动集顺序重算，不在活动集的旧标记一并丢弃。本函数无I/O。
+# 函数用途: 按一条链接的最新状态计算线程的已中断标记，不改变活动集成员。
+def _interrupted_marks(thread: ConversationThread, task_id: str, interrupted: bool) -> tuple[str, ...]:
+    marked = frozenset(thread.interrupted_task_ids)
+    return tuple(value for value in thread.active_task_ids
+                 if (interrupted if value == task_id else value in marked))
+
+
 # 任务关联索引进程内缓存的最大条目数。
 _TASK_LINK_CACHE_MAX_ENTRIES_COUNT = 32768
 # 任务关联索引缓存的分片数量（2 的幂，用于降低多核锁竞争）。
@@ -744,7 +752,8 @@ class TaskStore:
         )
 
     # LLM: 在原线程文件锁内合并索引；成员未变时保留原payload和时间戳，避免重复状态写入驱动索引投影。
-    # 函数用途: 修复任务历史/活动成员关系，关系已满足时不重写线程。
+    #   已中断标记随锁内重读的本线程链接同次维护；只改标记时不推进 updated_at/历史版本，停放不改变会话近期顺序与保留期。
+    # 函数用途: 修复任务历史/活动成员关系及已中断标记，关系已满足时不重写线程。
     def update_thread_index(
         self,
         thread_id: str,
@@ -762,7 +771,8 @@ class TaskStore:
                 raise DataCorruptionError(f"conversation thread identity is invalid: {thread_id}")
             # 线程锁内重读精确TaskLink，晚到的bind/status投影不能把终态重新放回活动集。
             canonical, error = _read_task_link(self.storage.task_path(task_id), task_id)
-            actual_status = canonical.status if canonical is not None and canonical.thread_id == thread_id else status
+            owned = canonical is not None and canonical.thread_id == thread_id
+            actual_status = canonical.status if owned else status
             if error is not None and error.get('error_type') != 'FileNotFoundError':
                 raise DataCorruptionError(f"conversation task link is unreadable: {task_id}")
             task_history.add(self.storage.thread_path(thread_id), latest, task_id)
@@ -773,9 +783,13 @@ class TaskStore:
             )
             recent = task_history.recent(self.storage.thread_path(thread_id), latest)
             updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=1)
+            # 标记只认锁内重读到的本线程 interrupted 链接；链接缺失时不按调用方状态标记，状态查询照常核读。
+            marks = _interrupted_marks(updated, task_id, owned and canonical.status == "interrupted")
             if updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids:
-                return data
-            return updated.to_dict()
+                if marks == latest.interrupted_task_ids:
+                    return data
+                return replace(latest, interrupted_task_ids=marks).to_dict()
+            return replace(updated, interrupted_task_ids=marks).to_dict()
 
         payload = update_json_file_atomic(
             self.storage.thread_path(thread_id),
@@ -784,10 +798,37 @@ class TaskStore:
         )
         return ConversationThread.from_dict(payload)
 
+    # LLM: 重开链接前在线程锁内先摘掉已中断标记（先于链接写入）；未标记时零写入，不推进 updated_at/历史版本，活动集成员不变。
+    #   线程文件不存在时没有可摘的标记，返回 False，后续链接写入与索引更新沿原错误合同。
+    # 函数用途: 释放一条任务的已中断标记，返回是否真的摘除。
+    def release_interrupted_index(self, thread_id: str, task_id: str) -> bool:
+        released = False
+
+        # 函数用途: 持锁核对身份后只摘除这一条标记，未标记时原样返回。
+        def updater(data: dict[str, Any]) -> dict[str, Any]:
+            nonlocal released
+            if not data:
+                raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
+            latest = ConversationThread.from_dict(data)
+            if latest.thread_id != thread_id:
+                raise DataCorruptionError(f"conversation thread identity is invalid: {thread_id}")
+            if task_id not in latest.interrupted_task_ids:
+                return data
+            released = True
+            return replace(latest, interrupted_task_ids=tuple(
+                value for value in latest.interrupted_task_ids if value != task_id)).to_dict()
+
+        try:
+            update_json_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        except FileNotFoundError:
+            return False
+        return released
+
     # LLM: 只由维护巡检 ConversationStore.gc_stale_ledger_records 调用（RES-W5：读路径仍绝不修索引）。活动链接文件解析不了
     #   （与 store_threads._quarantine_thread_resolution_error 同一组错误类型）会让该会话每轮 fail-closed：原 JSON 锁内复核后
     #   移入 tasks/.ledger_archive，读路径随后按“活动链接缺失”降级；身份不符、权限错误仍拒绝。历史 id 的链接文件已不存在时
     #   在线程锁内从 task_ids 剔除（活动 id、其它字段与 updated_at 不变）。单个线程失败只记日志，整体不抛异常。
+    #   本页已读的活动链接顺带核对已中断标记，不符的交线程锁内复核（旧线程补标、陈旧标记摘除），稳态不增加读取。
     # 函数用途: 自愈长寿会话里的坏活动任务链接与幽灵历史链接，返回 (隔离数, 剔除数)。
     def heal_broken_links(
         self, thread: ConversationThread, *, cursor: dict | None = None, limit: int = 128, run_write=None,
@@ -818,16 +859,23 @@ class TaskStore:
                 return ConversationThread.from_dict(update_json_file_atomic(
                     self.storage.thread_path(thread.thread_id), update, require_existing=True))
             thread = write(migrate)
+        marked = frozenset(thread.interrupted_task_ids)
+        stale_marks = []
         for task_id in thread.active_task_ids[active:active + limit]:
-            error = self.load_report(task_id)[1]
+            link, error = self.load_report(task_id)
             if (error is not None and error.get('error_type') in {
                     'JSONDecodeError', 'UnicodeDecodeError', 'DataCorruptionError'}
                     and not self.storage.task_path(task_id).is_symlink()):
                 result["quarantined_task_links"] += write(
                     lambda: self._quarantine_corrupt_active_link(thread.thread_id, task_id))
+            if (link is not None and link.thread_id == thread.thread_id
+                    and link.status == "interrupted") != (task_id in marked):
+                stale_marks.append(task_id)
             active += 1
             result["items"] += 1
             position["active"] = active
+        if stale_marks:
+            write(lambda: self._reconcile_interrupted_index(thread.thread_id, tuple(stale_marks)))
         remaining = limit - result["items"]
         if active < len(thread.active_task_ids) or remaining <= 0:
             return result
@@ -842,6 +890,36 @@ class TaskStore:
         position["history"] = next_cursor if next_cursor is not None else history + len(ids)
         result["complete"] = next_cursor is None
         return result
+
+    # LLM: 只由 heal_broken_links 经维护写入口调用：线程锁内重读给定链接，本线程且为 interrupted 才标记，缺失/坏账/其它状态摘除；
+    #   只改标记，不动活动集、updated_at 和历史版本，全部一致时零写入。
+    # 函数用途: 修复旧线程缺失的已中断标记与陈旧标记，返回是否改写线程。
+    def _reconcile_interrupted_index(self, thread_id: str, task_ids: tuple[str, ...]) -> bool:
+        changed = False
+
+        # 函数用途: 持锁按链接现状重算标记，按活动集顺序保存。
+        def updater(data: dict[str, Any]) -> dict[str, Any]:
+            nonlocal changed
+            if not data:
+                raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
+            latest = ConversationThread.from_dict(data)
+            if latest.thread_id != thread_id:
+                raise DataCorruptionError(f"conversation thread identity is invalid: {thread_id}")
+            marked = set(latest.interrupted_task_ids)
+            for task_id in task_ids:
+                link, _error = self.load_report(task_id)
+                if link is not None and link.thread_id == thread_id and link.status == "interrupted":
+                    marked.add(task_id)
+                else:
+                    marked.discard(task_id)
+            marks = tuple(value for value in latest.active_task_ids if value in marked)
+            if marks == latest.interrupted_task_ids:
+                return data
+            changed = True
+            return replace(latest, interrupted_task_ids=marks).to_dict()
+
+        update_json_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        return changed
 
     # LLM: 先无锁读一次，只有读出坏账才进原 JSON 锁（非阻塞，忙就留到下个维护周期）复核并移动；字节保留在归档目录。
     # 函数用途: 把一条无法解析的活动任务链接移入归档目录，返回隔离条数（0 或 1）。
@@ -1333,8 +1411,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
             and (not expected_status or str(cached_link.status or "").strip().lower() == expected_status)):
         thread, _ = store._load_thread_report(cached_link.thread_id)
         should_be_inactive = requested_status.strip().lower() in THREAD_TASK_LINK_INACTIVE_STATUSES
+        # 重复状态写入同时核对已中断标记；缺失或陈旧的标记走下方 CAS 路径由索引更新修复。
         if (thread is not None and store.contains_task(thread.thread_id, task_id)
-                and should_be_inactive == (task_id not in thread.active_task_ids)):
+                and should_be_inactive == (task_id not in thread.active_task_ids)
+                and (requested_status == "interrupted") == (task_id in thread.interrupted_task_ids)):
             sync_task_workspace_status(cached_link, current, owner_home=thread.owner_home)
             _close_terminal_task_effects(store, cached_link, current)
             return cached_link
@@ -1366,8 +1446,15 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         updated = True
         return replace(link_current, status=requested_status).to_dict()
 
+    # 重开顺序：先摘已中断标记，再写链接，最后更新索引；中途崩溃只留下未标记的已中断链接，状态查询照常核读。
+    released = (requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
+                and str(cached_link.status or "") == "interrupted"
+                and store.release_interrupted_index(cached_link.thread_id, task_id))
     payload = update_json_file_atomic(path, updater, require_existing=True)
     if not updated and not already_satisfied:
+        if released:
+            # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。
+            store.update_thread_index(cached_link.thread_id, task_id, str(cached_link.status or ""), current)
         return None
     link = ThreadTaskLink.from_dict(payload)
     # 终态保留历史身份但移出热索引；原文件锁内合并，避免并发任务索引互相覆盖。

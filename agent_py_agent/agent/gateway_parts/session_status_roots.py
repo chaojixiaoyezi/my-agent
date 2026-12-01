@@ -119,6 +119,10 @@ def collect_status_roots(store, scope, home, config, lineage, *, lineage_gap, ma
         live = not error and _claim_is_current(claim, thread.thread_id)
         claimed_task = claim.get("task_id") if live else None
         task_ids = thread.active_task_ids
+        # 已标记的已中断链接不是后台根：与活动集取交集后不再核读，也不占读取预算。
+        marked = frozenset(getattr(thread, "interrupted_task_ids", ()))
+        if marked:
+            task_ids = tuple(task_id for task_id in task_ids if task_id not in marked)
         if len(task_ids) > remaining:
             gap = "STATUS_ROOTS_SOURCE_BUDGET"
             break
