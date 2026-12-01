@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
 import traceback
@@ -51,6 +52,15 @@ _TIMING_SHARDS = tuple((threading.Lock(), {}) for _ in range(8))
 _TIMING_LEVELS = frozenset(LockLevel)
 _MAX_TIMING_KEYS_PER_SHARD = 256
 _MAX_TIMING_LABEL_CHARS = 48
+# LLM: 每次取锁都量持锁时长，只有超过分布末两桶下沿（1 s，与分诊“持锁超 1 s”同一口径）才按调用点归因；
+#   阈值取既有分布边界，不另设数值。归因行与分布共用分片锁和每片键数上限，只在慢路径写入。
+_SLOW_HOLD_NS = _TIMING_UPPER_NS[-2]
+_SLOW_HOLD_SHARDS = tuple({} for _ in _TIMING_SHARDS)
+# 归因跳过的锁辅助模块：调用点取这些模块之外的第一帧（上下文管理器框架、本模块和通用文件锁封装）。
+_PACKAGE_PREFIX = __name__.rpartition(".concurrency.")[0]
+_HOLD_SITE_HELPER_MODULES = frozenset({
+    "contextlib", __name__, f"{_PACKAGE_PREFIX}.common.json_io", f"{_PACKAGE_PREFIX}.gateway_parts.io",
+})
 
 
 def _lock_level_for_rank(level) -> LockLevel | None:
@@ -106,8 +116,13 @@ def _classify_path_domain(path) -> str:
             return "DOMAIN:CONV_TRANSCRIPT"
         if "threads" in parts or name in {"channel_bindings.json", "user_latest.json"}:
             return "DOMAIN:CONV_THREAD"
-        if "tasks" in parts or "claims" in parts or "goals" in parts:
+        # 任务链接、认领与目标三类目录分列静态标签，慢持锁才能分辨来自哪一类。
+        if "tasks" in parts:
             return "DOMAIN:CONV_TASK"
+        if "claims" in parts:
+            return "DOMAIN:CONV_CLAIM"
+        if "goals" in parts:
+            return "DOMAIN:CONV_GOAL"
         if "guidance" in parts:
             return "DOMAIN:CONV_GUIDANCE"
         return "DOMAIN:CONV_OTHER"
@@ -127,14 +142,14 @@ def _classify_path_domain(path) -> str:
 
 
 def lock_wait_start(kind: str = "thread") -> int | None:
-    """按线程固定频率抽样，只在样本命中时读取单调时钟。"""
+    """按线程固定频率抽样分布；未命中返回 0，调用方仍记取得时刻，供每次取锁的慢持锁判定。"""
     if kind == "file":
         index = getattr(_LOCAL, "file_sample_index", 0)
         _LOCAL.file_sample_index = (index + 1) % _TIMING_SAMPLE_STRIDE
     else:
         index = getattr(_LOCAL, "thread_sample_index", 0)
         _LOCAL.thread_sample_index = (index + 1) % _TIMING_SAMPLE_STRIDE
-    return time.monotonic_ns() if index == 0 else None
+    return time.monotonic_ns() if index == 0 else 0
 
 
 @dataclass
@@ -163,6 +178,11 @@ def record_lock_timing(level, kind: str, started_at: int | None, acquired_at: in
     if started_at is None or kind not in ("thread", "file"):
         return
     ended_at = time.monotonic_ns()
+    # 快路径只做一次比较、不写共享对象；超阈值的持锁才进慢路径按调用点计数。
+    if acquired_at is not None and ended_at - acquired_at > _SLOW_HOLD_NS:
+        _record_slow_hold(level, kind, ended_at - acquired_at)
+    if not started_at:
+        return
     label = _timing_level_label(level)
     key = (label, kind)
     guard, rows = _TIMING_SHARDS[threading.get_native_id() % len(_TIMING_SHARDS)]
@@ -182,19 +202,63 @@ def record_lock_timing(level, kind: str, started_at: int | None, acquired_at: in
             hold.observe(max(0, ended_at - acquired_at))
 
 
+# LLM: 调用点在本线程内用 sys._getframe 取（不遍历其它线程的帧）；只留模块末段、函数名与行号，绝不含文件路径或动态 ID。
+#   归因行沿分布同一分片锁写入，每片键数超上限时折叠到 OTHER，标签总基数受静态代码位置约束。
+# 函数用途: 把一次超阈值的持锁按 (标签, 种类, 调用点) 计数、累计时长并记最大值。
+def _record_slow_hold(level, kind: str, hold_ns: int) -> None:
+    key = (_timing_level_label(level), kind, _hold_caller_site())
+    shard = threading.get_native_id() % len(_TIMING_SHARDS)
+    guard, _rows = _TIMING_SHARDS[shard]
+    slow_rows = _SLOW_HOLD_SHARDS[shard]
+    with guard:
+        entry = slow_rows.get(key)
+        if entry is None:
+            if len(slow_rows) >= _MAX_TIMING_KEYS_PER_SHARD:
+                key = ("OTHER", kind, "OTHER")
+                entry = slow_rows.get(key)
+            if entry is None:
+                entry = slow_rows[key] = [0, 0, 0]
+        entry[0] += 1
+        entry[1] += hold_ns
+        entry[2] = max(entry[2], hold_ns)
+
+
+# 函数用途: 返回锁辅助模块之外第一帧的 “模块末段:函数:行号”；超出标签字符上限时从左侧截去模块字符，函数名与行号保持完整。
+def _hold_caller_site() -> str:
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__name__") in _HOLD_SITE_HELPER_MODULES:
+        frame = frame.f_back
+    if frame is None:
+        return "UNKNOWN"
+    module = str(frame.f_globals.get("__name__") or "").rpartition(".")[2]
+    site = "".join(ch if (ch.isalnum() or ch in "_.:-") else "_" for ch in f"{module}:{frame.f_code.co_name}")
+    suffix = f":{frame.f_lineno or 0}"
+    return site[-(_MAX_TIMING_LABEL_CHARS - len(suffix)):] + suffix
+
+
 def _lock_timing_snapshot() -> dict:
     merged = {}
-    for guard, rows in _TIMING_SHARDS:
+    slow = {}
+    for (guard, rows), slow_rows in zip(_TIMING_SHARDS, _SLOW_HOLD_SHARDS, strict=True):
         with guard:
             for key, distributions in rows.items():
                 if key not in merged:
                     merged[key] = (_TimingDistribution(), _TimingDistribution(), _TimingDistribution())
                 for target, source in zip(merged[key], distributions, strict=True):
                     target.merge(source)
+            for key, (count, total_ns, maximum_ns) in slow_rows.items():
+                entry = slow.setdefault(key, [0, 0, 0])
+                entry[0] += count
+                entry[1] += total_ns
+                entry[2] = max(entry[2], maximum_ns)
     return {"sample_stride": _TIMING_SAMPLE_STRIDE, "bucket_upper_ns": _TIMING_UPPER_NS,
             "rows": [{"level": level, "kind": kind, "wait": wait.report(), "hold": hold.report(),
                       "failed_wait": failed_wait.report()}
-                     for (level, kind), (wait, hold, failed_wait) in sorted(merged.items())]}
+                     for (level, kind), (wait, hold, failed_wait) in sorted(merged.items())],
+            "slow_hold_threshold_ns": _SLOW_HOLD_NS,
+            "slow_holds": [{"level": level, "kind": kind, "site": site, "count": count,
+                            "total_ns": total_ns, "max_ns": maximum_ns}
+                           for (level, kind, site), (count, total_ns, maximum_ns) in sorted(slow.items())]}
 
 
 @contextmanager
@@ -249,9 +313,10 @@ def reset_for_tests() -> None:
     configure(strict=False)
     _LOCAL.held = []
     _LOCAL.file_sample_index = _LOCAL.thread_sample_index = 0
-    for guard, rows in _TIMING_SHARDS:
+    for (guard, rows), slow_rows in zip(_TIMING_SHARDS, _SLOW_HOLD_SHARDS, strict=True):
         with guard:
             rows.clear()
+            slow_rows.clear()
     with _STATS_LOCK:
         for name in _COUNTS:
             _COUNTS[name] = 0

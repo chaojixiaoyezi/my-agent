@@ -18,7 +18,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from contextvars import Context
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -99,12 +99,21 @@ from .model_normalizers import (
     _normalize_quality_contract,
     _normalize_status_report,
 )
-from .projections import sync_derived_projections
+from .projections import (
+    ProjectionFenceUnavailable,
+    note_projection_pending,
+    pending_projection_names,
+    projection_pending_noted,
+    publish_derived_projections,
+    replay_pending_projections,
+)
 from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable, current_run_matches
 
 # 仅保活正在维护的工作区。不同服务包装同一工作区时仍只运行一位维护者。
 _RUN_INDEX_MAINTENANCE_LOCK = threading.Lock()
 _RUN_INDEX_MAINTENANCE_ACTIVE = {}
+# 正在重放派生投影登记的工作区；与索引维护共用同一把登记锁，同一工作区同时只跑一个重放作业。
+_PROJECTION_REPLAY_ACTIVE = {}
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
 _RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
 # S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
@@ -312,6 +321,15 @@ class SubAgentPersistenceService:
         self._run_cache_canonical: dict[str, tuple[Path, tuple]] = {}
         self._missing_canonical_cache: dict[str, tuple[tuple[int, int, int, int, int], Path]] = {}
         self._run_cache_lock = threading.RLock()
+        # 本服务最近一次提交的 (state_revision, runner_active_attempt_id, runner_attempts)，只用于在 guard 外
+        #   预判执行轮起止边沿以预取产物指纹；锁内仍按 previous 重判，条目数与解析缓存同一上限。
+        self._commit_attempt_memo: dict[str, tuple[int, str, int]] = {}
+        # 待发表登记检查纪元：本服务提交写入阶段或 guard 外发表失败、或 pending 提交恢复出仍待发表的版本时加一（重新武装）；
+        #   一次干净的列举/重放、或失败只重复上一作业失败集合的重放，记下开始时的纪元。
+        self._projection_replay_epoch = 0
+        self._projection_replay_clean_epoch = -1
+        self._projection_replay_failed: frozenset[str] = frozenset()
+        self._projection_replay = None
         self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
         if not self.read_only and start_maintenance:
@@ -356,6 +374,8 @@ class SubAgentPersistenceService:
                 raise SubagentRunIndexUnavailable("subagent run index coverage unavailable")
             return state
         recovery = self.recover_pending_run_index(batch_size=64) if state["pending"] else {"errors": [], "recovered": 0, "discarded": 0}
+        # 先恢复 pending 提交（补齐首存 locator 与索引）再检查待发表登记，重放才能读到并发表这些版本。
+        self._ensure_projection_replay()
         state = self.run_index.readiness()
         if not state["complete"] or state["pending"]:
             self._start_run_index_maintenance()
@@ -370,6 +390,7 @@ class SubAgentPersistenceService:
             return state
         if state["pending"] and repair_under_creation_guard and creation_guard_held(self.workspace):
             return self.prepare_run_index(tolerate_pending=True)
+        self._ensure_projection_replay()
         if not state["complete"] or state["pending"] or not state["stop_ready"]:
             self._start_run_index_maintenance(state=state)
         return state
@@ -418,6 +439,77 @@ class SubAgentPersistenceService:
             "stop_ready": stop_ready,
             "stop_remaining": stop_remaining,
         }
+
+    # LLM: 提交与准备索引两个入口（都在管理器装配完成之后）检查待发表登记。列举成功且为空、重放以 errors == 0 结束、
+    #   或重放的失败 run 全是上一作业已失败过的，才记下开始时的纪元视为已检查：同一个坏登记最多再重试一次就闩住，
+    #   不让每个入口都重跑整轮重放；之后只有本服务新的提交/发表失败或 pending 提交恢复出仍待发表的版本（纪元前进）
+    #   才重新检查。列举异常、别的重放在途、或出现新的失败 run 都不算检查过，由下一次提交/准备入口重试，不另起定时器。
+    #   登记非空时交给既有维护线程池重放，同一工作区同时只跑一个重放作业，调用方线程不做重建；安排作业失败只记日志、
+    #   保持武装，不让已完成的提交报错。
+    # 函数用途: 安排崩溃或中断遗留的派生投影重放，使 canonical 已提交而未发表的版本最终发表。
+    def _ensure_projection_replay(self) -> None:
+        epoch = self._projection_replay_epoch
+        if self.read_only or self._projection_replay_clean_epoch == epoch:
+            return
+        try:
+            if not pending_projection_names(self.workspace):
+                self._projection_replay_clean_epoch = epoch
+                return
+        except (OSError, ValueError):
+            return
+        key = self.workspace.absolute()
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            if key in _PROJECTION_REPLAY_ACTIVE:
+                return
+            _PROJECTION_REPLAY_ACTIVE[key] = True
+
+        def execute():
+            report = None
+            failed: set[str] = set()
+            try:
+                from ....io.sqlite_scope import sqlite_connection_reuse
+
+                with sqlite_connection_reuse():
+                    report = replay_pending_projections(self.manager, failed=failed)
+                if failed <= self._projection_replay_failed:
+                    self._projection_replay_clean_epoch = epoch
+                self._projection_replay_failed = frozenset(failed)
+            except Exception:  # noqa: BLE001 - 重放失败保留登记，由下一次提交/准备入口重试。
+                logging.getLogger(__name__).warning("subagent projection replay failed", exc_info=True)
+            finally:
+                with _RUN_INDEX_MAINTENANCE_LOCK:
+                    _PROJECTION_REPLAY_ACTIVE.pop(key, None)
+            if self._projection_replay_epoch != epoch:
+                # 本作业在途时本服务又被重新武装（如让路的 pending 提交恰被恢复）：结束后再检查一次，不等下一个入口。
+                self._ensure_projection_replay()
+            return report
+
+        try:
+            self._projection_replay = _RUN_INDEX_MAINTENANCE_POOL.submit(Context().run, execute)
+        except Exception:  # noqa: BLE001 - 安排重放尽力而为：池无法起作业时保持武装，由下一入口重试。
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _PROJECTION_REPLAY_ACTIVE.pop(key, None)
+            logging.getLogger(__name__).warning("subagent projection replay not scheduled", exc_info=True)
+        except BaseException:
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _PROJECTION_REPLAY_ACTIVE.pop(key, None)
+            raise
+
+    # 函数用途: canonical 已提交而发表未完成（提交写入阶段或 guard 外发表失败、pending 提交恢复出仍待发表的版本）时重新武装
+    #   登记检查，留下的登记由下一次提交/准备入口重放。
+    def _rearm_projection_replay(self) -> None:
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            self._projection_replay_epoch += 1
+
+    # LLM: 重放对 run_index 仍有未结提交的 run 让路；pending 提交被恢复（locator 与索引补齐）后其 canonical 版本才可
+    #   发表。只在恢复出的版本仍留有待发表登记时（逐条点查，不列目录）重新武装并安排一次登记重放；恢复的版本已发表
+    #   时不触发任何列举，pending 点修复仍不枚举目录。
+    # 函数用途: pending 提交恢复出仍待发表的版本时重新检查待发表登记，原样返回恢复报告。
+    def _after_pending_recovery(self, report, recovered_revisions):
+        if any(projection_pending_noted(self.workspace, run_id, revision) for run_id, revision in recovered_revisions):
+            self._rearm_projection_replay()
+            self._ensure_projection_replay()
+        return report
 
     # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
@@ -521,7 +613,7 @@ class SubAgentPersistenceService:
             raise PermissionError("read-only subagent persistence")
         if commit is not None:
             return self._recover_prepared_pending(batch_size, commit)
-        recovered, discarded, errors = 0, 0, []
+        recovered, discarded, errors, revisions = 0, 0, [], []
         with self.manager.creation_guard():
             for run_id, _, _ in self.run_index.pending_rows(batch_size=batch_size):
                 try:
@@ -537,29 +629,37 @@ class SubAgentPersistenceService:
                         _repair_index_locators(self, task)
                         self.run_index.upsert(task)
                         recovered += 1
+                        revisions.append((run_id, task.state_revision))
                 except Exception as exc:  # noqa: BLE001 未知身份/坏 canonical 保持 pending，不能当成未发表
                     errors.append({"run_id": run_id, "error_type": type(exc).__name__})
-        return {"recovered": recovered, "discarded": discarded, "errors": errors}
+        return self._after_pending_recovery({"recovered": recovered, "discarded": discarded, "errors": errors}, revisions)
 
     def _recover_prepared_pending(self, batch_size, commit, *, report_contention=False):
         identity = self._run_index_identity()
         report = {"recovered": 0, "discarded": 0, "errors": []}
-        for record in self.run_index.pending_rows(batch_size=batch_size):
-            try:
-                prepared = self._prepare_pending(record)
-            except Exception as exc:  # noqa: BLE001 坏行仍保留，其他准确 ID 可继续
-                report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
-                continue
-            try:
-                with nonblocking_sqlite_checkout():
-                    result = commit(lambda: self._commit_pending(identity, record, prepared))
-            except BlockingIOError as exc:
-                if not report_contention:
-                    raise
-                report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
-                continue
-            if result is not None:
-                report[result] += 1
+        revisions = []
+        try:
+            for record in self.run_index.pending_rows(batch_size=batch_size):
+                try:
+                    prepared = self._prepare_pending(record)
+                except Exception as exc:  # noqa: BLE001 坏行仍保留，其他准确 ID 可继续
+                    report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
+                    continue
+                try:
+                    with nonblocking_sqlite_checkout():
+                        result = commit(lambda: self._commit_pending(identity, record, prepared))
+                except BlockingIOError as exc:
+                    if not report_contention:
+                        raise
+                    report["errors"].append({"run_id": record[0], "error_type": type(exc).__name__})
+                    continue
+                if result is not None:
+                    report[result] += 1
+                    if result == "recovered":
+                        revisions.append((record[0], prepared[3]))
+        finally:
+            # 批次中途抛出时，已恢复的提交也要重新检查待发表登记。
+            self._after_pending_recovery(report, revisions)
         return report
 
     def _prepare_pending(self, record):
@@ -572,12 +672,13 @@ class SubAgentPersistenceService:
 
         task = _pending_canonical_task(self, record, observe=observe)
         if task is None:
-            return sources, (), None
+            return sources, (), None, None
         repairs = list(_pending_locator_updates(self, task, observe=observe))
-        return sources, repairs, self.run_index._prepare_projection(task)
+        # 末项是恢复出的 canonical 版本，恢复成功后据此点查该版本是否仍待发表。
+        return sources, repairs, self.run_index._prepare_projection(task), task.state_revision
 
     def _commit_pending(self, identity, record, prepared):
-        sources, repairs, projection = prepared
+        sources, repairs, projection, _ = prepared
         run_id = record[0]
         guard = _canonical_state_guard_path(self.workspace, SimpleNamespace(id=run_id))
         def sources_changed():
@@ -955,10 +1056,12 @@ class SubAgentPersistenceService:
             raise PermissionError("read-only subagent persistence")
 
         _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
+        prefetched = _prefetched_progress_fingerprint(self, task)
         # canonical state 有两类写者:业务状态保存与 runner-session 窄心跳。
         # 用独立 guard 串行化；不能直接锁 canonical_state.json，因为原子写入
         # 自己还会取该路径的非可重入锁。
-        with locked_json_path(_canonical_state_guard_path(self.workspace, task)):
+        with _rearm_replay_on_commit_failure(self) as attempt, \
+                locked_json_path(_canonical_state_guard_path(self.workspace, task)):
             if _restore_newer_closed_state(
                 self,
                 task,
@@ -968,11 +1071,14 @@ class SubAgentPersistenceService:
                     self.run_index.upsert(task)
                 return
             _merge_concurrent_capability_and_runner_state(self, task)
-            _persist_task_inside_guard(
+            attempt.committing = True
+            publication = _persist_task_inside_guard(
                 self,
                 task,
                 preserve_child_links=preserve_child_links,
+                prefetched=prefetched,
             )
+        _publish_task_projections(self, publication)
 
     # LLM: Reducers run against the latest canonical task while holding the same cross-process
     # guard used by save and runner-session heartbeats. Keep reducers deterministic and bounded;
@@ -990,7 +1096,8 @@ class SubAgentPersistenceService:
             raise PermissionError("read-only subagent persistence")
         normalized_run_id = validate_opaque_id(run_id, kind="run_id")
         initial = self.load(normalized_run_id)
-        with locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
+        with _rearm_replay_on_commit_failure(self) as attempt, \
+                locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
             task = self.load(normalized_run_id)
             actual_revision = max(0, int(task.state_revision or 0))
             if expected_revision is not None and actual_revision != int(expected_revision):
@@ -1001,12 +1108,15 @@ class SubAgentPersistenceService:
                 )
             reducer(task)
             _advance_granted_capability_resume_state(task)
-            _persist_task_inside_guard(
+            attempt.committing = True
+            publication = _persist_task_inside_guard(
                 self,
                 task,
                 preserve_child_links=preserve_child_links,
             )
-            return copy.deepcopy(task)
+            result = copy.deepcopy(task)
+        _publish_task_projections(self, publication)
+        return result
 
     def checkpoint_runner_exits(self, refs) -> bool:
         """只把原执行器持久化的退出时刻按身份补记到原执行会话。"""
@@ -1325,31 +1435,84 @@ def _canonical_state_guard_path(workspace: Path, task: SubAgentTask) -> Path:
     return workspace / (Path(task_dir).name if task_dir else "unknown-run") / ".canonical_state.guard"
 
 
+# 一次 canonical 提交留给 guard 外发表的派生投影输入；task 为本次提交后的内存对象，发表前无人再改。
+@dataclass(frozen=True)
+class _ProjectionPublication:
+    task: SubAgentTask
+    task_dir: Path
+    owner_projection: dict[str, Any]
+    key: str
+
+
 # LLM: 原canonical guard内的唯一提交尾部，同时按精确启动/结算边沿更新恢复计数；重复保存不重复计数。
 # full-state save and typed mutate: it increments the host revision once, preserves hierarchy and
-# takeover projections, sanitizes locks, writes canonical state, then refreshes derived views.
-# 函数用途: 在已持有权威锁时完成一次子代理状态提交，并统一递增版本和刷新派生投影。
+# takeover projections, sanitizes locks and writes canonical state plus run_index inside the guard;
+# the caller publishes the returned derived projections after releasing the guard.
+# 函数用途: 在已持有权威锁时完成一次子代理状态提交并统一递增版本，返回待 guard 外发表的派生投影。
 def _persist_task_inside_guard(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
     *,
     preserve_child_links: bool,
-) -> None:
+    prefetched: tuple | None = None,
+) -> _ProjectionPublication:
     from ....io.sqlite_scope import sqlite_connection_reuse
 
     # S3-10f：子代理派工线程没有连接作用域，一次提交里本库的索引日志、控制面投影与任务注册每次读写各开一条连接；
     #   提交在权威锁内、不等模型或工具，整次提交共用连接（已有自有作用域时并入），返回前作用域关闭。
     with sqlite_connection_reuse():
-        _commit_task_inside_guard(service, task, preserve_child_links=preserve_child_links)
+        return _commit_task_inside_guard(service, task, preserve_child_links=preserve_child_links,
+                                         prefetched=prefetched)
 
 
-# 函数用途: _persist_task_inside_guard 的本体：读旧版本、递增版本、写入 canonical 并刷新派生投影。
+# LLM: 进入 guard 内写入阶段后（canonical 与待发表登记可能已写入），到发表之前逃出的任何异常（含 guard 释放）都
+#   重新武装本服务的登记检查，由下一次提交/准备入口重放；写入阶段之前的冲突与归约异常不写登记，不触发。
+#   guard 由调用方在同一 with 语句内直接取放，持锁归因仍记在 save/mutate 调用点。
+# 函数用途: 包住一次提交的 guard 区段，写入阶段失败时重新武装派生投影重放检查。
+@contextmanager
+def _rearm_replay_on_commit_failure(service: SubAgentPersistenceService):
+    attempt = SimpleNamespace(committing=False)
+    try:
+        yield attempt
+    except BaseException:
+        if attempt.committing:
+            service._rearm_projection_replay()
+        raise
+
+
+# LLM: 派生投影（人读文件、owner 投影、跨 owner 共享全局索引追加、LocalStore 与台账）可由 canonical 重建，
+#   在释放 canonical guard 后发表：跨 owner 的 global_index 锁与 SQLite 投影不再拉长 guard 持有。
+#   发表按 state_revision 栅栏并撤销本次待发表登记；与原先一样在本调用返回前完成。派生投影同步自身的异常照旧抛给
+#   调用方（登记保留并重新武装）；栅栏簿记的 I/O 失败与安排重放失败不抛：canonical 已提交，只记日志并重新武装，
+#   由重放补发表，避免调用方重试把非幂等归约再提交一次。
+# 函数用途: 在 canonical guard 之外发表一次提交的派生投影，并安排一次遗留登记的重放检查。
+def _publish_task_projections(service: SubAgentPersistenceService, publication: _ProjectionPublication) -> None:
+    from ....io.sqlite_scope import sqlite_connection_reuse
+
+    try:
+        with sqlite_connection_reuse():
+            publish_derived_projections(
+                service.manager, publication.task, publication.task_dir, publication.owner_projection,
+                workspace=service.workspace, key=publication.key,
+            )
+    except ProjectionFenceUnavailable as exc:
+        logging.getLogger(__name__).warning("subagent projection publication deferred to replay: %s", exc)
+        service._rearm_projection_replay()
+        return
+    except BaseException:
+        service._rearm_projection_replay()
+        raise
+    service._ensure_projection_replay()
+
+
+# 函数用途: _persist_task_inside_guard 的本体：读旧版本、递增版本、写入 canonical 与 run_index。
 def _commit_task_inside_guard(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
     *,
     preserve_child_links: bool,
-) -> None:
+    prefetched: tuple | None = None,
+) -> _ProjectionPublication:
     previous_locked = _existing_locked_files(service, task)
     if preserve_child_links:
         _merge_existing_child_links(service, task)
@@ -1364,14 +1527,56 @@ def _commit_task_inside_guard(
     except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
         previous = None
         existing_revision = 0
-    _update_recovery_counters(task, previous, service.manager)
+    _update_recovery_counters(task, previous, service.manager, prefetched)
     from ...capability_updates import capability_authority_fields
     prior_capability_revision = previous.capability_revision if previous is not None else 0
     authority_changed = previous is None or capability_authority_fields(previous) != capability_authority_fields(task)
     task.capability_revision = prior_capability_revision + int(authority_changed)
     task.state_revision = max(existing_revision, int(task.state_revision or 0)) + 1
     task_dir, owner_projection = _prepare_and_write_state(service, task, previous=previous)
-    sync_derived_projections(service.manager, task, task_dir, owner_projection)
+    _remember_commit_attempt(service, task)
+    key = _canonical_state_guard_path(service.workspace, task).parent.name
+    return _ProjectionPublication(task, task_dir, owner_projection, key)
+
+
+# 函数用途: 记下本服务最近一次提交的执行轮字段，供下一次 save 在 guard 外预判起止边沿；超上限按先进先出淘汰。
+def _remember_commit_attempt(service: SubAgentPersistenceService, task: SubAgentTask) -> None:
+    entry = (int(task.state_revision or 0), str(task.runner_active_attempt_id or ""),
+             max(0, int(task.runner_attempts or 0)))
+    with service._run_cache_lock:
+        memo = service._commit_attempt_memo
+        if task.id not in memo and len(memo) >= service._MAX_RUN_CACHE_ENTRIES:
+            memo.pop(next(iter(memo)), None)
+        memo[task.id] = entry
+
+
+# 函数用途: 产物进展指纹的输入身份：任务工作区与去重排序后的产物引用。
+def _progress_fingerprint_key(task: SubAgentTask) -> tuple[str, tuple]:
+    return str(task.task_workspace_dir or ""), tuple(sorted(set(task.artifact_refs or [])))
+
+
+# LLM: 只有本服务上次提交的版本正是调用方任务所基于的版本时，guard 外才能判定本次是否跨越执行轮起止边沿；
+#   判定命中才预先读取产物（最多 16 件/1 MiB），其余保存不做任何额外读取。guard 内仍按锁内 previous 重判，
+#   产物引用集合或工作区若在锁内合并时变化则在锁内重算，结果与原先锁内计算同口径。
+# 函数用途: 在取 canonical guard 之前为执行轮起止提交预取产物进展指纹，无法预判时返回 None。
+def _prefetched_progress_fingerprint(service: SubAgentPersistenceService, task: SubAgentTask) -> tuple | None:
+    with service._run_cache_lock:
+        memo = service._commit_attempt_memo.get(task.id)
+    if memo is None or memo[0] != int(task.state_revision or 0):
+        return None
+    _revision, attempt_id, attempts = memo
+    starting = bool(task.runner_active_attempt_id) and task.runner_active_attempt_id != attempt_id
+    settling = max(0, int(task.runner_attempts or 0)) - attempts == 1
+    if not (starting or settling):
+        return None
+    return _progress_fingerprint_key(task), _recovery_progress_fingerprint(task)
+
+
+# 函数用途: 预取指纹的输入身份与锁内任务一致时复用，否则在锁内按原方式重算。
+def _progress_fingerprint(task: SubAgentTask, prefetched: tuple | None) -> dict[str, str | None] | None:
+    if prefetched is not None and prefetched[0] == _progress_fingerprint_key(task):
+        return prefetched[1]
+    return _recovery_progress_fingerprint(task)
 
 
 # LLM: 最多16件/1MiB，nofollow限定任务域；返回逐路径内容指纹/缺失null，异常或超预算返回None，不把部分集合当进展。
@@ -1405,7 +1610,8 @@ def _recovery_progress_fingerprint(task: SubAgentTask) -> dict[str, str | None] 
 
 # LLM: 原提交门消费统一校验快照；BLOCKED同样扣失败预算；未知观察单独可见，不制造进展或无进展证据。
 # 函数用途: 从真实attempt开始/收口边沿维护失败重试与无进展次数，保留原审计attempt和CAS。
-def _update_recovery_counters(task: SubAgentTask, previous: SubAgentTask | None, manager: Any) -> None:
+def _update_recovery_counters(task: SubAgentTask, previous: SubAgentTask | None, manager: Any,
+                              prefetched: tuple | None = None) -> None:
     source = previous if previous is not None else task
     old_attempts = max(0, int(previous.runner_attempts or 0)) if previous is not None else 0
     current_attempts = max(0, int(task.runner_attempts or 0))
@@ -1416,7 +1622,7 @@ def _update_recovery_counters(task: SubAgentTask, previous: SubAgentTask | None,
     if previous is not None:
         failure = str(previous.failure_type or "")
         if task.runner_active_attempt_id and task.runner_active_attempt_id != previous.runner_active_attempt_id:
-            extra["recovery_progress_baseline"] = _recovery_progress_fingerprint(task)
+            extra["recovery_progress_baseline"] = _progress_fingerprint(task, prefetched)
             extra["recovery_progress_baseline_attempt_id"] = task.runner_active_attempt_id
         starting = (bool(task.runner_active_attempt_id) and not previous.runner_active_attempt_id
                     and task_status_in(previous.status, SUBAGENT_RETRYABLE_FAILURE_STATUSES))
@@ -1425,7 +1631,7 @@ def _update_recovery_counters(task: SubAgentTask, previous: SubAgentTask | None,
             counters[key] += 1
         settled = current_attempts - old_attempts
         if settled == 1:
-            fingerprint = _recovery_progress_fingerprint(task)
+            fingerprint = _progress_fingerprint(task, prefetched)
             baseline = previous_extra.get("recovery_progress_baseline")
             # 引用集合变化只能标未知；同一集合内产物消失也不是正向内容推进。
             observed = (isinstance(fingerprint, dict) and isinstance(baseline, dict)
@@ -1614,6 +1820,10 @@ def _prepare_and_write_state(
     if needs_run_index:
         service.run_index.mark_pending(task.id, task=task)
     write_agent_run_state(state)
+    if state.canonical_path is not None:
+        # 紧接 canonical 写入登记待发表：此后任何时刻崩溃，登记都覆盖一个已写入但可能未发表的版本。
+        note_projection_pending(service.workspace, _canonical_state_guard_path(service.workspace, task).parent.name,
+                                task.state_revision)
     locator_payload = build_agent_state_locator(task, state)
     locator_dir = service.workspace / _directory_id_for_task(service, task)
     # locator 目录缺失时由首次私有写按 0700 建；已存在的目录一律不动；同目录路径去重且未变更时跳过冗余 fsync。
