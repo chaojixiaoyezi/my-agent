@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import stat
 import threading
 from collections import OrderedDict
@@ -511,15 +512,25 @@ def _expiration_lock(path, admission):
 #   链接与非普通文件（IO 安全错误仍由底层抛出）；返回失效个数。
 # 函数用途: 让目录里命中内容的快照失效，返回失效个数。
 def _expire_snapshots_locked(directory: Path, needles: list[str], admission) -> int:
-    if not directory.is_dir():
-        return 0
     expired = 0
-    for path in sorted(directory.glob("*.json")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in _snapshot_json_paths(directory):
         if _expire_snapshot_locked(path, needles, admission):
             expired += 1
     return expired
+
+
+# LLM: 失效遍历的唯一枚举口。只有目录确实不存在才算没有快照；读目录或判定条目类型时的其它 IO 错误
+#   （EIO、EMFILE 等）原样抛出，调用方因此保留失效屏障、不签完成。Path.glob/is_dir 会把这类错误吞成
+#   空结果，留下虚假的完成水位。链接与非普通文件照旧跳过。
+# 函数用途: 按名称顺序列出快照目录里的普通 *.json 文件，不跟随链接。
+def _snapshot_json_paths(directory: Path) -> list[Path]:
+    try:
+        with os.scandir(directory) as entries:
+            names = [entry.name for entry in entries
+                     if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return [directory / name for name in sorted(names)]
 
 
 # LLM: 线程前缀锁是 freeze 写入与 expire 失效的唯一互斥点（mc4-3102）：「核对代次→写快照」
@@ -732,35 +743,40 @@ def expire_thread_user_persona_prefixes(owner_home: Path) -> int:
         raise ValueError("PERSONA_PREFIX_SYMLINK")
     with locked_json_path(_thread_prefix_lock_path(home)):
         prev_state = _read_persona_epoch_state(home)
+        # 中断的全量失效仍欠的快照不能被本次 USER 刷新签成当期代次：保留其原 owner_epoch，
+        #   首次冻结才会在全局锁下走中断恢复、按当前 AGENTS 重建，而不是沿用已删除的旧规则。
+        full_pending = prev_state.barrier_active and prev_state.full_epoch > prev_state.completed_epoch
         new_epoch = _bump_persona_epoch(
             home,
             start_invalidation=True,
             full_invalidation=False,
         )
         expired = 0
-        if directory.is_dir():
-            for path in sorted(directory.glob("*.json")):
-                if path.is_symlink() or not path.is_file():
+        for path in _snapshot_json_paths(directory):
+            with locked_json_path(path):
+                try:
+                    saved = _read_snapshot_cached(path)
+                except ValueError:
                     continue
-                with locked_json_path(path):
-                    try:
-                        saved = _read_snapshot_cached(path)
-                    except ValueError:
-                        continue
-                    if saved is None:
-                        continue
-                    sections = saved["sections"]
-                    if saved.get("user_refresh_pending") is True and not str(sections.get("user") or ""):
-                        continue
-                    updated = dict(saved)
-                    updated["sections"] = sections | {"user": ""}
-                    updated["user_refresh_pending"] = True
-                    updated["owner_epoch"] = new_epoch
-                    write_private_text_file_atomic_unlocked(
-                        path, json.dumps(updated, ensure_ascii=False)
-                    )
-                    _invalidate_snapshot_cache(path)
-                    expired += 1
-        if not (prev_state.barrier_active and prev_state.full_epoch > prev_state.completed_epoch):
+                if saved is None:
+                    continue
+                sections = saved["sections"]
+                if saved.get("user_refresh_pending") is True and not str(sections.get("user") or ""):
+                    continue
+                updated = dict(saved)
+                updated["sections"] = sections | {"user": ""}
+                updated["user_refresh_pending"] = True
+                saved_owner_epoch = _snapshot_owner_epoch(saved)
+                updated["owner_epoch"] = (
+                    saved_owner_epoch
+                    if full_pending and saved_owner_epoch < prev_state.full_epoch
+                    else new_epoch
+                )
+                write_private_text_file_atomic_unlocked(
+                    path, json.dumps(updated, ensure_ascii=False)
+                )
+                _invalidate_snapshot_cache(path)
+                expired += 1
+        if not full_pending:
             _complete_persona_invalidation(home, expected_epoch=new_epoch)
         return expired
