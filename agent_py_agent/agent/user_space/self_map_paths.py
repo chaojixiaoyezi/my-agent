@@ -10,6 +10,10 @@ from ..tooling.self_map_registry import (
     map_item,
     next_read,
 )
+from .effective_permissions import build_effective_permissions
+
+# 实时有效权限条目编号；按编号排序时位于 policy:* 之后，默认页预算仍先展示原 current/写边界/人格条目。
+EFFECTIVE_PERMISSIONS_ITEM_ID = "snapshot:effective_permissions"
 
 
 # LLM: 两个读者共享原政策；固定用途在原领域登记，具体目录与匹配规则分开，不能让业务路径被规则名误分类。
@@ -173,7 +177,33 @@ def permission_projection(context):
         "unknown_reason": SELF_MAP_UNKNOWN_OBSERVATION,
         "authorized_tool_count": len(context.snapshot.available_tool_names),
         "resource_authorization_required": True})
-    items = (item, *_write_boundaries(context),
+    items = (item, _effective_permissions_item(context), *_write_boundaries(context),
              *(_policy_item(index, row) for index, row in enumerate(host_path_descriptions())))
-    return SectionProjection(items, source="tool_self_context / invocation context / PathAccessPolicy",
-        summary="本人审批与文件/网络范围沿当前运行声明；实际沙箱执行和外部网络未验证。")
+    return SectionProjection(items, source="tool_self_context / invocation context / PathAccessPolicy / effective_permissions",
+        summary="本人审批与文件/网络范围沿当前运行声明；实际沙箱执行和外部网络未验证。"
+                "实时有效权限全文见 item=" + EFFECTIVE_PERMISSIONS_ITEM_ID + "（与 GET /client/my-permissions 同源）。")
+
+
+# LLM: 主会话本人沿唯一快照构建器现读原策略，能力清单取本次调用冻结的工具快照，与 HTTP 读口同一构建器、同源字段。
+#   child/隔离/任务局部/控制面调用只给冻结边界：不读 owner 级实时策略，避免子代理看到超出自身冻结上界的授权。
+# 函数用途: 生成权限分块中的本人实时有效权限条目或冻结边界说明。
+def _effective_permissions_item(context):
+    if context.child or context.context_scope in {"isolated", "task_local", "control_plane"}:
+        return map_item(EFFECTIVE_PERMISSIONS_ITEM_ID, "实时有效权限", state="withheld", fields={
+            "reason_code": "EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY", "snapshot": None,
+            "summary": "子代理或隔离调用只能查看本调用冻结边界；owner 级实时权限快照仅主会话与 GET /client/my-permissions 可读。",
+            "operation_entry": next_read("self_map", {"section": "permissions", "item": "current"})})
+    # 能力清单复用执行器为本次调用冻结的同一注册表快照，不再重建；主会话未收窄时与 HTTP 读口的常驻快照一致。
+    try:
+        snapshot = build_effective_permissions(context.agent.home_paths, context.agent.config,
+                                               tool_snapshot_reader=lambda: context.snapshot,
+                                               owner_policy=getattr(context.agent, "owner_policy", None))
+    except (OSError, RuntimeError, TypeError, AttributeError, ValueError, KeyError) as error:
+        # 只让本条目失败关闭，原 current/写边界条目照常返回；只给异常类型，不回显正文或路径。
+        return map_item(EFFECTIVE_PERMISSIONS_ITEM_ID, "实时有效权限", state="unavailable", fields={
+            "reason_code": "SELF_MAP_SOURCE_UNAVAILABLE", "error_type": type(error).__name__, "snapshot": None,
+            "effect_outcome": "not_started", "summary": "实时权限来源读取失败，未推测任何权限；可稍后重读本条目。"})
+    return map_item(EFFECTIVE_PERMISSIONS_ITEM_ID, "实时有效权限", fields={
+        "snapshot": snapshot, "http_route": "GET /client/my-permissions", "read_only": True,
+        "summary": "本人实时有效权限（身份/角色/审计组、网络与出站、私网授权、永久拦截、文件范围、审批、禁用工具、W2规则、可见能力）；"
+                   "unavailable_sections 列出按原诊断码失败关闭的分块。"})

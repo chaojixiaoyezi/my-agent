@@ -34,6 +34,16 @@
 
 TUI 的 `workflows`、`read_artifact` 工具卡使用结构化短摘要，展示名称、范围、状态或归档窗口；机器引用和完整 JSON 保留在原工具结果及可展开原文中。
 
+## 2026-12-01 #201 本人实时有效权限快照（self_map 权限分块 + GET /client/my-permissions）
+
+- 唯一构建器 `agent/user_space/effective_permissions.py::build_effective_permissions` 每次调用现读本人权威：`permissions.json`（与管理员网络视图、执行侧复核同一 nofollow 读口及原诊断码）、`tool_policy.json`（禁用工具与审批模式）、W2 策略集合（`domain_allow/domain_deny/path_allow/path_deny`、任务级网络模式计数、命令审批规则与工具默认决策，附共享 capability 配置里的执行开关）、本地账号登记（审计组成员沿 `require_audit_group_member` 实时裁决），以及本人已常驻 Agent 的工具快照（就绪工具、类别计数与 MCP 服务名）。不缓存、不写盘、不构造 Agent、不调用模型。
+- 聊天口：`self_map(section="permissions", item="snapshot:effective_permissions")` 的 `snapshot` 字段；原 `current`、写边界与规则家族条目保持不变，新条目编号排在 `policy:*` 之后，默认页仍先展示原条目。能力清单复用本次调用已冻结的工具快照。
+- HTTP 读口：`GET /client/my-permissions`（凭据档，owner 只取认证身份；受管本地门户账号沿原本人主体核验）返回 `{"ok": true, "read_only": true, "snapshot": ...}`，与聊天口同一构建器、同一字段。GET 带任何查询参数 → 403 `MY_PERMISSIONS_SELF_ONLY`；`POST`（含带查询串的 POST）→ 403 `MY_PERMISSIONS_READ_ONLY`；均 `effect_outcome=not_started`，不回显参数值。冷 owner 不为读取启动 Agent，能力分块标 `not_observed` / `OWNER_AGENT_NOT_RESIDENT`。
+- 文件分块分两层：顶层有效档位（`scope/owner_wall/access_mode/path_access_mode`）只经运行时同一条链求值——`approval_mode.permission_config(本人现行配置)` → `owner_access.resolve_owner_scope_and_access`，owner 策略取常驻 Agent 构造时冻结的那份（冷 owner 现读原策略文件，`owner_policy_source` 标明来源），因此部署 `restricted` 收紧、`shell.access_mode` 收窄、旧本机管理员沿部署 `full-access` 解除 owner 墙都与运行时一致；`document` 层照录 `permissions.json` 原值（文件/Shell 档位、危险路径数量），不当作已生效值。审批状态不可用时有效档位失败关闭为 owner 墙开启、`access_mode=null`。
+- 失败关闭：`permissions.json` 缺失（含冷 owner 目录尚未建立）→ 网络分块与文件 `document` 层 `unavailable` + `OWNER_PERMISSIONS_UNAVAILABLE`（`document_state=absent`）；损坏或 `network.egress` 非法 → `OWNER_PERMISSIONS_INVALID`；`enabled/effective_mode/egress` 显式为 `null`，不补“开启”。`tool_policy.json` 缺失/损坏/模式非法 → `APPROVAL_MODE_UNAVAILABLE`（损坏时原执行器本就在 handler 前拒绝全部工具，聊天口同码失败关闭）。W2 集合损坏 → 对应集合 `STORE_UNAVAILABLE`，分块 `partial`，不把坏集合当无规则。`unavailable_sections` 汇总失败分块。
+- 最小披露：只投影白名单结构字段；不含 MCP 命令/环境变量、令牌、密码散列、W2 的 note/reason 自由文本。非管理员不见宿主绝对路径：`owner_home_path`、危险路径原文隐藏（只给数量），W2 路径规则显示为 `owner_home/...` 相对位置；宿主内网授权 `allowed_private_hosts` 仅在本人出站模式为 open/public_only 且网络开启时列出条目，否则只给数量。
+- 子代理、`isolated`/`task_local`/`control_plane` 调用只得到 `state=withheld`、`EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY` 与指向 `item=current`（冻结边界）的入口，不读取 owner 级实时策略。
+
 ## 2026-10-28 Wave9：Level0与Level1渐进寻址
 
 实现位于本轮工作树，尚未部署；测试门禁和剩余限制以TESTS本日item9条目为准，不以目录存在证明真实模型寻址或外部推送已验证。

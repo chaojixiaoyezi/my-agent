@@ -32,6 +32,7 @@ GATEWAY_HTTP_ROUTES = {
         *_BUSINESS_UI_ROUTES,
         GatewayHTTPRoute("/client/business/artifacts/*/content", "handle_business_artifact_content", "credential", ".business_artifacts_http"),
         GatewayHTTPRoute("/status", "_handle_status", "public"),
+        GatewayHTTPRoute("/client/my-permissions", "handle_client_my_permissions", "credential", ".my_permissions_http"),
         GatewayHTTPRoute("/feishu/oauth/callback*", "handle_feishu_oauth_callback", "public", ".feishu_oauth_service"),
         GatewayHTTPRoute("/result/*", "_handle_result", "credential"),
         GatewayHTTPRoute("/input-status/*", "_handle_input_status", "credential"),
@@ -66,6 +67,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/client/plugin-panels", "handle_client_plugin_panels", "credential", ".plugin_panels_http"),
         GatewayHTTPRoute("/client/agent-approval-view", "handle_background_approval_view", "credential", ".background_approval_view"),
         GatewayHTTPRoute("/client/permissions", "handle_client_approval_mode", "credential", ".approval_mode_service"),
+        GatewayHTTPRoute("/client/my-permissions", "handle_client_my_permissions", "credential", ".my_permissions_http"),
         GatewayHTTPRoute("/client/history", "_handle_client_history", "credential"),
         GatewayHTTPRoute("/client/display-page", "handle_client_display_page", "credential", ".display_archive_service"),
         GatewayHTTPRoute("/client/notices", "_handle_client_notices", "credential"),
@@ -88,6 +90,8 @@ def match_gateway_http_route(method: str, path: str) -> GatewayHTTPRoute | None:
     # 仅新事件路由匹配时去查询串；handler.path 保持原样供 durable cursor 解析，旧路由不变。
     clean_path = path.split("?", 1)[0]
     if method == "GET" and clean_path.startswith(("/client/requests/", "/v1/requests/")) and clean_path.endswith("/events"):
+        path = clean_path
+    if clean_path == "/client/my-permissions":
         path = clean_path
     if method == 'GET' and path.startswith('/client/business/artifacts/'):
         from urllib.parse import urlsplit

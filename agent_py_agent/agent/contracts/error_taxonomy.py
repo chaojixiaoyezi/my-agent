@@ -12486,3 +12486,28 @@ ERROR_CONTRACTS.update({
         recovery_hint="共享全局索引的一页压缩失败（reason 为异常类型），候选暂存已丢弃、规范索引保持原样；该索引进入冷却，到期后由同一压缩器自动重试。反复出现时按 reason 核对该索引文件与磁盘状态。",
     ),
 })
+
+
+# WI #201：本人有效权限只读视图（self_map 权限分块 + GET /client/my-permissions）的拒绝与观测码。
+ERROR_CONTRACTS.update({
+    "MY_PERMISSIONS_READ_ONLY": ErrorContract(
+        code="MY_PERMISSIONS_READ_ONLY", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="本人权限视图只接受 GET，未执行任何修改；改网络出站由管理员用 /admin/network-policies/update，改审批模式用 /client/permissions。",
+    ),
+    "MY_PERMISSIONS_SELF_ONLY": ErrorContract(
+        code="MY_PERMISSIONS_SELF_ONLY", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="本人权限视图只返回当前认证身份本人的权限，不接受 owner 选择或任何查询参数；去掉参数后用 GET 重试，未执行任何读取。",
+    ),
+    "OWNER_AGENT_NOT_RESIDENT": ErrorContract(
+        code="OWNER_AGENT_NOT_RESIDENT", category="state", retryable=True,
+        recommended_action=RecoveryAction.CONTINUE.value,
+        recovery_hint="本人 Agent 尚未加载，能力清单未观测；只读视图不会为此启动 Agent。先与本人代理对话一次再重读，其余权限分块不受影响。",
+    ),
+    "EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY": ErrorContract(
+        code="EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY", category="permission", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="子代理或隔离调用只能查看本调用冻结边界（self_map permissions 的 current 条目）；owner 级实时快照仅主会话与 GET /client/my-permissions 可读。",
+    ),
+})
