@@ -1403,6 +1403,7 @@ class NetnsEgressHandle:
         self._audit_complete = False
         self._audit_retired = False
         self._audit_error = ""
+        self._counters_reset = False
         reservation = audit_reservation_id or (subnet_lease.reservation_id if subnet_lease else "")
         spool_suffix = plan.topology.netns_name if plan.topology is not None else secrets.token_hex(4)
         self._audit_generation = hashlib.sha256(json.dumps(
@@ -1567,8 +1568,9 @@ class NetnsEgressHandle:
                 return stats
             replay = bool(self._pending_audit)
             if not replay:
-                counters = self._query_nft_json_documents(counter_source or self._counter_source)
-                deltas = self._audit_deltas_locked(counters)
+                # 跨启动接手时原表计数已随启动清空，不再观察，只按已存水位收口。
+                deltas = [] if self._counters_reset else self._audit_deltas_locked(
+                    self._query_nft_json_documents(counter_source or self._counter_source))
                 self._pending_audit = deltas[:cap]
                 stats["pending"] = len(deltas)
             else:
@@ -1583,7 +1585,7 @@ class NetnsEgressHandle:
                 stats["pending"] -= len(batch)
                 del self._pending_audit[:len(batch)]
                 self._sync_audit_spool_locked(self._pending_audit)
-            if final and replay and stats["pending"] == 0:
+            if final and replay and stats["pending"] == 0 and not self._counters_reset:
                 # 重放后重新观察原表。冻结批次不能证明同时期其他规则没有新增。
                 counters = self._query_nft_json_documents(counter_source or self._counter_source)
                 stats["pending"] = len(self._audit_deltas_locked(counters))
@@ -1978,13 +1980,27 @@ class NetnsEgressManager:
 
     def _confirm_failed_provision(self, handle: NetnsEgressHandle, ready: NetnsEgressReadiness, record: dict) -> bool:
         topo = handle.topology
+        identity = record["namespace_id"]
         observed = netns_recovery.named_namespace_id(topo.netns_name)
-        if observed is not None and not self._namespace_quiesced(topo.netns_name, record["namespace_id"], ready.ip_path,
+        # 创建命令失败或超时时同名命名空间可能已经建出，按恢复侧的接管规则确认。
+        adopted = identity is None and observed is not None and not record["provisioned"]
+        if adopted:
+            lease = handle._subnet_lease
+            if lease is None:
+                return False
+            with _lease_flock(lease.lease_dir):
+                row = _read_leases_file(lease.lease_dir / "leases.json").get(lease.slot_key)
+            if row is None or row.get("reservation_id") != lease.reservation_id:
+                return False
+            identity = observed
+        if observed is not None and not self._namespace_quiesced(topo.netns_name, identity, ready.ip_path,
                                                                 handle._timeout):
             return False
         has_veth, host_table, ns_table = self._recover_kernel_flags(
             ready, handle.plan, record["generation"], namespace_exists=observed is not None,
         )
+        if adopted and (has_veth or host_table or ns_table):
+            return False
         handle.netns_created = handle.netns_created or observed is not None
         handle.veth_created = handle.veth_created or has_veth
         handle.host_nft_loaded = handle.host_nft_loaded or host_table
@@ -1992,7 +2008,7 @@ class NetnsEgressManager:
         handle._provision_confirmation_required = False
         handle._native_generation = record["generation"]
         handle._terminal_probe = lambda: self._quiesce_handle_network(
-            handle, ready.ip_path, record["namespace_id"], record["generation"],
+            handle, ready.ip_path, identity, record["generation"],
         )
         return handle._terminal_probe()
 
@@ -2140,14 +2156,26 @@ class NetnsEgressManager:
             return False
         identity = record["namespace_id"]
         observed = netns_recovery.named_namespace_id(topo.netns_name)
-        if observed is not None and (identity != observed or not self._namespace_quiesced(
+        # 跨启动后原代进程和内核对象均已消失；此时仍可见的同名对象来源不明，保留原物证。
+        cross_boot = netns_recovery.boot_changed(record)
+        # 身份发布前退出只留下预留名称。名称随预留唯一生成并先于创建落盘，预留仍属本记录时才接管当前身份。
+        adopted = identity is None and observed is not None and not record["provisioned"] and not cross_boot
+        if adopted:
+            if row is None:
+                return False
+            identity = observed
+        if observed is not None and (cross_boot or identity != observed or not self._namespace_quiesced(
             topo.netns_name, identity, ready.ip_path, timeout,
         )):
             return False
         veth_exists, host_table, ns_table = self._recover_kernel_flags(ready, plan, record["generation"],
                                                                        namespace_exists=observed is not None)
+        if (adopted or cross_boot) and (veth_exists or host_table or ns_table):
+            return False
         finalized = record["audit_finalized"]
-        if record["provisioned"] and not finalized and (not ns_table or (plan.network_access and not host_table)):
+        # 跨启动时内核计数已随启动清空，审计按已存水位和冻结批次收口。
+        if (record["provisioned"] and not finalized and not cross_boot
+                and (not ns_table or (plan.network_access and not host_table))):
             return False
         if row is None and (observed is not None or veth_exists or host_table):
             return False
@@ -2170,6 +2198,7 @@ class NetnsEgressManager:
         handle._native_generation = record["generation"]
         handle._terminal_probe = lambda: self._quiesce_handle_network(handle, ready.ip_path, identity, record["generation"])
         handle._audit_complete = finalized and bool(plan.host_root and plan.owner_id)
+        handle._counters_reset = cross_boot
         if not finalized:
             handle._publish_final_audit = lambda: netns_recovery.publish_audit_cut(path, record)
         # 只让主管重试重建的句柄，避免终结器留住本次扫描的快照。

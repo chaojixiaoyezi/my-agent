@@ -70,8 +70,33 @@ def new_intent(*, slot_key: str, slot_index: int, reservation_id: str, topology:
             "provisioned": False, "audit_finalized": False}
 
 
+def _well_formed_domain(domain: object) -> bool:
+    return (type(domain) is list and len(domain) == 4 and type(domain[0]) is str and bool(domain[0])
+            and all(type(item) is list and len(item) == 2 and all(type(value) is int for value in item)
+                    for item in domain[1:]))
+
+
+def _current_domain() -> list | None:
+    try:
+        domain = network_domain()
+    except OSError:
+        return None
+    return domain if _well_formed_domain(domain) else None
+
+
+def boot_changed(record: dict) -> bool:
+    # 进程和内核对象都不跨启动存活。任一侧启动标识缺失、为空或不可读都按未知处理，不视为重启。
+    recorded, current = record.get("domain"), _current_domain()
+    return _well_formed_domain(recorded) and current is not None and recorded[0] != current[0]
+
+
 def producer_has_exited(record: dict) -> bool:
-    if record["domain"] != network_domain():
+    recorded, current = record.get("domain"), _current_domain()
+    if not _well_formed_domain(recorded) or current is None:
+        return False
+    if recorded[0] != current[0]:
+        return True
+    if recorded != current:
         return False
     pid, birth = record["producer_pid"], record["producer_birth"]
     if type(pid) is not int or pid <= 0 or type(birth) is not int or birth <= 0:
