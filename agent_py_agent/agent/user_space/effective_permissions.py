@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..common.nofollow_fs import NoFollowPathError
@@ -83,9 +84,10 @@ def _deployment_capability(home: object):
 
 # LLM: 不可用分块固定形状：原诊断码、文件状态与下一步；查询本身没有副作用，因此 effect_outcome 恒为 not_started。
 # 函数用途: 生成一个失败关闭的分块描述，不含任何推测出的权限值。
-def _unavailable(code: str, document_state: str, next_action: str, **fields: object) -> dict[str, object]:
+def _unavailable(code: str, document_state: str, next_action: str,
+                 fields: Mapping[str, object] | None = None) -> dict[str, object]:
     return {"state": "unavailable", "error_code": code, "document_state": document_state,
-            "effect_outcome": "not_started", "next_action": next_action, **fields}
+            "effect_outcome": "not_started", "next_action": next_action, **(fields or {})}
 
 
 # LLM: owner_id 沿宿主 home 身份；缺身份字段的规范 main 路径与原 owner_network_scope 同一兜底，不从正文推断。
@@ -130,16 +132,16 @@ def _permissions_sections(home: object) -> tuple[dict[str, object], dict[str, ob
         snapshot, policy = read_owner_network_permissions(home.root, _owner_id(home))
     except FileNotFoundError:
         # 冷 owner 的目录尚未建立：文档不存在而非读坏，仍按原码标不可用。
-        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "absent", _PERMISSIONS_NEXT, **_NETWORK_UNKNOWN), None
+        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "absent", _PERMISSIONS_NEXT, _NETWORK_UNKNOWN), None
     except (OSError, TypeError, ValueError, AttributeError):
-        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "unreadable", _PERMISSIONS_NEXT, **_NETWORK_UNKNOWN), None
+        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "unreadable", _PERMISSIONS_NEXT, _NETWORK_UNKNOWN), None
     error = snapshot.report.load_error
     if error is not None:
         code = str(error.get("error_code") or "OWNER_PERMISSIONS_INVALID")
         state = "invalid" if code == "OWNER_PERMISSIONS_INVALID" else "unreadable"
-        return _unavailable(code, state, _PERMISSIONS_NEXT, **_NETWORK_UNKNOWN), None
+        return _unavailable(code, state, _PERMISSIONS_NEXT, _NETWORK_UNKNOWN), None
     if snapshot.digest == "absent" or policy is None:
-        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "absent", _PERMISSIONS_NEXT, **_NETWORK_UNKNOWN), None
+        return _unavailable("OWNER_PERMISSIONS_UNAVAILABLE", "absent", _PERMISSIONS_NEXT, _NETWORK_UNKNOWN), None
     payload = snapshot.report.payload
     enabled = _effective_network_enabled(payload, None)
     egress = {"mode": policy.mode, "allow": list(policy.allow), "deny": list(policy.deny),
@@ -184,14 +186,14 @@ def _filesystem_section(home: object, config: object, owner_policy: object | Non
     if approval.get("state") != "known":
         return _unavailable(str(approval.get("error_code") or "APPROVAL_MODE_UNAVAILABLE"),
                             str(approval.get("document_state") or "unreadable"),
-                            str(approval.get("next_action") or _TOOL_POLICY_NEXT), **_FILESYSTEM_FAIL_CLOSED, **extra)
+                            str(approval.get("next_action") or _TOOL_POLICY_NEXT), {**_FILESYSTEM_FAIL_CLOSED, **extra})
     try:
         policy = owner_policy if owner_policy is not None else resolve_effective_owner_policy(home)
         live = permission_config(config, home)
         scope_root, access = resolve_owner_scope_and_access(home, live, policy)
         path_mode = "full" if access == "full-access" and not scope_root else str(live.path_access_mode)
     except (OSError, ValueError, TypeError, AttributeError):
-        return _unavailable("APPROVAL_MODE_UNAVAILABLE", "unreadable", _TOOL_POLICY_NEXT, **_FILESYSTEM_FAIL_CLOSED, **extra)
+        return _unavailable("APPROVAL_MODE_UNAVAILABLE", "unreadable", _TOOL_POLICY_NEXT, {**_FILESYSTEM_FAIL_CLOSED, **extra})
     return {"state": "known", "source": "approval_mode.permission_config+owner_access.resolve_owner_scope_and_access",
             "owner_policy_source": "resident_agent" if owner_policy is not None else "owner_policy_files",
             "scope": "owner_home" if scope_root else "host_full_access", "owner_wall": bool(scope_root),
@@ -204,8 +206,9 @@ def _filesystem_document(permissions: dict[str, object] | None, network: dict[st
                          admin: bool) -> dict[str, object]:
     if permissions is None:
         return _unavailable(str(network.get("error_code") or "OWNER_PERMISSIONS_UNAVAILABLE"),
-                            str(network.get("document_state") or "unreadable"), _PERMISSIONS_NEXT, access_mode=None,
-                            shell_access_mode=None, dangerous_path_count=None, dangerous_paths=None)
+                            str(network.get("document_state") or "unreadable"), _PERMISSIONS_NEXT,
+                            {"access_mode": None, "shell_access_mode": None,
+                             "dangerous_path_count": None, "dangerous_paths": None})
     filesystem = _dict_value(permissions.get("filesystem"))
     shell = _dict_value(permissions.get("shell"))
     dangerous = list(_string_tuple(filesystem.get("dangerous_paths")))
@@ -277,7 +280,7 @@ def _policy_rules_section(home: object, admin: bool, capability: object) -> dict
         except (ValueError, TypeError, OSError, RuntimeError, KeyError) as error:
             errors.append({"collection": collection, "error_code": _store_code(error)})
     if errors and len(errors) == 6:
-        return _unavailable(errors[0]["error_code"], "unreadable", _W2_NEXT, errors=errors)
+        return _unavailable(errors[0]["error_code"], "unreadable", _W2_NEXT, {"errors": errors})
     try:
         root = Path(owner_home).resolve()
         scope = _scope_rules(rows.get("scope_rules"), root, admin)
@@ -389,7 +392,7 @@ def _capabilities_section(reader) -> dict[str, object]:
                           if str(specs[name].hints.provider_id or "").startswith("mcp:"))
     except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return _unavailable("SELF_MAP_SOURCE_UNAVAILABLE", "unreadable", _CAPABILITY_NEXT,
-                            ready_tools=None, tool_categories=None, mcp_servers=None)
+                            {"ready_tools": None, "tool_categories": None, "mcp_servers": None})
     return {"state": "known", "source": "resident_owner_tool_registry", "ready_tools": ready,
             "tool_categories": dict(sorted(categories.items())),
             "mcp_servers": [{"name": name, "ready_tool_count": count} for name, count in sorted(servers.items())]}
