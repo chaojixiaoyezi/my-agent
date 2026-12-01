@@ -103,6 +103,7 @@ from .projections import (
     ProjectionFenceUnavailable,
     note_projection_pending,
     pending_projection_names,
+    projection_locks_held,
     projection_pending_noted,
     publish_derived_projections,
     replay_pending_projections,
@@ -324,11 +325,15 @@ class SubAgentPersistenceService:
         # 本服务最近一次提交的 (state_revision, runner_active_attempt_id, runner_attempts)，只用于在 guard 外
         #   预判执行轮起止边沿以预取产物指纹；锁内仍按 previous 重判，条目数与解析缓存同一上限。
         self._commit_attempt_memo: dict[str, tuple[int, str, int]] = {}
-        # 待发表登记检查纪元：本服务提交写入阶段或 guard 外发表失败、或 pending 提交恢复出仍待发表的版本时加一（重新武装）；
-        #   一次干净的列举/重放、或失败只重复上一作业失败集合的重放，记下开始时的纪元。
+        # 待发表登记检查纪元：本服务提交写入阶段或 guard 外发表失败、pending 提交恢复出仍待发表的版本、或闩住后复核出
+        #   锁忙登记仍在而该 run 已无存活锁持有者时加一（重新武装）；一次干净的列举/重放、或失败只重复上一作业失败集合
+        #   （没有失败也算）的重放，记下开始时的纪元（闩住）。
         self._projection_replay_epoch = 0
         self._projection_replay_clean_epoch = -1
         self._projection_replay_failed: frozenset[str] = frozenset()
+        # 最近一次重放作业因 canonical guard 或发表锁被占用而跳过的登记 (run_id, 版本)，与闩住判定同在
+        #   _RUN_INDEX_MAINTENANCE_LOCK 下写入；闩住后入口只在它非空时点查复核，为空时热路径不做任何系统调用。
+        self._projection_replay_busy: frozenset[tuple[str, int]] = frozenset()
         self._projection_replay = None
         self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
@@ -440,17 +445,27 @@ class SubAgentPersistenceService:
             "stop_remaining": stop_remaining,
         }
 
-    # LLM: 提交与准备索引两个入口（都在管理器装配完成之后）检查待发表登记。列举成功且为空、重放以 errors == 0 结束、
-    #   或重放的失败 run 全是上一作业已失败过的，才记下开始时的纪元视为已检查：同一个坏登记最多再重试一次就闩住，
-    #   不让每个入口都重跑整轮重放；之后只有本服务新的提交/发表失败或 pending 提交恢复出仍待发表的版本（纪元前进）
-    #   才重新检查。列举异常、别的重放在途、或出现新的失败 run 都不算检查过，由下一次提交/准备入口重试，不另起定时器。
-    #   登记非空时交给既有维护线程池重放，同一工作区同时只跑一个重放作业，调用方线程不做重建；安排作业失败只记日志、
-    #   保持武装，不让已完成的提交报错。
+    # LLM: 提交与准备索引两个入口（都在管理器装配完成之后）检查待发表登记。列举成功且为空、或重放的失败 run 全是上一
+    #   作业已失败过的（没有失败也算），才记下开始时的纪元视为已检查（闩住）：同一个坏登记最多再重试一次就闩住，不让
+    #   每个入口都重跑整轮重放。重放因 canonical guard 或发表锁被占用而跳过的 run（锁忙）不算失败，作业把它们的登记
+    #   (run_id, 版本) 与闩住判定一起记下；闩住后入口只在该记录非空时复核：逐条点查这些登记（不列目录），都已撤销就
+    #   清空记录（仍是同一份时）并返回；仍在的登记中只要有一个 run 此刻两把锁都能非阻塞取得（持有者没发表就退出或
+    #   进程已死；试锁遇到忙以外的 OSError 也算）才重新武装并列举；都仍有存活持有者时保留记录、不武装、不列举，由持有者
+    #   发表自己的版本或失败时重新武装。让给 pending 索引恢复的 run 不记入，由恢复重新武装。除此之外只有本服务新的
+    #   提交/发表失败或 pending 提交恢复出仍待发表的版本（纪元前进）才重新检查。列举异常、别的重放在途、或出现新的失败
+    #   run 都不算检查过，由下一次提交/准备入口重试，不另起定时器。登记非空时交给既有维护线程池重放，同一工作区同时只跑
+    #   一个重放作业，调用方线程不做重建；安排作业失败只记日志、保持武装，不让已完成的提交报错。
     # 函数用途: 安排崩溃或中断遗留的派生投影重放，使 canonical 已提交而未发表的版本最终发表。
     def _ensure_projection_replay(self) -> None:
-        epoch = self._projection_replay_epoch
-        if self.read_only or self._projection_replay_clean_epoch == epoch:
+        if self.read_only:
             return
+        epoch = self._projection_replay_epoch
+        if self._projection_replay_clean_epoch == epoch:
+            busy = self._projection_replay_busy
+            if not busy or not self._lock_busy_markers_unheld(busy):
+                return
+            self._rearm_projection_replay()
+            epoch = self._projection_replay_epoch
         try:
             if not pending_projection_names(self.workspace):
                 self._projection_replay_clean_epoch = epoch
@@ -466,14 +481,18 @@ class SubAgentPersistenceService:
         def execute():
             report = None
             failed: set[str] = set()
+            lock_busy: set[tuple[str, int]] = set()
             try:
                 from ....io.sqlite_scope import sqlite_connection_reuse
 
                 with sqlite_connection_reuse():
-                    report = replay_pending_projections(self.manager, failed=failed)
-                if failed <= self._projection_replay_failed:
-                    self._projection_replay_clean_epoch = epoch
-                self._projection_replay_failed = frozenset(failed)
+                    report = replay_pending_projections(self.manager, failed=failed, lock_busy=lock_busy)
+                # 闩住判定与锁忙记录一起写：入口清空记录时按同一份对象比较，不会抹掉本作业新写入的记录。
+                with _RUN_INDEX_MAINTENANCE_LOCK:
+                    if failed <= self._projection_replay_failed:
+                        self._projection_replay_clean_epoch = epoch
+                    self._projection_replay_failed = frozenset(failed)
+                    self._projection_replay_busy = frozenset(lock_busy)
             except Exception:  # noqa: BLE001 - 重放失败保留登记，由下一次提交/准备入口重试。
                 logging.getLogger(__name__).warning("subagent projection replay failed", exc_info=True)
             finally:
@@ -500,6 +519,20 @@ class SubAgentPersistenceService:
     def _rearm_projection_replay(self) -> None:
         with _RUN_INDEX_MAINTENANCE_LOCK:
             self._projection_replay_epoch += 1
+
+    # LLM: 闩住后复核上一作业锁忙跳过的登记：逐条点查（projection_pending_noted，不列目录）；都已撤销就在登记锁下清空
+    #   记录（仍是同一份对象时才清，不覆盖作业新写入的记录）并返回 False。仍在的登记按 run 非阻塞试取 canonical guard
+    #   与发表锁并立即释放（projection_locks_held）：有一个 run 已无存活持有者就返回 True，由调用方重新武装；都仍有
+    #   存活持有者时保留记录并返回 False，不武装也不列举。
+    # 函数用途: 判断锁忙跳过的待发表登记是否已失去存活持有者、需要重新武装重放。
+    def _lock_busy_markers_unheld(self, busy: frozenset[tuple[str, int]]) -> bool:
+        remaining = {key for key, revision in busy if projection_pending_noted(self.workspace, key, revision)}
+        if not remaining:
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                if self._projection_replay_busy is busy:
+                    self._projection_replay_busy = frozenset()
+            return False
+        return any(not projection_locks_held(self.workspace, key) for key in remaining)
 
     # LLM: 重放对 run_index 仍有未结提交的 run 让路；pending 提交被恢复（locator 与索引补齐）后其 canonical 版本才可
     #   发表。只在恢复出的版本仍留有待发表登记时（逐条点查，不列目录）重新武装并安排一次登记重放；恢复的版本已发表

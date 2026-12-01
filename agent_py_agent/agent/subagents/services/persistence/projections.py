@@ -82,6 +82,12 @@ class ProjectionFenceUnavailable(Exception):
     pass
 
 
+# 重放须让给 run_index 仍未结的提交（首存或中途失败的提交待索引恢复）：仍计 busy、保留登记，但不是锁忙，不记入闩住后
+#   的锁忙复核；恢复补齐后由 _after_pending_recovery 重新武装，永不恢复的坏 pending 也不会让每个入口重查。
+class ProjectionAwaitingIndexRecovery(BlockingIOError):
+    pass
+
+
 @dataclass(frozen=True)
 class ProjectionRecord:
     step: str
@@ -166,10 +172,11 @@ def rebuild_derived_projections(manager: Any, run_id: str) -> tuple[ProjectionRe
 #   水位说明已完整发表，都不再同步，避免重复的全局索引追加。run 定位目录或 canonical 已被移除时重放返回 (None, ())，
 #   公开重建抛 FileNotFoundError，均不重建目录。没有工作区的调用方保持原无栅栏重建。
 #   重放先非阻塞取该 run 的 canonical guard 并持有到发表结束（提交者释放 guard 后才取发表锁，无锁环）：提交仍在 guard
-#   内（canonical 与登记已写、locator 或 run_index 未写）时让路给提交者；run_index 仍有该 run 的未结提交（提交中途失败
-#   或崩溃）时让路给索引恢复，恢复后重新武装重放。重放因此只发表已完整提交的版本，不会先于 run_index 发表。
-#   公开重建可能在调用方已持 guard 时进入，不取 guard。
-# 函数用途: 从 canonical 重建派生投影，返回 (重建后的水位, 各步骤记录)；blocking=False 时锁正忙或须让路即抛 BlockingIOError。
+#   内（canonical 与登记已写、locator 或 run_index 未写）时让路给提交者（锁忙 BlockingIOError）；run_index 仍有该 run 的
+#   未结提交（提交中途失败或崩溃）时让路给索引恢复（ProjectionAwaitingIndexRecovery），恢复后重新武装重放。重放因此
+#   只发表已完整提交的版本，不会先于 run_index 发表。公开重建可能在调用方已持 guard 时进入，不取 guard。
+# 函数用途: 从 canonical 重建派生投影，返回 (重建后的水位, 各步骤记录)；blocking=False 时锁正忙抛 BlockingIOError，
+#   须让给索引恢复时抛其子类 ProjectionAwaitingIndexRecovery。
 def _rebuild_published(
     manager: Any,
     run_id: str,
@@ -200,13 +207,14 @@ def _rebuild_published(
             if force:
                 raise
             if _awaiting_index_recovery(manager, workspace, key):
-                raise BlockingIOError(f"subagent run awaits pending run index recovery: {key}") from None
+                raise ProjectionAwaitingIndexRecovery(
+                    f"subagent run awaits pending run index recovery: {key}") from None
             return None, ()
         revision = _revision(task)
         if not force and revision <= published:
             return published, ()
         if not force and _awaiting_index_recovery(manager, workspace, key):
-            raise BlockingIOError(f"subagent run awaits pending run index recovery: {key}")
+            raise ProjectionAwaitingIndexRecovery(f"subagent run awaits pending run index recovery: {key}")
         records = _sync_task_projections(manager, task)
         _record_published_revision(workspace, key, revision)
         return revision, records
@@ -275,11 +283,18 @@ def publish_derived_projections(
 
 
 # LLM: 登记按 run 分组，每个 run 经 canonical guard 与发表锁（均非阻塞）处理一次：任一被占用说明有提交者或发表者
-#   在途，跳过由它完成；run_index 仍有未结提交时让给索引恢复（同计 busy，登记保留）；其余按 _rebuild_published 的
-#   重放语义只在 canonical 高于水位时同步。只撤销版本不高于水位的登记；run 定位目录已移除、或 locator 已不在且
-#   没有待恢复的提交时登记无对象可发表，全部撤销；其它失败保留登记、计入 errors，并把该 run 记入 failed。
+#   在途，跳过由它完成，并把该 run 的全部登记 (run_id, 版本) 记入 lock_busy，供闩住后的入口点查复核（持有者若没发表
+#   就退出，登记仍在而锁已空闲）；run_index 仍有未结提交时让给索引恢复（同计 busy、登记保留，但不记入 lock_busy，由
+#   恢复重新武装）；其余按 _rebuild_published 的重放语义只在 canonical 高于水位时同步。只撤销版本不高于水位的登记；
+#   run 定位目录已移除、或 locator 已不在且没有待恢复的提交时登记无对象可发表，全部撤销；其它失败保留登记、计入
+#   errors，并把该 run 记入 failed。
 # 函数用途: 收敛 canonical 已提交但派生投影未发表完成的 run，返回重放、跳过、撤销、在途和失败计数。
-def replay_pending_projections(manager: Any, *, failed: set[str] | None = None) -> dict[str, int]:
+def replay_pending_projections(
+    manager: Any,
+    *,
+    failed: set[str] | None = None,
+    lock_busy: set[tuple[str, int]] | None = None,
+) -> dict[str, int]:
     workspace = Path(manager.workspace)
     markers: dict[str, list[tuple[int, str]]] = {}
     for name in pending_projection_names(workspace):
@@ -296,8 +311,13 @@ def replay_pending_projections(manager: Any, *, failed: set[str] | None = None) 
         try:
             published, records = _rebuild_published(manager, key, force=False, blocking=False,
                                                     newest_pending=newest)
+        except ProjectionAwaitingIndexRecovery:
+            report["busy"] += 1
+            continue
         except BlockingIOError:
             report["busy"] += 1
+            if lock_busy is not None:
+                lock_busy.update((key, revision) for revision, _ in entries)
             continue
         except Exception as exc:  # noqa: BLE001 - 失败保留登记，下次重放再收敛。
             _LOGGER.warning("subagent projection replay failed: %s", type(exc).__name__)
@@ -331,6 +351,24 @@ def projection_pending_noted(workspace: Path, key: str, revision: int) -> bool:
     except OSError:
         return True
     return True
+
+
+# LLM: 闩住的服务复核锁忙登记时用，与 _rebuild_published 同一对原语：锁文件只在仍存在的定位目录下出生（不建目录），
+#   只非阻塞试取该 run 的 canonical guard 与发表锁，取得即释放。任一被占用说明仍有存活持有者（提交者或发表者会发表
+#   自己的版本，失败时重新武装）；定位目录已移除、两把锁都取得、或试取遇到忙以外的 OSError，都按无存活持有者处理，
+#   交给重放（重放已覆盖这些路径）。
+# 函数用途: 判断某 run 此刻是否仍有存活的 canonical guard 或发表锁持有者，不阻塞、不重建目录。
+def projection_locks_held(workspace: Path, key: str) -> bool:
+    workspace = Path(workspace)
+    try:
+        with ExitStack() as stack:
+            if _enter_canonical_guard(stack, workspace, key):
+                _enter_publication_lock(stack, workspace, key, blocking=False)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 # LLM: 登记只提示“可能未发表”，撤销不刷目录：断电后复现的登记只会多一次幂等重放（水位已覆盖时连 canonical 也不读）。
