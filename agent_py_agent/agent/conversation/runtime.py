@@ -97,6 +97,7 @@ from .background_supply_backoff import ProviderSupplyBackoff, consume_with_suppl
 from .background_tool_policy import (
     EXTENSION_TOOLS_INHERIT,
     SCHEDULED_WAKE_REASONS,
+    SUBAGENT_WORK_PHASES,
     BackgroundToolPolicyRequest,
     background_tool_policy_decision,
 )
@@ -2529,6 +2530,10 @@ def _run_params(
     )
     if resolved_goal_context.goal is not None and isinstance(task_attributes, dict):
         task_attributes["thread_goal_id"] = resolved_goal_context.goal.goal_id
+    # 授权决策与首轮展示读同一份线程状态：thread_goal_id 表示 active goal，goal_subagent_phase 表示根任务已有子代理。
+    subagent_phase = _background_subagent_phase(agent, request, resolved_goal_context)
+    if subagent_phase in SUBAGENT_WORK_PHASES and isinstance(task_attributes, dict):
+        task_attributes["goal_subagent_phase"] = subagent_phase
     effect_policy = ""
     scheduled = None
     if agent is not None and str(request.task_id or "").startswith("srun_"):
@@ -2579,7 +2584,7 @@ def _run_params(
                     store=conversation_store,
                 ),
                 active_goal=resolved_goal_context.goal is not None,
-                goal_subagent_phase=resolved_goal_context.subagent_phase,
+                goal_subagent_phase=subagent_phase,
             ),
             effect_policy=effect_policy,
         ),
@@ -2952,6 +2957,23 @@ def _background_run_allowed_tools(
     if decision.extension_tools == EXTENSION_TOOLS_INHERIT:
         tools.extend(name for name in _registry_extension_tool_names(agent) if name not in tools)
     return tools
+
+
+# LLM: 子代理阶段只读子代理运行索引的结构化记录；Goal 上下文已采样时沿用同一份不重读，读失败返回未知阶段不抛出。
+#   无任务的后台片没有根任务，不推断子代理状态。
+# 函数用途: 为每个带任务的后台唤醒给出根任务的子代理阶段，供工具目录按线程状态而非唤醒原因组成。
+def _background_subagent_phase(
+    agent: object | None,
+    request: BackgroundRunRequest,
+    goal_context: GoalRuntimeContext,
+) -> str:
+    if goal_context.subagent_phase:
+        return goal_context.subagent_phase
+    task_id = str(request.task_id or "").strip()
+    if agent is None or not task_id:
+        return ""
+    phase, _state_error = _goal_subagent_phase(agent, task_id)
+    return phase
 
 
 # LLM: 只在工具总开关开启且注册表提供 extension_tool_names 时读取；读取会触发一次与新运行相同的连接准备，

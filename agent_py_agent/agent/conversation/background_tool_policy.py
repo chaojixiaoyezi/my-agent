@@ -104,11 +104,16 @@ SESSION_TASK_WAKE_ALLOWED_TOOLS = (
     "business_execution:messages.list",
 )
 
+# 持续目标读写工具；线程任务存在 active goal 时随线程状态出现，不随唤醒原因切换。
+_GOAL_REGIME_TOOLS = ("get_goal", "update_goal")
+
 GOAL_BACKGROUND_ALLOWED_TOOLS = (
     *DEFAULT_BACKGROUND_ALLOWED_TOOLS,
-    "get_goal",
-    "update_goal",
+    *_GOAL_REGIME_TOOLS,
 )
+
+# 根任务下已登记子代理（运行中或已结束）的结构化阶段；该阶段决定直属下级管理工具是否随线程状态出现。
+SUBAGENT_WORK_PHASES = frozenset({"subagents_active", "subagents_terminal"})
 
 # LLM: 直属下级管理面只在子代理角色合同里定义一次（DIRECT_CHILD_CONTROL_TOOLS）；这里只在原目录末尾按原顺序补缺，
 #   原有工具顺序不变。补进来的只是候选目录，owner/task 策略、显式配置与退休过滤仍只做减法。
@@ -182,6 +187,7 @@ class BackgroundToolPolicyRequest:
     policy_snapshot: dict[str, Any] | None = None
     # These fields come only from the persisted goal/task/subagent records. They
     # never depend on model prose or natural-language intent classification.
+    # 二者是线程状态（regime）：后台运行构造方对每个带任务的唤醒都采样同一组事实，目录按状态而非唤醒原因组成。
     active_goal: bool = False
     goal_subagent_phase: str = ""
     # Resolved before model execution. False means the current owner route has
@@ -264,6 +270,8 @@ def credential_wake_preload_tools(wake: object, *, reason: str = "") -> tuple[st
 
 
 # LLM: 初次展示取原授权闭包与显式运行上界交集；记忆/画像等重工具只按结构化唤醒预载，授权仍可按需发现，不解析正文。
+#   goal 与直属下级管理工具已按线程状态并入授权闭包，允许即展示：同一线程状态下各类唤醒的原生工具表逐字相同，
+#   状态变化（目标设立/结束、出现子代理）才增减这组工具。进度策略唤醒是宿主续跑片，不预载用户计划工具 schedule。
 # 函数用途: 为后台首次模型请求选择所需工具，未展示的允许工具仍能按需发现。
 def background_initially_presented_tools(request: BackgroundToolPolicyRequest) -> frozenset[str]:
     allowed_grants = background_allowed_tools(request=request)
@@ -286,21 +294,16 @@ def background_initially_presented_tools(request: BackgroundToolPolicyRequest) -
         targets.add(reason)
     if reason in {"audit_finding", "audit_continue", "audit_source"}:
         targets.add("watch_stream")
-    if reason in SCHEDULED_WAKE_REASONS:
+    if reason in SCHEDULED_WAKE_REASONS and reason not in PROGRESS_POLICY_WAKE_REASONS:
         targets.add("schedule")
-    controls = {"create_subagents", *DIRECT_CHILD_CONTROL_TOOLS, "manage_handoff_board"}
-    deferred = heavy | controls | {"get_goal", "update_goal"}
-    if request.active_goal:
-        targets.update({"get_goal", "update_goal"})
-    if reason == SESSION_TASK_WAKE_REASON or _is_subagent_lifecycle_wake(request) or request.goal_subagent_phase in {"subagents_active", "subagents_terminal"}:
-        targets.update(controls)
-    return (allowed - deferred) | (allowed & targets)
+    return (allowed - heavy) | (allowed & targets)
 
 
 # LLM: 后台轮工具表必须先淘汰旧子代理控制面，再套 owner/task/delivery 减法；
 # 存量配置不能把已注销工具重新带回模型 prompt。默认 profile 才并入扩展目录（extension_tools=inherit）；
 # 显式配置或任务 allowed_tools 是精确名单，标 none。改动时同步 runtime._background_run_allowed_tools 与扩展目录回归。
-# 函数用途: 根据唤醒类型和结构化策略计算后台主代理本轮可见的核心工具，并给出是否并入插件/MCP 工具。
+#   默认 profile 由唤醒原因给出事件目录，再按线程状态（active goal、根任务下的子代理）补齐同一组状态工具。
+# 函数用途: 根据唤醒类型、线程状态和结构化策略计算后台主代理本轮可见的核心工具，并给出是否并入插件/MCP 工具。
 def background_tool_policy_decision(
     config: object | None = None,
     request: BackgroundToolPolicyRequest | None = None,
@@ -330,8 +333,9 @@ def background_tool_policy_decision(
         sources = ["agent_config.background_main_agent_allowed_tools"]
     else:
         profile, default_tools = _default_profile_for_request(request)
+        default_tools, regime_sources = _with_thread_regime_tools(default_tools, request)
         tools = list(dict.fromkeys((*default_tools, *_BACKGROUND_MANAGEMENT_TOOLS)))
-        sources = [f"default_profile:{profile}"]
+        sources = [f"default_profile:{profile}", *regime_sources]
     tools = active_model_subagent_tools(tools)
     tools, removed = _apply_policy_limits(tools, request)
     if removed:
@@ -377,6 +381,7 @@ def tool_names(value: object) -> list[str]:
 
 
 # LLM: 默认 profile 仅由持久 Goal 与宿主 wake reason 选择；标签不强制工作流，需联合各类唤醒回归。
+#   线程状态工具不在这里按原因切换，由 _with_thread_regime_tools 统一补齐。
 # 函数用途: 选择本轮默认工具目录和可解释标签，显式配置由上层入口优先处理。
 def _default_profile_for_request(
     request: BackgroundToolPolicyRequest,
@@ -405,6 +410,28 @@ def _default_profile_for_request(
     if _is_scheduled_progress(request):
         return "scheduled_progress", SCHEDULED_BACKGROUND_ALLOWED_TOOLS
     return "default", DEFAULT_BACKGROUND_ALLOWED_TOOLS
+
+
+# LLM: 线程状态只读持久 Goal 与子代理阶段两项结构化事实，同一状态下任何唤醒原因得到同一组附加工具；只在原目录末尾按原顺序
+#   补缺，原 profile 已含的工具不重复也不改来源。补进来的仍是候选目录，owner/task 策略、显式配置与退休过滤之后照旧只做减法。
+# 函数用途: 按线程是否有 active goal、根任务下是否已有子代理，补齐 goal 读写与直属下级管理工具，并返回实际补入的状态来源。
+def _with_thread_regime_tools(
+    tools: tuple[str, ...],
+    request: BackgroundToolPolicyRequest,
+) -> tuple[tuple[str, ...], list[str]]:
+    sources: list[str] = []
+    result = tuple(tools)
+    if request.active_goal:
+        extended = tuple(dict.fromkeys((*result, *_GOAL_REGIME_TOOLS)))
+        if extended != result:
+            sources.append("thread_state:active_goal")
+            result = extended
+    if request.goal_subagent_phase in SUBAGENT_WORK_PHASES:
+        extended = _with_direct_child_controls(result)
+        if extended != result:
+            sources.append("thread_state:subagent_work")
+            result = extended
+    return result, sources
 
 
 def _subtract_disabled_grants(
@@ -520,6 +547,8 @@ def _is_urgent_wake(request: BackgroundToolPolicyRequest) -> bool:
 SCHEDULED_WAKE_REASONS = frozenset(
     {"scheduled_progress_report", "progress_policy_due", "due_progress_policy", "scheduled_job_due", "scheduled_task_due"}
 )
+# 其中由宿主进度策略产生的续跑片（_progress_policy_wake_payload）；它们不是用户计划到点，用户计划工具 schedule 不随之预载。
+PROGRESS_POLICY_WAKE_REASONS = frozenset({"scheduled_progress_report", "progress_policy_due", "due_progress_policy"})
 
 
 # LLM: 定时唤醒原因与运行时提示选择共用同一常量，不创建独立的调度身份或续跑入口。

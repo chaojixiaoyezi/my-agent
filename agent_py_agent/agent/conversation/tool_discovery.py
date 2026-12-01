@@ -68,6 +68,10 @@ def _micro_property_summary(value: object, depth: int = 0) -> object:
     return kind if isinstance(kind, str) else {"$ref": value["$ref"]} if "$ref" in value else "schema"
 
 
+# 后台回合首次渲染的展示名次序（已排序的本轮后台预载名）在 live_archive_state 中的键；只是展示事实，不授予权限。
+BACKGROUND_PRESENTATION_ORDER_KEY = "background_presentation_order"
+
+
 # LLM: 只读宿主配置开关，不看正文；缺配置按关闭处理。打开后发现的新工具只进线程发现史，不在本缓存段改原生工具表。
 # 函数用途: 判断本次发现是否钉住原生工具表（agent_config.yaml 的 tool_discovery_cache_pin_enabled）。
 def discovery_cache_pinned(agent: object) -> bool:
@@ -281,6 +285,7 @@ def mount_thread_asset_tools(agent: object, params: object, *, runtime_snapshot:
 
 
 # LLM: 每个循环仅在首次渲染时取本线程顺序；只写原展示状态，名称仍由loaded set及当前授权快照过滤。
+#   后台回合的本轮展示名排在最前：它们不写回线程，若排在线程已持久名之后，某个名字被前台写进线程就会改变后台工具表次序。
 # 函数用途: 防止跨回合重建的旧集合把持久发现顺序重新按字母排列。
 def seed_loop_discovery_order(agent: object, params: object) -> None:
     state = getattr(params, "live_archive_state", None)
@@ -292,8 +297,9 @@ def seed_loop_discovery_order(agent: object, params: object) -> None:
         # Compact 的有序 surface 已表达当前顺序；旧快照只为无序集合补序。
         current_order = (ordered_tool_names(current) if isinstance(current, (list, tuple))
                          else ordered_loop_loaded_tool_names(params))
+        leading = ordered_tool_names(state.get(BACKGROUND_PRESENTATION_ORDER_KEY, ()))
         state["loaded_tool_order"] = list(ordered_tool_names([
-            *ordered_thread_loaded_tools(agent, params), *current_order,
+            *leading, *ordered_thread_loaded_tools(agent, params), *current_order,
         ]))
 
 
@@ -331,14 +337,15 @@ def persist_discovered_tools(agent: object, params: object, record: dict[str, ob
 
 
 # LLM: 调用方已用当前快照裁决展示资格；此入口仅记录名称，不授权或执行，不伪造一次tool_search调用。
+#   返回是否已写入本线程；无名称、无线程身份或线程不存在时为 False，其它存储失败仍显式传播。
 # 函数用途: 将搜索或宿主自动补表的名称原子并入当前线程，刷新同一份新近性与版本。
 def record_session_discovered_tools(agent: object, tool_names: Iterable[str], *, params: object,
-                                   native: bool = True) -> None:
+                                   native: bool = True) -> bool:
     names = ordered_tool_names(list(tool_names))
     thread_id = run_thread_id(params)
     store = getattr(agent, "conversation_store", None)
     if not names or not thread_id or store is None:
-        return
+        return False
 
     # LLM: 回调读 update_atomic 提供的最新线程，拷贝 metadata 后合并，不热改传入对象。
     # 函数用途: 原子保留wire追加顺序并刷新发现新近性和版本，不覆盖其它线程字段。
@@ -359,19 +366,27 @@ def record_session_discovered_tools(agent: object, tool_names: Iterable[str], *,
         store.threads.update_atomic(thread_id, merge)
     except FileNotFoundError:
         # 尚未创建或已经移除的线程不补造；其它存储失败仍显式传播。
-        return
+        return False
+    return True
 
 
-def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[str]) -> None:
+# LLM: 名称已由本轮快照与 allowed 裁决；只追加线程原生表尚未持有的新名以稳定后续工具表，隔离/局部/控制面、子线程与子代理不写。
+#   工具发现缓存钉住时与 tool_search 同一合同：新名只记入发现史与版本，本缓存段原生工具表不变，下次 Compact 由
+#   active_tools_for_compact 按新版本并入；这些名字仍可按名调用，授权不变。
+# 函数用途: 前台回合预载写回线程，并返回钉住时本轮须暂不进原生工具表的名字（未钉住或未写入线程时为空）。
+def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[str]) -> frozenset[str]:
     from ..runtime_context import current_subagent_run_id
 
     attrs = getattr(params, "task_attributes", None) or {}
     scope = str(getattr(params, "context_scope", "default") or "").strip().lower()
     if scope in {"task_local", "isolated", "control_plane"} or attrs.get("agent_thread_id") or current_subagent_run_id(agent):
-        return
-    fresh = set(names) - thread_loaded_tools(agent, params)  # 名称已由本轮快照与 allowed 裁决，只追加新名以稳定后续工具表。
-    if fresh:
-        record_session_discovered_tools(agent, sorted(fresh), params=params)
+        return frozenset()
+    fresh = set(names) - thread_loaded_tools(agent, params)
+    if not fresh:
+        return frozenset()
+    pinned = discovery_cache_pinned(agent)
+    recorded = record_session_discovered_tools(agent, sorted(fresh), params=params, native=not pinned)
+    return frozenset(fresh) if pinned and recorded else frozenset()
 
 
 # LLM: 仅从正式原生消息抽取assistant/tool_use名；普通正文、用户块与工具结果不成为使用信号，无副作用。

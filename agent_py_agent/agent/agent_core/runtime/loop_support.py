@@ -26,7 +26,7 @@ from ...conversation.authority import (
     CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
 )
 from ...conversation.host_actor import checked_foreground_memory_scope
-from ...conversation.tool_discovery import thread_loaded_tools
+from ...conversation.tool_discovery import BACKGROUND_PRESENTATION_ORDER_KEY, thread_loaded_tools
 from ...memory_archive import build_auto_resume_context
 from ...memory_archive.compact_tool_output_refs import (
     CARRIED_RUNTIME_ONLY_FIELD,
@@ -1789,6 +1789,10 @@ def _tool_loop_execute_params(agent, seed: RuntimeToolLoopSeed) -> ToolLoopExecu
     live_archive_state = _live_archive_state_from_carried_archive_tool_calls(archive_tool_calls)
     if native_carry is not None:
         live_archive_state["_forwarded_runtime_guidance"] = set(native_carry.forwarded_guidance)
+    if params.source == "background_main_agent":
+        # 后台回合不写回线程；首次渲染把本轮展示名排在线程已持久名之前，名字是否被前台写进线程不改变工具表次序。
+        live_archive_state[BACKGROUND_PRESENTATION_ORDER_KEY] = tuple(sorted(
+            _turn_preload_tool_names(agent, params, seed, getattr(params, "task_attributes", None) or {})))
     from ...capability.method_carry import prompt_method_ids
 
     # 构造值对象时复制逐 run 冻结名单，实际渲染和 Compact 纯投影使用同一身份与顺序。
@@ -1860,26 +1864,37 @@ def _initial_loop_loaded_tool_names(
     }
     loaded = {*reconstructed.loaded_tool_names, *required_tool_names, *thread_loaded_tools(agent, params)}
     snapshot = getattr(seed, "tool_runtime_snapshot", None)
-    available = set(getattr(snapshot, "available_tool_names", ()) or ())
-    if params.allowed_tools is not None:
-        available.intersection_update(params.allowed_tools)
-    attrs = getattr(params, "task_attributes", None) or {}
-    explicit = _task_preload_tool_names(attrs, available)
-    additions = set(explicit)
-    if params.source == "background_main_agent":
-        additions.update(_background_preload_tool_names(params, attrs))
-    if _authoring_tools_requested(agent, params, seed, snapshot, attrs):
-        additions.update({"skill_search", "scripts", "workflows"})
-    loaded.update(additions & available)
+    presented = _turn_preload_tool_names(agent, params, seed, getattr(params, "task_attributes", None) or {})
     from ...conversation.tool_discovery import (
         mount_thread_asset_tools,
         persist_turn_preloaded_tools,
     )
 
-    if params.source != "background_main_agent" and additions & available:  # 后台保持精确白名单；前台沿线程保持粘性。
-        persist_turn_preloaded_tools(agent, params, additions & available)
+    if params.source != "background_main_agent" and presented:  # 后台保持精确白名单；前台沿线程保持粘性。
+        # 工具发现缓存钉住时，新预载只记入线程发现史，本缓存段原生工具表不变，Compact 边界再并入。
+        presented -= persist_turn_preloaded_tools(agent, params, presented)
+    loaded.update(presented)
     loaded.update(mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot))
     return loaded
+
+
+# LLM: 名称只取本轮快照及allowed交集，来源沿原三类：任务显式名、后台展示策略、创作预载；不写线程、不改执行许可。
+#   有精确目录（allowed_tools 非 None）的后台片，展示只由线程状态与结构化唤醒决定，不扫描宿主合成的唤醒正文；
+#   定时任务与让出续跑（allowed_tools=None）是同一 Agent 的完整回合，正文是用户写的计划指令，创作预载沿前台规则。
+# 函数用途: 计算本轮回合预载名，供首轮加载集合与后台首次渲染次序共用同一口径。
+def _turn_preload_tool_names(agent, params: RuntimeLoopParams, seed: RuntimeToolLoopSeed, attrs: dict) -> set[str]:
+    snapshot = getattr(seed, "tool_runtime_snapshot", None)
+    available = set(getattr(snapshot, "available_tool_names", ()) or ())
+    if params.allowed_tools is not None:
+        available.intersection_update(params.allowed_tools)
+    additions = set(_task_preload_tool_names(attrs, available))
+    background = params.source == "background_main_agent"
+    if background:
+        additions.update(_background_preload_tool_names(params, attrs))
+    if ((not background or params.allowed_tools is None)
+            and _authoring_tools_requested(agent, params, seed, snapshot, attrs)):
+        additions.update({"skill_search", "scripts", "workflows"})
+    return additions & available
 
 
 # LLM: 只读任务值中准确的已注册名称，policy的允许/禁用集合与唤醒信封不是直接加载请求；不解析报告正文做权限判断。
@@ -1922,7 +1937,8 @@ def _background_preload_tool_names(params: object, attrs: dict) -> set[str]:
     request = background_tool_policy.BackgroundToolPolicyRequest(
         business_controller=controller_create,
         reason=reason, wake_signal=wake, active_goal=bool(attrs.get("thread_goal_id")),
-        goal_subagent_phase=str(attrs.get("goal_subagent_phase") or ""),
+        # 子代理阶段只为有精确目录的后台片组成状态工具；定时任务/让出续跑（allowed_tools=None）沿前台布局，展示不变。
+        goal_subagent_phase=str(attrs.get("goal_subagent_phase") or "") if allowed is not None else "",
         allowed_tools=tuple(allowed) if allowed is not None else None,
         config=getattr(params, "config", None), owner_policy=getattr(params, "owner_policy", None),
         policy_snapshot=attrs.get("policy_snapshot"),
