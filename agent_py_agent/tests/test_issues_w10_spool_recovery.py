@@ -1,8 +1,10 @@
 """W10: actual-file rotation recovery and real harvest/consumer entry regressions."""
 from __future__ import annotations
 
+import gc
 import json
 import os
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -550,10 +552,21 @@ def _open_fd_count():
     return len(os.listdir(directory))
 
 
+# LLM: 批内前序用例遗留的不可达对象和空闲池连接可能在本用例中途被回收（CI 见 FD 净减 2），会抵消真实泄漏；只在取基线前清掉，判定仍为严格相等。
+# 函数用途: 回收前序遗留的不可达对象与两套导入根下的空闲 SQLite 池连接后再取 FD 基线。
+def _quiesced_fd_count():
+    gc.collect()
+    for name in ("agent_py_agent.agent.io.sqlite_pool", "agent.io.sqlite_pool"):
+        pool = sys.modules.get(name)
+        if pool is not None:
+            pool.retire_idle_connections(now=float("inf"))
+    return _open_fd_count()
+
+
 # LLM: 真实reader在replace与世代发表之间逐批签收；恢复前不运行生产者，保持原租约与签收门。
 # 函数用途: 防止旧字节偏移漏读热盘尾部，并核对失败及恢复没有FD泄漏。
 def test_failed_generation_persist_never_skips_unacknowledged_rows(watch, monkeypatch):
-    before = _open_fd_count()
+    before = _quiesced_fd_count()
     original, tail, cursor = _rotation_with_unpublished_generation(watch, monkeypatch)
     assert _open_fd_count() - before == 0
     state, source = watch

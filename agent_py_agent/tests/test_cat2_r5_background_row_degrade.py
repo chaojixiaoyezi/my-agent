@@ -156,8 +156,15 @@ def test_history_pending_commit_is_unknown_until_fresh_complete_read(case, monke
         except BaseException as error:
             errors.append(error)
 
+    original_published = index.has_published_projection
+
+    # 函数用途: 投影已发表且未变的保存不再登记 run-index pending；仅写者线程按投影尚未发表走真实 mark_pending。
+    def unpublished_for_writer(projection):
+        return current_thread() is not writer and original_published(projection)
+
     monkeypatch.setattr(index, 'mark_pending', mark)
     monkeypatch.setattr(index, 'request_ids_with_pending', ids)
+    monkeypatch.setattr(index, 'has_published_projection', unpublished_for_writer)
     writer = Thread(target=write, name='history-pending-commit')
     writer.start()
     try:

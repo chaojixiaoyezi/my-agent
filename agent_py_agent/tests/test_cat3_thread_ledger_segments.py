@@ -444,7 +444,9 @@ def test_unknown_observation_ack_coverage_never_seals(tmp_path, monkeypatch):
 @pytest.mark.parametrize("kind", ["usage", "observations"])
 def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, monkeypatch, kind):
     """真实写者在线程预检查后排队，退休提交后不能重新创建无主账本。"""
-    from agent_py_agent.agent.memory_store import retention_apply
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.memory_store import retention_apply, retention_scan_budget
     from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention import (
         NOW,
         OLD,
@@ -452,6 +454,9 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
     )
 
     home, service = _owner(tmp_path)
+    # 默认 dry-run 计划只走一个 25ms 实时片（RETENTION_SCAN_SLICE_MS）；冻结片时钟，慢机不会在发现本线程前截断计划。
+    frozen = retention_scan_budget.time.monotonic()
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: frozen))
     store = ConversationStore(Path(home.owner_home_dir) / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "queued-ledger", "now": OLD}).thread_id
     if kind == "usage":

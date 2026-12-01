@@ -255,12 +255,16 @@ def test_pending_commit_in_another_scope_does_not_block_exact_stop(running, read
     from agent_py_agent.agent.subagents.services.persistence import service
 
     manager, tasks = running
-    original_prepare = manager.persistence.prepare_run_index
+    original_prepare = manager.persistence.prepare_run_index_for_read
     original_write = service.write_agent_run_state
-    marked, failures = threading.Event(), []
+    index = manager.persistence.run_index
+    original_published = index.has_published_projection
+    marked, failures, pending_rows = threading.Event(), [], []
 
     def pause_before_canonical(state):
         if threading.current_thread() is writer:
+            with index.committed() as db:
+                pending_rows.append(db.execute('SELECT pending FROM runs WHERE run_id=?', (tasks[0].id,)).fetchone())
             marked.set()  # mark_pending已耐久提交，但canonical写及upsert尚未发生。
             assert ready_stop_control.denied.wait(5)
         return original_write(state)
@@ -273,21 +277,27 @@ def test_pending_commit_in_another_scope_does_not_block_exact_stop(running, read
 
     writer = threading.Thread(target=save_sibling)
     started = False
-    def prepare_then_start_pending():
+    def prepare_then_start_pending(*, repair_under_creation_guard=True):
         nonlocal started
-        result = original_prepare()
+        result = original_prepare(repair_under_creation_guard=repair_under_creation_guard)
         if not started:
             started = True
             writer.start()
             assert marked.wait(5)
         return result
 
+    # 函数用途: 投影已发表且未变的保存不再登记 run-index pending；仅兄弟写者按投影尚未发表走真实 mark_pending。
+    def unpublished_for_writer(projection):
+        return threading.current_thread() is not writer and original_published(projection)
+
     monkeypatch.setattr(service, 'write_agent_run_state', pause_before_canonical)
-    monkeypatch.setattr(manager.persistence, 'prepare_run_index', prepare_then_start_pending)
+    monkeypatch.setattr(manager.persistence, 'prepare_run_index_for_read', prepare_then_start_pending)
+    monkeypatch.setattr(index, 'has_published_projection', unpublished_for_writer)
     try:
         request = CancelSubagentTaskRequest(tasks[1], 'test', kill_process=False)
         batch = ready_stop_control.prepare(SimpleNamespace(subagents=manager), [request])
         assert not batch.unconfirmed
+        assert pending_rows == [(1,)], '兄弟提交须在停止期间真实处于 run-index pending'
         assert ready_stop_control.refusals == [] and not ready_stop_control.denied.is_set()
         assert ready_stop_control.signals == [(tasks[1].id, tasks[1].runner_active_attempt_id)]
         assert runner_attempt_cancelled(manager, tasks[1].id, tasks[1].runner_active_attempt_id)

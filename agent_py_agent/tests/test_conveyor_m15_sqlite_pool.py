@@ -7,7 +7,7 @@ import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -182,13 +182,17 @@ def test_run_index_refuses_observed_main_swap_with_retained_old_wal(tmp_path):
 def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkeypatch):
     index = SubagentRunIndex(tmp_path)
     sqlite_pool.invalidate(index.path)
-    now = [sqlite_pool._now()]
-    monkeypatch.setattr(sqlite_pool, "_now", lambda: now[0])
+    real_now = sqlite_pool._now
+    now = [real_now()]
+    # 拨动的池时钟只对本用例的主线程和借用线程生效：同进程其他线程照真实时间做借出巡检，不会提前退役或借走本用例的空闲连接。
+    test_threads = {get_ident()}
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: now[0] if get_ident() in test_threads else real_now())
     idle_window = sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS
     leased, release, returned, finish = (Event() for _ in range(4))
     connections = []
 
     def worker():
+        test_threads.add(get_ident())
         with index.connect() as db:
             connections.append(db)
             leased.set()

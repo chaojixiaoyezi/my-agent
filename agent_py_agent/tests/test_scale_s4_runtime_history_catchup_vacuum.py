@@ -232,7 +232,9 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     _llm(conn, "last-mutation", owner=home.owner_id)
     conn.commit()
     before = repo.db_path.stat().st_size
-    clock = SimpleNamespace(monotonic=time.monotonic)
+    # 通道时钟冻结在起点：25ms 片预算只由用例显式拨动，慢机上逻辑批次本身的耗时不会提前耗尽预算。
+    start = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: start)
     monkeypatch.setattr(storage_lanes, "time", clock)
     calls = []
     logical = 6  # 瘦身、事件、S2-6 删除合同、模型记录、S2-6b 任务树与墓碑过期各一个逻辑批次。
@@ -249,7 +251,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
                 conn.rollback()
         result = operation()
         if len(calls) == logical and reason == "budget_exhausted":
-            clock.monotonic = lambda: time.monotonic() + 60
+            clock.monotonic = lambda: start + 60
         return result
 
     deferred = retention.maintain_runtime_history_lane(_request(home, commit=commit))
@@ -260,7 +262,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     assert not deferred["complete"] and deferred["deferred_reason"] == reason
     assert conn.execute("SELECT count(*) FROM llm_call_records").fetchone()[0] == 0
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] >= maintenance.LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
-    clock.monotonic = time.monotonic
+    clock.monotonic = lambda: start
     resumed_calls = []
 
     def resume(operation):
