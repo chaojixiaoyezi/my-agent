@@ -330,9 +330,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         write_text_atomic_beneath(self.files_dir, parts, body.replace("\n", os.linesep))
 
     def _write_body_locked(self, path: Path, body: str) -> None:
-        if path.is_relative_to(self.files_dir):
-            ensure_private_dir(self.files_dir)
-            ensure_private_dir(path.parent, canonical_root=self.files_dir)
+        if _held_record_body_lock_path.get() == os.path.abspath(path):
+            self._write_body_unlocked(path, body)
+            return
+        _ensure_body_parent_dir(self, path)
         with locked_json_path(path):
             self._write_body_unlocked(path, body)
 
@@ -774,6 +775,15 @@ class _DerivedFileCleanupState:
 
 # 由 _upsert_record_serialized 在进入派生锁前设为 True；其余删除与清理默认走排他锁，不改单参签名。
 _derived_mutation_shared: ContextVar[bool] = ContextVar("_derived_mutation_shared", default=False)
+# 仅在 _upsert_record_serialized 已持有规范正文路径跨进程锁时设为该路径，避免 _write_body_locked 重入死锁。
+_held_record_body_lock_path: ContextVar[str | None] = ContextVar("_held_record_body_lock_path", default=None)
+
+
+def _ensure_body_parent_dir(store, path: Path) -> None:
+    """在获取跨进程正文锁前补齐受管分桶目录，避免锁文件因父目录缺失失败。"""
+    if path.is_relative_to(store.files_dir):
+        ensure_private_dir(store.files_dir)
+        ensure_private_dir(path.parent, canonical_root=store.files_dir)
 
 
 class _DerivedMutationRWLock:
@@ -864,9 +874,10 @@ def _derived_mutation_lock(store):
 
 
 # LLM: 保持原body→records/FTS/event→commit算法和C固定事务，只额外与TTL清理互斥，不复制写入权威。
-# 函数用途: 在共享派生锁与同 record_id 互斥锁下并发发表不同记录正文，保证同 ID 正文与 SQL 顺序一致。
+# 函数用途: 在共享派生锁与同 record_id 跨进程正文路径锁下并发发表不同记录，保证同 ID 正文与 SQL 顺序一致。
 def _upsert_record_serialized(store, params):
     cpu = store._prepare_record_cpu(params)
+    content_path = store._content_file(cpu.record_id)
     with ExitStack() as locks:
         token = _derived_mutation_shared.set(True)
         try:
@@ -881,33 +892,40 @@ def _upsert_record_serialized(store, params):
             _RecordIdLock,
         )
         locks.enter_context(record_lock.lock)
-        with store._connection() as conn:
-            with local_store_stage("local_store_body_write_ms"):
-                if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
-                    prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
-                else:
-                    normalized = LocalRecordInput(
-                        source_type=cpu.source_type,
-                        source_id=cpu.source_id,
-                        title=cpu.title,
-                        content=params.content,
-                        metadata=cpu.metadata,
-                        visibility=params.visibility,
-                        record_id=cpu.record_id,
-                    )
-                    prepared = store._prepare_record(normalized, conn)
-            with local_store_stage("local_store_record_sql_ms"):
-                store._upsert_record_row(conn, prepared)
-            with local_store_stage("local_store_fts_ms"):
-                if store.fts_available:
-                    rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
-                    if fts_rowid_aligned(conn):
-                        store._replace_fts_row_at(conn, rowid, prepared.record_id, prepared.title, prepared.content)
+        # 先补齐分桶目录再获取规范正文路径的跨进程排他锁，覆盖读取旧行、写正文与 SQL/FTS/event 提交全临界区。
+        _ensure_body_parent_dir(store, content_path)
+        locks.enter_context(locked_json_path(content_path))
+        body_token = _held_record_body_lock_path.set(os.path.abspath(content_path))
+        try:
+            with store._connection() as conn:
+                with local_store_stage("local_store_body_write_ms"):
+                    if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
+                        prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
                     else:
-                        store._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
-            store._record_upsert_event(conn, prepared)
-            with local_store_stage("local_store_commit_ms"):
-                conn.commit()
+                        normalized = LocalRecordInput(
+                            source_type=cpu.source_type,
+                            source_id=cpu.source_id,
+                            title=cpu.title,
+                            content=params.content,
+                            metadata=cpu.metadata,
+                            visibility=params.visibility,
+                            record_id=cpu.record_id,
+                        )
+                        prepared = store._prepare_record(normalized, conn)
+                with local_store_stage("local_store_record_sql_ms"):
+                    store._upsert_record_row(conn, prepared)
+                with local_store_stage("local_store_fts_ms"):
+                    if store.fts_available:
+                        rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
+                        if fts_rowid_aligned(conn):
+                            store._replace_fts_row_at(conn, rowid, prepared.record_id, prepared.title, prepared.content)
+                        else:
+                            store._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
+                store._record_upsert_event(conn, prepared)
+                with local_store_stage("local_store_commit_ms"):
+                    conn.commit()
+        finally:
+            _held_record_body_lock_path.reset(body_token)
         # 仅在 SQLite 已提交新的权威路径后清理旧副本；记录已提交，清理失败不改报失败，
         #   留下的孤立副本由删除记录时按 ID 一并擦除（T8-04）。
         if prepared.legacy_path is not None:
