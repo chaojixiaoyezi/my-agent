@@ -109,10 +109,10 @@ def test_user_refresh_after_interrupted_full_invalidation_never_certifies_stale_
     # 真实全量失效删完 A 后进程退出（exit 77），B 尚未遍历。
     original = tp._expire_snapshot_locked
 
-    def exit_before_b(path, needles, admission):
+    def exit_before_b(path, needles, admission, **options):
         if path.name == "thread-rb.json":
             raise SystemExit(77)
-        return original(path, needles, admission)
+        return original(path, needles, admission, **options)
 
     monkeypatch.setattr(tp, "_expire_snapshot_locked", exit_before_b)
     with pytest.raises(SystemExit):
