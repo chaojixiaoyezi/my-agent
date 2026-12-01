@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -523,13 +525,216 @@ def _parse_tool_input(buffer: str) -> tuple[dict[str, Any], bool]:
     return (parsed, False) if isinstance(parsed, dict) else ({}, True)
 
 
+# LLM: 墙钟守卫与 Chat/Anthropic 解析器在同一线程按行拉取：守卫为计数解析过的行，在放行前登记（行对象, 解析结果），
+#   解析器拿到同一个行对象（按身份比较）时直接取用并清除登记，同一行不解析两遍。只登记解析成功的 JSON 对象；
+#   身份不符（行被改写、守卫没登记、整条流先收集成列表）时照常解析，结果与重新解析一致。守卫读完对象才放行，
+#   之后不再持有它。
+_DECODED_LINE = threading.local()
+
+
+# 函数用途: 登记守卫刚解析、即将放行的一行，供同线程解析器复用；任一参数为 None 时清除登记。
+def remember_decoded_line(line: str | None, obj: dict[str, Any] | None) -> None:
+    _DECODED_LINE.entry = None if line is None or obj is None else (line, obj)
+
+
 def json_object_or_none(line: str) -> dict[str, Any] | None:
     """Parse one SSE data line as a JSON object, ignoring malformed keepalives."""
+    entry = getattr(_DECODED_LINE, "entry", None)
+    if entry is not None and entry[0] is line:
+        _DECODED_LINE.entry = None
+        return entry[1]
     try:
         obj = json.loads(line)
     except json.JSONDecodeError:
         return None
     return obj if isinstance(obj, dict) else None
+
+
+# 流进度回执里正文重复行的比较窗口（行）：只和最近这么多个已完成的非空行比较，内存有界。
+_STREAM_REPEAT_WINDOW_LINE_COUNT = 64
+# 正文重复行指纹只取每行前这么多字符（再加整行字符数）求哈希，超长行不整行留存。
+_STREAM_REPEAT_LINE_PREFIX_CHARS = 256
+# 流进度回执经供应商尝试观察通道上报时的状态名；它不是一次物理 HTTP 尝试，记账方单独处理。
+STREAM_RECEIPT_STATUS = "stream_receipt"
+_RESPONSES_REASONING_DELTA_TYPES = frozenset({"response.reasoning_summary_text.delta", "response.reasoning_text.delta"})
+
+
+# LLM: 墙钟守卫逐行喂入（已解析的对象或 None）；只累计计数与单调时刻，不保存正文。增量字段口径与解析器一致：
+#   Chat 取 choices[0].delta 的 content、reasoning_content/reasoning 与 tool_calls[].function.arguments；
+#   Anthropic 取 content_block_delta 的 text、thinking_delta 与 input_json_delta.partial_json；
+#   Responses 取 output_text、reasoning(_summary)_text 与 function_call_arguments 的 delta。
+#   重复指纹：正文与思考按换行切行，每个非空行取（整行字符数，前若干字符）的进程内哈希，与最近一个有界窗口比较；
+#   回执只输出行数、重复行数和窗口内不同行数，不输出哈希或正文。字节数按 UTF-8 计（孤立代理码元按 surrogatepass）。
+#   改动同步 test_wb_p5_stream_receipt。
+# 类用途: 为一次流式响应累计事件数、首末事件时刻、最大事件间隔、各类增量的字符/字节数与正文重复行计数。
+class StreamProgress:
+    __slots__ = (
+        "protocol", "started_at", "first_at", "last_at", "max_gap", "events",
+        "text_chars", "text_bytes", "reasoning_chars", "reasoning_bytes", "tool_argument_chars", "tool_argument_bytes",
+        "prose_lines", "repeated_prose_lines", "_line_parts", "_line_chars", "_line_kept", "_recent_lines",
+        "_recent_counts",
+    )
+
+    # 函数用途: 以守卫开始拉流的单调时刻为基准，建立一次流的空计数。
+    def __init__(self, protocol: str, started_at: float) -> None:
+        self.protocol = protocol
+        self.started_at = started_at
+        self.first_at: float | None = None
+        self.last_at: float | None = None
+        self.max_gap = 0.0
+        self.events = 0
+        self.text_chars = self.text_bytes = 0
+        self.reasoning_chars = self.reasoning_bytes = 0
+        self.tool_argument_chars = self.tool_argument_bytes = 0
+        self.prose_lines = self.repeated_prose_lines = 0
+        self._line_parts: list[str] = []
+        self._line_chars = 0
+        self._line_kept = 0
+        self._recent_lines: deque[int] = deque()
+        self._recent_counts: dict[int, int] = {}
+
+    # 函数用途: 记一条流事件的时刻，并按协议累计其中的正文、思考与工具参数增量。
+    def observe(self, obj: dict[str, Any] | None, now: float) -> None:
+        last = self.last_at
+        if last is None:
+            self.first_at = now
+        elif now - last > self.max_gap:
+            self.max_gap = now - last
+        self.last_at = now
+        self.events += 1
+        if obj is None:
+            return
+        if self.protocol == "anthropic_compatible":
+            self._anthropic(obj)
+        elif self.protocol == "openai_responses":
+            self._responses(obj)
+        else:
+            self._chat(obj)
+
+    # 函数用途: 累计 Chat 帧 choices[0].delta 里的正文、思考与各工具参数增量。
+    def _chat(self, obj: dict[str, Any]) -> None:
+        choices = obj.get("choices")
+        if type(choices) is not list or not choices or type(choices[0]) is not dict:
+            return
+        delta = choices[0].get("delta")
+        if type(delta) is not dict:
+            return
+        self._prose(delta.get("content"), reasoning=False)
+        _present, reasoning = openai_reasoning_field(delta)
+        self._prose(reasoning, reasoning=True)
+        calls = delta.get("tool_calls")
+        if type(calls) is list:
+            for raw in calls:
+                function = raw.get("function") if type(raw) is dict else None
+                if type(function) is dict:
+                    self._arguments(function.get("arguments"))
+
+    # 函数用途: 累计 Anthropic content_block_delta 里的正文、思考或工具输入增量。
+    def _anthropic(self, obj: dict[str, Any]) -> None:
+        if obj.get("type") != "content_block_delta":
+            return
+        delta = obj.get("delta")
+        if type(delta) is not dict:
+            return
+        kind = delta.get("type")
+        if kind == "input_json_delta":
+            self._arguments(delta.get("partial_json"))
+        elif kind == "thinking_delta":
+            self._prose(delta.get("thinking"), reasoning=True)
+        else:
+            self._prose(delta.get("text"), reasoning=False)
+
+    # 函数用途: 累计 Responses 正文、思考与函数参数的 delta 事件。
+    def _responses(self, obj: dict[str, Any]) -> None:
+        kind = obj.get("type")
+        if type(kind) is not str:
+            return
+        if kind == "response.output_text.delta":
+            self._prose(obj.get("delta"), reasoning=False)
+        elif kind in _RESPONSES_REASONING_DELTA_TYPES:
+            self._prose(obj.get("delta"), reasoning=True)
+        elif kind == "response.function_call_arguments.delta":
+            self._arguments(obj.get("delta"))
+
+    # 函数用途: 累计一段正文或思考增量的字符/字节数，并按换行推进重复行指纹。
+    def _prose(self, value: object, *, reasoning: bool) -> None:
+        if type(value) is not str or not value:
+            return
+        size = len(value)
+        width = size if value.isascii() else len(value.encode("utf-8", "surrogatepass"))
+        if reasoning:
+            self.reasoning_chars += size
+            self.reasoning_bytes += width
+        else:
+            self.text_chars += size
+            self.text_bytes += width
+        if "\n" not in value:
+            self._extend_line(value)
+            return
+        pieces = value.split("\n")
+        for piece in pieces[:-1]:
+            self._extend_line(piece)
+            self._close_line()
+        self._extend_line(pieces[-1])
+
+    # 函数用途: 累计一段工具参数增量的字符/字节数。
+    def _arguments(self, value: object) -> None:
+        if type(value) is not str or not value:
+            return
+        size = len(value)
+        self.tool_argument_chars += size
+        self.tool_argument_bytes += size if value.isascii() else len(value.encode("utf-8", "surrogatepass"))
+
+    # 函数用途: 把一段同行文字计入当前行长度，只留存行首有界前缀。
+    def _extend_line(self, piece: str) -> None:
+        if not piece:
+            return
+        self._line_chars += len(piece)
+        if self._line_kept < _STREAM_REPEAT_LINE_PREFIX_CHARS:
+            self._line_parts.append(piece)
+            self._line_kept += len(piece)
+
+    # 函数用途: 结束当前行：非空行按（行长, 前缀）哈希与最近窗口比较，更新行数与重复行数。
+    def _close_line(self) -> None:
+        chars, parts = self._line_chars, self._line_parts
+        if not chars:
+            return
+        self._line_parts, self._line_chars, self._line_kept = [], 0, 0
+        head = "".join(parts)[:_STREAM_REPEAT_LINE_PREFIX_CHARS]
+        if head.isspace():
+            return
+        key = hash((chars, head))
+        counts = self._recent_counts
+        self.prose_lines += 1
+        if key in counts:
+            self.repeated_prose_lines += 1
+        counts[key] = counts.get(key, 0) + 1
+        recent = self._recent_lines
+        recent.append(key)
+        if len(recent) > _STREAM_REPEAT_WINDOW_LINE_COUNT:
+            oldest = recent.popleft()
+            left = counts[oldest] - 1
+            if left:
+                counts[oldest] = left
+            else:
+                del counts[oldest]
+
+    # 函数用途: 把单调时刻换算成相对守卫开始的毫秒偏移；没有时刻时返回 None。
+    def _offset_ms(self, at: float | None) -> float | None:
+        return None if at is None else round(max(0.0, at - self.started_at) * 1000.0, 3)
+
+    # 函数用途: 生成只含计数与毫秒偏移的回执；end 说明流以自然终态（natural）、EOF（eof）还是墙钟截断（wall_clock）结束。
+    def receipt(self, end: str) -> dict[str, Any]:
+        return {
+            "protocol": self.protocol, "end": end, "events": self.events,
+            "first_event_ms": self._offset_ms(self.first_at), "last_event_ms": self._offset_ms(self.last_at),
+            "max_gap_ms": round(self.max_gap * 1000.0, 3),
+            "text_chars": self.text_chars, "text_bytes": self.text_bytes,
+            "reasoning_chars": self.reasoning_chars, "reasoning_bytes": self.reasoning_bytes,
+            "tool_argument_chars": self.tool_argument_chars, "tool_argument_bytes": self.tool_argument_bytes,
+            "prose_lines": self.prose_lines, "repeated_prose_lines": self.repeated_prose_lines,
+            "recent_distinct_prose_lines": len(self._recent_counts),
+        }
 
 
 def _anthropic_usage(obj: dict[str, Any], event_type: str) -> dict[str, Any]:
@@ -544,11 +749,14 @@ def _usage_dict(value: object) -> dict[str, Any]:
 
 
 __all__ = [
+    "STREAM_RECEIPT_STATUS",
     "StreamCompletion",
     "StreamEvent",
+    "StreamProgress",
     "anthropic_stream_contents",
     "anthropic_stream_events",
     "json_object_or_none",
     "openai_stream_contents",
     "openai_stream_events",
+    "remember_decoded_line",
 ]

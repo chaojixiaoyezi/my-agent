@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import threading
 import weakref
+from collections import deque
 from collections.abc import Callable
 from time import monotonic as _monotonic
 from time import thread_time_ns as _thread_time_ns
@@ -31,6 +32,10 @@ _MAINTENANCE_REASON_MAX_COUNT = 16
 MAINTENANCE_DUE_WINDOW_SECONDS = 900.0
 # 超出标签上限的标签统一并入的名字。
 OVERFLOW_LABEL = "other"
+# 线程出生速率的尾随窗口（秒）：速率取不晚于这段时间之前的最近样本到当前读数的平均。
+_BIRTH_RATE_WINDOW_SECONDS = 60.0
+# 线程出生速率的取样间隔（秒）：同一间隔内的多次读取共用一个样本，样本数因此有上界。
+_BIRTH_RATE_SAMPLE_INTERVAL_SECONDS = 1.0
 
 _REGISTRY_LOCK = threading.Lock()
 
@@ -383,26 +388,39 @@ def install_thread_start_counter() -> None:
         threading.Thread.start = start
 
 
+# LLM: 出生速率只在读方取样（/status 的 health 段），写路径（Thread.start）不计时、不加锁。旧实现每次读都把“上次读数”
+#   换成本次，多个读方（多个 TUI 同时看 /status）交替读时，后一个读方拿到的是两次读之间几毫秒的速率或 None，
+#   同一时刻不同读方看到的数不一致。现在保留一个尾随样本窗口：同一秒内只记一个样本，样本数有上界（约窗口秒数）；
+#   速率取“不晚于窗口起点的最近样本（没有就取最早样本）”到本次读数的平均，所以同一时刻的多次读取结果相同。
+#   读得稀疏时窗口自然变长，等价于旧的“距上次读取”语义。改动同步 test_wb_p5_births_rate。
+# 函数用途: 按尾随窗口计算每分钟的线程出生数，多读方幂等。
 class _RateWindow:
-    """两次读之间的出生速率：读方按单调时钟差计算，不在写路径计时。"""
+    """尾随窗口内的出生速率：读方取样，同一秒内只记一个样本，速率按窗口起点样本计算。"""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._last = None
+        self._samples: deque[tuple[float, int]] = deque()
 
     def rate_per_minute(self, total: int) -> float | None:
         now = _monotonic()
         with self._lock:
-            last, self._last = self._last, (now, total)
-        if last is None or now <= last[0]:
+            samples = self._samples
+            if not samples or now - samples[-1][0] >= _BIRTH_RATE_SAMPLE_INTERVAL_SECONDS:
+                samples.append((now, total))
+            horizon = now - _BIRTH_RATE_WINDOW_SECONDS
+            while len(samples) >= 2 and samples[1][0] <= horizon:
+                samples.popleft()
+            base_at, base_total = samples[0]
+        elapsed = now - base_at
+        if elapsed < _BIRTH_RATE_SAMPLE_INTERVAL_SECONDS:
             return None
-        return round((total - last[1]) * 60.0 / (now - last[0]), 2)
+        return round((total - base_total) * 60.0 / elapsed, 2)
 
 
 THREAD_BIRTH_RATE = _RateWindow()
 
 
-# 函数用途: 返回线程存活数、累计出生数与距上次读取的出生速率。
+# 函数用途: 返回线程存活数、累计出生数与尾随窗口内的出生速率。
 def thread_snapshot() -> dict:
     started = sum(THREAD_STARTS.snapshot().values())
     return {"live": threading.active_count(), "started_total": started,

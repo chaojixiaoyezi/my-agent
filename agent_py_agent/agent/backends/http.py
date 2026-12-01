@@ -42,6 +42,7 @@ from .gateway_request_limits import remaining_deadline_seconds
 from .model_metadata import ProviderMetadataOptions, discover_provider_model_metadata
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget
+from .stream_parsers import STREAM_RECEIPT_STATUS, StreamProgress, remember_decoded_line
 
 # 探针只缓存成功证据；短暂失败允许之后重试，但单次探测有界。
 _PROBE_MAX_ATTEMPT_COUNT = 3
@@ -728,15 +729,25 @@ def _parse_stream_json_line(line: str) -> dict[str, Any] | None:
     return obj if isinstance(obj, dict) else None
 
 
-# LLM: 仅识别协议显式终态信号，避免用合成 length 覆盖已经自然完成的响应；热路径先做轻量子串过滤，不逐帧重复解码。
+# LLM: 守卫逐行最多解析一次，结果同时供终态判定、未封口正文与进度回执使用：Chat 除 [DONE] 外每行都可能带增量；
+#   Anthropic 每行都是事件对象；Responses 沿用原终态判定的子串预筛（事件类型以 response. 开头，error 事件另认）。
+#   Chat/Anthropic 解析器经 stream_parsers.remember_decoded_line 复用这次解析，不重复解码。
+# 函数用途: 判断墙钟守卫是否需要把这一行解析成 JSON 对象。
+def _stream_line_needs_decode(protocol: str, line: str) -> bool:
+    if protocol == "openai_responses":
+        return '"response.' in line or '"error"' in line
+    return line != "[DONE]"
+
+
+# LLM: 仅识别协议显式终态信号，避免用合成 length 覆盖已经自然完成的响应；子串预筛与原口径相同，
+#   解析结果由守卫给出（obj 为 None 表示没解析或不是 JSON 对象），不逐帧重复解码。
 # 函数用途: 判断当前 SSE 行是否已宣告流自然结束或带回原生 finish_reason/stop_reason（纯函数，无副作用）。
-def _is_natural_stream_terminal_line(protocol: str, line: str) -> bool:
+def _is_natural_stream_terminal_line(protocol: str, line: str, obj: dict[str, Any] | None) -> bool:
     if protocol == "openai_compatible":
         if line == "[DONE]":
             return True
         if '"finish_reason"' not in line or '"finish_reason":null' in line or '"finish_reason": null' in line:
             return False
-        obj = _parse_stream_json_line(line)
         if obj is None:
             return False
         choices = obj.get("choices")
@@ -746,7 +757,6 @@ def _is_natural_stream_terminal_line(protocol: str, line: str) -> bool:
     if protocol == "anthropic_compatible":
         if '"message_stop"' not in line and '"stop_reason"' not in line:
             return False
-        obj = _parse_stream_json_line(line)
         if obj is None:
             return False
         event_type = obj.get("type")
@@ -759,7 +769,6 @@ def _is_natural_stream_terminal_line(protocol: str, line: str) -> bool:
     if protocol == "openai_responses":
         if '"response.' not in line and '"error"' not in line:
             return False
-        obj = _parse_stream_json_line(line)
         if obj is None:
             return False
         return obj.get("type") in {"response.completed", "response.incomplete", "response.failed", "error"}
@@ -767,11 +776,10 @@ def _is_natural_stream_terminal_line(protocol: str, line: str) -> bool:
 
 
 # 函数用途: 仅在已放行交付的 Responses 增量行上记录未封口正文，供到期合成 output_item.done 保留已交付文本。
-def _record_responses_partial_text(protocol: str, line: str, responses_partial_text: list[str]) -> None:
-    if protocol != "openai_responses" or '"response.output_' not in line:
-        return
-    obj = _parse_stream_json_line(line)
-    if obj is None:
+def _record_responses_partial_text(
+    protocol: str, line: str, obj: dict[str, Any] | None, responses_partial_text: list[str],
+) -> None:
+    if protocol != "openai_responses" or '"response.output_' not in line or obj is None:
         return
     kind = obj.get("type")
     if kind == "response.output_text.delta":
@@ -782,6 +790,19 @@ def _record_responses_partial_text(protocol: str, line: str, responses_partial_t
         item = obj.get("item")
         if isinstance(item, dict) and item.get("type") == "message":
             responses_partial_text.clear()
+
+
+# LLM: 回执经当前线程的供应商尝试观察者交给调用账本（call_runtime 按 STREAM_RECEIPT_STATUS 单独收下，不算物理尝试）。
+#   只在确定的时点发：见到自然终态行（放行它之前）、源流 EOF、墙钟截断（合成终态帧之前）；生成器被关闭或传输异常
+#   时不发，所以回执总在解析器读完流、调用收尾之前到达。没有观察者时什么也不做，观察者异常由通道吞掉。
+# 函数用途: 发布一次流进度回执（只含计数与毫秒偏移）。
+def _publish_stream_receipt(receipt: dict[str, Any]) -> None:
+    gateway_helpers._emit_provider_attempt({"status": STREAM_RECEIPT_STATUS, "stream_progress": receipt})
+
+
+# 函数用途: 把流进度回执格式化成日志字段（key=value，空格分隔），只含计数与毫秒数。
+def _stream_receipt_log_fields(receipt: dict[str, Any]) -> str:
+    return " ".join(f"{key}={value}" for key, value in receipt.items() if key != "protocol")
 
 
 # LLM: 到期后合成各协议标准 length 族终态帧，交由既有 response_completion.incomplete_response_fields 归一为
@@ -1219,7 +1240,10 @@ class HttpBackend(BaseBackend):
     # LLM: 仅在首个流式事件到达（TTFT）后起算墙钟预算；底层传输 watchdog 到期或行边界过期时立即关闭底层流
     #   归还连接与并发槽，再合成协议标准的 length 终态帧使上层走既有可恢复截断续跑。过期后晚到的自然 stop 帧
     #   不得覆盖本次超限，真实异常与期限内自然终态原样透传。
-    # 函数用途: 为流式行迭代器应用可配置的首包后墙钟保护。
+    #   同时为放行的每一行累计流进度（StreamProgress：事件数、首末事件偏移、最大间隔、正文/思考/工具参数增量的
+    #   字符与字节数、正文重复行计数），在自然终态、EOF、截断三个确定时点发布回执；截断日志带同一份回执字段。
+    #   守卫关闭（model_call_max_seconds=0）时原样透传，不计数、不发回执。
+    # 函数用途: 为流式行迭代器应用可配置的首包后墙钟保护，并记录流进度回执。
     def _iter_post_ttft_guarded_stream(self, lines: Iterator[str], *, path: str) -> Iterator[str]:
         max_seconds = self._stream_wall_clock_max_seconds()
         if max_seconds is None:
@@ -1232,6 +1256,8 @@ class HttpBackend(BaseBackend):
             return
 
         protocol = _stream_protocol_for_backend(self, path)
+        progress = StreamProgress(protocol, time.monotonic())
+        share_decoded = protocol != "openai_responses"
         first_event_at: float | None = None
         post_ttft_deadline: float | None = None
         responses_partial_text: list[str] = []
@@ -1240,45 +1266,49 @@ class HttpBackend(BaseBackend):
         try:
             for line in lines:
                 now = time.monotonic()
-                if first_event_at is None:
-                    first_event_at = now
-                    post_ttft_deadline = now + max_seconds
-                    if _is_natural_stream_terminal_line(protocol, line):
-                        closed_naturally = True
-                    else:
-                        _record_responses_partial_text(protocol, line, responses_partial_text)
-                    yield line
-                    continue
                 if closed_naturally:
                     yield line
                     continue
-                if post_ttft_deadline is not None and now >= post_ttft_deadline:
+                if first_event_at is None:
+                    first_event_at = now
+                    post_ttft_deadline = now + max_seconds
+                elif post_ttft_deadline is not None and now >= post_ttft_deadline:
                     truncated_elapsed = max(0.0, now - first_event_at)
                     break
-                if _is_natural_stream_terminal_line(protocol, line):
+                obj = _parse_stream_json_line(line) if _stream_line_needs_decode(protocol, line) else None
+                progress.observe(obj, now)
+                if _is_natural_stream_terminal_line(protocol, line, obj):
                     closed_naturally = True
-                    yield line
-                    continue
-                _record_responses_partial_text(protocol, line, responses_partial_text)
+                    _publish_stream_receipt(progress.receipt("natural"))
+                else:
+                    _record_responses_partial_text(protocol, line, obj, responses_partial_text)
+                if share_decoded:
+                    remember_decoded_line(line, obj)
                 yield line
         except PostTtftStreamBudgetExpired as exc:
             if not closed_naturally:
                 truncated_elapsed = exc.elapsed_seconds
         finally:
+            remember_decoded_line(None, None)
             close = getattr(lines, "close", None)
             if callable(close):
                 close()
 
         if truncated_elapsed is not None and not closed_naturally:
+            receipt = progress.receipt("wall_clock")
+            _publish_stream_receipt(receipt)
             _logger.warning(
-                "MODEL_STREAM_WALL_CLOCK_TRUNCATED protocol=%s path=%s model=%s elapsed_s=%.2f max_seconds=%g",
+                "MODEL_STREAM_WALL_CLOCK_TRUNCATED protocol=%s path=%s model=%s elapsed_s=%.2f max_seconds=%g %s",
                 protocol,
                 path,
                 str(getattr(self, "model_name", "") or ""),
                 truncated_elapsed,
                 max_seconds,
+                _stream_receipt_log_fields(receipt),
             )
             yield from _synthetic_length_terminal_lines(protocol, responses_partial_text)
+        elif not closed_naturally:
+            _publish_stream_receipt(progress.receipt("eof"))
 
     # LLM: Streaming collection forwards request-local first-event budget without changing backend-wide idle configuration.
     # 函数用途: 发起并完整收集一条流式 provider 请求，供非增量调用方使用。

@@ -33,6 +33,7 @@ from ..runtime_db.recovery_guard import (
     request_runtime_db_recovery,
     runtime_db_recovery_pending,
 )
+from .loop_health import segment_stage
 
 _logger = logging.getLogger(__name__)
 # SQLite 收尾时终态投影索引允许保留的日志大小。
@@ -710,12 +711,17 @@ class RecoveryPendingIndex:
         with self.connect() as db:
             return read_from(db)
 
+    # LLM: 各步耗时记入当前维护段的分段计时（loop_health.segment_stage，段外不记）：refresh_snapshot、refresh_dir_page、
+    #   refresh_fresh_lookup、refresh_stamps（逐键 lstat）、refresh_recheck、refresh_commit，慢段日志据此区分目录页、
+    #   lstat 与 SQLite 读写。输入对账与终态投影都在各自的 candidates 阶段内调用本函数，这些名字是 candidates 的细分，
+    #   不与顶层阶段相加。只计时，不改读写顺序与事务边界。改动同步 test_wb_p5_refresh_stages。
     def refresh(self, kind: str, directory: Path, *, force: bool = False) -> tuple[tuple[str, int, int], ...]:
         """锁外扫描一个目录页及一页已知键，仅在有实际变更或目录游标推进时才开单次写事务。"""
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         directory = Path(directory)
-        database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
+        with segment_stage("refresh_snapshot"):
+            database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
         snapshot_sequence, snapshot_progress = sequence, progress
         db_after, previous_identity, db_cookie, directory_stamp, db_pass_stamp, scan_after = position
         db_marker = position[1:]
@@ -748,7 +754,8 @@ class RecoveryPendingIndex:
                 pass_stamp = db_pass_stamp if cookie else stamp
             scan = bool(cookie or force or stamp != directory_stamp or time.time() >= float(scan_after or 0))
             if scan:
-                names, next_cookie, complete = directory_page(directory, cookie)
+                with segment_stage("refresh_dir_page"):
+                    names, next_cookie, complete = directory_page(directory, cookie)
                 pass_stamp = pass_stamp if cookie else stamp
         else:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
@@ -769,7 +776,7 @@ class RecoveryPendingIndex:
         fresh_keys = discovered.difference(row_known)
         unindexed_fresh: set[str] = set()
         if fresh_keys:
-            with self._read_connection() as db:
+            with segment_stage("refresh_fresh_lookup"), self._read_connection() as db:
                 sequence = self._get(db, "sequence", "0")
                 progress = self._get(db, f"progress_{kind}", "0")
                 existing = self._page_entries(db, kind, fresh_keys)
@@ -779,7 +786,8 @@ class RecoveryPendingIndex:
         known = dict(row_known)
         for key in sorted(unindexed_fresh):
             known[key] = None
-        observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
+        with segment_stage("refresh_stamps"):
+            observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
         check_io_deadline(self.deadline)
 
         def _needs_observe(key: str, original) -> bool:
@@ -794,7 +802,7 @@ class RecoveryPendingIndex:
         if not entries_need_write and (not scan or (not force and not invalid and not complete)):
             current_rows = None
             if rows:
-                with self._read_connection() as db:
+                with segment_stage("refresh_recheck"), self._read_connection() as db:
                     if (self._get(db, "sequence", "0"), self._get(db, f"progress_{kind}", "0")) != (
                         snapshot_sequence, snapshot_progress
                     ):
@@ -812,7 +820,7 @@ class RecoveryPendingIndex:
             _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
             return tuple(audited)
 
-        with self.connect() as db:
+        with segment_stage("refresh_commit"), self.connect() as db:
             # 先复核原目录及游标，避免重建或并发读页回退维护水位。
             if _regular_identity(self.path) != database_identity or self._refresh_position(db, kind) != position:
                 _clear_inproc_scan_cursor(self.path, database_identity, kind)

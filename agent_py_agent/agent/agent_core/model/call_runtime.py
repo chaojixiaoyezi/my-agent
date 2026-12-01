@@ -16,7 +16,9 @@ from weakref import ref
 
 from ...backends.errors import ProviderConfigurationError, ProviderModelCapabilityError
 from ...backends.request_budget import RequestTokenBudget, resolve_request_token_budget
+from ...backends.stream_parsers import STREAM_RECEIPT_STATUS
 from ...contracts.model_call_ledger import (
+    _TERMINAL_STATUSES,
     ModelCallActivityParams,
     ModelCallAdmissionClosedError,
     ModelCallAdmissionClosure,
@@ -40,6 +42,7 @@ from ...conversation.context_usage import (
 )
 from ...conversation.model_metrics import publish_model_metrics
 from ...memory_archive import estimate_tokens
+from ...memory_archive.tokens import _tokens_from_lengths
 from ...observability import gc_pause_meter
 from ...observability.task_call_inspector import (
     bind_model_call_telemetry,
@@ -72,6 +75,8 @@ from .usage import (
 # 模块用途: 连接实际调用与账本、超时及统计，让生成和决策响应共用用量读取并保留缺报事实。
 
 _LEDGER_CREATION_LOCK = threading.Lock()
+# 只保护各账本私有流进度回执表（_stream_receipts）的复合操作；账本调用与估算都在锁外。
+_STREAM_RECEIPT_LOCK = threading.Lock()
 # 仅记当前线程最近完成的作用域、账本弱引用及原账时钟，不跨worker、owner或run借用时间。
 _LAST_MODEL_CALL_COMPLETED_AT = threading.local()
 # LLM: 停机中断的唯一结构化原因码/类型；消费端按 error_code 识别"未结算"，不解析文案。
@@ -296,15 +301,66 @@ def record_model_call_first_token(
     )
 
 
+# LLM: 流进度回执由墙钟守卫经供应商尝试观察通道送来（不是物理 HTTP 尝试，不进 provider_attempts）。按 call_id 暂存在
+#   该账本的有界私有表里（同 task_call_inspector 的 _telemetry_call_scopes 写法，条数上限取账本 max_records）；
+#   同一调用后到的回执覆盖先到的（最终响应来自最后一条流），streams 记收到几条；完成、失败、超时收尾时取走。
+#   思考与工具参数增量不经过可见文本回调，这里按回执给 output_tokens_seen 补记一次（每条流一次账本活动，不按块）。
+# 函数用途: 暂存一条流进度回执，并把其中思考与工具参数的估算 token 计入观察到的输出。
+def _remember_stream_receipt(ledger: ModelCallLedger, call_id: str, receipt: object) -> None:
+    if type(receipt) is not dict:
+        return
+    record = ledger.record(call_id)
+    if record is None or record.status in _TERMINAL_STATUSES:
+        return
+    with _STREAM_RECEIPT_LOCK:
+        receipts = getattr(ledger, "_stream_receipts", None)
+        if receipts is None:
+            ledger._stream_receipts = receipts = {}
+        previous = receipts.pop(call_id, None)
+        receipts[call_id] = {**receipt, "streams": (previous or {}).get("streams", 0) + 1}
+        while len(receipts) > max(1, ledger.options.max_records):
+            receipts.pop(next(iter(receipts)))
+    tokens = _stream_non_text_tokens(receipt)
+    if tokens:
+        ledger.activity(ModelCallActivityParams(call_id=call_id, output_tokens_seen=tokens))
+
+
+# 函数用途: 取走某次调用暂存的流进度回执；没有时返回 None。
+def _pop_stream_receipt(ledger: object, call_id: str) -> dict | None:
+    with _STREAM_RECEIPT_LOCK:
+        receipts = getattr(ledger, "_stream_receipts", None)
+        return receipts.pop(call_id, None) if receipts else None
+
+
+# LLM: 与 estimate_tokens 同一估算口径（memory_archive.tokens 的字符/UTF-8 上界）；正文不在这里算，由调用方按
+#   response.text 估，避免同一段正文算两遍。
+# 函数用途: 把回执里思考与工具参数增量的字符/字节数换算成估算 token，没有这类增量时为 0。
+def _stream_non_text_tokens(receipt: dict) -> int:
+    chars = _nonnegative_int(receipt.get("reasoning_chars")) + _nonnegative_int(receipt.get("tool_argument_chars"))
+    if not chars:
+        return 0
+    utf8_bytes = _nonnegative_int(receipt.get("reasoning_bytes")) + _nonnegative_int(receipt.get("tool_argument_bytes"))
+    return _tokens_from_lengths(chars, utf8_bytes, "")
+
+
 # LLM: 用量沿原归一读取器，首终态仍归原 ledger；准确调用已 failed 且原因与唯一准入 closure 完全匹配时抛原异常，
 #   阻止生成出口签发来源或执行迟到工具。已成功、超时及其它失败不重新归类；不能按正文猜停机或重开终态。
 #   线程内完成点取原账终态时间，不用遥测落盘结束或迟到通知时刻覆盖。
+#   供应商没报输出用量时，估算＝response.text 的估算＋流进度回执里思考与工具参数增量的估算（正文只按 response.text
+#   算一次）；供应商报了就以它为准。回执只挂到适配器已给出的诊断字典（model_call_diagnostic["stream_progress"]），
+#   公开诊断投影按白名单取字段，不外发它。
 # 函数用途: 提交完成、记录原终态时间并投影任务轮次，停机后迟到响应仍走原准入异常出口。
 def record_model_call_finished(ledger: ModelCallLedger, call_id: str, response: object) -> None:
+    receipt = _pop_stream_receipt(ledger, call_id)
     input_tokens = input_token_usage(response)
     output_tokens = output_token_usage(response)
     if output_tokens is None:
         output_tokens = estimate_tokens(response.text) if hasattr(response, "text") else 0
+        if receipt is not None:
+            output_tokens += _stream_non_text_tokens(receipt)
+    diagnostic = getattr(response, "model_call_diagnostic", None) if receipt is not None else None
+    if type(diagnostic) is dict:
+        diagnostic["stream_progress"] = receipt
     record = ledger.finished(ModelCallFinishParams(
             call_id=call_id, input_tokens=input_tokens, output_tokens=output_tokens,
             cached_input_tokens=reported_cache_read_token_usage(response),
@@ -334,6 +390,7 @@ def record_model_call_failed(
     call_id: str,
     exc: BaseException,
 ) -> None:
+    _pop_stream_receipt(ledger, call_id)
     record = ledger.failed(ModelCallFailureParams(
             call_id=call_id, error_type=type(exc).__name__,
             error_code=str(getattr(exc, "error_code", "") or getattr(exc, "code", "") or ""),
@@ -343,15 +400,20 @@ def record_model_call_failed(
         record_model_call_telemetry(ledger, record)
 
 
-# LLM: 排队只属展示、不得登记物理尝试；其余传输事件按结构化字段转成账本参数（含 progress 与分段计时），不读正文；
-#   非 dict 的 transport 按未计时处理。事件形状改动须同步 gateway_helpers._gateway_request_attempt 与账本 provider_attempt。
+# LLM: 排队只属展示、不得登记物理尝试；流进度回执（STREAM_RECEIPT_STATUS）另行暂存，也不算物理尝试；其余传输事件按
+#   结构化字段转成账本参数（含 progress 与分段计时），不读正文；非 dict 的 transport 按未计时处理。
+#   事件形状改动须同步 gateway_helpers._gateway_request_attempt 与账本 provider_attempt。
 # 函数用途: 把真实 HTTP 尝试记到对应模型调用记录，主请求、辅助、决策与探针共用过滤边界。
 def record_model_provider_attempt(
     ledger: ModelCallLedger,
     call_id: str,
     event: dict[str, object],
 ) -> None:
-    if event.get("status") == "queued":
+    status = event.get("status")
+    if status == "queued":
+        return
+    if status == STREAM_RECEIPT_STATUS:
+        _remember_stream_receipt(ledger, call_id, event.get("stream_progress"))
         return
     ledger.provider_attempt(
         ModelCallProviderAttemptParams(
@@ -387,6 +449,7 @@ class ModelCallTimeoutFacts:
 def record_model_call_timeout(ledger: ModelCallLedger, facts: ModelCallTimeoutFacts) -> None:
     """落超时账。``facts.timeout_wait_phase`` 只承载诊断用的连接位置（默认空串），
     不参与任何放行/退避判定，只透传给账本；其余字段语义见 ``ModelCallTimeoutFacts``。"""
+    _pop_stream_receipt(ledger, facts.call_id)
     record = ledger.timeout(
         ModelCallTimeoutParams(
             call_id=facts.call_id, timeout_seconds=facts.timeout_seconds, timeout_stage=facts.timeout_stage,

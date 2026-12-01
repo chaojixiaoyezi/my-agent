@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1975,
+  "count": 1980,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2034,6 +2034,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "等待消息时每隔这么久醒来一次检查用户停止；连接关闭回调才是主停止路径，这里只是兜底检查点。"
+    },
+    {
+      "name": "_STREAM_REPEAT_LINE_PREFIX_CHARS",
+      "file": "agent_py_agent/agent/backends/stream_parsers.py",
+      "value": 256,
+      "unit": "字符",
+      "category": "其它",
+      "description": "正文重复行指纹只取每行前这么多字符（再加整行字符数）求哈希，超长行不整行留存。"
+    },
+    {
+      "name": "_STREAM_REPEAT_WINDOW_LINE_COUNT",
+      "file": "agent_py_agent/agent/backends/stream_parsers.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "流进度回执里正文重复行的比较窗口（行）：只和最近这么多个已完成的非空行比较，内存有界。"
     },
     {
       "name": "MAX_BLOCK_CHARS",
@@ -10388,6 +10404,14 @@
       "description": "只保留最近这么多次回收的单调起止时刻，足够覆盖一次模型请求的准备窗口；更早的停顿只留在累计和直方图里。"
     },
     {
+      "name": "_SLOW_PAUSE_MIN_MS",
+      "file": "agent_py_agent/agent/observability/gc_pause_meter.py",
+      "value": 100.0,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "慢停顿下限（毫秒）：达到它的回收另存一份最近记录（2 代回收无论长短也存），不被大量小回收挤出。"
+    },
+    {
       "name": "HTTP_LANE_WAIT_WINDOW_SECONDS",
       "file": "agent_py_agent/agent/observability/health_metrics.py",
       "value": 60.0,
@@ -10434,6 +10458,22 @@
       "unit": "个",
       "category": "其它",
       "description": "最近窗口直方图默认的时间槽数：窗口按槽轮转，读方只合并仍在窗口内的槽（实际覆盖 (槽数-1)/槽数 到 1 个窗口长）。"
+    },
+    {
+      "name": "_BIRTH_RATE_SAMPLE_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "线程出生速率的取样间隔（秒）：同一间隔内的多次读取共用一个样本，样本数因此有上界。"
+    },
+    {
+      "name": "_BIRTH_RATE_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/observability/health_metrics.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "线程出生速率的尾随窗口（秒）：速率取不晚于这段时间之前的最近样本到当前读数的平均。"
     },
     {
       "name": "_HISTOGRAM_BUCKET_COUNT",
