@@ -50,7 +50,9 @@ _TIMING_UPPER_NS = (10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_0
                     50_000_000, 100_000_000, 500_000_000, 1_000_000_000, 5_000_000_000)
 _TIMING_SHARDS = tuple((threading.Lock(), {}) for _ in range(8))
 _TIMING_LEVELS = frozenset(LockLevel)
-_MAX_TIMING_KEYS_PER_SHARD = 256
+# 每个耗时分片最多记录的（锁级别, 类型）键数，超出的新键并入 OTHER。
+_MAX_TIMING_KEYS_PER_SHARD_COUNT = 256
+# 耗时标签的最大字符数，超长时截断保留尾部。
 _MAX_TIMING_LABEL_CHARS = 48
 # LLM: 每次取锁都量持锁时长，只有超过分布末两桶下沿（1 s，与分诊“持锁超 1 s”同一口径）才按调用点归因；
 #   阈值取既有分布边界，不另设数值。归因行与分布共用分片锁和每片键数上限，只在慢路径写入。
@@ -189,7 +191,7 @@ def record_lock_timing(level, kind: str, started_at: int | None, acquired_at: in
     with guard:
         distributions = rows.get(key)
         if distributions is None:
-            if len(rows) >= _MAX_TIMING_KEYS_PER_SHARD:
+            if len(rows) >= _MAX_TIMING_KEYS_PER_SHARD_COUNT:
                 key = ("OTHER", kind)
                 distributions = rows.get(key)
             if distributions is None:
@@ -213,7 +215,7 @@ def _record_slow_hold(level, kind: str, hold_ns: int) -> None:
     with guard:
         entry = slow_rows.get(key)
         if entry is None:
-            if len(slow_rows) >= _MAX_TIMING_KEYS_PER_SHARD:
+            if len(slow_rows) >= _MAX_TIMING_KEYS_PER_SHARD_COUNT:
                 key = ("OTHER", kind, "OTHER")
                 entry = slow_rows.get(key)
             if entry is None:

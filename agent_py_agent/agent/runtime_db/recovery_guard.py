@@ -93,8 +93,11 @@ class RuntimeDatabaseRecoveryRequired(RuntimeDatabaseDeferred):
 SETTLE_ADMISSION_RETRY_BUDGET_SECONDS = 5.0
 # 单次 SQLite 写尝试的忙等上限（毫秒）：用短忙等+有界抖动退避替代 30s 单体阻塞，避免长持写等待卡死并发池与锁。
 RUNTIME_WRITE_BUSY_TIMEOUT_MS = 2500
+# 提交前瞬态 SQLITE_BUSY / 准入延后的抖动退避重试总预算（秒）：retry_transient_sqlite_busy 未显式给预算时用它。
 RUNTIME_WRITE_RETRY_BUDGET_SECONDS = 10.0
+# 工具操作账本结算写事务的单次忙等上限（毫秒）：结算走短忙等，不再卡 30s 单体 busy_timeout。
 SETTLE_BUSY_TIMEOUT_MS = 2500
+# 结算失败后补记失败标记的单次忙等上限（毫秒）；原故障本身是忙等/锁冲突时再收紧到 500ms。
 SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS = 1500
 
 

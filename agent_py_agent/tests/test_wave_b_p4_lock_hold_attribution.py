@@ -121,12 +121,12 @@ def test_slow_hold_attribution_respects_per_shard_key_bound():
     lock_order.reset_for_tests()
     try:
         long_ago = time.monotonic_ns() - 3 * lock_order._SLOW_HOLD_NS
-        for index in range(lock_order._MAX_TIMING_KEYS_PER_SHARD + 16):
+        for index in range(lock_order._MAX_TIMING_KEYS_PER_SHARD_COUNT + 16):
             lock_order.record_lock_timing(f"DYN_{index}", "thread", long_ago, long_ago)
         rows = _slow_rows()
-        assert len(rows) <= lock_order._MAX_TIMING_KEYS_PER_SHARD + 1
+        assert len(rows) <= lock_order._MAX_TIMING_KEYS_PER_SHARD_COUNT + 1
         assert ("OTHER", "thread", "OTHER") in {(row["level"], row["kind"], row["site"]) for row in rows}
-        assert sum(row["count"] for row in rows) == lock_order._MAX_TIMING_KEYS_PER_SHARD + 16
+        assert sum(row["count"] for row in rows) == lock_order._MAX_TIMING_KEYS_PER_SHARD_COUNT + 16
         assert all(len(row["site"]) <= lock_order._MAX_TIMING_LABEL_CHARS for row in rows)
     finally:
         lock_order.reset_for_tests()

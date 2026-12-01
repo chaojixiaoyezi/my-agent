@@ -87,6 +87,7 @@ _SETTLEMENT_CONFIRMED: ContextVar[dict[str, int] | None] = ContextVar("subagent_
 _PRE_STAGE_COLLECTOR: ContextVar[list[tuple[str, str, str]] | None] = ContextVar(
     "subagent_capacity_pre_stage_collector", default=None,
 )
+# 他进程预暂存意图的过期时长（秒）：超过后即使该进程仍存活也不再视为进行中。
 _PRE_STAGE_STALE_SECONDS = 30.0
 # 已删除占位的版本墓碑保留期：超过该窗口且确认无在途维护快照与未决 outbox 时才分批清理。
 _TOMBSTONE_RETENTION_SECONDS = 300.0

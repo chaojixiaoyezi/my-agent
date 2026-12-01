@@ -62,9 +62,9 @@ _PROBE_AFTER_LOCK = threading.Lock()
 _PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
 _PUBLISH_FAILURE_WAKERS_LOCK = threading.Lock()
 # 进程内纯展示更新导致的目录戳变更链（O(1) 有界 LRU + 纪元锚点），使连续展示写后只读列表快路仍可直接核验。
-_DISPLAY_DIR_TRANSITIONS_MAX_ROOTS = 4096
-_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT = 512
-_DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT = 16
+_DISPLAY_DIR_TRANSITIONS_MAX_DIRS = 4096
+# 每个目录最多保留的纯展示目录戳转移边数，超出按最旧淘汰。
+_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_DIR_COUNT = 512
 _DISPLAY_DIR_TRANSITIONS_LOCK = threading.Lock()
 
 
@@ -115,7 +115,7 @@ def record_display_dir_transition(root: Path | str, before_stamp: str, after_sta
             state = _DisplayTransitionRootState()
             _DISPLAY_DIR_TRANSITIONS[root_key] = state
         _DISPLAY_DIR_TRANSITIONS.move_to_end(root_key)
-        while len(_DISPLAY_DIR_TRANSITIONS) > _DISPLAY_DIR_TRANSITIONS_MAX_ROOTS:
+        while len(_DISPLAY_DIR_TRANSITIONS) > _DISPLAY_DIR_TRANSITIONS_MAX_DIRS:
             _DISPLAY_DIR_TRANSITIONS.popitem(last=False)
 
         if edge in state.edges:
@@ -127,7 +127,7 @@ def record_display_dir_transition(root: Path | str, before_stamp: str, after_sta
                 targets = set()
                 state.adj[before_stamp] = targets
             targets.add(after_stamp)
-            while len(state.edges) > _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT:
+            while len(state.edges) > _DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_DIR_COUNT:
                 old_before, old_after = state.edges.popitem(last=False)
                 old_targets = state.adj.get(old_before)
                 if old_targets is not None:

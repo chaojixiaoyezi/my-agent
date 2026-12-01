@@ -122,7 +122,7 @@ _BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, i
 _BINDING_LOOKUP_CACHE_LOCK = threading.Lock()
 
 # 进程内 threads_dir 非展示变更追踪（有界 LRU），防止并发创建/删除/排序修改混入纯展示目录戳转移。
-_DIR_MUTATION_MAX_ROOTS = 4096
+_DIR_MUTATION_MAX_DIRS = 4096
 _DIR_MUTATION_LOCK = threading.Lock()
 _DIR_MUTATION_STATE: OrderedDict[str, list[int]] = OrderedDict()
 
@@ -132,10 +132,10 @@ def _dir_mutation_key(threads_dir: Path) -> str:
 
 
 def _evict_idle_dir_mutation_roots() -> None:
-    if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_ROOTS:
+    if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_DIRS:
         return
     for key in list(_DIR_MUTATION_STATE):
-        if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_ROOTS:
+        if len(_DIR_MUTATION_STATE) <= _DIR_MUTATION_MAX_DIRS:
             break
         if _DIR_MUTATION_STATE[key][0] == 0:
             _DIR_MUTATION_STATE.pop(key, None)

@@ -45,13 +45,15 @@ _CHANGE_WAKERS_LOCK = threading.Lock()
 # P3：进程内有界审计轮转游标，稳态无变更时免除每拍 SQLite 写事务。
 _INPROC_AUDIT_CURSORS_LOCK = threading.Lock()
 _INPROC_AUDIT_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], str] = OrderedDict()
-_INPROC_AUDIT_CURSORS_MAX = 512
+# 进程内审计轮转游标 LRU 的容量上限，超出按最久未用淘汰。
+_INPROC_AUDIT_MAX_CURSORS = 512
 
 # 进程内有界目录扫描游标缓存，未完成目录页且无写变更时免除每页 SQLite 写事务。
 _INPROC_SCAN_CURSORS_LOCK = threading.Lock()
 _INPROC_SCAN_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], tuple[str, str, str]] = OrderedDict()
 _INPROC_SCAN_DB_MARKERS: dict[tuple[str, tuple[int, int] | None, str], tuple[str, ...]] = {}
-_INPROC_SCAN_CURSORS_MAX = 4096
+# 进程内扫描游标 LRU 的容量上限，超出按最久未用淘汰（连同对应的库标记）。
+_INPROC_SCAN_MAX_CURSORS = 4096
 
 
 def _resolved_db_key(path: Path) -> str:
@@ -125,7 +127,7 @@ def _set_inproc_scan_cursor(
         _INPROC_SCAN_CURSORS[key] = (directory_identity, cookie, pass_stamp)
         _INPROC_SCAN_DB_MARKERS[key] = db_marker
         _INPROC_SCAN_CURSORS.move_to_end(key)
-        while len(_INPROC_SCAN_CURSORS) > _INPROC_SCAN_CURSORS_MAX:
+        while len(_INPROC_SCAN_CURSORS) > _INPROC_SCAN_MAX_CURSORS:
             evicted_key, _ = _INPROC_SCAN_CURSORS.popitem(last=False)
             _INPROC_SCAN_DB_MARKERS.pop(evicted_key, None)
 
@@ -171,7 +173,7 @@ def _set_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, ki
     with _INPROC_AUDIT_CURSORS_LOCK:
         _INPROC_AUDIT_CURSORS[key] = value
         _INPROC_AUDIT_CURSORS.move_to_end(key)
-        while len(_INPROC_AUDIT_CURSORS) > _INPROC_AUDIT_CURSORS_MAX:
+        while len(_INPROC_AUDIT_CURSORS) > _INPROC_AUDIT_MAX_CURSORS:
             _INPROC_AUDIT_CURSORS.popitem(last=False)
 
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1980,
+  "count": 1979,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4252,12 +4252,12 @@
       "description": "额外续租线程在收缩前允许保持空闲的最长时间。"
     },
     {
-      "name": "_MAX_TIMING_KEYS_PER_SHARD",
+      "name": "_MAX_TIMING_KEYS_PER_SHARD_COUNT",
       "file": "agent_py_agent/agent/concurrency/lock_order.py",
       "value": 256,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "每个耗时分片最多记录的（锁级别, 类型）键数，超出的新键并入 OTHER。"
     },
     {
       "name": "_MAX_TIMING_LABEL_CHARS",
@@ -4265,7 +4265,7 @@
       "value": 48,
       "unit": "字符",
       "category": "上限预算",
-      "description": ""
+      "description": "耗时标签的最大字符数，超长时截断保留尾部。"
     },
     {
       "name": "_TIMING_SAMPLE_STRIDE",
@@ -5796,28 +5796,20 @@
       "description": "热层每 tick 只消费 wake_queue 到期字条(索引查询)。长期助手 分频同款。"
     },
     {
-      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_EPOCHS_PER_ROOT",
-      "file": "agent_py_agent/agent/conversation/session_list_index.py",
-      "value": 16,
-      "unit": "",
-      "category": "上限预算",
-      "description": ""
-    },
-    {
-      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_ROOTS",
+      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_DIRS",
       "file": "agent_py_agent/agent/conversation/session_list_index.py",
       "value": 4096,
-      "unit": "",
+      "unit": "个目录",
       "category": "上限预算",
       "description": "进程内纯展示更新导致的目录戳变更链（O(1) 有界 LRU + 纪元锚点），使连续展示写后只读列表快路仍可直接核验。"
     },
     {
-      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_ROOT",
+      "name": "_DISPLAY_DIR_TRANSITIONS_MAX_STAMPS_PER_DIR_COUNT",
       "file": "agent_py_agent/agent/conversation/session_list_index.py",
       "value": 512,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "每个目录最多保留的纯展示目录戳转移边数，超出按最旧淘汰。"
     },
     {
       "name": "_LIST_CURSOR_TTL_SECONDS",
@@ -6060,10 +6052,10 @@
       "description": "单条会话绑定的缓存体积上界，超出时直接读取权威记录。"
     },
     {
-      "name": "_DIR_MUTATION_MAX_ROOTS",
+      "name": "_DIR_MUTATION_MAX_DIRS",
       "file": "agent_py_agent/agent/conversation/store_threads.py",
       "value": 4096,
-      "unit": "",
+      "unit": "个目录",
       "category": "上限预算",
       "description": "进程内 threads_dir 非展示变更追踪（有界 LRU），防止并发创建/删除/排序修改混入纯展示目录戳转移。"
     },
@@ -7484,20 +7476,20 @@
       "description": "只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。"
     },
     {
-      "name": "_INPROC_AUDIT_CURSORS_MAX",
+      "name": "_INPROC_AUDIT_MAX_CURSORS",
       "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
       "value": 512,
-      "unit": "",
+      "unit": "个游标",
       "category": "上限预算",
-      "description": ""
+      "description": "进程内审计轮转游标 LRU 的容量上限，超出按最久未用淘汰。"
     },
     {
-      "name": "_INPROC_SCAN_CURSORS_MAX",
+      "name": "_INPROC_SCAN_MAX_CURSORS",
       "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
       "value": 4096,
-      "unit": "",
+      "unit": "个游标",
       "category": "上限预算",
-      "description": ""
+      "description": "进程内扫描游标 LRU 的容量上限，超出按最久未用淘汰（连同对应的库标记）。"
     },
     {
       "name": "_PROJECTION_JOURNAL_LIMIT",
@@ -11497,7 +11489,7 @@
       "value": 10.0,
       "unit": "秒",
       "category": "重试",
-      "description": ""
+      "description": "提交前瞬态 SQLITE_BUSY / 准入延后的抖动退避重试总预算（秒）：retry_transient_sqlite_busy 未显式给预算时用它。"
     },
     {
       "name": "SETTLE_ADMISSION_RETRY_BUDGET_SECONDS",
@@ -11513,7 +11505,7 @@
       "value": 2500,
       "unit": "毫秒",
       "category": "超时",
-      "description": ""
+      "description": "工具操作账本结算写事务的单次忙等上限（毫秒）：结算走短忙等，不再卡 30s 单体 busy_timeout。"
     },
     {
       "name": "SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS",
@@ -11521,7 +11513,7 @@
       "value": 1500,
       "unit": "毫秒",
       "category": "超时",
-      "description": ""
+      "description": "结算失败后补记失败标记的单次忙等上限（毫秒）；原故障本身是忙等/锁冲突时再收紧到 500ms。"
     },
     {
       "name": "SQLITE_PARKED_PER_DB_COUNT",
@@ -12417,7 +12409,7 @@
       "value": 30.0,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "他进程预暂存意图的过期时长（秒）：超过后即使该进程仍存活也不再视为进行中。"
     },
     {
       "name": "_PROJECT_DEFERRAL_RECHECK_SECONDS",

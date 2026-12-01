@@ -291,7 +291,7 @@ def test_lock_order_domain_classification_and_string_labels_preserve_hierarchy(t
                     pytest.fail("held M must still reject blocking T")
 
         # 过多动态字符串标签应被分片上限折叠到 OTHER，防止字典无限膨胀。
-        for idx in range(lock_order._MAX_TIMING_KEYS_PER_SHARD + 16):
+        for idx in range(lock_order._MAX_TIMING_KEYS_PER_SHARD_COUNT + 16):
             lock_order.record_lock_timing(f"DYN_{idx}", "thread", time.monotonic_ns(), time.monotonic_ns())
 
         snapshot = lock_order.lockdep_snapshot()
