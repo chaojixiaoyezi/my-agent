@@ -24,8 +24,6 @@ from .owner_resolver import owner_identity_from_owner_id
 from .provider_identity_projection import read_provider_identity_projection
 
 _FEISHU_PREFIX = "providers/feishu/users/"
-# 全局显示名解析必须核完账号登记目录。超过预算时用明确的 owner_id 继续操作。
-_LOCAL_LOOKUP_MAX_ENTRIES = 10_000
 _EXPLICIT_TARGET = "请使用规范 owner_id（如 providers/feishu/users/ou_example 或 local/alice）指定目标。"
 
 
@@ -209,9 +207,9 @@ class ManagedOwnerIdentitySnapshot:
             before = os.fstat(descriptor)
             with os.scandir(descriptor) as entries:
                 result = set()
-                for count, entry in enumerate(entries, start=1):
-                    if count > _LOCAL_LOOKUP_MAX_ENTRIES:
-                        raise _unavailable("local_users", "lookup_budget_exceeded")
+                # 全局显示名解析必须核完整个账号登记目录：条目数（含账号锁和登录名别名锁文件）随账号与别名
+                # 增长，不设条目预算，否则越过预算后无类型目标与显示名会永久不可解析。
+                for entry in entries:
                     if not entry.name.endswith(".json"):
                         continue
                     try:

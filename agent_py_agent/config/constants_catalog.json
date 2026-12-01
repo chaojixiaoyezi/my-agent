@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1976,
+  "count": 1975,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14154,14 +14154,6 @@
       "unit": "个",
       "category": "其它",
       "description": "单个旧线程每拍最多复制16个物理历史位置，原max_ms同时限制墙钟。"
-    },
-    {
-      "name": "_LOCAL_LOOKUP_MAX_ENTRIES",
-      "file": "agent_py_agent/agent/user_space/managed_owner_identity.py",
-      "value": 10000,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "全局显示名解析必须核完账号登记目录。超过预算时用明确的 owner_id 继续操作。"
     },
     {
       "name": "_COMPACT_POLICY_CACHE_MAX",
