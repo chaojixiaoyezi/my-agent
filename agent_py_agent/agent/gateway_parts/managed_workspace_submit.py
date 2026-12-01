@@ -246,10 +246,24 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
     return _confirmed_receipt(receipt, owner, GATEWAY_WORKSPACE_RECEIPT_KEY)
 
 
+# LLM: 已入队/已消费才算受理；同 owner 的其它状态把原请求编号和输入状态放进结构化细节，
+#   重放者凭此核对原请求，不靠重发探测。终态未知用已登记的 OUTCOME_UNKNOWN（不可重放、需核对），
+#   不能再报 HOST_NOT_READY 让客户端以为稍后同键重试会变化。owner 不符仍不透露任何编号。
+# 函数用途: 把原输入回执转成 202 受理结果，或带原请求身份的结构化未确认错误。
 def _confirmed_receipt(receipt, owner, key):
     prepared = receipt.prepared_request
-    if receipt.state not in {"queued", "consumed"} or managed_business_ingress_owner(prepared) != owner:
+    if managed_business_ingress_owner(prepared) != owner:
         raise HostAPIError("HOST_NOT_READY", 503, "unknown", "原受理处置尚不明确，请核对请求编号后再决定下一步。")
+    if receipt.state not in {"queued", "consumed"}:
+        if receipt.state == "terminal_unknown":
+            next_action = "按 request_id 查询原请求结果和输入状态，确认前不要用原幂等键重发；需要再次提交时换用新的幂等键。"
+            error = HostAPIError("OUTCOME_UNKNOWN", 503, "unknown",
+                                 "原请求已结束，无法确认这条输入是否已被处理。" + next_action)
+        else:
+            next_action = "按 request_id 查询原输入状态后再决定下一步。"
+            error = HostAPIError("HOST_NOT_READY", 503, "unknown", "原受理处置尚不明确，请核对请求编号后再决定下一步。")
+        error.details = {"request_id": receipt.request_id, "input_state": receipt.state, "next_action": next_action}
+        raise error
     workspace = prepared[key]
     return DomainResult(202, {"owner_id": prepared["owner_id"], "thread_id": prepared["conversation"]["thread_id"],
                               "request_id": receipt.request_id, "workspace_path": workspace["workspace_path"],
