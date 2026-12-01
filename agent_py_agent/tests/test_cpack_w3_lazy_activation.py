@@ -215,6 +215,11 @@ class ComponentTransport:
     def is_running(self):
         return not self.inbox.closed.is_set()
 
+    # LLM: 生产 idle_stop_if_due 对已断开的连接会问此方法；缺它时测试只在宿主开机不足约700秒（CI新虚机）时侥幸绿。
+    # 函数用途: 与真实 transport 同口径：发过 terminate 且回执未确认时为真，空闲回收据此决定是否补做清理。
+    def cleanup_unconfirmed(self):
+        return self.stops > 0 and not self.cleanup_confirmed
+
     def revoke(self):
         self.inbox.closed.set()
 

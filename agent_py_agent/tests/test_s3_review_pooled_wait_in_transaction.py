@@ -28,6 +28,8 @@ _WAIT = 0.4
 @pytest.fixture(autouse=True)
 def one_per_database(monkeypatch):
     monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
+    # 同进程先跑过 Gateway 启动（如 test_s2w6）会留下画像上限；SQLite 含 WAL-reset 修复时它盖过下面的每库 1 条。
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
     monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
     monkeypatch.setattr(sqlite_pool, "SQLITE_POOLED_CAPACITY_WAIT_SECONDS", _WAIT)
 
