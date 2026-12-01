@@ -61,8 +61,10 @@ def test_m5_network_four_selectors_share_file_and_audit(gateway):
 
     digest = hashlib.sha256(owner.permissions_json.read_bytes()).hexdigest()
     for sequence, selector in enumerate(candidates, start=1):
+        # 可变标识写入须绑定读取回执的规范 owner_id，防止账号名/显示名改指他人后误写。
         update = {"owner_id": selector, "expected_sha256": digest, "enabled": bool(sequence % 2),
-                  "egress": {"mode": "allowlist", "allow": [f"node{sequence}.example"]}}
+                  "egress": {"mode": "allowlist", "allow": [f"node{sequence}.example"]},
+                  "expected_owner_id": owner.owner_id}
         status, body = gateway.request(f"{_ROUTE}/update", update)
         assert status == 200 and body["changed"] and body["effect_outcome"] == "committed"
         policy = body["policy"]
@@ -194,8 +196,9 @@ def test_m5_network_bare_main_matches_display_name_without_targeting_admin(gatew
     admin_before = gateway.main.permissions_json.read_bytes()
     status, response = _get(gateway, "main")
     assert status == 200 and response["policy"]["owner_id"] == owner.owner_id
+    # 可变标识写入须绑定读取回执的规范 owner_id，防止账号名/显示名改指他人后误写。
     request = {"owner_id": "main", "expected_sha256": response["policy"]["permissions_sha256"],
-               "enabled": False, "egress": None}
+               "enabled": False, "egress": None, "expected_owner_id": response["policy"]["owner_id"]}
     status, updated = gateway.request(f"{_ROUTE}/update", request)
     assert status == 200 and updated["policy"]["owner_id"] == owner.owner_id
     assert gateway.main.permissions_json.read_bytes() == admin_before
