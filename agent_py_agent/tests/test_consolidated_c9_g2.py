@@ -730,9 +730,19 @@ def test_reader_sees_only_unhandled_observations_and_new_ack(tmp_path, store_ref
     raw = store.storage.observation_path(thread).read_bytes()
     store.observations.mark_handled([first.observation_id], now=10)
     assert not store.storage.observation_handled_path.exists()
+    # 观察索引的只读查询会停放一条可复用只读连接（perf d475d6507 的设计，空闲回收）；前后都先回收停放连接，
+    #   只断言读路径没有停放之外的 FD 泄漏。
+    from agent_py_agent.agent.runtime_db import recovery_guard
+
+    recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
     before = _fds()
-    for _ in range(5):
+    steady = None
+    for round_index in range(5):
         assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == [pending.observation_id]
+        if round_index == 1:
+            steady = _fds()
+    # 前两次读取后停放连接已就位；之后重复读取复用它们，FD 不随读取次数增长。
+    assert _fds() == steady
     store.observations.mark_handled([pending.observation_id], now=20)
     assert store.observations.unhandled_requiring_main(thread_id=thread) == []
     store.observations.mark_handled([pending.observation_id], now=30)
@@ -741,6 +751,7 @@ def test_reader_sees_only_unhandled_observations_and_new_ack(tmp_path, store_ref
     assert not store.storage.wake_task_index_path.exists()
     assert not store.storage.wake_queue_dir.exists()
     assert {path.name for path in store.storage.root.iterdir() if path.is_dir()} == {"threads", "observations"}
+    recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
     fd_delta = _fds() - before
     assert fd_delta == 0
     assert home.is_dir()

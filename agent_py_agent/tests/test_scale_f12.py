@@ -524,7 +524,8 @@ def test_maintenance_discovers_legacy_responsibility(tmp_path):
     assert store.pending() == [row]
 
 
-# LLM: 每拍都重建 store 模拟反复重启；发现游标必须落盘且任何拍末不保留 FD。
+# LLM: 每拍都重建 store 模拟反复重启；发现游标必须落盘且任何拍末（store.close 之后）不保留 FD。
+#   投影写连接按预算池复用（6704c52c1），拍内可留一条缓存写连接，close 负责释放。
 # 函数用途: 验证迁移余量真正缩小，不因重启回到同一个目录前缀。
 def test_legacy_discovery_survives_every_tick_restart_without_fd_retention(tmp_path):
     directory = tmp_path / "ingress" / "records"
@@ -537,12 +538,17 @@ def test_legacy_discovery_survives_every_tick_restart_without_fd_retention(tmp_p
     for _ in range(20):
         store = GatewayIngressStore(tmp_path)
         store.maintenance()
+        # 拍内最多一条缓存写连接（索引库本体），不随拍数累积。
+        assert _fd_count() - baseline <= 1
+        store.close()
         assert _fd_count() == baseline
         with store._index.connect() as db:
             count = db.execute("SELECT COUNT(*) FROM ingress").fetchone()[0]
         assert count >= known
         known = count
-        if store._index.get("legacy") == "0":
+        done = store._index.get("legacy") == "0"
+        store.close()
+        if done:
             break
     assert known == len(rows)
     assert _fd_count() == baseline

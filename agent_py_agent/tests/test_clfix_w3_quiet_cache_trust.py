@@ -16,6 +16,19 @@ def _guidance_index(tmp_path):
     return ConversationStore(tmp_path / "conversations").guidance.ledger.pending_index()
 
 
+# 函数用途: 记录静默窗口外的重新核验：加锁慢路径或 d475d6507 起的无锁只读快路，任一出现都算重新读库。
+def _count_revalidations(monkeypatch):
+    calls = _count_locks(monkeypatch)
+    original = observation_module.ObservationIndex._read_connection
+
+    def counted(self, *args, **kwargs):
+        calls.append(("read_connection", self.path))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(observation_module.ObservationIndex, "_read_connection", counted)
+    return calls
+
+
 def test_settled_guidance_scope_stays_quiet_for_a_minute_without_locks(tmp_path, monkeypatch):
     index = _guidance_index(tmp_path)
     monkeypatch.setattr(observation_module, "cache_entry_trustworthy", lambda _mtime_ns: True)
@@ -36,7 +49,7 @@ def test_fresh_guidance_sources_still_expire_with_the_window(tmp_path, monkeypat
     monkeypatch.setattr(observation_module, "cache_entry_trustworthy", lambda _mtime_ns: False)
     clock = _clock(monkeypatch)
     assert index.rows("thread", "t1", 20, False) == ([], [])
-    calls = _count_locks(monkeypatch)
+    calls = _count_revalidations(monkeypatch)
     assert index.rows("thread", "t1", 20, False) == ([], [])
     assert calls == []
     clock["monotonic"] += CACHE_TRUST_AGE_SECONDS
@@ -67,7 +80,7 @@ def test_observation_quiet_still_expires_even_when_sources_are_settled(tmp_path,
     monkeypatch.setattr(observation_module, "cache_entry_trustworthy", lambda _mtime_ns: True)
     clock = _clock(monkeypatch)
     assert index.pending(20) == []
-    calls = _count_locks(monkeypatch)
+    calls = _count_revalidations(monkeypatch)
     clock["monotonic"] += CACHE_TRUST_AGE_SECONDS
     assert index.pending(20) == []
     assert calls

@@ -1480,13 +1480,13 @@ def repair_gateway_terminal_projections(
     versions = dict(_terminal_page_versions.get())
     settlement_pending = False
     entered_settle = False
-    acked = 0
     last_name = ""
     for canonical in selected:
-        # 只有重结算或慢确认超时时才让出本片；至少尝试首条以保留有界进展，但绝不超出片预算滞留。
+        # 只有重结算跨业务边界、按片预算让出；纯确认在期限下非阻塞（忙即跳过），按本页有界条数排空，
+        #   保留健康积压吞吐（S5-1c P2）。重结算一旦开始，绝不超出片预算滞留。
         now_mono = time.monotonic()
         if deadline is not None and (
-            ((projected or errors or acked) and now_mono >= deadline)
+            ((projected or errors) and now_mono >= deadline)
             or (entered_settle and settle_deadline is not None and now_mono >= settle_deadline)
         ):
             break
@@ -1498,7 +1498,6 @@ def repair_gateway_terminal_projections(
         if observed_stamp == "missing" or marker_matches:
             with segment_stage("ack"):
                 _ack_terminal_projection(paths, canonical, index, version)
-            acked += 1
             continue
         try:
             with segment_stage("read"):

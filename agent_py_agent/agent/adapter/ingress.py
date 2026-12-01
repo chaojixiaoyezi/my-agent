@@ -649,12 +649,18 @@ class GatewayIngressStore:
             path = self._index.path
         _maintain_delivery_projection(path)
 
-    # LLM: 原生发现每页已经关闭；兼容旧调用方的close不清持久cookie或恢复责任。
-    # 函数用途: 清理无文件句柄的运行态提示，重启仍从持久位置继续。
+    # LLM: 原生发现每页已经关闭；兼容旧调用方的close不清持久cookie或恢复责任。投影写连接复用（预算写连接缓存）
+    #   会让索引库在 close 后仍占一个描述符；close 退休本库的空闲缓存写连接（借出中的由借用者归还时关闭），
+    #   重新打开时按需再建，不改变持久位置或恢复责任。
+    # 函数用途: 清理运行态提示并释放本库缓存的写连接，重启仍从持久位置继续。
     def close(self) -> None:
         with self._lock:
             self._scans.clear()
             self._scan_stamps.clear()
+        if self._index is not None:
+            from ..io.sqlite_pool import discard_budgeted_writer
+
+            discard_budgeted_writer(self._index.path)
 
     # LLM: 单批最多128个真实目录项；内核cookie与本轮inode落盘，目录增删不重置尚未完成的旧积压。
     # 函数用途: 关闭每页目录句柄并提交可重启的发现位置，只有EOF才确认本轮迁移完成。

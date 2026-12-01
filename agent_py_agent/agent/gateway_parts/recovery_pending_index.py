@@ -776,18 +776,16 @@ class RecoveryPendingIndex:
                 except ValueError:
                     invalid.append(name)
         fresh_keys = discovered.difference(row_known)
-        unindexed_fresh: set[str] = set()
+        # 本页目录发现的键（不在审计页内）也按索引现值核对指纹：已索引的同名文件换代（如隔离回执被修好）
+        #   须在本拍重新观测、立即解除隔离，不能等审计游标轮到它；指纹未变的键不触发写事务。
+        known = dict(row_known)
         if fresh_keys:
             with segment_stage("refresh_fresh_lookup"), self._read_connection() as db:
                 sequence = self._get(db, "sequence", "0")
                 progress = self._get(db, f"progress_{kind}", "0")
                 existing = self._page_entries(db, kind, fresh_keys)
                 for key in sorted(fresh_keys):
-                    if existing.get(key) is None:
-                        unindexed_fresh.add(key)
-        known = dict(row_known)
-        for key in sorted(unindexed_fresh):
-            known[key] = None
+                    known[key] = existing.get(key)
         with segment_stage("refresh_stamps"):
             observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
         check_io_deadline(self.deadline)
@@ -799,7 +797,11 @@ class RecoveryPendingIndex:
             indexed_stamp = _TERMINAL_QUARANTINE_RULE + stamp_val if kind == "terminal" and original[1] == 2 else stamp_val
             return original[2] != indexed_stamp
 
-        entries_need_write = any(_needs_observe(key, original) for key, original in known.items())
+        # 发现键的文件已缺失或不可解析时留给审计页处理（与原语义同），不在本拍观测，也不因此开写事务。
+        def _skip_fresh(key: str) -> bool:
+            return key in fresh_keys and observed[key] in {"missing", "invalid"}
+
+        entries_need_write = any(_needs_observe(key, original) for key, original in known.items() if not _skip_fresh(key))
         next_after = rows[-1][0] if rows else ""
         if not entries_need_write and (not scan or (not force and not invalid and not complete)):
             current_rows = None
@@ -845,13 +847,13 @@ class RecoveryPendingIndex:
                 current_row = current_rows.get(key)
                 if original != current_row or (original is None and not new_row_safe):
                     continue
-                if key in unindexed_fresh and observed[key] in {"missing", "invalid"}:
+                if _skip_fresh(key):
                     continue
                 if _needs_observe(key, current_row):
                     version, pending = self._observe(db, kind, key, observed[key], current_row)
                 else:
                     version, pending = current_row[0], current_row[1]
-                if key not in unindexed_fresh:
+                if key not in fresh_keys:
                     audited.append((key, version, pending))
             if db_after != next_after:
                 self._set(db, f"audit_{kind}", next_after)
