@@ -98,6 +98,7 @@ class _StopTargets:
         "root_attempts",
         "stop_attempts",
         "pending_input_cleanup",
+        "pending_authority_close",
         "stop_id",
     )
 
@@ -125,6 +126,7 @@ class _StopTargets:
             if isinstance(row, (list, tuple)) and len(row) == 3 and row[1] and row[2]
         )
         self.pending_input_cleanup: set[tuple[str, str, str]] = set()
+        self.pending_authority_close: dict[str, dict] = {}
         self.stop_id = str(stop_id or "")
 
 
@@ -262,7 +264,122 @@ def defer_stop_empty_task_input_cleanup(task_id, thread_id, run_id) -> bool:
     return True
 
 
+# LLM: 只认连接准入在事务开始前被拒（可重试且未开始）这一种；执行权冲突、结构性库错误与须离线恢复的库都不在此列。
+# 函数用途: 判断一次原执行权关闭失败是否可登记为停止车道的待重做义务。
+def deferrable_authority_close_error(exc: BaseException) -> bool:
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    return (isinstance(exc, RuntimeDatabaseDeferred) and exc.retryable is True
+            and exc.effect_outcome == "not_started")
+
+
+# LLM: 显式标为不可重试的暂缓（如原控制者才能恢复、物理关闭未确认）虽带 SQLITE_BUSY 也不能续等，须如实失败。
+# 函数用途: 判断一次库或锁错误是否只是可重试的暂忙。
+def retryable_stop_busy(exc: BaseException) -> bool:
+    return isinstance(exc, BlockingIOError) or (
+        sqlite_error_details(exc).get("category") == "busy" and getattr(exc, "retryable", True) is not False)
+
+
+# LLM: 重做的主资源清理与首次的子代清理分开登记（同一目标的两次清理不能互相覆盖确认结果）：派生键是原 ID 加固定后缀
+#   "/authority_close"；请求 ID 是请求文件名，不含 "/"。
+# 函数用途: 返回延后的执行权关闭所起清理在本进程清理登记表里的键。
+def stop_authority_close_key(target_id: str) -> str:
+    return f"{target_id}/authority_close"
+
+
+# LLM: 只在本次停止的冻结作用域内登记：原目标须是首次受理的候选，已知的精确代次须在冻结的 stop_attempts 里（已晋升根
+#   无热请求绑定时代次留空，重做时按冻结的 stop_attempts 核对）。登记成功表示关闭原执行权与冻结主资源改由停止车道在原
+#   补证窗口内重做，调用方不再记 acted_partial；任何前提不满足都返回 False，调用方保持原来的未确认处理。
+# 函数用途: 把一次可重试的原执行权关闭拒绝登记为本次停止的待重做义务。
+def defer_stop_authority_close(exc, *, target_id, mode, thread_id, task_id, binding=None, link_status="",
+                               process_session_ids=None) -> bool:
+    targets = _ACTIVE_TARGETS.get()
+    if (targets is None or not deferrable_authority_close_error(exc) or not targets.stop_attempts
+            or not target_id or not thread_id or not task_id or target_id in targets.pending_authority_close):
+        return False
+    run_id = attempt_id = ""
+    if binding is not None:
+        run_id, attempt_id = str(binding.get("agent_run_id") or ""), str(binding.get("attempt_id") or "")
+        if not run_id or not attempt_id or (run_id, attempt_id) not in targets.stop_attempts:
+            return False
+    if mode == "promoted":
+        if (task_id != target_id or target_id not in targets.candidates["roots"]
+                or link_status not in {"interrupted", "cancelled"} or process_session_ids is not None):
+            return False
+    elif mode != "unpromoted" or not run_id or target_id not in targets.candidates["requests"]:
+        return False
+    targets.pending_authority_close[target_id] = {
+        "target": target_id, "mode": mode, "thread_id": thread_id, "task_id": task_id,
+        "agent_run_id": run_id, "attempt_id": attempt_id, "link_status": link_status if mode == "promoted" else "",
+        "input_cleanup": False,
+        "process_session_ids": None if process_session_ids is None else sorted(set(process_session_ids)),
+    }
+    return True
+
+
+# LLM: 执行权关闭已登记延后时，原任务还欠的空输入期限清理随关闭一起重做（关闭前不知道原 run，不能另记输入清理）。
+# 函数用途: 给已登记的已晋升根执行权关闭重做附上空输入期限清理。
+def defer_stop_authority_close_inputs(task_id) -> bool:
+    targets = _ACTIVE_TARGETS.get()
+    entry = None if targets is None else targets.pending_authority_close.get(task_id)
+    if entry is None or entry["mode"] != "promoted":
+        return False
+    entry["input_cleanup"] = True
+    return True
+
+
+_AUTHORITY_CLOSE_ENTRY_KEYS = frozenset({
+    "target", "mode", "thread_id", "task_id", "agent_run_id", "attempt_id", "link_status", "input_cleanup",
+    "process_session_ids",
+})
+
+
+# LLM: 合并登记与读盘校验共用：原目标须是首次受理的候选，精确代次须在冻结的 stop_attempts 或原首领激活见证里；
+#   只有已晋升根可留空代次（由重做时按本线程冻结的 stop_attempts 核对）。首领进程选择是落盘的有序 ID，不读本次调用上下文。
+# 函数用途: 判断一条待重做的执行权关闭登记是否仍落在原冻结范围内。
+def _valid_authority_close_entry(manifest, entry) -> bool:
+    if type(entry) is not dict or set(entry) != _AUTHORITY_CLOSE_ENTRY_KEYS:
+        return False
+    target, thread_id, task_id = entry["target"], entry["thread_id"], entry["task_id"]
+    run_id, attempt_id, ids = entry["agent_run_id"], entry["attempt_id"], entry["process_session_ids"]
+    if (not _string_list([target, thread_id, task_id]) or type(run_id) is not str or type(attempt_id) is not str
+            or bool(run_id) != bool(attempt_id) or type(entry["input_cleanup"]) is not bool
+            or type(entry["link_status"]) is not str
+            or ids is not None and (not _string_list(ids) or ids != sorted(set(ids))
+                                    or len(ids) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS)):
+        return False
+    attempts = {tuple(row) for row in manifest.get("stop_attempts", ())}
+    if entry["mode"] == "promoted":
+        return (target == task_id and target in manifest["candidates"]["roots"] and ids is None
+                and thread_id in manifest["thread_ids"] and entry["link_status"] in {"interrupted", "cancelled"}
+                and ((thread_id, run_id, attempt_id) in attempts if run_id
+                     else any(row[0] == thread_id for row in attempts)))
+    claim = manifest.get("activated_first_claims", {}).get(target)
+    return (entry["mode"] == "unpromoted" and bool(run_id) and target in manifest["candidates"]["requests"]
+            and entry["link_status"] == "" and not entry["input_cleanup"]
+            and ((thread_id, run_id, attempt_id) in attempts if thread_id in manifest["thread_ids"]
+                 else claim is not None and (claim[0], claim[3], claim[4]) == (thread_id, run_id, attempt_id)))
+
+
+# 函数用途: 把本次执行登记的执行权关闭重做并入清单；越界或不在原冻结范围的登记只能让清单收为不完整。
+def _merge_stop_authority_close(manifest, targets):
+    if not targets.pending_authority_close:
+        return manifest
+    merged = {entry["target"]: entry for entry in manifest.get("pending_authority_close", ())}
+    for target_id, entry in targets.pending_authority_close.items():
+        merged.setdefault(target_id, dict(entry))
+    entries = [merged[target_id] for target_id in sorted(merged)]
+    valid = [entry for entry in entries if _valid_authority_close_entry(manifest, entry)]
+    if len(valid) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+        return _with_delivery_failure(manifest, "authority_close", "target_limit")
+    result = {**manifest, "pending_authority_close": valid} if valid else manifest
+    if len(valid) != len(entries):
+        return _with_delivery_failure(result, "authority_close", "original_scope_unverified")
+    return result
+
+
 def merge_stop_input_cleanup(manifest, targets):
+    manifest = _merge_stop_authority_close(manifest, targets)
     if not targets.pending_input_cleanup:
         return manifest
     merged = {tuple(row) for row in manifest.get("pending_input_cleanup", ())} | targets.pending_input_cleanup
@@ -963,12 +1080,13 @@ def refresh_stop_input_cleanup(agent, scope, manifest, *, expired):
                     input_dependency_access(owner).schedule(task_id)
                     if repo.input_deadline_wakes(task_id):
                         pending.append(ref)
-            except Exception as exc:  # 只有原清理的暂忙可续核，不能忽略其他故障。
-                detail = sqlite_error_details(exc)
-                if isinstance(exc, BlockingIOError) or detail.get("category") == "busy":
+            except Exception as exc:  # 只有原清理可重试的暂忙可续核，不能忽略其他故障。
+                if retryable_stop_busy(exc):
                     pending.append(ref)
                 else:
-                    failed = detail.get("sqlite_errorname") or type(exc).__name__
+                    reason = getattr(exc, "reason", None)
+                    failed = (reason if isinstance(reason, str) and reason
+                              else sqlite_error_details(exc).get("sqlite_errorname") or type(exc).__name__)
                     logger.warning("GATEWAY_STOP_INPUT_CLEANUP_UNVERIFIED task_id=%s reason=%s", task_id, failed)
     if pending == manifest["pending_input_cleanup"]:
         return manifest
@@ -978,6 +1096,52 @@ def refresh_stop_input_cleanup(agent, scope, manifest, *, expired):
     else:
         result.pop("pending_input_cleanup")
     return _with_delivery_failure(result, "input_cleanup", failed) if failed else result
+
+
+# LLM: 只在停止车道或同 ID 重试的原操作锁内运行，只处理首次受理时登记的原目标：主链当前代次与登记不符（含后台换代）
+#   按冲突收为未确认，不改投新代；关闭生效前遇到可重试的准入拒绝或锁忙的项留到下一拍，其余错误（含不可重试的暂缓，
+#   保留其原因）与原补证窗口到期都记 authority_close 失败。主资源一旦冻结并交出清理，该项不再重做（不会二次关闭或
+#   二次提交清理）：仍欠的空输入期限清理交回 pending_input_cleanup 按原规则续核，其余后续失败直接收为未确认。
+# 函数用途: 推进停止回执里延后的原执行权关闭与主资源冻结，返回更新后的清单。
+def refresh_stop_authority_close(agent, scope, manifest, *, expired):
+    from .control_service import _redo_stop_authority_close, _request_agent_for_scope
+
+    entries = manifest["pending_authority_close"]
+    failed, pending, owed = None, [], []
+    if expired:
+        failed = "window_expired"
+    else:
+        owner = _request_agent_for_scope(agent, scope)
+        attempts = {tuple(row) for row in manifest.get("stop_attempts", ())}
+        for entry in entries:
+            try:
+                inputs, failure = _redo_stop_authority_close(owner, entry, attempts)
+            except Exception as exc:  # 关闭生效前：只有可重试的准入拒绝与锁忙可续核，不能忽略其他故障。
+                if retryable_stop_busy(exc):
+                    pending.append(entry)
+                    continue
+                reason = getattr(exc, "reason", None)
+                inputs, failure = None, (reason if isinstance(reason, str) and reason
+                                         else sqlite_error_details(exc).get("sqlite_errorname") or type(exc).__name__)
+            if failure:
+                failed = failure
+                logger.warning("GATEWAY_STOP_AUTHORITY_CLOSE_UNVERIFIED target=%s reason=%s", entry["target"], failure)
+            if inputs is not None:
+                owed.append(tuple(inputs))
+    if pending == entries:
+        return manifest
+    result = dict(manifest)
+    if pending:
+        result["pending_authority_close"] = pending
+    else:
+        result.pop("pending_authority_close")
+    if owed:
+        merged = {tuple(row) for row in result.get("pending_input_cleanup", ())} | set(owed)
+        if len(merged) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
+            result = _with_delivery_failure(result, "input_cleanup", "target_limit")
+        else:
+            result["pending_input_cleanup"] = [list(row) for row in sorted(merged)]
+    return _with_delivery_failure(result, "authority_close", failed) if failed else result
 
 
 def refresh_stop_runner_freeze(agent, scope, manifest):
@@ -1057,6 +1221,17 @@ class _StopRunnerFreezeDeadlineReached(_StopRunnerFreezeUnavailable):
     """停止冻结扫描在收敛期限内未消费完所有根/任务，须保留 pending 语义继续复核。"""
 
     pending_canonical_commit = True
+
+
+# LLM: 与上方未结 attempt 读取同型：库读不可用统一交给 refresh_stop_runner_freeze 按原因分辨暂态与永久（暂忙记待补采）。
+# 函数用途: 在 runner 冻结扫描里读一行运行库记录，读不出时报冻结暂不可用。
+def _runner_freeze_read(read, key):
+    try:
+        return read(key)
+    except (BlockingIOError, sqlite3.Error) as exc:
+        raise _StopRunnerFreezeUnavailable(
+            f"subagent runtime read unavailable: {getattr(exc, 'sqlite_errorname', type(exc).__name__)}"
+        ) from exc
 
 
 def _freeze_descendant_runners(owner, roots, refs, *, window=None, deadline=None):
@@ -1146,13 +1321,14 @@ def _freeze_descendant_runners(owner, roots, refs, *, window=None, deadline=None
                 if (not active and not sessions
                         and (task.status not in SUBAGENT_ENDED_STATUSES or task.id in db_open)
                         and manager.runtime_db is not None):
-                    row = manager.runtime_db.agent_run_for_run_id(task.id)
+                    row = _runner_freeze_read(manager.runtime_db.agent_run_for_run_id, task.id)
                     active = row["current_attempt_id"] if row is not None else ""
                     if type(active) is not str:
                         raise ValueError("数据库子代执行轮身份损坏")
                 if active and not any(s.get("attempt_id") == active for s in sessions):
                     if window and active != old_attempt:
-                        row = manager.runtime_db.get_attempt(active) if manager.runtime_db is not None else None
+                        row = (_runner_freeze_read(manager.runtime_db.get_attempt, active)
+                               if manager.runtime_db is not None else None)
                         if row is None:
                             if task.runner_last_attempt_at > window[1]:
                                 continue
@@ -1258,7 +1434,7 @@ _STOP_MANIFEST_KEYS = frozenset({"schema", "frozen_at", "complete", "thread_ids"
                                  "pending_database_fence", "stop_started_at", "pending_runner_freeze", "stop_request_generations",
                                  "stop_roots", "pending_first_delivery", "stop_processes", "pty_refs", "pty_acted", "pty_exited",
                                  "late_proof_window_seconds", "pending_queue_coverage", "pending_input_cleanup",
-                                 "activated_first_claims"})
+                                 "activated_first_claims", "pending_authority_close"})
 
 
 # LLM: 冻结清单不参与输入摘要，读回时逐字段核类型与上限；坏清单按回执损坏拒绝，不能静默退化为“不限制”。
@@ -1390,6 +1566,12 @@ def validate_stop_manifest(value: object) -> None:
             or len({tuple(ref) for ref in refs}) != len(refs)
             or len({tuple(ref[1:]) for ref in refs}) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS):
         raise DataCorruptionError("gateway stop runner references are invalid")
+    if "pending_authority_close" in value:
+        closes = value["pending_authority_close"]
+        if (not started or type(closes) is not list or not 0 < len(closes) <= _STOP_MANIFEST_TARGET_LIMIT_RECORDS
+                or not all(_valid_authority_close_entry(value, entry) for entry in closes)
+                or len({entry["target"] for entry in closes}) != len(closes)):
+            raise DataCorruptionError("gateway pending authority close is invalid")
 
 
 # LLM: 首次执行中途结束（期限到或进程退出）时 acted 未知：重跑只补上仍在运行的候选；已带停止标记或已有终态的候选
@@ -1944,6 +2126,9 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
         pending.append(("manifest", "queue_coverage", list(STOP_PROOF_NAMES)))
     for task_id, _, _ in manifest.get("pending_input_cleanup", ()):
         pending.append(("root", task_id, ["terminal_committed", "capacity_released"]))
+    for entry in manifest.get("pending_authority_close", ()):
+        pending.append(("root" if entry["mode"] == "promoted" else "request", entry["target"],
+                        ["physical_exit", "terminal_committed", "capacity_released"]))
     proofs = {name: all(name not in missing for _kind, _id, missing in pending) for name in STOP_PROOF_NAMES}
     details = []
     for kind, target_id, missing in pending[:_STOP_PENDING_DETAIL_RECORDS]:
@@ -2219,7 +2404,7 @@ def _local_exit_blockers(target_id):
     reasons = []
     if is_interruptible_registered(conversation_request_interrupt_name(target_id)):
         reasons.append("interrupt_registered")
-    if cause := _cleanup_blocker(target_id):
+    if cause := _cleanup_blocker(target_id) or _cleanup_blocker(stop_authority_close_key(target_id)):
         reasons.append(cause)
     return reasons
 

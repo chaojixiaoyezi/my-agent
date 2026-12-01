@@ -132,6 +132,8 @@ from .stop_convergence import (
     active_stop_operation_id,
     allowed_stop_process_ids,
     allowed_stop_request_ids,
+    defer_stop_authority_close,
+    defer_stop_authority_close_inputs,
     defer_stop_empty_task_input_cleanup,
     first_claim_stop_process_ids,
     frozen_stop_request_delivery,
@@ -141,6 +143,7 @@ from .stop_convergence import (
     note_stop_target,
     report_cleanup_escape,
     run_tracked_cleanup,
+    stop_authority_close_key,
     stop_claim_allowed,
     stop_request_generation_allowed,
     stop_root_allowed,
@@ -214,6 +217,7 @@ class _MainTaskStop:
     task_link: object | None = None
     resources: object | None = None
     preparation_errors: tuple[str, ...] = ()
+    authority_deferred: bool = False
 
 
 # LLM: 回执状态只来自所有者隔离的 ConversationStore；控制路由先据此区分终态重放与写入中操作，再检查活动请求。
@@ -1289,8 +1293,9 @@ def _stop_selected_threads(agent, paths, scope, command, owner, thread_ids):
         if outcome.delivery_status != "unknown":
             return 0
         redo = (outcome.details or {}).get(STOP_REDO_PENDING_DETAIL)
-        if isinstance(redo, str) and redo:
-            deferred_cleanups.add(redo)
+        keys = [redo] if isinstance(redo, str) else redo
+        if isinstance(keys, list) and keys and all(isinstance(key, str) and key for key in keys):
+            deferred_cleanups.update(keys)
         elif outcome.error_code:
             # 精确执行已退出不能代替未纳入四证的资源或身份核验。
             failures.setdefault(outcome.error_code, outcome.message)
@@ -3842,7 +3847,8 @@ def _stop_unpromoted_main(
     binding_error: str,
 ) -> ConversationControlResult:
     request_id = _record_id(active)
-    redo_pending = False
+    redo_detail = None
+    authority_deferred = False
     try:
         if owner_agent is None or binding_error or not binding or _linked_conversation_task_id(active):
             raise ValueError("本请求缺少可确认的主执行身份")
@@ -3863,35 +3869,133 @@ def _stop_unpromoted_main(
                 raise ValueError("任务已晋升，不能按无持久任务停止")
             if store.goals.load(thread.thread_id, task_id=binding["task_id"]) is not None:
                 raise ValueError("任务已有持续目标，不能跳过目标控制")
-            selected = close_main_task_authority(
-                getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
-                owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
-                task_id=binding["task_id"], thread_id=thread.thread_id, binding=binding,
-            )
-            if selected is None:
-                raise ValueError("主执行链未受管理，资源归属无法确认")
             process_ids = first_claim_stop_process_ids(request_id)
-            if process_ids is not None:
+            try:
+                selected = close_main_task_authority(
+                    getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
+                    owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
+                    task_id=binding["task_id"], thread_id=thread.thread_id, binding=binding,
+                )
+            except sqlite3.Error as exc:
+                # 可重试准入拒绝且原代次已冻结时登记由停止车道重做关闭与主资源冻结（首领进程选择随登记落盘），孩子照常
+                #   在本锁内冻结；其余库错误按资源停止未确认返回，不再中断整轮停止。
+                from .logging import _report_gateway_side_effect_error
+
+                _report_gateway_side_effect_error("close_main_task_authority", request_id, exc)
+                authority_deferred = defer_stop_authority_close(
+                    exc, target_id=request_id, mode="unpromoted", thread_id=thread.thread_id,
+                    task_id=binding["task_id"], binding=binding, process_session_ids=process_ids,
+                )
+                if not authority_deferred:
+                    raise
+                selected = None
+            if selected is None and not authority_deferred:
+                raise ValueError("主执行链未受管理，资源归属无法确认")
+            if selected is not None and process_ids is not None:
                 selected = fast_replace(selected, attempt_id=binding["attempt_id"])
             resources = freeze_task_resources(
                 owner_agent, selected, request_id, related_request_ids=(binding["task_id"],),
                 process_session_ids=process_ids,
             )
         _cancel_request_execution(request_id, resources=resources)
-        if resources.unconfirmed:
-            redo_pending = resources.only_deferred
+        if authority_deferred or resources.unconfirmed:
+            if not resources.unconfirmed or resources.only_deferred:
+                # 两类重做同时欠着时两个登记键都要交出，任一未确认都不能改报成功。
+                keys = ([stop_authority_close_key(request_id)] if authority_deferred else []) + (
+                    [request_id] if resources.only_deferred else [])
+                redo_detail = keys[0] if len(keys) == 1 else keys
             raise ValueError("主资源冻结存在未确认项")
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        # 未确认只因子代理可重试步骤待重做时带结构化标记（值是锁外清理的登记键），停止回执收敛后据此改报成功。
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.Error):
+        # 未确认只因可重试步骤待重做（子代理准备，或已登记由停止车道重做的执行权关闭）时带结构化标记（值是锁外清理的
+        #   登记键），停止回执收敛后据此改报成功。
         return ConversationControlResult(
             "stop", False, "本轮中断已受理；任务资源停止尚未确认。", request_id=request_id,
             delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
-            details={STOP_REDO_PENDING_DETAIL: request_id} if redo_pending else None,
+            details={STOP_REDO_PENDING_DETAIL: redo_detail} if redo_detail else None,
         )
     return ConversationControlResult(
         "stop", True, "已受理停止请求，正在清理本任务资源。", request_id=request_id,
         delivery_status="accepted",
     )
+
+
+# LLM: 停止车道在原操作锁内调用，锁序同首次投递（CG→Goal→任务锁，MP-00）。只认首次受理冻结的精确代次：主链当前代次
+#   与登记（或本线程冻结的 stop_attempts）不符即按冲突上抛，后台换代不改投新代。已晋升根须仍是首投写下的链接状态；
+#   未晋升项若已被原 worker 以同一精确代次晋升为持久任务，一并关闭该任务链接并暂停其目标。关闭后按原选择（含落盘的
+#   首领进程 ID）冻结主资源，再补做欠下的空输入清理，最后交锁外清理，登记键与首次的子代清理分开。冻结之后的步骤一律
+#   不再上抛：调用方据此保证同一项不会二次关闭、二次提交清理；可重试的空输入清理交回原输入清理义务，其余后续失败随返回值收口。
+#   孩子已在首次投递时冻结并交给原清理，这里的批次只含主资源（空孩子清单取自任务资源模块，网关层不直接依赖子代理层）。
+# 函数用途: 重做一次因可重试准入拒绝而延后的原执行权关闭与主资源冻结，返回（仍欠的空输入清理登记，后续失败原因）。
+def _redo_stop_authority_close(owner_agent: object, entry: dict, attempts: set) -> tuple[list[str] | None, str]:
+    from ..conversation.input_dependencies import cancel_task_inputs
+    from ..conversation.task_resources import (
+        FrozenSubagentStops,
+        FrozenTaskResources,
+        close_main_task_authority,
+    )
+    from ..io.sqlite_connection import sqlite_error_details
+    from ..runtime_db.run_cancellation import RuntimeCancellationConflict, RuntimeCancellationTarget
+    from ..tooling import process_resource_stop as process_resources
+
+    store, repo = owner_agent.conversation_store, owner_agent.subagents.runtime_db
+    target_id, thread_id, task_id = entry["target"], entry["thread_id"], entry["task_id"]
+    owed_inputs = stopped = None
+    failure = ""
+    with owner_agent.subagents.creation_guard(), store.goals.transition_guard(thread_id):
+        with store.tasks.transition_guard(task_id):
+            row = repo.main_agent_run_for_task(task_id)
+            identity = ("", "") if row is None else (str(row["agent_run_id"] or ""), str(row["current_attempt_id"] or ""))
+            target = RuntimeCancellationTarget(task_id, "" if row is None else str(row["run_id"] or ""), *identity)
+            exact = (identity == (entry["agent_run_id"], entry["attempt_id"]) if entry["agent_run_id"]
+                     else (thread_id, *identity) in attempts)
+            if row is None or not exact:
+                raise RuntimeCancellationConflict(target, "original_attempt_changed")
+            link, error = store.tasks.load_report(task_id)
+            if error is not None or link is not None and link.thread_id != thread_id:
+                raise RuntimeCancellationConflict(target, "task_link_unverified")
+            if entry["mode"] == "promoted":
+                if link is None or link.status != entry["link_status"]:
+                    raise RuntimeCancellationConflict(target, "task_link_changed")
+            elif link is not None:
+                stopped = link
+                if link.status == "active":
+                    stopped = store.tasks.update_status({
+                        "task_id": task_id, "status": "cancelled" if task_id == target_id else "interrupted",
+                        "expected_status": "active",
+                    })
+                if stopped is None or stopped.status not in {"interrupted", "cancelled"}:
+                    raise RuntimeCancellationConflict(target, "task_link_changed")
+            selected = close_main_task_authority(
+                repo, owner_home=getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", ""),
+                task_id=task_id, thread_id=thread_id,
+                binding={"task_id": task_id, "run_id": target.run_id, "agent_run_id": identity[0],
+                         "attempt_id": identity[1]},
+            )
+            session_ids = entry["process_session_ids"]
+            scope = selected if session_ids is None else fast_replace(selected, attempt_id=identity[1])
+            main = process_resources.freeze_process_stop(
+                scope, **({} if session_ids is None else {"session_ids": frozenset(session_ids)}),
+            )
+            if entry["input_cleanup"]:
+                try:
+                    cancel_task_inputs(owner_agent, task_id)
+                except Exception as exc:  # noqa: BLE001 - 冻结后的步骤不能让本项重做
+                    if (not link.input_dependency_refs and isinstance(exc, sqlite3.Error)
+                            and sqlite_error_details(exc).get("category") == "busy"
+                            and getattr(exc, "retryable", True) is not False):
+                        owed_inputs = [task_id, thread_id, selected.run_id]
+                    else:
+                        failure = f"task_input_cancel:{type(exc).__name__}"
+        if stopped is not None:
+            try:
+                _pause_goal_for_stopped_task(store, stopped)
+            except Exception as exc:  # noqa: BLE001 - 冻结后的步骤不能让本项重做
+                failure = failure or f"goal_pause:{type(exc).__name__}"
+    resources = FrozenTaskResources(main, FrozenSubagentStops())
+    _cancel_request_execution(stop_authority_close_key(target_id), resources=resources)
+    if resources.unconfirmed:
+        failure = failure or "main_resource_freeze_unconfirmed"
+    return owed_inputs, failure
 
 
 # LLM: 所有停止写入与转向、供应商准入、确认及终态收口共用准确Gateway回合锁T；已持有T的调用方必须使用下方锁内辅助入口。
@@ -4088,17 +4192,25 @@ def _stop_active_task(
     _cancel_request_execution(
         task_id, resources=prepared.resources,
     )
-    if prepared.preparation_errors or (prepared.resources is not None and prepared.resources.unconfirmed):
-        # 未确认只因子代理可重试步骤待重做（没有准备错误或永久失败）时带结构化标记（值是锁外清理的登记键），
-        #   停止回执收敛后据此改报成功。
-        redo_pending = not prepared.preparation_errors and prepared.resources.only_deferred
-        authority_unconfirmed = any(error.startswith("authority_close:") for error in prepared.preparation_errors)
+    resources = prepared.resources
+    if prepared.preparation_errors or prepared.authority_deferred or (resources is not None and resources.unconfirmed):
+        # 未确认只因可重试步骤待重做（子代理准备，或已登记由停止车道重做的执行权关闭；没有准备错误或永久失败）时带
+        #   结构化标记（值是锁外清理的登记键），停止回执收敛后据此改报成功。
+        children_settled = resources is None or not resources.unconfirmed or resources.only_deferred
+        redo_pending = not prepared.preparation_errors and children_settled and (
+            prepared.authority_deferred or resources is not None and resources.only_deferred)
+        authority_unconfirmed = prepared.authority_deferred or any(
+            error.startswith("authority_close:") for error in prepared.preparation_errors)
         message = ("本轮已请求中断，但任务资源停止结果尚未确认。" if authority_unconfirmed
                    else "原执行轮已关闭，部分资源停止仍未确认；已选中的资源继续清理。")
+        # 两类重做同时欠着时两个登记键都要交出，任一未确认都不能改报成功。
+        redo_keys = ([stop_authority_close_key(task_id)] if prepared.authority_deferred else []) + (
+            [task_id] if resources is not None and resources.only_deferred else [])
         return ConversationControlResult(
             "stop", False, message,
             request_id=task_id, delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED",
-            details={STOP_REDO_PENDING_DETAIL: task_id} if redo_pending else None,
+            details={STOP_REDO_PENDING_DETAIL: redo_keys[0] if len(redo_keys) == 1 else redo_keys}
+            if redo_pending else None,
         )
     return ConversationControlResult(
         "stop",
@@ -4197,6 +4309,7 @@ def _prepare_main_task_stop(
     if not stop_claim_allowed(task_id, target):
         return _MainTaskStop()
     preparation_errors = []
+    authority_deferred = False
     with owner_agent.subagents.creation_guard():
         binding = _fresh_stop_runtime_binding(active.linked_request, scope)
         if binding:
@@ -4259,9 +4372,16 @@ def _prepare_main_task_stop(
                             binding=binding,
                         )
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-                        preparation_errors.append(f"authority_close:{type(exc).__name__}")
+                        # 链接已关闭后遇到可重试准入拒绝：登记由停止车道按冻结的精确代次重做关闭与主资源冻结，不记部分停止。
+                        authority_deferred = defer_stop_authority_close(
+                            exc, target_id=task_id, mode="promoted", thread_id=thread_id, task_id=task_id,
+                            binding=binding, link_status=stopped.status,
+                        )
+                        if not authority_deferred:
+                            preparation_errors.append(f"authority_close:{type(exc).__name__}")
                         if isinstance(exc, sqlite3.Error):
-                            note_stop_acted_partial()
+                            if not authority_deferred:
+                                note_stop_acted_partial()
                             from .logging import _report_gateway_side_effect_error
 
                             _report_gateway_side_effect_error("close_main_task_authority", task_id, exc)
@@ -4283,10 +4403,13 @@ def _prepare_main_task_stop(
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                         from ..io.sqlite_connection import sqlite_error_details
 
-                        # 无输入 refs 时剩下的只是原任务期限索引清理；已关闭的精确运行可留给停止车道。
-                        deferred = (resource_scope is not None and not current.input_dependency_refs
-                                    and sqlite_error_details(exc).get("category") == "busy"
-                                    and defer_stop_empty_task_input_cleanup(task_id, thread_id, resource_scope.run_id))
+                        # 无输入 refs 时剩下的只是原任务期限索引清理；已关闭的精确运行可留给停止车道，执行权关闭也已
+                        #   延后时随关闭一起重做。
+                        busy = (not current.input_dependency_refs and sqlite_error_details(exc).get("category") == "busy"
+                                and getattr(exc, "retryable", True) is not False)
+                        deferred = busy and (defer_stop_authority_close_inputs(task_id) if authority_deferred
+                                             else resource_scope is not None and defer_stop_empty_task_input_cleanup(
+                                                 task_id, thread_id, resource_scope.run_id))
                         if not deferred:
                             preparation_errors.append(f"task_input_cancel:{type(exc).__name__}")
                         if isinstance(exc, sqlite3.Error):
@@ -4296,13 +4419,14 @@ def _prepare_main_task_stop(
                     resources = freeze_task_resources(
                         owner_agent, resource_scope, task_id, related_request_ids=(_record_id(active.linked_request),),
                     )
-                    if resource_scope is None:
+                    if resource_scope is None and not authority_deferred:
+                        # 延后关闭的主链仍是受管主链，其 PTY 随重做冻结主资源处理，不走无受管主链的旧入口。
                         preparation_errors.extend(_request_unmanaged_pty_stop(owner_agent, thread_id, task_id))
             try:
                 _pause_goal_for_stopped_task(store, stopped)
             except (OSError, RuntimeError, ValueError) as exc:
                 preparation_errors.append(f"goal_pause:{type(exc).__name__}")
-    return _MainTaskStop(stopped, resources, tuple(preparation_errors))
+    return _MainTaskStop(stopped, resources, tuple(preparation_errors), authority_deferred)
 
 
 # LLM: 无受管主链时保留原精确 task/thread PTY 入口；异常只能标记未确认，不能丢弃已冻结的孩子清单。
