@@ -888,3 +888,20 @@ def test_warmed_scope_nonblocking_borrow_fails_fast_and_restores_busy_timeout(tm
             pytest.fail("index did not converge after non-blocking borrow test")
         rows, errs = store.threads.list_report(limit=50)
         assert not errs and rows[-1].thread_id == updated.thread_id
+
+
+def test_verified_display_dir_transition_allows_ext4_st_size_growth_only(tmp_path: Path) -> None:
+    root = tmp_path / "threads"
+    root.mkdir(parents=True, exist_ok=True)
+    root_key = sli_mod._resolved_display_root_key(root)
+    sli_mod.clear_display_dir_transitions(root)
+    try:
+        before = "100:200:4096:1000:1000"
+        after_grown = "100:200:8192:2000:2000"
+        after_new_inode = "100:201:8192:2000:2000"
+        sli_mod.record_display_dir_transition(root, before, after_grown)
+        assert sli_mod._is_verified_display_dir_transition(root_key, before, after_grown) is True
+        sli_mod.record_display_dir_transition(root, before, after_new_inode)
+        assert sli_mod._is_verified_display_dir_transition(root_key, before, after_new_inode) is False
+    finally:
+        sli_mod.clear_display_dir_transitions(root)

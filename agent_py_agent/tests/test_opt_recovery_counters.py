@@ -337,7 +337,7 @@ def test_clean_legacy_counters_migrate_without_unknown(tmp_path, failure, counte
 # LLM: 真实组合根绑定原能力配置文件；同一配置必须同时控制候选、prepare模型可见指令和正式树/恢复报告。
 # 函数用途: 复现筛选接线之后启动和恢复仍暗用默认4的残留。
 @pytest.mark.parametrize("limit,fused", [(0, False), (10, False), (2, True)])
-def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, monkeypatch, limit, fused):
+def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, monkeypatch, caplog, limit, fused):
     from types import SimpleNamespace
 
     from agent_py_agent.agent import core
@@ -377,6 +377,7 @@ def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, monke
     instruction = started.attributes["runner_recovery_preflight"]["runner_instruction"]
     assert ("不要继续自动重试" in instruction) is fused
     assert bool(_runner_retry_reason(task, 10, no_progress_attempt_limit=limit)) is (not fused)
+    assert not any("ProjectionStepsFailed" in record.getMessage() for record in caplog.records)
 
 
 # LLM: 沿真实prepare/result生成一次可重试失败；只写隔离临时目录，不调用模型或启动宿主。

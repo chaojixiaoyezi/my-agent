@@ -581,7 +581,7 @@ def _write_owner_agent_projection(manager: Any, task: SubAgentTask, projection: 
 # 函数用途: 登记子代理运行和代理引用；只有独立根运行才登记自己的任务行。
 def register_owner_runtime_indexes(manager: Any, task: SubAgentTask) -> None:
     home_paths = getattr(manager, "home_paths", None)
-    if home_paths is None:
+    if home_paths is None or not str(getattr(home_paths, "owner_home_dir", "") or "").strip():
         return
     owner_id = str(getattr(home_paths, "owner_id", "") or task.owner or getattr(manager, "owner_id", "") or "")
     task_id = str(task.root_id or task.id)

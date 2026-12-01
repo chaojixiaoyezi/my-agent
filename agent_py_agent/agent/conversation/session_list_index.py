@@ -105,7 +105,7 @@ def record_display_dir_transition(root: Path | str, before_stamp: str, after_sta
     after_parts = _parse_display_dir_stamp(after_stamp)
     if before_parts is None or after_parts is None or before_stamp == after_stamp:
         return
-    if before_parts[:3] != after_parts[:3]:
+    if before_parts[:2] != after_parts[:2]:
         return
     root_key = _resolved_display_root_key(root)
     edge = (before_stamp, after_stamp)
@@ -143,7 +143,7 @@ def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, curr
         return False
     if meta_dir_stamp == current_dir_stamp:
         return True
-    if meta_parts[:3] != current_parts[:3]:
+    if meta_parts[:2] != current_parts[:2]:
         return False
     with _DISPLAY_DIR_TRANSITIONS_LOCK:
         state = _DISPLAY_DIR_TRANSITIONS.get(root_key)

@@ -72,12 +72,12 @@ class _Counter:
         monkeypatch.setattr(sqlite_probe, "_opened_sqlite_header", probe)
 
 
-def _opener(path, read_only=False):
-    return lambda: sqlite_scope.connect_projection_sqlite(path, read_only=read_only, timeout=0)
+def _opener(path, read_only=False, timeout=0):
+    return lambda: sqlite_scope.connect_projection_sqlite(path, read_only=read_only, timeout=timeout)
 
 
-def _use(path, body=None, *, read_only=False, tag=TAG):
-    with sqlite_scope.scoped_connection(path, read_only, _opener(path, read_only), shared=tag) as conn:
+def _use(path, body=None, *, read_only=False, tag=TAG, timeout=0):
+    with sqlite_scope.scoped_connection(path, read_only, _opener(path, read_only, timeout=timeout), shared=tag) as conn:
         if body is None:
             return conn.execute("SELECT count(*) FROM proof").fetchone()[0]
         return body(conn)
@@ -376,7 +376,7 @@ def test_concurrent_borrowers_never_share_a_physical_connection(tmp_path):
     def worker():
         try:
             for _ in range(40):
-                _use(path, body)
+                _use(path, body, timeout=5)
         except BaseException as error:  # noqa: BLE001 交回主线程断言
             errors.append(error)
 

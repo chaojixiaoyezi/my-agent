@@ -11,15 +11,25 @@ from __future__ import annotations
 import sqlite3
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.agent_core import tool_model_generation as generation
 from agent_py_agent.agent.contracts.model_call_ledger import ModelCallLedger, ModelCallStartedParams
-from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import (
     scoped_connection,
     sqlite_connection_factory,
     sqlite_connection_scope,
 )
 from agent_py_agent.agent.settings import AgentConfig
+
+
+# 函数用途: 用例前后清理同进程别的测试留下的闲置与停放连接，避免占满进程级 SQLite 缓存名额。
+@pytest.fixture(autouse=True)
+def _retire_leftover_idle_connections():
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+    yield
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 
 def _lease(path):
