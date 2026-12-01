@@ -38,7 +38,7 @@ from ..concurrency.interrupt import (
     is_interrupted,
     register_interruptible,
 )
-from ..contracts.protocol_status import SUBAGENT_RECOVERY_CLOSED_STATUSES
+from ..contracts.protocol_status import SUBAGENT_ENDED_STATUSES
 from ..conversation.channels import redact_host_absolute_paths
 from ..conversation.compact import (
     ConversationCompactOptions,
@@ -4768,8 +4768,9 @@ def _status_view_indexed_tasks(
                 if status in _LIVE_SUBAGENT_EXECUTION_STATUSES:
                     live_subagents.append((link, payload))
                     continue
-                # 取消和完成先发布规范状态，再更新会话链接。仅以同 owner 的已关闭原代作展示判断。
-                if (status in SUBAGENT_RECOVERY_CLOSED_STATUSES and task_id != claimed_task_id
+                # 取消和完成先发布规范状态，再更新会话链接。仅以同 owner、无活动执行轮的已结束原代作展示判断。
+                # BLOCKED 链接按设计常驻活动集，等待父代或用户处理；它不在执行，不能让状态永久停在未知。
+                if (status in SUBAGENT_ENDED_STATUSES and task_id != claimed_task_id
                         and expected_owner and payload.get("owner") == expected_owner
                         and payload.get("runner_active_attempt_id") == ""):
                     continue
