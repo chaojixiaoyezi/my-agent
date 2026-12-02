@@ -302,13 +302,14 @@ def _partial_continuation_due(marker: dict[str, Any], current: float, last_attem
 
 
 # LLM: 只取本轮可观察的推进事实：保留扫描游标、动作数、storage各通道游标/完成集/待续集/本轮计数与三类分页维护回执；
-#   时刻键（*_at）、维护代次与压力快照不算推进。摘要只供到期判断比对，不作删除许可或领域状态。
+#   时刻键（*_at）、维护代次、压力快照与旧库改建事实回执（legacy_rebuild，是事实不是待办）不算推进。
+#   摘要只供到期判断比对，不作删除许可或领域状态。
 # 函数用途: 把partial维护本轮的推进事实压成可比对的摘要。
 def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, Any]) -> str:
     def settled(value):
         if isinstance(value, dict):
             return {key: settled(item) for key, item in value.items() if not (isinstance(key, str) and (
-                key.endswith('_at') or key in ('maintenance_epoch', 'pressure')))}
+                key.endswith('_at') or key in ('maintenance_epoch', 'pressure', 'legacy_rebuild')))}
         if isinstance(value, (list, tuple)):
             return [settled(item) for item in value]
         return value
@@ -1741,6 +1742,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     pacing = {key: raw.pop(key) for key in ('catchup_rounds', 'paused_for_headroom')}
                 else:
                     raw = lane(request)
+                # 旧 auto_vacuum=0 大库尚未改建的持久事实回执：原样转入维护报告（附加键），不是待办，不进通道合同校验。
+                if isinstance(raw, dict) and isinstance(raw.get('legacy_rebuild'), dict):
+                    pacing['legacy_rebuild'] = raw.pop('legacy_rebuild')
             else:
                 raw = lane(request)
             receipt = validate_lane_receipt(raw)
@@ -1762,6 +1766,17 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 deferred_reason=receipt.get('deferred_reason'), item_errors=len(receipt.get('errors') or ()))
             return {key: receipt[key] for key in ('cursor', 'complete', 'items', 'bytes')}
         return step
+
+    # LLM: 通道本拍运行过才更新该事实：带回执则原样覆盖，不带则表示已无需改建而移除；未运行的拍沿用上次（状态深拷贝自带）。
+    # 函数用途: 把 runtime_history 通道的旧库改建回执发布为 storage_maintenance.legacy_rebuild。
+    def publish_legacy_rebuild(state):
+        if 'runtime_history' not in lane_reports:
+            return
+        rebuild = lane_reports['runtime_history'].get('legacy_rebuild')
+        if rebuild is None:
+            state.pop('legacy_rebuild', None)
+        else:
+            state['legacy_rebuild'] = rebuild
 
     raw_entries, raw_ms = quota_max_entries, quota_max_ms
     quota_max_entries, quota_max_ms = _quota_maintenance_budget(home, quota_max_entries, quota_max_ms)
@@ -1815,6 +1830,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state.pop('coordinator_lanes', None)
             state['preservation_lanes'] = {'ran': sorted(lane_reports), 'pending_kinds': lane_state['pending_kinds'],
                 'errors': lane_state['errors'], 'fallback_kinds': sorted(set(lane_fallbacks))}
+            publish_legacy_rebuild(state)
             state['continuation_pending'] = (state['continuation_pending'] or bool(lane_state['pending_kinds'])
                                              or bool(lane_state['errors']))
         state['pressure'] = pressure
@@ -2035,6 +2051,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     state.pop('deferred_reason', None)
     state['lane_fallback_kinds'] = sorted(set(lane_fallbacks))
     state['lane_reports'] = lane_reports
+    publish_legacy_rebuild(state)
     state['pressure'] = pressure
     state.pop('coordinator_deferred', None)
     # 无上限owner仍发布观察用量；一旦启动扫描，欠账须续到完成，不能遗留目录流至次日。
