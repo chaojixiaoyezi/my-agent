@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1994,
+  "count": 1996,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11594,6 +11594,22 @@
       "unit": "秒",
       "category": "其它",
       "description": "补收口宽限下限（秒）：只处理尝试结束超过该时长的记录，避免和刚结束、正在收口的回合抢。"
+    },
+    {
+      "name": "_ARCHIVE_ERROR_SAMPLE_LIMIT",
+      "file": "agent_py_agent/agent/runtime_db/runtime_archive.py",
+      "value": 5,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_SEGMENT_CACHE_MEMBERS",
+      "file": "agent_py_agent/agent/runtime_db/runtime_archive.py",
+      "value": 0,
+      "unit": "个成员",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_TREE_ESTIMATED_ROWS",
