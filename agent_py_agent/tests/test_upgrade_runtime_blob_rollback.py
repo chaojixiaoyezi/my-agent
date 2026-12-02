@@ -397,6 +397,19 @@ def test_unfenced_7e9ce4b0b_snapshot_establishes_fence_on_partial_and_restores_o
             result_envelope={"idx": idx, "data": list(range(50))},
             redacted_input={"idx": idx},
         )
+    assert _read_metadata(repo.db_path)["schema_generation"] == "2"
+    # Strip R1 fence metadata to simulate an unfenced pre-R1 7e9ce4b0b snapshot.
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM metadata WHERE key IN "
+            "('tool_result_blob_generation_owner', 'tool_result_blob_prior_schema_generation')"
+        )
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES ('schema_generation', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        conn.commit()
     _checkpoint_wal(repo.db_path)
     # 模拟未打标的 7e9ce4b0b 副本：schema_generation 仍是 '1'，无 owner 键。
     assert _read_metadata(repo.db_path) == {"schema_generation": "1"}
