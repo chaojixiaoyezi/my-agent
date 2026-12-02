@@ -868,10 +868,25 @@ def test_b1_public_root_stat_error_is_retried_not_cached_as_missing(home, monkey
         return ({entry.name for entry in snapshot.enabled_entries() if entry.source == "shared"},
                 [error.code for error in snapshot.errors if error.source == "shared"])
 
-    with monkeypatch.context() as patch:
-        patch.setattr(skill_service, "_discover_root", arm_then_discover)
-        patch.setattr(os, "stat", flaky(real_stat))
-        patch.setattr(os, "lstat", flaky(real_lstat))
-        first = service.snapshot_for()
+    # 函数用途: 在注错窗口内取一次快照（只对共享根首次 stat/lstat 失败一次）。
+    def faulted_snapshot():
+        armed.clear()
+        fired.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(skill_service, "_discover_root", arm_then_discover)
+            patch.setattr(os, "stat", flaky(real_stat))
+            patch.setattr(os, "lstat", flaky(real_lstat))
+            return service.snapshot_for()
+
+    first = faulted_snapshot()
     assert fired and view(first) == (set(), ["SKILL_READ_FAILED"])
     assert [view(service.snapshot_for()) for _ in range(3)] == [(names, [])] * 3
+    # 已预热且公开代次切换后：故障帧沿用上一份完整条目并附本轮错误，不确认新代次；下一次健康调用恢复并确认。
+    _write_skill(shared, "epsilon", "d")
+    confirmed = service._public_generation
+    target_generation = skill_service.bump_public_skill_generation()
+    degraded = faulted_snapshot()
+    assert fired and view(degraded) == (names, ["SKILL_READ_FAILED"])
+    assert service._public_generation == confirmed != target_generation
+    assert view(service.snapshot_for()) == (names | {"epsilon"}, [])
+    assert service._public_generation == target_generation
