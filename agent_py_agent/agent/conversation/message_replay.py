@@ -33,6 +33,8 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
     identity: tuple[int, int] | None
     addresses: tuple[MessageRowAddress, ...]
     interrupt_check: Callable[[], bool] | None = None
+    # 选择时热文件在整段会话中的起点（虚拟坐标）；热inode被合法冷转替换后据此在当前布局中定位原行。
+    hot_base: int = 0
 
     # LLM: 不读文件或正文，条数只来自已验证选择结果。
     # 函数用途: 返回冻结范围的消息数量。
@@ -52,6 +54,8 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
             iterator.close()
 
     # LLM: 正文每次重新解析，原inode与固定尾界必验；append合法，改写/截短不能成为新冻结来源。
+    #   热inode已换时只接受合法冷转（布局hot_base前进）：经当前完整会话按虚拟坐标逐行核原hash后沿用原快照；
+    #   其它换文件、截短或改写仍按原代次来源损坏拒绝，并带结构化不变量字段。
     # 函数用途: 用一个短生命周期FD顺序重放选中行，取消或读取失败时关闭文件。
     def __iter__(self):
         from .compact_guard import raise_if_compact_interrupted
@@ -61,21 +65,23 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
             return
         with self.path.open('rb') as handle:
             stat = os.fstat(handle.fileno())
-            if self.identity != (stat.st_dev, stat.st_ino):
-                raise DataCorruptionError('canonical message source changed during replay')
-            _validate_boundary(handle, self.through, stat.st_size)
-            for address in self.addresses:
+            moved = self.identity != (stat.st_dev, stat.st_ino)
+            if not moved:
+                _validate_boundary(handle, self.through, stat.st_size)
+                for address in self.addresses:
+                    raise_if_compact_interrupted(self.interrupt_check)
+                    handle.seek(address.offset)
+                    raw = handle.read(address.length)
+                    if len(raw) != address.length or hashlib.sha256(raw).digest() != address.digest:
+                        raise replay_source_changed(self.thread_id)
+                    row = _message_from_line(raw, self.thread_id)
+                    del raw
+                    raise_if_compact_interrupted(self.interrupt_check)
+                    yield row
+                    del row
                 raise_if_compact_interrupted(self.interrupt_check)
-                handle.seek(address.offset)
-                raw = handle.read(address.length)
-                if len(raw) != address.length or hashlib.sha256(raw).digest() != address.digest:
-                    raise DataCorruptionError('canonical message source changed during replay')
-                row = _message_from_line(raw, self.thread_id)
-                del raw
-                raise_if_compact_interrupted(self.interrupt_check)
-                yield row
-                del row
-            raise_if_compact_interrupted(self.interrupt_check)
+        if moved:
+            yield from replay_through_current_layout(self, self.hot_base, self.hot_base)
 
     # LLM: 值比较仅为原序列调用者兼容；不缓存比较读出的正文，线程/覆盖权不由相等运算决定。
     # 函数用途: 保持与既有tuple/list结果的逐值比较行为。
@@ -103,6 +109,47 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
     def validate(self):
         for _row in self:
             pass
+
+
+# 冻结行来源稳定性的不变量名：重放时原行须在原代次来源中逐字节复现。
+_STABLE_REPLAY_INVARIANT = "stable_source_during_replay"
+
+
+# LLM: 冷转只把热前缀原字节搬入冷段并抬高hot_base（只增不减），整段会话虚拟坐标上的字节不变；
+#   选择复核、快照重放与首次种子物化共用本判定：前进即合法冷转，未前进的换文件/截短/改写仍是来源变化。
+# 函数用途: 判断当前会话布局是否已被合法冷转推进到冻结起点之后。
+def transcript_layout_advanced(frozen_base: int, current_base: int) -> bool:
+    return current_base > frozen_base
+
+
+# 函数用途: 构造带结构化字段的重放期来源变化错误，消息文本保持原合同。
+def replay_source_changed(thread_id: str) -> DataCorruptionError:
+    return DataCorruptionError('canonical message source changed during replay', record_family='conversation.messages',
+                               invariant=_STABLE_REPLAY_INVARIANT, record_key=f'thread:{thread_id}')
+
+
+# LLM: 读取器打开时自证清单与热FD同代一致，不取写锁（重放可能发生在持锁调用方内）；冷段与热尾按虚拟坐标
+#   逐行核原hash、长度与冻结尾界，全部一致才沿用原快照，不重新选择、不改变行集或顺序；任一不符即来源变化。
+# 函数用途: 原热文件被合法冷转替换后，经当前完整会话布局按虚拟坐标重放冻结行；address_base为地址所在坐标起点。
+def replay_through_current_layout(rows: MessageSnapshotRows, frozen_base: int, address_base: int):
+    from .compact_guard import raise_if_compact_interrupted
+    from .message_scan import TranscriptReader
+
+    with TranscriptReader(rows.path) as reader:
+        if not transcript_layout_advanced(frozen_base, reader.base) or address_base + rows.through > reader.end:
+            raise replay_source_changed(rows.thread_id)
+        for address in rows.addresses:
+            raise_if_compact_interrupted(rows.interrupt_check)
+            reader.seek(address_base + address.offset)
+            raw = reader.read(address.length)
+            if len(raw) != address.length or hashlib.sha256(raw).digest() != address.digest:
+                raise replay_source_changed(rows.thread_id)
+            row = _message_from_line(raw, rows.thread_id)
+            del raw
+            raise_if_compact_interrupted(rows.interrupt_check)
+            yield row
+            del row
+        raise_if_compact_interrupted(rows.interrupt_check)
 
 
 # LLM: 磁盘来源只保留地址；已有内存序列沿原对象引用，不能把一遍迭代器当可重放来源。

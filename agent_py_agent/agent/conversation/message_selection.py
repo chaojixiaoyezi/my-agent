@@ -17,9 +17,15 @@ from types import MappingProxyType
 
 from ..common.cache_freshness import cache_stat_signature
 from ..runtime_errors import DataCorruptionError
-from .compact_guard import raise_if_compact_interrupted
+from .compact_guard import ConversationCompactError, raise_if_compact_interrupted
 from .display_checkpoint import is_display_checkpoint
-from .message_replay import MessageRowAddress, MessageSnapshotRows
+from .message_replay import (
+    MessageRowAddress,
+    MessageSnapshotRows,
+    replay_source_changed,
+    replay_through_current_layout,
+    transcript_layout_advanced,
+)
 from .message_scan import (
     TRANSCRIPT_ROTATE_BYTES,
     TranscriptColdSegmentMissing,
@@ -99,7 +105,7 @@ def _prefix_hasher(handle, through: int):
     while remaining:
         raw = handle.read(min(65536, remaining))
         if not raw:
-            raise DataCorruptionError("canonical message source changed during selection")
+            raise _selection_source_changed("")
         digest.update(raw)
         remaining -= len(raw)
     return digest
@@ -131,7 +137,7 @@ def _source_digest(handle, through, index):
     while remaining:
         raw = handle.read(min(65536, remaining))
         if not raw:
-            raise DataCorruptionError("canonical message source changed during selection")
+            raise _selection_source_changed("")
         digest.update(raw)
         remaining -= len(raw)
     return digest.digest()
@@ -167,7 +173,7 @@ class _SelectionRow(MessageLogEntry):
             handle.seek(position.address.offset)
             raw = handle.read(position.address.length)
             if hashlib.sha256(raw).digest() != position.address.digest:
-                raise DataCorruptionError("canonical message source changed during selection")
+                raise _selection_source_changed(position.thread_id)
             import json
 
             loaded = MessageLogEntry.from_dict(json.loads(raw))
@@ -259,7 +265,7 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
             offset = handle.tell()
             raw = handle.readline(through - offset)
             if not raw.endswith(b"\n"):
-                raise DataCorruptionError("canonical transcript truncated during source scan")
+                raise _selection_source_changed("", "canonical transcript truncated during source scan")
             digest.update(raw)
             number += 1
             position, row_size = _position_line(path, raw, number, offset, errors)
@@ -332,9 +338,11 @@ def _persist_positions(path, identity, entries, through, digest, persisted):
                              persisted if done else None)
 
 
-# LLM: 无interrupt时复用index刚核验的digest，不在factory前额外hash；所有callback后及final仍核原范围的摘要：
-#   可信代次经本进程已登记纯追加接上当前代次且尾锚一致时由缓存哈希状态续算（O(新字节)），否则完整重哈希。
-# 函数用途: 用增量索引筛选非display地址，保留损坏、范围和取消合同，避免两遍全量JSON解析。
+# LLM: 边界三元组（热inode/完整尾界/清单）读不一致或尾界读失败时，在冷转写方持有的同一把消息写锁下重读一致边界；
+#   选择期间失败则同锁复核布局：hot_base未前进即原代次真实变化/损坏，原错误（带结构化字段）照常上抛；已被合法冷转
+#   推进时按锁内新边界对同一视图重选一次（覆盖视图走新热尾，未覆盖视图走冷热完整回退，均为原视图的一致快照）。
+#   重选期间布局再次前进则以既有COMPACT_SOURCE_CHANGED有界结束；全程只读本地字节，不重放模型或工具工作。
+# 函数用途: 用增量索引筛选非display地址，保留损坏、范围和取消合同，并把合法冷转与来源损坏区分开。
 def select_message_snapshot(
     messages, thread_id: str, *, selector_factory: MessageSelectorFactory | None = None,
     exclude_message_ids: frozenset[str] = frozenset(),
@@ -346,6 +354,59 @@ def select_message_snapshot(
     from .message_scan import transcript_manifest
 
     manifest = transcript_manifest(path)
+    boundary = (identity, through, errors, manifest)
+    if errors or identity != _file_identity(path):
+        boundary = _locked_snapshot_boundary(messages, thread_id, path)
+    try:
+        return _select_at_boundary(
+            path, thread_id, boundary, selector_factory, exclude_message_ids, exclude_through_message_ids,
+            retain_limit, interrupt_check,
+        )
+    except DataCorruptionError:
+        advanced = _advanced_snapshot_boundary(messages, thread_id, path, boundary)
+        if advanced is None:
+            raise
+        logger.warning("TRANSCRIPT_SELECTION_LAYOUT_ADVANCED thread=%s op=reselect", thread_id)
+    try:
+        return _select_at_boundary(
+            path, thread_id, advanced, selector_factory, exclude_message_ids, exclude_through_message_ids,
+            retain_limit, interrupt_check,
+        )
+    except DataCorruptionError as exc:
+        if _advanced_snapshot_boundary(messages, thread_id, path, advanced) is None:
+            raise
+        logger.warning("TRANSCRIPT_SELECTION_LAYOUT_ADVANCED thread=%s op=source_changed", thread_id)
+        raise ConversationCompactError("Compact source changed", code="COMPACT_SOURCE_CHANGED") from exc
+
+
+# LLM: 与冷转写方同锁读取，锁内无冷转/追加进行，三元组属于同一布局；调用方均不持有该锁（锁不可重入）。
+# 函数用途: 在消息写锁下重读热inode、完整尾界与清单，得到一致的选择边界。
+def _locked_snapshot_boundary(messages, thread_id, path):
+    from ..common.json_io import locked_json_path
+
+    with locked_json_path(path):
+        identity = _file_identity(path)
+        through, errors = messages.complete_offset_report(thread_id)
+        manifest = transcript_manifest(path)
+    return identity, through, errors, manifest
+
+
+# LLM: 与重放/种子物化共用transcript_layout_advanced：只有锁内hot_base相对冻结边界前进才算合法冷转。
+# 函数用途: 选择失败后在写锁下复核布局，已前进时返回新的一致边界，否则返回None。
+def _advanced_snapshot_boundary(messages, thread_id, path, boundary):
+    frozen = boundary[3]
+    current = _locked_snapshot_boundary(messages, thread_id, path)
+    latest = current[3]
+    if transcript_layout_advanced(frozen['hot_base'] if frozen else 0, latest['hot_base'] if latest else 0):
+        return current
+    return None
+
+
+# LLM: 原选择主体：边界已一致，热inode后续变化由各处复核以带字段的来源变化报告，交上层同锁判定。
+# 函数用途: 在给定一致边界上按视图选择热尾或冷热完整回退快照。
+def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_message_ids,
+                        exclude_through_message_ids, retain_limit, interrupt_check):
+    identity, through, errors, manifest = boundary
     covers_checkpoint = getattr(exclude_message_ids, 'covers_checkpoint', None)
     if manifest is not None and not (callable(covers_checkpoint) and covers_checkpoint(manifest.get('checkpoint_id', ''))):
         return _select_segmented_snapshot(
@@ -353,11 +414,12 @@ def select_message_snapshot(
             exclude_through_message_ids=exclude_through_message_ids, retain_limit=retain_limit,
             interrupt_check=interrupt_check,
         )
-    through -= manifest['hot_base'] if manifest else 0
+    hot_base = manifest['hot_base'] if manifest else 0
+    through -= hot_base
     if errors:
         raise OSError("conversation transcript snapshot could not be read reliably")
     if identity != _file_identity(path):
-        raise DataCorruptionError("canonical message source changed during snapshot boundary read")
+        raise _selection_source_changed(thread_id, "canonical message source changed during snapshot boundary read")
     if identity is None:
         return _empty_message_snapshot(path, thread_id, selector_factory, exclude_through_message_ids, interrupt_check)
     before_callbacks = None
@@ -370,19 +432,19 @@ def select_message_snapshot(
         index = message_position_index(path, through, interrupt_check)
     except DataCorruptionError:
         if before_callbacks is not None:
-            _verify_selection_source(path, identity, through, before_callbacks)
+            _verify_selection_source(path, identity, through, before_callbacks, thread_id=thread_id)
         raise
     if before_callbacks is not None and before_callbacks != index.digest:
-        raise DataCorruptionError("canonical message source changed during selection")
+        raise _selection_source_changed(thread_id)
     if interrupt_check is not None:
-        _verify_selection_source(path, identity, through, index.digest, index)
+        _verify_selection_source(path, identity, through, index.digest, index, thread_id=thread_id)
     positions = _validated_positions(index, thread_id)
     if any(end not in positions for end in exclude_through_message_ids):
         raise OSError("legacy compact source boundary is missing from canonical history")
     covered_end = max((positions[end] for end in exclude_through_message_ids), default=-1)
     predicate = selector_factory(MappingProxyType(positions)) if selector_factory is not None else None
     if selector_factory is not None:
-        _verify_selection_source(path, identity, through, index.digest, index)
+        _verify_selection_source(path, identity, through, index.digest, index, thread_id=thread_id)
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
@@ -407,8 +469,18 @@ def select_message_snapshot(
         selected.extend(item.address for item in candidates if item.message_id not in covered)
         if (identity != _file_identity(path) or index.identity != identity
                 or _source_digest(handle, through, index) != index.digest):
-            raise DataCorruptionError("canonical message source changed during selection")
-    return MessageSnapshotRows(path, thread_id, through, identity, tuple(selected), interrupt_check)
+            raise _selection_source_changed(thread_id)
+    return MessageSnapshotRows(path, thread_id, through, identity, tuple(selected), interrupt_check, hot_base=hot_base)
+
+
+# 选择期间来源稳定性的不变量名：同一冻结边界内原字节须保持不变。
+_STABLE_SELECTION_INVARIANT = "stable_source_during_selection"
+
+
+# 函数用途: 构造带结构化字段的选择期来源变化错误，消息文本保持原合同。
+def _selection_source_changed(thread_id: str, message: str = "canonical message source changed during selection"):
+    return DataCorruptionError(message, record_family="conversation.messages", invariant=_STABLE_SELECTION_INVARIANT,
+                               record_key=f"thread:{thread_id}" if thread_id else "")
 
 
 # LLM: 索引覆盖的批量下降逐节点回调取消检查；普通集合覆盖仍走C层交集，结果与逐个成员判定相同。
@@ -428,7 +500,7 @@ def _empty_message_snapshot(path, thread_id, selector_factory, exclude_ends, int
         logger.warning("TRANSCRIPT_ABSENT_LEGACY_BOUNDARY_IGNORED thread=%s", thread_id)
     predicate = selector_factory(MappingProxyType({})) if selector_factory is not None else None
     if _file_identity(path) is not None:
-        raise DataCorruptionError("canonical message source changed during selection")
+        raise _selection_source_changed(thread_id)
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     return MessageSnapshotRows(path, thread_id, 0, None, (), interrupt_check)
@@ -437,32 +509,36 @@ def _empty_message_snapshot(path, thread_id, selector_factory, exclude_ends, int
 # LLM: 回调可能截断/替换/删除原路径，失败统一报告选择期间来源变化；合法尾追加只复核冻结前缀。
 #   index可信代次经已登记纯追加接到当前代次时以元数据+尾锚代替全量重哈希，否则仍完整重哈希。
 # 函数用途: 在扫描提前失败时仍按原identity/hash识别回调造成的损坏。
-def _verify_selection_source(path, identity, through, digest, index=None):
+def _verify_selection_source(path, identity, through, digest, index=None, *, thread_id=""):
     try:
         with path.open("rb") as handle:
             changed = identity != _file_identity(path) or _source_digest(handle, through, index) != digest
     except OSError as exc:
-        raise DataCorruptionError("canonical message source changed during selection") from exc
+        raise _selection_source_changed(thread_id) from exc
     if changed:
-        raise DataCorruptionError("canonical message source changed during selection")
+        raise _selection_source_changed(thread_id)
 
 
 # LLM: 仅无对象身份的JSON/UTF8坏行可跳过；model错误、跨thread、空ID及重复身份仍拒绝。
 # 函数用途: 构造完整非展示身份表，供范围锚点及legacy覆盖选择。
 def _validated_positions(index: _PositionIndex, thread_id: str) -> dict[str, int]:
     if any(model_only for _, _, model_only in index.errors):
-        raise DataCorruptionError("invalid canonical message row")
+        raise DataCorruptionError("invalid canonical message row", record_family="conversation.messages",
+                                  invariant="decodable_message_row", record_key=f"thread:{thread_id}")
     if index.errors:
         logger.warning("JSONL_ROW_SKIPPED context=conversation.messages.select thread=%s lines=%s",
                        thread_id, ','.join(str(number) for number, _, _ in index.errors))
     positions = {}
     for item in index.entries:
         if item.thread_id != thread_id:
-            raise DataCorruptionError("invalid canonical message row")
+            raise DataCorruptionError("invalid canonical message row", record_family="conversation.messages",
+                                      invariant="row_thread_identity", record_key=f"thread:{thread_id}")
         if item.is_display:
             continue
         if not item.message_id or item.message_id in positions:
-            raise DataCorruptionError("canonical message identities are missing or repeated")
+            raise DataCorruptionError("canonical message identities are missing or repeated",
+                                      record_family="conversation.messages", invariant="unique_message_identity",
+                                      record_key=f"thread:{thread_id}")
         positions[item.message_id] = len(positions)
     return positions
 
@@ -484,6 +560,7 @@ class _SegmentedMessageSnapshotRows(MessageSnapshotRows):
     layout_digest: bytes = b''
 
     # LLM: 允许同布局尾追加，不允许换布局、截短或改写；冷段核完整SHA，所选行再核自己的hash。
+    #   布局被合法冷转推进（hot_base前进）时与热路径快照共用replay_through_current_layout按原虚拟坐标逐行核hash重放。
     # 函数用途: 按逻辑地址重放冷热行，正文不驻留在快照对象中。
     def __iter__(self):
         raise_if_compact_interrupted(self.interrupt_check)
@@ -491,17 +568,21 @@ class _SegmentedMessageSnapshotRows(MessageSnapshotRows):
             return
         with TranscriptReader(self.path) as reader:
             stamp = os.fstat(reader.hot.fileno())
-            if (self.identity != (stamp.st_dev, stamp.st_ino)
-                    or self.layout_digest != _layout_digest(reader.manifest) or self.through > reader.end):
-                raise DataCorruptionError('canonical message source changed during replay')
-            _validate_boundary(reader, self.through, reader.end)
-            for address in self.addresses:
-                raise_if_compact_interrupted(self.interrupt_check)
-                reader.seek(address.offset)
-                raw = reader.read(address.length)
-                if hashlib.sha256(raw).digest() != address.digest:
-                    raise DataCorruptionError('canonical message source changed during replay')
-                yield _message_from_line(raw, self.thread_id)
+            moved = (self.identity != (stamp.st_dev, stamp.st_ino)
+                     or self.layout_digest != _layout_digest(reader.manifest))
+            if not moved:
+                if self.through > reader.end:
+                    raise replay_source_changed(self.thread_id)
+                _validate_boundary(reader, self.through, reader.end)
+                for address in self.addresses:
+                    raise_if_compact_interrupted(self.interrupt_check)
+                    reader.seek(address.offset)
+                    raw = reader.read(address.length)
+                    if hashlib.sha256(raw).digest() != address.digest:
+                        raise replay_source_changed(self.thread_id)
+                    yield _message_from_line(raw, self.thread_id)
+        if moved:
+            yield from replay_through_current_layout(self, self.hot_base, 0)
 
 
 # LLM: 布局只作为冻结证明，不授予覆盖；prepared读取器已经归一化为实际inode对应的旧/新布局。
@@ -547,7 +628,9 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
             if row is None or is_display_checkpoint(row):
                 continue
             if not row.message_id or row.message_id in positions:
-                raise DataCorruptionError('canonical message identities are missing or repeated')
+                raise DataCorruptionError('canonical message identities are missing or repeated',
+                                          record_family="conversation.messages", invariant="unique_message_identity",
+                                          record_key=f"thread:{thread_id}")
             positions[row.message_id] = len(positions)
             entries.append(MessageRowAddress(offset, len(raw), hashlib.sha256(raw).digest()))
         if gaps:
@@ -565,7 +648,7 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
             reader.seek(address.offset)
             raw = reader.read(address.length)
             if hashlib.sha256(raw).digest() != address.digest:
-                raise DataCorruptionError('canonical message source changed during selection')
+                raise _selection_source_changed(thread_id)
             row = _message_from_line(raw, thread_id)
             allowed = predicate(row) if predicate is not None else True
             if type(allowed) is not bool:
@@ -578,9 +661,9 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
         reader.cached = None
         if (_file_identity(path) != identity or _layout_digest(transcript_manifest(path)) != layout
                 or _surviving_source_digest(reader, gaps, interrupt_check) != digest.digest()):
-            raise DataCorruptionError('canonical message source changed during selection')
+            raise _selection_source_changed(thread_id)
         return _SegmentedMessageSnapshotRows(path, thread_id, reader.end, identity, tuple(selected),
-                                             interrupt_check, layout)
+                                             interrupt_check, hot_base=reader.base, layout_digest=layout)
 
 
 # LLM: 只跳首次扫描已确认的缺口；其它范围仍逐字节复核，复核时新增丢失或损坏不得被吞掉。
