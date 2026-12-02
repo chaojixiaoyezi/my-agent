@@ -1668,6 +1668,22 @@
       "description": "单条 macOS Seatbelt 字符串字面量允许的最大 UTF-8 字节数（低于 TinyScheme 1024B 缓冲上限）。"
     },
     {
+      "name": "_GENERATION_HEAD_BYTES",
+      "file": "agent_py_agent/agent/audit/migration_slices.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "比例阈值",
+      "description": "源代次头部摘要覆盖的最大字节数（格式常量：只用于识别替换/重写，不是调优预算）。"
+    },
+    {
+      "name": "_SLICE_READ_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/audit/migration_slices.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每次从热源读取的块字节数（让步与预算检查的粒度）。"
+    },
+    {
       "name": "_AUDIT_RETENTION_MAX_BYTES",
       "file": "agent_py_agent/agent/audit/query.py",
       "value": 16777216,
