@@ -6,7 +6,9 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
+import stat
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -47,6 +49,9 @@ _RETIRE_CYCLE_KEY = "history_retire_cycle:tool_operations"
 _RETIRE_LAST_CYCLE_KEY = "history_retire_last_cycle:tool_operations"
 _RETIRE_SHADOW_CURSOR = "tool_operations_retire_shadow"
 _OFFLOAD_CURSOR = "tool_operations_offload"
+# 旧版本把损坏的 runtime.db（及其 WAL/SHM）整份改名为 runtime.db.corrupt.<秒> 留下；当前恢复链路用 .damaged-/.salvage-
+#   命名并由 salvage 状态引用，不在此列。
+_LEGACY_CORRUPT_BACKUP = re.compile(r"runtime\.db\.corrupt\.\d+(?:-wal|-shm|-journal)?")
 
 
 @contextmanager
@@ -603,6 +608,35 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         return result
 
 
+# LLM: B2 rtdb：旧版本留下的 runtime.db.corrupt.<秒> 副本（生产 936 MB）当前代码既不生成也不读取，一直占盘。只在活库健康时
+#   清理：本轮已按代际打开活库并跑完逻辑步骤（调用方保证），且没有恢复意图、没有 salvage 请求标记。保留期复用 trash_days
+#   （删掉的东西还能找回多久）。只按精确名称匹配 owner home 根下的普通文件（lstat 不跟随链接；换成链接时 unlink 只删链接），
+#   活库族文件（runtime.db、-wal、-shm、意图与标记）不可能匹配；每片至多删一个，单次列根目录、不递归。
+# 函数用途: 删除一个超过保留期的旧版损坏库副本，返回 (删除个数, 释放字节)。
+def _expire_legacy_corrupt_backup(db_path: Path, *, cutoff: float) -> tuple[int, int]:
+    from .recovery_guard import runtime_db_recovery_pending
+    from .schema import SALVAGE_REQUEST_SUFFIX
+
+    if runtime_db_recovery_pending(db_path) or os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+        return 0, 0
+    try:
+        with os.scandir(db_path.parent) as entries:
+            names = sorted(entry.name for entry in entries if _LEGACY_CORRUPT_BACKUP.fullmatch(entry.name))
+    except FileNotFoundError:
+        return 0, 0
+    for name in names:
+        path = db_path.with_name(name)
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            os.unlink(path)
+        except FileNotFoundError:
+            continue
+        return 1, info.st_size
+    return 0, 0
+
+
 # 函数用途: 汇合宿主前台内存信号和本次调用的可选探针，不改变全局闸门。
 def _foreground_headroom_constrained(request) -> bool:
     probe = getattr(request, "foreground_headroom_low", None)
@@ -892,6 +926,10 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
     receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
     if receipt.get("deferred_reason") in {"busy", "foreground_headroom_low"}:
         return receipt
+    if policy.trash_days > 0:
+        deleted, released = _expire_legacy_corrupt_backup(db_path, cutoff=request.now - policy.trash_days * 86400)
+        if deleted:
+            receipt.update(deleted_items=deleted, bytes=receipt["bytes"] + released)
     # 逻辑变更结束后仍可能留下多片空闲页或未回填的 WAL，不能丢掉后续物理回收责任。
     freed = _runtime_history_vacuum(repo, db_path, request, lane, receipt=receipt)
     if freed:
