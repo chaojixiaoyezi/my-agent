@@ -14,6 +14,8 @@ def _fresh_process_state(monkeypatch):
     monkeypatch.setattr(sm, "_STARTED", set())
     monkeypatch.setattr(sm, "_SOURCE_SIGNATURES", {})
     monkeypatch.setattr(sm, "_PAUSED", {})
+    monkeypatch.setattr(sm, "_QUIET", {})
+    monkeypatch.setattr(sm, "_MANIFEST_CACHE", {})
     monkeypatch.setattr(sm, "_FOREGROUND", {"active": 0, "arrivals": 0})
 
 
@@ -91,8 +93,8 @@ def test_slices_archive_to_verified_and_resume_after_restart(tmp_path, monkeypat
     _run(tmp_path)
     first = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert first["state"] == "copying" and first["source_highwater"] == 100 and len(first["sealed_segments"]) == 1
-    sm._STARTED.clear()  # simulated process restart: the first slice records a resume receipt at the committed offset
-    sm._SOURCE_SIGNATURES.clear()
+    for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE):
+        state.clear()  # simulated process restart: the first slice records a resume receipt at the committed offset
     _run_on(tmp_path, "scheduler")
     second = sm.read_manifest(tmp_path)
     resumed = second["domains"]["scheduler"]
@@ -270,6 +272,35 @@ def test_resealing_a_published_path_with_different_bytes_is_refused(tmp_path, mo
     assert entry["source_generation"] == "gen-1" and [item["sha256"] for item in entry["sealed_segments"]] == [first]
 
 
+def test_quiet_passes_leave_the_manifest_untouched_and_a_later_append_still_resumes(tmp_path, monkeypatch):
+    sources = {name: _FakeSource(tmp_path, name, total=200 if name == "scheduler" else 0, batch=100)
+               for name in sm.DOMAIN_ORDER}
+    monkeypatch.setattr(sm, "_resolve", sources.get)
+    for _ in range(8):  # scheduler needs two slices; the empty domains verify on their first visit
+        _run(tmp_path)
+    path = sm.manifest_path(tmp_path)
+    settled = sm.read_manifest(tmp_path)
+    assert {entry["state"] for entry in settled["domains"].values()} == {"verified"}
+    before = os.stat(path)
+    writes, reads = [], []
+    real_write, real_read = sm.write_json_file_atomic_unlocked, sm.read_manifest
+    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked", lambda *args: (writes.append(1), real_write(*args))[1])
+    monkeypatch.setattr(sm, "read_manifest", lambda root: (reads.append(1), real_read(root))[1])
+    receipts = [_run(tmp_path) for _ in range(3 * len(sm.DOMAIN_ORDER))]  # three idle passes over four domains
+    after = os.stat(path)
+    assert writes == [] and reads == []  # no replacement and no full re-parse of the catalog
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert [receipt["domain"] for receipt in receipts] == list(sm.DOMAIN_ORDER) * 3  # rotation kept in memory
+    sources["scheduler"].total = 250  # an append arrives
+    resumed = [_run(tmp_path) for _ in range(len(sm.DOMAIN_ORDER))]
+    assert sum(receipt["rows"] for receipt in resumed) == 50 and len(writes) == 1
+    manifest = sm.read_manifest(tmp_path)
+    assert manifest["domains"]["scheduler"]["source_highwater"] == 250
+    assert manifest["revision"] == settled["revision"] + 1
+    folded = manifest["contract_observations"]["foreground_yield"]["slices"]
+    assert folded >= settled["contract_observations"]["foreground_yield"]["slices"] + 3 * len(sm.DOMAIN_ORDER)
+
+
 def test_store_preimage_is_verified_and_published_once(tmp_path, monkeypatch):
     source = _FakeSource(tmp_path, "scheduler", total=100, batch=100)
     monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
@@ -296,6 +327,19 @@ def test_store_preimage_is_verified_and_published_once(tmp_path, monkeypatch):
     assert manifest["store_snapshot"]["sha256"] == digest and manifest["store_snapshot"]["relative_path"] == relative
     assert manifest["store_snapshot"]["revision"] == 7 and "store_snapshot_error" not in manifest
     assert len(calls) == 2  # published once, never asked again
+
+
+def test_domain_bindings_resolve_to_the_slice_contract():
+    import inspect
+
+    for domain in sm.DOMAIN_ORDER:
+        step = sm._resolve(domain)
+        assert callable(step), domain
+        parameters = inspect.signature(step).parameters
+        assert next(iter(parameters)) == "owner_root"
+        keyword_only = {name for name, parameter in parameters.items() if parameter.kind is parameter.KEYWORD_ONLY}
+        assert keyword_only == {"state", "max_rows", "max_bytes", "deadline", "should_yield"}, domain
+    assert callable(sm._resolve_binding(sm.STORE_SNAPSHOT_BINDING))
 
 
 def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_quiet_pass(tmp_path, monkeypatch):

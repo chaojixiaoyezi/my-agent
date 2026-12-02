@@ -53,7 +53,14 @@ _STARTED: set[tuple[str, str]] = set()
 _SOURCE_SIGNATURES: dict[tuple[str, str], tuple] = {}
 # 本进程内各 owner 上一片是否因前台让步而暂停。
 _PAUSED: dict[str, bool] = {}
+# 本进程内各 owner 的安静片检查点：轮转游标（连同其所依据的清单修订号）与尚未落盘的让步/预算观测增量；
+#   安静片（无新段、无覆盖/代次/状态变化、无错误转换）不重写清单，下一次有实质变化的写入时一并落盘。
+_QUIET: dict[str, dict] = {}
+# 最近读写过的一份清单（单项缓存，按文件身份校验）；安静片不重复解析整份清单。
+_MANIFEST_CACHE: dict[str, tuple] = {}
 _STATE_LOCK = threading.Lock()
+# 域记录里需要落盘的字段；其余（预算、时间戳）只随实质变化一起写。
+_DURABLE_FIELDS = ("state", "source_generation", "snapshot_end", "source_highwater", "verified_once", "domain_state")
 # 进程内前台活动计数（Gateway 请求/回合进入与退出时维护）。
 _FOREGROUND = {"active": 0, "arrivals": 0}
 
@@ -111,6 +118,64 @@ def update_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
         current["updated_at"] = time.time()
         write_json_file_atomic_unlocked(path, current)
     return current
+
+
+# 函数用途: 取清单文件身份（设备、inode、大小、修改时间）；不存在时为 None。
+def _manifest_identity(owner_root: Path) -> tuple | None:
+    try:
+        info = os.stat(manifest_path(owner_root), follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+# LLM: 编排器是清单唯一写者；文件身份与本进程最近读写时一致即复用缓存（只读使用），否则重读。
+# 函数用途: 读取迁移清单，安静片命中缓存时不重新解析。
+def _load_manifest(owner_root: Path) -> dict:
+    key = str(owner_root)
+    identity = _manifest_identity(owner_root)
+    with _STATE_LOCK:
+        cached = _MANIFEST_CACHE.get("entry")
+    if identity is not None and cached is not None and cached[:2] == (key, identity):
+        return cached[2]
+    manifest = read_manifest(owner_root)
+    if identity is not None:
+        with _STATE_LOCK:
+            _MANIFEST_CACHE["entry"] = (key, identity, manifest)
+    return manifest
+
+
+# 函数用途: 写入清单并把写入内容记入缓存。
+def _publish_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
+    written = update_manifest(owner_root, mutate)
+    identity = _manifest_identity(owner_root)
+    with _STATE_LOCK:
+        _MANIFEST_CACHE["entry"] = (str(owner_root), identity, written)
+    return written
+
+
+# 函数用途: 记下一片安静片的轮转游标与观测增量，留待下一次实质写入时落盘。
+def _note_quiet(key: str, manifest: dict, cursor: str, deltas: dict) -> None:
+    with _STATE_LOCK:
+        pending = _QUIET.setdefault(key, {"yield": {}})
+        pending["cursor"] = cursor
+        pending["revision"] = manifest.get("revision")
+        for name, value in deltas.items():
+            pending["yield"][name] = pending["yield"].get(name, 0) + value
+
+
+# 函数用途: 错误的稳定身份（码与说明，不含时间）；只在错误出现、变化或恢复时落盘。
+def _error_identity(error: object) -> tuple | None:
+    return (error.get("code"), error.get("message")) if isinstance(error, dict) else None
+
+
+# 函数用途: 判断合并后的域记录相对上一版是否有需要落盘的变化。
+def _domain_changed(previous: dict, merged: dict) -> bool:
+    if any(previous.get(name) != merged.get(name) for name in _DURABLE_FIELDS):
+        return True
+    if len(previous.get("sealed_segments", [])) != len(merged.get("sealed_segments", [])):
+        return True
+    return _error_identity(previous.get("last_error")) != _error_identity(merged.get("last_error"))
 
 
 # 函数用途: Gateway 前台请求或回合开始时登记前台活动。
@@ -290,16 +355,14 @@ def _merge_domain(previous: dict, result: dict, segments: list[dict], *, now: fl
     return record
 
 
-# 函数用途: 合并前台让步与预算观测计数。
-def _merge_yield(observations: dict, *, arrival: bool, paused: bool, resumed: bool, cpu: float, wall: float,
-                 cpu_budget: float) -> None:
+# 函数用途: 合并前台让步与预算观测计数（增量可累积自多片安静片）。
+def _merge_yield(observations: dict, deltas: dict, *, cpu_budget: float) -> None:
     current = dict(observations.get("foreground_yield") or {})
-    current["foreground_arrivals"] = int(current.get("foreground_arrivals") or 0) + int(arrival)
-    current["paused_slices"] = int(current.get("paused_slices") or 0) + int(paused)
-    current["background_resume_count"] = int(current.get("background_resume_count") or 0) + int(resumed)
-    current["slices"] = int(current.get("slices") or 0) + 1
-    current["cpu_seconds"] = float(current.get("cpu_seconds") or 0.0) + cpu
-    current["wall_seconds"] = float(current.get("wall_seconds") or 0.0) + wall
+    for name, field_name in (("arrivals", "foreground_arrivals"), ("paused", "paused_slices"),
+                             ("resumed", "background_resume_count"), ("slices", "slices")):
+        current[field_name] = int(current.get(field_name) or 0) + int(deltas.get(name) or 0)
+    current["cpu_seconds"] = float(current.get("cpu_seconds") or 0.0) + float(deltas.get("cpu") or 0.0)
+    current["wall_seconds"] = float(current.get("wall_seconds") or 0.0) + float(deltas.get("wall") or 0.0)
     current["effective_cpu_budget"] = cpu_budget
     current["cpu_time_in_budget"] = (current["cpu_seconds"]
                                      <= cpu_budget * current["wall_seconds"] * (1 + _CPU_BUDGET_TOLERANCE_PERCENT / 100))
@@ -308,8 +371,10 @@ def _merge_yield(observations: dict, *, arrival: bool, paused: bool, resumed: bo
 
 # LLM: 一片只推进一个域；前台活动或源在两片之间被外部写入时本片让步，下一片再恢复。
 # LLM: 域入口跑过的每一片之后游标都轮转到下一域；域错误与异常只记在本域，不推进其覆盖，其他域照常前进。
+# LLM: 只有实质变化才重写清单：新段、覆盖/代次/状态/域自有状态变化、错误出现/变化/恢复、续跑回执、页回收、原像发布。
+#   其余（暂停片、无新数据的片、同一错误重复）只更新进程内检查点（游标与观测增量），并入下一次实质写入。
 # LLM: 墙钟包含片后节流睡眠，CPU 只计本线程，故 cpu/wall 即实际后台 CPU 份额。
-# 函数用途: 按预算推进一个 owner 的一片存储迁移并提交清单。
+# 函数用途: 按预算推进一个 owner 的一片存储迁移，有实质变化时提交清单。
 def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
                                 cpu_budget: float, now: float | None = None) -> dict:
     owner_root = Path(owner_root)
@@ -317,8 +382,11 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
     started_wall = time.monotonic()
     started_cpu = time.thread_time()
     current = time.time() if now is None else now
-    manifest = read_manifest(owner_root)
-    domain = _next_domain(manifest)
+    manifest = _load_manifest(owner_root)
+    with _STATE_LOCK:
+        pending = _QUIET.get(key)
+        pending_cursor = pending.get("cursor") if pending and pending.get("revision") == manifest.get("revision") else None
+    domain = _next_domain(manifest, pending_cursor)
     signature = _source_signature(owner_root, domain)
     with _STATE_LOCK:
         last_signature = _SOURCE_SIGNATURES.get((key, domain))
@@ -333,29 +401,28 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         pause_cpu = time.thread_time() - started_cpu
         pause_wall = time.monotonic() - started_wall
         pause_wall += _pace(pause_cpu, pause_wall, cpu_budget)
-
-        # 函数用途: 记录本片因前台活动而暂停。
-        def paused(data: dict) -> None:
-            observations = data.setdefault("contract_observations", {})
-            _merge_yield(observations, arrival=True, paused=True, resumed=False, cpu=pause_cpu, wall=pause_wall,
-                         cpu_budget=cpu_budget)
-
-        update_manifest(owner_root, paused)
+        _note_quiet(key, manifest, domain, {"arrivals": 1, "paused": 1, "slices": 1, "cpu": pause_cpu, "wall": pause_wall})
         return {"domain": domain, "yielded": True, "reason": "foreground"}
     step = _resolve(domain)
     previous = dict(manifest["domains"].get(domain) or {})
     first_in_process = (key, domain) not in _STARTED
     budget = {"max_rows": max_rows, "max_bytes": max_bytes, "slice_seconds": slice_seconds, "cpu_budget": cpu_budget}
     if step is None:
-        # 函数用途: 记录入口缺失的域，跳到下一域。
-        def unavailable(data: dict) -> None:
-            entry = dict(data["domains"].get(domain) or {"state": "detected"})
-            entry["last_error"] = {"code": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "at": current}
-            data["domains"][domain] = entry
-            data["cursor"] = {"next_domain": _after(domain)}
+        missing = {"code": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "message": "", "at": current}
+        if _error_identity(previous.get("last_error")) == _error_identity(missing):
+            _note_quiet(key, manifest, _after(domain), {})
+        else:
+            # 函数用途: 记录入口缺失的域，跳到下一域。
+            def unavailable(data: dict) -> None:
+                entry = dict(data["domains"].get(domain) or {"state": "detected"})
+                entry["last_error"] = missing
+                data["domains"][domain] = entry
+                _fold_quiet(data, key, {}, cpu_budget)
+                data["cursor"] = {"next_domain": _after(domain)}
 
-        update_manifest(owner_root, unavailable)
-        return {"domain": domain, "yielded": False, "error": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE"}
+            _publish_manifest(owner_root, unavailable)
+        return {"domain": domain, "yielded": False, "error": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "segments": 0,
+                "rows": 0, "complete": False}
     yielded_inside = {"value": False}
 
     # 函数用途: 域入口在批次之间询问是否需要让步给前台。
@@ -367,6 +434,7 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
     error = None
     segments: list[dict] = []
     result: dict | None = None
+    merged: dict | None = None
     try:
         result = _checked_result(step(owner_root, state=previous, max_rows=max_rows, max_bytes=max_bytes,
                                       deadline=time.monotonic() + slice_seconds, should_yield=should_yield))
@@ -377,6 +445,7 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
             if sealed.get(segment["relative_path"], segment["sha256"]) != segment["sha256"]:
                 raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_CONFLICT",
                                             f"segment {segment['relative_path']} was sealed with different content")
+        merged = _merge_domain(previous, result, segments, now=current, budget=budget)
     except StorageMigrationError as exc:
         error = {"code": exc.code, "message": exc.message[:300], "at": current}
     except Exception as exc:
@@ -391,43 +460,66 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
         _SOURCE_SIGNATURES[(key, domain)] = _source_signature(owner_root, domain)
+    if error is not None:
+        entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
+        changed = _error_identity(previous.get("last_error")) != _error_identity(error)
+    else:
+        entry = merged
+        changed = _domain_changed(previous, merged)
+    resume = None
+    if (error is None and first_in_process and previous.get("source_generation") == result["source_generation"]
+            and int(previous.get("source_highwater") or 0) > 0 and (rows or previous.get("state") != "verified")):
+        resume = {"start_offset": int(previous["source_highwater"]), "source_generation": previous["source_generation"],
+                  "at": current, "pid": os.getpid()}
+        entry = {**entry, "last_resume": resume}
+    reclaim = (result or {}).get("page_reclaim") if error is None else None
+    reclaimed = isinstance(reclaim, dict) and type(reclaim.get("pages_released")) is int and reclaim["pages_released"] > 0
+    snapshot_changed = snapshot is not None or (
+        snapshot_error is not None
+        and _error_identity(manifest.get("store_snapshot_error")) != _error_identity(snapshot_error))
     cpu = time.thread_time() - started_cpu
     # 节流睡眠计入本片墙钟，清单里的 cpu/wall 即实际后台份额。
     wall = time.monotonic() - started_wall + _pace(cpu, time.monotonic() - started_wall, cpu_budget)
+    deltas = {"arrivals": int(stepped_yield), "paused": int(stepped_yield), "resumed": int(was_paused and not stepped_yield),
+              "slices": 1, "cpu": cpu, "wall": wall}
+    if not (changed or resume or reclaimed or snapshot_changed):
+        _note_quiet(key, manifest, _after(domain), deltas)
+    else:
+        # 函数用途: 把本片结果、续跑回执、页回收、原像与累积观测写入清单。
+        def commit(data: dict) -> None:
+            observations = data.setdefault("contract_observations", {})
+            data["domains"][domain] = entry
+            if resume is not None:
+                counted = dict(observations.get("restart_resume") or {})
+                counted["resumes"] = int(counted.get("resumes") or 0) + 1
+                counted["last"] = {"domain": domain, **resume}
+                observations["restart_resume"] = counted
+            if reclaimed:
+                _merge_reclaim(observations, reclaim)
+            if snapshot is not None and not data.get("store_snapshot"):
+                data["store_snapshot"] = snapshot
+                data.pop("store_snapshot_error", None)
+            elif snapshot_error is not None:
+                data["store_snapshot_error"] = snapshot_error
+            _fold_quiet(data, key, deltas, cpu_budget)
+            # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
+            data["cursor"] = {"next_domain": _after(domain)}
 
-    # 函数用途: 把本片结果、续跑回执与预算观测写入清单。
-    def commit(data: dict) -> None:
-        observations = data.setdefault("contract_observations", {})
-        entry = dict(data["domains"].get(domain) or {})
-        if error is not None or result is None:
-            entry.setdefault("state", "detected")
-            entry["last_error"] = error
-        else:
-            if first_in_process and entry.get("source_generation") == result["source_generation"] and int(entry.get("source_highwater") or 0) > 0:
-                receipt = {"start_offset": int(entry["source_highwater"]), "source_generation": entry["source_generation"],
-                           "at": current, "pid": os.getpid()}
-                entry["last_resume"] = receipt
-                resume = dict(observations.get("restart_resume") or {})
-                resume["resumes"] = int(resume.get("resumes") or 0) + 1
-                resume["last"] = {"domain": domain, **receipt}
-                observations["restart_resume"] = resume
-            entry = _merge_domain(entry, result, segments, now=current, budget=budget)
-            if result.get("page_reclaim"):
-                _merge_reclaim(observations, result["page_reclaim"])
-        data["domains"][domain] = entry
-        if snapshot is not None and not data.get("store_snapshot"):
-            data["store_snapshot"] = snapshot
-            data.pop("store_snapshot_error", None)
-        elif snapshot_error is not None:
-            data["store_snapshot_error"] = snapshot_error
-        _merge_yield(observations, arrival=stepped_yield, paused=stepped_yield, resumed=was_paused and not stepped_yield,
-                     cpu=cpu, wall=wall, cpu_budget=cpu_budget)
-        # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
-        data["cursor"] = {"next_domain": _after(domain)}
-
-    update_manifest(owner_root, commit)
+        _publish_manifest(owner_root, commit)
     return {"domain": domain, "yielded": stepped_yield, "error": None if error is None else error["code"],
-            "segments": len(segments), "rows": rows, "complete": error is None and bool((result or {}).get("complete"))}
+            "segments": len(segments) if error is None else 0, "rows": rows,
+            "complete": error is None and bool(result.get("complete"))}
+
+
+# 函数用途: 把进程内累积的安静片观测与本片增量并入清单，并清空该 owner 的检查点（游标由调用方写本片轮转结果）。
+def _fold_quiet(data: dict, key: str, deltas: dict, cpu_budget: float) -> None:
+    with _STATE_LOCK:
+        pending = _QUIET.pop(key, None)
+    total = dict((pending or {}).get("yield") or {})
+    for name, value in deltas.items():
+        total[name] = total.get(name, 0) + value
+    if total:
+        _merge_yield(data.setdefault("contract_observations", {}), total, cpu_budget=cpu_budget)
 
 
 # 函数用途: 合并运行库分片页回收观测（上限取配置值，单片最大值单调取大）。
@@ -446,9 +538,9 @@ def _merge_reclaim(observations: dict, facts: object) -> None:
     observations["runtime_page_reclaim"] = current
 
 
-# 函数用途: 取清单游标指向的下一个域，已核验且无新增的域仍轮转以便追尾。
-def _next_domain(manifest: dict) -> str:
-    candidate = (manifest.get("cursor") or {}).get("next_domain")
+# 函数用途: 取下一个域：进程内检查点的游标（基于当前清单修订）优先，其次清单游标；已核验的域仍轮转以便追尾。
+def _next_domain(manifest: dict, pending_cursor: str | None = None) -> str:
+    candidate = pending_cursor or (manifest.get("cursor") or {}).get("next_domain")
     return candidate if candidate in DOMAIN_ORDER else DOMAIN_ORDER[0]
 
 
