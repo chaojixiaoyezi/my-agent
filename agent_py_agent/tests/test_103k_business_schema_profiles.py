@@ -232,9 +232,10 @@ def test_action_detail_matches_native_request_schema(tmp_path, monkeypatch) -> N
         },
         assign_src.schema,
     ).ok
+    assert assign_src.conditional_constraints["scope"] == "action"
     assert any(
         rule.get("kind") == "conditional_required_override" and rule.get("when") == {"action": "tasks.assign"}
-        for rule in assign_src.conditional_constraints
+        for rule in assign_src.conditional_constraints["rules"]
     )
 
     # Verify W2 CanonicalSchemaDetailSource signature adaptation standalone.
@@ -244,7 +245,7 @@ def test_action_detail_matches_native_request_schema(tmp_path, monkeypatch) -> N
         @dataclass(frozen=True)
         class FakeCanonicalSchemaDetailSource:
             schema: dict
-            conditional_constraints: tuple
+            conditional_constraints: dict
             canonical_schema_hash: str
             detail_source_hash: str
 
@@ -254,7 +255,7 @@ def test_action_detail_matches_native_request_schema(tmp_path, monkeypatch) -> N
             tool_name="business_space",
             action="spaces.list",
             schema={"type": "object"},
-            conditional_constraints=(),
+            conditional_constraints={},
             canonical_schema_hash="sha256:abc",
             ready_actions=("spaces.list",),
         )

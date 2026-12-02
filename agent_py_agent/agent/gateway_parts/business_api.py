@@ -2663,7 +2663,7 @@ _BUSINESS_DETAIL_DOC_POLICY_VERSION = 'business-detail-v1'
 @dataclass(frozen=True, slots=True)
 class _FallbackCanonicalSchemaDetailSource:
     schema: dict[str, object]
-    conditional_constraints: tuple[dict[str, object], ...]
+    conditional_constraints: dict[str, object]
     canonical_schema_hash: str
     detail_source_hash: str
     tool_name: str = ''
@@ -2886,7 +2886,7 @@ def _business_action_detail_schema(spec) -> dict[str, object]:
     return annotated
 
 
-def _business_action_conditional_constraints(spec) -> tuple[dict[str, object], ...]:
+def _business_action_conditional_constraints(spec) -> dict[str, object]:
     rules: list[dict[str, object]] = [
         {
             'kind': 'envelope_requirements',
@@ -2928,10 +2928,14 @@ def _business_action_conditional_constraints(spec) -> tuple[dict[str, object], .
                 'rules': {str(k): list(v) for k, v in sorted(conditional_caps.items())},
             }
         )
-    return tuple(rules)
+    return {
+        'scope': 'action',
+        'action': spec.action,
+        'rules': rules,
+    }
 
 
-def _business_domain_conditional_constraints(tool_name: str, ready_specs: tuple) -> tuple[dict[str, object], ...]:
+def _business_domain_conditional_constraints(tool_name: str, ready_specs: tuple) -> dict[str, object]:
     rules: list[dict[str, object]] = [
         {
             'kind': 'domain_envelope',
@@ -2961,7 +2965,11 @@ def _business_domain_conditional_constraints(tool_name: str, ready_specs: tuple)
                 'description': _BUSINESS_ACTION_FIELD_OVERRIDES[('tasks.assign', 'space_id')],
             }
         )
-    return tuple(rules)
+    return {
+        'scope': 'domain',
+        'tool_name': tool_name,
+        'rules': rules,
+    }
 
 
 def _business_detail_source_hash(
@@ -2969,7 +2977,7 @@ def _business_detail_source_hash(
     tool_name: str,
     action: str | None,
     schema: Mapping[str, object],
-    conditional_constraints: tuple[dict[str, object], ...],
+    conditional_constraints: Mapping[str, object],
     canonical_schema_hash: str,
     ready_actions: tuple[str, ...],
     doc_policy_version: str = _BUSINESS_DETAIL_DOC_POLICY_VERSION,
@@ -2982,7 +2990,7 @@ def _business_detail_source_hash(
         'canonical_schema_hash': canonical_schema_hash,
         'ready_actions': list(ready_actions),
         'doc_policy_version': doc_policy_version,
-        'conditional_constraints': list(conditional_constraints),
+        'conditional_constraints': dict(conditional_constraints),
         'schema': schema,
     }
     digest = hashlib.sha256(
@@ -2996,15 +3004,16 @@ def _build_canonical_detail_source(
     tool_name: str,
     action: str | None,
     schema: dict[str, object],
-    conditional_constraints: tuple[dict[str, object], ...],
+    conditional_constraints: Mapping[str, object],
     canonical_schema_hash: str,
     ready_actions: tuple[str, ...],
 ):
+    constraints_dict = dict(conditional_constraints)
     detail_hash = _business_detail_source_hash(
         tool_name=tool_name,
         action=action,
         schema=schema,
-        conditional_constraints=conditional_constraints,
+        conditional_constraints=constraints_dict,
         canonical_schema_hash=canonical_schema_hash,
         ready_actions=ready_actions,
         doc_policy_version=_BUSINESS_DETAIL_DOC_POLICY_VERSION,
@@ -3015,7 +3024,7 @@ def _build_canonical_detail_source(
         CanonicalSchemaDetailSource = _FallbackCanonicalSchemaDetailSource
     all_kwargs = {
         'schema': schema,
-        'conditional_constraints': conditional_constraints,
+        'conditional_constraints': constraints_dict,
         'canonical_schema_hash': canonical_schema_hash,
         'detail_source_hash': detail_hash,
         'tool_name': tool_name,

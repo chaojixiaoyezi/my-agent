@@ -194,10 +194,15 @@ def test_scripts_profile_and_action_details_preserve_contract(tmp_path: Path) ->
     assert 0 < oai["compact"] < oai["full"] and oai["compact"] / oai["full"] <= 0.25
 
     if getattr(spec, "presentation_input_schema", None) is not None:
+        from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_input_schema
         from agent_py_agent.agent.tooling.schema_presentation import model_input_schema
 
-        assert model_input_schema(spec, catalog_mode="full", presentation_supported=True) == spec.input_schema
-        assert model_input_schema(spec, catalog_mode="compact", presentation_supported=False) == spec.input_schema
+        expected_full_wire = tool_model_spec_to_input_schema(spec, catalog_mode="full", presentation_supported=False)
+        full_wire = model_input_schema(spec, catalog_mode="full", presentation_supported=True)
+        assert full_wire == expected_full_wire
+        assert full_wire["properties"]["descriptor"] == spec.input_schema["properties"]["descriptor"]
+        assert full_wire["properties"]["descriptor"]["additionalProperties"] is False
+        assert model_input_schema(spec, catalog_mode="compact", presentation_supported=False) == expected_full_wire
         compact_wire = model_input_schema(spec, catalog_mode="compact", presentation_supported=True)
         assert compact_wire["properties"]["descriptor"]["additionalProperties"] is True
 

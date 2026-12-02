@@ -6,7 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,11 +126,14 @@ class CanonicalSchemaDetailSource:
         if not isinstance(self.schema, dict):
             raise ValueError("CanonicalSchemaDetailSource.schema must be a dict")
         schema_copy = clone_json_value(self.schema)
-        cond_copy = (
-            clone_json_value(dict(self.conditional_constraints))
-            if isinstance(self.conditional_constraints, dict)
-            else {}
-        )
+        if isinstance(self.conditional_constraints, Mapping):
+            cond_copy = clone_json_value(dict(self.conditional_constraints))
+        elif isinstance(self.conditional_constraints, Sequence) and not isinstance(
+            self.conditional_constraints, (str, bytes, bytearray)
+        ):
+            cond_copy = {"rules": clone_json_value(list(self.conditional_constraints))}
+        else:
+            cond_copy = {}
         act = str(self.action).strip() if self.action is not None else None
         if act == "":
             act = None
