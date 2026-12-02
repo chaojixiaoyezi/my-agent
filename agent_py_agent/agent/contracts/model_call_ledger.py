@@ -43,9 +43,12 @@ TIMEOUT_STAGES = frozenset(
 #   值集合保持最小，将来要细分（如显式区分"已连接后等首事件"）再扩展。改动联测 test_responses_websocket。
 TIMEOUT_WAIT_PHASES = frozenset({"", "handshake"})
 _TERMINAL_STATUSES = frozenset({"failed", "finished", "timed_out"})
+# to_summary 输出的状态分布键（顺序即输出顺序）；新增状态只改这里，在途/终态归类随之推导。
+_SUMMARY_STATUSES = ("started", "first_token", "finished", "failed", "timed_out")
 # LLM: to_summary 状态分布里的在途占用：调用转入终态时从这里减回（observe_update），是此刻的在途数而不是累计事实；
-#   终态首个获胜、不再改，只有终态计数随调用单调累计。持久用量增量账（store_usage）据此只对终态做倒退校验。
-MODEL_CALL_LIVE_STATUSES = frozenset({"started", "first_token"})
+#   终态首个获胜、不再改，只有终态计数随调用单调累计。由状态表减终态推导（以后加的非终态自动归入），
+#   持久用量增量账（store_usage）据此只对终态做倒退校验。
+MODEL_CALL_LIVE_STATUSES = frozenset(_SUMMARY_STATUSES) - _TERMINAL_STATUSES
 # 没拿到供应商用量就结束的终态；已发起过 HTTP 尝试时，其本地估算输入单独记在 estimated.unfinished_*。
 _UNFINISHED_STATUSES = frozenset({"failed", "timed_out"})
 # 账本列名来自固定的用量字段，加载时生成并绑定读法，避免每次累计和汇总重新拼接属性名。
@@ -448,7 +451,7 @@ class _ModelCallTotals:
         physical_count = max(0, self.physical_model_attempt_count)
         statuses = {
             status: max(0, int(self.status_counts.get(status, 0)))
-            for status in ("started", "first_token", "finished", "failed", "timed_out")
+            for status in _SUMMARY_STATUSES
         }
         return {
             **self.latency_totals,

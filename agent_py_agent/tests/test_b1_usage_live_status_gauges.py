@@ -107,6 +107,26 @@ def test_live_summary_in_flight_at_checkpoint_does_not_poison_later_checkpoints_
     assert summary["provider"]["call_count"] == 3
 
 
+def test_checkpoints_across_one_open_call_lifecycle_need_no_concurrency_to_stay_consistent(tmp_path):
+    store, thread, clock, ledger, service, params = _harness(tmp_path)
+    # 不需要 live Compact 也不需要第二个调用：同一调用 started→first_token→finished 之间各落一次账（重启前的失败路径收口即如此）。
+    ledger.started(ModelCallStartedParams("main-open", "fake", "same-model", 100, request_id="request", run_id="run",
+        metadata={"thread_id": thread.thread_id, "purpose": "main", "logical_call_id": "main-open"}))
+    assert service.checkpoint_model_usage(params)
+    clock.now += 0.5
+    ledger.first_token(ModelCallFirstTokenParams("main-open"))
+    assert service.checkpoint_model_usage(params)
+    clock.now += 1.0
+    last = ModelResponse(text="完成", backend="fake", usage={"prompt_tokens": 100, "completion_tokens": 10})
+    record_model_call_finished(ledger, "main-open", last)
+    assert service.checkpoint_model_usage(params)
+    service.finalize(_finalize_ctx(params, last))
+    rows = _persisted_rows(store, thread.thread_id)
+    assert sum(row["physical_model_attempt_count"] for row in rows) == 1
+    assert sum(row["status_counts"]["finished"] for row in rows) == 1
+    assert all(row["status_counts"]["started"] == 0 == row["status_counts"]["first_token"] for row in rows)
+
+
 def test_rows_persisted_with_live_status_counts_by_older_builds_do_not_fail_later_snapshots(tmp_path):
     store, thread, clock, ledger, service, params = _harness(tmp_path)
     _settle(ledger, clock, thread.thread_id, call_id="main-a", purpose="main", seconds=2, cached=None)
