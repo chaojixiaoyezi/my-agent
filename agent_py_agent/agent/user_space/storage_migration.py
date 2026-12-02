@@ -443,7 +443,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     current = time.time() if now is None else now
     checkpoint, checkpoint_identity = _load_checkpoint(owner_root)
     if checkpoint.get("unlink"):
-        checkpoint, checkpoint_identity = _settle_unlinks(owner_root, checkpoint)
+        checkpoint, checkpoint_identity = _settle_unlinks(owner_root, checkpoint, checkpoint_identity)
     facts = _owner_facts(owner_root, checkpoint)
     basis = (facts.get("revision"), checkpoint_identity)
     with _STATE_LOCK:
@@ -462,16 +462,19 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             and not preimage_pending
             and not _catch_up_due(key, domain, signature, current, max_bytes, durable_baseline)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
+        retired, retire_error = 0, None
         if domain == "runtime" and not foreground_active():
-            retired = _retire_runtime_if_due(owner_root, key, checkpoint, small, current, max_bytes)
+            retired, retire_error = _retire_runtime_if_due(owner_root, key, checkpoint, small, current, max_bytes)
             if retired:
-                return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True,
-                        "retired": retired}
+                return {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0,
+                        "complete": True, "retired": retired}
+            checkpoint, checkpoint_identity = _load_checkpoint(owner_root)  # 退役判定可能刚写过检查点（缓存命中，只 stat）
         if facts.get("manifest") is not None and (checkpoint.get("facts") or {}).get("manifest") != facts["manifest"]:
             # 小事实来自整份清单的一次读取（旧版清单或检查点落后）：落进检查点，之后的进程空闲片也不必再读整份清单。
             checkpoint_identity = _write_checkpoint(owner_root, {**checkpoint, "facts": facts})
         _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), {})
-        return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True}
+        # 退役时段的封存时刻观测失败（可恢复）时回执带错误码；轮转照常，下次到访重试。
+        return {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0, "complete": True}
     manifest = _load_manifest(owner_root)
     previous = dict(manifest["domains"].get(domain) or {})
     staged = _valid_staged(saved, previous.get("publish_seq"))
@@ -529,6 +532,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
 
     error = None
     new_parts: list[dict] = []
+    adopting: list[dict] = []
     result: dict | None = None
     progress: dict | None = None
     try:
@@ -546,6 +550,12 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                 new_parts.append({**segment, "source_generation": result["source_generation"]})
                 known[segment["relative_path"]] = segment["sha256"]
         progress = _merge_progress(effective, result)
+        adopting = [{"domain": domain, "path": path, "seq": None} for path in _open_targets(opened, new_parts)]
+        if adopting:
+            # 新开打开段（改名）之前先在检查点记下删除意图（路径不在段目录里才删）：改名之后、本片检查点写入之前崩溃时，下片把
+            #   这个既不在暂存块也不在目录里的打开段删掉，重做的片分段不同也不留孤儿；本片照常写检查点时意图随之撤销。
+            checkpoint_identity = _write_checkpoint(owner_root, {
+                **checkpoint, "unlink": [*(checkpoint.get("unlink") or []), *adopting]})
         for part in new_parts:
             opened = _stage_part(owner_root, opened, part)
     except StorageMigrationError as exc:
@@ -617,6 +627,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                "segments": len(new_parts) if error is None else 0, "rows": rows,
                "complete": error is None and bool(result.get("complete"))}
     if error is not None:
+        # 出错的片不记录本片新开的打开段：保留它们的删除意图，下片收尾时删掉。
+        unlink += [intent for intent in adopting if intent["path"] not in {item.get("path") for item in unlink}]
         entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
         resume = None
         if not (_error_identity(previous.get("last_error")) != _error_identity(error) or snapshot_changed):
@@ -668,6 +680,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
 
     written = _publish_manifest(owner_root, commit)
     _checkpoint_after_publish(owner_root, key, checkpoint, written, domain, checkpoint_updates, unlink)
+    if records:
+        _drop_stale_parts(owner_root, records, written["domains"][domain].get("sealed_segments", []))
     return receipt
 
 
@@ -972,8 +986,7 @@ def _stage_part(owner_root: Path, opened: list[dict], part: dict) -> list[dict]:
     for index, item in enumerate(opened):
         if item.get("generation") == part["source_generation"] and item.get("dir") == directory:
             return [*opened[:index], _append_part(owner_root, item, part), *opened[index + 1:]]
-    name = part["relative_path"].rsplit("/", 1)[1]
-    relative = f"{directory}/{name.removesuffix('.jsonl')}.c.jsonl"
+    relative = _open_name(part["relative_path"])
     target = _owner_file(owner_root, relative)
     os.replace(_owner_file(owner_root, part["relative_path"]), target)
     _fsync_directory(target.parent)
@@ -981,6 +994,47 @@ def _stage_part(owner_root: Path, opened: list[dict], part: dict) -> list[dict]:
                       "bytes": part["bytes"], "rows": part["rows"], "lengths": [part["bytes"]],
                       "chain": _chain("", part["sha256"]), "period": part.get("period"),
                       "first_offset": part.get("first_offset"), "end_offset": part.get("end_offset")}]
+
+
+# 函数用途: 返回以某段开头的打开段的相对路径（段名加“.c”）。
+def _open_name(relative: str) -> str:
+    return f"{relative.removesuffix('.jsonl')}.c.jsonl"
+
+
+# 函数用途: 返回本片新段里将新开打开段（同代同目录尚无打开段）的那些打开段路径。
+def _open_targets(opened: list[dict], parts: list[dict]) -> list[str]:
+    keys = {(item.get("generation"), item.get("dir")) for item in opened}
+    targets = []
+    for part in parts:
+        directory = part["relative_path"].rsplit("/", 1)[0]
+        if (part["source_generation"], directory) not in keys:
+            keys.add((part["source_generation"], directory))
+            targets.append(_open_name(part["relative_path"]))
+    return targets
+
+
+# LLM: 域入口写出小段、编排器还没把它并入打开段时进程被杀，重做的片分段可能不同，那个小段就再没人认领。它与刚封存的段同目录、
+#   同名前缀（域前缀 + 源代次标签）、名字是“-起-止.jsonl”的小段形式，又不在段目录里：封存之后按名删除（不跟随链接，尽力而为）。
+#   打开段（.c.jsonl）、段目录里的段（包括 78aee35b1 的小段）和其他前缀的文件一律不动。
+# 函数用途: 删除与刚封存的段同目录同前缀、不在段目录里的残留小段。
+def _drop_stale_parts(owner_root: Path, records: list[dict], catalog: list[dict]) -> None:
+    listed = {item.get("relative_path") for item in catalog}
+    for record in records:
+        directory, name = record["relative_path"].rsplit("/", 1)
+        stem = re.sub(r"-\d+-\d+\.c\.jsonl$", "", name)
+        if stem == name:
+            continue
+        pattern = re.compile(re.escape(stem) + r"-\d+-\d+\.jsonl")
+        try:
+            names = os.listdir(_owner_file(owner_root, f"{directory}/{name}").parent)
+        except (OSError, StorageMigrationError):
+            continue
+        for candidate in names:
+            if pattern.fullmatch(candidate) and f"{directory}/{candidate}" not in listed:
+                try:
+                    unlink_file_beneath(owner_root, (*directory.split("/"), candidate))
+                except OSError:
+                    continue
 
 
 # 函数用途: 把一个新段的字节接到打开段已记长度之后并删掉该小段，返回更新后的打开段记录。
@@ -1058,9 +1112,14 @@ def _seal_open(owner_root: Path, entry: dict, now: float) -> dict:
 
 
 # LLM: 待删意图只在条件成立时执行：路径已不在该域段目录里，且（暂存段）该域发布序号已到意图记下的序号。条件不成立说明对应的
-#   清单发布没有发生，意图作废（暂存块仍在，下次发布重新生成意图）；路径仍在目录里的文件一律不删。
+#   清单发布没有发生，意图作废（暂存块仍在，下次发布重新生成意图）；路径仍在目录里的文件一律不删。删除失败的意图留在检查点里，
+#   本进程对同一份检查点不再重试（检查点下次改写时再试），免得删不掉的文件让每片都读清单。
 # 函数用途: 收尾崩溃前未完成的待删意图，返回更新后的 (检查点, 文件身份)。
-def _settle_unlinks(owner_root: Path, checkpoint: dict) -> tuple[dict, tuple | None]:
+def _settle_unlinks(owner_root: Path, checkpoint: dict, identity: tuple | None) -> tuple[dict, tuple | None]:
+    key = str(owner_root)
+    with _STATE_LOCK:
+        if identity is not None and (_OWNER_FACTS.get(key) or {}).get("unsettled") == identity:
+            return checkpoint, identity
     manifest = _load_manifest(owner_root)
     doomed = []
     for intent in checkpoint.get("unlink") or []:
@@ -1073,8 +1132,15 @@ def _settle_unlinks(owner_root: Path, checkpoint: dict) -> tuple[dict, tuple | N
             continue
         doomed.append(intent)
     failed = _unlink_paths(owner_root, [intent["path"] for intent in doomed])
-    updated = {**checkpoint, "unlink": [intent for intent in doomed if intent["path"] in failed]}
-    return updated, _write_checkpoint(owner_root, updated)
+    remaining = [intent for intent in doomed if intent["path"] in failed]
+    if remaining != checkpoint.get("unlink"):
+        checkpoint = {**checkpoint, "unlink": remaining}
+        identity = _write_checkpoint(owner_root, checkpoint)
+    if remaining:
+        limit = _owner_facts_limit()
+        with _STATE_LOCK:
+            _owner_entry(key, limit)["unsettled"] = identity
+    return checkpoint, identity
 
 
 # LLM: 不跟随链接地删除 owner 内的段文件，再 fsync 所在目录；目录已空（退役清空的月目录）时一并删除并 fsync 上级目录。
@@ -1155,16 +1221,24 @@ def _seal_floor(record: object) -> float | None:
     return max(ends) if ends else None
 
 
-# 函数用途: 返回段记录的封存时刻：有 sealed_at 用它；旧记录取日期段下界与文件修改时间中较晚的一个。
+# LLM: 旧记录的期间结束只是下界（旧事件的段可能昨天才封存，期间结束却在一年多以前），封存时刻必须再取文件修改时间的较晚者。
+#   修改时间读不出（EIO 等）就是未知，绝不退回下界；段文件不在（ENOENT，新旧记录都查）是段目录与磁盘不一致的完整性事实，
+#   同样只报告、不退役。
+# 函数用途: 返回段记录的封存时刻：有 sealed_at 用它；旧记录取日期段下界与文件修改时间中较晚的一个；无从判断时返回 None（永不退役）；
+#   段文件观测失败时抛出带可恢复错误码的 StorageMigrationError。
 def _seal_time(owner_root: Path, record: dict) -> float | None:
     floor = _seal_floor(record)
-    if floor is None or "sealed_at" in record:
-        return floor
+    if floor is None:
+        return None
     try:
         modified = os.lstat(Path(owner_root) / record["relative_path"]).st_mtime
-    except OSError:
-        return floor
-    return max(floor, modified)
+    except FileNotFoundError as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISSING",
+                                    f"sealed segment {record['relative_path']} is missing") from exc
+    except OSError as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEAL_TIME_UNAVAILABLE",
+                                    f"{type(exc).__name__}: seal time of {record['relative_path']} is unavailable") from exc
+    return floor if "sealed_at" in record else max(floor, modified)
 
 
 # LLM: 与运行库保留通道同一个严格加载器（memory_store.retention_scan._load_policy，只读引用）；读不出、不安全时不退役。
@@ -1194,44 +1268,58 @@ def _retention_policy(owner_root: Path):
 
 # LLM: 空闲片的廉价判定：小事实里的最早可退役时刻（封存时刻下界的最小值）加 audit_days 未到就不读清单；到了才整份读一次清单，
 #   在一片字节预算内挑出到期段退役。策略缺失/不安全、整 owner legal hold、audit_days<=0（永久保留）一律不退役。
-#   进程内备忘（以清单与策略的文件身份为准）：被 hold 的段记下后不再重读；完整扫过一遍仍无可退役段时，记下下一段到期的时刻，
-#   之前的空闲片不再读清单，否则一个被 hold 的到期段会让每次空闲片都整份读清单并重读该段。
-# 函数用途: 运行域已追平的空闲片里按需推进一片冷段退役，返回退役的段数。
+#   进程内备忘（以策略文件身份为准，策略一改即重判）：被 hold 的段记下后不再重读（段内容不变）；完整扫过一遍仍无可退役段时，
+#   记下下次检查时刻 = min(下一段到期, now + audit_days)，之前的空闲片不再读清单，否则一个被 hold 的到期段（或期间结束早于
+#   保留期的旧记录）会让每次空闲片都整份读清单。之后新封存的段封存时刻不早于本次扫描、最早 now + audit_days 才到期，所以这一
+#   时刻不受之后清单变化影响；它连同策略身份记进检查点，新进程的空闲片同样不必为退役判定读清单。
+# 函数用途: 运行域已追平的空闲片里按需推进一片冷段退役，返回 (退役的段数, 可恢复的观测错误码或 None)。
 def _retire_runtime_if_due(owner_root: Path, key: str, checkpoint: dict, small: dict, now: float,
-                           max_bytes: int) -> int:
+                           max_bytes: int) -> tuple[int, str | None]:
     retire_from = small.get("retire_from")
     if not isinstance(retire_from, (int, float)):
-        return 0
+        return 0, None
     policy = _retention_policy(owner_root)
     if policy is None or policy.legal_hold or int(policy.audit_days) <= 0:
-        return 0
+        return 0, None
     cutoff = now - int(policy.audit_days) * _seal_day_seconds()
     if retire_from > cutoff:
-        return 0
+        return 0, None
     with _STATE_LOCK:
         entry = _OWNER_FACTS.get(key) or {}
-        basis = (_manifest_identity(owner_root), entry.get("policy_identity"))
+        basis = entry.get("policy_identity")
         memo = entry.get("retire_memo")
     if not isinstance(memo, dict) or memo.get("basis") != basis:
-        memo = {"basis": basis, "held": set(), "next_check": None}
+        stored = checkpoint.get("retire")
+        persisted = (stored.get("next_check") if isinstance(stored, dict) and basis is not None
+                     and stored.get("policy") == list(basis) else None)
+        memo = {"basis": basis, "held": set(),
+                "next_check": persisted if isinstance(persisted, (int, float)) and not isinstance(persisted, bool) else None}
     if memo["next_check"] is not None and now < memo["next_check"]:
-        return 0
-    retired, next_check, complete = _retire_runtime_slice(owner_root, key, checkpoint, policy, cutoff, now, max_bytes,
-                                                          memo["held"])
-    memo["next_check"] = next_check if not retired and complete else None
+        return 0, None
+    retired, next_check, complete, failure = _retire_runtime_slice(owner_root, key, checkpoint, policy, cutoff, now,
+                                                                   max_bytes, memo["held"])
+    if retired or not complete:
+        memo["next_check"] = None
+    else:
+        horizon = now + int(policy.audit_days) * _seal_day_seconds()
+        memo["next_check"] = horizon if next_check is None else min(next_check, horizon)
+        if basis is not None:
+            _write_checkpoint(owner_root, {**checkpoint, "retire": {"policy": list(basis),
+                                                                    "next_check": memo["next_check"]}})
     limit = _owner_facts_limit()
     with _STATE_LOCK:
         _owner_entry(key, limit)["retire_memo"] = memo
-    return retired
+    return retired, failure
 
 
 # LLM: user Decision 1：只退役运行域 data/runtime/archive/<YYYY-MM>/ 下、封存时刻 + audit_days 已过的段。有按任务的 legal hold
 #   时逐段读出各行的 agent_run_id，属于被 hold 的任务（或身份链不可判定）的段保留；读段字节以一片字节预算为界（至少一段）。
 #   顺序：检查点先记待删意图 -> 清单发布（段记录移入紧凑退役摘要：段数、行数、字节、覆盖到的最大偏移与摘要链）-> 删文件、
 #   fsync 目录、删空月目录 -> 清掉意图；任一步之后崩溃都幂等（路径仍在段目录里就不删）。续点、代次、待补表不动，保留期覆盖不变。
-# 函数用途: 推进一片运行域冷段退役，返回 (退役的段数, 下一段到期的时刻, 是否完整扫过段目录)。
+#   封存时刻未知（观测失败、段文件不在）的段本轮保留、报告错误码，本轮不算完整扫过（下次到访照常重试）；其余段照常独立判定。
+# 函数用途: 推进一片运行域冷段退役，返回 (退役的段数, 下一段到期的时刻, 是否完整扫过段目录, 可恢复的观测错误码或 None)。
 def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, cutoff: float, now: float,
-                          max_bytes: int, held_paths: set) -> tuple[int, float | None, bool]:
+                          max_bytes: int, held_paths: set) -> tuple[int, float | None, bool, str | None]:
     manifest = _load_manifest(owner_root)
     held = tuple(policy.legal_hold_task_ids)
     days = int(policy.audit_days) * _seal_day_seconds()
@@ -1239,12 +1327,17 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
     scanned = 0
     next_check: float | None = None
     complete = True
+    failure: str | None = None
     for item in (manifest["domains"].get("runtime") or {}).get("sealed_segments", []):
         parts = tuple(str(item.get("relative_path") or "").split("/"))
         if (len(parts) != len(RETIRE_ARCHIVE_PARTS) + 2 or parts[:len(RETIRE_ARCHIVE_PARTS)] != RETIRE_ARCHIVE_PARTS
                 or not _DATE_PART.fullmatch(parts[-2]) or item["relative_path"] in held_paths):
             continue
-        sealed = _seal_time(owner_root, item)
+        try:
+            sealed = _seal_time(owner_root, item)
+        except StorageMigrationError as exc:
+            failure, complete = failure or exc.code, False
+            continue
         if sealed is None:
             continue
         if sealed > cutoff:
@@ -1259,7 +1352,7 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
             continue
         chosen.append(item)
     if not chosen:
-        return 0, next_check, complete
+        return 0, next_check, complete, failure
     paths = [item["relative_path"] for item in chosen]
     intents = [{"domain": "runtime", "path": path, "seq": None} for path in paths]
     _write_checkpoint(owner_root, {**checkpoint, "unlink": list(checkpoint.get("unlink") or []) + intents})
@@ -1287,7 +1380,7 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
     failed = _unlink_paths(owner_root, paths)
     _checkpoint_after_publish(owner_root, key, checkpoint, written, "runtime", {},
                               list(checkpoint.get("unlink") or []) + [intent for intent in intents if intent["path"] in failed])
-    return len(chosen), None, False
+    return len(chosen), None, False, failure
 
 
 # 函数用途: 判断一个运行段里是否有属于被 hold 任务（或身份链不可判定）的行；读不出时按“有”处理（保留）。

@@ -188,7 +188,8 @@ class _Crash(BaseException):
 
 
 # LLM: 每个发布步骤都可能被杀：暂存时（改名成打开段之后、追加并删小段之后、检查点写入之前）、封存核验之后清单发布之前、
-#   清单发布之后检查点之前。每处注入一次“杀进程”，重启后继续推进到完成：oracle 核验无误、行不缺不重、冷档目录里没有孤儿段。
+#   清单发布之后检查点之前。每处注入一次“杀进程”，重启后换一个行数预算（重做的片分段与崩溃前不同）继续推进到完成：
+#   oracle 核验无误、行不缺不重、冷档目录里没有孤儿段。
 # 函数用途: 验证在每个发布步骤崩溃后续跑无丢失、无重复、无孤儿。
 @pytest.mark.parametrize("point", ["adopt", "append", "part_unlink", "seal", "after_publish"])
 def test_a_kill_at_every_publish_step_resumes_without_loss_or_duplication(tmp_path, monkeypatch, point):
@@ -202,17 +203,23 @@ def test_a_kill_at_every_publish_step_resumes_without_loss_or_duplication(tmp_pa
             armed["left"] = 0
             raise _Crash(point)
 
-    real_write, real_publish = sm._write_checkpoint, sm._publish_manifest
+    real_write, real_publish, real_stage = sm._write_checkpoint, sm._publish_manifest, sm._stage_part
     real_after, real_unlink, real_seal = sm._checkpoint_after_publish, sm.unlink_file_beneath, sm._seal_open
 
     def seal(*args):
         armed["sealed"] = True
         return real_seal(*args)
 
+    def stage(owner_root, opened, part):
+        staged = real_stage(owner_root, opened, part)
+        if point == "adopt" and len(staged) > len(opened):  # renamed into a new open segment, not yet checkpointed
+            fire()
+        return staged
+
     def write(owner_root, checkpoint):
         opened = [item for entry in (checkpoint.get("domains") or {}).values()
                   for item in (entry.get("staged") or {}).get("open", [])]
-        if (point == "adopt" and opened) or (point == "append" and any(len(item["lengths"]) > 1 for item in opened)):
+        if point == "append" and any(len(item["lengths"]) > 1 for item in opened):
             fire()
         return real_write(owner_root, checkpoint)
 
@@ -236,6 +243,7 @@ def test_a_kill_at_every_publish_step_resumes_without_loss_or_duplication(tmp_pa
     monkeypatch.setattr(sm, "_checkpoint_after_publish", after)
     monkeypatch.setattr(sm, "unlink_file_beneath", unlink)
     monkeypatch.setattr(sm, "_seal_open", seal)
+    monkeypatch.setattr(sm, "_stage_part", stage)
     crashed = False
     for _ in range(4000):
         try:
@@ -243,6 +251,7 @@ def test_a_kill_at_every_publish_step_resumes_without_loss_or_duplication(tmp_pa
         except _Crash:
             crashed = True
             _restart()
+            budget = {**budget, "max_rows": 5}  # the redone slices cut different parts than the killed one
             continue
         manifest = sm.read_manifest(root)
         if (not armed["left"] and not (receipt.get("rows") or receipt.get("segments"))

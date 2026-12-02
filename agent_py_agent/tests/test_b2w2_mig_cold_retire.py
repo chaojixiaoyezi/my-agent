@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import collections
+import errno
 import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -141,12 +143,21 @@ def test_a_segment_holding_a_row_of_a_held_task_is_kept(tmp_path, monkeypatch):
     remaining = sm.read_manifest(root)["domains"]["runtime"]["sealed_segments"]
     assert remaining == runtime  # every row belongs to run -> tr -> task, which is held: nothing retires
     assert held_rows <= _verify_remaining(root)
-    reads, scans = [], []
-    real_read, real_scan = sm.read_manifest, sm._segment_touches_held
+    reads, scans, passes = [], [], []
+    real_read, real_scan, real_pass = sm.read_manifest, sm._segment_touches_held, sm._retire_runtime_slice
     monkeypatch.setattr(sm, "read_manifest", lambda owner: (reads.append(owner), real_read(owner))[1])
     monkeypatch.setattr(sm, "_segment_touches_held", lambda *args: (scans.append(args[1]), real_scan(*args))[1])
-    _visit(root, _T0 + 182 * _DAY)  # later idle visits: the held segments are remembered, the catalog is not re-read
-    assert reads == [] and scans == []
+    monkeypatch.setattr(sm, "_retire_runtime_slice", lambda *args: (passes.append(args[0]), real_pass(*args))[1])
+    sm._MANIFEST_CACHE.clear()  # another owner took the one-entry catalog cache
+    _visit(root, _T0 + 182 * _DAY)  # a later idle visit in the same month: the catalog is not read at all
+    assert reads == [] and scans == [] and passes == []
+    _restart()  # a new process: the next check time comes from the small checkpoint, not from a catalog pass
+    _visit(root, _T0 + 182 * _DAY)
+    assert reads == [] and scans == [] and passes == []
+    for day in (200, 360):  # later months (each domain re-checks once a month); nothing new can expire before T0+361d
+        sm._MANIFEST_CACHE.clear()
+        _visit(root, _T0 + day * _DAY)
+    assert scans == [] and passes == []  # the held segments are remembered: no retire pass, no segment re-read
     monkeypatch.setattr(sm, "read_manifest", real_read)
     policy["legal_hold_task_ids"] = ["another-task"]
     (root / "retention.json").write_text(json.dumps(policy), encoding="utf-8")
@@ -170,6 +181,55 @@ def test_a_legacy_record_without_seal_time_is_judged_by_its_file_time_and_never_
     assert not any(receipt.get("retired") for receipt in _visit(root, _T0 + 179 * _DAY))
     assert len(sm.read_manifest(root)["domains"]["runtime"]["sealed_segments"]) == len(runtime)
     assert sum(receipt.get("retired", 0) for receipt in _visit(root, _T0 + 181 * _DAY)) == len(runtime)
+
+
+# LLM: Astra-1 P1（5d54aee）：旧记录的封存时刻要取文件修改时间；这次观测一次读不出（EIO）时旧代码退回路径期间结束（一年多以前），
+#   把一天前才封存的段提前 179 天退役。现在本轮保留该段与记录、回执报告可恢复错误码，其余段照常独立判定；恢复后仍保留（才一天），
+#   满 180 天照常退役。
+# 函数用途: 验证旧记录封存时刻观测失败时保留并报告，恢复后按真实封存时刻退役。
+def test_an_unavailable_legacy_seal_time_keeps_the_segment_and_reports_a_recoverable_code(tmp_path, monkeypatch):
+    root = _owner(tmp_path / "owner")
+    runtime, _audit, coverage = _sealed(root)
+
+    def legacy(data):
+        for item in data["domains"]["runtime"]["sealed_segments"]:
+            item.pop("sealed_at")
+    sm.update_manifest(root, legacy)
+    for item in runtime:  # sealed at T0, although their event periods are over a year older
+        os.utime(root / item["relative_path"], (_T0, _T0))
+    _restart()
+    target = root / runtime[0]["relative_path"]
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    real_lstat, faults = os.lstat, []
+
+    def observe(path, *args, **kwargs):
+        if not faults and Path(path) == target and sys._getframe(1).f_code.co_name == "_seal_time":
+            faults.append(path)
+            raise OSError(errno.EIO, "one synthetic metadata read failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sm.os, "lstat", observe)
+    receipts = _visit(root, _T0 + _DAY)  # one failed observation at day 1, then the next runtime visit recovers
+    assert faults and "STORAGE_MIGRATION_SEAL_TIME_UNAVAILABLE" in [receipt.get("error") for receipt in receipts]
+    assert sm.read_manifest(root)["domains"]["runtime"]["sealed_segments"] == [
+        {key: value for key, value in item.items() if key != "sealed_at"} for item in runtime]
+    assert target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+    receipts = _visit(root, _T0 + _DAY)
+    assert not any(receipt.get("retired") or receipt.get("error") for receipt in receipts)
+    assert len(sm.read_manifest(root)["domains"]["runtime"]["sealed_segments"]) == len(runtime)
+    assert sum(receipt.get("retired", 0) for receipt in _visit(root, _T0 + 181 * _DAY)) == len(runtime)
+    assert runtime_archive_sealed_coverage(root) == coverage
+
+
+# 函数用途: 验证段目录列着、磁盘上却不在的段不退役（记录保留、回执报告完整性错误码），其余到期段照常退役。
+def test_a_listed_segment_missing_on_disk_is_reported_and_not_retired(tmp_path):
+    root = _owner(tmp_path / "owner")
+    runtime, _audit, _coverage = _sealed(root)
+    (root / runtime[0]["relative_path"]).unlink()
+    receipts = _visit(root, _T0 + 181 * _DAY)
+    listed = sm.read_manifest(root)["domains"]["runtime"]["sealed_segments"]
+    assert listed == runtime[:1] and sum(receipt.get("retired", 0) for receipt in receipts) == len(runtime) - 1
+    assert "STORAGE_MIGRATION_SEGMENT_MISSING" in [receipt.get("error") for receipt in receipts]
 
 
 class _Crash(BaseException):
