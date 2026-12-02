@@ -12656,3 +12656,21 @@ ERROR_CONTRACTS.update({
         recovery_hint="门户凭据文件无法读取或格式无效，所有门户调用失败关闭；请管理员检查宿主 config 目录或从备份恢复。",
     ),
 })
+
+# 存储迁移编排（data/storage-migration）在维护节拍内记录的域级错误码；失败只停在本域原检查点，不删除原始来源。
+ERROR_CONTRACTS.update({
+    **{code: ErrorContract(code=code, category="storage", retryable=True,
+        recommended_action=RecoveryAction.RETRY.value,
+        recovery_hint="存储迁移本片读写失败（I/O 或快照未完成）；该域检查点不动，原始来源与已封存段保持原样，下一次维护节拍从原续点自动重试，不手工改写清单或段文件。")
+       for code in ("STORAGE_MIGRATION_MANIFEST_UNREADABLE", "STORAGE_MIGRATION_SEAL_TIME_UNAVAILABLE",
+                    "STORAGE_MIGRATION_STORE_SNAPSHOT_FAILED", "STORAGE_MIGRATION_SLICE_FAILED")},
+    **{code: ErrorContract(code=code, category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="已封存迁移段的记录、内容或文件与其回执不一致或缺失；该段不作为已核验存档，相关退役暂停，原始来源保留。由宿主核对 data/storage-migration/manifest.json 与段文件后处理，不重复封存或删除来源。")
+       for code in ("STORAGE_MIGRATION_SEGMENT_INVALID", "STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                    "STORAGE_MIGRATION_SEGMENT_CONFLICT", "STORAGE_MIGRATION_SEGMENT_MISSING")},
+    **{code: ErrorContract(code=code, category="state", retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="该存储域在当前版本没有可用迁移入口，或迁移步骤结果不符合合同；该域保持原样不推进，其余域照常迁移。请上报宿主维护者，不手工推进检查点。")
+       for code in ("STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "STORAGE_MIGRATION_STEP_INVALID")},
+})
