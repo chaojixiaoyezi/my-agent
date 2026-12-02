@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1984,
+  "count": 1986,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14562,6 +14562,22 @@
       "unit": "毫秒",
       "category": "其它",
       "description": "每个存储通道单拍墙钟预算毫秒数。"
+    },
+    {
+      "name": "_CPU_BUDGET_TOLERANCE_PERCENT",
+      "file": "agent_py_agent/agent/user_space/storage_migration.py",
+      "value": 10,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "预算核算允许的计量抖动百分比（线程 CPU 计时与墙钟采样不同步）。"
+    },
+    {
+      "name": "_SEGMENT_READ_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/user_space/storage_migration.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "其它",
+      "description": "核验封存段时每次读取的块大小。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

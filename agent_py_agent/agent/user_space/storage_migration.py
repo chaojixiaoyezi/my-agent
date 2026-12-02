@@ -8,7 +8,8 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import (
@@ -36,8 +37,8 @@ _DATE_PART = re.compile(r"\d{4}-\d\d(?:-\d\d)?")
 _SEGMENT_INT_FIELDS = ("bytes", "rows", "first_offset", "end_offset")
 # 核验封存段时每次读取的块大小。
 _SEGMENT_READ_CHUNK_BYTES = 1024 * 1024
-# 预算核算允许的计量抖动比例（线程 CPU 计时与墙钟采样不同步）。
-_CPU_BUDGET_TOLERANCE_RATIO = 1.1
+# 预算核算允许的计量抖动百分比（线程 CPU 计时与墙钟采样不同步）。
+_CPU_BUDGET_TOLERANCE_PERCENT = 10
 
 # 本进程内各 owner/域是否已推进过（首片写续跑回执）；进程重启即清空。
 _STARTED: set[tuple[str, str]] = set()
@@ -118,6 +119,17 @@ def note_foreground_end() -> None:
         _FOREGROUND["active"] = max(0, _FOREGROUND["active"] - 1)
 
 
+# LLM: 包住一次前台请求/回合的执行区间；挂起等待（停泊）期间仍算前台在进行，迁移按片让步但不会饿死。
+# 函数用途: 在执行区间内登记前台活动，退出时撤销。
+@contextmanager
+def foreground_activity() -> Iterator[None]:
+    note_foreground_start()
+    try:
+        yield
+    finally:
+        note_foreground_end()
+
+
 # 函数用途: 判断本进程当前是否有前台活动。
 def foreground_active() -> bool:
     with _STATE_LOCK:
@@ -130,8 +142,9 @@ def _source_signature(owner_root: Path, domain: str) -> tuple:
     for relative in DOMAIN_SOURCES.get(domain, ()):
         try:
             info = os.stat(Path(owner_root).joinpath(*relative), follow_symlinks=False)
-        except FileNotFoundError:
-            parts.append(None)
+        except OSError as exc:
+            # 不存在记为空；其他 stat 故障只记错误号，由该域入口如实报错，不让本片在入口前中断而卡住其他域。
+            parts.append(None if isinstance(exc, FileNotFoundError) else ("stat_error", exc.errno))
             continue
         parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
     return tuple(parts)
@@ -188,10 +201,19 @@ def verify_segment(owner_root: Path, segment: object) -> dict:
     return record
 
 
+# LLM: 先认域入口的结构化错误（其成功字段可能为空或沿用旧值，不能当成功校验），按域错误码原样上抛，不推进覆盖。
 # 函数用途: 校验域入口回执的字段类型，拒绝布尔冒充整数。
 def _checked_result(result: object) -> dict:
     if not isinstance(result, dict):
         raise StorageMigrationError("STORAGE_MIGRATION_STEP_INVALID", "step result is not a mapping")
+    failure = result.get("error")
+    if failure is not None:
+        code = failure.get("code") if isinstance(failure, dict) else None
+        if not isinstance(code, str) or not code:
+            raise StorageMigrationError("STORAGE_MIGRATION_STEP_INVALID", "error is not a {code, message} mapping")
+        raise StorageMigrationError(code, str(failure.get("message") or ""))
+    if "domain_state" in result and not isinstance(result["domain_state"], dict):
+        raise StorageMigrationError("STORAGE_MIGRATION_STEP_INVALID", "domain_state is not a mapping")
     for key in ("snapshot_end", "source_highwater", "rows", "bytes"):
         if type(result.get(key)) is not int or result[key] < 0:
             raise StorageMigrationError("STORAGE_MIGRATION_STEP_INVALID", f"{key} is not a non-negative integer")
@@ -227,6 +249,9 @@ def _merge_domain(previous: dict, result: dict, segments: list[dict], *, now: fl
     record.update(state=state, source_generation=result["source_generation"], snapshot_end=result["snapshot_end"],
                   source_highwater=result["source_highwater"], sealed_segments=sealed, verified_once=verified_once,
                   last_error=None, effective_budget=budget, updated_at=now)
+    # 域自有状态（如高水位之下尚未封存的行）与覆盖同次发布；回执未带时沿用上一版。
+    if "domain_state" in result:
+        record["domain_state"] = result["domain_state"]
     return record
 
 
@@ -241,11 +266,13 @@ def _merge_yield(observations: dict, *, arrival: bool, paused: bool, resumed: bo
     current["cpu_seconds"] = float(current.get("cpu_seconds") or 0.0) + cpu
     current["wall_seconds"] = float(current.get("wall_seconds") or 0.0) + wall
     current["effective_cpu_budget"] = cpu_budget
-    current["cpu_time_in_budget"] = current["cpu_seconds"] <= cpu_budget * current["wall_seconds"] * _CPU_BUDGET_TOLERANCE_RATIO
+    current["cpu_time_in_budget"] = (current["cpu_seconds"]
+                                     <= cpu_budget * current["wall_seconds"] * (1 + _CPU_BUDGET_TOLERANCE_PERCENT / 100))
     observations["foreground_yield"] = current
 
 
 # LLM: 一片只推进一个域；前台活动或源在两片之间被外部写入时本片让步，下一片再恢复。
+# LLM: 域入口跑过的每一片之后游标都轮转到下一域；域错误与异常只记在本域，不推进其覆盖，其他域照常前进。
 # LLM: 墙钟包含片后节流睡眠，CPU 只计本线程，故 cpu/wall 即实际后台 CPU 份额。
 # 函数用途: 按预算推进一个 owner 的一片存储迁移并提交清单。
 def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
@@ -268,12 +295,15 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         with _STATE_LOCK:
             _PAUSED[key] = True
             _SOURCE_SIGNATURES[(key, domain)] = signature
+        pause_cpu = time.thread_time() - started_cpu
+        pause_wall = time.monotonic() - started_wall
+        pause_wall += _pace(pause_cpu, pause_wall, cpu_budget)
 
         # 函数用途: 记录本片因前台活动而暂停。
         def paused(data: dict) -> None:
             observations = data.setdefault("contract_observations", {})
-            _merge_yield(observations, arrival=True, paused=True, resumed=False, cpu=time.thread_time() - started_cpu,
-                         wall=time.monotonic() - started_wall, cpu_budget=cpu_budget)
+            _merge_yield(observations, arrival=True, paused=True, resumed=False, cpu=pause_cpu, wall=pause_wall,
+                         cpu_budget=cpu_budget)
 
         update_manifest(owner_root, paused)
         return {"domain": domain, "yielded": True, "reason": "foreground"}
@@ -308,9 +338,14 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         segments = [verify_segment(owner_root, item) for item in result.get("new_segments", [])]
     except StorageMigrationError as exc:
         error = {"code": exc.code, "message": exc.message[:300], "at": current}
+    except Exception as exc:
+        # 域入口或段核验抛出的异常同样只记在本域；不越出本片，免得游标停在这一域上反复失败。
+        error = {"code": "STORAGE_MIGRATION_SLICE_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300], "at": current}
+    stepped_yield = bool(yielded_inside["value"] or (result or {}).get("yielded"))
+    rows = result["rows"] if error is None and result is not None else 0
     with _STATE_LOCK:
         _STARTED.add((key, domain))
-        _PAUSED[key] = bool(yielded_inside["value"] or (result or {}).get("yielded"))
+        _PAUSED[key] = stepped_yield
         _SOURCE_SIGNATURES[(key, domain)] = _source_signature(owner_root, domain)
     cpu = time.thread_time() - started_cpu
     # 节流睡眠计入本片墙钟，清单里的 cpu/wall 即实际后台份额。
@@ -336,16 +371,14 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
             if result.get("page_reclaim"):
                 _merge_reclaim(observations, result["page_reclaim"])
         data["domains"][domain] = entry
-        stepped_yield = bool(yielded_inside["value"] or (result or {}).get("yielded"))
         _merge_yield(observations, arrival=stepped_yield, paused=stepped_yield, resumed=was_paused and not stepped_yield,
                      cpu=cpu, wall=wall, cpu_budget=cpu_budget)
-        # 让步后下一片继续同一域；未完成也留在本域；完成或出错再轮转，避免在坏域上空转。
-        stay = error is None and result is not None and (stepped_yield or not result.get("complete"))
-        data["cursor"] = {"next_domain": domain if stay else _after(domain)}
+        # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
+        data["cursor"] = {"next_domain": _after(domain)}
 
     update_manifest(owner_root, commit)
-    return {"domain": domain, "yielded": bool((result or {}).get("yielded")), "error": None if error is None else error["code"],
-            "segments": len(segments), "complete": bool((result or {}).get("complete"))}
+    return {"domain": domain, "yielded": stepped_yield, "error": None if error is None else error["code"],
+            "segments": len(segments), "rows": rows, "complete": error is None and bool((result or {}).get("complete"))}
 
 
 # 函数用途: 合并运行库分片页回收观测（上限取配置值，单片最大值单调取大）。

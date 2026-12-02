@@ -55,6 +55,12 @@ def _run(root, **overrides):
     return sm.run_storage_migration_slice(root, **options)
 
 
+def _run_on(root, domain, **overrides):
+    """Point the cursor at one domain first (the orchestrator itself rotates after every stepped slice)."""
+    sm.update_manifest(root, lambda data: data.update(cursor={"next_domain": domain}))
+    return _run(root, **overrides)
+
+
 def test_manifest_roundtrip_and_corrupt_manifest_fails_closed(tmp_path):
     assert sm.read_manifest(tmp_path)["domains"] == {}
     sm.update_manifest(tmp_path, lambda data: data["domains"].update(audit={"state": "detected"}))
@@ -87,12 +93,12 @@ def test_slices_archive_to_verified_and_resume_after_restart(tmp_path, monkeypat
     assert first["state"] == "copying" and first["source_highwater"] == 100 and len(first["sealed_segments"]) == 1
     sm._STARTED.clear()  # simulated process restart: the first slice records a resume receipt at the committed offset
     sm._SOURCE_SIGNATURES.clear()
-    _run(tmp_path)
+    _run_on(tmp_path, "scheduler")
     second = sm.read_manifest(tmp_path)
     resumed = second["domains"]["scheduler"]
     assert resumed["last_resume"]["start_offset"] == 100 and resumed["source_highwater"] == 200
     assert second["contract_observations"]["restart_resume"]["resumes"] == 1
-    _run(tmp_path)
+    _run_on(tmp_path, "scheduler")
     done = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert done["state"] == "verified" and done["source_highwater"] == done["snapshot_end"] == 250
     assert sum(s["rows"] for s in done["sealed_segments"]) == 250
@@ -108,7 +114,7 @@ def test_foreground_activity_pauses_one_slice_then_resumes_within_cpu_budget(tmp
     receipt = _run(tmp_path, cpu_budget=0.5)  # never two pauses in a row: progress under sustained load
     sm.note_foreground_end()
     assert receipt["yielded"] is True  # the step itself saw the foreground and stopped early
-    _run(tmp_path, cpu_budget=0.5)
+    _run_on(tmp_path, "scheduler", cpu_budget=0.5)
     observed = sm.read_manifest(tmp_path)["contract_observations"]["foreground_yield"]
     assert observed["foreground_arrivals"] >= 1 and observed["paused_slices"] >= 1
     assert observed["background_resume_count"] >= 1 and observed["effective_cpu_budget"] == 0.5
@@ -124,8 +130,8 @@ def test_external_source_write_between_slices_counts_as_foreground_arrival(tmp_p
     _run(tmp_path)
     with history.open("a") as handle:
         handle.write('{"run_id": "b"}\n')
-    assert _run(tmp_path)["yielded"] is True
-    assert _run(tmp_path)["yielded"] is False
+    assert _run_on(tmp_path, "scheduler")["yielded"] is True
+    assert _run_on(tmp_path, "scheduler")["yielded"] is False
     observed = sm.read_manifest(tmp_path)["contract_observations"]["foreground_yield"]
     assert observed["foreground_arrivals"] == 1 and observed["background_resume_count"] == 1
 
@@ -161,3 +167,87 @@ def test_page_reclaim_facts_accumulate_with_slice_maximum(tmp_path, monkeypatch)
     _run(tmp_path)
     reclaim = sm.read_manifest(tmp_path)["contract_observations"]["runtime_page_reclaim"]
     assert reclaim["pages_released"] == 256 and reclaim["maximum_slice_pages"] <= reclaim["configured_page_limit"]
+
+
+@pytest.mark.parametrize(("keep_generation", "failure", "expected"), [
+    # scheduler shape: the step could not even identify its source, so success fields are empty
+    (False, {"code": "SCHEDULER_ARCHIVE_SLICE_FAILED", "message": "OSError"}, "SCHEDULER_ARCHIVE_SLICE_FAILED"),
+    # audit/tools shape: success fields echo the previous coverage next to the error
+    (True, {"code": "source_unreadable", "message": "PermissionError"}, "source_unreadable"),
+    (True, "boom", "STORAGE_MIGRATION_STEP_INVALID"),
+])
+def test_domain_error_receipt_keeps_coverage_rotates_and_recovers(tmp_path, monkeypatch, keep_generation, failure,
+                                                                  expected):
+    source = _FakeSource(tmp_path, "scheduler", total=300, batch=100)
+    armed = {"fault": False}
+
+    def step(owner_root, **options):
+        if not armed["fault"]:
+            return source(owner_root, **options)
+        armed["fault"] = False
+        state = options["state"]
+        generation = state["source_generation"] if keep_generation else ""
+        highwater = state["source_highwater"] if keep_generation else 0
+        return {"source_generation": generation, "snapshot_end": highwater, "source_highwater": highwater,
+                "new_segments": [], "rows": 0, "bytes": 0, "yielded": False, "complete": False, "error": failure}
+
+    monkeypatch.setattr(sm, "_resolve", lambda domain: step if domain == "scheduler" else None)
+    _run(tmp_path)
+    armed["fault"] = True
+    receipt = _run_on(tmp_path, "scheduler")
+    assert receipt["error"] == expected and receipt["rows"] == 0 and receipt["complete"] is False
+    manifest = sm.read_manifest(tmp_path)
+    entry = manifest["domains"]["scheduler"]
+    assert entry["last_error"]["code"] == expected
+    assert (entry["state"], entry["source_generation"], entry["source_highwater"]) == ("copying", "gen-1", 100)
+    assert len(entry["sealed_segments"]) == 1 and manifest["cursor"]["next_domain"] == "runtime"
+    retry = _run_on(tmp_path, "scheduler")
+    entry = sm.read_manifest(tmp_path)["domains"]["scheduler"]
+    assert retry["error"] is None and retry["rows"] == 100
+    assert entry["last_error"] is None and entry["source_highwater"] == 200
+
+
+def test_blocked_backlogged_or_failing_domain_never_starves_its_neighbours(tmp_path, monkeypatch):
+    sources = {name: _FakeSource(tmp_path, name, total=1000, batch=100) for name in ("scheduler", "audit")}
+
+    def blocked_runtime(owner_root, **options):  # stops before an unsettled first row: no rows, never complete
+        return {"source_generation": "rt-1", "snapshot_end": 40, "source_highwater": 0, "new_segments": [], "rows": 0,
+                "bytes": 0, "yielded": False, "complete": False, "error": None}
+
+    def failing_tools(owner_root, **options):
+        raise OSError(5, "Input/output error")
+
+    steps = {**sources, "runtime": blocked_runtime, "tools": failing_tools}
+    monkeypatch.setattr(sm, "_resolve", steps.get)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "telemetry").write_text("")  # the tools source path cannot even be stat'ed
+    receipts = [_run(tmp_path) for _ in range(8)]
+    assert [r["domain"] for r in receipts] == list(sm.DOMAIN_ORDER) * 2
+    assert [r["rows"] for r in receipts] == [100, 0, 100, 0] * 2
+    assert {r["error"] for r in receipts if r["domain"] == "tools"} == {"STORAGE_MIGRATION_SLICE_FAILED"}
+    domains = sm.read_manifest(tmp_path)["domains"]
+    assert domains["scheduler"]["source_highwater"] == domains["audit"]["source_highwater"] == 200
+    assert domains["runtime"]["source_highwater"] == 0 and domains["runtime"]["last_error"] is None
+    assert "OSError" in domains["tools"]["last_error"]["message"] and "source_highwater" not in domains["tools"]
+
+
+def test_domain_state_is_published_with_coverage_and_handed_back(tmp_path, monkeypatch):
+    source = _FakeSource(tmp_path, "runtime", total=300, batch=100)
+    seen = []
+    replies = [{"pending": [3]}, None, "not-a-mapping"]
+
+    def stateful(owner_root, **options):
+        seen.append(options["state"].get("domain_state"))
+        result = source(owner_root, **options)
+        reply = replies[len(seen) - 1]
+        if reply is not None:
+            result["domain_state"] = reply
+        return result
+
+    monkeypatch.setattr(sm, "_resolve", lambda domain: stateful if domain == "runtime" else None)
+    for _ in replies:
+        _run_on(tmp_path, "runtime")
+    entry = sm.read_manifest(tmp_path)["domains"]["runtime"]
+    assert seen == [None, {"pending": [3]}, {"pending": [3]}]
+    assert entry["domain_state"] == {"pending": [3]} and entry["source_highwater"] == 200
+    assert entry["last_error"]["code"] == "STORAGE_MIGRATION_STEP_INVALID"
