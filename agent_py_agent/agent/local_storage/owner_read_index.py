@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
 import hmac
+import itertools
 import json
 import marshal
 import math
+import operator
 import os
 import secrets
 import sqlite3
@@ -62,6 +65,8 @@ USAGE_EVENTS = ("manual_search", "manual_get", "host_injected", "adopted", "visi
 _EVENTS = USAGE_EVENTS
 # SQLite 有符号六十四位整数的最大值，属于类型边界而非可调配额。
 _INT64_MAX = 2**63 - 1
+# 遥测可合并聚合按 UTC 自然日分桶的秒数，属于派生聚合格式常量而非可调参数。
+_UTC_DAY_SECONDS = 86400
 # 投影追加见证按此字节数划分前缀摘要锚点。
 _ANCHOR_BYTES = 1024
 # 追加见证的头尾历史核验窗口各为8 KiB，与领域writer的16 KiB总历史读预算对应。
@@ -267,6 +272,7 @@ _FIELDS = {
     },
 }
 _TABLES = {domain: "ori_" + domain for domain in _FIELDS}
+_TELEMETRY_FIELD_INDEX = {name: position for position, name in enumerate(_FIELDS["telemetry"])}
 _ID_FIELDS = {
     "task_rounds": "sequence",
     "telemetry": "call_id", "audit": "entry_id",
@@ -277,6 +283,20 @@ _TIME_FIELDS = {
     "telemetry": "started_at", "audit": "timestamp",
     "scheduler": "ended_at", "usage": "at",
 }
+# 遥测分片内的可合并精确聚合（旧版不读分片）：按 owner/工具/UTC 日计数、成功数、最近调用，错误码计数，
+#   以及按原值为键的耗时频次表（主键顺序即按工具、耗时有序，合并时无需排序）。
+_TELEMETRY_AGGREGATE_DDL = (
+    "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_days (owner_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
+    "day INTEGER NOT NULL, calls INTEGER NOT NULL, ok INTEGER NOT NULL, last_called REAL NOT NULL, "
+    "PRIMARY KEY (owner_id, tool_name, day)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_errors (owner_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
+    "day INTEGER NOT NULL, error_code TEXT NOT NULL, amount INTEGER NOT NULL, "
+    "PRIMARY KEY (owner_id, tool_name, day, error_code)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_durations (tool_name TEXT NOT NULL, duration_ms REAL NOT NULL, "
+    "day INTEGER NOT NULL, owner_id TEXT NOT NULL, amount INTEGER NOT NULL, "
+    "PRIMARY KEY (tool_name, duration_ms, day, owner_id)) WITHOUT ROWID",
+)
+_TELEMETRY_AGGREGATE_TABLES = ("ori_telemetry_agg_days", "ori_telemetry_agg_errors", "ori_telemetry_agg_durations")
 _JSON_ROOTS = {
     "task_rounds": frozenset({"schema", "generation", "row"}),
     "telemetry": frozenset({"schema", "args_summary", "metadata"}),
@@ -1068,6 +1088,8 @@ class OwnerReadIndex:
                     "CREATE INDEX IF NOT EXISTS ori_telemetry_duration ON ori_telemetry"
                     "(sid, generation, duration_ms, pos, stop)"
                 )
+                for statement in _TELEMETRY_AGGREGATE_DDL:
+                    connection.execute(statement)
             if missing:
                 connection.execute('INSERT INTO ori_meta(key,value) VALUES(?,?) '
                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -1918,6 +1940,8 @@ class OwnerReadIndex:
                     "INSERT INTO ori_spans(sid,generation,start,stop,digest)"
                     " VALUES (?,?,?,?,?)", spans,
                 )
+            if checkpoint["domain"] == "telemetry":
+                self._publish_telemetry_aggregate(connection, old, checkpoint, parsed)
             connection.execute(
                 """INSERT INTO ori_sources
                    (sid,domain,parts,validation,generation,revision,stamp,
@@ -1962,6 +1986,59 @@ class OwnerReadIndex:
                 fragment_key, parsed["fragment"], len(parsed["fragment"]),
             )
         return updated
+
+    # LLM: 聚合与行、检查点同一事务提交，只计入带 LF 的定稿行（stop<=sealed）；无 LF 尾行由读时按行精确补算。
+    #   水位 [generation, sealed] 必须正好接上本轮起点才增量，否则保持滞后（读时显式 partial），不猜补；
+    #   owner/错误码不是文本的旧行无法入主键，整代撤销水位，读时回退原逐行查询。
+    # 函数用途: 在发布轮内增量维护遥测按日/工具的可合并精确聚合。
+    def _publish_telemetry_aggregate(self, connection, old, checkpoint, parsed):
+        key = "aggregate:" + checkpoint["sid"]
+        generation = checkpoint["generation"]
+        if old is None or old["generation"] != generation:
+            for table in _TELEMETRY_AGGREGATE_TABLES:
+                connection.execute(f"DELETE FROM {table}")
+        else:
+            mark = connection.execute("SELECT value FROM ori_meta WHERE key=?", (key,)).fetchone()
+            if mark is None or mark[0] != _json([generation, checkpoint["sealed"]]):
+                return
+        index = _TELEMETRY_FIELD_INDEX
+        days, errors, durations = {}, {}, {}
+        for _pos, stop, _payload, typed in parsed["records"]:
+            if stop > parsed["sealed"]:
+                continue
+            owner, tool, code = typed[index["owner_id"]], typed[index["tool_name"]], typed[index["error_code"]]
+            if type(owner) is not str or (code is not None and type(code) is not str):
+                connection.execute("DELETE FROM ori_meta WHERE key=?", (key,))
+                return
+            started, duration = typed[index["started_at"]], typed[index["duration_ms"]]
+            day = int(started // _UTC_DAY_SECONDS)
+            item = days.setdefault((owner, tool, day), [0, 0, started])
+            item[0] += 1
+            item[1] += typed[index["status"]] == "ok"
+            item[2] = max(item[2], started)
+            durations[(tool, duration, day, owner)] = durations.get((tool, duration, day, owner), 0) + 1
+            if code:
+                errors[(owner, tool, day, code)] = errors.get((owner, tool, day, code), 0) + 1
+        connection.executemany(
+            "INSERT INTO ori_telemetry_agg_days(owner_id,tool_name,day,calls,ok,last_called) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(owner_id,tool_name,day) DO UPDATE SET calls=calls+excluded.calls, ok=ok+excluded.ok, "
+            "last_called=MAX(last_called,excluded.last_called)",
+            [(*group, *values) for group, values in days.items()],
+        )
+        connection.executemany(
+            "INSERT INTO ori_telemetry_agg_errors(owner_id,tool_name,day,error_code,amount) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(owner_id,tool_name,day,error_code) DO UPDATE SET amount=amount+excluded.amount",
+            [(*group, amount) for group, amount in errors.items()],
+        )
+        connection.executemany(
+            "INSERT INTO ori_telemetry_agg_durations(tool_name,duration_ms,day,owner_id,amount) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(tool_name,duration_ms,day,owner_id) DO UPDATE SET amount=amount+excluded.amount",
+            [(*group, amount) for group, amount in durations.items()],
+        )
+        connection.execute(
+            "INSERT INTO ori_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, _json([generation, parsed["sealed"]])),
+        )
 
     # LLM: 新代只重建派生表，不接管事实写、due 认领、配额或领域 CAS。
     # 函数用途: 构造一个从零推进的来源代次。
@@ -2830,6 +2907,135 @@ class OwnerReadIndex:
                     else self._view('', (), '', None, status, reason))
         return {'value': None, 'coverage': coverage}
 
+    # LLM: 仅 since/until/owner_id 过滤且分片聚合水位正好接上本 view 代次与检查点 sealed 时合并聚合：view 之后新发布行
+    #   （含同位置旧版本）所在日与窗口两端不完整日按可见行精确补算（每日至多一天的行），其余整日合并持久聚合；
+    #   耗时频次按工具有序归并，保持 ceil(n/2)/ceil(0.95n) 秩定义并精确求和；全部工作仍受原连接 VM 预算约束，超出即 partial。
+    # 函数用途: 由持久化按日聚合得出与逐行窗口查询相同的统计记录；无聚合水位或过滤超出聚合键时返回 None。
+    def _telemetry_aggregate_rollup(self, connection, view, checkpoint, filters):
+        filters = dict(filters or {})
+        owner = filters.pop("owner_id", None)
+        since, until = filters.pop("since", None), filters.pop("until", None)
+        if filters or (owner is not None and type(owner) is not str):
+            return None
+        mark = connection.execute(
+            "SELECT value FROM ori_meta WHERE key=?", ("aggregate:" + view["source_id"],),
+        ).fetchone()
+        if mark is None:
+            return None
+        if mark[0] != _json([view["generation"], checkpoint["sealed"]]):
+            raise _Issue("aggregate_lag", "partial")
+        sid, generation = view["source_id"], view["generation"]
+        low = min(view["through"], checkpoint["sealed"])
+        start = connection.execute(
+            "SELECT MAX(pos) FROM ori_telemetry WHERE sid=? AND generation=? AND pos<?", (sid, generation, low),
+        ).fetchone()[0] or 0
+        # 记录首尾相接：stop 越过 low 的版本只可能位于 low 前最后一条记录起点之后，按主键区间取回（不走全表计划）。
+        recent = connection.execute(
+            "SELECT pos,stop,started_at FROM ori_telemetry WHERE sid=? AND generation=? AND pos>=?",
+            (sid, generation, start),
+        ).fetchall()
+        moved = {pos for pos, stop, _started in recent if stop > low}
+        exact = {int(started // _UTC_DAY_SECONDS) for pos, _stop, started in recent if pos in moved}
+        first = last = None
+        if since is not None:
+            first = int(since // _UTC_DAY_SECONDS)
+            if since % _UTC_DAY_SECONDS:
+                exact.add(first)
+                first += 1
+        if until is not None:
+            last = int(until // _UTC_DAY_SECONDS)
+            exact.add(last)
+            last -= 1
+        exact = sorted(day for day in exact if (since is None or (day + 1) * _UTC_DAY_SECONDS > since)
+                       and (until is None or day * _UTC_DAY_SECONDS <= until))
+        stats = {}
+        table, condition, args = self._visible(view)
+        for day in exact:
+            clause, values = condition + " AND r.started_at>=? AND r.started_at<?", [
+                *args, day * _UTC_DAY_SECONDS, (day + 1) * _UTC_DAY_SECONDS]
+            for name, bound in (("since", since), ("until", until), ("owner", owner)):
+                if bound is not None:
+                    clause += {"since": " AND r.started_at>=?", "until": " AND r.started_at<=?",
+                               "owner": " AND r.owner_id=?"}[name]
+                    values.append(bound)
+            for tool, status, code, started, duration in connection.execute(
+                f"SELECT r.tool_name,r.status,r.error_code,r.started_at,r.duration_ms FROM {table} r WHERE {clause}",
+                values,
+            ):
+                item = stats.setdefault(tool, [0, 0, started, {}, []])
+                item[0] += 1
+                item[1] += status == "ok"
+                item[2] = max(item[2], started)
+                if code is not None and code != "":
+                    item[3][code] = item[3].get(code, 0) + 1
+                item[4].append((duration, 1))
+        where, values = [], []
+        for clause, bound in (("owner_id=?", owner), ("day>=?", first), ("day<=?", last)):
+            if bound is not None:
+                where.append(clause)
+                values.append(bound)
+        if exact:
+            where.append("day NOT IN (" + ",".join("?" for _day in exact) + ")")
+            values.extend(exact)
+        predicate = (" WHERE " + " AND ".join(where)) if where else ""
+        for tool, calls, succeeded, last_called in connection.execute(
+            f"SELECT tool_name,SUM(calls),SUM(ok),MAX(last_called) FROM ori_telemetry_agg_days{predicate}"
+            " GROUP BY tool_name", values,
+        ):
+            item = stats.setdefault(tool, [0, 0, last_called, {}, []])
+            item[0] += calls
+            item[1] += succeeded
+            item[2] = max(item[2], last_called)
+        for tool, code, amount in connection.execute(
+            f"SELECT tool_name,error_code,SUM(amount) FROM ori_telemetry_agg_errors{predicate}"
+            " GROUP BY tool_name,error_code", values,
+        ):
+            if tool not in stats:
+                raise _Issue("corrupt_aggregate")
+            stats[tool][3][code] = stats[tool][3].get(code, 0) + amount
+        # 频次表按主键顺序原样扫描（每行约 6 条 VM 指令；SQL 侧 GROUP BY/日过滤每行 20+ 条），日与 owner 在本地筛选。
+        excluded = frozenset(exact)
+        groups = itertools.groupby((
+            (tool, duration, amount)
+            for tool, duration, day, row_owner, amount in connection.execute(
+                "SELECT tool_name,duration_ms,day,owner_id,amount FROM ori_telemetry_agg_durations"
+                " ORDER BY tool_name,duration_ms",
+            )
+            if (owner is None or row_owner == owner) and (first is None or day >= first)
+            and (last is None or day <= last) and day not in excluded
+        ), key=operator.itemgetter(0))
+        records, group = [], next(groups, None)
+        for tool in sorted(stats):
+            calls, succeeded, last_called, codes, samples = stats[tool]
+            entries = ()
+            if group is not None and group[0] < tool:
+                raise _Issue("corrupt_aggregate")
+            if group is not None and group[0] == tool:
+                entries = [(duration, amount) for _tool, duration, amount in group[1]]
+                group = next(groups, None)
+            seen, parts, p50, p95, maximum = 0, [], None, None, None
+            ranks = ((calls + 1) // 2, (95 * calls + 99) // 100)
+            for duration, amount in heapq.merge(entries, sorted(samples)):
+                seen += amount
+                if p50 is None and seen >= ranks[0]:
+                    p50 = duration
+                if p95 is None and seen >= ranks[1]:
+                    p95 = duration
+                product = duration * amount
+                parts.extend((product, math.fma(duration, amount, -product)))
+                maximum = duration
+            if seen != calls:
+                raise _Issue("corrupt_aggregate")
+            records.append({
+                "tool_name": tool, "calls": calls, "succeeded": succeeded,
+                "avg_duration_ms": math.fsum(parts) / calls, "p50_duration_ms": p50,
+                "p95_duration_ms": p95, "max_duration_ms": maximum, "last_called_at": last_called,
+                "codes": _json(dict(sorted(codes.items()))),
+            })
+        if group is not None:
+            raise _Issue("corrupt_aggregate")
+        return records
+
     # LLM: lifetime样本在SQLite中排序，整数秩为ceil(n/2)与ceil(95*n/100)，不做近似。
     # 函数用途: 计算固定完整遥测视图的工具统计和精确分位。
     def telemetry_rollup(self, view, *, filters=None):
@@ -2839,11 +3045,13 @@ class OwnerReadIndex:
             if checked['domain'] != 'telemetry':
                 raise ValueError('telemetry view required')
             extra, filter_args = self._filters('telemetry', filters)
-            with self._reading(checked) as (current, connection, _checkpoint):
+            with self._reading(checked) as (current, connection, checkpoint):
                 if current['captured_status'] != 'complete':
                     raise _Issue(current['reason'], 'partial')
                 value = {'schema': 'tool_telemetry_stats.v1', 'total_calls': 0, 'tools': {}}
                 if connection is not None:
+                    cursor = self._telemetry_aggregate_rollup(connection, current, checkpoint, filters)
+                if connection is not None and cursor is None:
                     _table, condition, args = self._visible(current)
                     condition += extra
                     args.extend(filter_args)
@@ -2876,6 +3084,7 @@ class OwnerReadIndex:
                         FROM stats LEFT JOIN error_maps USING(tool_name)
                         ORDER BY stats.tool_name""", args,
                     )
+                if connection is not None:
                     size = 0
                     for record in cursor:
                         item = dict(record)
