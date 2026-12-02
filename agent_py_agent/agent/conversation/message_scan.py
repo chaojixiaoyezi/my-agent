@@ -881,7 +881,11 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     coverage_index = ImmutableJsonIndex(compact_root, ('evidence', thread.thread_id, 'indexes'))
     coverage = _IndexedMessageCoverage(meta['recent_messages'], coverage_index, meta['messages'], meta['message_count'])
     count, cut = _first_rotation_blocker(storage, thread, path, cut, coverage, result)
+    from .transcript_coverage_proof import publish_coverage_proof
+
+    end = boundary.address.offset + boundary.address.length
     if not cut or (cut < TRANSCRIPT_ROTATE_BYTES and count < TRANSCRIPT_ROTATE_ROWS):
+        publish_coverage_proof(compact_root, thread, positions, end, 0, positions.identity, coverage)
         return result
     after = dict(before) if before else {
         'schema': 'conversation_transcript_segments.v1', 'thread_id': thread.thread_id,
@@ -930,6 +934,7 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
         os.close(directory)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), json.dumps(after, sort_keys=True) + '\n')
     result['rotated_rows'] = count
+    publish_coverage_proof(compact_root, thread, positions, end, cut, (new_stat.st_dev, new_stat.st_ino), coverage)
     return result
 
 

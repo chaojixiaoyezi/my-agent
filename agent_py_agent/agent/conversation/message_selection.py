@@ -282,12 +282,15 @@ def select_message_snapshot(
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
+    from .transcript_coverage_proof import proven_covered_offsets
 
+    # 提交时冻结的覆盖证明与本视图及当前行摘要链一致时，已证覆盖行本就被排除，不再逐行跑选择器与覆盖判定。
+    proven = proven_covered_offsets(exclude_message_ids, thread_id, index)
     with path.open("rb", buffering=0) as handle:
         candidates = []
         for item in index.entries:
             raise_if_compact_interrupted(interrupt_check)
-            if item.is_display:
+            if item.is_display or item.address.offset in proven:
                 continue
             allowed = predicate(_SelectionRow(handle, item)) if predicate is not None else True
             if type(allowed) is not bool:
