@@ -406,6 +406,108 @@ def test_lane_prebuilds_segment_pages_and_implicit_miss_reads_no_segment_bodies(
     assert counts["lines"] <= 20 + 2 and sum(counts["pread_by_inode"].get(inode, 0) for inode in segment_inodes) <= 4096
 
 
+# 函数用途: 记录经目录 FD 打开的源叶（封存段与主索引），不计派生页、清单、见证与目录。
+def _leaf_opens(monkeypatch) -> list[str]:
+    opened: list[str] = []
+    real_open = os.open
+
+    def counting(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and (str(path).startswith("index.sealed-") or path == "index.jsonl"):
+            opened.append(str(path))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+    monkeypatch.setattr(os, "open", counting)
+    return opened
+
+
+# 函数用途: 以给定条目预算跑一片 tool_outputs 通道偏移页预建。
+def _lane_slice(home, items: int) -> dict:
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    request = StorageLaneRequest("tool_outputs", home, time.time(), {}, StorageLaneBudget(None, None, None),
+                                 False, False, None, None)
+    return offset_pages.maintain_tool_output_offset_pages(
+        request, request.budget.capped(items=items, size=STORAGE_LANE_SLICE_BYTES, ms=60_000))
+
+
+def test_lane_charges_each_source_inspection_resumes_and_idle_slices_open_no_leaf(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    # 缩小直扫上限，让 12 个小封存段与小主索引都需要页（同一代码路径）。
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    home, owner, segments = _sealed_owner(tmp_path, segments=12, rows=10)
+    opened = _leaf_opens(monkeypatch)
+    slices = []
+    for _ in range(10):
+        opened.clear()
+        report = _lane_slice(home, 5)
+        slices.append((report["items"], len(opened), report["pending"]))
+        if not report["pending"]:
+            break
+    # 每检查一个源都计入条目预算（每片至多打开 5 个叶），游标续扫：12 段 + 主索引 = 13 个单元，3 片完成。
+    assert slices == [(5, 5, True), (5, 5, True), (3, 3, False)], slices
+    assert all((path.parent / f".{path.name}.offsets-v1").exists() for path in segments)
+    for _ in range(3):
+        opened.clear()
+        report = _lane_slice(home, 5)
+        # 目录未变的空闲片：不打开任何源叶，不报告待续。
+        assert (report["items"], opened, report["pending"]) == (0, [], False), (report, opened)
+    _append_index_with_witness(owner / "blobs" / "tool_outputs" / "index.jsonl", json.loads(_row(990000)))
+    opened.clear()
+    report = _lane_slice(home, 5)
+    # 只有主索引变了：只检查主索引，不重扫封存段。
+    assert opened == ["index.jsonl"] and report["items"] == 1 and not report["pending"], (report, opened)
+
+
+def test_segment_retirement_removes_its_pages_and_survivors_stay_readable(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from agent_py_agent.agent.memory_archive import tool_output_index_segments
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    home, owner, (retired, kept) = _sealed_owner(tmp_path, segments=2, rows=10)
+    directory = owner / "blobs" / "tool_outputs"
+    manifest = json.loads((directory / "index.sealed.manifest").read_text())
+    manifest["segments"][1]["first_day"] = manifest["segments"][1]["last_day"] = "2026-11-30"
+    (directory / "index.sealed.manifest").write_text(json.dumps(manifest))
+    while _lane_slice(home, STORAGE_LANE_SLICE_ENTRIES)["pending"]:
+        pass
+
+    def derived(path):
+        return sorted(item.name for item in directory.iterdir() if item.name.startswith(f".{path.name}.offsets-v1"))
+
+    assert any(name.endswith(".run") for name in derived(retired))
+    kept_before = derived(kept)
+    assert any(name.endswith(".run") for name in kept_before)
+    request = StorageLaneRequest("tool_outputs", home, datetime(2026, 12, 2, tzinfo=timezone.utc).timestamp(), {},
+                                 StorageLaneBudget(None, None, None), False, False, None, None)
+    report = tool_output_index_segments.maintain_tool_output_index(
+        request, days=30, audit_days=30,
+        budget=request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=60_000))
+    assert report["deleted_items"] == 1 and not report["errors"], report
+    assert not retired.exists() and kept.exists()
+    # 退休段的清单与 run 同趟删除，只留锁叶（可能有等待者，不删）；保留段的页不动。
+    assert derived(retired) == [f".{retired.name}.offsets-v1.lock"], derived(retired)
+    assert derived(kept) == kept_before
+    assert _read(owner, "run:call-200005")["error_code"] == "artifact_not_externalized"
+    script = """
+import json, sys
+from agent_py_agent.agent.memory_archive.artifact import reader
+out = []
+for ref in sys.argv[2:]:
+    result = reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(root=sys.argv[1], artifact_ref=ref, run_id="run"))
+    out.append(result.get("error_code"))
+print(json.dumps(out))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(owner), "run:call-200005", "run:call-900005", "run:call-100005"],
+        capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert completed.returncode == 0, completed.stderr
+    # 重启后：保留段与主索引的已登记行照常找到（无正文），已退休段的行确已不存在。
+    assert json.loads(completed.stdout.strip().splitlines()[-1]) == [
+        "artifact_not_externalized", "artifact_not_externalized", "artifact_not_registered"]
+
+
 def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):
     if not (_ROLLBACK_SRC / "agent_py_agent").is_dir():
         pytest.skip("bcbda47d8 source export not available")

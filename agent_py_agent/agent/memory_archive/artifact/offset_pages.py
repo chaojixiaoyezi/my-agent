@@ -355,6 +355,8 @@ class ArtifactOffsetPages:
         self._manifests: dict[tuple, tuple] = {}
         self._building: set[tuple] = set()
         self._rejected: dict[tuple, tuple[tuple, str]] = {}
+        # 通道预建进度：owner 工具输出根 -> (封存清单代次, 已完成的主索引代次, 封存段游标, 该清单代次的封存段名单)。
+        self._lane: dict[str, tuple] = {}
         self._pool = ThreadPoolExecutor(max_workers=ARTIFACT_OFFSET_BUILD_WORKERS,
                                         thread_name_prefix="artifact-offset-pages")
 
@@ -689,6 +691,8 @@ class ArtifactOffsetPages:
 
         with self._lock:
             self._validated.pop(_key(source), None)
+            # 丢页后让通道重新巡检（各片仍受预算约束）。
+            self._lane.clear()
         try:
             with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
                 try:
@@ -743,6 +747,13 @@ class _BytesReader:
 # 函数用途: 把一个源的偏移页扩展到当前长度，返回 (新读源字节, 写出派生字节)。
 def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budget, merge_bytes) -> tuple[int, int]:
     info = os.fstat(descriptor)
+    try:
+        current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return 0, 0
+    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        # 持锁后复核：源叶已退休或被替换时不为旧 FD 写页（退休清理持同一把锁删页）。
+        return 0, 0
     # 证明基准取扫描前的代次：之后的任何非追加变化都会让基准到当前代次的见证链断开。
     proof = list(index_generation(info))
     try:
@@ -867,10 +878,10 @@ def _doc_bytes(doc: dict) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-# LLM: tool_outputs 通道休息窗内的有界预建：封存段（旧到新）再主索引，把缺页或覆盖不足的源补建，供首个查找直接使用；
-#   每片不超过通道字节与时间预算（至少推进一个单元：一个封存段或主索引的一段），写入经 request.run_write 写门；
-#   已完整且证明基准就是当前代次的源只核清单（同进程按清单与源代次缓存）；靠见证链证明的追加也推进一个单元，让基准前移、
-#   链保持短；同代次构建失败的源本进程不再重试。
+# LLM: tool_outputs 通道休息窗内的有界预建：封存段（旧到新）再主索引，把缺页或覆盖不足的源补建，供首个查找直接使用。
+#   每检查一个源（打开源叶）都计入本片的条目/字节/时间预算（至少推进一个单元），游标按封存清单代次续扫；
+#   清单代次与主索引代次都没变且上一轮已扫完时，整片只做两次 lstat，不打开任何源叶；写入经 request.run_write 写门；
+#   同代次构建失败的源本进程不再重试。
 # 函数用途: 在 tool_outputs 通道里推进 owner 工具索引偏移页的预建，返回计量与错误。
 def maintain_tool_output_offset_pages(request, budget) -> dict:
     from ...common import nofollow_fs
@@ -883,7 +894,14 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
         return report
     home = request.home.owner_home_dir
     root = tool_output_root(home)
-    leaves = [path.name for path in sealed_tool_output_index_paths_in(root)] + ["index.jsonl"]
+    catalog, primary = _lstat_generation(root / "index.sealed.manifest"), _lstat_generation(root / "index.jsonl")
+    with pages._lock:
+        progress = pages._lane.get(str(root))
+    if progress is None or progress[0] != catalog:
+        progress = (catalog, None, 0, None)
+    _, primary_done, position, leaves = progress
+    if leaves is not None and position >= len(leaves) and primary_done == primary:
+        return report
     try:
         directory = nofollow_fs.open_directory_beneath(home, ("blobs", "tool_outputs"), require_dir_fd=True)
     except FileNotFoundError:
@@ -891,13 +909,73 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     except (OSError, ValueError):
         report["errors"].append({"code": "tool_output_offset_pages_unreadable"})
         return report
+    inspected = 0
     try:
-        for leaf in leaves:
-            if _prebuild_one(request, pages, directory, root, leaf, budget, report, locked_json_path):
+        if leaves is None:
+            # 名单按清单代次缓存：续扫的各片不再重读、重解析清单。
+            leaves = tuple(path.name for path in sealed_tool_output_index_paths_in(root))
+        while position < len(leaves):
+            if inspected and budget.exhausted(inspected, report["bytes"]):
+                report["pending"] = True
                 break
+            inspected += 1
+            if (_prebuild_one(request, pages, directory, root, leaves[position], budget, report, locked_json_path)
+                    or report["pending"]):
+                report["pending"] = True
+                break
+            position += 1
+        if not report["pending"] and primary_done != primary:
+            if primary is None or primary[2] <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
+                # 直扫上限内的主索引查找时整段直扫，不需要页：不打开、不计预算。
+                primary_done = primary
+            elif ((inspected and budget.exhausted(inspected, report["bytes"]))
+                    or _prebuild_one(request, pages, directory, root, "index.jsonl", budget, report, locked_json_path)
+                    or report["pending"]):
+                report["pending"] = True
+            else:
+                primary_done = primary
     finally:
         os.close(directory)
+    with pages._lock:
+        if len(pages._lane) >= ARTIFACT_OFFSET_MAX_ENTRIES:
+            pages._lane.clear()
+        pages._lane[str(root)] = (catalog, primary_done, position, leaves)
     return report
+
+
+# 函数用途: 返回路径当前的 lstat 代次（缺失或不可读为 None），只作通道“目录未变”的见证。
+def _lstat_generation(path) -> tuple | None:
+    try:
+        return index_generation(os.lstat(path))
+    except OSError:
+        return None
+
+
+# LLM: 封存段退休后由同一趟维护删掉它的派生页：经同一偏移页锁与在途建页者协调（建页者持锁后复核源叶仍在，
+#   不会为已退休的叶重写页），删除清单、run 与临时叶；锁叶本身不删（可能有别的线程/进程正在等同一 inode，删了会让
+#   两个持有者锁在不同 inode 上），每个退休段只留一个零字节锁叶。
+# 函数用途: 删除已退休封存段的偏移页派生文件，返回删除的字节数。
+def discard_retired_offset_pages(root, directory: int, leaves) -> int:
+    from ...common.json_io import locked_json_path
+
+    docs = [pages_doc_name(leaf) for leaf in leaves]
+    if not docs:
+        return 0
+    names = os.listdir(directory)
+    freed = 0
+    for doc_name in docs:
+        with locked_json_path(root / doc_name):
+            for name in names:
+                if name != doc_name and (not name.startswith(doc_name + ".") or name == doc_name + ".lock"):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        os.unlink(name, dir_fd=directory)
+                        freed += info.st_size
+                except FileNotFoundError:
+                    continue
+    return freed
 
 
 # 函数用途: 为通道预建一个源的偏移页（一个单元），把计量写进 report；预算已用尽而仍有工作时返回 True。
@@ -966,4 +1044,4 @@ class _LaneSource:
         return self.root / self.leaf
 
 
-__all__ = ["ArtifactOffsetPages", "maintain_tool_output_offset_pages", "pages_doc_name"]
+__all__ = ["ArtifactOffsetPages", "discard_retired_offset_pages", "maintain_tool_output_offset_pages", "pages_doc_name"]

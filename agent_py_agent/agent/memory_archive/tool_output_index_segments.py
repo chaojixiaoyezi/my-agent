@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import stat
@@ -20,6 +21,7 @@ from ..common.tool_output_paths import (
     tool_output_root,
 )
 from .artifact.offset_index import ARTIFACT_OFFSET_MIN_BYTES, ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
+from .artifact.offset_pages import discard_retired_offset_pages
 from .tool_output_retention import _ENDED_ATTEMPT_STATUSES, _attempt_states, _instant
 
 _PARTS = ('blobs', 'tool_outputs')
@@ -28,6 +30,7 @@ _COMPACT_TMP = '.index.compact.tmp'
 _SEALED_TMP = '.index.sealed.tmp'
 _MANIFEST_TMP = '.index.sealed.manifest.tmp'
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_LOGGER = logging.getLogger(__name__)
 
 
 # 函数用途: 返回目录 FD 下一个叶的 nofollow 身份对，缺失时返回 None。
@@ -285,9 +288,10 @@ def _abandon(directory: int, manifest: dict, primary: list[int] | None) -> None:
     _discard(directory, _SEALED_TMP)
 
 
-# LLM: 段内都是无存活正文的冷行，最末行日期早于 audit_days 才退休；先改清单再删叶，读者对缺失段按空索引处理。
-# 函数用途: 按 audit_days 退休过期封存段，返回删除条数与释放字节。
-def _retire_segments(directory: int, manifest: dict, now: float, audit_days: int) -> tuple[int, int]:
+# LLM: 段内都是无存活正文的冷行，最末行日期早于 audit_days 才退休；先改清单再删叶，读者对缺失段按空索引处理；
+#   删叶之后同趟删掉该段的派生偏移页（经偏移页锁与在途建页者协调），不留无人回收的页。
+# 函数用途: 按 audit_days 退休过期封存段，返回删除条数与释放字节（段正文字节）。
+def _retire_segments(directory: int, manifest: dict, now: float, audit_days: int, root: Path) -> tuple[int, int]:
     expired = _expired_segments(manifest, now, audit_days)
     if not expired:
         return 0, 0
@@ -304,6 +308,11 @@ def _retire_segments(directory: int, manifest: dict, now: float, audit_days: int
         except FileNotFoundError:
             continue
     os.fsync(directory)
+    try:
+        discard_retired_offset_pages(root, directory, sorted(names))
+    except OSError as exc:
+        # 派生页可重建、可删除；清理失败不影响退休结果，下次退休或重建时再处理。
+        _LOGGER.debug("retired segment offset pages not removed: %s", type(exc).__name__)
     return len(names), freed
 
 
@@ -385,7 +394,7 @@ def _advance(directory, home, now, days, audit_days, budget, report) -> None:
             report['errors'].append({'code': 'tool_output_index_manifest_invalid'})
             return
         manifest = {'version': 1, 'segments': [], 'next_seq': 1, 'compacted_bytes': 0}
-    deleted, freed = _retire_segments(directory, manifest, now, audit_days)
+    deleted, freed = _retire_segments(directory, manifest, now, audit_days, tool_output_root(home))
     report['deleted_items'] += deleted
     report['freed_bytes'] += freed
     primary = _identity(directory, _PRIMARY)
