@@ -43,6 +43,10 @@ DOMAIN_BINDINGS: dict[str, str] = {
 STORE_SNAPSHOT_BINDING = "scheduler.history_archive:store_preimage_record"
 # 调度 store.json 及其升级前原像相对 owner 根的位置：两者都不存在时没有原像可取，空闲片据此（廉价 stat）不再为原像推进调度域。
 STORE_SNAPSHOT_SOURCES = (("data", "scheduler", "store.json"), ("data", "scheduler", "store.preimage.json"))
+# owner 留存策略相对 owner 根的位置（即 home_layout_v2 的 owner_retention_json）；冷运行段退役只读其 audit_days 与 legal hold。
+RETENTION_POLICY_PARTS = ("retention.json",)
+# 冷段退役只针对运行域在 data/runtime/archive/<YYYY-MM>/ 下的封存段（user Decision 1）；其他域、其他目录一律不动。
+RETIRE_ARCHIVE_PARTS = ("data", "runtime", "archive")
 # 域源文件相对 owner 根的位置，只用于判断前台是否在两片之间写入（廉价 stat，不读内容）。
 DOMAIN_SOURCES: dict[str, tuple[tuple[str, ...], ...]] = {
     "scheduler": (("data", "scheduler", "history.jsonl"),),
@@ -458,6 +462,11 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             and not preimage_pending
             and not _catch_up_due(key, domain, signature, current, max_bytes, durable_baseline)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
+        if domain == "runtime" and not foreground_active():
+            retired = _retire_runtime_if_due(owner_root, key, checkpoint, small, current, max_bytes)
+            if retired:
+                return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True,
+                        "retired": retired}
         if facts.get("manifest") is not None and (checkpoint.get("facts") or {}).get("manifest") != facts["manifest"]:
             # 小事实来自整份清单的一次读取（旧版清单或检查点落后）：落进检查点，之后的进程空闲片也不必再读整份清单。
             checkpoint_identity = _write_checkpoint(owner_root, {**checkpoint, "facts": facts})
@@ -888,6 +897,9 @@ def _facts_of(manifest: dict, identity: tuple | None) -> dict:
             domains[name] = {"source_highwater": record.get("source_highwater"), "snapshot_end": record.get("snapshot_end"),
                              "error": None if error is None else list(error), "caught_up": record.get("caught_up"),
                              "publish_seq": int(record.get("publish_seq") or 0)}
+            if name == "runtime":
+                floors = [floor for floor in map(_seal_floor, record.get("sealed_segments", [])) if floor is not None]
+                domains[name]["retire_from"] = min(floors) if floors else None
     return {"manifest": None if identity is None else list(identity), "revision": manifest.get("revision"),
             "store_snapshot": bool(manifest.get("store_snapshot")),
             "cursor": (manifest.get("cursor") or {}).get("next_domain"), "domains": domains}
@@ -1106,3 +1118,195 @@ def _fsync_directory(path: Path) -> None:
     finally:
         os.close(descriptor)
 
+
+# 函数用途: 返回日期目录名（YYYY-MM 或 YYYY-MM-DD）所指期间结束的 UTC 时刻；名字不是合法日期时返回 None。
+def _period_end(part: str) -> float | None:
+    import calendar
+
+    try:
+        if len(part) == 7:
+            year, month = int(part[:4]), int(part[5:])
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+            return float(calendar.timegm((year, month, 1, 0, 0, 0)))
+        return float(calendar.timegm(time.strptime(part, "%Y-%m-%d"))) + _seal_day_seconds()
+    except (ValueError, OverflowError):
+        return None
+
+
+# 函数用途: 返回一天的秒数（沿用留存扫描模块的同名常量）。
+def _seal_day_seconds() -> int:
+    from ..memory_store.retention_scan import _DAY_SECONDS
+
+    return _DAY_SECONDS
+
+
+# LLM: 新记录带 sealed_at；旧记录（78aee35b1）没有，就取路径里最新日期段的期间结束时刻作下界（真正判定时再与文件修改时间取大），
+#   宁晚勿早。
+# 函数用途: 返回段记录封存时刻的下界；无从判断时返回 None（永不退役）。
+def _seal_floor(record: object) -> float | None:
+    if not isinstance(record, dict):
+        return None
+    sealed = record.get("sealed_at")
+    if isinstance(sealed, (int, float)) and not isinstance(sealed, bool):
+        return float(sealed)
+    ends = [_period_end(part) for part in str(record.get("relative_path") or "").split("/")[:-1]
+            if _DATE_PART.fullmatch(part)]
+    ends = [end for end in ends if end is not None]
+    return max(ends) if ends else None
+
+
+# 函数用途: 返回段记录的封存时刻：有 sealed_at 用它；旧记录取日期段下界与文件修改时间中较晚的一个。
+def _seal_time(owner_root: Path, record: dict) -> float | None:
+    floor = _seal_floor(record)
+    if floor is None or "sealed_at" in record:
+        return floor
+    try:
+        modified = os.lstat(Path(owner_root) / record["relative_path"]).st_mtime
+    except OSError:
+        return floor
+    return max(floor, modified)
+
+
+# LLM: 与运行库保留通道同一个严格加载器（memory_store.retention_scan._load_policy，只读引用）；读不出、不安全时不退役。
+# 函数用途: 读取 owner 留存策略（按文件身份缓存），返回策略或 None。
+def _retention_policy(owner_root: Path):
+    from ..memory_store.retention_scan import _load_policy
+
+    key = str(owner_root)
+    path = Path(owner_root).joinpath(*RETENTION_POLICY_PARTS)
+    identity = _file_identity(path)
+    with _STATE_LOCK:
+        entry = _OWNER_FACTS.get(key)
+        if entry is not None and "policy" in entry and entry.get("policy_identity") == identity:
+            return entry["policy"]
+    policy = None
+    if identity is not None:
+        try:
+            policy, failure = _load_policy(path)
+        except Exception:
+            policy, failure = None, True
+        policy = policy if failure is None else None
+    limit = _owner_facts_limit()
+    with _STATE_LOCK:
+        _owner_entry(key, limit).update(policy=policy, policy_identity=identity)
+    return policy
+
+
+# LLM: 空闲片的廉价判定：小事实里的最早可退役时刻（封存时刻下界的最小值）加 audit_days 未到就不读清单；到了才整份读一次清单，
+#   在一片字节预算内挑出到期段退役。策略缺失/不安全、整 owner legal hold、audit_days<=0（永久保留）一律不退役。
+#   进程内备忘（以清单与策略的文件身份为准）：被 hold 的段记下后不再重读；完整扫过一遍仍无可退役段时，记下下一段到期的时刻，
+#   之前的空闲片不再读清单，否则一个被 hold 的到期段会让每次空闲片都整份读清单并重读该段。
+# 函数用途: 运行域已追平的空闲片里按需推进一片冷段退役，返回退役的段数。
+def _retire_runtime_if_due(owner_root: Path, key: str, checkpoint: dict, small: dict, now: float,
+                           max_bytes: int) -> int:
+    retire_from = small.get("retire_from")
+    if not isinstance(retire_from, (int, float)):
+        return 0
+    policy = _retention_policy(owner_root)
+    if policy is None or policy.legal_hold or int(policy.audit_days) <= 0:
+        return 0
+    cutoff = now - int(policy.audit_days) * _seal_day_seconds()
+    if retire_from > cutoff:
+        return 0
+    with _STATE_LOCK:
+        entry = _OWNER_FACTS.get(key) or {}
+        basis = (_manifest_identity(owner_root), entry.get("policy_identity"))
+        memo = entry.get("retire_memo")
+    if not isinstance(memo, dict) or memo.get("basis") != basis:
+        memo = {"basis": basis, "held": set(), "next_check": None}
+    if memo["next_check"] is not None and now < memo["next_check"]:
+        return 0
+    retired, next_check, complete = _retire_runtime_slice(owner_root, key, checkpoint, policy, cutoff, now, max_bytes,
+                                                          memo["held"])
+    memo["next_check"] = next_check if not retired and complete else None
+    limit = _owner_facts_limit()
+    with _STATE_LOCK:
+        _owner_entry(key, limit)["retire_memo"] = memo
+    return retired
+
+
+# LLM: user Decision 1：只退役运行域 data/runtime/archive/<YYYY-MM>/ 下、封存时刻 + audit_days 已过的段。有按任务的 legal hold
+#   时逐段读出各行的 agent_run_id，属于被 hold 的任务（或身份链不可判定）的段保留；读段字节以一片字节预算为界（至少一段）。
+#   顺序：检查点先记待删意图 -> 清单发布（段记录移入紧凑退役摘要：段数、行数、字节、覆盖到的最大偏移与摘要链）-> 删文件、
+#   fsync 目录、删空月目录 -> 清掉意图；任一步之后崩溃都幂等（路径仍在段目录里就不删）。续点、代次、待补表不动，保留期覆盖不变。
+# 函数用途: 推进一片运行域冷段退役，返回 (退役的段数, 下一段到期的时刻, 是否完整扫过段目录)。
+def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, cutoff: float, now: float,
+                          max_bytes: int, held_paths: set) -> tuple[int, float | None, bool]:
+    manifest = _load_manifest(owner_root)
+    held = tuple(policy.legal_hold_task_ids)
+    days = int(policy.audit_days) * _seal_day_seconds()
+    chosen: list[dict] = []
+    scanned = 0
+    next_check: float | None = None
+    complete = True
+    for item in (manifest["domains"].get("runtime") or {}).get("sealed_segments", []):
+        parts = tuple(str(item.get("relative_path") or "").split("/"))
+        if (len(parts) != len(RETIRE_ARCHIVE_PARTS) + 2 or parts[:len(RETIRE_ARCHIVE_PARTS)] != RETIRE_ARCHIVE_PARTS
+                or not _DATE_PART.fullmatch(parts[-2]) or item["relative_path"] in held_paths):
+            continue
+        sealed = _seal_time(owner_root, item)
+        if sealed is None:
+            continue
+        if sealed > cutoff:
+            next_check = sealed + days if next_check is None else min(next_check, sealed + days)
+            continue
+        if scanned >= max_bytes:
+            complete = False
+            break
+        scanned += int(item.get("bytes") or 0)
+        if held and _segment_touches_held(owner_root, item, held):
+            held_paths.add(item["relative_path"])
+            continue
+        chosen.append(item)
+    if not chosen:
+        return 0, next_check, complete
+    paths = [item["relative_path"] for item in chosen]
+    intents = [{"domain": "runtime", "path": path, "seq": None} for path in paths]
+    _write_checkpoint(owner_root, {**checkpoint, "unlink": list(checkpoint.get("unlink") or []) + intents})
+
+    # 函数用途: 把到期段的记录移出段目录、并入退役摘要。
+    def retire(data: dict) -> None:
+        entry = dict(data["domains"].get("runtime") or {})
+        gone = set(paths)
+        removed = [item for item in entry.get("sealed_segments", []) if item.get("relative_path") in gone]
+        summary = dict(entry.get("retired") or {})
+        digest = str(summary.get("digest") or "")
+        for item in removed:
+            digest = _chain(digest, f"{item.get('relative_path')}:{item.get('sha256')}")
+        offsets = [int(item["end_offset"]) for item in removed if type(item.get("end_offset")) is int]
+        summary.update(segments=int(summary.get("segments") or 0) + len(removed),
+                       rows=int(summary.get("rows") or 0) + sum(int(item.get("rows") or 0) for item in removed),
+                       bytes=int(summary.get("bytes") or 0) + sum(int(item.get("bytes") or 0) for item in removed),
+                       highwater=max([int(summary.get("highwater") or 0), *offsets]), digest=digest, at=now,
+                       audit_days=int(policy.audit_days))
+        entry.update(sealed_segments=[item for item in entry.get("sealed_segments", [])
+                                      if item.get("relative_path") not in gone], retired=summary)
+        data["domains"]["runtime"] = entry
+
+    written = _publish_manifest(owner_root, retire)
+    failed = _unlink_paths(owner_root, paths)
+    _checkpoint_after_publish(owner_root, key, checkpoint, written, "runtime", {},
+                              list(checkpoint.get("unlink") or []) + [intent for intent in intents if intent["path"] in failed])
+    return len(chosen), None, False
+
+
+# 函数用途: 判断一个运行段里是否有属于被 hold 任务（或身份链不可判定）的行；读不出时按“有”处理（保留）。
+def _segment_touches_held(owner_root: Path, item: dict, held: tuple[str, ...]) -> bool:
+    from ..runtime_db.history_retention import _held_agent_runs
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import runtime_db_path
+
+    runs: set[str] = set()
+    try:
+        descriptor = open_readonly_file_beneath(owner_root, tuple(item["relative_path"].split("/")))
+        with os.fdopen(descriptor, "rb") as handle:
+            for line in handle:
+                payload = json.loads(line).get("payload")
+                runs.add(str(payload.get("agent_run_id") or "") if isinstance(payload, dict) else "")
+        if "" in runs:
+            return True
+        repository = RuntimeRepository(runtime_db_path(Path(owner_root)), read_only=True)
+        with repository._runtime_connection() as conn:
+            return bool(_held_agent_runs(conn, runs, held))
+    except Exception:
+        return True

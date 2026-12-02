@@ -2708,7 +2708,7 @@ class _GatewayStorageMigrationController:
                 stop_event.wait(self._idle_seconds)
 
     # LLM: 返回 False 表示完整一轮 owner 都没有封存进展；单个 owner 出错只记一次并换下一个，不拖住其他 owner。
-    #   只有真正封存了行或段才算进展：受阻于未定行(零行且未完成)、零行让步、域出错都计空闲，免得原地空转、饿死其他 owner。
+    #   只有真正封存了行或段（或退役了冷段）才算进展：受阻于未定行(零行且未完成)、零行让步、域出错都计空闲，免得原地空转、饿死其他 owner。
     # 函数用途: 推进当前 owner 的一片迁移并维护 owner 游标。
     def tick(self) -> bool:
         from ..agent.user_space.storage_migration import DOMAIN_ORDER, run_storage_migration_slice
@@ -2735,7 +2735,8 @@ class _GatewayStorageMigrationController:
         if receipt.get("reason") == "foreground":
             # 本片在域入口前让给前台：不计空闲也不计进展；下一片必跑入口（不会连停两片）。
             return True
-        worked = bool(receipt.get("rows") or receipt.get("segments"))
+        # 冷运行段退役（retired）同样算进展：留在本 owner 继续下一片，到期段按片预算尽快退完。
+        worked = bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
         if worked:
             self._owner_idle_slices = 0
             self._pass_progress = True
