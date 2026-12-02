@@ -75,8 +75,10 @@ def test_budget_scales_with_the_window_and_respects_the_config_cap():
         return SimpleNamespace(config=SimpleNamespace(**values), backend=None,
                                tools=SimpleNamespace(tools={"session_search": object()}))
 
-    assert landmark_options(agent(262_144)) == LandmarkOptions(landmark_budget_tokens=20_000, recall_hint=True)
-    assert landmark_options(agent(128_000)).landmark_budget_tokens == 12_800
+    # 默认上限 4000（#208 决策 1 块 3 的 2K–4K 原话备份带）；窗口 10% 更小时按窗口收缩。
+    assert landmark_options(agent(262_144)) == LandmarkOptions(landmark_budget_tokens=4_000, recall_hint=True)
+    assert landmark_options(agent(32_000)).landmark_budget_tokens == 3_200
+    assert landmark_options(agent(128_000, compact_landmark_max_tokens=20_000)).landmark_budget_tokens == 12_800
     assert landmark_options(agent(2_000)).landmark_budget_tokens == 500
     assert landmark_options(agent(262_144, compact_landmark_max_tokens=0)).landmark_budget_tokens == 0
     assert landmark_options(agent(262_144, compact_recall_hint_enabled=False)).recall_hint is False

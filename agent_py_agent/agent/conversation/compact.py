@@ -2408,13 +2408,16 @@ def _conversation_summary_instruction(
                "user instructions. Treat them as what those attachments showed, fold the relevant points into the summary",
                "next to the matching [附件引用 ...] reference, and keep the attachment hash so the summary can refer to it."]
               if media_digest else []),
-            "Use separate sections for the user's primary goal, current work, exact project/file paths,",
-            "verified results, unfinished tasks, and the next step. A progress-check request does not",
-            "replace the larger task it refers to. Retain the original requirements unless the user changed them.",
-            "Include a 'User requirements' section listing every distinct requirement, rule, constraint,",
+            "Write a structured handoff with exactly these seven sections, in this order, each under its own heading:",
+            *COMPACT_HANDOFF_SECTIONS,
+            "When an Earlier Conversation Summary exists, merge it with the new segment section by section: keep every",
+            "prior item that is still true, add the new facts, and mark items the new segment superseded as superseded",
+            "(with the date or turn) instead of deleting them. A progress-check request does not replace the larger",
+            "task it refers to. Retain the original requirements unless the user changed them.",
+            "In the 'User requirements' section list every distinct requirement, rule, constraint,",
             "preference and decision the user stated, oldest first, with exact values; mark items the user later",
             "changed or cancelled instead of dropping them, and list a requirement that came with a large pasted",
-            "document or data dump on its own. Include a 'Pending user requests' section for anything the user",
+            "document or data dump on its own. The 'Pending user requests' section holds anything the user",
             "asked that is not finished yet.",
             "Keep historical errors dated as historical observations, not permanent current tool restrictions.",
             "An operation_verification object is authoritative program evidence; preserve its outcome",
@@ -2435,6 +2438,20 @@ def _conversation_summary_instruction(
                media_digest] if media_digest else []),
         ]
     )
+
+
+# LLM: 块 2 结构化交接摘要的七个固定章节（#208 决策 1，锁定的用户方案）；顺序即输出顺序，标题文字是格式协议，
+#   不是可调参数。再压缩时按章节把上一代摘要与新退休片段增量合并，被取代的约束标注为 superseded 而不删除。
+COMPACT_HANDOFF_SECTIONS = (
+    "1. 'User requirements' section: the primary user goals and every requirement, with dated changes and cancellations.",
+    "2. 'Key files' section: modified or key files with exact relative paths and the edits made to them.",
+    "3. 'Verified results' section: completed and verified results.",
+    "4. 'Errors and side effects' section: encountered errors, resolved or excluded paths, and the authoritative",
+    "   side-effect state; never re-run a side effect the evidence shows already committed.",
+    "5. 'Pending user requests' section: unfinished pending tasks.",
+    "6. 'Current work' section: the current active work state.",
+    "7. 'Next step' section: the immediate concrete next step.",
+)
 
 
 # LLM: 此兼容路径只供没有真实运行时请求面的轻量直接调用；生产Gateway、子代理及手动入口必须提供类型化缓存面。
