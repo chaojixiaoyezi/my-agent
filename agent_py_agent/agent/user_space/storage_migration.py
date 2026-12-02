@@ -466,11 +466,17 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         return {"domain": domain, "yielded": False, "error": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "segments": 0,
                 "rows": 0, "complete": False}
     yielded_inside = {"value": False}
+    with _STATE_LOCK:
+        arrivals_before = _FOREGROUND["arrivals"]
 
-    # 函数用途: 域入口在批次之间询问是否需要让步给前台。
+    # LLM: 片内让步按边沿触发：只有本片开始之后又有新的前台到达才让步。请求工作者在整个请求期间（包括停泊）都持有前台标记，
+    #   计数是进程级的；按“有前台在进行”判断时，长请求期间每片在第一批之前就停下（运行域、调度域零行，审计与工具每片封一个
+    #   一行段并整份重写清单）。已在进行的请求由片首的暂停照顾（连续两片至多暂停一片），本片照常按预算推进。
+    # 函数用途: 域入口在批次之间询问是否需要让步给本片开始后新到的前台。
     def should_yield() -> bool:
-        if foreground_active():
-            yielded_inside["value"] = True
+        if not yielded_inside["value"]:
+            with _STATE_LOCK:
+                yielded_inside["value"] = _FOREGROUND["arrivals"] != arrivals_before
         return yielded_inside["value"]
 
     error = None

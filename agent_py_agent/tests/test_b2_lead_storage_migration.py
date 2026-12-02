@@ -117,7 +117,8 @@ def test_foreground_activity_pauses_one_slice_then_resumes_within_cpu_budget(tmp
     assert source.calls == []  # paused before touching the source
     receipt = _run(tmp_path, cpu_budget=0.5)  # never two pauses in a row: progress under sustained load
     sm.note_foreground_end()
-    assert receipt["yielded"] is True  # the step itself saw the foreground and stopped early
+    # the request was already in progress when this slice started: a full slice, no yield inside it
+    assert receipt["yielded"] is False and receipt["rows"] == 50
     _run_on(tmp_path, "scheduler", cpu_budget=0.5)
     observed = sm.read_manifest(tmp_path)["contract_observations"]["foreground_yield"]
     assert observed["foreground_arrivals"] >= 1 and observed["paused_slices"] >= 1
@@ -991,3 +992,48 @@ def test_runtime_step_on_a_database_without_incremental_vacuum_never_reports_rec
     assert state["source_highwater"] == state["snapshot_end"] == 3
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
     conn.close()
+
+
+# LLM: B2-MIGRATION-06：请求工作者在整个请求期间（包括停泊）持有前台标记，计数是进程级的。片内让步按电平触发时，长请求期间
+#   运行域、调度域每片零行，审计与工具每片封一个一行段并整份重写清单。按边沿触发：已在进行的请求只让片首暂停一片，其后一片
+#   照常按预算推进；本片开始后新到的前台仍让本片让步，下一片又是完整的一片。
+# 函数用途: 用四个真实域入口验证持有前台标记期间各域按片的规模封存并全部推进完，新到的前台仍让本片让步。
+def test_held_foreground_marker_lets_every_domain_advance_in_full_slices(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    home, conn = _runtime_owner(tmp_path, rows=240)
+    conn.close()
+    owner_root = Path(home.owner_home_dir)
+    aged = _RUNTIME_NOW - 400 * _DAY
+    for parts, field in ((("data", "scheduler", "history.jsonl"), "ended_at"),
+                         (("logs", "audit", "audit.jsonl"), "timestamp"),
+                         (("data", "telemetry", "tool_calls.jsonl"), "started_at")):
+        source = owner_root.joinpath(*parts)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("".join(json.dumps({"run_id": f"r{index}", field: aged + index}) + "\n" for index in range(240)))
+    real_resolve, runtime_receipts = sm._resolve, []
+
+    def resolve(domain):
+        step = real_resolve(domain)
+        if domain != "runtime":
+            return step
+
+        def runtime_step(root, **options):
+            if not runtime_receipts:
+                sm.note_foreground_start()  # a second request arrives while the first runtime slice runs
+            runtime_receipts.append(step(root, **options))
+            return runtime_receipts[-1]
+        return runtime_step
+
+    monkeypatch.setattr(sm, "_resolve", resolve)
+    with sm.foreground_activity():  # one long request holds the marker for the whole run
+        for _ in range(48):
+            _run(owner_root, now=_RUNTIME_NOW)
+        sm.note_foreground_end()
+    assert runtime_receipts[0]["yielded"] and runtime_receipts[0]["rows"] == 0  # gave way to the new arrival
+    assert not runtime_receipts[1]["yielded"] and runtime_receipts[1]["rows"] == 100  # the next slice is full
+    manifest = sm.read_manifest(owner_root)
+    for domain in sm.DOMAIN_ORDER:
+        entry = manifest["domains"][domain]
+        rows = sorted(segment["rows"] for segment in entry["sealed_segments"])
+        assert (domain, entry["state"], rows) == (domain, "verified", [40, 100, 100])
