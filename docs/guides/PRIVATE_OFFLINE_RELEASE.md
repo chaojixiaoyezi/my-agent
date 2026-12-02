@@ -95,6 +95,48 @@ export PATH="$HOME/.local/bin:$PATH"
 不自动变更 Linux HOME、不迁移其它 my-agent 安装；安装服务器只切换该 prefix 的发行版本，不操作开发仓库。
 保留旧程序不等于数据库降级方案；本临时更新流程不承诺跨任意未来数据 schema 的自动回退。
 
+## 离线版本回退与数据降级边界
+
+当线上需要从新版本（如含外置大结果 `tool_result_blob.v1` 的 Wave 2 发行）回退到旧版（如 `3db9d1300` 基线）时，必须先停止该安装的全部写端（Gateway、adapter、定时/后台任务及全部 TUI），并完整留存当前升级盘与对应程序目录（保留 `runtime.db`、`-wal`/`-shm`、回执引用及 `data/tool_operation_results/` 正文目录）作为恢复与对账依据。数据代际保护由 `runtime.db` 的 `schema_generation`（`2`）独立执行：即使跳过更新器直接启动旧程序包，旧运行时也会在读/写入口返回 `STORE_SCHEMA_NEWER` 拒绝误读。
+
+**严禁操作（红线）：**
+
+- 严禁整目录删除 owner 目录或清空整个 `cache/` 目录。
+- 严禁通过随意调大 owner 磁盘配额来掩盖可重建投影占用。
+- 严禁在旧版看到空结果或不确定终态后重新执行原业务副作用。
+- 严禁手工直接修改 `runtime.db` 的 `metadata.schema_generation` 等 schema 头字段。
+
+根据是否需要保留升级后产生的新写入，运维人员应严格按以下三条路径之一操作：
+
+### (a) 保留升级后写入的受控回退（离线副本转换）
+
+1. 在全部写端停止后，对需要回退的受影响 owner 制作独立的离线副本（保留原升级安装目录作为恢复点，禁止在共享或运行中的安装盘上直接转换）。
+2. 先对离线副本执行只读预览，确认待还原引用数及正文完整性（不改盘）：
+
+```bash
+python3 scripts/prepare_runtime_db_rollback.py --owner-home <离线副本owner目录>
+```
+
+3. 预览通过且确认无缺失/损坏 blob 后，执行页级受控转换（按 `tool_operation_result_blobs.operation_id` 主键分页、逐页提交；支持 `--max-pages` / `--page-size`，中断后直接重跑同一 `--apply` 命令即可从剩余引用续传）：
+
+```bash
+python3 scripts/prepare_runtime_db_rollback.py --owner-home <离线副本owner目录> --apply
+```
+
+4. **放行条件与双端复核**：仅当回执 `"state"` 为 `"ready"` 且 `"remaining"` 为 `0`（全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁且 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`）后，方可切回旧程序读取该副本；`partial` 或 `refused` 状态下严禁启动旧写者。切换后必须使用真实旧程序按受影响 owner 执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input` 完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。
+5. 若存在多个受影响 owner，须在切换前逐一完成上述转换与核验；原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
+
+### (b) 恢复升级前停写快照备份
+
+1. 若不需要在旧程序中保留升级后新写入，可先完整保存当前故障升级盘用于后续对账，再恢复停写时留存的匹配旧程序、旧配置与升级前全盘快照。
+2. **明确数据范围**：升级前快照保存时间点之后新产生的会话、工具操作、记忆与产物**不包含在该快照中**，需从已留存的升级盘副本另行提取对账，不可将两个时间点的目录盲目混拼。
+3. 若恢复工具执行文件级复制导致文件 inode 身份变化，旧程序可能会因身份校验拒绝派生投影（如 `cache_binding_mismatch` 或 `observation ack journal was replaced`）。应在停写状态下仅将确认为**派生缓存/投影**的 `cache/owner_read_index.sqlite3`、`cache/owner_read_index/` 与对应 `.<store>-observations.sqlite3`（及伴随 SQLite 侧文件）隔离/清理以由旧版重建，同时完整保留规范 JSONL、独立 ack 日志、`runtime.db` 与所有业务权威文件。
+
+### (c) 有限 owner 配额与文件级复制回退处理
+
+1. 当部署显式启用了有限磁盘配额（如 `quota.v2.max_disk_mb > 0`，例如 1 GiB 场景；出厂默认 `0` 表示不限制），而旧版本未排除新版按来源生成的派生分片目录、将其计入用量并触发 `OwnerQuotaExceeded` 时，先停止写端，仅将确认为派生格式的 `cache/owner_read_index/` 分片目录（及已确认的派生 `cache/owner_read_index.sqlite3*`）隔离移出配额根目录或清理重建。
+2. 原始遥测 JSONL 与全部权威数据须全程完整保留；不得借“解决配额不足”随意调大配额或删除整个 owner 目录。
+
 ## 构建与验收
 
 构建使用冻结生产源码，经原 setuptools wheel 过滤开发专用模块；依赖只在构建机下载。
