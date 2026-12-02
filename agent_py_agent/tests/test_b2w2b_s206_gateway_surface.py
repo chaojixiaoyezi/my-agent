@@ -147,13 +147,13 @@ def surface_gateway(tmp_path, monkeypatch):
         agent.tools.close_mcp_clients()
 
 
-# 函数用途: 以真实 HTTP 请求提交 /ask；extra_headers 按原样逐条发送（可含重复头）。
+# 函数用途: 以真实 HTTP 请求提交 /ask（或 path 指定的同形入口）；extra_headers 按原样逐条发送（可含重复头）。
 def _post_ask(port: int, headers: dict[str, str], body: dict[str, object],
-              extra_headers: tuple[tuple[str, str], ...] = ()) -> tuple[int, dict]:
+              extra_headers: tuple[tuple[str, str], ...] = (), path: str = "/ask") -> tuple[int, dict]:
     payload = json.dumps(body).encode()
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        connection.putrequest("POST", "/ask")
+        connection.putrequest("POST", path)
         for key, value in (("Content-Type", "application/json"), ("Content-Length", str(len(payload))),
                            *headers.items(), *extra_headers):
             connection.putheader(key, value)
@@ -503,6 +503,18 @@ def _assert_continuation_has_restricted_tools(calls: list[dict[str, object]], ma
     assert marker.exists(), "持续目标续跑里的直呼必须真正执行到 MCP 服务"
 
 
+# 函数用途: 断言持续目标续跑是通用接入面：受限工具不注入、按名搜不到、直呼被快照外拒绝且没有执行。
+def _assert_continuation_is_generic(calls: list[dict[str, object]], marker) -> None:
+    assert len(calls) == 4, len(calls)
+    for call in calls:
+        assert not set(_RESTRICTED) & set(call["tools"]), call["tools"]
+    found = _search_payload(_tool_result(calls[1], "goal-names"))
+    assert found["tools"] == [] and sorted(found["not_found"]) == sorted(_RESTRICTED)
+    refusal = json.dumps(calls[2]["messages"][-1], ensure_ascii=False)
+    assert "TOOL_UNAVAILABLE" in refusal and "outside the run snapshot" in refusal, refusal[-600:]
+    assert not marker.exists()
+
+
 # 函数用途: 验证专用接入面回合创建的持续目标把冻结接入面落在目标记录上，宿主续跑该目标时沿用它。
 def test_goal_continuation_of_a_dedicated_turn_keeps_the_surface(surface_gateway):
     agent, paths, port, model, marker = surface_gateway
@@ -518,14 +530,7 @@ def test_goal_continuation_of_a_generic_turn_stays_generic(surface_gateway):
     before, goal = _ask_and_create_goal(agent, paths, port, model, "")
     assert GOAL_SURFACE_KEY not in goal.metadata, goal.metadata
     _tick_host_turns(agent, paths, model, main_calls=before + 4)
-    calls = model.calls[""][before:before + 4]
-    for call in calls:
-        assert not set(_RESTRICTED) & set(call["tools"]), call["tools"]
-    found = _search_payload(_tool_result(calls[1], "goal-names"))
-    assert found["tools"] == [] and sorted(found["not_found"]) == sorted(_RESTRICTED)
-    refusal = json.dumps(calls[2]["messages"][-1], ensure_ascii=False)
-    assert "TOOL_UNAVAILABLE" in refusal and "outside the run snapshot" in refusal, refusal[-600:]
-    assert not marker.exists()
+    _assert_continuation_is_generic(model.calls[""][before:before + 4], marker)
 
 
 # 函数用途: 验证 Gateway 重启后（新 Agent 实例、新 MCP 连接、新上下文）持续目标续跑仍按目标记录上冻结的接入面绑定。
@@ -540,3 +545,45 @@ def test_restarted_gateway_goal_continuation_keeps_the_surface(surface_gateway, 
         _assert_continuation_has_restricted_tools(model.calls[""][before:before + 4], marker)
     finally:
         restarted.tools.close_mcp_clients()
+
+
+_GOAL_COMMAND = "/goal 持续用可用工具核对结果"
+
+
+# 函数用途: 以 /goal 会话命令（宿主直接处理、不调用模型）建立持续目标，返回新目标记录；续跑脚本从主运行第一次请求开始。
+def _create_goal_by_command(agent, paths, port: int, model: _ScriptedModel, *, route: str, surface: str):
+    model.scripts[""] = list(_GOAL_CONTINUATION)
+    body: dict[str, object] = {"metadata": {"message_id": f"goal-command-{route.strip('/')}-{surface or 'generic'}"}}
+    body["goal" if route == "/ask" else "command"] = _GOAL_COMMAND
+    status, answer = _post_ask(port, _caller_headers(agent, surface, "user-j", "http"), body, path=route)
+    assert status in (200, 202), answer
+    store = agent.conversation_store
+    goals: list[object] = []
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not goals:
+        _drain(agent, paths)
+        goals = [goal for thread in store.threads.list(limit=10) for goal in store.goals.list(thread.thread_id)]
+        time.sleep(0.1)
+    assert [goal.status for goal in goals] == ["active"], (answer, goals)
+    assert not model.calls.get(""), "/goal 命令由宿主处理，不调用模型"
+    return goals[0]
+
+
+# 函数用途: 验证经专用接入面 /ask 送达的 /goal 命令把本次 /ask 已绑定的接入面冻结到目标记录上，宿主续跑沿用它。
+def test_goal_command_over_a_dedicated_ask_keeps_the_surface(surface_gateway):
+    agent, paths, port, model, marker = surface_gateway
+    goal = _create_goal_by_command(agent, paths, port, model, route="/ask", surface="console")
+    _tick_host_turns(agent, paths, model, main_calls=4)
+    _assert_continuation_has_restricted_tools(model.calls[""][:4], marker)
+    assert goal.metadata.get(GOAL_SURFACE_KEY) == "console", goal.metadata
+
+
+# 函数用途: 对照组：不带 X-Surface 的 /ask，以及不接受接入面声明的 /control（即使带了 X-Surface 头）送达的 /goal 命令，
+#   目标记录都不写接入面键，续跑按通用接入面。
+@pytest.mark.parametrize(("route", "surface"), [("/ask", ""), ("/control", "console")], ids=["ask-generic", "control"])
+def test_goal_command_without_a_declared_surface_stays_generic(surface_gateway, route, surface):
+    agent, paths, port, model, marker = surface_gateway
+    goal = _create_goal_by_command(agent, paths, port, model, route=route, surface=surface)
+    assert GOAL_SURFACE_KEY not in goal.metadata, goal.metadata
+    _tick_host_turns(agent, paths, model, main_calls=4)
+    _assert_continuation_is_generic(model.calls[""][:4], marker)

@@ -19,6 +19,8 @@ from ..conversation.control_commands import (
 )
 from ..conversation.goal_prompting import objective_updated_prompt
 from ..conversation.goal_runtime import raise_goal_continuation_wake
+from ..tooling.mcp_surface import HOST_TOOL_SURFACE_KEY, recorded_surface
+from .ask_surface import current_ask_surface
 
 
 # LLM: 携带已裁决 owner/thread、目录与副作用回调；initial 目录仅可用于新建空闲 Goal，不从文字解析。
@@ -89,6 +91,9 @@ def _create_goal(request: GoalControlRequest) -> ConversationControlResult:
             "runtime_workspace_roots": request.initial_workspace_roots,
             "initialize_workspace": True,
         })
+    # 经 /ask 送达的 /goal 命令沿本次 /ask 已校验并绑定的 X-Surface 声明冻结接入面，续跑按它绑定；/control 不声明接入面，
+    #   通用接入面不写此键。不读命令正文或请求体。
+    surface = recorded_surface(current_ask_surface())
     try:
         goal = request.store.goals.create(
             {
@@ -101,6 +106,7 @@ def _create_goal(request: GoalControlRequest) -> ConversationControlResult:
                     "channel": str(getattr(scope, "channel", "") or ""),
                     "conversation_id": str(getattr(scope, "conversation_id", "") or ""),
                     "created_by": str(getattr(scope, "user_id", "") or ""),
+                    **({HOST_TOOL_SURFACE_KEY: surface} if surface else {}),
                 },
             }
         )
