@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 from ..agent.settings.defaults import default_config_int
@@ -94,7 +95,7 @@ def _merge_retention_actions(actions, waiting, page):
 
 
 # LLM: 显式apply透传可信Agent配置并沿同一owner持久续点逐片完成；来源错误/法律保留不无限重试，回执保留所有已执行动作。
-#   预览同样走完有界扫描：首片沿原入口，partial 时以内存续点续扫并合并（不保存续点、不执行），无进展时如实报 partial。
+#   预览同样走完有界扫描：首片沿原入口，partial 时以内存续点、同一 now 续扫并合并（不保存续点、不执行），无进展时如实报 partial。
 # 函数用途: 预览保留计划，或用有界扫描完成显式清理并汇总结果。
 def cmd_home_retention(args) -> int:
     agent = make_agent(args)
@@ -108,9 +109,12 @@ def cmd_home_retention(args) -> int:
                 break
         result = replace(result, actions=tuple(actions))
     else:
-        result = plan_owner_retention(agent.home_paths, config=getattr(agent, "config", None))
+        # 一次预览的全部分片共用同一 now（同一 cutoff），动作身份跨片稳定、可按 action_id 合并。
+        now = datetime.now(timezone.utc)
+        result = plan_owner_retention(agent.home_paths, now=now, config=getattr(agent, "config", None))
         if result.scan_partial:
-            result = complete_owner_retention_preview(agent.home_paths, result, config=getattr(agent, "config", None))
+            result = complete_owner_retention_preview(agent.home_paths, result, now=now,
+                                                      config=getattr(agent, "config", None))
     payload = {"ok": True, "home": str(agent.home_paths.owner_home_dir), "retention": result.to_dict()}
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))

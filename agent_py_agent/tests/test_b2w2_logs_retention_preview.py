@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
@@ -14,7 +17,15 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.cli import home_runtime_commands
 
 _OLD = 1_704_067_200.0  # 2024-01-01T00:00:00Z
+_NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 _TMP_FILES = 4
+
+
+# 类用途: 固定 CLI 取到的当前时刻，使预览与参照计划用同一 cutoff。
+class _FixedNow(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _NOW
 
 
 # 函数用途: 建一个会话保留 365 天的 owner：几份过期缓存临时文件 + 一个整理游标之后仍有消息的旧会话。
@@ -52,13 +63,13 @@ def _snapshot(root):
             for path in sorted(Path(root).rglob('*')) if path.is_file() and not path.is_symlink()}
 
 
-# 函数用途: 以真实服务按同一预算逐片续扫，得到完整计划的参照计数。
+# 函数用途: 以真实服务按同一预算、同一 now 逐片续扫，得到完整计划的参照动作身份与计数。
 def _full_plan(home, config):
     service = MemoryRetentionService(home_paths=home, candidates=CandidateService(home.owner_memory_candidates_jsonl),
                                      config=config)
     cursor, actions, uncurated = None, set(), 0
     while True:
-        report = service.plan(scan_cursor=cursor)
+        report = service.plan(now=_NOW, scan_cursor=cursor)
         actions.update(action.action_id for action in report.actions)
         uncurated += report.uncurated_threads
         if not report.scan_partial:
@@ -72,6 +83,7 @@ def test_preview_finishes_the_bounded_scan_with_a_one_entry_slice_and_writes_not
     config = SimpleNamespace(memory_curator_enabled=True, memory_curator_model_profile='aux-profile',
                              retention_scan_slice_entries=1, retention_scan_slice_ms=600_000)
     monkeypatch.setattr(home_runtime_commands, 'make_agent', lambda _args: SimpleNamespace(home_paths=home, config=config))
+    monkeypatch.setattr(home_runtime_commands, 'datetime', _FixedNow)
     before = _snapshot(home.root)
 
     assert home_runtime_commands.cmd_home_retention(SimpleNamespace(apply=False, json=True)) == 0
@@ -85,6 +97,38 @@ def test_preview_finishes_the_bounded_scan_with_a_one_entry_slice_and_writes_not
     assert {row['action_id'] for row in retention['actions']} == expected_actions
     assert retention['uncurated_threads'] == expected_uncurated
     assert not retention['applied'] and retention['errors'] == []
+
+
+def test_preview_stops_honestly_partial_when_a_continuation_makes_no_progress(tmp_path, monkeypatch, capsys):
+    home = _owner(tmp_path)
+    config = SimpleNamespace(memory_curator_enabled=True, memory_curator_model_profile='aux-profile',
+                             retention_scan_slice_entries=128, retention_scan_slice_ms=1)
+    monkeypatch.setattr(home_runtime_commands, 'make_agent', lambda _args: SimpleNamespace(home_paths=home, config=config))
+    real_admit, real_plan, calls = retention_scan._admit_pin_projection, MemoryRetentionService.plan, []
+
+    # 函数用途: 引用钉投影准入本身就耗尽 1 ms 分片：每片都不记条、游标不动（复现无进展续扫）。
+    def slow_admission(*args, **kwargs):
+        time.sleep(0.01)
+        return real_admit(*args, **kwargs)
+
+    # 函数用途: 记录每次计划分片；第三片即说明预览在重跑无进展的分片。
+    def counted(self, *args, **kwargs):
+        calls.append(kwargs.get('scan_cursor'))
+        if len(calls) > 2:
+            raise AssertionError('preview re-ran a continuation that made no progress')
+        return real_plan(self, *args, **kwargs)
+
+    monkeypatch.setattr(retention_scan, '_admit_pin_projection', slow_admission)
+    monkeypatch.setattr(MemoryRetentionService, 'plan', counted)
+    before = _snapshot(home.root)
+
+    # 68538fe：同游标、零记条的续扫被当作时间空转无限重试，预览永不返回。
+    assert home_runtime_commands.cmd_home_retention(SimpleNamespace(apply=False, json=True)) == 0
+
+    retention = json.loads(capsys.readouterr().out)['retention']
+    assert len(calls) == 2 and calls[1] is not None
+    assert retention['scan_partial'] is True and retention['errors'] == []
+    assert _snapshot(home.root) == before
 
 
 def test_text_report_says_partial_for_an_honestly_partial_preview(capsys):

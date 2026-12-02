@@ -188,7 +188,9 @@ def test_home_retention_command_configures_preview_and_apply(tmp_path, monkeypat
     monkeypatch.setattr(commands, "plan_owner_retention", record)
     assert commands.cmd_home_retention(SimpleNamespace(apply=apply, json=True)) == 0
     assert json.loads(capsys.readouterr().out)["ok"]
-    assert calls == [(home, {"config": cfg})]
+    # 预览另传一个钉住的 now，供后续续扫分片共用（动作身份跨片稳定）；两分支透传同一份配置不变。
+    expected = {"config": cfg} if apply else {"config": cfg, "now": calls[0][1].get("now")}
+    assert calls == [(home, expected)] and (apply or calls[0][1]["now"] is not None)
 
 
 # LLM: Read defaults from the original readers; do not duplicate or edit production constants.
