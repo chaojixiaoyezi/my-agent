@@ -129,9 +129,13 @@ def _message_from_line(line: bytes, thread_id: str, *, skip_blank: bool = False)
             raise ValueError("message row must be a JSON object")
         entry = MessageLogEntry.from_dict(raw)
     except (ValueError, TypeError, UnicodeError, OverflowError) as exc:
-        raise DataCorruptionError("invalid canonical message row") from exc
+        # 两类拒绝同文案同状态，只用不变量区分：此处是行本身解不开（UTF-8/JSON 对象/消息模式）。
+        raise DataCorruptionError("invalid canonical message row", record_family="conversation.messages",
+                                  invariant="decodable_message_row", record_key=f"thread:{thread_id}") from exc
     if entry.thread_id != thread_id:
-        raise DataCorruptionError("invalid canonical message row")
+        # 行完好但属于别的线程：线程身份不符。
+        raise DataCorruptionError("invalid canonical message row", record_family="conversation.messages",
+                                  invariant="row_thread_identity", record_key=f"thread:{thread_id}")
     return entry
 
 

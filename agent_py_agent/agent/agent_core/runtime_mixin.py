@@ -755,6 +755,8 @@ class RunCloseoutFacts:
     runtime_reason: str = ""
     runtime_source: str = ""
     tool_rounds: int = 0
+    # 数据损坏收口的脱敏结构化明细（记录族/不变量/记录键/抛出位置），只由 runtime_errors.data_corruption_detail 产生。
+    runtime_detail: tuple[tuple[str, str], ...] = ()
 
 
 # 等待用户族（3a 裁定，rco）：这类 runtime_status 是任务级可恢复语义，保留 run 非终态
@@ -853,6 +855,8 @@ def _settle_main_agent_run_status(
             "runtime_source": facts.runtime_source,
             "tool_rounds": int(facts.tool_rounds or 0),
         }
+        if facts.runtime_detail:
+            payload["runtime_detail"] = dict(facts.runtime_detail)
         if terminal:
             repo.settle_agent_run(
                 agent_run_id=agent_run_id,
@@ -952,6 +956,7 @@ def _settle_terminal_conversation_task_run(agent: object, params: object) -> Non
 # 函数用途: 异常时释放本片执行权，区分取消、容量待准入与真正失败，副作用写原运行账。
 def _settle_main_agent_run_exception(agent, params: RunParams, exc: BaseException) -> None:
     from ..conversation.background_execution import BackgroundCapacityDeferred
+    from ..runtime_errors import data_corruption_detail
 
     status = "cancelled" if isinstance(exc, InterruptedError) else "failed"
     reason, source = _exception_closeout_reason(agent, params, exc)
@@ -962,7 +967,8 @@ def _settle_main_agent_run_exception(agent, params: RunParams, exc: BaseExceptio
         run_id=str(params.run_id or "").strip(),
         attempt_id=str(params.attempt_id or "").strip(),
         facts=RunCloseoutFacts(
-            runtime_status=status, runtime_reason=reason, runtime_source=source
+            runtime_status=status, runtime_reason=reason, runtime_source=source,
+            runtime_detail=tuple(data_corruption_detail(exc).items()),
         ),
     )
     _settle_terminal_conversation_task_run(agent, params)
