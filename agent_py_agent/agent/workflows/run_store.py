@@ -1232,7 +1232,10 @@ class WorkflowRunStore:
             data, proof = self._concurrency_claim(lease)
             if proof['phase'] in ('release_pending', 'released'):
                 return proof['phase']
-            phase = 'release_pending' if _concurrency_settled(self.load_run(run_id)) else 'retained'
+            canonical = self.load_run(run_id)
+            unstarted = (lease.record.get('initial_run') is True and canonical.status == 'queued'
+                         and all(_unstarted_or_settled(candidate) for candidate in (_decode_run(data), canonical)))
+            phase = 'release_pending' if unstarted or _concurrency_settled(canonical) else 'retained'
             if proof['phase'] != phase:
                 proof['phase'] = phase
                 self._commit_run_data(run_id, data)
@@ -1252,8 +1255,11 @@ class WorkflowRunStore:
                 identity = proof.get('callback_identity', lease.record.get('identity'))
                 if _identity_live(identity) is False:
                     record = self.load_run(lease.record['run_id'])
-                    phase = ('release_pending' if record.status in ('succeeded', 'failed', 'skipped', 'cancelled')
-                        and _concurrency_settled(record) else 'retained')
+                    terminal = record.status in ('succeeded', 'failed', 'skipped', 'cancelled') and _concurrency_settled(record)
+                    queued_start = lease.record.get('initial_run') is True and record.status == 'queued'
+                    unstarted = queued_start and all(_unstarted_or_settled(candidate)
+                                                     for candidate in (_decode_run(data), record))
+                    phase = 'release_pending' if terminal or unstarted else 'retained'
                     if proof['phase'] != phase:
                         proof['phase'] = phase
                         self._commit_run_data(lease.record['run_id'], data)

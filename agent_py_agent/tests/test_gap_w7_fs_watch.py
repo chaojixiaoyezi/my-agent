@@ -595,6 +595,8 @@ class _Harness:
                 job.cancel.set()
             for job in state.searches.values():
                 self.finish(job)
+            for sub in state.subscriptions.values():
+                self.fs._cancel_subscription(state, sub)
             self.fs._owner_states.pop(state.owner, None)
         self.repo.conn.close()
 
@@ -723,7 +725,42 @@ def test_filtered_items_still_spend_scan_budget(harness, monkeypatch):
     assert snap['snapshot'] == {'entries': [], 'truncated': True}
     assert len(count) == 3
     h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
-    assert h.poll(snap)['events'][0]['reason'] == 'scan_truncated'
+    page = h.poll(snap, after=snap['seq'])
+    assert page['events'] == [] and not page['overflow']
+    assert len(count) == 6 and len(set(count)) == 6
+
+
+def test_paged_directory_delivers_tail_changes_and_closes_cursor(harness, monkeypatch):
+    h = harness
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', 3)
+    for index in range(8):
+        (h.root / f'file-{index}').write_text('old')
+    snap = h.subscribe()
+    prefix = {row['path'] for row in snap['snapshot']['entries']}
+    tail = next(path.name for path in h.root.iterdir() if path.name not in prefix)
+    removed = next(iter(prefix))
+    (h.root / tail).write_text('tail changed')
+    (h.root / removed).unlink()
+
+    seq, seen = snap['seq'], []
+    for _ in range(9):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        assert not page['overflow']
+        seq = page['next_seq']
+        seen.extend(change for event in page['events'] for change in event.get('changes', ()))
+    assert {'op': 'deleted', 'path': removed, 'kind': 'file'} in seen
+    assert any(row['path'] == tail and row.get('size') == len('tail changed') for row in seen)
+    assert [row['path'] for row in seen if row['op'] == 'deleted'] == [removed]
+    (h.root / tail).write_text('new tail content')
+    for _ in range(5):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        seq = page['next_seq']
+        seen.extend(change for event in page['events'] for change in event.get('changes', ()))
+    assert any(row['op'] == 'modified' and row['path'] == tail and row.get('size') == len('new tail content') for row in seen)
+    h.invoke('unsubscribe', {'subscription_id': snap['subscription_id']})
+    assert snap['subscription_id'] not in h.fs._open_scans
 
 
 def test_ring_overflow_remount_epoch_and_sequence(harness, monkeypatch):
@@ -985,6 +1022,8 @@ def test_w0_limits_replace_fallback(monkeypatch, contracts):
         if row['name'].startswith(('FS_WATCH_', 'FS_SEARCH_')):
             values[row['name']] = row['value'] + 1
             setattr(limits, row['name'], values[row['name']])
+    limits.FS_WATCH_MAX_GENERATION_ENTRIES = 50_000
+    limits.FS_WATCH_MAX_OPEN_CURSORS = 64
     module = _load_fs_variant(monkeypatch, limits)
     assert {name: getattr(module, name) for name in values} == values
 
@@ -1153,3 +1192,26 @@ def test_no_match_read_rechecks_revocation_and_releases_context(harness, monkeyp
     if interrupt == 'epoch':
         with _error('RESOURCE_NOT_FOUND'):
             h.invoke('search_cancel', {'search_id': result['search_id']})
+
+
+def test_recursive_directory_opening_cost_is_bounded_for_empty_children(harness, monkeypatch):
+    h = harness
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', 2)
+    for index in range(8):
+        (h.root / f'empty-{index}').mkdir()
+    opened, original = [], h.fs._open_scan_directory
+
+    def observe(sub, scan):
+        opened.append(scan.pending[-1][0])
+        return original(sub, scan)
+
+    monkeypatch.setattr(h.fs, '_open_scan_directory', observe)
+    snap = h.subscribe(recursive=True)
+    visited = set(opened)
+    for _ in range(10):
+        opened.clear()
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        h.poll(snap)
+        assert len(opened) <= 2
+        visited.update(opened)
+    assert len(visited) == 9

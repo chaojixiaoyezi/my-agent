@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -75,7 +76,8 @@ def _child(home, mode, strategy):
                 first = pool.submit(current.run_workflow, _definition(), {'label': 'holder'},
                                     workflow_run_id='holder', concurrency_policy='queue')
                 assert entered.wait(5)
-                queued = current.run_workflow(_definition(), workflow_run_id='original', concurrency_policy='queue')
+                queued = current.run_workflow(_definition(), workflow_run_id='original', concurrency_policy='queue',
+                                              queue_authority=('workflow-claim-test',))
                 assert queued['status'] == 'queued'
                 release.set()
                 assert first.result(5).status == 'succeeded'
@@ -100,7 +102,14 @@ def _child(home, mode, strategy):
         assert current.store._read('original', 'run.json')['concurrency_claim']['phase'] == 'release_pending'
         return
     if mode == 'resume':
-        assert current.resume_workflow_run('original').status == 'succeeded'
+        resumed = current.resume_workflow_run('original', queue_authority=('workflow-claim-test',))
+        if isinstance(resumed, dict):
+            assert resumed['status'] == 'queued'
+            until = time.monotonic() + 10
+            while time.monotonic() < until and current.store.load_run('original').status != 'succeeded':
+                time.sleep(.02)
+            resumed = current.store.load_run('original')
+        assert resumed.status == 'succeeded'
     else:
         assert current.run_workflow(_definition(), {'label': 'following'}, workflow_run_id='following',
                                     concurrency_policy=strategy).status == 'succeeded'
@@ -129,6 +138,11 @@ def test_unbound_child_exit_recovers_without_replaying_callback(tmp_path, mode, 
     store = run_store.WorkflowRunStore(home)
     assert store.load_run('original').status == 'queued'
     assert 'concurrency_claim' not in store._read('original', 'run.json')
+    if mode == 'promotion':
+        # 已受理的初始票仍排首；原注入的分析执行器由新的可信宿主重绑。
+        resumed = _process(home, 'resume', strategy)
+        assert resumed.returncode == 0, resumed.stderr
+        callbacks.append('original')
     following = _process(home, 'following', strategy)
     assert following.returncode == 0, following.stderr
     assert store._read('original', 'run.json')['concurrency_claim']['phase'] == 'released'

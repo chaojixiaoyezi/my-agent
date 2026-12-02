@@ -952,6 +952,12 @@ class WorkflowScopeService:
                 raise BusinessError('IDEMPOTENCY_CONFLICT')
             # 原终态已发表而计时写回失败时，同键命令只补发计时，不重跑已确认步骤。
             self._repair_completion_clocks(engine, saved, raw_run['workflow_snapshot'], actor)
+            if saved.status == 'queued' and callable(getattr(engine, 'recover_queued_workflow', None)):
+                try:
+                    engine.recover_queued_workflow(identity, queue_authority=getattr(actor, 'native_workflow_authority', None))
+                except BlockingIOError:
+                    # 其它承办者已持门；仍用原受理回执，不重派。
+                    pass
             if saved.status == 'queued' and not callable(getattr(engine, 'concurrency_admission_observer', None)):
                 try:
                     admission = engine.store._read(identity, 'admission.json')
@@ -965,6 +971,7 @@ class WorkflowScopeService:
             inherited_context=getattr(self, '_inherited_run_context', None))
         record = engine.run_workflow(definition.to_dict(), request.get('inputs', {}), owner_id=self.owner_id,
             business_context=context, scope_snapshot=state['scope'], workflow_run_id=identity, operation_intent=intent,
+            queue_authority=getattr(actor, 'native_workflow_authority', None),
             **({'business_context_origin': origin} if origin else {}))
         if isinstance(record, dict):
             # 非allow策略的准入回执不是运行记录（原生引擎不挂准入观察者）：排队=已耐久受理，给async accepted回执；
@@ -1048,7 +1055,13 @@ class WorkflowScopeService:
         if action == 'workflow_runs.resume':
             try:
                 result = engine.resume_workflow_run(record.workflow_run_id, expected_revision=expected_revision,
-                                                     operation_key=idempotency_key, control_intent=request)
+                                                     operation_key=idempotency_key, control_intent=request,
+                                                     queue_authority=getattr(actor, 'native_workflow_authority', None))
+            except BlockingIOError:
+                if record.status != 'queued':
+                    raise
+                from ..plugin_host.contracts import DomainResult
+                return DomainResult(202, {'operation_id': record.workflow_run_id, 'state': 'accepted'})
             except ValueError as error:
                 if type(error) is ValueError and str(error) in ('IDEMPOTENCY_CONFLICT', 'WORKFLOW_CANCELLED'):
                     raise BusinessError(str(error)) from None

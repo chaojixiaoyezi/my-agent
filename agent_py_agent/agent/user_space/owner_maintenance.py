@@ -439,7 +439,15 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
     if index.is_symlink() or (index.parent.exists() and index.parent.is_symlink()):
         return {'executed': False, 'reason': 'workflow_index_unavailable'}
     if not index.is_file():
-        return {'executed': False, 'reason': 'no_workflow_index'}
+        run_index = index.with_name('workflow_run_index.sqlite3')
+        if not run_index.is_file() or run_index.is_symlink():
+            return {'executed': False, 'reason': 'no_workflow_index'}
+        from ..workflows.orphan_maintenance import recover_local_queue_page
+
+        last_page = previous.get('workflow_maintenance', {}).get('queued_workflow', {})
+        queued = recover_local_queue_page(home.owner_home_dir, owner_id=home.owner_id, after=last_page.get('next_cursor'))
+        return {'executed': True, 'queued_workflow': queued,
+                'partial': queued['next_cursor'] is not None or queued['coverage'] != 'complete'}
     import hashlib
     import json
 
@@ -462,10 +470,12 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
         from ..workflows.reference_index import discovery_status
 
         discovery = discovery_status(service.store)
+        queued = result.get('queued_workflow', {})
+        queue_partial = queued.get('next_cursor') is not None or queued.get('coverage', 'complete') != 'complete'
         if discovery['complete']:
-            return {'executed': True, **result}
+            return {'executed': True, **result, **({'partial': True} if queue_partial else {})}
         return {'executed': True, **result, 'reference_discovery': discovery,
-                'partial': discovery['partial']}
+                'partial': discovery['partial'] or queue_partial}
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except (OSError, ValueError, RuntimeError) as exc:

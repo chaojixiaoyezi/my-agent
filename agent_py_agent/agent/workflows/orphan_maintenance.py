@@ -51,6 +51,53 @@ def mark_effect_cleanup_pending(owner_home):
             _save(store, state)
 
 
+def recover_local_queue_page(owner_home, *, owner_id=None, workflow_id=None, after=None):
+    """从已准入的运行索引翻一页；没有可重建权限时保留票据和 not_started。"""
+    from .engine import WorkflowEngine
+    from .run_store import _RunBusy
+
+    engine = WorkflowEngine(owner_home)
+    page = engine.store.status_page(workflow_id, statuses=('queued',), limit=16, after=after)
+    dispatched, deferred = 0, 0
+    for row in page['runs']:
+        if owner_id and row.get('owner_id') not in ('', owner_id):
+            deferred += 1
+            continue
+        try:
+            receipt = engine.recover_queued_workflow(row['workflow_run_id'], owner_maintenance=True)
+        except (BlockingIOError, _RunBusy):
+            receipt = None
+        except (OSError, ValueError) as exc:
+            # 独立运行坏记录留给原索引/规范账核对；不饿死本页其它资产。
+            _record_diagnostic(None, _build_diagnostic('WORKFLOW_QUEUE_RECOVERY_UNAVAILABLE', exception=exc,
+                recommended_action='inspect_original_run_and_queued_admission'), row['workflow_id'])
+            receipt = None
+        if receipt is None:
+            deferred += 1
+        else:
+            dispatched += 1
+    result = {'examined': page['read_count'], 'eligible_tickets': dispatched, 'deferred': deferred,
+              'coverage': page['coverage'], 'next_cursor': page['next_cursor']}
+    if deferred:
+        result['recommended_action'] = 'inspect_original_queue_and_replay_with_original_authority'
+    return result
+
+
+def _maintain_queued(service):
+    state = _record(service.store)
+    cursor = state.get('queued_workflow_cursor')
+    if cursor is None and not (service.store.owner_home / 'data' / 'workflow_run_index.sqlite3').is_file():
+        return None
+    page = recover_local_queue_page(service.store.owner_home, owner_id=service.owner_id, after=cursor)
+    if page['next_cursor'] != cursor:
+        with service.store._locked():
+            latest = _record(service.store)
+            if tuple(latest.get('queued_workflow_cursor') or ()) == tuple(cursor or ()):
+                latest['queued_workflow_cursor'] = page['next_cursor']
+                _save(service.store, latest)
+    return page if page['examined'] or page['coverage'] != 'complete' else None
+
+
 def stage_effect_cleanup_receipt(owner_home, obligation, step):
     """仅存原执行体退出后的操作凭据，完成状态仍由原工具账核验。"""
     from ..assets.workflow_store import WorkflowStore
@@ -367,6 +414,9 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
     from .reference_index import discover
 
     effects = _maintain_effect_cleanup(service)
+    queued = _maintain_queued(service)
+    maintenance = {**({'effect_cleanup': effects} if effects is not None else {}),
+                   **({'queued_workflow': queued} if queued is not None else {})}
     discover(service.store, limit=BUSINESS_MAINTENANCE_MAX_ROWS)
     identity, fingerprint = _operation_identity('workflows.cleanup.run', {}, idempotency_key)
     with service.store._locked():
@@ -376,7 +426,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         if resume_inflight and pending is not None:
             identity = pending['identity']
         if saved := record['operations'].get(identity):
-            return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
+            return {**saved['result'], **maintenance}
         if pending is not None and pending['identity'] != identity:
             raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')
         if pending is None:
@@ -389,7 +439,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         with service.store._locked():
             record = _record(service.store)
             if saved := record['operations'].get(identity):
-                return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
+                return {**saved['result'], **maintenance}
             pending = record['inflight']
             if pending is None or pending['identity'] != identity:
                 raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')
@@ -401,7 +451,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
                 record.update(cursor=cursor, inflight=None)
                 record['operations'][identity] = {'fingerprint': fingerprint, 'result': result}
                 _save(service.store, record)
-                return {**result, **({'effect_cleanup': effects} if effects is not None else {})}
+                return {**result, **maintenance}
         row = pending['rows'][position]
         outcome = 'skipped'
         service._authorize(actor, 'workflows.cleanup.run', row['workflow_ref'])
@@ -425,7 +475,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
         with service.store._locked():
             record = _record(service.store)
             if saved := record['operations'].get(identity):
-                return {**saved['result'], **({'effect_cleanup': effects} if effects is not None else {})}
+                return {**saved['result'], **maintenance}
             current = record['inflight']
             if current is None or current['identity'] != identity:
                 raise BlockingIOError('WORKFLOW_MAINTENANCE_PENDING')

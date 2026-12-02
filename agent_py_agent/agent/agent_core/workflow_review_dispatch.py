@@ -1,16 +1,22 @@
 """仅原任务在真实审核门前用本轮权限派工。审核、恢复与发布各沿原入口。"""
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 
 from ..capability.runtime_config_reload import capability_config_for_agent
 from ..common.log_redaction import redact_sensitive_text
 from ..conversation.business_contracts import BusinessExecutionContext
 from ..runtime_db.managed_operation_store import ToolOperationAuthorityRequest
+from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from ..tooling.runtime_contracts import ToolCall
 from ..verification.repository import VerificationEvidenceRepository
 from ..workflows.governance import pending_review_not_started
-from ..workflows.native_governance import review_binding
+from ..workflows.native_governance import (
+    current_review_votes,
+    review_binding,
+    validated_workflow_review_policy,
+)
 from ..workflows.run_store import WorkflowRunStore
 from .tool_runtime_ledger import write_boundary_with_runtime_ledger
 
@@ -30,12 +36,46 @@ def _receipt(state: str, code: str, next_action: str, *, operation_id: str | Non
 def _recorded_dispatch(result, key):
     ids = result.get('recorded_run_ids', [])
     started = result.get('start_status', '')
-    if ids and isinstance(ids, list) and all(isinstance(item, str) for item in ids):
+    if _recorded_children(ids):
         return _receipt('dispatched' if started == 'accepted' else 'recorded',
             'REVIEW_DISPATCH_RECORDED', 'wait_for_original_reviewers_then_resume_same_workflow',
             operation_id=key, child_run_ids=ids[:32], start_status=started)
     return _receipt('unconfirmed', 'REVIEW_DISPATCH_RESULT_UNCONFIRMED',
         'inspect_original_create_operation_before_retry', operation_id=key)
+
+
+def _recorded_children(ids):
+    return isinstance(ids, list) and 0 < len(ids) <= 32 and all(isinstance(item, str) and item for item in ids)
+
+
+def _review_dispatch_generation(operations, runtime, run, requirement, key):
+    """用原派工操作和子运行终态推进；同一原批次永远推导出同一个下一代操作键。"""
+    for _ in range(32):
+        prior = operations.get_tool_operation(owner_id=run.owner_id, run_id=requirement.author_principal_id,
+            operation_id=key, tool_name='create_subagents')
+        if prior is None:
+            return key, None
+        old = prior.result or {}
+        if old.get('ok') is not True:
+            return key, _receipt('unconfirmed' if not old else 'blocked',
+                old.get('reported_error_code') or prior.status,
+                'inspect_original_create_operation_before_retry', operation_id=key)
+        lifecycle = (old.get('result_envelope') or {}).get('schedule_lifecycle', {})
+        ids = lifecycle.get('recorded_run_ids')
+        if not _recorded_children(ids):
+            return key, _recorded_dispatch(lifecycle, key)
+        parent = runtime.agent_run_for_run_id(requirement.author_principal_id)
+        children = [runtime.agent_run_for_run_id(item) for item in ids]
+        if parent is None or any(row is None or row['parent_agent_run_id'] != parent['agent_run_id']
+                                 or row['status'] == 'unknown' for row in children):
+            return key, _receipt('unconfirmed', 'REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN',
+                'inspect_original_create_operation_before_retry', operation_id=key, child_run_ids=ids)
+        if any(row['status'] not in AGENT_RUN_TERMINAL_STATUSES for row in children):
+            return key, _recorded_dispatch(lifecycle, key)
+        key = 'workflow-review-dispatch-' + hashlib.sha256(
+            (key + '\0' + '\0'.join(sorted(ids))).encode()).hexdigest()
+    return key, _receipt('manual', 'REVIEW_DISPATCH_HISTORY_LIMIT',
+        'arrange_independent_review_in_original_task', operation_id=key)
 
 
 def dispatch_pending_review(agent, workflow_run_id, invocation):
@@ -59,11 +99,14 @@ def dispatch_pending_review(agent, workflow_run_id, invocation):
         binding = step.escalation_result['pending_review']
         if binding != review_binding(run, step, snapshot):
             return _receipt('not_started', 'REVIEW_PENDING_BINDING_STALE', 'inspect_current_candidate')
-        policy = snapshot['descriptor']['metadata']['workflow_review_policy']
+        policy = validated_workflow_review_policy(snapshot['descriptor']['metadata'])
+        if policy is None:
+            return _receipt('not_started', 'REVIEW_PENDING_BINDING_STALE', 'inspect_current_candidate')
         if (policy.get('auto_dispatch', True) is not True or
                 getattr(capability_config_for_agent(agent), 'workflow_auto_dispatch_reviewers', False) is not True):
             return _receipt('manual', 'REVIEW_DISPATCH_MANUAL', 'arrange_independent_review_in_original_task')
-        requirement = VerificationEvidenceRepository(home).get_requirement(run.owner_id, binding['requirement_id'])
+        review_repository = VerificationEvidenceRepository(home)
+        requirement = review_repository.get_requirement(run.owner_id, binding['requirement_id'])
         if (requirement is None or requirement.task_id != workflow_run_id or requirement.root != str(home)
                 or requirement.input_version != binding['input_version']):
             return _receipt('not_started', 'REVIEW_PENDING_BINDING_STALE', 'inspect_current_candidate')
@@ -73,20 +116,27 @@ def dispatch_pending_review(agent, workflow_run_id, invocation):
                 runtime.business_context_for_execution(owner_id=run.owner_id, run_id=params.run_id,
                     attempt_id=params.attempt_id) != frozen):
             return _receipt('not_started', 'REVIEW_TASK_SCOPE_MISMATCH', 'ask_original_task_to_dispatch')
-        # 原作者与候选都进入稳定的 operation 身份。续跑可以只读原回执，绝不在新根重建同一批。
         key = 'workflow-review-dispatch-' + binding['input_version']
         operations = agent.tools.operation_store
         operations.require_authority(ToolOperationAuthorityRequest(owner_id=run.owner_id, run_id=params.run_id,
             attempt_id=params.attempt_id, task_id=params.task_id, operation_id=key, tool_name='workflows'))
-        prior = operations.get_tool_operation(owner_id=run.owner_id, run_id=requirement.author_principal_id,
-            operation_id=key, tool_name='create_subagents')
-        if prior is not None:
-            old = prior.result or {}
-            lifecycle = (old.get('result_envelope') or {}).get('schedule_lifecycle', {})
-            if old.get('ok') is True:
-                return _recorded_dispatch(lifecycle, key)
-            return _receipt('unconfirmed' if not old else 'blocked', old.get('reported_error_code') or prior.status,
-                'inspect_original_create_operation_before_retry', operation_id=key)
+        votes, needs_changes = current_review_votes(review_repository, run, step, binding, requirement, policy)
+        if needs_changes:
+            return _receipt('manual', 'WORKFLOW_REVIEW_CHANGES_REQUESTED', 'repair_against_acceptance_findings')
+        count = policy.get('minimum_reviews', 1) - len({vote['reviewer_id'] for vote in votes.values()})
+        if count <= 0:
+            return _receipt('ready', 'REVIEW_DISPATCH_VOTES_READY', 'resume_same_workflow')
+        key, prior_receipt = _review_dispatch_generation(operations, runtime, run, requirement, key)
+        if prior_receipt is not None:
+            return prior_receipt
+        if key != 'workflow-review-dispatch-' + binding['input_version']:
+            # 子任务结束之前可能刚落票；确认终态后再读原票据，按实际缺口补派。
+            votes, needs_changes = current_review_votes(review_repository, run, step, binding, requirement, policy)
+            if needs_changes:
+                return _receipt('manual', 'WORKFLOW_REVIEW_CHANGES_REQUESTED', 'repair_against_acceptance_findings')
+            count = policy.get('minimum_reviews', 1) - len({vote['reviewer_id'] for vote in votes.values()})
+            if count <= 0:
+                return _receipt('ready', 'REVIEW_DISPATCH_VOTES_READY', 'resume_same_workflow')
         if params.run_id != requirement.author_principal_id:
             return _receipt('not_started', 'REVIEW_TASK_SCOPE_MISMATCH', 'ask_original_task_to_dispatch')
         required = {'create_subagents', 'manage_requirement_provenance'}
@@ -94,9 +144,6 @@ def dispatch_pending_review(agent, workflow_run_id, invocation):
         if missing:
             return _receipt('not_started', 'REVIEW_DISPATCH_TOOLS_UNAVAILABLE', 'request_missing_parent_capabilities',
                             missing_tools=missing)
-        count = step.escalation_result.get('reviewers_needed', policy.get('minimum_reviews', 1))
-        if type(count) is not int or not 1 <= count <= policy.get('minimum_reviews', 1) <= 32:
-            return _receipt('not_started', 'REVIEW_PENDING_BINDING_STALE', 'inspect_current_candidate')
         goal = (f"请独立审核候选 {requirement.requirement_id}。先通过 manage_requirement_provenance 的 "
                 "query_provenance 提交原 requirement_id，省略 root。若返回材料分页，照 read_example 继续查询，"
                 "后续用 next_cursor 作为同一查询的 material_cursor。核对冻结步骤、版本、上游输入输出和目标。"
@@ -108,7 +155,7 @@ def dispatch_pending_review(agent, workflow_run_id, invocation):
         review_tools = sorted(tools.available_tool_names & {'tool_search', 'manage_requirement_provenance'})
         items = [{'role': 'reviewer', 'review_requirement_id': requirement.requirement_id,
                   'delegation_constraints': {'permitted_tools': review_tools, 'allow_descendants': False},
-                  'agent_name': f'reviewer-{index + 1}-{binding["input_version"][:10]}', 'goal': goal,
+                  'agent_name': f'reviewer-{index + 1}-{key.removeprefix("workflow-review-dispatch-")[:10]}', 'goal': goal,
                   **({'model': policy['reviewer_model']} if 'reviewer_model' in policy else {})}
                  for index in range(count)]
         call = ToolCall(key, 'create_subagents', {'items': items}, 'text',

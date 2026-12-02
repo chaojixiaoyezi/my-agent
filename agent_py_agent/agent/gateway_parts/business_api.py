@@ -104,6 +104,7 @@ class _NativeOwnerAuthorization:
     """原生入口的实时 owner 门。它的裁决不依赖逐行提供的记录 ID。"""
 
     verify: object = field(repr=False)
+    channel: str = ''
 
     def __call__(self, action, facts):
         return self.verify(action, facts)
@@ -767,9 +768,13 @@ class BusinessServices:
                     raise
                 return False
 
+        native = context.authorize
+        workflow_authority = (
+            ('native_owner_workflow.v1', self.owner_id, context.subject_id, native.channel)
+            if context in _ISSUED and isinstance(native, _NativeOwnerAuthorization) and native.channel else None
+        )
         return BusinessActor(self.owner_id, context.subject_id, self.spaces,
-            _actor_authorize,
-            content_authorizer=authorizer)
+            _actor_authorize, content_authorizer=authorizer, native_workflow_authority=workflow_authority)
 
     # LLM: 每次新建绑定确切观察服务的actor；每一帧/查询仍复核原live上下文。
     # 函数用途: 区分空间操作身份和只读观察身份。
@@ -1373,7 +1378,7 @@ def native_business_context(handler, server):
     host.business_native_admin = native_admin
     # 提供者只绑定本次已解析的owner；调用时由端口先过同一live check再租用，不缓存宿主或授权。
     # 名册每行仍校验当前规范身份/空间；此发行门只按 owner 和认证头裁决，整次调用前后核对。
-    context = bind_business_context(host, authorize=_NativeOwnerAuthorization(check), subject_id=user_id,
+    context = bind_business_context(host, authorize=_NativeOwnerAuthorization(check, channel), subject_id=user_id,
         actor_factory=background_actor, host_provider=lambda stack: owner_complete_host(server, owner, stack))
     cache = getattr(server, '_business_services', None)
     if cache is None:

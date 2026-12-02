@@ -51,7 +51,7 @@ from .batching import (
     submit_workflow_step,
     validate_foreach,
 )
-from .concurrency_policy import _reconcile_workflow_claim, dispatch
+from .concurrency_policy import _reconcile_workflow_claim, dispatch, recover_initial_ticket
 from .conditions import ConditionIndeterminate, evaluate_condition, mark_condition_indeterminate
 from .datasource_runtime import (
     _preflight_failure,
@@ -242,7 +242,7 @@ class _WorkflowRunLifecycle:
     def run_workflow(self, workflow, inputs=None, trigger_kind='manual', owner_id='', *,
                      business_context=None, scope_snapshot=None, workflow_run_id=None, operation_intent=None,
                      concurrency_policy='allow', queue_limit=8, definition_version: int | None = None,
-                     business_context_origin=None):
+                     business_context_origin=None, queue_authority=None):
         if concurrency_policy == 'allow':
             concurrency_policy = getattr(self, 'default_concurrency_policy', 'allow')
         if concurrency_policy not in ('allow', 'skip_if_running', 'queue'):
@@ -308,19 +308,16 @@ class _WorkflowRunLifecycle:
             and descriptor.get('source_scope', 'owner') == 'owner'
             and (isinstance(workflow, str) or BUSINESS_WORKFLOW_METADATA in descriptor.get('metadata', {}))
         )
+        if concurrency_policy == 'queue':
+            definition['_initial_queue'] = {
+                'policy': 'queue', 'authority': list(queue_authority) if queue_authority else None,
+                'owner_local': self._can_restore_local_initial_run(record),
+            }
         self.store.create_run(record, definition, require_active_asset=require_active_asset)
 
-        # LLM: 闭包在准入前捕获定义/输入/依赖与本次执行器；不按资产ID重读可变正文，取消终态不可复活。
-        # 函数用途: 取得资产claim后沿本次原run锁及冻结快照执行。
         def execute_frozen():
-            with self.store.execution_lock(record.workflow_run_id):
-                current = self.store.load_run(record.workflow_run_id)
-                if current.status in ('cancelled', 'cancelling', 'failed', 'succeeded', 'skipped'):
-                    return current
-                if current.status == 'queued':
-                    current = replace_run_record(current, dict(status='running'))
-                    self.store.save_run(current)
-                return self._drive(current, definition, 0)
+            return self._with_bound_claim_retry(record.workflow_run_id, concurrency_policy,
+                lambda: self._execute_frozen_start(record.workflow_run_id, definition, revalidate=concurrency_policy == 'queue'))
 
         if concurrency_policy != 'allow':
             with self.store.execution_lock(record.workflow_run_id):
@@ -328,7 +325,7 @@ class _WorkflowRunLifecycle:
                 if current.status in ('cancelled', 'cancelling', 'failed', 'succeeded', 'skipped'):
                     return current
         result = dispatch(self.owner_home, 'workflow', descriptor['id'], record.workflow_run_id,
-                          concurrency_policy, execute_frozen, queue_limit=queue_limit, _lifecycle=self.store)
+                          concurrency_policy, execute_frozen, queue_limit=queue_limit, _lifecycle=self.store, initial_run=True)
         if isinstance(result, dict):
             result = {**result, 'workflow_run_id': record.workflow_run_id}
             # queued回执不修改运行；load_run沿原普通IO锁等待worker，而非竞争非阻塞执行锁。
@@ -350,6 +347,90 @@ class _WorkflowRunLifecycle:
             return self._policy_receipt(result, record)
         return result
 
+    def _can_restore_local_initial_run(self, record):
+        from ..common.managed_owner_generation import current_managed_owner_generation
+
+        # 只允许与原独立引擎及其默认执行器等价的环境接手。宿主作用域不得用冷维护补签。
+        return (type(self) is WorkflowEngine and current_managed_owner_generation() is None
+            and not record.scope_snapshot and not record.business_context and type(self.runner) is ScriptRunner
+            and vars(self.runner) == vars(ScriptRunner(self.owner_home)) and not any((
+            self.workspace_root, self.run_authorizer, self.escalation_handler, self.analysis_handler,
+            self.skill_resolver, self.skill_details_resolver, self.debug_node_handler, self.agent_steps,
+            self.step_observer, self.step_executors, self.tool_step_executor, self.notification_step_executor,
+            self.subworkflow_step_executor, self.step_retry_runner, self.watermark_committer, self.dag_scheduler,
+            self.unattended_failure_notifier, self.execution_scope,
+        )))
+
+    def _with_bound_claim_retry(self, run_id, policy, callback):
+        """持准确资产 claim 的回调只等待同门短探针；同线程重入或换代立即拒绝。"""
+        from .concurrency_policy import _self_identity
+        from .run_store import _RunBusy
+
+        for attempt in range(40):
+            try:
+                return callback()
+            except _RunBusy as exc:
+                if policy == 'allow' or exc.reason_code == 'WORKFLOW_EXECUTION_REENTRANT' or attempt == 39:
+                    raise
+                proof = self.store._read(run_id, 'run.json').get('concurrency_claim') or {}
+                if proof.get('phase') != 'executing' or proof.get('callback_identity') != _self_identity():
+                    raise
+                time.sleep(0.005)
+
+    def _execute_frozen_start(self, run_id, definition, *, revalidate):
+        from ..conversation.business_access import BusinessError
+        from .run_store import _unstarted_or_settled
+
+        with self.store.execution_lock(run_id):
+            current = self.store.load_run(run_id)
+            if current.status in ('cancelled', 'cancelling', 'failed', 'succeeded', 'skipped'):
+                return current
+            if revalidate and current.status != 'queued':
+                return current
+            if current.status == 'queued':
+                if not _unstarted_or_settled(current):
+                    raise ValueError('WORKFLOW_QUEUE_START_EFFECT_UNCONFIRMED')
+                if revalidate:
+                    try:
+                        self._require_workflow_enabled(definition)
+                        self._authorize_run(current, 'preflight', definition=definition)
+                    except (AssetDisabledError, BusinessError, PermissionError, KeyError) as exc:
+                        current.status, current.ended_at = 'skipped', time.time()
+                        current.breakpoint = {'error_code': getattr(exc, 'error_code', 'WORKFLOW_QUEUE_AUTHORIZATION_CHANGED'),
+                            'failure_stage': 'queued_start_preflight', 'effect_outcome': 'not_started',
+                            'can_resume': False}
+                        self.store.save_run(current)
+                        return current
+                current = replace_run_record(current, dict(status='running'))
+                self.store.save_run(current)
+            return self._drive(current, definition, 0)
+
+    def recover_queued_workflow(self, run_id, *, queue_authority=None, owner_maintenance=False):
+        """复用原票队首；queued 只表明可核验，不提供提交者权限或重跑证明。"""
+        from .run_store import _decode_run, _unstarted_or_settled
+
+        frozen = self.store._read(run_id, 'run.json')
+        record = _decode_run(frozen)
+        definition = frozen['workflow_snapshot']
+        queue = definition.get('_initial_queue')
+        if (not isinstance(queue, dict) or queue.get('policy') != 'queue'
+                or record.workflow_run_id != run_id or record.status != 'queued'
+                or not _unstarted_or_settled(record)):
+            return None
+        local = queue.get('owner_local') is True and self._can_restore_local_initial_run(record)
+        if owner_maintenance:
+            if not local:
+                return None
+        elif not local and (not queue_authority or queue.get('authority') != list(queue_authority)):
+            # 旧票或来自另一个执行来源的活调用只读原回执，缺失权限不能被 None 对比放行。
+            return None
+        validate_definition_eligibility(definition)
+        # 宿主主动认领先核原权限；Worker 领取位置后再核一次最新状态。
+        self._authorize_run(record, 'preflight', definition=definition)
+        return recover_initial_ticket(self.owner_home, record.workflow_id, run_id,
+            lambda: self._with_bound_claim_retry(run_id, 'queue',
+                lambda: self._execute_frozen_start(run_id, definition, revalidate=True)))
+
     # LLM: 业务适配端只接本次宿主注入的观察器；原业务服务继续消费DTO，结构化准入回执由原工具返回。
     # 函数用途: 保留run/resume业务边界的既有强类型返回合同。
     def _policy_receipt(self, result, record):
@@ -365,7 +446,7 @@ class _WorkflowRunLifecycle:
     def resume_workflow_run(self, workflow_run_id, from_step_id=None, *, patched_step_output=None, updated_data_sources=None,
                             resolution_origin: Literal['user', 'agent', 'system'] | None = None, allow_script_drift: bool = False,
                             expected_revision=None, operation_key='', control_intent=None,
-                            concurrency_policy='allow', queue_limit=8):
+                            concurrency_policy='allow', queue_limit=8, queue_authority=None):
         if concurrency_policy == 'allow':
             concurrency_policy = getattr(self, 'default_concurrency_policy', 'allow')
         if concurrency_policy not in ('allow', 'skip_if_running', 'queue'):
@@ -379,21 +460,24 @@ class _WorkflowRunLifecycle:
         definition = frozen['workflow_snapshot']
         # 旧冻结定义也必须先拒绝；不能先申请claim或排队，再把异步批次当原生单任务恢复。
         validate_definition_eligibility(definition)
+        if frozen.get('status') == 'queued':
+            # 初始队列的恢复不消费补丁和新控制键，且不能退到 allow。
+            if (from_step_id is not None or patched_step_output is not None or updated_data_sources is not None
+                    or allow_script_drift or resolution_origin is not None
+                    or expected_revision is not None and expected_revision != frozen.get('revision', 0)):
+                raise ValueError('WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED')
+            result = self.recover_queued_workflow(workflow_run_id, queue_authority=queue_authority)
+            if result is None:
+                return {'status': 'skipped', 'workflow_run_id': workflow_run_id,
+                        'error_code': 'WORKFLOW_QUEUE_TICKET_UNCONFIRMED', 'effect_outcome': 'not_started',
+                        'reason_code': 'inspect_original_queue_and_run_before_retry'}
+            from .run_store import _decode_run
+            return self._policy_receipt(result, _decode_run(frozen))
         # LLM: 参数只捕获本次原运行的显式恢复意图；已持并发claim的worker避让同门等待者的瞬时探针锁，同线程重入仍立即拒绝。
         # 函数用途: 将冻结的恢复请求交给取得claim的原执行器。
         def callback():
-            from .concurrency_policy import _self_identity
-            from .run_store import _RunBusy
-            for attempt in range(40):
-                try:
-                    return self._resume_workflow_run(workflow_run_id, from_step_id, **options)
-                except _RunBusy as exc:
-                    if concurrency_policy == 'allow' or exc.reason_code == 'WORKFLOW_EXECUTION_REENTRANT' or attempt == 39:
-                        raise
-                    proof = (self.store._read(workflow_run_id, 'run.json').get('concurrency_claim') or {})
-                    if proof.get('phase') != 'executing' or proof.get('callback_identity') != _self_identity():
-                        raise
-                    time.sleep(0.005)
+            return self._with_bound_claim_retry(workflow_run_id, concurrency_policy,
+                lambda: self._resume_workflow_run(workflow_run_id, from_step_id, **options))
         original_policy = ((frozen.get('concurrency_claim') or {}).get('record') or {}).get('policy', 'allow')
         if original_policy != 'allow':
             concurrency_policy = original_policy
@@ -2185,6 +2269,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.escalation_result['script_execution'] = {
             'phase': phase, 'runner_effect_outcome': outcome, 'exit_code': result.exit_code,
             'business_effect_outcome': record.escalation_result['effect_outcome']}
+        if observation := getattr(result, 'process_cleanup_observation', None):
+            record.escalation_result['script_execution']['process_cleanup_observation'] = payload(observation)
         if not record_summary:
             record.escalation_result['debug_logs'] = [text for text in
                 (result.stdout_preview, result.stderr_preview) if text]
