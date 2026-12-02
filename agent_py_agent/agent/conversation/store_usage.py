@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
 from contextvars import Context
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from .store_io import json_row, jsonl_error, now, safe_file_stem
 from .thread_ledger_segments import (
     archive_dir_for,
     archive_stamp,
+    file_stamp,
     read_manifest,
     recover_pending,
     seal_if_due,
@@ -334,6 +336,25 @@ def _log_usage_source_error(error):
 
 # LLM: 模型计费事件与 preflight 显示分别保存，各自有唯一口径；共享 store 原子写入，不新增旁路文件。
 # 类用途: 保存模型调用的消耗账及最近上下文显示，后者不能作为费用或任务完成证据。
+# LLM: A08：投影未完整时，精确冷算不能持账本双锁全扫。首个持锁轮次只冻结源代次和逻辑末端就抛出它，
+#   原追加协议照常收尾（来源意图照旧提交），调用方在锁外读冻结前缀后重进原协议，只在锁内读末端之后的增量。
+# 类用途: 携带已冻结的账本代次与逻辑末端，让追加方先释放双锁再做冷前缀扫描。
+class _ColdUsagePrefix(Exception):
+    # 函数用途: 保存锁内冻结的源代次与逻辑末端。
+    def __init__(self, generation: tuple) -> None:
+        super().__init__("model usage projection incomplete")
+        self.generation = generation
+
+
+# 类用途: 可随弱引用回收的单账本冷汇总单飞锁。
+class _ColdSummaryLock:
+    __slots__ = ("lock", "__weakref__")
+
+    # 函数用途: 创建该账本的进程内互斥锁。
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 class ModelUsageStore:
     # LLM: 依赖由 Store 一次组装；线程修改必须使用原文件锁和身份检查，组件不另开线程状态源。
     # 函数用途: 接收用量目录及两个线程能力，不创建目录、不读写账本。
@@ -354,6 +375,10 @@ class ModelUsageStore:
         self._update_thread_atomic = update_thread_atomic
         self._update_thread_display_atomic = update_thread_display_atomic or update_thread_atomic
         self._usage_combiner: UsageProjectionCombiner | None = None
+        # 冷汇总共享：按账本路径保存最近一次已核代次的前缀折叠结果；同路径并发强读串行在单飞锁上复用同一计算。
+        self._cold_summaries: dict[Path, tuple[tuple, int, dict[str, Any]]] = {}
+        self._cold_guard = threading.Lock()
+        self._cold_locks: weakref.WeakValueDictionary[Path, _ColdSummaryLock] = weakref.WeakValueDictionary()
 
     # LLM: 文件名仍来自精确 thread_id 的既有映射；路径不从提示词、cwd 或模型回复推导。
     # 函数用途: 定位本领域原有的单会话 JSONL 用量账本。
@@ -538,8 +563,56 @@ class ModelUsageStore:
         return UsageIndex(self._path(thread_id), thread_id)
 
     # LLM: canonical先提交，投影后提交；中间失败的字节后缀会在下一次prepare精确重放。
+    #   投影未完整时（A08）：首轮只冻结代次就退出双锁，锁外读冻结前缀，第二轮在锁内只补读末端之后的增量再追加；
+    #   第二轮不再抛出，代次已变或锁外读失败时按原口径在锁内全扫，坏账仍原样报错。
     # 函数用途: 在原锁内选择完整索引热路或迁移期间单线程精确回退。
     def _append_indexed(self, snapshot, *, snapshot_request=None, max_bytes=STORAGE_LANE_SLICE_BYTES):
+        try:
+            return self._append_indexed_pass(snapshot, snapshot_request, max_bytes, None)
+        except _ColdUsagePrefix as cold:
+            prefix = self._cold_append_prefix(snapshot, snapshot_request, cold.generation)
+        return self._append_indexed_pass(snapshot, snapshot_request, max_bytes, prefix)
+
+    # LLM: 锁外只读冻结代次之内的不可变前缀（封存段不可变、活动叶只追加），不写投影、不改账本；
+    #   读到的任何错误都可能来自并发封段，交第二轮在锁内按原口径全扫判定。
+    # 函数用途: 在双锁之外计算冻结前缀里的同ID事件与同范围累计，供第二轮只补增量。
+    def _cold_append_prefix(self, snapshot, snapshot_request, generation):
+        identity, end, manifest = generation
+        if end is None:
+            return ()
+        existing, prior = None, {}
+        scope = _model_usage_scope(snapshot.to_dict())
+        try:
+            for item in self._exact_events(snapshot.thread_id, until=end, manifest=manifest):
+                if item.event_id == snapshot.event_id:
+                    existing = item
+                if snapshot_request is not None and _model_usage_scope(item.to_dict()) == scope:
+                    prior = _sum_model_call_summaries([prior, item.model_calls], count_unknown=False)
+        except (DataCorruptionError, OSError, ValueError):
+            return ()
+        return identity, end, existing, prior
+
+    # LLM: 冻结代次=封存清单戳+活动叶 dev/ino；封段、恢复或替换都会换代次，只追加不会。逻辑末端与 _event_records 的
+    #   逻辑字节游标同口径（全部封存段字节+活动叶大小），由持锁调用方读取；清单也在锁内读出并随代次交给锁外读者，
+    #   锁外绝不调用 read_manifest（它在缺段/坏清单时会重建并发布清单，只能在账本锁内发生）。清单有缺段/partial，
+    #   或活动叶末尾不是完整行（崩溃残尾，下一次追加会原地修补）时末端返回 None，调用方只能按原口径在锁内全扫。
+    # 函数用途: 读取账本当前代次、逻辑末端与冻结清单。
+    def _ledger_generation(self, path):
+        active = file_stamp(path)
+        manifest = read_manifest(archive_dir_for(path))
+        identity = (archive_stamp(path), None if active is None else active[:2])
+        if manifest.get("load_errors") or manifest["coverage"] != "complete" or manifest.get("pending") is not None:
+            return identity, None, manifest
+        if active is not None and active[2]:
+            with _reader(path) as handle:
+                handle.seek(active[2] - 1)
+                if handle.read(1) != b"\n":
+                    return identity, None, manifest
+        sealed = sum(entry["bytes"] for entry in manifest["segments"])
+        return identity, sealed + (0 if active is None else active[2]), manifest
+
+    # 函数用途: 执行一轮原追加协议；prefix 为 None 时投影未完整则冻结代次后退出，否则使用锁外前缀只补增量。
+    def _append_indexed_pass(self, snapshot, snapshot_request, max_bytes, prefix):
         path = self._path(snapshot.thread_id)
         with self._usage_source_write(snapshot.thread_id):
             recover_pending(path)
@@ -559,9 +632,14 @@ class ModelUsageStore:
                     self._seal_indexed(path, index, conn, max_bytes)
                     return event
             # 未完整的投影绝不能输出partial费用；只回退当前会话的既有精确逻辑。
-            existing, prior = None, {}
+            identity, end, manifest = self._ledger_generation(path)
+            if prefix is None:
+                raise _ColdUsagePrefix((identity, end, manifest))
+            existing, prior, after = None, {}, 0
+            if prefix and end is not None and prefix[0] == identity and prefix[1] <= end:
+                existing, prior, after = prefix[2], prefix[3], prefix[1]
             scope = _model_usage_scope(snapshot.to_dict())
-            for item in self._exact_events(snapshot.thread_id):
+            for item in self._exact_events(snapshot.thread_id, after=after):
                 if item.event_id == snapshot.event_id:
                     existing = item
                 if snapshot_request is not None and _model_usage_scope(item.to_dict()) == scope:
@@ -609,8 +687,8 @@ class ModelUsageStore:
 
     # LLM: 仅迁移未完整时使用，不能把坏账当作空用量。
     # 函数用途: 读取本线程完整事件供过渡期精确计算。
-    def _exact_events(self, thread_id):
-        for event, error in self._event_records(thread_id):
+    def _exact_events(self, thread_id, *, after=0, until=None, manifest=None):
+        for event, error in self._event_records(thread_id, after=after, until=until, manifest=manifest):
             if error is not None:
                 raise DataCorruptionError(f"conversation model usage ledger is unreadable: {thread_id}; coverage=partial")
             if event is not None:
@@ -618,6 +696,9 @@ class ModelUsageStore:
 
     # LLM: A corrupt row remains an explicit load error; consumers must never
     # convert missing or unreadable provider usage into a zero-cost turn.
+    # LLM: A08 同口径（每轮 _previous_totals 都会整读）：持锁只恢复 prepared 并冻结代次、逻辑末端与清单，冻结前缀在
+    #   双锁之外流读；回锁核对代次后只读末端之后的增量。代次已变、清单不干净、残尾或锁外读失败时按原口径在锁内整读；
+    #   结果与原持锁整读相同（坏行照旧作为错误返回，不当作 0）。
     # 函数用途: 读取用量事件及损坏记录；limit<=0 全量，after 为跨段稳定的完整行逻辑字节偏移。
     def events_report(
         self,
@@ -629,22 +710,45 @@ class ModelUsageStore:
         normalized = str(thread_id or "").strip()
         if not normalized:
             raise ValueError("thread_id is required")
-        events: list[ThreadModelUsageEvent] = []
-        errors = []
         path = self._path(normalized)
-        with locked_file_transition(path.with_name(f".{path.name}.append-once")), locked_json_path(path):
+        transition = path.with_name(f".{path.name}.append-once")
+        with locked_file_transition(transition), locked_json_path(path):
             recover_pending(path)
-            records = self._event_records(normalized, after=after)
-            try:
-                for event, error in records:
-                    if error is not None:
-                        errors.append(error)
-                    elif event is not None:
-                        events.append(event)
-                        if limit > 0 and len(events) >= limit:
-                            break
-            finally:
-                records.close()
+            identity, end, manifest = self._ledger_generation(path)
+            if end is None or end <= after:
+                return self._collect_event_records(normalized, after=after, limit=limit)
+        try:
+            events, errors = self._collect_event_records(normalized, after=after, until=end, manifest=manifest,
+                                                         limit=limit)
+        except (DataCorruptionError, OSError, ValueError):
+            events = errors = None
+        with locked_file_transition(transition), locked_json_path(path):
+            recover_pending(path)
+            current, current_end, _ = self._ledger_generation(path)
+            if events is None or current != identity or current_end is None or current_end < end:
+                return self._collect_event_records(normalized, after=after, limit=limit)
+            if limit <= 0 or len(events) < limit:
+                more, more_errors = self._collect_event_records(
+                    normalized, after=end, limit=limit - len(events) if limit > 0 else 0)
+                events.extend(more)
+                errors.extend(more_errors)
+        return events, errors
+
+    # 函数用途: 按原口径收集一段事件与损坏记录，达到 limit 即停；读取边界与清单由调用方给定。
+    def _collect_event_records(self, thread_id, *, after, limit, until=None, manifest=None):
+        events: list[ThreadModelUsageEvent] = []
+        errors: list[dict[str, Any]] = []
+        records = self._event_records(thread_id, after=after, until=until, manifest=manifest)
+        try:
+            for event, error in records:
+                if error is not None:
+                    errors.append(error)
+                elif event is not None:
+                    events.append(event)
+                    if limit > 0 and len(events) >= limit:
+                        break
+        finally:
+            records.close()
         return events, errors
 
     def events_window_report(self, thread_id, *, since=0, until=float('inf'), limit=128):
@@ -657,13 +761,18 @@ class ModelUsageStore:
         except (OSError, ValueError, RuntimeError) as error:
             return [], [jsonl_error(error, 'conversation.model_usage.window', path=self._path(normalized))]
 
-    def _event_records(self, thread_id, *, after=0):
-        """按逻辑字节游标流读封存段和活动尾巴；只物化调用方请求的事件页。"""
+    def _event_records(self, thread_id, *, after=0, until=None, manifest=None):
+        """按逻辑字节游标流读封存段和活动尾巴；只物化调用方请求的事件页。
+
+        until 为冻结的逻辑末端（不含）；manifest 为持锁读出的冻结清单，锁外读者必须传入，不在锁外读/重建清单。
+        """
         if type(after) is not int or after < 0:
             raise ValueError("after must be a non-negative logical byte offset")
+        if until is not None and (type(until) is not int or until < after):
+            raise ValueError("until must be a logical byte offset at or after the cursor")
         active = self._path(thread_id)
         directory = archive_dir_for(active)
-        manifest = read_manifest(directory)
+        manifest = read_manifest(directory) if manifest is None else manifest
         for error in manifest.get("load_errors", []):
             yield None, error
         if manifest["coverage"] != "complete" and not manifest.get("load_errors"):
@@ -673,7 +782,11 @@ class ModelUsageStore:
         base = 0
         entries = [*( (directory / entry["file"], entry) for entry in manifest["segments"]), (active, None)]
         for path, entry in entries:
+            if until is not None and base >= until:
+                break
             size = entry["bytes"] if entry else (path.stat().st_size if path.exists() else 0)
+            if until is not None and entry is None:
+                size = min(size, until - base)
             if (entry is None and not size) or base + size <= after:
                 base += size
                 continue
@@ -686,7 +799,11 @@ class ModelUsageStore:
                             raise ValueError("model usage cursor is not a complete row boundary")
                     digest = hashlib.sha256()
                     handle.seek(start)
+                    position = start
                     for line_number, raw in enumerate(handle, start=1):
+                        if until is not None and entry is None and position >= size:
+                            break
+                        position += len(raw)
                         digest.update(raw)
                         if not raw.strip():
                             continue
@@ -712,52 +829,119 @@ class ModelUsageStore:
             raise ValueError("model usage cursor exceeds canonical ledger")
 
     # LLM: 完整投影输出精确数字；旧账迁移未完成仅回退该线程，不发布partial总量。
+    #   A08：投影未完整时，持锁只冻结代次与逻辑末端；冻结前缀在双锁之外折叠（同路径并发强读共用单飞锁和上次
+    #   已核代次的前缀结果），回锁核对代次后只折叠末端之后的增量再发布。代次已变、残尾或锁外读失败时按原口径
+    #   在锁内全量重算；坏账、partial 清单照旧抛错，绝不把未覆盖部分当 0。
     # 函数用途: 读取累计用量，正常热路不再扫描JSONL。
     def summary(self, thread_id: str) -> dict[str, Any]:
         normalized = str(thread_id or "").strip()
         if not normalized:
             raise ValueError("thread_id is required")
         path = self._path(normalized)
-        with locked_file_transition(path.with_name(f".{path.name}.append-once")), locked_json_path(path):
-            recover_pending(path)
-            index = self._index(normalized)
-            with index._connection() as conn:
-                if index.prepare(conn, with_events=False):
-                    return index.summary(conn)
-            return self._exact_summary(normalized)
+        prefix = None
+        while True:
+            with locked_file_transition(path.with_name(f".{path.name}.append-once")), locked_json_path(path):
+                recover_pending(path)
+                index = self._index(normalized)
+                with index._connection() as conn:
+                    if index.prepare(conn, with_events=False):
+                        with self._cold_guard:
+                            self._cold_summaries.pop(path, None)
+                        return index.summary(conn)
+                identity, end, manifest = self._ledger_generation(path)
+                if prefix is not None:
+                    if not prefix or end is None or prefix[0] != identity or prefix[1] > end:
+                        return self._exact_summary(normalized)
+                    state = prefix[2]
+                    for event in self._exact_events(normalized, after=prefix[1]):
+                        _fold_usage_summary(state, event)
+                    self._publish_cold_summary(path, identity, end, state)
+                    return _usage_summary_result(normalized, state)
+                if end is None:
+                    return self._exact_summary(normalized)
+            prefix = self._cold_summary_prefix(normalized, path, identity, end, manifest)
+
+    # LLM: 单飞锁只串行同一账本的锁外冷算，持有它时绝不获取账本锁；缓存读写只在短守护锁内。结果按代次+末端复用，
+    #   代次不同从头折叠。锁外读失败（可能是并发封段）返回空元组，由回锁轮次按原口径全量重算判定真实坏账。
+    # 函数用途: 在账本双锁之外折叠冻结前缀，并发强读共用同一次计算。
+    def _cold_summary_prefix(self, thread_id, path, identity, end, manifest):
+        flight = self._cold_lock(path)
+        with flight.lock:
+            with self._cold_guard:
+                cached = self._cold_summaries.get(path)
+            if cached is not None and cached[0] == identity and cached[1] <= end:
+                start, state = cached[1], deepcopy(cached[2])
+            else:
+                start, state = 0, _usage_summary_state()
+            try:
+                for event in self._exact_events(thread_id, after=start, until=end, manifest=manifest):
+                    _fold_usage_summary(state, event)
+            except (DataCorruptionError, OSError, ValueError):
+                return ()
+            self._publish_cold_summary(path, identity, end, state)
+            return identity, end, state
+
+    # LLM: 只在短守护锁内比较并替换（CAS），持账本锁的调用方也不会等待任何锁外冷算。
+    # 函数用途: 仅当结果比已发布的同代次前缀更新时替换冷汇总缓存（同路径单调前进）。
+    def _publish_cold_summary(self, path, identity, end, state):
+        snapshot = deepcopy(state)
+        with self._cold_guard:
+            cached = self._cold_summaries.get(path)
+            if cached is None or cached[0] != identity or cached[1] < end:
+                self._cold_summaries[path] = (identity, end, snapshot)
+
+    # 函数用途: 取得同一账本路径的进程内单飞锁，路径无人使用时随弱引用回收。
+    def _cold_lock(self, path):
+        with self._cold_guard:
+            flight = self._cold_locks.get(path)
+            if flight is None:
+                flight = self._cold_locks[path] = _ColdSummaryLock()
+            return flight
 
     # LLM: 原求和口径仅用于未迁移的当前线程，保持未知用途和旧账语义。
     # 函数用途: 在迁移期间完整重算当前线程数字。
     def _exact_summary(self, thread_id):
-        provider = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_input_tokens": 0,
-            "cache_write_input_tokens": 0,
-            "call_count": 0,
-        }
-        estimated = {"input_tokens": 0, "output_tokens": 0, "call_count": 0,
-                     "unfinished_input_tokens": 0, "unfinished_call_count": 0}
-        calls, count, known = {}, 0, True
+        state = _usage_summary_state()
         for event in self._exact_events(thread_id):
-            breakdown = event.model_calls.get("usage_breakdown")
-            breakdown = breakdown if isinstance(breakdown, dict) else {}
-            _sum_usage_partition(provider, breakdown.get("provider"))
-            _sum_usage_partition(estimated, breakdown.get("estimated"))
-            calls = _sum_model_call_summaries([calls, event.model_calls], count_unknown=False)
-            _count_unknown_purpose_keys(_purpose_rows(event.model_calls))
-            count += 1
-            known = known and "purpose_breakdown" in event.model_calls
-        purposes = calls.get("purpose_breakdown")
-        return {
-            "schema": "thread_model_usage_summary.v1",
-            "thread_id": str(thread_id or "").strip(),
-            "event_count": count,
-            "provider": provider,
-            "estimated": estimated,
-            **({"purpose_breakdown": purposes,
-                "purpose_totals_known": known} if purposes else {}),
-        }
+            _fold_usage_summary(state, event)
+        return _usage_summary_result(thread_id, state)
+
+
+# 函数用途: 生成精确用量汇总的空折叠状态。
+def _usage_summary_state() -> dict[str, Any]:
+    return {
+        "provider": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                     "cache_write_input_tokens": 0, "call_count": 0},
+        "estimated": {"input_tokens": 0, "output_tokens": 0, "call_count": 0,
+                      "unfinished_input_tokens": 0, "unfinished_call_count": 0},
+        "calls": {}, "count": 0, "known": True,
+    }
+
+
+# 函数用途: 按原求和口径把一条用量事件折进汇总状态。
+def _fold_usage_summary(state: dict[str, Any], event: ThreadModelUsageEvent) -> None:
+    breakdown = event.model_calls.get("usage_breakdown")
+    breakdown = breakdown if isinstance(breakdown, dict) else {}
+    _sum_usage_partition(state["provider"], breakdown.get("provider"))
+    _sum_usage_partition(state["estimated"], breakdown.get("estimated"))
+    state["calls"] = _sum_model_call_summaries([state["calls"], event.model_calls], count_unknown=False)
+    _count_unknown_purpose_keys(_purpose_rows(event.model_calls))
+    state["count"] += 1
+    state["known"] = state["known"] and "purpose_breakdown" in event.model_calls
+
+
+# 函数用途: 由折叠状态生成与原精确汇总相同结构的结果。
+def _usage_summary_result(thread_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    purposes = state["calls"].get("purpose_breakdown")
+    return {
+        "schema": "thread_model_usage_summary.v1",
+        "thread_id": str(thread_id or "").strip(),
+        "event_count": state["count"],
+        "provider": dict(state["provider"]),
+        "estimated": dict(state["estimated"]),
+        **({"purpose_breakdown": purposes,
+            "purpose_totals_known": state["known"]} if purposes else {}),
+    }
 
 
 # LLM: Event construction accepts only explicit thread/request identities and a
