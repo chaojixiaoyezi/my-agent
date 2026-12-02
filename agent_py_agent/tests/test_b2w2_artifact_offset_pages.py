@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     _append_index_with_witness,
     externalize_tool_output_record,
 )
+from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
@@ -67,6 +69,13 @@ def scaled(monkeypatch):
     # 写者对同一门槛以上的源发表追加见证；与读者同比例缩小。
     monkeypatch.setattr(tool_output_externalizer, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
     monkeypatch.setattr(offset_index, "ARTIFACT_OFFSET_MAX_SOURCE_BYTES", _SCALED_CLIFF)
+    _whole_fixture_units(monkeypatch)
+
+
+# 函数用途: 放宽请求触发后台单元的额度，让一个单元建完整个夹具（这些用例验证建好之后的页；单元额度另有专测）。
+def _whole_fixture_units(monkeypatch) -> None:
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 1 << 30)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
 
 
 # 函数用途: 经公开读口读取一个引用（带当前 run scope）。
@@ -182,6 +191,7 @@ def test_source_above_old_cliff_answers_registered_absent_and_duplicates_with_bo
         monkeypatch.undo()
         monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
         monkeypatch.setattr(offset_index, "ARTIFACT_OFFSET_MAX_SOURCE_BYTES", _SCALED_CLIFF)
+        _whole_fixture_units(monkeypatch)
     page = offset_index.ARTIFACT_OFFSET_MAX_CANDIDATES * 8
     for rows, (hit_bytes, miss_bytes, hit_lines, miss_lines) in warm.items():
         # 命中只解码命中行，未命中不解码任何行；读字节 <= c x (页 + 记录)，与源大小无关。
@@ -506,6 +516,42 @@ print(json.dumps(out))
     # 重启后：保留段与主索引的已登记行照常找到（无正文），已退休段的行确已不存在。
     assert json.loads(completed.stdout.strip().splitlines()[-1]) == [
         "artifact_not_externalized", "artifact_not_externalized", "artifact_not_registered"]
+
+
+def test_first_lookup_charges_one_lane_slice_and_the_lane_completes_coverage(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    # 一片的字节额度按比例缩小（时间额度不变），夹具是它的 10 倍以上。
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 128 * 1024)
+    home = ensure_my_agent_home(tmp_path / "home")
+    owner = home.owner_home_dir
+    index = owner / "blobs" / "tool_outputs" / "index.jsonl"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_bytes(b"".join(_row(i) for i in range(_ROWS)))
+    calls = []
+    real = offset_pages._extend_locked
+
+    def observed(*args):
+        result = real(*args)
+        calls.append((threading.current_thread().name, args[6], result[0]))
+        return result
+    monkeypatch.setattr(offset_pages, "_extend_locked", observed)
+    assert _read(owner, "run:call-000500")["index_state"] == "initializing"
+    reader._ARTIFACT_PAGES.drain()
+    # 单次查找只触发一个后台单元：按一片的字节额度推进，不在前台活动旁整源构建。
+    assert len(calls) == 1 and calls[0][1] == 128 * 1024 and 0 < calls[0][2] <= 128 * 1024, calls
+    assert _doc(index)["covered"] < index.stat().st_size // 10
+    for _ in range(50):
+        if not _lane_slice(home, STORAGE_LANE_SLICE_ENTRIES)["pending"]:
+            break
+    # 其余覆盖由有节奏、可续的 owner 通道建完。
+    assert _doc(index)["covered"] == index.stat().st_size
+    counts = _counters(monkeypatch)
+    assert _read(owner, "run:call-000500")["error_code"] == "artifact_not_externalized"
+    assert _read(owner, "run:absent")["error_code"] == "artifact_not_registered"
+    # 命中只解码命中行，真未命中不解码任何行。
+    assert counts["lines"] <= 1, counts
 
 
 def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):

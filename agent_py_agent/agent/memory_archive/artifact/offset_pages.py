@@ -16,6 +16,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 from array import array
 from bisect import bisect_left
 from collections.abc import Callable
@@ -280,7 +281,8 @@ def _scan_run(descriptor: int, start: int, limit: int, size: int, decode, refere
         build.end = finish
         if finish >= next_measurement:
             next_measurement = finish + ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
-            if _build_bytes(build) > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES:
+            if _build_bytes(build) > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES or (
+                    isinstance(digest, _AppendProof) and digest.expired()):
                 break
     return build
 
@@ -311,9 +313,14 @@ class _PositionalReader:
 #   （与进程内投影的冷扫同理，避免增长期间滚动见证窗口覆盖起始代次）；断链即标记失效，不再前移。
 # 类用途: 扫描期间维护追加证明基准。
 class _AppendProof:
-    # 函数用途: 绑定源 FD、见证打开回调与起始证明基准。
-    def __init__(self, descriptor: int, open_witness, proof: list) -> None:
+    # 函数用途: 绑定源 FD、见证打开回调、起始证明基准与本单元截止时刻（单调时钟，None 为不限时）。
+    def __init__(self, descriptor: int, open_witness, proof: list, deadline: float | None) -> None:
         self.descriptor, self.open_witness, self.proof, self.broken = descriptor, open_witness, proof, False
+        self.deadline = deadline
+
+    # 函数用途: 判断本单元的时间额度是否已用完（扫描在行边界处停下）。
+    def expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
 
     # 函数用途: 读完一块后按当前代次前移证明基准（只认见证链），断链时标记失效。
     def update(self, _data: bytes) -> None:
@@ -642,15 +649,18 @@ class ArtifactOffsetPages:
         finally:
             os.close(descriptor)
 
-    # LLM: 请求路径唯一允许的写：拿不到锁（别人正在扩展）就不等；新读源字节与合并表字节都不超过 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES。
+    # LLM: 请求路径唯一允许的写：拿不到锁（别人正在扩展）就不等；新读源字节与合并表字节都不超过 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES，
+    #   耗时不超过 tool_outputs 通道一片的时间额度（STORAGE_LANE_SLICE_MS），没扩完的部分交给后台单元或通道。
     # 函数用途: 在请求路径把已核验页扩展到当前源长度（有界），返回新状态或 None。
     def _extend_inline(self, source, directory, leaf, descriptor, source_stat, sealed) -> _Validated | None:
         from ...common.json_io import locked_json_path
+        from ...user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
         try:
             with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
                 _extend_locked(directory, leaf, descriptor, sealed, self.decode, self.references,
-                               ARTIFACT_OFFSET_MAX_LOOKUP_BYTES, ARTIFACT_OFFSET_MAX_LOOKUP_BYTES)
+                               ARTIFACT_OFFSET_MAX_LOOKUP_BYTES, ARTIFACT_OFFSET_MAX_LOOKUP_BYTES,
+                               time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
         except BlockingIOError:
             return None
         return self._state(source, directory, leaf, descriptor, source_stat, sealed)
@@ -669,10 +679,13 @@ class ArtifactOffsetPages:
             with self._lock:
                 self._building.discard(key)
 
-    # LLM: 后台构建在源锁外、偏移页锁内进行：清单不符就整份重建；每个 run 落盘后立刻发布清单（可续）；不可索引记入拒绝表。
-    # 函数用途: 后台把源的偏移页建到当前长度并合并相邻小 run。
+    # LLM: 请求触发的后台构建只推进一个单元：字节与时间额度与 tool_outputs 通道一片相同（STORAGE_LANE_SLICE_BYTES/_MS），
+    #   单次查找绝不在前台活动旁跑整源构建；其余覆盖由有节奏、可续的 owner 通道（或之后的查找各推进一个单元）完成。
+    #   源锁外、偏移页锁内进行：清单不符就整份重建；每个 run 落盘后立刻发布清单（可续）；不可索引记入拒绝表。
+    # 函数用途: 后台把源的偏移页推进一个通道单元并合并相邻小 run。
     def _build(self, key, source, version) -> None:
         from ...common.json_io import locked_json_path
+        from ...user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
         try:
             directory = source.open_parent()
@@ -688,8 +701,9 @@ class ArtifactOffsetPages:
                     if sealed is None:
                         return
                     with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
-                        _extend_locked(directory, leaf, descriptor, sealed, self.decode, self.references, None,
-                                       _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES)
+                        _extend_locked(directory, leaf, descriptor, sealed, self.decode, self.references,
+                                       STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_BYTES,
+                                       time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
             finally:
                 os.close(directory)
         except BlockingIOError:
@@ -768,7 +782,8 @@ class _BytesReader:
 #   每个新 run 覆盖下一段完整行（单 run 受原构建数组额度约束，budget 限制本次新读的源字节），落盘后立即发布清单（可续）；
 #   合并按二进制计数（前一个 run 不大于新 run 的两倍），只读两个 run 的表（不重读源），受 merge_bytes 表字节额度约束，摊还 O(log)。
 # 函数用途: 把一个源的偏移页扩展到当前长度，返回 (新读源字节, 写出派生字节)。
-def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budget, merge_bytes) -> tuple[int, int]:
+def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budget, merge_bytes,
+                   deadline: float | None = None) -> tuple[int, int]:
     info = os.fstat(descriptor)
     try:
         current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
@@ -808,7 +823,9 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         return size, written + _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
     start = doc["covered"]
     while doc["covered"] < size and (budget is None or doc["covered"] - start < budget):
-        tracker = _AppendProof(descriptor, opener, proof)
+        if deadline is not None and doc["covered"] > start and time.monotonic() >= deadline:
+            break
+        tracker = _AppendProof(descriptor, opener, proof, deadline)
         tracker.update(b"")
         limit = size if budget is None else min(size, start + budget)
         build = _scan_run(descriptor, doc["covered"], limit, size, decode, references, tracker)
@@ -1035,7 +1052,7 @@ def _prebuild_one(request, pages, directory, root, leaf, budget, report, locked_
         def work():
             with locked_json_path(root / pages_doc_name(leaf), blocking=False):
                 return _extend_locked(directory, leaf, descriptor, sealed, pages.decode, pages.references,
-                                      None if sealed else allowance, allowance)
+                                      None if sealed else allowance, allowance, budget.deadline)
 
         read, _written = request.run_write(work)
         report["items"] += 1
