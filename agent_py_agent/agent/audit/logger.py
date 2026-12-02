@@ -103,6 +103,33 @@ def _audit_head_first_day(head):
     return (fallback, lines[0]) if fallback is not None else (None, None)
 
 
+# 函数用途: 把整段字节写完：短写继续写剩余部分，零进度视为失败（回执不能只落一半）。
+def _write_all(descriptor, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short write without progress")
+        view = view[written:]
+
+
+# 函数用途: 判断已存在的首行隔离回执是否完整（可解析为对象且记录的摘要与本次首行一致）。
+def _quarantine_receipt_complete(folder_fd, name, digest):
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder_fd)
+    except FileNotFoundError:
+        return False
+    try:
+        data = os.read(descriptor, 1 << 20)
+    finally:
+        os.close(descriptor)
+    try:
+        payload = json.loads(data)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    return isinstance(payload, dict) and payload.get("sha256") == digest
+
+
 # LLM: 原文件先于可选LocalStore；文件失败上抛、旁路失败尽力诊断，不把审计条目当业务许可或完成事实。
 # 类用途: 以原格式记录审计，按显式参数选择是否等待同一文件锁。
 class AuditLogger:
@@ -224,7 +251,7 @@ class AuditLogger:
                         _audit_regular(os.fstat(fd))
                         os.fchmod(fd, 0o600)
                         blob = (json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=False) + "\n").encode("utf-8")
-                        os.write(fd, blob)
+                        _write_all(fd, blob)
                     finally:
                         os.close(fd)
             finally:
@@ -276,8 +303,8 @@ class AuditLogger:
             last_day = _audit_line_day(lines[-1])
             if last_day is None or (unparseable_first is not None and last_day > today):
                 return
-            if unparseable_first is not None:
-                self._quarantine_first_line(parent_fd, unparseable_first, opened)
+            if unparseable_first is not None and not self._quarantine_first_line(parent_fd, unparseable_first, opened):
+                return
             segment = self._free_segment_name(parent_fd, last_day)
             if segment is None:
                 return
@@ -296,7 +323,8 @@ class AuditLogger:
                     opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
                 ):
                     return
-                self._append_rotation_receipt(parent_fd, segment, current)
+                if not self._append_rotation_receipt(parent_fd, segment, current):
+                    return
                 os.rename(name, segment, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 os.fsync(parent_fd)
                 self._first_audit_day = None
@@ -314,50 +342,79 @@ class AuditLogger:
                 return segment
         return None
 
-    # LLM: 回执按文件身份命名、排他创建，已存在即视为已隔离（跨进程只记一次）；目录在审计父目录下 no-follow 新建。
-    # 函数用途: 为不可解析的活动文件首行写一次性隔离回执。
+    # LLM: 回执按文件身份命名、排他创建，跨进程只记一次；已存在的回执须完整（可解析且摘要相符）才算已隔离，残缺的删掉、
+    #   本次不轮转、下次重写。写入短写续写到完整再 fsync；写不完整时删掉残缺文件并返回 False，调用方不改名。
+    # 函数用途: 为不可解析的活动文件首行写一次性隔离回执，返回回执是否完整落盘。
     def _quarantine_first_line(self, parent_fd, raw, info):
         import base64
         import hashlib
 
         folder = audit_first_line_quarantine_dir(self._audit_file).name
+        digest = hashlib.sha256(raw).hexdigest()
         try:
-            os.mkdir(folder, 0o700, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-        folder_fd = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=parent_fd)
+            try:
+                os.mkdir(folder, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            folder_fd = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=parent_fd)
+        except OSError:
+            return False
+        receipt = f"first-line-{info.st_dev}-{info.st_ino}.json"
         try:
-            receipt = f"first-line-{info.st_dev}-{info.st_ino}.json"
             try:
                 fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
             except FileExistsError:
-                return
+                if _quarantine_receipt_complete(folder_fd, receipt, digest):
+                    return True
+                os.unlink(receipt, dir_fd=folder_fd)
+                return False
             payload = {"schema": "audit_first_line_quarantine.v1", "source": self._audit_file.name,
                        "dev": info.st_dev, "ino": info.st_ino, "offset": 0, "bytes": len(raw),
-                       "sha256": hashlib.sha256(raw).hexdigest(), "raw_b64": base64.b64encode(raw).decode("ascii"),
+                       "sha256": digest, "raw_b64": base64.b64encode(raw).decode("ascii"),
                        "recorded_at": time.time()}
             try:
-                os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.fsync(folder_fd)
+                try:
+                    _write_all(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.fsync(folder_fd)
+            except OSError:
+                os.unlink(receipt, dir_fd=folder_fd)
+                return False
+            return True
+        except OSError:
+            return False
         finally:
             os.close(folder_fd)
 
-    # LLM: 回执先于改名落盘（追加 + fsync）；崩溃在改名前只留一条未兑现回执，迁移端按卷是否存在且身份相符判断。
-    # 函数用途: 在审计目录的轮转回执账末尾追加一条（卷名、原文件 dev/ino、字节数）。
+    # LLM: 回执先于改名落盘（整行写完 + fsync）；写不完整（短写后失败、fsync 失败）时截回原长度并返回 False，调用方不改名、
+    #   卷保持活动，下次写入再轮转。崩溃在改名前只留一条未兑现回执，迁移端按卷是否存在且身份相符判断。
+    # 函数用途: 在审计目录的轮转回执账末尾追加一条（卷名、原文件 dev/ino、字节数），返回回执是否完整落盘。
     def _append_rotation_receipt(self, parent_fd, segment, info):
         record = {"schema": "audit_rotation.v1", "volume": segment, "dev": info.st_dev, "ino": info.st_ino,
                   "bytes": info.st_size, "rotated_at": time.time()}
         journal = audit_rotation_journal(self._audit_file).name
-        fd = os.open(journal, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            fd = os.open(journal, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        except OSError:
+            return False
         try:
             size = os.fstat(fd).st_size
             # 上次追加中断留下的残行先以换行收尾，新回执独占一行（残行按无效回执跳过）。
             lead = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
-            os.write(fd, (lead + json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
-            os.fsync(fd)
+            try:
+                _write_all(fd, (lead + json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            except OSError:
+                try:
+                    os.ftruncate(fd, size)
+                except OSError:
+                    pass
+                return False
+            return True
+        except OSError:
+            return False
         finally:
             os.close(fd)
 

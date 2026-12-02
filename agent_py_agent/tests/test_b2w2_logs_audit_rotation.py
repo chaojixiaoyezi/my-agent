@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -130,6 +132,35 @@ def _until_verified(owner):
         if domain.get('state') == 'verified' and domain.get('source_highwater') == domain.get('snapshot_end'):
             return domain
     raise AssertionError(f'audit domain never verified: {domain}')
+
+
+# LLM: 只在两类回执写入期间按计划注入：'short' 只写一半（正数短写），'fail' 抛 ENOSPC；计划用完后照常写。
+# 函数用途: 给首行隔离回执（q）与轮转回执（r）的写入安装短写/失败计划。
+def _receipt_write_faults(monkeypatch, plans):
+    active = [None]
+    real_write = os.write
+    for name, kind in (('_quarantine_first_line', 'q'), ('_append_rotation_receipt', 'r')):
+        real = getattr(audit_logger.AuditLogger, name)
+
+        def wrapper(self, *args, _real=real, _kind=kind):
+            active[0] = _kind
+            try:
+                return _real(self, *args)
+            finally:
+                active[0] = None
+
+        monkeypatch.setattr(audit_logger.AuditLogger, name, wrapper)
+
+    def faulty_write(descriptor, data):
+        plan = plans.get(active[0]) if active[0] else None
+        action = plan.pop(0) if plan else None
+        if action == 'short':
+            return real_write(descriptor, bytes(data)[:max(1, len(data) // 2)])
+        if action == 'fail':
+            raise OSError(errno.ENOSPC, 'injected: no space for the rest of the receipt')
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(audit_logger.os, 'write', faulty_write)
 
 
 # 函数用途: 模拟进程重启：丢弃进程内共享写者与协调器的进程内状态。
@@ -280,3 +311,48 @@ def test_a_volume_rotated_before_the_first_migration_slice_is_sealed_by_the_audi
     # 6c673e7：本域首片从回执账尾开始，卷里的 2000 行既不在热文件也不在已封段。
     missing, errors, _domain = _oracle(owner, expected)
     assert (missing, errors) == (0, [])
+
+
+def test_short_receipt_writes_are_completed_and_an_incomplete_receipt_never_renames(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 1024)
+    owner, config, audit = _owner(tmp_path)
+    legacy = b'{torn first line\n' + b''.join(_rows(20, _OLD))
+    _seed(audit, legacy)
+    _receipt_write_faults(monkeypatch, {'q': ['short', 'fail', 'short'], 'r': ['short', 'fail', 'short']})
+    quarantine = audit / '.audit-quarantine'
+
+    # 第 1 次：隔离回执写一半后失败 -> 残缺文件删除、不改名。
+    _log(config, 1)
+    assert list(quarantine.iterdir()) == [] and _receipts(audit) == [] and not list(audit.glob('audit-*.jsonl'))
+    # 第 2 次：隔离回执短写后续写完整；轮转回执写一半后失败 -> 账截回原长度、不改名。
+    _log(config, 2)
+    [receipt] = quarantine.iterdir()
+    assert base64.b64decode(json.loads(receipt.read_text())['raw_b64']) == b'{torn first line'
+    assert (audit / '.audit-rotations.jsonl').read_bytes() == b'' and not list(audit.glob('audit-*.jsonl'))
+    # 第 3 次：轮转回执短写后续写完整，然后才改名。bce31b8：短写被忽略，半行回执也照样改名。
+    info = (audit / 'audit.jsonl').stat()
+    _log(config, 3)
+    [(name, dev, ino, size)] = _receipts(audit)
+    assert (dev, ino, size) == (info.st_dev, info.st_ino, info.st_size)
+    assert (audit / name).read_bytes().startswith(legacy) and len(list(quarantine.iterdir())) == 1
+
+
+def test_a_failed_rotation_receipt_keeps_every_row_in_hot_or_sealed_also_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 16 * 1024)
+    owner, config, audit = _owner(tmp_path)
+    legacy = _rows(1200, _OLD, pad=200)
+    _seed(audit, b''.join(legacy))
+    expected = dict(_key(json.loads(line)) for line in legacy)
+    _receipt_write_faults(monkeypatch, {'r': ['short', 'fail']})
+    _migrate(owner, 2)
+
+    expected.update([_key(_log(config, 0).to_dict())])
+    # 轮转回执没写完整：不改名，旧文件仍是活动文件（bce31b8：半行回执被读端丢弃，卷却已改名）。
+    assert _receipts(audit) == [] and not list(audit.glob('audit-*.jsonl'))
+    expected.update([_key(_log(config, 1).to_dict())])
+    assert len(_receipts(audit)) == 1
+    _until_verified(owner)
+    assert _oracle(owner, expected)[:2] == (0, [])
+    _restart()
+    _until_verified(owner)
+    assert _oracle(owner, expected)[:2] == (0, [])
