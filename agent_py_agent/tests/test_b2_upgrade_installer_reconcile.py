@@ -134,6 +134,29 @@ def test_operator_override_is_preserved_and_production_shape_needs_no_change(tmp
     with pytest.raises(ValueError, match="override.conf"):
         installer.plan_supervisor_unit_reconcile(prefix, _UNIT)
     assert (unit.read_bytes(), override.read_bytes()) == (before[0], pinned)
+    assert fake_systemctl == []
+
+
+@pytest.mark.parametrize("where", ["unit", "drop_in"])
+def test_units_of_other_installations_are_never_touched(tmp_path, fake_systemctl, where):
+    prefix = tmp_path / "install"
+    other = tmp_path / "other-install"
+    unit = _unit_dir(tmp_path) / _UNIT
+    foreign = f"ExecStart={other}/releases/v9/runtime/bin/python3 -m agent_py_agent gateway supervisor"
+    unit.write_text(_unit_text(foreign if where == "unit" else f"ExecStart={other}/bin/my-agent gateway supervisor"),
+                    encoding="utf-8")
+    files = [unit]
+    if where == "drop_in":
+        drop = unit.with_name(_UNIT + ".d")
+        drop.mkdir()
+        (drop / "override.conf").write_text(f"[Service]\nExecStart=\n{foreign} --check-interval 30\n",
+                                            encoding="utf-8")
+        files.append(drop / "override.conf")
+    before = [path.read_bytes() for path in files]
+    plan = installer.plan_supervisor_unit_reconcile(prefix, _UNIT)
+    installer.apply_supervisor_unit_reconcile(plan)
+    assert plan["unit_after"] is None and [path.read_bytes() for path in files] == before
+    assert fake_systemctl == []
 
 
 @pytest.mark.parametrize("install_fails", [False, True])
@@ -152,7 +175,7 @@ def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path
     monkeypatch.setattr(installer, "verify", lambda _root: {"version": "test.2"})
     monkeypatch.setattr(installer, "assert_interactive_processes_exited", lambda _prefix: None)
     monkeypatch.setattr(installer, "_update_service_paths", lambda _prefix: SimpleNamespace(root=tmp_path / "svc"))
-    monkeypatch.setattr(installer, "_supervisor_unit_state", lambda _root: (True, _UNIT))
+    monkeypatch.setattr(installer, "_supervisor_unit_name", lambda _root: _UNIT)
     monkeypatch.setattr(installer, "_supervisor_unit_release", lambda _prefix, _unit: "old.1")
 
     def update_services(_prefix, *, restore=None):
@@ -242,3 +265,22 @@ def test_unit_main_process_release_is_read_from_proc(tmp_path, monkeypatch):
         monkeypatch.setattr(installer.subprocess, "run", lambda command, reply=replies[pid], **kwargs:
                             subprocess.CompletedProcess(command, 0, stdout=reply))
         assert installer._supervisor_unit_release(prefix, _UNIT, proc_root=proc) == expected
+
+
+def test_pinned_interpreter_flags_are_dropped_and_unknown_shapes_refuse(tmp_path, fake_systemctl):
+    prefix = tmp_path / "install"
+    unit = _unit_dir(tmp_path) / _UNIT
+    python = f"{prefix}/releases/old.1/runtime/bin/python3"
+    unit.write_text(_unit_text(f"ExecStart={python} -I -B -X utf8 -m agent_py_agent --config c.yaml gateway supervisor"),
+                    encoding="utf-8")
+    plan = installer.plan_supervisor_unit_reconcile(prefix, _UNIT)
+    expected = f'ExecStart=:"{prefix}/bin/my-agent" "--config" "c.yaml" "gateway" "supervisor"'
+    assert plan["unit_after"] == _unit_text(expected).encode("utf-8")
+    console = f"ExecStart={prefix}/releases/old.1/runtime/bin/my-agent --config c.yaml gateway supervisor"
+    unit.write_text(_unit_text(console), encoding="utf-8")
+    assert installer.plan_supervisor_unit_reconcile(prefix, _UNIT)["unit_after"] == _unit_text(expected).encode("utf-8")
+    unit.write_text(_unit_text(f"ExecStart={python} /opt/custom/run.py"), encoding="utf-8")
+    original = unit.read_bytes()
+    with pytest.raises(ValueError, match="形态无法识别"):
+        installer.plan_supervisor_unit_reconcile(prefix, _UNIT)
+    assert unit.read_bytes() == original and fake_systemctl == []

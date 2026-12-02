@@ -798,16 +798,22 @@ _SUPERVISOR_UNIT_RUNNING_STATES = frozenset({'active', 'reloading', 'activating'
 #   必须先停，更新后再按原状态拉起。
 # 函数用途: 读取Supervisor安装单元名，并查询本用户单元是否活动。
 def _supervisor_unit_state(root):
-    record = root / 'supervisor_service.json'
-    unit = _update_json_object(record).get('unit_name', 'my-agent-gw-supervisor.service') if record.exists() else 'my-agent-gw-supervisor.service'
-    if not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit):
-        raise ValueError('Supervisor systemd单元名无效')
+    unit = _supervisor_unit_name(root)
     active = False
     if shutil.which('systemctl') is not None:
         result = subprocess.run(['systemctl', '--user', 'is-active', unit], timeout=30, check=False,
                                 capture_output=True, text=True)
         active = result.returncode == 0 or (result.stdout or '').strip() in _SUPERVISOR_UNIT_RUNNING_STATES
     return active, unit
+
+
+# 函数用途: 从本安装的 Supervisor 服务回执读取 unit 名（缺回执取固定默认），坏类型或非法名称在停服务前拒绝。
+def _supervisor_unit_name(root):
+    record = root / 'supervisor_service.json'
+    unit = _update_json_object(record).get('unit_name', 'my-agent-gw-supervisor.service') if record.exists() else 'my-agent-gw-supervisor.service'
+    if not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit):
+        raise ValueError('Supervisor systemd单元名无效')
+    return unit
 
 
 # LLM: 只读诊断：报告 unit 主进程实际运行的发行目录名，供停服务前与 current 对比（不一致说明旧 Supervisor 正在拉起旧发行）；
@@ -846,10 +852,6 @@ def _control_supervisor_unit(action, unit):
         raise ValueError('Supervisor用户服务控制未完成：' + action + ' ' + unit)
 
 
-# 本安装的稳定启动器名：始终跟随 current 链接，Supervisor unit 只能指向它们。
-_STABLE_LAUNCHER_NAMES = ("my-agent", "my-agent-preview")
-
-
 # 函数用途: 返回本人 Supervisor user unit 文件及按文件名排序的 drop-in 片段（systemd 合并顺序）。
 def _supervisor_unit_files(unit: str) -> tuple[Path, list[Path]]:
     base = Path.home() / ".config" / "systemd" / "user" / unit
@@ -882,10 +884,11 @@ def _exec_start_argv(value: str) -> list[str]:
         return []
 
 
-# LLM: --update 时核对 Supervisor user unit：有效 ExecStart 必须指向本安装稳定启动器（bin/my-agent 或 my-agent-preview），
-#   否则 systemd 会按旧版本解释器路径反复拉起与 current 不匹配的发行。只修本安装写的主 unit 那一行（旧回退形态
-#   <releases>/…/python3 -m agent_py_agent <参数> 改为 <prefix>/bin/my-agent <参数>，参数原样保留）；运维 drop-in
-#   （override.conf 附加参数）从不改写，drop-in 自己钉死旧路径时在停任何服务前拒绝更新。只读，不写盘。
+# LLM: --update 时核对 Supervisor user unit：有效 ExecStart 钉在本安装 releases/<版本> 下的解释器（旧回退形态
+#   <prefix>/releases/…/python3 -m agent_py_agent <参数>）时，systemd 会反复拉起与 current 不匹配的旧发行，改为
+#   <prefix>/bin/my-agent <参数>（稳定启动器跟随 current，参数原样保留）。只认钉在本安装 releases 下的路径：指向其它安装
+#   或其它程序的 unit 不是本安装的，原样不动。只修主 unit 那一行；运维 drop-in（override.conf 附加参数）从不改写，
+#   drop-in 自己钉死本安装旧版本时在停任何服务前拒绝更新。只读，不写盘。
 # 函数用途: 生成 Supervisor unit 的修复计划；无需修复时 unit_after 为 None。
 def plan_supervisor_unit_reconcile(prefix: Path, unit: str) -> dict:
     base, drop_ins = _supervisor_unit_files(unit)
@@ -894,14 +897,22 @@ def plan_supervisor_unit_reconcile(prefix: Path, unit: str) -> dict:
         return plan
     effective = _effective_exec_start([base, *drop_ins])
     argv = _exec_start_argv(effective[2]) if effective is not None else []
-    stable = {str(prefix / "bin" / name) for name in _STABLE_LAUNCHER_NAMES}
-    if effective is None or (argv and argv[0] in stable):
+    releases = prefix / "releases"
+    if not argv or not (Path(argv[0]).is_relative_to(releases)
+                        or Path(argv[0]).resolve().is_relative_to(releases.resolve())):
         return plan
     path, index, _value = effective
-    if path != base or not argv:
-        raise ValueError(f"Supervisor 用户服务 {path} 的 ExecStart 未指向本安装稳定启动器 {prefix / 'bin' / 'my-agent'}，"
-                         "旧版本会被反复拉起；请先改正该文件（保留附加参数）后再更新")
-    arguments = argv[3:] if argv[1:3] == ["-m", "agent_py_agent"] else argv[1:]
+    if path != base:
+        raise ValueError(f"Supervisor 用户服务 {path} 的 ExecStart 钉在本安装旧发行 {argv[0]}，旧版本会被反复拉起；"
+                         f"请改为稳定启动器 {prefix / 'bin' / 'my-agent'}（保留附加参数）后再更新")
+    module = argv.index("agent_py_agent", 1) if "agent_py_agent" in argv[1:] else 0
+    if module and argv[module - 1] == "-m":
+        arguments = argv[module + 1:]
+    elif Path(argv[0]).name.startswith("python"):
+        raise ValueError(f"Supervisor 用户服务 {path} 的 ExecStart 形态无法识别（{argv[0]} 未以 -m agent_py_agent 启动）；"
+                         f"请改为稳定启动器 {prefix / 'bin' / 'my-agent'} 后再更新")
+    else:
+        arguments = argv[1:]
     from agent_py_agent.cli.supervisor import supervisor_exec_start_line
 
     original = base.read_bytes()
@@ -1138,9 +1149,10 @@ def main() -> int:
                 for entry in skill_link_preflight(prefix):
                     print(f"警告：新版本将拒绝链接形式的 Skill 条目 {entry['path']}（{entry['code']}：{entry['message']}）；"
                           "请改为真实目录或普通文件", flush=True)
-                unit = _supervisor_unit_state(_update_service_paths(prefix).root)[1]
+                unit = _supervisor_unit_name(_update_service_paths(prefix).root)
                 plan = plan_supervisor_unit_reconcile(prefix, unit)
-                running, current = _supervisor_unit_release(prefix, unit), (prefix / 'current').resolve().name
+                running = _supervisor_unit_release(prefix, unit) if plan["unit_path"].is_file() else None
+                current = (prefix / 'current').resolve().name
                 if running is not None and running != current:
                     print(f"警告：Supervisor 用户服务 {unit} 正在运行发行 {running}，与 current（{current}）不一致；"
                           "更新会先停止它，再按稳定启动器重启", flush=True)
