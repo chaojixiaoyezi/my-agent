@@ -477,6 +477,239 @@ def test_a03_maintain_subagents_lane_persists_cursor_beyond_32_owners(tmp_path: 
         assert [p for p in (h.owner_home_dir / "agents").iterdir() if p.is_dir()] == []
 
 
+def test_a03_deadline_after_classify_and_verify_preserves_cursor_across_shuffled_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic regression: deadline expiry after _classify or in _verify_before_delete must not skip p-03."""
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+    from agent_py_agent.agent.user_space import storage_lanes
+
+    clock = [time.monotonic()]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(storage_lanes, "time", fake_time)
+    monkeypatch.setattr(retention_scan_budget, "time", fake_time)
+
+    # Simulated Linux ext4 hash-tree entry order (non-sorted) with p-03 landing on slice boundaries.
+    ext4_order = ["p-03", "p-05", "p-00", "p-04", "p-02", "p-01"]
+    orig_lane_entry = storage_lanes.lane_directory_entry
+
+    def shuffled_lane_entry(root: Path, parts: tuple[str, ...], position: dict, *, require_dir_fd: bool = True):
+        if parts == ("agents",):
+            idx = int(position.get("shuffled_idx", 0))
+            while idx < len(ext4_order):
+                name = ext4_order[idx]
+                idx += 1
+                if (root / "agents" / name).exists():
+                    return name, {"shuffled_idx": idx}, 1, False
+            return None, {"shuffled_idx": idx}, 0, True
+        return orig_lane_entry(root, parts, position, require_dir_fd=require_dir_fd)
+
+    monkeypatch.setattr(storage_lanes, "lane_directory_entry", shuffled_lane_entry)
+
+    # Case 1: deadline expires right after _classify(p-03) and before _maintain_projection.
+    home_cls, now = _home_fixture(tmp_path, "deadline-after-classify")
+    for run_id in ext4_order:
+        _write_projection(home_cls.owner_home_dir, tmp_path, now, run_id=run_id, status="DONE", days=40.0)
+
+    orig_classify = hygiene._classify
+    expired_classify_once = []
+
+    def expire_on_p03_classify(owner_home, run_dir, **kwargs):
+        res = orig_classify(owner_home, run_dir, **kwargs)
+        if run_dir.name == "p-03" and not expired_classify_once:
+            expired_classify_once.append(True)
+            clock[0] += 10.0  # > retention_scan_slice_ms (500ms)
+        return res
+
+    monkeypatch.setattr(hygiene, "_classify", expire_on_p03_classify)
+    cursor: dict = {}
+    for _ in range(12):
+        receipt = validate_lane_receipt(
+            hygiene.maintain_subagents_lane(_lane_request(home_cls, now, cursor=cursor, max_items=2))
+        )
+        cursor = receipt["cursor"]
+        if receipt["complete"]:
+            break
+    assert expired_classify_once == [True]
+    assert receipt["complete"] is True
+    assert [p for p in (home_cls.owner_home_dir / "agents").iterdir() if p.is_dir()] == []
+
+    # Case 2: deadline expires inside _verify_before_delete (TimeoutError) on p-03.
+    monkeypatch.setattr(hygiene, "_classify", orig_classify)
+    home_ver, now2 = _home_fixture(tmp_path, "deadline-in-verify")
+    for run_id in ext4_order:
+        _write_projection(home_ver.owner_home_dir, tmp_path, now2, run_id=run_id, status="DONE", days=40.0)
+
+    orig_verify = hygiene._verify_before_delete
+    expired_verify_once = []
+
+    def expire_in_verify(owner_home, run_dir, info, **kwargs):
+        if run_dir.name == "p-03" and not expired_verify_once:
+            expired_verify_once.append(True)
+            clock[0] += 10.0
+        return orig_verify(owner_home, run_dir, info, **kwargs)
+
+    monkeypatch.setattr(hygiene, "_verify_before_delete", expire_in_verify)
+    cursor = {}
+    for _ in range(12):
+        receipt = validate_lane_receipt(
+            hygiene.maintain_subagents_lane(_lane_request(home_ver, now2, cursor=cursor, max_items=2))
+        )
+        cursor = receipt["cursor"]
+        if receipt["complete"]:
+            break
+    assert expired_verify_once == [True]
+    assert receipt["complete"] is True
+    assert [p for p in (home_ver.owner_home_dir / "agents").iterdir() if p.is_dir()] == []
+
+
+def test_a03_deadline_mid_purge_staged_completes_single_projection_without_mtime_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic regression: deadline expiry after first unlink in _purge_staged must not leave partial tmp/ with mtime=now."""
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+    from agent_py_agent.agent.user_space import storage_lanes
+
+    clock = [time.monotonic()]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(storage_lanes, "time", fake_time)
+    monkeypatch.setattr(retention_scan_budget, "time", fake_time)
+
+    home, now = _home_fixture(tmp_path, "deadline-mid-purge")
+    for idx in range(6):
+        _write_projection(home.owner_home_dir, tmp_path, now, run_id=f"p-{idx:02d}", status="DONE", days=40.0)
+
+    orig_unlink = os.unlink
+    expired_mid_purge = []
+
+    def expire_after_first_scratch_unlink(path, *args, **kwargs):
+        result = orig_unlink(path, *args, **kwargs)
+        boundary = hygiene._MAINTENANCE_BOUNDARY.get()
+        if (
+            boundary is not None
+            and boundary.get("run_id") == "p-03"
+            and str(path) == "scratch"
+            and not expired_mid_purge
+        ):
+            expired_mid_purge.append(True)
+            clock[0] += 10.0  # Expire slice budget after tmp/scratch is unlinked (which sets tmp mtime=now).
+        return result
+
+    monkeypatch.setattr(os, "unlink", expire_after_first_scratch_unlink)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {expire_after_first_scratch_unlink})
+
+    cursor: dict = {}
+    for _ in range(12):
+        receipt = validate_lane_receipt(
+            hygiene.maintain_subagents_lane(_lane_request(home, now, cursor=cursor, max_items=2))
+        )
+        assert not receipt["errors"], receipt["errors"]
+        cursor = receipt["cursor"]
+        if receipt["complete"]:
+            break
+    assert expired_mid_purge == [True]
+    assert receipt["complete"] is True
+    assert [p for p in (home.owner_home_dir / "agents").iterdir() if p.is_dir()] == []
+
+
+def test_a03_shuffled_scandir_and_eviction_beyond_32_owners_with_unlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic regression: >32 owners with shuffled scandir order and mid-scan unlinks miss zero entries."""
+    # Exercise both _SCANS (>32 eviction) and maintain_subagents_lane cursor persistence under shuffled scandir.
+    orig_scandir = os.scandir
+    permutations = [
+        ["p-03", "p-05", "p-00", "p-04", "p-02", "p-01"],
+        ["p-02", "p-00", "p-04", "p-01", "p-03", "p-05"],
+        ["p-05", "p-04", "p-03", "p-02", "p-01", "p-00"],
+    ]
+
+    class _ShuffledScandir:
+        def __init__(self, entries_list):
+            self._iter = iter(entries_list)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._iter)
+
+        def close(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def shuffled_scandir(path="."):
+        sc = orig_scandir(path)
+        if isinstance(path, (str, os.PathLike)) and Path(path).name == "agents":
+            with sc:
+                raw = list(sc)
+            owner_name = Path(path).parent.parent.parent.parent.name
+            order = permutations[sum(ord(ch) for ch in owner_name) % len(permutations)]
+            rank = {name: idx for idx, name in enumerate(order)}
+            raw.sort(key=lambda entry: rank.get(entry.name, 999))
+            return _ShuffledScandir(raw)
+        return sc
+
+    monkeypatch.setattr(os, "scandir", shuffled_scandir)
+
+    owners = []
+    for owner_idx in range(35):
+        h, owner_now = _home_fixture(tmp_path, f"shuffled-owner-{owner_idx:02d}")
+        for run_idx in range(6):
+            _write_projection(h.owner_home_dir, tmp_path, owner_now, run_id=f"p-{run_idx:02d}", status="DONE", days=40.0)
+        owners.append([h, owner_now, {}, False])
+
+    # Interleave agent_projection_page across 35 owners (>32 _SCANS LRU) while deleting visited entries.
+    seen_via_scans: list[set[str]] = [set() for _ in range(35)]
+    scans_done = [False] * 35
+    for _round in range(10):
+        if all(scans_done):
+            break
+        for idx, (h, _now, _cur, _done) in enumerate(owners):
+            if scans_done[idx]:
+                continue
+            page, complete, _ = hygiene.agent_projection_page(h.owner_home_dir, 2, purpose="shuffled-evict-test")
+            for p in page:
+                seen_via_scans[idx].add(p.name)
+                if p.name != "p-03":
+                    # Simulate earlier entries being unlinked between slices while p-03 remains.
+                    for sub in sorted(p.rglob("*"), reverse=True):
+                        if sub.is_dir():
+                            sub.rmdir()
+                        else:
+                            sub.unlink()
+                    p.rmdir()
+            if complete:
+                scans_done[idx] = True
+    assert all(scans_done)
+    for idx, (h, _now, _cur, _done) in enumerate(owners):
+        assert "p-03" in seen_via_scans[idx]
+        assert [p.name for p in (h.owner_home_dir / "agents").iterdir() if p.is_dir()] == ["p-03"]
+
+    # Now drain the remaining p-03 projections across all 35 owners with maintain_subagents_lane.
+    for _round in range(10):
+        if all(item[3] for item in owners):
+            break
+        for item in owners:
+            h, owner_now, cur, done = item
+            if done:
+                continue
+            receipt = validate_lane_receipt(
+                hygiene.maintain_subagents_lane(_lane_request(h, owner_now, cursor=cur, max_items=2))
+            )
+            item[2] = receipt["cursor"]
+            if receipt["complete"]:
+                item[3] = True
+    assert all(item[3] for item in owners)
+    for h, _now, _cur, _done in owners:
+        assert [p for p in (h.owner_home_dir / "agents").iterdir() if p.is_dir()] == []
+
+
 def test_a03_budget_exhausted_mid_page_and_at_zero_preserves_cursor(tmp_path: Path) -> None:
     home, now = _home_fixture(tmp_path, "budget-midpage")
     for idx in range(6):

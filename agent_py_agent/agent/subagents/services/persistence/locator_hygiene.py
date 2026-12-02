@@ -43,6 +43,7 @@ _SCAN_LOCK = threading.RLock()
 _SCANS: OrderedDict[tuple[str, str], tuple[tuple[int, int], Any, bool]] = OrderedDict()
 _ADMIN_RECONCILE: ContextVar[tuple | None] = ContextVar("projection_admin_reconcile", default=None)
 _MAINTENANCE_BOUNDARY: ContextVar[dict | None] = ContextVar("projection_maintenance_boundary", default=None)
+_IGNORE_WAKE_VERIFY_DEADLINE: ContextVar[bool] = ContextVar("ignore_wake_verify_deadline", default=False)
 # 唤醒发现实际读取的投影字段；解析缓存只保留这些字段（不存唤醒/孤儿结论，也不存正文其余字段）。
 _WAKE_PROJECTION_FIELDS = (
     "runtime_closeout_pending", "run_id", "status", "task_id", "root_id", "root_run_id", "root_task_id",
@@ -1433,9 +1434,19 @@ def _recover_projection(boundary, primary):
 def _assert_no_new_obligation(boundary):
     _verify_boundary(boundary)
     status, pending = projection_runtime_facts(boundary["owner_home"], boundary["run_id"], boundary["payload"])
-    if ((status and status not in AGENT_RUN_TERMINAL_STATUSES) or pending
-            or _has_parent_wake(boundary["owner_home"], boundary["run_id"], boundary["payload"],
-                                time_expired=boundary.get("time_expired"), wake_recheck=boundary.get("wake_recheck"))):
+    # 一旦已开始物理删除同一已隔离投影的叶片，不因分片墙钟到期而半途回退留下残缺目录并刷新子目录mtime。
+    mid_purge = boundary.get("deleted_entries", 0) > 0
+    token = _IGNORE_WAKE_VERIFY_DEADLINE.set(True) if mid_purge else None
+    try:
+        has_wake = _has_parent_wake(
+            boundary["owner_home"], boundary["run_id"], boundary["payload"],
+            time_expired=None if mid_purge else boundary.get("time_expired"),
+            wake_recheck=boundary.get("wake_recheck"),
+        )
+    finally:
+        if token is not None:
+            _IGNORE_WAKE_VERIFY_DEADLINE.reset(token)
+    if (status and status not in AGENT_RUN_TERMINAL_STATUSES) or pending or has_wake:
         raise ValueError("隔离后运行恢复或出现父唤醒")
 
 
@@ -1586,8 +1597,10 @@ def maintain_owner_agent_projections(owner_home: Path, *, now: float | None = No
                          pinned_run_ids=pinned_run_ids, slim_after_days=slim_after_days, archive_after_days=archive_after_days,
                          wake_lookup=wake_lookup)
         if time_expired():
-            # 当前项已检查；时间不足时保留投影，下个周期重新核验。
+            # 当前项已检查；时间不足时保留投影。有界分页游标须停在当前项前以便下个周期重检，不能继续推进游标跳过当前项。
             report["protected_dirs"] += 1
+            if bounded:
+                break
             continue
         kind = info["classification"]
         if kind not in {"dangling_orphan", "terminal_slim_candidate", "terminal_archive_candidate"} or (kind == "dangling_orphan" and not remove_dangling_orphans):
@@ -1615,7 +1628,9 @@ def maintain_owner_agent_projections(owner_home: Path, *, now: float | None = No
             error = {"run_id": run_dir.name, "error_type": type(exc).__name__}
             if getattr(exc, "projection_recovery", None) is not None:
                 error["recovery"] = exc.projection_recovery
-            if isinstance(exc, _WakeCoverIncomplete):
+            if isinstance(exc, _WakeCoverIncomplete) or (
+                bounded and isinstance(exc, TimeoutError) and slice_budget is not None and time_expired()
+            ):
                 # 保留生成器尚未推进的候选游标；已隔离过的保留真实恢复回执。
                 if "recovery" in error:
                     report["errors"].append(error)
@@ -1735,10 +1750,11 @@ def maintain_subagents_lane(request) -> dict:
 
     def slice_wake_lookup(visited_entries=0, candidate_ids=None) -> set[str] | None:
         if candidate_ids is not None:
-            refs = _covered_active_wake_ids(home, time_expired, budget=budget, usage=receipt,
+            deadline_check = (lambda: False) if _IGNORE_WAKE_VERIFY_DEADLINE.get() else time_expired
+            refs = _covered_active_wake_ids(home, deadline_check, budget=budget, usage=receipt,
                                             visited_entries=visited_entries, candidate_ids=candidate_ids,
                                             verify_only=request.commit is not None)
-            if refs is None and request.commit is not None:
+            if refs is None and (request.commit is not None or deadline_check()):
                 cursor["wake_pending"] = True
                 raise _WakeCoverIncomplete()
             return refs
