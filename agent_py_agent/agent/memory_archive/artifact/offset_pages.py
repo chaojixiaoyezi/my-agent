@@ -1,9 +1,10 @@
 # LLM: 进程内偏移表每个进程都要整读重建、超过 512 MiB 直接拒绝，封存段与超出结果缓存的小源每次都整解码。
 #   本模块把一个索引源（owner 主索引或封存段）的偏移表按源身份持久化成版本化派生文件（旧版本不认识、可随时删除重建）：
-#   一份小清单（源 dev/ino、已覆盖的行尾水位、首末页摘要锚点、封存段的清单 sha256）加若干不可变 run 文件；
+#   一份小清单（源 dev/ino、已覆盖的行尾水位、证明基准代次、封存段的清单 sha256）加若干不可变 run 文件；
 #   每个 run 覆盖一段源字节，按引用摘要排序并分桶（桶平均不超过一次查找允许核对的候选数），桶带摘要，行带原字节 SHA-256。
 #   查找每个 run 只读两个桶表项与一个桶，再按偏移读命中行并逐行核验摘要、字面引用；尾部只直接扫不超过直扫上限的字节。
-#   追加只为新字节建 run（请求路径至多一次有界扩展，其余在后台池）；截断/替换/锚点不符一律整份重建，没有开关切换的慢路径。
+#   追加只为新字节建 run（请求路径至多一次有界扩展，其余在后台池）；覆盖前缀只在代次未变或宿主写者的追加见证链证明纯追加时复用，
+#   截断/替换/同长度改写/无见证的变化一律整份重建，没有开关切换的慢路径。
 # 模块用途: 工具索引偏移页的持久化、校验、有界查找与后台构建。
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from typing import Any
 from ...common.tool_output_paths import TOOL_OUTPUT_SEALED_SEGMENT_RE
 from .offset_index import (
     _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES,
+    ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
     ARTIFACT_OFFSET_BUILD_QUEUE,
     ARTIFACT_OFFSET_BUILD_WORKERS,
     ARTIFACT_OFFSET_MAX_CANDIDATES,
@@ -37,6 +39,7 @@ from .offset_index import (
     _raw_index_rows,
     _ref_hash,
     _Unindexable,
+    append_links,
     index_generation,
 )
 
@@ -53,12 +56,6 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 class _PageCorrupt(Exception):
     pass
-
-
-# LLM: 页大小不是新调参：一个桶平均不超过一次查找允许核对的候选数（ARTIFACT_OFFSET_MAX_CANDIDATES），每个引用 8 字节。
-# 函数用途: 返回偏移页（桶与首末锚点）的派生字节数。
-def _page_bytes() -> int:
-    return ARTIFACT_OFFSET_MAX_CANDIDATES * array("Q").itemsize
 
 
 # 函数用途: 返回一个源叶名的偏移页清单名。
@@ -93,17 +90,6 @@ def _pread_exact(descriptor: int, size: int, offset: int) -> bytes:
             raise _PageCorrupt("short read")
         data += more
     return data
-
-
-# 函数用途: 计算源 [start, start+length) 的 SHA-256 十六进制摘要（锚点）。
-def _anchor(descriptor: int, start: int, length: int) -> str:
-    return hashlib.sha256(_pread_exact(descriptor, length, start)).hexdigest()
-
-
-# 函数用途: 返回覆盖水位 covered 下源首末页的锚点（长度与摘要）。
-def _anchors(descriptor: int, covered: int) -> tuple[list, list]:
-    length = min(_page_bytes(), covered)
-    return [length, _anchor(descriptor, 0, length)], [length, _anchor(descriptor, covered - length, length)]
 
 
 # 函数用途: 把整段字节写完，零进展视为错误。
@@ -186,7 +172,7 @@ def _uint(value: object) -> bool:
 
 # 函数用途: 纯形状校验偏移页清单与 run 条目的连续覆盖。
 def _doc_shape_valid(doc: object, leaf: str) -> bool:
-    if not isinstance(doc, dict) or doc.get("version") != 1 or doc.get("leaf") != leaf:
+    if not isinstance(doc, dict) or doc.get("version") != 2 or doc.get("leaf") != leaf:
         return False
     source, runs, covered = doc.get("source"), doc.get("runs"), doc.get("covered")
     if not (isinstance(source, list) and len(source) == 2 and all(map(_uint, source))
@@ -195,10 +181,6 @@ def _doc_shape_valid(doc: object, leaf: str) -> bool:
             and isinstance(doc.get("generation"), list) and len(doc["generation"]) in (0, 5)
             and all(map(_uint, doc["generation"]))):
         return False
-    for anchor in (doc.get("head"), doc.get("tail")):
-        if not (isinstance(anchor, list) and len(anchor) == 2 and _uint(anchor[0])
-                and isinstance(anchor[1], str) and len(anchor[1]) == 64):
-            return False
     cursor = 0
     prefix = pages_doc_name(leaf) + "."
     for run in runs:
@@ -212,24 +194,37 @@ def _doc_shape_valid(doc: object, leaf: str) -> bool:
     return cursor == covered and all(isinstance(name, str) and name.startswith(prefix) for name in doc["retire"])
 
 
-# LLM: 身份=同一 dev/ino、长度不小于水位；源代次（含 ctime）与发布时完全相同则无需读源，否则首末页锚点摘要须相同；
-#   封存段不可变：清单 sha256 须与建页时整段核验的一致，且代次必须完全相同（不读段正文），任何触碰都整段重建。
+# LLM: 覆盖前缀只在能证明仍是建页时字节的情况下复用：同一 dev/ino、长度不小于水位，且源代次（含 ctime）与清单的证明基准
+#   完全相同；或长度增长、宿主写者在追加锁内发表的见证链把证明基准逐段连到当前代次（纯追加）。同长度/缩短的代次变化、
+#   无见证或见证断链的增长都不是可证明的追加，一律不采信（由正常构建整份重建），绝不据此给出“未登记”。
+#   封存段不读正文，只认完全相同的代次与 owner 清单 sha256。
 # 函数用途: 判断已读清单是否仍描述当前源前缀。
-def _doc_matches_source(doc: dict, descriptor: int, info: os.stat_result, sealed: str) -> bool:
+def _doc_matches_source(doc: dict, directory: int, info: os.stat_result, sealed: str) -> bool:
     if doc["source"] != [info.st_dev, info.st_ino] or info.st_size < doc["covered"] or doc["sealed"] != sealed:
         return False
-    if doc["generation"] == list(index_generation(info)):
+    current, base = index_generation(info), tuple(doc["generation"])
+    if base == current:
         return True
-    if sealed or not doc["covered"]:
-        return not sealed
-    head, tail = _anchors(descriptor, doc["covered"])
-    return head == doc["head"] and tail == doc["tail"]
+    if sealed or len(base) != 5 or current[2] <= base[2]:
+        return False
+    return append_links(_witness_opener(directory), base, current) is not None
+
+
+# 函数用途: 返回经源目录 FD 以 nofollow 打开宿主追加见证（仅普通单链接文件）的回调。
+def _witness_opener(directory: int):
+    def open_witness():
+        descriptor, _info = _open_regular(directory, ARTIFACT_OFFSET_APPEND_WITNESS_FILE)
+        try:
+            return os.fdopen(descriptor, "rb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+    return open_witness
 
 
 # 函数用途: 为当前源身份生成空偏移页清单。
 def _fresh_doc(leaf: str, info: os.stat_result, sealed: str, next_seq: int) -> dict:
-    return {"version": 1, "leaf": leaf, "source": [info.st_dev, info.st_ino], "covered": 0, "sealed": sealed,
-            "head": [0, hashlib.sha256(b"").hexdigest()], "tail": [0, hashlib.sha256(b"").hexdigest()],
+    return {"version": 2, "leaf": leaf, "source": [info.st_dev, info.st_ino], "covered": 0, "sealed": sealed,
             "runs": [], "next_seq": next_seq, "retire": [], "generation": []}
 
 
@@ -347,7 +342,7 @@ class _Validated:
     source: tuple
 
 
-# LLM: 持久页是同 dev/ino 源前缀的可重建投影；缓存只复用已核验锚点的清单，不缓存授权或行内容，命中行仍逐次核验。
+# LLM: 持久页是同 dev/ino 源前缀的可重建投影；缓存只复用已证明覆盖当前代次的清单，不缓存授权或行内容，命中行仍逐次核验。
 # 类用途: 管理工具索引偏移页的查找、请求路径有界扩展和后台构建。
 class ArtifactOffsetPages:
     # 函数用途: 绑定引用字段、解码器和后台构建池。
@@ -469,6 +464,9 @@ class ArtifactOffsetPages:
             current = os.fstat(descriptor)
             if (current.st_dev, current.st_ino) != version[:2] or current.st_size < version[2]:
                 return None
+            if state is not None and state.doc["generation"] != list(version):
+                # 见证链证明的追加：后台把页扩到当前代次，证明基准前移，见证链保持在写者保留的窗口内。
+                self._schedule(source, version)
             return tuple(rows), ({ref: rows} if rows else {})
         except _LookupBudgetExceeded:
             if incomplete is not None:
@@ -488,7 +486,7 @@ class ArtifactOffsetPages:
             os.close(directory)
 
     # LLM: 封存段名只认固定正则；其 sha256 由 owner 清单（含进行中一轮已封的段）给出，按清单文件身份缓存解析结果；
-    #   清单不可读时不用页（None），清单未登记的同名叶按普通源处理（空串，锚点校验）。
+    #   清单不可读时不用页（None），清单未登记的同名叶按普通源处理（空串，代次/追加见证校验）。
     # 函数用途: 返回源叶应绑定的封存 sha256（普通源或未登记为空串，清单不可读为 None）。
     def _sealed_digest(self, directory: int, leaf: str) -> str | None:
         if TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(leaf) is None:
@@ -511,7 +509,7 @@ class ArtifactOffsetPages:
                 self._manifests[identity] = cached
         return cached.get(leaf, "")
 
-    # LLM: 同一清单身份与同一源代次只核一次锚点；源代次变化（追加）时重核首末页（2 页字节），不重读整源。
+    # LLM: 同一清单身份与同一源代次只证明一次；源代次变化时读一次宿主追加见证（有上限的小文件）证明纯追加，不读源正文。
     # 函数用途: 返回当前源已核验的偏移页清单，缺失返回 None，损坏抛 _PageCorrupt。
     def _state(self, source, directory, leaf, descriptor, source_stat, sealed) -> _Validated | None:
         loaded = _read_doc(directory, leaf)
@@ -524,7 +522,7 @@ class ArtifactOffsetPages:
             cached = self._validated.get(key)
         if cached is not None and cached.doc_identity == doc_identity and cached.source == version:
             return cached
-        if not _doc_matches_source(doc, descriptor, source_stat, sealed):
+        if not _doc_matches_source(doc, directory, source_stat, sealed):
             return None
         state = _Validated(doc, doc_identity, version)
         with self._lock:
@@ -739,19 +737,21 @@ class _BytesReader:
         return chunk
 
 
-# LLM: 持偏移页锁调用。清单不符当前源（替换/截断/锚点或封存摘要不符）时退休旧 run 并从零开始；
+# LLM: 持偏移页锁调用。清单不符当前源（替换/截断/同长度改写/无见证变化或封存摘要不符）时退休旧 run 并从零开始；
 #   每个新 run 覆盖下一段完整行（单 run 受原构建数组额度约束，budget 限制本次新读的源字节），落盘后立即发布清单（可续）；
 #   合并按二进制计数（前一个 run 不大于新 run 的两倍），只读两个 run 的表（不重读源），受 merge_bytes 表字节额度约束，摊还 O(log)。
 # 函数用途: 把一个源的偏移页扩展到当前长度，返回 (新读源字节, 写出派生字节)。
 def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budget, merge_bytes) -> tuple[int, int]:
     info = os.fstat(descriptor)
+    # 证明基准取扫描前的代次：之后的任何非追加变化都会让基准到当前代次的见证链断开。
+    proof = list(index_generation(info))
     try:
         loaded = _read_doc(directory, leaf)
     except _PageCorrupt:
         loaded = None
     doc = loaded[0] if loaded is not None else None
     changed = False
-    if doc is None or not _doc_matches_source(doc, descriptor, info, sealed):
+    if doc is None or not _doc_matches_source(doc, directory, info, sealed):
         retired = ([run["name"] for run in doc["runs"]] + doc["retire"]) if doc is not None else []
         doc = _fresh_doc(leaf, info, sealed, (doc["next_seq"] if doc is not None else 1))
         for name in retired:
@@ -769,15 +769,21 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         build = _scan_run(descriptor, 0, size, size, decode, references, digest)
         if build.end != size or digest.hexdigest() != sealed:
             raise _Unindexable("sealed segment digest mismatch")
-        written += _append_run(directory, leaf, doc, descriptor, build)
+        written += _append_run(directory, leaf, doc, build, proof)
         return size, written + _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
     start = doc["covered"]
     while doc["covered"] < size and (budget is None or doc["covered"] - start < budget):
+        moved = index_generation(os.fstat(descriptor))
+        if list(moved) != proof:
+            # 长构建期间每个 run 前把基准前移到当前代次（仅当见证证明其间纯追加），否则停下，留给下一次整份重建。
+            if append_links(_witness_opener(directory), tuple(proof), moved) is None:
+                break
+            proof = list(moved)
         limit = size if budget is None else min(size, start + budget)
         build = _scan_run(descriptor, doc["covered"], limit, size, decode, references, None)
         if build.end == doc["covered"]:
             break
-        written += _append_run(directory, leaf, doc, descriptor, build)
+        written += _append_run(directory, leaf, doc, build, proof)
         while len(doc["runs"]) >= 2:
             last, previous = doc["runs"][-1], doc["runs"][-2]
             cost = _run_table_bytes(previous) + _run_table_bytes(last)
@@ -788,7 +794,7 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
             merged = _merged_build(directory, previous, last)
             doc["runs"] = doc["runs"][:-2]
             doc["retire"] = doc["retire"] + [previous["name"], last["name"]]
-            written += _append_run(directory, leaf, doc, descriptor, merged)
+            written += _append_run(directory, leaf, doc, merged, proof)
         # 每个 run 落盘后立即发布清单：中断后从已发布水位续建。
         written += _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
         changed = False
@@ -844,16 +850,15 @@ def _load_run(directory: int, run: dict) -> _RunBuild:
                      [_le_array("Q", raw_refs)])
 
 
-# 函数用途: 写出一个 run 文件并把它接到清单末尾（推进覆盖水位与尾锚点）。
-def _append_run(directory, leaf, doc, descriptor, build: _RunBuild) -> int:
+# 函数用途: 写出一个 run 文件并把它接到清单末尾（推进覆盖水位与证明基准代次）。
+def _append_run(directory, leaf, doc, build: _RunBuild, proof: list) -> int:
     name = f"{pages_doc_name(leaf)}.{doc['next_seq']}.run"
     meta, chunks = _encode_run(build, name)
     written = _publish(directory, name, chunks)
     doc["runs"].append(meta)
     doc["next_seq"] += 1
     doc["covered"] = build.end
-    doc["head"], doc["tail"] = _anchors(descriptor, build.end)
-    doc["generation"] = list(index_generation(os.fstat(descriptor)))
+    doc["generation"] = proof
     return written
 
 
@@ -864,7 +869,8 @@ def _doc_bytes(doc: dict) -> bytes:
 
 # LLM: tool_outputs 通道休息窗内的有界预建：封存段（旧到新）再主索引，把缺页或覆盖不足的源补建，供首个查找直接使用；
 #   每片不超过通道字节与时间预算（至少推进一个单元：一个封存段或主索引的一段），写入经 request.run_write 写门；
-#   已完整的源只核清单与首末页锚点（同进程按清单与源代次缓存）；同代次构建失败的源本进程不再重试。
+#   已完整且证明基准就是当前代次的源只核清单（同进程按清单与源代次缓存）；靠见证链证明的追加也推进一个单元，让基准前移、
+#   链保持短；同代次构建失败的源本进程不再重试。
 # 函数用途: 在 tool_outputs 通道里推进 owner 工具索引偏移页的预建，返回计量与错误。
 def maintain_tool_output_offset_pages(request, budget) -> dict:
     from ...common import nofollow_fs
@@ -917,7 +923,8 @@ def _prebuild_one(request, pages, directory, root, leaf, budget, report, locked_
             state = pages._state(source, directory, leaf, descriptor, info, sealed)
         except _PageCorrupt:
             state = None
-        if state is not None and info.st_size - state.doc["covered"] <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
+        if (state is not None and info.st_size - state.doc["covered"] <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+                and state.doc["generation"] == list(version)):
             return False
         remaining = budget.max_bytes - report["bytes"]
         if report["items"] and (budget.remaining_ms() <= 0 or remaining <= 0 or (sealed and info.st_size > remaining)):

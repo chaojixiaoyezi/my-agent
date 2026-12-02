@@ -1,6 +1,6 @@
 # LLM: 用真实外置写者、真实公开读口和 tool_outputs 通道验证持久偏移页；只把直读门槛与旧 512 MiB 断崖按比例缩小
 #   （monkeypatch 同一常量，代码路径不变），计量用 pread/索引 FD 读字节与解码行数，不用耗时判定。
-# 模块用途: 覆盖大源有界查找、跨进程复用、追加扩页、截断/替换失效、坏页拒用重建、隐式未命中跳过封存段与回滚读取。
+# 模块用途: 覆盖大源有界查找、跨进程复用、追加扩页、截断/替换/原位改写失效、坏页拒用重建、隐式未命中跳过封存段与回滚读取。
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common import tool_index_stream
+from agent_py_agent.agent.memory_archive import tool_output_externalizer
 from agent_py_agent.agent.memory_archive.artifact import offset_index, reader
 from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     ExternalizeToolOutputRequest,
@@ -63,6 +64,8 @@ def _owner(tmp_path: Path, rows: int = _ROWS) -> tuple[Path, Path]:
 @pytest.fixture
 def scaled(monkeypatch):
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    # 写者对同一门槛以上的源发表追加见证；与读者同比例缩小。
+    monkeypatch.setattr(tool_output_externalizer, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
     monkeypatch.setattr(offset_index, "ARTIFACT_OFFSET_MAX_SOURCE_BYTES", _SCALED_CLIFF)
 
 
@@ -231,19 +234,21 @@ def test_append_extends_pages_with_new_bytes_only(tmp_path, scaled, monkeypatch)
     old = _doc(index)
     monkeypatch.setattr("agent_py_agent.agent.memory_archive.artifact.offset_pages.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES",
                         4096)
-    for number in range(40):
+    # 写者见证只保留最近 ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT 段；窗口内的追加由见证链证明为纯追加。
+    appends = offset_index.ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT - 8
+    for number in range(appends):
         _append_index_with_witness(index, json.loads(_row(900000 + number)))
     appended = index.stat().st_size - old["covered"]
     counts = _counters(monkeypatch)
-    result = _read(root, "run:call-900039")
+    result = _read(root, f"run:call-{900000 + appends - 1}")
     assert result["error_code"] == "artifact_not_externalized", result
     new = _doc(index)
     assert new["covered"] == index.stat().st_size and new["runs"][0] == old["runs"][0]
     assert new["runs"][-1]["start"] == old["covered"]
-    # 扩页只读新追加的字节（加锚点与命中行），不重读整源。
+    # 扩页只读新追加的字节（加命中行），不重读整源。
     source_bytes = counts["pread_by_inode"].get(index.stat().st_ino, 0)
     assert source_bytes <= appended + 8 * 4096 + 2 * len(_row(0)), (source_bytes, appended)
-    assert counts["lines"] <= 40 + 2
+    assert counts["lines"] <= appends + 2
 
 
 @pytest.mark.parametrize("change", ["truncate", "replace"])
@@ -267,6 +272,71 @@ def test_truncation_or_replacement_invalidates_pages(tmp_path, scaled, change):
     info = index.stat()
     assert new["source"] == [info.st_dev, info.st_ino] and new["covered"] <= info.st_size
     assert new["runs"][0]["name"] != old["runs"][0]["name"] or new["runs"][0]["digest"] != old["runs"][0]["digest"]
+
+
+# 函数用途: 构造与真实索引同形的 owner 主索引：每行都指向同一个外置正文，便于读出改写后的新引用。
+def _canonical_owner(tmp_path: Path, rows: int = _ROWS) -> tuple[Path, Path]:
+    root = tmp_path / "canonical"
+    index = root / "blobs" / "tool_outputs" / "index.jsonl"
+    index.parent.mkdir(parents=True)
+    body = index.with_name("body.json")
+    body.write_text('{"kind":"tool_output","content":"sample!"}', encoding="utf-8")
+    index.write_bytes(b"".join(_canonical_row(body, f"call-{i:06d}") for i in range(rows)))
+    return root, index
+
+
+# 函数用途: 生成一行指向外置正文的索引记录（紧凑 JSON，同长度引用可原位改写）。
+def _canonical_row(body: Path, call: str) -> bytes:
+    return (json.dumps({"kind": "tool_output", "scoped_call_id": "run:" + call, "call_id": call, "run_id": "run",
+                        "path": str(body), "size_bytes": 7, "tag": "x" * _PAD}, separators=(",", ":")) + "\n").encode()
+
+
+_COLD_READER = """
+import json, sys, time
+from agent_py_agent.agent.memory_archive.artifact import reader
+reader.ARTIFACT_OFFSET_MIN_BYTES = 64 * 1024
+def read(ref):
+    deadline = time.monotonic() + 30
+    while True:
+        out = reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(root=sys.argv[1], artifact_ref=ref, run_id="run"))
+        if out.get("index_state") not in ("initializing", "saturated") or time.monotonic() >= deadline:
+            return [out.get("ok"), out.get("error_code"), out.get("content")]
+        time.sleep(0.02)
+print(json.dumps([read(ref) for ref in sys.argv[2:]]))
+"""
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_interior_same_size_correction_is_never_answered_from_old_pages(tmp_path, monkeypatch, append):
+    # 只缩小直读门槛（不动 512 MiB 断崖），基线与本实现走同一公开读口；首末页与长度都不变，只改中间一行。
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(tool_output_externalizer, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    root, index = _canonical_owner(tmp_path)
+    assert _settled(root, "run:call-001000")["ok"] is True
+    before = index.stat()
+    width = len(_canonical_row(index.with_name("body.json"), "call-000000"))
+    with open(index, "r+b") as handle:
+        handle.seek(width * 1000)
+        record = handle.read(width)
+        changed = record.replace(b"call-001000", b"case-001000")
+        assert len(changed) == len(record) and changed != record
+        handle.seek(width * 1000)
+        handle.write(changed)
+    after = index.stat()
+    assert (after.st_ino, after.st_size) == (before.st_ino, before.st_size)
+    assert width * 1000 > 4096 and width * 1001 < after.st_size - 4096
+    if append:
+        _append_index_with_witness(index, json.loads(_canonical_row(index.with_name("body.json"), "call-appended")))
+    completed = subprocess.run(
+        [sys.executable, "-c", _COLD_READER, str(root), "run:case-001000", "run:case-001000", "run:call-001000",
+         "run:call-001001"],
+        capture_output=True, text=True, timeout=120, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert completed.returncode == 0, completed.stderr
+    corrected, again, old, neighbour = json.loads(completed.stdout.strip().splitlines()[-1])
+    # 冷进程不得用旧页把已存在的新引用答成“未登记”；旧引用确已不存在，相邻引用照常命中。
+    assert corrected == [True, None, "sample!"] and again == corrected, (corrected, again)
+    assert old[:2] == [False, "artifact_not_registered"], old
+    assert neighbour == [True, None, "sample!"], neighbour
 
 
 def test_tampered_page_is_refused_and_rebuilt(tmp_path, scaled):
