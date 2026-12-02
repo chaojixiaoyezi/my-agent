@@ -230,8 +230,9 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         trusted_root = Path(request.root).expanduser()
         # 预测只决定发现先后。初次确认仍安全打开并绑定当前代次。
         simple_literal = ":" in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
-        hint = (_ARTIFACT_OFFSETS.might_contain((str(trusted_root), str(primary)), artifact_ref)
-                if simple_literal else None)
+        hint = (_ARTIFACT_PAGES.might_contain(
+            _ArtifactIndexSource(trusted_root, primary, primary.relative_to(root).parts), artifact_ref,
+        ) if simple_literal else None)
         projected_miss = hint is False
         paths = tuple(tool_output_index_paths_for_lookup(root)) if projected_miss else ()
         has_scoped, verified_rows, primary_binding = _probe_primary_artifact_index(

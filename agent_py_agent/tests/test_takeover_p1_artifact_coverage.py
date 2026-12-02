@@ -1,4 +1,4 @@
-"""验证大索引投影的原 JSONL 证据边界。"""
+"""验证大索引投影的原 JSONL 证据边界（锚定源走持久偏移页）。"""
 from __future__ import annotations
 
 import json
@@ -11,22 +11,21 @@ import pytest
 
 from agent_py_agent.agent.memory_archive import compact_tool_output_refs as compact
 from agent_py_agent.agent.memory_archive import tool_output_externalizer as writer
-from agent_py_agent.agent.memory_archive.artifact import reader
-from agent_py_agent.agent.memory_archive.artifact.offset_index import (
-    ArtifactOffsetIndexes,
-    tolerant_json,
-)
+from agent_py_agent.agent.memory_archive.artifact import offset_pages, reader
+from agent_py_agent.agent.memory_archive.artifact.offset_index import tolerant_json
 from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
 
 
 def _fixture(tmp_path, monkeypatch):
-    indexes = ArtifactOffsetIndexes(
+    indexes = offset_pages.ArtifactOffsetPages(
         reader._INDEX_LITERAL_FIELDS, tolerant_json,
         scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
     )
-    monkeypatch.setattr(reader, "_ARTIFACT_OFFSETS", indexes)
+    monkeypatch.setattr(reader, "_ARTIFACT_PAGES", indexes)
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 100)
     monkeypatch.setattr(writer, "ARTIFACT_OFFSET_MIN_BYTES", 100)
+    # 缩小直扫上限，让小夹具也走持久页的后台首建与请求路径有界扩展。
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 100)
     source = tmp_path / "blobs/tool_outputs/index.jsonl"
     return indexes, source
 
@@ -55,10 +54,34 @@ def _ready(indexes, root, source, result):
     assert result["ok"], result
     deadline = time.monotonic() + 55
     while time.monotonic() < deadline:
-        if indexes.ready((str(root), str(source))):
+        if _covered(indexes, source):
             return
         time.sleep(.01)
     raise AssertionError("stable index generation was not published")
+
+
+def _covered(indexes, source):
+    """持久页清单覆盖当前源长度，且没有后台构建在途。"""
+    doc = source.with_name(offset_pages.pages_doc_name(source.name))
+    with indexes._lock:
+        building = bool(indexes._building)
+    return not building and doc.exists() and json.loads(doc.read_bytes())["covered"] == source.stat().st_size
+
+
+def _cold_scans(monkeypatch, hold=None):
+    """记录从 0 开始的整源扫描（首建/重建）；追加扩展从覆盖水位开始，不计入。"""
+    scans = []
+    original = offset_pages._scan_run
+
+    def scan(descriptor, start, limit, size, decode, references, digest):
+        if start == 0:
+            scans.append(size)
+            if hold is not None:
+                hold()
+        return original(descriptor, start, limit, size, decode, references, digest)
+
+    monkeypatch.setattr(offset_pages, "_scan_run", scan)
+    return scans
 
 
 def test_writer_append_projects_only_new_bytes(tmp_path, monkeypatch):
@@ -68,14 +91,7 @@ def test_writer_append_projects_only_new_bytes(tmp_path, monkeypatch):
     old_size = source.stat().st_size
     second = _write(tmp_path, "second")
     third = _write(tmp_path, "third")
-    scans = []
-    original_scan = indexes._scan
-
-    def record_scan(handle, version):
-        scans.append(version)
-        return original_scan(handle, version)
-
-    monkeypatch.setattr(indexes, "_scan", record_scan)
+    scans = _cold_scans(monkeypatch)
     _ready(indexes, tmp_path, source, _read(tmp_path, third["scoped_call_id"]))
     assert _read(tmp_path, second["scoped_call_id"])["content"] == "body-second"
     assert _read(tmp_path, first["scoped_call_id"])["content"] == "body-first"
@@ -105,9 +121,8 @@ def test_digest_mismatch_rebuilds_without_exposing_unverified_record(tmp_path, m
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")
     _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
-    table = indexes._tables[(str(tmp_path), str(source))]
     _entered, release, published, scans = _hold_projection(indexes, monkeypatch)
-    table.digests[0] ^= 0xFF
+    _tamper_row_digests(source)
     try:
         rejected = reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))
         assert rejected["error_code"] == "artifact_unreadable"
@@ -118,6 +133,18 @@ def test_digest_mismatch_rebuilds_without_exposing_unverified_record(tmp_path, m
     assert len(scans) == 1
     assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["content"] == "body-first"
 
+
+def _tamper_row_digests(source):
+    """改写持久页每行的 SHA-256（不在 run 头摘要覆盖内），只有回源逐行核验能发现。"""
+    doc = json.loads(source.with_name(offset_pages.pages_doc_name(source.name)).read_bytes())
+    for run in doc["runs"]:
+        *_, digests_at, total = offset_pages._run_layout(run["bits"], run["rows"], run["refs"])
+        path = source.with_name(run["name"])
+        data = bytearray(path.read_bytes())
+        assert len(data) == total
+        for offset in range(digests_at, total, 32):
+            data[offset] ^= 0xFF
+        path.write_bytes(bytes(data))
 
 
 def test_recovery_and_compact_read_verified_active_ref_window(tmp_path, monkeypatch):
@@ -320,15 +347,11 @@ def test_bound_wrapper_replacement_after_first_stat_is_rejected(tmp_path, monkey
 
 def _hold_projection(indexes, monkeypatch):
     entered, release, published = threading.Event(), threading.Event(), threading.Event()
-    scans = []
-    original_scan = indexes._scan
     original_build = indexes._build
 
-    def held_scan(handle, version):
-        scans.append(version)
+    def hold():
         entered.set()
         release.wait()
-        return original_scan(handle, version)
 
     def tracked_build(*args, **kwargs):
         try:
@@ -336,7 +359,7 @@ def _hold_projection(indexes, monkeypatch):
         finally:
             published.set()
 
-    monkeypatch.setattr(indexes, "_scan", held_scan)
+    scans = _cold_scans(monkeypatch, hold)
     monkeypatch.setattr(indexes, "_build", tracked_build)
     return entered, release, published, scans
 
@@ -357,7 +380,7 @@ def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeyp
     finally:
         release.set()
     assert published.wait(60), "claimed build did not finish after release"
-    assert indexes.ready((str(tmp_path), str(source))), indexes.unavailable_reason((str(tmp_path), str(source)), source.stat())
+    assert _covered(indexes, source)
     assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["ok"]
     assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["error_code"] == "artifact_not_registered"
 
@@ -377,7 +400,7 @@ def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, m
         release.set()
     assert published.wait(60), "claimed build did not finish after release"
     assert len(scans) == 1
-    assert indexes.ready((str(tmp_path), str(source))), indexes.unavailable_reason((str(tmp_path), str(source)), source.stat())
+    assert _covered(indexes, source)
     assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["ok"]
 
 
@@ -413,7 +436,6 @@ def test_lookup_racing_with_publication_remains_retryable(tmp_path, monkeypatch)
     original = indexes.lookup
     with monkeypatch.context() as race:
         race.setattr(indexes, "lookup", lambda *_args, **_kwargs: None)
-        race.setattr(indexes, "has_generation", lambda *_args: False)
         # 模拟 lookup 之后、取状态之前，本代次恰由后台发表。
         pending = reader.read_tool_output_artifact(_requested(tmp_path, ref))
     assert pending["index_state"] == "initializing"

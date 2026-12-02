@@ -1,4 +1,4 @@
-"""大产物索引在真实追加和重建交错下仍可认证访问。"""
+"""大产物索引在真实追加和重建交错下仍可认证访问（锚定源走持久偏移页）。"""
 from __future__ import annotations
 
 import json
@@ -8,20 +8,44 @@ import pytest
 
 from agent_py_agent.agent.memory_archive import tool_output_externalizer as writer
 from agent_py_agent.agent.memory_archive.artifact import offset_index as oi
-from agent_py_agent.agent.memory_archive.artifact import reader
+from agent_py_agent.agent.memory_archive.artifact import offset_pages, reader
 from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
 
 
 @pytest.fixture
 def running_index(tmp_path, monkeypatch):
-    indexes = oi.ArtifactOffsetIndexes(reader._INDEX_LITERAL_FIELDS, oi.tolerant_json, scope_fields=("run_id",))
-    monkeypatch.setattr(reader, "_ARTIFACT_OFFSETS", indexes)
+    indexes = offset_pages.ArtifactOffsetPages(reader._INDEX_LITERAL_FIELDS, oi.tolerant_json, scope_fields=("run_id",))
+    monkeypatch.setattr(reader, "_ARTIFACT_PAGES", indexes)
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 100)
     monkeypatch.setattr(writer, "ARTIFACT_OFFSET_MIN_BYTES", 100)
+    # 缩小直扫上限，让小夹具也走持久页的后台首建与请求路径有界扩展。
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 100)
     try:
         yield indexes, tmp_path / "blobs/tool_outputs/index.jsonl"
     finally:
         indexes._pool.shutdown()
+
+
+def _ready(path):
+    doc = path.with_name(f".{path.name}.offsets-v1")
+    return doc.exists() and json.loads(doc.read_bytes())["covered"] > 0
+
+
+def _cold_scans(monkeypatch, after=None):
+    """记录从 0 开始的整源扫描（首建）；尾部扩展从覆盖水位开始，不计入。"""
+    scans = []
+    original = offset_pages._scan_run
+
+    def scan(descriptor, start, limit, size, decode, references, digest):
+        build = original(descriptor, start, limit, size, decode, references, digest)
+        if start == 0:
+            scans.append(size)
+            if after is not None:
+                after()
+        return build
+
+    monkeypatch.setattr(offset_pages, "_scan_run", scan)
+    return scans
 
 
 def _externalize(root, call, run="current-run"):
@@ -47,22 +71,17 @@ def test_cold_projection_publishes_under_real_append_and_serves_public_tool(tmp_
     scanned = threading.Event()
     release = threading.Event()
     finished = threading.Event()
-    scans = []
-    original_scan = indexes._scan
-    original_read = oi._ColdRead.read
+    original_read = offset_pages._PositionalReader.read
     original_build = indexes._build
 
     def read_and_append(source, size):
         for index in range(6):
-            writer._append_index_with_witness(path, {"call_id": f"growth-{source.handle.tell()}-{index}"})
+            writer._append_index_with_witness(path, {"call_id": f"growth-{source.position}-{index}"})
         return original_read(source, size)
 
-    def pause_after_scan(handle, version):
-        table = original_scan(handle, version)
-        scans.append(version)
+    def pause_after_scan():
         scanned.set()
         assert release.wait(10)
-        return table
 
     def report_finish(*args):
         try:
@@ -70,8 +89,8 @@ def test_cold_projection_publishes_under_real_append_and_serves_public_tool(tmp_
         finally:
             finished.set()
 
-    monkeypatch.setattr(oi._ColdRead, "read", read_and_append)
-    monkeypatch.setattr(indexes, "_scan", pause_after_scan)
+    monkeypatch.setattr(offset_pages._PositionalReader, "read", read_and_append)
+    scans = _cold_scans(monkeypatch, pause_after_scan)
     monkeypatch.setattr(indexes, "_build", report_finish)
     tool = ReadArtifactTool(tmp_path)
     try:
@@ -82,11 +101,10 @@ def test_cold_projection_publishes_under_real_append_and_serves_public_tool(tmp_
     finally:
         release.set()
     assert finished.wait(10)
-    key = (str(tmp_path), str(path))
-    assert indexes.ready(key)
+    assert _ready(path)
     assert len(scans) == 1
-    assert indexes.has_generation(key, path.stat())
-    monkeypatch.setattr(indexes, "_scan", lambda *_args: pytest.fail("certified tail caused a repeat cold scan"))
+    monkeypatch.setattr(offset_pages._PositionalReader, "read", original_read)
+    _cold_scans(monkeypatch, lambda: pytest.fail("appended tail caused a repeat cold scan"))
     for n in range(4):
         _externalize(tmp_path, f"live-{n}")
         assert _execute(tool, artifact["scoped_call_id"])["content"] == "正文-before"
@@ -108,14 +126,6 @@ def test_cold_read_completes_with_append_at_every_publication_attempt(tmp_path, 
         writer._append_index_with_witness(path, {"call_id": f"warmup-{n}"})
     finished = threading.Event()
     original_build = indexes._build
-    original_scan = indexes._scan
-    scans = []
-
-    def append_after_scan(handle, version):
-        table = original_scan(handle, version)
-        scans.append(version)
-        _externalize(tmp_path, f"append-during-publication-{len(scans)}")
-        return table
 
     def report_finish(*args):
         try:
@@ -124,14 +134,14 @@ def test_cold_read_completes_with_append_at_every_publication_attempt(tmp_path, 
             finished.set()
 
     monkeypatch.setattr(indexes, "_build", report_finish)
-    monkeypatch.setattr(indexes, "_scan", append_after_scan)
+    scans = _cold_scans(monkeypatch, lambda: _externalize(tmp_path, f"append-during-publication-{len(scans)}"))
     tool = ReadArtifactTool(tmp_path)
     assert _execute(tool, artifact["scoped_call_id"])["index_state"] == "initializing"
     assert finished.wait(10)
     result = _execute(tool, artifact["scoped_call_id"])
     assert result.get("content") == "正文-first", result
     assert len(scans) == 1
-    assert indexes.ready((str(tmp_path), str(path)))
+    assert _ready(path)
 
 
 def test_public_lookup_waits_for_inflight_append_witness(tmp_path, monkeypatch, running_index):
@@ -150,7 +160,7 @@ def test_public_lookup_waits_for_inflight_append_witness(tmp_path, monkeypatch, 
     tool = ReadArtifactTool(tmp_path)
     _execute(tool, artifact["scoped_call_id"])
     assert done.wait(10)
-    assert indexes.ready((str(tmp_path), str(path)))
+    assert _ready(path)
 
     bytes_written, release, published = (threading.Event() for _ in range(3))
     original_publish = writer._publish_append_witness

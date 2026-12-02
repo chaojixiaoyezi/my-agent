@@ -379,6 +379,30 @@ class ArtifactOffsetPages:
     def lookup_existing(self, source, handle, literal_ref: str, *, source_stat: os.stat_result):
         return self._lookup(source, handle, literal_ref, source_stat, 0, None, None)
 
+    # LLM: 只预测查找顺序（与进程内表的 might_contain 同义）：仅用本进程已核验且代次未变的清单回答，
+    #   覆盖外有尾部时一律“可能含有”；调用方仍须用认证 FD 正式查找并核验每一行。
+    # 函数用途: 预测持久页是否可能含有某个字面引用，未知时返回 None。
+    def might_contain(self, source, literal_ref: str) -> bool | None:
+        with self._lock:
+            cached = self._validated.get(_key(source))
+        if cached is None:
+            return None
+        try:
+            if index_generation(os.lstat(source.path)) != cached.source:
+                return None
+            if cached.source[2] > cached.doc["covered"]:
+                return True
+            directory = source.open_parent()
+        except OSError:
+            return None
+        try:
+            needle = _ref_hash(literal_ref)
+            return any(self._run_candidates(directory, run, needle, 0) for run in cached.doc["runs"])
+        except (_PageCorrupt, _LookupBudgetExceeded, OSError, ValueError, struct.error):
+            return None
+        finally:
+            os.close(directory)
+
     # 函数用途: 为一个源安排后台偏移页构建（同键排队中或队列满时忽略）。
     def schedule(self, source, source_stat: os.stat_result) -> None:
         self._schedule(source, index_generation(source_stat))
@@ -463,8 +487,9 @@ class ArtifactOffsetPages:
         finally:
             os.close(directory)
 
-    # LLM: 封存段名只认固定正则；其清单 sha256 由 owner 清单给出（按清单文件身份缓存解析结果），段不在清单里就不用页。
-    # 函数用途: 返回源叶应绑定的封存 sha256（普通源为空串，未登记的封存段为 None）。
+    # LLM: 封存段名只认固定正则；其 sha256 由 owner 清单（含进行中一轮已封的段）给出，按清单文件身份缓存解析结果；
+    #   清单不可读时不用页（None），清单未登记的同名叶按普通源处理（空串，锚点校验）。
+    # 函数用途: 返回源叶应绑定的封存 sha256（普通源或未登记为空串，清单不可读为 None）。
     def _sealed_digest(self, directory: int, leaf: str) -> str | None:
         if TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(leaf) is None:
             return ""
@@ -476,13 +501,15 @@ class ArtifactOffsetPages:
         with self._lock:
             cached = self._manifests.get(identity)
         if cached is None:
-            manifest = _read_manifest_at(directory)
-            cached = {item["name"]: item["sha256"] for item in (manifest or {}).get("segments") or []}
+            manifest = _read_manifest_at(directory) or {}
+            pending = manifest.get("pending") or {}
+            cached = {item["name"]: item["sha256"]
+                      for item in [*(manifest.get("segments") or []), *(pending.get("segments") or [])]}
             with self._lock:
                 if len(self._manifests) >= ARTIFACT_OFFSET_MAX_ENTRIES:
                     self._manifests.clear()
                 self._manifests[identity] = cached
-        return cached.get(leaf)
+        return cached.get(leaf, "")
 
     # LLM: 同一清单身份与同一源代次只核一次锚点；源代次变化（追加）时重核首末页（2 页字节），不重读整源。
     # 函数用途: 返回当前源已核验的偏移页清单，缺失返回 None，损坏抛 _PageCorrupt。
