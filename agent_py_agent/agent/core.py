@@ -235,7 +235,8 @@ def _curator_backend(agent: object, profile_id: str) -> tuple[object, str, str, 
     try:
         profile_config = curator_model_config(agent, profile_id)
     except ModelNotConfiguredError as exc:
-        logging.getLogger(__name__).warning("记忆策展模型不可用，原因=%s，本次不整理。", exc.profile_reason)
+        # 档案缺失/停用是配置状态：每批路由与自学习都会走到这里，不逐次记 WARNING；原因由调用方结构化记录
+        #   （建实例时一条 info、整理运行记录 curator_profile_unavailable_fallback:<原因>、/memory 状态行）。
         return UnconfiguredBackend(exc), "", "", str(exc.profile_reason or "profile_unavailable")
     scoped_config = replace(profile_config, stream_enabled=False)
     provider, model = str(scoped_config.model_backend), str(scoped_config.model_name)
