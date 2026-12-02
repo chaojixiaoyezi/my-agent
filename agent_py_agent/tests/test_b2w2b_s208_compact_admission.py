@@ -85,20 +85,23 @@ def _registry(sizes: dict[str, int]):
         return [specs[name] for name in selected if name in specs]
 
     snapshot = SimpleNamespace(
-        available_tool_names=frozenset(specs), loaded_tool_names=(),
+        available_tool_names=frozenset(specs), loaded_tool_names=(), specs=tuple(specs.values()),
         runtime=lambda name: SimpleNamespace(model_spec=specs[name]) if name in specs else None,
     )
     return SimpleNamespace(model_visible_specs=model_visible_specs, runtime_snapshot=lambda: snapshot), snapshot, specs
 
 
-# 函数用途: 建一个带给定已加载工具与发现史的真实线程，及一份按 R3 窗口配置的本地代理替身。
-def _agent_and_thread(tmp_path, names, sizes, *, pins=(), system_padding_words=0):
+# 函数用途: 建一个带给定已加载工具与发现史的真实线程，及一份按 R3 窗口配置的本地代理替身；pending 为缓存钉住期
+#   已发现、尚未进原生表的名字（进发现史与待并入键）。
+def _agent_and_thread(tmp_path, names, sizes, *, pins=(), system_padding_words=0, pending=()):
     store = ConversationStore(tmp_path / "store")
     thread = store.threads.get_or_create({"canonical_user_id": "local/s208", "channel": "test",
                                          "channel_conversation_id": "s208", "channel_user_id": "local/s208"})
+    extra = {"pending_discovered_tools": list(pending)} if pending else {}
     thread = store.threads.update_atomic(thread.thread_id, lambda current: replace(
         current, loaded_tool_names=tuple(names), metadata={
-            **current.metadata, "discovered_tool_history": list(names), "pinned_tool_names": list(pins)}))
+            **current.metadata, "discovered_tool_history": [*names, *pending], "pinned_tool_names": list(pins),
+            **extra}))
     registry, snapshot, specs = _registry(sizes)
     config = AgentConfig(auto_save_memory=True, model_context_window_tokens=_WINDOW, memory_compact_remote_enabled=False,
                          system_prompt="BASE_SYSTEM " + ("s " * system_padding_words))
@@ -168,10 +171,11 @@ class _HostState:
 
 
 # 函数用途: 搭建与 Astra-1 复现同形的真实请求前恢复：真实 store/checkpoint/投影/采用/发送预检，只替换摘要模型与注册表。
-def _recovery_case(tmp_path, names, *, padding_words):
-    sizes = dict.fromkeys(names, 30_000)
+#   sizes/pending/observation 缺省即 R3 形状（每个工具 30,000 字符、无待并入、current_run 观测 400,000 -> 100,000）。
+def _recovery_case(tmp_path, names, *, padding_words, sizes=None, pending=(), observation=(400_000, 100_000)):
+    sizes = dict.fromkeys(names, 30_000) if sizes is None else sizes
     agent, store, thread, snapshot, _specs = _agent_and_thread(tmp_path, names, sizes,
-                                                              system_padding_words=padding_words)
+                                                              system_padding_words=padding_words, pending=pending)
     for index in range(4):
         store.messages.append({"thread_id": thread.thread_id, "role": "user" if index % 2 == 0 else "assistant",
                                "content": f"history turn {index} " + ("m " * 60_000), "message_id": f"cur-msg-{index}"})
@@ -223,9 +227,9 @@ def _recovery_case(tmp_path, names, *, padding_words):
     assert prompt is not None
     initial = model_visible_context_snapshot(agent, replace(params, live_archive_state=dict(params.live_archive_state)),
                                              prompt)
-    assert record_provider_context_observation(agent, params, raw_estimated_tokens=400_000,
+    assert record_provider_context_observation(agent, params, raw_estimated_tokens=observation[0],
                                                context_surface_fingerprint=initial.context_surface_fingerprint,
-                                               response=SimpleNamespace(usage={"input_tokens": 100_000}))
+                                               response=SimpleNamespace(usage={"input_tokens": observation[1]}))
     assert params.live_archive_state["_provider_context_observation"]["_calibration_scope"] == "current_run"
     thread = store.threads.load(thread.thread_id)
     recovery.source = replace(source, thread=thread)
