@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,29 @@ def verify(root: Path) -> dict:
         elif not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected["sha256"]:
             raise ValueError(f"发行文件校验失败: {relative}")
     return manifest
+
+
+# LLM: 同版本已装目录可能被运行期写入 __pycache__/*.pyc（不在清单内），同版本回滚的严格校验因此失败。只删清单外、位于真实
+#   __pycache__ 目录（不跟随链接）里的普通 .pyc 文件并移除随之变空的 __pycache__，随后照旧全量严格校验；清单内文件、链接与
+#   任何其它额外文件一律不动，交给 verify 失败关闭。调用方已持安装锁并确认没有本安装进程在运行。
+# 函数用途: 把已安装发行目录里运行期生成的字节码清回清单形状，返回删除的相对路径（排序）。
+def prune_runtime_bytecode(root: Path, manifest: dict) -> list[str]:
+    listed = set(manifest["files"]) | {"release.json"}
+    removed = []
+    for directory, subdirectories, names in os.walk(root, followlinks=False):
+        subdirectories[:] = [name for name in subdirectories if not os.path.islink(os.path.join(directory, name))]
+        if os.path.basename(directory) != "__pycache__":
+            continue
+        for name in names:
+            path = Path(directory) / name
+            relative = str(path.relative_to(root))
+            if relative in listed or not name.endswith(".pyc") or not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            path.unlink()
+            removed.append(relative)
+        if not os.listdir(directory):
+            os.rmdir(directory)
+    return sorted(removed)
 
 
 # LLM: 只按本安装releases下真实exe发现PID；stat或命令行不可读也不能绕过最后安装阻断，不发信号。
@@ -632,6 +656,7 @@ def install(bundle: Path, prefix: Path) -> dict:
         if target.exists():
             if (target / "release.json").read_bytes() != (bundle / "release.json").read_bytes():
                 raise ValueError("同版本已有不同内容，必须使用新的发行版本号")
+            prune_runtime_bytecode(target, manifest)
             verify(target)
         else:
             staging = releases / f".staging-{os.getpid()}"
@@ -651,8 +676,12 @@ def install(bundle: Path, prefix: Path) -> dict:
         temporary.chmod(0o755)
         os.replace(temporary, launcher)
         alias = prefix / "bin" / "my-agent"
-        if not alias.exists():
-            alias.symlink_to("my-agent-preview")
+        if not (alias.is_symlink() and os.readlink(alias) == "my-agent-preview"):
+            # 旧安装留下的文件副本、指向旧版本或悬空的链接会让 Supervisor 继续拉起旧发行；同目录临时链接原子替换。
+            temporary_alias = alias.with_name(f".alias-{os.getpid()}")
+            temporary_alias.unlink(missing_ok=True)
+            temporary_alias.symlink_to("my-agent-preview")
+            os.replace(temporary_alias, alias)
         current = prefix / f".current-{os.getpid()}"
         current.symlink_to(Path("releases") / manifest["version"])
         os.replace(current, prefix / "current")
@@ -789,18 +818,124 @@ def _control_supervisor_unit(action, unit):
         raise ValueError('Supervisor用户服务控制未完成：' + action + ' ' + unit)
 
 
+# 本安装的稳定启动器名：始终跟随 current 链接，Supervisor unit 只能指向它们。
+_STABLE_LAUNCHER_NAMES = ("my-agent", "my-agent-preview")
+
+
+# 函数用途: 返回本人 Supervisor user unit 文件及按文件名排序的 drop-in 片段（systemd 合并顺序）。
+def _supervisor_unit_files(unit: str) -> tuple[Path, list[Path]]:
+    base = Path.home() / ".config" / "systemd" / "user" / unit
+    drop = base.with_name(unit + ".d")
+    drop_ins = sorted(path for path in drop.glob("*.conf") if path.is_file()) if drop.is_dir() else []
+    return base, drop_ins
+
+
+# LLM: 逐文件按出现顺序取 ExecStart，空值即重置（drop-in 常见 ExecStart= 后再写整行）；只认 [Service] 段，不解释其它字段。
+# 函数用途: 返回合并后有效 ExecStart 的 (来源文件, 行号, 原始值)，没有时返回 None。
+def _effective_exec_start(files: list[Path]) -> tuple[Path, int, str] | None:
+    effective = None
+    for path in files:
+        section = ""
+        for index, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped
+            elif section == "[Service]" and stripped.startswith("ExecStart="):
+                value = stripped[len("ExecStart="):].strip()
+                effective = (path, index, value) if value else None
+    return effective
+
+
+# 函数用途: 把 ExecStart 值拆成参数列表（去掉 systemd 前缀符号，%% 还原为 %）；无法解析时返回空列表。
+def _exec_start_argv(value: str) -> list[str]:
+    try:
+        return [part.replace("%%", "%") for part in shlex.split(value.lstrip("@-:+!"))]
+    except ValueError:
+        return []
+
+
+# LLM: --update 时核对 Supervisor user unit：有效 ExecStart 必须指向本安装稳定启动器（bin/my-agent 或 my-agent-preview），
+#   否则 systemd 会按旧版本解释器路径反复拉起与 current 不匹配的发行。只修本安装写的主 unit 那一行（旧回退形态
+#   <releases>/…/python3 -m agent_py_agent <参数> 改为 <prefix>/bin/my-agent <参数>，参数原样保留）；运维 drop-in
+#   （override.conf 附加参数）从不改写，drop-in 自己钉死旧路径时在停任何服务前拒绝更新。只读，不写盘。
+# 函数用途: 生成 Supervisor unit 的修复计划；无需修复时 unit_after 为 None。
+def plan_supervisor_unit_reconcile(prefix: Path, unit: str) -> dict:
+    base, drop_ins = _supervisor_unit_files(unit)
+    plan = {"unit": unit, "unit_path": base, "unit_before": None, "unit_after": None}
+    if not base.is_file():
+        return plan
+    effective = _effective_exec_start([base, *drop_ins])
+    argv = _exec_start_argv(effective[2]) if effective is not None else []
+    stable = {str(prefix / "bin" / name) for name in _STABLE_LAUNCHER_NAMES}
+    if effective is None or (argv and argv[0] in stable):
+        return plan
+    path, index, _value = effective
+    if path != base or not argv:
+        raise ValueError(f"Supervisor 用户服务 {path} 的 ExecStart 未指向本安装稳定启动器 {prefix / 'bin' / 'my-agent'}，"
+                         "旧版本会被反复拉起；请先改正该文件（保留附加参数）后再更新")
+    arguments = argv[3:] if argv[1:3] == ["-m", "agent_py_agent"] else argv[1:]
+    from agent_py_agent.cli.supervisor import supervisor_exec_start_line
+
+    original = base.read_bytes()
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    ending = "\n" if lines[index].endswith("\n") else ""
+    lines[index] = supervisor_exec_start_line([str(prefix / "bin" / "my-agent"), *arguments]) + ending
+    plan.update(unit_before=original, unit_after="".join(lines).encode("utf-8"))
+    return plan
+
+
+# 函数用途: 执行一次本人 systemd 管理器重载；没有 systemctl 时跳过（unit 文件下次加载即生效）。
+def _systemd_user_daemon_reload() -> None:
+    if shutil.which("systemctl") is None:
+        return
+    result = subprocess.run(["systemctl", "--user", "daemon-reload"], timeout=60, check=False)
+    if result.returncode:
+        raise ValueError("Supervisor用户服务配置重载未完成：daemon-reload")
+
+
+# LLM: 已停服务后、切换 current 前写入：修好的 unit 指向稳定启动器，切换成功或失败都与 current 一致；同目录临时文件原子替换
+#   并 daemon-reload，随后由原恢复流程 start。restore=True 时把原字节写回并重载（失败回滚恢复更新前状态），重复写回无副作用。
+# 函数用途: 应用或回滚 Supervisor unit 修复计划；无需修复时什么也不做。
+def apply_supervisor_unit_reconcile(plan: dict, *, restore: bool = False) -> None:
+    if plan["unit_after"] is None:
+        return
+    path = plan["unit_path"]
+    temporary = path.with_name(f".{path.name}.reconcile-{os.getpid()}")
+    try:
+        temporary.write_bytes(plan["unit_before"] if restore else plan["unit_after"])
+        temporary.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _systemd_user_daemon_reload()
+
+
 # LLM: 原gateway/adapter控制失败仍硬拒绝；旧发行adapter stop仅等5秒时补等最多15秒确认进程已退；supervisor-stop允许旧CLI无此命令。
 # 函数用途: 串行执行准确安装启动器的服务动作，不使用shell或按名字杀进程。
 def _run_update_commands(prefix, commands):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
     for arguments in commands:
+        waiting = _update_step_waiting(arguments)
+        print(f"离线更新步骤：{' '.join(arguments[:2])}（{waiting}）", flush=True)
         result = subprocess.run([launcher, *arguments], timeout=6000, check=False)
         if result.returncode and arguments[:2] == ['adapter', 'stop'] and _wait_legacy_adapter_exited(prefix):
             continue
         if result.returncode and arguments[:2] != ['gateway', 'supervisor-stop']:
-            raise ValueError('原实例服务控制未完成：' + ' '.join(arguments[:2]))
+            hint = f"；可用 {launcher} gateway status 确认是否仍在冷启动" if arguments[:2] == ['gateway', 'start'] else ''
+            raise ValueError('原实例服务控制未完成：' + ' '.join(arguments[:2])
+                             + f"（{waiting}；退出码 {result.returncode}{hint}）")
         if result.returncode:
             print('Supervisor停止命令未成功，继续原服务排空与遗留进程核验（旧发行可能不支持该命令）')
+
+
+# LLM: 只按本次命令自带的等待参数说明在等什么、等多久，不另设超时；失败文案沿原前缀追加同一说明与退出码。
+# 函数用途: 生成离线更新某一步的等待说明。
+def _update_step_waiting(arguments):
+    if '--ready-timeout' in arguments[:-1]:
+        return f"等待 Gateway HTTP 就绪，超时 {arguments[arguments.index('--ready-timeout') + 1]} 秒"
+    if '--background-timeout' in arguments[:-1]:
+        return f"等待请求排空并停止后台任务，后台超时 {arguments[arguments.index('--background-timeout') + 1]} 秒"
+    return "等待命令完成"
 
 
 # LLM: 旧发行adapter stop发SIGTERM后仅等5秒，此处补等最多15秒，仅在原adapter_pid确实退出后清理遗留文件并放行。
@@ -936,17 +1071,29 @@ def main() -> int:
         prefix = resolve_install_prefix(args.prefix)
         verify(bundle)
         services = None
+        unit_plan = None
         try:
             if (prefix / MARKER).is_file():
                 assert_interactive_processes_exited(prefix)
+                plan = plan_supervisor_unit_reconcile(prefix, _supervisor_unit_state(_update_service_paths(prefix).root)[1])
                 services = update_services(prefix)
+                unit_plan = plan
+                apply_supervisor_unit_reconcile(unit_plan)
             result = install(bundle, prefix)
         except BaseException as error:
+            restore_errors = []
+            if unit_plan is not None:
+                try:
+                    apply_supervisor_unit_reconcile(unit_plan, restore=True)
+                except (OSError, ValueError, subprocess.SubprocessError) as restore_error:
+                    restore_errors.append(str(restore_error))
             if services is not None:
                 try:
                     update_services(prefix, restore=services)
                 except (OSError, ValueError, subprocess.SubprocessError) as restore_error:
-                    raise ValueError(f'安装未完成：{error}；服务恢复亦未完成：{restore_error}') from error
+                    restore_errors.append(str(restore_error))
+            if restore_errors:
+                raise ValueError(f'安装未完成：{error}；服务恢复亦未完成：{"；".join(restore_errors)}') from error
             raise
         else:
             if services is not None:

@@ -80,6 +80,12 @@ def _systemd_literal(value: str | Path, *, quoted: bool = True) -> str:
     return f'"{text}"'
 
 
+# LLM: 与安装 unit 同一编码（冒号禁用变量展开、逐参数字面量），离线更新修复旧 unit 的 ExecStart 行时复用，不另写转义规则。
+# 函数用途: 生成一条 ExecStart 行文本（不含换行）。
+def supervisor_exec_start_line(command: list[str]) -> str:
+    return "ExecStart=:" + " ".join(_systemd_literal(part) for part in command)
+
+
 # LLM: 安装只描述supervisor；工作目录不套引号，命令用冒号禁用环境展开保留美元字面量，启动状态另由回执给出。
 # 函数用途: 构造用户级OS看门狗unit文本。
 def _supervisor_unit_text(command: list[str], config_path: str | Path, home_root: Path) -> str:
