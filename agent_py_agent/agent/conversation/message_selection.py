@@ -21,6 +21,7 @@ from .compact_guard import raise_if_compact_interrupted
 from .display_checkpoint import is_display_checkpoint
 from .message_replay import MessageRowAddress, MessageSnapshotRows
 from .message_scan import (
+    TRANSCRIPT_ROTATE_BYTES,
     TranscriptColdSegmentMissing,
     TranscriptReader,
     _dedupe_tail_anchor,
@@ -32,6 +33,7 @@ from .message_scan import scan_message_snapshot as scan_message_snapshot
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing, json_row, jsonl_error
 from .transcript_generation import ctime_settled, follow, observe
+from .transcript_position_index import load_positions, persist_positions
 
 try:
     from ..common import cache_capacity
@@ -68,8 +70,9 @@ class _Position:
 
 
 # LLM: prefix_digest覆盖全部空白/坏行原字节，errors含物理行号；by_id只报告目标之前错误，selection拒绝全部错误。
-#   hasher是through处的SHA-256状态（只copy续用、不原地更新）；generation是可信代次锚点，None表示下次仍须完整重哈希。
-# 类用途: 保存已验证前缀及尾锚，不保留正文或持久状态。
+#   hasher是through处的SHA-256状态（只copy续用、不原地更新）；generation是可信代次锚点，None表示下次仍须完整重哈希；
+#   persisted只记派生位置索引点文件的续写进度(字节数, 覆盖边界, 行数)，不是规范状态。
+# 类用途: 保存已验证前缀及尾锚，不保留正文。
 @dataclass(frozen=True, slots=True)
 class _PositionIndex:
     identity: tuple[int, int]
@@ -84,6 +87,7 @@ class _PositionIndex:
     light_bytes: int
     hasher: object = None
     generation: object = None
+    persisted: tuple | None = None
 
 
 # LLM: 必须在调用方冻结的范围内分块核对；不解析JSON，不信任仅尾锚，短读视为中途改写。
@@ -240,10 +244,15 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
                                           and _dedupe_tail_anchor(handle, cached.through) == cached.anchor):
                 start, entries, errors = cached.through, list(cached.entries), list(cached.errors)
                 number, size = cached.lines, cached.size_bytes
-                light_bytes, by_id = cached.light_bytes, dict(cached.by_id)
+                light_bytes, by_id, persisted = cached.light_bytes, dict(cached.by_id), cached.persisted
             else:
                 digest = hashlib.sha256()
         reused = len(entries)
+        if not start:
+            persisted = None
+            if through >= TRANSCRIPT_ROTATE_BYTES:
+                digest, start, number, size, persisted = _load_persisted_positions(path, handle, identity, through,
+                                                                                   entries)
         handle.seek(start)
         while handle.tell() < through:
             raise_if_compact_interrupted(interrupt_check)
@@ -262,8 +271,11 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
             by_id.setdefault(item.message_id, item)
         if generation is None:
             generation = observe(signature, settled)
+        if through >= TRANSCRIPT_ROTATE_BYTES and not errors and number == len(entries):
+            persisted = _persist_positions(path, identity, entries, through, digest, persisted)
         result = _PositionIndex(identity, through, digest.digest(), _dedupe_tail_anchor(handle, through),
-                                tuple(entries), by_id, tuple(errors), number, size, light_bytes, digest, generation)
+                                tuple(entries), by_id, tuple(errors), number, size, light_bytes, digest, generation,
+                                persisted)
     with _POSITION_CACHE_LOCK:
         _POSITION_CACHE.pop(identity, None)
         max_files = (cache_capacity.resident_owners(_POSITION_CACHE_MAX_FILES)
@@ -275,6 +287,49 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
                    > _POSITION_CACHE_MAX_BYTES):
                 _POSITION_CACHE.popitem(last=False)
     return result
+
+
+# LLM: 持久位置索引只在一次完整前缀SHA-256与其末记录摘要相同时采用（内容级验证，不解析JSON）；行不带轻量字段，
+#   选择器访问字段时按原行hash懒读，结果与逐行解析相同。不符/缺失返回空状态，调用方按原冷路径逐行解析。
+# 函数用途: 冷进程从持久位置索引恢复已验证前缀，返回(hasher, 起点, 行数, 估算字节, 持久状态)。
+def _load_persisted_positions(path, handle, identity, through, entries):
+    loaded = load_positions(path, identity, through)
+    if loaded is None:
+        return hashlib.sha256(), 0, 0, 0, None
+    digest = _prefix_hasher(handle, loaded.through)
+    if digest.digest() != loaded.digest:
+        return hashlib.sha256(), 0, 0, 0, None
+    size = 0
+    for number, (offset, length, row_digest, message_id, display) in enumerate(loaded.rows, 1):
+        entries.append(_Position(number, message_id, loaded.thread_id,
+                                 MessageRowAddress(offset, length, row_digest), None, display))
+        size += 256 + len(message_id.encode("utf-8", "surrogatepass")) + len(loaded.thread_id)
+    persisted = (loaded.size if loaded.clean else None, loaded.through, len(loaded.rows))
+    return digest, loaded.through, loaded.lines, size, persisted
+
+
+# LLM: 只持久化首尾相接、无空行/坏行、单一线程身份的前缀；已有干净持久状态时只校验并追加新行（O(新行)），
+#   否则整份重写一次。派生写失败不影响本次结果。
+# 函数用途: 把本次位置索引写入/续写持久位置索引，返回新的持久状态。
+def _persist_positions(path, identity, entries, through, digest, persisted):
+    if not entries or (persisted is not None and persisted[1] == through):
+        return persisted
+    thread_id = entries[0].thread_id
+    done = persisted[2] if persisted is not None and persisted[0] is not None else 0
+    if done > len(entries) or (done and entries[done - 1].address.offset + entries[done - 1].address.length
+                               != persisted[1]):
+        persisted, done = None, 0
+    end = entries[done - 1].address.offset + entries[done - 1].address.length if done else 0
+    for item in entries[done:]:
+        if item.address.offset != end or item.thread_id != thread_id or not item.message_id:
+            return persisted
+        end += item.address.length
+    if end != through:
+        return persisted
+    rows = [(item.address.offset, item.address.length, item.address.digest, item.message_id, item.is_display)
+            for item in entries[done:]]
+    return persist_positions(path, identity, thread_id, rows, through, len(entries), digest.hexdigest(),
+                             persisted if done else None)
 
 
 # LLM: 无interrupt时复用index刚核验的digest，不在factory前额外hash；所有callback后及final仍核原范围的摘要：
