@@ -2070,14 +2070,29 @@ class OwnerReadIndex:
                         domain, parts, sid, checkpoint,
                         "complete", "unchanged", observed[2],
                     )
-                parsed = self._parse(
-                    descriptor, checkpoint, observed, document, validator, budget,
-                    skip_invalid_records=skip_invalid_records,
-                )
-                self._check_source(descriptor, parts, observed, parents)
-                checkpoint = self._publish(
-                    connection, old, checkpoint, parsed, observed, validation,
-                )
+                # LLM: 每轮最多解析 _OWNER_INDEX_MAX_PAGE_ROWS 条并立即以独立事务发布检查点（through 落在原行结束位置），
+                #   后续轮次被 SQLite 进度/时间预算中断时只丢本轮，已提交前缀不回滚；下一次调用从已提交 through 续跑。
+                #   单文档来源仍是一轮整解析。每轮发布仍走原 revision/CAS，旧代次只在本代首轮删除一次。
+                while True:
+                    rows_cap = budget.max_rows
+                    if not document:
+                        budget.max_rows = min(rows_cap, budget.decoded + _OWNER_INDEX_MAX_PAGE_ROWS)
+                    try:
+                        parsed = self._parse(
+                            descriptor, checkpoint, observed, document, validator, budget,
+                            skip_invalid_records=skip_invalid_records,
+                        )
+                    finally:
+                        budget.max_rows = rows_cap
+                    self._check_source(descriptor, parts, observed, parents)
+                    before = checkpoint["through"]
+                    checkpoint = self._publish(
+                        connection, old, checkpoint, parsed, observed, validation,
+                    )
+                    old = checkpoint
+                    if (document or checkpoint["complete"] or parsed["error"]
+                            or checkpoint["through"] == before or not budget.active()):
+                        break
                 self._check_source(descriptor, parts, observed, parents)
                 if checkpoint["complete"]:
                     status, reason = "complete", "covered"
