@@ -535,3 +535,62 @@ def update_network_defaults(root, data, *, actor_owner_id, deadline_s=None):
                                       retry=True) from exc
     return {"defaults": _network_defaults_view(snapshot), "changed": changed, "replayed": replayed,
             "effect_outcome": "committed" if changed or replayed else "not_started"}
+
+
+# 升级迁移建议给出的显式模式：保持升级后默认的 public_only（公网照常可达），只把运维指定的内网目标写进 allow。
+_MIGRATION_EGRESS_MODE = "public_only"
+
+
+# LLM: 升级迁移助手只供运维手动调用，启动与请求路径从不调用，也不自动改写任何 permissions.json。按既有分页逐页列出
+#   owner 出站来源；只有 source=default（未写 network.egress）、网络开启、非宿主管理员的 owner 给出建议：显式
+#   public_only + 运维指定的 allow（只写 allow 不写 mode 会变成 allowlist 切断公网，所以 mode 必写）。显式、无效、
+#   关网与管理员 owner 只报告、不建议，显式策略永不被放宽。旧版本只核 network.enabled，多出的 egress 字段回滚后可读。
+# 函数用途: 生成一页 owner 出站迁移报告（dry-run），每条建议带读取时的权限摘要供 apply 做 CAS。
+def plan_default_egress_migration(root, *, allow, limit, cursor=None):
+    egress = {"mode": _MIGRATION_EGRESS_MODE, "allow": list(allow)}
+    try:
+        _explicit_policy(egress)
+    except NetworkEgressInvalid as exc:
+        raise invalid_request("allow", "请填写合法的主机、地址或网段列表。永久禁止的目标不能加入 allow。",
+                              code="OWNER_NETWORK_EGRESS_INVALID") from exc
+    page = list_owner_network(root, limit=limit, cursor=cursor)
+    rows = []
+    for view in page["entries"]:
+        owner_id, source = view["owner_id"], view["source"]
+        if owner_id == "local/main":
+            action = "skip_admin"
+        elif view["effective_mode"] == "disabled":
+            action = "skip_disabled"
+        elif source != "default":
+            action = "skip_invalid" if source == "invalid" else "skip_explicit"
+        else:
+            action = "propose"
+        row = {"owner_id": owner_id, "source": source, "effective_mode": view["effective_mode"], "action": action}
+        if action == "propose":
+            row["update"] = {"owner_id": owner_id, "expected_sha256": view["permissions_sha256"] or "absent",
+                             "enabled": True, "egress": {"mode": _MIGRATION_EGRESS_MODE, "allow": list(allow)}}
+        rows.append(row)
+    return {"entries": rows, "next_cursor": page["next_cursor"], "coverage": page["coverage"]}
+
+
+# LLM: apply 只接受 dry-run 建议形状（public_only），逐条走 update_owner_network（摘要 CAS + 审计账本）；dry-run 之后
+#   被改过的 owner 按 409 冲突如实报告、不覆盖，单条失败不影响其它 owner，逐条给出 effect_outcome。
+# 函数用途: 按 dry-run 建议逐个迁移 owner 出站策略并返回逐条结果。
+def apply_default_egress_migration(root, updates, *, actor_owner_id, deadline_s=None):
+    results = []
+    for update in updates:
+        owner_id = update.get("owner_id") if type(update) is dict else None
+        egress = update.get("egress") if type(update) is dict else None
+        if type(egress) is not dict or egress.get("mode") != _MIGRATION_EGRESS_MODE:
+            results.append({"owner_id": owner_id, "effect_outcome": "not_started", "status": 422,
+                            "error_code": "INVALID_NETWORK_POLICY_REQUEST"})
+            continue
+        try:
+            reply = update_owner_network(root, update, actor_owner_id=actor_owner_id, deadline_s=deadline_s)
+        except NetworkEgressAdminError as exc:
+            results.append({"owner_id": owner_id, "effect_outcome": exc.effect, "status": exc.status,
+                            "error_code": exc.code})
+            continue
+        results.append({"owner_id": owner_id, "effect_outcome": reply["effect_outcome"],
+                        "source": reply["policy"]["source"], "effective_mode": reply["policy"]["effective_mode"]})
+    return {"results": results}

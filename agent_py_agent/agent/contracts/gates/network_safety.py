@@ -974,8 +974,11 @@ def _egress_next_step(decision: EgressDecision) -> str:
         return (f"目标不在本 owner 的出站白名单（mode=allowlist）中；请宿主管理员在 permissions.json 的 "
                 f"network.egress.allow 中加入 \"{suggest}\"，或改用白名单内的来源。")
     if code == "EGRESS_PRIVATE_BLOCKED":
-        return ("目标是本机回环或内网地址，mode=public_only 默认禁止；如确是任务需要的内部服务，请宿主管理员在 "
-                f"permissions.json 的 network.egress.allow 中加入 \"{suggest}\"（支持 IP:端口、主机名:端口、CIDR）。")
+        # 未写 network.egress 的 owner（升级前已有的 owner）按宿主白名单放行；只写 allow 不写 mode 会变成 allowlist 切断公网。
+        return ("目标是本机回环或内网地址，mode=public_only 默认禁止；如确是任务需要的内部服务，请宿主管理员在宿主配置 "
+                f"agent_config.yaml 的 allowed_private_hosts 中加入 \"{decision.host}\"（对 public_only owner 生效，含未写 "
+                "network.egress 的 owner），或在该 owner permissions.json 的 network.egress 中保留 \"mode\": \"public_only\" "
+                f"并在 network.egress.allow 中加入 \"{suggest}\"（支持 IP:端口、主机名:端口、CIDR；省略 mode 会变成 allowlist）。")
     return "请检查目标后重试。"
 
 
