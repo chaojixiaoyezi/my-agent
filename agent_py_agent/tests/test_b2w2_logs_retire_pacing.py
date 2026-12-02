@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 
-from agent_py_agent.agent.user_space import storage_lanes
+from agent_py_agent.agent.memory_store import retention_scan_budget
+from agent_py_agent.agent.user_space import owner_maintenance, storage_lanes
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.home_retention import storage_kind_registry
 from agent_py_agent.agent.user_space.owner_maintenance import (
@@ -17,19 +18,23 @@ _BEAT = 60
 _START = 2_000_000
 
 
-# 函数用途: 用脚本化回执替身接管 runtime_history 通道，其余通道仍走真实入口；返回替身收到的请求记录。
+# 函数用途: 用脚本化回执替身接管 runtime_history 通道，其余通道隔离为一次即完成的替身；返回替身收到的请求记录。
+#   扫描与通道时间预算固定得足够大（只按条数切片）：繁忙主机上每拍 runtime_history 都会轮到，整 owner 是否完成
+#   只取决于脚本回执，结果确定。
 def _scripted_runtime_history(monkeypatch, receipts):
+    monkeypatch.setattr(retention_scan_budget, 'RETENTION_SCAN_SLICE_MS', 600_000)
+    monkeypatch.setattr(owner_maintenance, '_OWNER_LANE_SLICE_MS', 600_000)
     calls = []
-    real = storage_lanes.resolve_storage_lane
 
     def scripted(request):
         calls.append(request)
         return json.loads(json.dumps(receipts[min(len(calls), len(receipts)) - 1]))
 
+    def finished(request):
+        return {'cursor': dict(request.cursor), 'complete': True, 'items': 0, 'bytes': 0}
+
     def resolve(kind, *, projection_only=False):
-        if kind == 'runtime_history' and not projection_only:
-            return scripted
-        return real(kind, projection_only=projection_only)
+        return scripted if kind == 'runtime_history' and not projection_only else finished
 
     monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', resolve)
     return calls
@@ -132,6 +137,7 @@ def test_legacy_rebuild_receipt_is_published_verbatim_and_is_not_progress(tmp_pa
     assert storage['errors'] == []
     assert storage['legacy_rebuild'] == rebuild
     assert storage['lane_reports']['runtime_history']['legacy_rebuild'] == rebuild
+    assert 'runtime_history' not in storage['pending_kinds']
     assert state['maintenance_partial'] is False  # 事实回执不是待办，不让维护一直 partial
 
     state = _beat(home, _START + 86_400)
