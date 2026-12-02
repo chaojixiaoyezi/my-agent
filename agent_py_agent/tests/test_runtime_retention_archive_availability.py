@@ -43,7 +43,8 @@ DAY = 86400.0
 def _reset_archive_cache_and_migration_state(monkeypatch):
     with archive._SEGMENT_CACHE_LOCK:
         archive._SEGMENT_PROOF_CACHE.clear()
-        archive._SEGMENT_CACHE_MEMBERS = 0
+        archive._PARTIAL_SEGMENT_CACHE.clear()
+        archive._SEGMENT_CACHE_STATE["members"] = 0
     for name, value in (
         ("_STARTED", set()), ("_SOURCE_SIGNATURES", {}), ("_PAUSED", {}), ("_QUIET", {}),
         ("_MANIFEST_CACHE", {}), ("_CAUGHT_UP", {}), ("_FOREGROUND", {"active": 0, "arrivals": 0}),
@@ -226,17 +227,11 @@ def _clone_large_owner(tmp_path: Path, template: dict):
 def test_110mib_healthy_segments_retire_and_verify_each_segment_once(tmp_path, large_archive_template, monkeypatch):
     home, owner_root, conn = _clone_large_owner(tmp_path, large_archive_template)
     try:
-        verify_calls: list[str] = []
         real_verify = sm.verify_segment
-
-        def spy_verify(root, segment, **kwargs):
-            verify_calls.append(str(segment.get("relative_path")))
-            return real_verify(root, segment, **kwargs)
-
-        monkeypatch.setattr(sm, "verify_segment", spy_verify)
-
         in_write_gate = {"active": False}
         reads_in_write_gate: list[str] = []
+        completed_paths: list[str] = []
+        bytes_read_total = 0
 
         def tracked_commit(op):
             in_write_gate["active"] = True
@@ -246,10 +241,14 @@ def test_110mib_healthy_segments_retire_and_verify_each_segment_once(tmp_path, l
                 in_write_gate["active"] = False
 
         def spy_verify_gate(root, segment, **kwargs):
+            nonlocal bytes_read_total
             if in_write_gate["active"]:
                 reads_in_write_gate.append(str(segment.get("relative_path")))
-            verify_calls.append(str(segment.get("relative_path")))
-            return real_verify(root, segment, **kwargs)
+            res = real_verify(root, segment, **kwargs)
+            bytes_read_total += int(res.get("bytes_read", res["bytes"]))
+            if res.get("complete", True):
+                completed_paths.append(str(segment.get("relative_path")))
+            return res
 
         monkeypatch.setattr(sm, "verify_segment", spy_verify_gate)
 
@@ -257,8 +256,10 @@ def test_110mib_healthy_segments_retire_and_verify_each_segment_once(tmp_path, l
         assert receipts[-1]["complete"] is True
         assert "errors" not in receipts[-1]
         assert sum(r["retired_tool_operations"] for r in receipts) == 1535
-        # 14 个冷段每个至多完整读盘核验 1 次（绝不按行或按批重复全量哈希）；写门内零段读盘/哈希。
-        assert len(verify_calls) == 14 and len(set(verify_calls)) == 14
+        # 14 个冷段可分片续验，但每段仅完成核验 1 次且累计读盘字节严格等于总段字节（不从头重读）；写门内零段读盘/哈希。
+        expected_total_bytes = sum(s["bytes"] for s in sm.read_manifest(owner_root)["domains"]["runtime"]["sealed_segments"])
+        assert len(completed_paths) == 14 and len(set(completed_paths)) == 14
+        assert bytes_read_total == expected_total_bytes
         assert reads_in_write_gate == []
 
         hot, cold = _assert_all_bodies_intact(conn, owner_root, large_archive_template["expected_payloads"])
@@ -584,7 +585,7 @@ def test_audit_days_zero_late_sealed_pending_and_legacy_rebuild_continuity(tmp_p
 
 
 def test_batch_budget_bounds_uncached_segment_verification_per_call(tmp_path, monkeypatch):
-    """按本批候选和可用字节预算核对：单次小预算调用不越界全历史扫描所有冷段。"""
+    """C3-SLICE：单次调用实读字节严格受 StorageLaneBudget 上限约束，支持跨片续验且不从头重读。"""
     home, conn = _seed_owner(tmp_path / "owner")
     try:
         owner_root = Path(home.owner_home_dir)
@@ -608,15 +609,20 @@ def test_batch_budget_bounds_uncached_segment_verification_per_call(tmp_path, mo
                      "ON CONFLICT(key) DO UPDATE SET value='enforce'", (retention._RETIRE_MODE_KEY,))
         conn.commit()
 
-        verified_paths: list[str] = []
+        call_reads: list[tuple[str, int, bool]] = []
         real_verify = sm.verify_segment
 
         def spy_verify(root, segment, **kwargs):
-            verified_paths.append(str(segment.get("relative_path")))
-            return real_verify(root, segment, **kwargs)
+            res = real_verify(root, segment, **kwargs)
+            call_reads.append((
+                str(segment.get("relative_path")),
+                int(res.get("bytes_read", res["bytes"])),
+                bool(res.get("complete", True)),
+            ))
+            return res
 
         monkeypatch.setattr(sm, "verify_segment", spy_verify)
-        # 预算仅允许 1024 字节未缓存核验：首段可核验通过，遇到第二段时按预算停片，不一次扫描全历史。
+        # 预算仅允许 1024 字节未缓存核验：即便首段大于 1024 字节，单次实读也不超过 1024 字节。
         first = retention.maintain_runtime_history_lane(StorageLaneRequest(
             "runtime_history", home, now, {}, StorageLaneBudget(24, 1024, time.monotonic() + 30),
             False, False, None, None, config=config,
@@ -624,6 +630,335 @@ def test_batch_budget_bounds_uncached_segment_verification_per_call(tmp_path, mo
         validate_lane_receipt(first)
         assert first["complete"] is False
         assert first.get("deferred_reason") == "budget_exhausted"
-        assert len(verified_paths) == 1
+        assert sum(b for _, b, _ in call_reads) <= 1024
+
+        # 续跑直到完成：每片读盘 <= 1024 字节，累计字节严格等于所有段总字节（无重读），且全部非尾行完成退役。
+        cursor = first["cursor"]
+        for _ in range(120):
+            before_idx = len(call_reads)
+            step = retention.maintain_runtime_history_lane(StorageLaneRequest(
+                "runtime_history", home, now, cursor, StorageLaneBudget(24, 1024, time.monotonic() + 30),
+                False, False, None, None, config=config,
+            ))
+            validate_lane_receipt(step)
+            assert sum(b for _, b, _ in call_reads[before_idx:]) <= 1024
+            cursor = step["cursor"]
+            if step["complete"]:
+                break
+        else:
+            raise AssertionError("resumable budget slices did not complete")
+        expected_bytes = sum(seg["bytes"] for seg in runtime["sealed_segments"])
+        assert sum(b for _, b, _ in call_reads) == expected_bytes
+        assert conn.execute("SELECT COUNT(*) FROM tool_operations").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_110mib_transient_blob_absence_preserves_body_across_orphan_grace_and_backfills(tmp_path):
+    """P1-03-BODY：外置正文封存期暂缺记 missing:true、恢复后保留热行与引用跨孤儿宽限期，并可补封后安全退役。"""
+    home, conn = _seed_owner(tmp_path / "owner")
+    try:
+        owner_root = Path(home.owner_home_dir)
+        now = 1_796_240_000.0
+        conn.execute("UPDATE tasks SET created_at=?, updated_at=?", (now, now))
+        past = now - 40 * DAY
+        sql = (
+            "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+            "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+            "outcome_json,created_at,updated_at) VALUES(?,'run','attempt-run',1,?,'audit_fixture','','SUCCEEDED',?,?,?,?,?)"
+        )
+        op = "op-with-body"
+        original_result = {
+            "ok": True,
+            "output": "customer-history-" + ("AZ" * 48000),
+            "result_envelope": {"sequence": [1, 2, 3]},
+            "redacted_input": {"item": "serial"},
+            "effect_source_ref": "receipt://body",
+            "effect_outcome": "confirmed",
+        }
+        slim, blob = blobs.externalize_tool_result(original_result)
+        assert blob is not None
+        blobs.write_tool_result_blob(owner_root, blob)
+        conn.execute(sql, (op, 1, past + 1, past + 2,
+                           json.dumps({"schema": "managed_operation.v1", "args_hash": "bodyhash", "result": slim}),
+                           past + 1, past + 3))
+        blobs.commit_tool_result_blob(conn, owner_root, op, blob, shard_locked=True)
+        conn.executemany(
+            sql,
+            ((f"filler-{idx:04d}", idx, past + idx, past + idx + 1,
+              json.dumps({"schema": "managed_operation.v1", "args_hash": str(idx), "result": {
+                  "ok": True, "output": f"inline-backfill-{idx}-" + ("x" * 73728), "effect_outcome": "confirmed"}}),
+              past + idx, past + idx + 2)
+             for idx in range(2, 1537)),
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        assert (owner_root / "runtime.db").stat().st_size > 100 * 1024 * 1024
+
+        blob_file = owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
+        withheld = tmp_path / "temporarily-withheld-body"
+        blob_file.rename(withheld)
+
+        domain = _seal_all(owner_root, now=now, expected_highwater=1536)
+        missing_seg = None
+        missing_rec = None
+        for seg in domain["sealed_segments"]:
+            for raw_line in (owner_root / seg["relative_path"]).read_bytes().splitlines():
+                rec = json.loads(raw_line)
+                if rec["payload"]["operation_id"] == op:
+                    missing_seg, missing_rec = seg, rec
+                    break
+            if missing_rec is not None:
+                break
+        assert missing_seg is not None and missing_rec["result_blob"]["missing"] is True
+
+        # 故障恢复：原样放回正文文件，热库完整 6 字段可读。
+        withheld.rename(blob_file)
+        hot_payload = json.loads(
+            conn.execute("SELECT outcome_json FROM tool_operations WHERE operation_id=?", (op,)).fetchone()[0]
+        )["result"]
+        restored_hot = blobs.rehydrate_tool_result(hot_payload, owner_root)
+        assert all(restored_hot[k] == v for k, v in original_result.items())
+
+        # 冷段只有 missing:true 时：1,534 条健康邻行照常退役（仅留表尾 filler-1536 与受保护的 op-with-body）；
+        # op-with-body 的热行、blob 引用、孤儿队列（0）均保全。
+        receipts1 = _drain_lane(home, now=now, config=AgentConfig(), max_turns=40, stop_when_fault_settled=True)
+        assert receipts1[-1]["complete"] is False
+        assert receipts1[-1]["protected"] == {"archive_unverified": 1}
+        assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {op, "filler-1536"}
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blobs WHERE operation_id=?", (op,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blob_orphans WHERE blob_ref=?", (blob.ref,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_tombstones WHERE operation_id=?", (op,)).fetchone()[0] == 0
+
+        # 推进到孤儿宽限期之后跑迁移与孤儿清扫：blob 仍未被删，且迁移器安全补封出完整冷正文段。
+        later = now + blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 600
+        for _ in range(2 * len(sm.DOMAIN_ORDER)):
+            sm.run_storage_migration_slice(owner_root, now=later, **sm.storage_migration_slice_budget(AgentConfig()))
+        swept1 = blobs.sweep_tool_result_blobs(conn, owner_root, cursor=0, max_files=128, now=later)
+        assert swept1[3] == 0 and blob_file.is_file()
+
+        fresh_segments = sm.read_manifest(owner_root)["domains"]["runtime"]["sealed_segments"]
+        op_records = []
+        for seg in fresh_segments:
+            for raw_line in (owner_root / seg["relative_path"]).read_bytes().splitlines():
+                rec = json.loads(raw_line)
+                if rec["payload"]["operation_id"] == op:
+                    op_records.append(rec)
+        assert any(r.get("result_blob", {}).get("missing") is True for r in op_records)
+        full_rec = next(r for r in op_records if "text" in r.get("result_blob", {}))
+        assert hashlib.sha256(full_rec["result_blob"]["text"].encode("utf-8")).hexdigest() == blob.digest
+
+        # 补封并核验通过后：再次跑保留通道即可退役 op-with-body 并入孤儿队列；孤儿清扫后冷段仍自足还原全部 6 字段。
+        receipts2 = _drain_lane(home, now=later, config=AgentConfig(), max_turns=20)
+        assert receipts2[-1]["complete"] is True
+        assert "errors" not in receipts2[-1]
+        assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {"filler-1536"}
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blobs").fetchone()[0] == 0
+
+        even_later = later + blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 600
+        swept2 = blobs.sweep_tool_result_blobs(conn, owner_root, cursor=0, max_files=128, now=even_later)
+        assert swept2[3] == 1 and not blob_file.is_file()
+
+        cold_outcome = json.loads(full_rec["payload"]["outcome_json"])["result"]
+        cold_payload = {**cold_outcome, **json.loads(full_rec["result_blob"]["text"])}
+        cold_payload.pop("externalized", None)
+        assert all(cold_payload[k] == v for k, v in original_result.items())
+    finally:
+        conn.close()
+
+
+def test_legacy_published_missing_marker_segment_preserves_hot_body_and_backfills(tmp_path):
+    """已发布的旧段含 missing:true 且无新状态字段/检查点时：同段健康邻行退役、缺正文行保全，恢复后自动补封并退役。"""
+    home, conn = _seed_owner(tmp_path / "owner")
+    try:
+        owner_root = Path(home.owner_home_dir)
+        now = 1_796_240_000.0
+        conn.execute("UPDATE tasks SET created_at=?, updated_at=?", (now, now))
+        past = now - 40 * DAY
+        original_result = {
+            "ok": True,
+            "output": "legacy-missing-" + ("Q" * 16384),
+            "result_envelope": {"step": 7},
+            "redacted_input": {"k": "v"},
+            "effect_source_ref": "receipt://legacy",
+            "effect_outcome": "confirmed",
+        }
+        slim, blob = blobs.externalize_tool_result(original_result, min_chars=1)
+        assert blob is not None
+        blobs.write_tool_result_blob(owner_root, blob)
+        conn.execute(
+            "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+            "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+            "outcome_json,created_at,updated_at) VALUES(?,'run','attempt-run',1,?,'shell','','SUCCEEDED',?,?,?,?,?)",
+            ("op-legacy-body", 1, past + 1, past + 2, json.dumps({"result": slim}), past + 1, past + 3),
+        )
+        blobs.commit_tool_result_blob(conn, owner_root, "op-legacy-body", blob, shard_locked=True)
+        for idx in range(2, 6):
+            conn.execute(
+                "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+                "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+                "outcome_json,created_at,updated_at) VALUES(?,'run','attempt-run',1,?,'shell','','SUCCEEDED',?,?,?,?,?)",
+                (f"op-neighbor-{idx}", idx, past + idx, past + idx + 1,
+                 json.dumps({"result": {"ok": True, "output": f"ok-{idx}"}}), past + idx, past + idx + 2),
+            )
+        conn.commit()
+
+        blob_file = owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
+        withheld = tmp_path / "withheld-legacy"
+        blob_file.rename(withheld)
+        _seal_all(owner_root, now=now, expected_highwater=5)
+
+        # 抹去新版 missing_blobs 域状态和 checkpoint.json，模拟旧版本早已发布的含 missing:true 冷段清单。
+        def strip_to_legacy(data):
+            data["domains"]["runtime"]["domain_state"] = {"pending_rowids": []}
+
+        sm.update_manifest(owner_root, strip_to_legacy)
+        sm.checkpoint_path(owner_root).unlink(missing_ok=True)
+        sm._MANIFEST_CACHE.clear()
+        sm._OWNER_FACTS.clear()
+
+        withheld.rename(blob_file)
+
+        # 健康邻行 2..4 退役（5 为表尾），op-legacy-body 与其 blob 引用必须保留。
+        receipts1 = _drain_lane(home, now=now, max_turns=20, stop_when_fault_settled=True)
+        assert receipts1[-1]["complete"] is False
+        assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {
+            "op-legacy-body", "op-neighbor-5",
+        }
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blobs").fetchone()[0] == 1
+
+        # 迁移器在旧清单+无检查点条件下自动扫描覆盖热外置引用的旧段，发现 missing:true 并补封恢复后的正文。
+        for _ in range(2 * len(sm.DOMAIN_ORDER)):
+            sm.run_storage_migration_slice(owner_root, now=now + 10, **sm.storage_migration_slice_budget(AgentConfig()))
+
+        receipts2 = _drain_lane(home, now=now + 10, max_turns=20)
+        assert receipts2[-1]["complete"] is True
+        assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {"op-neighbor-5"}
+        assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blobs").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_missing_marker_allows_legal_expiry_past_audit_days_and_respects_holds(tmp_path):
+    """超过 audit_days 合法到期时，在盘完整段中的历史 missing:true 不再阻断到期退役；受 hold 任务仍保留。"""
+    now = 1_796_240_000.0
+    past = now - 200 * DAY
+    home, conn = _seed_owner(tmp_path / "owner", policy=MemoryRetentionPolicy(legal_hold_task_ids=("held-task",)))
+    try:
+        owner_root = Path(home.owner_home_dir)
+        task_columns = {row[1]: "" for row in conn.execute("PRAGMA table_info(tasks)") if row[3] and row[4] is None}
+        task_columns.update(task_id="held-task", owner_id=home.owner_id, thread_id="")
+        conn.execute(f"INSERT INTO tasks({','.join(task_columns)}) VALUES({','.join('?' * len(task_columns))})",
+                     tuple(task_columns.values()))
+        conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) "
+                     "VALUES('tr-held','held-task','done',1,2)")
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,current_attempt_id,created_at,updated_at) "
+                     "VALUES('run-held','tr-held','done','att-held',1,2)")
+        for idx, (op_id, run_id, att_id) in enumerate((
+            ("op-expired-missing", "run", "attempt-run"),
+            ("op-held-missing", "run-held", "att-held"),
+            ("op-tail", "run", "attempt-run"),
+        ), start=1):
+            slim, blob = blobs.externalize_tool_result({"ok": True, "output": f"{op_id}-" + ("z" * 4096)}, min_chars=1)
+            blobs.write_tool_result_blob(owner_root, blob)
+            conn.execute(
+                "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+                "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+                "outcome_json,created_at,updated_at) VALUES(?,?,?,?,?,'shell','','SUCCEEDED',?,?,?,?,?)",
+                (op_id, run_id, att_id, 1, idx, past + idx, past + idx + 1,
+                 json.dumps({"result": slim}), past + idx, past + idx + 2),
+            )
+            blobs.commit_tool_result_blob(conn, owner_root, op_id, blob, shard_locked=True)
+            (owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json").unlink()
+        conn.commit()
+
+        _seal_all(owner_root, now=now, expected_highwater=3)
+        receipts = _drain_lane(home, now=now, max_turns=20)
+        assert receipts[-1]["complete"] is True
+        assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {
+            "op-held-missing", "op-tail",
+        }
+    finally:
+        conn.close()
+
+
+def test_resumable_slice_verification_bounds_bytes_and_deadline_on_large_segments(
+    tmp_path, large_archive_template, monkeypatch,
+):
+    """C3-SLICE：8.4 MiB 单段超过小字节预算或 deadline 时严格按片界定实读字节并跨片续验，不从头重读。"""
+    home, owner_root, conn = _clone_large_owner(tmp_path, large_archive_template)
+    try:
+        view = archive.load_runtime_archive_view(owner_root)
+        assert view is not None and len(view.segments) == 14
+        samples = []
+        for seg in view.segments[:2]:
+            first_row = json.loads((owner_root / seg["relative_path"]).read_bytes().splitlines()[0])
+            samples.append((first_row["source_offset"], first_row["payload"]["operation_id"],
+                            first_row["payload"]["settled_at"]))
+
+        reads: list[dict] = []
+        real_verify = sm.verify_segment
+
+        def measure(root, seg, **kw):
+            res = real_verify(root, seg, **kw)
+            reads.append({"path": seg["relative_path"], "bytes": int(res.get("bytes_read", res["bytes"])),
+                          "complete": bool(res.get("complete", True))})
+            return res
+
+        monkeypatch.setattr(sm, "verify_segment", measure)
+
+        # 1,024 字节极小预算：8.4 MiB 首段实读严格 <= 1,024 字节即停在 budget_stop_index=0。
+        budget1 = {"bytes": 0}
+        guard1 = archive.prepare_runtime_archive_batch(
+            owner_root, view, samples, audit_cutoff=0, max_bytes=1024,
+            deadline=time.monotonic() + 30, budget_state=budget1,
+        )
+        assert guard1.budget_stop_index == 0
+        assert budget1["bytes"] <= 1024 and len(reads) == 1 and reads[0]["bytes"] <= 1024
+        assert reads[0]["complete"] is False
+
+        # 以 4 MiB 分片续验首段：每片实读 <= 4 MiB，累计实读严格等于 seg0 字节（1x），之后命中缓存 0 读盘。
+        seg0_bytes = view.segments[0]["bytes"]
+        for _ in range(8):
+            b = {"bytes": 0}
+            g = archive.prepare_runtime_archive_batch(
+                owner_root, view, [samples[0]], audit_cutoff=0, max_bytes=4 * 1024 * 1024,
+                deadline=time.monotonic() + 30, budget_state=b,
+            )
+            assert b["bytes"] <= 4 * 1024 * 1024
+            if g.budget_stop_index is None:
+                break
+        else:
+            raise AssertionError("seg0 did not finish resuming")
+
+        seg0_reads = [r["bytes"] for r in reads if r["path"] == view.segments[0]["relative_path"]]
+        assert sum(seg0_reads) == seg0_bytes
+
+        before_cached = len(reads)
+        b_cached = {"bytes": 0}
+        g_cached = archive.prepare_runtime_archive_batch(
+            owner_root, view, [samples[0]], audit_cutoff=0, max_bytes=1024,
+            deadline=time.monotonic() + 30, budget_state=b_cached,
+        )
+        assert g_cached.budget_stop_index is None and b_cached["bytes"] == 0
+        assert len(reads) == before_cached
+
+        # deadline 到期也会在段内截断并保存可续作进度，下一片无须从头重读 seg1。
+        clock = iter([100.0, 100.0, 100.001, 200.0])
+        monkeypatch.setattr(sm.time, "monotonic", lambda: next(clock, 200.0))
+        b_dl = {"bytes": 0}
+        g_dl = archive.prepare_runtime_archive_batch(
+            owner_root, view, [samples[1]], audit_cutoff=0, max_bytes=None,
+            deadline=101.0, budget_state=b_dl,
+        )
+        assert g_dl.budget_stop_index == 0 and 0 < b_dl["bytes"] < view.segments[1]["bytes"]
+        monkeypatch.setattr(sm.time, "monotonic", time.monotonic)
+        b_dl2 = {"bytes": 0}
+        g_dl2 = archive.prepare_runtime_archive_batch(
+            owner_root, view, [samples[1]], audit_cutoff=0, max_bytes=None,
+            deadline=time.monotonic() + 30, budget_state=b_dl2,
+        )
+        assert g_dl2.budget_stop_index is None
+        assert b_dl["bytes"] + b_dl2["bytes"] == view.segments[1]["bytes"]
     finally:
         conn.close()

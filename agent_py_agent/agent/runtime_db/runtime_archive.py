@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import math
@@ -45,22 +46,26 @@ _COLUMNS = ("operation_id", "agent_run_id", "attempt_id", "attempt_generation", 
             "created_at", "updated_at")
 # 域状态（主控原样保存在 domains.runtime.domain_state）里“续点之下尚未封存”的行号表键名。
 _PENDING_KEY = "pending_rowids"
+# 域状态里“已封存但当时外置正文文件缺席（missing:true），待正文恢复后补封”的 rowid -> ref 映射键名。
+_MISSING_BLOBS_KEY = "missing_blobs"
 # B2 wave 2：旧 NONE 库空闲重建（legacy_rebuild）换名后的连续性记录（owner 根下）：新物理代沿用旧代的封存覆盖。
 #   只在换名前已核对两边 (rowid, operation_id) 集合摘要一致时写出；旧版本不读取它。
 _CONTINUITY_NAME = "runtime.db.archive-continuity.json"
 _DATE_PART = re.compile(r"\d{4}-\d\d(?:-\d\d)?")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-_ARCHIVE_ERROR_SAMPLE_LIMIT = 5
+# 单个归档核验错误摘要里最多附带的样本操作 ID 个数。
+_ARCHIVE_ERROR_SAMPLE_COUNT = 5
 
-# 不可变已核验段的进程内有界缓存（按文件身份复核，避免同批/跨批重复全文件读算 SHA-256）。
+# 不可变已核验段与分片续验进度的进程内有界缓存（按文件身份复核，避免同批/跨批重复全文件读算 SHA-256）。
 _SEGMENT_CACHE_LOCK = threading.Lock()
 _SEGMENT_PROOF_CACHE: OrderedDict[tuple[str, str, str, int, int], _VerifiedSegment] = OrderedDict()
-_SEGMENT_CACHE_MEMBERS = 0
+_PARTIAL_SEGMENT_CACHE: OrderedDict[tuple[str, str, str, int, int], _PartialSegmentState] = OrderedDict()
+_SEGMENT_CACHE_STATE = {"members": 0}
 
 
 @dataclass(frozen=True)
 class _VerifiedSegment:
-    """已核验不可变冷段的成员与磁盘身份证据。"""
+    """已核验不可变冷段的成员、完整正文引用与磁盘身份证据。"""
 
     relative_path: str
     file_identity: tuple[int, int, int, int]
@@ -68,6 +73,23 @@ class _VerifiedSegment:
     bytes: int
     rows: int
     members: dict[int, str]
+    verified_blobs: dict[int, str]
+    incomplete_bodies: dict[int, tuple[str, str]]
+
+
+@dataclass
+class _PartialSegmentState:
+    """跨切片续验大段时保存的增量哈希与已解析行进度。"""
+
+    relative_path: str
+    file_identity: tuple[int, int, int, int]
+    sha256: str
+    bytes: int
+    rows: int
+    slice_state: dict
+    members: dict[int, str]
+    verified_blobs: dict[int, str]
+    incomplete_bodies: dict[int, tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -214,8 +236,28 @@ class _BodyUnavailable(Exception):
 # LLM: Astra-1 B2-RUNTIME-01：读失败（EIO、链接被拒等）或摘要不符不能记成“缺失”——否则续点越过该行，之后热行删除、
 #   blob 回收会毁掉唯一的完整正文。这两种情况抛出 _BodyUnavailable，由调用方停片报错、保留原行与引用、下片重试；
 #   只有文件确实不存在（ENOENT，正文早已丢失，再等也回不来）才如实记 missing，封存不会让任何现存内容变少。
-# 函数用途: 读取并按摘要校验一份外置正文，返回冷档里随行携带的正文记录。
-def _blob_record(owner_root: Path, ref: str) -> dict:
+# 函数用途: 判断一个 sha256 外置正文文件此刻是否在盘且为普通文件（只做一次 lstat，不读内容）。
+def _blob_file_exists(owner_root: Path, ref: object) -> bool:
+    digest = ref[7:] if isinstance(ref, str) and ref.startswith("sha256:") else ""
+    if not _HEX64.fullmatch(digest):
+        return False
+    target = Path(owner_root).joinpath(*_BLOB_PARTS, digest[:2], digest + ".json")
+    try:
+        info = os.lstat(target)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+# 函数用途: 判断待补封外置正文集合里是否已有至少一个正文文件恢复到磁盘。
+def has_restorable_missing_blobs(owner_root: Path, missing_blobs: object) -> bool:
+    if not isinstance(missing_blobs, dict):
+        return False
+    return any(_blob_file_exists(owner_root, ref) for ref in missing_blobs.values())
+
+
+# 函数用途: 读取并按摘要校验一份外置正文，返回 (冷档正文记录, 是否缺文件记 missing)。
+def _blob_record_with_status(owner_root: Path, ref: str) -> tuple[dict, bool]:
     digest = ref[7:] if isinstance(ref, str) and ref.startswith("sha256:") else ""
     if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
         raise _BodyUnavailable("invalid_reference")
@@ -226,23 +268,40 @@ def _blob_record(owner_root: Path, ref: str) -> dict:
     except OSError as exc:
         raise _BodyUnavailable(f"unreadable:{type(exc).__name__}:{exc.errno}") from exc
     if data is None:
-        return {"ref": ref, "missing": True}
+        return {"ref": ref, "missing": True}, True
     if hashlib.sha256(data).hexdigest() != digest:
         raise _BodyUnavailable("digest_mismatch")
     try:
-        return {"ref": ref, "text": data.decode("utf-8")}
+        return {"ref": ref, "text": data.decode("utf-8")}, False
     except UnicodeDecodeError:
-        return {"ref": ref, "base64": base64.b64encode(data).decode("ascii")}
+        return {"ref": ref, "base64": base64.b64encode(data).decode("ascii")}, False
+
+
+# 函数用途: 读取并按摘要校验一份外置正文，返回冷档里随行携带的正文记录。
+def _blob_record(owner_root: Path, ref: str) -> dict:
+    record, _is_missing = _blob_record_with_status(owner_root, ref)
+    return record
 
 
 # 函数用途: 把一组行写成一个封存段（同目录临时文件 → fsync → 改名 → fsync 目录），返回段描述。
-def _seal_segment(owner_root: Path, generation: str, period: str, lines: list[tuple[int, bytes]]) -> dict:
+def _seal_segment(owner_root: Path, generation: str, period: str, lines: list[tuple[int, bytes]],
+                  *, force_unique_suffix: bool = False) -> dict:
     first, end = lines[0][0], lines[-1][0]
     tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
-    name = f"tool_operations-{tag}-{first}-{end}.jsonl"
     data = b"".join(line for _, line in lines)
+    data_sha = hashlib.sha256(data).hexdigest()
+    name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl" if force_unique_suffix else (
+        f"tool_operations-{tag}-{first}-{end}.jsonl")
+    if not force_unique_suffix:
+        existing = owner_root.joinpath(*_ARCHIVE_PARTS, period, name)
+        if existing.exists():
+            try:
+                if hashlib.sha256(existing.read_bytes()).hexdigest() != data_sha:
+                    name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl"
+            except OSError:
+                name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl"
     write_bytes_atomic_beneath(owner_root, (*_ARCHIVE_PARTS, period, name), data)
-    return {"relative_path": "/".join((*_ARCHIVE_PARTS, period, name)), "sha256": hashlib.sha256(data).hexdigest(),
+    return {"relative_path": "/".join((*_ARCHIVE_PARTS, period, name)), "sha256": data_sha,
             "bytes": len(data), "rows": len(lines), "period": period, "first_offset": first, "end_offset": end}
 
 
@@ -254,18 +313,40 @@ def _pending_rowids(domain_state: object) -> list[int] | None:
     return sorted(set(rowids))
 
 
-# 函数用途: 把一行 tool_operations（含外置正文）编成冷档 JSONL 行，返回期间目录与字节；正文不可用时抛出 _BodyUnavailable。
-def _archive_line(owner_root: Path, rowid: int, payload: dict, ref) -> tuple[str, bytes]:
+# 函数用途: 解析域状态里待补封的外置正文映射 (rowid -> blob_ref)；结构不符时返回 None。
+def _missing_blobs_map(domain_state: object) -> dict[int, str] | None:
+    if not isinstance(domain_state, dict):
+        return None
+    raw = domain_state.get(_MISSING_BLOBS_KEY)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[int, str] = {}
+    for raw_rowid, ref in raw.items():
+        try:
+            rowid = int(raw_rowid)
+        except (TypeError, ValueError):
+            return None
+        if rowid <= 0 or not isinstance(ref, str) or not ref.startswith("sha256:"):
+            return None
+        parsed[rowid] = ref
+    return parsed
+
+
+# 函数用途: 把一行 tool_operations（含外置正文）编成冷档 JSONL 行，返回 (期间目录, 字节, 是否外置正文缺文件)。
+def _archive_line(owner_root: Path, rowid: int, payload: dict, ref) -> tuple[str, bytes, bool]:
     line = {"payload": payload, "source_offset": rowid}
+    is_missing = False
     if ref:
-        line["result_blob"] = _blob_record(owner_root, ref)
+        line["result_blob"], is_missing = _blob_record_with_status(owner_root, ref)
     return _period(payload["created_at"]), (json.dumps(line, ensure_ascii=False, separators=(",", ":"))
-                                             + "\n").encode("utf-8")
+                                             + "\n").encode("utf-8"), is_missing
 
 
 # LLM: 读事务只拿快照、不占写锁；每批之间看 should_yield 与 deadline，条数与字节两项预算封顶。外置正文随行写入同一行的
-#   result_blob 字段（payload 仍是原样 13 列），以便热行删除、blob 回收之后冷档仍自足。先复查待补封存表再沿续点推进；
-#   待补行与续点推进各自只封存一次，段内按行号排序。
+#   result_blob 字段（payload 仍是原样 13 列），以便热行删除、blob 回收之后冷档仍自足。先复查待补封存表再沿续点推进，
+#   并在恢复后为先前缺文件的记录安全补封完整正文；待补行与续点推进各自只封存一次，段内按行号排序。
 # 函数用途: 在预算内推进本域旧数据的无损封存一片（可续跑、可让步）。
 def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
                                   deadline: float, should_yield: Callable[[], bool]) -> dict:
@@ -282,28 +363,45 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
     receipt = {"source_generation": generation, "snapshot_end": snapshot_end, "source_highwater": highwater,
                "new_segments": [], "rows": 0, "bytes": 0, "yielded": False, "complete": True, "error": None}
     pending = _pending_rowids(raw_state) if same and raw_state is not None else []
-    if pending is None:
+    missing_blobs = _missing_blobs_map(raw_state) if same and raw_state is not None else {}
+    if pending is None or missing_blobs is None:
         receipt["error"] = {"code": "RUNTIME_ARCHIVE_STATE_INVALID",
-                            "message": f"domain_state.{_PENDING_KEY} is not a list of positive row ids"}
+                            "message": f"domain_state.{_PENDING_KEY} or {_MISSING_BLOBS_KEY} is invalid"}
         return receipt
-    receipt["domain_state"] = {_PENDING_KEY: pending}
+    init_state: dict = {_PENDING_KEY: pending}
+    if missing_blobs:
+        init_state[_MISSING_BLOBS_KEY] = {str(rid): ref for rid, ref in sorted(missing_blobs.items())}
+    receipt["domain_state"] = init_state
     if not runtime_db_path(owner_root).is_file():
         return receipt
     entries = default_config_int("retention_scan_slice_entries")
     cap = entries if isinstance(raw_state, dict) else 0
     repo = RuntimeRepository(runtime_db_path(owner_root), read_only=True)
     groups: dict[str, list[tuple[int, bytes]]] = {}
+    backfill_groups: dict[str, list[tuple[int, bytes]]] = {}
 
     # 函数用途: 把一行编进本片分组并计入预算；正文不可用时返回 False（本片尚无进展则记错误），调用方停在该行之前。
-    def take(rowid: int, payload: dict, ref) -> bool:
+    def take(rowid: int, payload: dict, ref, *, backfill: bool = False) -> bool:
         try:
-            period, encoded = _archive_line(owner_root, rowid, payload, ref)
+            period, encoded, is_missing = _archive_line(owner_root, rowid, payload, ref)
         except _BodyUnavailable as exc:
             if not receipt["rows"]:
                 receipt["error"] = {"code": "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE", "message": (
                     f"operation {payload['operation_id']} result body {ref} not archived: {exc}")}
             return False
-        groups.setdefault(period, []).append((rowid, encoded))
+        if backfill:
+            if is_missing:
+                if ref:
+                    missing_blobs[rowid] = ref
+                return True
+            backfill_groups.setdefault(period, []).append((rowid, encoded))
+            missing_blobs.pop(rowid, None)
+        else:
+            groups.setdefault(period, []).append((rowid, encoded))
+            if is_missing and ref:
+                missing_blobs[rowid] = ref
+            else:
+                missing_blobs.pop(rowid, None)
         receipt["rows"] += 1
         receipt["bytes"] += len(encoded)
         return True
@@ -367,13 +465,51 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                 highwater = rowid
                 if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
                     break
+        # 复查先前因 ENOENT 记入 missing_blobs 的行：若正文已恢复在盘且热行仍在，则安全补封完整正文。
+        if missing_blobs and not stop and receipt["rows"] < max_rows and receipt["bytes"] < max_bytes:
+            ready_rowids = [rid for rid, mref in sorted(missing_blobs.items())
+                            if _blob_file_exists(owner_root, mref)]
+            if ready_rowids:
+                found_missing = {row[0]: row for row in conn.execute(
+                    f"{select} WHERE t.rowid IN ({','.join('?' for _ in ready_rowids)})",
+                    ready_rowids).fetchall()}
+                for rid in ready_rowids:
+                    if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
+                        break
+                    if should_yield():
+                        receipt["yielded"] = True
+                        stop = True
+                        break
+                    if time.monotonic() >= deadline:
+                        stop = True
+                        break
+                    row = found_missing.get(rid)
+                    if row is None:
+                        missing_blobs.pop(rid, None)
+                        continue
+                    payload = dict(zip(_COLUMNS, row[1:-1], strict=True))
+                    blob_ref = row[-1]
+                    if not blob_ref or not _blob_file_exists(owner_root, blob_ref):
+                        if not blob_ref:
+                            missing_blobs.pop(rid, None)
+                        continue
+                    if not take(rid, payload, blob_ref, backfill=True):
+                        stop = True
+                        break
         # 读快照里的可回收空闲页（只有增量模式的库能回收）：本片若不做页回收，据此回报是否仍待回收；只读两个 PRAGMA。
         reclaimable = (int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
                        and int(conn.execute("PRAGMA freelist_count").fetchone()[0]) > 0)
     for period in sorted(groups):
         receipt["new_segments"].append(_seal_segment(owner_root, generation, period, sorted(groups[period])))
-    receipt.update(snapshot_end=snapshot_end, source_highwater=highwater, domain_state={_PENDING_KEY: pending},
-                   complete=highwater >= snapshot_end and not pending)
+    for period in sorted(backfill_groups):
+        receipt["new_segments"].append(_seal_segment(
+            owner_root, generation, period, sorted(backfill_groups[period]), force_unique_suffix=True))
+    out_state: dict = {_PENDING_KEY: pending}
+    if missing_blobs:
+        out_state[_MISSING_BLOBS_KEY] = {str(rid): ref for rid, ref in sorted(missing_blobs.items())}
+    has_ready_backfill = any(_blob_file_exists(owner_root, mref) for mref in missing_blobs.values())
+    receipt.update(snapshot_end=snapshot_end, source_highwater=highwater, domain_state=out_state,
+                   complete=highwater >= snapshot_end and not pending and not has_ready_backfill)
     if receipt["error"] is not None:
         return receipt
     # 热行删除只走 runtime_history 通道的删除合同（墓碑、代数高水位、活动 run 与 legal hold 校验），且只删清单已发布
@@ -445,7 +581,7 @@ def _archive_error(code: str, path: str, reason: str, message: str, *,
     if end_offset is not None:
         entry["end_offset"] = end_offset
     if operation_ids:
-        entry["affected_operation_ids_sample"] = list(operation_ids[:_ARCHIVE_ERROR_SAMPLE_LIMIT])
+        entry["affected_operation_ids_sample"] = list(operation_ids[:_ARCHIVE_ERROR_SAMPLE_COUNT])
     return entry
 
 
@@ -636,64 +772,156 @@ def _probe_segment_cache(owner_root: Path, segment: dict) -> tuple[str, object]:
 
 # 函数用途: 写入不可变已核验段缓存并按配置规模执行有界 LRU 淘汰。
 def _store_verified_segment(root: Path, segment: _VerifiedSegment) -> None:
-    global _SEGMENT_CACHE_MEMBERS
     max_segments = max(16, default_config_int("background_owner_workers") * 4)
     max_members = max(4096, default_config_int("retention_scan_slice_entries") * 256)
     cache_key = (str(root), segment.relative_path, segment.sha256, segment.bytes, segment.rows)
     with _SEGMENT_CACHE_LOCK:
+        _PARTIAL_SEGMENT_CACHE.pop(cache_key, None)
         previous = _SEGMENT_PROOF_CACHE.pop(cache_key, None)
         if previous is not None:
-            _SEGMENT_CACHE_MEMBERS -= len(previous.members)
+            _SEGMENT_CACHE_STATE["members"] -= len(previous.members)
         _SEGMENT_PROOF_CACHE[cache_key] = segment
-        _SEGMENT_CACHE_MEMBERS += len(segment.members)
+        _SEGMENT_CACHE_STATE["members"] += len(segment.members)
         while len(_SEGMENT_PROOF_CACHE) > max_segments or (
-                max_members < _SEGMENT_CACHE_MEMBERS and len(_SEGMENT_PROOF_CACHE) > 1):
+                max_members < _SEGMENT_CACHE_STATE["members"] and len(_SEGMENT_PROOF_CACHE) > 1):
             _, evicted = _SEGMENT_PROOF_CACHE.popitem(last=False)
-            _SEGMENT_CACHE_MEMBERS -= len(evicted.members)
+            _SEGMENT_CACHE_STATE["members"] -= len(evicted.members)
 
 
-# 函数用途: 在写锁外调用统一段校验器读取并解析冷档段成员，返回 (已核验段或 None, 错误或 None, 读盘字节)。
-def verify_runtime_segment(owner_root: Path, segment: dict) -> tuple[_VerifiedSegment | None, dict | None, int]:
+# 函数用途: 保存未读完的分片核验进度（按文件身份复核，有界 LRU 淘汰）。
+def _store_partial_segment(root: Path, partial: _PartialSegmentState) -> None:
+    max_segments = max(16, default_config_int("background_owner_workers") * 4)
+    cache_key = (str(root), partial.relative_path, partial.sha256, partial.bytes, partial.rows)
+    with _SEGMENT_CACHE_LOCK:
+        _PARTIAL_SEGMENT_CACHE[cache_key] = partial
+        _PARTIAL_SEGMENT_CACHE.move_to_end(cache_key)
+        while len(_PARTIAL_SEGMENT_CACHE) > max_segments:
+            _PARTIAL_SEGMENT_CACHE.popitem(last=False)
+
+
+# 函数用途: 按快速预检从操作结果 JSON 中取出外置正文回执（仅在含 externalized 字样时解析 JSON）。
+def _expected_externalized_receipt(payload: dict) -> dict | None:
+    raw_outcome = payload.get("outcome_json")
+    if not isinstance(raw_outcome, str) or '"externalized"' not in raw_outcome:
+        return None
+    try:
+        outcome = json.loads(raw_outcome)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(outcome, dict):
+        return None
+    result = outcome.get("result")
+    if not isinstance(result, dict):
+        return None
+    ext = result.get("externalized")
+    return ext if isinstance(ext, dict) else None
+
+
+# 函数用途: 校验冷段单行内与操作绑定的外置正文完整性，区分 missing:true 与可恢复完整正文。
+def _verify_segment_line(rel: str, raw_line: bytes, members: dict[int, str],
+                         verified_blobs: dict[int, str],
+                         incomplete_bodies: dict[int, tuple[str, str]]) -> None:
+    from ..user_space.storage_migration import StorageMigrationError
+
+    try:
+        record = json.loads(raw_line)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
+                                    f"segment {rel} line JSON invalid: {exc}") from exc
+    if not isinstance(record, dict):
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"segment {rel} line is not an object")
+    offset = record.get("source_offset")
+    payload = record.get("payload")
+    op_id = payload.get("operation_id") if isinstance(payload, dict) else None
+    if type(offset) is not int or offset <= 0 or not isinstance(op_id, str) or not op_id:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
+                                    f"segment {rel} line missing valid source_offset or operation_id")
+    ext = _expected_externalized_receipt(payload)
+    if "result_blob" in record:
+        blob = record["result_blob"]
+        if (not isinstance(blob, dict) or not isinstance(blob.get("ref"), str)
+                or not (isinstance(blob.get("text"), str) or isinstance(blob.get("base64"), str)
+                        or blob.get("missing") is True)):
+            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
+                                        f"segment {rel} line has unreadable result_blob record")
+        blob_ref = blob["ref"]
+        digest = blob_ref[7:] if blob_ref.startswith("sha256:") else ""
+        ext_ref = ext.get("ref") if ext is not None else None
+        if not _HEX64.fullmatch(digest):
+            incomplete_bodies[offset] = ("result_body_invalid", blob_ref)
+        elif ext_ref is not None and blob_ref != ext_ref:
+            incomplete_bodies[offset] = ("result_body_ref_mismatch", str(ext_ref))
+        elif blob.get("missing") is True:
+            incomplete_bodies[offset] = ("result_body_missing", blob_ref)
+        else:
+            raw_bytes: bytes | None = None
+            if isinstance(blob.get("text"), str):
+                raw_bytes = blob["text"].encode("utf-8")
+            elif isinstance(blob.get("base64"), str):
+                try:
+                    raw_bytes = base64.b64decode(blob["base64"], validate=True)
+                except (ValueError, binascii.Error):
+                    raw_bytes = None
+            body_ok = raw_bytes is not None and hashlib.sha256(raw_bytes).hexdigest() == digest
+            if body_ok and ext is not None and type(ext.get("bytes")) is int:
+                body_ok = len(raw_bytes) == ext["bytes"]
+            if (body_ok and isinstance(blob.get("text"), str) and ext is not None
+                    and isinstance(ext.get("fields"), list) and ext["fields"]):
+                try:
+                    parsed_body = json.loads(raw_bytes)
+                except (ValueError, UnicodeDecodeError):
+                    body_ok = False
+                else:
+                    body_ok = (isinstance(parsed_body, dict)
+                               and sorted(parsed_body) == sorted(str(f) for f in ext["fields"]))
+            if body_ok:
+                verified_blobs[offset] = blob_ref
+            else:
+                incomplete_bodies[offset] = ("result_body_corrupt", blob_ref)
+    elif ext is not None:
+        incomplete_bodies[offset] = ("result_body_missing", str(ext.get("ref") or ""))
+    members[offset] = op_id
+
+
+# 函数用途: 在写锁外按字节与时间预算可续作地核验冷档段成员，返回 (已核验段或 None, 错误或 None, 本次读盘字节, 是否因预算暂停)。
+def verify_runtime_segment_slice(owner_root: Path, segment: dict, *, max_bytes: int | None = None,
+                                 deadline: float | None = None) -> tuple[_VerifiedSegment | None, dict | None, int, bool]:
     from ..user_space.storage_migration import StorageMigrationError, verify_segment
 
     probe_status, probe_payload = _probe_segment_cache(owner_root, segment)
     if probe_status == "hit":
-        return probe_payload, None, 0
+        return probe_payload, None, 0, False
     if probe_status == "error":
-        return None, probe_payload, 0
+        return None, probe_payload, 0, False
 
+    if (max_bytes is not None and max_bytes <= 0) or (deadline is not None and time.monotonic() >= deadline):
+        return None, None, 0, True
+
+    file_identity = probe_payload
     rel = str(segment["relative_path"])
     sha = str(segment["sha256"])
     expected_bytes = int(segment["bytes"])
     expected_rows = int(segment["rows"])
     root = Path(owner_root).resolve()
-    members: dict[int, str] = {}
+    cache_key = (str(root), rel, sha, expected_bytes, expected_rows)
+    with _SEGMENT_CACHE_LOCK:
+        partial = _PARTIAL_SEGMENT_CACHE.pop(cache_key, None)
+    if partial is None or partial.file_identity != file_identity:
+        partial = _PartialSegmentState(
+            relative_path=rel, file_identity=file_identity, sha256=sha,
+            bytes=expected_bytes, rows=expected_rows, slice_state={},
+            members={}, verified_blobs={}, incomplete_bodies={},
+        )
+    prev_offset = int(partial.slice_state.get("offset") or 0)
 
     def collect_line(raw_line: bytes) -> None:
-        try:
-            record = json.loads(raw_line)
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
-                                        f"segment {rel} line JSON invalid: {exc}") from exc
-        if not isinstance(record, dict):
-            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"segment {rel} line is not an object")
-        offset = record.get("source_offset")
-        payload = record.get("payload")
-        op_id = payload.get("operation_id") if isinstance(payload, dict) else None
-        if type(offset) is not int or offset <= 0 or not isinstance(op_id, str) or not op_id:
-            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
-                                        f"segment {rel} line missing valid source_offset or operation_id")
-        if "result_blob" in record:
-            blob = record["result_blob"]
-            if (not isinstance(blob, dict) or not isinstance(blob.get("ref"), str)
-                    or not (isinstance(blob.get("text"), str) or isinstance(blob.get("base64"), str)
-                            or blob.get("missing") is True)):
-                raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID",
-                                            f"segment {rel} line has unreadable result_blob record")
-        members[offset] = op_id
+        _verify_segment_line(rel, raw_line, partial.members, partial.verified_blobs, partial.incomplete_bodies)
 
     try:
-        verified = verify_segment(root, segment, on_line=collect_line)
+        verified = verify_segment(
+            root, segment, on_line=collect_line,
+            slice_state=partial.slice_state, max_bytes=max_bytes, deadline=deadline,
+        )
     except StorageMigrationError as exc:
         reason = "segment_missing" if exc.code == "STORAGE_MIGRATION_SEGMENT_MISSING" else (
             "segment_digest_mismatch" if exc.code == "STORAGE_MIGRATION_SEGMENT_MISMATCH" else "segment_invalid")
@@ -704,24 +932,104 @@ def verify_runtime_segment(owner_root: Path, segment: dict) -> tuple[_VerifiedSe
             first_offset=segment.get("first_offset") if type(segment.get("first_offset")) is int else None,
             end_offset=segment.get("end_offset") if type(segment.get("end_offset")) is int else None,
         )
-        return None, err, 0 if exc.code == "STORAGE_MIGRATION_SEGMENT_MISSING" else expected_bytes
+        read_now = max(0, int(partial.slice_state.get("offset") or 0) - prev_offset)
+        return None, err, 0 if exc.code == "STORAGE_MIGRATION_SEGMENT_MISSING" else (read_now or expected_bytes), False
 
-    file_identity = verified["file_identity"]
+    bytes_read = int(verified.get("bytes_read", max(0, int(partial.slice_state.get("offset") or 0) - prev_offset)))
+    if not verified.get("complete", True):
+        _store_partial_segment(root, partial)
+        return None, None, bytes_read, True
+
+    verified_identity = verified["file_identity"]
     try:
         post_info = os.lstat(root / rel)
     except OSError as exc:
         return None, _archive_error("STORAGE_MIGRATION_SEGMENT_MISSING", rel, "segment_missing",
-                                    f"segment {rel} disappeared during verification: {exc}"), expected_bytes
-    if (post_info.st_dev, post_info.st_ino, post_info.st_size, post_info.st_mtime_ns) != file_identity:
+                                    f"segment {rel} disappeared during verification: {exc}"), bytes_read, False
+    if (post_info.st_dev, post_info.st_ino, post_info.st_size, post_info.st_mtime_ns) != verified_identity:
         return None, _archive_error("STORAGE_MIGRATION_SEGMENT_MISMATCH", rel, "segment_changed_during_verify",
-                                    f"segment {rel} changed during verification"), expected_bytes
+                                    f"segment {rel} changed during verification"), bytes_read, False
 
     proof = _VerifiedSegment(
-        relative_path=rel, file_identity=file_identity, sha256=sha,
-        bytes=expected_bytes, rows=expected_rows, members=members,
+        relative_path=rel, file_identity=verified_identity, sha256=sha,
+        bytes=expected_bytes, rows=expected_rows, members=partial.members,
+        verified_blobs=partial.verified_blobs, incomplete_bodies=partial.incomplete_bodies,
     )
     _store_verified_segment(root, proof)
-    return proof, None, expected_bytes
+    return proof, None, bytes_read, False
+
+
+# 函数用途: 在写锁外调用统一段校验器读取并解析冷档段成员，返回 (已核验段或 None, 错误或 None, 读盘字节)。
+def verify_runtime_segment(owner_root: Path, segment: dict) -> tuple[_VerifiedSegment | None, dict | None, int]:
+    proof, err, bytes_read, _deferred = verify_runtime_segment_slice(owner_root, segment)
+    return proof, err, bytes_read
+
+
+# 函数用途: 分片扫描历史已发布冷段中的 missing:true 记录，供迁移编排器发现并补封已恢复的旧段正文。
+def scan_legacy_missing_blobs_slice(owner_root: Path, *, scan_state: object, revision: object,
+                                    manifest_id: object, max_bytes: int,
+                                    deadline: float) -> tuple[dict, dict[str, str]]:
+    from .repository import RuntimeRepository
+
+    owner_root = Path(owner_root)
+    db_path = runtime_db_path(owner_root)
+    done_state = {"rev": revision, "manifest": manifest_id, "done": True}
+    if not db_path.is_file():
+        return done_state, {}
+    hot_blobs: dict[int, str] = {}
+    repo = RuntimeRepository(db_path, read_only=True)
+    with repo._runtime_connection() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='tool_operation_result_blobs'").fetchone() is None:
+            return done_state, {}
+        for rid, bref in conn.execute(
+            "SELECT t.rowid, b.blob_ref FROM tool_operation_result_blobs b "
+            "JOIN tool_operations t ON t.operation_id = b.operation_id"
+        ).fetchall():
+            if type(rid) is int and rid > 0 and isinstance(bref, str) and bref.startswith("sha256:"):
+                hot_blobs[rid] = bref
+    if not hot_blobs:
+        return done_state, {}
+    view = load_runtime_archive_view(owner_root)
+    if view is None or view.manifest_error is not None or not view.segments:
+        return done_state, {}
+    hot_rowids = set(hot_blobs)
+    candidates = [
+        seg for seg in view.segments
+        if not (type(seg.get("first_offset")) is int and type(seg.get("end_offset")) is int)
+        or any(seg["first_offset"] <= rid <= seg["end_offset"] for rid in hot_rowids)
+    ]
+    if (isinstance(scan_state, dict) and scan_state.get("rev") == revision
+            and scan_state.get("manifest") == manifest_id and not scan_state.get("done")):
+        idx = max(0, int(scan_state.get("next_idx") or 0))
+        found = dict(scan_state.get("found") or {})
+        verified_full = set(scan_state.get("verified_full") or ())
+    else:
+        idx = 0
+        found = {}
+        verified_full = set()
+    bytes_used = 0
+    while idx < len(candidates):
+        rem_bytes = max(0, max_bytes - bytes_used)
+        v_seg, _v_err, bytes_read, deferred = verify_runtime_segment_slice(
+            owner_root, candidates[idx], max_bytes=rem_bytes, deadline=deadline,
+        )
+        bytes_used += bytes_read
+        if deferred:
+            return {
+                "rev": revision, "manifest": manifest_id, "done": False,
+                "next_idx": idx, "found": found, "verified_full": sorted(verified_full),
+            }, {k: v for k, v in found.items() if int(k) not in verified_full}
+        if v_seg is not None:
+            for rid in v_seg.incomplete_bodies:
+                if rid in hot_blobs:
+                    found[str(rid)] = hot_blobs[rid]
+            for rid, bref in v_seg.verified_blobs.items():
+                if hot_blobs.get(rid) == bref:
+                    verified_full.add(rid)
+        idx += 1
+    final_found = {k: v for k, v in found.items() if int(k) not in verified_full}
+    return done_state, final_found
 
 
 # 函数用途: 累计单段故障的影响行数、偏移边界与样本操作 ID。
@@ -740,7 +1048,7 @@ def _record_segment_error(errors_by_key: dict[tuple[str, str], dict], err: dict,
     existing["first_offset"] = min(existing.get("first_offset", rowid), rowid)
     existing["end_offset"] = max(existing.get("end_offset", rowid), rowid)
     sample = existing.setdefault("affected_operation_ids_sample", [])
-    if operation_id not in sample and len(sample) < _ARCHIVE_ERROR_SAMPLE_LIMIT:
+    if operation_id not in sample and len(sample) < _ARCHIVE_ERROR_SAMPLE_COUNT:
         sample.append(operation_id)
 
 
@@ -755,6 +1063,7 @@ def prepare_runtime_archive_batch(
     deadline: float | None = None,
     verified_cache: dict[str, tuple[_VerifiedSegment | None, dict | None]] | None = None,
     budget_state: dict | None = None,
+    expected_blob_refs: dict[int, str] | None = None,
 ) -> RuntimeArchiveBatchGuard:
     owner_root = Path(owner_root)
     local_cache = verified_cache if verified_cache is not None else {}
@@ -768,16 +1077,13 @@ def prepare_runtime_archive_batch(
         if rel in local_cache:
             cached_seg, cached_err = local_cache[rel]
             return cached_seg, cached_err, False
-        probe_status, _ = _probe_segment_cache(owner_root, seg)
-        if probe_status == "needs_read":
-            if budget["bytes"] > 0:
-                if (max_bytes is not None and budget["bytes"] >= max_bytes) or (
-                        deadline is not None and time.monotonic() >= deadline):
-                    return None, None, True
-            elif deadline is not None and time.monotonic() >= deadline:
-                return None, None, True
-        v_seg, v_err, bytes_read = verify_runtime_segment(owner_root, seg)
+        rem_bytes = None if max_bytes is None else max(0, max_bytes - budget["bytes"])
+        v_seg, v_err, bytes_read, deferred = verify_runtime_segment_slice(
+            owner_root, seg, max_bytes=rem_bytes, deadline=deadline,
+        )
         budget["bytes"] += bytes_read
+        if deferred:
+            return None, None, True
         local_cache[rel] = (v_seg, v_err)
         return v_seg, v_err, False
 
@@ -804,7 +1110,9 @@ def prepare_runtime_archive_batch(
 
         verified_proof = None
         last_error = None
+        body_incomplete_err = None
         hit_budget = False
+        expected_ref = expected_blob_refs.get(rowid) if expected_blob_refs is not None else None
         for group in (bounded, unbounded):
             for seg in group:
                 v_seg, v_err, deferred = check_segment(seg)
@@ -812,6 +1120,30 @@ def prepare_runtime_archive_batch(
                     hit_budget = True
                     break
                 if v_seg is not None and v_seg.members.get(rowid) == operation_id:
+                    incomplete = v_seg.incomplete_bodies.get(rowid)
+                    if incomplete is not None:
+                        reason_code, missing_ref = incomplete
+                        if body_incomplete_err is None:
+                            code = ("STORAGE_MIGRATION_SEGMENT_MISSING"
+                                    if reason_code == "result_body_missing"
+                                    else "STORAGE_MIGRATION_SEGMENT_MISMATCH")
+                            body_incomplete_err = _archive_error(
+                                code, v_seg.relative_path, reason_code,
+                                f"archive segment {v_seg.relative_path} lacks verifiable full body "
+                                f"for {operation_id} ({missing_ref})",
+                                first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,),
+                            )
+                        continue
+                    if expected_ref is not None and v_seg.verified_blobs.get(rowid) != expected_ref:
+                        if body_incomplete_err is None:
+                            body_incomplete_err = _archive_error(
+                                "STORAGE_MIGRATION_SEGMENT_MISMATCH", v_seg.relative_path,
+                                "result_body_ref_mismatch",
+                                f"archive segment {v_seg.relative_path} does not hold expected blob "
+                                f"{expected_ref} for {operation_id}",
+                                first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,),
+                            )
+                        continue
                     verified_proof = ("verified", "", (v_seg.relative_path, v_seg.file_identity, operation_id))
                     break
                 if v_err is not None and last_error is None:
@@ -824,12 +1156,15 @@ def prepare_runtime_archive_batch(
             break
         if verified_proof is not None:
             row_verdicts[rowid] = verified_proof
+        elif body_incomplete_err is not None and cold_required:
+            row_verdicts[rowid] = ("keep", "archive_body_missing", body_incomplete_err)
+            _record_segment_error(errors_by_key, body_incomplete_err, rowid, operation_id)
         elif last_error is not None:
             reason = ("archive_segment_missing" if last_error["code"] == "STORAGE_MIGRATION_SEGMENT_MISSING"
                       else "archive_segment_mismatch")
             row_verdicts[rowid] = ("keep", reason, last_error)
             _record_segment_error(errors_by_key, last_error, rowid, operation_id)
-        elif formally_retired and not cold_required:
+        elif (body_incomplete_err is not None or formally_retired) and not cold_required:
             row_verdicts[rowid] = ("retired", "", None)
         else:
             ref_path = str((bounded or unbounded)[0].get("relative_path") or "/".join(_MANIFEST_PARTS))

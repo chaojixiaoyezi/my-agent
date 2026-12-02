@@ -276,13 +276,18 @@ def _resolve_binding(target: str | None) -> Callable | None:
 
 
 # LLM: 只认 owner 内、含日期目录、非链接的普通文件；按全文 SHA-256 与行数独立复核，不信任域入口自报。
-# 函数用途: 独立核验一个封存段并返回规范化记录；可选按行回调，在同一次顺序读取中提取成员。
-def verify_segment(owner_root: Path, segment: object, *, on_line: Callable[[bytes], None] | None = None) -> dict:
+# 函数用途: 独立核验一个封存段并返回规范化记录；可选按行回调，在同一次顺序读取中提取成员，并支持按字节/时间预算分片续跑。
+def verify_segment(owner_root: Path, segment: object, *, on_line: Callable[[bytes], None] | None = None,
+                   slice_state: dict | None = None, max_bytes: int | None = None,
+                   deadline: float | None = None) -> dict:
     if not isinstance(segment, dict) or not isinstance(segment.get("relative_path"), str):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment record shape")
     expected_bytes = segment.get("bytes") if type(segment.get("bytes")) is int else None
     record = _digest_owner_file(owner_root, segment["relative_path"], dated=True,
-                                expected_bytes=expected_bytes, on_line=on_line)
+                                expected_bytes=expected_bytes, on_line=on_line,
+                                slice_state=slice_state, max_bytes=max_bytes, deadline=deadline)
+    if not record.get("complete", True):
+        return record
     size, rows = record["bytes"], record["rows"]
     if segment.get("sha256") != record["sha256"] or segment.get("bytes", size) != size or segment.get("rows", rows) != rows:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"segment {record['relative_path']} does not match its receipt")
@@ -292,10 +297,13 @@ def verify_segment(owner_root: Path, segment: object, *, on_line: Callable[[byte
     return record
 
 
-# 函数用途: 复核 owner 内一个普通文件（相对路径、不越界、非链接，可要求日期目录），返回摘要、字节数、行数与文件身份。
+# 函数用途: 复核 owner 内一个普通文件（相对路径、不越界、非链接，可要求日期目录），返回摘要、字节数、行数与文件身份；支持分片续读。
 def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool,
                        expected_bytes: int | None = None,
-                       on_line: Callable[[bytes], None] | None = None) -> dict:
+                       on_line: Callable[[bytes], None] | None = None,
+                       slice_state: dict | None = None,
+                       max_bytes: int | None = None,
+                       deadline: float | None = None) -> dict:
     root = Path(owner_root).resolve()
     relative = Path(relative_path)
     if relative.is_absolute() or ".." in relative.parts or not relative.parts:
@@ -315,25 +323,56 @@ def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool,
         kind = "short" if info.st_size < expected_bytes else "oversized"
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
                                     f"segment {relative.as_posix()} is {kind}: {info.st_size} != {expected_bytes}")
-    digest = hashlib.sha256()
-    rows = 0
-    size = 0
-    pending = bytearray()
+    file_identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    resumable = slice_state is not None or max_bytes is not None or deadline is not None
+    state = slice_state if slice_state is not None else {}
+    if state.get("file_identity") != file_identity:
+        state.clear()
+        state.update(file_identity=file_identity, offset=0, digest=hashlib.sha256(), rows=0, pending=bytearray())
+    if resumable and ((max_bytes is not None and max_bytes <= 0)
+                      or (deadline is not None and time.monotonic() >= deadline)):
+        return {"relative_path": relative.as_posix(), "complete": False, "bytes": 0, "bytes_read": 0,
+                "file_identity": file_identity}
+    digest = state["digest"]
+    pending = state["pending"]
     try:
         descriptor = open_readonly_file_beneath(root, tuple(relative.parts))
     except FileNotFoundError as exc:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISSING", f"{type(exc).__name__}: {exc}") from exc
     except (NoFollowPathError, OSError) as exc:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"{type(exc).__name__}: {exc}") from exc
+    bytes_this_call = 0
     with os.fdopen(descriptor, "rb") as handle:
         opened = os.fstat(handle.fileno())
         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
             raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
                                         f"segment {relative.as_posix()} changed before verification")
-        while chunk := handle.read(_SEGMENT_READ_CHUNK_BYTES):
+        if state["offset"] > 0:
+            handle.seek(state["offset"])
+        while True:
+            if expected_bytes is not None and state["offset"] >= expected_bytes:
+                # 已到预期结尾：复核实际文件大小未增长再结束，避免截短/追加漏检。
+                if os.fstat(handle.fileno()).st_size != expected_bytes:
+                    raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                                                f"segment {relative.as_posix()} changed during verification")
+                break
+            chunk_limit = _SEGMENT_READ_CHUNK_BYTES
+            if max_bytes is not None:
+                remaining = max_bytes - bytes_this_call
+                if remaining <= 0:
+                    return {"relative_path": relative.as_posix(), "complete": False, "bytes": bytes_this_call,
+                            "bytes_read": bytes_this_call, "file_identity": file_identity}
+                chunk_limit = min(chunk_limit, remaining)
+            if deadline is not None and bytes_this_call > 0 and time.monotonic() >= deadline:
+                return {"relative_path": relative.as_posix(), "complete": False, "bytes": bytes_this_call,
+                        "bytes_read": bytes_this_call, "file_identity": file_identity}
+            chunk = handle.read(chunk_limit)
+            if not chunk:
+                break
+            bytes_this_call += len(chunk)
+            state["offset"] += len(chunk)
             digest.update(chunk)
-            rows += chunk.count(b"\n")
-            size += len(chunk)
+            state["rows"] += chunk.count(b"\n")
             if on_line is not None:
                 pending.extend(chunk)
                 start = 0
@@ -345,8 +384,8 @@ def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool,
         if on_line is not None and pending:
             raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
                                         f"segment {relative.as_posix()} ends with an incomplete line")
-    return {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": size, "rows": rows,
-            "file_identity": (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)}
+    return {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": state["offset"],
+            "rows": state["rows"], "bytes_read": bytes_this_call, "file_identity": file_identity, "complete": True}
 
 
 # LLM: 原像由调度域一次性留存、永不覆盖；这里取其回执并独立复核字节摘要，失败只记错误、不影响各域推进。
@@ -491,8 +530,17 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     staged_view = _valid_staged(saved, small)
     durable_baseline = saved["caught_up"] if "caught_up" in saved else small.get("caught_up")
     preimage_pending = domain == "scheduler" and not facts.get("store_snapshot") and _store_present(owner_root)
-    if (_covered(staged_view["progress"] if staged_view else small) and small.get("error") is None
+    covered_and_clean = _covered(staged_view["progress"] if staged_view else small) and small.get("error") is None
+    backfill_due = False
+    runtime_legacy_missing: dict[str, str] = {}
+    if domain == "runtime" and covered_and_clean:
+        backfill_due, runtime_legacy_missing, checkpoint, checkpoint_identity = _check_runtime_backfill_due(
+            owner_root, checkpoint, checkpoint_identity, facts, small, max_bytes=max_bytes,
+            deadline=started_wall + slice_seconds,
+        )
+    if (covered_and_clean
             and not preimage_pending
+            and not backfill_due
             and not _catch_up_due(key, domain, signature, current, max_bytes, durable_baseline)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
         retired, retire_error = 0, None
@@ -513,6 +561,12 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     staged = _valid_staged(saved, previous)
     stale = _stale_open(domain, saved, staged, previous)
     effective = {**previous, **staged["progress"]} if staged else previous
+    if domain == "runtime" and runtime_legacy_missing:
+        domain_state = dict(effective.get("domain_state") or {"pending_rowids": []})
+        merged_missing = {**runtime_legacy_missing, **(domain_state.get("missing_blobs") or {})}
+        if merged_missing:
+            domain_state["missing_blobs"] = merged_missing
+        effective = {**effective, "domain_state": domain_state}
     opened = [dict(item) for item in staged["open"]] if staged else []
     with _STATE_LOCK:
         last_signature = _SOURCE_SIGNATURES.get((key, domain))
@@ -680,7 +734,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                      effective_budget=budget, updated_at=current, publish_seq=seq)
         if resume is not None:
             entry["last_resume"] = resume
-        checkpoint_updates = {"staged": None, "caught_up": baseline}
+        checkpoint_updates = {"staged": None, "caught_up": baseline, "legacy_missing_blobs": None}
     else:
         staged_changed = bool(new_parts) or any(effective.get(name) != progress.get(name) for name in _DURABLE_FIELDS)
         if staged_changed or durable_baseline != baseline or stale:
@@ -914,16 +968,46 @@ def _write_checkpoint(owner_root: Path, checkpoint: dict) -> tuple | None:
     return identity
 
 
-# 函数用途: 复制检查点并更新某域的条目（staged 为 None 即删除暂存块）。
+# 函数用途: 复制检查点并更新某域的条目（staged/legacy_missing_blobs 为 None 即清除）。
 def _with_domain(checkpoint: dict, domain: str, updates: dict) -> dict:
     copied = json.loads(json.dumps(checkpoint))
     entry = copied.setdefault("domains", {}).setdefault(domain, {})
     for name, value in updates.items():
-        if name == "staged" and value is None:
-            entry.pop("staged", None)
+        if name in ("staged", "legacy_missing_blobs") and value is None:
+            entry.pop(name, None)
         else:
             entry[name] = value
     return copied
+
+
+# 函数用途: 检查运行域是否需要为先前记录 missing:true 且现已恢复的热外置正文执行补封。
+def _check_runtime_backfill_due(owner_root: Path, checkpoint: dict, checkpoint_identity: tuple | None,
+                                facts: dict, small: dict, *, max_bytes: int,
+                                deadline: float) -> tuple[bool, dict[str, str], dict, tuple | None]:
+    from ..runtime_db.runtime_archive import (
+        has_restorable_missing_blobs,
+        scan_legacy_missing_blobs_slice,
+    )
+
+    known_missing = dict(small.get("missing_blobs") or {})
+    saved_runtime = (checkpoint.get("domains") or {}).get("runtime") or {}
+    scan_state = saved_runtime.get("missing_scan")
+    manifest_id = facts.get("manifest")
+    revision = facts.get("revision")
+    legacy_missing = dict(saved_runtime.get("legacy_missing_blobs") or {})
+    if (not isinstance(scan_state, dict) or scan_state.get("rev") != revision
+            or scan_state.get("manifest") != manifest_id or not scan_state.get("done")):
+        updated_scan, found_legacy = scan_legacy_missing_blobs_slice(
+            owner_root, scan_state=scan_state, revision=revision, manifest_id=manifest_id,
+            max_bytes=max_bytes, deadline=deadline,
+        )
+        legacy_missing = found_legacy
+        updates = {"missing_scan": updated_scan, "legacy_missing_blobs": found_legacy if found_legacy else None}
+        checkpoint = _with_domain(checkpoint, "runtime", updates)
+        checkpoint_identity = _write_checkpoint(owner_root, checkpoint)
+    combined = {**legacy_missing, **known_missing}
+    due = bool(combined) and has_restorable_missing_blobs(owner_root, combined)
+    return due, legacy_missing, checkpoint, checkpoint_identity
 
 
 # 函数用途: 清单发布之后同步检查点：本域条目更新、待删意图、轮转游标与新清单的小事实，并把游标记进进程内检查点。
@@ -949,6 +1033,10 @@ def _facts_of(manifest: dict, identity: tuple | None) -> dict:
             if name == "runtime":
                 floors = [floor for floor in map(_seal_floor, record.get("sealed_segments", [])) if floor is not None]
                 domains[name]["retire_from"] = min(floors) if floors else None
+                ds = record.get("domain_state")
+                missing = ds.get("missing_blobs") if isinstance(ds, dict) else None
+                if isinstance(missing, dict) and missing:
+                    domains[name]["missing_blobs"] = dict(missing)
     return {"manifest": None if identity is None else list(identity), "revision": manifest.get("revision"),
             "store_snapshot": bool(manifest.get("store_snapshot")),
             "cursor": (manifest.get("cursor") or {}).get("next_domain"), "domains": domains}

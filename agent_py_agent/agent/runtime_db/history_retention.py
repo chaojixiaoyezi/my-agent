@@ -538,6 +538,28 @@ def _preview_retire_candidates(conn, *, cutoff: float, max_rows: int, archived_t
     return candidates, used_first_frontier
 
 
+# 函数用途: 批量查询候选操作当前登记在热库里的外置正文引用 (rowid -> blob_ref)，供冷档核验正文绑定。
+def _preview_expected_blob_refs(conn, preview: list[tuple[int, str, float, int]]) -> dict[int, str]:
+    if not preview:
+        return {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='tool_operation_result_blobs'").fetchone() is None:
+        return {}
+    op_to_rowid = {op: rowid for rowid, op, _, _ in preview}
+    refs: dict[int, str] = {}
+    ops = tuple(op_to_rowid)
+    for start in range(0, len(ops), 500):
+        chunk = ops[start:start + 500]
+        slots = ",".join("?" for _ in chunk)
+        for op_id, blob_ref in conn.execute(
+            f"SELECT operation_id, blob_ref FROM tool_operation_result_blobs WHERE operation_id IN ({slots})",
+            chunk,
+        ).fetchall():
+            if isinstance(blob_ref, str) and blob_ref:
+                refs[op_to_rowid[op_id]] = blob_ref
+    return refs
+
+
 # LLM: S2-6：先跑一遍影子周期（只沿 rowid 单调前沿判定一次、只记账不删），完整跑完后才切到删除模式。
 #   影子周期与随后的第一个删除周期在静止数据上给出同一组行（数量与集合摘要都记在 metadata 的周期报告里）。
 #   删除模式沿瘦身同款的老化窗口加单调前沿扫描，近期或暂受保护的行在之后的轮次复判；删除时同一事务写墓碑
@@ -561,7 +583,9 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
             preview, used_first = _preview_retire_candidates(
                 conn, cutoff=cutoff, max_rows=max_rows, archived_through=archived_through, unarchived=unarchived)
             archive_guard = prepare_runtime_archive_batch(
-                Path(owner_home), view, [(r, op, st) for r, op, st, _ in preview], audit_cutoff=audit_cutoff)
+                Path(owner_home), view, [(r, op, st) for r, op, st, _ in preview],
+                audit_cutoff=audit_cutoff, expected_blob_refs=_preview_expected_blob_refs(conn, preview),
+            )
             if archive_guard.budget_stop_index is not None and archive_guard.budget_stop_index > 0 and not used_first:
                 max_rows = max(1, preview[archive_guard.budget_stop_index][3] - 1)
     with _history_transaction(conn):
@@ -1030,6 +1054,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                 owner_root, archive_view, [(r, op, st) for r, op, st, _ in preview],
                 audit_cutoff=audit_cutoff, max_bytes=step_budget.max_bytes, deadline=step_budget.deadline,
                 verified_cache=verified_segment_cache, budget_state=archive_budget_state,
+                expected_blob_refs=_preview_expected_blob_refs(conn, preview),
             )
             for err in current_archive_guard.errors_by_key.values():
                 protected_in_err = tuple(
