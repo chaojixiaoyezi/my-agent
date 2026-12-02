@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -61,16 +62,33 @@ def _period(created_at) -> str:
     return "1970-01"
 
 
-# 函数用途: 读取并校验一份外置正文；缺失或摘要不符时如实标注，不伪造内容。
+# 类用途: 引用的外置正文此刻读不出或校验不符（未了结的封存义务），本片停在该行之前。
+class _BodyUnavailable(Exception):
+    pass
+
+
+# LLM: Astra-1 B2-RUNTIME-01：读失败（EIO、链接被拒等）或摘要不符不能记成“缺失”——否则续点越过该行，之后热行删除、
+#   blob 回收会毁掉唯一的完整正文。这两种情况抛出 _BodyUnavailable，由调用方停片报错、保留原行与引用、下片重试；
+#   只有文件确实不存在（ENOENT，正文早已丢失，再等也回不来）才如实记 missing，封存不会让任何现存内容变少。
+# 函数用途: 读取并按摘要校验一份外置正文，返回冷档里随行携带的正文记录。
 def _blob_record(owner_root: Path, ref: str) -> dict:
-    digest = ref[7:] if ref.startswith("sha256:") else ""
+    digest = ref[7:] if isinstance(ref, str) and ref.startswith("sha256:") else ""
+    if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+        raise _BodyUnavailable("invalid_reference")
     try:
-        data = read_bytes_beneath(owner_root, (*_BLOB_PARTS, digest[:2], digest + ".json")) if len(digest) == 64 else None
-    except OSError:
+        data = read_bytes_beneath(owner_root, (*_BLOB_PARTS, digest[:2], digest + ".json"))
+    except FileNotFoundError:
         data = None
-    if data is None or hashlib.sha256(data).hexdigest() != digest:
+    except OSError as exc:
+        raise _BodyUnavailable(f"unreadable:{type(exc).__name__}:{exc.errno}") from exc
+    if data is None:
         return {"ref": ref, "missing": True}
-    return {"ref": ref, "text": data.decode("utf-8")}
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise _BodyUnavailable("digest_mismatch")
+    try:
+        return {"ref": ref, "text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"ref": ref, "base64": base64.b64encode(data).decode("ascii")}
 
 
 # 函数用途: 把一组行写成一个封存段（同目录临时文件 → fsync → 改名 → fsync 目录），返回段描述。
@@ -133,7 +151,15 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                     break
                 line = {"payload": payload, "source_offset": rowid}
                 if ref:
-                    line["result_blob"] = _blob_record(owner_root, ref)
+                    try:
+                        line["result_blob"] = _blob_record(owner_root, ref)
+                    except _BodyUnavailable as exc:
+                        # 本片已有进展就先交付已封存的行，下一片从这一行开始并如实报错；不写这一行、续点不越过它。
+                        if not receipt["rows"]:
+                            receipt["error"] = {"code": "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE", "message": (
+                                f"operation {payload['operation_id']} result body {ref} not archived: {exc}")}
+                        blocked = True
+                        break
                 encoded = (json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 groups.setdefault(_period(payload["created_at"]), []).append((rowid, encoded))
                 highwater = rowid
@@ -146,6 +172,8 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
     for period in sorted(groups):
         receipt["new_segments"].append(_seal_segment(owner_root, generation, period, groups[period]))
     receipt.update(snapshot_end=snapshot_end, source_highwater=highwater, complete=highwater >= snapshot_end)
+    if receipt["error"] is not None:
+        return receipt
     # 热行删除只走 runtime_history 通道的删除合同（墓碑、代数高水位、活动 run 与 legal hold 校验），且只删清单已发布续点
     #   之下的行；这里只做有界页回收，把删除腾出的空闲页还给文件系统。
     if not receipt["yielded"] and time.monotonic() < deadline and not should_yield():

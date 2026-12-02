@@ -1,6 +1,7 @@
 """B2 rtdb（A02）：runtime 域无损冷档一步、清单续点读取、迁移开启时的热行处理与有界页回收事实。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -247,3 +248,69 @@ def test_page_reclaim_facts_are_bounded_by_the_configured_limit(owner):
     with closing(sqlite3.connect(home.owner_home_dir / "runtime.db")) as other:
         assert other.execute("PRAGMA freelist_count").fetchone()[0] == facts["eligible_freelist_before"] - facts[
             "pages_released"]
+
+
+def test_unreadable_body_blocks_the_row_until_a_verified_copy_is_sealed(owner, monkeypatch):
+    home, conn = owner
+    _tool(conn, 0, created=1_000.0)
+    blob = _externalized(conn, home, 1)
+    conn.execute("UPDATE tool_operations SET created_at=1001, settled_at=1002 WHERE operation_id='op-0001'")
+    _tool(conn, 2, created=1_002.0)
+    conn.commit()
+    source, refs = _source(conn), dict(conn.execute("SELECT operation_id,blob_ref FROM tool_operation_result_blobs"))
+    real_read, failures = archive.read_bytes_beneath, []
+
+    def flaky_read(root, parts, **kwargs):
+        if parts[-1] == blob.digest + ".json" and not failures:
+            failures.append(parts)
+            raise OSError(errno.EIO, "injected EIO")
+        return real_read(root, parts, **kwargs)
+
+    monkeypatch.setattr(archive, "read_bytes_beneath", flaky_read)
+    run = lambda state: archive.advance_runtime_archive_slice(  # noqa: E731
+        home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20, deadline=time.monotonic() + 60,
+        should_yield=NEVER)
+    first = run({})
+    # 已有进展：先交付 op-0000，续点停在外置行之前，不报错也不完整。
+    assert first["error"] is None and first["rows"] == 1 and first["source_highwater"] == 1 and not first["complete"]
+    state = {key: first[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
+    failures.clear()
+    blocked = run(state)
+    assert blocked["error"]["code"] == "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE" and "op-0001" in blocked["error"]["message"]
+    assert blocked["rows"] == 0 and blocked["new_segments"] == [] and blocked["source_highwater"] == 1
+    assert not blocked["complete"] and "page_reclaim" not in blocked
+    # 原行、引用和正文文件都还在。
+    assert _source(conn) == source and dict(conn.execute(
+        "SELECT operation_id,blob_ref FROM tool_operation_result_blobs")) == refs
+    assert (home.owner_home_dir / "data" / "tool_operation_results" / blob.digest[:2] / (blob.digest + ".json")).is_file()
+    retried = run(state)
+    assert retried["error"] is None and retried["rows"] == 2 and retried["complete"]
+    lines = _lines(home, [first, retried])
+    carried = next(line for line in lines if line["payload"]["operation_id"] == "op-0001")["result_blob"]
+    assert hashlib.sha256(carried["text"].encode("utf-8")).hexdigest() == blob.digest
+    # 发布已校验续点后，常规保留通道删除热行并撤掉引用；冷档仍带着完整正文。
+    state = {key: retried[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
+    _manifest(home, {"source_generation": state["source_generation"], "source_highwater": state["source_highwater"]})
+    for _ in range(8):
+        retention.maintain_runtime_history_lane(StorageLaneRequest(
+            "runtime_history", home, 400 * DAY, {}, StorageLaneBudget(None, None, None), False, False, None, None))
+    remaining = _source(conn)
+    assert "op-0001" not in remaining and remaining["op-0002"] == source["op-0002"]
+    assert conn.execute("SELECT count(*) FROM tool_operation_result_blobs").fetchone()[0] == 0
+
+
+def test_corrupt_body_is_an_error_but_a_vanished_file_is_recorded_missing(owner):
+    home, conn = owner
+    blob = _externalized(conn, home, 0)
+    _tool(conn, 1)
+    conn.commit()
+    path = home.owner_home_dir / "data" / "tool_operation_results" / blob.digest[:2] / (blob.digest + ".json")
+    path.write_bytes(b"{}")
+    corrupt = archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert corrupt["error"]["code"] == "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE" and corrupt["rows"] == 0
+    path.unlink()
+    gone = archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10, max_bytes=1 << 20,
+                                                 deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert gone["error"] is None and gone["rows"] == 2
+    assert _lines(home, [gone])[0]["result_blob"] == {"ref": blob.ref, "missing": True}
