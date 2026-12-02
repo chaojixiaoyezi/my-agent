@@ -1448,6 +1448,44 @@ class SubagentRunIndex:
             pending = sum(1 for _ in self._scoped_pending_ids(db, scope_ids, request_key, active_only=True))
             return total, selected + pending
 
+    def scoped_activity_ids(self, scope_ids, request_key: str, *, recent_limit: int) -> tuple[list[str], bool]:
+        """同一读事务按谱系取活跃集，并从已确认退出索引读取有限近期样本。"""
+        scopes = sorted({text_value(value) for value in scope_ids if text_value(value)})
+        if not scopes:
+            return [], True
+        if recent_limit < 1:
+            raise ValueError("recent_limit must be positive")
+        placeholders = ",".join("?" for _ in scopes)
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            active = [row[0] for row in db.execute(
+                "SELECT r.run_id FROM runs r INDEXED BY runs_active WHERE r.active=1 AND r.pending=0 AND EXISTS "
+                "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id AND "
+                f"((m.kind='lineage' AND m.scope_id IN ({placeholders})) OR (m.kind='request' AND m.scope_id=?)))",
+                [*scopes, request_key],
+            )]
+            if not self._is_stop_index_ready(db):
+                return active, False
+            recent: dict[str, float] = {}
+            bounded = False
+            keys = [(scope_id, "lineage") for scope_id in scopes]
+            if request_key:
+                keys.append((request_key, "request"))
+            for scope_id, kind in keys:
+                rows = db.execute(
+                    "SELECT s.run_id,s.stop_exit_at FROM stop_obligations s INDEXED BY stop_obligations_exit "
+                    "JOIN runs r ON r.run_id=s.run_id WHERE s.scope_id=? AND s.kind=? "
+                    "AND s.stop_open=0 AND s.stop_exit_at>0 AND r.pending=0 "
+                    "ORDER BY s.stop_exit_at DESC,s.run_id LIMIT ?", (scope_id, kind, recent_limit + 1),
+                ).fetchall()
+                bounded |= len(rows) > recent_limit
+                for run_id, exited in rows[:recent_limit]:
+                    recent[run_id] = max(exited, recent.get(run_id, 0.0))
+            pending = self._scoped_pending_ids(db, scopes, request_key, limit_one=True).fetchone() is not None
+        recent_ids = sorted(recent, key=lambda run_id: (-recent[run_id], run_id))[:recent_limit]
+        return list(dict.fromkeys([*active, *recent_ids])), not pending and not bounded and len(recent) <= recent_limit
+
     # LLM: 历史仅选精确 id；调用方仍逐 id 读 canonical 并应用原末次身份校验。
     # 函数用途: 返回指定请求或根任务的候选 id，不枚举其它树的历史。
     def request_ids(self, scope_ids, request_key, epoch, *, limit=None) -> list[str]:

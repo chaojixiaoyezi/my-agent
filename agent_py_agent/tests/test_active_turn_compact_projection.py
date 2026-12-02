@@ -66,8 +66,14 @@ from agent_py_agent.tests._tool_runtime_harness import (
 )
 
 _SUMMARY = (
-    "[compact-live-handoff.v1]\ncurrent_progress: 已核对来源\nuser_constraints: 保留原要求\n"
-    "completed: 已读取文件\nfailures: 无\nunresolved: 继续核对\nnext_step: 检查下一项"
+    "[compact-live-handoff.v2]\n"
+    "user_requirements: 保留原要求\n"
+    "key_files: none\n"
+    "verified_results: 已读取文件\n"
+    "errors_and_side_effects: 无\n"
+    "pending_user_requests: 继续核对\n"
+    "current_work: 已核对来源\n"
+    "next_step: 检查下一项"
 )
 
 
@@ -856,9 +862,10 @@ def test_unmeasured_live_handoff_is_committed_without_carry(carried_case, monkey
 # --- F03（2026-11-19）：模型在交接里复述地标标题只是普通引文；正式地标段只由宿主从上一代安全来源生成 ---
 
 _FOUR_IDS = tuple(f"msg-req-{index}" for index in range(4))
-_ECHO_HEAD = ("[compact-live-handoff.v1]\ncurrent_progress: 已核对 evidence-0 到 evidence-3。\n"
-              "user_constraints: 金额保留两位小数，按城市排序。\ncompleted: 已读取四份证据并核对 12 张表。")
-_ECHO_TAIL = "failures: shot-3 被拒\nunresolved: 汇总表还没生成\nnext_step: 读 evidence-4.txt"
+_ECHO_HEAD = ("[compact-live-handoff.v2]\nuser_requirements: 金额保留两位小数，按城市排序。\n"
+              "key_files: evidence-0 到 evidence-3。\nverified_results: 已读取四份证据并核对 12 张表。")
+_ECHO_TAIL = ("errors_and_side_effects: shot-3 被拒\npending_user_requests: 汇总表还没生成\n"
+              "current_work: 已核对 evidence-0 到 evidence-3。\nnext_step: 读 evidence-4.txt")
 
 
 # 函数用途: 把线程上一代摘要换成带四条原话备份、filler 控制语义部分大小的版本，返回上一代全文。

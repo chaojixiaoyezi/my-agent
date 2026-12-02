@@ -539,7 +539,7 @@ def _compact_attempt_exhausted(
 
 def compact_handoff_unavailable(reason: str) -> ConversationCompactError:
     return ConversationCompactError(
-        f"没有可提交的六段交接摘要（{reason}）。旧检查点与其覆盖游标已保留。"
+        f"没有可提交的七节交接摘要（{reason}）。旧检查点与其覆盖游标已保留。"
         "请检查摘要模型能否按要求输出完整交接，再从原检查点继续。",
         code="COMPACT_EMPTY_SUMMARY",
     )

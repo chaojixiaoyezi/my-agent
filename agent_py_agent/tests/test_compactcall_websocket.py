@@ -112,7 +112,7 @@ class _Probe:
     def __init__(self, monkeypatch, remote, live):
         self.calls, self.remote, self.live = [], remote, live
         self.compacting, self.finished = False, False
-        self.summary = "[compact-live-handoff.v1]\ncurrent_progress: 已读取\nuser_constraints: 保留要求\ncompleted: 文件\nfailures: 无\nunresolved: 继续\nnext_step: 核对"
+        self.summary = "[compact-live-handoff.v2]\nuser_requirements: 保留要求\nkey_files: none\nverified_results: 文件\nerrors_and_side_effects: 无\npending_user_requests: 继续\ncurrent_work: 已读取\nnext_step: 核对"
         monkeypatch.setattr("websockets.sync.client.connect", self.connect)
         from agent_py_agent.agent.conversation import compact_request_budget
         original = compact_request_budget.generate_auxiliary_model_response

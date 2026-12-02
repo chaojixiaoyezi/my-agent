@@ -32,17 +32,17 @@ from agent_py_agent.tests.test_native_tool_ir_compact_and_orphan_sweep import (
     _native_agent,
 )
 
-_PREFIX = """[compact-live-handoff.v1]
-current_progress: Checked the current report.
-user_constraints: Keep the original input.
-completed: Reconciled the report rows.
-failures: none
-unresolved: """
-_BLANK_NEXT_STEP = "\nnext_step:"
+_PREFIX = """[compact-live-handoff.v2]
+user_requirements: Keep the input.
+key_files: report.csv
+verified_results: Reconciled rows.
+errors_and_side_effects: none
+pending_user_requests: """
+_BLANK_NEXT_STEP = "\ncurrent_work: Checked the report.\nnext_step:"
 _INVALID_HANDOFF = (
     _PREFIX + "Check the totals. ".ljust(290 - len(_PREFIX) - len(_BLANK_NEXT_STEP), "x") + _BLANK_NEXT_STEP
 )
-_VALID_HANDOFF = _PREFIX + "Check the totals.\nnext_step: Compare the final two rows."
+_VALID_HANDOFF = _PREFIX + "Check the totals.\ncurrent_work: Checked the report.\nnext_step: Compare the final two rows."
 
 
 def _install_transport(monkeypatch, responses, *, attempts):
@@ -96,10 +96,17 @@ def test_290_character_handoff_with_empty_next_step_is_repaired_on_same_budget(m
 
 def test_valid_short_handoff_is_accepted_unchanged_without_repair(monkeypatch):
     text = (
-        "[compact-live-handoff.v1]\ncurrent_progress: Ready\nuser_constraints: none\n"
-        "completed: none\nfailures: none\nunresolved: none\nnext_step:\n- Compare rows"
+        "[compact-live-handoff.v2]\n"
+        "user_requirements: none\n"
+        "key_files: none\n"
+        "verified_results: none\n"
+        "errors_and_side_effects: none\n"
+        "pending_user_requests: none\n"
+        "current_work: Ready\n"
+        "next_step:\n"
+        "- Compare rows"
     )
-    assert len(text) < 160
+    assert len(text) < 200
     backend, budget, sent = _install_transport(monkeypatch, (text,), attempts=2)
 
     assert validate_handoff_candidate(text) == (True, "")
@@ -108,14 +115,14 @@ def test_valid_short_handoff_is_accepted_unchanged_without_repair(monkeypatch):
 
 
 @pytest.mark.parametrize(("old", "replacement", "code"), [
-    ("failures: none\n", "", "HANDOFF_MISSING_SECTION"),
-    ("failures: none\n", "failures: \t\n", "HANDOFF_EMPTY_SECTION"),
-    ("failures: none\n", "failures: none\nfailures: none\n", "HANDOFF_DUPLICATE_SECTION"),
-    ("failures: none\nunresolved: Check the totals.", "unresolved: Check the totals.\nfailures: none",
+    ("errors_and_side_effects: none\n", "", "HANDOFF_MISSING_SECTION"),
+    ("errors_and_side_effects: none\n", "errors_and_side_effects: \t\n", "HANDOFF_EMPTY_SECTION"),
+    ("errors_and_side_effects: none\n", "errors_and_side_effects: none\nerrors_and_side_effects: none\n", "HANDOFF_DUPLICATE_SECTION"),
+    ("errors_and_side_effects: none\npending_user_requests: Check the totals.", "pending_user_requests: Check the totals.\nerrors_and_side_effects: none",
      "HANDOFF_SECTION_ORDER"),
-    ("\nfailures: none", " failures: none", "HANDOFF_INLINE_SECTION"),
+    ("\nerrors_and_side_effects: none", " errors_and_side_effects: none", "HANDOFF_INLINE_SECTION"),
 ])
-def test_short_candidate_requires_six_nonempty_ordered_line_start_sections(old, replacement, code):
+def test_short_candidate_requires_seven_nonempty_ordered_line_start_sections(old, replacement, code):
     assert validate_handoff_candidate(_VALID_HANDOFF.replace(old, replacement)) == (False, code)
 
 

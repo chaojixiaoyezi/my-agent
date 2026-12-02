@@ -471,6 +471,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # 只给普通主会话追加执行中沟通软引导，不额外采样、不改变历史或执行终态。
     assistant_progress_updates_enabled: bool = True
+    # 普通回合清单仍有可执行项时，最多续跑多少次，0 关闭。
+    task_progress_auto_continue_max_retries: int = field(default=3, kw_only=True, metadata={"bounds": (0, None), "unit": "次"})
     # 同一任务的技术性截断可在有进展时有界续作，已登记者下次检查时采用最新值。
     technical_cutoff_continuation_enabled: bool = field(default=True, metadata={"effect": "immediate"})
     # 宿主技术截断后单次任务最多续跑片数（0 = 不限制；默认 3）。

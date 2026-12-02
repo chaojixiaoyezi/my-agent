@@ -10,6 +10,7 @@ from __future__ import annotations
 """
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ from .query import collect_archive_records, filter_archive_records
 from .runtime import ArchiveRunTurnResult
 from .storage import compression_snapshot_dir, raw_event_path_for
 from .tokens import token_ledger_dir
+
+ScopedActivityReader = Callable[[list[str], str, int], tuple[list[str], bool]]
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,9 @@ class MemoryCompactPlanOptions:
     raw_archive_refs: tuple[dict[str, str], ...] = ()
     compression_snapshot_path: str = ""
     token_ledger: dict[str, int] | None = None
+    # 仅运行时传入当前 scope 的宿主定位引用，历史 replay 不消费。
+    scope_refs: dict[str, str] | None = None
+    scoped_activity_reader: ScopedActivityReader | None = None
 
 
 def build_memory_compact_plan(root: str | Path, options: MemoryCompactPlanOptions) -> dict[str, Any]:
@@ -67,6 +73,7 @@ def build_memory_compact_plan(root: str | Path, options: MemoryCompactPlanOption
         "dry_run": True,
         "workspace_root": str(workspace),
         "scope": _scope_payload(options),
+        **({"scope_refs": dict(options.scope_refs)} if options.source_mode == "current_turn" and options.scope_refs else {}),
         "source_scope": {"mode": options.source_mode, "coverage": (
             "partial" if options.source_mode == "current_turn" else "historical"),
             "prior_carry": "unknown" if options.source_mode == "current_turn" else "historical"},

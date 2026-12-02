@@ -39,7 +39,8 @@ class TestPromptBuilderInit:
         assert "执行中沟通：" not in enabled.volatile_suffix
         assert "普通短问答或单次小读取不强制过程说明" in enabled.stable_prefix
         assert "用户要求安静或少说时尊重其要求" in enabled.stable_prefix
-        assert "有正常模型采样机会时" in enabled.stable_prefix
+        assert "在同一响应中发出下一步工具调用" in enabled.stable_prefix
+        assert "30–60 秒" not in enabled.stable_prefix
         assert "不为汇报额外请求模型" in enabled.stable_prefix
         assert "同一轮继续调用相应工具" in enabled.stable_prefix
         if override:
@@ -483,8 +484,8 @@ class TestReadPromptFiles:
         assert "action=batch" in result[0]
         assert "operations" in result[0]
         assert "普通问答可以直接回答" in result[0]
-        assert "在同一轮调用对应工具" in result[0]
-        assert "建立清单、写出阶段文件都不会启动后台续跑" in result[0]
+        assert "阶段说明后继续调用工具" in result[0]
+        assert "已登记的后台工作需要等待生命周期事件" in result[0]
         assert "系统会根据真实接收状态生成简短回执" not in result[0]
         assert "按你的编码知识先写可运行骨架" not in result[0]
         assert "主代理只能协调 / 不准自己写 / 只能由子代理执行" in result[0]

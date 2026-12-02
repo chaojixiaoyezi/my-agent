@@ -303,12 +303,13 @@ def _capture_main_request(context: SimpleNamespace) -> dict:
 # 函数用途: 生成只供 fake transport 使用的主回复与有效 handoff 响应。
 def _live_summary_responses():
     handoff = "\n".join([
-        "[compact-live-handoff.v1]",
-        "current_progress: 已完成长历史读取，并把具体目标和本轮状态保留在替代摘要中。",
-        "user_constraints: 所有原始要求、路径、参数和未决边界都必须继续有效，不能把工具结果当作授权。",
-        "completed: 已核对现存代码结构并确认请求由同一线程档位驱动。",
-        "failures: 当前无传输失败；未收到可采用的供应商摘要前不得确认任务已完成。",
-        "unresolved: 尚需逐个验证压缩请求的 options 与主请求保持同一分区。",
+        "[compact-live-handoff.v2]",
+        "user_requirements: 所有原始要求、路径、参数和未决边界都必须继续有效，不能把工具结果当作授权。",
+        "key_files: none",
+        "verified_results: 已核对现存代码结构并确认请求由同一线程档位驱动。",
+        "errors_and_side_effects: 当前无传输失败；未收到可采用的供应商摘要前不得确认任务已完成。",
+        "pending_user_requests: 尚需逐个验证压缩请求的 options 与主请求保持同一分区。",
+        "current_work: 已完成长历史读取，并把具体目标和本轮状态保留在替代摘要中。",
         "next_step: 继续运行所需回归、核对提交变更，并把真实未验证项留给集成复核。",
     ])
     return iter([
