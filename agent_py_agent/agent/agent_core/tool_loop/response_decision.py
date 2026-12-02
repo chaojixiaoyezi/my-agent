@@ -485,14 +485,18 @@ def _protocol_violation_decision(
     # 与 append-only 权威事件同库 (A.3/A.8: 每事件追到具体 attempt)。fail-silent,
     # 审计附加保证绝不反噬执行路径。
     _persist_protocol_violation_event(request, payload, model_output)
+    unavailable = _unavailable_tool_guidance(request.params, violations)
+    format_hint = not unavailable or any(str(item.code or "") != "TOOL_UNAVAILABLE" for item in violations)
     request.params.tool_context.append(
         "[tool-protocol-violation]\n"
         + hot_json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        + "\n上一轮没有形成可执行工具调用（工具协议格式无效；文本 [TOOL_CALL] 块已随"
-        "EXEC-31b 移除，只接受结构化工具调用 tool_use）。请改用结构化工具调用"
-        "（tool_use）重新发起，使用 Tool Catalog 里该工具自己的参数名，参数直接平铺；"
-        "不要用 args/arguments/param_name 包裹参数，不要写 => 或 <invoke> 风格，"
-        "不要把工具调用写进正文、代码块或解释文字。"
+        + "\n"
+        + ("上一轮没有形成可执行工具调用（工具协议格式无效；文本 [TOOL_CALL] 块已随"
+           "EXEC-31b 移除，只接受结构化工具调用 tool_use）。请改用结构化工具调用"
+           "（tool_use）重新发起，使用 Tool Catalog 里该工具自己的参数名，参数直接平铺；"
+           "不要用 args/arguments/param_name 包裹参数，不要写 => 或 <invoke> 风格，"
+           "不要把工具调用写进正文、代码块或解释文字。" if format_hint else "上一轮没有执行任何工具。")
+        + unavailable
     )
     max_repairs = max(1, int(getattr(request.params, "max_protocol_repairs", 2) or 2))
     if getattr(request.counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT:
@@ -549,7 +553,8 @@ def _protocol_violation_decision(
         ModelResponse(
             text=(
                 "本轮工具协议连续不符合运行约定，系统没有执行任何正文或伪工具块。"
-                "请重新发起请求，或改用当前模型真实支持的工具协议。"
+                + ("请重新发起请求，或改用当前模型真实支持的工具协议。" if format_hint else "")
+                + unavailable
             ),
             backend=str(getattr(request.response, "backend", "") or ""),
             runtime_status="blocked",
@@ -558,6 +563,31 @@ def _protocol_violation_decision(
         ),
         [],
         request.counters,
+    )
+
+
+# LLM: TOOL_UNAVAILABLE 是“名字不在本轮快照”的授权事实，不是格式错误。只点名模型自己用过的名字
+#   （adapter 已截到 160 字符，这里再去重、JSON 转义并最多取 3 个），出路只列本轮快照真有的入口，
+#   不枚举、不泄露快照外工具；修复预算与 blocked/PROTOCOL_VIOLATION 收口保持不变。
+# 函数用途: 生成纠偏提示与最终阻塞回执共用的“工具不在快照”说明；没有该类违规时返回空串。
+def _unavailable_tool_guidance(params: object, violations: tuple[ToolProtocolViolation, ...]) -> str:
+    names: list[str] = []
+    for item in violations:
+        if str(item.code or "") != "TOOL_UNAVAILABLE":
+            continue
+        label = hot_json.dumps(str(getattr(item, "evidence_preview", "") or "").strip(), ensure_ascii=False)
+        if label not in names:
+            names.append(label)
+    if not names:
+        return ""
+    lookup = getattr(getattr(params, "tool_runtime_snapshot", None), "runtime", None)
+    routes = ["改用本次请求工具列表里已有的工具"]
+    if callable(lookup) and lookup("capability_request") is not None:
+        routes.append("调用 capability_request 向父级申请所缺能力")
+    routes.append("不调用工具，直接回复或报告当前结果和缺口")
+    return (
+        f"调用的工具 {'、'.join(names[:3])} 不在本轮运行的工具快照里，这不是格式问题，换写法重试也不会执行。"
+        f"下一步只能：{'；或'.join(routes)}。"
     )
 
 
