@@ -99,9 +99,11 @@ class DataCorruptionError(RecoverableRuntimeError):
 
     # LLM: 结构化明细只收宿主写定的记录族、被核对的不变量与不透明记录键，不收正文、路径或密钥；只传文案的旧调用三项为空，
     #   报告仍由 data_corruption_detail 给出抛出位置。异常类、文案与错误码不变。改动联查 test_b2w2b_s207_*。
+    #   文案只收一个仅位置参数（全部调用点与子类都只传一条文案；产品接口不收可变位置参数，见 test_architecture_guardrails）。
     # 函数用途: 保留原异常文案，同时可选地携带受损记录族、不变量与记录键，供回执与运行收口精确复盘。
-    def __init__(self, *args: object, record_family: str = "", invariant: str = "", record_key: str = "") -> None:
-        super().__init__(*args)
+    def __init__(self, message: object = "", /, *, record_family: str = "", invariant: str = "",
+                 record_key: str = "") -> None:
+        super().__init__(message)
         self.record_family = str(record_family or "")
         self.invariant = str(invariant or "")
         self.record_key = str(record_key or "")
