@@ -153,6 +153,7 @@ def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path
     monkeypatch.setattr(installer, "assert_interactive_processes_exited", lambda _prefix: None)
     monkeypatch.setattr(installer, "_update_service_paths", lambda _prefix: SimpleNamespace(root=tmp_path / "svc"))
     monkeypatch.setattr(installer, "_supervisor_unit_state", lambda _root: (True, _UNIT))
+    monkeypatch.setattr(installer, "_supervisor_unit_release", lambda _prefix, _unit: "old.1")
 
     def update_services(_prefix, *, restore=None):
         events.append(("restore" if restore else "stop", unit.read_bytes() == original))
@@ -173,7 +174,8 @@ def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path
     # 链接 Skill 预检与 unit 核对都在停服务前（未写盘）→ 停服务 → 修 unit 并 reload → 切换 current → 恢复服务。
     assert events[:3] == [("preflight", True), ("stop", True), ("install", False)]
     assert events[3] == ("restore", install_fails)
-    assert "shared/skills/linked（SKILL_PATH_ESCAPE" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "shared/skills/linked（SKILL_PATH_ESCAPE" in printed and "正在运行发行 old.1" in printed
     assert (unit.read_bytes() == original) is install_fails
     assert fake_systemctl == [["--user", "daemon-reload"]] * (2 if install_fails else 1)
 
@@ -209,3 +211,34 @@ def test_skill_link_preflight_lists_link_entries_without_writing(tmp_path):
     assert sorted((entry["path"], entry["code"]) for entry in found) == sorted([
         (str(shared / "hard/SKILL.md"), "SKILL_PATH_ESCAPE"), (str(shared / "linked"), "SKILL_PATH_ESCAPE")])
     assert sorted(str(path) for path in shared.rglob("*")) == before
+
+
+@pytest.mark.parametrize("state,running", [("active", True), ("activating", True), ("reloading", True),
+                                           ("inactive", False), ("failed", False), ("deactivating", False)])
+def test_auto_restart_window_counts_as_running_so_the_unit_is_stopped(tmp_path, monkeypatch, state, running):
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/systemctl")
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0 if state == "active" else 3, stdout=state + "\n")
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    assert installer._supervisor_unit_state(tmp_path) == (running, _UNIT)
+    assert seen == [["systemctl", "--user", "is-active", _UNIT]]
+
+
+def test_unit_main_process_release_is_read_from_proc(tmp_path, monkeypatch):
+    prefix = tmp_path / "install"
+    python = prefix / "releases/old.1/runtime/bin/python3"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    proc = tmp_path / "proc"
+    (proc / "4321").mkdir(parents=True)
+    (proc / "4321/exe").symlink_to(python)
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/systemctl")
+    replies = {"4321": "4321\n", "0": "0\n"}
+    for pid, expected in (("4321", "old.1"), ("0", None)):
+        monkeypatch.setattr(installer.subprocess, "run", lambda command, reply=replies[pid], **kwargs:
+                            subprocess.CompletedProcess(command, 0, stdout=reply))
+        assert installer._supervisor_unit_release(prefix, _UNIT, proc_root=proc) == expected

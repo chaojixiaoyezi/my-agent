@@ -788,17 +788,45 @@ def _maintenance_lock(root, *, remove=False):
         temporary.unlink(missing_ok=True)
 
 
+# 需要先停、更新后再拉起的 user unit 状态；activating 含 Restart=always 的自动重启等待窗口（RestartSec 内），
+# 不停就会在更新途中再拉起一个旧 Supervisor。
+_SUPERVISOR_UNIT_RUNNING_STATES = frozenset({'active', 'reloading', 'activating'})
+
+
 # LLM: systemd单元名仅来自对象元数据或固定默认，写锁/停服务前拒绝坏类型；无systemctl不尝试用户服务。
+#   is-active 退出码 0 即 active/reloading（原判定不变）；另按输出的状态名把自动重启等待中（activating）也算活动，
+#   必须先停，更新后再按原状态拉起。
 # 函数用途: 读取Supervisor安装单元名，并查询本用户单元是否活动。
 def _supervisor_unit_state(root):
     record = root / 'supervisor_service.json'
     unit = _update_json_object(record).get('unit_name', 'my-agent-gw-supervisor.service') if record.exists() else 'my-agent-gw-supervisor.service'
     if not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit):
         raise ValueError('Supervisor systemd单元名无效')
-    active = shutil.which('systemctl') is not None and subprocess.run(
-        ['systemctl', '--user', 'is-active', '--quiet', unit], timeout=30, check=False,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    active = False
+    if shutil.which('systemctl') is not None:
+        result = subprocess.run(['systemctl', '--user', 'is-active', unit], timeout=30, check=False,
+                                capture_output=True, text=True)
+        active = result.returncode == 0 or (result.stdout or '').strip() in _SUPERVISOR_UNIT_RUNNING_STATES
     return active, unit
+
+
+# LLM: 只读诊断：报告 unit 主进程实际运行的发行目录名，供停服务前与 current 对比（不一致说明旧 Supervisor 正在拉起旧发行）；
+#   无 systemctl、无 /proc、主进程为 0 或不属于本安装时返回 None，不影响更新流程。
+# 函数用途: 返回 Supervisor unit 主进程所在的发行版本目录名。
+def _supervisor_unit_release(prefix: Path, unit: str, *, proc_root: Path = Path('/proc')) -> str | None:
+    if shutil.which('systemctl') is None:
+        return None
+    result = subprocess.run(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', unit], timeout=30,
+                            check=False, capture_output=True, text=True)
+    pid = result.stdout.strip()
+    if result.returncode or not pid.isdigit() or int(pid) == 0:
+        return None
+    try:
+        executable = (proc_root / pid / 'exe').resolve(strict=True)
+    except OSError:
+        return None
+    releases = (prefix / 'releases').resolve()
+    return executable.relative_to(releases).parts[0] if executable.is_relative_to(releases) else None
 
 
 # LLM: 更新控制只接受JSON对象，不将数组/标量变成默认状态；在任何服务停止前校验。
@@ -1110,7 +1138,12 @@ def main() -> int:
                 for entry in skill_link_preflight(prefix):
                     print(f"警告：新版本将拒绝链接形式的 Skill 条目 {entry['path']}（{entry['code']}：{entry['message']}）；"
                           "请改为真实目录或普通文件", flush=True)
-                plan = plan_supervisor_unit_reconcile(prefix, _supervisor_unit_state(_update_service_paths(prefix).root)[1])
+                unit = _supervisor_unit_state(_update_service_paths(prefix).root)[1]
+                plan = plan_supervisor_unit_reconcile(prefix, unit)
+                running, current = _supervisor_unit_release(prefix, unit), (prefix / 'current').resolve().name
+                if running is not None and running != current:
+                    print(f"警告：Supervisor 用户服务 {unit} 正在运行发行 {running}，与 current（{current}）不一致；"
+                          "更新会先停止它，再按稳定启动器重启", flush=True)
                 services = update_services(prefix)
                 unit_plan = plan
                 apply_supervisor_unit_reconcile(unit_plan)
