@@ -4,10 +4,13 @@
 # 模块用途: 验证增删改下一轮可见、坏条目与符号链接隔离、有界扫描、原子写、并发刷新与读取、RBAC 拒绝、owner 过滤与缓存稳定。
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -494,3 +497,338 @@ def test_admin_cli_refresh_prints_receipt_and_refuses_non_local_main(home, monke
         my_agent_owner_provider="feishu", my_agent_owner_kind="user", my_agent_owner_id="ou_not_main"))
     assert args.func(build_parser().parse_args(["admin", "skills", "refresh"])) == 2
     assert calls == [] and "共享技能刷新只能在本机主用户" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- B1: Q06/ADV-9, Q07, ADV-6, Q04, Q05
+
+
+# 函数用途: 只对一个路径注入持续的 EACCES（其余调用照常），不改动真实目录权限。
+def _deny(monkeypatch, name: str, target: Path) -> None:
+    real = getattr(os, name)
+    denied = os.fspath(target)
+
+    # 函数用途: 命中目标路径时抛权限错误，否则转给真实系统调用。
+    def wrapper(path, *args, **kwargs):
+        if not isinstance(path, int) and os.fspath(path) == denied:
+            raise PermissionError(errno.EACCES, "fixture permission denied", denied)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, name, wrapper)
+
+
+# 函数用途: 记录一次已发布代次（索引字节、指纹字节、内置镜像身份、进程公开代次）。
+def _published_state(paths) -> tuple:
+    fingerprint_file = paths.cache_dir / "skill_index.fingerprint"
+    return (paths.shared_indexes_skills_jsonl.read_bytes(), fingerprint_file.read_bytes(),
+            paths.shared_builtin_dir.stat().st_ino, skill_service._public_skill_generation)
+
+
+@pytest.mark.parametrize("fault", ["lstat", "scandir"])
+def test_b1_q06_unreadable_shared_root_keeps_previous_generation(home, monkeypatch, caplog, fault):
+    _write_skill(home.shared_skills_dir, "team-q06", "v1")
+    receipt = refresh_shared_skill_index(home)
+    assert receipt["shared_skills"] == 1
+    before = _published_state(home)
+    caplog.set_level(logging.WARNING, logger=builtin_seed.__name__)
+    with monkeypatch.context() as patch:
+        _deny(patch, fault, home.shared_skills_dir)
+        # 整根不可枚举：显式刷新如实失败（errno 保留）。
+        with pytest.raises(builtin_seed.SkillRootUnreadableError) as raised:
+            refresh_shared_skill_index(home)
+        assert raised.value.errno == errno.EACCES
+        # Agent 构造期同步：不报错、不覆盖上一代，返回上一代条数并记告警。
+        assert builtin_seed.sync_skill_index(*home_layout._skill_index_paths(home)) == receipt["total_skills"]
+        if fault == "scandir":
+            ensure_my_agent_home(home.root)
+    assert _published_state(home) == before
+    assert {row["name"] for row in _index_rows(home) if row["source"] == "custom"} == {"team-q06"}
+    assert any("last published generation" in record.getMessage() for record in caplog.records)
+
+
+def test_b1_q06_absent_empty_root_and_single_bad_skill_still_publish(home, monkeypatch):
+    _write_skill(home.shared_skills_dir, "good", "g")
+    bad = _write_skill(home.shared_skills_dir, "bad", "b").parent
+    with monkeypatch.context() as patch:
+        _deny(patch, "scandir", bad)
+        receipt = refresh_shared_skill_index(home)
+    assert receipt["ok"] is True and receipt["shared_skills"] == 1
+    assert [(Path(entry["path"]).name, entry["code"]) for entry in receipt["skipped_invalid"]] == [
+        ("bad", "SKILL_READ_FAILED")]
+    for child in sorted(home.shared_skills_dir.rglob("*"), reverse=True):
+        child.rmdir() if child.is_dir() else child.unlink()
+    assert refresh_shared_skill_index(home)["shared_skills"] == 0  # 有效空目录照常发布
+    home.shared_skills_dir.rmdir()
+    assert refresh_shared_skill_index(home)["ok"] is True  # 可选根缺失（ENOENT）= 有效空清单
+
+
+def test_b1_q06_http_and_cli_report_unreadable_root_as_failure(gateway, monkeypatch, capsys):
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.cli import admin_identity_commands as commands
+
+    _write_skill(gateway.paths.shared_skills_dir, "team-q06-http", "v1")
+    status, body = gateway.request()
+    assert status == 200 and body["shared_skills"] == 1
+    before = _published_state(gateway.paths)
+    with monkeypatch.context() as patch:
+        _deny(patch, "scandir", gateway.paths.shared_skills_dir)
+        status, failed = gateway.request()
+        patch.setattr(commands, "_local_main_config", lambda _args, _subject: (AgentConfig(), gateway.root))
+        assert commands.cmd_admin_skills_refresh(SimpleNamespace(json=True)) == 1
+    assert status == 503 and failed["ok"] is False and failed["error_code"] == "SHARED_SKILL_REFRESH_FAILED"
+    assert json.loads(capsys.readouterr().err)["error_code"] == "SHARED_SKILL_REFRESH_FAILED"
+    assert _published_state(gateway.paths) == before
+    rows = [json.loads(line) for path in sorted(gateway.audit_dir.rglob("*.jsonl"))
+            for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["status"] for row in rows if row["target_type"] == "shared_skills"] == ["success", "error"]
+
+
+def test_b1_q07_stale_index_paired_with_newer_fingerprint_is_rebuilt(home):
+    _write_skill(home.shared_skills_dir, "q07-a", "a")
+    refresh_shared_skill_index(home)
+    stale_index = home.shared_indexes_skills_jsonl.read_bytes()
+    _write_skill(home.shared_skills_dir, "q07-b", "b")
+    refresh_shared_skill_index(home)
+    # 两个进程交错发布的结果：旧发布者的索引落在新发布者的指纹之后。
+    home.shared_indexes_skills_jsonl.write_bytes(stale_index)
+    builtin_seed.sync_skill_index(*home_layout._skill_index_paths(home))
+    assert {row["name"] for row in _index_rows(home) if row["source"] == "custom"} == {"q07-a", "q07-b"}
+
+
+def test_b1_q07_publisher_waits_for_writer_lock_held_by_another_process(home, monkeypatch):
+    lock_path = home.cache_dir / "skill_index.fingerprint.lock"
+    script = ("import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+              "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('locked', flush=True)\nsys.stdin.readline()\n")
+    started = threading.Event()
+    real = builtin_seed._rebuild_locked
+    monkeypatch.setattr(builtin_seed, "_rebuild_locked", lambda *args: started.set() or real(*args))
+    # 放宽既有等待上界，保证持锁进程释放前本次刷新一直在等（不因有界等待超时提前失败）。
+    monkeypatch.setattr(builtin_seed, "CACHE_TRUST_AGE_SECONDS", 60.0)
+    result: dict = {}
+    holder = subprocess.Popen([sys.executable, "-I", "-c", script, str(lock_path)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    worker = threading.Thread(target=lambda: result.setdefault("receipt", refresh_shared_skill_index(home)))
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        worker.start()
+        # 另一进程持同一 Home 的写者锁：本进程不得开始重建。
+        assert not started.wait(1.0)
+    finally:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=30)
+        holder.stdout.close()
+        holder.stdin.close()
+    worker.join(timeout=60)
+    assert started.is_set() and result["receipt"]["ok"] is True
+
+
+def test_b1_adv6_interrupted_public_validation_is_retried(home, monkeypatch, frozen_trust_window):
+    service = _owner_service(home, "ou_adv6")
+    _write_skill(home.shared_skills_dir, "adv6", "v1")
+    service.snapshot_for()
+    skill_service.bump_public_skill_generation()
+    real = skill_service._root_signature_part
+    calls: list[tuple[str, bool]] = []
+    interrupts: list[str] = []
+
+    # 函数用途: 第一次公开根复核时中断，其余照常。
+    def interrupted(root, generations, tree_cache, *, validate=False):
+        calls.append((root.source, validate))
+        if validate and root.source == "shared" and not interrupts:
+            interrupts.append(root.source)
+            raise InterruptedError("fixture interrupted validation")
+        return real(root, generations, tree_cache, validate=validate)
+
+    monkeypatch.setattr(skill_service, "_root_signature_part", interrupted)
+    with pytest.raises(InterruptedError):
+        service.snapshot_for()
+    calls.clear()
+    service.snapshot_for()
+    # 中断的那一轮没有完成复核：下一次发现仍须复核公开根。
+    assert ("shared", True) in calls and ("builtin", True) in calls
+    calls.clear()
+    service.snapshot_for()
+    assert ("shared", True) not in calls
+
+
+def test_b1_q04_admin_and_runtime_reject_the_same_linked_entries(home, tmp_path):
+    shared = home.shared_skills_dir
+    _write_skill(shared, "plain", "p")
+    aliased = _write_skill(shared / ".store", "aliased", "reachable only through an in-root link")
+    (shared / "alias").mkdir()
+    (shared / "alias" / "SKILL.md").symlink_to(aliased)
+    twin = _write_skill(tmp_path / "elsewhere", "hardlinked", "second name of an outside file")
+    (shared / "hardlinked").mkdir()
+    os.link(twin, shared / "hardlinked" / "SKILL.md")
+    receipt = refresh_shared_skill_index(home)
+    service = _owner_service(home, "ou_q04")
+    admin = {row["name"] for row in _index_rows(home) if row["source"] == "custom"}
+    assert admin == set(_shared(service)) == {"plain"}
+    expected = {("alias", "SKILL_PATH_ESCAPE"), ("hardlinked", "SKILL_PATH_ESCAPE")}
+    assert {(Path(entry["path"]).relative_to(shared).parts[0], entry["code"])
+            for entry in receipt["skipped_invalid"]} == expected
+    assert {(Path(error.path).relative_to(shared).parts[0], error.code)
+            for error in service.snapshot_for().errors if error.source == "shared"} == expected
+
+
+def test_b1_q04_linked_shared_root_is_rejected_by_admin_and_runtime(home, tmp_path):
+    import shutil
+
+    service = _owner_service(home, "ou_q04_root")
+    assert _shared(service) == {}
+    outside = tmp_path / "outside-root"
+    _write_skill(outside, "outside-root-skill", "o")
+    shutil.rmtree(home.shared_skills_dir)
+    home.shared_skills_dir.symlink_to(outside, target_is_directory=True)
+    receipt = refresh_shared_skill_index(home)
+    assert receipt["shared_skills"] == 0
+    assert [entry["code"] for entry in receipt["skipped_invalid"]] == ["SKILL_PATH_ESCAPE"]
+    assert _shared(service) == {}
+    assert [error.code for error in service.snapshot_for().errors if error.source == "shared"] == ["SKILL_PATH_ESCAPE"]
+
+
+def test_b1_q04_public_body_is_read_through_the_verified_handle(home):
+    shared = home.shared_skills_dir
+    target = _write_skill(shared, "real", "r")
+    (shared / "alias").mkdir()
+    (shared / "alias" / "SKILL.md").symlink_to(target)
+    item, error = skill_service._read_manifest_item(skill_service.SkillRoot(shared, "shared"), shared / "alias" / "SKILL.md")
+    assert item is None and error.code == "SKILL_PATH_ESCAPE"
+    item, error = skill_service._read_manifest_item(skill_service.SkillRoot(shared, "shared"), target)
+    assert error is None and item.text == target.read_text(encoding="utf-8")
+
+
+def test_b1_q05_runtime_cold_walk_skips_hidden_and_too_deep_subtrees(home, monkeypatch):
+    shared = home.shared_skills_dir
+    _write_skill(shared, "visible", "v")
+    deep = shared.joinpath(*(f"d{level}" for level in range(1, 10)))
+    deep.mkdir(parents=True)
+    hidden = shared / ".git" / "objects" / "aa"
+    hidden.mkdir(parents=True)
+    (hidden / "blob").write_text("x", encoding="utf-8")
+    service = _owner_service(home, "ou_q05_walk")
+    skill_service.bump_public_skill_generation()
+    listed: list[Path] = []
+    real = os.scandir
+
+    # 函数用途: 记录每次列目录的路径后转给真实 scandir。
+    def recording(path=".", *args):
+        if not isinstance(path, int):
+            listed.append(Path(os.fspath(path)))
+        return real(path, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", recording)
+        assert set(_shared(service)) == {"visible"}
+    inside = [path.relative_to(shared) for path in listed if path.is_relative_to(shared)]
+    assert Path("visible") in inside
+    assert [path for path in inside if any(part.startswith(".") for part in path.parts)] == []
+    assert max(len(path.parts) for path in inside) <= skill_service._MAX_SCAN_DEPTH
+
+
+def test_b1_q07_held_publisher_lock_bounds_construction_and_refresh(home, monkeypatch, caplog):
+    bound = 0.3
+    monkeypatch.setattr(builtin_seed, "CACHE_TRUST_AGE_SECONDS", bound)
+    _write_skill(home.shared_skills_dir, "q07-wait", "v1")  # 来源已变：普通同步需要重建
+    before = _published_state(home)
+    published = len(_index_rows(home))
+    caplog.set_level(logging.WARNING, logger=builtin_seed.__name__)
+    script = ("import fcntl, os, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+              "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('locked', flush=True)\nsys.stdin.readline()\n")
+    holder = subprocess.Popen([sys.executable, "-I", "-c", script, str(home.cache_dir / "skill_index.fingerprint.lock")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        started = time.monotonic()
+        # Agent 构造期同步：最多等既有上界，随后沿用上一代索引，不报错也不改写。
+        assert builtin_seed.sync_skill_index(*home_layout._skill_index_paths(home)) == published
+        assert bound <= time.monotonic() - started
+        # 管理员刷新同样有界，超时如实失败（BlockingIOError 走既有 503/返回 1 分支）。
+        with pytest.raises(BlockingIOError):
+            refresh_shared_skill_index(home)
+        assert _published_state(home) == before
+    finally:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=30)
+        holder.stdout.close()
+        holder.stdin.close()
+    assert any("last published generation" in record.getMessage() for record in caplog.records)
+    # 写者锁释放后，下一次普通同步完成发布。
+    assert builtin_seed.sync_skill_index(*home_layout._skill_index_paths(home)) == published + 1
+
+
+def test_b1_a4_transient_root_scan_error_is_retried_not_cached(home, monkeypatch, frozen_trust_window):
+    shared = home.shared_skills_dir
+    names = {"alpha", "beta", "gamma", "delta"}
+    for name in sorted(names):
+        _write_skill(shared, name, "d")
+    service = _owner_service(home, "ou_a4")
+    failures: list[str] = []
+    real = os.scandir
+
+    # 函数用途: 只让发现期下一次列共享根失败一次（EIO），其后恢复。
+    def flaky(path=".", *args):
+        if not isinstance(path, int) and os.fspath(path) == str(shared) and not failures:
+            failures.append(os.fspath(path))
+            raise OSError(errno.EIO, "fixture transient io error", os.fspath(path))
+        return real(path, *args)
+
+    proxy = SimpleNamespace(**{name: getattr(os, name) for name in dir(os) if not name.startswith("__")})
+    proxy.scandir = flaky
+
+    # 函数用途: 返回快照里共享来源的技能名与共享来源错误码。
+    def view(snapshot):
+        return ({entry.name for entry in snapshot.enabled_entries() if entry.source == "shared"},
+                [error.code for error in snapshot.errors if error.source == "shared"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtin_seed, "os", proxy)
+        first = service.snapshot_for()
+    assert failures and view(first) == (set(), ["SKILL_READ_FAILED"])
+    # 冻结时钟（可信窗永不过期）：不完整的整根结果不得按健康签名缓存，下一次调用自动恢复。
+    assert [view(service.snapshot_for()) for _ in range(3)] == [(names, [])] * 3
+    # 已有完整条目时，一次整根失败沿用上一份完整条目并附本轮错误，不清空。
+    _write_skill(shared, "epsilon", "d")
+    skill_service.bump_public_skill_generation()
+    failures.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(builtin_seed, "os", proxy)
+        degraded = service.snapshot_for()
+    assert failures and view(degraded) == (names, ["SKILL_READ_FAILED"])
+    assert view(service.snapshot_for()) == (names | {"epsilon"}, [])
+
+
+# LLM: Fable C3-F：根以下某个技能目录一次枚举失败(EIO)只让本轮缺该条并带 SKILL_READ_FAILED，其余技能照常；
+#   该部分结果不得按健康签名缓存，可信窗内下一次调用即恢复完整清单。
+# 函数用途: 锁定子目录暂时不可枚举时公开根发现可重试、不缓存部分清单。
+def test_b1_c3f_transient_subdirectory_scan_error_is_retried_not_cached(home, monkeypatch, frozen_trust_window):
+    shared = home.shared_skills_dir
+    names = {"alpha", "beta", "gamma", "delta"}
+    for name in sorted(names):
+        _write_skill(shared, name, "d")
+    service = _owner_service(home, "ou_c3f")
+    failures: list[str] = []
+    real = os.scandir
+    broken = str(shared / "beta")
+
+    # 函数用途: 只让发现期下一次列 beta 技能目录失败一次（EIO），其后恢复。
+    def flaky(path=".", *args):
+        if not isinstance(path, int) and os.fspath(path) == broken and not failures:
+            failures.append(os.fspath(path))
+            raise OSError(errno.EIO, "fixture transient io error", os.fspath(path))
+        return real(path, *args)
+
+    proxy = SimpleNamespace(**{name: getattr(os, name) for name in dir(os) if not name.startswith("__")})
+    proxy.scandir = flaky
+
+    # 函数用途: 返回快照里共享来源的技能名与共享来源错误码。
+    def view(snapshot):
+        return ({entry.name for entry in snapshot.enabled_entries() if entry.source == "shared"},
+                [error.code for error in snapshot.errors if error.source == "shared"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtin_seed, "os", proxy)
+        first = service.snapshot_for()
+    assert failures and view(first) == (names - {"beta"}, ["SKILL_READ_FAILED"])
+    assert [view(service.snapshot_for()) for _ in range(3)] == [(names, [])] * 3

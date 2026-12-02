@@ -16,10 +16,12 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import CancelledError, Future
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
+from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
 from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guard_gate
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
@@ -32,6 +34,7 @@ from .skill_snapshot import (
     skill_content_sha256,
 )
 from .skills import (
+    MAX_SKILL_BYTES,
     SkillCard,
     _as_list,
     _has_frontmatter,
@@ -77,6 +80,8 @@ _SERVICE_CACHE_MAX_ENTRIES = owner_agent_slot_count(None)
 _STATIC_SKILL_GUARD = evaluate_skill_guard_gate
 # 进程级公开技能代次：管理员刷新或索引重建时递增；各服务下一次发现时比对，不同则立即复核 builtin/shared 根。
 _public_skill_generation = 0
+# 由管理员刷新同一套遍历与已核验读口管理的公开受管技能来源。
+_PUBLIC_SKILL_SOURCES = frozenset({"builtin", "shared"})
 
 
 # LLM: 只清可重建的公开进程缓存并递增代次，不遍历各服务；服务私有状态在下一次发现时按代次自行复核公开根，
@@ -133,6 +138,22 @@ class _RootManifest:
     items: tuple[SkillManifestItem, ...]
     errors: tuple[SkillLoadError, ...]
     keyed: dict[str, tuple[tuple[str, str], SkillManifestItem]]
+    complete: bool = True
+
+
+# LLM: 公开受管根本身本轮无法枚举(EIO/EACCES 等)是可重试结果：带本轮 SKILL_READ_FAILED，不得按健康签名登记。
+#   根以下某个目录或条目枚举失败(SKILL_READ_FAILED)同样是不完整结果：partial 带本轮已读到的条目与全部错误，
+#   照常返回但不登记、不确认公开代次，下一次调用重扫。
+# 类用途: 标记一次不完整的公开根发现：整根失败时服务沿用该根上一份完整条目，部分失败时用本轮部分结果，并在下一次调用重扫。
+class _RootScanIncomplete(Exception):
+    # 函数用途: 保存本轮不完整发现的结构化错误；partial 为根以下部分枚举失败时本轮的条目与错误。
+    def __init__(
+        self, error: SkillLoadError,
+        partial: tuple[tuple[SkillManifestItem, ...], tuple[SkillLoadError, ...]] | None = None,
+    ) -> None:
+        super().__init__(error.message)
+        self.error = error
+        self.partial = partial
 
 
 class _BoundedTreeCache(OrderedDict):
@@ -428,9 +449,8 @@ class SkillsService:
                 self._force_manifest_reload = False
                 self._reset_locked()
             generation = self._generation
-            # 先记下所读代次再复核：复核期间的新递增会让下一次发现再核一遍，不会漏掉。
+            # 只比对不确认：所读代次在下面的复核完成后才记下；复核期间的新递增会让下一次发现再核一遍。
             public_stale = self._public_generation != public_generation
-            self._public_generation = public_generation
         if force:
             _invalidate_public_skill_cache(roots)
         immediate_roots = set(self._extra_roots)
@@ -445,6 +465,8 @@ class SkillsService:
             self._trim_caches_locked()
             cached = self._manifests.get(roots)
             if cached is not None and cached[0] == signature:
+                # 复核已完整结束才确认所读公开代次；单调前移，较早开始的调用不会回退更新的确认。
+                self._public_generation = max(self._public_generation, public_generation)
                 self._manifests.move_to_end(roots)
                 self._manifest_cache = (roots, signature, list(cached[1]), cached[2])
                 return list(cached[1]), list(cached[2]), signature, cached[3], generation
@@ -466,8 +488,12 @@ class SkillsService:
         manifest = [item for result in results for item in result.items]
         errors = [error for result in results for error in result.errors]
         content = hashlib.sha256(b"".join(result.part for result in results if result.items or result.errors)).hexdigest()
+        complete = all(result.complete for result in results)
         with self._lock:
-            if self._generation == generation:
+            # 整根本轮不可枚举的结果可重试：不登记、不确认公开代次，下一次调用重扫并自动恢复。
+            if complete:
+                self._public_generation = max(self._public_generation, public_generation)
+            if complete and self._generation == generation:
                 self._manifest_cache = (roots, signature, manifest, tuple(errors))
                 previous = self._manifests.pop(roots, None)
                 self._manifests[roots] = (signature, tuple(manifest), tuple(errors), content)
@@ -492,7 +518,13 @@ class SkillsService:
             if ready is not None and ready.part == part:  # 上一位领头者刚登记完：直接共用
                 return ready
             keyed: dict[str, tuple[tuple[str, str], SkillManifestItem]] = {}
-            items, errors = _discover_root(root, previous=previous, keyed=keyed, tree_cache=self._root_states)
+            try:
+                items, errors = _discover_root(root, previous=previous, keyed=keyed, tree_cache=self._root_states)
+            except _RootScanIncomplete as exc:
+                if exc.partial is not None:
+                    return _RootManifest(part, exc.partial[0], exc.partial[1], previous, complete=False)
+                last = ready if ready is not None else cached
+                return _RootManifest(part, last.items if last is not None else (), (exc.error,), previous, complete=False)
             result = _RootManifest(part, tuple(items), tuple(errors), keyed)
             with self._lock:
                 if self._generation == generation:
@@ -566,7 +598,8 @@ def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | 
         # 根替换/删除仍实时失效；内容不可变性是宿主安装发布合同，不适用于workspace/owner/plugin。
         return head + repr(('immutable-release', generation, _path_stat_signature(root.path))).encode()
     private = tree_cache if root.source != "builtin" else None
-    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate)
+    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate,
+                              bounded=root.source in _PUBLIC_SKILL_SOURCES)
     return head + state.digest.encode() if state.digest else b""
 
 
@@ -593,8 +626,9 @@ def _path_stat_signature(path: Path) -> tuple:
 
 # 完整根校验限频，根本身的增删和身份变化仍立即失效；发现正文时 validate=True 保留原前后复核。
 # 非 builtin 只写服务自己的有界表，直接调用不把私有树登记进进程缓存。
+# bounded=True(公开受管根签名)在 Skill 目录之外按发现同一边界遍历；Skill 目录内仍完整，故与目录身份同路径时结果一致。
 def _skill_tree_state(
-    path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False,
+    path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False, bounded: bool = False,
 ) -> _SkillTreeState:
     first = _path_stat_signature(path)
     now = time.monotonic()
@@ -618,7 +652,7 @@ def _skill_tree_state(
     else:
         scanned = None
         for attempt in range(5):
-            scanned = _scan_skill_tree_stats(path)
+            scanned = _scan_skill_tree_stats(path, bounded=bounded)
             if scanned is not None:
                 break
             _sleep = getattr(time, "sleep", None)
@@ -627,7 +661,7 @@ def _skill_tree_state(
         else:
             import logging
             logging.getLogger(__name__).debug("skill directory changed during stat scan; using best-effort snapshot: %s", path)
-            scanned = _scan_skill_tree_stats(path, best_effort=True)
+            scanned = _scan_skill_tree_stats(path, best_effort=True, bounded=bounded)
             if scanned is None:
                 scanned = ((first,), False)
         stats, settled = scanned
@@ -657,21 +691,27 @@ def _skill_tree_state(
 
 # LLM: 每个目录在列名首末核同一stat；之后再变会使缓存下一次复核失效，不跟随目录符号链接。
 #   第二项在列名之前逐目录冻结：全部目录mtime已离开2秒窗口才为True，不能在使用时再判。
+#   bounded=True 时在 Skill 目录之外与公开根发现同一边界：隐藏目录与超过 _MAX_SCAN_DEPTH 的目录只记自身 stat 不列名，
+#   路径数到 _PROCESS_ROOT_CACHE_MAX_PATHS 即停、单目录最多取剩余额度；含 SKILL.md 的目录及其后代(guard 扫描的
+#   全部资源，含隐藏与更深文件)仍完整列名，资源变化照常使签名失效。
 # 函数用途: 获取不会把新增文件永久遗漏的确定性全目录元数据，变化时返回None供有界重扫。
-def _scan_skill_tree_stats(root: Path, *, best_effort: bool = False) -> tuple[tuple[tuple, ...], bool] | None:
-    pending, signatures, settled = [root], [], True
+def _scan_skill_tree_stats(
+    root: Path, *, best_effort: bool = False, bounded: bool = False,
+) -> tuple[tuple[tuple, ...], bool] | None:
+    pending, signatures, settled = [(root, 0, not bounded)], [], True
     while pending:
-        path = pending.pop()
+        path, depth, complete = pending.pop()
         before = _path_stat_signature(path)
         signatures.append(before)
         if len(before) < 7 or not stat.S_ISDIR(before[6]) or stat.S_ISLNK(before[-1]):
             continue
+        if not complete and (depth > _MAX_SCAN_DEPTH or (depth and path.name.startswith("."))):
+            continue
         settled = settled and cache_entry_trustworthy(before[1])
+        budget = None if complete else max(_PROCESS_ROOT_CACHE_MAX_PATHS - len(signatures) - len(pending), 0)
         try:
-            children = tuple(sorted(
-                p for p in path.iterdir()
-                if not (p.name.endswith(".tmp") or p.name.startswith(".tmp"))
-            ))
+            children = tuple(sorted(islice(
+                (p for p in path.iterdir() if not (p.name.endswith(".tmp") or p.name.startswith(".tmp"))), budget)))
         except FileNotFoundError:
             continue
         except OSError:
@@ -680,7 +720,8 @@ def _scan_skill_tree_stats(root: Path, *, best_effort: bool = False) -> tuple[tu
             return None
         if not best_effort and _path_stat_signature(path) != before:
             return None
-        pending.extend(reversed(children))
+        complete = complete or any(child.name == "SKILL.md" for child in children)
+        pending.extend((child, depth + 1, complete) for child in reversed(children))
     return tuple(signatures), settled
 
 
@@ -705,13 +746,21 @@ def _build_manifest(roots: tuple[SkillRoot, ...]) -> tuple[list[SkillManifestIte
     errors: list[SkillLoadError] = []
     discover = _SERVICE_ROOT_DISCOVERY.get() or _discover_root
     for root in roots:
-        discovered, root_errors = discover(root)
+        try:
+            discovered, root_errors = discover(root)
+        except _RootScanIncomplete as exc:
+            discovered, root_errors = (list(exc.partial[0]), list(exc.partial[1])) if exc.partial is not None else (
+                [], [exc.error])
         items.extend(discovered)
         errors.extend(root_errors)
     return items, errors
 
 
-# LLM: builtin复用已核stat的文件清单，owner不提前递归learned；原可见性、数量、路径拒绝保留。
+# LLM: 公开受管根(builtin/shared)与管理员刷新共用 builtin_seed._scan_tree 同一有界 lstat 遍历：边走边限深度、
+#   隐藏目录、路径数与条数，链接一律记 SKILL_PATH_ESCAPE；根本身无法枚举抛 _RootScanIncomplete(带 SKILL_READ_FAILED)，
+#   由服务按可重试结果处理，不静默为空、也不按健康签名缓存。根以下目录/条目枚举失败(遍历记 SKILL_READ_FAILED)时
+#   照常读完其余条目，再以 partial 抛出同一异常：结果可用但不缓存。单个 SKILL.md 正文/解析错误仍逐条隔离、可缓存。
+#   私有根仍按原 rglob 规则（owner不提前递归learned；原可见性、数量、路径拒绝保留）。
 #   keyed 给出时(服务内发现)私有目录按目录身份复用 previous 中未变的已备条目，并把本次的身份/条目登记进 keyed。
 # 函数用途: 单根发现确定性manifest，公开结果可进程共享，私有根仍独立读取。
 def _discover_root(
@@ -720,14 +769,28 @@ def _discover_root(
     if not root.path.is_dir():
         return [], []
     resolved_root = root.path.resolve(strict=False)
-    candidates = (Path(row[0]) for row in _skill_tree_state(root.path, builtin=True).stats) if root.source == "builtin" else root.path.rglob("SKILL.md")
-    files = [path for path in sorted(candidates) if path.name == "SKILL.md" and _visible_skill_path(root.path, path)
-             and not (root.source == "owner" and root.path.name == "skills"
-                      and path.relative_to(root.path).parts[0] == "learned")]
     errors: list[SkillLoadError] = []
-    if len(files) > _MAX_SKILLS_PER_ROOT_COUNT:
-        errors.append(_error(root, root.path, "SKILL_ROOT_LIMIT", f"skill count exceeds {_MAX_SKILLS_PER_ROOT_COUNT}"))
-        files = files[:_MAX_SKILLS_PER_ROOT_COUNT]
+    unreadable: SkillLoadError | None = None
+    if root.source in _PUBLIC_SKILL_SOURCES:
+        from .builtin_seed import _scan_tree
+
+        notes: list[dict] = []
+        try:
+            directories = _scan_tree(root.path, root.source, notes)[0]
+        except InterruptedError:
+            raise
+        except OSError as exc:
+            raise _RootScanIncomplete(_error(root, root.path, "SKILL_READ_FAILED", f"{type(exc).__name__}: {exc}")) from exc
+        errors.extend(_error(root, Path(note["path"]), note["code"], note["message"]) for note in notes)
+        unreadable = next((error for error in errors if error.code == "SKILL_READ_FAILED"), None)
+        files = sorted(directory / "SKILL.md" for directory in directories)
+    else:
+        files = [path for path in sorted(root.path.rglob("SKILL.md")) if _visible_skill_path(root.path, path)
+                 and not (root.source == "owner" and root.path.name == "skills"
+                          and path.relative_to(root.path).parts[0] == "learned")]
+        if len(files) > _MAX_SKILLS_PER_ROOT_COUNT:
+            errors.append(_error(root, root.path, "SKILL_ROOT_LIMIT", f"skill count exceeds {_MAX_SKILLS_PER_ROOT_COUNT}"))
+            files = files[:_MAX_SKILLS_PER_ROOT_COUNT]
     items: list[SkillManifestItem] = []
     for path in files:
         item, error = _manifest_item(root, resolved_root, path, previous=previous, keyed=keyed, tree_cache=tree_cache)
@@ -735,6 +798,8 @@ def _discover_root(
             items.append(item)
         if error is not None:
             errors.append(error)
+    if unreadable is not None:
+        raise _RootScanIncomplete(unreadable, partial=(tuple(items), tuple(errors)))
     return items, errors
 
 
@@ -820,17 +885,31 @@ def _skill_directory_identity(root: SkillRoot, path: Path, *, tree_cache: dict |
     return (str(path.parent), hashlib.sha256(repr(context).encode()).hexdigest()), state.settled or root.source == "builtin"
 
 
-# LLM: 正文只read_skill_text一次；hash和解析后续使用同一字符串，侧开关在此固定，不写盘。
+# LLM: 正文只读一次；hash和解析后续使用同一字符串，侧开关在此固定，不写盘。公开受管根经
+#   _read_managed_skill_text 与管理员索引同一已核验句柄读取，链接/非普通文件记 SKILL_PATH_ESCAPE。
 # 函数用途: 有界读取一个Skill的正文、hash与磁盘启停状态。
 def _read_manifest_item(root: SkillRoot, resolved: Path):
     try:
-        text = read_skill_text(resolved)
+        text = (_read_managed_skill_text(root.path, resolved) if root.source in _PUBLIC_SKILL_SOURCES
+                else read_skill_text(resolved))
         enabled = skill_enabled(resolved, split_skill_frontmatter(text)[0])
     except InterruptedError:
         raise
+    except NoFollowPathError as exc:
+        return None, _error(root, resolved, "SKILL_PATH_ESCAPE", str(exc))
     except (OSError, ValueError) as exc:
         return None, _error(root, resolved, "SKILL_READ_FAILED", str(exc))
     return SkillManifestItem(root, resolved, text, skill_content_sha256(text), enabled), None
+
+
+# LLM: 从未解析的受管根逐段 no-follow 打开目录与 SKILL.md（拒链接、非普通文件与多硬链接，打开后 fstat 核同一 inode），
+#   读到的正是核过的文件；管理员索引与运行时公开根发现共用此读口。超限仍为 ValueError，与 read_skill_text 一致。
+# 函数用途: 经同一已核验的普通文件句柄有界读取受管技能根内一个 SKILL.md 正文。
+def _read_managed_skill_text(root: Path, path: Path) -> str:
+    raw = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=MAX_SKILL_BYTES)
+    if raw is None:
+        raise FileNotFoundError(errno.ENOENT, "skill file not found", str(path))
+    return raw.decode("utf-8")
 
 
 # LLM: 全局按名称优先级去重仅处理 Skill manifest；包集合独立按包 ID 固定，不参与该循环。
@@ -1034,6 +1113,7 @@ def _derived_category(root: Path, path: Path) -> str:
 
 
 # LLM: 去重键同时包含来源与解析后的绝对路径，同路径不同来源不会合并，首次出现的顺序保持不变。
+#   公开受管根自身是链接时保留原受管路径：发现按 lstat 语义拒绝它，与管理员刷新同一判定，不跟去链接目标。
 # 函数用途: 规范化技能根路径并按来源和路径稳定去重。
 def _dedupe_roots(roots: list[SkillRoot]) -> tuple[SkillRoot, ...]:
     result: list[SkillRoot] = []
@@ -1042,7 +1122,8 @@ def _dedupe_roots(roots: list[SkillRoot]) -> tuple[SkillRoot, ...]:
         key = (root.source, str(root.path.resolve(strict=False)))
         if key not in seen:
             seen.add(key)
-            result.append(SkillRoot(Path(key[1]), root.source))
+            managed_link = root.source in _PUBLIC_SKILL_SOURCES and os.path.islink(root.path)
+            result.append(SkillRoot(Path(os.path.abspath(root.path)) if managed_link else Path(key[1]), root.source))
     return tuple(result)
 
 

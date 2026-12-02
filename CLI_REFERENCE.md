@@ -149,7 +149,7 @@ TUI `/model` 打开新增模型、选择模型（对话/决策/向量）、管�
 
 ## 共享技能刷新
 
-管理员把团队技能放进 `<MY_AGENT_HOME>/shared/skills/<名称>/SKILL.md` 后，运行中的 Gateway 不必重启：各 owner 在下一轮按目录签名看到增删改。需要立即生效并重写管理员索引时，本机用 `my-agent admin skills refresh [--json]`（仅 local/main 配置），或以具名管理员调用 `POST /admin/skills/shared/refresh`（与出站策略管理同一授权：宿主凭据、本机或直连 TLS、管理员密码；普通用户、审计组、子代理一律 403）。刷新原子重写 `shared/indexes/skills.jsonl` 与 `cache/skill_index.fingerprint`，回执为 `{ok, total_skills, shared_skills, generation, fingerprint, skipped_invalid}`；符号链接、超限及头部损坏的条目列入 `skipped_invalid`，不影响其它技能。owner 的 `skill_policy.json` `enabled_shared_skills` 过滤照旧生效。
+管理员把团队技能放进 `<MY_AGENT_HOME>/shared/skills/<名称>/SKILL.md` 后，运行中的 Gateway 不必重启：各 owner 在下一轮按目录签名看到增删改。需要立即生效并重写管理员索引时，本机用 `my-agent admin skills refresh [--json]`（仅 local/main 配置），或以具名管理员调用 `POST /admin/skills/shared/refresh`（与出站策略管理同一授权：宿主凭据、本机或直连 TLS、管理员密码；普通用户、审计组、子代理一律 403）。刷新原子重写 `shared/indexes/skills.jsonl` 与 `cache/skill_index.fingerprint`，回执为 `{ok, total_skills, shared_skills, generation, fingerprint, skipped_invalid}`；符号链接（含多重硬链接）、超限及头部损坏的条目列入 `skipped_invalid`，不影响其它技能，运行时发现对同一批条目作出相同判定。`shared/skills` 缺失或为空照常发布空清单；共享根本身无法读取（权限或 I/O 错误）时刷新失败（HTTP 503 `SHARED_SKILL_REFRESH_FAILED`，CLI 返回 1），上一代索引、指纹与代次保持不变。owner 的 `skill_policy.json` `enabled_shared_skills` 过滤照旧生效。
 
 ## 配置 CLI 与错误口径
 

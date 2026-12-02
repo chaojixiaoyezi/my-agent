@@ -203,19 +203,21 @@ def test_frozen_text_parser_preserves_original_card_fields(tmp_path, category):
     assert skills._card_from_manifest_text(item) == original
 
 
-# LLM: 两个Owner共用公开方法字节和guard，禁用策略必须分别计算。
+# LLM: 两个Owner共用公开方法字节和guard，禁用策略必须分别计算。公开根正文只经已核验读口读取（B1 Q04）。
 # 函数用途: 同时验证进程复用和Owner启停隔离。
 @pytest.mark.parametrize("source", ["builtin", "shared"])
 def test_public_cache_reuses_manifest_parse_and_guard_but_not_owner_policy(tmp_path, monkeypatch, source):
     _skill(tmp_path / source)
-    read, guard = Mock(wraps=skills.read_skill_text), Mock(wraps=skills.evaluate_skill_guard_gate)
-    monkeypatch.setattr(skills, "read_skill_text", read)
+    read, guard = Mock(wraps=skills._read_managed_skill_text), Mock(wraps=skills.evaluate_skill_guard_gate)
+    plain = Mock(wraps=skills.read_skill_text)
+    monkeypatch.setattr(skills, "_read_managed_skill_text", read)
+    monkeypatch.setattr(skills, "read_skill_text", plain)
     monkeypatch.setattr(skills, "evaluate_skill_guard_gate", guard)
     a, b = _service(tmp_path), _service(tmp_path, "b", disabled=("method",))
     first, second = a.snapshot_for(), b.snapshot_for()
     assert first.resolve("method").description == "original"
     assert second.resolve("method") is None
-    assert read.call_count == guard.call_count == 1
+    assert read.call_count == guard.call_count == 1 and plain.call_count == 0
     item_a = next(item for item in a._manifest_cache[2] if item.root.source == source)
     item_b = next(item for item in b._manifest_cache[2] if item.root.source == source)
     assert item_a is item_b
@@ -320,8 +322,9 @@ def test_builtin_scan_does_not_permanently_miss_file_added_during_enumeration(tm
     assert [item.path for item in items] == [path]
 
 
-# LLM: 两个本根内合法别名解析到同目录不同文件，不能错误共用一张冻结卡片。
-# 函数用途: 验证目录缓存身份还绑定准确正文路径。
+# LLM: 公开受管根内的链接别名（两个别名解析到同目录不同文件）与管理员刷新同一判定一律拒绝（B1 Q04），
+#   不会被当作合法条目、更不会共用一张冻结卡片。
+# 函数用途: 验证公开根内别名链接逐条记 SKILL_PATH_ESCAPE 而非被跟随。
 def test_public_directory_key_distinguishes_two_resolved_skill_files(tmp_path):
     root = tmp_path / "shared"
     target = root / "target"
@@ -333,8 +336,9 @@ def test_public_directory_key_distinguishes_two_resolved_skill_files(tmp_path):
         alias.parent.mkdir()
         alias.symlink_to(path)
     snapshot = _service(tmp_path).snapshot_for()
-    assert {entry.name for entry in snapshot.enabled_entries()} == {"alpha", "beta"}
-    assert snapshot.resolve("alpha").path != snapshot.resolve("beta").path
+    assert snapshot.resolve("alpha") is None and snapshot.resolve("beta") is None
+    assert sorted((Path(error.path).parent.name, error.code) for error in snapshot.errors if error.source == "shared") == [
+        ("alpha", "SKILL_PATH_ESCAPE"), ("beta", "SKILL_PATH_ESCAPE")]
 
 
 # LLM: 生成含嵌套宿主扩展的真实ToolModelSpec，不使用对象id当缓存身份。
