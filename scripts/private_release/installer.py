@@ -623,6 +623,57 @@ def initialize_data(prefix: Path, release: Path, python_layout: str | None = Non
     migrate_feishu_progress_default(prefix, release, config, content)
 
 
+def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
+    """解析本安装下的真实数据根目录与配置主 owner 身份，不创建目录或写盘。"""
+    from agent_py_agent.agent.settings import load_config
+    from agent_py_agent.agent.user_space.home_root import configured_home_root
+    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
+
+    default_data = prefix / "data"
+    config_path = default_data / "config" / "agent_config.yaml"
+    if not config_path.is_file():
+        return [default_data], None
+    try:
+        config = load_config(config_path)
+    except (OSError, UnicodeError, ValueError):
+        return [default_data], None
+    configured = configured_home_root(config, env={"MY_AGENT_HOME": str(default_data)})
+    primary_root = Path(configured).expanduser() if configured else default_data
+    roots = [primary_root]
+    if (
+        os.path.lexists(default_data)
+        and default_data.resolve(strict=False) != primary_root.expanduser().resolve(strict=False)
+    ):
+        roots.append(default_data)
+    return roots, owner_identity_from_config(config)
+
+
+def reconcile_runtime_db_generations_for_install(prefix: Path, *, version: str = "") -> dict:
+    """在停写切换 current 前，核对并接管本安装既有冷 owner 运行库的外置结果代际。"""
+    from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
+        ADOPTION_RECEIPT_FILENAME,
+        adopt_offline_runtime_db_generations,
+    )
+
+    roots, primary_identity = _resolve_adoption_roots(prefix)
+    return adopt_offline_runtime_db_generations(
+        roots,
+        primary_identity=primary_identity,
+        state_path=prefix / ADOPTION_RECEIPT_FILENAME,
+        release_version=version,
+        raise_on_failure=True,
+    )
+
+
+def _adoption_blocks_old_resume(prefix: Path, error: BaseException | None) -> bool:
+    from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
+        ADOPTION_RECEIPT_FILENAME,
+        adoption_state_blocks_old_resume,
+    )
+
+    return adoption_state_blocks_old_resume(prefix / ADOPTION_RECEIPT_FILENAME, error)
+
+
 # LLM: 修改范围限于标记安装目录；校验、版本冲突及活动PID均在切换前拒绝，新增详情不改变旧错误前缀。
 # 函数用途: 保留数据并原子切换不可变版本；阻断时展示PID/PPID/命令以定位遗留脚本。
 def install(bundle: Path, prefix: Path) -> dict:
@@ -668,6 +719,7 @@ def install(bundle: Path, prefix: Path) -> dict:
                 if staging.exists():
                     shutil.rmtree(staging)
         initialize_data(prefix, target, manifest.get("python_layout"))
+        adoption_receipt = reconcile_runtime_db_generations_for_install(prefix, version=manifest["version"])
         record = json.loads(marker.read_text(encoding="utf-8"))
         (prefix / "bin").mkdir(exist_ok=True)
         launcher = prefix / "bin" / "my-agent-preview"
@@ -685,7 +737,7 @@ def install(bundle: Path, prefix: Path) -> dict:
         current = prefix / f".current-{os.getpid()}"
         current.symlink_to(Path("releases") / manifest["version"])
         os.replace(current, prefix / "current")
-    return {"version": manifest["version"], **record}
+    return {"version": manifest["version"], **record, "runtime_db_generation_adoption": adoption_receipt}
 
 
 # LLM: CLI 是唯一安装入口；仅打印原 gateway start 与 TUI 命令，不在安装时启动后台或联网。
@@ -1161,6 +1213,13 @@ def main() -> int:
                 apply_supervisor_unit_reconcile(unit_plan)
             result = install(bundle, prefix)
         except BaseException as error:
+            if _adoption_blocks_old_resume(prefix, error):
+                if not isinstance(error, Exception):
+                    print("安装被中断：已有部分运行库完成代际接管，已阻止旧版本在半采用状态下恢复服务。", file=sys.stderr)
+                    raise
+                raise ValueError(
+                    f"安装未完成（已有部分运行库完成代际接管，已阻止旧版本在半采用状态下恢复服务；请处理阻断后重试更新）：{error}"
+                ) from error
             restore_errors = []
             if unit_plan is not None:
                 try:

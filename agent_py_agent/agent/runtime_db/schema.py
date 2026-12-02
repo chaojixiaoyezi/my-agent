@@ -655,11 +655,12 @@ TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY = "tool_result_blob_prior_schema_generatio
 TOOL_RESULT_BLOB_GENERATION_OWNER = "tool_result_blob.v1"
 
 
-def _read_runtime_schema_generation(
+def read_runtime_schema_generation(
     conn: sqlite3.Connection,
     *,
     metadata_present: bool | None = None,
 ) -> tuple[bool, int, str | None]:
+    """读取 runtime.db metadata 中的当前代际；未知高代际抛出 StoreSchemaNewerError。"""
     if metadata_present is None:
         metadata_present = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
@@ -677,6 +678,9 @@ def _read_runtime_schema_generation(
         supported=RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION,
     )
     return True, generation, value
+
+
+_read_runtime_schema_generation = read_runtime_schema_generation
 
 
 def ensure_tool_result_blob_schema_generation(conn: sqlite3.Connection) -> bool:
@@ -703,7 +707,8 @@ def ensure_tool_result_blob_schema_generation(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
+def has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
+    """按主键索引存在性检查是否存在 tool_operation_result_blobs 外置引用行。"""
     present = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_operation_result_blobs'"
     ).fetchone()
@@ -712,13 +717,20 @@ def _has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM tool_operation_result_blobs LIMIT 1").fetchone() is not None
 
 
-def _adopt_tool_result_blob_generation_in_tx(conn: sqlite3.Connection) -> bool:
+_has_live_tool_result_blobs = has_live_tool_result_blobs
+
+
+def adopt_tool_result_blob_generation_in_tx(conn: sqlite3.Connection) -> bool:
+    """在当前写事务内为已有未打标外置引用的库原子写入代际 2 与 prior/owner 元数据。"""
     metadata_present, generation, _ = _read_runtime_schema_generation(conn)
     if not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
         return False
     if not _has_live_tool_result_blobs(conn):
         return False
     return ensure_tool_result_blob_schema_generation(conn)
+
+
+_adopt_tool_result_blob_generation_in_tx = adopt_tool_result_blob_generation_in_tx
 
 
 # LLM: metadata是原runtime.db唯一header；只查询，不建表，不将忙或坏库当代际0。先发R1到所有写者后才允许提升代际。
