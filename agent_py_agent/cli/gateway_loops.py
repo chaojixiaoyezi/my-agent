@@ -2579,6 +2579,8 @@ def _start_storage_migration_loop(
 _STORAGE_MIGRATION_SITE = _LoopSite("storage-migration", "gateway_storage_migration.tick", "storage-migration")
 
 
+# LLM: 每轮先推进 Gateway 自己的基础 owner（local/main：owner 发现只列 provider 与其他 local 用户、跳过 main，
+#   维护控制器同样单独照顾它），再按发现游标逐个推进；否则基础 owner 永远没有清单，运行库保留期门一直关着。
 # 类用途: READY 后按 owner 轮转推进存储迁移；某 owner 四域都无新工作才换下一个，整轮空闲按维护间隔等待。
 class _GatewayStorageMigrationController:
     # 函数用途: 绑定 owner 根目录、READY 事件与沿用维护分片预算的片参数。
@@ -2587,7 +2589,11 @@ class _GatewayStorageMigrationController:
 
         agent = _gateway_agent_from_context(context)
         config = getattr(agent, "config", None)
-        self.owners_dir = getattr(getattr(agent, "home_paths", None), "owners_dir", None)
+        home_paths = getattr(agent, "home_paths", None)
+        self.owners_dir = getattr(home_paths, "owners_dir", None)
+        base_home = getattr(home_paths, "owner_home_dir", None)
+        self._base_home = Path(base_home) if base_home is not None else None
+        self._on_base = self._base_home is not None
         self._ready_event = getattr(context, "cold_start_ready_event", None)
         # 与 CLI 维护入口同源的片预算；份额为 0 时为 None，线程不启动。
         self._budget = storage_migration_slice_budget(config)
@@ -2623,15 +2629,18 @@ class _GatewayStorageMigrationController:
     def tick(self) -> bool:
         from ..agent.user_space.storage_migration import DOMAIN_ORDER, run_storage_migration_slice
 
-        page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._cursor)
-        if not page.targets:
-            self._cursor = None
-            progressed, self._pass_progress = self._pass_progress, False
-            return progressed
-        target = page.targets[0]
+        page = None
+        if self._on_base and self._base_home is not None and self._base_home.is_dir():
+            home = self._base_home
+        else:
+            self._on_base = False
+            page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._cursor)
+            if not page.targets:
+                return self._end_pass()
+            home = page.targets[0].home_dir
         try:
             receipt = run_storage_migration_slice(
-                target.home_dir, max_rows=self._budget["max_rows"], max_bytes=self._budget["max_bytes"],
+                home, max_rows=self._budget["max_rows"], max_bytes=self._budget["max_bytes"],
                 slice_seconds=self._budget["slice_seconds"], cpu_budget=self._budget["cpu_budget"],
             )
         except Exception as exc:
@@ -2650,11 +2659,21 @@ class _GatewayStorageMigrationController:
         self._owner_idle_slices += 1
         if self._owner_idle_slices >= len(DOMAIN_ORDER):
             self._owner_idle_slices = 0
+            if page is None:
+                # 基础 owner 本轮已无工作：接着推进发现的 owner。
+                self._on_base = False
+                return True
             self._cursor = page.next_cursor
             if page.next_cursor is None:
-                progressed, self._pass_progress = self._pass_progress, False
-                return progressed
+                return self._end_pass()
         return True
+
+    # 函数用途: 结束一整轮（基础 owner 与发现的 owner）：游标归零、下一轮先回到基础 owner，返回本轮是否有封存进展。
+    def _end_pass(self) -> bool:
+        self._cursor = None
+        self._on_base = self._base_home is not None
+        progressed, self._pass_progress = self._pass_progress, False
+        return progressed
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。

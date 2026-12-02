@@ -745,3 +745,50 @@ def test_runtime_wal_coming_and_going_between_bursts_is_not_a_replaced_source(tm
     tail = sm.read_manifest(owner_root)["domains"]["runtime"]
     assert segment_files() == segments + 1 and tail["state"] == "verified"
     assert {f"op-{index:04d}" for index in range(41, next_id)} <= _sealed_operation_ids(owner_root, tail)
+
+
+# LLM: owner 发现只列 provider 与其他 local 用户、跳过 local/main；Gateway 自己的基础 owner 必须由迁移线程单独照顾，
+#   否则它永远没有清单，运行库保留期门一直关着。每轮先推进基础 owner，空闲后再按发现游标推进其他 owner。
+# 函数用途: 验证迁移线程每轮先推进 Gateway 基础 owner，再推进发现的 owner，整轮空闲才报告无进展。
+def test_gateway_runner_serves_its_base_owner_before_discovered_owners(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.owner_wake_discovery import (
+        OwnerHomeDiscoveryPage,
+        OwnerHomeDiscoveryTarget,
+    )
+    from agent_py_agent.cli import gateway_loops
+
+    base = tmp_path / "owners" / "local" / "main"
+    base.mkdir(parents=True)
+    other = tmp_path / "owners" / "providers" / "feishu" / "groups" / "g"
+    pages = {None: (other, "g"), "g": (None, None)}
+
+    def discover(owners_dir, *, limit, after_cursor):
+        home, cursor = pages[after_cursor]
+        targets = () if home is None else (OwnerHomeDiscoveryTarget(identity=cursor, home_dir=home),)
+        return OwnerHomeDiscoveryPage(targets=targets, next_cursor=cursor, scanned=len(targets))
+
+    work, calls = {str(base): 1, str(other): 1}, []
+
+    def fake_slice(owner_root, **options):
+        calls.append(str(owner_root))
+        sealed = work[str(owner_root)]
+        work[str(owner_root)] = 0
+        return {"domain": "runtime", "yielded": False, "error": None, "segments": sealed, "rows": sealed,
+                "complete": not sealed}
+
+    monkeypatch.setattr(gateway_loops, "discover_owner_home_page", discover)
+    monkeypatch.setattr(sm, "run_storage_migration_slice", fake_slice)
+    config = SimpleNamespace(storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=128,
+                             retention_scan_slice_bytes=8 << 20, retention_scan_slice_ms=25,
+                             owner_maintenance_scan_interval_seconds=60.0)
+    agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owners_dir=tmp_path / "owners",
+                                                                      owner_home_dir=base))
+    monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda context: agent)
+    controller = gateway_loops._GatewayStorageMigrationController(SimpleNamespace(cold_start_ready_event=None))
+    results = [controller.tick() for _ in range(20)]
+    # pass 1: the base owner seals, idles four slices, then the discovered owner does the same; the pass had progress
+    assert calls[:10] == [str(base)] * 5 + [str(other)] * 5 and results[:11] == [True] * 11
+    # pass 2 starts again at the base owner; with nothing left anywhere the pass ends idle
+    assert calls[10:] == [str(base)] * 4 + [str(other)] * 4 and results[11:] == [True] * 8 + [False]
