@@ -451,7 +451,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         pending_cursor = pending.get("cursor") if pending and pending.get("basis") == basis else None
     # 检查点游标只在它基于当前清单修订写下时有效；清单之后又被改写（别的写者）时以清单游标为准。
     saved_cursor = checkpoint.get("cursor") if checkpoint.get("revision") == facts.get("revision") else None
-    domain = _pick_domain(pending_cursor, saved_cursor, facts.get("cursor"))
+    domain = _pick_domain((pending_cursor, saved_cursor, facts.get("cursor")))
     signature = _source_signature(owner_root, domain)
     small = facts["domains"].get(domain) or {}
     saved = (checkpoint.get("domains") or {}).get(domain) or {}
@@ -714,7 +714,7 @@ def _merge_reclaim(observations: dict, facts: object) -> None:
 
 
 # 函数用途: 取下一个域：依次取进程内游标、检查点游标、清单游标中第一个有效的；已核验的域仍轮转以便追尾。
-def _pick_domain(*candidates: object) -> str:
+def _pick_domain(candidates: tuple[object, ...]) -> str:
     for candidate in candidates:
         if candidate in DOMAIN_ORDER:
             return candidate
