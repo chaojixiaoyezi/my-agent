@@ -207,6 +207,11 @@ def _doc_matches_source(doc: dict, directory: int, info: os.stat_result, sealed:
         return True
     if sealed or len(base) != 5 or current[2] <= base[2]:
         return False
+    try:
+        # 没有见证文件（写者不为直读门槛以下的源发表见证）就没有链可证：直接判不采信，不进入发表窗口的等待重试。
+        os.stat(ARTIFACT_OFFSET_APPEND_WITNESS_FILE, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
     return append_links(_witness_opener(directory), base, current) is not None
 
 
