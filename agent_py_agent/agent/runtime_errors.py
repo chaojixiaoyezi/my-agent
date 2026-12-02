@@ -97,6 +97,51 @@ class DataCorruptionError(RecoverableRuntimeError):
 
     category = "data_corruption"
 
+    # LLM: 结构化明细只收宿主写定的记录族、被核对的不变量与不透明记录键，不收正文、路径或密钥；只传文案的旧调用三项为空，
+    #   报告仍由 data_corruption_detail 给出抛出位置。异常类、文案与错误码不变。改动联查 test_b2w2b_s207_*。
+    # 函数用途: 保留原异常文案，同时可选地携带受损记录族、不变量与记录键，供回执与运行收口精确复盘。
+    def __init__(self, *args: object, record_family: str = "", invariant: str = "", record_key: str = "") -> None:
+        super().__init__(*args)
+        self.record_family = str(record_family or "")
+        self.invariant = str(invariant or "")
+        self.record_key = str(record_key or "")
+
+
+# 包名前缀：抛出位置只报包内相对模块名，不带安装目录或绝对路径。
+_PACKAGE_MODULE_PREFIX = "agent_py_agent."
+
+
+# LLM: 只读已结束异常自带的 traceback 链（最内层就是 raise 所在帧），不遍历活动线程帧；只取模块名与限定函数名，
+#   无正文、参数或绝对路径。未抛出的异常（无 traceback）返回空串。
+# 函数用途: 给出 DataCorruptionError 的包内抛出位置“模块.函数”，让笼统的类名收口也能定位到具体校验点。
+def _corruption_raise_site(exc: BaseException) -> str:
+    tb = exc.__traceback__
+    if tb is None:
+        return ""
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = str(tb.tb_frame.f_globals.get("__name__") or "")
+    if module.startswith(_PACKAGE_MODULE_PREFIX):
+        module = module[len(_PACKAGE_MODULE_PREFIX):]
+    return f"{module}.{tb.tb_frame.f_code.co_qualname}" if module else ""
+
+
+# LLM: 回执、运行事实与 agent_run.completed 共用这一份脱敏明细：显式字段经诊断脱敏并按错误文本上限截断，抛出位置只含模块与函数名；
+#   非 DataCorruptionError 返回空字典，调用方据此不写该字段。不读取或修改任何持久记录。
+# 函数用途: 生成 DataCorruptionError 的结构化脱敏明细（记录族、不变量、记录键、抛出位置）。
+def data_corruption_detail(exc: BaseException) -> dict[str, str]:
+    if not isinstance(exc, DataCorruptionError):
+        return {}
+    detail: dict[str, str] = {}
+    for key in ("record_family", "invariant", "record_key"):
+        value = getattr(exc, key, "")
+        if isinstance(value, str) and value:
+            detail[key] = redact_diagnostic_text(value)[:_MAX_ERROR_TEXT_CHARS]
+    site = _corruption_raise_site(exc)
+    if site:
+        detail["raise_site"] = site
+    return detail
+
 
 class ProgrammerBug(RuntimeError):
     """A non-recoverable code bug that should not be hidden as empty state."""
@@ -160,7 +205,7 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
                           recommended_action=contract.recommended_action, next_action=contract.recovery_hint)
             return report
     if isinstance(exc, DataCorruptionError):
-        return _report(
+        report = _report(
             exc,
             _template(
                 "data_corruption",
@@ -172,6 +217,10 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
             ),
             context=context,
         )
+        detail = data_corruption_detail(exc)
+        if detail:
+            report["corruption"] = detail
+        return report
     if isinstance(exc, RecoverableRuntimeError):
         return _report(
             exc,

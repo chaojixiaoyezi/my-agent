@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from ..common.json_io import (
-    append_private_jsonl_records,
+    append_private_jsonl_records_unlocked,
+    locked_json_path,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
@@ -369,17 +370,32 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
 
 
 # LLM: 同一观察 ID 只能对应一行完整原负载；原账损坏时不能追加后假报修复成功。
-# 函数用途: 从原观察账查固定事件，供安装重试和旧版回执迁移共同使用。
+#   观察账的所有写者（观察追加、配对发布、封段）都持该账原写锁整行写入；读者也持同一把锁，才不会把兄弟发布者
+#   正在追加的半行当成坏账（#207）。持锁仍读到的坏行/半行是真实损坏，照旧报错并带记录族与线程键。
+# 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用。
 def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str) -> ObservationEvent | None:
     path = storage.observation_path(thread_id)
     if not path.exists():
         return None
+    with locked_json_path(path):
+        return _find_observation_unlocked(path, thread_id, observation_id)
+
+
+# LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加，load_errors 只可能是真实坏账。
+# 函数用途: 从已加锁的原观察账查固定事件，坏账与重复身份按原合同报错。
+def _find_observation_unlocked(path: Path, thread_id: str, observation_id: str) -> ObservationEvent | None:
+    if not path.exists():
+        return None
     report = read_jsonl_report(path, context="conversation.wake_publication.observation")
     if report.load_errors:
-        raise DataCorruptionError("wake publication observation ledger is unreadable")
+        raise DataCorruptionError("wake publication observation ledger is unreadable",
+                                  record_family="conversation.observations",
+                                  invariant="complete_jsonl_rows_under_writer_lock", record_key=f"thread:{thread_id}")
     matching = [row for row in report.rows if row.get("observation_id") == observation_id]
     if len(matching) > 1:
-        raise DataCorruptionError("wake publication observation identity is duplicated")
+        raise DataCorruptionError("wake publication observation identity is duplicated",
+                                  record_family="conversation.observations",
+                                  invariant="unique_observation_id", record_key=f"observation:{observation_id}")
     return ObservationEvent.from_dict(matching[0]) if matching else None
 
 
@@ -470,12 +486,19 @@ def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *
         note_pending_projection_dirty(storage.root, "schedule")
         installed = frozen
     if observation is not None:
-        existing = _find_observation(storage, frozen.thread_id, observation.observation_id)
-        if existing is None:
-            # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-            append_private_jsonl_records(storage.observation_path(frozen.thread_id), [observation.to_dict()], sort_keys=True, **({} if blocking else {"blocking": False}))
-        elif existing.to_dict() != observation.to_dict():
-            raise DataCorruptionError("wake publication observation conflicts with frozen content")
+        # 查找与追加在同一把观察账写锁内完成：兄弟发布者的在途追加不会被读成半行坏账，检查后也不会被别人抢先追加同一行。
+        ledger = storage.observation_path(frozen.thread_id)
+        ensure_private_dir(ledger.parent)
+        with locked_json_path(ledger, **({} if blocking else {"blocking": False})):
+            existing = _find_observation_unlocked(ledger, frozen.thread_id, observation.observation_id)
+            if existing is None:
+                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                append_private_jsonl_records_unlocked(ledger, [observation.to_dict()], sort_keys=True)
+            elif existing.to_dict() != observation.to_dict():
+                raise DataCorruptionError("wake publication observation conflicts with frozen content",
+                                          record_family="conversation.observations",
+                                          invariant="frozen_observation_content",
+                                          record_key=f"observation:{observation.observation_id}")
     write_private_json_file_atomic_unlocked(path, {**record, "phase": "published"})
     return observation, installed
 
