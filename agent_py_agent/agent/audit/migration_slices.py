@@ -26,6 +26,11 @@ _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _INVALID = object()
 
 
+# 类用途: 同名封存段已存在且字节不同（热源同代内被原地改写）；绝不覆盖已封段。
+class _SegmentConflict(Exception):
+    pass
+
+
 # 函数用途: 推进审计热源 logs/audit/audit.jsonl 的无损封存一片。
 def advance_audit_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
                                 deadline: float, should_yield: Callable[[], bool]) -> dict:
@@ -109,14 +114,29 @@ def _next_block(descriptor: int, offset: int, limit: int) -> tuple[bytes, int]:
         window *= 2
 
 
-# LLM: 段写入同目录临时叶 -> 完整写入 -> fsync -> rename -> fsync 目录；段名由原偏移区间决定，重放同一区间得到同名同内容。
+# LLM: 段名 = 源代次摘要 + 原偏移区间：不同代的同区间不会同名（协调器按 relative_path 去重，同名覆盖即丢旧代数据）。
+#   同名段已存在时只做比对：字节相同即为重放复用，不同则报冲突、保留已封段；新段写入同目录临时叶 -> 完整写入 -> fsync
+#   -> rename -> fsync 目录。
 # 函数用途: 发布一个按月目录的封存段并返回协调器回执条目。
-def _write_segment(owner_root: Path, archive: tuple[str, ...], prefix: str, period: str,
+def _write_segment(owner_root: Path, archive: tuple[str, ...], prefix: str, tag: str, period: str,
                    lines: list[bytes], first: int, end: int) -> dict:
-    relative = Path(*archive, period, f'{prefix}-{first:015d}-{end:015d}.jsonl')
+    relative = Path(*archive, period, f'{prefix}-{tag}-{first:015d}-{end:015d}.jsonl')
     directory = owner_root / relative.parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = b''.join(lines)
+    entry = {'relative_path': relative.as_posix(), 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
+             'rows': len(lines), 'period': period, 'first_offset': first, 'end_offset': end}
+    try:
+        with open(owner_root / relative, 'rb', opener=lambda path, flags: os.open(path, flags | _NOFOLLOW)) as handle:
+            same = handle.read() == data
+    except FileNotFoundError:
+        same = None
+    except OSError as exc:
+        raise _SegmentConflict(relative.as_posix()) from exc
+    if same is False:
+        raise _SegmentConflict(relative.as_posix())
+    if same:
+        return entry
     temporary = directory / f'.{relative.name}.tmp'
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600)
     try:
@@ -135,11 +155,10 @@ def _write_segment(owner_root: Path, archive: tuple[str, ...], prefix: str, peri
         os.fsync(parent)
     finally:
         os.close(parent)
-    return {'relative_path': relative.as_posix(), 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
-            'rows': len(lines), 'period': period, 'first_offset': first, 'end_offset': end}
+    return entry
 
 
-# LLM: 预算（行、字节、单调截止）与让步在每块之间检查，单片至少前进一块；只读热源，任何写只发生在封存目录。
+# LLM: 预算（行、字节、单调截止）与让步在每行之前检查，单片至少前进一行；只读热源，任何写只发生在封存目录。
 # 函数用途: 通用 JSONL 热源无损封存一片。
 def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state, max_rows, max_bytes,
                    deadline, should_yield) -> dict:
@@ -168,30 +187,39 @@ def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state,
         receipt = _receipt(generation, snapshot_end, highwater)
         fallback = datetime.fromtimestamp(info.st_mtime, timezone.utc).strftime('%Y-%m')
         offset, period, lines, first, stop = highwater, None, [], highwater, False
-        while offset < snapshot_end and not stop:
-            block, end = _next_block(descriptor, offset, snapshot_end)
-            if not end:
-                break
-            for raw in block[:end - 1].split(b'\n'):
-                # 每行之前检查预算与让步；单片至少封存一行，保证前进。
-                if receipt['rows'] and (receipt['rows'] >= max_rows or receipt['bytes'] >= max_bytes
-                                        or time.monotonic() >= deadline):
-                    stop = True
+        tag = hashlib.sha256(generation.encode('utf-8')).hexdigest()
+        try:
+            while offset < snapshot_end and not stop:
+                block, end = _next_block(descriptor, offset, snapshot_end)
+                if not end:
                     break
-                if receipt['rows'] and should_yield():
-                    receipt['yielded'] = stop = True
-                    break
-                line_period, text = _archive_line(raw, offset, time_field, period or fallback)
-                if period is not None and line_period != period:
-                    receipt['new_segments'].append(_write_segment(owner_root, archive, prefix, period, lines, first, offset))
-                    lines, first = [], offset
-                period = line_period
-                lines.append(text)
-                offset += len(raw) + 1
-                receipt['rows'] += 1
-                receipt['bytes'] += len(raw) + 1
-        if lines:
-            receipt['new_segments'].append(_write_segment(owner_root, archive, prefix, period, lines, first, offset))
+                for raw in block[:end - 1].split(b'\n'):
+                    # 每行之前检查预算与让步；单片至少封存一行，保证前进。
+                    if receipt['rows'] and (receipt['rows'] >= max_rows or receipt['bytes'] >= max_bytes
+                                            or time.monotonic() >= deadline):
+                        stop = True
+                        break
+                    if receipt['rows'] and should_yield():
+                        receipt['yielded'] = stop = True
+                        break
+                    line_period, text = _archive_line(raw, offset, time_field, period or fallback)
+                    if period is not None and line_period != period:
+                        receipt['new_segments'].append(
+                            _write_segment(owner_root, archive, prefix, tag, period, lines, first, offset))
+                        lines, first = [], offset
+                    period = line_period
+                    lines.append(text)
+                    offset += len(raw) + 1
+                    receipt['rows'] += 1
+                    receipt['bytes'] += len(raw) + 1
+            if lines:
+                receipt['new_segments'].append(_write_segment(owner_root, archive, prefix, tag, period, lines, first, offset))
+        except _SegmentConflict as exc:
+            # 冲突区间不计入本片：高水位停在其起点，已发布的前序段照常回执，已封段原样保留。
+            receipt['rows'] -= len(lines)
+            receipt['bytes'] -= offset - first
+            offset = first
+            receipt['error'] = {'code': 'segment_conflict', 'message': str(exc)}
         receipt['source_highwater'] = offset
         receipt['complete'] = offset == snapshot_end
         return receipt

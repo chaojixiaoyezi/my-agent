@@ -123,3 +123,55 @@ def test_absent_source_is_complete_without_segments(tmp_path):
         result = step(tmp_path / 'owner', state={}, max_rows=10, max_bytes=1024,
                       deadline=time.monotonic() + 1, should_yield=lambda: False)
         assert result['complete'] and result['new_segments'] == [] and result['source_generation']
+
+
+# 函数用途: 生成同一月份、逐行等长的记录行（mark 区分内容，pad 控制总长）。
+def _same_month_rows(id_field, time_field, mark, count, pad=10):
+    return [json.dumps({id_field: f'{mark}-{n:03d}', time_field: 1_764_547_200.0, 'pad': 'x' * pad}).encode() + b'\n'
+            for n in range(count)]
+
+
+# LLM: 替换后的新代与旧代偏移区间、月份完全相同；旧代已回执的段必须仍按原回执复核通过（协调器按 relative_path 去重）。
+@pytest.mark.parametrize('step,parts,id_field,time_field', _CASES)
+def test_replaced_source_with_identical_ranges_keeps_old_segments(tmp_path, step, parts, id_field, time_field):
+    owner = tmp_path / 'owner'
+    source = owner.joinpath(*parts)
+    source.parent.mkdir(parents=True)
+    old = _same_month_rows(id_field, time_field, 'A', 5)
+    source.write_bytes(b''.join(old))
+    _, state = _drive(step, owner, {})
+    old_segments = list(state['sealed_segments'])
+    replacement = source.with_name('replacement.tmp')
+    new = _same_month_rows(id_field, time_field, 'B', 5)
+    replacement.write_bytes(b''.join(new))
+    os.replace(replacement, source)
+    receipts, state = _drive(step, owner, state)
+    new_segments = [item for result in receipts for item in result['new_segments']]
+    assert _restore(owner, old_segments) == old
+    assert _restore(owner, new_segments) == new
+
+
+# LLM: 模拟协调器未记下上一片（崩溃重放）且热源在头部之后被原地改写：同代同区间重放不得覆盖已封段，报冲突且不前进。
+@pytest.mark.parametrize('step,parts,id_field,time_field', _CASES)
+def test_replay_over_rewritten_range_reports_conflict_without_overwrite(tmp_path, step, parts, id_field, time_field):
+    owner = tmp_path / 'owner'
+    source = owner.joinpath(*parts)
+    source.parent.mkdir(parents=True)
+    rows = _same_month_rows(id_field, time_field, 'A', 60, pad=100)
+    source.write_bytes(b''.join(rows))
+    assert source.stat().st_size > 2 * slices._GENERATION_HEAD_BYTES
+    first = step(owner, state={}, max_rows=1000, max_bytes=1 << 20, deadline=time.monotonic() + 5,
+                 should_yield=lambda: False)
+    assert first['complete'] and len(first['new_segments']) == 1
+    data = source.read_bytes()
+    position = data.index(b'x', slices._GENERATION_HEAD_BYTES + 100)
+    with open(source, 'r+b') as handle:
+        handle.seek(position)
+        handle.write(b'y')
+    replay = step(owner, state={}, max_rows=1000, max_bytes=1 << 20, deadline=time.monotonic() + 5,
+                  should_yield=lambda: False)
+    assert replay['source_generation'] == first['source_generation']
+    assert (replay['error'] or {}).get('code') == 'segment_conflict'
+    assert replay['source_highwater'] == 0 and replay['new_segments'] == [] and replay['rows'] == 0
+    assert not replay['complete']
+    assert _restore(owner, first['new_segments']) == rows
