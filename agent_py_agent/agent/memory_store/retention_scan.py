@@ -15,12 +15,14 @@ import sqlite3
 import stat
 import threading
 import time
+from bisect import bisect_left
 from collections import Counter, OrderedDict
 from collections.abc import MutableSet
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from itertools import chain
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +30,7 @@ from typing import Any, Literal
 
 from ..audit.paths import audit_segment_day, audit_segment_paths
 from ..common import cache_capacity
-from ..common.cache_freshness import cache_stat_signature
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import locked_json_path, read_json_object_report, read_jsonl_objects_report
 from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
@@ -4143,6 +4145,7 @@ def _conversation_actions(
             continue
         paths = (sorted((root / "threads").glob("*.json")) if context is None or context.scan_budget is None else
                  _budgeted_scan_paths(context, root / "threads", _scan_cursor_key(home, "conversation", root)))
+        wake_index = _WakeFamilyIndex(root / "wake_queue")
         for thread_path in paths:
             report = read_json_object_report(
                 thread_path,
@@ -4204,7 +4207,7 @@ def _conversation_actions(
                     scan_budget=context.scan_budget if context is not None else None)
                 if proof.get("status") != "settled":
                     continue
-            related, related_errors = _conversation_related_paths(root, thread)
+            related, related_errors = _conversation_related_paths(root, thread, wake_index=wake_index)
             errors.extend(related_errors)
             if related_errors:
                 continue
@@ -4475,14 +4478,18 @@ def _bound_thread_ids(root: Path, errors: list[MemoryRetentionError]) -> set[str
 #   清单或冷目录不可解析时整会话保守保留并报结构化错误，不能只搬热文件把冷集合留成无人认领的孤儿。
 # LLM: observation/usage 按原 archive_dir_for 精确收集热账与完整冷家族，usage 另含 SQLite 四文件；
 #   链接、特殊文件或不可读成员保护整会话，锁侧车不移动，ledger 不套用转写本的冷段序号校验。
+#   唤醒家族经 wake_index 取：同一扫描/执行轮的调用方传入共享索引，单次调用（恢复路径）用一次性索引，结果相同。
 # 函数用途: 收集一个会话的完整原文、任务、usage与唤醒家族，不移动Compact树。
 def _conversation_related_paths(
     root: Path,
     thread: ConversationThread,
+    *,
+    wake_index: _WakeFamilyIndex | None = None,
 ) -> tuple[tuple[Path, ...], list[MemoryRetentionError]]:
     from ..conversation.task_history import iter_all, member_paths
 
     thread_id = thread.thread_id
+    wake_index = wake_index if wake_index is not None else _WakeFamilyIndex(root / "wake_queue")
     errors: list[MemoryRetentionError] = []
     candidates = [
         root / "threads" / f"{thread_id}.json",
@@ -4495,7 +4502,7 @@ def _conversation_related_paths(
         *_conversation_usage_paths(root, thread_id, errors),
         *(root / "tasks" / f"{task_id}.json" for task_id in iter_all(root / "threads" / f"{thread_id}.json", thread)),
         *member_paths(root / "threads" / f"{thread_id}.json"),
-        *(root / "wake_queue" / "dedupe").glob(f"{thread_id}.*.json"),
+        *wake_index.dedupe_paths(thread_id),
     ]
     messages = root / "messages" / f"{thread_id}.jsonl"
     if messages.exists() and not errors:
@@ -4513,7 +4520,7 @@ def _conversation_related_paths(
                     "conversation transcript contains unreadable or cross-thread rows",
                 )
             )
-    candidates.extend(_thread_wake_files(root / "wake_queue", thread_id, errors))
+    candidates.extend(wake_index.wake_files(thread_id, errors))
     paths = tuple(
         sorted(
             {
@@ -4669,18 +4676,97 @@ def _transcript_archive_files(archive: Path) -> tuple[list[Path], list[int]]:
     return files, sequences
 
 
+# LLM: 唤醒目录是十万级平铺目录（生产 dedupe 7.3 万、attempts 1.9 万）；原先每个到期线程都整目录 glob 并逐个读
+#   thread_id，一轮留存成为 O(线程数×目录项)。同一扫描/执行轮内按目录共享原 glob 结果：每次查询先 stat 目录，
+#   代次指纹（dev/ino/size/mtime/ctime）未变且 mtime 已离开 common.cache_freshness 的粗时间窗才复用；有任何增删改名
+#   就按原 glob 重列该目录，列举期间目录发生变化的结果只服务本次查询。唤醒文件按唤醒 ID 原子替换写入，所属 thread_id
+#   随 ID 固定，因此复用结果与逐线程现场列举一致；只读，不移动、不改写任何唤醒记录，也不改变目录布局（回滚安全）。
 # LLM: 只按每个 JSON 顶层 thread_id 判定归属；读不出的文件记 MEMORY_RETENTION_CONVERSATION_WAKE_INVALID（写入 errors），
 #   不猜归属。目录：待处理的 urgent/normal、毒丸尝试账 attempts、结案 quarantine、quarantine/replayed/<id>/ 留档和
 #   quarantine/archive/ 顶层的已归档结案记录（带 thread_id）。archive/ledger、archive/unreadable 与 quarantine/ledger、
 #   quarantine/unreadable 一样无法归属会话，不随会话删除，由运维清理。
+# 类用途: 为会话留存收集唤醒家族提供目录代次校验的共享列举，单个线程的查询不再重扫整个平铺目录。
+class _WakeFamilyIndex:
+    # 函数用途: 绑定一个会话的唤醒队列根目录，构造时不读盘。
+    def __init__(self, wake_root: Path) -> None:
+        self._wake_root = wake_root
+        self._listings: dict[Path, tuple[tuple[int, int, int, int, int], Any]] = {}
+
+    # 函数用途: 返回目录当前的列举结果；目录代次未变且已可信时复用，否则按原 glob 重新列举。
+    def _listing(self, directory: Path, build):
+        before = _directory_signature(directory)
+        cached = self._listings.get(directory)
+        if before is not None and cached is not None and cached[0] == before:
+            return cached[1]
+        listing = build(directory)
+        if before is not None and before == _directory_signature(directory) and cache_entry_trustworthy(before[3]):
+            self._listings[directory] = (before, listing)
+        else:
+            self._listings.pop(directory, None)
+        return listing
+
+    # 函数用途: 返回线程的唤醒去重回执候选路径，匹配规则与原 glob(f"{thread_id}.*.json") 相同。
+    def dedupe_paths(self, thread_id: str) -> list[Path]:
+        directory = self._wake_root / "dedupe"
+        names = self._listing(directory, _sorted_json_names)
+        pattern = f"{thread_id}.*.json"
+        if any(char in thread_id for char in "*?["):
+            return [directory / name for name in names if fnmatchcase(name, pattern)]
+        prefix = f"{thread_id}."
+        selected = []
+        for position in range(bisect_left(names, prefix), len(names)):
+            name = names[position]
+            if not name.startswith(prefix):
+                break
+            if fnmatchcase(name, pattern):
+                selected.append(directory / name)
+        return selected
+
+    # 函数用途: 返回线程名下的唤醒文件，并按原顺序补记全部读不出的唤醒文件错误。
+    def wake_files(self, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
+        wake_root = self._wake_root
+        directories = (wake_root / "urgent", wake_root / "normal", wake_root / "attempts", wake_root / "quarantine",
+                       wake_root / "quarantine" / "archive",
+                       *self._listing(wake_root / "quarantine" / "replayed", _sorted_subdirectories))
+        paths: list[Path] = []
+        for directory in directories:
+            owners, unreadable = self._listing(directory, _wake_directory_owners)
+            errors.extend(unreadable)
+            paths.extend(owners.get(thread_id, ()))
+        return paths
+
+
 # 函数用途: 收集一个会话在唤醒队列下的全部文件，供会话删除一起清理；只读文件，不删除。
 def _thread_wake_files(wake_root: Path, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
-    replayed = wake_root / "quarantine" / "replayed"
-    directories = (wake_root / "urgent", wake_root / "normal", wake_root / "attempts", wake_root / "quarantine",
-                   wake_root / "quarantine" / "archive",
-                   *sorted(path for path in replayed.glob("*") if path.is_dir()))
-    paths = [item for directory in directories if directory.exists() for item in directory.glob("*.json")]
-    return [path for path in paths if _wake_file_thread(path, errors) == thread_id]
+    return _WakeFamilyIndex(wake_root).wake_files(thread_id, errors)
+
+
+# 函数用途: 读取目录的代次指纹；目录缺失或不可读时返回 None，调用方每次按原 glob 重新列举。
+def _directory_signature(directory: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        return cache_stat_signature(os.stat(directory))
+    except OSError:
+        return None
+
+
+# 函数用途: 按原 glob 列出目录里的 *.json 名并排序，供按线程前缀二分查找。
+def _sorted_json_names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.glob("*.json"))
+
+
+# 函数用途: 按原规则列出重放留档目录下的子目录。
+def _sorted_subdirectories(directory: Path) -> tuple[Path, ...]:
+    return tuple(sorted(path for path in directory.glob("*") if path.is_dir()))
+
+
+# 函数用途: 按原 glob 列举一个唤醒目录并读出每个文件所属线程，读不出的文件记为结构化错误。
+def _wake_directory_owners(directory: Path) -> tuple[dict[str, list[Path]], tuple[MemoryRetentionError, ...]]:
+    owners: dict[str, list[Path]] = {}
+    unreadable: list[MemoryRetentionError] = []
+    if directory.exists():
+        for path in directory.glob("*.json"):
+            owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
+    return owners, tuple(unreadable)
 
 
 # LLM: 读不出的文件把结构化错误追加进 errors 并返回空串（空串不会等于任何真实 thread_id）。

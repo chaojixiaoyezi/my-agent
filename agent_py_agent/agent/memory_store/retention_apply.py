@@ -63,6 +63,7 @@ from .retention_scan import (
     _subagent_run_settled,
     _trash_curator_dependency,
     _trash_transaction_pending,
+    _WakeFamilyIndex,
     _walk_files,
     conversation_extraction_proof_current,
     curator_dependency_proof_current,
@@ -118,6 +119,8 @@ def execute_retention_plan(
     # 每次执行调用一个批令牌：首个引用动作全量核验并提交扫，同批后续动作删除前只做stat提交扫。
     pin_snapshot = ReferencePinSnapshot(home, allowed_external_roots, now, partial(current_retention_pins, batch=object()),
                                         config=config, resumable=True)
+    # 同一执行轮按会话根共享唤醒目录列举；每次查询仍先核目录代次，执行动作移走文件后自动重列。
+    wake_indexes: dict[Path, _WakeFamilyIndex] = {}
     for action in plan.actions:
         if action.operation == "candidate_delete":
             continue
@@ -139,6 +142,7 @@ def execute_retention_plan(
                 manifest_references=manifest_references,
                 pin_snapshot=pin_snapshot,
                 config=config,
+                wake_indexes=wake_indexes,
             ), commit_transition)
         except (
                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, RetentionPolicyChangedError):
@@ -358,6 +362,7 @@ def _apply_action(
     manifest_references: tuple[frozenset[str], bool] | None = None,
     pin_snapshot: ReferencePinSnapshot | None = None,
     config: object = None,
+    wake_indexes: dict[Path, _WakeFamilyIndex] | None = None,
 ) -> MemoryRetentionAction:
     allowed_roots = (Path(home.owner_home_dir), *allowed_external_roots)
     _assert_safe_target(action.path, allowed_roots)
@@ -431,7 +436,7 @@ def _apply_action(
     if action.operation == "conversation_trash":
         return _trash_conversation(home=home, action=action, now=now,
                                    scan_budget=pin_snapshot.scan_budget if pin_snapshot is not None else None,
-                                   config=config, pins=pins)
+                                   config=config, pins=pins, wake_indexes=wake_indexes)
     raise ValueError(f"unsupported retention operation: {action.operation}")
 
 
@@ -857,6 +862,7 @@ def _trash_conversation(
     scan_budget=None,
     config: object = None,
     pins=None,
+    wake_indexes: dict[Path, _WakeFamilyIndex] | None = None,
 ) -> MemoryRetentionAction:
     if not action.path.exists():
         return replace(action, status="missing")
@@ -899,7 +905,8 @@ def _trash_conversation(
         usage_index = UsageIndex(usage, thread.thread_id)
         _lock_usage_projections(locks, usage_index)
         locks.enter_context(locked_json_path(observation))
-        members, member_errors = _conversation_related_paths(root, thread)
+        wake_index = None if wake_indexes is None else wake_indexes.setdefault(root, _WakeFamilyIndex(root / "wake_queue"))
+        members, member_errors = _conversation_related_paths(root, thread, wake_index=wake_index)
         if thread.thread_id.startswith("thread-subagent-"):
             policy, policy_error = _load_policy(Path(home.owner_retention_json))
             if policy_error is not None or policy is None:
