@@ -1273,7 +1273,8 @@ def _apply_native_compact_plan(
 
     # 已赢得 CAS：同范围视图刷新与投影异常原样上抛，不回滚已提交历史，也不记作压缩失败。
     try:
-        # 先采用提交后的线程工具表，补带预算、完成计量与发布事件都看到下一请求真实发送的工具 schema。
+        # 先采用提交后的线程工具表，完成计量与发布事件看到下一请求真实发送的工具 schema。补带预算仍按采用前的
+        #   after_tokens 计（偏保守）：因工具收缩才被接受、计量达到触发线的候选，本次提交不补带方法引用。
         _adopt_native_compact_tool_table(params, plan, commit)
         if params.compact_context is not None:
             from ..capability.method_carry import prepare_conversation_method_carry
