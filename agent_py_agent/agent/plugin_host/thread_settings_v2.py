@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 from ..common.json_io import locked_json_path
-from ..common.nofollow_fs import unlink_file_beneath
+from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
 from ..conversation.compact_threshold_policy import (
     resolve_thread_compact_policy,
     thread_with_compact_threshold,
@@ -198,6 +198,11 @@ class ThreadSettingsV2Handlers:
                 # 当前消息缓存按设备/inode建索引，没有按路径失效函数；只丢弃这份源的投影。
                 with _POSITION_CACHE_LOCK:
                     _POSITION_CACHE.pop((stat.st_dev, stat.st_ino), None)
+            # 持久位置索引是派生点文件：随原文一起删；非普通文件不跟随也不删，派生残留不让已完成的删除报错。
+            from ..conversation.transcript_position_index import positions_name
+            sidecar = msg_path.with_name(positions_name(msg_path))
+            with suppress(NoFollowPathError):
+                unlink_file_beneath(self.store.storage.root, sidecar.relative_to(self.store.storage.root).parts)
             for index in (self.store.storage.bindings_path, self.store.storage.user_latest_path):
                 if index.exists():
                     update_json_file_atomic(index, lambda data: {k: v for k, v in data.items() if v != row.thread_id}

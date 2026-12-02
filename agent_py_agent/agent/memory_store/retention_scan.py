@@ -4598,6 +4598,7 @@ def _conversation_ledger_member_paths(active: Path, errors: list[MemoryRetention
 # 函数用途: 返回一个会话 canonical 转写本的完整常规文件集合：热文件、清单、暂存段、archive/<thread>/ 下全部冷段与索引节点。
 def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
     from ..conversation.message_scan import transcript_manifest
+    from ..conversation.transcript_position_index import positions_name
     from ..runtime_errors import DataCorruptionError
 
     hot = messages_dir / f"{thread_id}.jsonl"
@@ -4616,6 +4617,10 @@ def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[Me
             stage = messages_dir / f".{thread_id}.jsonl.rotation-{sequence}.stage"
             if _regular_member_exists(stage):
                 members.append(stage)
+        # 热转写本的持久位置索引（派生点文件）随会话一起搬，不留无人认领的孤儿。
+        positions = messages_dir / positions_name(hot)
+        if _regular_member_exists(positions):
+            members.append(positions)
     except (DataCorruptionError, OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(
             MemoryRetentionError(
