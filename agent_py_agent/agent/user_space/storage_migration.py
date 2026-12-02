@@ -590,7 +590,9 @@ def _next_domain(manifest: dict, pending_cursor: str | None = None) -> str:
     return candidate if candidate in DOMAIN_ORDER else DOMAIN_ORDER[0]
 
 
-# LLM: 追平后的域：源被替换（设备/inode 变）或主源截短立即推进（新代次）；否则尾部增长达一片字节预算或跨 UTC 月才推进。
+# LLM: 追平后的域：主源（各域第一个文件）出现/消失、不可读、被替换（设备/inode 变）或截短立即推进（新代次）；否则尾部增长
+#   达一片字节预算或跨 UTC 月才推进。附属文件（运行库的 -wal）只计字节增长、缺失按 0：SQLite 在最后一个连接关闭时删掉
+#   WAL、下次写入再建新 inode，前台连接空闲关闭的节拍会让它每轮来去一次，不能当作源被替换。
 #   本进程首次见到该域时推进一次以建立基准。以后若给这些热源加轮转/截短，必须先封存尾部再轮转。
 # 函数用途: 判断已追平的域是否到了再推进的时候。
 def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold_bytes: int) -> bool:
@@ -601,16 +603,25 @@ def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold
     caught_signature, month = baseline
     if month != _utc_month(now) or len(caught_signature) != len(signature):
         return True
-    growth = 0
-    for index, (before, after) in enumerate(zip(caught_signature, signature, strict=True)):
-        if before is None or after is None or len(before) != 4 or len(after) != 4:
-            if before != after:
-                return True
-            continue
-        if before[:2] != after[:2] or (index == 0 and after[2] < before[2]):
+    primary_before, primary_after = caught_signature[0], signature[0]
+    if not _stat_identity(primary_before) or not _stat_identity(primary_after):
+        if primary_before != primary_after:
             return True
-        growth += max(0, after[2] - before[2])
+    elif primary_before[:2] != primary_after[:2] or primary_after[2] < primary_before[2]:
+        return True
+    growth = sum(max(0, _stat_size(after) - _stat_size(before))
+                 for before, after in zip(caught_signature, signature, strict=True))
     return growth >= threshold_bytes
+
+
+# 函数用途: 判断源签名的一项是否是完整的 (设备, inode, 大小, 修改时间) 记录（缺失或不可读时不是）。
+def _stat_identity(part: object) -> bool:
+    return isinstance(part, tuple) and len(part) == 4
+
+
+# 函数用途: 取源签名一项的字节数；缺失或不可读按 0 计。
+def _stat_size(part: object) -> int:
+    return int(part[2]) if _stat_identity(part) else 0
 
 
 # LLM: “已追平”按覆盖判断，不看状态词：续点到达快照末尾即追平。运行域高水位之下有未定行时，域入口如实报 complete=False、

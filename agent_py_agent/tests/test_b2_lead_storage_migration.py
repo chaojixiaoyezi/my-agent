@@ -702,3 +702,46 @@ def test_runtime_domain_with_a_pending_row_batches_its_tail_like_a_verified_doma
     assert sealed["source_highwater"] == sealed["snapshot_end"] and sealed["domain_state"]["pending_rowids"]
     assert {f"op-{index:04d}" for index in range(41, next_id)} <= _sealed_operation_ids(owner_root, sealed)
     conn.close()
+
+
+# LLM: Fable WAL 往返：SQLite 在最后一个连接关闭时删掉 runtime.db-wal，下次写入再建新 inode；前台连接按空闲节拍开合时
+#   WAL 每轮来去一次。只有主源被替换或截短才让追平的域立即推进；WAL 只计字节增长（缺失按 0），否则每轮都封一个新段。
+# 函数用途: 验证 WAL 在各轮写入之间来去不被当作源被替换，跨月才封一次尾部。
+def test_runtime_wal_coming_and_going_between_bursts_is_not_a_replaced_source(tmp_path):
+    import sqlite3
+    from pathlib import Path
+
+    home, conn = _runtime_owner(tmp_path)
+    conn.close()
+    owner_root = Path(home.owner_home_dir)
+    database = owner_root / "runtime.db"
+    wal = database.with_name(database.name + "-wal")
+    archive = owner_root / "data" / "runtime" / "archive"
+
+    def segment_files():
+        return sum(1 for _ in archive.rglob("*.jsonl")) if archive.exists() else 0
+
+    def wake(now=_RUNTIME_NOW):
+        for _ in range(len(sm.DOMAIN_ORDER)):
+            _run(owner_root, now=now)
+
+    wake()  # the backlog
+    wake()  # a quiet pass: the caught-up baseline
+    settled = sm.read_manifest(owner_root)
+    assert settled["domains"]["runtime"]["state"] == "verified"
+    segments, next_id, inodes, removed = segment_files(), 41, set(), 0
+    for _ in range(10):  # ten bursts of three settled operations through a writer opened for the burst
+        writer = sqlite3.connect(database)
+        next_id = _add_operations(writer, next_id, 3, created=_RUNTIME_NOW, output_bytes=600)
+        inodes.add(os.stat(wal).st_ino)
+        wake()  # the wake after the burst still sees the writer's WAL
+        writer.close()
+        removed += not wal.exists()  # the last connection closed: SQLite removed the WAL
+        wake()  # the next wake sees no WAL
+    assert len(inodes) > 1 and removed == 10  # the WAL really came and went, with new inodes
+    assert segment_files() == segments
+    assert sm.read_manifest(owner_root)["revision"] == settled["revision"]
+    wake(now=_RUNTIME_NOW + 40 * _DAY)  # a new month seals the small tail once
+    tail = sm.read_manifest(owner_root)["domains"]["runtime"]
+    assert segment_files() == segments + 1 and tail["state"] == "verified"
+    assert {f"op-{index:04d}" for index in range(41, next_id)} <= _sealed_operation_ids(owner_root, tail)
