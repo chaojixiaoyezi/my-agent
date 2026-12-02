@@ -343,7 +343,8 @@ def _append_checkpoint(agent, row: dict[str, object]) -> str:
         append_private_jsonl_records_unlocked(path, [row], sort_keys=True)
         _maintain_active_checkpoints(root, row['thread_id'], path)
         # 持久地址只在原追加写门内发表；普通来源读取不得出生/修复SQLite。
-        with checkpoint_row_lookup(path, publish_projection=True):
+        # 与head读取同一域校验器发表：投影身份一致，每次加载按ID寻址，不再全量重扫并重核热账本摘要。
+        with checkpoint_row_lookup(path, validator=_validate_hot_checkpoint_row, publish_projection=True):
             pass
     return row["checkpoint_id"]
 
@@ -610,6 +611,8 @@ def _maintain_active_checkpoints(root, thread_id, path):
             write_bytes_atomic_beneath(root, ('archive', thread_id, name), raw)
             archived_floor = last
         write_bytes_atomic_beneath(root, ('conversations', path.name), b''.join(raw for raw, _ in rows))
+    # 归档水位单调：本次未切出旧行（只刷新活动文件）时沿用上次水位，不把已存在的冷段谎报为0。
+    archived_floor = max(archived_floor, _previous_archived_floor(root, thread_id, path))
     stamp = path.stat()
     offsets, cursor = {}, 0
     for raw, row in rows:
@@ -626,6 +629,19 @@ def _maintain_active_checkpoints(root, thread_id, path):
     }
     write_text_atomic_beneath(root, ('conversations', path.with_suffix('.meta.json').name),
                               json.dumps(meta, ensure_ascii=False, sort_keys=True) + '\n')
+
+
+# LLM: 元数据只是派生观测，冷段文件才是归档事实；坏/缺/他线程元数据按旧行为从0起算，不阻断提交。
+# 函数用途: 读取上次写出的归档水位，供本次只刷新活动文件时保持单调。
+def _previous_archived_floor(root, thread_id, path):
+    name = path.with_suffix('.meta.json').name
+    try:
+        raw = read_bytes_beneath(root, ('conversations', name), max_bytes=_ACTIVE_CHECKPOINT_BYTE_BUDGET)
+        meta = json.loads(raw) if raw is not None else None
+    except (OSError, ValueError):
+        return 0
+    floor = meta.get('archived_up_to_generation') if type(meta) is dict and meta.get('thread_id') == thread_id else 0
+    return floor if type(floor) is int and floor > 0 else 0
 
 
 # LLM: 有界热区包括未采用scope，仍核对其摘要；域回调不是通用scanner的默认schema，更换回调要重验缓存。
@@ -741,16 +757,16 @@ def _prepare_carried_view(agent, request, row):
                 legacy_tools[json.dumps(ref, sort_keys=True)] = {'ref': ref, 'order': tool_count}
                 tool_count += 1
             tools = index.put_absent(tools, legacy_tools.items())
-        new_messages = {}
-        for identity in row['source_message_ids']:
-            if identity not in new_messages and index.get(messages, identity) is None:
-                new_messages[identity] = True
+        # 本代来源ID一次共享前缀批量查询，节点每次提交至多读一次，不对每行重走根到叶。
+        known = index.get_many(messages, row['source_message_ids'])
+        new_messages = {identity: True for identity in row['source_message_ids'] if known[identity] is None}
         messages = index.put_absent(messages, new_messages.items())
         message_count += len(new_messages)
         new_tools = {}
-        for ref in row['source_tool_refs']:
-            key = json.dumps(ref, sort_keys=True)
-            if key not in new_tools and index.get(tools, key) is None:
+        tool_keys = [(json.dumps(ref, sort_keys=True), ref) for ref in row['source_tool_refs']]
+        known = index.get_many(tools, [key for key, _ in tool_keys])
+        for key, ref in tool_keys:
+            if key not in new_tools and known[key] is None:
                 new_tools[key] = {'ref': ref, 'order': tool_count}
                 tool_count += 1
         tools = index.put_absent(tools, new_tools.items())
