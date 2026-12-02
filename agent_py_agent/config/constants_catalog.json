@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1996,
+  "count": 1998,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9708,6 +9708,30 @@
       "description": "外置化时容器参数最多保留的条目数；防止海量条目撑爆外置载荷。"
     },
     {
+      "name": "_MAX_SEGMENT_VERIFY_CACHE_ENTRIES",
+      "file": "agent_py_agent/agent/memory_archive/tool_output_index_segments.py",
+      "value": 32,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "进程内未完成封存段全文件摘要校验器缓存的最大条目数，防止多 owner 并发时内存无界增长。"
+    },
+    {
+      "name": "_RETIRE_SCAN_DB_BATCH_ENTRIES",
+      "file": "agent_py_agent/agent/memory_archive/tool_output_index_segments.py",
+      "value": 500,
+      "unit": "条",
+      "category": "其它",
+      "description": "退休扫描查询运行库任务归属时每批 IN 子句的最大条目数。"
+    },
+    {
+      "name": "_SEGMENT_VERIFY_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/tool_output_index_segments.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "其它",
+      "description": "封存段可续验证与扫描单次分块读取的最大字节数，保持单片在通道预算内可跨重启续跑。"
+    },
+    {
       "name": "OWNER_TOOL_OUTPUT_RETENTION_DAYS",
       "file": "agent_py_agent/agent/memory_archive/tool_output_retention.py",
       "value": 30,
@@ -11596,20 +11620,12 @@
       "description": "补收口宽限下限（秒）：只处理尝试结束超过该时长的记录，避免和刚结束、正在收口的回合抢。"
     },
     {
-      "name": "_ARCHIVE_ERROR_SAMPLE_LIMIT",
+      "name": "_ARCHIVE_ERROR_SAMPLE_COUNT",
       "file": "agent_py_agent/agent/runtime_db/runtime_archive.py",
       "value": 5,
-      "unit": "",
-      "category": "上限预算",
-      "description": ""
-    },
-    {
-      "name": "_SEGMENT_CACHE_MEMBERS",
-      "file": "agent_py_agent/agent/runtime_db/runtime_archive.py",
-      "value": 0,
-      "unit": "个成员",
+      "unit": "个",
       "category": "其它",
-      "description": ""
+      "description": "单个归档核验错误摘要里最多附带的样本操作 ID 个数。"
     },
     {
       "name": "_TREE_ESTIMATED_ROWS",
