@@ -199,7 +199,7 @@ def _doc_shape_valid(doc: object, leaf: str) -> bool:
 #   无见证或见证断链的增长都不是可证明的追加，一律不采信（由正常构建整份重建），绝不据此给出“未登记”。
 #   封存段不读正文，只认完全相同的代次与 owner 清单 sha256。
 # 函数用途: 判断已读清单是否仍描述当前源前缀。
-def _doc_matches_source(doc: dict, directory: int, info: os.stat_result, sealed: str) -> bool:
+def _doc_matches_source(doc: dict, info: os.stat_result, sealed: str, open_witness) -> bool:
     if doc["source"] != [info.st_dev, info.st_ino] or info.st_size < doc["covered"] or doc["sealed"] != sealed:
         return False
     current, base = index_generation(info), tuple(doc["generation"])
@@ -207,12 +207,8 @@ def _doc_matches_source(doc: dict, directory: int, info: os.stat_result, sealed:
         return True
     if sealed or len(base) != 5 or current[2] <= base[2]:
         return False
-    try:
-        # 没有见证文件（写者不为直读门槛以下的源发表见证）就没有链可证：直接判不采信，不进入发表窗口的等待重试。
-        os.stat(ARTIFACT_OFFSET_APPEND_WITNESS_FILE, dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return append_links(_witness_opener(directory), base, current) is not None
+    # append_links 与进程内投影同一信任模型：只认写者在追加锁内发表的连续见证，并在有限的发表窗口内等待在途见证。
+    return append_links(open_witness, base, current) is not None
 
 
 # 函数用途: 返回经源目录 FD 以 nofollow 打开宿主追加见证（仅普通单链接文件）的回调。
@@ -309,6 +305,27 @@ class _PositionalReader:
         if self.digest is not None:
             self.digest.update(data)
         return data
+
+
+# LLM: 主索引建页时作为 _PositionalReader 的“摘要器”传入：每读一块就看一次源代次，变了就沿宿主追加见证把证明基准前移
+#   （与进程内投影的冷扫同理，避免增长期间滚动见证窗口覆盖起始代次）；断链即标记失效，不再前移。
+# 类用途: 扫描期间维护追加证明基准。
+class _AppendProof:
+    # 函数用途: 绑定源 FD、见证打开回调与起始证明基准。
+    def __init__(self, descriptor: int, open_witness, proof: list) -> None:
+        self.descriptor, self.open_witness, self.proof, self.broken = descriptor, open_witness, proof, False
+
+    # 函数用途: 读完一块后按当前代次前移证明基准（只认见证链），断链时标记失效。
+    def update(self, _data: bytes) -> None:
+        if self.broken:
+            return
+        moved = index_generation(os.fstat(self.descriptor))
+        if list(moved) == self.proof:
+            return
+        if append_links(self.open_witness, tuple(self.proof), moved) is None:
+            self.broken = True
+        else:
+            self.proof = list(moved)
 
 
 # LLM: 分区按摘要高 8 位，各自排序后顺序拼接即全局有序；桶位数让平均桶不超过一页候选，桶摘要防止静默丢引用。
@@ -529,7 +546,8 @@ class ArtifactOffsetPages:
             cached = self._validated.get(key)
         if cached is not None and cached.doc_identity == doc_identity and cached.source == version:
             return cached
-        if not _doc_matches_source(doc, directory, source_stat, sealed):
+        opener = getattr(source, "open_append_witness", None) or _witness_opener(directory)
+        if not _doc_matches_source(doc, source_stat, sealed, opener):
             return None
         state = _Validated(doc, doc_identity, version)
         with self._lock:
@@ -767,7 +785,8 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         loaded = None
     doc = loaded[0] if loaded is not None else None
     changed = False
-    if doc is None or not _doc_matches_source(doc, directory, info, sealed):
+    opener = _witness_opener(directory)
+    if doc is None or not _doc_matches_source(doc, info, sealed, opener):
         retired = ([run["name"] for run in doc["runs"]] + doc["retire"]) if doc is not None else []
         doc = _fresh_doc(leaf, info, sealed, (doc["next_seq"] if doc is not None else 1))
         for name in retired:
@@ -789,16 +808,14 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         return size, written + _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
     start = doc["covered"]
     while doc["covered"] < size and (budget is None or doc["covered"] - start < budget):
-        moved = index_generation(os.fstat(descriptor))
-        if list(moved) != proof:
-            # 长构建期间每个 run 前把基准前移到当前代次（仅当见证证明其间纯追加），否则停下，留给下一次整份重建。
-            if append_links(_witness_opener(directory), tuple(proof), moved) is None:
-                break
-            proof = list(moved)
+        tracker = _AppendProof(descriptor, opener, proof)
+        tracker.update(b"")
         limit = size if budget is None else min(size, start + budget)
-        build = _scan_run(descriptor, doc["covered"], limit, size, decode, references, None)
-        if build.end == doc["covered"]:
+        build = _scan_run(descriptor, doc["covered"], limit, size, decode, references, tracker)
+        if tracker.broken or build.end == doc["covered"]:
+            # 扫描期间出现无见证的变化：本 run 不发布，下一次查找按清单证明规则决定续建或整份重建。
             break
+        proof = tracker.proof
         written += _append_run(directory, leaf, doc, build, proof)
         while len(doc["runs"]) >= 2:
             last, previous = doc["runs"][-1], doc["runs"][-2]
