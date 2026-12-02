@@ -2078,7 +2078,11 @@ def unfinished_task_ids(
 #   _conversation_task_link_scan), readable or not, keeps the TaskRun open, and so does an incomplete directory scan
 #   (link_dirs is None). The absent branch also requires the root main run to be terminal before trying the CAS. Active, conflicting,
 #   unreadable or unknown link states, and unknown/active trees, stay open. Side effect: may write task_run.closed.
-#   Change together with test_task_run_close_without_conversation_task.py and test_owner_wake_discovery_task_run_no_link.py.
+#   B1 (2026-12-01): before taking any guard, the read-only preview_task_run_agent_tree (the settle's own tree predicates)
+#   skips candidates the CAS would refuse right now, so an active tree no longer stacks one guard per link dir plus a
+#   re-read of every dir each cycle; a skip never authorizes a close, and the guarded re-read and CAS are unchanged.
+#   Change together with test_task_run_close_without_conversation_task.py, test_owner_wake_discovery_task_run_no_link.py and
+#   test_b1_task_run_reconcile_lock.py.
 # 函数用途: 网关启动或周期发现时补齐“会话链接已结束（或根本没有会话任务）、代理树也已结束，但执行总账未关”的崩溃窗口。
 def _reconcile_terminal_conversation_task_runs(
     repo: RuntimeRepository,
@@ -2106,6 +2110,9 @@ def _reconcile_terminal_conversation_task_runs(
             from .conversation.store import ConversationStore
 
             if link_dirs is None:
+                continue
+            # 锁外只读预检代理树：树终态 CAS 此刻必拒的候选不取任何关联目录锁，下一轮再看。
+            if not repo.preview_task_run_agent_tree(task_run_id=str(task_run["task_run_id"] or ""))["eligible"]:
                 continue
             with ExitStack() as stack:
                 for directory in sorted(set(link_dirs)):
