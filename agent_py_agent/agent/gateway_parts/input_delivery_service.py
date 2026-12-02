@@ -774,8 +774,11 @@ def reconcile_gateway_input_request(
             if receipt.state == "pending" and not receipt.target_turn_id:
                 queued, _created = queue_gateway_input_locked(paths, receipt)
                 return queued.state
-            if target_terminal:
-                _write_terminal_unknown(paths, receipt, None)
+            # 本次读取未出错：已是终态未知的回执须清掉上次失败留下的对账错误（与下方 pending 分支同义），
+            #   否则旧错误每轮被 _note_terminal_unknown_error 重读成新失败，坏账永远收不了口。
+            if target_terminal or receipt.state == "terminal_unknown":
+                if _write_terminal_unknown(paths, receipt, None) and receipt.reconcile_error:
+                    _log_superseded_reconcile_error(receipt)
                 return "terminal_unknown"
             return receipt.state
         if guidance.status == "consumed":
@@ -1898,6 +1901,21 @@ def _write_terminal_unknown(
     )
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
     return True
+
+
+# LLM: 只在清掉旧错误的那一次写入后调用，所以每条回执至多记一行；只带结构化字段，不带 message 文字。
+# 函数用途: 记录一条终态未知回执的旧对账错误已被无错对账取代，留下可追溯的结构化回执。
+def _log_superseded_reconcile_error(receipt: GatewayInputReceipt) -> None:
+    error = receipt.reconcile_error if isinstance(receipt.reconcile_error, dict) else {}
+    logging.getLogger(__name__).info(
+        "GATEWAY_INPUT_RECEIPT_STALE_ERROR_SETTLED request_id=%s error_type=%s category=%s reason_code=%s "
+        "receipt_state=terminal_unknown next_step=%s",
+        receipt.request_id,
+        str(error.get("error_type") or ""),
+        str(error.get("category") or ""),
+        str(error.get("reason_code") or "INPUT_RECEIPT_UNCLASSIFIED"),
+        _RECEIPT_NEXT_STEPS["terminal_unknown"],
+    )
 
 
 # LLM: 只比较结构化字段，不比较 message 文字（文字里可能带路径或计数，每次都不同）；两边都空也算相同。
