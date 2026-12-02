@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 
 import pytest
 
@@ -16,6 +17,7 @@ def _fresh_process_state(monkeypatch):
     monkeypatch.setattr(sm, "_PAUSED", {})
     monkeypatch.setattr(sm, "_QUIET", {})
     monkeypatch.setattr(sm, "_MANIFEST_CACHE", {})
+    monkeypatch.setattr(sm, "_CAUGHT_UP", {})
     monkeypatch.setattr(sm, "_FOREGROUND", {"active": 0, "arrivals": 0})
 
 
@@ -93,7 +95,7 @@ def test_slices_archive_to_verified_and_resume_after_restart(tmp_path, monkeypat
     _run(tmp_path)
     first = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert first["state"] == "copying" and first["source_highwater"] == 100 and len(first["sealed_segments"]) == 1
-    for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE):
+    for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE, sm._CAUGHT_UP):
         state.clear()  # simulated process restart: the first slice records a resume receipt at the committed offset
     _run_on(tmp_path, "scheduler")
     second = sm.read_manifest(tmp_path)
@@ -267,7 +269,8 @@ def test_resealing_a_published_path_with_different_bytes_is_refused(tmp_path, mo
     monkeypatch.setattr(sm, "_resolve", lambda domain: overwriting if domain == "scheduler" else None)
     _run(tmp_path)
     first = sm.read_manifest(tmp_path)["domains"]["scheduler"]["sealed_segments"][0]["sha256"]
-    assert _run_on(tmp_path, "scheduler")["error"] == "STORAGE_MIGRATION_SEGMENT_CONFLICT"
+    later = time.time() + 40 * 86400  # the caught-up domain is stepped again at the next month
+    assert _run_on(tmp_path, "scheduler", now=later)["error"] == "STORAGE_MIGRATION_SEGMENT_CONFLICT"
     entry = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert entry["source_generation"] == "gen-1" and [item["sha256"] for item in entry["sealed_segments"]] == [first]
 
@@ -291,14 +294,52 @@ def test_quiet_passes_leave_the_manifest_untouched_and_a_later_append_still_resu
     assert writes == [] and reads == []  # no replacement and no full re-parse of the catalog
     assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
     assert [receipt["domain"] for receipt in receipts] == list(sm.DOMAIN_ORDER) * 3  # rotation kept in memory
-    sources["scheduler"].total = 250  # an append arrives
-    resumed = [_run(tmp_path) for _ in range(len(sm.DOMAIN_ORDER))]
-    assert sum(receipt["rows"] for receipt in resumed) == 50 and len(writes) == 1
+    sources["scheduler"].total = 250  # an append arrives: the history file appears on disk
+    history = tmp_path / "data" / "scheduler" / "history.jsonl"
+    history.write_bytes(b'{"run_id": "late"}\n')
+    resumed = [_run(tmp_path) for _ in range(len(sm.DOMAIN_ORDER))]  # one foreground pause, then the catch-up
+    assert sum(receipt.get("rows", 0) for receipt in resumed) == 50 and len(writes) == 1
     manifest = sm.read_manifest(tmp_path)
     assert manifest["domains"]["scheduler"]["source_highwater"] == 250
     assert manifest["revision"] == settled["revision"] + 1
-    folded = manifest["contract_observations"]["foreground_yield"]["slices"]
-    assert folded >= settled["contract_observations"]["foreground_yield"]["slices"] + 3 * len(sm.DOMAIN_ORDER)
+    folded, earlier = (data["contract_observations"]["foreground_yield"] for data in (manifest, settled))
+    # the pause taken in memory before the catch-up is folded into that one write
+    assert (folded["foreground_arrivals"], folded["paused_slices"]) == (
+        earlier["foreground_arrivals"] + 1, earlier["paused_slices"] + 1)
+    assert folded["slices"] > earlier["slices"]
+
+
+def test_caught_up_domain_waits_for_a_full_slice_of_growth_a_new_month_or_a_replaced_source(tmp_path, monkeypatch):
+    source = _FakeSource(tmp_path, "audit", total=10, batch=100)
+    monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "audit" else None)
+    log = tmp_path / "logs" / "audit" / "audit.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"x" * 10)
+    january, february = 1_767_225_600.0, 1_769_904_000.0  # 2026-01-01 and 2026-02-01 UTC
+
+    def visit(**overrides):
+        sm._PAUSED.clear()  # isolate the catch-up rule from the foreground pause rule
+        sm._SOURCE_SIGNATURES.clear()
+        return _run_on(tmp_path, "audit", **{"max_bytes": 64, "now": january, **overrides})
+
+    visit()
+    calls = len(source.calls)
+    with log.open("ab") as handle:
+        handle.write(b"y" * 32)  # below one slice of bytes: the rows stay in the hot source
+    assert visit()["rows"] == 0 and len(source.calls) == calls
+    with log.open("ab") as handle:
+        handle.write(b"z" * 32)  # 64 bytes of growth: a full slice is pending
+    visit()
+    assert len(source.calls) == calls + 1
+    visit(now=february)  # a new month seals the tail even when it is small
+    assert len(source.calls) == calls + 2
+    visit(now=february)  # same month, no growth: nothing to do
+    assert len(source.calls) == calls + 2
+    replacement = log.with_name("audit.jsonl.new")
+    replacement.write_bytes(log.read_bytes())
+    os.replace(replacement, log)  # same size, new inode: a new source generation is stepped at once
+    visit(now=february)
+    assert len(source.calls) == calls + 3
 
 
 def test_store_preimage_is_verified_and_published_once(tmp_path, monkeypatch):

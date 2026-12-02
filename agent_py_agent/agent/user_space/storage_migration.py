@@ -58,6 +58,9 @@ _PAUSED: dict[str, bool] = {}
 _QUIET: dict[str, dict] = {}
 # 最近读写过的一份清单（单项缓存，按文件身份校验）；安静片不重复解析整份清单。
 _MANIFEST_CACHE: dict[str, tuple] = {}
+# 本进程内各 owner/域最近一次追平（verified）时的源签名与 UTC 月份；追平后的域只在尾部够一片字节预算、
+#   跨月或源被替换/截短时才再推进，免得每次唤醒都为几行新数据封一个小段并重写清单。
+_CAUGHT_UP: dict[tuple[str, str], tuple] = {}
 _STATE_LOCK = threading.Lock()
 # 域记录里需要落盘的字段；其余（预算、时间戳）只随实质变化一起写。
 _DURABLE_FIELDS = ("state", "source_generation", "snapshot_end", "source_highwater", "verified_once", "domain_state")
@@ -388,6 +391,13 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         pending_cursor = pending.get("cursor") if pending and pending.get("revision") == manifest.get("revision") else None
     domain = _next_domain(manifest, pending_cursor)
     signature = _source_signature(owner_root, domain)
+    previous = dict(manifest["domains"].get(domain) or {})
+    preimage_pending = domain == "scheduler" and not manifest.get("store_snapshot")
+    if (previous.get("state") == "verified" and previous.get("last_error") is None and not preimage_pending
+            and not _catch_up_due(key, domain, signature, current, max_bytes)):
+        # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不写清单，也无需让步。
+        _note_quiet(key, manifest, _after(domain), {})
+        return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True}
     with _STATE_LOCK:
         last_signature = _SOURCE_SIGNATURES.get((key, domain))
         was_paused = _PAUSED.get(key, False)
@@ -404,7 +414,6 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         _note_quiet(key, manifest, domain, {"arrivals": 1, "paused": 1, "slices": 1, "cpu": pause_cpu, "wall": pause_wall})
         return {"domain": domain, "yielded": True, "reason": "foreground"}
     step = _resolve(domain)
-    previous = dict(manifest["domains"].get(domain) or {})
     first_in_process = (key, domain) not in _STARTED
     budget = {"max_rows": max_rows, "max_bytes": max_bytes, "slice_seconds": slice_seconds, "cpu_budget": cpu_budget}
     if step is None:
@@ -454,12 +463,17 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
     stepped_yield = bool(yielded_inside["value"] or (result or {}).get("yielded"))
     rows = result["rows"] if error is None and result is not None else 0
     snapshot, snapshot_error = None, None
-    if domain == "scheduler" and not manifest.get("store_snapshot"):
+    if preimage_pending:
         snapshot, snapshot_error = _store_snapshot(owner_root, current)
+    settled_signature = _source_signature(owner_root, domain)
     with _STATE_LOCK:
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
-        _SOURCE_SIGNATURES[(key, domain)] = _source_signature(owner_root, domain)
+        _SOURCE_SIGNATURES[(key, domain)] = settled_signature
+        if error is None and merged["state"] == "verified":
+            _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
+        else:
+            _CAUGHT_UP.pop((key, domain), None)
     if error is not None:
         entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
         changed = _error_identity(previous.get("last_error")) != _error_identity(error)
@@ -542,6 +556,34 @@ def _merge_reclaim(observations: dict, facts: object) -> None:
 def _next_domain(manifest: dict, pending_cursor: str | None = None) -> str:
     candidate = pending_cursor or (manifest.get("cursor") or {}).get("next_domain")
     return candidate if candidate in DOMAIN_ORDER else DOMAIN_ORDER[0]
+
+
+# LLM: 追平后的域：源被替换（设备/inode 变）或主源截短立即推进（新代次）；否则尾部增长达一片字节预算或跨 UTC 月才推进。
+#   本进程首次见到该域时推进一次以建立基准。以后若给这些热源加轮转/截短，必须先封存尾部再轮转。
+# 函数用途: 判断已追平的域是否到了再推进的时候。
+def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold_bytes: int) -> bool:
+    with _STATE_LOCK:
+        baseline = _CAUGHT_UP.get((key, domain))
+    if baseline is None:
+        return True
+    caught_signature, month = baseline
+    if month != _utc_month(now) or len(caught_signature) != len(signature):
+        return True
+    growth = 0
+    for index, (before, after) in enumerate(zip(caught_signature, signature, strict=True)):
+        if before is None or after is None or len(before) != 4 or len(after) != 4:
+            if before != after:
+                return True
+            continue
+        if before[:2] != after[:2] or (index == 0 and after[2] < before[2]):
+            return True
+        growth += max(0, after[2] - before[2])
+    return growth >= threshold_bytes
+
+
+# 函数用途: 返回时间戳所在的 UTC 年月（追平后跨月即封一次尾部）。
+def _utc_month(timestamp: float) -> str:
+    return time.strftime("%Y-%m", time.gmtime(timestamp))
 
 
 # 函数用途: 返回轮转次序中的下一个域。
