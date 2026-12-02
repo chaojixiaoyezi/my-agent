@@ -1070,9 +1070,10 @@ def _refuse_if_stopped(refusal) -> None:
 #   仍只有 RuntimeDatabaseDeferred；本线程持有事务时不等待，拒绝上标 admission_wait=skipped_in_transaction。
 #   续租/控制车道有自己的保留额度，保持立即判定。
 # 函数用途: 预约一条普通 SQLite 连接，容量不足时有界等待。
-def reserve_sqlite_connection_waiting(path, *, wait_seconds=SQLITE_POOLED_CAPACITY_WAIT_SECONDS):
+def reserve_sqlite_connection_waiting(path, *, wait_seconds=None):
     path = _absolute(path)
-    wait = min(max(0.0, float(wait_seconds)), SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
+    limit = SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+    wait = limit if wait_seconds is None else min(max(0.0, float(wait_seconds)), limit)
     if capacity_class() != "ordinary":
         return reserve_sqlite_connection(path)
     # S3 复审 D-P2-5：不等待（wait=0）的打开也先回收一条本线程/本车道的闲置连接再试一次，只是不排队。

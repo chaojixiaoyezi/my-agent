@@ -304,6 +304,26 @@ def test_all_used_error_codes_are_registered():
     )
 
 
+def test_rollback_and_storage_error_codes_do_not_auto_retry():
+    """离线回退与通用存储/预算错误码均已注册，且禁止自动重放。"""
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+    from agent_py_agent.agent.contracts.recovery import RECOVERY_ACTIONS
+
+    for code in (
+        "ACTIVE_WRITER_PRESENT",
+        "INVALID_BUDGET",
+        "IO_ERROR",
+        "RECOVERY_PENDING",
+        "RUNTIME_DB_SCHEMA_MISSING",
+        "SQLITE_ERROR",
+    ):
+        contract = error_contract(code)
+        assert contract.code == code
+        assert contract.retryable is False
+        assert contract.recommended_action in RECOVERY_ACTIONS
+        assert contract.recovery_hint
+
+
 def test_tool_execution_gate_finding_codes_are_registered():
     """强制工具执行管线及其子门产出的 finding code 都必须注册。
 

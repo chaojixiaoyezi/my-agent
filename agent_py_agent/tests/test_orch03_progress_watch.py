@@ -390,7 +390,7 @@ def test_hanging_git_and_stdout_holding_descendants_are_killed_and_reaped(
     _fake_git(monkeypatch, tmp_path, "rev-parse", body)
     monkeypatch.setattr(git, "GIT_COMMAND_TIMEOUT_SECONDS", 1)
     _register(monkeypatch, [str(repo)])
-    threads_before = threading.active_count()
+    before_idents = {t.ident for t in threading.enumerate()}
     started = time.monotonic()
     result = git.observe_registered(agent, str(repo))
     elapsed = time.monotonic() - started
@@ -399,7 +399,7 @@ def test_hanging_git_and_stdout_holding_descendants_are_killed_and_reaped(
     assert elapsed < git.GIT_OBSERVATION_BUDGET_SECONDS
     # 后代 sleep 继承了 stdout：只杀直接子进程会留下它；这里要求整棵树被清掉、且没有遗留读线程。
     assert _gone(int(pid_file.read_text().strip()))
-    assert threading.active_count() == threads_before
+    assert not [t for t in threading.enumerate() if t.ident not in before_idents]
 
 
 # LLM: 两次 fork + setsid 的后代既不在父链上也不在进程组里，共享清树找不到它（已知限制，HANDOFF 记录）；
@@ -420,12 +420,12 @@ def test_escaped_descendant_holding_stdout_does_not_leave_a_reader_thread(agent_
               f"( {shlex.quote(sys.executable)} -c {shlex.quote(escaper)} & )\nsleep 0.3")
     monkeypatch.setattr(git, "GIT_COMMAND_TIMEOUT_SECONDS", 1)
     _register(monkeypatch, [str(repo)])
-    threads_before = threading.active_count()
+    before_idents = {t.ident for t in threading.enumerate()}
     started = time.monotonic()
     try:
         result = git.observe_registered(agent, str(repo))
         elapsed = time.monotonic() - started
-        threads_after = threading.active_count()
+        leaked_threads = [t for t in threading.enumerate() if t.ident not in before_idents]
     finally:
         if pid_file.exists() and pid_file.read_text().strip():
             try:
@@ -434,7 +434,7 @@ def test_escaped_descendant_holding_stdout_does_not_leave_a_reader_thread(agent_
                 pass
 
     # 后台读线程方案在关管道时会一直等到逃逸进程自己退出（实测约 30 秒）。
-    assert result["error_code"] == "GIT_TIMEOUT" and threads_after == threads_before
+    assert result["error_code"] == "GIT_TIMEOUT" and not leaked_threads
     assert elapsed < git.GIT_OBSERVATION_BUDGET_SECONDS
 
 

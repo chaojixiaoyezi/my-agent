@@ -12674,3 +12674,37 @@ ERROR_CONTRACTS.update({
         recovery_hint="该存储域在当前版本没有可用迁移入口，或迁移步骤结果不符合合同；该域保持原样不推进，其余域照常迁移。请上报宿主维护者，不手工推进检查点。")
        for code in ("STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "STORAGE_MIGRATION_STEP_INVALID")},
 })
+
+# 离线 runtime.db 回退准备及通用存储/参数校验错误码；均保留权威状态与代际门，不自动盲目重放。
+ERROR_CONTRACTS.update({
+    "ACTIVE_WRITER_PRESENT": ErrorContract(
+        code="ACTIVE_WRITER_PRESENT", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="检测到活跃写入者或文件锁（如运行中的 Gateway 或未关闭连接），本次离线操作已拒绝或中止；请先停止所有写端并确认离线副本独占后再重试。",
+    ),
+    "INVALID_BUDGET": ErrorContract(
+        code="INVALID_BUDGET", category="validation", retryable=False,
+        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        recovery_hint="budget 分页预算参数或字段类型不合法，本次未开始执行；请按结构化错误提示修正 page_size、max_pages、max_bytes、max_rows 或 cursor 后重试。",
+    ),
+    "IO_ERROR": ErrorContract(
+        code="IO_ERROR", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="底层文件或目录 I/O 操作失败；请先核对回执中的 effect_outcome、磁盘空间与目录权限，保留代际保护并在排查后从原检查点续跑。",
+    ),
+    "RECOVERY_PENDING": ErrorContract(
+        code="RECOVERY_PENDING", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="目标 runtime.db 存在未完成的恢复或抢救标记，本次未执行降级；请先在原版本完成恢复确认后再重新执行离线回退准备。",
+    ),
+    "RUNTIME_DB_SCHEMA_MISSING": ErrorContract(
+        code="RUNTIME_DB_SCHEMA_MISSING", category="storage", retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="目标 runtime.db 缺少 metadata 或 tool_operations 核心表，本次未开始转换；请核对是否传入了正确的离线 owner 副本路径或完整数据库文件。",
+    ),
+    "SQLITE_ERROR": ErrorContract(
+        code="SQLITE_ERROR", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="SQLite 数据库操作失败；请先核对回执中的 effect_outcome 与错误摘要，检查数据库完整性与磁盘状态后再决定后续恢复或续跑，禁止盲目重放。",
+    ),
+})

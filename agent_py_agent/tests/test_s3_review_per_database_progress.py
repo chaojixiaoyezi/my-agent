@@ -70,3 +70,18 @@ def test_waiter_on_one_database_does_not_spin_on_other_databases_releases(tmp_pa
     assert admitted, "the waiter was not admitted after the release"
     admitted[0].release()
     assert refused <= 4, refused
+
+
+def test_reserve_sqlite_connection_waiting_honors_updated_wait_limit(tmp_path):
+    """未显式传 wait_seconds 时应实时读取 SQLITE_POOLED_CAPACITY_WAIT_SECONDS，而非卡在导入期默认值 0.5 s。"""
+    busy = tmp_path / "busy-dynamic-wait.sqlite"
+    blocker = sqlite_pool.reserve_sqlite_connection(busy, fds=0)
+    admitted = []
+    waiter = threading.Thread(target=lambda: admitted.append(sqlite_pool.reserve_sqlite_connection_waiting(busy)))
+    waiter.start()
+    time.sleep(0.65)
+    assert waiter.is_alive() and not admitted
+    blocker.release()
+    waiter.join(5)
+    assert admitted, "the waiter timed out early instead of honoring updated SQLITE_POOLED_CAPACITY_WAIT_SECONDS"
+    admitted[0].release()
