@@ -424,7 +424,8 @@ BOUNDARY_KEYS: dict[str, str] = {
     "my_agent_owner_provider": "owner 身份解析，属于宿主控制面",
     "my_agent_owner_kind": "owner 身份解析，属于宿主控制面",
     "my_agent_owner_id": "owner 身份解析，属于宿主控制面",
-    **dict.fromkeys(("new_owner_network_template_external", "new_owner_network_template_local"),
+    **dict.fromkeys(("new_owner_network_template_external", "new_owner_network_template_external_group",
+                     "new_owner_network_template_local"),
                     "新 owner 首次网络权限模板；只由完整宿主管理员经 GET/POST /admin/network-policies/defaults 维护，"
                     "模型、/settings 与配置文件都不能修改"),
 }
@@ -735,7 +736,8 @@ def read_config_fact(
         return _guard_config_fact(spec, config)
     if spec is not None and name in DEPLOYMENT_CAPABILITY_KEYS:
         return _deployment_config_fact(spec, config)
-    if spec is not None and spec.key in ("new_owner_network_template_external", "new_owner_network_template_local"):
+    if spec is not None and spec.key in ("new_owner_network_template_external", "new_owner_network_template_external_group",
+                                         "new_owner_network_template_local"):
         return _network_template_config_fact(spec, config)
     user_path, default_path = _fact_paths(spec, user_path=user_path, default_path=default_path,
                                           capability_path=capability_path)

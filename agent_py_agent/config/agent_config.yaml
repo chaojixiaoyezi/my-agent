@@ -42,6 +42,11 @@ new_owner_network_template_external: {"enabled": true}
 # 新本地普通用户（已启用的账号登记）首次初始化 permissions.json 时写入的 network 块（随包默认，写法与生效规则同上）；
 # 审计组账号固定关网，不受此项影响；账号登记不可读或未启用时按关网。
 new_owner_network_template_local: {"enabled": false, "egress": {"mode": "public_only", "allow": []}}
+# 新外部群组 owner（飞书等 providers/<p>/groups/<id>）首次初始化 permissions.json 时写入的 network 块（随包默认，写法同上）。
+# 与个人外部 owner 的 external 模板相互独立：管理员经 GET/POST /admin/network-policies/defaults 单独提交 external_group
+# （不能与 external/local 同一请求）后写入 <my_agent_home>/config/new_owner_network_defaults.external_group.json，只影响之后
+# 新建的群组，既有 owner 与个人外部 owner 不受影响；单独设置之前沿用 external 模板。在本文件改成其它值不生效，加载时给出告警。
+new_owner_network_template_external_group: {"enabled": true}
 
 # TUI 默认是否接管鼠标：
 # - true（推荐）：终端交互 式 TUI 鼠标；滚轮直接浏览历史，左键拖选松手和右键都复制应用内选区。

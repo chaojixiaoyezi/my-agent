@@ -418,7 +418,8 @@ def list_egress_audit(root, *, owner_id, decision, limit, cursor):
 # 新 owner 网络默认模板各错误码的 HTTP 状态与下一步；副作用状态由错误本身携带（拒绝类恒为 not_started）。
 _NETWORK_DEFAULTS_ERRORS = {
     "NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID": (
-        422, "请求体只能含 expected_revision（GET 回执中的 revision）以及 external、local 中至少一个模板；"
+        422, "请求体只能含 expected_revision（GET 回执中的 revision）以及 external、local 中至少一个模板，或单独一个 "
+             "external_group 模板（external_group 不能与 external/local 同一请求提交）；"
              "模板形如 {\"enabled\": true 或 false, \"egress\": 出站对象或省略}。按 field 修正后重新提交。"),
     "NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID": (
         422, "请按 field 修正：mode 只能是 open、public_only 或 allowlist；allow/deny 是合法主机、通配、IP 或网段列表；"
@@ -466,26 +467,31 @@ def _network_defaults_error(exc):
 
 
 # LLM: 只投影模板、模式摘要与最近一次修改；完整审计轨迹在出站审计账本（kind=defaults_update）。审计组下限固定展示，
-#   不可由本入口修改。文档位置只给模板路径。
+#   不可由本入口修改。文档位置只给模板路径。external_group 标明是否已单独设置（未设置时沿用 external）。
 # 函数用途: 生成新 owner 网络默认模板的管理视图。
 def _network_defaults_view(snapshot):
     from ..user_space.new_owner_network_defaults import (
         NETWORK_DEFAULTS_AUDIT_KIND,
         NETWORK_DEFAULTS_AUDIT_OWNER,
         NETWORK_DEFAULTS_DOCUMENT,
+        NETWORK_GROUP_DEFAULTS_DOCUMENT,
+        TEMPLATE_SOURCES,
         audit_group_network_block,
         template_summary,
     )
 
     templates = {source: {"network": snapshot.template(source), **template_summary(snapshot.templates[source])}
-                 for source in ("external", "local")}
+                 for source in TEMPLATE_SOURCES}
+    templates["external_group"]["explicit"] = snapshot.external_group_explicit
     audit = audit_group_network_block()
     templates["audit_group"] = {"network": audit, **template_summary(audit), "fixed": True}
     return {"revision": snapshot.revision, "source": snapshot.source, "document": NETWORK_DEFAULTS_DOCUMENT,
+            "external_group_document": NETWORK_GROUP_DEFAULTS_DOCUMENT,
             "templates": templates, "last_change": snapshot.last_change,
             "audit": {"route": "/admin/network-policies/audit", "kind": NETWORK_DEFAULTS_AUDIT_KIND,
                       "owner_id": NETWORK_DEFAULTS_AUDIT_OWNER},
-            "applies_to": {"external": "providers/<provider>/users|groups/<id> 及无账号登记的 local/<uid> 首次初始化",
+            "applies_to": {"external": "providers/<provider>/users/<id> 及无账号登记的 local/<uid> 首次初始化",
+                           "external_group": "providers/<provider>/groups/<id> 首次初始化（未单独设置时沿用 external）",
                            "local": "新建本地普通用户 local/<uid>", "audit_group": "新建审计组本地用户（固定最小权限）"},
             "existing_owners": "不改写既有 owner 的 permissions.json"}
 

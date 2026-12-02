@@ -26,10 +26,20 @@ from agent_py_agent.agent.contracts.gates.network_safety import (
     resolve_network_egress_policy,
 )
 from agent_py_agent.agent.tooling import web_search
-from agent_py_agent.agent.tooling.registry_invoke import _boundary_network_egress, _sandbox_network_egress_record
+from agent_py_agent.agent.tooling.registry_invoke import (
+    _boundary_network_egress,
+    _sandbox_network_egress_record,
+)
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_policy import read_owner_network_authority, resolve_effective_owner_policy
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home, home_paths_with_owner
+from agent_py_agent.agent.user_space.owner_policy import (
+    read_owner_network_authority,
+    resolve_effective_owner_policy,
+)
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
 
 _META_HOST = sorted(PERMANENT_BLOCKED_HOSTS)[0]
 _META_NETWORK = next(network for network in PERMANENT_BLOCKED_NETWORKS if network.version == 4)
@@ -201,7 +211,10 @@ def test_netns_plan_for_open_default_owner_keeps_permanent_drops(home, gateway_p
 
 
 def test_explicit_narrowing_stays_authoritative_and_stored_files_are_never_rewritten(home):
-    from agent_py_agent.agent.gateway_parts.network_egress_admin import get_owner_network, update_owner_network
+    from agent_py_agent.agent.gateway_parts.network_egress_admin import (
+        get_owner_network,
+        update_owner_network,
+    )
 
     narrowed = _owner(home, _KINDS["external_user"](), {"enabled": True, "egress": {"mode": "public_only"}})
     policy, _ = read_owner_network_authority(home.root, narrowed.owner_id)

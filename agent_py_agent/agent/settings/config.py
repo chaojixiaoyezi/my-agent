@@ -64,7 +64,8 @@ DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS = 4096
 DEFAULT_WORKFLOW_FOREACH_MAX_PARALLEL_COUNT = 8
 
 # 新 owner 网络默认模板键：唯一写入口是管理员接口，配置文件只登记随包默认值。
-NEW_OWNER_NETWORK_TEMPLATE_KEYS = frozenset({"new_owner_network_template_external", "new_owner_network_template_local"})
+NEW_OWNER_NETWORK_TEMPLATE_KEYS = frozenset({"new_owner_network_template_external", "new_owner_network_template_local",
+                                             "new_owner_network_template_external_group"})
 
 __all__ = [
     "AgentConfig",
@@ -895,6 +896,10 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     new_owner_network_template_local: dict[str, Any] = field(
         default_factory=lambda: {"enabled": False, "egress": {"mode": "public_only", "allow": []}},
         kw_only=True, metadata={"effect": "immediate"})
+    # 新外部群组 owner（providers/<p>/groups/<id>）首次 permissions.json 的 network 随包默认（与 external 同值）；生效值以管理员
+    #   群组文档 <my_agent_home>/config/new_owner_network_defaults.external_group.json 为准，未单独设置时沿用 external 模板。
+    new_owner_network_template_external_group: dict[str, Any] = field(
+        default_factory=lambda: {"enabled": True}, kw_only=True, metadata={"effect": "immediate"})
     # 容量键解析记录（requested/effective/source/reason，供 /status 与参数中心）。宿主内部事实，不进 YAML 或参数中心；
     #   做成字段是为了随 replace() 带进新实例（B5A），值未变的 auto 键沿用原记录，不被当成显式值重记。
     _capacity_resolution: dict[str, dict] = field(

@@ -371,8 +371,9 @@ def _owner_seed_files(result: OwnerHomeResult) -> tuple[tuple[Path, str], ...]:
     )
 
 
-# LLM: 外部来源（providers/<p>/users|groups/<id>）与其它非 local/main 身份的首次 network 块取管理员 external 模板（缺文档即
-#   随包默认，逐字节等于旧种子）；local 普通用户（local/<uid>）交给 reseeded_local_user_network_block：无账号登记取
+# LLM: 外部来源个人（providers/<p>/users/<id>）与其它非 local/main 身份的首次 network 块取管理员 external 模板（缺文档即
+#   随包默认，逐字节等于旧种子）；外部群组（providers/<p>/groups/<id>）取 external_group 模板（未单独设置时沿用 external，
+#   与改动前同值）；local 普通用户（local/<uid>）交给 reseeded_local_user_network_block：无账号登记取
 #   external 模板，已启用账号与 LocalUserLifecycle 同口径（审计组最小权限、其余取本地模板），登记不可读/未启用按关网；
 #   只有 local/main 保持原管理员种子。只在 permissions.json 缺失时调用，既有 owner 的权限文件从不重写。
 # 函数用途: 渲染新 owner 首次 permissions.json 的内容。
@@ -382,12 +383,15 @@ def _permissions_seed_payload(result: OwnerHomeResult) -> dict[str, object]:
     if identity.provider == "local" and identity.owner_kind == "main":
         return payload
     from .new_owner_network_defaults import (
+        external_group_owner_network_block,
         external_owner_network_block,
         reseeded_local_user_network_block,
     )
 
     if identity.provider == "local" and identity.owner_kind == "user":
         payload["network"] = reseeded_local_user_network_block(result.root, identity.owner_id)
+    elif identity.owner_kind == "group":
+        payload["network"] = external_group_owner_network_block(result.root)
     else:
         payload["network"] = external_owner_network_block(result.root)
     return payload
