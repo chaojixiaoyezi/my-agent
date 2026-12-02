@@ -349,6 +349,16 @@ def _run_timeout_after_admission(budget: float) -> float:
     return run_timeout
 
 
+# LLM: Q09：明确设置的宿主截止（MY_AGENT_TOOL_DEADLINE_UNIX 减余量）在每个前台启动边界最后检查、紧贴派发：本次命令预算
+#   为正而截止已耗尽即抛既有准入超时（结果层按未启动上报），与准入租约状态（active/nested/unhosted）及是否注入执行器
+#   无关；截止未设置（或为 0）或预算本身为 0 时不检查，原语义不变。仍有余量时命令运行超时照旧按准入完成时算出的值。
+# 函数用途: 显式宿主截止在派发前已耗尽时拒绝启动前台命令。
+def _refuse_launch_after_host_deadline(budget: float) -> None:
+    deadline = _float_env(_TOOL_DEADLINE_UNIX_ENV)
+    if budget > 0 and deadline > 0 and deadline - time.time() - _tool_deadline_margin_seconds() <= 0:
+        raise SubprocessAdmissionTimeout("Host tool deadline exhausted before launch")
+
+
 def _float_env(name: str) -> float:
     try:
         return float(os.environ.get(name, "0") or 0)
@@ -2636,6 +2646,7 @@ def _run_shell_command(
         if getattr(tool, "executor", None) is not None:
             if is_interrupted() or cancellation_requested():
                 raise CommandInterruptedError(command)
+            _refuse_launch_after_host_deadline(timeout)
             return getattr(tool, "executor", None).run(ShellCommandRequest(command, ["powershell.exe", "-NoProfile", "-Command", command],
                 target, timeout, _subprocess_text_env(tool.path_access_policy.owner_scope_root,
                                                     host_credential_env_names=tool.host_credential_env_names,
@@ -2655,8 +2666,7 @@ def _run_shell_command(
             proc = None
             try:
                 run_timeout = _run_timeout_after_admission(timeout)
-                if lease.state == "active" and timeout > 0 and run_timeout <= 0:
-                    raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                _refuse_launch_after_host_deadline(timeout)
                 proc = subprocess.Popen(
                     ["powershell.exe", "-NoProfile", "-Command", command],
                     cwd=str(target),
@@ -2749,6 +2759,7 @@ def _run_attempt_sandboxed_shell_command(
                     raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_EXECUTOR_UNSUPPORTED")
                 if deadline is None:
                     deadline = time.monotonic() + max(0.0, float(timeout))
+                _refuse_launch_after_host_deadline(remaining)
                 completed = getattr(tool, "executor", None).run(ShellCommandRequest(command, exec_arg, target, remaining,
                     _subprocess_text_env(owner_home, hidden_roots=tool.host_private_roots, sandboxed=True,
                                          host_credential_env_names=tool.host_credential_env_names,
@@ -2771,6 +2782,7 @@ def _run_attempt_sandboxed_shell_command(
                             raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
                         if cred_runtime is not None:
                             _recheck_credential_before_launch(cred_runtime)
+                        _refuse_launch_after_host_deadline(remaining)
                         proc = _start_attempt_shell_process(exec_arg, use_shell, target, tool, cred_runtime=cred_runtime)
                         completed = _communicate_process(proc, command=command, timeout=run_timeout, host_output_redaction=getattr(tool, "_host_output_redaction", None), **({
                             "demote_after_seconds": getattr(tool, "demote_after_seconds", 0), "demoted_nice": getattr(tool, "demoted_nice", 15),
