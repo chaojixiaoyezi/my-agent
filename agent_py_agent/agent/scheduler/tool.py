@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..conversation.host_actor import HostActorError, resolve_host_actor
+from ..tooling.input_schema import clone_json_value
 from ..tooling.models import (
     BaseTool,
     EffectResolverPolicy,
@@ -21,6 +23,12 @@ from ..tooling.models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+)
+from ..tooling.scripts_tool import (
+    _attach_presentation_schema,
+    _build_canonical_detail_source,
+    _declared_schema_actions,
+    _slim_property_map,
 )
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.group_authorization_context import group_capability_guard
@@ -67,6 +75,29 @@ if TYPE_CHECKING:
 
 _ACTIONS = ("create", "list", "get", "update", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status")
 _MUTATING_EXISTING_ACTIONS = frozenset({"update", "update_delivery", "pause", "resume", "delete", "takeover", "cancel", "recover"})
+_METADATA_ONLY_ALLOWED_ACTIONS = frozenset({"list", "get", "history", "status"})
+_UPDATE_DELIVERY_ALLOWED_FIELDS = frozenset({
+    "action",
+    "job_id",
+    "expected_version",
+    "delivery",
+    "delivery_policy",
+    "notify_mode",
+    "metadata_only",
+    "__tool_call_id",
+    "__run_scope",
+})
+_SCHEDULE_DETAIL_SUBTREES = (
+    "event_source",
+    "rules",
+    "execution",
+    "execution_target",
+    "delivery",
+    "delivery_policy",
+    "policy",
+    "precheck",
+    "postcheck",
+)
 
 
 def _annotate_props(node: object, descriptions: dict[str, str]) -> None:
@@ -239,11 +270,178 @@ def _build_annotated_schedule_subschemas() -> dict[str, dict[str, object]]:
     }
 
 
+_SCHEDULE_COMPACT_DESCRIPTIONS: dict[str, str] = {
+    "action": "16 actions (create/list/get/update/update_delivery/delivery_targets/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status).",
+    "job_id": "Job ID (not create/list/status/delivery_targets).",
+    "expected_version": "Lock version.",
+    "name": "Job name.",
+    "prompt": "Run prompt.",
+    "schedule_kind": "Trigger kind.",
+    "at": "Future absolute ISO-8601 time for schedule_kind=at; never pass a duration or relative seconds.",
+    "after_seconds": "Relative seconds from now for schedule_kind=at; the runtime persists the resolved absolute instant.",
+    "every_seconds": "Interval (>=60s).",
+    "anchor_at": "Optional anchor.",
+    "cron": "5-field cron.",
+    "timezone": "IANA zone.",
+    "misfire_grace_seconds": "Grace seconds.",
+    "skill_ids": "Skill IDs.",
+    "rule_id": "Target rule ID.",
+    "notify_mode": "Legacy delivery alias.",
+    "limit": "Max rows.",
+    "status": "Status filter.",
+    "since": "Start ISO-8601.",
+    "until": "End ISO-8601.",
+    "trigger": "Trigger filter.",
+    "metadata_only": "Query-only: omit name/prompt/error text.",
+}
+
+
+def _deferred_schedule_subtree_skeleton(field_name: str) -> dict[str, Any]:
+    pointer = f"/properties/{field_name}"
+    detail_hint = f"Detail: tool_search schema_request pointer {pointer}."
+    if field_name == "rules":
+        return {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "object", "additionalProperties": True},
+            "description": f"Multi-rule items. {detail_hint}",
+        }
+    if field_name in {"execution_target", "precheck", "postcheck"}:
+        summary = {
+            "execution_target": "Deterministic script/workflow target or null",
+            "precheck": "Read-only precheck or null",
+            "postcheck": "Artifact postcheck or null",
+        }[field_name]
+        return {
+            "type": ["object", "null"],
+            "additionalProperties": True,
+            "description": f"{summary}. {detail_hint}",
+        }
+    summary = {
+        "event_source": "Subscription config for schedule_kind=event_source",
+        "execution": "Context & model policy",
+        "delivery": "Delivery policy (origin/local/none/bound/multi via delivery_targets)",
+        "delivery_policy": "Delivery policy alias",
+        "policy": "Misfire/backoff/retry policy",
+    }[field_name]
+    return {
+        "type": "object",
+        "additionalProperties": True,
+        "description": f"{summary}. {detail_hint}",
+    }
+
+
+def build_schedule_presentation_schema(canonical_schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """构造 schedule 的稳定紧凑展示 Schema，保留全部 16 个动作、原始计时/过滤字段与认证投递引导，并将命名大子树延迟至详情查询。"""
+    source = canonical_schema if canonical_schema is not None else build_schedule_tool_model_spec().input_schema
+    schema = clone_json_value(dict(source))
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        overrides = {name: _deferred_schedule_subtree_skeleton(name) for name in _SCHEDULE_DETAIL_SUBTREES if name in props}
+        schema["properties"] = _slim_property_map(props, _SCHEDULE_COMPACT_DESCRIPTIONS, overrides=overrides)
+    return schema
+
+
+def schedule_conditional_constraints(
+    spec: ToolModelSpec,
+    *,
+    action: str | None = None,
+) -> dict[str, Any]:
+    """从当前 schedule 规范 Schema、动作策略及领域规则常量推导完整条件约束。"""
+    from .policy import POLICY_DEFAULTS
+    from .rules import _CONDITION_OPERATORS, _RULE_FIELDS
+
+    ready_actions = _declared_schema_actions(spec)
+    if action is not None:
+        if not isinstance(action, str) or not action or action not in ready_actions:
+            raise ValueError(f"unknown action for {spec.name}: {action!r}")
+        target_actions: tuple[str, ...] = (action,)
+    else:
+        target_actions = ready_actions
+
+    metadata_actions = sorted(_METADATA_ONLY_ALLOWED_ACTIONS)
+    update_delivery_fields = sorted(_UPDATE_DELIVERY_ALLOWED_FIELDS - {"__tool_call_id", "__run_scope"})
+
+    by_action: dict[str, Any] = {}
+    for act in target_actions:
+        if act == "create":
+            by_action[act] = {
+                "required": ["name"],
+                "required_alternatives": [
+                    {"when": "single_schedule", "required": ["name", "prompt", "schedule_kind"]},
+                    {"when": "single_schedule_with_execution_target", "required": ["name", "schedule_kind", "execution_target"]},
+                    {"when": "multi_rule", "required": ["name", "rules"]},
+                ],
+                "schedule_kind_rules": {
+                    "at": {"exclusive_pair": ["at", "after_seconds"], "one_required": True},
+                    "every": {"required": ["every_seconds"]},
+                    "cron": {"required": ["cron"]},
+                    "event_source": {
+                        "required": ["event_source"],
+                        "event_source_one_of": [["source_message_refs"], ["source_message_ids"]],
+                        "forbidden_timing_fields": ["at", "after_seconds", "every_seconds", "anchor_at", "cron", "timezone"],
+                    },
+                },
+                "execution_target_forbids_top_level_rules": True,
+                "metadata_only_allowed": False,
+            }
+        elif act == "update":
+            by_action[act] = {
+                "required": ["job_id", "expected_version"],
+                "requires_at_least_one_updatable_field": True,
+                "timing_update_requires_schedule_kind": True,
+                "metadata_only_allowed": False,
+            }
+        elif act == "update_delivery":
+            by_action[act] = {
+                "required": ["job_id", "expected_version"],
+                "allowed_fields": update_delivery_fields,
+                "metadata_only_allowed": False,
+            }
+        elif act in _MUTATING_EXISTING_ACTIONS:
+            by_action[act] = {
+                "required": ["job_id", "expected_version"],
+                "metadata_only_allowed": False,
+            }
+        elif act in {"get", "history", "execution", "run_now"}:
+            entry: dict[str, Any] = {
+                "required": ["job_id"],
+                "metadata_only_allowed": act in _METADATA_ONLY_ALLOWED_ACTIONS,
+            }
+            if act == "history":
+                entry["time_range_rule"] = "since <= until when both provided"
+            by_action[act] = entry
+        else:
+            # list, status, delivery_targets: no job_id required
+            by_action[act] = {
+                "required": [],
+                "metadata_only_allowed": act in _METADATA_ONLY_ALLOWED_ACTIONS,
+            }
+
+    return {
+        "tool_name": spec.name,
+        "by_action": by_action,
+        "metadata_only_allowed_actions": metadata_actions,
+        "delivery_alias_consistency": ["delivery", "delivery_policy", "notify_mode"],
+        "delivery_target_authority": "bound/multi targets must reference delivery_targets authenticated bindings",
+        "policy_defaults": dict(POLICY_DEFAULTS),
+        "rule_schema_constraints": {
+            "allowed_fields": sorted(_RULE_FIELDS),
+            "condition_operators": sorted(_CONDITION_OPERATORS),
+            "use_llm_true": {"requires": ["prompt"], "forbids": ["tool", "execution_target"]},
+            "use_llm_false": {"requires_one_of": ["tool", "execution_target"]},
+            "event_source_rule_requires_use_llm": True,
+            "condition_rule_id_must_be_in_depends_on": True,
+            "depends_on_must_be_acyclic": True,
+        },
+    }
+
+
 # LLM: 公开单计划与每条规则只选择消息引用，原宿主解析canonical来源；发现元数据不路由/授权，完成只认repository回执。
 # 函数用途: 声明计划、认证投递目录与更新参数；新目标必须引用delivery_targets，不接受隐藏身份或任意地址。
 def build_schedule_tool_model_spec() -> ToolModelSpec:
     subschemas = _build_annotated_schedule_subschemas()
-    return ToolModelSpec(
+    spec = ToolModelSpec(
         name="schedule",
         description=(
             "管理当前用户自己的持久定时任务或提醒。IM 创建的任务在独立后台会话执行，默认只记录内部结果，TUI 创建沿原会话执行，"
@@ -367,6 +565,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             deferred_summary="管理定时任务、提醒与已授权群成员或机器人消息订阅（event_source）；宿主核验引用来源",
         ),
     )
+    return _attach_presentation_schema(spec, build_schedule_presentation_schema(spec.input_schema))
 
 
 # LLM: 调度读写都经原 repository；元数据查询不得改变鉴权、生命周期或持久字段。
@@ -413,6 +612,26 @@ class ScheduleTool(BaseTool):
             input_policy=ToolInputPolicy(internal_parameters=("__tool_call_id", "__run_scope")),
         )
 
+    def schema_detail_source(
+        self,
+        *,
+        action: str | None = None,
+        model_spec: ToolModelSpec | None = None,
+    ) -> Any:
+        """返回与当前规范快照和动作绑定的完整只读 Schema 详情源，不访问调度仓库。"""
+        spec = model_spec if model_spec is not None else self.model_spec
+        constraints = schedule_conditional_constraints(spec, action=action)
+        return _build_canonical_detail_source(
+            spec,
+            action=action,
+            conditional_constraints=constraints,
+            guidance={
+                "detail_pointers": {
+                    name: f"/properties/{name}" for name in _SCHEDULE_DETAIL_SUBTREES
+                },
+            },
+        )
+
     def _foreground_admin(self):
         from ..user_space.owner_access import is_foreground_admin_interactive
         # 外部插件宿主保持原独立 authorizer，不继承普通前台证明。
@@ -434,12 +653,11 @@ class ScheduleTool(BaseTool):
         metadata_only = params.get("metadata_only", False)
         if not isinstance(metadata_only, bool):
             return _error("metadata_only 必须是布尔值", "TOOL_INVALID_ARGUMENTS")
-        if metadata_only and action not in {"list", "get", "history", "status"}:
+        if metadata_only and action not in _METADATA_ONLY_ALLOWED_ACTIONS:
             return _error("纯元数据模式仅支持查询动作", "TOOL_INVALID_ARGUMENTS", metadata_only=True)
         if action not in _ACTIONS:
             return _error("action 不受支持", "TOOL_INVALID_ARGUMENTS")
-        if action == "update_delivery" and set(params) - {"action", "job_id", "expected_version", "delivery", "delivery_policy",
-                "notify_mode", "metadata_only", "__tool_call_id", "__run_scope"}:
+        if action == "update_delivery" and set(params) - _UPDATE_DELIVERY_ALLOWED_FIELDS:
             return _error("update_delivery 只能修改通知策略", "SCHEDULE_DELIVERY_UPDATE_FIELDS_INVALID")
         repository = getattr(self.agent, "scheduler_repository", None)
         if repository is None:
@@ -1151,7 +1369,12 @@ def _error(
     )
 
 
-__all__ = ["ScheduleTool", "build_schedule_tool_model_spec"]
+__all__ = [
+    "ScheduleTool",
+    "build_schedule_presentation_schema",
+    "build_schedule_tool_model_spec",
+    "schedule_conditional_constraints",
+]
 
 
 # LLM: 创建与查询共用宿主专有 actor/不可变来源；模型 attrs 与群最新发言者不提供身份，冲突不降级。

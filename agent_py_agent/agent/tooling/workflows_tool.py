@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import fields, replace
 from datetime import datetime, timezone
@@ -56,17 +57,22 @@ from ..workflows.business_scope import (
 from ..workflows.models import redact_bearer_values
 from ..workflows.review_receipts import pending_review_error
 from ..workflows.run_store import WorkflowExecutionError
-from .models import BaseTool
+from .input_schema import clone_json_value
+from .models import BaseTool, ToolModelSpec
 from .scripts_tool import (
     _annotate_schema_properties,
     _annotate_shared_asset_defs,
+    _attach_presentation_schema,
+    _build_canonical_detail_source,
     _dispatch,
     _outcome,
     _owner,
     _plain,
     _policy,
     _post_commit_failure,
+    _slim_property_map,
     _validate,
+    asset_action_conditional_constraints,
 )
 from .tool_spec import _spec
 
@@ -547,6 +553,101 @@ _WORKFLOW_BUSINESS_NEXT_ACTIONS = {
 }
 
 
+_WORKFLOWS_COMPACT_DESCRIPTIONS: dict[str, str] = {
+    'action': 'Local (undotted: workflow_id/workflow_run_id) vs business (dotted: workflow_ref/space_id + idempotency_key on writes).',
+    'expected_revision': 'Rev.',
+    'version': 'Ver.',
+    'from_version': 'From.',
+    'to_version': 'To.',
+    'summary_line': 'Summary.',
+    'include_monitors': 'Monitors.',
+    'status_cursor': 'Status cur.',
+    'idempotency_key': 'Idem key.',
+    'workflow_ref': 'Biz ref.',
+    'space_id': 'Space ID.',
+    'project_ref': 'Proj ref.',
+    'resolution_ref': 'Res ref.',
+    'cursor': 'Cursor.',
+    'limit': 'Limit.',
+    'query': 'Filter.',
+    'scope_mode': 'Scope.',
+    'lifecycle': 'Lifecycle.',
+    'protected': 'Protected.',
+    'policy': 'Policy.',
+    'concurrency_policy': 'Overlap.',
+    'allow_script_drift': 'Drift ok.',
+    'workflow_id': 'Local ID.',
+    'step_id': 'Step ID.',
+    'skill_id': 'Skill ID.',
+    'workflow_run_id': 'Run ID.',
+    'from_step_id': 'From step.',
+    'patched_step_output': 'Patch out.',
+    'resolution_origin': 'Origin.',
+    'updated_data_sources': 'Sources.',
+    'inputs': 'Inputs.',
+}
+
+
+def _compact_workflows_definition_skeleton() -> dict[str, Any]:
+    return {
+        'type': 'object',
+        'required': ['descriptor', 'steps'],
+        'properties': {
+            'descriptor': {
+                'type': 'object',
+                'required': ['name', 'access_targets', 'data_sources', 'credential_refs', 'io_contract'],
+                'additionalProperties': True,
+                'description': 'Descriptor (name/access_targets/data_sources/credential_refs/io_contract).',
+            },
+            'steps': {
+                'type': 'array',
+                'maxItems': 1000,
+                'description': 'Steps.',
+            },
+        },
+        'additionalProperties': True,
+        'description': 'Definition (XOR source_ref on save; extensions ok). Detail: /properties/definition.',
+    }
+
+
+def _compact_workflows_scope_schema(canonical_scope: Mapping[str, Any]) -> dict[str, Any]:
+    scope = clone_json_value(dict(canonical_scope))
+    scope['description'] = 'Scope (workflows.scope.set).'
+    sprops = scope.get('properties')
+    if isinstance(sprops, dict):
+        for prop in sprops.values():
+            if isinstance(prop, dict):
+                prop.pop('description', None)
+    return scope
+
+
+def _compact_workflows_source_ref_schema(canonical_source_ref: Mapping[str, Any]) -> dict[str, Any]:
+    source_ref = clone_json_value(dict(canonical_source_ref))
+    source_ref['description'] = 'Save-only: 9-field skill_search source_ref (XOR definition). Detail: /properties/source_ref.'
+    sprops = source_ref.get('properties')
+    if isinstance(sprops, dict):
+        for prop in sprops.values():
+            if isinstance(prop, dict):
+                prop.pop('description', None)
+    return source_ref
+
+
+def build_workflows_presentation_schema(canonical_schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """构造 workflows 的稳定紧凑展示 Schema，保留本地/业务标识区分、source_ref 完整契约与 definition/source_ref 互斥。"""
+    source = canonical_schema if canonical_schema is not None else WorkflowsTool.model_spec.input_schema
+    schema = clone_json_value(dict(source))
+    schema.pop('$defs', None)
+    props = schema.get('properties')
+    if isinstance(props, dict):
+        overrides: dict[str, Any] = {'definition': _compact_workflows_definition_skeleton()}
+        if isinstance(props.get('scope'), dict):
+            overrides['scope'] = _compact_workflows_scope_schema(props['scope'])
+        if isinstance(props.get('source_ref'), dict):
+            overrides['source_ref'] = _compact_workflows_source_ref_schema(props['source_ref'])
+        schema['properties'] = _slim_property_map(props, _WORKFLOWS_COMPACT_DESCRIPTIONS, overrides=overrides)
+    return schema
+
+
 class WorkflowsTool(BaseTool):
     ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'inspect_run', 'preview',
                'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', *WORKFLOW_ACTION_FIELDS)
@@ -633,8 +734,31 @@ class WorkflowsTool(BaseTool):
             'updated_data_sources': {'type': ['object', 'array'], 'description': '断点续跑时更新的数据源配置'},
             'inputs': {'type': 'object', 'description': '工作流运行输入参数字典（可在step的condition或inputs_map中用step_id="$inputs"引用）'}})
     model_spec = _schema_save_source(_typed_definition_spec(model_spec))
+    model_spec = _attach_presentation_schema(model_spec, build_workflows_presentation_schema(model_spec.input_schema))
     runtime_policy = _policy('workflows', READ_ONLY_ACTIONS, ('run', 'resume', 'delete', 'workflows.run',
         'workflow_runs.resume', 'workflow_runs.cancel', 'workflows.recycle', 'workflows.cleanup.run'))
+
+    def schema_detail_source(
+        self,
+        *,
+        action: str | None = None,
+        model_spec: ToolModelSpec | None = None,
+    ) -> Any:
+        """返回与当前规范快照和动作绑定的完整只读 Schema 详情源，不访问 Store 或执行引擎。"""
+        spec = model_spec if model_spec is not None else self.model_spec
+        constraints = asset_action_conditional_constraints(spec, action=action)
+        return _build_canonical_detail_source(
+            spec,
+            action=action,
+            conditional_constraints=constraints,
+            guidance={
+                'detail_pointers': {
+                    'definition': '/properties/definition',
+                    'source_ref': '/properties/source_ref',
+                    'scope': '/properties/scope',
+                },
+            },
+        )
 
     # LLM: Owner与项目/快照/模型提供者仅由可信宿主注入，模型实参不能替换；无分析器不注入假实现。
     # 函数用途: 固定当前Owner及运行时依赖，构造阶段不执行资产。
