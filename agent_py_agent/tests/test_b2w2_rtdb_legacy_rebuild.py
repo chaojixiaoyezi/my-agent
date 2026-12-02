@@ -12,6 +12,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPo
 from agent_py_agent.agent.runtime_db import history_retention as retention
 from agent_py_agent.agent.runtime_db import legacy_rebuild
 from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
     request_runtime_db_recovery,
     runtime_db_recovery_pending,
 )
@@ -376,3 +378,67 @@ def test_reclaim_slice_releases_pages_only_after_conversion(tmp_path):
     facts = reclaim_runtime_pages_slice(home.owner_home_dir)
     assert facts["pages_released"] > 0, facts
     assert _pragma(db, "freelist_count") < free
+
+
+def test_a_publisher_holding_the_intent_lock_makes_the_swap_answer_busy(tmp_path):
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.runtime_db.recovery_guard import _intent_path
+
+    _, db = _legacy_home(tmp_path)
+    inode, held, release, errors = os.stat(db).st_ino, threading.Event(), threading.Event(), []
+
+    def publisher():
+        # 签发方正在落盘恢复意图：持着意图自己的锁，直到测试放行（事件闸门，不靠睡眠）。
+        try:
+            with json_io.locked_json_path(_intent_path(db), blocking=False):
+                held.set()
+                release.wait(30)
+        except Exception as error:  # noqa: BLE001 — 带回主线程断言
+            errors.append(error)
+            held.set()
+
+    thread = threading.Thread(target=publisher)
+    thread.start()
+    try:
+        assert held.wait(30) and not errors, errors
+        facts = legacy_rebuild.rebuild_legacy_runtime_db(db, now=NOW)
+    finally:
+        release.set()
+        thread.join(30)
+    # 意图锁被占即按忙让路：原代次与原 inode 原样保留，未发布的副本与连续性记录都已删除。
+    assert facts["reason"] == "busy", facts
+    assert os.stat(db).st_ino == inode and _pragma(db, "auto_vacuum") == 0 and _leftovers(db) == []
+    assert not (db.parent / "runtime.db.archive-continuity.json").exists()
+    assert legacy_rebuild.rebuild_legacy_runtime_db(db, now=NOW)["reason"] == "converted"
+
+
+def test_an_intent_published_after_the_last_check_is_refused_until_the_rename(tmp_path, monkeypatch):
+    _, db = _legacy_home(tmp_path)
+    rename, outcome, pending_at_rename = os.replace, [], []
+
+    def publish():
+        try:
+            request_runtime_db_recovery(db, reason="sqlite_structural_error")
+            outcome.append("published")
+        except RuntimeDatabaseDeferred as error:
+            outcome.append(error)
+
+    def publish_then_rename(src, dst, *args, **kwargs):
+        if str(dst) == str(db) and not outcome:
+            # 最后一次复核之后、换名之前：另一个线程签发恢复意图（只走意图自己的锁），等它返回再换名。
+            thread = threading.Thread(target=publish)
+            thread.start()
+            thread.join(30)
+            pending_at_rename.append(runtime_db_recovery_pending(db))
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", publish_then_rename)
+    facts = legacy_rebuild.rebuild_legacy_runtime_db(db, now=NOW)
+    monkeypatch.setattr(os, "replace", rename)
+    # 换名区间里的签发被拒为可重试的忙，不会落在随即被换掉的旧库上；换名照常完成。
+    assert facts["reason"] == "converted" and pending_at_rename == [False], (facts, outcome)
+    assert len(outcome) == 1 and isinstance(outcome[0], RuntimeDatabaseDeferred), outcome
+    assert outcome[0].reason == "recovery_intent_busy" and outcome[0].retryable
+    # 重试落在换名之后：意图作用于恢复会检查的新库。
+    request_runtime_db_recovery(db, reason="sqlite_structural_error")
+    assert runtime_db_recovery_pending(db) and _pragma(db, "auto_vacuum") == 2

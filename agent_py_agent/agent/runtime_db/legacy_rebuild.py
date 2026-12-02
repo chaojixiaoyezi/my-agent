@@ -125,7 +125,7 @@ def _verify_copy(copy: Path, expected: tuple[int, int], generation: str | None) 
 def rebuild_legacy_runtime_db(db_path: Path, *, now: float, deferral: Callable[[], str | None] | None = None) -> dict:
     from ..io import sqlite_probe
     from ..local_storage.maintenance import _local_store_vacuum_state
-    from .recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+    from .recovery_guard import RuntimeDatabaseDeferred, _intent_path, runtime_db_generation_guard
     from .runtime_archive import runtime_archive_generation, write_runtime_archive_continuity
     from .schema import runtime_db_identity
 
@@ -177,13 +177,18 @@ def rebuild_legacy_runtime_db(db_path: Path, *, now: float, deferral: Callable[[
                                                      rows=expected[0], digest=expected[1], now=now)
                     record_written = True
                     # 换名前最后一刻（持代次锁 EX 与 SQLite 连接排除）复核空闲条件；让路时 finally 先删记录再丢副本。
-                    deferred = _publication_deferral(db_path, deferral)
-                    if deferred is not None:
-                        return {**facts, "reason": deferred}
-                    for suffix in _SIDECARS:
-                        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
-                    os.replace(copy, db_path)
-                    copy = None
+                    # Astra-1 P1：恢复意图的签发方只持意图自己的锁、不进代次门。复核、摘侧车与换名都持同一把意图锁
+                    #   （非阻塞；签发方正持锁即抛 BlockingIOError，按忙让路）：签发要么落在复核之前（本次让路），要么在
+                    #   锁内被拒为可重试的 recovery_intent_busy、重试时落在换名之后，作用于恢复会检查的新库。锁内只有
+                    #   存在性检查、三次 unlink 与一次换名，独占区间不变长。
+                    with json_io.locked_json_path(_intent_path(db_path), blocking=False):
+                        deferred = _publication_deferral(db_path, deferral)
+                        if deferred is not None:
+                            return {**facts, "reason": deferred}
+                        for suffix in _SIDECARS:
+                            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+                        os.replace(copy, db_path)
+                        copy = None
                     json_io._sync_parent_directory(db_path)
         except (RuntimeDatabaseDeferred, BlockingIOError):
             return {**facts, "reason": "busy"}
