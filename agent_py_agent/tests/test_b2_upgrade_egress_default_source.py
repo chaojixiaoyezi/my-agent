@@ -25,11 +25,6 @@ from agent_py_agent.agent.contracts.gates.network_safety import (
     egress_decision,
     evaluate_network_safety_gate,
 )
-from agent_py_agent.agent.gateway_parts.network_egress_admin import (
-    apply_default_egress_migration,
-    get_owner_network,
-    plan_default_egress_migration,
-)
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_policy import (
     owner_egress_record,
@@ -155,7 +150,44 @@ def test_private_block_message_names_host_allowlist_and_keeps_public_only():
     assert '"mode": "public_only"' in text and f'"{_HOST}:8443"' in text and "network.egress.allow" in text
 
 
+def test_web_search_precheck_and_hops_honour_the_deployment_allowlist(monkeypatch):
+    from agent_py_agent.agent.contracts.gates.network_safety import NetworkSafetySettings
+    from agent_py_agent.agent.tooling import web_search
+
+    monkeypatch.setattr(web_search, "_default_network_resolver", _resolver)
+
+    class _IntranetProvider:
+        name = "intranet-search"
+        checked_transport = True
+        endpoint = (_HOST, 443)
+
+    default = NetworkEgressPolicy(mode="public_only", source="default")
+    hosts = (_HOST,)
+    assert web_search._provider_egress_denial(_IntranetProvider(), default, hosts) is None
+    assert web_search._provider_egress_denial(_IntranetProvider(), default)["error"] == "EGRESS_PRIVATE_BLOCKED"
+    restricted = NetworkEgressPolicy(mode="allowlist", allow=("api.example.com:443",), source="explicit")
+    assert web_search._provider_egress_denial(_IntranetProvider(), restricted, hosts)["error"] == "EGRESS_NOT_ALLOWLISTED"
+    url = f"https://{_HOST}/search?q=status"
+    pinned = web_search._search_pin(url, NetworkSafetySettings(egress_policy=default, allowed_private_hosts=hosts), {})
+    assert pinned.error is None and pinned.ip == _PRIVATE_IP
+    assert web_search._search_pin(url, NetworkSafetySettings(egress_policy=default), {}).error is not None
+    # 与 web_fetch 同一合同：部署名单实时读取，撤权立即生效；逐调用热注入的授权独立合并。
+    live = [_HOST]
+    tool = web_search.WebSearchTool(timeout=1, allowed_private_hosts=lambda: list(live))
+    assert tool.allowed_private_hosts == hosts
+    tool.allowed_private_hosts = (_OTHER,)
+    assert tool.allowed_private_hosts == (_HOST, _OTHER)
+    live.clear()
+    assert tool.allowed_private_hosts == (_OTHER,)
+
+
 def test_migration_dry_run_then_apply_uses_cas_and_skips_explicit(home):
+    from agent_py_agent.agent.gateway_parts.network_egress_admin import (
+        apply_default_egress_migration,
+        get_owner_network,
+        plan_default_egress_migration,
+    )
+
     group = _owner(home, OwnerIdentity.provider_group("feishu", "b2-group"), network={"enabled": True})
     moved = _owner(home, OwnerIdentity.provider_user("feishu", "b2-moved"), network={"enabled": True})
     explicit = _owner(home, OwnerIdentity.provider_user("feishu", "b2-explicit"),

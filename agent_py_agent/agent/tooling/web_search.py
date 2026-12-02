@@ -360,7 +360,13 @@ def _dedupe_search_results(results: list[_SearchResult], limit: int) -> list[_Se
 class WebSearchTool(BaseTool):
 
     def __init__(self, *, max_results: int = 5, timeout: int, providers: list[WebSearchProvider] | None = None,
-                 gateway_endpoint_config: GatewayEndpointConfig | None = None):
+                 gateway_endpoint_config: GatewayEndpointConfig | None = None, allowed_private_hosts: object = ()):
+        # 宿主部署 allowed_private_hosts（与 web_fetch 同源，可为实时读取回调）：owner 出站收窄时预检与逐跳判定同一私网授权。
+        provider = allowed_private_hosts if callable(allowed_private_hosts) else None
+        self._allowed_private_hosts_provider = provider
+        self._extra_private_hosts: tuple[str, ...] = ()
+        self._allowed_private_hosts: tuple[str, ...] = () if provider is not None else tuple(
+            item for item in (allowed_private_hosts or ()) if isinstance(item, str))
         self.max_results = max(1, min(_MAX_SEARCH_RESULT_COUNT, max_results))
         self.timeout = timeout
         # 本机 Gateway 端点配置（与 web_fetch 同源）；owner 出站策略收窄时逐跳 G6 判定使用。
@@ -429,6 +435,28 @@ class WebSearchTool(BaseTool):
 
     # LLM: 实际条件及查询观察进入原结果/归档，复查不自动执行；失败仍使用原工具错误码。
     # 函数用途: 执行一次已声明网页搜索并如实报告覆盖未知。
+    # LLM: 与 web_fetch 同一合同：动态配置由 provider 实时提供（撤权对下一次请求立即生效），逐调用临时授权独立保存在
+    #   _extra_private_hosts 中合并读取；无 provider 时为静态元组。
+    # 函数用途: 返回当前生效的宿主私网白名单元组。
+    @property
+    def allowed_private_hosts(self) -> tuple[str, ...]:
+        provider = self._allowed_private_hosts_provider
+        if not callable(provider):
+            return self._allowed_private_hosts
+        return tuple(dict.fromkeys([*(provider() or ()), *self._extra_private_hosts]))
+
+    # LLM: 直接赋值仅在无动态 provider 时更新静态白名单；有 provider 时仅由 _extra_private_hosts 承载临时授权。
+    # 函数用途: 兼容注册表逐调用热注入与还原私网授权。
+    @allowed_private_hosts.setter
+    def allowed_private_hosts(self, value: object) -> None:
+        items = tuple(item for item in value if isinstance(item, str)) if isinstance(
+            value, (list, tuple, set, frozenset)) else ()
+        if callable(self._allowed_private_hosts_provider):
+            base = set(self._allowed_private_hosts_provider() or ())
+            self._extra_private_hosts = tuple(item for item in items if item not in base)
+        else:
+            self._allowed_private_hosts = items
+
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
         try:
             request = _search_request_from_params(params, self.max_results)
@@ -444,6 +472,7 @@ class WebSearchTool(BaseTool):
                 blocked_domains=request.blocked_domains,
                 egress_policy=self.network_egress_policy,
                 gateway_endpoint=self.gateway_endpoint_config,
+                allowed_private_hosts=self.allowed_private_hosts,
             )
         except ToolCancelled:
             return ToolHandlerOutcome(
@@ -493,16 +522,18 @@ def _search_with_providers(
     allowed_domains: list[str] | None = None, blocked_domains: list[str] | None = None,
     egress_policy: NetworkEgressPolicy | None = None,
     gateway_endpoint: GatewayEndpointConfig | None = None,
+    allowed_private_hosts: tuple[str, ...] = (),
 ) -> _ProviderSearchResult:
     failures: list[dict[str, str]] = []
     observations: list[dict[str, Any]] = []
     restricted = egress_policy is not None and egress_policy.restricts
-    scope = (NetworkSafetySettings(gateway_endpoint=gateway_endpoint or GatewayEndpointConfig(), egress_policy=egress_policy)
+    scope = (NetworkSafetySettings(gateway_endpoint=gateway_endpoint or GatewayEndpointConfig(), egress_policy=egress_policy,
+                                   allowed_private_hosts=allowed_private_hosts)
              if restricted else None)
     for provider in providers:
         if cancellation_requested():
             raise ToolCancelled("cancelled")
-        denied = _provider_egress_denial(provider, egress_policy)
+        denied = _provider_egress_denial(provider, egress_policy, allowed_private_hosts)
         if denied is not None:
             failures.append(denied)
             continue
@@ -536,9 +567,11 @@ def _search_with_providers(
 
 
 # LLM: owner 出站策略收窄时，每个 provider 的固定目标先过同一判定；未声明目标的 provider 按目标不合法拒绝（失败关闭）。
+#   宿主部署 allowed_private_hosts 与宿主抓取工具、出站代理同一私网授权口径一并传入（只在 public_only 下作私网授权）。
 #   拒绝作为该 provider 的失败记录（原因码 + 完整说明），全部被拒时工具按既有 TOOL_UNAVAILABLE 如实返回。
 # 函数用途: 返回 provider 被 owner 出站策略拒绝时的失败记录，放行时返回 None。
-def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPolicy | None) -> dict[str, str] | None:
+def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPolicy | None,
+                            allowed_private_hosts: tuple[str, ...] = ()) -> dict[str, str] | None:
     if policy is None or not policy.restricts:
         return None
     if getattr(provider, "checked_transport", False) is not True:
@@ -547,7 +580,8 @@ def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPo
                 "message": "该搜索来源不经宿主逐跳出站校验传输；owner 出站策略收窄时不能使用，请改用内置搜索来源或 web_fetch。"}
     endpoint = getattr(provider, "endpoint", None)
     host, port = endpoint if isinstance(endpoint, tuple) and len(endpoint) == 2 else ("", 0)
-    decision = egress_decision(host, port, policy, resolver=_default_network_resolver)
+    decision = egress_decision(host, port, policy, resolver=_default_network_resolver,
+                               allowed_private_hosts=allowed_private_hosts)
     if decision.allowed:
         return None
     return {"provider": provider.name, "error": decision.code, "message": decision.message()}
@@ -618,6 +652,7 @@ def _search_pin(url: str, settings: NetworkSafetySettings, resolved_by_host: dic
         host, literal_ip, resolved = "", "", ()
     previous = resolved_by_host.get(host, ()) if host else ()
     hop_settings = NetworkSafetySettings(gateway_endpoint=settings.gateway_endpoint, egress_policy=settings.egress_policy,
+                                         allowed_private_hosts=settings.allowed_private_hosts,
                                          previous_resolved_ips=previous)
     error = _network_safety_error("web_search", url, lambda _host: resolved, hop_settings)
     if error is not None:
