@@ -28,6 +28,7 @@ from ...common.tool_output_paths import TOOL_OUTPUT_SEALED_SEGMENT_RE
 from .offset_index import (
     _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES,
     ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
+    ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT,
     ARTIFACT_OFFSET_BUILD_QUEUE,
     ARTIFACT_OFFSET_BUILD_WORKERS,
     ARTIFACT_OFFSET_MAX_CANDIDATES,
@@ -53,6 +54,8 @@ _HEADER = struct.Struct("<8sIIQQQQ")
 _BUCKET = struct.Struct("<Q8s")
 _LOGGER = logging.getLogger(__name__)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# 写者侧缓存：主索引偏移页清单路径 -> (清单 lstat 身份, 证明基准代次)；只决定何时前移，前移本身在锁内重读核对。
+_WRITER_PROOFS: dict[str, tuple] = {}
 
 
 class _PageCorrupt(Exception):
@@ -495,8 +498,8 @@ class ArtifactOffsetPages:
             current = os.fstat(descriptor)
             if (current.st_dev, current.st_ino) != version[:2] or current.st_size < version[2]:
                 return None
-            if state is not None and state.doc["generation"] != list(version):
-                # 见证链证明的追加：后台把页扩到当前代次，证明基准前移，见证链保持在写者保留的窗口内。
+            if state is not None and (state.doc["generation"] != list(version) or state.doc["covered"] < version[2]):
+                # 见证链证明的追加（或写者已把基准前移到当前代次而覆盖还落后）：后台把页扩到当前长度，证明基准前移。
                 self._schedule(source, version)
             return tuple(rows), ({ref: rows} if rows else {})
         except _LookupBudgetExceeded:
@@ -679,11 +682,33 @@ class ArtifactOffsetPages:
             with self._lock:
                 self._building.discard(key)
 
-    # LLM: 请求触发的后台构建只推进一个单元：字节与时间额度与 tool_outputs 通道一片相同（STORAGE_LANE_SLICE_BYTES/_MS），
-    #   单次查找绝不在前台活动旁跑整源构建；其余覆盖由有节奏、可续的 owner 通道（或之后的查找各推进一个单元）完成。
-    #   源锁外、偏移页锁内进行：清单不符就整份重建；每个 run 落盘后立刻发布清单（可续）；不可索引记入拒绝表。
-    # 函数用途: 后台把源的偏移页推进一个通道单元并合并相邻小 run。
+    # LLM: 请求触发的后台构建按通道单元推进到覆盖当前长度：每个单元的字节与时间额度与 tool_outputs 通道一片相同
+    #   （STORAGE_LANE_SLICE_BYTES/_MS）；做完一个单元先让出一片时长，再把下一个单元重新排进构建池（占空比不超过一半，
+    #   池里别的源可以插队，进程退出时池拒收新单元即停）。前台内存余量吃紧、单元无进展（源已换或只剩未写完的行）、拿不到
+    #   偏移页锁、出错或已覆盖到当前长度时停下，之后由下一次查找或 owner 通道续建。一次查找既不在前台活动旁不间断地整源构建，
+    #   也不会只建一个单元就停（否则繁忙会话里的旧产物要靠一次次失败的读取推进）。
+    # 函数用途: 后台推进一个偏移页单元，需要续建时让出一片后把下一个单元排进构建池。
     def _build(self, key, source, version) -> None:
+        from ...common.memory_headroom import foreground_memory_headroom_low
+        from ...user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+
+        queued = False
+        try:
+            if self._build_unit(key, source, version) and not foreground_memory_headroom_low():
+                time.sleep(STORAGE_LANE_SLICE_MS / 1000)
+                try:
+                    self._pool.submit(self._build, key, source, version)
+                    queued = True
+                except RuntimeError:
+                    pass
+        finally:
+            if not queued:
+                with self._lock:
+                    self._building.discard(key)
+
+    # LLM: 源锁外、偏移页锁内进行：清单不符就整份重建；每个 run 落盘后立刻发布清单（可续）；不可索引记入拒绝表。
+    # 函数用途: 后台把源的偏移页推进一个通道单元并合并相邻小 run，返回是否还需续建（本单元有进展且仍未覆盖到当前长度）。
+    def _build_unit(self, key, source, version) -> bool:
         from ...common.json_io import locked_json_path
         from ...user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
@@ -696,14 +721,20 @@ class ArtifactOffsetPages:
                     info = os.fstat(descriptor)
                     current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
                     if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                        return
+                        return False
                     sealed = self._sealed_digest(directory, leaf)
                     if sealed is None:
-                        return
+                        return False
                     with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
-                        _extend_locked(directory, leaf, descriptor, sealed, self.decode, self.references,
-                                       STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_BYTES,
-                                       time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+                        read, _written = _extend_locked(directory, leaf, descriptor, sealed, self.decode,
+                                                        self.references, STORAGE_LANE_SLICE_BYTES,
+                                                        STORAGE_LANE_SLICE_BYTES,
+                                                        time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+                    try:
+                        loaded = _read_doc(directory, leaf)
+                    except _PageCorrupt:
+                        loaded = None
+                    return read > 0 and loaded is not None and loaded[0]["covered"] < os.fstat(descriptor).st_size
             finally:
                 os.close(directory)
         except BlockingIOError:
@@ -717,9 +748,7 @@ class ArtifactOffsetPages:
             _LOGGER.debug("artifact offset pages unavailable: %s", reason)
         except OSError as exc:
             _LOGGER.debug("artifact offset pages build failed: %s", type(exc).__name__)
-        finally:
-            with self._lock:
-                self._building.discard(key)
+        return False
 
     # LLM: 只在拿到偏移页锁时删除（别人正在建就留给他重核）；删清单与其 run，下一次构建从零开始。
     # 函数用途: 失败关闭时丢弃一个源的偏移页。
@@ -915,6 +944,73 @@ def _append_run(directory, leaf, doc, build: _RunBuild, proof: list) -> int:
 # 函数用途: 序列化偏移页清单。
 def _doc_bytes(doc: dict) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+# LLM: 宿主写者在索引追加锁内、刚发表见证之后调用（links 是它刚写出的连续见证链，末项的后代次就是当前代次）。
+#   主索引偏移页的证明基准离链尾已有半个见证窗口（ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT // 2 次追加）时，沿这条链把基准
+#   前移到当前代次：只改基准，不改覆盖水位与 run，于是两次读取之间的大量追加不会把证明挤出窗口、迫使整份重建。
+#   清单的基准只会前移（建页者、本函数）或随整份重建换成更新的代次，所以缓存的基准若在当前 inode 上、离链尾不足半个窗口
+#   （链上长度严格递增，按长度一次比较），真实基准只会更近：这种最常见的追加不做任何系统调用。其余情况才 lstat 清单
+#   （身份变了就重读）、在链上定位基准；真正前移时非阻塞地取偏移页锁（有人正在建页就跳过，建页者自己会前移基准），
+#   在锁内重读清单、按链核对后原子替换；任何不符都不改清单。
+# 函数用途: 写者追加后按需把主索引偏移页的证明基准前移到当前代次。
+def advance_primary_pages_proof(directory_path, links) -> None:
+    from ...common import nofollow_fs
+    from ...common.json_io import locked_json_path
+
+    half = ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT // 2
+    if not links:
+        return
+    current, key = links[-1][1], os.path.join(directory_path, pages_doc_name("index.jsonl"))
+    cached = _WRITER_PROOFS.get(key)
+    if (cached is not None and len(cached[1]) == 5 and cached[1][:2] == current[:2]
+            and (len(links) < half or cached[1][2] > links[-half][0][2])):
+        return
+    doc_path = directory_path / pages_doc_name("index.jsonl")
+    try:
+        identity = index_generation(os.lstat(doc_path))
+    except OSError:
+        return
+    if not nofollow_fs._supports_dir_fd():
+        return
+    try:
+        if cached is None or cached[0] != identity:
+            directory = os.open(directory_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
+            try:
+                loaded = _read_doc(directory, "index.jsonl")
+            finally:
+                os.close(directory)
+            if loaded is None:
+                return
+            if len(_WRITER_PROOFS) >= ARTIFACT_OFFSET_MAX_ENTRIES:
+                _WRITER_PROOFS.clear()
+            cached = _WRITER_PROOFS[key] = (identity, tuple(loaded[0]["generation"]))
+        # 基准是链上某条见证的前代次时，它落后链尾的追加次数；不在链上（已是当前代次或证明已断）记为 0。
+        behind = next((len(links) - position for position, link in enumerate(links) if link[0] == cached[1]), 0)
+        if behind < half:
+            return
+        with locked_json_path(doc_path, blocking=False):
+            directory = os.open(directory_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
+            try:
+                loaded = _read_doc(directory, "index.jsonl")
+                if loaded is None:
+                    return
+                doc = loaded[0]
+                cursor = tuple(doc["generation"])
+                for link in links:
+                    if link[0] == cursor:
+                        cursor = link[1]
+                if (doc["source"] != list(current[:2]) or doc["sealed"] or cursor != current
+                        or doc["generation"] == list(current)):
+                    return
+                doc["generation"] = list(current)
+                _publish(directory, pages_doc_name("index.jsonl"), [_doc_bytes(doc)])
+                # 新清单的身份与基准直接记入缓存（仍在锁内），下一次追加不必重读清单。
+                _WRITER_PROOFS[key] = (index_generation(os.lstat(doc_path)), current)
+            finally:
+                os.close(directory)
+    except (OSError, _PageCorrupt):
+        return
 
 
 # LLM: tool_outputs 通道休息窗内的有界预建：封存段（旧到新）再主索引，把缺页或覆盖不足的源补建，供首个查找直接使用。

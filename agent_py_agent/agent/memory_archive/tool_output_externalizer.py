@@ -52,6 +52,7 @@ from .artifact.offset_index import (
     index_generation,
     read_append_witness,
 )
+from .artifact.offset_pages import advance_primary_pages_proof
 from .schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
@@ -435,10 +436,13 @@ def _publish_append_witness(path: Path, before: tuple, content: str) -> None:
         if links and links[-1][1] != before:
             links = []
         links.append((before, after, hashlib.sha256(suffix).hexdigest()))
+        links = links[-ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT:]
         write_private_text_file_atomic_unlocked(
-            witness, json.dumps(links[-ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT:], separators=(",", ":")),
+            witness, json.dumps(links, separators=(",", ":")),
             ensure_parent_private=False, durable=False,
         )
+        # 刚写出的见证链还在内存里：按需把主索引偏移页的证明基准沿链前移，两次读取之间追加再多也不丢证明。
+        advance_primary_pages_proof(path.parent, links)
     except OSError as exc:
         # 正文和原索引已经写成，失去可选见证只会触发完整复核。
         _LOGGER.debug("artifact append witness unavailable: %s", type(exc).__name__)

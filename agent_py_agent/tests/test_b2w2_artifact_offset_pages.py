@@ -261,6 +261,28 @@ def test_append_extends_pages_with_new_bytes_only(tmp_path, scaled, monkeypatch)
     assert counts["lines"] <= appends + 2
 
 
+# LLM: 繁忙会话的稳态：页建好后由真实写者连续记录 2.5 个见证窗口的工具输出、中间没有任何读取或通道，旧产物的第一次读取
+#   就要成功——写者在追加锁内沿自己刚发表的见证链前移页的证明基准，页不会因窗口滚动而失去证明、整份重建；扩页只读新字节。
+def test_appends_beyond_the_witness_window_keep_old_artifacts_readable_on_the_first_read(tmp_path, scaled, monkeypatch):
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    reader._ARTIFACT_PAGES.drain()
+    old = _doc(index)
+    appends = offset_index.ARTIFACT_OFFSET_APPEND_WITNESS_LIMIT * 5 // 2
+    for number in range(appends):
+        _append_index_with_witness(index, json.loads(_row(900000 + number)))
+    appended = index.stat().st_size - old["covered"]
+    counts = _counters(monkeypatch)
+    first = _read(root, "run:call-target")
+    assert first["ok"] is True and "target-body" in first["content"], first
+    # 旧产物经页命中，加上直扫不超过直扫上限的新尾部；不整读源。
+    assert counts["pread_by_inode"].get(index.stat().st_ino, 0) <= appended + 64 * 1024, (counts, appended)
+    reader._ARTIFACT_PAGES.drain()
+    new = _doc(index)
+    # 后台只为新追加的字节扩页：原有 run 原样保留，没有整份重建。
+    assert new["runs"][0] == old["runs"][0] and new["covered"] == index.stat().st_size, (old, new)
+
+
 @pytest.mark.parametrize("change", ["truncate", "replace"])
 def test_truncation_or_replacement_invalidates_pages(tmp_path, scaled, change):
     root, index = _owner(tmp_path)
@@ -518,12 +540,17 @@ print(json.dumps(out))
         "artifact_not_externalized", "artifact_not_externalized", "artifact_not_registered"]
 
 
-def test_first_lookup_charges_one_lane_slice_and_the_lane_completes_coverage(tmp_path, monkeypatch):
+# LLM: 一次查找触发的后台构建有节奏地推进到覆盖当前长度：每个单元都在构建池线程里、受一片的字节额度约束，相邻单元之间
+#   至少让出一片时长（不在前台活动旁不间断地整源构建），也不会只建一个单元就停；前台内存余量吃紧时只建一个单元。
+@pytest.mark.parametrize("headroom_low", [False, True])
+def test_first_lookup_builds_paced_slice_units_until_covered(tmp_path, monkeypatch, headroom_low):
+    from agent_py_agent.agent.common import memory_headroom
     from agent_py_agent.agent.memory_archive.artifact import offset_pages
 
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
     # 一片的字节额度按比例缩小（时间额度不变），夹具是它的 10 倍以上。
     monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 128 * 1024)
+    monkeypatch.setattr(memory_headroom, "foreground_memory_headroom_low", lambda: headroom_low)
     home = ensure_my_agent_home(tmp_path / "home")
     owner = home.owner_home_dir
     index = owner / "blobs" / "tool_outputs" / "index.jsonl"
@@ -533,20 +560,23 @@ def test_first_lookup_charges_one_lane_slice_and_the_lane_completes_coverage(tmp
     real = offset_pages._extend_locked
 
     def observed(*args):
+        started = time.monotonic()
         result = real(*args)
-        calls.append((threading.current_thread().name, args[6], result[0]))
+        calls.append((threading.current_thread().name, args[6], result[0], started, time.monotonic()))
         return result
     monkeypatch.setattr(offset_pages, "_extend_locked", observed)
     assert _read(owner, "run:call-000500")["index_state"] == "initializing"
     reader._ARTIFACT_PAGES.drain()
-    # 单次查找只触发一个后台单元：按一片的字节额度推进，不在前台活动旁整源构建。
-    assert len(calls) == 1 and calls[0][1] == 128 * 1024 and 0 < calls[0][2] <= 128 * 1024, calls
-    assert _doc(index)["covered"] < index.stat().st_size // 10
-    for _ in range(50):
-        if not _lane_slice(home, STORAGE_LANE_SLICE_ENTRIES)["pending"]:
-            break
-    # 其余覆盖由有节奏、可续的 owner 通道建完。
-    assert _doc(index)["covered"] == index.stat().st_size
+    assert all(name.startswith("artifact-offset-pages") and budget == 128 * 1024 and 0 < read <= 128 * 1024
+               for name, budget, read, _, _ in calls), calls
+    if headroom_low:
+        # 前台内存吃紧：只建一个单元，其余留给 owner 通道或下一次查找。
+        assert len(calls) == 1 and _doc(index)["covered"] < index.stat().st_size // 10, calls
+        return
+    # 一次查找之后后台逐单元建到覆盖当前长度，相邻单元之间至少让出一片时长（占空比不超过一半）。
+    assert len(calls) >= index.stat().st_size // (128 * 1024) and _doc(index)["covered"] == index.stat().st_size
+    gaps = [later[3] - earlier[4] for earlier, later in zip(calls, calls[1:])]
+    assert min(gaps) >= STORAGE_LANE_SLICE_MS / 1000 * 0.9, gaps
     counts = _counters(monkeypatch)
     assert _read(owner, "run:call-000500")["error_code"] == "artifact_not_externalized"
     assert _read(owner, "run:absent")["error_code"] == "artifact_not_registered"

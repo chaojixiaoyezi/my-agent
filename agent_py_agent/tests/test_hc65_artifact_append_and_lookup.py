@@ -104,6 +104,8 @@ def test_cold_projection_publishes_under_real_append_and_serves_public_tool(tmp_
     assert _ready(path)
     assert len(scans) == 1
     monkeypatch.setattr(offset_pages._PositionalReader, "read", original_read)
+    # 后台按通道单元续建到覆盖当前长度（续建单元从覆盖水位开始，不是冷扫）；等这条单元链结束再验证读取。
+    indexes.drain()
     _cold_scans(monkeypatch, lambda: pytest.fail("appended tail caused a repeat cold scan"))
     for n in range(4):
         _externalize(tmp_path, f"live-{n}")
@@ -138,6 +140,8 @@ def test_cold_read_completes_with_append_at_every_publication_attempt(tmp_path, 
     tool = ReadArtifactTool(tmp_path)
     assert _execute(tool, artifact["scoped_call_id"])["index_state"] == "initializing"
     assert finished.wait(10)
+    # 发布期间的追加让首个单元之后仍有尾部，后台按单元续建；等这条单元链结束再读。
+    indexes.drain()
     result = _execute(tool, artifact["scoped_call_id"])
     assert result.get("content") == "正文-first", result
     assert len(scans) == 1
