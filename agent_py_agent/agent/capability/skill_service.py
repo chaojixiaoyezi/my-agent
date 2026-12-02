@@ -598,8 +598,7 @@ def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | 
         # 根替换/删除仍实时失效；内容不可变性是宿主安装发布合同，不适用于workspace/owner/plugin。
         return head + repr(('immutable-release', generation, _path_stat_signature(root.path))).encode()
     private = tree_cache if root.source != "builtin" else None
-    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate,
-                              bounded=root.source in _PUBLIC_SKILL_SOURCES)
+    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate)
     return head + state.digest.encode() if state.digest else b""
 
 
@@ -626,9 +625,9 @@ def _path_stat_signature(path: Path) -> tuple:
 
 # 完整根校验限频，根本身的增删和身份变化仍立即失效；发现正文时 validate=True 保留原前后复核。
 # 非 builtin 只写服务自己的有界表，直接调用不把私有树登记进进程缓存。
-# bounded=True(公开受管根签名)在 Skill 目录之外按发现同一边界遍历；Skill 目录内仍完整，故与目录身份同路径时结果一致。
+# 在 Skill 目录之外均按发现同一深度与隐藏目录边界遍历；Skill 目录内仍完整，故与目录身份同路径时结果一致。
 def _skill_tree_state(
-    path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False, bounded: bool = False,
+    path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False,
 ) -> _SkillTreeState:
     first = _path_stat_signature(path)
     now = time.monotonic()
@@ -652,7 +651,7 @@ def _skill_tree_state(
     else:
         scanned = None
         for attempt in range(5):
-            scanned = _scan_skill_tree_stats(path, bounded=bounded)
+            scanned = _scan_skill_tree_stats(path)
             if scanned is not None:
                 break
             _sleep = getattr(time, "sleep", None)
@@ -661,7 +660,7 @@ def _skill_tree_state(
         else:
             import logging
             logging.getLogger(__name__).debug("skill directory changed during stat scan; using best-effort snapshot: %s", path)
-            scanned = _scan_skill_tree_stats(path, best_effort=True, bounded=bounded)
+            scanned = _scan_skill_tree_stats(path, best_effort=True)
             if scanned is None:
                 scanned = ((first,), False)
         stats, settled = scanned
@@ -691,14 +690,14 @@ def _skill_tree_state(
 
 # LLM: 每个目录在列名首末核同一stat；之后再变会使缓存下一次复核失效，不跟随目录符号链接。
 #   第二项在列名之前逐目录冻结：全部目录mtime已离开2秒窗口才为True，不能在使用时再判。
-#   bounded=True 时在 Skill 目录之外与公开根发现同一边界：隐藏目录与超过 _MAX_SCAN_DEPTH 的目录只记自身 stat 不列名，
+#   在 Skill 目录之外与公开根发现保持同一边界：隐藏目录与超过 _MAX_SCAN_DEPTH 的目录只记自身 stat 不列名，
 #   路径数到 _PROCESS_ROOT_CACHE_MAX_PATHS 即停、单目录最多取剩余额度；含 SKILL.md 的目录及其后代(guard 扫描的
 #   全部资源，含隐藏与更深文件)仍完整列名，资源变化照常使签名失效。
 # 函数用途: 获取不会把新增文件永久遗漏的确定性全目录元数据，变化时返回None供有界重扫。
 def _scan_skill_tree_stats(
-    root: Path, *, best_effort: bool = False, bounded: bool = False,
+    root: Path, *, best_effort: bool = False,
 ) -> tuple[tuple[tuple, ...], bool] | None:
-    pending, signatures, settled = [(root, 0, not bounded)], [], True
+    pending, signatures, settled = [(root, 0, False)], [], True
     while pending:
         path, depth, complete = pending.pop()
         before = _path_stat_signature(path)
