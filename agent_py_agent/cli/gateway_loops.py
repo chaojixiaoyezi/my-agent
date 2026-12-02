@@ -2575,6 +2575,10 @@ def _start_storage_migration_loop(
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
 
 
+# 存储迁移线程的错误落点：计数进 loop_health 的 "storage-migration"，打印以 storage-migration 的名义限流。
+_STORAGE_MIGRATION_SITE = _LoopSite("storage-migration", "gateway_storage_migration.tick", "storage-migration")
+
+
 # 类用途: READY 后按 owner 轮转推进存储迁移；某 owner 四域都无新工作才换下一个，整轮空闲按维护间隔等待。
 class _GatewayStorageMigrationController:
     # 函数用途: 绑定 owner 根目录、READY 事件与沿用维护分片预算的片参数。
@@ -2593,13 +2597,24 @@ class _GatewayStorageMigrationController:
         self._owner_idle_slices = 0
         self._pass_progress = False
 
+    # LLM: owner 发现与推进都在守卫内：任何异常（含 owner 目录发现的 OSError）计入 loop_health、限流打印，按
+    #   max(空闲间隔, 退避) 等一拍后继续；线程只随 stop_event 退出，否则一次发现失败就让迁移线程永久消失，
+    #   保留期门（无清单即覆盖为 0）再也等不到推进者。
     # 函数用途: 等 READY 后循环推进，直到停止事件置位。
     def run(self, stop_event: threading.Event) -> None:
         while self._ready_event is not None and not self._ready_event.is_set():
             if stop_event.wait(0.2):
                 return
+        backoff = LoopErrorBackoff()
         while not stop_event.is_set():
-            if not self.tick():
+            try:
+                progressed = self.tick()
+            except Exception as exc:
+                _note_loop_tick_error(_STORAGE_MIGRATION_SITE, exc, backoff)
+                stop_event.wait(_wait_after_loop_error(backoff, self._idle_seconds))
+                continue
+            backoff.record_success()
+            if not progressed:
                 stop_event.wait(self._idle_seconds)
 
     # LLM: 返回 False 表示完整一轮 owner 都没有封存进展；单个 owner 出错只记一次并换下一个，不拖住其他 owner。

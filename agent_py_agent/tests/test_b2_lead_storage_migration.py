@@ -606,3 +606,63 @@ def test_a_second_runner_on_the_same_owner_yields_without_stepping(tmp_path, mon
     finally:
         os.close(descriptor)
     assert _run(tmp_path)["rows"] == 10 and len(source.calls) == 1
+
+
+# LLM: B2-MIGRATION-04 (2)：owner 发现在片调用的守卫之外；一次发现失败（EIO）不能让迁移线程退出，线程记一次错误、
+#   等一拍后继续发现并推进，只随 stop 退出。
+# 函数用途: 验证迁移线程在 owner 发现出错后仍存活并继续推进。
+def test_gateway_runner_survives_a_discovery_error_and_keeps_stepping(tmp_path, monkeypatch):
+    import errno
+    import threading
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.owner_wake_discovery import (
+        OwnerHomeDiscoveryPage,
+        OwnerHomeDiscoveryTarget,
+    )
+    from agent_py_agent.cli import gateway_loops
+
+    owner = tmp_path / "a"
+    discovered, slices, printed = [], [], []
+    stepped = threading.Event()
+
+    def discover(owners_dir, *, limit, after_cursor):
+        discovered.append(after_cursor)
+        if len(discovered) == 2:
+            raise OSError(errno.EIO, "owner directory read failed")
+        if after_cursor is None:
+            return OwnerHomeDiscoveryPage(targets=(OwnerHomeDiscoveryTarget(identity="a", home_dir=owner),),
+                                          next_cursor="a", scanned=1)
+        return OwnerHomeDiscoveryPage(targets=(), next_cursor=None, scanned=0)
+
+    def fake_slice(owner_root, **options):
+        slices.append(str(owner_root))
+        if len(slices) >= 2:
+            stepped.set()
+        return {"domain": "scheduler", "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True}
+
+    monkeypatch.setattr(gateway_loops, "discover_owner_home_page", discover)
+    monkeypatch.setattr(sm, "run_storage_migration_slice", fake_slice)
+    monkeypatch.setattr(gateway_loops, "_print_gateway_loop_error", lambda *args: printed.append(args[0]))
+    monkeypatch.setattr(gateway_loops, "_wait_after_loop_error", lambda backoff, interval: 0.01)
+    config = SimpleNamespace(storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=128,
+                             retention_scan_slice_bytes=8 << 20, retention_scan_slice_ms=25,
+                             owner_maintenance_scan_interval_seconds=60.0)
+    agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owners_dir=tmp_path))
+    monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda context: agent)
+    controller = gateway_loops._GatewayStorageMigrationController(SimpleNamespace(cold_start_ready_event=None))
+    errors_before = gateway_loops.loop_health.snapshot()["loop_error_counts"].get("storage-migration", 0)
+    stop = threading.Event()
+    thread = threading.Thread(target=controller.run, args=(stop,), daemon=True)
+    thread.start()
+    try:
+        assert stepped.wait(5.0)  # discovery ran again after the error and the owner was stepped
+        assert thread.is_alive()
+    finally:
+        stop.set()
+        thread.join(5.0)
+    assert not thread.is_alive()
+    assert len(discovered) >= 3 and slices[:2] == [str(owner)] * 2
+    assert printed == ["gateway_storage_migration.tick"]
+    errors = gateway_loops.loop_health.snapshot()["loop_error_counts"].get("storage-migration", 0)
+    assert errors == errors_before + 1
