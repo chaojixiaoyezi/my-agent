@@ -14,6 +14,7 @@ from agent_py_agent.agent.agent_core.compact_request_recovery import (
     CompactRecoveryMaterial,
     PreparedCompactRecovery,
     project_recovery_compact_context,
+    replace_recovery_history,
 )
 from agent_py_agent.agent.agent_core.model.context_pressure import (
     model_visible_context_snapshot,
@@ -868,3 +869,568 @@ def test_commit_active_turn_compact_tolerates_stub_request_without_calibration(t
     updated = active_turn_compact._commit_active_turn_compact(agent, plan, request, "summary", 5)
 
     assert updated.compact_generation == 1
+
+
+_CAL_400K_100K = CompactRequestCalibration(
+    raw_estimated_tokens=400_000,
+    provider_input_tokens=100_000,
+    context_surface_fingerprint="u" * 64,
+    compact_generation=0,
+    calibration_scope=CALIBRATION_SCOPE_CURRENT_RUN,
+)
+
+
+def test_current_run_below_shrink_floor_raw_over_target_and_crossing_selector(monkeypatch) -> None:
+    from agent_py_agent.agent.tooling.tool_search_state import fit_active_loaded_tool_names
+
+    # current_run 观测 400,000 -> 100,000 在 400,000 下方按 ceil(raw/2) 折算，target=122,880 对应局部上界 245,760。
+    assert raw_over_target_tokens(
+        projected_tokens=167_869,
+        target_tokens=_TARGET,
+        calibration=_CAL_400K_100K,
+        raw_projected_tokens=335_737,
+    ) == 335_737 - 245_760
+
+    # 跨边界穿越复现：423,000 (cal=123,000) -> 删 24,032 后 398,968 (cal=199,484，落入不可行缺口)
+    # -> 继续删 75,032 + 80,000 后 243,936 (cal=121,968 <= 122,880) 才停止，保留高优先级 extra 与 keep。
+    weights = {
+        "cross_a": 24_032,
+        "mid_b": 75_032,
+        "mid_c": 80_000,
+        "extra": 5_000,
+        "keep": 500,
+    }
+    monkeypatch.setattr(
+        tool_discovery,
+        "tool_schema_tokens",
+        lambda _agent, names: {name: weights[name] for name in names if name in weights},
+    )
+    agent = SimpleNamespace(tools=SimpleNamespace(runtime_snapshot=lambda: None))
+    thread = _thread_with_tools(("cross_a", "mid_b", "mid_c", "extra", "keep"), pins=("keep",))
+    selector = compact_tool_selector(
+        thread,
+        (),
+        agent=agent,
+        projected_tokens=123_000,
+        target_tokens=_TARGET,
+        calibration=_CAL_400K_100K,
+        raw_projected_tokens=423_000,
+    )
+    assert selector(thread) == ("extra", "keep")
+
+    direct = fit_active_loaded_tool_names(
+        ("cross_a", "mid_b", "mid_c", "extra", "keep"),
+        discovered_names=("cross_a", "mid_b", "mid_c", "extra", "keep"),
+        protected_tool_names={"keep"},
+        tool_schema_tokens=weights,
+        over_target_tokens=0,
+        raw_tokens=423_000,
+        fits_raw_tokens=lambda raw: calibrated_compact_request_tokens(raw, _CAL_400K_100K) <= _TARGET,
+    )
+    assert direct == ("extra", "keep")
+
+
+def test_real_recovery_and_send_preflight_under_204k_current_run_below_shrink_floor(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        compact_request_budget,
+        "generate_auxiliary_model_response",
+        lambda _request: ModelResponse(text="保留关键上下文并压缩历史。", backend="fake"),
+    )
+
+    def _run_case(*, pins: tuple[str, ...]):
+        store = ConversationStore(tmp_path / ("pinned" if "heavy" in pins else "trimmed") / "store")
+        thread = store.threads.get_or_create(
+            {"canonical_user_id": "local/gw-cur", "channel": "test", "channel_conversation_id": "gw-cur", "channel_user_id": "local/gw-cur"}
+        )
+        thread = store.threads.update_atomic(
+            thread.thread_id,
+            lambda current: replace(
+                current,
+                loaded_tool_names=("heavy", "keep"),
+                metadata={
+                    **current.metadata,
+                    "discovered_tool_history": ["heavy", "keep"],
+                    "pinned_tool_names": list(pins),
+                },
+            ),
+        )
+        heavy_spec = ToolModelSpec("heavy", "h" * 31_200, {"type": "object", "properties": {"x": {"type": "string"}}})
+        keep_spec = ToolModelSpec("keep", "small tool", {"type": "object", "properties": {"y": {"type": "string"}}})
+        specs_by_name = {"heavy": heavy_spec, "keep": keep_spec}
+
+        def model_visible_specs(*, allowed_tools=None, loaded_tool_names=None, runtime_snapshot=None):
+            names = loaded_tool_names if loaded_tool_names is not None else ("heavy", "keep")
+            return [specs_by_name[name] for name in names if name in specs_by_name]
+
+        snapshot = SimpleNamespace(
+            available_tool_names=frozenset(specs_by_name),
+            loaded_tool_names=(),
+            runtime=lambda name: SimpleNamespace(model_spec=specs_by_name[name]) if name in specs_by_name else None,
+        )
+        tools_registry = SimpleNamespace(
+            model_visible_specs=model_visible_specs,
+            runtime_snapshot=lambda: snapshot,
+        )
+        config = AgentConfig(
+            auto_save_memory=True,
+            model_context_window_tokens=_WINDOW,
+            memory_compact_remote_enabled=False,
+            system_prompt="BASE_SYSTEM " + ("s " * 485_000),
+        )
+        backend = SimpleNamespace(name="fake", model_name="fake-model", max_tokens=0, reasoning_control="none")
+        agent = SimpleNamespace(
+            conversation_store=store,
+            tools=tools_registry,
+            home_paths=SimpleNamespace(owner_compact_dir=tmp_path / "compact"),
+            backend=backend,
+            prompts=PromptBuilder(config, tmp_path),
+            config=config,
+        )
+        for index in range(4):
+            store.messages.append(
+                {
+                    "thread_id": thread.thread_id,
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": f"history turn {index} " + ("m " * 60_000),
+                    "message_id": f"cur-msg-{index}",
+                }
+            )
+        thread = store.threads.load(thread.thread_id)
+        pending, _errors = store.messages.after_compact_report(thread)
+        pending = tuple(pending)
+        policy = runtime_compact_policy(agent, thread=thread)
+        assert (policy.trigger_tokens, policy.recovery_target_tokens) == (_CEILING, _TARGET)
+
+        prompt_text = "继续完成当前阶段任务。" + ("u " * 3_000)
+        applied_ctx = AppliedCompactContext(
+            thread_id=thread.thread_id,
+            scope=THREAD_COMPACT_SCOPE,
+            view=resolve_compact_summary_view(agent, thread, THREAD_COMPACT_SCOPE),
+        )
+        initial_history = provider_history_messages_from_rows(pending)
+        probe_params = ToolLoopExecuteParams(
+            user_prompt=prompt_text,
+            memories=[],
+            runtime_injections=["# Conversation Context\n旧会话"],
+            prompt_files=[],
+            tool_catalog_section="",
+            tool_recommendations_section="",
+            tool_context=[],
+            effective_on_chunk=None,
+            allowed_tools=None,
+            write_boundary=None,
+            task_attributes={"conversation_thread_id": thread.thread_id},
+            request_id="req-cur-1",
+            run_id="run-cur-1",
+            task_id="",
+            one_shot_tool_calls=set(),
+            executed_tools=[],
+            archive_tool_calls=[],
+            compact_context=applied_ctx,
+            loaded_tool_names={"heavy", "keep"},
+            live_archive_state={"loaded_tool_order": ("heavy", "keep")},
+            tool_runtime_snapshot=snapshot,
+            tool_protocol_snapshot=ToolProtocolSnapshot(
+                "run-cur-1",
+                "native",
+                ProviderToolCapability("fake", "local://fake", "fake-model", False, True, "test"),
+            ),
+            provider_history_messages=list(initial_history),
+            conversation_history_seed=ConversationHistorySeed(
+                messages=initial_history,
+                compact_summary="",
+                compact_generation=0,
+            ),
+        )
+
+        @dataclass(frozen=True)
+        class _HostState:
+            compact_generation: int
+            summary: str
+            compact_context: object
+
+        def project_candidate(_params, frozen, view):
+            if not view.is_candidate:
+                return SimpleNamespace(
+                    host_state=_HostState(thread.compact_generation, thread.summary, applied_ctx),
+                    params=_params,
+                    request_input=frozen,
+                    projection=project_tool_loop_request(frozen),
+                )
+            cand_ctx = project_recovery_compact_context(applied_ctx, view)
+            seed = ConversationHistorySeed(
+                messages=provider_history_messages_from_rows(view.messages),
+                compact_summary=view.summary,
+                compact_generation=view.compact_generation,
+            )
+            new_params, prepared = replace_recovery_history(
+                _params,
+                frozen,
+                history_seed=seed,
+                injection_index=0,
+                injection=f"# Conversation Context\n{view.summary}",
+                compact_context=cand_ctx,
+            )
+            return SimpleNamespace(
+                host_state=_HostState(view.compact_generation, view.summary, cand_ctx),
+                params=new_params,
+                request_input=prepared,
+                projection=project_tool_loop_request(prepared),
+            )
+
+        def wrapped_project(p, f, v):
+            raw_mat = project_candidate(p, f, v)
+            return CompactRecoveryMaterial(raw_mat.host_state, raw_mat.params, raw_mat.request_input, raw_mat.projection)
+
+        source = ConversationCompactSource(
+            thread=thread,
+            messages=pending,
+            policy=policy,
+            recent_operation_evidence={},
+            compact_context=applied_ctx,
+        )
+        recovery_obj = PreparedCompactRecovery(
+            agent=agent,
+            source=source,
+            host_state=thread,
+            matches_request=lambda p: p.request_id == "req-cur-1",
+            project_candidate=wrapped_project,
+            force=True,
+            trigger_source="preflight",
+        )
+        rendered_prompt = recovery_obj.render(
+            agent,
+            probe_params,
+            PromptBuildRequest(
+                user_prompt=prompt_text,
+                memories=[],
+                inject=["# Conversation Context\n旧会话"],
+                prompt_files=[],
+                system_prompt_override=None,
+                context_scope="default",
+                workspace_context_override="",
+                tools=ToolSections(native_tool_use=True),
+                clock_context_override="",
+                stable_sections=None,
+            ),
+        )
+        assert rendered_prompt is not None
+        initial_snap = model_visible_context_snapshot(
+            agent,
+            replace(probe_params, live_archive_state=dict(probe_params.live_archive_state)),
+            rendered_prompt,
+        )
+        surface_fp = initial_snap.context_surface_fingerprint
+        store.threads.update_provider_context_observation(
+            thread.thread_id,
+            {
+                "schema": "provider_context_observation.v3",
+                "raw_estimated_tokens": 400_000,
+                "provider_input_tokens": 100_000,
+                "context_surface_fingerprint": surface_fp,
+                "compact_generation": 0,
+                "observed_at": 1.0,
+            },
+            expected_compact_generation=0,
+        )
+        thread = store.threads.load(thread.thread_id)
+        recovery_obj.source = replace(source, thread=thread)
+        recovery_obj.host_state = thread
+        return agent, store, thread, pending, probe_params, rendered_prompt, recovery_obj, project_candidate, surface_fp
+
+    agent, store, thread, pending, probe_params, rendered_prompt, recovery_obj, project_candidate, surface_fp = _run_case(
+        pins=("keep",),
+    )
+    cal = CompactRequestCalibration(400_000, 100_000, surface_fp, 0, CALIBRATION_SCOPE_CURRENT_RUN)
+    frozen_probe = capture_tool_loop_request(agent, probe_params, recovery_obj.prompt_input)
+    source_raw, _ = projected_model_context_components(project_tool_loop_request(frozen_probe))
+    cand_preview = project_candidate(
+        probe_params,
+        frozen_probe,
+        SimpleNamespace(
+            thread_id=thread.thread_id,
+            is_candidate=True,
+            messages=(),
+            summary="保留关键上下文并压缩历史。",
+            compact_generation=1,
+            operation_evidence={},
+            provider_compaction={},
+        ),
+    )
+    pre_trim_raw, _ = projected_model_context_components(cand_preview.projection)
+    heavy_tokens = tool_schema_tokens(agent, ("heavy",))["heavy"]
+    assert source_raw >= 400_000 and calibrated_compact_request_tokens(source_raw, cal) >= _CEILING
+    assert pre_trim_raw < 400_000 and calibrated_compact_request_tokens(pre_trim_raw, cal) >= _CEILING
+    assert calibrated_compact_request_tokens(pre_trim_raw - heavy_tokens, cal) < _CEILING
+
+    committed_params, committed_prompt = recovery_obj.select(agent, probe_params, rendered_prompt)
+    assert recovery_obj.committed is True
+    assert recovery_obj.committed_thread.compact_generation == 1
+    assert recovery_obj.committed_thread.loaded_tool_names == ("keep",)
+    assert committed_params.loaded_tool_names == {"keep"}
+    assert [t["name"] for t in recovery_obj.resolved_input.native_tools] == ["keep"]
+    outgoing_projection = project_tool_loop_request(recovery_obj.resolved_input)
+    assert outgoing_projection.status == "ready"
+    assert [t["name"] for t in outgoing_projection.tools] == ["keep"]
+    assert "保留关键上下文并压缩历史。" in str(outgoing_projection.messages)
+    assert "继续完成当前阶段任务。" in str(outgoing_projection.prompt)
+    assert "继续完成当前阶段任务。" in str(outgoing_projection.provider_prompt)
+
+    rebased_obs = committed_params.live_archive_state["_provider_context_observation"]
+    post_snap = model_visible_context_snapshot(agent, committed_params, committed_prompt)
+    assert rebased_obs["context_surface_fingerprint"] == post_snap.context_surface_fingerprint
+    assert rebased_obs["context_surface_fingerprint"] != surface_fp
+    assert post_snap.current_tokens < _CEILING
+    assert preflight_context_pressure_response(
+        SimpleNamespace(agent=agent, params=committed_params, prompt=committed_prompt)
+    ) is None
+
+    # 若 heavy 也被钉住形成受保护超大底线，恢复仍必须拒绝且原历史、代次与加载表保持不变。
+    agent_p, store_p, thread_p, pending_p, probe_p, rendered_p, recovery_p, _, _ = _run_case(
+        pins=("heavy", "keep"),
+    )
+    with pytest.raises(ConversationCompactError) as caught:
+        recovery_p.select(agent_p, probe_p, rendered_p)
+    assert caught.value.code == "COMPACT_CANDIDATE_TOO_LARGE" or isinstance(
+        caught.value.__cause__, ConversationCompactError
+    )
+    cause = caught.value.__cause__ if isinstance(caught.value.__cause__, ConversationCompactError) else caught.value
+    assert cause.code == "COMPACT_CANDIDATE_TOO_LARGE"
+    persisted = store_p.threads.load(thread_p.thread_id)
+    assert persisted.compact_generation == 0
+    assert persisted.loaded_tool_names == ("heavy", "keep")
+    after_msgs, _ = store_p.messages.after_compact_report(persisted)
+    assert [m.message_id for m in after_msgs] == [m.message_id for m in pending_p]
+
+
+def test_transcript_active_turn_and_native_selectors_converge_below_shrink_floor(
+    tmp_path, carried_case, monkeypatch  # noqa: F811
+) -> None:
+    weights = {"heavy": 10_440, "keep": 200}
+    monkeypatch.setattr(
+        tool_discovery,
+        "tool_schema_tokens",
+        lambda _agent, names: {name: weights[name] for name in names if name in weights},
+    )
+
+    # 1) Transcript 链路：335,737 raw (cal=167,869 >= 163,840) -> 删去 heavy 后 325,298 raw (cal=162,649 < 163,840)。
+    agent, store, thread = _transcript_env(tmp_path / "tx", monkeypatch)
+
+    def tx_projector(view):
+        if not view.is_candidate:
+            return ConversationCompactProjection(495_332, object())
+        if view.active_loaded_tool_names == ("keep",):
+            return ConversationCompactProjection(325_298, object(), effective_loaded_tool_names_applied=True)
+        return ConversationCompactProjection(335_737, object())
+
+    tx_result = prepare_conversation_context(
+        agent,
+        store,
+        thread,
+        options=ConversationCompactOptions(
+            force=True,
+            request_projector=tx_projector,
+            calibration=_CAL_400K_100K,
+            provider_surface=ConversationCompactProviderSurface("稳定前缀", None, "摘要系统"),
+        ),
+    )
+    assert tx_result.compacted and tx_result.thread.compact_generation == 1
+    assert tx_result.thread.loaded_tool_names == ("keep",)
+    assert tx_result.projected_tokens == 162_649
+
+    # Transcript 受保护超大底线：heavy 不可删时拒绝并保持 generation=0、loaded_tool_names 不变。
+    agent_p, store_p, thread_p = _transcript_env(tmp_path / "tx-pin", monkeypatch, pins=("heavy", "keep"))
+    with pytest.raises(ConversationCompactError) as tx_err:
+        prepare_conversation_context(
+            agent_p,
+            store_p,
+            thread_p,
+            options=ConversationCompactOptions(
+                force=True,
+                request_projector=lambda view: ConversationCompactProjection(
+                    335_737 if view.is_candidate else 495_332, object()
+                ),
+                calibration=_CAL_400K_100K,
+                provider_surface=ConversationCompactProviderSurface("稳定前缀", None, "摘要系统"),
+            ),
+        )
+    assert tx_err.value.code == "COMPACT_CANDIDATE_TOO_LARGE"
+    assert store_p.threads.load(thread_p.thread_id).compact_generation == 0
+    assert store_p.threads.load(thread_p.thread_id).loaded_tool_names == ("heavy", "keep")
+
+    # 2) Active-turn 链路：preview 与 commit 消费同一冻结预选测量，在 400k/100k 下方收敛。
+    case = carried_case
+    case.agent.config = AgentConfig(
+        auto_save_memory=True,
+        model_context_window_tokens=_WINDOW,
+        memory_compact_remote_enabled=False,
+    )
+    case.agent.backend = SimpleNamespace(name="fake", model_name="fake", max_tokens=0)
+    case.thread = case.store.threads.update_atomic(
+        case.thread.thread_id,
+        lambda current: replace(
+            current,
+            loaded_tool_names=("heavy", "keep"),
+            metadata={
+                **current.metadata,
+                "discovered_tool_history": ["heavy", "keep"],
+                "pinned_tool_names": ["keep"],
+            },
+        ),
+    )
+
+    def active_project(summary, retained, generation, *, active_loaded_tool_names=None):
+        if active_loaded_tool_names == ("keep",):
+            return ConversationCompactProjection(325_298, object(), effective_loaded_tool_names_applied=True)
+        return ConversationCompactProjection(335_737, object())
+
+    active_result = _active_compact(
+        case,
+        request_projector=active_project,
+        projected_tokens_before=495_332,
+        calibration=_CAL_400K_100K,
+    )
+    assert active_result.compacted and active_result.thread.loaded_tool_names == ("keep",)
+    assert active_result.projected_tokens_after == 162_649
+
+    # 3) Native 链路：_native_tool_selector / _native_post_trim_tokens / _apply_native_compact_plan 一致收缩并重锚定。
+    n_store = ConversationStore(tmp_path / "native" / "store")
+    n_thread = n_store.threads.get_or_create(
+        {"canonical_user_id": "local/nat-cur", "channel": "test", "channel_conversation_id": "nat-cur", "channel_user_id": "local/nat-cur"}
+    )
+    n_thread = n_store.threads.update_atomic(
+        n_thread.thread_id,
+        lambda current: replace(
+            current,
+            loaded_tool_names=("heavy", "keep"),
+            metadata={
+                **current.metadata,
+                "discovered_tool_history": ["heavy", "keep"],
+                "pinned_tool_names": ["keep"],
+            },
+        ),
+    )
+    heavy_spec = ToolModelSpec("heavy", "h" * 31_200, {"type": "object", "properties": {"x": {"type": "string"}}})
+    keep_spec = ToolModelSpec("keep", "small tool", {"type": "object", "properties": {"y": {"type": "string"}}})
+    specs_by_name = {"heavy": heavy_spec, "keep": keep_spec}
+    n_snapshot = SimpleNamespace(
+        available_tool_names=frozenset(specs_by_name),
+        loaded_tool_names=(),
+        runtime=lambda name: SimpleNamespace(model_spec=specs_by_name[name]) if name in specs_by_name else None,
+    )
+    n_registry = SimpleNamespace(
+        model_visible_specs=lambda *, allowed_tools=None, loaded_tool_names=None, runtime_snapshot=None: [
+            specs_by_name[n] for n in (loaded_tool_names if loaded_tool_names is not None else ("heavy", "keep"))
+            if n in specs_by_name
+        ],
+        runtime_snapshot=lambda: n_snapshot,
+    )
+    n_config = AgentConfig(
+        auto_save_memory=True,
+        model_context_window_tokens=_WINDOW,
+        memory_compact_remote_enabled=False,
+        system_prompt="BASE_SYSTEM " + ("s " * 955_000),
+    )
+    n_agent = SimpleNamespace(
+        conversation_store=n_store,
+        tools=n_registry,
+        home_paths=SimpleNamespace(owner_compact_dir=tmp_path / "native" / "compact"),
+        backend=SimpleNamespace(name="fake", model_name="fake-model", max_tokens=0, reasoning_control="none"),
+        prompts=PromptBuilder(n_config, tmp_path / "native"),
+        config=n_config,
+    )
+    n_prompt = "继续执行。" + ("s " * 485_000)
+    n_params = ToolLoopExecuteParams(
+        user_prompt=n_prompt,
+        memories=[],
+        runtime_injections=[],
+        prompt_files=[],
+        tool_catalog_section="",
+        tool_recommendations_section="",
+        tool_context=[],
+        effective_on_chunk=None,
+        allowed_tools=None,
+        write_boundary=None,
+        task_attributes={"conversation_thread_id": n_thread.thread_id},
+        request_id="req-nat-cur",
+        run_id="run-nat-cur",
+        task_id="",
+        one_shot_tool_calls=set(),
+        executed_tools=[],
+        archive_tool_calls=[],
+        loaded_tool_names={"heavy", "keep"},
+        live_archive_state={"loaded_tool_order": ("heavy", "keep")},
+        tool_runtime_snapshot=n_snapshot,
+        tool_protocol_snapshot=ToolProtocolSnapshot(
+            "run-nat-cur",
+            "native",
+            ProviderToolCapability("fake", "local://fake", "fake-model", False, True, "test"),
+        ),
+        conversation_history_seed=ConversationHistorySeed(messages=(), compact_summary="", compact_generation=0),
+    )
+    n_snap = model_visible_context_snapshot(n_agent, n_params, n_prompt)
+    n_cal = CompactRequestCalibration(
+        raw_estimated_tokens=400_000,
+        provider_input_tokens=100_000,
+        context_surface_fingerprint=n_snap.context_surface_fingerprint,
+        compact_generation=0,
+        calibration_scope=CALIBRATION_SCOPE_CURRENT_RUN,
+    )
+    n_pre_raw = n_snap.raw_estimated_tokens
+    n_pre_cal = calibrated_compact_request_tokens(n_pre_raw, n_cal)
+    n_post_cal = calibrated_compact_request_tokens(n_pre_raw - weights["heavy"], n_cal)
+    assert n_pre_raw < 400_000 and n_pre_cal >= _CEILING and n_post_cal < _CEILING
+
+    from agent_py_agent.agent.conversation.live_tool_compact import LiveToolCompactBinding
+
+    n_policy = runtime_compact_policy(n_agent, thread=n_thread)
+    monkeypatch.setattr(
+        service,
+        "reduce_native_compact_candidate",
+        lambda *_a, **_k: SimpleNamespace(dropped_pairs=1, after_tokens=n_pre_cal),
+    )
+    monkeypatch.setattr(service, "_emit_native_compact_progress", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_emit_native_compact_failed", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_native_compact_progress_values", lambda *_a, **_k: {})
+    monkeypatch.setattr(service, "_native_tool_result_count", lambda *_a: 0)
+    monkeypatch.setattr(service, "_publish_native_ir_compaction", lambda *_a, **_k: None)
+
+    def fake_native_commit(_agent, _params, _plan, *, after_tokens, post_trim_tokens=None, raw_after_tokens=None):
+        sel = service._native_tool_selector(
+            _agent, _params, _plan, after_tokens, raw_after_tokens=raw_after_tokens,
+        )
+        return service._NativeCompactCommit(
+            1,
+            replace(n_thread, compact_generation=1, loaded_tool_names=sel(n_thread)),
+            (),
+        )
+
+    monkeypatch.setattr(service, "_commit_native_ir_generation", fake_native_commit)
+    n_plan = SimpleNamespace(
+        semantic_summary="摘要内容",
+        progress_generation=1,
+        provider_compaction=None,
+        target_tokens=n_policy.recent_tail_tokens,
+        trigger_tokens=n_policy.trigger_tokens,
+        recovery_target_tokens=n_policy.recovery_target_tokens,
+        covered_tool_identities=None,
+        binding=LiveToolCompactBinding(store=n_store, thread=n_thread),
+        policy=n_policy,
+        calibration=n_cal,
+        prompt=n_prompt,
+        before_tokens=n_pre_cal + 5_000,
+        forced=False,
+    )
+
+    def n_estimator() -> int:
+        raw = model_visible_context_snapshot(n_agent, n_params, n_prompt).raw_estimated_tokens
+        return calibrated_compact_request_tokens(raw, n_cal)
+
+    assert service._apply_native_compact_plan(n_agent, n_params, n_estimator, n_plan) == 1
+    assert n_params.loaded_tool_names == {"keep"}
+    assert [t["name"] for t in resolve_native_tools(n_agent, n_params)] == ["keep"]
+    adopted_snap = model_visible_context_snapshot(n_agent, n_params, n_prompt)
+    assert adopted_snap.current_tokens < _CEILING
+    assert preflight_context_pressure_response(
+        SimpleNamespace(agent=n_agent, params=n_params, prompt=n_prompt)
+    ) is None

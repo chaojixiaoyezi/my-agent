@@ -83,7 +83,20 @@ def max_raw_tokens_for_calibrated_budget(
     return max_grown if budget >= provider_input else min(observed_raw - 1, max_scaled)
 
 
+# LLM: 逐点前向核验：直接用冻结校准把演变后的原始估算折算回校准口径再与目标比较，
+#   避免在 current_run 分段非单调区间（provider < ceil(observed/2)）把全局最大反算当成连续上界。
+# 函数用途: 判断给定原始请求估算在冻结校准下是否落入目标预算以内。
+def calibrated_raw_tokens_fit_budget(
+    raw_tokens: int,
+    *,
+    target_tokens: int,
+    calibration: CompactRequestCalibration | None = None,
+) -> bool:
+    return calibrated_compact_request_tokens(raw_tokens, calibration) <= max(0, int(target_tokens or 0))
+
+
 # LLM: 工具 schema 权重是原始估算值，这里先把“当前投影与目标预算的差”全部换算到原始空间，绝不把校准差值直接与原始权重加减。
+#   对 current_run 且原始请求低于观测基线的局部区间，按低于基线段的反算上界计算，不在非单调缺口内误报负差值。
 # 函数用途: 在同一原始空间里计算当前投影相对目标预算的超出量（可为负，表示仍有原始余量）。
 def raw_over_target_tokens(
     *,
@@ -98,11 +111,17 @@ def raw_over_target_tokens(
     provider_input = int(calibration.provider_input_tokens or 0)
     if observed_raw <= 0 or provider_input <= 0:
         return int(projected_tokens) - int(target_tokens)
-    raw_target = max_raw_tokens_for_calibrated_budget(target_tokens, calibration)
     if type(raw_projected_tokens) is int and raw_projected_tokens >= 0:
         raw_current = raw_projected_tokens
+        if calibration.calibration_scope == CALIBRATION_SCOPE_CURRENT_RUN and raw_current < observed_raw:
+            conservative_input = max(provider_input, (observed_raw + 1) // 2)
+            budget = max(0, int(target_tokens or 0))
+            raw_target = min(observed_raw - 1, (budget * observed_raw) // conservative_input)
+        else:
+            raw_target = max_raw_tokens_for_calibrated_budget(target_tokens, calibration)
     else:
         raw_current = max_raw_tokens_for_calibrated_budget(projected_tokens, calibration)
+        raw_target = max_raw_tokens_for_calibrated_budget(target_tokens, calibration)
     return raw_current - raw_target
 
 
@@ -112,6 +131,7 @@ __all__ = [
     "CALIBRATION_SCOPE_OWNER_RATIO",
     "CompactRequestCalibration",
     "calibrated_compact_request_tokens",
+    "calibrated_raw_tokens_fit_budget",
     "max_raw_tokens_for_calibrated_budget",
     "raw_over_target_tokens",
     "raw_token_excess",
