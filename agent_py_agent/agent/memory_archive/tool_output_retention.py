@@ -1,4 +1,5 @@
-# LLM: 仅管理Owner规范根下已结束attempt的到期正文；索引不变，先刷退休证据再删正文，未知事实一律保留。
+# LLM: 仅管理Owner规范根下已结束attempt的到期正文；先刷退休证据再删正文，未知事实一律保留；主索引冷行在休息期
+#   由 tool_output_index_segments 分片移入封存段（热行与存活正文的行留在主索引）。
 # 模块用途: 分片退休工具输出并为读取端提供可核验的过期状态，不管理任务目录。
 from __future__ import annotations
 
@@ -487,6 +488,34 @@ def _with_runtime_facts(receipt, facts):
     return receipt
 
 
+# LLM: 正文一轮扫描完成后的休息期才推进主索引压缩/封存段退休，独占本片预算；压缩进行中回执未完成，调度器继续给片。
+#   冷行判定与正文退休同一 tool_output_days 截止点；封存段按 owner retention 的 audit_days 退休。
+# 函数用途: 推进 owner 主工具索引的有界压缩，并把计量与错误合并进通道回执。
+def _with_index_segments(request, receipt, days):
+    from ..memory_store.retention_models import MemoryRetentionPolicy
+    from ..user_space.storage_lanes import (
+        STORAGE_LANE_SLICE_BYTES,
+        STORAGE_LANE_SLICE_ENTRIES,
+        STORAGE_LANE_SLICE_MS,
+        owner_retention_override,
+    )
+    from .tool_output_index_segments import maintain_tool_output_index
+
+    audit_days = owner_retention_override(request.home, 'audit_days', MemoryRetentionPolicy.audit_days)
+    budget = request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
+    report = maintain_tool_output_index(request, days=days, audit_days=audit_days, budget=budget)
+    receipt['items'] += report['items']
+    receipt['bytes'] += report['bytes']
+    if report['deleted_items']:
+        receipt['deleted_items'] = receipt.get('deleted_items', 0) + report['deleted_items']
+        receipt['freed_bytes'] = receipt.get('freed_bytes', 0) + report['freed_bytes']
+    if report['errors']:
+        receipt['errors'] = [*receipt.get('errors', []), *report['errors']][:16]
+    if report['pending']:
+        receipt['complete'] = False
+        receipt.setdefault('deferred_reason', 'tool_output_index_compaction')
+
+
 # LLM: 调度器拥有游标和写门；pin每片只取一次，耗时后仍推进首项，未决名称不越过连续前缀。
 # 函数用途: 在Owner规范根有界退休终态attempt的到期工具正文。
 def maintain_owner_tool_outputs_lane(request) -> dict:
@@ -522,6 +551,7 @@ def maintain_owner_tool_outputs_lane(request) -> dict:
             receipt['errors'] = [{'code': 'orphan_locks_unreadable'}]
     if cursor.get('next_pass_at', 0) > request.now:
         receipt['complete'] = facts['complete']
+        _with_index_segments(request, receipt, days)
         return validate_lane_receipt(_with_runtime_facts(receipt, facts))
     errors, skipped, decided, due = receipt.pop('errors', []), {}, set(), []
     receipt.update(errors=errors, skipped=skipped, protected=0, deleted_items=0, freed_bytes=0, backlog=0)
