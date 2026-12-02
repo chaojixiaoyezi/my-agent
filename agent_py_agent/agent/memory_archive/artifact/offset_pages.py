@@ -936,8 +936,8 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     catalog, primary = _lstat_generation(root / "index.sealed.manifest"), _lstat_generation(root / "index.jsonl")
     with pages._lock:
         progress = pages._lane.get(str(root))
-    # 新进程没有进程内进度时，从通道回执游标里持久的建页进度续扫（只跳过它之前已完成的封存段）。
-    resume = (request.cursor.get("offset_pages") or {}).get("leaf") if progress is None else None
+    # 新进程没有进程内进度时，才看通道回执游标里持久的建页进度（只在同一封存清单代次下续扫，见 _resume_position）。
+    saved = request.cursor.get("offset_pages") if progress is None else None
     if progress is None or progress[0] != catalog:
         progress = (catalog, None, 0, None)
     _, primary_done, position, leaves = progress
@@ -955,10 +955,7 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
         if leaves is None:
             # 名单按清单代次缓存：续扫的各片不再重读、重解析清单。
             leaves = tuple(path.name for path in sealed_tool_output_index_paths_in(root))
-            if resume == "index.jsonl":
-                position = len(leaves)
-            elif resume in leaves:
-                position = leaves.index(resume)
+            position = _resume_position(directory, saved, catalog, leaves)
         while position < len(leaves):
             if inspected and budget.exhausted(inspected, report["bytes"]):
                 report["pending"] = True
@@ -966,7 +963,7 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
             inspected += 1
             published = report["bytes"]
             stop = _prebuild_one(request, pages, directory, root, leaves[position], budget, report, locked_json_path)
-            _note_progress(directory, leaves[position], report, published)
+            _note_progress(directory, leaves[position], report, published, catalog)
             if stop or report["pending"]:
                 report["pending"] = True
                 break
@@ -980,7 +977,7 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
             else:
                 published = report["bytes"]
                 stop = _prebuild_one(request, pages, directory, root, "index.jsonl", budget, report, locked_json_path)
-                _note_progress(directory, "index.jsonl", report, published)
+                _note_progress(directory, "index.jsonl", report, published, catalog)
                 if stop or report["pending"]:
                     report["pending"] = True
                 else:
@@ -994,10 +991,11 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     return report
 
 
-# LLM: 只有这一单元真的发布了覆盖（读入字节增加）才记进度：叶名、源身份 [dev, ino] 与清单的覆盖水位；空转片、
-#   拿不到锁的片都不改变它，从同一位置重建到同一水位时值也相同，供通道持久游标判断“确有进展”。
+# LLM: 只有这一单元真的发布了覆盖（读入字节增加）才记进度：叶名、源身份 [dev, ino]、清单的覆盖水位，以及本片看到的
+#   封存清单代次（续扫位置只在同一代次下有效）；空转片、拿不到锁的片都不改变它，从同一位置重建到同一水位时值也相同，
+#   供通道持久游标判断“确有进展”。
 # 函数用途: 把本片最后一次真实发布的建页进度写进 report["progress"]。
-def _note_progress(directory: int, leaf: str, report: dict, published: int) -> None:
+def _note_progress(directory: int, leaf: str, report: dict, published: int, catalog) -> None:
     if report["bytes"] <= published:
         return
     try:
@@ -1005,7 +1003,29 @@ def _note_progress(directory: int, leaf: str, report: dict, published: int) -> N
     except (_PageCorrupt, OSError):
         return
     if loaded is not None:
-        report["progress"] = {"leaf": leaf, "generation": list(loaded[0]["source"]), "covered": loaded[0]["covered"]}
+        report["progress"] = {"leaf": leaf, "generation": list(loaded[0]["source"]), "covered": loaded[0]["covered"],
+                              "catalog": None if catalog is None else list(catalog)}
+
+
+# LLM: 持久游标只在“记下它时的封存清单代次”等于当前代次、且所记源叶的身份 [dev, ino] 未变时续扫（同代次快路径：
+#   之前的封存段在那个代次下都已检查过）；旧版游标（没有清单代次）、压缩器发布了新封存清单（新段可见）、源被替换或
+#   游标格式不对都按不匹配处理，从第一个封存段起逐个检查（每个都计入预算），新出现的段都检查过之后通道才会报告完成。
+# 函数用途: 由通道回执游标里的建页进度算出新进程本片的起始位置（不匹配时为 0）。
+def _resume_position(directory: int, saved, catalog, leaves: tuple) -> int:
+    if not isinstance(saved, dict) or "catalog" not in saved:
+        return 0
+    if saved["catalog"] != (None if catalog is None else list(catalog)):
+        return 0
+    leaf = saved.get("leaf")
+    if leaf != "index.jsonl" and leaf not in leaves:
+        return 0
+    try:
+        info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return 0
+    if saved.get("generation") != [info.st_dev, info.st_ino]:
+        return 0
+    return len(leaves) if leaf == "index.jsonl" else leaves.index(leaf)
 
 
 # 函数用途: 返回路径当前的 lstat 代次（缺失或不可读为 None），只作通道“目录未变”的见证。

@@ -607,6 +607,67 @@ def test_lane_receipt_cursor_tracks_published_units_and_a_restart_resumes(tmp_pa
     assert beat()["complete"] is True and cursor == settled and opened == []
 
 
+# LLM: 压缩器先写段叶、后发布封存清单。第一片在只列一个段的清单代次下把游标推进到主索引；之后清单长出两个新段
+#   （或游标是 0cf01ed 的旧格式、或清单不变而主索引换了 inode），再“重启”。续扫位置要按清单代次与源身份校验，
+#   不匹配就从第一个封存段起逐个检查；通道只有在清单列出的段都建好页后才报告完成，隐式未命中不读任何段正文。
+@pytest.mark.parametrize("change", ["grown", "legacy", "replaced"])
+def test_restart_after_the_catalog_grows_never_completes_without_segment_coverage(tmp_path, monkeypatch, change):
+    from agent_py_agent.agent.memory_archive import tool_output_retention
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_ENTRIES", 2)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 256 * 1024)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+    home, owner, segments = _sealed_owner(tmp_path, segments=3, rows=10)
+    directory = owner / "blobs" / "tool_outputs"
+    manifest = directory / "index.sealed.manifest"
+    grown = manifest.read_text()
+    first = json.loads(grown)
+    first["segments"] = first["segments"][:1]
+    manifest.write_text(json.dumps(first))
+    index = directory / "index.jsonl"
+    index.write_bytes(b"".join(_row(i) for i in range(_ROWS)))
+    cursor: dict = {}
+
+    def beat() -> dict:
+        nonlocal cursor
+        request = StorageLaneRequest("tool_outputs", home, time.time(), dict(cursor),
+                                     StorageLaneBudget(None, None, None), False, False, None, None)
+        receipt = {"cursor": dict(cursor), "complete": True, "items": 0, "bytes": 0}
+        tool_output_retention._with_offset_pages(request, receipt)
+        storage_lanes.validate_lane_receipt(receipt)
+        cursor = receipt["cursor"]
+        return receipt
+
+    assert beat()["complete"] is False and cursor["offset_pages"]["leaf"] == "index.jsonl", cursor
+    if change == "replaced":
+        replacement = directory / "index.jsonl.replacement"
+        replacement.write_bytes(index.read_bytes())
+        os.replace(replacement, index)
+    else:
+        manifest.write_text(grown)
+        if change == "legacy":
+            # 0cf01ed 写出的游标没有清单代次：照常读入，按不匹配处理，不报错。
+            cursor["offset_pages"].pop("catalog", None)
+    fresh = offset_pages.ArtifactOffsetPages(reader._INDEX_LITERAL_FIELDS, offset_index.tolerant_json,
+                                             scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"))
+    monkeypatch.setattr(reader, "_ARTIFACT_PAGES", fresh)
+    opened = _leaf_opens(monkeypatch)
+    for _ in range(30):
+        if beat()["complete"]:
+            break
+    listed = [directory / item["name"] for item in json.loads(manifest.read_text())["segments"]]
+    covered = [_doc(path)["covered"] if (directory / f".{path.name}.offsets-v1").exists() else 0 for path in listed]
+    # 完成时清单列出的每个段都有完整页，进度条目已删除；重启后的第一片从第一个封存段起重新检查。
+    assert covered == [path.stat().st_size for path in listed] and "offset_pages" not in cursor, (covered, cursor)
+    assert opened and opened[0] == segments[0].name, opened
+    counts = _counters(monkeypatch)
+    assert _read(owner, "run:absent")["error_code"] == "artifact_not_registered"
+    assert sum(counts["pread_by_inode"].get(path.stat().st_ino, 0) for path in listed) == 0, counts
+
+
 def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):
     if not (_ROLLBACK_SRC / "agent_py_agent").is_dir():
         pytest.skip("bcbda47d8 source export not available")
