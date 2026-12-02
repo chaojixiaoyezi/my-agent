@@ -492,12 +492,14 @@ def test_lane_uses_v2_policy_separate_cutoffs_and_owner_under_write_gate(databas
     receipt = retention.maintain_runtime_history_lane(request)
     # S2-6 的删除合同是第四步：首片是影子周期，读完两行工具操作、不删。
     # S2-6b 的任务树与墓碑过期是第五、六步，同样各借一次写门；本库无任务行、无墓碑，不增读取条数。
-    assert len(commits) == 6
+    # B2 wave 2（F1）：影子周期读完即切删除模式、这一批不算完成，同一次调用的追赶轮再借一次写门跑删除周期（未到窗口，不删）。
+    assert len(commits) == 7
     assert receipt["slimmed"] == receipt["deleted_events"] == receipt["deleted_llm_records"] == 1
     assert receipt["retire_candidates"] == receipt["retired_tool_operations"] == 0
     assert receipt["task_tree_candidates"] == receipt["retired_task_trees"] == 0
     assert receipt["tombstone_candidates"] == receipt["expired_tombstones"] == 0
-    assert receipt["items"] == 7 and receipt["bytes"] > 0
+    # B2 wave 2（F1）：删除周期那一批再读两行工具操作（7 + 2）。
+    assert receipt["items"] == 9 and receipt["bytes"] > 0
     assert receipt["cursor"] == {"tool_operations": 0, "runtime_events": 0, "tool_operations_retire": 0,
                                  "task_trees_retire": 0, "tool_operation_tombstones": 0, "llm_call_records": ""}
     finished = _finish_physical_retention(request, receipt)
@@ -583,7 +585,7 @@ def test_lane_checks_time_between_steps_and_keeps_committed_progress(database):
     assert conn.execute("SELECT count(*) FROM runtime_events").fetchone()[0] == 1
 
 
-def test_lane_total_items_respect_request_and_retention_scan_slice_limit(database):
+def test_lane_total_items_respect_request_and_retention_scan_slice_limit(database, monkeypatch):
     from agent_py_agent.agent.memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
     home, _, conn = database
@@ -593,9 +595,23 @@ def test_lane_total_items_respect_request_and_retention_scan_slice_limit(databas
         _event(conn, str(index))
         _llm(conn, str(index), owner=home.owner_id)
     conn.commit()
+    # B2 wave 2（F2）：条数额度是每一批（一个短事务）的行数上限，一次调用在时间片内连续跑多批；逐批核对上限。
+    batches = []
+    for name in ("slim_terminal_tool_outcomes_step", "prune_terminal_runtime_events_step", "prune_llm_call_records_step"):
+        original = getattr(retention, name)
+
+        def recorded(conn, *, original=original, max_rows, **kwargs):
+            result = original(conn, max_rows=max_rows, **kwargs)
+            batches.append((max_rows, result["items"]))
+            return result
+
+        monkeypatch.setattr(retention, name, recorded)
     for limit in (6, 1000):
+        batches.clear()
         result = retention.maintain_runtime_history_lane(_request(home, items=limit))
-        assert result["items"] <= (limit if limit <= RETENTION_SCAN_SLICE_ENTRIES else limit - STORAGE_LANE_SLICE_ENTRIES)
+        cap = min(limit, RETENTION_SCAN_SLICE_ENTRIES)
+        assert batches and all(items <= rows <= cap for rows, items in batches), batches
+        assert result["items"] >= sum(items for _, items in batches)
         assert sum(result[key] for key in ("slimmed", "deleted_events", "deleted_llm_records")) <= result["items"]
         assert all(result[key] > 0 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
         if limit == 6:

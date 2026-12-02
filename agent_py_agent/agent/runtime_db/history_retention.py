@@ -483,15 +483,18 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         # 双轨审查 D-P1-3：老化窗口遇到第一条近期行就停，时间列必须随 rowid 单调。settled_at 会在结算（含 /recover
         #   人工核对）时改写，一条迟结算的旧行会挡住其后全部到期行一个 audit_days；改用插入即定的 created_at（与瘦身步
         #   相同）。是否到期仍由 _retire_verdicts 按 0 < settled_at < cutoff 逐行判定。
-        query = ("SELECT rowid,operation_id,status,settled_at,agent_run_id,attempt_id,tool_operation_generation,"
-                 "created_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?")
+        columns = "rowid,operation_id,status,settled_at,agent_run_id,attempt_id,tool_operation_generation"
         if mode == "enforce":
             rows, cursor, complete, items = _history_scan(
-                conn, table="tool_operations", name="tool_operations_retire", key="rowid", query=query,
+                conn, table="tool_operations", name="tool_operations_retire", key="rowid",
+                query=f"SELECT {columns},created_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?",
                 cutoff=cutoff, max_rows=max_rows, time_column=7)
         else:
             start = _history_cursor(conn, _RETIRE_SHADOW_CURSOR)
-            rows = conn.execute(query, (start, max_rows)).fetchall()
+            # B2 wave 2：影子周期不用 created_at（它排在 outcome_json 之后，大结果行读它要走完溢出页链）；占位 0 保持行形状，
+            #   判定与删除周期完全相同，可删行的结果正文仍由指纹步骤读取。
+            rows = conn.execute(f"SELECT {columns},0 FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?",
+                                (start, max_rows)).fetchall()
             # 恰好读满一批时探一下表尾，免得多跑一片才发现已经到头。
             complete = len(rows) < max_rows or conn.execute(
                 "SELECT 1 FROM tool_operations WHERE rowid>? LIMIT 1", (rows[-1][0],)).fetchone() is None
@@ -527,7 +530,9 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
             _save_history_cursor(conn, _RETIRE_SHADOW_CURSOR, cursor)
         _advance_retire_cycle(conn, keys=(_RETIRE_MODE_KEY, _RETIRE_CYCLE_KEY, _RETIRE_LAST_CYCLE_KEY), mode=mode,
                               retired=retired, verdicts=verdicts.values(), complete=complete, now=now)
-        result = {"cursor": cursor, "complete": complete, "items": items, "bytes": 0}
+        # B2 wave 2（F1）：影子周期走完只是切到删除模式，删除周期随即待办；本片报未完成，通道与 owner 维护保持续作，
+        #   不等一个维护周期。只有删除周期走完才算完成。
+        result = {"cursor": cursor, "complete": complete and mode == "enforce", "items": items, "bytes": 0}
         result["retired_tool_operations" if mode == "enforce" else "retire_candidates"] = len(retired)
         return result
 
@@ -574,6 +579,34 @@ def _defer_for_headroom(receipt: dict) -> None:
         receipt["paused_for_headroom"] = True
 
 
+# LLM: B2 wave 2（F3）：超过原地转换上限的旧 NONE 库只在本通道空闲（本拍无待办、无前台、前台余量足、无恢复意图或抢救标记）
+#   时重建；其余情况只把事实记进通道游标的 legacy_rebuild（随维护状态落盘、可见）：模式、文件字节、页数、空闲页、原因与
+#   最近一次尝试时刻。它是事实不是待办，不改变通道是否完成；通道有待办时沿用已有记录，不每拍改写。
+# 函数用途: 评估并在空闲窗口内执行旧 NONE 库的重建，把结果事实写进回执游标并返回。
+def _legacy_rebuild_receipt(db_path: Path, request, state, receipt: dict) -> dict:
+    from ..local_storage.maintenance import LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES
+    from ..user_space.storage_migration import foreground_active
+    from .legacy_rebuild import legacy_rebuild_facts, rebuild_legacy_runtime_db
+    from .recovery_guard import runtime_db_recovery_pending
+    from .schema import SALVAGE_REQUEST_SUFFIX
+
+    previous = receipt["cursor"].get("legacy_rebuild")
+    if max(os.stat(db_path).st_size, state[2] * state[3]) <= LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES:
+        return previous if isinstance(previous, dict) else {}
+    if not receipt.get("complete"):
+        if isinstance(previous, dict):
+            return previous
+        facts = {**legacy_rebuild_facts(db_path, state), "reason": "lane_pending", "last_attempt_at": request.now}
+    elif foreground_active() or _foreground_headroom_constrained(request):
+        facts = {**legacy_rebuild_facts(db_path, state), "reason": "foreground_active", "last_attempt_at": request.now}
+    elif runtime_db_recovery_pending(db_path) or os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+        facts = {**legacy_rebuild_facts(db_path, state), "reason": "recovery_pending", "last_attempt_at": request.now}
+    else:
+        facts = rebuild_legacy_runtime_db(db_path, now=request.now)
+    receipt["cursor"]["legacy_rebuild"] = facts
+    return facts
+
+
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
     """原写门内推进一片页回收，并将未完成的物理责任留在通道回执中。"""
     from ..io.sqlite_connection import sqlite_error_details
@@ -603,6 +636,9 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         convert = (mode == 0 and request.commit is None
                    and free * 100 >= LOCAL_STORE_VACUUM_FREE_PERCENT * max(1, pages)
                    and _local_store_conversion_deferral(db_path, state, allow_convert=True) is None)
+        if mode == 0 and not convert and receipt is not None and request.commit is None:
+            if _legacy_rebuild_receipt(db_path, request, state, receipt).get("reason") == "converted":
+                return max(0, before - os.stat(db_path).st_size)
         if not incremental and not convert and not _local_store_checkpoint_pending(db_path, state):
             return 0
         if budget.remaining_ms() <= 0:
@@ -690,11 +726,25 @@ def _run_write_within_budget(request, budget, operation: Callable[[], dict]) -> 
     return None
 
 
-# LLM: 共享通道回执的固定字段保持兼容；owner 维护可另外取得本拍追赶诊断。
-# 函数用途: 预算内推进终态历史，前台内存吃紧时保留已提交续点并让出追赶及回收。
+# LLM: B2 wave 2（F3）：通道游标里的 legacy_rebuild 记录（本拍新写或从上一拍沿用）在每条返回路径上都原样抄到回执顶层，
+#   owner 维护据此发布旧库重建事实；没有记录才不带这个键，免得已发布的事实时有时无。顶层这份是副本，与游标里的相等。
+# 函数用途: 运行终态历史通道，并把旧库重建事实同步到回执顶层。
 def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> dict:
     """在通道写门内分批改写或删除 owner 终态历史；策略关闭、保全或预算耗尽时不执行。"""
-    from ..local_storage.maintenance import LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT
+    receipt = _maintain_runtime_history_lane(request, report_pacing=report_pacing)
+    record = receipt["cursor"].get("legacy_rebuild")
+    if isinstance(record, dict):
+        receipt["legacy_rebuild"] = dict(record)
+    return receipt
+
+
+# LLM: 共享通道回执的固定字段保持兼容；owner 维护可另外取得本拍追赶诊断。
+# 函数用途: 预算内推进终态历史，前台内存吃紧时保留已提交续点并让出追赶及回收。
+def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
+    from ..local_storage.maintenance import (
+        LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT,
+        _local_store_vacuum_state,
+    )
     from ..memory_store.retention_scan import _load_policy
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from ..user_space.storage_lanes import (
@@ -772,31 +822,39 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                       "tool_operation_tombstones", *(("tool_result_blobs",) if sweeping else ())):
             receipt["cursor"][table] = _history_cursor(conn, table)
         idle = idle_retirement_steps(conn, now=request.now, interval=policy.maintenance_interval_seconds)
-    receipt["cursor"].setdefault("llm_call_records", "")
-    # 按任务的 legal hold 由各步骤逐行排除（S2-6）；整体 hold 已在上面整片拒绝。
-    held = tuple(policy.legal_hold_task_ids)
-    # S2-6b：任务树与墓碑过期整轮走完后一个维护周期内不进写门；有按任务的 hold 时墓碑过期整步不动，也不进。
-    if held:
-        idle.add("tool_operation_tombstones")
-    steps = [(table, days, step) for table, days, step in steps if table not in idle]
-    if not steps:
-        return receipt
-    allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
-    if allowance > RETENTION_SCAN_SLICE_ENTRIES:
-        allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)
-    lane = request.budget.capped(items=allowance, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
-    remaining = min(RETENTION_SCAN_SLICE_ENTRIES, allowance)
-    pending = []
-    for index, (table, days, step) in enumerate(steps):
-        if remaining <= 0 or request.budget.remaining_ms() <= 0:
-            receipt.update(complete=False, deferred_reason="budget_exhausted")
-            break
-        # 为后续类别预留条数，整片累计检查量也不能超过请求上限。
-        limit = max(1, remaining // (len(steps) - index))
+        receipt["cursor"].setdefault("llm_call_records", "")
+        # 按任务的 legal hold 由各步骤逐行排除（S2-6）；整体 hold 已在上面整片拒绝。
+        held = tuple(policy.legal_hold_task_ids)
+        # S2-6b：任务树与墓碑过期整轮走完后一个维护周期内不进写门；有按任务的 hold 时墓碑过期整步不动，也不进。
+        if held:
+            idle.add("tool_operation_tombstones")
+        steps = [(table, days, step) for table, days, step in steps if table not in idle]
+        if not steps:
+            return receipt
+        allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
+        if allowance > RETENTION_SCAN_SLICE_ENTRIES:
+            allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)
+        lane = request.budget.capped(items=allowance, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
+        # B2 wave 2（F2）：条数额度是每一批（一个短事务）的行数上限，不是整次调用的总量；一次调用沿各步骤连续跑有界批次，
+        #   直到通道时间片（lane 已按 STORAGE_LANE_SLICE_MS 封顶）、字节上限或前台余量叫停。首轮仍按类别均分一批的额度。
+        batch = min(RETENTION_SCAN_SLICE_ENTRIES, allowance)
+        remaining = batch
+        pending = []
+        for index, (table, days, step) in enumerate(steps):
+            if batch <= 0 or request.budget.remaining_ms() <= 0:
+                receipt.update(complete=False, deferred_reason="budget_exhausted")
+                break
+            if remaining <= 0:
+                # 首轮均分的一批已用完：其余类别排进下一轮，各自拿整批额度，不因此结束本次调用。
+                pending.extend(steps[index:])
+                break
+            # 首轮为后续类别预留条数：一批额度按剩余类别均分。
+            limit = max(1, remaining // (len(steps) - index))
 
-        def execute_step():
-            """在现有通道写门中借短事务，仅处理当前类别的终态行。"""
-            with repo.transaction() as conn:
+            def execute_step():
+                """在现有通道写门中借短事务，仅处理当前类别的终态行。"""
+                # B2 wave 2：一次调用的各批共用本次借出的连接；每批仍由步骤自己开 BEGIN IMMEDIATE 短事务并提交，
+                #   写栅栏在每个写事务里重核代际。逐批新开/关闭连接（含侧车锁与代际核验）曾是每批的主要固定开销。
                 kwargs = {"held_task_ids": held}
                 if table == "llm_call_records":
                     kwargs["owner_id"] = request.home.owner_id
@@ -808,56 +866,60 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                     kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
-        result = _run_write_within_budget(request, request.budget, execute_step)
-        if result is None:
-            receipt.update(complete=False)
-            receipt.setdefault("deferred_reason", "busy")
-            pending.append((table, days, step))
-            break
-        receipt["cursor"][table] = result.get("cursor", "")
-        if not result.get("complete", True):
-            pending.append((table, days, step))
-        remaining -= result.get("items", 0)
-        for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
-                    "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
-            if key in receipt:
-                receipt[key] += result.get(key, 0)
-    stop_reasons = {"budget_exhausted", "busy", "foreground_headroom_low"}
-    for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
-        if not pending or receipt.get("deferred_reason") in stop_reasons:
-            break
-        # 第一片是保守步；在进入追赶及其每一轮前，重新读取前台内存余量。
-        if _foreground_headroom_constrained(request):
-            _defer_for_headroom(receipt)
-            break
-        if allowance - receipt["items"] <= 0 or lane.remaining_ms() <= 0:
-            break
-        next_pending = []
-        for index, (table, days, step) in enumerate(pending):
-            remaining = allowance - receipt["items"]
-            if remaining <= 0 or lane.remaining_ms() <= 0:
-                next_pending.extend(pending[index:])
-                break
-            limit = max(1, min(RETENTION_SCAN_SLICE_ENTRIES, remaining // len(pending)))
-            if index == 0 and report_pacing:
-                receipt["catchup_rounds"] += 1
-            result = _run_write_within_budget(request, lane, execute_step)
+            result = _run_write_within_budget(request, request.budget, execute_step)
             if result is None:
                 receipt.update(complete=False)
                 receipt.setdefault("deferred_reason", "busy")
-                next_pending.extend(pending[index:])
+                pending.append((table, days, step))
                 break
             receipt["cursor"][table] = result.get("cursor", "")
             if not result.get("complete", True):
-                next_pending.append((table, days, step))
+                pending.append((table, days, step))
+            remaining -= result.get("items", 0)
             for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                    "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
-                    "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
+                        "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
+                        "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
                 if key in receipt:
                     receipt[key] += result.get(key, 0)
-        pending = next_pending
-    receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
+        stop_reasons = {"budget_exhausted", "busy", "foreground_headroom_low"}
+        for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
+            if not pending or receipt.get("deferred_reason") in stop_reasons:
+                break
+            # 第一片是保守步；在进入追赶及其每一轮前，重新读取前台内存余量。
+            if _foreground_headroom_constrained(request):
+                _defer_for_headroom(receipt)
+                break
+            if lane.exhausted(size=receipt["bytes"]):
+                break
+            next_pending = []
+            for index, (table, days, step) in enumerate(pending):
+                if lane.exhausted(size=receipt["bytes"]):
+                    next_pending.extend(pending[index:])
+                    break
+                limit = batch
+                if index == 0 and report_pacing:
+                    receipt["catchup_rounds"] += 1
+                result = _run_write_within_budget(request, lane, execute_step)
+                if result is None:
+                    receipt.update(complete=False)
+                    receipt.setdefault("deferred_reason", "busy")
+                    next_pending.extend(pending[index:])
+                    break
+                receipt["cursor"][table] = result.get("cursor", "")
+                if not result.get("complete", True):
+                    next_pending.append((table, days, step))
+                for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
+                        "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
+                        "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
+                    if key in receipt:
+                        receipt[key] += result.get(key, 0)
+            pending = next_pending
+        receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
+        # B2 wave 2（F3）：有待办（含时间片用尽）的一拍不进页回收片；旧 NONE 大库在这里就留下 lane_pending 事实。
+        if not receipt["complete"] and request.commit is None:
+            state = _local_store_vacuum_state(conn)
+            if state[0] == 0:
+                _legacy_rebuild_receipt(db_path, request, state, receipt)
     if receipt.get("deferred_reason") in {"busy", "foreground_headroom_low"}:
         return receipt
     if policy.trash_days > 0:

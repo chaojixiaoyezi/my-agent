@@ -442,13 +442,14 @@ def test_lane_runs_both_steps_in_the_tree_window(tmp_path, monkeypatch, complete
             slices.append((len(commits) - before, {key: receipt[key] for key in (
                 "task_tree_candidates", "retired_task_trees", "tombstone_candidates", "expired_tombstones")}))
         zero = dict.fromkeys(slices[0][1], 0)
+        # B2 wave 2（F1）：首片 S2-6 影子周期读完即切删除模式、这一批不算完成，同一次调用的追赶轮再借一次写门跑删除周期。
         if completed == 0:
-            assert slices == [(4, zero)] * 3
+            assert slices == [(5, zero)] + [(4, zero)] * 2
             assert _tasks(db) == {"task-due", "task-located", "task-fresh"}
             assert _tombstones(db) == {"op-due", "op-fresh"}
             assert _meta(db, trees._TREE_KEYS[0]) is None and _meta(db, trees._TOMBSTONE_KEYS[0]) is None
             return
-        assert slices == [(6, {**zero, "task_tree_candidates": 1}), (4, zero),
+        assert slices == [(7, {**zero, "task_tree_candidates": 1}), (4, zero),
                           (6, {**zero, "retired_task_trees": 1, "expired_tombstones": 1})]
         assert _tasks(db) == {"task-located", "task-fresh"}
         assert _tombstones(db) == {"op-fresh"}

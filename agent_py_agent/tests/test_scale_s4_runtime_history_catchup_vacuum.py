@@ -118,7 +118,7 @@ def test_catchup_uses_multiple_short_batches_and_reaches_complete(database, monk
     for _ in range(8):
         result = retention.maintain_runtime_history_lane(_request(home, items=2000))
         results.append(result)
-        assert result["items"] <= 2000 - storage_lanes.STORAGE_LANE_SLICE_ENTRIES
+        # B2 wave 2（F2）：条数额度是每批上限，一次调用连续多批；总条数不再受整次额度约束（逐批上限见 cat3 用例）。
         assert sum(result[key] for key in ("slimmed", "deleted_events", "deleted_llm_records")) <= result["items"]
         if result["complete"]:
             break
@@ -136,19 +136,29 @@ def test_round_one_preserves_the_even_item_split(database, monkeypatch):
     clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
     monkeypatch.setattr(retention, "time", clock)
     monkeypatch.setattr(storage_lanes, "time", clock)
-    # 时间充足时，本拍合计八条，四个有候选记录的类别各处理两条。
+    # B2 wave 2（F2）：条数额度是每批上限，首轮之后追赶轮各给待办类别整批；本例只看首轮把一批（八条）按六个类别
+    #   均分，关掉追赶轮：有候选记录的四个类别各一条，后面的类别不被前面的吃光。
+    monkeypatch.setattr(maintenance, "LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT", 1)
     result = retention.maintain_runtime_history_lane(_request(home, items=8))
-    assert result["items"] == 8 and not result["complete"]
-    assert all(result[key] == 2 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
+    assert result["items"] == 4 and not result["complete"]
+    assert all(result[key] == 1 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
 
 
 def test_runtime_history_reserves_the_following_lane_share(database, monkeypatch):
     home, _, conn = database
     _fill(home, conn, 100)
     monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60000)
-    result = retention.maintain_runtime_history_lane(_request(home, items=200))
-    assert result["items"] <= RETENTION_SCAN_SLICE_ENTRIES
-    assert not result["complete"]
+    batches = []
+
+    def recorded(conn, *, original=retention.slim_terminal_tool_outcomes_step, max_rows, **kwargs):
+        batches.append(max_rows)
+        return original(conn, max_rows=max_rows, **kwargs)
+
+    monkeypatch.setattr(retention, "slim_terminal_tool_outcomes_step", recorded)
+    retention.maintain_runtime_history_lane(_request(home, items=200))
+    # B2 wave 2（F2）：一次调用可连续多批、合计条数可超过所给额度，后续通道的份额改由 owner 维护的切片轮转保证；
+    #   本通道每一批仍不超过扫描片上限。
+    assert batches and max(batches) <= RETENTION_SCAN_SLICE_ENTRIES
 
 
 def test_fresh_runtime_database_enables_incremental_vacuum(database):
@@ -238,10 +248,12 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     monkeypatch.setattr(storage_lanes, "time", clock)
     calls = []
     logical = 6  # 瘦身、事件、S2-6 删除合同、模型记录、S2-6b 任务树与墓碑过期各一个逻辑批次。
+    # B2 wave 2（F1）：S2-6 影子周期首批读完即切删除模式、这一批不算完成，同一次调用的追赶轮再跑一批删除周期。
+    batches = logical + 1
 
     def commit(operation):
         calls.append(True)
-        if len(calls) == logical + 1:
+        if len(calls) == batches + 1:
             assert reason == "busy"
             # 最后一个逻辑批次已提交，再由真实 SQLite 写锁阻挡页回收。
             conn.execute("BEGIN IMMEDIATE")
@@ -250,7 +262,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
             finally:
                 conn.rollback()
         result = operation()
-        if len(calls) == logical and reason == "budget_exhausted":
+        if len(calls) == batches and reason == "budget_exhausted":
             clock.monotonic = lambda: start + 60
         return result
 
@@ -258,7 +270,7 @@ def test_last_mutation_deferral_resumes_without_further_logical_changes(database
     storage_lanes.validate_lane_receipt(deferred)
     assert deferred["deleted_llm_records"] == 1
     assert deferred["slimmed"] == deferred["deleted_events"] == 0
-    assert len(calls) == (logical + 1 if reason == "busy" else logical)
+    assert len(calls) == (batches + 1 if reason == "busy" else batches)
     assert not deferred["complete"] and deferred["deferred_reason"] == reason
     assert conn.execute("SELECT count(*) FROM llm_call_records").fetchone()[0] == 0
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] >= maintenance.LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT
@@ -373,10 +385,13 @@ def test_admin_gc_never_converts_legacy_db_or_adds_a_vacuum_commit(legacy_databa
 
     # 六个逻辑批次各分至少 2 条：瘦身、事件、S2-6 删除合同（只有表尾一行，保留）、模型记录、
     #   S2-6b 任务树与墓碑过期（本库没有任务行与墓碑）。
+    # B2 wave 2（F1）：删除合同的影子周期读完即切删除模式、这一批不算完成，同一次调用的追赶轮再跑一批删除周期
+    #   （再读表尾一行、保留）；放宽字节上限，免得 13 MiB 的瘦身把这一批挤到下一拍。
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 64 * 1024 * 1024)
     result = retention.maintain_runtime_history_lane(_request(home, items=12, commit=commit))
-    assert result["complete"] and result["items"] == 4
+    assert result["complete"] and result["items"] == 5
     assert all(result[key] == 1 for key in ("slimmed", "deleted_events", "deleted_llm_records"))
-    assert len(commits) == 6
+    assert len(commits) == 7
     with repo._runtime_connection() as observer:
         assert observer.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     assert result.get("freed_bytes", 0) == 0

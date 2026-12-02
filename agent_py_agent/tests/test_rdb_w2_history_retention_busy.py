@@ -252,12 +252,13 @@ def test_catchup_retry_uses_capped_budget_and_keeps_step_closure_values(database
     assert result["slimmed"] == result["deleted_events"] == 3
     assert len(clock.sleeps) == 1
     assert clock.sleeps[0] <= storage_lanes.STORAGE_LANE_SLICE_MS / 1000
-    # 首轮读 6 条（瘦身、事件、删除合同各 2）；追赶轮限额按剩余条数除以待续类别数：6//3=2，瘦身读到 1 条后 5//3=1。
+    # 首轮读 6 条（瘦身、事件、删除合同各 2）。B2 wave 2（F2）：条数额度是每批上限，追赶轮每个待续类别拿整批（12）；
+    #   忙后重试沿用同一闭包值。
     assert steps[:4] == [
         ("tool_operations", 2, (200 - 30) * 86400),
         ("runtime_events", 2, (200 - 180) * 86400),
-        ("tool_operations", 2, (200 - 30) * 86400),
-        ("runtime_events", 1, (200 - 180) * 86400),
+        ("tool_operations", 12, (200 - 30) * 86400),
+        ("runtime_events", 12, (200 - 180) * 86400),
     ]
 
 
