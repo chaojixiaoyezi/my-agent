@@ -1036,11 +1036,14 @@ def _same_release(left: Mapping[str, Any] | None, right: Mapping[str, Any] | Non
 
 def _merge_compatible_releases(
     existing: Sequence[Mapping[str, Any]] | None,
-    *additions: Mapping[str, Any] | None,
+    addition: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    for item in [*(existing or ()), *additions]:
+    items = list(existing or ())
+    if addition is not None:
+        items.append(addition)
+    for item in items:
         norm = _normalize_release_identity(item)
         if not norm["present"] or not norm["version"]:
             continue
