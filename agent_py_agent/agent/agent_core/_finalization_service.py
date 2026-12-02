@@ -19,6 +19,7 @@ from ..memory_archive.runtime.turn_archiver import ArchiveRunTurnParams, Archive
 from ..memory_archive.runtime_fact_source import RuntimeFactSourceRequest, write_runtime_fact_source
 from ..memory_archive.tokens import TurnTokenUsage, append_session_token_usage
 from ..prompting_parts.runtime_injection import runtime_injection_texts
+from ..runtime_errors import ProgrammerBug
 from ..tooling.operation_verification import (
     build_operation_verification,
     redact_executed_operation_labels,
@@ -110,7 +111,7 @@ class FinalizationService:
             run_request_id,
         )
         self._write_runtime_fact_source_if_needed(ctx, run_request_id, model_calls)
-        self.settle_model_usage(ctx, model_calls=model_calls)
+        self._settle_final_model_usage(ctx, model_calls)
         self._update_main_context_bundle_artifacts(ctx, run_request_id)
         token_ledger = self._estimate_token_usage(_estimate_token_params(ctx, run_request_id))
 
@@ -212,6 +213,26 @@ class FinalizationService:
             }
         )
         return str(getattr(event, "event_id", "") or "")
+
+    # LLM: 用量账是业务结果的次级投影：走到这里时可见回复、任务终态与归档已提交，运行事实源刚写下同一份 model_calls。
+    #   存储故障或账本损坏只记带身份的 ERROR 供核账（与逐次检查点同一异常口径），不能把已完成回合改判失败；
+    #   取消/期限中断（InterruptedError）与代码缺陷（ProgrammerBug）照常上抛，其余收口步骤的异常也不经过这里。
+    # 函数用途: 结清本回合最终用量；用量投影失败时记录结构化告警并继续收口。
+    def _settle_final_model_usage(self, ctx: FinalizeContext, model_calls: dict[str, object]) -> None:
+        try:
+            self.settle_model_usage(ctx, model_calls=model_calls)
+        except (InterruptedError, ProgrammerBug):
+            raise
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as error:
+            attrs = ctx.task_attributes if isinstance(ctx.task_attributes, dict) else {}
+            logging.getLogger(__name__).error(
+                "MODEL_USAGE_SETTLE_FAILED error_type=%s thread_id=%s request_id=%s run_id=%s task_id=%s source=%s "
+                "physical_model_attempt_count=%s",
+                type(error).__name__,
+                str(attrs.get("agent_thread_id") or attrs.get("conversation_thread_id") or ""),
+                ctx.request_id, ctx.run_id, ctx.task_id, ctx.source,
+                int(model_calls.get("physical_model_attempt_count") or 0),
+            )
 
     # LLM: 长回合跨重启时，结束收口之前完成的调用只在内存里，重启后新进程换了 usage_scope_id，旧调用永久缺账（live 2026-11-17 丢 139 次）。
     #   每次调用结清后沿同一幂等累计→增量写入口落一次账；同摘要重放是同一事件编号，不重复记费。

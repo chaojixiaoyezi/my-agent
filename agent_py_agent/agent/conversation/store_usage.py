@@ -30,6 +30,7 @@ from ..concurrency.daemon_executor import (
     SharedDeferredCalls,
 )
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
+from ..contracts.model_call_ledger import MODEL_CALL_LIVE_STATUSES
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
@@ -848,11 +849,7 @@ def _model_usage_snapshot_delta(
         delta["usage_scope_id"] = snapshot["usage_scope_id"]
     for key in _ADDITIVE_USAGE_FIELDS:
         delta[key] = _monotonic_usage_delta(snapshot.get(key), prior.get(key), key)
-    delta["status_counts"] = _usage_mapping_delta(
-        snapshot.get("status_counts"),
-        prior.get("status_counts"),
-        "status_counts",
-    )
+    delta["status_counts"] = _status_counts_delta(snapshot.get("status_counts"), prior.get("status_counts"))
     for names_key, counts_key in _IDENTITY_FIELDS:
         names, counts = _identity_delta(snapshot, prior, names_key, counts_key)
         delta[names_key] = names
@@ -982,7 +979,7 @@ def _sum_model_call_summaries(summaries: list[dict[str, Any]], *, include_purpos
                 total[key] = sorted(known)
             else:
                 total[key] = _usage_int(total.get(key)) + _usage_int(value)
-        _add_usage_mapping(total["status_counts"], summary.get("status_counts"))
+        _add_status_counts(total["status_counts"], summary.get("status_counts"))
         _add_identity_counts(total, summary)
         usage = summary.get("usage_breakdown")
         usage = usage if isinstance(usage, dict) else {}
@@ -993,6 +990,16 @@ def _sum_model_call_summaries(summaries: list[dict[str, Any]], *, include_purpos
         if purposes:
             total["purpose_breakdown"] = purposes
     return total
+
+
+# LLM: 持久行的在途占用恒记 0（_status_counts_delta）；旧版本落下的在途数不是累计事实，求和时保留键位、按 0 计，
+#   线程摘要、用途分区、业务读口与索引 totals 因此不会把某次检查点时刻的在途数永久累加成“卡住的 1”。终态照常相加。
+# 函数用途: 把一行持久状态分布累加进总量：终态相加，在途占用只保留键位。
+def _add_status_counts(target: dict[str, int], source: object) -> None:
+    _add_usage_mapping(target, source)
+    for key in MODEL_CALL_LIVE_STATUSES:
+        if key in target:
+            target[key] = 0
 
 
 # LLM: 只有行里真带按名尝试次数时才在总量里建这个键；旧行没有就不建，相减时按先前次数为 0 处理。
@@ -1054,6 +1061,23 @@ def _usage_mapping_delta(current: object, prior: object, label: str) -> dict[str
         )
         for key in sorted(keys)
     }
+
+
+# LLM: 状态分布里只有终态（finished/failed/timed_out：账本首个终态获胜、之后不改）是累计事实，照旧逐键单调、倒退即损坏；
+#   在途占用（MODEL_CALL_LIVE_STATUSES：started/first_token）在调用转终态时减回，不是累计数——本行恒记 0、不与先前行比较。
+#   同一用量范围里并发的辅助调用（如 live Compact 摘要）在途时落的检查点因此不再写入在途数，
+#   旧版本已落盘的在途数（含线上“中毒”行）也不会让后续快照被判为倒退；键位与旧行一致，健康线程的行逐字节不变。
+# 函数用途: 计算状态分布的持久增量：终态按单调累计校验，在途占用只保留键位，不累计、不校验。
+def _status_counts_delta(current: object, prior: object) -> dict[str, int]:
+    current_row = current if isinstance(current, dict) else {}
+    prior_row = prior if isinstance(prior, dict) else {}
+    live = {str(key) for key in (*current_row, *prior_row) if str(key) in MODEL_CALL_LIVE_STATUSES}
+    delta = _usage_mapping_delta(
+        {key: value for key, value in current_row.items() if str(key) not in MODEL_CALL_LIVE_STATUSES},
+        {key: value for key, value in prior_row.items() if str(key) not in MODEL_CALL_LIVE_STATUSES},
+        "status_counts",
+    )
+    return dict(sorted({**delta, **dict.fromkeys(live, 0)}.items()))
 
 
 # LLM: Aggregation accepts only non-negative integer counters; malformed values
