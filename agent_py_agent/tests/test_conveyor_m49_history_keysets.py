@@ -251,7 +251,13 @@ def test_scheduler_upgrade_bounded_replay_and_positional_writer_rollback(tmp_pat
     repo = _repository(tmp_path)
     new = _run(repo, 1, status="failed", trigger="manual")
     repo._history_index.append([new])
-    assert [row["run_id"] for row in repo.history(statuses=("failed",))[0]] == [new["run_id"], old["run_id"]]
+    # 构造不回填：升级后首开的过滤页只含已索引行并披露未完成，后台维护片追上后完整且清除标记。
+    rows, errors = repo.history(statuses=("failed",))
+    assert [row["run_id"] for row in rows] == [new["run_id"]] and "SCHEDULER_HISTORY_INDEX_INCOMPLETE" in errors
+    assert repo.maintain_history_index()["complete"]
+    rows, errors = repo.history(statuses=("failed",))
+    assert [row["run_id"] for row in rows] == [new["run_id"], old["run_id"]]
+    assert "SCHEDULER_HISTORY_INDEX_INCOMPLETE" not in errors
     repo._history_index.append([_run(repo, 2)])
     with closing(sqlite3.connect(index_path)) as conn:
         indexed = conn.execute("SELECT line_offset,line_length,status,trigger FROM history_rows WHERE run_id=? "
@@ -274,13 +280,17 @@ def test_scheduler_upgrade_bounded_replay_and_positional_writer_rollback(tmp_pat
         pytest.fail("bounded scheduler replay did not converge")
     assert [row["run_id"] for row in repo.history(statuses=("skipped",))[0]] == [lagging["run_id"]]
 
-    index_path.unlink()
+    legacy_path = source.with_suffix(".index.sqlite3")  # 旧版位置写者只写旧名6列库，v2派生库不被它改动
+    legacy_path.unlink()
     last = _run(repo, 4)
     _baseline_scheduler_write(source, last)
-    with closing(sqlite3.connect(index_path)) as conn:
+    with closing(sqlite3.connect(legacy_path)) as conn:
         assert len(conn.execute("PRAGMA table_info(history_rows)").fetchall()) == 6
         assert conn.execute("SELECT run_id FROM history_rows").fetchone()[0] == last["run_id"]
-    assert [row["run_id"] for row in _repository(tmp_path).history(limit=1)[0]] == [last["run_id"]]
+    reopened = _repository(tmp_path)
+    assert "SCHEDULER_HISTORY_INDEX_INCOMPLETE" in reopened.history(limit=1)[1]
+    assert reopened.maintain_history_index()["complete"]
+    assert [row["run_id"] for row in reopened.history(limit=1)[0]] == [last["run_id"]]
 
 
 def _translate_text_appends_like_windows(monkeypatch):

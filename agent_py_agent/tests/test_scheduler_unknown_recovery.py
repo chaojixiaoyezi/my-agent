@@ -357,7 +357,7 @@ def test_batch_dead_running_recovery_streams_history_once_with_bounded_matches(
     original_existing_terminals = recovery_module.existing_terminals
     original_existing_terminal = recovery_module.existing_terminal
 
-    def _spy_fallback(path, requested, *, allow_missing, accept=None):
+    def _spy_fallback(path, requested, *, allow_missing, accept=None, start=0):
         if accept is not None:
             fallback_accept_calls.append(len(requested))
 
@@ -366,9 +366,9 @@ def test_batch_dead_running_recovery_streams_history_once_with_bounded_matches(
                 return accept(raw)
 
             return original_fallback(
-                path, requested, allow_missing=allow_missing, accept=_wrapped_accept
+                path, requested, allow_missing=allow_missing, accept=_wrapped_accept, start=start
             )
-        return original_fallback(path, requested, allow_missing=allow_missing, accept=None)
+        return original_fallback(path, requested, allow_missing=allow_missing, accept=None, start=start)
 
     def _spy_existing_terminals(repository_arg, runs_arg):
         result = original_existing_terminals(repository_arg, runs_arg)
@@ -448,7 +448,7 @@ def test_batch_recover_runs_preserves_persisted_terminals_in_single_scan_and_ded
     accept_rows: list[str] = []
     original_fallback = repository_module._history_membership_fallback
 
-    def _spy_fallback(path, requested, *, allow_missing, accept=None):
+    def _spy_fallback(path, requested, *, allow_missing, accept=None, start=0):
         if accept is not None:
             accept_calls.append(len(requested))
 
@@ -456,8 +456,8 @@ def test_batch_recover_runs_preserves_persisted_terminals_in_single_scan_and_ded
                 accept_rows.append(str(raw.get("run_id") or ""))
                 return accept(raw)
 
-            return original_fallback(path, requested, allow_missing=allow_missing, accept=_wrapped)
-        return original_fallback(path, requested, allow_missing=allow_missing, accept=None)
+            return original_fallback(path, requested, allow_missing=allow_missing, accept=_wrapped, start=start)
+        return original_fallback(path, requested, allow_missing=allow_missing, accept=None, start=start)
 
     monkeypatch.setattr(repository_module, "_history_membership_fallback", _spy_fallback)
     recovered = recovery_module.recover_runs(repo, current=1_006.0)
