@@ -60,7 +60,11 @@ def test_foreign_thread_message_row_names_its_check(tmp_path):
         select_message_snapshot(store.messages, thread.thread_id)
 
     detail = data_corruption_detail(caught.value)
-    assert detail == {"raise_site": "agent.conversation.message_selection._validated_positions"}
+    assert detail == {
+        "record_family": "conversation.messages", "invariant": "row_thread_identity",
+        "record_key": f"thread:{thread.thread_id}",
+        "raise_site": "agent.conversation.message_selection._validated_positions",
+    }
     _assert_sanitized(detail, str(tmp_path), "private words")
 
 
