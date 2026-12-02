@@ -57,16 +57,27 @@ def index_connection(owner_home, filename, *, directory=('data',)):
             return (parent_info.st_dev, parent_info.st_ino, info.st_dev, info.st_ino,
                     info.st_mode, info.st_ctime_ns)
 
-        before, available = None, ()
+        def private_parent_witness():
+            chain = (root, *(root.joinpath(*directory[:depth]) for depth in range(1, len(directory) + 1)))
+            stamps = []
+            for component in chain:
+                info = component.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                    return None
+                stamps.append((info.st_dev, info.st_ino, info.st_ctime_ns))
+            return tuple(stamps)
+
+        before, available, private_before = None, (), None
 
         def observe_before_connect():
-            nonlocal before, available
+            nonlocal before, available, private_before
             before = path_witness()
             if os.name == 'posix':
+                private_before = private_parent_witness()
                 first = lowest_free_descriptor()
-                if first is None:
-                    raise BlockingIOError('workflow projection descriptor witness unavailable')
-                available = tuple(fd for fd in range(first, first + 8) if _fd_identity(fd) is None)
+                if first is not None:
+                    available = tuple(fd for fd in range(first, first + 8) if _fd_identity(fd) is None)
 
         try:
             with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True,
@@ -74,8 +85,9 @@ def index_connection(owner_home, filename, *, directory=('data',)):
                 if path_witness() != before:
                     raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
                 if os.name == 'posix' and not any(_fd_identity(fd) == before[2:4] for fd in available):
-                    # 无法核实新 FD 时安全延后；规范运行记录仍由原 pending 协议恢复。
-                    raise BlockingIOError('workflow projection SQLite descriptor identity unverified')
+                    # Unix VFS 可复用已打开的原库 FD。没有新 FD 时，用同 Owner 的私有目录代次和原单链接叶证明稳定窗口。
+                    if private_before is None or private_parent_witness() != private_before:
+                        raise BlockingIOError('workflow projection SQLite opening witness changed')
                 connection.row_factory = sqlite3.Row
                 with connection:
                     yield connection

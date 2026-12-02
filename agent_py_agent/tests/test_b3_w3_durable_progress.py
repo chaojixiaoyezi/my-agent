@@ -31,6 +31,7 @@ from agent_py_agent.agent.workflows import concurrency_policy as policy
 from agent_py_agent.agent.workflows import run_list_index, script_runner
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.orphan_maintenance import recover_local_queue_page
+from agent_py_agent.agent.workflows.run_store import _RunBusy
 from agent_py_agent.tests.test_goal_progress_fuse import _goal_store
 
 
@@ -73,12 +74,20 @@ def test_dead_submitter_tickets_keep_fifo_cancel_proof_and_original_nonce(tmp_pa
     ScriptStore(tmp_path).save_script(AssetDescriptor('b3-queue-proof', 'script', '队列证明'),
         'printf \'%s\\n\' \'{"value":7}\'\n', entrypoint='run.sh', interpreter='sh')
     order, original = [], WorkflowEngine._drive
+    busy, start = Event(), WorkflowEngine._execute_frozen_start
+
+    def contend(self, run_id, definition, **options):
+        if run_id == 'first' and not busy.is_set():
+            busy.set()
+            raise _RunBusy('模拟同一资产 claim 的短探针持锁')
+        return start(self, run_id, definition, **options)
 
     def observe(self, record, definition, first):
         order.append(record.workflow_run_id)
         return original(self, record, definition, first)
 
     monkeypatch.setattr(WorkflowEngine, '_drive', observe)
+    monkeypatch.setattr(WorkflowEngine, '_execute_frozen_start', contend)
 
     def holder():
         entered.set()
@@ -112,7 +121,7 @@ def test_dead_submitter_tickets_keep_fifo_cancel_proof_and_original_nonce(tmp_pa
         assert run.inputs == {'value': run_id}
         assert run.steps[0].output_snapshot == {'value': 7}
     assert engine.store.load_run('cancelled').status == 'cancelled'
-    assert order == ['first', 'second']
+    assert busy.is_set() and order == ['first', 'second']
     for run_id in order:
         claim = engine.store._read(run_id, 'run.json')['concurrency_claim']
         assert claim['record']['nonce'] == tickets[run_id]
@@ -181,6 +190,11 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
         with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
             conn.execute('INSERT INTO observations VALUES (?)', ('one',))
         assert len(probes) <= original_count + 2
+
+    with monkeypatch.context() as patched:
+        patched.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
+        with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
+            assert conn.execute('SELECT value FROM observations').fetchone()[0] == 'one'
 
     path = tmp_path / 'data/f05.sqlite'
     alias = path.with_suffix('.hardlink')

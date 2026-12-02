@@ -316,7 +316,8 @@ class _WorkflowRunLifecycle:
         self.store.create_run(record, definition, require_active_asset=require_active_asset)
 
         def execute_frozen():
-            return self._execute_frozen_start(record.workflow_run_id, definition, revalidate=concurrency_policy == 'queue')
+            return self._with_bound_claim_retry(record.workflow_run_id, concurrency_policy,
+                lambda: self._execute_frozen_start(record.workflow_run_id, definition, revalidate=concurrency_policy == 'queue'))
 
         if concurrency_policy != 'allow':
             with self.store.execution_lock(record.workflow_run_id):
@@ -359,6 +360,22 @@ class _WorkflowRunLifecycle:
             self.subworkflow_step_executor, self.step_retry_runner, self.watermark_committer, self.dag_scheduler,
             self.unattended_failure_notifier, self.execution_scope,
         )))
+
+    def _with_bound_claim_retry(self, run_id, policy, callback):
+        """持准确资产 claim 的回调只等待同门短探针；同线程重入或换代立即拒绝。"""
+        from .concurrency_policy import _self_identity
+        from .run_store import _RunBusy
+
+        for attempt in range(40):
+            try:
+                return callback()
+            except _RunBusy as exc:
+                if policy == 'allow' or exc.reason_code == 'WORKFLOW_EXECUTION_REENTRANT' or attempt == 39:
+                    raise
+                proof = self.store._read(run_id, 'run.json').get('concurrency_claim') or {}
+                if proof.get('phase') != 'executing' or proof.get('callback_identity') != _self_identity():
+                    raise
+                time.sleep(0.005)
 
     def _execute_frozen_start(self, run_id, definition, *, revalidate):
         from ..conversation.business_access import BusinessError
@@ -411,7 +428,8 @@ class _WorkflowRunLifecycle:
         # 宿主主动认领先核原权限；Worker 领取位置后再核一次最新状态。
         self._authorize_run(record, 'preflight', definition=definition)
         return recover_initial_ticket(self.owner_home, record.workflow_id, run_id,
-            lambda: self._execute_frozen_start(run_id, definition, revalidate=True))
+            lambda: self._with_bound_claim_retry(run_id, 'queue',
+                lambda: self._execute_frozen_start(run_id, definition, revalidate=True)))
 
     # LLM: 业务适配端只接本次宿主注入的观察器；原业务服务继续消费DTO，结构化准入回执由原工具返回。
     # 函数用途: 保留run/resume业务边界的既有强类型返回合同。
@@ -458,18 +476,8 @@ class _WorkflowRunLifecycle:
         # LLM: 参数只捕获本次原运行的显式恢复意图；已持并发claim的worker避让同门等待者的瞬时探针锁，同线程重入仍立即拒绝。
         # 函数用途: 将冻结的恢复请求交给取得claim的原执行器。
         def callback():
-            from .concurrency_policy import _self_identity
-            from .run_store import _RunBusy
-            for attempt in range(40):
-                try:
-                    return self._resume_workflow_run(workflow_run_id, from_step_id, **options)
-                except _RunBusy as exc:
-                    if concurrency_policy == 'allow' or exc.reason_code == 'WORKFLOW_EXECUTION_REENTRANT' or attempt == 39:
-                        raise
-                    proof = (self.store._read(workflow_run_id, 'run.json').get('concurrency_claim') or {})
-                    if proof.get('phase') != 'executing' or proof.get('callback_identity') != _self_identity():
-                        raise
-                    time.sleep(0.005)
+            return self._with_bound_claim_retry(workflow_run_id, concurrency_policy,
+                lambda: self._resume_workflow_run(workflow_run_id, from_step_id, **options))
         original_policy = ((frozen.get('concurrency_claim') or {}).get('record') or {}).get('policy', 'allow')
         if original_policy != 'allow':
             concurrency_policy = original_policy
