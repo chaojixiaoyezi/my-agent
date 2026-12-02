@@ -1182,7 +1182,7 @@ def test_resume_does_not_overwrite_same_inode_new_generation(damaged, monkeypatc
     monkeypatch.setattr(salvage.os, "replace", replace)
     # 单次确定性交错：未受管的新代写者修改同 inode；不得用旧候选盖回。
     with closing(sqlite3.connect(damaged)) as conn:
-        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','2')")
+        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','3')")
         conn.commit()
     current = damaged.read_bytes()
     result = salvage.recover_runtime_database(damaged, expected_identity=identity)
