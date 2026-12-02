@@ -386,7 +386,7 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
 #   观察账的所有写者（观察追加、配对发布、封段）都持该账原写锁整行写入；读者也持同一把锁，才不会把兄弟发布者
 #   正在追加的半行当成坏账（#207）。持锁仍读到的坏行/半行是真实损坏，照旧报错并带记录族与线程键。
 #   普通写者到阈值会把已确认的前缀封存进 archive 段（整份活动账也可能整体移入段里），所以活动账查不到时还要查封存段；
-#   旧回执没有发布准备时的段号下界，只能从新到旧查全部封存段（每个旧键迁移一次）。
+#   旧回执没有发布准备时的段号下界，只能从新到旧逐段打开、找到即停（每个旧键迁移一次），途中缺段则保持未迁移可重试。
 # 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用；非阻塞发布只透传同一把锁的非阻塞语义。
 def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str,
                       *, blocking: bool = True) -> ObservationEvent | None:
@@ -417,29 +417,59 @@ def _find_observation_unlocked(path: Path, thread_id: str, observation_id: str) 
     return ObservationEvent.from_dict(matching[0]) if matching else None
 
 
-# LLM: 调用方必须已持该观察账原写锁。封存段只由写者在同一把锁内整行切出，段内行完整且不可变；按段号从新到旧查，
-#   after_seq 是发布准备时记下的最后封存段号：之后才追加的观察只可能进段号更大的段，旧段不读（不做全历史扫描）。
-#   after_seq 为 None（旧回执或旧版本准备的记录）才查全部段。清单报缺段或封段未完成时覆盖不完整：发布保持待定并抛
-#   可恢复错误，既不追加第二份，也不把有效的封存行判成坏账；段里含该 ID 却解析不出的行才是真实损坏。
-# 函数用途: 在已封存的观察段里按精确 ID 找回配对观察，供发布重试与旧回执迁移使用。
+# 封存覆盖不完整时的可恢复错误文本：发布保持 prepared（旧回执保持未迁移），等覆盖恢复后重试。
+_ARCHIVE_COVERAGE_INCOMPLETE = "wake publication observation archive coverage is incomplete; publication stays prepared"
+
+
+# LLM: 只读封存前沿：优先用清单固定首行（O(1)，不碰任何段）；旧格式清单没有首行，就只读解析整份清单取段号，
+#   同样不 stat 段、不重建、不取锁。清单原子替换，读到的总是某个完整快照；快照偏旧只会让下界偏小（多查新段），
+#   不会漏掉之后才封的段。缺失或读不懂返回 None，由持锁调用方交回完整恢复口（必要时按段重建）。
+# 函数用途: 返回观察账封存清单的（最后已完成段号, 是否有未完成封段）。
+def _archive_frontier(directory: Path) -> tuple[int, bool] | None:
+    header = read_manifest_header(directory)
+    if header is not None:
+        return header["last_seq"], header["pending"] is not None
+    try:
+        with os.fdopen(open_readonly_file_beneath(directory, ("manifest.json",)), "rb") as handle:
+            manifest = json.load(handle)
+        schema, pending = manifest.get("schema"), manifest.get("pending")
+        sequences = [entry["seq"] for entry in manifest["segments"]]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if (schema != "thread_ledger_segments.v1" or any(type(sequence) is not int for sequence in sequences)
+            or sequences != list(range(1, len(sequences) + 1))):
+        return None
+    return len(sequences), pending is not None
+
+
+# LLM: 调用方必须已持该观察账原写锁。封存段只由写者在同一把锁内整行切出，段内行完整且不可变。
+#   after_seq 是发布准备时（观察尚未追加）记下的最后已完成段号：这条观察只可能被封进段号更大的段，所以先用前沿和
+#   下界排除准备之前的段，再核覆盖——旧段缺失与本次发布无关，不能卡住新配对；前沿没超过下界就一个历史段都不碰。
+#   只要求合格区间（after_seq, 前沿] 的段都在：按段号从新到旧逐段打开，找到即停；合格段缺失、封段未完成或前沿
+#   倒退时覆盖不完整：发布保持待定并抛可恢复错误，既不追加第二份，也不把有效的封存行判成坏账。
+#   after_seq 为 None（旧回执或旧版本准备的记录）时合格区间是全部段，同样逐段打开、找到即停、缺段即待定可重试。
+#   段里含该 ID 却解析不出的行才是真实损坏。
+# 函数用途: 在准备之后才封存的观察段里按精确 ID 找回配对观察，供发布重试与旧回执迁移使用。
 def _find_sealed_observation_unlocked(ledger: Path, observation_id: str, *,
                                       after_seq: int | None) -> ObservationEvent | None:
     directory = archive_dir_for(ledger)
     if not directory.exists():
         return None
-    manifest = read_manifest(directory)
-    if manifest.get("load_errors") or manifest.get("pending") is not None:
-        raise RecoverableRuntimeError("wake publication observation archive coverage is incomplete; "
-                                      "publication stays prepared")
+    frontier = _archive_frontier(directory)
+    if frontier is None:
+        manifest = read_manifest(directory)
+        frontier = (manifest["segments"][-1]["seq"] if manifest["segments"] else 0,
+                    manifest.get("pending") is not None)
+    last, pending = frontier
+    lower = 0 if after_seq is None else after_seq
+    if pending or last < lower:
+        raise RecoverableRuntimeError(_ARCHIVE_COVERAGE_INCOMPLETE)
     needle = observation_id.encode("utf-8")
-    for entry in reversed(manifest["segments"]):
-        if after_seq is not None and entry["seq"] <= after_seq:
-            break
+    for sequence in range(last, lower, -1):
         try:
-            handle = os.fdopen(open_readonly_file_beneath(directory, (entry["file"],)), "rb")
+            handle = os.fdopen(open_readonly_file_beneath(directory, (f"seg-{sequence:06d}.jsonl",)), "rb")
         except FileNotFoundError:
-            raise RecoverableRuntimeError("wake publication observation archive coverage is incomplete; "
-                                          "publication stays prepared") from None
+            raise RecoverableRuntimeError(_ARCHIVE_COVERAGE_INCOMPLETE) from None
         matching = []
         with handle:
             for raw in handle:
@@ -451,7 +481,7 @@ def _find_sealed_observation_unlocked(ledger: Path, observation_id: str, *,
                     raise DataCorruptionError("wake publication sealed observation row is unreadable",
                                               record_family="conversation.observations.archive",
                                               invariant="complete_jsonl_rows_in_sealed_segment",
-                                              record_key=f"segment:{entry['seq']}") from exc
+                                              record_key=f"segment:{sequence}") from exc
                 if isinstance(row, dict) and row.get("observation_id") == observation_id:
                     matching.append(row)
         if len(matching) > 1:
@@ -463,15 +493,16 @@ def _find_sealed_observation_unlocked(ledger: Path, observation_id: str, *,
     return None
 
 
-# LLM: 发布准备时（尚未追加观察）读清单固定首行的最后封存段号；没有 archive 目录即 0。首行不可用（旧格式）返回 None，
-#   之后的重试只能查全部封存段。只作查找下界，不授予任何身份或完整性结论。
+# LLM: 发布准备时（尚未追加观察）读封存前沿的最后已完成段号；没有 archive 目录即 0。未完成封段不计入：它只含准备前的行，
+#   撤回后段号还会被下一次封段复用。清单缺失或读不懂返回 None，之后的重试只能查全部封存段。
+#   只作查找下界，不授予任何身份或完整性结论。
 # 函数用途: 记下配对观察追加前观察账已封存到的段号。
 def _sealed_through_seq(storage: ConversationStorage, thread_id: str) -> int | None:
     directory = archive_dir_for(storage.observation_path(thread_id))
     if not directory.exists():
         return 0
-    header = read_manifest_header(directory)
-    return header["last_seq"] if header is not None else None
+    frontier = _archive_frontier(directory)
+    return frontier[0] if frontier is not None else None
 
 
 # 函数用途: 读出发布记录里的封存段号下界；缺失或非法时返回 None（回退为查全部封存段，结果仍精确）。

@@ -8,6 +8,10 @@ legacy v1 receipt whose observation had been sealed was reported as
 ``DataCorruptionError("legacy wake receipt has no complete paired observation")``.
 The seals here are the production ``ObservationStore.append`` seal (a small
 threshold keeps the files small; the protocol is the same as the 8 MiB default).
+The lookup is bounded by the sealed frontier recorded when the publication was
+prepared, and that bound is applied before archive availability is checked: an
+unrelated missing older segment must not stop a new pair, and a new pair with
+no segment sealed since preparation touches no historical segment at all.
 
 #207 R5: the paired install also appended without first finishing a prepared
 seal, which every ordinary observation writer does. After a seal interrupted
@@ -232,3 +236,98 @@ def test_paired_publish_after_an_interrupted_seal_keeps_the_ledger_recoverable(t
     assert signal.observation_id == linked.observation_id
     assert _locations(ledger, linked.observation_id) == {ledger.name: 1}
     assert read_manifest_header(archive_dir_for(ledger))["pending"] is None
+
+
+# 函数用途: 经生产追加、确认与阈值封段路径造出指定数量的封存段；活动账最后只留一条已确认的尾行。
+def _sealed_history(store, thread_id: str, segments: int) -> Path:
+    for index in range(segments):
+        older = store.observations.append({"thread_id": thread_id, "event_type": "status",
+                                           "summary": f"acknowledged history {index}"})
+        store.observations.mark_handled([older.observation_id], now=6.0 + index)
+        tail = _append_and_seal(store, thread_id, f"tail {index}")
+        store.observations.mark_handled([tail.observation_id], now=7.0 + index)
+    directory = archive_dir_for(store.storage.observation_path(thread_id))
+    assert [path.name for path in iter_segment_paths(directory)] == [
+        f"seg-{sequence:06d}.jsonl" for sequence in range(1, segments + 1)]
+    return directory
+
+
+# 函数用途: 分别在段的 stat 接缝与发布查找的打开接缝上记录碰到的历史段文件名（按调用计数，不靠计时）。
+def _record_segment_access(monkeypatch, directory: Path) -> tuple[list[str], list[str]]:
+    stats, opens = [], []
+    real_stamp = thread_ledger_segments.file_stamp
+    real_open = getattr(publication, "open_readonly_file_beneath", None)
+
+    # 清单读取逐段 stat 走这里。
+    def counted_stamp(path, *args, **kwargs):
+        if Path(path).parent == directory and Path(path).name.startswith("seg-"):
+            stats.append(Path(path).name)
+        return real_stamp(path, *args, **kwargs)
+
+    # 发布查找逐段打开走这里。
+    def counted_open(base, parts, *args, **kwargs):
+        if Path(base) == directory and parts[-1].startswith("seg-"):
+            opens.append(parts[-1])
+        return real_open(base, parts, *args, **kwargs)
+
+    monkeypatch.setattr(thread_ledger_segments, "file_stamp", counted_stamp)
+    monkeypatch.setattr(publication, "open_readonly_file_beneath", counted_open, raising=False)
+    return stats, opens
+
+
+# 函数用途: 准备之后没有新封存段时，新配对不碰任何历史段；与本次发布无关的旧段缺失或旧格式清单也不能卡住新配对。
+#   旧格式清单没有固定首行，写者协议的 recover_pending 照旧走完整恢复口（与每次普通观察追加相同）会 stat 各段，
+#   所以该情形只断言查找不打开任何历史段。
+@pytest.mark.parametrize("history", ["healthy", "oldest_segment_missing", "manifest_without_header_line"])
+def test_new_pairs_publish_without_touching_older_segments(tmp_path, monkeypatch, history):
+    store, thread = _parent(tmp_path)
+    ledger = store.storage.observation_path(thread.thread_id)
+    directory = _sealed_history(store, thread.thread_id, 3)
+    if history == "oldest_segment_missing":
+        (directory / "seg-000001.jsonl").rename(tmp_path / "saved-older-copy")
+    elif history == "manifest_without_header_line":
+        manifest = directory / "manifest.json"
+        manifest.write_text(json.dumps(json.loads(manifest.read_text(encoding="utf-8"))), encoding="utf-8")
+        assert read_manifest_header(directory) is None
+    stats, opens = _record_segment_access(monkeypatch, directory)
+
+    published = []
+    for child in ("child-a", "child-b"):
+        observation, wake = _completion(thread.thread_id, child)
+        linked, signal = store.wakes.append_observation(observation, wake)
+        record = json.loads(store.storage.wake_dedupe_path(thread.thread_id, wake["dedupe_key"]).read_text())
+        published.append((linked.observation_id, signal.observation_id, record["phase"],
+                          record["observation_sealed_through_seq"]))
+    assert opens == []
+    if history != "manifest_without_header_line":
+        assert stats == []
+    monkeypatch.undo()
+
+    for linked_id, signal_id, phase, bound in published:
+        assert signal_id == linked_id and phase == "published" and bound == 3
+        assert _locations(ledger, linked_id) == {ledger.name: 1}
+
+
+# 函数用途: 真实重试只要求准备之后的合格段都在：原行封在段 3，准备前就有的段 1 缺失也照样找回原行、只打开段 3。
+def test_retry_needs_only_segments_sealed_after_preparation(tmp_path, monkeypatch):
+    store, thread = _parent(tmp_path)
+    ledger = store.storage.observation_path(thread.thread_id)
+    directory = _sealed_history(store, thread.thread_id, 2)
+    observation, wake = _completion(thread.thread_id, "child-a")
+    frozen = _publish_with_failed_receipt(store, monkeypatch, observation, wake)
+    observation_id = frozen["observation"]["observation_id"]
+    assert frozen["observation_sealed_through_seq"] == 2
+    store.observations.mark_handled([observation_id], now=25.0)
+    _append_and_seal(store, thread.thread_id, "next")
+    assert _locations(ledger, observation_id) == {"seg-000003.jsonl": 1}
+    (directory / "seg-000001.jsonl").rename(tmp_path / "saved-older-copy")
+    stats, opens = _record_segment_access(monkeypatch, directory)
+
+    returned, signal = ConversationStore(store.storage.root).wakes.append_observation(observation, wake)
+    assert stats == [] and opens == ["seg-000003.jsonl"]
+    monkeypatch.undo()
+
+    assert returned.observation_id == observation_id and signal.observation_id == observation_id
+    assert _locations(ledger, observation_id) == {"seg-000003.jsonl": 1}
+    record = json.loads(store.storage.wake_dedupe_path(thread.thread_id, wake["dedupe_key"]).read_text())
+    assert record["phase"] == "published"
