@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
@@ -78,15 +79,27 @@ class RuntimeGenerationAdoptionError(ValueError):
         self.half_adopted = bool(half_adopted)
 
 
+# 模块级缓存解释器目录描述符能力，避免每次调用在函数体内查询 os.supports_dir_fd。
+_DIR_FD_SUPPORTED = (
+    os.name != "nt"
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.listdir in getattr(os, "supports_dir_fd", {os.listdir})
+    and bool(getattr(os, "O_NOFOLLOW", 0))
+    and bool(getattr(os, "O_DIRECTORY", 0))
+)
+
+
 def _supports_dir_fd() -> bool:
-    return (
-        os.name != "nt"
-        and os.open in os.supports_dir_fd
-        and os.stat in os.supports_dir_fd
-        and os.listdir in getattr(os, "supports_dir_fd", {os.listdir})
-        and bool(getattr(os, "O_NOFOLLOW", 0))
-        and bool(getattr(os, "O_DIRECTORY", 0))
-    )
+    return _DIR_FD_SUPPORTED
+
+
+def _lstat_optional(path: Path | str) -> os.stat_result | None:
+    """用 os.lstat 检查可选路径是否存在；仅 ENOENT 返回 None，保留 EACCES 等真实错误。"""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
 
 
 def _open_dir_nofollow(root: Path, parts: tuple[str, ...]) -> int | None:
@@ -189,7 +202,7 @@ def _append_owner_targets(
         )
     # 兼容个别历史 owner home 下的 data/runtime.db 与 workspace/runtime/workspaces/*/runtime.db
     legacy_data_db = owner_home / "data" / RUNTIME_DB_FILENAME
-    if os.path.lexists(legacy_data_db):
+    if _lstat_optional(legacy_data_db) is not None:
         data_key = legacy_data_db.resolve(strict=False)
         if data_key not in seen_dbs:
             seen_dbs.add(data_key)
@@ -202,7 +215,7 @@ def _append_owner_targets(
                 )
             )
     ws_parent = owner_home / "workspace" / "runtime" / "workspaces"
-    if os.path.lexists(ws_parent):
+    if _lstat_optional(ws_parent) is not None:
         scopes = _scan_dir_children(
             owner_home,
             ("workspace", "runtime", "workspaces"),
@@ -211,7 +224,7 @@ def _append_owner_targets(
         for ws_name in scopes:
             ws_dir = ws_parent / ws_name
             ws_db = ws_dir / RUNTIME_DB_FILENAME
-            if os.path.lexists(ws_db):
+            if _lstat_optional(ws_db) is not None:
                 ws_key = ws_db.resolve(strict=False)
                 if ws_key not in seen_dbs:
                     seen_dbs.add(ws_key)
@@ -234,22 +247,28 @@ def discover_runtime_db_targets(
     raw_str = str(home_root)
     if not raw_str or "\x00" in raw_str:
         raise _AdoptionFailure("PATH_INVALID", "数据根目录路径无效。")
-    if not os.path.lexists(home_root):
-        return []
     try:
         root_fd = _open_dir_nofollow(home_root, ())
         if root_fd is not None:
             os.close(root_fd)
+    except FileNotFoundError:
+        return []
     except NoFollowPathError as exc:
         raise _AdoptionFailure(
             "PATH_SYMLINK_ESCAPE_BLOCKED",
             f"数据根目录 {home_root} 不是安全的真实普通目录。",
             reason="root_symlink",
         ) from exc
+    except PermissionError as exc:
+        raise _AdoptionFailure(
+            "OWNER_SCOPE_UNAVAILABLE",
+            f"数据根目录 {home_root} 或其父目录无访问权限（{type(exc).__name__}，errno={exc.errno}），无法验证运行库。",
+            reason="root_permission_denied",
+        ) from exc
     except OSError as exc:
         raise _AdoptionFailure(
             "OWNER_SCOPE_UNAVAILABLE",
-            f"无法安全访问数据根目录 {home_root}（{type(exc).__name__}）。",
+            f"无法安全访问数据根目录 {home_root}（{type(exc).__name__}，errno={exc.errno}）。",
             reason="root_unreadable",
         ) from exc
 
@@ -258,7 +277,7 @@ def discover_runtime_db_targets(
 
     # 若历史部署在数据根目录直放了 runtime.db，同样纳入代际核对。
     root_direct_db = runtime_db_path(home_root)
-    if os.path.lexists(root_direct_db):
+    if _lstat_optional(root_direct_db) is not None:
         seen_dbs.add(root_direct_db.resolve(strict=False))
         targets.append(
             RuntimeDbAdoptionTarget(
@@ -272,7 +291,7 @@ def discover_runtime_db_targets(
     # 先登记配置主 owner（如有）与默认 local/main，确保基础运行库必被核对。
     if primary_identity is not None:
         primary_home = resolve_owner_home(home_root, primary_identity).home_dir
-        if os.path.lexists(primary_home):
+        if _lstat_optional(primary_home) is not None:
             _append_owner_targets(
                 targets,
                 seen_dbs,
@@ -281,7 +300,7 @@ def discover_runtime_db_targets(
                 scope="primary",
             )
     main_home = resolve_owner_home(home_root, OwnerIdentity.local_main()).home_dir
-    if os.path.lexists(main_home):
+    if _lstat_optional(main_home) is not None:
         _append_owner_targets(
             targets,
             seen_dbs,
@@ -309,7 +328,7 @@ def discover_runtime_db_targets(
                 continue
             if entry == "users":
                 legacy_users_dir = home_root / "owners" / "local" / "users"
-                if os.path.lexists(runtime_db_path(legacy_users_dir)):
+                if _lstat_optional(runtime_db_path(legacy_users_dir)) is not None:
                     _append_owner_targets(
                         targets, seen_dbs, owner_label="local/users", owner_home=legacy_users_dir, scope="owner"
                     )
@@ -424,7 +443,7 @@ def _probe_wal_shm_unlocked(db_path: Path) -> None:
     if os.name == "nt":
         return
     shm_path = Path(f"{db_path}-shm")
-    if not os.path.lexists(shm_path):
+    if _lstat_optional(shm_path) is None:
         return
     if not os.access(shm_path, os.R_OK | os.W_OK):
         return
@@ -483,7 +502,7 @@ def _verify_db_target_files(target: RuntimeDbAdoptionTarget) -> bool:
             else:
                 db_stat = os.lstat(db_path)
         except FileNotFoundError:
-            if os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+            if _lstat_optional(f"{db_path}{SALVAGE_REQUEST_SUFFIX}") is not None:
                 raise _AdoptionFailure(
                     "RUNTIME_DB_RECOVERY_REQUIRED",
                     f"owner {target.owner} 缺少 runtime.db 但存在未完成的损坏抢救标记。",
@@ -528,7 +547,7 @@ def _verify_db_target_files(target: RuntimeDbAdoptionTarget) -> bool:
             reason="unsafe_sidecar_file",
         ) from exc
 
-    if os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+    if _lstat_optional(f"{db_path}{SALVAGE_REQUEST_SUFFIX}") is not None:
         raise _AdoptionFailure(
             "RUNTIME_DB_RECOVERY_REQUIRED",
             f"owner {target.owner} 的 runtime.db 存在损坏抢救标记，请先离线抢救后再升级。",
@@ -687,7 +706,10 @@ def _inspect_target(target: RuntimeDbAdoptionTarget) -> tuple[dict[str, Any], bo
                 pass
             _probe_wal_shm_unlocked(db_path)
 
-            wal_without_shm = os.path.lexists(f"{db_path}-wal") and not os.path.lexists(f"{db_path}-shm")
+            wal_without_shm = (
+                _lstat_optional(f"{db_path}-wal") is not None
+                and _lstat_optional(f"{db_path}-shm") is None
+            )
             if wal_without_shm:
                 conn_ctx = closing(
                     open_budgeted_sqlite(
@@ -903,27 +925,287 @@ def _summarize_counts(records: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _prior_partial_state(state_path: Path | None) -> bool:
-    if state_path is None or not os.path.lexists(state_path):
-        return False
+def _empty_release_identity() -> dict[str, Any]:
+    return {
+        "present": False,
+        "version": "",
+        "release_dir": "",
+        "link_target": "",
+        "manifest_sha256": "",
+        "commit": "",
+        "has_gen2_capability": False,
+    }
+
+
+def _release_has_gen2_capability(resolved_dir: Path, manifest: Mapping[str, Any]) -> bool:
+    raw_gen = manifest.get("runtime_db_schema_generation")
+    if isinstance(raw_gen, (int, float)) and not isinstance(raw_gen, bool) and int(raw_gen) >= 2:
+        return True
+    protocols = manifest.get("protocols")
+    if isinstance(protocols, Mapping):
+        proto_gen = protocols.get("runtime_db_generation")
+        if isinstance(proto_gen, (int, float)) and not isinstance(proto_gen, bool) and int(proto_gen) >= 2:
+            return True
+    lib_dir = resolved_dir / "runtime" / "lib"
+    if _lstat_optional(lib_dir) is not None:
+        for pattern in (
+            "python3.*/site-packages/agent_py_agent/agent/runtime_db/offline_generation_adoption.pyc",
+            "python3.*/site-packages/agent_py_agent/agent/runtime_db/offline_generation_adoption.py",
+        ):
+            if any(lib_dir.glob(pattern)):
+                return True
+    return False
+
+
+def inspect_release_identity(
+    release_path: Path | None,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """只读核验发行链接或版本目录的不可变身份与代际兼容能力。"""
+    if release_path is None:
+        return _empty_release_identity()
+    st = _lstat_optional(release_path)
+    if st is None:
+        return _empty_release_identity()
+    link_target = ""
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            link_target = os.readlink(release_path)
+        except OSError:
+            return _empty_release_identity()
     try:
+        resolved = release_path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return _empty_release_identity()
+    manifest_path = resolved / "release.json"
+    if _lstat_optional(manifest_path) is None:
+        return _empty_release_identity()
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        parsed = json.loads(manifest_bytes.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return _empty_release_identity()
+    if not isinstance(parsed, dict):
+        return _empty_release_identity()
+    if manifest is not None and isinstance(manifest, Mapping):
+        expected_ver = str(manifest.get("version") or "")
+        if expected_ver and str(parsed.get("version") or "") != expected_ver:
+            return _empty_release_identity()
+    version = str(parsed.get("version") or resolved.name)
+    if resolved.parent.name == "releases" and resolved.name != version:
+        return _empty_release_identity()
+    return {
+        "present": True,
+        "version": version,
+        "release_dir": resolved.name,
+        "link_target": link_target,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "commit": str(parsed.get("commit") or parsed.get("base_commit") or ""),
+        "has_gen2_capability": _release_has_gen2_capability(resolved, parsed),
+    }
+
+
+def _normalize_release_identity(identity: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(identity, Mapping) or not identity.get("version"):
+        return _empty_release_identity()
+    return {
+        "present": bool(identity.get("present", True)),
+        "version": str(identity.get("version") or ""),
+        "release_dir": str(identity.get("release_dir") or identity.get("version") or ""),
+        "link_target": str(identity.get("link_target") or ""),
+        "manifest_sha256": str(identity.get("manifest_sha256") or ""),
+        "commit": str(identity.get("commit") or ""),
+        "has_gen2_capability": bool(identity.get("has_gen2_capability", False)),
+    }
+
+
+def _same_release(left: Mapping[str, Any] | None, right: Mapping[str, Any] | None) -> bool:
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        return False
+    left_ver = str(left.get("version") or "")
+    right_ver = str(right.get("version") or "")
+    if not left_ver or left_ver != right_ver:
+        return False
+    left_sha = str(left.get("manifest_sha256") or "")
+    right_sha = str(right.get("manifest_sha256") or "")
+    if left_sha and right_sha and left_sha != right_sha:
+        return False
+    return True
+
+
+def _merge_compatible_releases(
+    existing: Sequence[Mapping[str, Any]] | None,
+    *additions: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*(existing or ()), *additions]:
+        norm = _normalize_release_identity(item)
+        if not norm["present"] or not norm["version"]:
+            continue
+        key = (norm["version"], norm["manifest_sha256"])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(norm)
+    return merged
+
+
+def _is_release_compatible(
+    identity: Mapping[str, Any] | None,
+    compatible_releases: Sequence[Mapping[str, Any]],
+    *,
+    candidate_release: Mapping[str, Any] | None = None,
+) -> bool:
+    if not isinstance(identity, Mapping) or not identity.get("present") or not identity.get("version"):
+        return False
+    if identity.get("has_gen2_capability"):
+        return True
+    if candidate_release is not None and _same_release(identity, candidate_release):
+        return True
+    return any(_same_release(identity, item) for item in compatible_releases)
+
+
+def _infer_current_link(state_path: Path | None, current_link_path: Path | None) -> Path | None:
+    if current_link_path is not None:
+        return current_link_path
+    if state_path is None:
+        return None
+    candidate = state_path.parent / "current"
+    try:
+        if _lstat_optional(candidate) is not None:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _load_prior_context(
+    state_path: Path | None,
+    *,
+    current_link_path: Path | None = None,
+) -> dict[str, Any]:
+    context: dict[str, Any] = {
+        "payload": None,
+        "corrupt": False,
+        "prior_data_partial": False,
+        "prior_data_committed": False,
+        "prior_activation_pending": False,
+        "prior_previous_release": None,
+        "prior_candidate_release": None,
+        "compatible_releases": [],
+        "reconciled_current": None,
+    }
+    if state_path is None:
+        return context
+    try:
+        if _lstat_optional(state_path) is None:
+            return context
         payload = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return True
+        context["corrupt"] = True
+        context["prior_data_partial"] = True
+        context["prior_activation_pending"] = True
+        return context
     if not isinstance(payload, dict):
-        return True
+        context["corrupt"] = True
+        context["prior_data_partial"] = True
+        context["prior_activation_pending"] = True
+        return context
+    context["payload"] = payload
     if payload.get("schema") != ADOPTION_RECEIPT_SCHEMA:
-        return False
+        return context
+
+    compatible = _merge_compatible_releases(payload.get("compatible_releases"))
     phase = payload.get("phase")
     state = payload.get("state")
     effect = payload.get("effect_outcome")
-    if phase in {"in_progress", "partial"} or state == "partial" or effect == "partial":
-        return True
-    if state != "completed" and (
-        effect == "committed" or any(row.get("status") == "adopted" for row in payload.get("owners", ()) if isinstance(row, dict))
-    ):
-        return True
-    return False
+    data_adoption = payload.get("data_adoption") if isinstance(payload.get("data_adoption"), dict) else {}
+    activation = payload.get("activation") if isinstance(payload.get("activation"), dict) else None
+
+    prior_data_partial = (
+        phase in {"in_progress", "partial"}
+        or state == "partial"
+        or effect == "partial"
+        or data_adoption.get("state") in {"in_progress", "partial"}
+    )
+    prior_data_committed = (
+        effect == "committed"
+        or data_adoption.get("effect_outcome") == "committed"
+        or any(row.get("status") == "adopted" for row in payload.get("owners", ()) if isinstance(row, dict))
+    )
+    context["prior_data_partial"] = prior_data_partial
+    context["prior_data_committed"] = prior_data_committed
+
+    inferred_current = _infer_current_link(state_path, current_link_path)
+    actual_current = inspect_release_identity(inferred_current) if inferred_current is not None else _empty_release_identity()
+
+    if activation is not None:
+        act_state = str(activation.get("state") or "")
+        prev_rel = activation.get("previous_release") or payload.get("previous_release")
+        cand_rel = activation.get("candidate_release") or payload.get("candidate_release")
+        context["prior_previous_release"] = prev_rel if isinstance(prev_rel, Mapping) else None
+        context["prior_candidate_release"] = cand_rel if isinstance(cand_rel, Mapping) else None
+        if act_state == "completed":
+            if activation.get("required"):
+                compatible = _merge_compatible_releases(
+                    compatible,
+                    activation.get("verified_current") or context["prior_candidate_release"],
+                )
+            context["prior_activation_pending"] = prior_data_partial
+        elif act_state == "pending" or prior_data_partial or (prior_data_committed and act_state != "not_required"):
+            if (
+                not prior_data_partial
+                and actual_current["present"]
+                and _is_release_compatible(
+                    actual_current,
+                    compatible,
+                    candidate_release=context["prior_candidate_release"],
+                )
+            ):
+                if context["prior_candidate_release"] is not None and _same_release(
+                    actual_current, context["prior_candidate_release"]
+                ):
+                    compatible = _merge_compatible_releases(compatible, actual_current)
+                    context["reconciled_current"] = actual_current
+                context["prior_activation_pending"] = False
+            else:
+                context["prior_activation_pending"] = True
+        else:
+            context["prior_activation_pending"] = prior_data_partial
+    else:
+        # 历史无 activation 字段回执：保留已切换成功的完成态，仅对未完成或 current 未切换的已提交回执阻断。
+        if prior_data_partial or (state != "completed" and prior_data_committed):
+            context["prior_activation_pending"] = True
+        elif state == "completed" and prior_data_committed:
+            hist_ver = str(payload.get("release_version") or "")
+            if hist_ver and inferred_current is not None:
+                if actual_current["present"] and (
+                    actual_current["version"] == hist_ver or _is_release_compatible(actual_current, compatible)
+                ):
+                    compatible = _merge_compatible_releases(compatible, actual_current)
+                    context["prior_activation_pending"] = False
+                else:
+                    context["prior_activation_pending"] = True
+                    context["prior_previous_release"] = actual_current if actual_current["present"] else None
+                    context["prior_candidate_release"] = {
+                        "present": True,
+                        "version": hist_ver,
+                        "release_dir": hist_ver,
+                        "link_target": "",
+                        "manifest_sha256": "",
+                        "commit": "",
+                        "has_gen2_capability": True,
+                    }
+
+    context["compatible_releases"] = compatible
+    return context
+
+
+def _prior_partial_state(state_path: Path | None) -> bool:
+    ctx = _load_prior_context(state_path)
+    return bool(ctx["corrupt"] or ctx["prior_data_partial"] or ctx["prior_activation_pending"])
 
 
 def _persist_receipt(state_path: Path | None, receipt: dict[str, Any]) -> None:
@@ -945,8 +1227,37 @@ def _build_receipt(
     owners: list[dict[str, Any]],
     started_at: float,
     completed_at: float | None = None,
+    previous_release: Mapping[str, Any] | None = None,
+    candidate_release: Mapping[str, Any] | None = None,
+    compatible_releases: Sequence[Mapping[str, Any]] = (),
+    data_adoption_state: str | None = None,
+    activation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
+    counts = _summarize_counts(owners)
+    norm_prev = _normalize_release_identity(previous_release)
+    norm_cand = _normalize_release_identity(candidate_release)
+    if not norm_cand["version"] and release_version:
+        norm_cand = {
+            **_empty_release_identity(),
+            "present": True,
+            "version": str(release_version),
+            "release_dir": str(release_version),
+        }
+    resolved_data_state = data_adoption_state or (
+        "completed" if state in {"completed", "awaiting_activation"} else state
+    )
+    act_payload = dict(activation) if isinstance(activation, Mapping) else {
+        "state": "not_required",
+        "required": False,
+        "required_generation": None,
+        "previous_release": norm_prev,
+        "candidate_release": norm_cand,
+        "verified_current": None,
+        "recovery_action": "",
+        "last_error": "",
+        "settled_at": None,
+    }
     return {
         "schema": ADOPTION_RECEIPT_SCHEMA,
         "phase": phase,
@@ -956,8 +1267,21 @@ def _build_receipt(
         "effect_outcome": effect_outcome,
         "error_code": error_code,
         "next_action": next_action,
-        "counts": _summarize_counts(owners),
+        "counts": counts,
         "owners": owners,
+        "previous_release": norm_prev,
+        "candidate_release": norm_cand,
+        "compatible_releases": _merge_compatible_releases(compatible_releases),
+        "data_adoption": {
+            "state": resolved_data_state,
+            "effect_outcome": effect_outcome,
+            "adopted": counts["adopted"],
+            "verified": counts["verified"],
+            "missing": counts["missing"],
+            "refused": counts["refused"],
+            "pending_adoption": counts["pending_adoption"],
+        },
+        "activation": act_payload,
         "started_at": started_at,
         "updated_at": now,
         "completed_at": completed_at,
@@ -981,6 +1305,92 @@ def _discover_targets_for_roots(
     return sorted(targets, key=lambda item: (item.owner, str(item.db_path)))
 
 
+def _build_activation_payload(
+    *,
+    state: str,
+    required: bool,
+    required_generation: int | None,
+    previous_release: Mapping[str, Any] | None,
+    candidate_release: Mapping[str, Any] | None,
+    verified_current: Mapping[str, Any] | None = None,
+    recovery_action: str = "",
+    last_error: str = "",
+    settled_at: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "state": state,
+        "required": bool(required),
+        "required_generation": required_generation,
+        "previous_release": _normalize_release_identity(previous_release),
+        "candidate_release": _normalize_release_identity(candidate_release),
+        "verified_current": _normalize_release_identity(verified_current) if verified_current is not None else None,
+        "recovery_action": recovery_action,
+        "last_error": last_error,
+        "settled_at": settled_at,
+    }
+
+
+def record_adoption_discovery_error(
+    state_path: Path | None,
+    *,
+    home_root: Path,
+    release_version: str = "",
+    error: BaseException,
+    previous_release: Mapping[str, Any] | None = None,
+    candidate_release: Mapping[str, Any] | None = None,
+    current_link_path: Path | None = None,
+) -> None:
+    """将根解析阶段出现的权限/目录异常落盘为结构化回执并保留未决激活义务。"""
+    started_at = time.time()
+    ctx = _load_prior_context(state_path, current_link_path=current_link_path)
+    effective_previous = ctx["prior_previous_release"] or previous_release
+    if ctx["prior_data_partial"] or ctx["prior_activation_pending"]:
+        half_adopted = True
+        data_state = "partial" if ctx["prior_data_partial"] else "completed"
+        effect = "partial" if ctx["prior_data_partial"] else "committed"
+        activation = _build_activation_payload(
+            state="pending",
+            required=True,
+            required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+            previous_release=effective_previous,
+            candidate_release=candidate_release or ctx["prior_candidate_release"],
+            recovery_action="fix_root_permissions_and_retry_or_run_offline_rollback",
+            last_error=f"{type(error).__name__}: {error}",
+        )
+    else:
+        half_adopted = False
+        data_state = "refused"
+        effect = "not_started"
+        activation = _build_activation_payload(
+            state="not_required",
+            required=False,
+            required_generation=None,
+            previous_release=effective_previous,
+            candidate_release=candidate_release,
+            recovery_action="fix_root_permissions_and_retry",
+            last_error=f"{type(error).__name__}: {error}",
+        )
+    next_action = f"无法安全读取安装数据配置或根目录（{type(error).__name__}: {error}），已阻止切换。"
+    receipt = _build_receipt(
+        phase="partial" if half_adopted else "refused",
+        state="partial" if half_adopted else "refused",
+        release_version=release_version,
+        home_root=home_root,
+        effect_outcome=effect,
+        error_code="OWNER_SCOPE_UNAVAILABLE",
+        next_action=next_action,
+        owners=[],
+        started_at=started_at,
+        previous_release=effective_previous,
+        candidate_release=candidate_release,
+        compatible_releases=ctx["compatible_releases"],
+        data_adoption_state=data_state,
+        activation=activation,
+    )
+    _persist_receipt(state_path, receipt)
+    raise RuntimeGenerationAdoptionError(next_action, receipt=receipt, half_adopted=half_adopted) from error
+
+
 def adopt_offline_runtime_db_generations(
     home_root: Path | Sequence[Path],
     *,
@@ -989,12 +1399,38 @@ def adopt_offline_runtime_db_generations(
     release_version: str = "",
     raise_on_failure: bool = True,
     on_before_adopt: Callable[[RuntimeDbAdoptionTarget], None] | None = None,
+    previous_release: Mapping[str, Any] | None = None,
+    candidate_release: Mapping[str, Any] | None = None,
+    current_link_path: Path | None = None,
 ) -> dict[str, Any]:
     """停写升级切换前核对并接管全部既有 owner 的 runtime.db 外置结果代际。"""
     roots = [Path(home_root)] if isinstance(home_root, (str, Path)) else [Path(item) for item in home_root]
     primary_root = roots[0] if roots else Path()
     started_at = time.time()
-    prior_partial = _prior_partial_state(state_path)
+    ctx = _load_prior_context(state_path, current_link_path=current_link_path)
+    prior_partial = bool(ctx["prior_data_partial"])
+    prior_committed = bool(ctx["prior_data_committed"])
+    prior_activation_pending = bool(ctx["prior_activation_pending"])
+    compatible_releases = list(ctx["compatible_releases"])
+
+    if previous_release is None and current_link_path is not None:
+        previous_release = inspect_release_identity(current_link_path)
+    effective_previous = (
+        ctx["prior_previous_release"]
+        if (prior_activation_pending and ctx["prior_previous_release"] is not None)
+        else previous_release
+    )
+    effective_candidate = candidate_release if candidate_release is not None else (
+        {
+            **_empty_release_identity(),
+            "present": bool(release_version),
+            "version": str(release_version or ""),
+            "release_dir": str(release_version or ""),
+        }
+        if release_version
+        else _empty_release_identity()
+    )
+    installer_managed = candidate_release is not None or current_link_path is not None
 
     # 阶段 0：完整枚举全部基础与各类 owner 运行库。
     try:
@@ -1005,17 +1441,40 @@ def adopt_offline_runtime_db_generations(
             f"owner 枚举失败（{type(exc).__name__}），已阻止升级。",
             reason="enumeration_error",
         )
-        half_adopted = prior_partial
+        half_adopted = prior_partial or prior_activation_pending
+        if prior_partial:
+            effect = "partial"
+            data_state = "partial"
+        elif prior_activation_pending or prior_committed:
+            effect = "committed" if prior_committed else "partial"
+            data_state = "completed" if prior_committed and not prior_partial else "partial"
+        else:
+            effect = "not_started"
+            data_state = "refused"
+        activation = _build_activation_payload(
+            state="pending" if half_adopted else "not_required",
+            required=half_adopted,
+            required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS if half_adopted else None,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            recovery_action="retry_install_after_fixing_discovery_or_run_offline_rollback" if half_adopted else "",
+            last_error=f"{failure.error_code}: {failure.next_action}",
+        )
         receipt = _build_receipt(
             phase="partial" if half_adopted else "refused",
             state="partial" if half_adopted else "refused",
             release_version=release_version,
             home_root=primary_root,
-            effect_outcome="partial" if half_adopted else "not_started",
+            effect_outcome=effect,
             error_code=failure.error_code,
             next_action=failure.next_action,
             owners=[],
             started_at=started_at,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            compatible_releases=compatible_releases,
+            data_adoption_state=data_state,
+            activation=activation,
         )
         _persist_receipt(state_path, receipt)
         if raise_on_failure:
@@ -1034,17 +1493,40 @@ def adopt_offline_runtime_db_generations(
     refused_rows = [row for row in records if row.get("status") == "refused"]
     if refused_rows:
         first = refused_rows[0]
-        half_adopted = prior_partial
+        half_adopted = prior_partial or prior_activation_pending
+        if prior_partial:
+            effect = "partial"
+            data_state = "partial"
+        elif prior_activation_pending or prior_committed:
+            effect = "committed" if prior_committed else "partial"
+            data_state = "completed" if prior_committed and not prior_partial else "partial"
+        else:
+            effect = "not_started"
+            data_state = "refused"
+        activation = _build_activation_payload(
+            state="pending" if half_adopted else "not_required",
+            required=half_adopted,
+            required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS if half_adopted else None,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            recovery_action="retry_install_or_run_offline_rollback" if half_adopted else "",
+            last_error=f"{first.get('error_code')}: {first.get('next_action')}",
+        )
         receipt = _build_receipt(
             phase="partial" if half_adopted else "refused",
             state="partial" if half_adopted else "refused",
             release_version=release_version,
             home_root=primary_root,
-            effect_outcome="partial" if half_adopted else "not_started",
+            effect_outcome=effect,
             error_code=str(first.get("error_code") or "STORE_UNAVAILABLE"),
             next_action=str(first.get("next_action") or ""),
             owners=records,
             started_at=started_at,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            compatible_releases=compatible_releases,
+            data_adoption_state=data_state,
+            activation=activation,
         )
         _persist_receipt(state_path, receipt)
         if raise_on_failure:
@@ -1056,34 +1538,120 @@ def adopt_offline_runtime_db_generations(
         return receipt
 
     if not pending_indices:
-        effect = "committed" if prior_partial else "not_started"
+        # 零新升代分支：严禁覆盖先前尚未激活的已提交升代义务。
+        if prior_activation_pending or prior_partial:
+            effect = "committed"
+            if installer_managed:
+                activation = _build_activation_payload(
+                    state="pending",
+                    required=True,
+                    required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+                    previous_release=effective_previous,
+                    candidate_release=effective_candidate,
+                    recovery_action="publish_compatible_current_or_run_offline_rollback",
+                )
+                receipt = _build_receipt(
+                    phase="awaiting_activation",
+                    state="awaiting_activation",
+                    release_version=release_version,
+                    home_root=primary_root,
+                    effect_outcome=effect,
+                    error_code="",
+                    next_action="运行库代际接管已提交，等待发布并验证兼容新版本后激活。",
+                    owners=records,
+                    started_at=started_at,
+                    previous_release=effective_previous,
+                    candidate_release=effective_candidate,
+                    compatible_releases=compatible_releases,
+                    data_adoption_state="completed",
+                    activation=activation,
+                )
+                _persist_receipt(state_path, receipt)
+                return receipt
+            receipt = _build_receipt(
+                phase="completed",
+                state="completed",
+                release_version=release_version,
+                home_root=primary_root,
+                effect_outcome=effect,
+                error_code="",
+                next_action="",
+                owners=records,
+                started_at=started_at,
+                completed_at=time.time(),
+                previous_release=effective_previous,
+                candidate_release=effective_candidate,
+                compatible_releases=compatible_releases,
+                data_adoption_state="completed",
+                activation=_build_activation_payload(
+                    state="completed",
+                    required=True,
+                    required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+                    previous_release=effective_previous,
+                    candidate_release=effective_candidate,
+                    settled_at=time.time(),
+                ),
+            )
+            _persist_receipt(state_path, receipt)
+            return receipt
+
+        if ctx["reconciled_current"] is not None:
+            compatible_releases = _merge_compatible_releases(compatible_releases, ctx["reconciled_current"])
+        prev_compatible = _is_release_compatible(effective_previous, compatible_releases)
         receipt = _build_receipt(
             phase="completed",
             state="completed",
             release_version=release_version,
             home_root=primary_root,
-            effect_outcome=effect,
+            effect_outcome="not_started",
             error_code="",
             next_action="",
             owners=records,
             started_at=started_at,
             completed_at=time.time(),
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            compatible_releases=compatible_releases,
+            data_adoption_state="completed",
+            activation=_build_activation_payload(
+                state="not_required",
+                required=False,
+                required_generation=None,
+                previous_release=effective_previous,
+                candidate_release=effective_candidate,
+                verified_current=ctx["reconciled_current"],
+                recovery_action="",
+                settled_at=time.time() if prev_compatible else None,
+            ),
         )
         _persist_receipt(state_path, receipt)
         return receipt
 
-    # 阶段 2：逐 owner 原子写入代际 2；每条立即落盘进度，异常/中断均保留准确半采用状态。
+    # 阶段 2：先落盘旧版本/候选身份与待激活义务，再逐 owner 原子写入代际 2。
     adopted_this_run = False
+    pre_mutation_activation = _build_activation_payload(
+        state="pending",
+        required=True,
+        required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+        previous_release=effective_previous,
+        candidate_release=effective_candidate,
+        recovery_action="complete_adoption_and_publish_compatible_current",
+    )
     in_progress_receipt = _build_receipt(
         phase="in_progress",
         state="partial",
         release_version=release_version,
         home_root=primary_root,
-        effect_outcome="partial" if prior_partial else "not_started",
+        effect_outcome="partial" if (prior_partial or prior_committed or prior_activation_pending) else "not_started",
         error_code="",
         next_action="正在逐 owner 执行 runtime.db 代际接管。",
         owners=records,
         started_at=started_at,
+        previous_release=effective_previous,
+        candidate_release=effective_candidate,
+        compatible_releases=compatible_releases,
+        data_adoption_state="in_progress",
+        activation=pre_mutation_activation,
     )
     _persist_receipt(state_path, in_progress_receipt)
 
@@ -1096,16 +1664,22 @@ def adopt_offline_runtime_db_generations(
             records[idx] = updated
             if updated.get("status") == "adopted":
                 adopted_this_run = True
+            has_committed_data = adopted_this_run or prior_partial or prior_committed or prior_activation_pending
             progress = _build_receipt(
                 phase="in_progress",
                 state="partial",
                 release_version=release_version,
                 home_root=primary_root,
-                effect_outcome="partial" if (adopted_this_run or prior_partial) else "not_started",
+                effect_outcome="partial" if has_committed_data else "not_started",
                 error_code="",
                 next_action="正在逐 owner 执行 runtime.db 代际接管。",
                 owners=records,
                 started_at=started_at,
+                previous_release=effective_previous,
+                candidate_release=effective_candidate,
+                compatible_releases=compatible_releases,
+                data_adoption_state="in_progress",
+                activation=pre_mutation_activation,
             )
             _persist_receipt(state_path, progress)
         except BaseException as exc:
@@ -1126,7 +1700,16 @@ def adopt_offline_runtime_db_generations(
                 error_code=failure.error_code,
                 next_action=failure.next_action,
             )
-            half_adopted = adopted_this_run or prior_partial
+            half_adopted = adopted_this_run or prior_partial or prior_committed or prior_activation_pending
+            failed_activation = _build_activation_payload(
+                state="pending" if half_adopted else "not_required",
+                required=half_adopted,
+                required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS if half_adopted else None,
+                previous_release=effective_previous,
+                candidate_release=effective_candidate,
+                recovery_action="retry_install_or_run_offline_rollback" if half_adopted else "",
+                last_error=f"{failure.error_code}: {failure.next_action}",
+            )
             failed_receipt = _build_receipt(
                 phase="partial" if half_adopted else "refused",
                 state="partial" if half_adopted else "refused",
@@ -1137,6 +1720,11 @@ def adopt_offline_runtime_db_generations(
                 next_action=failure.next_action,
                 owners=records,
                 started_at=started_at,
+                previous_release=effective_previous,
+                candidate_release=effective_candidate,
+                compatible_releases=compatible_releases,
+                data_adoption_state="partial" if half_adopted else "refused",
+                activation=failed_activation,
             )
             _persist_receipt(state_path, failed_receipt)
             if not is_normal_exc:
@@ -1149,7 +1737,45 @@ def adopt_offline_runtime_db_generations(
                 ) from exc
             return failed_receipt
 
-    final_effect = "committed" if (adopted_this_run or prior_partial) else "not_started"
+    final_effect = "committed" if (adopted_this_run or prior_partial or prior_committed or prior_activation_pending) else "not_started"
+    needs_activation = installer_managed and final_effect == "committed"
+    if needs_activation:
+        pending_activation = _build_activation_payload(
+            state="pending",
+            required=True,
+            required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            recovery_action="publish_compatible_current_or_run_offline_rollback",
+        )
+        awaiting_receipt = _build_receipt(
+            phase="awaiting_activation",
+            state="awaiting_activation",
+            release_version=release_version,
+            home_root=primary_root,
+            effect_outcome=final_effect,
+            error_code="",
+            next_action="运行库代际接管已提交，等待原子切换并验证 current 指向兼容新版本后激活。",
+            owners=records,
+            started_at=started_at,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            compatible_releases=compatible_releases,
+            data_adoption_state="completed",
+            activation=pending_activation,
+        )
+        _persist_receipt(state_path, awaiting_receipt)
+        return awaiting_receipt
+
+    settled_activation = _build_activation_payload(
+        state="completed" if final_effect == "committed" else "not_required",
+        required=final_effect == "committed",
+        required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS if final_effect == "committed" else None,
+        previous_release=effective_previous,
+        candidate_release=effective_candidate,
+        recovery_action="",
+        settled_at=time.time(),
+    )
     completed_receipt = _build_receipt(
         phase="completed",
         state="completed",
@@ -1161,16 +1787,190 @@ def adopt_offline_runtime_db_generations(
         owners=records,
         started_at=started_at,
         completed_at=time.time(),
+        previous_release=effective_previous,
+        candidate_release=effective_candidate,
+        compatible_releases=compatible_releases,
+        data_adoption_state="completed",
+        activation=settled_activation,
     )
     _persist_receipt(state_path, completed_receipt)
     return completed_receipt
 
 
-def adoption_state_blocks_old_resume(state_path: Path | None, error: BaseException | None = None) -> bool:
-    """判断失败是否已形成半采用状态；此时严禁重启旧版本服务继续接流。"""
+def verify_and_settle_release_activation(
+    state_path: Path,
+    *,
+    current_link_path: Path,
+    candidate_release: Mapping[str, Any] | None = None,
+    release_version: str = "",
+) -> dict[str, Any]:
+    """在 current 原子发布后核验目标发行身份与兼容能力，并幂等结清激活义务。"""
+    payload = load_adoption_receipt(state_path)
+    if payload is None or payload.get("schema") != ADOPTION_RECEIPT_SCHEMA:
+        raise ValueError("缺少有效的运行库代际接管回执，无法结清激活状态。")
+    actual_current = inspect_release_identity(current_link_path)
+    expected_cand = candidate_release or (payload.get("activation") or {}).get("candidate_release") or payload.get("candidate_release")
+    expected_version = str(release_version or (expected_cand or {}).get("version") or payload.get("release_version") or "")
+    if not actual_current["present"]:
+        raise RuntimeGenerationAdoptionError(
+            f"发布激活核验失败：{current_link_path} 不可读或未指向有效发行目录。",
+            receipt={**payload, "error_code": "PACKAGE_INSTALL_FAILED"},
+            half_adopted=adoption_state_blocks_old_resume(state_path, current_link_path=current_link_path),
+        )
+    if expected_version and actual_current["version"] != expected_version:
+        raise RuntimeGenerationAdoptionError(
+            f"发布激活核验失败：current 指向 {actual_current['version']}，预期 {expected_version}。",
+            receipt={**payload, "error_code": "PACKAGE_INSTALL_FAILED"},
+            half_adopted=adoption_state_blocks_old_resume(state_path, current_link_path=current_link_path),
+        )
+    if expected_cand is not None and not _same_release(actual_current, expected_cand):
+        raise RuntimeGenerationAdoptionError(
+            "发布激活核验失败：current 清单摘要与已接管候选版本不一致。",
+            receipt={**payload, "error_code": "PACKAGE_INSTALL_FAILED"},
+            half_adopted=adoption_state_blocks_old_resume(state_path, current_link_path=current_link_path),
+        )
+
+    prior_activation = payload.get("activation") if isinstance(payload.get("activation"), dict) else {}
+    prior_data = payload.get("data_adoption") if isinstance(payload.get("data_adoption"), dict) else {}
+    required = bool(prior_activation.get("required")) or payload.get("effect_outcome") == "committed"
+    compatible = _merge_compatible_releases(
+        payload.get("compatible_releases"),
+        actual_current if (required or actual_current["has_gen2_capability"]) else None,
+    )
+    now = time.time()
+    settled_activation = _build_activation_payload(
+        state="completed" if required else "not_required",
+        required=required,
+        required_generation=RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS if required else None,
+        previous_release=prior_activation.get("previous_release") or payload.get("previous_release"),
+        candidate_release=expected_cand or actual_current,
+        verified_current=actual_current,
+        recovery_action="",
+        last_error="",
+        settled_at=now,
+    )
+    updated = {
+        **payload,
+        "phase": "completed",
+        "state": "completed",
+        "release_version": actual_current["version"] or str(payload.get("release_version") or ""),
+        "error_code": "",
+        "next_action": "",
+        "candidate_release": _normalize_release_identity(expected_cand or actual_current),
+        "compatible_releases": compatible,
+        "data_adoption": {
+            **(prior_data or {}),
+            "state": "completed",
+            "effect_outcome": str(payload.get("effect_outcome") or "not_started"),
+        },
+        "activation": settled_activation,
+        "updated_at": now,
+        "completed_at": payload.get("completed_at") or now,
+    }
+    _persist_receipt(state_path, updated)
+    return updated
+
+
+def reconcile_activation_state(
+    state_path: Path | None,
+    current_link_path: Path | None,
+) -> dict[str, Any] | None:
+    """若 current 已发布兼容候选但最终回执结清被中断，则核验实际 current 并幂等完成。"""
+    if state_path is None or current_link_path is None:
+        return None
+    ctx = _load_prior_context(state_path, current_link_path=current_link_path)
+    if ctx["payload"] is None:
+        return None
+    if ctx["reconciled_current"] is not None:
+        return verify_and_settle_release_activation(
+            state_path,
+            current_link_path=current_link_path,
+            candidate_release=ctx["reconciled_current"],
+            release_version=str(ctx["reconciled_current"].get("version") or ""),
+        )
+    return ctx["payload"]
+
+
+def record_activation_publication_failure(
+    state_path: Path | None,
+    *,
+    error: BaseException,
+    current_link_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """在数据已升代但启动器/current 发布失败时，保留停服维护与结构化恢复动作。"""
+    if state_path is None:
+        return None
+    ctx = _load_prior_context(state_path, current_link_path=current_link_path)
+    payload = ctx["payload"]
+    if payload is None or not (ctx["prior_activation_pending"] or ctx["prior_data_partial"]):
+        return payload
+    prior_activation = payload.get("activation") if isinstance(payload.get("activation"), dict) else {}
+    code = str(getattr(error, "error_code", "") or "PACKAGE_INSTALL_FAILED")
+    next_action = (
+        f"新版本发布尚未完成（{type(error).__name__}: {error}），运行库已处于新代际；"
+        "已保留停服维护状态并阻止不兼容旧版本恢复。请修复发布路径权限或存储故障后重试更新，"
+        "或按 docs/guides/PRIVATE_OFFLINE_RELEASE.md 使用随包 prepare_runtime_db_rollback 完成离线回退转换。"
+    )
+    updated_activation = {
+        **prior_activation,
+        "state": "pending",
+        "required": True,
+        "required_generation": prior_activation.get("required_generation") or RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+        "recovery_action": "fix_publication_blocker_and_retry_or_run_offline_rollback",
+        "last_error": f"{type(error).__name__}: {error}",
+    }
+    updated = {
+        **payload,
+        "phase": "partial" if ctx["prior_data_partial"] else "awaiting_activation",
+        "state": "partial" if ctx["prior_data_partial"] else "awaiting_activation",
+        "error_code": code,
+        "next_action": next_action,
+        "activation": updated_activation,
+        "updated_at": time.time(),
+    }
+    _persist_receipt(state_path, updated)
+    return updated
+
+
+def adoption_state_blocks_old_resume(
+    state_path: Path | None,
+    error: BaseException | None = None,
+    *,
+    current_link_path: Path | None = None,
+) -> bool:
+    """判断失败是否已形成半采用或已提交升代但当前 current 不兼容状态；此时严禁重启旧服务。"""
     if isinstance(error, RuntimeGenerationAdoptionError) and error.half_adopted:
         return True
-    return _prior_partial_state(state_path)
+    inferred_current = _infer_current_link(state_path, current_link_path)
+    ctx = _load_prior_context(state_path, current_link_path=inferred_current)
+    if ctx["corrupt"] or ctx["prior_data_partial"]:
+        return True
+    if ctx["reconciled_current"] is not None and state_path is not None and inferred_current is not None:
+        try:
+            verify_and_settle_release_activation(
+                state_path,
+                current_link_path=inferred_current,
+                candidate_release=ctx["reconciled_current"],
+                release_version=str(ctx["reconciled_current"].get("version") or ""),
+            )
+        except (OSError, ValueError):
+            pass
+        return False
+    if ctx["prior_activation_pending"]:
+        return True
+    if ctx["prior_data_committed"] and inferred_current is not None:
+        actual_current = inspect_release_identity(inferred_current)
+        if actual_current["present"] and _is_release_compatible(
+            actual_current,
+            ctx["compatible_releases"],
+            candidate_release=ctx["prior_candidate_release"],
+        ):
+            return False
+        payload = ctx["payload"]
+        if isinstance(payload, dict) and isinstance(payload.get("activation"), dict):
+            if payload["activation"].get("state") == "completed":
+                return True
+    return False
 
 
 def merge_adoption_receipts(
@@ -1207,7 +2007,7 @@ def merge_adoption_receipts(
 
 def load_adoption_receipt(state_path: Path) -> dict[str, Any] | None:
     """读取最近一次安装代际核对回执；不存在时返回 None。"""
-    if not os.path.lexists(state_path):
+    if _lstat_optional(state_path) is None:
         return None
     payload = json.loads(state_path.read_text(encoding="utf-8"))
     return payload if isinstance(payload, dict) else None
@@ -1239,6 +2039,11 @@ __all__ = [
     "adoption_state_blocks_old_resume",
     "discover_runtime_db_targets",
     "format_adoption_summary",
+    "inspect_release_identity",
     "load_adoption_receipt",
     "merge_adoption_receipts",
+    "reconcile_activation_state",
+    "record_activation_publication_failure",
+    "record_adoption_discovery_error",
+    "verify_and_settle_release_activation",
 ]

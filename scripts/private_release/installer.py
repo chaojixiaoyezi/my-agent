@@ -631,37 +631,79 @@ def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
 
     default_data = prefix / "data"
     config_path = default_data / "config" / "agent_config.yaml"
-    if not config_path.is_file():
+    try:
+        os.lstat(config_path)
+    except FileNotFoundError:
         return [default_data], None
     try:
         config = load_config(config_path)
-    except (OSError, UnicodeError, ValueError):
+    except PermissionError:
+        raise
+    except (UnicodeError, ValueError):
         return [default_data], None
+    except OSError:
+        raise
     configured = configured_home_root(config, env={"MY_AGENT_HOME": str(default_data)})
     primary_root = Path(configured).expanduser() if configured else default_data
     roots = [primary_root]
+    try:
+        os.lstat(default_data)
+        default_present = True
+    except FileNotFoundError:
+        default_present = False
+    except OSError:
+        # 保留权限/IO错误给下游枚举，避免悄然跳过不可核实的默认数据根。
+        default_present = True
     if (
-        os.path.lexists(default_data)
+        default_present
         and default_data.resolve(strict=False) != primary_root.expanduser().resolve(strict=False)
     ):
         roots.append(default_data)
     return roots, owner_identity_from_config(config)
 
 
-def reconcile_runtime_db_generations_for_install(prefix: Path, *, version: str = "") -> dict:
+def reconcile_runtime_db_generations_for_install(
+    prefix: Path,
+    *,
+    version: str = "",
+    previous_release: dict | None = None,
+    candidate_release: dict | None = None,
+) -> dict:
     """在停写切换 current 前，核对并接管本安装既有冷 owner 运行库的外置结果代际。"""
     from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
         ADOPTION_RECEIPT_FILENAME,
         adopt_offline_runtime_db_generations,
+        inspect_release_identity,
+        record_adoption_discovery_error,
     )
 
-    roots, primary_identity = _resolve_adoption_roots(prefix)
+    state_path = prefix / ADOPTION_RECEIPT_FILENAME
+    current_link = prefix / "current"
+    prev_ident = previous_release if previous_release is not None else inspect_release_identity(current_link)
+    cand_ident = candidate_release
+    if cand_ident is None and version:
+        cand_ident = inspect_release_identity(prefix / "releases" / version)
+    try:
+        roots, primary_identity = _resolve_adoption_roots(prefix)
+    except OSError as exc:
+        record_adoption_discovery_error(
+            state_path,
+            home_root=prefix / "data",
+            release_version=version,
+            error=exc,
+            previous_release=prev_ident,
+            candidate_release=cand_ident,
+            current_link_path=current_link,
+        )
     return adopt_offline_runtime_db_generations(
         roots,
         primary_identity=primary_identity,
-        state_path=prefix / ADOPTION_RECEIPT_FILENAME,
+        state_path=state_path,
         release_version=version,
         raise_on_failure=True,
+        previous_release=prev_ident,
+        candidate_release=cand_ident,
+        current_link_path=current_link,
     )
 
 
@@ -671,12 +713,35 @@ def _adoption_blocks_old_resume(prefix: Path, error: BaseException | None) -> bo
         adoption_state_blocks_old_resume,
     )
 
-    return adoption_state_blocks_old_resume(prefix / ADOPTION_RECEIPT_FILENAME, error)
+    return adoption_state_blocks_old_resume(
+        prefix / ADOPTION_RECEIPT_FILENAME,
+        error,
+        current_link_path=prefix / "current",
+    )
+
+
+def _current_release_dir(prefix: Path) -> Path | None:
+    current = prefix / "current"
+    try:
+        os.lstat(current)
+    except OSError:
+        return None
+    try:
+        return current.resolve(strict=True)
+    except OSError:
+        return None
 
 
 # LLM: 修改范围限于标记安装目录；校验、版本冲突及活动PID均在切换前拒绝，新增详情不改变旧错误前缀。
 # 函数用途: 保留数据并原子切换不可变版本；阻断时展示PID/PPID/命令以定位遗留脚本。
 def install(bundle: Path, prefix: Path) -> dict:
+    from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
+        ADOPTION_RECEIPT_FILENAME,
+        inspect_release_identity,
+        record_activation_publication_failure,
+        verify_and_settle_release_activation,
+    )
+
     manifest = verify(bundle)
     prefix = prefix.expanduser().resolve()
     if any(character in str(prefix) for character in "\n\r\0"):
@@ -718,25 +783,60 @@ def install(bundle: Path, prefix: Path) -> dict:
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
+        previous_release = inspect_release_identity(prefix / "current")
+        candidate_release = inspect_release_identity(target, manifest=manifest)
         initialize_data(prefix, target, manifest.get("python_layout"))
-        adoption_receipt = reconcile_runtime_db_generations_for_install(prefix, version=manifest["version"])
+        adoption_receipt = reconcile_runtime_db_generations_for_install(
+            prefix,
+            version=manifest["version"],
+            previous_release=previous_release,
+            candidate_release=candidate_release,
+        )
         record = json.loads(marker.read_text(encoding="utf-8"))
-        (prefix / "bin").mkdir(exist_ok=True)
-        launcher = prefix / "bin" / "my-agent-preview"
-        temporary = launcher.with_name(f".launcher-{os.getpid()}")
-        temporary.write_text(launcher_text(prefix), encoding="utf-8")
-        temporary.chmod(0o755)
-        os.replace(temporary, launcher)
-        alias = prefix / "bin" / "my-agent"
-        if not (alias.is_symlink() and os.readlink(alias) == "my-agent-preview"):
-            # 旧安装留下的文件副本、指向旧版本或悬空的链接会让 Supervisor 继续拉起旧发行；同目录临时链接原子替换。
-            temporary_alias = alias.with_name(f".alias-{os.getpid()}")
-            temporary_alias.unlink(missing_ok=True)
-            temporary_alias.symlink_to("my-agent-preview")
-            os.replace(temporary_alias, alias)
-        current = prefix / f".current-{os.getpid()}"
-        current.symlink_to(Path("releases") / manifest["version"])
-        os.replace(current, prefix / "current")
+        state_path = prefix / ADOPTION_RECEIPT_FILENAME
+        try:
+            (prefix / "bin").mkdir(exist_ok=True)
+            launcher = prefix / "bin" / "my-agent-preview"
+            temporary = launcher.with_name(f".launcher-{os.getpid()}")
+            try:
+                temporary.write_text(launcher_text(prefix), encoding="utf-8")
+                temporary.chmod(0o755)
+                os.replace(temporary, launcher)
+            finally:
+                temporary.unlink(missing_ok=True)
+            alias = prefix / "bin" / "my-agent"
+            if not (alias.is_symlink() and os.readlink(alias) == "my-agent-preview"):
+                # 旧安装留下的文件副本、指向旧版本或悬空的链接会让 Supervisor 继续拉起旧发行；同目录临时链接原子替换。
+                temporary_alias = alias.with_name(f".alias-{os.getpid()}")
+                temporary_alias.unlink(missing_ok=True)
+                try:
+                    temporary_alias.symlink_to("my-agent-preview")
+                    os.replace(temporary_alias, alias)
+                finally:
+                    temporary_alias.unlink(missing_ok=True)
+            current = prefix / f".current-{os.getpid()}"
+            current.unlink(missing_ok=True)
+            try:
+                current.symlink_to(Path("releases") / manifest["version"])
+                os.replace(current, prefix / "current")
+            finally:
+                current.unlink(missing_ok=True)
+            adoption_receipt = verify_and_settle_release_activation(
+                state_path,
+                current_link_path=prefix / "current",
+                candidate_release=candidate_release,
+                release_version=manifest["version"],
+            )
+        except BaseException as exc:
+            try:
+                record_activation_publication_failure(
+                    state_path,
+                    error=exc,
+                    current_link_path=prefix / "current",
+                )
+            except Exception:
+                pass
+            raise
     return {"version": manifest["version"], **record, "runtime_db_generation_adoption": adoption_receipt}
 
 
@@ -1195,6 +1295,7 @@ def main() -> int:
         verify(bundle)
         services = None
         unit_plan = None
+        prior_current_dir = _current_release_dir(prefix)
         try:
             if (prefix / MARKER).is_file():
                 assert_interactive_processes_exited(prefix)
@@ -1215,13 +1316,14 @@ def main() -> int:
         except BaseException as error:
             if _adoption_blocks_old_resume(prefix, error):
                 if not isinstance(error, Exception):
-                    print("安装被中断：已有部分运行库完成代际接管，已阻止旧版本在半采用状态下恢复服务。", file=sys.stderr)
+                    print("安装被中断：运行库已进入新代际或半采用状态，已阻止不兼容旧版本恢复服务。", file=sys.stderr)
                     raise
                 raise ValueError(
-                    f"安装未完成（已有部分运行库完成代际接管，已阻止旧版本在半采用状态下恢复服务；请处理阻断后重试更新）：{error}"
+                    f"安装未完成（运行库代际接管已提交或处于半采用状态，已阻止不兼容旧版本恢复服务；"
+                    f"请修复阻断后重试更新，或按 docs/guides/PRIVATE_OFFLINE_RELEASE.md 完成离线回退转换后再恢复）：{error}"
                 ) from error
             restore_errors = []
-            if unit_plan is not None:
+            if unit_plan is not None and _current_release_dir(prefix) == prior_current_dir:
                 try:
                     apply_supervisor_unit_reconcile(unit_plan, restore=True)
                 except (OSError, ValueError, subprocess.SubprocessError) as restore_error:

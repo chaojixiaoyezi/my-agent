@@ -95,6 +95,17 @@ export PATH="$HOME/.local/bin:$PATH"
 不自动变更 Linux HOME、不迁移其它 my-agent 安装；安装服务器只切换该 prefix 的发行版本，不操作开发仓库。
 保留旧程序不等于数据库降级方案；本临时更新流程不承诺跨任意未来数据 schema 的自动回退。
 
+### 安装升代与版本激活的状态分离（`.runtime-db-generation-adoption.json`）
+
+离线更新严格区分**数据代际接管完成**（`data_adoption`）与**新程序激活完成**（`activation`），并在变更首个 owner 运行库前先将原 `current` 身份（`previous_release`）与待发布候选身份（`candidate_release`）写入 `<prefix>/.runtime-db-generation-adoption.json`：
+
+- **预检或根目录核验失败（零写盘）**：若配置的数据根或其父目录不可访问（如 `EACCES`）、存在符号链接或有 owner 处于活跃写/未来代际，回执记录 `state: "refused"` 与注册错误码（如 `OWNER_SCOPE_UNAVAILABLE`、`RUNTIME_DB_RECOVERY_DEFERRED`、`STORE_SCHEMA_NEWER`），不会切换 `current`，未改写前可按原流程恢复旧服务。
+- **数据接管完成但程序激活尚未完成（`awaiting_activation`）**：若部分或全部冷 owner 已提交 `schema_generation=2`（`data_adoption.state: "completed"`、`effect_outcome: "committed"`），而随后写入启动器（`bin/`）或替换 `current` 失败，回执保持 `state: "awaiting_activation"` 与 `activation.state: "pending"`，并保留停服维护锁且**严禁自动拉起不兼容旧版本**。后续即使以“零新升代”重跑更新或遭遇发现失败，该未决激活义务仍会保留，不会被误覆盖为 `completed / not_started`。
+- **两类运维恢复路径**：
+  1. **修复阻断并继续激活新版本（推荐）**：检查目录权限（如 `<prefix>/bin`、`<prefix>/current` 及配置的数据根）或磁盘 I/O 问题并修复后，直接重跑同一 `bash 新包.run --update --prefix <prefix>`（或 `installer.main()`）。更新器将幂等跳过已升代 owner，完成 `current` 原子切换并核验其 `release.json` 与候选身份一致，随后将回执结清为 `state: "completed"`、`activation.state: "completed"`（并将该版本登记进 `compatible_releases`），最后再恢复启动新版服务。若此前已发生 `current` 切换但最终回执落盘被中断，重试或 `reconcile_activation_state` 也会核验实际 `current` 并幂等结清。
+  2. **确认需退回不兼容旧版本**：严禁直接取消维护锁并启动旧版 Gateway；必须先对受影响 owner 副本执行下方 **(a) 随包 `prepare_runtime_db_rollback`** 完成全量还原至 `"state": "ready"` 且 `"remaining": 0`（或按 **(b)** 恢复停写前匹配快照），确认全部 owner 就绪后再行切回旧程序。
+- **空库、纯内联库或已兼容高代际 `current`**：若升级未提交任何 `schema_generation=2` 改写（`effect_outcome: "not_started"`、`activation.state: "not_required"`），或当前 `current` 本身已登记为兼容代际 2 的版本（见 `compatible_releases`），发布失败时仍可安全恢复原服务。
+
 ## 离线版本回退与数据降级边界
 
 当线上需要从新版本（如含外置大结果 `tool_result_blob.v1` 的 Wave 2 发行）回退到旧版（如 `3db9d1300` 基线）时，必须先停止该安装的全部写端（Gateway、adapter、定时/后台任务及全部 TUI），并完整留存当前升级盘与对应程序目录（保留 `runtime.db`、`-wal`/`-shm`、回执引用及 `data/tool_operation_results/` 正文目录）作为恢复与对账依据。正式离线升级（`--update`）会在宣布切换前覆盖既有冷 owner：凡 `runtime.db` 存在 `tool_result_blob.v1` 外置引用的 owner（含从未写入新数据的冷 owner），均会按 R1 事务记录 `tool_result_blob_prior_schema_generation`、`tool_result_blob_generation_owner='tool_result_blob.v1'` 并将 `schema_generation` 置为 `2`；空库或仅含内联结果的 owner 保持原代际（`absent`/`0`/`1`）。数据代际保护由 `runtime.db` 的 `schema_generation`（`2`）独立执行：即使跳过更新器直接启动旧程序包，旧运行时也会在读/写入口返回 `STORE_SCHEMA_NEWER` 拒绝误读。若待回退副本来自早期未设代际门的快照，也必须通过下方离线转换工具检查；仅当转换工具返回 `"state": "ready"` 且 `"remaining": 0` 时，才可确认该 owner 不含外置引用或已完整还原。
