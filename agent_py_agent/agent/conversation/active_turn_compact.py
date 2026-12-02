@@ -308,10 +308,13 @@ def compact_carried_active_turn_archive(
 def _apply_request_calibration(
     plan: _ActiveTurnArchiveCompactPlan, request: ActiveTurnArchiveCompactRequest,
 ) -> _ActiveTurnArchiveCompactPlan:
-    before_tokens = calibrated_compact_request_tokens(plan.projected_tokens_before, request.calibration)
+    before_tokens = calibrated_compact_request_tokens(
+        plan.projected_tokens_before, getattr(request, "calibration", None),
+    )
     progress = {**plan.progress, "before_tokens": before_tokens}
-    if request.trigger_source:
-        progress["trigger_source"] = str(request.trigger_source)
+    trigger_source = getattr(request, "trigger_source", "")
+    if trigger_source:
+        progress["trigger_source"] = str(trigger_source)
     return replace(plan, projected_tokens_before=before_tokens, progress=progress)
 
 
@@ -549,8 +552,9 @@ def _project_active_turn_request(
     projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
     raise_if_compact_interrupted(request.interrupt_check)
     projection = _validated_active_projection(projection)
+    calibration = getattr(request, "calibration", None)
     raw_before_trim = projection.projected_tokens
-    pre_trim_tokens = calibrated_compact_request_tokens(raw_before_trim, request.calibration)
+    pre_trim_tokens = calibrated_compact_request_tokens(raw_before_trim, calibration)
     candidate_tokens = pre_trim_tokens
     after_tokens = pre_trim_tokens
     effective_tools: tuple[str, ...] | None = None
@@ -563,7 +567,7 @@ def _project_active_turn_request(
         selector = live_tool_compact_selector(
             agent, plan.binding, projected_tokens_after=pre_trim_tokens, policy=plan.policy,
             turn_tool_names=turn_held_tool_names(plan.visible_records),
-            calibration=request.calibration, raw_projected_tokens=raw_before_trim,
+            calibration=calibration, raw_projected_tokens=raw_before_trim,
         )
         selected_tools = selector(plan.binding.thread)
         baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
@@ -579,13 +583,13 @@ def _project_active_turn_request(
                 trimmed = _validated_active_projection(trimmed)
             if trimmed is not None and trimmed.effective_loaded_tool_names_applied:
                 projection = trimmed
-                candidate_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, request.calibration)
+                candidate_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, calibration)
                 after_tokens = candidate_tokens
             else:
                 trim = compact_tool_trim_tokens(plan.binding.thread, selector)
                 if trim:
                     candidate_tokens = calibrated_compact_request_tokens(
-                        max(0, raw_before_trim - trim), request.calibration,
+                        max(0, raw_before_trim - trim), calibration,
                     )
     ceiling = _compact_request_input_ceiling(agent, plan.policy)
     if candidate_tokens >= ceiling:
@@ -673,7 +677,7 @@ def _active_turn_fixed_tokens(
     if (not isinstance(projection, ConversationCompactProjection)
             or type(projection.projected_tokens) is not int or projection.projected_tokens < 0):
         return None
-    return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
+    return calibrated_compact_request_tokens(projection.projected_tokens, getattr(request, "calibration", None))
 
 
 # LLM: 有缓存分叉且来源全在主请求 IR 里时，摘要请求 = 主请求前缀（同 system/工具/之前历史/当前回合 IR 截到最后一个
@@ -712,7 +716,7 @@ def _active_turn_replacement_summary(
             max_output_chars=config.max_input_chars,
             interrupt_check=request.interrupt_check,
             provider_outcome=provider_outcome,
-            calibration=request.calibration,
+            calibration=getattr(request, "calibration", None),
             **_summary_source_material(plan, request, previous_summary),
         )
     )
@@ -942,7 +946,7 @@ def _commit_active_turn_compact(
             interrupt_check=request.interrupt_check,
             tool_selector_projected_tokens=selector_projected_tokens,
             tool_selector_raw_projected_tokens=selector_raw_tokens,
-            tool_selector_calibration=request.calibration,
+            tool_selector_calibration=getattr(request, "calibration", None),
             after_checkpoint=lambda: _emit_progress(
                 request.progress_callback,
                 plan.progress,

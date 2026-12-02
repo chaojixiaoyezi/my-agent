@@ -428,7 +428,7 @@ def _automatic_recovery_noop(recovery, frozen: ToolLoopRequestInput, tool_source
     if not compact_request_source_supported(frozen, media_policy=configured_media_policy(recovery.agent)):
         return True
     tokens, _ = projected_model_context_components(projection, media_token_reserve=media_token_reserve())
-    calibrated = calibrated_compact_request_tokens(tokens, recovery.calibration)
+    calibrated = calibrated_compact_request_tokens(tokens, getattr(recovery, "calibration", None))
     if calibrated < _compact_request_input_ceiling(recovery.agent, recovery.source.policy):
         return True
     if (recovery.source is not None and recovery.source.thread is not None
@@ -451,7 +451,7 @@ def _continuation_history_digest(recovery, frozen, raw_tokens: int) -> bytes | N
     if recovery.trigger_source != COMPACT_TRIGGER_PREFLIGHT and (recovery.force or recovery.trigger_source):
         return None
     ceiling = model_request_input_ceiling(recovery.agent, recovery.source.policy.context_window_tokens)
-    calibrated = calibrated_compact_request_tokens(raw_tokens, recovery.calibration)
+    calibrated = calibrated_compact_request_tokens(raw_tokens, getattr(recovery, "calibration", None))
     if frozen.compact_degradation_stubs or not compact_continuation_fits(calibrated, ceiling):
         return None
     try:
@@ -477,7 +477,7 @@ def _restore_complete_preflight(recovery, params, frozen, history_digest, exc, i
         return False
     original = replace(frozen, provider_history_messages=history)
     raw_tokens = _full_request_tokens(recovery.agent, original)
-    current = calibrated_compact_request_tokens(raw_tokens, recovery.calibration)
+    current = calibrated_compact_request_tokens(raw_tokens, getattr(recovery, "calibration", None))
     window = recovery.source.policy.context_window_tokens
     if not complete_request_fits(recovery.agent, params, current, window):
         return False
@@ -552,7 +552,8 @@ def _restore_optional_preflight(recovery, params, frozen, before_tokens: int, ex
     previous = params.provider_history_messages
     object.__setattr__(params, "provider_history_messages", restored)
     ceiling = model_request_input_ceiling(recovery.agent, recovery.source.policy.context_window_tokens)
-    before = calibrated_compact_request_tokens(before_tokens, recovery.calibration)
+    calibration = getattr(recovery, "calibration", None)
+    before = calibrated_compact_request_tokens(before_tokens, calibration)
     has_tool_results = any(isinstance(item, ToolResult) for item in params.tool_ir_history)
     if has_tool_results and (capacity_failure or recovery.force or before > int(ceiling * 0.92)
             or (frozen.prompt_input is not None and text_request_capacity_known(params))):
@@ -568,7 +569,7 @@ def _restore_optional_preflight(recovery, params, frozen, before_tokens: int, ex
         # 函数用途: 给宿主回退的纯内存折叠提供完整请求估算器。
         def estimate() -> int:
             raw = model_visible_context_snapshot(recovery.agent, params, prompt).raw_estimated_tokens
-            return calibrated_compact_request_tokens(raw, recovery.calibration)
+            return calibrated_compact_request_tokens(raw, calibration)
 
         try:
             # 容量软错只接受真正缩小且低于原用户门的临时视图；不能借物理余量原样跨过低阈值。
@@ -576,7 +577,7 @@ def _restore_optional_preflight(recovery, params, frozen, before_tokens: int, ex
                                                    exc.capacity.input_ceiling_tokens)} if capacity_failure else {})
             _continue_after_compact_failure(recovery.agent, params, estimate, reason=reason,
                                            force=recovery.force or capacity_failure,
-                                           calibration=recovery.calibration, prompt=prompt, **extra)
+                                           calibration=calibration, prompt=prompt, **extra)
         except BaseException as failure:
             object.__setattr__(params, "provider_history_messages", previous)
             if isinstance(failure, ConversationCompactError) and failure.code == "COMPACT_BUDGET_EXCEEDED":
@@ -616,7 +617,7 @@ def _recovery_failure(recovery, params, before_tokens: int, exc: Exception) -> C
     physical = model_request_input_ceiling(recovery.agent, window)
     requested_output = getattr(recovery.agent.backend, "max_tokens", None)
     facts = CompactRecoveryFacts(
-        current_tokens=calibrated_compact_request_tokens(before_tokens, recovery.calibration),
+        current_tokens=calibrated_compact_request_tokens(before_tokens, getattr(recovery, "calibration", None)),
         trigger_tokens=policy.trigger_tokens, recovery_target_tokens=policy.recovery_target_tokens,
         context_window_tokens=window, physical_input_ceiling_tokens=physical,
         known_output_reserve_tokens=window - physical,
@@ -975,7 +976,7 @@ def _transcript_summary_surface(recovery, frozen, tool_source):
     media_decision = declared_transcript_prefix_media_decision(recovery.agent, prefix)
     if media_decision is not None:
         return replace(surface, media_decision=media_decision), tool_source
-    if transcript_prefix_exceeds_capacity(recovery.agent, surface, prefix, recovery.calibration):
+    if transcript_prefix_exceeds_capacity(recovery.agent, surface, prefix, getattr(recovery, "calibration", None)):
         return surface, tool_source
     # 连续缓存前缀不能越过保留事实，但不能因此撤掉完整工具来源；
     # 非联合前缀由摘要器在缓存前缀之后附加同次已证明的工具材料。

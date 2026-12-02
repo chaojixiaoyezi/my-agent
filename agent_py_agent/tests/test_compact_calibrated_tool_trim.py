@@ -823,3 +823,48 @@ def test_native_compact_204k_12x_remeasures_post_trim_and_rebases_adopted_finger
     assert rebased_obs["context_surface_fingerprint"] != pre_snap.context_surface_fingerprint
     assert adopted_snap.current_tokens < _CEILING
     assert preflight_context_pressure_response(SimpleNamespace(agent=agent, params=params, prompt=prompt)) is None
+
+
+def test_commit_active_turn_compact_tolerates_stub_request_without_calibration(tmp_path) -> None:
+    from agent_py_agent.agent.conversation import active_turn_compact
+    from agent_py_agent.agent.conversation.compact_scope import CompactScope
+    from agent_py_agent.agent.conversation.live_tool_compact import LiveToolCompactBinding
+
+    store = ConversationStore(tmp_path / "store")
+    thread = store.threads.get_or_create(
+        {"canonical_user_id": "local/stub", "channel": "test", "channel_conversation_id": "stub", "channel_user_id": "local/stub"}
+    )
+    binding = LiveToolCompactBinding(store, thread, CompactScope(kind="turn", turn_id="turn-1"))
+    agent = SimpleNamespace(
+        conversation_store=store,
+        home_paths=SimpleNamespace(owner_compact_dir=tmp_path / "compact"),
+        tools=SimpleNamespace(runtime_snapshot=lambda: None),
+        config=AgentConfig(auto_save_memory=True),
+    )
+    plan = SimpleNamespace(
+        binding=binding,
+        source_call_ids=("call-1",),
+        source_tool_refs=({"run_id": "run", "attempt_id": "att", "turn_id": "turn-1", "call_id": "call-1"},),
+        retained_tool_refs=(),
+        retained_call_ids=(),
+        projected_tokens_before=10,
+        visible_records=(),
+        policy=SimpleNamespace(
+            context_window_tokens=100,
+            trigger_percent=90,
+            trigger_tokens=90,
+            recovery_target_tokens=50,
+        ),
+        progress={},
+    )
+    request = SimpleNamespace(
+        request_id="req",
+        attempt_id="att",
+        compact_context=None,
+        interrupt_check=None,
+        progress_callback=None,
+    )
+
+    updated = active_turn_compact._commit_active_turn_compact(agent, plan, request, "summary", 5)
+
+    assert updated.compact_generation == 1
