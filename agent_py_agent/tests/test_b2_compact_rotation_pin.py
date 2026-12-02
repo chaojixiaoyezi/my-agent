@@ -245,3 +245,44 @@ def test_coverage_proof_is_ignored_when_a_proven_row_changes_in_place(compact_ca
     changed, selected = _measure_load(case, monkeypatch)
     assert proven['selector'] == 1
     assert changed['selector'] == 40 and len(selected) == 1
+
+
+def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selection(compact_case, monkeypatch):
+    import hashlib
+    import json
+
+    case = compact_case
+    case.agent.conversation_store = case.store
+    case.agent.backend.max_tokens = 128
+    case.agent.prompts = SimpleNamespace(build=lambda prompt, *_a, **_k: prompt)
+    case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
+    case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
+    rows = _append_rows(case, 40, metadata_by_row={0: {'task_id': 'long-task'}})
+    _commit(case, rows, omitted=(20,))
+    proof_path = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
+    intact = json.loads(proof_path.read_bytes())
+    offset = intact['uncovered'][0]
+    lines = case.store.storage.message_path(case.thread_id).read_bytes().splitlines(keepends=True)
+    starts = [sum(len(line) for line in lines[:number]) for number in range(len(lines))]
+    following = starts[starts.index(offset) + 1]
+    healthy = _measure_load(case, monkeypatch)
+
+    # 函数用途: 写入一份可解析的损坏证明；reseal为真时模拟封印自洽但偏移越界的写方缺陷。
+    def corrupted(uncovered, reseal):
+        proof = dict(intact, uncovered=uncovered)
+        if reseal:
+            body = {key: value for key, value in proof.items() if key != 'seal'}
+            proof['seal'] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        proof_path.write_text(json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n')
+        return _measure_load(case, monkeypatch)
+
+    # 单比特翻转（不再是行起点）、改指另一合法行起点、封印自洽但指向非行起点：三者都须整份作废。
+    variants = {'bit_flip': corrupted([offset ^ 1], False), 'other_row': corrupted([following], False),
+                'resealed_misaligned': corrupted([offset ^ 1], True)}
+    proof_path.unlink()
+    absent = _measure_load(case, monkeypatch)
+    assert healthy[1] == absent[1] and len(absent[1]) == 2
+    assert healthy[0]['selector'] == 2 and absent[0]['selector'] == 40
+    for name, (counts, selected) in variants.items():
+        assert selected == absent[1], name
+        assert counts['selector'] == absent[0]['selector'], name

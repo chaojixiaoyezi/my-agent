@@ -1,5 +1,5 @@
-# LLM: 证明只是可丢弃的派生加速：按 checkpoint、覆盖根、热文件 dev/ino 及逐行 SHA-256 链绑定；任一不符即整份忽略，
-#   加载回到完整选择与覆盖判定。旧版本不认识此点文件，回滚后照常全量计算，不改变任何规范文件。
+# LLM: 证明只是可丢弃的派生加速：按 checkpoint、覆盖根、热文件 dev/ino 及逐行 SHA-256 链绑定，并以覆盖全部字段
+#   （含未覆盖分类与边界）的封印防单字节损坏；任一不符即整份忽略，加载回到完整选择与覆盖判定。旧版本不认识此点文件，回滚后照常全量计算，不改变任何规范文件。
 # 模块用途: 在提交时冻结热转录已提交边界前各行的覆盖结论，使加载只对未覆盖行与新尾运行选择器和覆盖判定。
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 PROOF_NAME = '.transcript-coverage.v1.json'
 PROOF_SCHEMA = 'conversation_transcript_coverage_proof.v1'
 _PROOF_KEYS = frozenset({'schema', 'thread_id', 'checkpoint_id', 'messages_root', 'hot_identity', 'through',
-                         'rows', 'chain_sha256', 'uncovered'})
+                         'rows', 'chain_sha256', 'uncovered', 'seal'})
 
 
 # 函数用途: 计算一段位置条目的逐行摘要链，证明与当前热文件在该范围逐字一致。
@@ -25,6 +25,11 @@ def _row_chain(entries):
     for entry in entries:
         digest.update(entry.address.digest)
     return digest.hexdigest()
+
+
+# 函数用途: 计算证明正文（封印以外全部字段）的规范SHA-256封印，使未覆盖分类、边界、行数与行链同受完整性校验。
+def _seal(body):
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 # LLM: 只在获胜CAS后的冷转同一消息锁内调用；覆盖结论来自本次已提交head的封印覆盖根，对边界前全部非display行一次
@@ -47,14 +52,16 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
             'uncovered': [entry.address.offset - shift for entry in entries
                           if not entry.is_display and entry.message_id not in covered],
         }
+        proof['seal'] = _seal(proof)
         write_text_atomic_beneath(Path(compact_root), ('evidence', thread.thread_id, PROOF_NAME),
                                   json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n')
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, DataCorruptionError, ConversationCompactError) as exc:
         logger.warning('TRANSCRIPT_COVERAGE_PROOF_SKIPPED thread=%s error_type=%s', thread.thread_id, type(exc).__name__)
 
 
-# LLM: 证明与本次视图的 checkpoint/覆盖根、热文件身份及当前索引逐行摘要链全部一致才采用；再以一个已证覆盖ID经原
-#   `in` 协议复核覆盖对象（索引读错照常抛出）。读不到/坏证明一律返回空集，调用方按原路径完整选择。
+# LLM: 封印相符、且与本次视图的 checkpoint/覆盖根、热文件身份及当前索引逐行摘要链全部一致才采用；未覆盖偏移必须是
+#   边界内非display行起点且严格递增，再以一个已证覆盖ID经原`in`协议复核覆盖对象（索引读错照常抛出）。
+#   读不到/坏证明一律返回空集，调用方按原路径完整选择，绝不据损坏证明省略原始消息。
 # 函数用途: 返回本次选择可直接视为已覆盖（无需选择器与覆盖判定）的热文件行偏移集合。
 def proven_covered_offsets(coverage, thread_id, index):
     from ..common.nofollow_fs import read_bytes_beneath
@@ -74,7 +81,8 @@ def proven_covered_offsets(coverage, thread_id, index):
             or proof['messages_root'] != getattr(coverage, 'reference', None)
             or proof['hot_identity'] != list(index.identity)
             or type(proof['through']) is not int or not 0 <= proof['through'] <= index.through
-            or type(proof['uncovered']) is not list or any(type(item) is not int for item in proof['uncovered'])):
+            or type(proof['uncovered']) is not list or any(type(item) is not int for item in proof['uncovered'])
+            or proof['seal'] != _seal({key: value for key, value in proof.items() if key != 'seal'})):
         return frozenset()
     entries = [entry for entry in index.entries if entry.address.offset < proof['through']]
     boundary = entries[-1].address.offset + entries[-1].address.length if entries else 0
@@ -82,6 +90,9 @@ def proven_covered_offsets(coverage, thread_id, index):
             or _row_chain(entries) != proof['chain_sha256']):
         return frozenset()
     uncovered = frozenset(proof['uncovered'])
+    rows = frozenset(entry.address.offset for entry in entries if not entry.is_display)
+    if proof['uncovered'] != sorted(uncovered) or not uncovered <= rows:
+        return frozenset()
     proven = [entry for entry in entries if not entry.is_display and entry.address.offset not in uncovered]
     if proven and proven[-1].message_id not in coverage:
         return frozenset()
