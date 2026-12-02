@@ -16,6 +16,7 @@ import agent_py_agent
 from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.conversation import ConversationStore, transcript_generation
 from agent_py_agent.agent.conversation import message_selection as selection
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
 
 # LLM: 进程级位置缓存与代次链换成测试私有字典，不关闭缓存、不改容量或信任窗口。
@@ -185,3 +186,41 @@ def test_truncation_and_replacement_force_the_full_path(tmp_path, monkeypatch, m
     work.prefix_bytes = 0
     _select(store, thread_id)
     assert work.prefix_bytes == 0
+
+
+# LLM: 可信代次（真实登记追加）下，回调在 factory/predicate/interrupt 阶段做同长改写、截断或换inode，有界复核仍必须失败关闭：
+#   未登记改动让代次接不上链，回到完整重哈希；换inode由路径身份核对拒绝。
+# 函数用途: 锁定有界选择期复核不放过回调造成的来源改动。
+@pytest.mark.parametrize("phase", ["factory", "predicate", "interrupt"])
+@pytest.mark.parametrize("mutation", ["rewrite", "truncate", "replace"])
+def test_trusted_index_still_fails_closed_on_callback_tampering(tmp_path, monkeypatch, phase, mutation):
+    store, thread_id = _thread(tmp_path)
+    path = store.storage.message_path(thread_id)
+    _select(store, thread_id)
+    work = _spy(monkeypatch)
+    _select(store, thread_id)
+    assert work.prefix_bytes == 0
+    original, mutated = path.read_bytes(), []
+
+    # 函数用途: 只在第一次被调用时改动测试来源。
+    def mutate():
+        if mutated:
+            return False
+        mutated.append(True)
+        if mutation == "replace":
+            other = path.with_name(path.name + ".new")
+            other.write_bytes(original)
+            other.replace(path)
+        else:
+            path.write_bytes(original[:-1] if mutation == "truncate" else original.replace(b"row 3 ", b"row 9 ", 1))
+        return False
+
+    # 函数用途: 在指定回调阶段触发来源改动。
+    def factory(_positions):
+        if phase == "factory":
+            mutate()
+        return lambda row: not mutate() if phase == "predicate" else True
+
+    with pytest.raises(DataCorruptionError):
+        selection.select_message_snapshot(store.messages, thread_id, selector_factory=factory,
+                                          interrupt_check=mutate if phase == "interrupt" else None)
