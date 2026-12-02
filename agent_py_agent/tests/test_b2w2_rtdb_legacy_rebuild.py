@@ -21,7 +21,10 @@ import pytest
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db import history_retention as retention
 from agent_py_agent.agent.runtime_db import legacy_rebuild
-from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_recovery_pending
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    request_runtime_db_recovery,
+    runtime_db_recovery_pending,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.runtime_archive import (
     advance_runtime_archive_slice,
@@ -296,6 +299,51 @@ def test_receipt_carries_the_cursor_record_on_every_return_path(tmp_path, monkey
     assert converted["legacy_rebuild"]["reason"] == "converted" and _pragma(db, "auto_vacuum") == 2
     # 换成增量库之后页回收片不再评估：记录随游标沿用，顶层照抄。
     assert call(converted["cursor"])["legacy_rebuild"] == converted["legacy_rebuild"]
+
+
+# 到达时刻：复制后校验副本时（换名前第一次复核拦下），或已过第一次复核、进围栏之前（围栏内换名前的复核拦下）。
+@pytest.mark.parametrize("stage", ["_verify_copy", "runtime_archive_generation_of"])
+@pytest.mark.parametrize("arrival", ["recovery_intent", "salvage_request", "foreground", None])
+def test_conditions_arriving_during_the_copy_keep_the_original_generation(tmp_path, monkeypatch, arrival, stage):
+    from agent_py_agent.agent.local_storage import maintenance
+    from agent_py_agent.agent.runtime_db.schema import SALVAGE_REQUEST_SUFFIX
+
+    home, db = _legacy_home(tmp_path)
+    monkeypatch.setattr(maintenance, "LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES", 1024)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 600_000)
+    inode, original, started = os.stat(db).st_ino, getattr(legacy_rebuild, stage), []
+
+    def arrive_during_the_copy(*args):
+        # 复制前判定是空闲的；复制完成、换名之前，恢复意图、抢救请求或前台准入到达。
+        if arrival == "recovery_intent":
+            request_runtime_db_recovery(db, reason="sqlite_structural_error")
+        elif arrival == "salvage_request":
+            Path(f"{db}{SALVAGE_REQUEST_SUFFIX}").write_text("{}", encoding="utf-8")
+        elif arrival == "foreground":
+            storage_migration.note_foreground_start()
+            started.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(legacy_rebuild, stage, arrive_during_the_copy)
+    request = StorageLaneRequest("runtime_history", home, NOW, {}, StorageLaneBudget(None, None, None),
+                                 False, False, None, None)
+    try:
+        receipt = retention.maintain_runtime_history_lane(request)
+    finally:
+        if started:
+            storage_migration.note_foreground_end()
+    facts = receipt["legacy_rebuild"]
+    if arrival is None:
+        assert facts["reason"] == "converted" and _pragma(db, "auto_vacuum") == 2
+        assert os.stat(db).st_ino != inode
+        return
+    assert facts["reason"] == ("foreground_active" if arrival == "foreground" else "recovery_pending"), facts
+    assert "copy_ms" in facts
+    # 原代次与它的待办原样保留（同一个 inode、仍是 NONE、意图或请求仍在原路径上）；未发布的副本已删除。
+    assert os.stat(db).st_ino == inode and _pragma(db, "auto_vacuum") == 0 and _leftovers(db) == []
+    assert not (db.parent / "runtime.db.archive-continuity.json").exists()
+    assert runtime_db_recovery_pending(db) == (arrival == "recovery_intent")
+    assert os.path.lexists(f"{db}{SALVAGE_REQUEST_SUFFIX}") == (arrival == "salvage_request")
 
 
 def test_salvage_request_or_recovery_intent_blocks_the_lane_rebuild(tmp_path, monkeypatch):

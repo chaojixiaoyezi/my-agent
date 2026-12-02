@@ -585,10 +585,7 @@ def _defer_for_headroom(receipt: dict) -> None:
 # 函数用途: 评估并在空闲窗口内执行旧 NONE 库的重建，把结果事实写进回执游标并返回。
 def _legacy_rebuild_receipt(db_path: Path, request, state, receipt: dict) -> dict:
     from ..local_storage.maintenance import LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES
-    from ..user_space.storage_migration import foreground_active
     from .legacy_rebuild import legacy_rebuild_facts, rebuild_legacy_runtime_db
-    from .recovery_guard import runtime_db_recovery_pending
-    from .schema import SALVAGE_REQUEST_SUFFIX
 
     previous = receipt["cursor"].get("legacy_rebuild")
     if max(os.stat(db_path).st_size, state[2] * state[3]) <= LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES:
@@ -597,14 +594,30 @@ def _legacy_rebuild_receipt(db_path: Path, request, state, receipt: dict) -> dic
         if isinstance(previous, dict):
             return previous
         facts = {**legacy_rebuild_facts(db_path, state), "reason": "lane_pending", "last_attempt_at": request.now}
-    elif foreground_active() or _foreground_headroom_constrained(request):
-        facts = {**legacy_rebuild_facts(db_path, state), "reason": "foreground_active", "last_attempt_at": request.now}
-    elif runtime_db_recovery_pending(db_path) or os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
-        facts = {**legacy_rebuild_facts(db_path, state), "reason": "recovery_pending", "last_attempt_at": request.now}
+    elif (reason := _legacy_rebuild_deferral(db_path, request)) is not None:
+        facts = {**legacy_rebuild_facts(db_path, state), "reason": reason, "last_attempt_at": request.now}
     else:
-        facts = rebuild_legacy_runtime_db(db_path, now=request.now)
+        # 复制期间空闲条件可能失效：同一判定再交给重建，在围栏内换名前复核（Astra-1 P1）。
+        facts = rebuild_legacy_runtime_db(db_path, now=request.now,
+                                          deferral=lambda: _legacy_rebuild_deferral(db_path, request))
     receipt["cursor"]["legacy_rebuild"] = facts
     return facts
+
+
+# LLM: 旧库重建的空闲判定：前台活动或前台内存余量吃紧让路为 foreground_active；库路径上有恢复意图或抢救请求让路为
+#   recovery_pending。复制前判定一次，复制后与换名前（围栏内）各复核一次，三处用同一份判定。只读进程内状态与文件存在，
+#   不开数据库连接，可在围栏内调用。
+# 函数用途: 返回旧库重建此刻需要让路的原因，空闲时返回 None。
+def _legacy_rebuild_deferral(db_path: Path, request) -> str | None:
+    from ..user_space.storage_migration import foreground_active
+    from .recovery_guard import runtime_db_recovery_pending
+    from .schema import SALVAGE_REQUEST_SUFFIX
+
+    if foreground_active() or _foreground_headroom_constrained(request):
+        return "foreground_active"
+    if runtime_db_recovery_pending(db_path) or os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+        return "recovery_pending"
+    return None
 
 
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:

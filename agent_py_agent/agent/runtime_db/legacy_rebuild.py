@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from ..common import json_io
@@ -121,7 +122,7 @@ def _verify_copy(copy: Path, expected: tuple[int, int], generation: str | None) 
 #   再证明任何进程都没有 SQLite 连接；watch 在两道门之间关闭。连续性记录（新物理代沿用旧代的封存覆盖）在换名之前落盘，
 #   失败时先删记录再丢副本。
 # 函数用途: 空闲窗口内把旧 NONE 库重建为 INCREMENTAL 并换名，返回事实（reason=converted 或拒绝原因）。
-def rebuild_legacy_runtime_db(db_path: Path, *, now: float) -> dict:
+def rebuild_legacy_runtime_db(db_path: Path, *, now: float, deferral: Callable[[], str | None] | None = None) -> dict:
     from ..io import sqlite_probe
     from ..local_storage.maintenance import _local_store_vacuum_state
     from .recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
@@ -154,6 +155,9 @@ def rebuild_legacy_runtime_db(db_path: Path, *, now: float) -> dict:
         failure = _verify_copy(copy, expected, generation[0] if generation else None)
         if failure is not None:
             return {**facts, "reason": failure}
+        deferred = _publication_deferral(db_path, deferral)
+        if deferred is not None:
+            return {**facts, "reason": deferred}
         current = runtime_archive_generation_of(copy)
         fenced = time.monotonic()
         try:
@@ -172,6 +176,10 @@ def rebuild_legacy_runtime_db(db_path: Path, *, now: float) -> dict:
                     write_runtime_archive_continuity(db_path.parent, previous=previous, current=current,
                                                      rows=expected[0], digest=expected[1], now=now)
                     record_written = True
+                    # 换名前最后一刻（持代次锁 EX 与 SQLite 连接排除）复核空闲条件；让路时 finally 先删记录再丢副本。
+                    deferred = _publication_deferral(db_path, deferral)
+                    if deferred is not None:
+                        return {**facts, "reason": deferred}
                     for suffix in _SIDECARS:
                         Path(f"{db_path}{suffix}").unlink(missing_ok=True)
                     os.replace(copy, db_path)
@@ -197,6 +205,19 @@ def rebuild_legacy_runtime_db(db_path: Path, *, now: float) -> dict:
 
                 clear_stale_runtime_archive_continuity(db_path.parent)
             _discard(copy)
+
+
+# LLM: Astra-1 P1：复制前判定的空闲条件在复制期间可能失效（恢复意图、抢救请求、前台准入、余量吃紧），data_version 与物理
+#   身份都看不到。恢复意图与抢救请求是库路径上的待办，这里总会查；前台与余量由调用方的 deferral 给出。成立时保留原代次与它
+#   的待办，丢弃未发布的副本。
+# 函数用途: 返回换名前需要让路的原因（recovery_pending 或调用方给的原因），没有则返回 None。
+def _publication_deferral(db_path: Path, deferral: Callable[[], str | None] | None) -> str | None:
+    from .recovery_guard import runtime_db_recovery_pending
+    from .schema import SALVAGE_REQUEST_SUFFIX
+
+    if runtime_db_recovery_pending(db_path) or os.path.lexists(f"{db_path}{SALVAGE_REQUEST_SUFFIX}"):
+        return "recovery_pending"
+    return deferral() if deferral is not None else None
 
 
 # 函数用途: 按副本文件身份算出它换名后的物理代（换名保留 inode）。
