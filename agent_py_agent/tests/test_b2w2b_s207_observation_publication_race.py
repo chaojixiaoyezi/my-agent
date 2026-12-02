@@ -130,6 +130,26 @@ def test_sibling_publication_waits_for_in_flight_observation_append(tmp_path, mo
         assert signal is not None and signal.status == "pending"
 
 
+# 函数用途: 写者崩溃留下的半行在写锁内按原封口协议留档并截回，随后的配对发布照常落一行，而不是把残尾当坏账卡住。
+def test_crash_torn_observation_tail_is_sealed_before_the_paired_lookup(tmp_path):
+    store, thread = _parent(tmp_path)
+    ledger = store.storage.observation_path(thread.thread_id)
+    store.wakes.append_observation(*_completion(thread.thread_id, "child-a"))
+    # 被杀死的写者只写出了半行（没有行尾 LF）；之后再无在途写者。
+    torn = b'{"observation_id": "obs-crashed", "summary": "half'
+    with open(ledger, "ab") as handle:
+        handle.write(torn)
+
+    store.wakes.append_observation(*_completion(thread.thread_id, "child-b"))
+
+    assert [row["source_agent_id"] for row in _ledger_rows(ledger)] == ["child-a", "child-b"]
+    kept = sorted(ledger.parent.glob(f".{ledger.name}.torn-*"))
+    assert len(kept) == 1 and kept[0].read_bytes() == torn
+    record = json.loads(store.storage.wake_dedupe_path(
+        thread.thread_id, "subagent-finished:child-b:DONE:attempt-1").read_text(encoding="utf-8"))
+    assert record["phase"] == "published"
+
+
 # 函数用途: 无在途写者时持锁读到的坏行仍按真实损坏拒绝，不追加不跳过，并给出记录族、不变量与线程键。
 def test_damaged_observation_row_still_fails_closed_with_named_record_family(tmp_path):
     store, thread = _parent(tmp_path)

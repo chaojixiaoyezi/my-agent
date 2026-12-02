@@ -16,6 +16,7 @@ from typing import Any
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     locked_json_path,
+    seal_private_jsonl_tail_unlocked,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
@@ -382,7 +383,8 @@ def _find_observation(storage: ConversationStorage, thread_id: str, observation_
         return _find_observation_unlocked(path, thread_id, observation_id)
 
 
-# LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加，load_errors 只可能是真实坏账。
+# LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加。发布安装先按写者同一协议封住崩溃残尾，
+#   之后的 load_errors 只可能是完整坏行等真实坏账；旧回执迁移只读不封口，残尾照旧报错。
 # 函数用途: 从已加锁的原观察账查固定事件，坏账与重复身份按原合同报错。
 def _find_observation_unlocked(path: Path, thread_id: str, observation_id: str) -> ObservationEvent | None:
     if not path.exists():
@@ -492,6 +494,8 @@ def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *
         ledger = storage.observation_path(frozen.thread_id)
         ensure_private_dir(ledger.parent)
         with locked_json_path(ledger, **({} if blocking else {"blocking": False})):
+            # 锁内半行只能是崩溃写者的残尾：与所有追加者同一封口（半行0600留档后截回末个LF），再核完整行，不当坏账卡住发布。
+            seal_private_jsonl_tail_unlocked(ledger)
             existing = _find_observation_unlocked(ledger, frozen.thread_id, observation.observation_id)
             if existing is None:
                 # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
