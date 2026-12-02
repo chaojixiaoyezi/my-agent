@@ -224,9 +224,10 @@ def test_missing_projection_table_rebuilds_each_source_without_stale_empty(tmp_p
     index = OwnerReadIndex(tmp_path)
     old = [index.advance(domain, parts, validator=validator) for parts in sources]
     assert all(view['status'] == 'complete' for view in old)
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
-        connection.execute(f'DROP TABLE {table}')
-        assert connection.execute('SELECT COUNT(*) FROM ori_sources WHERE domain=?', (domain,)).fetchone()[0] == 2
+    for parts in sources:
+        with sqlite3.connect(tmp_path / 'cache' / 'owner_read_index' / (index._source_id(domain, parts) + '.v1.sqlite3')) as connection:
+            connection.execute(f'DROP TABLE {table}')
+            assert connection.execute('SELECT COUNT(*) FROM ori_sources WHERE domain=?', (domain,)).fetchone()[0] == 1
     readonly = OwnerReadIndex(tmp_path).query_readonly_page(domain, sources[0], validator=validator)
     assert readonly['coverage']['status'] == 'unavailable'
     # 第一次只推进一条，不能继续拿旧 complete 水位宣称空集合。

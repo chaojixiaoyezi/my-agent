@@ -12,6 +12,15 @@ from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspe
 from agent_py_agent.agent.observability.telemetry_ledger import ToolTelemetryLedger
 
 
+# LLM: 读投影按来源分片，活动遥测卷的追加见证与检查点位于该来源分片库内。
+# 函数用途: 返回活动遥测卷的派生分片路径。
+def _telemetry_shard(home):
+    from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
+
+    sid = OwnerReadIndex(home)._source_id('telemetry', ('data', 'telemetry', 'tool_calls.jsonl'))
+    return home / 'cache' / 'owner_read_index' / (sid + '.v1.sqlite3')
+
+
 # LLM: 创建确定时间的普通工具调用，方便复算过滤和分位。
 # 函数用途: 提供不含真实凭据的记录输入。
 def call(index=0, **changes):
@@ -877,7 +886,7 @@ def test_r6_rewrite_between_append_and_witness_read_is_rejected(tmp_path, monkey
     monkeypatch.setattr(module, '_append_stamp', rewrite_then_stamp)
     ledger.record_tool_call(call(4))
     monkeypatch.setattr(module, '_append_stamp', original)
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ori_meta WHERE key LIKE 'append:%'").fetchone()[0] == 0
     for _ in range(32):
         changed = ToolTelemetryLedger(tmp_path).query_tool_calls_page(limit=1)
@@ -905,7 +914,7 @@ def test_r6_window_witness_is_rejected_for_full_prefix_ledger(tmp_path):
     windows = (raw[:4096], mid_start, raw[mid_start:mid_start + 4096], tail_start, raw[tail_start:])
     key = ('data', 'telemetry', 'tool_calls.jsonl')
     index_module.note_owner_append(tmp_path, key, before, after, raw_after=windows)
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ori_meta WHERE key LIKE 'append:%'").fetchone()[0] == 0
     assert (str(tmp_path.absolute()), key) not in index_module._PROCESS_APPENDS
 
@@ -969,7 +978,7 @@ def _assert_append_rejects_rewrite(tmp_path, monkeypatch, damage, *, frozen_cloc
     ledger.record_tool_call(call(4))
     import sqlite3
 
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ori_meta WHERE key LIKE 'append:%'").fetchone()[0] == 0
     assert (str(tmp_path.absolute()), ('data', 'telemetry', 'tool_calls.jsonl')) not in index_module._PROCESS_APPENDS
     proofs, original_prove = [], module.OwnerReadIndex._prove_prefix
@@ -1022,7 +1031,7 @@ def test_r5_invalid_append_witness_revokes_previous(tmp_path, invalid):
            'bad_three': (b'', 0, b''), 'bad_five': (b'', 0, b'', 0, b'')}[invalid]
     module.note_owner_append(tmp_path, key[1], before, after, raw_after=raw)
     assert key not in module._PROCESS_APPENDS
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ori_meta WHERE key LIKE 'append:%'").fetchone()[0] == 0
 
 
@@ -1071,7 +1080,7 @@ for number in range(1, 31):
     ledger.record_tool_call(dict(call_id=f'c{number}', tool_name='read'))
 '''
     subprocess.run([sys.executable, '-B', '-c', code, str(tmp_path)], check=True, timeout=30)
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         saved = connection.execute("SELECT value FROM ori_meta WHERE key LIKE 'append:%'").fetchone()
         assert saved is not None, '跨越8 KiB未索引尾部后，追加见证丢失'
         proof = json.loads(saved[0])
@@ -1095,7 +1104,7 @@ for number in range(1, 31):
     assert page['view']['generation'] == first['view']['generation']
     assert page['total_count'] == 1054
     assert [row['call_id'] for row in page['rows']] == [f'c{number}' for number in range(1, 31)]
-    with sqlite3.connect(tmp_path / 'cache/owner_read_index.sqlite3') as connection:
+    with sqlite3.connect(_telemetry_shard(tmp_path)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM ori_meta WHERE key LIKE 'append:%'").fetchone()[0] == 0
 
 

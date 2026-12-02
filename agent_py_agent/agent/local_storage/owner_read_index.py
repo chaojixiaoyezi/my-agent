@@ -32,6 +32,10 @@ from ..common.nofollow_fs import (
 _SCHEMA = "owner_read_index.v1"
 _DB_NAME = "owner_read_index.sqlite3"
 _DB_PARTS = ("cache", _DB_NAME)
+# 来源投影按 sid 分片的目录与版本化文件名；旧版只认 _DB_NAME 单文件，分片对旧版不可见。
+_SHARD_PARTS = ("cache", "owner_read_index")
+_SHARD_SCHEMA = "owner_read_index.shard.v1"
+_SHARD_SUFFIX = ".v1.sqlite3"
 # owner 只读投影数据库允许占用的最大字节数。
 _OWNER_INDEX_MAX_DB_BYTES = 128 * 1024 * 1024
 # 单次投影源扫描允许读取的最大字节数。
@@ -726,13 +730,24 @@ class OwnerReadIndex:
         ):
             raise _Issue("unsafe_cache_permissions")
 
+    # LLM: 分片只装一个来源，容量随该来源字节增长：保留原 owner 库上限作底，再按原"库上限/单次读取上限"比例
+    #   给每个来源字节配额，任一来源变大都不挤占其它来源或领域；来源未知（已删除）时只用原上限。
+    # 函数用途: 返回主库或某来源分片的目录段、文件段、容量上限与 schema 标识。
+    def _target(self, shard=None, source_bytes=None):
+        if shard is None:
+            return ("cache",), _DB_PARTS, _OWNER_INDEX_MAX_DB_BYTES, _SCHEMA
+        cap = _OWNER_INDEX_MAX_DB_BYTES + (source_bytes or 0) * (
+            _OWNER_INDEX_MAX_DB_BYTES // _OWNER_INDEX_MAX_READ_BYTES
+        )
+        return _SHARD_PARTS, (*_SHARD_PARTS, shard + _SHARD_SUFFIX), cap, _SHARD_SCHEMA
+
     # LLM: MEMORY journal 不需要磁盘侧文件；任何既有侧文件都不能被静默跟随或清理。
     # 函数用途: 拒绝数据库 journal、WAL 和 SHM 侧文件。
-    def _reject_sidefiles(self):
+    def _reject_sidefiles(self, parts=_DB_PARTS):
         for suffix in ("-journal", "-wal", "-shm"):
             try:
                 descriptor = open_readonly_file_beneath(
-                    self._home, ("cache", _DB_NAME + suffix),
+                    self._home, (*parts[:-1], parts[-1] + suffix),
                 )
             except FileNotFoundError:
                 continue
@@ -742,18 +757,19 @@ class OwnerReadIndex:
 
     # LLM: 主文件 FD 跨 connect 存活，目录和叶身份在 SQL 前再次核验。
     # 函数用途: 检查 SQLite 仍使用本次绑定的私有缓存位置。
-    def _check_database(self, descriptor, cache_fd, parents, expected, *, opening=False):
+    def _check_database(self, descriptor, cache_fd, parents, expected, *, opening=False, target=None):
+        directory, parts, cap, _schema = target or self._target()
         self._private(os.fstat(cache_fd), directory=True)
         held = os.fstat(descriptor)
         self._private(held)
         if (held.st_dev, held.st_ino) != expected[:2]:
             raise _Issue("cache_changed")
-        if held.st_size > _OWNER_INDEX_MAX_DB_BYTES:
+        if held.st_size > cap:
             raise _Issue("cache_size_limit")
-        current_parents = self._directories(("cache",))
+        current_parents = self._directories(directory)
         if current_parents != parents:
             raise _Issue("cache_parent_changed")
-        check = open_readonly_file_beneath(self._home, _DB_PARTS)
+        check = open_readonly_file_beneath(self._home, parts)
         try:
             actual = os.fstat(check)
             self._private(actual)
@@ -765,11 +781,12 @@ class OwnerReadIndex:
                 raise _Issue("cache_changed_during_connect")
         finally:
             os.close(check)
-        self._reject_sidefiles()
+        self._reject_sidefiles(parts)
 
-    # LLM: schema 只包含固定四域 typed 表及来源检查点，不承载领域写事实。
+    # LLM: schema 只包含固定四域 typed 表及来源检查点，不承载领域写事实；分片只建检查点表，领域表由 advance 惰性建立。
     # 函数用途: 在同一事务中初始化派生数据库。
-    def _initialize(self, connection, binding, publish_schema):
+    def _initialize(self, connection, binding, publish_schema, schema=_SCHEMA):
+        shard = schema == _SHARD_SCHEMA
         connection.execute("BEGIN IMMEDIATE")
         try:
             connection.execute(
@@ -792,18 +809,20 @@ class OwnerReadIndex:
                     PRIMARY KEY (sid, generation, start)
                 )"""
             )
-            for domain in _FIELDS:
-                self._initialize_domain(connection, domain)
-            connection.execute(
-                "CREATE INDEX ori_telemetry_duration ON ori_telemetry"
-                "(sid, generation, duration_ms, pos, stop)"
-            )
+            if not shard:
+                for domain in _FIELDS:
+                    self._initialize_domain(connection, domain)
+                connection.execute(
+                    "CREATE INDEX ori_telemetry_duration ON ori_telemetry"
+                    "(sid, generation, duration_ms, pos, stop)"
+                )
             connection.executemany(
                 "INSERT INTO ori_meta(key,value) VALUES (?,?)",
-                [("schema", _SCHEMA), ("binding", binding)],
+                [("schema", schema), ("binding", binding)],
             )
-            _ensure_keyed_table(connection, "ori_wake_pending")
-            _ensure_keyed_table(connection, "ori_pending_approvals")
+            if not shard:
+                _ensure_keyed_table(connection, "ori_wake_pending")
+                _ensure_keyed_table(connection, "ori_pending_approvals")
             if publish_schema is not None:
                 publish_schema(connection)
         except BaseException:
@@ -1037,13 +1056,18 @@ class OwnerReadIndex:
         row = connection.execute('SELECT value FROM ori_meta WHERE key=?', ('domain_generation:' + domain,)).fetchone()
         return validation + (':domain:' + row[0] if row else '')
 
-    def _initialize_domain(self, connection, domain):
+    def _initialize_domain(self, connection, domain, shard=False):
         """缺失派生表换代；旧源逐项在原 advance 预算内重建，不批量清空历史水位。"""
         connection.execute('SAVEPOINT domain_projection')
         try:
             missing = connection.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
                                          ('table', _TABLES[domain])).fetchone() is None
             self._initialize_domain_table(connection, domain)
+            if shard and domain == "telemetry":
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS ori_telemetry_duration ON ori_telemetry"
+                    "(sid, generation, duration_ms, pos, stop)"
+                )
             if missing:
                 connection.execute('INSERT INTO ori_meta(key,value) VALUES(?,?) '
                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -1081,37 +1105,61 @@ class OwnerReadIndex:
     # LLM: timeout 为零；无 ATTACH、无全库 VACUUM、无磁盘临时表或磁盘 journal。
     # 函数用途: 提供始终关闭的、带身份检查和执行预算的短 SQLite 连接。
     @contextmanager
-    def _database(self, *, create=False, write=False, deadline=None, publish_schema=methodcaller("commit")):
+    def _database(self, *, create=False, write=False, deadline=None, publish_schema=methodcaller("commit"),
+                  shard=None, source_bytes=None, reset=False):
         from ..io.sqlite_pool import open_budgeted_sqlite
+        target = self._target(shard, source_bytes)
+        directory, parts, cap, schema = target
         cache_fd = descriptor = -1
         connection = None
         try:
+            if shard is not None:
+                # 分片目录建在共享 cache 下：先按原口径核验 cache 本身不可被其它用户写入，再建/开分片目录。
+                parent = open_directory_beneath(self._home, ("cache",), create=create, require_dir_fd=True)
+                try:
+                    self._private(os.fstat(parent), directory=True)
+                finally:
+                    os.close(parent)
             cache_fd = open_directory_beneath(
-                self._home, ("cache",), create=create, require_dir_fd=True,
+                self._home, directory, create=create, require_dir_fd=True,
             )
             self._private(os.fstat(cache_fd), directory=True)
-            try:
-                descriptor = open_readonly_file_beneath(self._home, _DB_PARTS)
-            except FileNotFoundError:
-                if not create:
-                    raise
+            for retry in (True, False):
                 try:
-                    seed = create_private_file_beneath(self._home, _DB_PARTS)
-                except FileExistsError:
+                    descriptor = open_readonly_file_beneath(self._home, parts)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    try:
+                        seed = create_private_file_beneath(self._home, parts)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.close(seed)
+                    descriptor = open_readonly_file_beneath(self._home, parts)
+                held = os.fstat(descriptor)
+                self._private(held)
+                # 分片只属于一个来源：换代或已超出当前来源容量的旧分片整文件作废重建，不逐行删大旧代；只重试一次。
+                if (shard is None or not (create and write) or not retry or not held.st_size
+                        or not (reset or held.st_size > cap)):
+                    break
+                os.close(descriptor)
+                descriptor = -1
+                try:
+                    os.unlink(parts[-1], dir_fd=cache_fd)
+                except FileNotFoundError:
                     pass
-                else:
-                    os.close(seed)
-                descriptor = open_readonly_file_beneath(self._home, _DB_PARTS)
-            held = os.fstat(descriptor)
-            self._private(held)
-            if held.st_size > _OWNER_INDEX_MAX_DB_BYTES:
+            if held.st_size > cap:
                 raise _Issue("cache_size_limit")
-            self._reject_sidefiles()
+            self._reject_sidefiles(parts)
             expected = _stamp(held)
-            parents = self._directories(("cache",))
-            binding = _json({
+            parents = self._directories(directory)
+            binding = {
                 "home": str(self._home), "root": list(parents[0][:2]),
-            })
+            }
+            if shard is not None:
+                binding["shard"] = shard
+            binding = _json(binding)
             if held.st_size:
                 header = os.pread(descriptor, 20, 0)
                 if (
@@ -1120,13 +1168,13 @@ class OwnerReadIndex:
                     or header[18:20] != b"\x01\x01"
                 ):
                     raise _Issue("unsupported_or_corrupt_cache")
-            address = (self._home / "cache" / _DB_NAME).as_uri()
+            address = self._home.joinpath(*parts).as_uri()
             address += "?mode=" + ("rw" if write else "ro")
             connection = open_budgeted_sqlite(
-                self._home / "cache" / _DB_NAME, address, uri=True, timeout=0.0, isolation_level=None,
+                self._home.joinpath(*parts), address, uri=True, timeout=0.0, isolation_level=None,
             )
             self._check_database(
-                descriptor, cache_fd, parents, expected, opening=True,
+                descriptor, cache_fd, parents, expected, opening=True, target=target,
             )
             connection.row_factory = sqlite3.Row
             connection.set_authorizer(_authorize)
@@ -1163,21 +1211,21 @@ class OwnerReadIndex:
             if held.st_size == 0:
                 if not write:
                     raise _Issue("empty_cache")
-                self._initialize(connection, binding, publish_schema)
+                self._initialize(connection, binding, publish_schema, schema)
             else:
                 metadata = dict(
                     connection.execute("SELECT key,value FROM ori_meta WHERE key IN ('schema','binding')").fetchall()
                 )
-                if metadata != {"schema": _SCHEMA, "binding": binding}:
+                if metadata != {"schema": schema, "binding": binding}:
                     raise _Issue("cache_binding_mismatch")
             if write:
                 page_size = connection.execute("PRAGMA page_size").fetchone()[0]
                 connection.execute(
-                    "PRAGMA max_page_count=" + str(_OWNER_INDEX_MAX_DB_BYTES // page_size)
+                    "PRAGMA max_page_count=" + str(cap // page_size)
                 )
-            self._check_database(descriptor, cache_fd, parents, expected)
+            self._check_database(descriptor, cache_fd, parents, expected, target=target)
             yield connection
-            self._check_database(descriptor, cache_fd, parents, expected)
+            self._check_database(descriptor, cache_fd, parents, expected, target=target)
         finally:
             try:
                 if connection is not None:
@@ -1234,9 +1282,9 @@ class OwnerReadIndex:
 
     # LLM: 首次无来源不能因探测缓存而创建目录、种子或数据库。
     # 函数用途: 只读探测一个已存在的检查点。
-    def _existing_checkpoint(self, sid, domain, parts, deadline):
+    def _existing_checkpoint(self, sid, domain, parts, deadline, source_bytes=None):
         try:
-            with self._database(deadline=deadline) as connection:
+            with self._database(deadline=deadline, shard=sid, source_bytes=source_bytes) as connection:
                 return self._checkpoint(connection, sid, domain, parts)
         except FileNotFoundError:
             return None
@@ -1284,7 +1332,7 @@ class OwnerReadIndex:
     # 核验有界历史锚点，未索引增量SHA状态和尾窗摘要跨进程续接；所有拒绝均持久撤销旧见证。
     def _record_append_witness(self, parts, before, after, *, raw_after=None):
         sid = self._source_id('telemetry', parts)
-        with self._database(write=True) as connection:
+        with self._database(write=True, shard=sid, source_bytes=after[2]) as connection:
             connection.execute('BEGIN IMMEDIATE')
 
             def reject():
@@ -1940,6 +1988,20 @@ class OwnerReadIndex:
         sid = self._source_id(domain, parts)
         lock = _home_advance_lock(self._home)
         with lock:
+            # 来源分片整文件删除即回收；旧单文件里升级前的同源投影仍按原事务删除，保持旧版回滚可读。
+            removed = False
+            try:
+                directory = open_directory_beneath(self._home, _SHARD_PARTS, require_dir_fd=True)
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    os.unlink(sid + _SHARD_SUFFIX, dir_fd=directory)
+                    removed = True
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(directory)
             try:
                 with self._database(write=True, deadline=_Budget().deadline) as connection:
                     connection.execute("BEGIN IMMEDIATE")
@@ -1965,7 +2027,7 @@ class OwnerReadIndex:
                 for key in list(_PROCESS_MEMOS):
                     if key[:2] == (str(self._home), self._owner_id) and sid in key[2]:
                         _PROCESS_MEMOS.pop(key)
-            return bool(deleted)
+            return removed or bool(deleted)
 
     # LLM: 首次缺源是无创建的有效空；已存在后删除、坏源、busy 和预算不足都有明确 coverage。
     # 函数用途: 有界推进一个固定领域和相对来源的读投影。
@@ -2022,89 +2084,97 @@ class OwnerReadIndex:
                 )
             self._mark(sid)
             document = domain == "usage" and parts[-1].lower().endswith(".json")
-            with self._database(
-                create=True, write=True, deadline=budget.deadline,
-            ) as connection:
-                self._initialize_domain(connection, domain)
-                validation = self._domain_validation(connection, domain, validator)
-                checkpoint = self._checkpoint(connection, sid, domain, parts)
-                old = checkpoint
-                rebuild = checkpoint is None
-                if checkpoint is not None:
-                    checkpoint = {**checkpoint, "document": document}
-                    old_stamp = checkpoint["stamp"]
-                    rebuild = (
-                        checkpoint["validation"] != validation
-                        or self._marked(sid, checkpoint["generation"])
-                    )
-                    if not rebuild and observed != old_stamp:
-                        rebuild = (
-                            document
-                            or observed[:2] != old_stamp[:2]
-                            or observed[2] <= old_stamp[2]
-                        )
-                        if not rebuild:
-                            proved = self._prove_prefix(
-                                connection, descriptor, checkpoint,
-                                observed, budget,
-                            )
-                            self._check_source(
-                                descriptor, parts, observed, parents,
-                            )
-                            if proved is None:
-                                return self._view(
-                                    domain, parts, sid, checkpoint,
-                                    "partial", "prefix_verification_budget",
-                                    observed[2],
-                                )
-                            rebuild = not proved
-                    if rebuild:
-                        self._mark(sid, checkpoint["generation"])
-                if rebuild:
-                    checkpoint = self._fresh(
-                        sid, domain, parts, document, validation,
-                    )
-                elif checkpoint["complete"] and checkpoint["stamp"] == observed:
-                    self._check_source(descriptor, parts, observed, parents)
-                    return self._view(
-                        domain, parts, sid, checkpoint,
-                        "complete", "unchanged", observed[2],
-                    )
-                # LLM: 每轮最多解析 _OWNER_INDEX_MAX_PAGE_ROWS 条并立即以独立事务发布检查点（through 落在原行结束位置），
-                #   后续轮次被 SQLite 进度/时间预算中断时只丢本轮，已提交前缀不回滚；下一次调用从已提交 through 续跑。
-                #   单文档来源仍是一轮整解析。每轮发布仍走原 revision/CAS，旧代次只在本代首轮删除一次。
-                while True:
-                    rows_cap = budget.max_rows
-                    if not document:
-                        budget.max_rows = min(rows_cap, budget.decoded + _OWNER_INDEX_MAX_PAGE_ROWS)
-                    try:
-                        parsed = self._parse(
-                            descriptor, checkpoint, observed, document, validator, budget,
-                            skip_invalid_records=skip_invalid_records,
-                        )
-                    finally:
-                        budget.max_rows = rows_cap
-                    self._check_source(descriptor, parts, observed, parents)
-                    before = checkpoint["through"]
-                    checkpoint = self._publish(
-                        connection, old, checkpoint, parsed, observed, validation,
-                    )
+            reset = False
+            while True:
+                with self._database(
+                    create=True, write=True, deadline=budget.deadline,
+                    shard=sid, source_bytes=observed[2], reset=reset,
+                ) as connection:
+                    self._initialize_domain(connection, domain, shard=True)
+                    validation = self._domain_validation(connection, domain, validator)
+                    checkpoint = self._checkpoint(connection, sid, domain, parts)
                     old = checkpoint
-                    if (document or checkpoint["complete"] or parsed["error"]
-                            or checkpoint["through"] == before or not budget.active()):
-                        break
-                self._check_source(descriptor, parts, observed, parents)
-                if checkpoint["complete"]:
-                    status, reason = "complete", "covered"
-                elif parsed["error"]:
-                    # 已观察坏源时整次新查询不可用；已提交前缀只用于修复后续推进，不当作有效空或当前全貌。
-                    status = "unavailable"
-                    reason = parsed["error"]
-                else:
-                    status, reason = "partial", "advance_budget"
-                return self._view(
-                    domain, parts, sid, checkpoint, status, reason, observed[2],
-                )
+                    rebuild = checkpoint is None
+                    if checkpoint is not None:
+                        checkpoint = {**checkpoint, "document": document}
+                        old_stamp = checkpoint["stamp"]
+                        rebuild = (
+                            checkpoint["validation"] != validation
+                            or self._marked(sid, checkpoint["generation"])
+                        )
+                        if not rebuild and observed != old_stamp:
+                            rebuild = (
+                                document
+                                or observed[:2] != old_stamp[:2]
+                                or observed[2] <= old_stamp[2]
+                            )
+                            if not rebuild:
+                                proved = self._prove_prefix(
+                                    connection, descriptor, checkpoint,
+                                    observed, budget,
+                                )
+                                self._check_source(
+                                    descriptor, parts, observed, parents,
+                                )
+                                if proved is None:
+                                    return self._view(
+                                        domain, parts, sid, checkpoint,
+                                        "partial", "prefix_verification_budget",
+                                        observed[2],
+                                    )
+                                rebuild = not proved
+                        if rebuild:
+                            self._mark(sid, checkpoint["generation"])
+                    if rebuild and old is not None and not reset:
+                        # LLM: 分片只装本来源，换代时整文件作废后重开空分片从零发布；不在单事务里逐行删除
+                        #   大旧代（会越过 SQLite 进度预算而永久回滚），旧代已在上方撤销，读者按代次拒绝。
+                        reset = True
+                        continue
+                    if rebuild:
+                        checkpoint = self._fresh(
+                            sid, domain, parts, document, validation,
+                        )
+                    elif checkpoint["complete"] and checkpoint["stamp"] == observed:
+                        self._check_source(descriptor, parts, observed, parents)
+                        return self._view(
+                            domain, parts, sid, checkpoint,
+                            "complete", "unchanged", observed[2],
+                        )
+                    # LLM: 每轮最多解析 _OWNER_INDEX_MAX_PAGE_ROWS 条并立即以独立事务发布检查点（through 落在原行结束位置），
+                    #   后续轮次被 SQLite 进度/时间预算中断时只丢本轮，已提交前缀不回滚；下一次调用从已提交 through 续跑。
+                    #   单文档来源仍是一轮整解析。每轮发布仍走原 revision/CAS，旧代次只在本代首轮删除一次。
+                    while True:
+                        rows_cap = budget.max_rows
+                        if not document:
+                            budget.max_rows = min(rows_cap, budget.decoded + _OWNER_INDEX_MAX_PAGE_ROWS)
+                        try:
+                            parsed = self._parse(
+                                descriptor, checkpoint, observed, document, validator, budget,
+                                skip_invalid_records=skip_invalid_records,
+                            )
+                        finally:
+                            budget.max_rows = rows_cap
+                        self._check_source(descriptor, parts, observed, parents)
+                        before = checkpoint["through"]
+                        checkpoint = self._publish(
+                            connection, old, checkpoint, parsed, observed, validation,
+                        )
+                        old = checkpoint
+                        if (document or checkpoint["complete"] or parsed["error"]
+                                or checkpoint["through"] == before or not budget.active()):
+                            break
+                    self._check_source(descriptor, parts, observed, parents)
+                    if checkpoint["complete"]:
+                        status, reason = "complete", "covered"
+                    elif parsed["error"]:
+                        # 已观察坏源时整次新查询不可用；已提交前缀只用于修复后续推进，不当作有效空或当前全貌。
+                        status = "unavailable"
+                        reason = parsed["error"]
+                    else:
+                        status, reason = "partial", "advance_budget"
+                    return self._view(
+                        domain, parts, sid, checkpoint, status, reason, observed[2],
+                    )
         except (_Issue, OSError, sqlite3.Error, ValueError, TypeError, OverflowError) as error:
             status, reason = _failure(error)
             return self._view(
@@ -2125,11 +2195,15 @@ class OwnerReadIndex:
         sid = self._source_id(domain, parts)
         checkpoint, descriptor = None, -1
         try:
-            checkpoint = self._existing_checkpoint(sid, domain, parts, deadline)
-            descriptor, observed, parents = self._open_source(parts)
+            try:
+                descriptor, observed, parents = self._open_source(parts)
+            except FileNotFoundError:
+                checkpoint = self._existing_checkpoint(sid, domain, parts, deadline)
+                raise
+            checkpoint = self._existing_checkpoint(sid, domain, parts, deadline, observed[2])
             if checkpoint is None:
                 return self._view(domain, parts, sid, None, "unavailable", "index_missing", observed[2])
-            with self._database(deadline=deadline) as connection:
+            with self._database(deadline=deadline, shard=sid, source_bytes=observed[2]) as connection:
                 expected_validation = self._domain_validation(connection, domain, validator)
             if checkpoint['validation'] != expected_validation:
                 raise _Issue('validator_or_domain_changed')
@@ -2224,7 +2298,7 @@ class OwnerReadIndex:
                 raise _Issue("source_appeared")
             self._mark(sid)
             budget = _Budget()
-            with self._database(deadline=budget.deadline) as connection:
+            with self._database(deadline=budget.deadline, shard=sid, source_bytes=observed[2]) as connection:
                 connection.execute('BEGIN')
                 checkpoint = self._checkpoint(
                     connection, sid, view["domain"], parts,

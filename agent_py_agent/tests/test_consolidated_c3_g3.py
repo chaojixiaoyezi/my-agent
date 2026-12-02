@@ -997,8 +997,9 @@ def test_preexisting_owner_index_gets_only_missing_domain(task):
     ledger = ToolTelemetryLedger(task._home)
     ledger.record_tool_call(call())
     assert len(ledger.query_tool_calls()) == 1
-    with sqlite3.connect(task._home / "cache/owner_read_index.sqlite3") as connection:
-        connection.execute("DROP TABLE ori_task_rounds")  # 临时 fixture 还原升级前投影布局。
+    shard, = (task._home / "cache" / "owner_read_index").glob("*.v1.sqlite3")
+    with sqlite3.connect(shard) as connection:  # 来源分片只含本领域表；任务轮次在自身分片惰性建表。
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='ori_task_rounds'").fetchone() is None
     task.append_round("t", _row("first"), include_rounds=False)
     assert len(task.get_task_call_detail("t")["rounds"]) == 1
     assert len(ledger.query_tool_calls()) == 1
