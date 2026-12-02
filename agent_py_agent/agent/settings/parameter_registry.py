@@ -59,6 +59,7 @@ _HOST_CAPACITY_KEYS = frozenset({
     "gateway_http_listen_backlog", "gateway_http_max_request_workers", "gateway_http_max_outstanding_requests",
     "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds",
     "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes", "retention_scan_slice_ms",
+    "storage_migration_cpu_budget_percent",
     "memory_reference_pin_chunk_bytes",
     "gateway_receipt_monthly_partitions",
     "gateway_receipt_staging_retention_days",

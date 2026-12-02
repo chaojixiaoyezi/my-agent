@@ -75,6 +75,7 @@ from ..user_space import (
 from ..user_space import owner_epoch as worker_owner_epoch
 from ..user_space.owner_epoch import request_epoch_scope, require_current
 from ..user_space.owner_resolver import OwnerIdentity, owner_identity_from_config
+from ..user_space.storage_migration import foreground_activity
 from . import (
     input_delivery_service,
     io,
@@ -2062,6 +2063,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
     timing.update(record_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
+          foreground_activity(),
           (nullcontext() if park else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):

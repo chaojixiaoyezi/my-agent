@@ -377,6 +377,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     retention_scan_slice_entries: int = field(default=128, metadata={"bounds": (1, None), "unit": "条", "model_read_only": True})
     retention_scan_slice_bytes: int = field(default=8388608, metadata={"bounds": (1024, None), "model_read_only": True})
     retention_scan_slice_ms: int = field(default=25, metadata={"bounds": (1, None), "model_read_only": True})
+    storage_migration_cpu_budget_percent: int = field(default=25, metadata={"bounds": (0, 100), "unit": "%", "model_read_only": True})
     gateway_control_operation_retention_days: int = field(
         default=_GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS, metadata={"bounds": (0, None), "unit": "天"},
     )

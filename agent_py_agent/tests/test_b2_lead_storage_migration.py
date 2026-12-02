@@ -251,3 +251,100 @@ def test_domain_state_is_published_with_coverage_and_handed_back(tmp_path, monke
     assert seen == [None, {"pending": [3]}, {"pending": [3]}]
     assert entry["domain_state"] == {"pending": [3]} and entry["source_highwater"] == 200
     assert entry["last_error"]["code"] == "STORAGE_MIGRATION_STEP_INVALID"
+
+
+def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_quiet_pass(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.owner_wake_discovery import (
+        OwnerHomeDiscoveryPage,
+        OwnerHomeDiscoveryTarget,
+    )
+    from agent_py_agent.cli import gateway_loops
+
+    owners = [tmp_path / "a", tmp_path / "b"]
+    pages = {None: (owners[0], "a"), "a": (owners[1], "b"), "b": (None, None)}
+
+    def discover(owners_dir, *, limit, after_cursor):
+        home, cursor = pages[after_cursor]
+        targets = () if home is None else (OwnerHomeDiscoveryTarget(identity=cursor, home_dir=home),)
+        return OwnerHomeDiscoveryPage(targets=targets, next_cursor=cursor, scanned=len(targets))
+
+    work = {str(owners[0]): 2, str(owners[1]): 0}
+    calls = []
+
+    def fake_slice(owner_root, **options):
+        calls.append(str(owner_root))
+        remaining = work[str(owner_root)]
+        if remaining:
+            work[str(owner_root)] -= 1
+            return {"domain": "scheduler", "yielded": False, "error": None, "segments": 1, "complete": False}
+        return {"domain": "scheduler", "yielded": False, "error": None, "segments": 0, "complete": True}
+
+    monkeypatch.setattr(gateway_loops, "discover_owner_home_page", discover)
+    monkeypatch.setattr(sm, "run_storage_migration_slice", fake_slice)
+    ready = threading.Event()
+    config = SimpleNamespace(storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=128,
+                             retention_scan_slice_bytes=8 << 20, retention_scan_slice_ms=25,
+                             owner_maintenance_scan_interval_seconds=60.0)
+    agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owners_dir=tmp_path))
+    monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda context: agent)
+    controller = gateway_loops._GatewayStorageMigrationController(SimpleNamespace(cold_start_ready_event=ready))
+    assert controller.cpu_budget == 0.25
+    stop = threading.Event()
+    stop.set()
+    controller.run(stop)  # never ready: returns without touching any owner
+    assert calls == []
+    results = [controller.tick() for _ in range(20)]
+    # owner a: two working slices, then four idle slices (one per domain) before the cursor moves on
+    assert calls[:6] == [str(owners[0])] * 6 and calls[6:10] == [str(owners[1])] * 4
+    # tick 11 closes the first pass (it had progress); ticks 12-19 are a quiet pass; tick 20 reports idle
+    assert results[10] is True and results[:19].count(False) == 0 and results[19] is False
+    config.storage_migration_cpu_budget_percent = 0
+    assert gateway_loops._start_storage_migration_loop(SimpleNamespace(cold_start_ready_event=ready), stop) is None
+
+
+def test_gateway_controller_counts_only_sealed_progress_and_survives_slice_failures(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.owner_wake_discovery import (
+        OwnerHomeDiscoveryPage,
+        OwnerHomeDiscoveryTarget,
+    )
+    from agent_py_agent.cli import gateway_loops
+
+    owners = [tmp_path / "a", tmp_path / "b"]
+    pages = {None: (owners[0], "a"), "a": (owners[1], "b"), "b": (None, None)}
+
+    def discover(owners_dir, *, limit, after_cursor):
+        home, cursor = pages[after_cursor]
+        targets = () if home is None else (OwnerHomeDiscoveryTarget(identity=cursor, home_dir=home),)
+        return OwnerHomeDiscoveryPage(targets=targets, next_cursor=cursor, scanned=len(targets))
+
+    calls, printed = [], []
+    # owner a: one foreground pause, then a runtime blocked on an unsettled row and three quiet domains
+    script = [{"domain": "runtime", "yielded": True, "reason": "foreground"}] + [
+        {"domain": domain, "yielded": domain == "audit", "error": None, "segments": 0, "rows": 0, "complete": False}
+        for domain in ("runtime", "audit", "tools", "scheduler")]
+
+    def fake_slice(owner_root, **options):
+        calls.append(str(owner_root))
+        if str(owner_root) == str(owners[1]):
+            raise RuntimeError("manifest store failure")
+        return script.pop(0)
+
+    monkeypatch.setattr(gateway_loops, "discover_owner_home_page", discover)
+    monkeypatch.setattr(sm, "run_storage_migration_slice", fake_slice)
+    monkeypatch.setattr(gateway_loops, "_print_gateway_loop_error", lambda *args: printed.append(args[0]))
+    config = SimpleNamespace(storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=128,
+                             retention_scan_slice_bytes=8 << 20, retention_scan_slice_ms=25,
+                             owner_maintenance_scan_interval_seconds=60.0)
+    agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owners_dir=tmp_path))
+    monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda context: agent)
+    controller = gateway_loops._GatewayStorageMigrationController(SimpleNamespace(cold_start_ready_event=None))
+    results = [controller.tick() for _ in range(7)]
+    # the pause is neutral, four zero-row slices move on, the failing owner is skipped once, and the quiet pass idles
+    assert calls == [str(owners[0])] * 5 + [str(owners[1])]
+    assert results == [True] * 6 + [False]
+    assert printed == ["gateway_storage_migration.slice"]

@@ -2473,6 +2473,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
         supervisor._wake_hints = None
     reconcile_thread = _start_orphan_reconcile_loop(context, stop_event)
     maintenance_thread = _start_owner_maintenance_loop(context, stop_event)
+    migration_thread = _start_storage_migration_loop(context, stop_event)
     scheduler_due_thread = _start_scheduler_due_loop(context, stop_event)
     try:
         _run_background_main_ticks(supervisor, stop_event, poll_interval)
@@ -2481,7 +2482,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
             hints.close()
         _shutdown_background_main(
             supervisor,
-            (reconcile_thread, maintenance_thread, scheduler_due_thread),
+            (reconcile_thread, maintenance_thread, migration_thread, scheduler_due_thread),
         )
 
 
@@ -2556,6 +2557,88 @@ def _start_owner_maintenance_loop(
     if hints is not None and controller.interval > 0:
         hints.bind_controller("maintenance", controller)
     return start_gateway_loop_thread("gateway-owner-maintenance", controller.run, (stop_event,))
+
+
+# LLM: 旧数据无损封存只在 READY 之后由独立线程推进；每拍一个 owner 的一片，片内按配置 CPU 份额节流。
+# 函数用途: 启动 owner 存储迁移线程；CPU 份额为 0 时不启动。
+def _start_storage_migration_loop(
+    context: GatewayRunContext,
+    stop_event: threading.Event,
+) -> threading.Thread | None:
+    try:
+        controller = _GatewayStorageMigrationController(context)
+    except Exception as exc:
+        _print_gateway_loop_error("gateway_storage_migration.initialize", "storage-migration", exc)
+        return None
+    if controller.cpu_budget <= 0 or controller.owners_dir is None:
+        return None
+    return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
+
+
+# 类用途: READY 后按 owner 轮转推进存储迁移；某 owner 四域都无新工作才换下一个，整轮空闲按维护间隔等待。
+class _GatewayStorageMigrationController:
+    # 函数用途: 绑定 owner 根目录、READY 事件与沿用维护分片预算的片参数。
+    def __init__(self, context: GatewayRunContext) -> None:
+        agent = _gateway_agent_from_context(context)
+        config = getattr(agent, "config", None)
+        self.owners_dir = getattr(getattr(agent, "home_paths", None), "owners_dir", None)
+        self._ready_event = getattr(context, "cold_start_ready_event", None)
+        self.cpu_budget = max(0, min(100, int(getattr(config, "storage_migration_cpu_budget_percent", 0) or 0))) / 100.0
+        self._max_rows = max(1, int(getattr(config, "retention_scan_slice_entries", 1) or 1))
+        self._max_bytes = max(1024, int(getattr(config, "retention_scan_slice_bytes", 1024) or 1024))
+        self._slice_seconds = max(1, int(getattr(config, "retention_scan_slice_ms", 1) or 1)) / 1000.0
+        self._idle_seconds = max(1.0, float(getattr(config, "owner_maintenance_scan_interval_seconds", 60.0) or 60.0))
+        self._cursor: OwnerWakeCursor | None = None
+        self._owner_idle_slices = 0
+        self._pass_progress = False
+
+    # 函数用途: 等 READY 后循环推进，直到停止事件置位。
+    def run(self, stop_event: threading.Event) -> None:
+        while self._ready_event is not None and not self._ready_event.is_set():
+            if stop_event.wait(0.2):
+                return
+        while not stop_event.is_set():
+            if not self.tick():
+                stop_event.wait(self._idle_seconds)
+
+    # LLM: 返回 False 表示完整一轮 owner 都没有封存进展；单个 owner 出错只记一次并换下一个，不拖住其他 owner。
+    #   只有真正封存了行或段才算进展：受阻于未定行(零行且未完成)、零行让步、域出错都计空闲，免得原地空转、饿死其他 owner。
+    # 函数用途: 推进当前 owner 的一片迁移并维护 owner 游标。
+    def tick(self) -> bool:
+        from ..agent.user_space.storage_migration import DOMAIN_ORDER, run_storage_migration_slice
+
+        page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._cursor)
+        if not page.targets:
+            self._cursor = None
+            progressed, self._pass_progress = self._pass_progress, False
+            return progressed
+        target = page.targets[0]
+        try:
+            receipt = run_storage_migration_slice(
+                target.home_dir, max_rows=self._max_rows, max_bytes=self._max_bytes,
+                slice_seconds=self._slice_seconds, cpu_budget=self.cpu_budget,
+            )
+        except Exception as exc:
+            # 清单不可读/不可写等 owner 级故障：记一次并换下一个 owner；任何异常都不让迁移线程退出。
+            _print_gateway_loop_error("gateway_storage_migration.slice", "storage-migration", exc)
+            receipt = {}
+            self._owner_idle_slices = len(DOMAIN_ORDER)
+        if receipt.get("reason") == "foreground":
+            # 本片在域入口前让给前台：不计空闲也不计进展；下一片必跑入口（不会连停两片）。
+            return True
+        worked = bool(receipt.get("rows") or receipt.get("segments"))
+        if worked:
+            self._owner_idle_slices = 0
+            self._pass_progress = True
+            return True
+        self._owner_idle_slices += 1
+        if self._owner_idle_slices >= len(DOMAIN_ORDER):
+            self._owner_idle_slices = 0
+            self._cursor = page.next_cursor
+            if page.next_cursor is None:
+                progressed, self._pass_progress = self._pass_progress, False
+                return progressed
+        return True
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。

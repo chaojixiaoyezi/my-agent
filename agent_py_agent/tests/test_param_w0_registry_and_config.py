@@ -320,6 +320,8 @@ def test_host_capacity_keys_are_static_and_match_schema():
         "gateway_inbox_global_pending_max_bytes",
         # 60TUI-W1：SQLite 每库连接上限（§2.2 容量键，部署专属）。
         "sqlite_connections_per_db",
+        # B2：旧数据无损封存后台线程的 CPU 份额（宿主资源键，部署专属）。
+        "storage_migration_cpu_budget_percent",
     }
     assert expected == _HOST_CAPACITY_KEYS
     diagnostics = {"gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores"}
