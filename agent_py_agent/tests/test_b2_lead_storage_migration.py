@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ def _fresh_process_state(monkeypatch):
     monkeypatch.setattr(sm, "_MANIFEST_CACHE", {})
     monkeypatch.setattr(sm, "_CAUGHT_UP", {})
     monkeypatch.setattr(sm, "_FOREGROUND", {"active": 0, "arrivals": 0})
+    monkeypatch.setattr(sm, "_OWNER_FACTS", collections.OrderedDict())
+    monkeypatch.setattr(sm, "_RESUME", {})
 
 
 def _write_segment(root, relative, records):
@@ -65,6 +68,11 @@ def _run_on(root, domain, **overrides):
     return _run(root, **overrides)
 
 
+def _stored_baseline(root, domain="runtime"):
+    """The caught-up baseline lives in the per-owner checkpoint (B2-MIGRATION-03 checkpoint/catalog split)."""
+    return ((sm._load_checkpoint(root)[0].get("domains") or {}).get(domain) or {}).get("caught_up")
+
+
 def test_manifest_roundtrip_and_corrupt_manifest_fails_closed(tmp_path):
     assert sm.read_manifest(tmp_path)["domains"] == {}
     sm.update_manifest(tmp_path, lambda data: data["domains"].update(audit={"state": "detected"}))
@@ -92,17 +100,17 @@ def test_verify_segment_rejects_escape_missing_date_symlink_and_digest_mismatch(
 def test_slices_archive_to_verified_and_resume_after_restart(tmp_path, monkeypatch):
     source = _FakeSource(tmp_path, "scheduler", total=250, batch=100)
     monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
-    _run(tmp_path)
+    _run(tmp_path, max_bytes=1)
     first = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert first["state"] == "copying" and first["source_highwater"] == 100 and len(first["sealed_segments"]) == 1
     for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE, sm._CAUGHT_UP):
         state.clear()  # simulated process restart: the first slice records a resume receipt at the committed offset
-    _run_on(tmp_path, "scheduler")
+    _run_on(tmp_path, "scheduler", max_bytes=1)
     second = sm.read_manifest(tmp_path)
     resumed = second["domains"]["scheduler"]
     assert resumed["last_resume"]["start_offset"] == 100 and resumed["source_highwater"] == 200
     assert second["contract_observations"]["restart_resume"]["resumes"] == 1
-    _run_on(tmp_path, "scheduler")
+    _run_on(tmp_path, "scheduler", max_bytes=1)
     done = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert done["state"] == "verified" and done["source_highwater"] == done["snapshot_end"] == 250
     assert sum(s["rows"] for s in done["sealed_segments"]) == 250
@@ -113,13 +121,13 @@ def test_foreground_activity_pauses_one_slice_then_resumes_within_cpu_budget(tmp
     source = _FakeSource(tmp_path, "scheduler", total=1000, batch=50)
     monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
     sm.note_foreground_start()
-    assert _run(tmp_path, cpu_budget=0.5)["yielded"] is True
+    assert _run(tmp_path, cpu_budget=0.5, max_bytes=1)["yielded"] is True
     assert source.calls == []  # paused before touching the source
-    receipt = _run(tmp_path, cpu_budget=0.5)  # never two pauses in a row: progress under sustained load
+    receipt = _run(tmp_path, cpu_budget=0.5, max_bytes=1)  # never two pauses in a row: progress under sustained load
     sm.note_foreground_end()
     # the request was already in progress when this slice started: a full slice, no yield inside it
     assert receipt["yielded"] is False and receipt["rows"] == 50
-    _run_on(tmp_path, "scheduler", cpu_budget=0.5)
+    _run_on(tmp_path, "scheduler", cpu_budget=0.5, max_bytes=1)
     observed = sm.read_manifest(tmp_path)["contract_observations"]["foreground_yield"]
     assert observed["foreground_arrivals"] >= 1 and observed["paused_slices"] >= 1
     assert observed["background_resume_count"] >= 1 and observed["effective_cpu_budget"] == 0.5
@@ -132,11 +140,11 @@ def test_external_source_write_between_slices_counts_as_foreground_arrival(tmp_p
     history.write_text('{"run_id": "a"}\n')
     source = _FakeSource(tmp_path, "scheduler", total=300, batch=100)
     monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
-    _run(tmp_path)
+    _run(tmp_path, max_bytes=1)
     with history.open("a") as handle:
         handle.write('{"run_id": "b"}\n')
-    assert _run_on(tmp_path, "scheduler")["yielded"] is True
-    assert _run_on(tmp_path, "scheduler")["yielded"] is False
+    assert _run_on(tmp_path, "scheduler", max_bytes=1)["yielded"] is True
+    assert _run_on(tmp_path, "scheduler", max_bytes=1)["yielded"] is False
     observed = sm.read_manifest(tmp_path)["contract_observations"]["foreground_yield"]
     assert observed["foreground_arrivals"] == 1 and observed["background_resume_count"] == 1
 
@@ -197,16 +205,16 @@ def test_domain_error_receipt_keeps_coverage_rotates_and_recovers(tmp_path, monk
                 "new_segments": [], "rows": 0, "bytes": 0, "yielded": False, "complete": False, "error": failure}
 
     monkeypatch.setattr(sm, "_resolve", lambda domain: step if domain == "scheduler" else None)
-    _run(tmp_path)
+    _run(tmp_path, max_bytes=1)
     armed["fault"] = True
-    receipt = _run_on(tmp_path, "scheduler")
+    receipt = _run_on(tmp_path, "scheduler", max_bytes=1)
     assert receipt["error"] == expected and receipt["rows"] == 0 and receipt["complete"] is False
     manifest = sm.read_manifest(tmp_path)
     entry = manifest["domains"]["scheduler"]
     assert entry["last_error"]["code"] == expected
     assert (entry["state"], entry["source_generation"], entry["source_highwater"]) == ("copying", "gen-1", 100)
     assert len(entry["sealed_segments"]) == 1 and manifest["cursor"]["next_domain"] == "runtime"
-    retry = _run_on(tmp_path, "scheduler")
+    retry = _run_on(tmp_path, "scheduler", max_bytes=1)
     entry = sm.read_manifest(tmp_path)["domains"]["scheduler"]
     assert retry["error"] is None and retry["rows"] == 100
     assert entry["last_error"] is None and entry["source_highwater"] == 200
@@ -226,13 +234,14 @@ def test_blocked_backlogged_or_failing_domain_never_starves_its_neighbours(tmp_p
     monkeypatch.setattr(sm, "_resolve", steps.get)
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "telemetry").write_text("")  # the tools source path cannot even be stat'ed
-    receipts = [_run(tmp_path) for _ in range(8)]
+    receipts = [_run(tmp_path, max_bytes=1) for _ in range(8)]
     assert [r["domain"] for r in receipts] == list(sm.DOMAIN_ORDER) * 2
     assert [r["rows"] for r in receipts] == [100, 0, 100, 0] * 2
     assert {r["error"] for r in receipts if r["domain"] == "tools"} == {"STORAGE_MIGRATION_SLICE_FAILED"}
     domains = sm.read_manifest(tmp_path)["domains"]
     assert domains["scheduler"]["source_highwater"] == domains["audit"]["source_highwater"] == 200
-    assert domains["runtime"]["source_highwater"] == 0 and domains["runtime"]["last_error"] is None
+    # the blocked runtime domain sealed nothing: nothing of it is published (its progress waits in the checkpoint)
+    assert domains.get("runtime", {}).get("source_highwater", 0) == 0 and domains.get("runtime", {}).get("last_error") is None
     assert "OSError" in domains["tools"]["last_error"]["message"] and "source_highwater" not in domains["tools"]
 
 
@@ -251,7 +260,7 @@ def test_domain_state_is_published_with_coverage_and_handed_back(tmp_path, monke
 
     monkeypatch.setattr(sm, "_resolve", lambda domain: stateful if domain == "runtime" else None)
     for _ in replies:
-        _run_on(tmp_path, "runtime")
+        _run_on(tmp_path, "runtime", max_bytes=1)
     entry = sm.read_manifest(tmp_path)["domains"]["runtime"]
     assert seen == [None, {"pending": [3]}, {"pending": [3]}]
     assert entry["domain_state"] == {"pending": [3]} and entry["source_highwater"] == 200
@@ -268,7 +277,11 @@ def test_resealing_a_published_path_with_different_bytes_is_refused(tmp_path, mo
                 "new_segments": [segment], "rows": 1, "bytes": 0, "yielded": False, "complete": True, "error": None}
 
     monkeypatch.setattr(sm, "_resolve", lambda domain: overwriting if domain == "scheduler" else None)
-    _run(tmp_path)
+    calls.append(0)  # a 78aee35b1 catalog published the step's own segment name
+    legacy = _write_segment(tmp_path, "data/scheduler/archive/2026-11/history-0-1.jsonl", [{"id": 1}])
+    sm.update_manifest(tmp_path, lambda data: data["domains"].update(scheduler={
+        "state": "verified", "source_generation": "gen-1", "snapshot_end": 1, "source_highwater": 1,
+        "verified_once": True, "sealed_segments": [{**legacy, "source_generation": "gen-1"}]}))
     first = sm.read_manifest(tmp_path)["domains"]["scheduler"]["sealed_segments"][0]["sha256"]
     later = time.time() + 40 * 86400  # the caught-up domain is stepped again at the next month
     assert _run_on(tmp_path, "scheduler", now=later)["error"] == "STORAGE_MIGRATION_SEGMENT_CONFLICT"
@@ -288,7 +301,8 @@ def test_quiet_passes_leave_the_manifest_untouched_and_a_later_append_still_resu
     before = os.stat(path)
     writes, reads = [], []
     real_write, real_read = sm.write_json_file_atomic_unlocked, sm.read_manifest
-    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked", lambda *args: (writes.append(1), real_write(*args))[1])
+    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked",
+                        lambda *args: (writes.append(1) if args[0] == path else None, real_write(*args))[1])
     monkeypatch.setattr(sm, "read_manifest", lambda root: (reads.append(1), real_read(root))[1])
     receipts = [_run(tmp_path) for _ in range(3 * len(sm.DOMAIN_ORDER))]  # three idle passes over four domains
     after = os.stat(path)
@@ -868,7 +882,7 @@ def test_caught_up_runtime_keeps_stepping_until_its_freed_pages_are_released(tmp
     # 2500 -> 1476 (busy: nothing released) -> 1476 -> 452 -> 0; caught up only after the last release
     assert calls == [2500, 1476, 1476, 452]
     record = sm.read_manifest(tmp_path)["domains"]["runtime"]
-    assert record["state"] == "verified" and "caught_up" in record
+    assert record["state"] == "verified" and _stored_baseline(tmp_path) is not None
     new_process()  # a new process uses the stored baseline and stays quiet
     _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
     assert calls == [2500, 1476, 1476, 452]
@@ -876,12 +890,12 @@ def test_caught_up_runtime_keeps_stepping_until_its_freed_pages_are_released(tmp
     wal.write_bytes(b"\0" * (1 << 20))
     new_process()
     _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
-    assert calls[4:] == [1500] and "caught_up" not in sm.read_manifest(tmp_path)["domains"]["runtime"]
+    assert calls[4:] == [1500] and _stored_baseline(tmp_path) is None
     wal.write_bytes(b"")  # a checkpoint truncated the WAL: measured from the old baseline nothing grew
     new_process()
     for _ in range(3):
         _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
-    assert calls[4:] == [1500, 476] and "caught_up" in sm.read_manifest(tmp_path)["domains"]["runtime"]
+    assert calls[4:] == [1500, 476] and _stored_baseline(tmp_path) is not None
 
 
 # 函数用途: 运行库里建一张临时表再删掉，给库留下空闲页（不动 tool_operations），返回空闲页数。
@@ -924,7 +938,7 @@ def test_busy_page_reclaim_on_the_covering_slice_keeps_the_runtime_domain_steppi
         blocker.execute("BEGIN IMMEDIATE")
         assert _run_on(owner_root, "runtime", now=_RUNTIME_NOW)["rows"] == 40
         record = sm.read_manifest(owner_root)["domains"]["runtime"]
-        assert record["source_highwater"] == record["snapshot_end"] and "caught_up" not in record
+        assert record["source_highwater"] == record["snapshot_end"] and _stored_baseline(owner_root) is None
         assert "runtime_page_reclaim" not in sm.read_manifest(owner_root).get("contract_observations", {})
         busy = receipts[-1]
         assert busy["error"] is None and busy.get("reclaim_pending") is True
@@ -938,7 +952,7 @@ def test_busy_page_reclaim_on_the_covering_slice_keeps_the_runtime_domain_steppi
     assert released["page_reclaim"]["pages_released"] == freed and "deferred_reason" not in released["page_reclaim"]
     assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
     manifest = sm.read_manifest(owner_root)
-    assert "caught_up" in manifest["domains"]["runtime"]
+    assert _stored_baseline(owner_root) is not None
     assert manifest["contract_observations"]["runtime_page_reclaim"]["pages_released"] == freed
     _run_on(owner_root, "runtime", now=_RUNTIME_NOW)  # caught up now: quiet
     assert len(receipts) == 2
@@ -1030,10 +1044,14 @@ def test_held_foreground_marker_lets_every_domain_advance_in_full_slices(tmp_pat
         for _ in range(48):
             _run(owner_root, now=_RUNTIME_NOW)
         sm.note_foreground_end()
-    assert runtime_receipts[0]["yielded"] and runtime_receipts[0]["rows"] == 0  # gave way to the new arrival
+    # the new arrival is honoured only after the first batch (B2-MIGRATION-06 follow-up): a full first batch, not 0 rows
+    assert runtime_receipts[0]["rows"] == 100
     assert not runtime_receipts[1]["yielded"] and runtime_receipts[1]["rows"] == 100  # the next slice is full
     manifest = sm.read_manifest(owner_root)
     for domain in sm.DOMAIN_ORDER:
         entry = manifest["domains"][domain]
         rows = sorted(segment["rows"] for segment in entry["sealed_segments"])
-        assert (domain, entry["state"], rows) == (domain, "verified", [40, 100, 100])
+        # three slices per domain, consolidated up to the 1 MiB byte target: runtime rows carry ~6.5 KB outputs, so its first
+        #   two slices (1.3 MB) seal one segment and the tail another; the small JSONL lines fit one segment
+        expected = [40, 200] if domain == "runtime" else [240]
+        assert (domain, entry["state"], rows) == (domain, "verified", expected)

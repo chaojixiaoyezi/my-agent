@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import os
 import re
 import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -17,12 +19,17 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..common.nofollow_fs import open_readonly_file_beneath, unlink_file_beneath
 
 # 清单相对 owner 根目录的位置；旧版本不读取该目录，回退后原布局保持有效。
 MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
 # owner 级推进锁的逻辑路径（实际锁文件为同名 .lock）：Gateway 线程与 CLI 维护入口跨进程互斥，同一 owner 同时只有一个推进者。
 _RUNNER_LOCK_PARTS = ("data", "storage-migration", "runner")
 MANIFEST_SCHEMA = "storage_migration.v1"
+# 检查点相对 owner 根目录的位置（与清单同目录）：轮转游标、追平基准、暂存进度与段、待删文件意图和空闲片小事实等高频变化的
+#   小状态；不承载任何覆盖（覆盖只认清单），读不出时按空检查点处理，域入口从清单续点重做，热源仍在，无损。
+CHECKPOINT_PARTS = ("data", "storage-migration", "checkpoint.json")
+CHECKPOINT_SCHEMA = "storage_migration.checkpoint.v1"
 # 各域推进次序：调度历史、运行库工具操作、审计日志、工具调用遥测。
 DOMAIN_ORDER = ("scheduler", "runtime", "audit", "tools")
 # 域入口惰性解析（"模块:函数"，相对 agent 包）；入口缺失时该域记为不可用，不影响其他域。
@@ -34,6 +41,8 @@ DOMAIN_BINDINGS: dict[str, str] = {
 }
 # 调度 store.json 升级前原像的取得入口（调度域在本版本首次写 store.json 之前留存）；清单只发布一次。
 STORE_SNAPSHOT_BINDING = "scheduler.history_archive:store_preimage_record"
+# 调度 store.json 及其升级前原像相对 owner 根的位置：两者都不存在时没有原像可取，空闲片据此（廉价 stat）不再为原像推进调度域。
+STORE_SNAPSHOT_SOURCES = (("data", "scheduler", "store.json"), ("data", "scheduler", "store.preimage.json"))
 # 域源文件相对 owner 根的位置，只用于判断前台是否在两片之间写入（廉价 stat，不读内容）。
 DOMAIN_SOURCES: dict[str, tuple[tuple[str, ...], ...]] = {
     "scheduler": (("data", "scheduler", "history.jsonl"),),
@@ -69,6 +78,15 @@ _STATE_LOCK = threading.Lock()
 _DURABLE_FIELDS = ("state", "source_generation", "snapshot_end", "source_highwater", "verified_once", "domain_state")
 # 进程内前台活动计数（Gateway 请求/回合进入与退出时维护）。
 _FOREGROUND = {"active": 0, "arrivals": 0}
+# 本进程内各 owner 空闲片所需的小事实（清单与检查点的文件身份、检查点内容、各域续点/快照末端/错误身份/发布序号/旧版追平基准、
+#   原像是否已发布），按 LRU 封顶（上限取 background_owner_workers：后台同时服务的 owner 数）；从不缓存整份清单，
+#   落选的 owner 下次只读自己的小检查点。
+_OWNER_FACTS: OrderedDict[str, dict] = OrderedDict()
+# 本进程内各 owner/域首个推进片记下的续跑回执（起点为当时清单已发布的续点），随该域下一次清单发布一并落盘。
+_RESUME: dict[tuple[str, str], dict] = {}
+# 域入口在第一批之前至多询问两次让步：运行域在待补表复查前、首个表批次前各问一次；调度域在首行前、审计与工具域在第二行前各问一次。
+# 片内前两次让步询问一律不让步，未在片首暂停的片因此至少推进一批（运行域一个表批次，调度两行，审计/工具三行）。
+_YIELD_CHECKS_BEFORE_FIRST_BATCH_COUNT = 2
 
 
 class StorageMigrationError(Exception):
@@ -151,21 +169,22 @@ def _load_manifest(owner_root: Path) -> dict:
     return manifest
 
 
-# 函数用途: 写入清单并把写入内容记入缓存。
+# 函数用途: 写入清单并把写入内容与其小事实记入缓存。
 def _publish_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
     written = update_manifest(owner_root, mutate)
     identity = _manifest_identity(owner_root)
     with _STATE_LOCK:
         _MANIFEST_CACHE["entry"] = (str(owner_root), identity, written)
+    _remember_facts(str(owner_root), identity, _facts_of(written, identity))
     return written
 
 
-# 函数用途: 记下一片安静片的轮转游标与观测增量，留待下一次实质写入时落盘。
-def _note_quiet(key: str, manifest: dict, cursor: str, deltas: dict) -> None:
+# 函数用途: 记下一片未发布清单的片的轮转游标（连同其依据：清单修订号与检查点身份）与观测增量，留待下一次清单发布时落盘。
+def _note_quiet(key: str, basis: tuple, cursor: str, deltas: dict) -> None:
     with _STATE_LOCK:
         pending = _QUIET.setdefault(key, {"yield": {}})
         pending["cursor"] = cursor
-        pending["revision"] = manifest.get("revision")
+        pending["basis"] = basis
         for name, value in deltas.items():
             pending["yield"][name] = pending["yield"].get(name, 0) + value
 
@@ -173,15 +192,6 @@ def _note_quiet(key: str, manifest: dict, cursor: str, deltas: dict) -> None:
 # 函数用途: 错误的稳定身份（码与说明，不含时间）；只在错误出现、变化或恢复时落盘。
 def _error_identity(error: object) -> tuple | None:
     return (error.get("code"), error.get("message")) if isinstance(error, dict) else None
-
-
-# 函数用途: 判断合并后的域记录相对上一版是否有需要落盘的变化。
-def _domain_changed(previous: dict, merged: dict) -> bool:
-    if any(previous.get(name) != merged.get(name) for name in _DURABLE_FIELDS):
-        return True
-    if len(previous.get("sealed_segments", [])) != len(merged.get("sealed_segments", [])):
-        return True
-    return _error_identity(previous.get("last_error")) != _error_identity(merged.get("last_error"))
 
 
 # 函数用途: Gateway 前台请求或回合开始时登记前台活动。
@@ -226,6 +236,19 @@ def _source_signature(owner_root: Path, domain: str) -> tuple:
             continue
         parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
     return tuple(parts)
+
+
+# 函数用途: 判断调度 store.json 或其原像是否存在（只 stat，不读内容）。
+def _store_present(owner_root: Path) -> bool:
+    for relative in STORE_SNAPSHOT_SOURCES:
+        try:
+            os.stat(Path(owner_root).joinpath(*relative), follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
 
 
 # 函数用途: 惰性解析域入口；仅入口模块缺失时返回 None。
@@ -332,33 +355,26 @@ def _checked_result(result: object) -> dict:
     return result
 
 
-# LLM: 同代内高水位单调；换代只撤销未核验覆盖，已核验封存段保留（其中记录内容不变，按身份去重仍一致）。
-# 函数用途: 把一片已核验的推进结果合并进域记录。
-def _merge_domain(previous: dict, result: dict, segments: list[dict], *, now: float, budget: dict) -> dict:
-    record = dict(previous)
-    same_generation = previous.get("source_generation") == result["source_generation"]
-    if same_generation and result["source_highwater"] < int(previous.get("source_highwater") or 0):
+# LLM: 同代内高水位单调；换代只撤销未核验覆盖，已核验封存段保留（其中记录内容不变，按身份去重仍一致）。段目录另行处理：
+#   本片新段先进检查点的暂存块，发布时才（合并后）进清单。
+# 函数用途: 由一片已核验的推进结果算出域的新进度（状态、代次、快照末端、续点、域自有状态）。
+def _merge_progress(base: dict, result: dict) -> dict:
+    same_generation = base.get("source_generation") == result["source_generation"]
+    if same_generation and result["source_highwater"] < int(base.get("source_highwater") or 0):
         raise StorageMigrationError("STORAGE_MIGRATION_STEP_INVALID", "highwater moved backwards within a generation")
-    known = {item.get("relative_path") for item in previous.get("sealed_segments", [])}
-    sealed = list(previous.get("sealed_segments", []))
-    for segment in segments:
-        if segment["relative_path"] not in known:
-            sealed.append({**segment, "source_generation": result["source_generation"]})
-            known.add(segment["relative_path"])
-    verified_once = bool(previous.get("verified_once"))
-    complete = bool(result.get("complete")) and result["source_highwater"] == result["snapshot_end"]
-    if complete:
-        state = "verified"
-        verified_once = True
+    verified_once = bool(base.get("verified_once"))
+    if bool(result.get("complete")) and result["source_highwater"] == result["snapshot_end"]:
+        state, verified_once = "verified", True
     else:
         state = "catching_up" if verified_once else "copying"
-    record.update(state=state, source_generation=result["source_generation"], snapshot_end=result["snapshot_end"],
-                  source_highwater=result["source_highwater"], sealed_segments=sealed, verified_once=verified_once,
-                  last_error=None, effective_budget=budget, updated_at=now)
+    progress = {"state": state, "source_generation": result["source_generation"], "snapshot_end": result["snapshot_end"],
+                "source_highwater": result["source_highwater"], "verified_once": verified_once}
     # 域自有状态（如高水位之下尚未封存的行）与覆盖同次发布；回执未带时沿用上一版。
     if "domain_state" in result:
-        record["domain_state"] = result["domain_state"]
-    return record
+        progress["domain_state"] = result["domain_state"]
+    elif "domain_state" in base:
+        progress["domain_state"] = base["domain_state"]
+    return progress
 
 
 # 函数用途: 合并前台让步与预算观测计数（增量可累积自多片安静片）。
@@ -410,27 +426,48 @@ def storage_migration_slice_budget(config: object) -> dict | None:
             "cpu_budget": cpu_budget}
 
 
-# LLM: 持 owner 级推进锁时才进入；清单的读改写仍各自取清单锁。
-# 函数用途: 推进本 owner 一片迁移并按需发布清单。
+# LLM: 持 owner 级推进锁时才进入（清单与检查点的唯一写者）。空闲片只看清单与检查点的文件身份和进程内小事实，不读整份清单。
+#   推进片的新段先独立核验、记入检查点的暂存块，清单不动；暂存字节够一片字节预算、追平、换代、错误恢复、页回收或原像发布时
+#   才发布：同代同目录的暂存段合并成一个大段（先落盘并核验合并段，再写清单，最后删除被吸收的小段），所以段数与清单重写次数
+#   随“数据量/字节预算 + 月份”增长，不随片数增长。暂存期间清单续点停在上一次发布处：保留期删除只认清单续点，暂存的行仍在热源里。
+# 函数用途: 推进本 owner 一片迁移，按需暂存进度或发布清单。
 def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
                                         cpu_budget: float, now: float | None) -> dict:
     key = str(owner_root)
     started_wall = time.monotonic()
     started_cpu = time.thread_time()
     current = time.time() if now is None else now
-    manifest = _load_manifest(owner_root)
+    checkpoint, checkpoint_identity = _load_checkpoint(owner_root)
+    if checkpoint.get("unlink"):
+        checkpoint, checkpoint_identity = _settle_unlinks(owner_root, checkpoint)
+    facts = _owner_facts(owner_root, checkpoint)
+    basis = (facts.get("revision"), checkpoint_identity)
     with _STATE_LOCK:
         pending = _QUIET.get(key)
-        pending_cursor = pending.get("cursor") if pending and pending.get("revision") == manifest.get("revision") else None
-    domain = _next_domain(manifest, pending_cursor)
+        pending_cursor = pending.get("cursor") if pending and pending.get("basis") == basis else None
+    # 检查点游标只在它基于当前清单修订写下时有效；清单之后又被改写（别的写者）时以清单游标为准。
+    saved_cursor = checkpoint.get("cursor") if checkpoint.get("revision") == facts.get("revision") else None
+    domain = _pick_domain(pending_cursor, saved_cursor, facts.get("cursor"))
     signature = _source_signature(owner_root, domain)
-    previous = dict(manifest["domains"].get(domain) or {})
-    preimage_pending = domain == "scheduler" and not manifest.get("store_snapshot")
-    if (_covered(previous) and previous.get("last_error") is None and not preimage_pending
-            and not _catch_up_due(key, domain, signature, current, max_bytes, previous.get("caught_up"))):
-        # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不写清单，也无需让步。
-        _note_quiet(key, manifest, _after(domain), {})
+    small = facts["domains"].get(domain) or {}
+    saved = (checkpoint.get("domains") or {}).get(domain) or {}
+    staged_view = _valid_staged(saved, small.get("publish_seq"))
+    durable_baseline = saved["caught_up"] if "caught_up" in saved else small.get("caught_up")
+    preimage_pending = domain == "scheduler" and not facts.get("store_snapshot") and _store_present(owner_root)
+    if (_covered(staged_view["progress"] if staged_view else small) and small.get("error") is None
+            and not preimage_pending
+            and not _catch_up_due(key, domain, signature, current, max_bytes, durable_baseline)):
+        # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
+        if facts.get("manifest") is not None and (checkpoint.get("facts") or {}).get("manifest") != facts["manifest"]:
+            # 小事实来自整份清单的一次读取（旧版清单或检查点落后）：落进检查点，之后的进程空闲片也不必再读整份清单。
+            checkpoint_identity = _write_checkpoint(owner_root, {**checkpoint, "facts": facts})
+        _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), {})
         return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True}
+    manifest = _load_manifest(owner_root)
+    previous = dict(manifest["domains"].get(domain) or {})
+    staged = _valid_staged(saved, previous.get("publish_seq"))
+    effective = {**previous, **staged["progress"]} if staged else previous
+    opened = [dict(item) for item in staged["open"]] if staged else []
     with _STATE_LOCK:
         last_signature = _SOURCE_SIGNATURES.get((key, domain))
         was_paused = _PAUSED.get(key, False)
@@ -444,7 +481,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         pause_cpu = time.thread_time() - started_cpu
         pause_wall = time.monotonic() - started_wall
         pause_wall += _pace(pause_cpu, pause_wall, cpu_budget)
-        _note_quiet(key, manifest, domain, {"arrivals": 1, "paused": 1, "slices": 1, "cpu": pause_cpu, "wall": pause_wall})
+        _note_quiet(key, basis, domain, {"arrivals": 1, "paused": 1, "slices": 1, "cpu": pause_cpu, "wall": pause_wall})
         return {"domain": domain, "yielded": True, "reason": "foreground"}
     step = _resolve(domain)
     first_in_process = (key, domain) not in _STARTED
@@ -452,7 +489,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     if step is None:
         missing = {"code": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "message": "", "at": current}
         if _error_identity(previous.get("last_error")) == _error_identity(missing):
-            _note_quiet(key, manifest, _after(domain), {})
+            _note_quiet(key, basis, _after(domain), {})
         else:
             # 函数用途: 记录入口缺失的域，跳到下一域。
             def unavailable(data: dict) -> None:
@@ -462,44 +499,52 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                 _fold_quiet(data, key, {}, cpu_budget)
                 data["cursor"] = {"next_domain": _after(domain)}
 
-            _publish_manifest(owner_root, unavailable)
+            written = _publish_manifest(owner_root, unavailable)
+            _checkpoint_after_publish(owner_root, key, checkpoint, written, domain, {}, list(checkpoint.get("unlink") or []))
         return {"domain": domain, "yielded": False, "error": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "segments": 0,
                 "rows": 0, "complete": False}
-    yielded_inside = {"value": False}
+    checks = {"count": 0, "value": False}
     with _STATE_LOCK:
         arrivals_before = _FOREGROUND["arrivals"]
 
     # LLM: 片内让步按边沿触发：只有本片开始之后又有新的前台到达才让步。请求工作者在整个请求期间（包括停泊）都持有前台标记，
-    #   计数是进程级的；按“有前台在进行”判断时，长请求期间每片在第一批之前就停下（运行域、调度域零行，审计与工具每片封一个
-    #   一行段并整份重写清单）。已在进行的请求由片首的暂停照顾（连续两片至多暂停一片），本片照常按预算推进。
+    #   计数是进程级的；已在进行的请求由片首的暂停照顾（连续两片至多暂停一片）。前台到达持续不断时（每秒成百次），若片内第一次
+    #   询问就让步，运行域与调度域每片都停在第一批之前、零进展；所以片内前两次询问一律不让步（见常量说明），之后照常按边沿让步。
     # 函数用途: 域入口在批次之间询问是否需要让步给本片开始后新到的前台。
     def should_yield() -> bool:
-        if not yielded_inside["value"]:
-            with _STATE_LOCK:
-                yielded_inside["value"] = _FOREGROUND["arrivals"] != arrivals_before
-        return yielded_inside["value"]
+        with _STATE_LOCK:
+            checks["count"] += 1
+            if not checks["value"] and checks["count"] > _YIELD_CHECKS_BEFORE_FIRST_BATCH_COUNT:
+                checks["value"] = _FOREGROUND["arrivals"] != arrivals_before
+            return checks["value"]
 
     error = None
-    segments: list[dict] = []
+    new_parts: list[dict] = []
     result: dict | None = None
-    merged: dict | None = None
+    progress: dict | None = None
     try:
-        result = _checked_result(step(owner_root, state=previous, max_rows=max_rows, max_bytes=max_bytes,
+        result = _checked_result(step(owner_root, state=effective, max_rows=max_rows, max_bytes=max_bytes,
                                       deadline=time.monotonic() + slice_seconds, should_yield=should_yield))
         segments = [verify_segment(owner_root, item) for item in result.get("new_segments", [])]
-        # 已发布的段路径不可换内容：同路径不同摘要说明域入口覆盖了已封存段，拒绝发布并如实报错。
-        sealed = {item.get("relative_path"): item.get("sha256") for item in previous.get("sealed_segments", [])}
+        # 已发布的段路径不可换内容：同路径不同摘要说明域入口覆盖了已封存段，拒绝并如实报错；同路径同摘要是重放，不重复记。
+        known = {item.get("relative_path"): item.get("sha256") for item in previous.get("sealed_segments", [])}
         for segment in segments:
-            if sealed.get(segment["relative_path"], segment["sha256"]) != segment["sha256"]:
+            prior = known.get(segment["relative_path"])
+            if prior is not None and prior != segment["sha256"]:
                 raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_CONFLICT",
                                             f"segment {segment['relative_path']} was sealed with different content")
-        merged = _merge_domain(previous, result, segments, now=current, budget=budget)
+            if prior is None:
+                new_parts.append({**segment, "source_generation": result["source_generation"]})
+                known[segment["relative_path"]] = segment["sha256"]
+        progress = _merge_progress(effective, result)
+        for part in new_parts:
+            opened = _stage_part(owner_root, opened, part)
     except StorageMigrationError as exc:
         error = {"code": exc.code, "message": exc.message[:300], "at": current}
     except Exception as exc:
-        # 域入口或段核验抛出的异常同样只记在本域；不越出本片，免得游标停在这一域上反复失败。
+        # 域入口、段核验或暂存抛出的异常同样只记在本域（检查点不动，域入口下片从原续点重做）；不越出本片。
         error = {"code": "STORAGE_MIGRATION_SLICE_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300], "at": current}
-    stepped_yield = bool(yielded_inside["value"] or (result or {}).get("yielded"))
+    stepped_yield = bool(checks["value"] or (result or {}).get("yielded"))
     rows = result["rows"] if error is None and result is not None else 0
     snapshot, snapshot_error = None, None
     if preimage_pending:
@@ -508,37 +553,15 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     # 页回收只在运行域入口里做，每片至多一片页数：入口报告本片之后仍有空闲页待回收（回收未完、库忙延期，或让步、到时而没做
     #   回收时库里仍有空闲页）时本域不算追平，下次到访照常推进，直到一片回收完为止；否则保留期删掉的大量旧行腾出的页要等跨月才再回收。
     reclaim_pending = error is None and (result or {}).get("reclaim_pending") is True
-    caught_up = error is None and _covered(merged) and not reclaim_pending
     with _STATE_LOCK:
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
         _SOURCE_SIGNATURES[(key, domain)] = settled_signature
-        if caught_up:
-            _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
-        else:
-            _CAUGHT_UP.pop((key, domain), None)
-    if error is not None:
-        entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
-        changed = _error_identity(previous.get("last_error")) != _error_identity(error)
-    else:
-        entry = merged
-        changed = _domain_changed(previous, merged)
-        if caught_up:
-            # 追平基准随域记录落盘：只有推进过的片才会走到这里（追平后的域按到期才推进），不增加安静片的写入。
-            baseline = {"signature": [None if part is None else list(part) for part in settled_signature],
-                        "month": _utc_month(current)}
-            changed = changed or previous.get("caught_up") != baseline
-            entry = {**entry, "caught_up": baseline}
-        elif reclaim_pending and "caught_up" in entry:
-            # 回收未完：撤掉落盘基准，新进程到访时同样照常推进。
-            entry = {name: value for name, value in entry.items() if name != "caught_up"}
-            changed = True
-    resume = None
-    if (error is None and first_in_process and previous.get("source_generation") == result["source_generation"]
-            and int(previous.get("source_highwater") or 0) > 0 and (rows or previous.get("state") != "verified")):
-        resume = {"start_offset": int(previous["source_highwater"]), "source_generation": previous["source_generation"],
-                  "at": current, "pid": os.getpid()}
-        entry = {**entry, "last_resume": resume}
+        if (error is None and first_in_process and previous.get("source_generation") == result["source_generation"]
+                and int(previous.get("source_highwater") or 0) > 0 and (rows or previous.get("state") != "verified")):
+            # 续跑回执的起点是本进程开始时清单已发布的续点；随本域下一次清单发布落盘（不为它单独发布、不多封小段）。
+            _RESUME[(key, domain)] = {"start_offset": int(previous["source_highwater"]),
+                                      "source_generation": previous["source_generation"], "at": current, "pid": os.getpid()}
     reclaim = (result or {}).get("page_reclaim") if error is None else None
     reclaimed = isinstance(reclaim, dict) and type(reclaim.get("pages_released")) is int and reclaim["pages_released"] > 0
     snapshot_changed = snapshot is not None or (
@@ -549,33 +572,94 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     wall = time.monotonic() - started_wall + _pace(cpu, time.monotonic() - started_wall, cpu_budget)
     deltas = {"arrivals": int(stepped_yield), "paused": int(stepped_yield), "resumed": int(was_paused and not stepped_yield),
               "slices": 1, "cpu": cpu, "wall": wall}
-    if not (changed or resume or reclaimed or snapshot_changed):
-        _note_quiet(key, manifest, _after(domain), deltas)
+    publish = False
+    records: list[dict] = []
+    checkpoint_updates: dict = {}
+    unlink = list(checkpoint.get("unlink") or [])
+    if error is None:
+        changed = bool(opened) or any(previous.get(name) != progress.get(name) for name in _DURABLE_FIELDS)
+        # 换代（相对暂存或清单的代次）立即发布：旧代暂存段里的行可能已不在热源里，不能留在未发布的暂存里。
+        generation_changed = bool(effective.get("source_generation")) and (
+            effective.get("source_generation") != progress["source_generation"])
+        due = sum(int(item.get("bytes") or 0) for item in opened) >= max_bytes
+        publish = ((changed and (_covered(progress) or generation_changed or due))
+                   or previous.get("last_error") is not None or reclaimed or snapshot_changed)
+        if publish:
+            try:
+                records = [_seal_open(owner_root, item, current) for item in opened]
+            except StorageMigrationError as exc:
+                # 暂存段被改动或丢失：撤销暂存并删掉未发布的暂存段（清单续点未动，热源仍有这些行），下片从清单续点重做。
+                error = {"code": exc.code, "message": exc.message[:300], "at": current}
+                checkpoint_updates = {"staged": None, "caught_up": None}
+                unlink += [{"domain": domain, "path": item["path"], "seq": None} for item in opened]
+            except Exception as exc:
+                # 读写故障（如 EIO）：保留暂存，下次到访重试发布。
+                error = {"code": "STORAGE_MIGRATION_SLICE_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300],
+                         "at": current}
+    caught_up = error is None and _covered(progress) and not reclaim_pending
+    baseline = ({"signature": [None if part is None else list(part) for part in settled_signature],
+                 "month": _utc_month(current)} if caught_up else None)
+    with _STATE_LOCK:
+        if caught_up:
+            _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
+        else:
+            _CAUGHT_UP.pop((key, domain), None)
+    receipt = {"domain": domain, "yielded": stepped_yield, "error": None if error is None else error["code"],
+               "segments": len(new_parts) if error is None else 0, "rows": rows,
+               "complete": error is None and bool(result.get("complete"))}
+    if error is not None:
+        entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
+        resume = None
+        if not (_error_identity(previous.get("last_error")) != _error_identity(error) or snapshot_changed):
+            if checkpoint_updates:
+                checkpoint_identity = _write_checkpoint(owner_root, {
+                    **_with_domain(checkpoint, domain, checkpoint_updates), "unlink": unlink, "facts": facts})
+            _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), deltas)
+            return receipt
+    elif publish:
+        seq = int(previous.get("publish_seq") or 0) + 1
+        with _STATE_LOCK:
+            resume = _RESUME.pop((key, domain), None)
+        entry = {name: value for name, value in previous.items() if name != "caught_up"}
+        entry.update(progress, sealed_segments=[*previous.get("sealed_segments", []), *records], last_error=None,
+                     effective_budget=budget, updated_at=current, publish_seq=seq)
+        if resume is not None:
+            entry["last_resume"] = resume
+        checkpoint_updates = {"staged": None, "caught_up": baseline}
     else:
-        # 函数用途: 把本片结果、续跑回执、页回收、原像与累积观测写入清单。
-        def commit(data: dict) -> None:
-            observations = data.setdefault("contract_observations", {})
-            data["domains"][domain] = entry
-            if resume is not None:
-                counted = dict(observations.get("restart_resume") or {})
-                counted["resumes"] = int(counted.get("resumes") or 0) + 1
-                counted["last"] = {"domain": domain, **resume}
-                observations["restart_resume"] = counted
-            if reclaimed:
-                _merge_reclaim(observations, reclaim)
-            if snapshot is not None and not data.get("store_snapshot"):
-                data["store_snapshot"] = snapshot
-                data.pop("store_snapshot_error", None)
-            elif snapshot_error is not None:
-                data["store_snapshot_error"] = snapshot_error
-            _fold_quiet(data, key, deltas, cpu_budget)
-            # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
-            data["cursor"] = {"next_domain": _after(domain)}
+        staged_changed = bool(new_parts) or any(effective.get(name) != progress.get(name) for name in _DURABLE_FIELDS)
+        if staged_changed or durable_baseline != baseline:
+            block = ({"base_seq": int(previous.get("publish_seq") or 0), "progress": progress, "open": opened}
+                     if changed else None)
+            checkpoint_identity = _write_checkpoint(owner_root, {
+                **_with_domain(checkpoint, domain, {"staged": block, "caught_up": baseline}), "cursor": _after(domain),
+                "revision": facts.get("revision"), "facts": facts})
+        _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), deltas)
+        return receipt
 
-        _publish_manifest(owner_root, commit)
-    return {"domain": domain, "yielded": stepped_yield, "error": None if error is None else error["code"],
-            "segments": len(segments) if error is None else 0, "rows": rows,
-            "complete": error is None and bool(result.get("complete"))}
+    # 函数用途: 把本片结果、续跑回执、页回收、原像与累积观测写入清单。
+    def commit(data: dict) -> None:
+        observations = data.setdefault("contract_observations", {})
+        data["domains"][domain] = entry
+        if resume is not None:
+            counted = dict(observations.get("restart_resume") or {})
+            counted["resumes"] = int(counted.get("resumes") or 0) + 1
+            counted["last"] = {"domain": domain, **resume}
+            observations["restart_resume"] = counted
+        if reclaimed:
+            _merge_reclaim(observations, reclaim)
+        if snapshot is not None and not data.get("store_snapshot"):
+            data["store_snapshot"] = snapshot
+            data.pop("store_snapshot_error", None)
+        elif snapshot_error is not None:
+            data["store_snapshot_error"] = snapshot_error
+        _fold_quiet(data, key, deltas, cpu_budget)
+        # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
+        data["cursor"] = {"next_domain": _after(domain)}
+
+    written = _publish_manifest(owner_root, commit)
+    _checkpoint_after_publish(owner_root, key, checkpoint, written, domain, checkpoint_updates, unlink)
+    return receipt
 
 
 # 函数用途: 把进程内累积的安静片观测与本片增量并入清单，并清空该 owner 的检查点（游标由调用方写本片轮转结果）。
@@ -605,10 +689,12 @@ def _merge_reclaim(observations: dict, facts: object) -> None:
     observations["runtime_page_reclaim"] = current
 
 
-# 函数用途: 取下一个域：进程内检查点的游标（基于当前清单修订）优先，其次清单游标；已核验的域仍轮转以便追尾。
-def _next_domain(manifest: dict, pending_cursor: str | None = None) -> str:
-    candidate = pending_cursor or (manifest.get("cursor") or {}).get("next_domain")
-    return candidate if candidate in DOMAIN_ORDER else DOMAIN_ORDER[0]
+# 函数用途: 取下一个域：依次取进程内游标、检查点游标、清单游标中第一个有效的；已核验的域仍轮转以便追尾。
+def _pick_domain(*candidates: object) -> str:
+    for candidate in candidates:
+        if candidate in DOMAIN_ORDER:
+            return candidate
+    return DOMAIN_ORDER[0]
 
 
 # LLM: 追平后的域：主源（各域第一个文件）出现/消失、不可读、被替换（设备/inode 变）或截短立即推进（新代次）；否则尾部增长
@@ -693,3 +779,330 @@ def _pace(cpu: float, wall: float, cpu_budget: float) -> float:
     started = time.monotonic()
     time.sleep(needed)
     return time.monotonic() - started
+
+
+# 函数用途: 返回 owner 根下的迁移检查点路径。
+def checkpoint_path(owner_root: Path) -> Path:
+    return Path(owner_root).joinpath(*CHECKPOINT_PARTS)
+
+
+# 函数用途: 取一个文件的身份（设备、inode、大小、修改时间）；不存在时为 None。
+def _file_identity(path: Path) -> tuple | None:
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+# 函数用途: 返回小事实缓存的 owner 上限（background_owner_workers 出厂值，至少 1），首次使用时取一次。
+def _owner_facts_limit() -> int:
+    limit = _OWNER_FACTS_LIMIT.get("entries")
+    if not limit:
+        from ..settings.defaults import default_config_int
+
+        limit = _OWNER_FACTS_LIMIT["entries"] = max(1, int(default_config_int("background_owner_workers") or 1))
+    return limit
+
+
+# 小事实缓存的 owner 上限（首次使用时由 background_owner_workers 填入）。
+_OWNER_FACTS_LIMIT: dict[str, int] = {}
+
+
+# 函数用途: 取（必要时新建）某 owner 的小事实缓存项并按 LRU 淘汰超出上限的最久未用项；调用方持 _STATE_LOCK。
+def _owner_entry(key: str, limit: int) -> dict:
+    entry = _OWNER_FACTS.get(key)
+    if entry is None:
+        entry = _OWNER_FACTS[key] = {}
+    _OWNER_FACTS.move_to_end(key)
+    while len(_OWNER_FACTS) > limit:
+        _OWNER_FACTS.popitem(last=False)
+    return entry
+
+
+# LLM: 检查点只是可重建的辅助状态：读不出、结构不对时按空检查点处理（暂存进度丢失只会让域入口从清单续点重做）。
+# 函数用途: 读取迁移检查点（按文件身份缓存），返回 (检查点, 文件身份)。
+def _load_checkpoint(owner_root: Path) -> tuple[dict, tuple | None]:
+    key = str(owner_root)
+    path = checkpoint_path(owner_root)
+    identity = _file_identity(path)
+    with _STATE_LOCK:
+        entry = _OWNER_FACTS.get(key)
+        if entry is not None and "checkpoint" in entry and entry.get("checkpoint_identity") == identity:
+            return entry["checkpoint"], identity
+    checkpoint: dict = {}
+    if identity is not None:
+        try:
+            report = read_json_object_report(path, context="storage_migration.read_checkpoint")
+        except OSError:
+            report = None
+        if report is not None and report.load_error is None and report.payload.get("schema") == CHECKPOINT_SCHEMA:
+            checkpoint = report.payload
+    limit = _owner_facts_limit()
+    with _STATE_LOCK:
+        _owner_entry(key, limit).update(checkpoint=checkpoint, checkpoint_identity=identity)
+    return checkpoint, identity
+
+
+# 函数用途: 原子写入迁移检查点并更新缓存，返回新文件身份；调用方持 owner 级推进锁。
+def _write_checkpoint(owner_root: Path, checkpoint: dict) -> tuple | None:
+    path = checkpoint_path(owner_root)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = {**checkpoint, "schema": CHECKPOINT_SCHEMA}
+    write_json_file_atomic_unlocked(path, payload)
+    identity = _file_identity(path)
+    limit = _owner_facts_limit()
+    with _STATE_LOCK:
+        _owner_entry(str(owner_root), limit).update(checkpoint=payload, checkpoint_identity=identity)
+    return identity
+
+
+# 函数用途: 复制检查点并更新某域的条目（staged 为 None 即删除暂存块）。
+def _with_domain(checkpoint: dict, domain: str, updates: dict) -> dict:
+    copied = json.loads(json.dumps(checkpoint))
+    entry = copied.setdefault("domains", {}).setdefault(domain, {})
+    for name, value in updates.items():
+        if name == "staged" and value is None:
+            entry.pop("staged", None)
+        else:
+            entry[name] = value
+    return copied
+
+
+# 函数用途: 清单发布之后同步检查点：本域条目更新、待删意图、轮转游标与新清单的小事实，并把游标记进进程内检查点。
+def _checkpoint_after_publish(owner_root: Path, key: str, checkpoint: dict, written: dict, domain: str,
+                              updates: dict, unlink: list) -> None:
+    post = _with_domain(checkpoint, domain, updates)
+    post.update(unlink=unlink, cursor=_after(domain), revision=written.get("revision"),
+                facts=_facts_of(written, _manifest_identity(owner_root)))
+    identity = _write_checkpoint(owner_root, post)
+    _note_quiet(key, (written.get("revision"), identity), _after(domain), {})
+
+
+# 函数用途: 从一份清单提取空闲片需要的小事实（不含段目录）。
+def _facts_of(manifest: dict, identity: tuple | None) -> dict:
+    domains = {}
+    for name, record in (manifest.get("domains") or {}).items():
+        if isinstance(record, dict):
+            error = _error_identity(record.get("last_error"))
+            domains[name] = {"source_highwater": record.get("source_highwater"), "snapshot_end": record.get("snapshot_end"),
+                             "error": None if error is None else list(error), "caught_up": record.get("caught_up"),
+                             "publish_seq": int(record.get("publish_seq") or 0)}
+    return {"manifest": None if identity is None else list(identity), "revision": manifest.get("revision"),
+            "store_snapshot": bool(manifest.get("store_snapshot")),
+            "cursor": (manifest.get("cursor") or {}).get("next_domain"), "domains": domains}
+
+
+# 函数用途: 记下某 owner 当前清单身份对应的小事实。
+def _remember_facts(key: str, identity: tuple | None, facts: dict) -> None:
+    limit = _owner_facts_limit()
+    with _STATE_LOCK:
+        _owner_entry(key, limit).update(manifest=identity, facts=facts)
+
+
+# LLM: Astra-1 多 owner 空载：只按清单文件身份校验小事实；进程内缓存（LRU）命中即不读文件，落选时取检查点里同一身份的
+#   小事实，二者都不对上（旧版清单、外部改动、崩溃后）才整份读一次清单。
+# 函数用途: 返回某 owner 空闲片判断所需的小事实。
+def _owner_facts(owner_root: Path, checkpoint: dict) -> dict:
+    key = str(owner_root)
+    identity = _manifest_identity(owner_root)
+    with _STATE_LOCK:
+        entry = _OWNER_FACTS.get(key)
+        cached = entry.get("facts") if entry is not None and entry.get("manifest") == identity else None
+    if cached is not None:
+        return cached
+    stored = checkpoint.get("facts")
+    if identity is None:
+        facts = _facts_of(_skeleton(), None)
+    elif (isinstance(stored, dict) and stored.get("manifest") == list(identity)
+          and isinstance(stored.get("domains"), dict)):
+        facts = stored
+    else:
+        facts = _facts_of(_load_manifest(owner_root), identity)
+    _remember_facts(key, identity, facts)
+    return facts
+
+
+# LLM: 暂存块以它所基于的清单发布序号为准：本域每次进度发布都整块消费暂存（封存全部打开段）并把序号加一，序号对不上即已发布。
+# 函数用途: 取检查点里某域仍有效的暂存块；无效或缺失时返回 None。
+def _valid_staged(saved: dict, publish_seq: object) -> dict | None:
+    staged = saved.get("staged")
+    if (not isinstance(staged, dict) or not isinstance(staged.get("progress"), dict)
+            or not isinstance(staged.get("open"), list) or staged.get("base_seq") != int(publish_seq or 0)):
+        return None
+    return staged
+
+
+# 函数用途: 把一个段摘要接进打开段的摘要链。
+def _chain(previous: str, digest: str) -> str:
+    return hashlib.sha256(f"{previous}:{digest}".encode()).hexdigest()
+
+
+# 函数用途: 校验 owner 相对路径（不越界、目录链里没有链接）并返回其绝对路径。
+def _owner_file(owner_root: Path, relative: str) -> Path:
+    root = Path(owner_root).resolve()
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts or len(candidate.parts) < 2:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment path escapes owner root")
+    target = root / candidate
+    if target.parent.resolve() != target.parent:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment directory is not inside the owner root")
+    return target
+
+
+# LLM: 打开段（开放累积段）：同一源代次、同一期间目录的新段并进一个未发布的段文件，满一片字节预算等发布条件时才封存进清单。
+#   组内第一段改名成打开段（段名加“.c”，域入口不会产生这样的名字），之后的段按检查点记下的长度先截断、再写入、fsync，
+#   然后删掉小段：崩溃时多出的字节在下次追加或封存时截掉，小段已删而检查点未记时域入口从原续点重新封出同一区间。检查点只记长度、
+#   行数、各段长度与摘要链，不随段数膨胀。
+# 函数用途: 把本片一个已核验的新段并入对应的打开段，返回更新后的打开段列表。
+def _stage_part(owner_root: Path, opened: list[dict], part: dict) -> list[dict]:
+    directory = part["relative_path"].rsplit("/", 1)[0]
+    for index, item in enumerate(opened):
+        if item.get("generation") == part["source_generation"] and item.get("dir") == directory:
+            return [*opened[:index], _append_part(owner_root, item, part), *opened[index + 1:]]
+    name = part["relative_path"].rsplit("/", 1)[1]
+    relative = f"{directory}/{name.removesuffix('.jsonl')}.c.jsonl"
+    target = _owner_file(owner_root, relative)
+    os.replace(_owner_file(owner_root, part["relative_path"]), target)
+    _fsync_directory(target.parent)
+    return [*opened, {"generation": part["source_generation"], "dir": directory, "path": relative,
+                      "bytes": part["bytes"], "rows": part["rows"], "lengths": [part["bytes"]],
+                      "chain": _chain("", part["sha256"]), "period": part.get("period"),
+                      "first_offset": part.get("first_offset"), "end_offset": part.get("end_offset")}]
+
+
+# 函数用途: 把一个新段的字节接到打开段已记长度之后并删掉该小段，返回更新后的打开段记录。
+def _append_part(owner_root: Path, entry: dict, part: dict) -> dict:
+    target = _owner_file(owner_root, entry["path"])
+    start = offset = int(entry["bytes"])
+    digest = hashlib.sha256()
+    source = open_readonly_file_beneath(owner_root, tuple(part["relative_path"].split("/")))
+    with os.fdopen(source, "rb") as handle:
+        descriptor = os.open(target, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            os.ftruncate(descriptor, start)
+            os.lseek(descriptor, start, os.SEEK_SET)
+            while chunk := handle.read(_SEGMENT_READ_CHUNK_BYTES):
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise OSError("short write without progress")
+                    offset += written
+                    view = view[written:]
+            if digest.hexdigest() != part["sha256"]:
+                raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                                            f"segment {part['relative_path']} changed before staging")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    unlink_file_beneath(owner_root, tuple(part["relative_path"].split("/")))
+    _fsync_directory(target.parent)
+    firsts = [value for value in (entry.get("first_offset"), part.get("first_offset")) if type(value) is int]
+    ends = [value for value in (entry.get("end_offset"), part.get("end_offset")) if type(value) is int]
+    return {**entry, "bytes": offset, "rows": int(entry["rows"]) + int(part["rows"]),
+            "lengths": [*entry["lengths"], offset - start], "chain": _chain(entry["chain"], part["sha256"]),
+            "first_offset": min(firsts) if firsts else None, "end_offset": max(ends) if ends else None}
+
+
+# LLM: 封存前按检查点逐段复核摘要链（截掉崩溃留下的多余字节），再按全文摘要、字节数与行数独立核验；任一不符即拒绝发布。
+# 函数用途: 封存一个打开段并返回其清单记录。
+def _seal_open(owner_root: Path, entry: dict, now: float) -> dict:
+    target = _owner_file(owner_root, entry["path"])
+    whole = hashlib.sha256()
+    chain = ""
+    try:
+        descriptor = os.open(target, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"open segment {entry['path']} is missing") from exc
+    try:
+        if os.fstat(descriptor).st_size < int(entry["bytes"]):
+            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"open segment {entry['path']} is short")
+        os.ftruncate(descriptor, int(entry["bytes"]))
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        for length in entry["lengths"]:
+            part = hashlib.sha256()
+            remaining = int(length)
+            while remaining > 0:
+                chunk = os.read(descriptor, min(remaining, _SEGMENT_READ_CHUNK_BYTES))
+                if not chunk:
+                    raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"open segment {entry['path']} is short")
+                part.update(chunk)
+                whole.update(chunk)
+                remaining -= len(chunk)
+            chain = _chain(chain, part.hexdigest())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    if chain != entry.get("chain"):
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"open segment {entry['path']} changed")
+    record = verify_segment(owner_root, {"relative_path": entry["path"], "sha256": whole.hexdigest(),
+                                         "bytes": int(entry["bytes"]), "rows": int(entry["rows"])})
+    record.update(period=entry.get("period"), source_generation=entry.get("generation"), sealed_at=now)
+    if type(entry.get("first_offset")) is int and type(entry.get("end_offset")) is int:
+        record.update(first_offset=entry["first_offset"], end_offset=entry["end_offset"])
+    return record
+
+
+# LLM: 待删意图只在条件成立时执行：路径已不在该域段目录里，且（暂存段）该域发布序号已到意图记下的序号。条件不成立说明对应的
+#   清单发布没有发生，意图作废（暂存块仍在，下次发布重新生成意图）；路径仍在目录里的文件一律不删。
+# 函数用途: 收尾崩溃前未完成的待删意图，返回更新后的 (检查点, 文件身份)。
+def _settle_unlinks(owner_root: Path, checkpoint: dict) -> tuple[dict, tuple | None]:
+    manifest = _load_manifest(owner_root)
+    doomed = []
+    for intent in checkpoint.get("unlink") or []:
+        if not isinstance(intent, dict) or not isinstance(intent.get("path"), str):
+            continue
+        record = manifest["domains"].get(intent.get("domain")) or {}
+        if any(item.get("relative_path") == intent["path"] for item in record.get("sealed_segments", [])):
+            continue
+        if intent.get("seq") is not None and int(record.get("publish_seq") or 0) < int(intent["seq"]):
+            continue
+        doomed.append(intent)
+    failed = _unlink_paths(owner_root, [intent["path"] for intent in doomed])
+    updated = {**checkpoint, "unlink": [intent for intent in doomed if intent["path"] in failed]}
+    return updated, _write_checkpoint(owner_root, updated)
+
+
+# LLM: 不跟随链接地删除 owner 内的段文件，再 fsync 所在目录；目录已空（退役清空的月目录）时一并删除并 fsync 上级目录。
+# 函数用途: 删除一组 owner 相对路径的段文件，返回删除失败的路径。
+def _unlink_paths(owner_root: Path, paths: list[str]) -> set[str]:
+    failed: set[str] = set()
+    directories: list[tuple[str, ...]] = []
+    for relative in paths:
+        parts = tuple(relative.split("/"))
+        try:
+            unlink_file_beneath(owner_root, parts)
+        except OSError:
+            failed.add(relative)
+            continue
+        if parts[:-1] not in directories:
+            directories.append(parts[:-1])
+    root = Path(owner_root).resolve()
+    for directory in directories:
+        target = Path(owner_root).joinpath(*directory)
+        try:
+            if target.is_symlink() or not target.resolve().is_relative_to(root):
+                continue
+            target.rmdir()
+        except OSError:
+            _fsync_directory(target)
+        else:
+            _fsync_directory(target.parent)
+    return failed
+
+
+# 函数用途: fsync 一个目录（打不开时跳过）。
+def _fsync_directory(path: Path) -> None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
