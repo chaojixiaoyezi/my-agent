@@ -747,6 +747,8 @@ def scheduler_batch_repository(root):
 # 函数用途: 将单任务变更的前态或后态应用到当前调度账本。
 def apply_scheduler_batch(root, jobs, runs, *, previous=False, admission=None, history=()):
     from ..common.nofollow_fs import write_bytes_atomic_beneath
+    from ..scheduler.history_archive import capture_store_preimage
+    from ..scheduler.monitor_state import persisted_store
     from ..user_space.owner_quota import OwnerQuotaChange
 
     if not jobs:
@@ -774,7 +776,8 @@ def apply_scheduler_batch(root, jobs, runs, *, previous=False, admission=None, h
         else:
             store['runs'][identifier] = deepcopy(change[key])
     store['updated_at'] = time.time()
-    raw = delivery_json(store)
+    # 与调度仓库写者同一落盘形态（旧版本可解析）；本版本首次写之前先留升级前原像。
+    raw = delivery_json(persisted_store(store))
     if len(raw) > MAX_BUNDLE_BYTES:
         raise ValueError('调度账本超过恢复预算')
     if admission is not None and not previous:
@@ -788,6 +791,7 @@ def apply_scheduler_batch(root, jobs, runs, *, previous=False, admission=None, h
         for change in jobs.values())
     if changed_sources:
         changed_sources = repo.due_index.prepare_source_jobs(repo.due_owner, source_jobs, job_ids=tuple(jobs))
+    capture_store_preimage(repo.root)
     write_bytes_atomic_beneath(root, ('data', 'scheduler', 'store.json'), raw)
     repo._sync_due_index_unlocked(store)
     if changed_sources:

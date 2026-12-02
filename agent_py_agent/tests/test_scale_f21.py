@@ -158,10 +158,13 @@ def test_append_interleaving_and_replay_after_index_error(tmp_path, monkeypatch)
         raise OSError("simulated I/O error")
 
     monkeypatch.setattr(index, "_put_record", fail)
+    before = repo.history_path.read_bytes()
     with pytest.raises(OSError, match="simulated I/O error"):
         index.append([_row(repo,3)])
-    assert "SCHEDULER_HISTORY_INDEX_INCOMPLETE" in repo.history(limit=3)[1]
+    assert repo.history_path.read_bytes() == before  # 提交点(规范追加)之前失败：什么都不写
+    assert "SCHEDULER_HISTORY_INDEX_INCOMPLETE" not in repo.history(limit=3)[1]
     monkeypatch.setattr(index, "_put_record", original)
+    index.append([_row(repo,3)])
     _backfill(repo, 10)
     assert repo.effect_run("srun_000003")["status"] == "done"
 
