@@ -212,3 +212,53 @@ def test_store_json_keeps_rule_runtime_counters_out_of_rule_definitions(tmp_path
     assert loaded["rules"][0]["failure_streak"] == streak
     assert loaded["rules"][0]["postcheck"] is None and loaded["rules"][0]["policy"]["on_failure"] is None
     assert "rule_failure_streaks" not in loaded
+
+
+def test_construction_on_complete_index_takes_no_write_lock_and_builds_nothing(tmp_path, monkeypatch):
+    root = tmp_path / "scheduler"
+    _write_history(root / "history.jsonl", 5)
+    SchedulerRepository(root, **_OWNER)
+    statements = []
+    original = sqlite_pool.open_budgeted_sqlite
+
+    def traced(path, *args, **kwargs):
+        conn = original(path, *args, **kwargs)
+        if "history.index" in Path(path).name:
+            conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", traced)
+    SchedulerRepository(root, **_OWNER)
+    assert statements and not [s for s in statements if "BEGIN IMMEDIATE" in s or "CREATE" in s.upper()]
+
+
+def test_index_keeps_locators_and_digests_instead_of_payload_copies(tmp_path):
+    root = tmp_path / "scheduler"
+    repo = SchedulerRepository(root, **_OWNER)
+    job, _created = repo.create_job(SchedulerJobCreateRequest(
+        name="size", prompt="x", thread_id="thread-size", source_task_id="task-size",
+        schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1000.0, "timezone": "UTC"},
+        skill_refs=[], source_request_id="req:size", now=900.0))
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    for run in repo.reserve_due_runs(now=1000.0):
+        claim = repo.claim_run(str(run["run_id"]), lease_seconds=60, now=1001.0)
+        repo.mark_run_running(str(claim["run_id"]), str(claim["claim_id"]), now=1002.0)
+        repo.finish_run(str(claim["run_id"]), str(claim["claim_id"]),
+                        SchedulerRunFinish(status="done", response="r" * 4000, now=1003.0))
+    template = json.loads(repo.history_path.read_text(encoding="utf-8").splitlines()[-1])
+    with repo.history_path.open("a", encoding="utf-8") as handle:
+        for index in range(200):
+            handle.write(json.dumps({**template, "run_id": f"srun_{index:032x}", "ended_at": 2000.0 + index},
+                                    ensure_ascii=False, sort_keys=True) + "\n")
+    while not repo.maintain_history_index()["complete"]:
+        pass
+    with closing(sqlite3.connect(repo._history_index.path)) as conn:
+        stored = sum(conn.execute(f"SELECT COALESCE(SUM(LENGTH(payload)),0) FROM {table}").fetchone()[0]
+                     for table in ("history_rows", "history_effects"))
+        rows = conn.execute("SELECT COUNT(*) FROM history_rows").fetchone()[0]
+    assert rows == 201 and stored <= 64 * rows  # 只有每行一个SHA-256，与行长无关
+    page, errors = repo.history(limit=3)
+    assert not errors and [row["run_id"] for row in page] == [f"srun_{index:032x}" for index in (199, 198, 197)]
+    assert page[0]["response"] == "r" * 4000
+    proof = repo._history_index.terminal_run_proof(page[0]["run_id"], thread_id=page[0]["thread_id"], cutoff=1e12)
+    assert proof["status"] == "settled" or proof["reason"] != "SCHEDULER_PROOF_SOURCE_CHANGED"

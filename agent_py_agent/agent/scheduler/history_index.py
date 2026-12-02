@@ -134,11 +134,15 @@ class SchedulerHistoryIndex:
             self._install()
 
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
+    #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。
     def _install(self):
         ensure_private_dir(self.source.parent)
         ensure_private_sqlite_birth(self.path)
         with closing(self._connect()) as conn, conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                            "AND name='history_job_status_trigger_time'").fetchone():
+                return
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS history_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
@@ -219,14 +223,18 @@ class SchedulerHistoryIndex:
                 and not state.get("pending") and not state.get("skipping"))
 
     @staticmethod
-    def _read_line(handle, position, length, size, *, meter=None, require_newline=False):
+    def _read_raw_line(handle, position, length, size, *, meter=None, require_newline=False):
         if type(position) is not int or type(length) is not int or not 0 < length <= position <= size:
             raise ValueError("invalid history line location")
         handle.seek(position - length)
         raw = handle.read(length) if meter is None else meter.read(handle, length)
         if len(raw) != length or (not raw.endswith(b"\n") and (require_newline or position != size)):
             raise ValueError("invalid history line boundary")
-        return json.loads(raw)
+        return raw
+
+    @classmethod
+    def _read_line(cls, handle, position, length, size, *, meter=None, require_newline=False):
+        return json.loads(cls._read_raw_line(handle, position, length, size, meter=meter, require_newline=require_newline))
 
     # LLM: 进度与本批行在同一个SQLite事务提交；失败不能提前消费旧游标。
     # 函数用途: 发布新的已回放位置及来源指纹。
@@ -235,13 +243,14 @@ class SchedulerHistoryIndex:
                      "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (json.dumps(state, ensure_ascii=False),))
 
     # LLM: effect保留最后原行，列表保留最后有效行；position让旧批次回填不能倒盖新追加。
+    #      v2只存原行字节的SHA-256与定位，不再存原文与解析两份副本(旧版2x+体积)；读取一律按定位回读原行核验。
     # 函数用途: 按原schema和owner规则写入一个历史行的两种查找投影。
-    def _put_record(self, conn, state, raw, position, length):
+    def _put_record(self, conn, state, raw, position, length, line):
         run_id = str(raw.get("run_id") or "")
         if run_id:
             conn.execute("INSERT INTO history_effects VALUES(?,?,?,?) ON CONFLICT(generation,run_id) DO UPDATE "
                          "SET payload=excluded.payload,position=excluded.position WHERE excluded.position>=history_effects.position",
-                         (state["generation"], run_id, json.dumps(raw, ensure_ascii=False), position))
+                         (state["generation"], run_id, hashlib.sha256(line).hexdigest(), position))
             conn.execute("INSERT OR IGNORE INTO history_line_versions(generation,run_id,position,line_length) "
                          "VALUES (?,?,?,?)", (state["generation"], run_id, position, length))
         run, error = self.parser(raw, terminal=True)
@@ -254,7 +263,7 @@ class SchedulerHistoryIndex:
                          "SET job_id=excluded.job_id,ended_at=excluded.ended_at,payload=excluded.payload,position=excluded.position,"
                          "line_offset=excluded.line_offset,line_length=excluded.line_length,status=excluded.status,trigger=excluded.trigger "
                          "WHERE excluded.position>=history_rows.position", (state["generation"], str(run["run_id"]),
-                         run["job_id"], ended, json.dumps(run, ensure_ascii=False), position,
+                         run["job_id"], ended, None, position,
                          position - length, length, str(run.get("status") or ""), str(run.get("trigger") or "")))
 
     # LLM: 正常追加持同一个源锁，原私有JSONL先发布，索引和进度后提交；间隙中止可由backfill补齐。
@@ -278,9 +287,9 @@ class SchedulerHistoryIndex:
             try:
                 position = start
                 for raw in records:
-                    length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-                    position += length
-                    self._put_record(conn, state, raw, position, length)
+                    line = (json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+                    position += len(line)
+                    self._put_record(conn, state, raw, position, len(line), line)
                 if state["cursor"] == start and not state.get("pending"):
                     state["cursor"] = position
                 state.update(_snapshot(self.source))
@@ -337,7 +346,7 @@ class SchedulerHistoryIndex:
                                     state["errors"] = sorted(set(state["errors"]) | {type(exc).__name__})
                                 else:
                                     if isinstance(raw, dict):
-                                        self._put_record(conn, state, raw, state["cursor"], len(pending))
+                                        self._put_record(conn, state, raw, state["cursor"], len(pending), pending)
                                     else:
                                         state["errors"] = sorted(set(state["errors"]) | {"ValueError"})
                             pending, skipping = b"", False
@@ -417,10 +426,8 @@ class SchedulerHistoryIndex:
     # 函数用途: 构造可被EXPLAIN核验的索引分页语句。
     def page_queries(self, *, job_id, limit, generation=1, since=None, until=None, statuses=(), trigger=""):
         queries = []
-        filtering = bool(job_id or statuses or trigger) or since is not None or until is not None
         for status in dict.fromkeys(statuses or ("",)):
-            sql = ("SELECT ended_at,run_id,line_offset,line_length FROM history_rows WHERE generation=?" if filtering
-                   else "SELECT payload FROM history_rows WHERE generation=?")
+            sql = "SELECT ended_at,run_id,line_offset,line_length FROM history_rows WHERE generation=?"
             args = [generation]
             for name, value in (("job_id", job_id), ("status", status), ("trigger", trigger)):
                 if value:
@@ -469,7 +476,6 @@ class SchedulerHistoryIndex:
                         raise BlockingIOError("history changed during exact query")
                     return [raw], sorted(set(errors))
                 statuses = tuple(str(item) for item in (statuses or ()) if item)
-                filtering = bool(job_id or statuses or trigger) or since is not None or until is not None
                 queries = self.page_queries(
                     job_id=job_id,
                     limit=limit,
@@ -479,9 +485,6 @@ class SchedulerHistoryIndex:
                     statuses=statuses,
                     trigger=str(trigger or ""),
                 )
-                if not filtering:
-                    sql, args = queries[0]
-                    return [json.loads(row[0]) for row in conn.execute(sql, args)], sorted(set(errors))
                 candidates = heapq.merge(*(conn.execute(sql, args) for sql, args in queries),
                                           key=lambda row: (row["ended_at"] is not None, row["ended_at"], row["run_id"]),
                                           reverse=True)
@@ -648,10 +651,12 @@ class SchedulerHistoryIndex:
                 descriptor = _open_history_source(self.source)
                 with os.fdopen(descriptor, "rb") as handle:
                     try:
-                        payload = self._read_line(handle, position, length, size, meter=meter, require_newline=True)
+                        line = self._read_raw_line(handle, position, length, size, meter=meter, require_newline=True)
+                        payload = json.loads(line)
                     except ValueError:
                         return {**unknown, "reason": "SCHEDULER_PROOF_ROW_BOUNDARY_INVALID"}
-                if payload != json.loads(row["payload"]) or _snapshot(self.source, read_budget=meter) != snapshot:
+                if (hashlib.sha256(line).hexdigest() != row["payload"]
+                        or _snapshot(self.source, read_budget=meter) != snapshot):
                     return {**unknown, "reason": "SCHEDULER_PROOF_SOURCE_CHANGED"}
                 parsed, error = self.parser(payload, terminal=True)
                 if error or parsed is None:
