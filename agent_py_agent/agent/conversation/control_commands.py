@@ -139,25 +139,26 @@ class ConversationTaskStatus:
     state: Literal["idle", "queued", "running", "stopping"] = "idle"
     task: str = ""
     elapsed_seconds: float = 0.0
-    queued_count: int = 0
+    # 以下可为 None 的字段：None 表示只读视图无法证明（未知），渲染时省略或标“未核验”，绝不显示成 0；TUI 全量路径照旧给数字。
+    queued_count: int | None = 0
     recent_progress: str = ""
-    subagent_total: int = 0
-    subagent_running: int = 0
-    subagent_done: int = 0
-    subagent_failed: int = 0
+    subagent_total: int | None = 0
+    subagent_running: int | None = 0
+    subagent_done: int | None = 0
+    subagent_failed: int | None = 0
     # “异常”子代理按界面标签的细分（宿主停机中断、额度不足、失败等），标签来自 runner_display_projection。
     subagent_other_labels: tuple[tuple[str, int], ...] = ()
-    model_name: str = ""
+    model_name: str | None = ""
     context_usage: dict[str, object] = field(default_factory=dict)
     user_role: str = ""
     permission_mode: str = ""
-    im_task_status: dict[str, object] = field(default_factory=dict)
+    im_task_status: dict[str, object] | None = field(default_factory=dict)
     compact_generation: int | None = None
     verbose_level: str = ""
-    durable_work: tuple[NamedConversationWorkStatus, ...] = ()
+    durable_work: tuple[NamedConversationWorkStatus, ...] | None = ()
     # 本 owner 已结案、不再自动领取的后台唤醒条数（唤醒毒丸结案，不含已归档的）；0 时 /status 不显示这一行。
     quarantined_wakes: int = 0
-    monitors: dict[str, object] = field(default_factory=dict)
+    monitors: dict[str, object] | None = field(default_factory=dict)
     model_timing: dict[str, int] = field(default_factory=dict)
     model_usage: dict[str, object] = field(default_factory=dict)
     background_roots: list[dict[str, object]] = field(default_factory=list)
@@ -1027,12 +1028,7 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
         lines.append(f"已运行：{_duration_text(status.elapsed_seconds)}")
     if status.recent_progress:
         lines.append(f"最近进展：{status.recent_progress if keep else redact_host_absolute_paths(status.recent_progress)}")
-    lines.append(
-        f"执行情况：主代理 {'1' if status.state in {'running', 'stopping'} else '0'}；"
-        f"子代理 {status.subagent_total}（运行 {status.subagent_running}，"
-        f"完成 {status.subagent_done}，异常 {status.subagent_failed}"
-        + _subagent_label_breakdown(status.subagent_other_labels) + "）"
-    )
+    lines.append(_execution_status_text(status))
     if status.queued_count:
         lines.append(f"等待中的消息：{status.queued_count}")
     if status.background_roots:
@@ -1084,8 +1080,8 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
             if "subagent_running" in settings:
                 root_limit, owner_limit = settings["root_subagent_limit"], settings["owner_subagent_limit"]
                 lines.append(f"后台子代理：运行 {settings['subagent_running']}；等待/受阻 {settings.get('subagent_waiting', 0)}（待输入 {settings.get('subagent_waiting_input', 0)}）；每根上限 {root_limit or '不限'}；用户上限 {owner_limit or '不限'}")
-    audits = [item for item in status.durable_work if item.kind == "audit"]
-    goals = [item for item in status.durable_work if item.kind == "goal"]
+    audits = [item for item in status.durable_work or () if item.kind == "audit"]
+    goals = [item for item in status.durable_work or () if item.kind == "goal"]
     if audits:
         lines.append("Audit：")
         lines.extend(
@@ -1100,7 +1096,32 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
         )
     if status.quarantined_wakes:
         lines.append(f"已结案的后台唤醒：{status.quarantined_wakes} 条（反复失败、不再自动领取；管理员可用 /wakes 查看）")
+    if _status_has_unknown_category(status):
+        lines.append("部分详情尚未核验。")
     return "\n".join(lines)
+
+
+# LLM: 子代理计数全部已知时逐字保持原文；只读视图证明不了的计数为 None，只写已知部分并标“未核验”，不补 0。
+# 函数用途: 生成 /status 的执行情况行。
+def _execution_status_text(status: ConversationTaskStatus) -> str:
+    main = f"执行情况：主代理 {'1' if status.state in {'running', 'stopping'} else '0'}；"
+    counts = (status.subagent_total, status.subagent_running, status.subagent_done, status.subagent_failed)
+    if None not in counts:
+        return (main + f"子代理 {status.subagent_total}（运行 {status.subagent_running}，"
+                f"完成 {status.subagent_done}，异常 {status.subagent_failed}"
+                + _subagent_label_breakdown(status.subagent_other_labels) + "）")
+    if status.subagent_running is None:
+        return main + "子代理 未核验"
+    return main + f"子代理 运行 {status.subagent_running}（总数、完成、异常未核验）"
+
+
+# LLM: 页脚只由数据决定：任一可显示类别为 None（只读视图证明不了）才算部分详情；TUI 全量路径没有 None，原文逐字不变。
+# 函数用途: 判断任务状态里是否有未核验的展示类别。
+def _status_has_unknown_category(status: ConversationTaskStatus) -> bool:
+    return any(value is None for value in (
+        status.queued_count, status.subagent_total, status.subagent_running, status.subagent_done,
+        status.subagent_failed, status.model_name, status.im_task_status, status.durable_work, status.monitors,
+    ))
 
 
 # LLM: 只拼接 Gateway 已按 runner_display_projection 算好的标签与计数，不读状态码、不另写失败类型映射；没有细分时返回空串，

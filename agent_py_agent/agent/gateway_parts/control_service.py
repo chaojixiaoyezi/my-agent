@@ -4941,6 +4941,7 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     task_status = {}
     background_turn_id = ""
     store_complete = True
+    subagents_proven = False
     lineage, lineage_gap = (), "STATUS_ROOTS_STORE_UNAVAILABLE"
     background_roots = []
     try:
@@ -5002,6 +5003,7 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
                     owner_home_dir=home.owner_home_dir,
                     owner_id=home.owner_id or getattr(thread, "owner_id", ""),
                 )
+                subagents_proven = store_complete
                 if not store_complete:
                     _note_status_gap("STATUS_TASK_LINKS_UNSETTLED")
                 elif live_subagents:
@@ -5080,17 +5082,39 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     except (OSError, TypeError, ValueError, RuntimeError):
         pass
     task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
-    labels = {"idle": "空闲", "queued": "排队中", "running": "运行中", "stopping": "停止中"}
-    message = f"状态：{labels[state]}"
-    if verbose := task_status.get("verbose_level"):
-        message += f"\n过程显示：{verbose}"
-    if task := task_status.get("task"):
-        message += f"\n任务：{task}"
-    if background_roots:
-        message += "\n" + "\n".join(render_background_roots(background_roots))
-    message += "\n部分详情尚未核验。"
+    message = render_conversation_task_status(
+        _snapshot_task_status(state, task_status, subagents_proven=subagents_proven and store_complete))
     return {**base, "ok": True, "request_id": _record_id(active) or background_turn_id, "message": message,
             "delivery_status": "accepted", "task_status": task_status}, "partial"
+
+
+# LLM: 快照只把已核实的事实交给唯一渲染器；只读视图证明不了的子代理计数、模型名、IM 路由、持久工作与监控显式为 None
+#   （未知不是 0），队列只在完整读取时给数字；部分详情页脚由渲染器按是否真有未知类别决定。
+# 函数用途: 把会话状态快照的事实字典转成共享任务状态对象。
+def _snapshot_task_status(state, facts, *, subagents_proven):
+    return ConversationTaskStatus(
+        state=state,
+        task=str(facts.get("task") or ""),
+        elapsed_seconds=float(facts.get("elapsed_seconds") or 0.0),
+        queued_count=facts.get("queued_count"),
+        recent_progress=str(facts.get("recent_progress") or ""),
+        subagent_total=None,
+        subagent_running=int(facts.get("subagent_running") or 0) if subagents_proven else None,
+        subagent_done=None,
+        subagent_failed=None,
+        model_name=None,
+        context_usage=dict(facts.get("context_usage") or {}),
+        user_role=str(facts.get("user_role") or ""),
+        permission_mode=str(facts.get("permission_mode") or ""),
+        im_task_status=None,
+        compact_generation=facts.get("compact_generation"),
+        verbose_level=str(facts.get("verbose_level") or ""),
+        durable_work=None,
+        monitors=None,
+        model_timing=dict(facts.get("model_timing") or {}),
+        model_usage=dict(facts.get("model_usage") or {}),
+        background_roots=list(facts.get("background_roots") or []),
+    )
 
 
 # LLM: 同owner监控与原线程模型累计/匿名request计时只作投影；缺指标不补零，不跨线程或owner统计，不发请求或写配置。
