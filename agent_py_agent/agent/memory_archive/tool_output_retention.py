@@ -530,7 +530,9 @@ def _with_index_segments(request, receipt, days):
 
 
 # LLM: 主索引压缩进行中（即将换名）时不为旧主索引建页；其余休息片按通道预算预建偏移页，没建完就让通道继续调度。
-# 函数用途: 推进工具索引偏移页预建，并把计量与错误合并进通道回执。
+#   建页未完成时把持久进度（叶名、源身份、覆盖水位）写进回执游标的 offset_pages：只在某个单元真的发布了覆盖时改变，
+#   空转片不变（调度据此区分真实进展），全部完成即删除；新进程据它续扫。
+# 函数用途: 推进工具索引偏移页预建，并把计量、错误与持久进度合并进通道回执。
 def _with_offset_pages(request, receipt):
     from ..user_space.storage_lanes import (
         STORAGE_LANE_SLICE_BYTES,
@@ -552,6 +554,10 @@ def _with_offset_pages(request, receipt):
     if report['pending']:
         receipt['complete'] = False
         receipt.setdefault('deferred_reason', 'tool_output_offset_pages')
+        if report['progress'] is not None:
+            receipt['cursor']['offset_pages'] = report['progress']
+    else:
+        receipt['cursor'].pop('offset_pages', None)
 
 
 # LLM: 调度器拥有游标和写门；pin每片只取一次，耗时后仍推进首项，未决名称不越过连续前缀。

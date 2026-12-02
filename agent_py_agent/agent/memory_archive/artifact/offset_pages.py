@@ -928,7 +928,7 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     from ...common.tool_output_paths import sealed_tool_output_index_paths_in, tool_output_root
     from .reader import _ARTIFACT_PAGES as pages
 
-    report = {"items": 0, "bytes": 0, "errors": [], "pending": False}
+    report = {"items": 0, "bytes": 0, "errors": [], "pending": False, "progress": None}
     if not nofollow_fs._supports_dir_fd():
         return report
     home = request.home.owner_home_dir
@@ -936,6 +936,8 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     catalog, primary = _lstat_generation(root / "index.sealed.manifest"), _lstat_generation(root / "index.jsonl")
     with pages._lock:
         progress = pages._lane.get(str(root))
+    # 新进程没有进程内进度时，从通道回执游标里持久的建页进度续扫（只跳过它之前已完成的封存段）。
+    resume = (request.cursor.get("offset_pages") or {}).get("leaf") if progress is None else None
     if progress is None or progress[0] != catalog:
         progress = (catalog, None, 0, None)
     _, primary_done, position, leaves = progress
@@ -953,13 +955,19 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
         if leaves is None:
             # 名单按清单代次缓存：续扫的各片不再重读、重解析清单。
             leaves = tuple(path.name for path in sealed_tool_output_index_paths_in(root))
+            if resume == "index.jsonl":
+                position = len(leaves)
+            elif resume in leaves:
+                position = leaves.index(resume)
         while position < len(leaves):
             if inspected and budget.exhausted(inspected, report["bytes"]):
                 report["pending"] = True
                 break
             inspected += 1
-            if (_prebuild_one(request, pages, directory, root, leaves[position], budget, report, locked_json_path)
-                    or report["pending"]):
+            published = report["bytes"]
+            stop = _prebuild_one(request, pages, directory, root, leaves[position], budget, report, locked_json_path)
+            _note_progress(directory, leaves[position], report, published)
+            if stop or report["pending"]:
                 report["pending"] = True
                 break
             position += 1
@@ -967,12 +975,16 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
             if primary is None or primary[2] <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
                 # 直扫上限内的主索引查找时整段直扫，不需要页：不打开、不计预算。
                 primary_done = primary
-            elif ((inspected and budget.exhausted(inspected, report["bytes"]))
-                    or _prebuild_one(request, pages, directory, root, "index.jsonl", budget, report, locked_json_path)
-                    or report["pending"]):
+            elif inspected and budget.exhausted(inspected, report["bytes"]):
                 report["pending"] = True
             else:
-                primary_done = primary
+                published = report["bytes"]
+                stop = _prebuild_one(request, pages, directory, root, "index.jsonl", budget, report, locked_json_path)
+                _note_progress(directory, "index.jsonl", report, published)
+                if stop or report["pending"]:
+                    report["pending"] = True
+                else:
+                    primary_done = primary
     finally:
         os.close(directory)
     with pages._lock:
@@ -980,6 +992,20 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
             pages._lane.clear()
         pages._lane[str(root)] = (catalog, primary_done, position, leaves)
     return report
+
+
+# LLM: 只有这一单元真的发布了覆盖（读入字节增加）才记进度：叶名、源身份 [dev, ino] 与清单的覆盖水位；空转片、
+#   拿不到锁的片都不改变它，从同一位置重建到同一水位时值也相同，供通道持久游标判断“确有进展”。
+# 函数用途: 把本片最后一次真实发布的建页进度写进 report["progress"]。
+def _note_progress(directory: int, leaf: str, report: dict, published: int) -> None:
+    if report["bytes"] <= published:
+        return
+    try:
+        loaded = _read_doc(directory, leaf)
+    except (_PageCorrupt, OSError):
+        return
+    if loaded is not None:
+        report["progress"] = {"leaf": leaf, "generation": list(loaded[0]["source"]), "covered": loaded[0]["covered"]}
 
 
 # 函数用途: 返回路径当前的 lstat 代次（缺失或不可读为 None），只作通道“目录未变”的见证。

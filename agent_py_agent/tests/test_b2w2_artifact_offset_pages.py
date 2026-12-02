@@ -554,6 +554,59 @@ def test_first_lookup_charges_one_lane_slice_and_the_lane_completes_coverage(tmp
     assert counts["lines"] <= 1, counts
 
 
+def test_lane_receipt_cursor_tracks_published_units_and_a_restart_resumes(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive import tool_output_retention
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    # 按比例缩小：直扫上限 4 KiB（小封存段也需要页），一片 2 个条目、256 KiB；主索引要多片才建完。
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_ENTRIES", 2)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 256 * 1024)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+    home, owner, segments = _sealed_owner(tmp_path, segments=4, rows=10)
+    index = owner / "blobs" / "tool_outputs" / "index.jsonl"
+    index.write_bytes(b"".join(_row(i) for i in range(_ROWS)))
+    cursor: dict = {}
+
+    def beat() -> dict:
+        nonlocal cursor
+        request = StorageLaneRequest("tool_outputs", home, time.time(), dict(cursor),
+                                     StorageLaneBudget(None, None, None), False, False, None, None)
+        receipt = {"cursor": dict(cursor), "complete": True, "items": 0, "bytes": 0}
+        tool_output_retention._with_offset_pages(request, receipt)
+        storage_lanes.validate_lane_receipt(receipt)
+        cursor = receipt["cursor"]
+        return receipt
+
+    trail = []
+    for _ in range(3):
+        receipt = beat()
+        assert receipt["deferred_reason"] == "tool_output_offset_pages" and receipt["complete"] is False
+        trail.append(cursor["offset_pages"])
+    # 每片都发布了覆盖：游标逐片前进（两个段、两个段、主索引的第一个单元）。
+    assert [item["leaf"] for item in trail] == [segments[1].name, segments[3].name, "index.jsonl"], trail
+    assert trail[2]["covered"] == _doc(index)["covered"] < index.stat().st_size
+    # 模拟重启：新进程没有进程内进度，按游标续扫，只检查主索引，不重扫已完成的封存段。
+    fresh = offset_pages.ArtifactOffsetPages(reader._INDEX_LITERAL_FIELDS, offset_index.tolerant_json,
+                                             scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"))
+    monkeypatch.setattr(reader, "_ARTIFACT_PAGES", fresh)
+    opened = _leaf_opens(monkeypatch)
+    before = trail[2]["covered"]
+    beat()
+    assert opened == ["index.jsonl"] and cursor["offset_pages"]["covered"] > before, (opened, cursor)
+    # 建到一半时已登记的引用不会被答成“未登记”。
+    assert _read(owner, "run:call-001900")["error_code"] != "artifact_not_registered"
+    for _ in range(20):
+        if beat()["complete"]:
+            break
+    # 全部完成：进度条目删除；之后的空转片游标不变。
+    assert "offset_pages" not in cursor
+    settled = dict(cursor)
+    opened.clear()
+    assert beat()["complete"] is True and cursor == settled and opened == []
+
+
 def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):
     if not (_ROLLBACK_SRC / "agent_py_agent").is_dir():
         pytest.skip("bcbda47d8 source export not available")
