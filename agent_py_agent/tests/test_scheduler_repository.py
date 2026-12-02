@@ -522,7 +522,7 @@ def test_opt7_history_ids_cache_is_private_thread_safe_and_bounded(tmp_path):
         other.history_path.write_text('{"run_id":"srun_one"}\n')
         assert _history_members(other, {'srun_one', 'absent'}) == frozenset({'srun_one'})
     assert list((home / 'cache').iterdir()) == [home / 'cache' / 'owner_read_index']
-    assert all(path.name.endswith('.v1.sqlite3') for path in (home / 'cache' / 'owner_read_index').iterdir())
+    assert all(path.name.endswith('.v2.sqlite3') for path in (home / 'cache' / 'owner_read_index').iterdir())
     assert not hasattr(repository_module, '_HISTORY_RUN_IDS_CACHE')
 
 
@@ -919,7 +919,7 @@ def test_indexed_history_batch_and_middle_rewrite(tmp_path, monkeypatch):
         handle.seek(0, 2)
         handle.write(b'{"run_id":"again"}\n')
     assert _history_members(repository, {'old-middle', 'new-middle', 'again'}) == frozenset({'new-middle', 'again'})
-    assert len(list((home / 'cache' / 'owner_read_index').glob('*.v1.sqlite3'))) == 1
+    assert len(list((home / 'cache' / 'owner_read_index').glob('*.v2.sqlite3'))) == 1
     assert not (repository.root / 'cache').exists()
 
 

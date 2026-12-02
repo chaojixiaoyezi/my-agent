@@ -543,7 +543,7 @@ def test_deleted_segment_forgets_cached_rows_and_checkpoint(tmp_path, monkeypatc
     first = query.query_report()
     segment_view = first["view"][1]
     sid = segment_view["source_id"]
-    shard = tmp_path / "cache" / "owner_read_index" / (sid + ".v1.sqlite3")
+    shard = tmp_path / "cache" / "owner_read_index" / (sid + ".v2.sqlite3")
     assert shard.is_file()
     forgotten = []
     real_forget = query._read_index.forget
@@ -572,7 +572,7 @@ def test_forget_is_transactional_and_does_not_create_missing_cache(tmp_path):
     sid = view["source_id"]
     database = tmp_path / "owner" / "cache" / "owner_read_index.sqlite3"
     # 升级前单文件里的同源旧投影仍走原事务删除：以该来源分片为底构造旧版主库（schema/binding 改回 v1）。
-    database.write_bytes((tmp_path / "owner" / "cache" / "owner_read_index" / (sid + ".v1.sqlite3")).read_bytes())
+    database.write_bytes((tmp_path / "owner" / "cache" / "owner_read_index" / (sid + ".v2.sqlite3")).read_bytes())
     database.chmod(0o600)
     with sqlite3.connect(database) as connection:
         binding = json.loads(connection.execute("SELECT value FROM ori_meta WHERE key='binding'").fetchone()[0])

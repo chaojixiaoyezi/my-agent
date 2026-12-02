@@ -58,7 +58,7 @@ def test_owner_index_budget_resume_and_page(tmp_path):
     page = index.query(view, limit=2, offset=2)
     assert page['total_count'] == 5
     assert [item['call_id'] for item in page['rows']] == ['call-2', 'call-3']
-    assert len(list((tmp_path / 'cache' / 'owner_read_index').glob('*.v1.sqlite3'))) == 1
+    assert len(list((tmp_path / 'cache' / 'owner_read_index').glob('*.v2.sqlite3'))) == 1
     assert path.read_bytes() == original
     page['rows'][0]['args_summary']['changed'] = True
     assert not index.query(view, limit=1, offset=2)['rows'][0]['args_summary']
@@ -138,7 +138,7 @@ def test_owner_index_refuses_linked_database_without_touching_target(tmp_path):
     foreign = tmp_path / 'foreign.sqlite3'
     foreign.write_bytes(b'foreign-owner-content')
     index = OwnerReadIndex(home, owner_id='owner')
-    (home / 'cache' / 'owner_read_index' / (index._source_id('telemetry', PARTS) + '.v1.sqlite3')).symlink_to(foreign)
+    (home / 'cache' / 'owner_read_index' / (index._source_id('telemetry', PARTS) + '.v2.sqlite3')).symlink_to(foreign)
     view = index.advance('telemetry', PARTS)
     assert view['status'] == 'unavailable'
     assert foreign.read_bytes() == b'foreign-owner-content'
@@ -157,7 +157,7 @@ def test_owner_index_accepts_existing_readable_cache_without_chmod(tmp_path):
     assert view['status'] == 'complete'
     assert index.query(view)['total_count'] == 5
     assert stat.S_IMODE(cache.stat().st_mode) == 0o755
-    database, = (cache / 'owner_read_index').glob('*.v1.sqlite3')
+    database, = (cache / 'owner_read_index').glob('*.v2.sqlite3')
     assert stat.S_IMODE(database.stat().st_mode) == 0o600
     database.chmod(0o644)
     refused = OwnerReadIndex(tmp_path).advance('telemetry', PARTS)
@@ -584,7 +584,7 @@ def test_r2_cold_process_oversized_legacy_span_resume(tmp_path):
     first = OwnerReadIndex(tmp_path).advance('telemetry', PARTS)
     assert first['status'] == 'complete' and first['through'] > 16384
     raw_prefix = path.read_bytes()[:first['through']]
-    db_path, = (tmp_path / 'cache' / 'owner_read_index').glob('*.v1.sqlite3')
+    db_path, = (tmp_path / 'cache' / 'owner_read_index').glob('*.v2.sqlite3')
     with sqlite3.connect(db_path) as conn:
         sid, gen = conn.execute('SELECT sid, generation FROM ori_sources').fetchone()
         conn.execute('DELETE FROM ori_spans WHERE sid=? AND generation=?', (sid, gen))
@@ -717,7 +717,7 @@ def test_w2_ori_usage_projected_fields_and_lazy_column_upgrade(tmp_path):
     sid = index._source_id('usage', usage_parts)
     with index._database(create=True, write=True, shard=sid):
         pass
-    db_path = tmp_path / 'cache' / 'owner_read_index' / (sid + '.v1.sqlite3')
+    db_path = tmp_path / 'cache' / 'owner_read_index' / (sid + '.v2.sqlite3')
     conn = sqlite3.connect(db_path)
     try:
         conn.execute('DROP TABLE IF EXISTS ori_usage')

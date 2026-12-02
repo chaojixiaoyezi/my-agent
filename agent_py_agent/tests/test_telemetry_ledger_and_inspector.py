@@ -18,7 +18,7 @@ def _telemetry_shard(home):
     from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
 
     sid = OwnerReadIndex(home)._source_id('telemetry', ('data', 'telemetry', 'tool_calls.jsonl'))
-    return home / 'cache' / 'owner_read_index' / (sid + '.v1.sqlite3')
+    return home / 'cache' / 'owner_read_index' / (sid + '.v2.sqlite3')
 
 
 # LLM: 创建确定时间的普通工具调用，方便复算过滤和分位。
@@ -249,7 +249,10 @@ def test_filters_and_statistics(tmp_path):
     stats = ledger.aggregate_tool_stats()["tools"]["read"]
     assert (stats["calls"], stats["succeeded"], stats["failed"]) == (4, 1, 3)
     assert stats["success_rate"] == .25
-    assert [stats[k] for k in ("avg_duration_ms", "p50_duration_ms", "p95_duration_ms", "max_duration_ms")] == [25, 20, 40, 40]
+    assert [stats[k] for k in ("avg_duration_ms", "max_duration_ms")] == [25, 40]
+    # 分位来自 1% 相对误差的按日对数分桶（逐工具标记近似）；均值与最大值仍精确。
+    assert stats["percentiles_approximate"] is True
+    assert abs(stats["p50_duration_ms"] - 20) <= .01 * 20 and abs(stats["p95_duration_ms"] - 40) <= .01 * 40
     assert stats["error_codes"] == {"E": 3}
     assert ledger.aggregate_tool_stats(since=50)["total_calls"] == 0
 
@@ -743,7 +746,8 @@ def test_indexed_telemetry_owner_last_wins_and_exact_stats(tmp_path, monkeypatch
     stats = one.aggregate_tool_stats()['tools']['read']
     assert (stats['calls'], stats['succeeded'], stats['failed']) == (4, 1, 3)
     assert stats['success_rate'] == .25
-    assert [stats[k] for k in ('avg_duration_ms', 'p50_duration_ms', 'p95_duration_ms')] == [25, 20, 40]
+    assert stats['avg_duration_ms'] == 25 and stats['percentiles_approximate'] is True
+    assert abs(stats['p50_duration_ms'] - 20) <= .01 * 20 and abs(stats['p95_duration_ms'] - 40) <= .01 * 40
     assert stats['error_codes'] == {'E': 3}
 
 

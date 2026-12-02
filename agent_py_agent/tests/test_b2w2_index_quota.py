@@ -58,7 +58,7 @@ def test_projected_shard_is_not_counted_and_owner_writes_are_admitted(tmp_path):
         if view['status'] != 'partial':
             break
     assert view['status'] == 'complete'
-    shard = owner / 'cache' / 'owner_read_index' / (index._source_id('telemetry', SOURCE) + '.v1.sqlite3')
+    shard = owner / 'cache' / 'owner_read_index' / (index._source_id('telemetry', SOURCE) + '.v2.sqlite3')
     assert shard.stat().st_size > 32 * 1024 * 1024
     assert quota.owner_logical_usage_bytes(owner, exact=True) == baseline + 4096
     projection = _owner_write(owner, 'w2.bin')
@@ -79,10 +79,10 @@ def test_quota_sites_exempt_only_a_real_shard_directory(tmp_path):
     owner = tmp_path / 'owner'
     shard_dir = owner / 'cache' / 'owner_read_index'
     shard_dir.mkdir(parents=True)
-    (shard_dir / 'a.v1.sqlite3').write_bytes(b'x' * 5000)
+    (shard_dir / 'a.v2.sqlite3').write_bytes(b'x' * 5000)
     assert ori._SHARD_PARTS in quota._QUOTA_RUNTIME_DIRS
     assert quota.owner_logical_usage_bytes(owner, exact=True) == 0
-    changes = [quota.OwnerQuotaChange(path=shard_dir / 'b.v1.sqlite3', final_size=10)]
+    changes = [quota.OwnerQuotaChange(path=shard_dir / 'b.v2.sqlite3', final_size=10)]
     assert quota._normalized_owner_changes(owner, changes) == {}
     assert quota._quota_excluded(('cache',), 'owner_read_index', shard_dir.lstat())
     assert quota._quota_name_needs_stat(('cache',), 'owner_read_index')
@@ -98,7 +98,7 @@ def test_model_write_boundary_refuses_paths_under_the_shard_directory(tmp_path):
     home = tmp_path / 'owners' / 'local' / 'main'
     (home / 'cache' / 'owner_read_index').mkdir(parents=True)
     policy = PathAccessPolicy(mode='full', agent_home_root=tmp_path, owner_scope_root=home)
-    for target in (home.joinpath(*ori._SHARD_PARTS, 'x.v1.sqlite3'), home.joinpath(*ori._SHARD_PARTS, 'nested', 'payload.bin'),
+    for target in (home.joinpath(*ori._SHARD_PARTS, 'x.v2.sqlite3'), home.joinpath(*ori._SHARD_PARTS, 'nested', 'payload.bin'),
                    home.joinpath(*ori._SHARD_PARTS)):
         decision = policy.check_write(target)
         assert (decision.allowed, decision.code) == (False, 'PATH_HOST_STATE_WRITE_BLOCKED'), target

@@ -106,7 +106,7 @@ def test_keyed_schema_and_rebuild_preserve_other_domains(tmp_path, populated):
         db.execute("DROP TABLE ori_upload_registry")
     if populated:
         sid = OwnerReadIndex(owner)._source_id("telemetry", ("telemetry.jsonl",))
-        with closing(sqlite3.connect(owner / "cache" / "owner_read_index" / (sid + ".v1.sqlite3"))) as db:
+        with closing(sqlite3.connect(owner / "cache" / "owner_read_index" / (sid + ".v2.sqlite3"))) as db:
             assert db.execute("SELECT count(*) FROM ori_telemetry").fetchone()[0] == 1
     second = lookup_business_upload(owner, ids[1])
     assert second.record == first.record

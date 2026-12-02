@@ -48,7 +48,7 @@ def _write_audit(home, count):
 
 # 函数用途: 返回某来源的分片文件路径。
 def _shard(home, domain, parts):
-    return home / 'cache' / 'owner_read_index' / (OwnerReadIndex(home)._source_id(domain, parts) + '.v1.sqlite3')
+    return home / 'cache' / 'owner_read_index' / (OwnerReadIndex(home)._source_id(domain, parts) + '.v2.sqlite3')
 
 
 # LLM: 每次推进只受原单连接预算约束；以真实字节进展判停，不靠墙钟。

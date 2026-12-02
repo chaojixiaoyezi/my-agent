@@ -618,8 +618,9 @@ class ToolTelemetryLedger:
     def get_tool_call(self, call_id):
         return require_complete(self.get_tool_call_report(call_id))['row']
 
-    # LLM: 统计在固定view的SQL聚合中完成，不保存Python lifetime样本。
-    # 函数用途: 返回带coverage的精确工具统计报告。
+    # LLM: 统计在固定view的SQL聚合中完成，不保存Python lifetime样本；计数、成功率、均值与最大值精确，
+    #   p50/p95 来自按日对数分桶时相对误差不超过 1%，逐工具以 percentiles_approximate 标明。
+    # 函数用途: 返回带coverage的工具统计报告（分位是否近似逐工具标明）。
     def aggregate_tool_stats_report(self, *, since=None, until=None, view=None):
         selected = self._query_filters({'since': since, 'until': until})
         if view is None:

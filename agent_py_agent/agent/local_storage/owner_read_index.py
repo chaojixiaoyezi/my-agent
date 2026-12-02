@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import heapq
 import hmac
-import itertools
 import json
 import marshal
 import math
-import operator
 import os
 import secrets
 import sqlite3
@@ -36,9 +33,11 @@ _SCHEMA = "owner_read_index.v1"
 _DB_NAME = "owner_read_index.sqlite3"
 _DB_PARTS = ("cache", _DB_NAME)
 # 来源投影按 sid 分片的目录与版本化文件名；旧版只认 _DB_NAME 单文件，分片对旧版不可见。
+#   v2 的遥测聚合为按日对数分桶；同 sid 的 v1 分片（逐值频次表）不再读取，新建 v2 分片或 forget 时整文件删除。
 _SHARD_PARTS = ("cache", "owner_read_index")
-_SHARD_SCHEMA = "owner_read_index.shard.v1"
-_SHARD_SUFFIX = ".v1.sqlite3"
+_SHARD_SCHEMA = "owner_read_index.shard.v2"
+_SHARD_SUFFIX = ".v2.sqlite3"
+_SHARD_STALE_SUFFIX = ".v1.sqlite3"
 # owner 只读投影数据库允许占用的最大字节数。
 _OWNER_INDEX_MAX_DB_BYTES = 128 * 1024 * 1024
 # 单次投影源扫描允许读取的最大字节数。
@@ -283,20 +282,28 @@ _TIME_FIELDS = {
     "telemetry": "started_at", "audit": "timestamp",
     "scheduler": "ended_at", "usage": "at",
 }
-# 遥测分片内的可合并精确聚合（旧版不读分片）：按 owner/工具/UTC 日计数、成功数、最近调用，错误码计数，
-#   以及按原值为键的耗时频次表（主键顺序即按工具、耗时有序，合并时无需排序）。
+# 遥测分片内的可合并聚合（旧版不读分片）：每个 owner/工具/UTC 日一行，精确调用数、成功数、最近调用、最大耗时、
+#   耗时和（Shewchuk 无损部分和）、错误码计数，以及对数分桶计数（桶数受桶号范围限制，与样本数无关）。
 _TELEMETRY_AGGREGATE_DDL = (
     "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_days (owner_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
     "day INTEGER NOT NULL, calls INTEGER NOT NULL, ok INTEGER NOT NULL, last_called REAL NOT NULL, "
+    "max_duration REAL NOT NULL, total TEXT NOT NULL, codes TEXT NOT NULL, buckets TEXT NOT NULL, "
     "PRIMARY KEY (owner_id, tool_name, day)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_errors (owner_id TEXT NOT NULL, tool_name TEXT NOT NULL, "
-    "day INTEGER NOT NULL, error_code TEXT NOT NULL, amount INTEGER NOT NULL, "
-    "PRIMARY KEY (owner_id, tool_name, day, error_code)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS ori_telemetry_agg_durations (tool_name TEXT NOT NULL, duration_ms REAL NOT NULL, "
-    "day INTEGER NOT NULL, owner_id TEXT NOT NULL, amount INTEGER NOT NULL, "
-    "PRIMARY KEY (tool_name, duration_ms, day, owner_id)) WITHOUT ROWID",
 )
-_TELEMETRY_AGGREGATE_TABLES = ("ori_telemetry_agg_days", "ori_telemetry_agg_errors", "ori_telemetry_agg_durations")
+_TELEMETRY_AGGREGATE_TABLES = ("ori_telemetry_agg_days",)
+# 遥测耗时直方图的相对误差百分比：DDSketch 式 γ=(1+α)/(1−α) 对数分桶，持久化桶号依赖它，属于格式常量而非可调参数。
+_DURATION_BUCKET_RELATIVE_ERROR_PERCENT = 1
+# 遥测耗时直方图覆盖的最小正耗时（毫秒，写者三位小数精度）；更小的正值并入最低桶。
+_DURATION_BUCKET_MIN_MS = 0.001
+# 遥测耗时直方图覆盖的最大耗时（毫秒，约 11.6 天）；更大的值并入最高桶，报告值另受精确最大值约束。
+_DURATION_BUCKET_MAX_MS = 1_000_000_000
+# 由上面三个格式常量派生：γ、ln γ 与正值桶号范围 [LOW, HIGH]（-345..1037，共 1,383 个桶）。
+_DURATION_GAMMA = (100 + _DURATION_BUCKET_RELATIVE_ERROR_PERCENT) / (100 - _DURATION_BUCKET_RELATIVE_ERROR_PERCENT)
+_DURATION_LOG_GAMMA = math.log(_DURATION_GAMMA)
+_DURATION_BUCKET_LOW = math.ceil(math.log(_DURATION_BUCKET_MIN_MS) / _DURATION_LOG_GAMMA)
+_DURATION_BUCKET_HIGH = math.ceil(math.log(_DURATION_BUCKET_MAX_MS) / _DURATION_LOG_GAMMA)
+# 零耗时专用桶（代表值 0.0），位于正值桶号范围之下；每个 owner/工具/日至多 HIGH-LOW+2 个桶。
+_DURATION_ZERO_BUCKET = _DURATION_BUCKET_LOW - 1
 _JSON_ROOTS = {
     "task_rounds": frozenset({"schema", "generation", "row"}),
     "telemetry": frozenset({"schema", "args_summary", "metadata"}),
@@ -403,6 +410,42 @@ def _number(value):
     if type(value) is int and value > _INT64_MAX:
         raise _Issue("integer_out_of_range")
     return value
+
+
+# LLM: DDSketch 式映射：x 落在 (γ^(i-1), γ^i] 的桶 i，代表值 2γ^i/(γ+1) 与桶内任一值的相对误差不超过 α；
+#   零耗时进专用零桶，范围外的正值夹到最低/最高桶（报告值另取不超过精确最大值）。负值与非有限值已被 _number 拒收。
+# 函数用途: 返回一个非负有限耗时的直方图桶号。
+def _duration_bucket(value):
+    if value == 0:
+        return _DURATION_ZERO_BUCKET
+    index = math.ceil(math.log(value) / _DURATION_LOG_GAMMA)
+    return min(max(index, _DURATION_BUCKET_LOW), _DURATION_BUCKET_HIGH)
+
+
+# 函数用途: 返回直方图桶的代表耗时（零桶为 0.0）。
+def _bucket_value(bucket):
+    if bucket == _DURATION_ZERO_BUCKET:
+        return 0.0
+    return 2 * _DURATION_GAMMA ** bucket / (_DURATION_GAMMA + 1)
+
+
+# LLM: Shewchuk 无损求和：部分和互不重叠，其精确和等于全部输入之和；math.fsum(部分和) 即正确舍入的总和。
+# 函数用途: 把一组有限浮点数并入已有部分和，返回新的部分和列表。
+def _exact_partials(partials, values):
+    partials = list(partials)
+    for value in values:
+        count = 0
+        for other in partials:
+            if abs(value) < abs(other):
+                value, other = other, value
+            high = value + other
+            low = other - (high - value)
+            if low:
+                partials[count] = low
+                count += 1
+            value = high
+        partials[count:] = [value]
+    return partials
 
 
 # LLM: JSON 的 NaN/Infinity 扩展不是可接受事实格式。
@@ -1162,6 +1205,12 @@ class OwnerReadIndex:
                         pass
                     else:
                         os.close(seed)
+                        if shard is not None:
+                            # 新建本版分片即作废同 sid 的上一版分片（不读不转换，由本版分轮重建）；一次 unlink，有界。
+                            try:
+                                os.unlink(shard + _SHARD_STALE_SUFFIX, dir_fd=cache_fd)
+                            except FileNotFoundError:
+                                pass
                     descriptor = open_readonly_file_beneath(self._home, parts)
                 held = os.fstat(descriptor)
                 self._private(held)
@@ -1991,10 +2040,11 @@ class OwnerReadIndex:
             )
         return updated
 
-    # LLM: 聚合与行、检查点同一事务提交，只计入带 LF 的定稿行（stop<=sealed）；无 LF 尾行由读时按行精确补算。
+    # LLM: 聚合与行、检查点同一事务提交，只计入带 LF 的定稿行（stop<=sealed）；无 LF 尾行由读时按行补算。
     #   水位 [generation, sealed] 必须正好接上本轮起点才增量，否则保持滞后（读时显式 partial），不猜补；
-    #   owner/错误码不是文本的旧行无法入主键，整代撤销水位，读时回退原逐行查询。
-    # 函数用途: 在发布轮内增量维护遥测按日/工具的可合并精确聚合。
+    #   owner/错误码不是文本的旧行或已存聚合无法解析时整代撤销水位，读时回退原逐行查询。
+    #   每个 owner/工具/日一行：本轮按键合并旧行（主键点查）后整行写回，耗时只进对数桶与无损部分和。
+    # 函数用途: 在发布轮内增量维护遥测按日/工具的可合并聚合（精确计数/最大/和，近似分位用对数分桶）。
     def _publish_telemetry_aggregate(self, connection, old, checkpoint, parsed):
         key = "aggregate:" + checkpoint["sid"]
         generation = checkpoint["generation"]
@@ -2006,7 +2056,7 @@ class OwnerReadIndex:
             if mark is None or mark[0] != _json([generation, checkpoint["sealed"]]):
                 return
         index = _TELEMETRY_FIELD_INDEX
-        days, errors, durations = {}, {}, {}
+        days = {}
         for _pos, stop, _payload, typed in parsed["records"]:
             if stop > parsed["sealed"]:
                 continue
@@ -2014,30 +2064,48 @@ class OwnerReadIndex:
             if type(owner) is not str or (code is not None and type(code) is not str):
                 connection.execute("DELETE FROM ori_meta WHERE key=?", (key,))
                 return
-            started, duration = typed[index["started_at"]], typed[index["duration_ms"]]
-            day = int(started // _UTC_DAY_SECONDS)
-            item = days.setdefault((owner, tool, day), [0, 0, started])
-            item[0] += 1
-            item[1] += typed[index["status"]] == "ok"
-            item[2] = max(item[2], started)
-            durations[(tool, duration, day, owner)] = durations.get((tool, duration, day, owner), 0) + 1
+            started, duration = typed[index["started_at"]], float(typed[index["duration_ms"]])
+            group = days.setdefault((owner, tool, int(started // _UTC_DAY_SECONDS)), [0, 0, started, duration, [], {}, {}])
+            group[0] += 1
+            group[1] += typed[index["status"]] == "ok"
+            group[2] = max(group[2], started)
+            group[3] = max(group[3], duration)
+            group[4].append(duration)
+            bucket = _duration_bucket(duration)
+            group[5][bucket] = group[5].get(bucket, 0) + 1
             if code:
-                errors[(owner, tool, day, code)] = errors.get((owner, tool, day, code), 0) + 1
+                group[6][code] = group[6].get(code, 0) + 1
+        rows = []
+        try:
+            for (owner, tool, day), (calls, succeeded, last_called, maximum, values, buckets, codes) in days.items():
+                partials = []
+                previous = connection.execute(
+                    "SELECT calls,ok,last_called,max_duration,total,codes,buckets FROM ori_telemetry_agg_days"
+                    " WHERE owner_id=? AND tool_name=? AND day=?", (owner, tool, day),
+                ).fetchone()
+                if previous is not None:
+                    calls += previous[0]
+                    succeeded += previous[1]
+                    last_called = max(last_called, previous[2])
+                    maximum = max(maximum, previous[3])
+                    partials = json.loads(previous[4])
+                    for name, amount in json.loads(previous[5]).items():
+                        codes[name] = codes.get(name, 0) + amount
+                    for bucket, amount in json.loads(previous[6]):
+                        buckets[bucket] = buckets.get(bucket, 0) + amount
+                rows.append((
+                    owner, tool, day, calls, succeeded, last_called, maximum,
+                    _json(_exact_partials(partials, values)), _json(codes), _json(sorted(buckets.items())),
+                ))
+        except (ValueError, TypeError, AttributeError):
+            connection.execute("DELETE FROM ori_meta WHERE key=?", (key,))
+            return
         connection.executemany(
-            "INSERT INTO ori_telemetry_agg_days(owner_id,tool_name,day,calls,ok,last_called) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(owner_id,tool_name,day) DO UPDATE SET calls=calls+excluded.calls, ok=ok+excluded.ok, "
-            "last_called=MAX(last_called,excluded.last_called)",
-            [(*group, *values) for group, values in days.items()],
-        )
-        connection.executemany(
-            "INSERT INTO ori_telemetry_agg_errors(owner_id,tool_name,day,error_code,amount) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(owner_id,tool_name,day,error_code) DO UPDATE SET amount=amount+excluded.amount",
-            [(*group, amount) for group, amount in errors.items()],
-        )
-        connection.executemany(
-            "INSERT INTO ori_telemetry_agg_durations(tool_name,duration_ms,day,owner_id,amount) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(tool_name,duration_ms,day,owner_id) DO UPDATE SET amount=amount+excluded.amount",
-            [(*group, amount) for group, amount in durations.items()],
+            "INSERT INTO ori_telemetry_agg_days(owner_id,tool_name,day,calls,ok,last_called,max_duration,total,codes,"
+            "buckets) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,tool_name,day) DO UPDATE SET "
+            "calls=excluded.calls, ok=excluded.ok, last_called=excluded.last_called, max_duration=excluded.max_duration, "
+            "total=excluded.total, codes=excluded.codes, buckets=excluded.buckets",
+            rows,
         )
         connection.execute(
             "INSERT INTO ori_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -2077,10 +2145,12 @@ class OwnerReadIndex:
                 pass
             else:
                 try:
-                    os.unlink(sid + _SHARD_SUFFIX, dir_fd=directory)
-                    removed = True
-                except FileNotFoundError:
-                    pass
+                    for name in (sid + _SHARD_SUFFIX, sid + _SHARD_STALE_SUFFIX):
+                        try:
+                            os.unlink(name, dir_fd=directory)
+                            removed = True
+                        except FileNotFoundError:
+                            pass
                 finally:
                     os.close(directory)
             try:
@@ -2912,9 +2982,11 @@ class OwnerReadIndex:
         return {'value': None, 'coverage': coverage}
 
     # LLM: 仅 since/until/owner_id 过滤且分片聚合水位正好接上本 view 代次与检查点 sealed 时合并聚合：view 之后新发布行
-    #   （含同位置旧版本）所在日与窗口两端不完整日按可见行精确补算（每日至多一天的行），其余整日合并持久聚合；
-    #   耗时频次按工具有序归并，保持 ceil(n/2)/ceil(0.95n) 秩定义并精确求和；全部工作仍受原连接 VM 预算约束，超出即 partial。
-    # 函数用途: 由持久化按日聚合得出与逐行窗口查询相同的统计记录；无聚合水位或过滤超出聚合键时返回 None。
+    #   （含同位置旧版本）所在日与窗口两端不完整日按可见行补算（每日至多一天的行，耗时同样在内存分桶，整体口径一致），
+    #   其余整日每个 owner/工具/日读一行聚合；调用数、成功数、错误码、最近调用、最大值与均值（无损和）精确，
+    #   p50/p95 保持 ceil(n/2)/ceil(0.95n) 秩定义取所在对数桶代表值（相对误差不超过 1%，不超过精确最大值）并标记近似。
+    #   读取量只随窗口内 owner×工具×日行数增长，与样本数和耗时分布无关；仍受原连接 VM 预算约束，超出即 partial。
+    # 函数用途: 由持久化按日聚合得出工具统计记录（分位近似）；无聚合水位或过滤超出聚合键时返回 None。
     def _telemetry_aggregate_rollup(self, connection, view, checkpoint, filters):
         filters = dict(filters or {})
         owner = filters.pop("owner_id", None)
@@ -2966,13 +3038,17 @@ class OwnerReadIndex:
                 f"SELECT r.tool_name,r.status,r.error_code,r.started_at,r.duration_ms FROM {table} r WHERE {clause}",
                 values,
             ):
-                item = stats.setdefault(tool, [0, 0, started, {}, []])
+                duration = float(duration)
+                item = stats.setdefault(tool, [0, 0, started, {}, duration, [], {}])
                 item[0] += 1
                 item[1] += status == "ok"
                 item[2] = max(item[2], started)
                 if code is not None and code != "":
                     item[3][code] = item[3].get(code, 0) + 1
-                item[4].append((duration, 1))
+                item[4] = max(item[4], duration)
+                item[5].append(duration)
+                bucket = _duration_bucket(duration)
+                item[6][bucket] = item[6].get(bucket, 0) + 1
         where, values = [], []
         for clause, bound in (("owner_id=?", owner), ("day>=?", first), ("day<=?", last)):
             if bound is not None:
@@ -2982,66 +3058,47 @@ class OwnerReadIndex:
             where.append("day NOT IN (" + ",".join("?" for _day in exact) + ")")
             values.extend(exact)
         predicate = (" WHERE " + " AND ".join(where)) if where else ""
-        for tool, calls, succeeded, last_called in connection.execute(
-            f"SELECT tool_name,SUM(calls),SUM(ok),MAX(last_called) FROM ori_telemetry_agg_days{predicate}"
-            " GROUP BY tool_name", values,
-        ):
-            item = stats.setdefault(tool, [0, 0, last_called, {}, []])
-            item[0] += calls
-            item[1] += succeeded
-            item[2] = max(item[2], last_called)
-        for tool, code, amount in connection.execute(
-            f"SELECT tool_name,error_code,SUM(amount) FROM ori_telemetry_agg_errors{predicate}"
-            " GROUP BY tool_name,error_code", values,
-        ):
-            if tool not in stats:
-                raise _Issue("corrupt_aggregate")
-            stats[tool][3][code] = stats[tool][3].get(code, 0) + amount
-        # 频次表按主键顺序原样扫描（每行约 6 条 VM 指令；SQL 侧 GROUP BY/日过滤每行 20+ 条），日与 owner 在本地筛选。
-        excluded = frozenset(exact)
-        groups = itertools.groupby((
-            (tool, duration, amount)
-            for tool, duration, day, row_owner, amount in connection.execute(
-                "SELECT tool_name,duration_ms,day,owner_id,amount FROM ori_telemetry_agg_durations"
-                " ORDER BY tool_name,duration_ms",
-            )
-            if (owner is None or row_owner == owner) and (first is None or day >= first)
-            and (last is None or day <= last) and day not in excluded
-        ), key=operator.itemgetter(0))
-        records, group = [], next(groups, None)
+        try:
+            for tool, calls, succeeded, last_called, maximum, total, codes, buckets in connection.execute(
+                "SELECT tool_name,calls,ok,last_called,max_duration,total,codes,buckets"
+                f" FROM ori_telemetry_agg_days{predicate}", values,
+            ):
+                item = stats.setdefault(tool, [0, 0, last_called, {}, maximum, [], {}])
+                item[0] += calls
+                item[1] += succeeded
+                item[2] = max(item[2], last_called)
+                for code, amount in json.loads(codes).items():
+                    item[3][code] = item[3].get(code, 0) + amount
+                item[4] = max(item[4], maximum)
+                item[5].extend(json.loads(total))
+                for bucket, amount in json.loads(buckets):
+                    item[6][bucket] = item[6].get(bucket, 0) + amount
+        except (ValueError, TypeError, AttributeError) as error:
+            raise _Issue("corrupt_aggregate") from error
+        records = []
         for tool in sorted(stats):
-            calls, succeeded, last_called, codes, samples = stats[tool]
-            entries = ()
-            if group is not None and group[0] < tool:
-                raise _Issue("corrupt_aggregate")
-            if group is not None and group[0] == tool:
-                entries = [(duration, amount) for _tool, duration, amount in group[1]]
-                group = next(groups, None)
-            seen, parts, p50, p95, maximum = 0, [], None, None, None
+            calls, succeeded, last_called, codes, maximum, parts, buckets = stats[tool]
             ranks = ((calls + 1) // 2, (95 * calls + 99) // 100)
-            for duration, amount in heapq.merge(entries, sorted(samples)):
+            seen, p50, p95 = 0, None, None
+            for bucket, amount in sorted(buckets.items()):
                 seen += amount
                 if p50 is None and seen >= ranks[0]:
-                    p50 = duration
+                    p50 = min(_bucket_value(bucket), maximum)
                 if p95 is None and seen >= ranks[1]:
-                    p95 = duration
-                product = duration * amount
-                parts.extend((product, math.fma(duration, amount, -product)))
-                maximum = duration
+                    p95 = min(_bucket_value(bucket), maximum)
             if seen != calls:
                 raise _Issue("corrupt_aggregate")
             records.append({
                 "tool_name": tool, "calls": calls, "succeeded": succeeded,
                 "avg_duration_ms": math.fsum(parts) / calls, "p50_duration_ms": p50,
                 "p95_duration_ms": p95, "max_duration_ms": maximum, "last_called_at": last_called,
-                "codes": _json(dict(sorted(codes.items()))),
+                "codes": _json(dict(sorted(codes.items()))), "percentiles_approximate": True,
             })
-        if group is not None:
-            raise _Issue("corrupt_aggregate")
         return records
 
-    # LLM: lifetime样本在SQLite中排序，整数秩为ceil(n/2)与ceil(95*n/100)，不做近似。
-    # 函数用途: 计算固定完整遥测视图的工具统计和精确分位。
+    # LLM: 有聚合水位时由按日聚合合并（分位取对数桶代表值，percentiles_approximate=True）；无水位或过滤超出聚合键时
+    #   回退原逐行查询：样本在 SQLite 中排序，整数秩为 ceil(n/2) 与 ceil(95*n/100)，精确分位（标记 False）。
+    # 函数用途: 计算固定完整遥测视图的工具统计，分位是否近似逐工具标明。
     def telemetry_rollup(self, view, *, filters=None):
         checked = None
         try:
@@ -3096,6 +3153,7 @@ class OwnerReadIndex:
                         item['error_codes'] = json.loads(item.pop('codes'))
                         item['failed'] = item['calls'] - item['succeeded']
                         item['success_rate'] = item['succeeded'] / item['calls']
+                        item['percentiles_approximate'] = bool(item.get('percentiles_approximate', False))
                         size += len(_json([name, item]).encode('utf-8'))
                         if size > _OWNER_INDEX_MAX_RESULT_BYTES:
                             raise _Issue('result_byte_budget', 'partial')
